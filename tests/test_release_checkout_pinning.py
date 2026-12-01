@@ -52,5 +52,6 @@ def test_release_tooling_never_runs_from_an_unpinned_checkout():
         "bundle-windows",
         "certum-windows-sign",
         "stage-desktop",
+        "announce-stable",
         "release",
     }

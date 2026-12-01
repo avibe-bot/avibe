@@ -2,9 +2,9 @@
 
 Feishu documents the limits (handle an event within 3 seconds, at most 50
 connections per app, each event to one connection) but not the wire protocol.
-This is that protocol as the official SDKs implement it, with the choices of
-the Python SDK the adapter used before, wherever the SDKs differ
-(``docs/plans/feishu-own-client.md`` has the full account):
+This is that protocol as Feishu's official SDKs implement it, following the
+Python SDK (``lark-oapi`` 1.7.5, which the adapter used until this client
+replaced it) wherever the SDKs differ (``docs/plans/feishu-own-client.md``):
 
 1. ``POST {base}/callback/ws/endpoint`` with the app's id and secret returns a
    ``wss://`` URL carrying a one-time ticket, and the client configuration.
@@ -404,21 +404,6 @@ class ClientConfig:
                 setattr(self, name, value)
 
 
-@dataclass
-class ConnectionCounts:
-    """What one connection has seen; read by the shadow comparison and the log."""
-
-    connects: int = 0
-    frames: int = 0
-    events: int = 0
-    answered: int = 0
-    answered_failed: int = 0
-    answered_late: int = 0
-    unreadable_frames: int = 0
-    pings: int = 0
-    pongs: int = 0
-
-
 class FeishuLongConnection:
     """One long connection, kept up until it is stopped or finally refused.
 
@@ -448,7 +433,6 @@ class FeishuLongConnection:
         self._app_secret = app_secret
         self._handle_event = handle_event
         self.config = ClientConfig()
-        self.counts = ConnectionCounts()
         self._socket: Any = None
         self._service = 0
         self._label = ""
@@ -595,7 +579,6 @@ class FeishuLongConnection:
             await self._disconnect()
             return
         self._label = label
-        self.counts.connects += 1
         # The URL's query is the ticket; only where and which connection is logged.
         logger.info("Feishu long connection: connected to %s", self._label)
 
@@ -693,7 +676,6 @@ class FeishuLongConnection:
             if self._socket is not None:
                 try:
                     await self._send(ping_frame(self._service))
-                    self.counts.pings += 1
                 except Exception as exc:
                     logger.warning("Feishu long connection: ping failed, err: %s", _kind(exc))
             await asyncio.sleep(self.config.ping_interval)
@@ -716,7 +698,6 @@ class FeishuLongConnection:
         await self._disconnect()
 
     async def _on_message(self, message: Any) -> None:
-        self.counts.frames += 1
         try:
             if not isinstance(message, (bytes, bytearray)):
                 raise FrameError("a text message")
@@ -728,7 +709,6 @@ class FeishuLongConnection:
             else:
                 raise FrameError(f"unknown frame method {frame.method}")
         except FrameError as exc:
-            self.counts.unreadable_frames += 1
             logger.error("Feishu long connection: unreadable frame: %s", exc)
         except Exception as exc:
             logger.error("Feishu long connection: handle message failed, err: %s", _kind(exc))
@@ -736,7 +716,6 @@ class FeishuLongConnection:
     def _on_control(self, frame: Frame) -> None:
         if frame.header("type") != "pong":
             return
-        self.counts.pongs += 1
         if frame.payload:
             try:
                 self.config.update(json.loads(frame.payload.decode("utf-8")))
@@ -752,7 +731,6 @@ class FeishuLongConnection:
         if self._stopping:
             # Not taken and not answered: Feishu sends it again, to the connection that replaces this one.
             return
-        self.counts.events += 1
         started = time.monotonic()
         code, result = 200, None
         try:
@@ -768,12 +746,8 @@ class FeishuLongConnection:
         elapsed = time.monotonic() - started
         handled_ms = int(round(elapsed * 1000)) if code == 200 else None
         await self._send(answer_frame(frame, code=code, result=result, handled_ms=handled_ms))
-        self.counts.answered += 1
-        if code != 200:
-            self.counts.answered_failed += 1
         took = time.monotonic() - arrived
         if took > ANSWER_WINDOW_SECONDS:
-            self.counts.answered_late += 1
             logger.warning(
                 "Feishu long connection: event answered after %.1f s, Feishu will send it again (message_id: %s)",
                 took,
@@ -786,177 +760,3 @@ class FeishuLongConnection:
             raise ConnectionError("connection is closed, write message failed")
         await socket.send(encode_frame(frame))
 
-
-# --- listening in on another client's connection ---------------------------------
-
-# An event this module joined that the other client has not handed on after this long never will be.
-_TAP_PENDING_SECONDS = 30.0
-_TAP_PENDING_LIMIT = 256
-
-
-@dataclass
-class TapCounts:
-    frames_in: int = 0
-    frames_out: int = 0
-    events: int = 0
-    mismatches: int = 0
-
-
-class FrameTap:
-    """Runs this module's codec beside another client's, on that client's own frames.
-
-    The other client (``lark-oapi``'s) stays in charge of the connection and of
-    every event. The tap is shown each raw frame it receives, each payload it
-    hands to the dispatcher with what the dispatcher made of it, and each raw
-    frame it sends. It works out from the received frames alone what this
-    module would have done, and holds the other client to it:
-
-    - a received frame must decode and re-encode as the other client's
-      protobuf class does it (``reference_frame``);
-    - an event this module would hand to the dispatcher must be handed on by
-      the other client, with the same bytes, and no other;
-    - the answer must be the bytes this module would send for the same frame
-      and the same outcome of the dispatcher, and come within 30 seconds. Only
-      the number in its timing header is taken from the other client's answer.
-
-    A mismatch is counted and logged with the message id, never with content.
-    Nothing here can reach the other client: every entry point contains its
-    own failures.
-    """
-
-    def __init__(self, reference_frame: Any) -> None:
-        self._reference_frame = reference_frame
-        self._pieces = EventPieces()
-        # Oldest first. What this module joined and expects to be handed on:
-        # (when, message id, the payload, the frame that completed it).
-        self._joined: List[Tuple[float, str, bytes, Frame]] = []
-        # What was handed on and is to be answered:
-        # (when, message id, the frame to answer, what the dispatcher returned, whether it raised).
-        self._handled: List[Tuple[float, str, Frame, Any, bool]] = []
-        self.counts = TapCounts()
-        # The other client's thread reports frames; the adapter's loop asks for a check.
-        self._lock = threading.RLock()
-
-    def received(self, raw: bytes) -> None:
-        """A frame the other client is about to handle."""
-        with self._lock:
-            self._received(raw)
-
-    def handled(self, payload: bytes, result: Any, failed: bool) -> None:
-        """A whole event payload the other client handed to the dispatcher, and what came of it."""
-        with self._lock:
-            self._was_handled(payload, result, failed)
-
-    def sent(self, raw: bytes) -> None:
-        """A frame the other client sent: a ping or an answer."""
-        with self._lock:
-            self._sent(raw)
-
-    def _received(self, raw: bytes) -> None:
-        try:
-            self.counts.frames_in += 1
-            self.check()
-            reference = self._reference_frame()
-            try:
-                reference.ParseFromString(raw)
-            except Exception:
-                reference = None
-            try:
-                frame = decode_frame(raw)
-            except FrameError:
-                if reference is not None:
-                    self._mismatch("a frame the other client reads is refused here", self._id_of(raw))
-                return  # refused by both: agreement
-            if reference is None:
-                self._mismatch("a frame the other client refuses is read here", frame.header("message_id"))
-                return
-            try:
-                theirs: Optional[bytes] = reference.SerializeToString()
-            except Exception:
-                theirs = None  # a required field is missing: their class cannot write it back
-            try:
-                ours: Optional[bytes] = encode_frame(frame)
-            except FrameError:
-                ours = None
-            if ours != theirs or frame.headers != [(header.key, header.value) for header in reference.headers]:
-                self._mismatch("a received frame decodes differently", frame.header("message_id"))
-                return
-            if frame.method != DATA:
-                return
-            try:
-                kind, message_id, total, index = event_piece(frame)
-                payload = self._pieces.add(message_id, total, index, frame.payload or b"")
-            except FrameError:
-                return  # this module would not hand it on; an answer to it will count as a mismatch
-            if payload is not None and kind == "event":
-                self._joined.append((time.monotonic(), message_id, payload, frame))
-        except Exception as exc:
-            self._mismatch(f"a received frame could not be read here ({type(exc).__name__})", self._id_of(raw))
-
-    def _was_handled(self, payload: bytes, result: Any, failed: bool) -> None:
-        try:
-            self.counts.events += 1
-            self.check()
-            for position, (_, message_id, joined, frame) in enumerate(self._joined):
-                if joined == payload:
-                    del self._joined[position]
-                    if not frame.incomplete:  # one that cannot be written back gets no answer from either
-                        self._handled.append((time.monotonic(), message_id, frame, result, failed))
-                    return
-            self._mismatch("an event was handed on that this codec did not join, or joined differently", None)
-        except Exception as exc:
-            self._mismatch(f"a handed-on event could not be followed here ({type(exc).__name__})", None)
-
-    def _sent(self, raw: bytes) -> None:
-        try:
-            self.counts.frames_out += 1
-            self.check()
-            frame = decode_frame(raw)
-            if frame.method == CONTROL:
-                if encode_frame(ping_frame(frame.service)) != raw:
-                    self._mismatch("a ping is built differently", None)
-                return
-            message_id = frame.header("message_id") or ""
-            position = next((at for at, entry in enumerate(self._handled) if entry[1] == message_id), None)
-            if position is None:
-                self._mismatch("an answer to an event this codec would not have handed on", message_id)
-                return
-            _, _, received, result, failed = self._handled.pop(position)
-            timing = frame.header("biz_rt")
-            if failed:
-                ours = answer_frame(received, code=500, result=None, handled_ms=None)
-            else:
-                # How long handling took is the other client's to say; that it says so is not.
-                ours = answer_frame(received, code=200, result=result, handled_ms=int(timing) if timing else 0)
-            if (not failed and timing is None) or encode_frame(ours) != raw:
-                self._mismatch("an answer is built differently", message_id)
-        except Exception as exc:
-            self._mismatch(f"a sent frame could not be read here ({type(exc).__name__})", self._id_of(raw))
-
-    def check(self) -> None:
-        """What was expected of the other client and has not come in time is a mismatch, not forgotten.
-
-        Called on every frame, and by the adapter's periodic report, so that a
-        quiet connection is judged too.
-        """
-        with self._lock:
-            now = time.monotonic()
-            for table, what in (
-                (self._joined, "an event this codec joined was not handed on"),
-                (self._handled, "an event that was handled was not answered"),
-            ):
-                while table and (now - table[0][0] > _TAP_PENDING_SECONDS or len(table) > _TAP_PENDING_LIMIT):
-                    self._mismatch(what, table.pop(0)[1])
-
-    def _id_of(self, raw: bytes) -> Optional[str]:
-        """The message id as the other client's class reads it, for a frame this codec could not read."""
-        try:
-            reference = self._reference_frame()
-            reference.ParseFromString(raw)
-            return next((header.value for header in reference.headers if header.key == "message_id"), None)
-        except Exception:
-            return None
-
-    def _mismatch(self, what: str, message_id: Optional[str]) -> None:
-        self.counts.mismatches += 1
-        logger.error("Feishu long connection tap: %s (message_id: %s)", what, message_id)

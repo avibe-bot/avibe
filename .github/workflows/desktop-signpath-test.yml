@@ -161,7 +161,7 @@ jobs:
     steps:
       - name: Submit installer to SignPath test signing
         id: sign
-        uses: signpath/github-action-submit-signing-request@4a84eb4ad763290f059275786f2deed97c2c672b  # v3.1
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b  # v3.2
         with:
           api-token: ${{ secrets.SIGNPATH_TEST_API_TOKEN }}
           organization-id: cd712383-10e4-47d1-8267-d395bd8104b1

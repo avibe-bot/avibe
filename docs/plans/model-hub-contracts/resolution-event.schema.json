@@ -50,6 +50,7 @@
         "upstream_tiers",
         "catalog_tiers",
         "credential_expired",
+        "request_refused",
         "credential_revoked",
         "balance_exhausted",
         "account_banned",
@@ -324,6 +325,10 @@
           }
         }
       }
+    },
+    {
+      "if": { "properties": { "reason": { "const": "request_refused" } } },
+      "then": { "properties": { "kind": { "const": "switch" } } }
     }
   ],
   "examples": [

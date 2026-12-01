@@ -145,8 +145,8 @@ class ModelHubRemoteService:
     async def create_source(self, payload: dict) -> dict:
         return await _rpc("create_source", {"source": payload})
 
-    async def probe_source(self, source_id: str, payload: object) -> dict:
-        return await _rpc("probe_source", {"source_id": source_id, "probe": payload})
+    async def probe_source(self, source_id: str, payload: object, *, language: str = "en") -> dict:
+        return await _rpc("probe_source", {"source_id": source_id, "probe": payload, "language": language})
 
     async def patch_source(self, source_id: str, payload: dict) -> dict:
         return await _rpc("patch_source", {"source_id": source_id, "patch": payload})
@@ -405,8 +405,11 @@ class ModelHubRemoteService:
     async def source_filter_status(self) -> dict:
         return await _rpc("source_filter_status", {})
 
-    async def set_source_filter(self, enabled: object) -> dict:
-        return await _rpc("set_source_filter", {"enabled": enabled})
+    async def source_filter_sessions(self, payload: dict) -> dict:
+        return await _rpc("source_filter_sessions", payload)
+
+    async def set_source_filter(self, payload: dict) -> dict:
+        return await _rpc("set_source_filter", payload)
 
     async def set_hosted_tool(self, tool: str, setting: object) -> dict:
         return await _rpc("set_hosted_tool", {"tool": tool, "setting": setting})

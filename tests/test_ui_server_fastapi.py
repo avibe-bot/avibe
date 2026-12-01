@@ -2936,7 +2936,9 @@ def test_terminal_restart_failure_does_not_block_config_restart_retry(monkeypatc
     assert scheduled == [{"delay_seconds": 0.0, "trigger": "web-ui-config", "scope": "service"}]
 
 
-def test_static_ui_assets_use_cache_headers(monkeypatch, tmp_path):
+@pytest.mark.parametrize('ships', [False, True])
+def test_static_ui_assets_use_cache_headers(monkeypatch, tmp_path, ships):
+    monkeypatch.setattr(ui_server.device_channel_release, 'SHIPS_V1', ships)
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
     ui_dist = tmp_path / "dist"
     assets_dir = ui_dist / "assets"
@@ -2952,6 +2954,14 @@ def test_static_ui_assets_use_cache_headers(monkeypatch, tmp_path):
     manifest_response = client.get("/manifest.webmanifest")
     index_response = client.get("/")
     spa_response = client.get("/workbench/session-1")
+    expected_marks = ['1'] if ships else []
+    assert index_response.headers.get_list('x-avibe-workbench') == expected_marks
+    assert spa_response.headers.get_list('x-avibe-workbench') == expected_marks
+    assert index_response.content == spa_response.content == b'<html></html>'
+    assert 'x-avibe-workbench' not in asset_response.headers
+    assert 'x-avibe-workbench' not in client.get('/manifest.webmanifest', headers={'X-Avibe-Workbench':'1'}).headers
+    partial = client.get('/index.html', headers={'Range':'bytes=0-3'})
+    assert partial.status_code == 206 and 'x-avibe-workbench' not in partial.headers
 
     assert asset_response.status_code == 200
     assert asset_response.headers["Cache-Control"] == "public, max-age=31536000, immutable"
@@ -2961,6 +2971,27 @@ def test_static_ui_assets_use_cache_headers(monkeypatch, tmp_path):
     assert index_response.headers["Cache-Control"] == "no-store, private"
     assert spa_response.status_code == 200
     assert spa_response.headers["Cache-Control"] == "no-store, private"
+
+
+def test_non_workbench_html_cannot_supply_its_own_mark(monkeypatch):
+    monkeypatch.setattr(ui_server.device_channel_release, 'SHIPS_V1', True)
+    from starlette.responses import HTMLResponse
+
+    # Exercise the same final send guard with a simulated untrusted upstream.
+    test_app = ui_server._UIApp()
+
+    async def upstream():
+        response = HTMLResponse('user content', headers={'X-Avibe-Workbench': '1'})
+        response.headers.append('X-Avibe-Workbench', '1')
+        return response
+
+    for path in ('/show/example', '/p/example', '/proxy/example'):
+        test_app.add_api_route(path, upstream, methods=['GET'])
+    client = test_app.test_client()
+    for path in ('/show/example', '/p/example', '/proxy/example'):
+        response = client.get(path, headers={'X-Avibe-Workbench': '1'})
+        assert response.status_code == 200 and response.text == 'user content'
+        assert response.headers.get_list('x-avibe-workbench') == []
 
 
 def test_spa_load_opened_by_a_notification_is_logged(monkeypatch, tmp_path, caplog):

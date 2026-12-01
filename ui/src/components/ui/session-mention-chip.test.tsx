@@ -74,10 +74,21 @@ describe('Agent reply Session & Bot mentions in Markdown', () => {
     expect(sessionLinks).toHaveLength(2);
     expect(sessionLinks[0].getAttribute('href')).toBe('/chat/sesw34zgzgcvp');
     expect(sessionLinks[0].textContent).toBe('#登录跳转修复');
-    expect(sessionLinks[0].className).toContain('leading-none');
+    expect(sessionLinks[0].className).toContain('vr-mention-chip');
+    expect(sessionLinks[0].className).toContain('align-middle');
+    expect(sessionLinks[0].className).toContain('leading-tight');
     expect(sessionLinks[1].getAttribute('href')).toBe('/chat/seslongtitle1');
     expect(sessionLinks[1].textContent).toBe('#一个非常非常长的后台会话标题用于验证芯片内的省略号截断效果');
     expect(sessionLinks[1].querySelector('span')?.className).toContain('truncate');
+
+    // All three mention chip kinds (Session, Bot, Agent) share the same inline
+    // mention class contract so their alignment and height stay in lockstep.
+    const mentionChips = Array.from(container.querySelectorAll('.vr-mention-chip'));
+    expect(mentionChips).toHaveLength(4);
+    for (const chip of mentionChips) {
+      expect(chip.className).toContain('align-middle');
+      expect(chip.className).toContain('leading-tight');
+    }
 
     // Unresolved bracketed id must stay visible verbatim (never dropped as raw HTML).
     expect(container.textContent).toContain('#<sesunknown123>');

@@ -39,6 +39,51 @@ describe('devicesFromWire · what the instance says about its own network', () =
       expect(fact(value)).toBeUndefined();
     }
   });
+
+  it('parses optional device_channel_wait strictly, holds the fixed label vocabulary, and omits absent or malformed values', () => {
+    const wait = (value: unknown) => devicesFromWire({ mine: [], device_channel_wait: value }).deviceChannelWait;
+    for (const prefix of ['python', 'process']) {
+      for (const target of [
+        'main.py',
+        'service_main.py',
+        'module main',
+        'module vibe.service_main',
+        'page server',
+        'command unreadable',
+      ]) {
+        const label = `${prefix} ${target}`;
+        expect(wait({ pid: 41827, label, since: '2026-12-01T03:00:00Z' }))
+          .toEqual({ pid: 41827, label, since: '2026-12-01T03:00:00.000Z' });
+      }
+    }
+    // Any non-empty label outside the fixed vocabulary maps to the generic label "process".
+    for (const rawLabel of [
+      '/Users/example/.local/share/uv/tools/avibe-os/bin/python3.15',
+      '<img src=x onerror=alert(1)>',
+      'celery worker',
+      'python main.py --secret-flag',
+    ]) {
+      expect(wait({ pid: 41827, label: rawLabel, since: '2026-12-01T03:00:00Z' }))
+        .toEqual({ pid: 41827, label: 'process', since: '2026-12-01T03:00:00.000Z' });
+    }
+    expect(devicesFromWire({ mine: [] })).not.toHaveProperty('deviceChannelWait');
+    for (const bad of [
+      undefined,
+      null,
+      'python main.py',
+      [],
+      {},
+      { pid: 0, label: 'python main.py', since: '2026-12-01T03:00:00Z' },
+      { pid: -5, label: 'python main.py', since: '2026-12-01T03:00:00Z' },
+      { pid: 1.5, label: 'python main.py', since: '2026-12-01T03:00:00Z' },
+      { pid: '41827', label: 'python main.py', since: '2026-12-01T03:00:00Z' },
+      { pid: 41827, label: '   ', since: '2026-12-01T03:00:00Z' },
+      { pid: 41827, label: 'python main.py', since: 'not-a-date' },
+      { pid: 41827, label: 'python main.py' },
+    ]) {
+      expect(wait(bad)).toBeUndefined();
+    }
+  });
 });
 
 describe('devicesFromWire', () => {
@@ -115,6 +160,31 @@ describe('devicesFromWire', () => {
   it('lists unproven Health pairings apart, by their own id', () => {
     const snapshot = devicesFromWire({ unlinked_health: [{ pairing_id: 'p1', device_name: 'iPhone 13', data: ['sleep'], last_seen_at: '2026-11-01T00:00:00Z' }, { device_name: 'no id' }] });
     expect(snapshot.unlinkedHealth).toEqual([{ id: 'p1', device: 'iPhone 13', data: ['sleep'], lastSeenAt: '2026-11-01T00:00:00.000Z' }]);
+  });
+
+  it('preserves boolean and null health_history, and leaves omitted or invalid values undefined', () => {
+    expect(devicesFromWire({ health_history: true }).healthHistory).toBe(true);
+    expect(devicesFromWire({ health_history: false }).healthHistory).toBe(false);
+    expect(devicesFromWire({ health_history: null }).healthHistory).toBeNull();
+    expect(devicesFromWire({}).healthHistory).toBeUndefined();
+    for (const value of [undefined, 'true', 1, 0]) {
+      expect(devicesFromWire({ health_history: value }).healthHistory).toBeUndefined();
+    }
+  });
+
+  it('reads legacy_health_awaiting_adoption on a health function only when strictly true, ignoring omitted, false, and non-boolean values', () => {
+    const healthFn = (extra: Record<string, unknown> = {}) => {
+      const fn = devicesFromWire({
+        mine: [row({ functions: [{ kind: 'health', on: true, can_change: true, data: ['steps'], ...extra }] })],
+      }).devices[0].functions[0];
+      expect(fn?.kind).toBe('health');
+      return fn?.kind === 'health' ? fn : undefined;
+    };
+    expect(healthFn({ legacy_health_awaiting_adoption: true })?.awaitingAdoption).toBe(true);
+    expect(healthFn()?.awaitingAdoption).toBeUndefined();
+    for (const value of [false, undefined, null, 'true', 'false', 1, 0, {}]) {
+      expect(healthFn({ legacy_health_awaiting_adoption: value })?.awaitingAdoption).toBeUndefined();
+    }
   });
 });
 

@@ -79,6 +79,12 @@ struct SystemScheduleRequest: Codable, Equatable {
     let sessionID: String
     let expiresAt: Date
 
+    /// The Session field of a request no Session asked for (a device-channel
+    /// claim made without one, #4510): kept non-empty in the ledger, never
+    /// shown as a Session.
+    static let noSession = "-"
+    var hasSession: Bool { sessionID != Self.noSession }
+
     static func parse(_ params: [String: Any]) -> SystemScheduleRequest? {
         let expectedKeys: Set<String> = [
             "requestId",
@@ -327,6 +333,9 @@ struct SystemScheduleContext: Equatable {
     let runtimeIdentity: Int
     let navigationEpoch: Int
     let webViewIdentity: UUID?
+    /// Set for a request claimed over the device channel (#4510): it is
+    /// bound to that link, not to a page document.
+    let link: DeviceLinkUse?
 
     init(owner: SystemScheduleManagementOwner, instanceID: String, origin: String,
          runtimeIdentity: Int, navigationEpoch: Int, webViewIdentity: UUID? = nil) {
@@ -336,6 +345,18 @@ struct SystemScheduleContext: Equatable {
         self.runtimeIdentity = runtimeIdentity
         self.navigationEpoch = navigationEpoch
         self.webViewIdentity = webViewIdentity
+        self.link = nil
+    }
+
+    /// A request claimed over `link`.
+    init(owner: SystemScheduleManagementOwner, link: DeviceLinkUse) {
+        self.owner = owner
+        self.instanceID = link.instanceID
+        self.origin = link.origin
+        self.runtimeIdentity = -1
+        self.navigationEpoch = -1
+        self.webViewIdentity = nil
+        self.link = link
     }
 
     var accountID: String { owner.accountID }
@@ -516,8 +537,16 @@ protocol SystemScheduleStoring: AnyObject {
     func latestRecord(operationID: String, instanceID: String) -> StoredSystemSchedule?
     func cleanupRecords() -> [StoredSystemSchedule]
     @discardableResult func save(_ record: StoredSystemSchedule) -> Bool
+    /// A claimed cancel's first decision (#4510): like `save`, but a failed
+    /// write leaves the record as it was for any later retry, so only a fresh
+    /// admission in time can make it.
+    @discardableResult func saveAdmission(_ record: StoredSystemSchedule) -> Bool
     @discardableResult func detachActiveOwner() -> Bool
     @discardableResult func detachActiveOwner(unlessAccountID accountID: String) -> Bool
+}
+
+extension SystemScheduleStoring {
+    func saveAdmission(_ record: StoredSystemSchedule) -> Bool { save(record) }
 }
 
 @MainActor
@@ -684,6 +713,25 @@ final class FileSystemSystemScheduleStore: SystemScheduleStoring {
             envelope.records.removeAll { sameKey($0, record) }
             envelope.records.append(predecessor)
             pending = envelope
+        }
+        return saved
+    }
+
+    @discardableResult
+    func saveAdmission(_ record: StoredSystemSchedule) -> Bool {
+        let predecessor = matching(record, in: working)
+        let saved = save(record)
+        if !saved, let predecessor, var candidate = pending {
+            // Not admitted: the candidate keeps the record as it was. As with
+            // a failed create intent, a pending candidate, never an
+            // acknowledged rollback. A write that failed after its rename
+            // may already be on disk, so the record as it was is written
+            // back at once; if that fails too it stays the pending candidate
+            // for the next commit.
+            candidate.records.removeAll { sameKey($0, record) }
+            candidate.records.append(predecessor)
+            pending = candidate
+            _ = commit(candidate)
         }
         return saved
     }
@@ -1148,9 +1196,9 @@ final class SystemScheduleCoordinator {
         }
     }
 
-    private func commit(_ record: StoredSystemSchedule, slot: ExecutionSlot) -> Bool {
+    private func commit(_ record: StoredSystemSchedule, slot: ExecutionSlot, admission: Bool = false) -> Bool {
         guard slot.writeFailure == nil else { return false }
-        let didPersist = store.save(record)
+        let didPersist = admission ? store.saveAdmission(record) : store.save(record)
         guard didPersist else {
             slot.writeFailure = SystemScheduleReceipt.terminal(
                 request: record.request(requestID: "native-commit"), state: .failed,
@@ -1163,13 +1211,13 @@ final class SystemScheduleCoordinator {
         return true
     }
 
-    private func persist(_ record: StoredSystemSchedule) -> Bool {
+    private func persist(_ record: StoredSystemSchedule, admission: Bool = false) -> Bool {
         let executionKey = ExecutionKey(owner: record.owner, instanceID: record.intent.instanceID,
                                         operationID: record.operationID)
         if let slot = executions[executionKey], !slot.settled {
-            return commit(record, slot: slot)
+            return commit(record, slot: slot, admission: admission)
         }
-        return store.save(record)
+        return admission ? store.saveAdmission(record) : store.save(record)
     }
 
     init(
@@ -1245,6 +1293,20 @@ final class SystemScheduleCoordinator {
             }
             if executions[key(request, context)] != nil
                 || [.creatingUnknown, .managedCleanupPending, .detachedCleanupPending].contains(existing.lifecycle) {
+                return nil
+            }
+            // A claimed create that a lapse or link change stopped before any
+            // effect is the same request delivered again, not a settled one:
+            // its reservation opens again (never one with a possible effect).
+            if context.link != nil, existing.lifecycle == .closedNoItem, !existing.effectMayExist,
+               existing.createState == .staleContext {
+                var reopened = existing
+                reopened.lifecycle = .reserved
+                reopened.createState = nil
+                reopened.lastError = nil
+                reopened.generation += 1
+                reopened.updatedAt = now()
+                guard persist(reopened) else { return writeFailure(request, identifier: reopened.systemIdentifier) }
                 return nil
             }
             return existing.createReceipt(
@@ -1645,9 +1707,17 @@ final class SystemScheduleCoordinator {
         }
     }
 
+    /// `deadline`: a claimed removal's (#4510). It gates only the first
+    /// durable decision to make the item absent, decided once under its
+    /// slot, with no await before that decision's write: past it, nothing starts (`expired`: this attempt
+    /// did not start a removal; the item keeps its state). A proven outcome
+    /// is replayed, and a removal already admitted is completed whatever the
+    /// time. `onAdmitted` runs once the decision is durable.
     func cancel(
         _ request: SystemScheduleCancelRequest,
         context: SystemScheduleContext,
+        deadline: Date? = nil,
+        onAdmitted: @escaping @MainActor () -> Void = {},
         stillCurrent: @escaping @MainActor () -> Bool
     ) async -> SystemScheduleReceipt {
         let executionKey = ExecutionKey(owner: context.owner, instanceID: context.instanceID,
@@ -1662,28 +1732,80 @@ final class SystemScheduleCoordinator {
                 store.isActive(owner: context.owner) else {
                 return cancelFailure(request, code: "item_not_found")
             }
+            // Late, it revokes nothing it has not already admitted.
+            let admitted = [.managedCleanupPending, .detachedCleanupPending].contains(record.lifecycle)
+            if let deadline, now() >= deadline, !admitted {
+                return cancelFailure(request, code: "expired", record: record)
+            }
             slot.revoked = .cancelled
             slot.cleanupRequested = true
             // Control events never wait behind create. Persist the cleanup
             // demand, but leave every issued effect with its original driver.
+            // Admitted only once that demand is durable; otherwise the create
+            // is already submitting (its driver closes it under the in-memory
+            // fence) and there is no presentation left to revoke.
             if record.lifecycle == .creatingUnknown {
                 record.lifecycle = .managedCleanupPending
                 record.createState = .cancelled
                 record.generation += 1
                 record.updatedAt = now()
-                _ = commit(record, slot: slot)
+                if commit(record, slot: slot, admission: deadline != nil) { onAdmitted() }
+            } else if record.lifecycle == .reserved, deadline != nil {
+                // A claimed cancel's decision is durable now, in time, not
+                // when the queued create driver gets to it.
+                // Nothing was created, so nothing is to be cleaned up: the
+                // driver replays this fence.
+                slot.cleanupRequested = false
+                record.lifecycle = .closedNoItem
+                record.effectMayExist = false
+                record.createState = .cancelled
+                record.lastError = nil
+                record.generation += 1
+                record.updatedAt = now()
+                if commit(record, slot: slot, admission: true) { onAdmitted() }
             }
             return await join(slot, requestID: request.requestID, isCancel: true)
+        }
+        if let deadline {
+            // A claimed cancel: decided and first written in this same turn,
+            // before anything is queued. Only an admitted removal's cleanup
+            // is queued.
+            switch admitCancel(request, context: context, deadline: deadline, onAdmitted: onAdmitted,
+                               stillCurrent: stillCurrent) {
+            case .answered(let receipt):
+                return receipt
+            case .cleanup(let record):
+                let slot = ExecutionSlot(key: executionKey)
+                slot.revoked = .cancelled
+                slot.cleanupRequested = true
+                executions[executionKey] = slot
+                return await join(slot, requestID: request.requestID, isCancel: true, driver: {
+                    let receipt = await self.cleanup(
+                        record, requestID: request.requestID, slot: slot, stillAuthorized: stillCurrent
+                    )
+                    slot.cleanupReceipt = receipt
+                    return receipt
+                })
+            }
         }
         let slot = ExecutionSlot(key: executionKey)
         slot.revoked = .cancelled
         slot.cleanupRequested = true
         executions[executionKey] = slot
         return await join(slot, requestID: request.requestID, isCancel: true, driver: {
-            let receipt = await self.driveCancel(request, context: context, slot: slot, stillCurrent: stillCurrent)
+            let receipt = await self.driveCancel(
+                request, context: context, slot: slot, stillCurrent: stillCurrent
+            )
             slot.cleanupReceipt = receipt
             return receipt
         })
+    }
+
+    private enum CancelAdmission {
+        /// Answered without an OS removal (replayed, refused or closed).
+        case answered(SystemScheduleReceipt)
+        /// The removal obligation is durable: its cleanup comes next.
+        case cleanup(StoredSystemSchedule)
     }
 
     private func driveCancel(
@@ -1692,43 +1814,91 @@ final class SystemScheduleCoordinator {
         slot: ExecutionSlot,
         stillCurrent: @escaping @MainActor () -> Bool
     ) async -> SystemScheduleReceipt {
-        if let failure = persistenceFailure(request, context: context) { return failure }
-        guard stillCurrent() else { return cancelFailure(request, code: "stale_context") }
+        switch admitCancel(request, context: context, deadline: nil, onAdmitted: {}, stillCurrent: stillCurrent) {
+        case .answered(let receipt):
+            return receipt
+        case .cleanup(let record):
+            return await cleanup(record, requestID: request.requestID, slot: slot, stillAuthorized: stillCurrent)
+        }
+    }
+
+    /// A cancel's synchronous part, up to and including its first ledger
+    /// write. `deadline`: a claimed cancel's, sampled once after the checks
+    /// and the lookup, just before the decision's write; nil for the page's.
+    private func admitCancel(
+        _ request: SystemScheduleCancelRequest,
+        context: SystemScheduleContext,
+        deadline: Date?,
+        onAdmitted: @MainActor () -> Void,
+        stillCurrent: @MainActor () -> Bool
+    ) -> CancelAdmission {
+        func answered(_ receipt: SystemScheduleReceipt) -> CancelAdmission { .answered(receipt) }
+        if let failure = persistenceFailure(request, context: context) { return answered(failure) }
+        guard stillCurrent() else { return answered(cancelFailure(request, code: "stale_context")) }
         guard store.isAvailable else {
-            return cancelFailure(request, code: "local_state_unavailable")
+            return answered(cancelFailure(request, code: "local_state_unavailable"))
         }
         guard store.isActive(owner: context.owner) else {
-            return cancelFailure(request, code: "item_not_found")
+            return answered(cancelFailure(request, code: "item_not_found"))
         }
         guard var record = store.record(
             operationID: request.operationID,
             instanceID: context.instanceID,
             owner: context.owner
         ), record.intent.kind == request.kind else {
-            return cancelFailure(request, code: "item_not_found")
+            return answered(cancelFailure(request, code: "item_not_found"))
         }
+        // The one decision, after every check and read, with nothing between
+        // it and the write it allows.
+        let late = deadline.map { now() >= $0 }
         if [.closedNoItem, .closedRemoved, .detachedCleaned, .detachedAbsent]
             .contains(record.lifecycle)
         {
-            return record.cancelReceipt(
+            // A create stopped before any effect could be asked again: not a
+            // result yet. A cancel in time fences it for good (#4510 L40); a
+            // late one leaves it to be asked again.
+            if record.lifecycle == .closedNoItem, !record.effectMayExist, record.createState == .staleContext {
+                if late == true {
+                    return answered(cancelFailure(request, code: "expired", record: record))
+                }
+                record.createState = .cancelled
+                record.lastError = nil
+                record.generation += 1
+                record.updatedAt = now()
+                guard persist(record, admission: late != nil) else {
+                    return answered(cancelFailure(request, code: "local_state_write_failed"))
+                }
+                onAdmitted()
+            }
+            return answered(record.cancelReceipt(
                 requestID: request.requestID,
                 authorization: authorization(for: request.kind)
-            )
+            ))
         }
         if record.lifecycle == .detachedRetained {
-            return cancelFailure(request, code: "item_not_managed")
+            return answered(cancelFailure(request, code: "item_not_managed"))
         }
         if record.lifecycle == .reserved {
+            if late == true {
+                return answered(cancelFailure(request, code: "expired", record: record))
+            }
             record.lifecycle = .closedNoItem
             record.effectMayExist = false
             record.createState = record.createState ?? .cancelled
             record.lastError = nil
             record.generation += 1
             record.updatedAt = now()
-            guard persist(record) else {
-                return cancelFailure(request, code: "local_state_write_failed")
+            guard persist(record, admission: late != nil) else {
+                return answered(cancelFailure(request, code: "local_state_write_failed"))
             }
-            return record.cancelReceipt(requestID: request.requestID)
+            onAdmitted()
+            return answered(record.cancelReceipt(requestID: request.requestID))
+        }
+        // The removal is admitted here, at its ledger write, and only in
+        // time; one admitted earlier is completed whatever the time.
+        if late == true,
+           ![.managedCleanupPending, .detachedCleanupPending].contains(record.lifecycle) {
+            return answered(cancelFailure(request, code: "expired", record: record))
         }
         record.createState = record.createState ?? .cancelled
         record.lifecycle = record.lifecycle.isDetached
@@ -1737,15 +1907,11 @@ final class SystemScheduleCoordinator {
         record.effectMayExist = true
         record.generation += 1
         record.updatedAt = now()
-        guard persist(record) else {
-            return cancelFailure(request, code: "local_state_write_failed")
+        guard persist(record, admission: late != nil) else {
+            return answered(cancelFailure(request, code: "local_state_write_failed"))
         }
-        return await cleanup(
-            record,
-            requestID: request.requestID,
-            slot: slot,
-            stillAuthorized: stillCurrent
-        )
+        onAdmitted()
+        return .cleanup(record)
     }
 
     private func cleanup(
@@ -2161,7 +2327,7 @@ final class SystemScheduleCoordinator {
             requestID: request.requestID,
             operationID: request.operationID,
             kind: request.kind,
-            state: code == "stale_context" ? .staleContext : .failed,
+            state: code == "stale_context" ? .staleContext : code == "expired" ? .expired : .failed,
             systemIdentifier: record?.effectMayExist == true || code == "local_state_write_failed"
                 ? record?.systemIdentifier
                 : nil,
@@ -2181,6 +2347,8 @@ final class SystemScheduleCoordinator {
             return "This iPhone no longer manages that item, for example after signing out. It stays in the Clock or Reminders app."
         case "local_state_unavailable":
             return "Avibe can't read its saved alarm and reminder records on this iPhone. Update Avibe, then try again."
+        case "expired":
+            return "The removal request expired before it could start. The item is unchanged."
         default:
             return "Avibe couldn't confirm the item was removed. Check the Clock or Reminders app, or try cancelling again."
         }

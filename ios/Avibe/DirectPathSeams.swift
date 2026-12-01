@@ -31,10 +31,6 @@ protocol DirectOnlyControlling: AnyObject {
     /// The shell is about to load the instance in a WebView on the account
     /// store: called synchronously at the decision, never from a gate read.
     func noteInstanceLoad(forInstanceURL url: URL)
-    /// The same for the Action Button's hidden view, whose load must
-    /// arrive: where the host's route could not carry it now, the route is
-    /// opened and the choice waits for the next launch.
-    func noteVoiceLoad(forInstanceURL url: URL)
 }
 
 /// 「线路测速」: the controller measures both paths itself.
@@ -404,20 +400,11 @@ struct DirectOnlyListenerClock: Equatable {
 /// (`DirectOnlyControlling.noteInstanceLoad`).
 typealias DirectInstanceLoadNote = @MainActor () -> Void
 
-/// The Action Button's hidden WebView (`VoiceCaptureInstanceClient`) tells
-/// the direct path of each load of the instance it makes, as the page's view
-/// does (`DirectOnlyControlling.noteInstanceLoad`), with its take's WebKit
-/// store. Set by the App's model; `nil` without 「仅直连和中继」 in the path
-/// controller. Called synchronously at the decision, before the load.
-@MainActor
-enum VoiceCaptureInstanceLoads {
-    static var note: ((WebOrigin, UUID) -> Void)?
-}
-
-/// A request the App itself makes through a WebView of an account store (a
-/// voice take, the Lock Screen card's registration, the account's requests
-/// to the control plane) tells the direct path when it begins, with that
-/// store, and again when it has ended, by calling what `begin` returned. In
+/// A request the App itself makes through a WebView of an account store
+/// (the account's requests to the control plane) tells the direct path when
+/// it begins, with that store, and again when it has ended, by calling what
+/// `begin` returned. The App's requests to an instance are not made on an
+/// account store (`InstanceSessionCopy`) and tell it nothing. In
 /// the background the store's routes have no fail-over
 /// (`DirectPathController.beginAppRequest`), and with the App's port closed
 /// such a request arrives only by WebKit's own path; one that is still

@@ -3379,11 +3379,36 @@ class AgentAuthService:
             prepare=backend != "codex",
         )
         if backend == "antigravity":
+            antigravity_cfg = self._resolve_backend_config("antigravity")
+            if antigravity_cfg is None:
+                def _load_saved_antigravity_config() -> tuple[Any | None, str | None]:
+                    try:
+                        from config.v2_config import V2Config, config_recovery_refusal
+
+                        loaded = V2Config.load(persist_migrations=False)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug(
+                            "Failed to load persisted antigravity config for Settings test",
+                            exc_info=True,
+                        )
+                        return None, str(exc) or "Antigravity configuration could not be read."
+                    refusal = config_recovery_refusal(loaded, "agents", "agents.antigravity")
+                    if refusal is not None:
+                        return None, refusal
+                    return loaded.agents.antigravity, None
+
+                antigravity_cfg, config_error = await _native_auth_thread(_load_saved_antigravity_config)
+                if config_error is not None or antigravity_cfg is None:
+                    return {
+                        "ok": False,
+                        "error": "config_unavailable",
+                        "detail": config_error or "Saved Antigravity configuration is unavailable.",
+                    }
             return await run_antigravity_connection_probe(
                 binary=binary,
                 cwd=probe_cwd,
                 model=model,
-                config=self._resolve_backend_config("antigravity"),
+                config=antigravity_cfg,
                 timeout=timeout,
                 classify_failure=lambda stdout, stderr, mode: _classify_test_failure(
                     stdout, stderr, auth_mode=mode

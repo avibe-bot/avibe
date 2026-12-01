@@ -1,1 +1,2 @@
-Run ui-browser-checks and ios-shell: this PR changes what the chat composer keeps when the page is torn down before a send is answered (the iPhone App case); the new browser spec and the App shell exercise it.
+Run sensitive-proof: verify Health store lock retention and preserve Windows file admission across supported runtimes.
+Run sensitive-proof for #4641: verify the guarded device storage cutover and preservation of released Health history.

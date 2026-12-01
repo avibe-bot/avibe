@@ -676,6 +676,34 @@ describe('General settings — Desktop Mini', () => {
     });
     await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'));
   });
+
+  it('hides the switch without error when the first native read is refused (remote window)', async () => {
+    Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+    Object.defineProperty(window, '__AVIBE_DESKTOP_PET_SETTINGS__', { configurable: true, value: true });
+    const invoke = vi.fn(async () => {
+      throw new Error('This command is only available to the Avibe Workbench.');
+    });
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: { invoke } });
+
+    renderPage();
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('pet_settings'));
+    await waitFor(() => expect(screen.queryByRole('switch', { name: en.settings.general.desktopMini.title })).toBeNull());
+    expect(screen.queryByText(en.settings.general.desktopMini.title)).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('shows the save error and keeps the previous state when toggling Desktop Mini fails', async () => {
+    const native = installDesktopPet(true);
+    renderPage();
+    const toggle = await screen.findByRole('switch', { name: en.settings.general.desktopMini.title });
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+
+    native.invoke.mockRejectedValueOnce(new Error('pet.json is read-only'));
+    await userEvent.setup().click(toggle);
+
+    expect((await screen.findByRole('alert')).textContent).toBe(en.settings.general.desktopMini.saveFailed);
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+  });
 });
 
 describe('General settings — tips on the home', () => {

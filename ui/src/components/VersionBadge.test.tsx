@@ -63,6 +63,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
   vi.useRealTimers();
   cleanup();
   vi.clearAllMocks();
@@ -1290,5 +1291,278 @@ describe('a silent release on a standalone Runtime', () => {
     fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.check') }));
     await vi.waitFor(() => expect(api.getVersion).toHaveBeenCalledWith({ cache: false }));
     expect(api.requestUpdateControl).not.toHaveBeenCalled();
+  });
+});
+
+describe('host-started desktop update discovery and follow', () => {
+  const startedAt = '2026-11-20T07:03:17Z';
+  const managedHost = (extra: Partial<VersionInfo> = {}): VersionInfo => ({
+    current: '3.2.6', latest: '3.2.7', has_update: true, error: null, managed_by: 'desktop',
+    phase: 'available', desktop_version: '3.2.6', prereleases: false, auto_update: false,
+    checked_at: '2026-11-20T07:00:00Z',
+    host_actions: ['check', 'prereleases', 'auto_update', 'install'],
+    remote_request: {
+      request_id: 'old-remote-1', target: '3.2.7', phase: 'failed', progress: null,
+      error_code: 'install_failed', updated_at: '2026-11-20T06:30:00Z',
+    },
+    control_request: null,
+    install: null,
+    ...extra,
+  });
+
+  it.each([true, false])('discovers a host-started install without a click, follows through outage, and reconciles on recovery (can_manage=%s)', async (canManage) => {
+    authorization.capabilities.can_manage_instance = canManage;
+    const reload = vi.fn();
+    vi.stubGlobal('location', { ...window.location, reload });
+    vi.useFakeTimers();
+    api.getVersion.mockResolvedValue(managedHost());
+
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const trigger = screen.getByTitle('v3.2.6');
+    expect(trigger.querySelector('.animate-spin')).toBeNull();
+    expect(trigger.querySelector('.animate-pulse')).toBeTruthy();
+
+    // Hidden tab pauses foreground idle polling.
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    const hiddenCalls = api.getVersion.mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(api.getVersion).toHaveBeenCalledTimes(hiddenCalls);
+
+    // Return to foreground; then host starts an install locally.
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); await vi.advanceTimersByTimeAsync(0); });
+    api.getVersion.mockResolvedValue(managedHost({
+      install: { phase: 'installing', target: '3.2.7', started_at: startedAt },
+    }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+
+    // Already-mounted badge shows the spinner with no click and no mutating request.
+    expect(trigger.querySelector('.animate-spin')).toBeTruthy();
+    expect(trigger.querySelector('.animate-pulse')).toBeNull();
+    expect(api.requestUpdateControl).not.toHaveBeenCalled();
+    expect(api.requestDesktopUpdate).not.toHaveBeenCalled();
+    expect(api.doUpgrade).not.toHaveBeenCalled();
+    expect(api.mutateConfig).not.toHaveBeenCalled();
+
+    // Open popover: shows Installing, no actionable Update button, disabled Check and switches, no member update hint.
+    fireEvent.click(trigger);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.getByText(i18n.t('update.status.installing'))).toBeTruthy();
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.retry') })).toBeNull();
+    expect(screen.queryByText(i18n.t('dashboard.desktopManagedUpdateMemberHint'))).toBeNull();
+    expect((screen.getByRole('button', { name: i18n.t('update.action.check') }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('switch', { name: i18n.t('update.setting.prereleases') }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('switch', { name: i18n.t('update.setting.autoUpdate') }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Transitions to Restarting, then restart outage: keeps running indication within reconnect window.
+    api.getVersion.mockResolvedValue(managedHost({
+      install: { phase: 'restarting', target: '3.2.7', started_at: startedAt },
+    }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(screen.getByText(i18n.t('update.status.restartingHost'))).toBeTruthy();
+
+    api.getVersion.mockRejectedValue(new Error('offline'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(screen.getByText(i18n.t('update.status.restartingHost'))).toBeTruthy();
+    expect(trigger.querySelector('.animate-spin')).toBeTruthy();
+    expect(reload).not.toHaveBeenCalled();
+
+    // Recovery on rollback (same version, offer still available): reconciles cleanly without reload.
+    api.getVersion.mockResolvedValue(managedHost({ install: null, remote_request: null }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(trigger.querySelector('.animate-spin')).toBeNull();
+    expect(screen.getByText(i18n.t('update.status.available'))).toBeTruthy();
+    expect(Boolean(screen.queryByRole('button', { name: i18n.t('update.action.update') }))).toBe(canManage);
+    expect(reload).not.toHaveBeenCalled();
+    expect(api.requestUpdateControl).not.toHaveBeenCalled();
+    expect(api.requestDesktopUpdate).not.toHaveBeenCalled();
+  });
+
+  it('rereads on popover open when stale, coalesces concurrent reads, and reloads on version change after recovery', async () => {
+    const reload = vi.fn();
+    vi.stubGlobal('location', { ...window.location, reload });
+    vi.useFakeTimers();
+    api.getVersion.mockResolvedValueOnce(managedHost({ remote_request: null }));
+
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(api.getVersion).toHaveBeenCalledTimes(1);
+
+    // After >5s, opening the popover and focusing concurrently coalesce into one GET /api/version read.
+    let resolveRead!: (value: VersionInfo) => void;
+    api.getVersion.mockImplementationOnce(() => new Promise((resolve) => { resolveRead = resolve; }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+    fireEvent.click(screen.getByTitle('v3.2.6'));
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(api.getVersion).toHaveBeenCalledTimes(2);
+    expect(api.requestUpdateControl).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveRead(managedHost({ install: { phase: 'restarting', target: '3.2.7', started_at: startedAt } }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByText(i18n.t('update.status.restartingHost'))).toBeTruthy();
+
+    // Host returns running the new version: reloads the page.
+    api.getVersion.mockResolvedValue(managedHost({
+      current: '3.2.7', desktop_version: '3.2.7', latest: '3.2.7', has_update: false,
+      phase: 'current', remote_request: null, install: null,
+    }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it('bounds an unending restart outage, transitions installing outage to restarting, and recovers via foreground poll without focus', async () => {
+    vi.useFakeTimers();
+    api.getVersion.mockResolvedValueOnce(managedHost({
+      install: { phase: 'installing', target: '3.2.7', started_at: startedAt },
+    }));
+
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    fireEvent.click(screen.getByTitle('v3.2.6'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.getByText(i18n.t('update.status.installing'))).toBeTruthy();
+
+    // Outage while last snapshot said `installing` transitions to restarting, then times out after 120 s.
+    api.getVersion.mockRejectedValue(new Error('offline'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(screen.getByText(i18n.t('update.status.restartingHost'))).toBeTruthy();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(125_000); });
+    expect(screen.getByText(i18n.t('update.failure.timeout.title'))).toBeTruthy();
+    expect(screen.getByTitle('v3.2.6').querySelector('.animate-spin')).toBeNull();
+    expect((screen.getByRole('button', { name: i18n.t('update.action.check') }) as HTMLButtonElement).disabled).toBe(false);
+
+    // Host answers on desktop-only version change: the 15 s foreground recovery poll reconciles without focus or click.
+    api.getVersion.mockResolvedValue(managedHost({
+      current: '3.2.6', desktop_version: '3.2.7', latest: '3.2.7', has_update: false,
+      phase: 'current', remote_request: null, install: null,
+    }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    expect(screen.getByText(i18n.t('update.status.current'))).toBeTruthy();
+    expect(screen.getByTitle('v3.2.7')).toBeTruthy();
+  });
+
+  it('keeps following a standalone restart outage past 120 s and reloads when the Runtime answers', async () => {
+    const reload = vi.fn();
+    vi.stubGlobal('location', { ...window.location, reload });
+    vi.useFakeTimers();
+    api.getVersion.mockResolvedValueOnce({
+      current: '9.9.9', latest: '10.0.0', has_update: true, error: null,
+      install: { phase: 'restarting', target: '10.0.0', started_at: startedAt },
+    });
+
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const trigger = screen.getByTitle('v9.9.9');
+    expect(trigger.querySelector('.animate-spin')).toBeTruthy();
+
+    api.getVersion.mockRejectedValue(new Error('offline'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(130_000); });
+    expect(trigger.querySelector('.animate-spin')).toBeTruthy();
+    expect(reload).not.toHaveBeenCalled();
+
+    api.getVersion.mockResolvedValue({ current: '10.0.0', latest: '10.0.0', has_update: false, error: null });
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it('resumes following the same host install when a manager retries Check after a reconnect timeout', async () => {
+    vi.useFakeTimers();
+    const sameInstall = managedHost({
+      install: { phase: 'restarting', target: '3.2.7', started_at: startedAt },
+    });
+    api.getVersion.mockResolvedValueOnce(sameInstall);
+
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    fireEvent.click(screen.getByTitle('v3.2.6'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    // Outage times out after the bounded reconnect window.
+    api.getVersion.mockRejectedValue(new Error('offline'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(125_000); });
+    expect(screen.getByText(i18n.t('update.failure.timeout.title'))).toBeTruthy();
+
+    // Manager clicks Check (takes sendControl('check')), host answers 409 update_in_progress,
+    // and the fallback /api/version read returns the same still-running install.
+    api.requestUpdateControl.mockResolvedValueOnce({ ok: false, error: 'update_in_progress' });
+    api.getVersion.mockResolvedValue(sameInstall);
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.check') }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    // Timeout clears and fast follow resumes without requiring a separate focus event.
+    expect(screen.queryByText(i18n.t('update.failure.timeout.title'))).toBeNull();
+    expect(screen.getByText(i18n.t('update.status.restartingHost'))).toBeTruthy();
+    expect(screen.getByTitle('v3.2.6').querySelector('.animate-spin')).toBeTruthy();
+    api.getVersion.mockResolvedValue(managedHost({ install: null, remote_request: null }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(screen.getByText(i18n.t('update.status.available'))).toBeTruthy();
+  });
+
+  it('keeps the loaded UI version baseline across non-receive reads so background reads still reload', async () => {
+    authorization.capabilities.can_manage_instance = false;
+    const reload = vi.fn();
+    vi.stubGlobal('location', { ...window.location, reload });
+    vi.useFakeTimers();
+    api.getVersion.mockResolvedValueOnce(managedHost({ remote_request: null }));
+
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    fireEvent.click(screen.getByTitle('v3.2.6'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    // Clicking Check reads the new runtime version via checkVersion() without going through receive.
+    const upgraded = managedHost({
+      current: '3.2.7', desktop_version: '3.2.7', latest: '3.2.7', has_update: false,
+      phase: 'current', remote_request: null, install: null,
+    });
+    api.getVersion.mockResolvedValue(upgraded);
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.check') }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    // Subsequent background read still compares against the loaded 3.2.6 baseline and reloads the old bundle.
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it('shows host-started progress at phone width and keeps host native Desktop independent', async () => {
+    viewport.desktop = false;
+    authorization.capabilities.can_manage_instance = false;
+    api.getVersion.mockResolvedValue(managedHost({
+      install: { phase: 'installing', target: '3.2.7', started_at: startedAt },
+    }));
+    await openBrowserPopup('v3.2.6');
+    expect(screen.getByText(i18n.t('update.status.installing'))).toBeTruthy();
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
+    expect(screen.queryByText(i18n.t('dashboard.desktopManagedUpdateMemberHint'))).toBeNull();
+    cleanup();
+
+    // Host's own Desktop keeps its native progress and never runs managed idle polls.
+    viewport.desktop = true;
+    vi.useFakeTimers();
+    desktopInvoke.mockImplementation(async (command: string) => {
+      if (command === 'desktop_update_state') {
+        return {
+          phase: 'downloading', latest: '3.2.7', channel: 'stable', skippedVersion: null, interactive: true,
+          remoteRequest: { requestId: 'r', target: '3.2.7', phase: 'downloading', progress: 42, errorCode: null, updatedAt: startedAt },
+        };
+      }
+      return defaultDesktopInvoke(command);
+    });
+    renderInShell('3.2.6', '3.2.6', '3.2.7', true, managedHost({
+      install: { phase: 'installing', target: '3.2.7', started_at: startedAt },
+    }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const nativeCalls = api.getVersion.mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(api.getVersion).toHaveBeenCalledTimes(nativeCalls);
+    fireEvent.click(screen.getByTitle('v3.2.6'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.getByText(i18n.t('update.status.downloadingProgress', { progress: 42 }))).toBeTruthy();
   });
 });

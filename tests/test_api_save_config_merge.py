@@ -553,6 +553,20 @@ def test_save_config_merges_audio_asr_settings(monkeypatch, tmp_path, sqlite_sch
         with pytest.raises(ValueError):
             api.save_config({"audio_asr": {"app_hold_start_ms": wrong}})
 
+    # Separate mouse hold start on browser/Desktop: same schema and validation as app_hold_start_ms.
+    assert updated.audio_asr.mouse_hold_start_ms is None
+    mouse_timed = api.save_config({"audio_asr": {"mouse_hold_start_ms": 180}})
+    assert mouse_timed.audio_asr.mouse_hold_start_ms == 180
+    assert api.config_to_payload(mouse_timed)["audio_asr"]["mouse_hold_start_ms"] == 180
+    kept = api.save_config({"audio_asr": {"app_hold_start_ms": 100}})
+    assert kept.audio_asr.mouse_hold_start_ms == 180
+    assert kept.audio_asr.app_hold_start_ms == 100
+    assert api.save_config({"audio_asr": {"mouse_hold_start_ms": None}}).audio_asr.mouse_hold_start_ms is None
+    assert api.save_config({"audio_asr": {"mouse_hold_start_ms": "200"}}).audio_asr.mouse_hold_start_ms == 200
+    for wrong in ("two-hundred", True, 180.5):
+        with pytest.raises(ValueError):
+            api.save_config({"audio_asr": {"mouse_hold_start_ms": wrong}})
+
 
 def test_save_config_marks_explicit_audio_asr_disable_patch(monkeypatch, tmp_path, sqlite_schema_db_factory):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))

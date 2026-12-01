@@ -30,7 +30,7 @@ import { OpencodePermissionSetup } from '../settings/shared/OpencodePermissionSe
 import { hubSupplyBlocks, modelHubEnabledFromConfig } from '../settings/models/featureFlags';
 import type { SetupAction, SetupFlowState, SetupScreenHandle, SetupScreenId } from '../onboarding/setupFlow';
 import {
-  BUILTIN_BACKENDS, isBuiltinBackend, isNativeCliBackend, type AgentBackendId, type BuiltinBackend, type NativeCliBackend as RuntimeBackendId,
+  BUILTIN_BACKENDS, defaultCliForBackend, isBuiltinBackend, isNativeCliBackend, type AgentBackendId, type BuiltinBackend, type NativeCliBackend as RuntimeBackendId,
 } from '@/lib/agentBackends';
 import { useOpencodePermission } from '../settings/shared/useOpencodePermission';
 import { Button } from '../ui/button';
@@ -416,7 +416,7 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
     setAgents((prev) => ({ ...prev, [name]: { ...prev[name], status: 'unknown', detectedRuntime: undefined } }));
     setDetectionErrors((prev) => ({ ...prev, [name]: '' }));
     try {
-      const result = await api.detectCli(binary || name, name);
+      const result = await api.detectCli(binary || defaultCliForBackend(name), name);
       if (epoch !== activation.current || detectionTokens.current[name] !== token) return;
       if (result.status === 'ok') {
         setInstallResults((prev) => {
@@ -448,7 +448,7 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
   const adoptObservation = (name: string, observation: BackendRuntimeInfo) => {
     if (!activeRef.current) return;
     setAgents((prev) => {
-      if (observation.cli_path !== (prev[name].cli_path || name)) return prev;
+      if (observation.cli_path !== (prev[name].cli_path || defaultCliForBackend(name))) return prev;
       return { ...prev, [name]: { ...prev[name], cli_path: observation.resolved_path || prev[name].cli_path,
         status: observation.status || 'unknown', detectedRuntime: observation } };
     });
@@ -584,7 +584,7 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
       // Failed or not, the attempt may have replaced or removed the CLI:
       // the chip re-probes it and the card re-detects the file.
       setChipRefresh((current) => ({ ...current, [name]: (current[name] || 0) + 1 }));
-      await detect(name, installedPath || agents[name]?.cli_path || name);
+      await detect(name, installedPath || agents[name]?.cli_path || defaultCliForBackend(name));
       // Detection retires a failed install once it finds the CLI; a failed upgrade
       // of a CLI that is still there stays on the card.
       if (failure) setInstallResults((prev) => ({ ...prev, [name]: failure }));
@@ -616,7 +616,7 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
             [name]: { ...prev[name], cli_path: installedPath },
           }));
         }
-        await detect(name, installedPath || agents[name]?.cli_path || name);
+        await detect(name, installedPath || agents[name]?.cli_path || defaultCliForBackend(name));
         if (!isPage && hubAtClick && !agents[name]?.enabled
           && enableIntent.current[backend] === installEnableIntent) {
           try {
@@ -996,7 +996,13 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
         connection={hubRoute
           ? 'hub'
           : mode === 'direct' && !connectionErrors[name] && connections[name]?.ready
-            ? (connections[name]?.auth === 'external' ? 'external' : connections[name]?.auth === 'subscription' ? 'subscription' : 'api_key')
+            ? (connections[name]?.auth === 'external'
+              ? 'external'
+              : connections[name]?.auth === 'agent_platform'
+                ? 'agent_platform'
+                : connections[name]?.auth === 'subscription'
+                  ? 'subscription'
+                  : 'api_key')
             : undefined}
         hubManaged={hubRoute}
         enabled={agent.enabled}

@@ -14,7 +14,7 @@ import { SetupCompleteView } from './SetupCompleteView';
 import { BindDialog, ComputerBindingCard, LocalTooOldLine } from './BindComputerView';
 import { useDesktopClaim, type LocalUpgrade } from './useDesktopClaim';
 import { AddInstanceView } from './AddInstanceView';
-import { DESKTOP_CLAIM_VIEW, DESKTOP_PRESENT_EVENT, desktopLocale, hasDesktopClient, presentDesktopClient, isDesktopClientView, type DesktopClientAction, type DesktopClientDirectResult, type DesktopClientState, type DesktopClientView } from './bridge';
+import { DESKTOP_CLAIM_VIEW, DESKTOP_PRESENT_EVENT, accountPresentationReady, desktopLocale, hasDesktopClient, presentDesktopClient, isDesktopClientView, type DesktopClientAction, type DesktopClientDirectResult, type DesktopClientReply, type DesktopClientState, type DesktopClientView, type SignOutIntent } from './bridge';
 import { useAccountClient } from './useAccountClient';
 import { UpdatePanel, UpdateSubjectsPanel } from '../components/update/UpdatePanel';
 import { instanceSection } from './instanceUpdateModel';
@@ -172,6 +172,15 @@ const LOCAL_UPGRADE_CODES = new Set(['local_runtime_upgrade_failed', 'local_runt
 // Document-local replay suppression. Native owns one-time admission and consumption.
 const attemptedSignOutIntents = new Set<string>();
 
+function canAutoReturnHome(state: DesktopClientState): boolean {
+  return state.account.status === 'signed_in'
+    && !state.consent
+    && !state.connection.pending
+    && ['local', 'remote_connected'].includes(state.connection.status)
+    && !['registering', 'conflict', 'failed'].includes(state.enrollment.status)
+    && !state.enrollment.error_code;
+}
+
 export function AccountApp() {
   const { t, i18n } = useTranslation();
   const { state, error, send, signOutIntent } = useAccountClient();
@@ -203,11 +212,18 @@ export function AccountApp() {
   const [material, setMaterial] = useState<{ generation: number; result: DesktopClientDirectResult } | null>(null);
   // "Use a different account" that could not forget the stored account: shown until the next step.
   const [forgetFailure, setForgetFailure] = useState<{ code: string; generation: number } | null>(null);
+  const [signOutRetryable, setSignOutRetryable] = useState<number | null>(null);
+  const [enrollNotice, setEnrollNotice] = useState<{ generation: number } | null>(null);
   const epoch = useRef(0);
   const requestBusy = useRef(false);
   // Synchronous eligibility spans the request and direct result before React
   // commits material. Native still owns authoritative invalidation/cleanup.
   const recoveryProtection = useRef<{ generation: number } | null>(null);
+  // Native owns the target and authorization. This document retains only the
+  // latest protected-departure token until its existing protection is released.
+  const showDeparture = useRef<{ view: DesktopClientView; token: string; generation: number | undefined } | null>(null);
+  const showDepartureSent = useRef(false);
+  const presentationReadyReported = useRef(false);
   const direct = material && material.generation === state?.generation ? material.result : null;
   // Recovery codes a binding's authenticator setup returned are shown once, like the ordinary ones:
   // nothing leaves the document until the person says they saved them.
@@ -224,8 +240,18 @@ export function AccountApp() {
   }
   useLayoutEffect(() => {
     if (recoveryProtection.current && recoveryProtection.current.generation !== state?.generation) recoveryProtection.current = null;
+    if (showDeparture.current && showDeparture.current.generation !== state?.generation) showDeparture.current = null;
   }, [state?.generation]);
   useEffect(() => () => { epoch.current += 1; recoveryProtection.current = null; }, []);
+  const resumeShowDeparture = useCallback(() => {
+    const departure = showDeparture.current;
+    if (!departure || requestBusy.current || recoveryProtection.current || claimCodesShown.current) return false;
+    showDeparture.current = null;
+    showDepartureSent.current = true;
+    setCompletedSignIn(null);
+    presentDesktopClient(departure.view, departure.token, desktopLocale(i18n.resolvedLanguage ?? i18n.language));
+    return true;
+  }, [i18n]);
   useEffect(() => {
     if (popover) return;
     const present = (event: Event) => {
@@ -235,18 +261,43 @@ export function AccountApp() {
       const detail: unknown = (event as CustomEvent).detail;
       const view: unknown = (detail as { view?: unknown } | null)?.view;
       const token: unknown = (detail as { presentationToken?: unknown } | null)?.presentationToken;
+      const resumeShow = (detail as { resumeShow?: unknown } | null)?.resumeShow === true;
+      showDeparture.current = null;
+      showDepartureSent.current = false;
       if (!isDesktopClientView(view) || typeof token !== 'string' || !token.length
-        || new TextEncoder().encode(token).length > 128 || recoveryProtection.current || claimCodesShown.current) return;
+        || new TextEncoder().encode(token).length > 128) return;
+      if (resumeShow) {
+        showDeparture.current = { view, token, generation: state?.generation };
+        resumeShowDeparture();
+        return;
+      }
+      if (recoveryProtection.current || claimCodesShown.current) {
+        // A terminal refusal of this ordinary request, not approval of a new
+        // request. Native correlates this result to its original guarded event.
+        (detail as { protectedRefusal?: string }).protectedRefusal = token;
+        return;
+      }
       presentDesktopClient(view, token, desktopLocale(i18n.resolvedLanguage ?? i18n.language));
     };
     window.addEventListener(DESKTOP_PRESENT_EVENT, present);
+    if (!presentationReadyReported.current) {
+      presentationReadyReported.current = true;
+      accountPresentationReady();
+    }
     return () => window.removeEventListener(DESKTOP_PRESENT_EVENT, present);
-  }, [i18n, popover]);
+  }, [i18n, popover, resumeShowDeparture, state?.generation]);
+  useEffect(() => {
+    if (!busy && !awaitingRecoveryAcknowledgement) resumeShowDeparture();
+  }, [busy, awaitingRecoveryAcknowledgement, resumeShowDeparture]);
   const act = useCallback(async (action: DesktopClientAction): Promise<boolean> => {
     if (requestBusy.current) return false;
     setInstanceAction(action.type.startsWith('instance_update_') ? Date.now() : null);
     requestBusy.current = true;
     setBusy(true);
+    epoch.current += 1;
+    setCompletedSignIn(null);
+    setSignOutRetryable(null);
+    setEnrollNotice(null);
     const ticket = epoch.current;
     const generation = state?.generation ?? 0;
     const finalization = action.type === 'finish_totp_enrollment' ? { generation } : null;
@@ -263,7 +314,15 @@ export function AccountApp() {
         return false;
       }
       if (!reply?.ok) {
-        if (selectedId && reply) setSelection({ id: selectedId, generation: reply.state.generation, error: reply.error.code });
+        if (selectedId && reply) {
+          setSelection(reply.error.code === 'stale_generation'
+            ? null
+            : { id: selectedId, generation: reply.state.generation, error: reply.error.code });
+        }
+        if (action.type === 'finish_totp_enrollment' && reply?.error.code === 'stale_generation'
+          && reply.state.account.status === 'second_factor_required' && reply.state.account.gate === 'enroll') {
+          setEnrollNotice({ generation: reply.state.generation });
+        }
         return false;
       }
       setCode('');
@@ -283,17 +342,23 @@ export function AccountApp() {
       setBusy(false);
     }
   }, [send, state?.generation, state?.consent?.instance_id]);
-  const leave = useCallback((type: 'cancel' | 'return_home' | 'return_local' | 'sign_out', recoveryAcknowledged = false) => {
+  const leave = useCallback(async (type: 'cancel' | 'return_home' | 'return_local' | 'sign_out', recoveryAcknowledged = false) => {
     // Only the saved-codes action acknowledges; native invalidation remains independent.
-    if ((recoveryProtection.current || claimCodesShown.current) && !recoveryAcknowledged) return;
+    if ((recoveryProtection.current || claimCodesShown.current) && !recoveryAcknowledged) return null;
+    if (type === 'return_home' && (resumeShowDeparture() || showDepartureSent.current)) return null;
+    showDeparture.current = null;
+    showDepartureSent.current = false;
     epoch.current += 1;
     recoveryProtection.current = null;
+    setCompletedSignIn(null);
+    setSignOutRetryable(null);
+    setEnrollNotice(null);
     setMaterial(null);
     setCode('');
     setSelection(null);
     // Escape remains usable during a blocked or slow request. Native fences late completion.
-    void send({ type });
-  }, [send]);
+    return await send({ type });
+  }, [send, resumeShowDeparture]);
   // A broadcast can precede a failed persistence result or one-time recovery codes.
   // Only a successful direct sign-in reply authorizes returning home.
   const sendSignIn = useCallback<typeof send>(async (action) => {
@@ -309,12 +374,19 @@ export function AccountApp() {
     if (completedSignIn === null || completedSignIn !== state?.generation || claimDocument
       || popover || view === 'updates' || view === 'sign-out' || view === 'setup-complete' || view === 'add'
       || busy || recoveryProtection.current || claimCodesShown.current || awaitingRecoveryAcknowledgement
-      || state.account.status !== 'signed_in' || state.consent || state.connection.pending
-      || !['local', 'remote_connected'].includes(state.connection.status)
-      || ['registering', 'conflict', 'failed'].includes(state.enrollment.status)
-      || state.enrollment.error_code) return;
+      || !canAutoReturnHome(state)) return;
     setCompletedSignIn(null);
-    leave('return_home');
+    const signedInAccount = state.account.identity?.id;
+    const reply = leave('return_home');
+    const ticket = epoch.current;
+    void reply.then((outcome) => {
+      if (ticket !== epoch.current || !outcome || !('ok' in outcome)
+        || outcome.ok || outcome.error.code !== 'stale_generation'
+        || outcome.state.generation <= completedSignIn
+        || outcome.state.account.identity?.id !== signedInAccount
+        || !canAutoReturnHome(outcome.state)) return;
+      setCompletedSignIn(outcome.state.generation);
+    });
   }, [completedSignIn, state, claimDocument, popover, view, busy, awaitingRecoveryAcknowledgement, leave]);
   // Leaving the claim view ends its review (Cancel) before the shell returns to the Workbench; the
   // shell also retires it when the document is hidden.
@@ -322,10 +394,10 @@ export function AccountApp() {
   const exitClaim = useCallback(() => {
     if (claimCodesShown.current) return;
     closeClaim();
-    leave('cancel');
+    void leave('cancel');
   }, [closeClaim, leave]);
   // Every way out of a claim document ends its review first, from any of its views (updates too).
-  const exit = claimDocument ? exitClaim : () => leave('cancel');
+  const exit = claimDocument ? exitClaim : () => void leave('cancel');
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return;
@@ -335,11 +407,51 @@ export function AccountApp() {
       // The claim dialog closes itself on Escape (and leaves through exitClaim).
       if (claimDocument && view === 'claim') return;
       if (claimDocument) { exitClaim(); return; }
-      leave('cancel');
+      void leave('cancel');
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [leave, exitClaim, popover, claimDocument, view]);
+  const requestSignOut = useCallback((intent?: SignOutIntent) => {
+    setSignOutRetryable(null);
+    const startingGeneration = intent?.generation ?? state?.generation ?? 0;
+    const signedInAccount = state?.account.identity?.id;
+    let reply: ReturnType<typeof send>;
+    let ticket: number;
+    if (intent) {
+      epoch.current += 1;
+      ticket = epoch.current;
+      recoveryProtection.current = null;
+      setCompletedSignIn(null);
+      setEnrollNotice(null);
+      setMaterial(null);
+      setCode('');
+      setSelection(null);
+      reply = send({ type: 'sign_out', intent_id: intent.intent_id });
+    } else {
+      reply = leave('sign_out');
+      ticket = epoch.current;
+    }
+    const isRetryableStale = (
+      outcome: Awaited<ReturnType<typeof send>>,
+      fromGeneration: number,
+    ): outcome is Extract<DesktopClientReply, { ok: false }> => (
+      ticket === epoch.current && outcome !== null && 'ok' in outcome
+      && !outcome.ok && outcome.error.code === 'stale_generation'
+      && outcome.state.generation > fromGeneration
+      && outcome.state.account.status === 'signed_in'
+      && outcome.state.account.identity?.id === signedInAccount
+    );
+    void reply.then((outcome) => {
+      if (!isRetryableStale(outcome, startingGeneration)) return;
+      const retryGeneration = outcome.state.generation;
+      const retry = leave('sign_out');
+      ticket = epoch.current;
+      void retry.then((retryOutcome) => {
+        if (isRetryableStale(retryOutcome, retryGeneration)) setSignOutRetryable(retryOutcome.state.generation);
+      });
+    });
+  }, [leave, send, state?.generation, state?.account.identity?.id]);
   useEffect(() => {
     if (popover || !signOutIntent || signOutIntent.generation !== state?.generation || attemptedSignOutIntents.has(signOutIntent.intent_id)) return;
     // Like the hook's initial native read, defer dispatch until this effect is
@@ -348,21 +460,17 @@ export function AccountApp() {
     void Promise.resolve().then(() => {
       if (!active || attemptedSignOutIntents.has(signOutIntent.intent_id)) return;
       attemptedSignOutIntents.add(signOutIntent.intent_id);
-      epoch.current += 1;
-      recoveryProtection.current = null;
-      setMaterial(null);
-      setCode('');
-      void send({ type: 'sign_out', intent_id: signOutIntent.intent_id });
+      requestSignOut(signOutIntent);
     });
     return () => { active = false; };
-  }, [signOutIntent, state?.generation, send, popover]);
+  }, [signOutIntent, state?.generation, requestSignOut, popover]);
   // The Account page in an Account document: here if this is one, else native opens one.
   const openAccount = () => {
     if (documentView === 'account') { setView('profile'); return; }
     if (recoveryProtection.current) return;
     presentDesktopClient('account', undefined, desktopLocale(i18n.resolvedLanguage ?? i18n.language));
   };
-  const signOut = () => { setView('sign-out'); leave('sign_out'); };
+  const signOut = () => { setView('sign-out'); requestSignOut(); };
   const instances = () => {
     if (recoveryProtection.current) return;
     setMaterial(null); setView('instances'); void act({ type: 'refresh_instances' });
@@ -394,6 +502,7 @@ export function AccountApp() {
   // The update views, the popup included, are not where an enrollment failure is told.
   const displayedError = (toldBySection || (error && LOCAL_UPGRADE_CODES.has(error)) ? null : error) ?? (popover || view === 'updates' || view === 'setup-complete' ? null : state?.enrollment.error_code);
   const errorMessage = displayedError ? explainError(displayedError) : null;
+  const enrollResetMessage = enrollNotice?.generation === state?.generation ? t('desktopAccount.errors.enrollReset') : null;
   const activeSelection = selection?.generation === state?.generation ? selection : null;
   const failedPending = activeSelection?.error && activeSelection.id === state?.connection.pending?.instance_id;
   // 升级并重试 on this computer's row, while Avibe on it is too old to say what it is bound to. When
@@ -403,7 +512,7 @@ export function AccountApp() {
     busy={busy} pendingId={failedPending ? null : state.connection.status === 'switching' ? state.connection.pending?.instance_id ?? null : busy && activeSelection ? activeSelection.id : null}
     failure={activeSelection?.error ? { instanceId: activeSelection.id, message: explainError(activeSelection.error) } : null}
     onSignOut={signOut} onAdd={() => setView('add')} onSelect={(instance_id) => void act({ type: 'select_instance', instance_id })}
-    onLocal={() => leave('return_local')} onCancel={() => leave('cancel')} onRefresh={() => void act({ type: 'refresh_instances' })}
+    onLocal={() => void leave('return_local')} onCancel={() => void leave('cancel')} onRefresh={() => void act({ type: 'refresh_instances' })}
     onConsent={(approve) => void act({ type: 'decide_consent', approve })} consentError={state.consent ? errorMessage : null} />;
   const failure = errorMessage && (popover || view === 'updates' || view === 'setup-complete'
     ? <Notice warning>{errorMessage}</Notice>
@@ -419,17 +528,17 @@ export function AccountApp() {
   }
   /** The App's own sign-in, as its page or as the claim dialog's first face (whose way out cancels). */
   const signIn = (inClaim: boolean) => state && <><DesktopSignIn state={state} send={sendSignIn}
-      onLocal={() => { if (inClaim) exitClaim(); else leave('return_local'); }} exitLabel={inClaim ? t('common.cancel') : undefined}
+      onLocal={() => { if (inClaim) exitClaim(); else void leave('return_local'); }} exitLabel={inClaim ? t('common.cancel') : undefined}
       heading={inClaim ? <h2 className="mb-2 text-xl font-semibold tracking-tight">{t('desktopAccount.bind.signInTitle')}</h2> : undefined}
       onDifferentAccount={() => void send({ type: 'abort_sign_in' }).then((reply) => {
         setForgetFailure(reply && 'ok' in reply && !reply.ok ? { code: reply.error.code, generation: reply.state.generation } : null);
       })}
       onOpenSecurity={() => { openLinkInNewContext(ACCOUNT_SECURITY_URL, 'noopener,noreferrer'); }}
       renderEnroll={() => <AccountSecondFactorView code={code} busy={busy}
-        material={direct?.type === 'totp_enrollment' ? direct : null} errorMessage={errorMessage}
+        material={direct?.type === 'totp_enrollment' ? direct : null} errorMessage={errorMessage ?? enrollResetMessage}
         onCodeChange={setCode}
         onVerify={() => void act({ type: 'finish_totp_enrollment', code })}
-        onEnroll={() => void act({ type: 'begin_totp_enrollment' })} onLocal={() => { if (inClaim) exitClaim(); else leave('return_local'); }} exitLabel={inClaim ? t('common.cancel') : undefined} />} />
+        onEnroll={() => void act({ type: 'begin_totp_enrollment' })} onLocal={() => { if (inClaim) exitClaim(); else void leave('return_local'); }} exitLabel={inClaim ? t('common.cancel') : undefined} />} />
       {forgetFailure?.generation === state.generation && <p role="alert" className="mx-auto mt-4 w-full max-w-md text-sm leading-6 text-destructive-ink">{explainError(forgetFailure.code)}</p>}</>;
   let content: ReactNode;
   let centerLogin = false;
@@ -441,13 +550,17 @@ export function AccountApp() {
     const both = state.connection.committed.kind === 'remote' && Boolean(state.instance_update);
     content = <div className="mx-auto w-full max-w-md pt-12">{both ? <Heading title={t('dashboard.versionAndUpdate')} /> : <Heading title={t('update.trustedView.title')}>{t('update.trustedView.body')}</Heading>}<div className="overflow-hidden rounded-xl border border-edge bg-popover shadow-elevation-2"><DesktopUpdatePanels state={state} act={act} busy={busy} install={install} close={exit} /></div>{failure}</div>;
   } else if (view === 'sign-out') {
-    content = <AccountSignOutView signingOut={!!signOutIntent} errorMessage={errorMessage} onRetry={() => leave('sign_out')} onBack={() => leave('cancel')} />;
+    content = <AccountSignOutView signingOut={!!signOutIntent} errorMessage={errorMessage} canRetry={signOutRetryable === state.generation && state.account.status === 'signed_in'} onRetry={() => requestSignOut()} onBack={() => void leave('cancel')} />;
   } else if (view === 'setup-complete') {
-    content = <SetupCompleteView onLocal={() => leave('return_local')} onSignIn={openAccount} failure={failure} />;
+    content = <SetupCompleteView onLocal={() => void leave('return_local')} onSignIn={openAccount} failure={failure} />;
   } else if (direct?.type === 'totp_enrolled' && direct.recoveryCodes?.length) {
     content = <RecoveryCodesView codes={direct.recoveryCodes} busy={busy} onSaved={() => {
       recoveryProtection.current = null;
       setMaterial(null);
+      if (resumeShowDeparture()) {
+        setView('account');
+        return;
+      }
       // The claim view goes on to the name; elsewhere a finished sign-in returns to the Workbench.
       if (claimDocument) setView('claim');
       else if (state.account.status === 'signed_in' && !errorMessage) {
@@ -467,7 +580,7 @@ export function AccountApp() {
       onFactorStep={claim.factorStep} onPasskey={() => void claim.passkey()}
       onRestart={claim.restart} restartable={claim.restartable} holding={claim.held} onRecover={() => void claim.recoverSaving()} onUpdates={() => setView('updates')}
       onUpgrade={() => void claim.upgradeLocal(requestLocalUpgrade, () => setView('updates'))}
-      onCheckAgain={() => void claim.recheck()} onSignInOther={() => { setView('sign-out'); leave('sign_out'); }} onClose={exitClaim} />;
+      onCheckAgain={() => void claim.recheck()} onSignInOther={() => { setView('sign-out'); requestSignOut(); }} onClose={exitClaim} />;
   // A binding in progress keeps its dialog, also while its new sign-in owes a second factor.
   } else if (state.account.status !== 'signed_in') {
     // ui/design: desktop/sign-in/*. The iPhone's steps and words (Max, 2026-11-18); the window keeps

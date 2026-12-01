@@ -75,7 +75,8 @@
       "code": "Invalid or expired code. Try again or resend.",
       "upgrade": "This instance needs to upgrade Avibe before you can open it. Upgrade it on that computer, then retry.",
       "credentials": "The email or password is incorrect. Try again or use an email code.",
-      "rateLimit": "Too many attempts. Wait a moment, then try again."
+      "rateLimit": "Too many attempts. Wait a moment, then try again.",
+      "enrollReset": "Authenticator setup expired. Start again to add it."
     },
     "localStatus": "{{name}} · {{status}}",
     "newEmailHelp": "New email addresses are registered automatically. No password needed.",

@@ -1,0 +1,490 @@
+"""Ordering at final schedule admission, and what the caller learns after a commit."""
+from contextlib import contextmanager
+import json
+import sqlite3
+import sys
+from threading import Event
+from types import SimpleNamespace
+from concurrent.futures import ThreadPoolExecutor
+import time
+
+import pytest
+
+from core.handlers import devices, device_schedule as service, device_schedule_recovery as recovery
+from core.mobile_health_contract import MobileError
+from storage import device_channel_registry as registry, device_request_store as queue
+from storage.db import get_cached_sqlite_engine
+from storage.mobile_store import MobileStore, mobile_store_path
+from tests.test_device_channel_schedule_flow import create, flow as flow, retained_result
+from tests.test_device_channel_service import enrollment as enrollment
+from tests.test_device_schedule_admission import POLL
+from vibe import ui_device_channel_routes as routes
+
+
+@pytest.mark.parametrize('entry', ['inline', 'standalone'])
+@pytest.mark.parametrize('boundary,exit_code,wrote,owed', [
+    ('prewrite', 70, False, True), ('postwrite', 71, True, True),
+    ('precommit', 72, True, True), ('postcommit', 73, True, False), ('return', 0, True, False),
+])
+def test_wait_output_or_recovered_run_after_process_death(flow, tmp_path, entry, boundary, exit_code, wrote, owed):
+    from pathlib import Path
+    import subprocess
+    from core.scheduled_tasks import TaskExecutionStore
+    from storage.models import agent_runs
+    ctx, _, _, _ = flow
+    rid = create(ctx)['id'] if entry == 'standalone' else ''
+    private_path = mobile_store_path().resolve()
+    main_path = Path(get_cached_sqlite_engine().url.database).resolve()
+    assert private_path.is_relative_to(tmp_path.resolve()) and main_path.is_relative_to(tmp_path.resolve())
+    worker = subprocess.run([sys.executable, '-m', 'tests.device_schedule_output_worker', str(private_path),
+                             str(main_path), entry, boundary, rid], capture_output=True, text=True, timeout=25)
+    assert worker.returncode == exit_code, worker.stderr
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        row, = db.execute('SELECT id,state,continuation,callback_run FROM channel_requests')
+        assert row['state'] == 'expired' and row['continuation'] == ('pending' if owed else 'consumed')
+        if rid:
+            assert rid == row['id']
+        rid = row['id']
+    written = [json.loads(line)['request'] for line in worker.stdout.splitlines()]
+    assert [(r['id'], r['state']) for r in written] == ([(rid, 'expired')] if wrote else [])
+    store = TaskExecutionStore()
+    recovery.recover(store)
+    recovery.recover(store)
+    with get_cached_sqlite_engine().connect() as db:
+        runs = db.execute(agent_runs.select().where(agent_runs.c.source_actor == 'device:'+rid)).mappings().all()
+        assert [(r['id'], r['session_id']) for r in runs] == ([(row['callback_run'], 'source')] if owed else [])
+    assert devices.show_request(ctx, rid)['request']['state'] == 'expired'
+
+
+@pytest.mark.parametrize('entry', ['inline', 'standalone'])
+@pytest.mark.parametrize('prior', ['pending','claimed','other_waiter'])
+@pytest.mark.parametrize('budget', ['available','elapsed'])
+def test_settlement_before_wait_reservation(flow, monkeypatch, entry, prior, budget):
+    from core.scheduled_tasks import TaskExecutionStore
+    from storage.models import agent_runs
+    ctx, _, _, post = flow
+    req = create(ctx)
+    payload = retained_result(post)
+    assert post(routes.RESULT_PATH, payload).json() == {'state':'done'}
+    def ownership():
+        with MobileStore(existing_only=True).transaction(read_only=True) as db:
+            return tuple(db.execute('SELECT continuation,waiter FROM channel_requests WHERE id=?',
+                                    (req['id'],)).fetchone())
+    if prior != 'pending':
+        with MobileStore(existing_only=True).transaction() as db:
+            db.execute('UPDATE channel_requests SET continuation=?,waiter=? WHERE id=?',
+                       ('claimed' if prior == 'claimed' else 'pending',
+                        'a' * 32 if prior == 'other_waiter' else None, req['id']))
+    if budget == 'elapsed':
+        original = service._reserve_wait
+        def after_contention(stack, db, row, request, caller, until):
+            assert until is not None
+            return original(stack, db, row, request, caller, time.monotonic()-1)
+        monkeypatch.setattr(service, '_reserve_wait', after_contention)
+    before = ownership()
+    written = []
+    def write(response):
+        current = ownership()
+        if prior == 'pending':
+            assert current[0] == 'pending' and current[1]
+        else:
+            assert current == before
+        written.append(response['request'])
+    if entry == 'inline':
+        devices.run_with_output(write, devices.create_request, ctx, 'alarm.create',
+                                {'title':req['title'], 'at':req['fire_at']}, wait=10)
+    else:
+        devices.run_with_output(write, devices.wait_request, ctx, req['id'], 10)
+    assert [(r['id'],r['state']) for r in written] == [(req['id'],'done')]
+    assert ownership() == (('consumed',None) if prior == 'pending' else before)
+    if prior == 'pending':
+        recovery.recover(TaskExecutionStore())
+        with get_cached_sqlite_engine().connect() as db:
+            assert not db.execute(agent_runs.select().where(agent_runs.c.source_actor=='device:'+req['id'])).first()
+
+
+def test_exclusive_private_admission_cannot_outlive_clock(flow, monkeypatch):
+    ctx, proof, _, post = flow
+    create(ctx)
+    clock = [100.0]
+    monkeypatch.setattr(service,'suspend_elapsed',lambda:clock[0])
+    proof.age_seconds = 179.9
+    reached = Event()
+    real = MobileStore.transaction
+    @contextmanager
+    def transaction(self, **kw):
+        if kw.get('exclusive'):
+            reached.set()
+        with real(self,**kw) as db:
+            yield db
+    monkeypatch.setattr(MobileStore,'transaction',transaction)
+    # Acquire the rollback-journal read lock after MobileStore's schema opener,
+    # exactly when the first-lease transaction is about to acquire its commit lock.
+    reader = sqlite3.connect(mobile_store_path())
+    @contextmanager
+    def blocked(self, **kw):
+        if kw.get('exclusive'):
+            entered.set()
+            assert proceed.wait(3)
+        with transaction(self,**kw) as db:
+            yield db
+    entered,proceed = Event(),Event()
+    monkeypatch.setattr(MobileStore,'transaction',blocked)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        outcome = pool.submit(post,routes.CLAIM_PATH,POLL)
+        try:
+            assert entered.wait(3)
+            reader.execute('BEGIN')
+            reader.execute('SELECT id FROM channel_requests').fetchall()
+            proceed.set()
+            assert reached.wait(3)
+            clock[0] += .2
+        finally:
+            proceed.set()
+            reader.close()
+        assert outcome.result(5).status_code == 503
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        assert db.execute('SELECT lease_token FROM channel_requests').fetchone()[0] is None
+
+
+def test_detach_after_selection_aborts_lease(flow,monkeypatch):
+    ctx, _, _, post = flow
+    create(ctx)
+    original_worker, original_claim = service.claim_once, queue.claim
+    current = []
+    def worker(token,data,*,detached):
+        current.append(detached)
+        return original_worker(token,data,detached=detached)
+    def selected(*a,**kw):
+        response = original_claim(*a,**kw)
+        assert response['requests']
+        current[0].set()
+        return response
+    monkeypatch.setattr(service,'claim_once',worker)
+    monkeypatch.setattr(queue,'claim',selected)
+    assert post(routes.CLAIM_PATH,POLL).status_code == 409
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        assert db.execute('SELECT lease_token FROM channel_requests').fetchone()[0] is None
+
+
+@pytest.mark.parametrize('boundary', ['work', 'deadline', 'interrupt'])
+def test_immediate_held_return_supersedes_sleeping_poll(flow,monkeypatch,boundary):
+    ctx, _, _, post = flow
+    next_id, tokens = [], []
+    worker = service.claim_once
+    def capture(token,data,**kw):
+        tokens.append(token)
+        return worker(token,data,**kw)
+    monkeypatch.setattr(service,'claim_once',capture)
+    def sleeping(previous, attachment, timeout):
+        first = create(ctx)
+        # The outer request owns the test client's ASGI portal; the second
+        # worker is independent, as it would be on another native connection.
+        # Observe B in a separate committed snapshot, before its candidate
+        # transaction. No holding/sleeping request is presenting at this point.
+        release = service._release
+        @contextmanager
+        def after_replacement(**kwargs):
+            if kwargs.get('attachment') and kwargs.get('admission'):
+                with get_cached_sqlite_engine().connect() as reader:
+                    record = reader.execute(registry.links.select()).mappings().one()
+                    assert record['poll_id'] and record['poll_until'] is None
+                    assert not service.present(record, 'alarm.create', time.time())
+                if boundary == 'interrupt':
+                    raise InterruptedError('worker interrupted before candidate scan')
+            with release(**kwargs) as context:
+                yield context
+        with monkeypatch.context() as child:
+            child.setattr(service, '_release', after_replacement)
+            if boundary == 'deadline':
+                stamp = time.time()
+                with MobileStore(existing_only=True).transaction() as db:
+                    db.execute('UPDATE channel_requests SET deadline=? WHERE id=?', (stamp+1,first['id']))
+                wall = [stamp]
+                # Keep the advanced wall through the predecessor's final scan: this
+                # case exercises lease expiry, not a backward server-clock step.
+                monkeypatch.setattr(service,'time',SimpleNamespace(time=lambda:wall[0],monotonic=time.monotonic))
+                original = queue.claim
+                def cross(*args, **kw):
+                    selected = original(*args, **kw)
+                    assert selected['requests']
+                    wall[0] += 2
+                    return selected
+                child.setattr(queue,'claim',cross)
+            if boundary == 'interrupt':
+                with pytest.raises(InterruptedError):
+                    worker(tokens[0],{**POLL,'wait_seconds':3})
+            else:
+                immediate = worker(tokens[0],{**POLL,'wait_seconds':3})
+                assert [r['id'] for r in immediate['requests']] == ([first['id']] if boundary == 'work' else [])
+        next_id.append(devices.create_request(ctx,'alarm.create',{'title':'Other','at':first['fire_at']})['request']['id'])
+    real_wait = service.device_poll_wake.wait
+    def replace_before_wait(previous, attachment, timeout):
+        sleeping(previous, attachment, timeout)
+        assert service.device_poll_wake.generation() != previous
+        real_wait(previous, attachment, timeout)
+    monkeypatch.setattr(service.device_poll_wake, 'wait', replace_before_wait)
+    assert post(routes.CLAIM_PATH,{**POLL,'wait_seconds':4}).json() == {'requests':[]}
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        assert db.execute('SELECT lease_token FROM channel_requests WHERE id=?',next_id).fetchone()[0] is None
+
+
+@pytest.mark.parametrize('rotate',[False,True])
+def test_real_push_wrapper_uses_only_admitted_encryption_keys(flow,monkeypatch,rotate):
+    from core import web_push
+    from storage import device_push_registry as pushes, web_push_service
+    ctx, _, _, _ = flow
+    endpoint = 'https://avibe.bot/api/push/apns/'+'a'*43
+    def subscription(db,key):
+        return web_push_service.upsert_subscription(db,user_key='remote:person',device_id='registration',payload={
+            'endpoint':endpoint,'keys':{'auth':'auth-'+key,'p256dh':'key-'+key}})
+    with get_cached_sqlite_engine().begin() as db:
+        selected = subscription(db,'initial')
+        pushes.attest(db,selected,'signed','binding','person','phone','fixture@example.invalid','owner')
+    def signer(_):
+        if rotate:
+            with get_cached_sqlite_engine().begin() as db:
+                new = subscription(db,'new')
+                assert new['id']==selected['id']
+        return object()
+    sent = []
+    monkeypatch.setattr(web_push,'load_or_create_vapid_keys',lambda:SimpleNamespace(private_key_pem='fixture'))
+    monkeypatch.setitem(sys.modules,'py_vapid',SimpleNamespace(Vapid=SimpleNamespace(from_pem=signer)))
+    monkeypatch.setitem(sys.modules,'pywebpush',SimpleNamespace(webpush=lambda **kw:sent.append(kw)))
+    request = create(ctx)
+    assert request['notified'] == (not rotate)
+    if rotate:
+        assert not sent
+    else:
+        delivery, = sent
+        assert delivery['subscription_info']['keys'] == {'auth':'auth-initial','p256dh':'key-initial'}
+        assert json.loads(delivery['data'])['intent']['title'] == 'Wake up'
+
+
+@pytest.mark.parametrize('sticky', [False, True])
+def test_request_deadline_at_final_admission(flow, monkeypatch, sticky):
+    ctx, _, _, post = flow
+    req = create(ctx)
+    first = post(routes.CLAIM_PATH, POLL).json()['requests'][0] if sticky else None
+    base = int(time.time())
+    clock = [base + .1]
+    with MobileStore(existing_only=True).transaction() as db:
+        db.execute('UPDATE channel_requests SET deadline=? WHERE id=?', (base + .2,req['id']))
+    monkeypatch.setattr(service,'time',SimpleNamespace(time=lambda:clock[0],monotonic=time.monotonic))
+    original = queue.claim
+    def scanned(*args, **kw):
+        chosen = original(*args, **kw)
+        assert chosen['requests']
+        clock[0] = base + .3
+        return chosen
+    monkeypatch.setattr(queue,'claim',scanned)
+    released = post(routes.CLAIM_PATH, POLL).json()['requests']
+    if sticky:
+        assert [r['lease_token'] for r in released] == [first['lease_token']]
+    else:
+        assert released == []
+        with MobileStore(existing_only=True).transaction(read_only=True) as db:
+            assert db.execute('SELECT lease_token FROM channel_requests WHERE id=?',(req['id'],)).fetchone()[0] is None
+
+
+@pytest.mark.parametrize('after', [False, True])
+def test_command_acceptance_begins_only_at_confirmed_private_commit(flow, monkeypatch, after):
+    ctx, _, _, _ = flow
+    original = MobileStore.transaction
+    @contextmanager
+    def fault(self, **kw):
+        with original(self, **kw) as db:
+            yield db
+            if kw.get('after_commit') and not after:
+                raise OSError('before commit')
+        if kw.get('after_commit'):
+            raise OSError('after commit during teardown')
+    monkeypatch.setattr(MobileStore,'transaction',fault)
+    if after:
+        accepted = create(ctx)
+        assert set(accepted) == {'id','operation','capability','state','device_id','device','notified'}
+    else:
+        with pytest.raises(OSError, match='before commit'):
+            create(ctx)
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        ids = [r[0] for r in db.execute('SELECT id FROM channel_requests')]
+    assert ids == ([accepted['id']] if after else [])
+
+
+@pytest.mark.parametrize('cleanup', ['ok','rollback','close'])
+@pytest.mark.parametrize('landed', [False, True])
+def test_unconfirmed_driver_commit_reports_no_id(flow, monkeypatch, landed, cleanup):
+    ctx, _, _, _ = flow
+    create(ctx)  # Initialize schema before installing the private-driver fault.
+    orig_connect = sqlite3.connect
+    class Fault(sqlite3.Connection):
+        def commit(self):
+            if self.total_changes and self.execute('SELECT 1 FROM channel_requests WHERE args LIKE ?',
+                                                   ('%Unconfirmed%',)).fetchone():
+                if landed:
+                    super().commit()
+                self.unconfirmed = True
+                raise sqlite3.OperationalError('commit reply unavailable')
+            return super().commit()
+
+        def rollback(self):
+            if getattr(self, 'unconfirmed', False) and cleanup == 'rollback':
+                raise sqlite3.OperationalError('rollback unavailable')
+            return super().rollback()
+
+        def close(self):
+            super().close()
+            if getattr(self, 'unconfirmed', False) and cleanup == 'close':
+                raise sqlite3.OperationalError('close unavailable')
+    def connect(database, *args, **kwargs):
+        if str(database).startswith(mobile_store_path().absolute().as_uri() + '?mode=rw'):
+            kwargs['factory'] = Fault
+        return orig_connect(database, *args, **kwargs)
+    monkeypatch.setattr(sqlite3,'connect',connect)
+    from datetime import datetime, timedelta, timezone
+    args = {'title':'Unconfirmed', 'at':(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()}
+    with pytest.raises(MobileError) as error:
+        devices.create_request(ctx, 'alarm.create', args)
+    assert (error.value.code, error.value.status, error.value.details) == ('execution_unknown', 503, None)
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        assert bool(db.execute('SELECT 1 FROM channel_requests WHERE args LIKE ?', ('%Unconfirmed%',)).fetchone()) is landed
+
+
+@pytest.mark.parametrize('boundary', ['age', 'ttl'])
+def test_deferred_push_checks_time_after_private_writer_acquisition(flow, monkeypatch, boundary):
+    from core import web_push
+    from storage import device_push_registry as pushes, web_push_service
+    ctx, proof, _, _ = flow
+    with get_cached_sqlite_engine().begin() as db:
+        sub = web_push_service.upsert_subscription(db,user_key='remote:person',device_id='registration',payload={
+            'endpoint':'https://avibe.bot/api/push/apns/'+'a'*43,'keys':{'auth':'auth','p256dh':'key'}})
+        pushes.attest(db,sub,'signed','binding','person','phone','fixture@example.invalid','owner')
+    original = MobileStore.transaction
+    entering_handoff = False
+    attempts, sent = [], []
+    elapsed, wall = [100.0], [time.time()]
+    monkeypatch.setattr(service,'suspend_elapsed',lambda:elapsed[0])
+    monkeypatch.setattr(service,'time',SimpleNamespace(time=lambda:wall[0],monotonic=time.monotonic))
+    @contextmanager
+    def blocked(self, **kw):
+        if entering_handoff and kw.get('exclusive'):
+            # A real rollback-journal reader excludes this writer. Advance the
+            # test clock while the conflicting lock is owned, then admit entry.
+            reader = sqlite3.connect(self.path)
+            try:
+                reader.execute('BEGIN')
+                reader.execute('SELECT id FROM channel_requests').fetchall()
+                contender = sqlite3.connect(self.path, timeout=0)
+                try:
+                    with pytest.raises(sqlite3.OperationalError, match='locked'):
+                        contender.execute('BEGIN EXCLUSIVE')
+                finally:
+                    contender.close()
+                attempts.append(True)
+                if boundary == 'age':
+                    elapsed[0] += .2
+                else:
+                    wall[0] += 3700
+            finally:
+                reader.close()
+        with original(self, **kw) as db:
+            yield db
+    monkeypatch.setattr(MobileStore,'transaction',blocked)
+    def relay(**kw):
+        nonlocal entering_handoff
+        entering_handoff = True
+        proof.age_seconds = 179.9
+        try:
+            sent.append(kw['admit_payload']())
+        finally:
+            entering_handoff = False
+    monkeypatch.setattr(web_push,'send_web_push',relay)
+    req = create(ctx)
+    assert attempts == [True] and not sent and not req['notified']
+
+
+def test_cleanup_accepted_then_proof_lost_redacts_both_receipts(flow, monkeypatch):
+    from core import web_push
+    from storage import device_push_registry as pushes, web_push_service
+    ctx, _, provider, post = flow
+    req = create(ctx)
+    claim, = post(routes.CLAIM_PATH, POLL).json()['requests']
+    with get_cached_sqlite_engine().begin() as db:
+        sub = web_push_service.upsert_subscription(db,user_key='remote:person',device_id='registration',payload={
+            'endpoint':'https://avibe.bot/api/push/apns/'+'a'*43,'keys':{'auth':'auth','p256dh':'key'}})
+        pushes.attest(db,sub,'signed','binding','person','phone','fixture@example.invalid','owner')
+    accepted = []
+    def relay(**kw):
+        data, ttl = kw['admit_payload']()
+        payload = json.loads(data)
+        assert ttl > 0 and 'intent' not in payload
+        accepted.append(payload['request_id'])
+        provider.prepare_schedule_proof = lambda: False
+    monkeypatch.setattr(web_push,'send_web_push',relay)
+    receipt = devices.cancel_request(ctx, claim['id'])
+    assert receipt['request']['id'] == req['id'] and receipt['request']['state'] == 'canceled'
+    assert [receipt['cleanup_request']['id']] == accepted and receipt['cleanup_request']['notified']
+    for row in receipt.values():
+        assert set(row) == {'id','capability','operation','state','device_id','device','notified'}
+
+
+def test_recovery_checks_main_witness_first(flow,monkeypatch):
+    ctx, _, _, _ = flow
+    with monkeypatch.context() as m:
+        m.setattr(recovery,'mobile_store_path',lambda:pytest.fail('touched private path before first channel use'))
+        assert recovery.next_wake(time.time()) is None
+    create(ctx)
+    path = mobile_store_path()
+    path.rename(path.with_suffix('.test-saved'))
+    with pytest.raises(MobileError,match='private_storage_unavailable'):
+        recovery.next_wake(time.time())
+
+
+def test_cancel_item_withdraws_unleased_create_without_returning_intent(flow):
+    ctx, _, _, _ = flow
+    request = create(ctx)
+    withdrawn = devices.cancel_item(ctx, 'alarm', request['id'], device='phone')['request']
+    assert withdrawn == {**{k:request[k] for k in ('id','operation','capability','device_id','device','notified')},
+                         'state':'canceled'}
+    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        row = queue.lookup(db, db.execute('SELECT epoch FROM channel_epochs').fetchone()[0], request['id'])
+        assert (row['lease_token'], row['continuation']) == (None, 'consumed')
+
+
+def test_committed_withdrawal_returns_id_and_keeps_prior_item_state(flow,monkeypatch):
+    ctx, _, _, post = flow
+    request = create(ctx)
+    assert post(routes.RESULT_PATH, retained_result(post)).json() == {'state': 'done'}
+    removal = devices.cancel_item(ctx,'alarm',request['id'])['request']
+    monkeypatch.setattr(service,'_schedule_changed',lambda:(_ for _ in ()).throw(OSError('unavailable')))
+    answer = devices.cancel_request(ctx,removal['id'])['request']
+    assert answer['id'] == removal['id'] and answer['state'] == 'canceled' and 'title' not in answer
+    assert devices.list_items(ctx,'alarm')['items'][0]['state'] == 'set'
+
+
+def test_only_successful_native_traffic_advances_activity(flow):
+    ctx, _, _, post = flow
+    req = create(ctx)
+    def age():
+        prior = int(time.time()) - registry.IDLE + 20
+        with get_cached_sqlite_engine().begin() as db:
+            db.execute(registry.links.update().values(last_seen=prior))
+        return prior
+    def seen():
+        with get_cached_sqlite_engine().connect() as db:
+            return db.scalar(registry.links.select().with_only_columns(registry.links.c.last_seen))
+    prior = age()
+    devices.show_request(ctx,req['id'])
+    assert seen() == prior
+    claim, = post(routes.CLAIM_PATH,POLL).json()['requests']
+    assert seen() > prior
+    prior = age()
+    wrong_token = ('A' if claim['lease_token'][0] != 'A' else 'B') + claim['lease_token'][1:]
+    payload = {'id':req['id'],'phase':'waiting_for_user','lease_token':wrong_token}
+    assert post(routes.PROGRESS_PATH,payload).status_code == 409 and seen() == prior
+    assert post(routes.PROGRESS_PATH,{**payload,'lease_token':claim['lease_token']}).status_code == 200 and seen()>prior
+    prior = age()
+    result = {k:claim[k] for k in ('id','item_id','generation','lease_token','operation')}
+    result['receipt'] = dict(contract=1,requestId=req['id'],operationId=req['id'],kind='alarm',state='scheduled',
+        systemIdentifier='test-os-id',fireAt=claim['args']['fire_at'],timeZone='UTC',authorization='authorized',error=None)
+    assert post(routes.RESULT_PATH,result).status_code == 200 and seen()>prior

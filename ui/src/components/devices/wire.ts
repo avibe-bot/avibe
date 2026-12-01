@@ -6,7 +6,7 @@
 import type { RemoteAccessSettings, RemoteAccessStatus } from '@/context/ApiContext';
 import { getTunnelQualityDisplayState, getTunnelRequestPathDisplayState } from '@/lib/tunnelQuality';
 import type {
-  AddressState, ClaimProblem, ConnectionState, Device, DeviceActivity, DeviceFunction, DeviceKind,
+  AddressState, ClaimProblem, ConnectionState, Device, DeviceActivity, DeviceChannelWait, DeviceFunction, DeviceKind,
   DirectState, HealthData, ProxyAccess, RebindRefusal, RebindState, RelayState, RenameDevice, RenameRefusal, RetiredName,
   SignedOutDevice, SwitchSetting, TunnelChange, TunnelSetting, TunnelStatus, UnlinkedHealth,
 } from './types';
@@ -42,7 +42,15 @@ function deviceFunction(raw: unknown): DeviceFunction | null {
       return typeof fn.on === 'boolean' ? { kind: fn.kind, on: fn.on, canChange } : null;
     case 'health':
       return typeof fn.on === 'boolean'
-        ? { kind: 'health', on: fn.on, canChange, data: health(fn.data), syncedAt: instant(fn.syncedAt) }
+        ? {
+          kind: 'health',
+          on: fn.on,
+          canChange,
+          data: health(fn.data),
+          syncedAt: instant(fn.syncedAt),
+          // Only an explicit `legacy_health_awaiting_adoption: true` marks an active legacy-App Health row.
+          ...(fn.legacy_health_awaiting_adoption === true ? { awaitingAdoption: true } : {}),
+        }
         : null;
     case 'computerUse':
       return {
@@ -107,14 +115,58 @@ function proxyAccessFromWire(raw: unknown): ProxyAccess | undefined {
   return { origins, peerScope: fact.peer_scope };
 }
 
+const DEVICE_CHANNEL_WAIT_LABELS = new Set<string>([
+  'python main.py',
+  'python service_main.py',
+  'python module main',
+  'python module vibe.service_main',
+  'python page server',
+  'python command unreadable',
+  'process main.py',
+  'process service_main.py',
+  'process module main',
+  'process module vibe.service_main',
+  'process page server',
+  'process command unreadable',
+]);
+
+/**
+ * Accepts only the instance's fixed `device_channel_wait.label` vocabulary; any
+ * other non-empty text falls back to the generic label `"process"` so raw paths
+ * or commands are never shown.
+ */
+export function sanitizeDeviceChannelWaitLabel(label: string): string {
+  return DEVICE_CHANNEL_WAIT_LABELS.has(label) ? label : 'process';
+}
+
+/** Optional instance-wide notice while device features wait >60 s on another program (`device_channel_wait`). */
+function deviceChannelWaitFromWire(raw: unknown): DeviceChannelWait | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const wait = record(raw);
+  const pid = typeof wait.pid === 'number' && Number.isSafeInteger(wait.pid) && wait.pid > 0
+    ? wait.pid
+    : undefined;
+  const rawLabel = typeof wait.label === 'string' && wait.label.trim().length > 0
+    ? wait.label
+    : undefined;
+  const since = instant(wait.since);
+  if (pid === undefined || !rawLabel || !since) return undefined;
+  return { pid, label: sanitizeDeviceChannelWaitLabel(rawLabel), since };
+}
+
 export type DevicesSnapshot = {
   devices: Device[];
   unlinkedHealth: UnlinkedHealth[];
   signedOut: SignedOutDevice[];
   bulk: 'other_sessions' | 'all_remote' | null;
+  /** Whether synced Health history is kept on this Avibe (`health_history`): boolean when read,
+   *  `null` when the read failed (clearing is still available), omitted when clearing is unavailable. */
+  healthHistory?: boolean | null;
   proxyAccess?: ProxyAccess;
   /** 「解除绑定」 as the instance reports it to the owner (`unbind`, for the current binding only). */
   unbind?: UnbindReport;
+  /** Present only while device features have waited >60 s on another program (`device_channel_wait`). */
+  deviceChannelWait?: DeviceChannelWait;
 };
 
 /** `unbinding`: running, continues by itself. `unbound`: done. `notUnbound`: avibe.bot refused it,
@@ -151,6 +203,7 @@ export function devicesFromWire(raw: unknown): DevicesSnapshot {
   const devices = (['mine', 'others', 'unattributed'] as const)
     .flatMap((group) => list(body[group]).map((each) => deviceFromWire(each, group)))
     .filter((each): each is Device => each !== null);
+  const deviceChannelWait = deviceChannelWaitFromWire(body.device_channel_wait);
   return {
     devices,
     unlinkedHealth: list(body.unlinked_health).flatMap((each) => {
@@ -160,8 +213,10 @@ export function devicesFromWire(raw: unknown): DevicesSnapshot {
     }),
     signedOut: list(body.recent_sign_outs).map(signedOutFromWire).filter((each): each is SignedOutDevice => each !== null),
     bulk: body.bulk_action === 'other_sessions' || body.bulk_action === 'all_remote' ? body.bulk_action : null,
+    ...(typeof body.health_history === 'boolean' || body.health_history === null ? { healthHistory: body.health_history } : {}),
     proxyAccess: proxyAccessFromWire(body.unauthenticated_proxy_access),
     unbind: unbindFromWire(body.unbind),
+    ...(deviceChannelWait ? { deviceChannelWait } : {}),
   };
 }
 

@@ -19,6 +19,9 @@ let mainAtRecognition = false;
 /** `audio_asr.app_hold_start_ms`: the earliest a hold's microphone may start, in ms after
  *  touch-down; undefined leaves the App's own default. */
 let startAfterMs: number | undefined;
+/** `audio_asr.mouse_hold_start_ms`: the earliest a mouse hold's microphone may start in the
+ *  browser or Desktop App, in ms after press-down; undefined falls back to `app_hold_start_ms`. */
+let mouseStartAfterMs: number | undefined;
 /** `audio_asr.app_hold_prepare_at_touch`: whether the App may prepare before the start. */
 let preparesAtTouch = true;
 
@@ -35,12 +38,15 @@ export const noteAppVoice = (status: unknown): void => {
     app_hold?: unknown;
     app_hold_main_at_touch?: unknown;
     app_hold_start_ms?: unknown;
+    mouse_hold_start_ms?: unknown;
     app_hold_prepare_at_touch?: unknown;
   };
   const nextEnabled = 'app_hold' in said ? said.app_hold !== false : enabled;
   const nextMain = 'app_hold_main_at_touch' in said ? said.app_hold_main_at_touch === false : mainAtRecognition;
   const nextStart = 'app_hold_start_ms' in said ? holdStartMs(said.app_hold_start_ms) : startAfterMs;
+  const nextMouseStart = 'mouse_hold_start_ms' in said ? holdStartMs(said.mouse_hold_start_ms) : mouseStartAfterMs;
   const nextPrepare = 'app_hold_prepare_at_touch' in said ? said.app_hold_prepare_at_touch !== false : preparesAtTouch;
+  mouseStartAfterMs = nextMouseStart;
   if (
     nextEnabled === enabled && nextMain === mainAtRecognition
     && nextStart === startAfterMs && nextPrepare === preparesAtTouch
@@ -54,6 +60,9 @@ export const noteAppVoice = (status: unknown): void => {
 
 /** The earliest a hold's microphone may start in the App, as the instance set it. */
 export const appHoldStartMs = (): number | undefined => startAfterMs;
+
+/** The earliest a mouse hold's microphone may start on a page, as the instance set it. */
+export const mouseHoldStartMs = (): number | undefined => mouseStartAfterMs;
 
 /** Whether the App may prepare its microphone at touch-down, before the start. */
 export const appHoldPreparesAtTouch = (): boolean => preparesAtTouch;

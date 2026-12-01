@@ -659,3 +659,45 @@ def test_prepare_all_platform_channel_routing(tmp_path: Path, monkeypatch: pytes
     settings = json.loads((tmp_path / "home" / ".avibe" / "state" / "settings.json").read_text(encoding="utf-8"))
     assert settings["scopes"]["channel"]["wechat"]["wx_test_room"]["routing"]["agent_name"] == "codex"
     assert settings["scopes"]["channel"]["slack"]["C123SLACK"]["routing"]["agent_name"] == "opencode"
+
+
+@pytest.mark.parametrize("reset_mode", ["config", "all"])
+def test_prepare_reset_refuses_when_avibe_home_not_confirmed_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reset_mode: str
+):
+    module = _load_module()
+    _set_required_env(monkeypatch)
+    module.prepare(tmp_path, reset_mode="none")
+
+    vibe_dir = tmp_path / "home" / ".avibe"
+    marker_config = vibe_dir / "config" / "marker.txt"
+    marker_config.write_text("keep-me", encoding="utf-8")
+    # Unreadable UI pidfile forces runtime.offline_maintenance() to fail closed.
+    (vibe_dir / "runtime" / "vibe-ui.pid").write_text("not-a-pid", encoding="utf-8")
+
+    with pytest.raises(SystemExit, match=r"Stop the Avibe service and Web UI"):
+        module.prepare(tmp_path, reset_mode=reset_mode)
+
+    assert marker_config.read_text(encoding="utf-8") == "keep-me"
+
+
+def test_ensure_vibe_dir_refuses_when_offline_maintenance_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from vibe import runtime
+
+    module = _load_module()
+    vibe_dir = tmp_path / "home" / ".avibe"
+    (vibe_dir / "state").mkdir(parents=True)
+    sentinel = vibe_dir / "state" / "vibe.sqlite"
+    sentinel.write_bytes(b"live-state")
+
+    def fake_offline_maintenance():
+        raise runtime.OfflineMaintenanceUnavailable("the service is running or starting")
+
+    monkeypatch.setattr(runtime, "offline_maintenance", fake_offline_maintenance)
+
+    with pytest.raises(SystemExit, match=r"Stop the Avibe service and Web UI"):
+        module._ensure_vibe_dir(vibe_dir, reset_mode="config")
+
+    assert sentinel.read_bytes() == b"live-state"

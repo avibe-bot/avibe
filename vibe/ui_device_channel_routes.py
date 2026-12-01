@@ -1,0 +1,209 @@
+"""Additive native device routes; no legacy or Agent producer is switched here."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from sqlite3 import DatabaseError as SQLiteError
+
+from fastapi import Request
+from sqlalchemy.exc import SQLAlchemyError
+from starlette.responses import JSONResponse, Response
+
+from core.mobile_health_contract import MobileError, object_fields
+from storage import device_channel_registry as registry
+from storage.compatibility import CompatibilityEpochError
+from storage.db import get_cached_sqlite_engine
+from storage.migrations import (
+    DatabaseDiskFullError,
+    IncompatibleDatabaseRevisionError,
+    UnsafeDefaultStateMigrationError,
+)
+
+PREFIX = "/api/device/v1"
+LINK_PATH = PREFIX + "/link"
+SIGNED_LINK_PATH = '/api/devices/self/link'
+SIGNED_APPROVAL_PATH = '/api/devices/self/health-approval'
+CONSENT_PATH = PREFIX + '/requests/consent'
+DAYS_PATH = PREFIX + '/health/days'
+REDEEM_PATH = PREFIX + '/redeem'
+MANIFEST_PATH = PREFIX + '/manifest'
+CLAIM_PATH = PREFIX + '/requests/claim'
+PROGRESS_PATH = PREFIX + '/requests/progress'
+RESULT_PATH = PREFIX + '/requests/result'
+CHANNEL_NATIVE_ROUTES = frozenset({('DELETE', LINK_PATH), ('POST', REDEEM_PATH), ('PUT', MANIFEST_PATH),
+                                   ('POST', CONSENT_PATH), ('PUT', DAYS_PATH),
+                                   ('POST', CLAIM_PATH), ('POST', PROGRESS_PATH), ('POST', RESULT_PATH)})
+NO_STORE = {"Cache-Control": "no-store"}
+
+
+def credential(request: Request) -> str:
+    values = request.headers.getlist("authorization")
+    if len(values) != 1 or not values[0].startswith("Bearer ") or not registry.TOKEN.fullmatch(values[0][7:]):
+        # Not a typed authoritative registry lookup.
+        raise MobileError("device_unauthorized", 401)
+    return values[0][7:]
+
+
+def _object(pairs):
+    result = {}
+    for k, v in pairs:
+        if k in result:
+            raise ValueError
+        result[k] = v
+    return result
+
+
+def _reject_constant(_):
+    raise ValueError
+
+
+async def body(request, *, optional=False, limit=16384):
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > limit:
+            raise MobileError("invalid_payload", 413)
+        raw.extend(chunk)
+    if optional and not raw:
+        return {}
+    if request.headers.get("content-type", "").partition(";")[0].lower() != "application/json":
+        raise MobileError("invalid_payload")
+    try:
+        parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_object, parse_constant=_reject_constant)
+        # JSON escapes can introduce lone surrogates despite valid transport bytes.
+        # Check keys and values at ingress, before selecting any request or device.
+        json.dumps(parsed, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    except (ValueError, RecursionError):
+        raise MobileError("invalid_payload") from None
+    if type(parsed) is not dict:
+        raise MobileError("invalid_payload")
+    return parsed
+
+
+def _close(token, code):
+    import time
+
+    from core import device_channel_release
+    if not device_channel_release.SHIPS_V1:
+        raise MobileError('not_found', 404)
+    # Complete the commit before emitting an ACK; an uncertain commit is retryable.
+    with get_cached_sqlite_engine().begin() as main:
+        main.exec_driver_sql("BEGIN IMMEDIATE")
+        ended = registry.close_admission(main, token, int(time.time()), code=code)
+    if ended:
+        from core.handlers.device_health_transaction import changed
+        changed()
+
+
+def guard_workbench_document(scope, send):
+    if scope['type'] != 'http':
+        return send
+    from starlette.datastructures import MutableHeaders
+    document = scope['avibe.workbench_document'] = {}
+
+    async def guarded(message):
+        if message['type'] == 'http.response.start':
+            headers = MutableHeaders(scope=message)
+            mark = headers.getlist('x-avibe-workbench')
+            if mark:
+                del headers['x-avibe-workbench']
+            if (message['status'] == 200 and document.get('stamp') and mark == [document['stamp']]
+                    and len(types := headers.getlist('content-type')) == 1
+                    and types[0].partition(';')[0].strip().lower() == 'text/html'):
+                headers['X-Avibe-Workbench'] = '1'
+        await send(message)
+
+    return guarded
+
+
+async def _attached_claim(request, operation, token, data):
+    from core.handlers.device_schedule import PollAttachment
+    detached = PollAttachment()
+
+    async def disconnect():
+        while (await request.receive())['type'] != 'http.disconnect':
+            pass
+        detached.signal()
+        await asyncio.to_thread(detached.set)
+
+    listener = asyncio.create_task(disconnect())
+    try:
+        return await asyncio.to_thread(operation, token, data, detached=detached)
+    finally:
+        detached.signal()
+        await asyncio.to_thread(detached.set)
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)
+
+
+def register_device_channel_routes(app):
+    async def dispatch(request: Request):
+        async def handler():
+            try:
+                from core.handlers import devices
+                path = request.scope['path']
+                if request.scope.get('raw_path') != path.encode('ascii') or request.scope.get('query_string'):
+                    raise MobileError('device_unauthorized', 401)
+                if path in {SIGNED_LINK_PATH, SIGNED_APPROVAL_PATH}:
+                    # Not in CHANNEL_NATIVE_ROUTES: signed session, origin and CSRF
+                    # checks ran in the shared dispatcher. Loopback is not a SID.
+                    from vibe.ui_server import _device_viewer, _request_authorization_context
+                    viewer = _device_viewer()
+                    if not viewer or not viewer[1] or not viewer[3]:
+                        raise MobileError('instance_not_eligible', 403)
+                    data = await body(request, limit=4096)
+                    context = _request_authorization_context()
+                    if path == SIGNED_APPROVAL_PATH:
+                        result = await asyncio.to_thread(devices.issue_health_approval, context, viewer, data)
+                    else:
+                        result = await asyncio.to_thread(devices.issue_link, viewer, context.instance_id, data)
+                elif path == REDEEM_PATH:
+                    prior = credential(request) if 'authorization' in request.headers else None
+                    data = await body(request, limit=4096)
+                    result = await asyncio.to_thread(devices.redeem_link, data, prior)
+                elif path in {MANIFEST_PATH, CONSENT_PATH, DAYS_PATH}:
+                    token = credential(request)
+                    data = await body(request, limit=256 * 1024 if path == DAYS_PATH else 16384)
+                    operation = {MANIFEST_PATH: devices.report_manifest, CONSENT_PATH: devices.consume_health_consent,
+                                 DAYS_PATH: devices.upload_health_days}[path]
+                    result = await asyncio.to_thread(operation, token, data)
+                elif path in {CLAIM_PATH, PROGRESS_PATH, RESULT_PATH}:
+                    from core.handlers import device_schedule
+                    token = credential(request)
+                    data = await body(request)
+                    operation = {CLAIM_PATH: device_schedule.claim_once, PROGRESS_PATH: device_schedule.progress,
+                                 RESULT_PATH: device_schedule.result}[path]
+                    if path == CLAIM_PATH:
+                        result = await _attached_claim(request, operation, token, data)
+                    else:
+                        result = await asyncio.to_thread(operation, token, data)
+                elif path == LINK_PATH:
+                    token = credential(request)
+                    data = await body(request, optional=True, limit=4096)
+                    object_fields(data, set(), {'code'})
+                    if 'code' in data and (not isinstance(data['code'], str) or not registry.TOKEN.fullmatch(data['code'])):
+                        raise MobileError('invalid_payload')
+                    await asyncio.to_thread(_close, token, data.get('code'))
+                    return Response(status_code=204, headers=NO_STORE)
+                return JSONResponse(result, headers=NO_STORE)
+            except MobileError as err:
+                return JSONResponse({"ok": False, "code": err.code}, status_code=err.status, headers=NO_STORE)
+            except (
+                SQLAlchemyError,
+                SQLiteError,
+                OSError,
+                CompatibilityEpochError,
+                IncompatibleDatabaseRevisionError,
+                DatabaseDiskFullError,
+                UnsafeDefaultStateMigrationError,
+            ):
+                return JSONResponse(
+                    {"ok": False, "code": "registry_unavailable"},
+                    status_code=503,
+                    headers={**NO_STORE, "Retry-After": "30"},
+                )
+
+        return await app.dispatch_native_request(request, handler, parse_json=False)
+
+    for method, path in sorted(CHANNEL_NATIVE_ROUTES | {('POST', SIGNED_LINK_PATH), ('POST', SIGNED_APPROVAL_PATH)}):
+        app.add_api_route(path, dispatch, methods=[method], include_in_schema=False)

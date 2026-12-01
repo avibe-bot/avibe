@@ -9,6 +9,7 @@ import time
 from sqlalchemy import Integer, String, cast, func, literal, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
+from core import device_channel_release
 from storage.db import get_cached_sqlite_engine
 from storage.models import remote_device_deadlines as deadlines
 from storage.models import remote_account_refs as account_refs
@@ -45,6 +46,9 @@ def retire_binding(binding, *, now):
             return
         conn.execute(insert(state_meta).values(key='remote_access.retired_registry.v1:' + binding,
                                                value_json='true', updated_at=str(now)))
+        if device_channel_release.SHIPS_V1:
+            from storage import device_channel_registry as channel
+            channel.revoke(conn, channel.links.c.binding == binding, now)
         web_push_service.record_binding_retirement(conn, binding, now)
         # A rotated phone token may revive a token_gone row, but never across
         # retirement, even if the phone enrolls the same endpoint again.
@@ -531,6 +535,24 @@ def list_devices(binding, subject, *, owner, caller, now, paths=None, conn=None)
                 item["current_path"] = path
         item["current"] |= row["session_id"] == caller
     device_push.join_devices(conn, grouped, binding, subject, owner)
+    # A channel bearer outlives the browser cookie and does not require push.
+    # Preserve the owner's Settings revocation path without inventing a session,
+    # address, sign-in time, push subscription or current login role.
+    if device_channel_release.SHIPS_V1 and owner and binding and not binding_retired(conn, binding):
+        from storage import device_channel_registry as channel
+        c = channel.links.c
+        predicate = (c.binding == binding) & c.credential_hash.is_not(None)
+        if caller:
+            predicate &= c.subject == subject
+        for linked in channel.read_links(conn, predicate, now):
+            if linked['link_state'] != 'usable':
+                continue
+            grouped.setdefault(linked['device_id'], dict(
+                id=linked['device_id'], kind='iphone_app', display_name=linked['display_name'] or 'iPhone',
+                account={'subject': linked['subject'], 'email': '', 'login_role': None},
+                app_version=None, system_version=None, signed_in_at=None, last_active_at=None,
+                current_path=None, current=False, push_only=False, capabilities={'push_enabled': False},
+            ))
     return list(grouped.values())
 
 
@@ -539,6 +561,9 @@ def _end_functions(conn,binding,subject,device,now,sids,keep,actor,actor_subject
     pending = device_health_registry.queue_disconnect(conn, binding, subject, device, sids=sids,
                                                       remove_pairing=visible and not keep, codes_only=codes_only)
     if not keep:
+        if device_channel_release.SHIPS_V1:
+            from storage.device_legacy_attach import detach
+            detach(conn, binding, subject, device, now)
         conn.execute(settings.delete().where(settings.c.binding==binding,settings.c.subject==subject,settings.c.device_id==device))
     device_activity.record(conn,kind='signedOut',binding=binding,subject=subject,device=device,now=now,
                            actor=actor,actor_subject=actor_subject)
@@ -554,6 +579,10 @@ def revoke_sid(conn, sid, expiry, now):
             sessions.c.subject==row['subject'],sessions.c.device_id==row['device_id'],sessions.c.session_id!=sid,
             sessions.c.cookie_exp>now,sessions.c.expires_at>now).limit(1))
         if not sibling:
+            if device_channel_release.SHIPS_V1:
+                from storage import device_channel_registry as channel
+                channel.revoke(conn, (channel.links.c.binding == row['binding']) & (channel.links.c.subject == row['subject'])
+                               & (channel.links.c.device_id == row['device_id']), now)
             device_push.stop_targets(conn,row['binding'],row['subject'],False,sid,row['device_id'],None,None,now)
         pending = _end_functions(conn,row['binding'],row['subject'],row['device_id'],now,[sid],bool(sibling),row['device_id'],row['subject'],
                                  visible=row['cookie_exp'] > now and row['expires_at'] > now)
@@ -565,7 +594,7 @@ def revoke_sid(conn, sid, expiry, now):
 
 
 def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_epoch=None, delegate=False, receipt_scope=None,
-             prepare=None, by_owner=False):
+             prepare=None, by_owner=False, retired_channel_devices=None):
     """One atomic selection + revocation; None device means the caller's bulk scope.
 
     ``prepare(conn)`` runs first inside the same transaction, while the rows this
@@ -575,8 +604,15 @@ def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_
         sessions.c.binding == binding,
         sessions.c.expires_at > now,
     )
-    with get_cached_sqlite_engine().begin() as conn:
-        conn.exec_driver_sql("BEGIN IMMEDIATE")
+    channel_writer = device_channel_release.SHIPS_V1
+    if channel_writer:
+        from storage.device_channel_registry import settings_writer
+        transaction = settings_writer()
+    else:
+        transaction = get_cached_sqlite_engine().begin()
+    with transaction as conn:
+        if not channel_writer:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
         if prepare is not None:
             prepare(conn)
         keeper = None
@@ -614,11 +650,23 @@ def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_
             keeper.push_id if keeper else None,
             now,
         )
+        retired = ()
+        if device_channel_release.SHIPS_V1:
+            from storage import device_channel_registry as channel
+            retired = channel.end_signed_scope(conn, binding, subject, owner=owner, caller=caller, device_id=device_id,
+                                               keeper_device=keeper.device_id if keeper else None, now=now)
         from storage.device_account_signout import stage
         results = stage(conn, binding=binding, actor=subject, delegate=delegate, caller=caller,
                         keeper_device=keeper.device_id if keeper else None, target=device_id,
                         selection=stmt.whereclause, push_devices=stopped, now=now, receipt_scope=receipt_scope)
         keys = {(r.device_id, r.subject) for r in rows}
+        if channel_writer:
+            from storage.device_legacy_attach import detach
+            # The push attestation outlives the cookie. Reuse the sign-out's
+            # actual selection; an unattributed subscription has no account.
+            for target, account in stopped.keys() - keys:
+                if account is not None and not (device_id is None and keeper and target == keeper.device_id):
+                    detach(conn, binding, account, target, now)
         from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
         # Match list_devices' live-session predicate, excluding push-only and revoked rows.
         visible_rows = stmt.with_only_columns(sessions.c.device_id, sessions.c.subject, sessions.c.email).where(
@@ -677,5 +725,9 @@ def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_
             conn.execute(ext.delete().where(ext.c.session_id.in_(selected_ids)))
             conn.execute(sessions.delete().where(stmt.whereclause))
         prune(conn, now)
+    from vibe.account_signout_worker import notify_committed
+    notify_committed()
+    if retired_channel_devices is not None:
+        retired_channel_devices.update(row['device_id'] for row in retired)
     deferred = device_health_registry.finish_pending(get_cached_sqlite_engine(), pending)
     return ids, visible_count, results, deferred

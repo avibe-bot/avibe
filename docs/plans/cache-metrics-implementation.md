@@ -11,6 +11,12 @@ Owner: `system-prompt-cache-tiers.md`, Metrics. Base: merged PR #3117. Only Vibe
 - A read-only `cache_requests` TEMP view exposes facts/classification, with a labeled timestamp inference for pre-metrics rows. Full-prefix misses can be classified as provider misses only when their basis is `reported_input`; partial-prefix misses remain `estimated_miss`. A CLI `vibe data cache` report groups by route/period: idle bands, class/cause/TTL writes, lifetime what-if costs, and tier freshness. Reads reuse guarded query access and local price data; no provider/network calls and no mutation of historical rows.
 - New fields are optional at persisted boundaries; old rows load unchanged. Invalid optional diagnostics degrade to unknown without breaking a Turn. Query/report timestamps and price basis remain visible so estimates cannot be mistaken for historical bills.
 
+## Reading cache breaks
+
+`cache_requests.causes` keeps the original flags. When comparable baselines exist, `route_changed.dimensions` lists fingerprint field names, not values. `tools_changed.changes` maps `added`, `removed`, `declaration_changed` and `reordered` to affected tool names. Declaration hashes use the same effective native/function definitions as the aggregate fingerprint. Order compares surviving tools, so insertion alone is not a reorder. Compact writes keep the ordered names and hashes in the existing reusable state, not each transcript row. Missing, duplicate, unsafe or oversized (more than 64 tools) baselines leave the flag without detail; absence is not evidence of no change.
+
+`cache_requests.temperature` compares observed request-start idle time with that request's lifetime: `warm` includes equality; `cold` means strictly later. Missing timing or legacy inference gives `unknown`. This is independent of classification: a cold request can still be an `active_break`. In `vibe data cache`, each route's `temperatures` partitions its totals and classes once per request. Cause buckets within a partition can overlap. `route_dimensions` and `tool_changes` count requests with that observed detail; they are not additive attribution of tokens or cost.
+
 ## Acceptance
 
 ## Successful request uploads

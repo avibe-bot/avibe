@@ -174,6 +174,8 @@ def summarize(rows: Sequence[Mapping[str, Any]], events: Sequence[Mapping[str, A
     for (provider, protocol, model, source), requests in sorted(grouped.items(), key=lambda item: repr(item[0])):
         totals = Cost()
         classes, causes, bands, ttls = {}, {}, {}, defaultdict(int)
+        temperatures, temperature_classes, temperature_causes = {}, defaultdict(dict), defaultdict(dict)
+        dimensions, tool_changes = defaultdict(int), defaultdict(lambda: defaultdict(int))
         actual_reads = total_input = 0
         for row in requests:
             usage, writes = _usage(row), object_value(row.get("writes_by_ttl"))
@@ -185,28 +187,43 @@ def summarize(rows: Sequence[Mapping[str, Any]], events: Sequence[Mapping[str, A
             for ttl, tokens in writes.items():
                 ttls[ttl] += count(tokens)
             cause_names = set()
+            parsed_causes = []
             try:
                 parsed_causes = json.loads(row.get("causes") or "[]")
                 cause_names = {item["kind"] + (":" + item["reason"] if item.get("reason") else "") for item in parsed_causes}
             except (TypeError, ValueError, KeyError):
-                pass
-            for target, keys in ((classes, [row["classification"]]), (bands, [_band(row.get("idle_s"))]), (causes, cause_names)):
+                parsed_causes = []
+            # The view has already projected these optional fields onto the safe vocabulary.
+            # Count each label/name once per request, even if multiple cause records overlap.
+            for label in {label for item in parsed_causes for label in item.get("dimensions", [])}:
+                dimensions[label] += 1
+            for kind, name in {(kind, name) for item in parsed_causes for kind, names in item.get("changes", {}).items() for name in names}:
+                tool_changes[kind][name] += 1
+            temperature = row.get("temperature", "unknown")
+            for target, keys in ((classes, [row["classification"]]), (bands, [_band(row.get("idle_s"))]), (causes, cause_names),
+                                 (temperatures, [temperature]), (temperature_classes[temperature], [row["classification"]]),
+                                 (temperature_causes[temperature], cause_names)):
                 for key in keys:
                     bucket = target.setdefault(key, {"requests": 0, "cache_write_tokens": 0, "uncached_input_tokens": 0,
+                                                     "input_tokens": 0, "cache_read_tokens": 0,
                                                      "missed_prefix_tokens": 0, "reusable_tokens": 0, "cost": Cost()})
                     bucket["requests"] += 1
-                    for output, column in (("cache_write_tokens", "cache_write_tokens"), ("uncached_input_tokens", "fresh_input_tokens"),
+                    for output, column in (("input_tokens", "input_tokens"), ("cache_read_tokens", "cache_read_tokens"),
+                                           ("cache_write_tokens", "cache_write_tokens"), ("uncached_input_tokens", "fresh_input_tokens"),
                                            ("missed_prefix_tokens", "missed_prefix_tokens"), ("reusable_tokens", "reusable_tokens")):
                         bucket[output] += count(row.get(column))
                     bucket["cost"].add(cost)
-        for buckets in (classes, causes, bands):
+        for buckets in (classes, causes, bands, temperatures, *temperature_classes.values(), *temperature_causes.values()):
             for bucket in buckets.values():
                 cost = bucket.pop("cost")
                 bucket.update(cost.fields())
+        for key, bucket in temperatures.items():
+            bucket.update(classes=temperature_classes[key], causes=temperature_causes[key])
         routes.append({"provider": provider, "protocol": protocol, "model": model, "source_id": source,
                        "requests": len(requests), "timestamp_inferred_requests": sum(row.get("data_basis") != "observed" for row in requests),
                        "cache_read_tokens": actual_reads, "input_tokens": total_input,
                        "hit_rate_tokens": actual_reads / total_input if total_input else None,
+                       "temperatures": temperatures, "route_dimensions": dict(dimensions), "tool_changes": dict(tool_changes),
                        "classes": classes, "causes": causes, "idle_bands": bands, "writes_by_ttl": dict(ttls),
                        "valuation": {**totals.fields(), "price_key": prices.price_key(model) if isinstance(model, str) else None},
                        "what_if": [lifetime_cost(requests, label=label, lifetime=ttl, prices=prices)

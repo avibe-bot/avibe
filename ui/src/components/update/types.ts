@@ -58,8 +58,8 @@ export type UpdateSnapshot = {
   /** What this host's updater accepts from here; absent from a desktop app too old to accept any. */
   host_actions?: UpdateHostAction[];
   control_request?: UpdateControlRequest | null;
-  /** A standalone Runtime: an install running now, whoever started it (the Web, `vibe upgrade`, the automatic
-   *  update), and the restart that follows it. Absent from Runtimes that predate the report. */
+  /** An install running now (standalone Runtime from Web/CLI/auto-update, or a desktop-managed host's
+   *  own local/auto install), and the restart that follows it. Absent from older Runtimes or shells. */
   install?: UpdateInstallInProgress | null;
   remote_install_allowed?: boolean;
   remote_request?: DesktopRemoteUpdateRequest | null;

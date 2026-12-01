@@ -1259,3 +1259,199 @@ async def test_session_lock_preserves_exclusion_across_teardown_and_queued_reope
         release_reopen.set()
         await asyncio.wait_for(asyncio.gather(reopen_task, late_task), timeout=5.0)
         assert len(h.launches()) == 3  # S1(key_a) + S2(key_a) + S1(key_b); no duplicate activation
+
+
+def _gate_im_emit(harness: Any, match_text: str = "Checking.") -> tuple[asyncio.Event, asyncio.Event]:
+    entered, release = asyncio.Event(), asyncio.Event()
+    original_emit = harness.controller.emit_agent_message
+
+    async def _delayed_emit(context, kind, text, **kwargs):
+        if kind == "assistant" and text == match_text:
+            entered.set()
+            await release.wait()
+        return await original_emit(context, kind, text, **kwargs)
+
+    harness.controller.emit_agent_message = _delayed_emit
+    return entered, release
+
+
+@pytest.mark.asyncio
+async def test_steer_rejected_after_predecessor_wire_response_read_while_im_delivering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item #3: no steer write or ACCEPTED receipt once predecessor's wire response is read."""
+    response_read = asyncio.Event()
+    orig_dispatch = agy_agent_module.AcpClient._dispatch
+
+    def _observe_dispatch(client_self: Any, msg: dict[str, Any]) -> None:
+        orig_dispatch(client_self, msg)
+        if "id" in msg and isinstance(msg.get("result"), dict) and msg["result"].get("stopReason") == "end_turn":
+            response_read.set()
+
+    monkeypatch.setattr(agy_agent_module.AcpClient, "_dispatch", _observe_dispatch)
+
+    async with make_agent_harness(tmp_path, record_rpc=True, name="item3") as h:
+        entered, release = _gate_im_emit(h)
+        req = make_request(message="thought_then_answer", workdir=h.workdir, platform_specific={"turn_token": "t1"})
+        target = ActiveSteerTarget(req.composite_session_id, "t1", req.context, req, h.agent)
+        task = h.start_turn(req)
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            await asyncio.wait_for(response_read.wait(), timeout=5.0)
+            assert h.agent.steering_native_turn_id(target) is None
+            receipt = await h.agent.steer_active_turn(
+                SteerRequest("ses_1", "t1", "antigravity:sess-1:any", "say:second", attempt_id="B"),
+                target,
+            )
+            assert receipt.outcome == SteerOutcome.NOT_ACTIVE
+        finally:
+            release.set()
+        await task
+        assert len(h.rpcs("session/prompt")) == 1
+        assert [r[1] for r in h.controller.events("result")] == ["Original answer."]
+
+
+@pytest.mark.asyncio
+async def test_transport_eof_delivers_partial_output_in_order_and_omits_raw_stderr(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Items #4 and #12: EOF delivers partial output in order before one failure, omitting raw child stderr."""
+    async with make_agent_harness(tmp_path, name="item4") as h:
+        entered, release = _gate_im_emit(h)
+        req = make_request(message="thought_then_crash", workdir=h.workdir)
+        with caplog.at_level("WARNING"):
+            task = h.start_turn(req)
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            session = h.agent._sessions[h.agent.runtime_turn_key(req)]
+            assert session.client._process is not None
+            await asyncio.wait_for(session.client._process.wait(), timeout=5.0)
+            release.set()
+            await task
+
+        emitted = [(kind, text, bool(kw.get("is_error"))) for kind, text, kw in h.controller.emitted]
+        texts = [text for _, text, _ in emitted]
+        assert "Checking." in texts
+        assert "Partial answer before EOF." in texts
+        error_rows = [row for row in emitted if row[2]]
+        assert len(error_rows) == 1
+        assert texts.index("Checking.") < texts.index("Partial answer before EOF.") < texts.index(error_rows[0][1])
+        all_user_text = "\n".join(texts) + "\n" + "\n".join(
+            str(item) for item in getattr(h.controller.im_client, "sent", [])
+        )
+        assert "ACP server exited with code 2" in caplog.text
+        assert "INERT_STDERR_MARKER_7391" not in all_user_text
+        assert "INERT_STDERR_MARKER_7391" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_completed_read_tool_renders_readable_location_and_bounded_content_once(tmp_path: Path) -> None:
+    """Item #10: completed read tool shows readable location and globally bounded ACP content once."""
+    async with make_agent_harness(tmp_path, name="item10") as h:
+        await h.agent.handle_message(make_request(message="tool_read_content", workdir=h.workdir))
+        rows = h.controller.events("toolcall")
+        assert len(rows) == 1
+        body = rows[0][1]
+        assert "notes.txt:3" in body
+        assert body.count("notes.txt:3") == 1
+        assert "line 1 from notes" in body
+        assert "line 4 from notes" in body
+        assert "line 5 from notes" not in body
+
+
+@pytest.mark.asyncio
+async def test_rejected_followup_prompt_reclaims_original_running_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item #13: follow-up rejected before handoff cancels/terminates original prompt before settlement."""
+    monkeypatch.setattr(agy_agent_module, "_STOP_CANCEL_GRACE_SECONDS", 0.2)
+    started = asyncio.Event()
+
+    async with make_agent_harness(tmp_path, record_rpc=True, name="item13") as h:
+        h.controller.note_session_tokens = lambda *_a, **_kw: started.set()
+        req = make_request(message="gate_ignore_cancel", workdir=h.workdir, platform_specific={"turn_token": "T"})
+        target = ActiveSteerTarget(req.composite_session_id, "T", req.context, req, h.agent)
+        task = h.start_turn(req)
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+        session = h.agent._sessions[h.agent.runtime_turn_key(req)]
+        proc = session.client._process
+        assert proc is not None
+        native = h.agent.steering_native_turn_id(target)
+        assert native is not None
+        receipt = await h.agent.steer_active_turn(
+            SteerRequest("ses_1", "T", native, "reject_followup", attempt_id="B"),
+            target,
+        )
+        await task
+
+        assert receipt.outcome != SteerOutcome.ACCEPTED
+        results = [(text, bool(kw.get("is_error"))) for kind, text, kw in h.controller.emitted if kind == "result"]
+        assert len(results) == 1 and results[0][1] is True
+        assert len(h.rpcs("session/cancel")) == 1
+        # Peer ignored session/cancel, so Avibe terminated the subprocess before settlement.
+        assert proc.returncode is not None
+
+
+@pytest.mark.asyncio
+async def test_permission_request_honors_shared_tool_policy_denial_without_title_inference(tmp_path: Path) -> None:
+    """Item #14: identifiable denied tool is rejected (never approved or reject_always); title is never inferred."""
+    async with make_agent_harness(tmp_path, name="item14") as h:
+        session = SimpleNamespace(
+            native_session_id="sess-1",
+            retired=False,
+            active_turn=SimpleNamespace(settled=False, cancelled=False),
+        )
+        options_with_reject = [
+            {"optionId": "allow-1", "kind": "allow_once"},
+            {"optionId": "reject-1", "kind": "reject_once"},
+            {"optionId": "reject-all", "kind": "reject_always"},
+        ]
+        # Identifiable denied tool -> reject_once (not allow_once, not reject_always).
+        denied = await h.agent._handle_server_request(
+            session,  # type: ignore[arg-type]
+            "session/request_permission",
+            {
+                "sessionId": "sess-1",
+                "toolCall": {"toolCallId": "tc-1", "name": "CronCreate", "rawInput": {}},
+                "options": options_with_reject,
+            },
+        )
+        assert denied == {"outcome": {"outcome": "selected", "optionId": "reject-1"}}
+
+        # Without reject_once, falls back to cancelled rather than persistent reject_always.
+        denied_no_once = await h.agent._handle_server_request(
+            session,  # type: ignore[arg-type]
+            "session/request_permission",
+            {
+                "sessionId": "sess-1",
+                "toolCall": {"toolCallId": "tc-2", "name": "CronCreate", "rawInput": {}},
+                "options": [
+                    {"optionId": "allow-1", "kind": "allow_once"},
+                    {"optionId": "reject-all", "kind": "reject_always"},
+                ],
+            },
+        )
+        assert denied_no_once == {"outcome": {"outcome": "cancelled"}}
+
+        # Allowed tool -> allow_once preserved.
+        allowed = await h.agent._handle_server_request(
+            session,  # type: ignore[arg-type]
+            "session/request_permission",
+            {
+                "sessionId": "sess-1",
+                "toolCall": {"toolCallId": "tc-3", "name": "ReadFile", "rawInput": {"path": "notes.txt"}},
+                "options": options_with_reject,
+            },
+        )
+        assert allowed == {"outcome": {"outcome": "selected", "optionId": "allow-1"}}
+
+        # Display title alone is NOT treated as tool identity.
+        title_only = await h.agent._handle_server_request(
+            session,  # type: ignore[arg-type]
+            "session/request_permission",
+            {
+                "sessionId": "sess-1",
+                "toolCall": {"toolCallId": "tc-4", "title": "CronCreate"},
+                "options": options_with_reject,
+            },
+        )
+        assert title_only == {"outcome": {"outcome": "selected", "optionId": "allow-1"}}

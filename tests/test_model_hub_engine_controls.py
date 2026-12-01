@@ -45,9 +45,14 @@ def test_policy_endpoint_changes_only_engine_setting_and_survives_legacy_read(tm
         notify_admins: bool = True
         prereleases: bool = False
 
+    # The older reader runs in a different process and cannot publish an old
+    # parsed shape into the upgraded reader's process-local cache.
+    class ReleasedReader(V2Config):
+        pass
+
     with monkeypatch.context() as old:
         old.setattr("config.v2_config.UpdateConfig", ReleasedUpdateConfig)
-        assert not hasattr(V2Config.load().update, "model_hub_engine_auto_update")
+        assert not hasattr(ReleasedReader.load().update, "model_hub_engine_auto_update")
     assert not auto_update_enabled()
     del after["update"]["model_hub_engine_auto_update"]  # existing pre-feature config, nothing to migrate
     assert V2Config.from_payload(after).update.model_hub_engine_auto_update is True

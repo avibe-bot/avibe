@@ -320,6 +320,11 @@ problem and retry the same copy rather than losing newer writes. With no older
 eligible copy, corruption/missing-source errors ask for manual recovery while
 retaining the live database and backup evidence.
 Stop all writers before restoring; choosing an older point discards newer writes.
+The restore helper accepts only `state/vibe.sqlite` under the selected Avibe home.
+To restore a different home, select it with `AVIBE_HOME` in the recovery process.
+Restore refuses if that home's service or Web UI is running or cannot be ruled
+out, and excludes both from starting until the swap is durable. This does not
+close other SQLite clients: close those separately before restoring.
 As before, a restore attempt revokes prior expiry authority even when it fails;
 a successful physical check cannot revive an old readiness/expiry clock.
 

@@ -29,6 +29,7 @@
         "models.source.needs_action.plan_excludes_product",
         "models.source.needs_action.spend_limit_reached",
         "models.source.error.unclassified",
+        "models.probe.request_refused",
         "models.probe.native_cli_unavailable"
       ]
     }

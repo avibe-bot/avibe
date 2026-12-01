@@ -114,6 +114,15 @@ export const BackendTestPanel: React.FC<BackendTestPanelProps> = ({ backend }) =
         model: selectedModel || undefined,
       });
       setLastResult(result);
+      if (Array.isArray(result.models)) {
+        const discovered = result.models.filter((m): m is string => typeof m === 'string' && m.length > 0);
+        if (discovered.length > 0) {
+          setCatalog({ backend, models: discovered });
+          if (!discovered.includes(selectedModel)) {
+            setSelection({ backend, model: backend === 'antigravity' ? discovered[0] : '' });
+          }
+        }
+      }
       if (result.ok) {
         showToast(
           t('settings.backends.testConnectionSuccessToast', { ms: result.duration_ms ?? '?' }),

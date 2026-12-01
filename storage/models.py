@@ -468,6 +468,7 @@ agent_runs = Table(
     Column("completed_at", String, nullable=True),
     Column("updated_at", String, nullable=False),
     Column("metadata_json", Text, nullable=False),
+    Index("ix_agent_runs_created_id", "created_at", "id"),
     Index("ix_agent_runs_definition_created", "definition_id", "created_at"),
     Index("ix_agent_runs_definition_status", "definition_id", "status"),
     Index("ix_agent_runs_status_created", "status", "created_at"),
@@ -1438,6 +1439,45 @@ device_schedule_links = Table(
     Column("registry_binding", String), Column("registry_subject", String), Column("registry_device", String),
     Column("registry_activity_id", Integer, unique=True), Column("schedule_probe_binding", String),
     Index("ix_dsl_scope", "registry_binding", "registry_subject", "registry_device"),
+)
+
+device_channel_observations = Table(
+    "device_channel_observations", metadata,
+    Column("binding", String, primary_key=True), Column("instance_id", String, primary_key=True),
+    Column("issued", Integer, nullable=False), Column("applied", Integer, nullable=False),
+    Column("subject", String), Column("pairing_epoch", String),
+)
+
+device_channel_links = Table(
+    "device_channel_links", metadata,
+    Column("binding", String, primary_key=True), Column("subject", String, primary_key=True),
+    Column("device_id", String, primary_key=True), Column("instance_id", String, nullable=False),
+    Column("pairing_epoch", String, nullable=False), Column("epoch", String, nullable=False, unique=True), Column("credential_hash", String, unique=True),
+    Column("last_seen", Integer, nullable=False), Column("revoked_at", Integer), Column("manifest", Text),
+    Column("display_name", String), Column("health_device_id", String, unique=True),
+    Column("grant_revision", Integer, nullable=False), Column("grant_id", String, unique=True),
+    Column("poll_id", String), Column("poll_until", Integer),
+    Index("ix_dcl_idle", "revoked_at", "last_seen"),
+    Index("ix_dcl_proof_witness", "binding", "instance_id", "pairing_epoch", "revoked_at", "last_seen"),
+)
+
+device_channel_digests = Table(
+    "device_channel_digests", metadata,
+    Column("digest", String, primary_key=True), Column("adoption_id", String, unique=True),
+    Column("admission_hash", String, unique=True), Column("state", String, nullable=False),
+)
+
+device_channel_codes = Table(
+    "device_channel_codes", metadata,
+    Column("issuer_sid", String, primary_key=True), Column("kind", String, primary_key=True),
+    Column("digest", String, unique=True), Column("challenge", String),
+    Column("binding", String, nullable=False), Column("subject", String, nullable=False),
+    Column("device_id", String, nullable=False), Column("instance_id", String, nullable=False),
+    Column("pairing_epoch", String, nullable=False), Column("epoch", String), Column("prior_digest", String), Column("request_id", String),
+    Column("grant_revision", Integer), Column("scope_digest", String),
+    Column("expires_at", Integer, nullable=False), Column("window_start", Integer, nullable=False),
+    Column("issued", Integer, nullable=False),
+    Index("ix_dcc_device", "binding", "subject", "device_id"), Index("ix_dcc_expiry", "expires_at"),
 )
 
 device_health_links = Table(

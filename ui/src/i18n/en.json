@@ -1137,7 +1137,7 @@
       "antigravityOauthBusinessSignedIn": "Antigravity is signed in with Gemini Enterprise.",
       "antigravitySignInEnterprise": "Sign in with Gemini Enterprise",
       "antigravityEnterpriseTerminalTitle": "Terminal sign-in",
-      "antigravityEnterpriseTerminalHint": "If browser or paste-code sign-in is unavailable in this environment, run this command in a terminal to sign in with Gemini Enterprise, then refresh status here.",
+      "antigravityEnterpriseTerminalHint": "Browser or paste-code sign-in is unavailable for Gemini Enterprise here. You can run this command in a terminal, but Avibe cannot verify the terminal account type and has not changed your saved connection method.",
       "antigravityOauthSignedIn": "Antigravity is signed in.",
       "antigravitySignInButton": "Sign in to Antigravity",
       "antigravityCallbackCodeLabel": "Authorization code",
@@ -2732,7 +2732,7 @@
         "empty": "No configuration found to migrate.",
         "sharedFiles": "These backends share authentication saved in files and must migrate together: {{backends}}. Changing one selection updates the others.",
         "scanFailed": "Couldn't scan native configs, please retry",
-        "applyFailed": "Migration failed, please retry",
+        "applyFailed": "Migration failed. Please retry. If a sign-in no longer works, sign in again from the provider in Model Hub.",
         "blocked": {
           "config": "The config file is malformed.",
           "environment": "Keys in environment variables can't be migrated. Add them manually.",
@@ -2756,7 +2756,7 @@
           "recoveryPending": "Migration is unfinished. Retry to continue.",
           "itemConflict": "The selected configuration could not be migrated safely. Reopen the migration dialog to scan the latest configuration. If it still fails, check the file format and access permissions.",
           "configurationBlocked": "Adjust the native configuration, then scan again.",
-          "credentialsInvalid": "Authentication has expired. Sign in again in Model Hub.",
+          "credentialsInvalid": "This sign-in is no longer valid. Sign in again from the provider in Model Hub.",
           "reauthorizationRequired": "This backend was already migrated, and the changed native login cannot be verified as a new authorization. The original files are unchanged. Sign in again for the existing provider in Model Hub instead of importing this login."
         },
         "applied_one": "Migration complete",
@@ -2792,7 +2792,18 @@
         "success": "{{model}} responded successfully · {{ms}} ms",
         "failure": "{{model}} did not pass this test: {{reason}}",
         "unknown": "The model request failed.",
-        "requestFailed": "The test result could not be confirmed. Your provider is still saved."
+        "requestFailed": "The test result could not be confirmed. Your provider is still saved.",
+        "providerResponse": "Provider response",
+        "expand": "Expand",
+        "collapse": "Collapse",
+        "truncated": "Truncated",
+        "unreached": {
+          "network": "Could not reach the provider",
+          "timeout": "Request timed out before a provider response arrived",
+          "credential": "No usable credential; request was not sent to the provider",
+          "engine": "Model Hub unavailable",
+          "generic": "No response received from the provider"
+        }
       },
       "sourceDetail": {
         "advanced": "Advanced settings",
@@ -3346,13 +3357,70 @@
         "title": "Information cocoon",
         "summary": "Run your scripts on Vibey's web search, web fetch, file reads and command results.",
         "use": "Use information cocoon",
-        "usageNote": "When enabled, Vibey replaces the model's built-in search with Avibe's search tools. web_search, web_fetch, read and bash pass through the scripts you provide. These scripts may call a model and slow down the Agent's overall work. Enable it only for specific needs; leave it off for everyday use.",
+        "usageNote": "When on, the Vibey sessions it applies to use Avibe's search tools, and web_search, web_fetch, read and bash pass through your scripts first. Scripts may call a model and slow those sessions down, so turn it on only where you need it.",
         "guide": "How to write scripts",
         "scripts": "Scripts",
         "scriptsHint": "Put them in this folder; any that are missing are skipped.",
         "copyFolder": "Copy the folder path",
         "lastFailed": "Last run failed",
-        "failure": "{{time}} · that call was blocked"
+        "failure": "{{time}} · that call was blocked",
+        "badgeAll": "On · All sessions",
+        "badgeEmpty": "On · No sessions",
+        "badgeZeroActive": "On · 0 active",
+        "badgeSelected_one": "On · {{count}} session",
+        "badgeSelected_other": "On · {{count}} sessions",
+        "saveFailed": "Couldn't save information cocoon settings. Try again.",
+        "rememberedSelected_one": "{{count}} selected session is remembered for when you turn this back on. No sessions are affected while off.",
+        "rememberedSelected_other": "{{count}} selected sessions are remembered for when you turn this back on. No sessions are affected while off.",
+        "rememberedSelectedWithActive_one": "{{count}} selected session ({{active}} active) is remembered for when you turn this back on. No sessions are affected while off.",
+        "rememberedSelectedWithActive_other": "{{count}} selected sessions ({{active}} active) are remembered for when you turn this back on. No sessions are affected while off.",
+        "scope": {
+          "title": "Scope",
+          "description": "Choose which Vibey sessions run the scripts below. Changes apply on each session’s next turn.",
+          "ariaLabel": "Information cocoon scope",
+          "selected": "Selected sessions",
+          "all": "All sessions",
+          "selectedCount_one": "{{count}} session selected",
+          "selectedCount_other": "{{count}} sessions selected",
+          "selectedWithActiveCount": "{{total}} selected ({{active}} active)",
+          "chooseSessions": "Choose sessions",
+          "emptyTitle": "No sessions selected yet, so nothing changes",
+          "selectedFootnote": "Only these Vibey sessions use the information cocoon starting on their next turn. Other sessions stay normal; new or forked sessions are not added automatically.",
+          "allWarning": "All Vibey sessions (including new ones) will run the scripts below starting on their next turn, which may slow everyday chats. Switch to “Selected sessions” to limit the scope.",
+          "removeSession": "Remove {{title}}",
+          "botSessionContext": "Bot session",
+          "badgeBot": "Bot",
+          "badgeBackground": "Background",
+          "badgeArchived": "Archived",
+          "badgeUnavailable": "Unavailable",
+          "badgeBackendInactive": "{{backend}} · inactive",
+          "badgeVibeyOnly": "{{backend}} · Vibey only",
+          "metaPair": "{{origin}} · {{time}}"
+        },
+        "picker": {
+          "title": "Choose sessions for information cocoon",
+          "description": "Search by session title or session ID and check target sessions. Vibey sessions only; changes take effect on the next turn.",
+          "searchPlaceholder": "Search session title or paste session ID…",
+          "searchLabel": "Search sessions",
+          "clearSearch": "Clear search",
+          "selectedGroup": "Selected ({{count}})",
+          "clearAll": "Clear all",
+          "recentGroup": "Recent Vibey sessions",
+          "matchingGroup": "Matching Vibey sessions ({{count}})",
+          "unsupportedGroup": "Can't be selected ({{count}})",
+          "includeBackground": "Include background sessions",
+          "emptyRecent": "No Vibey sessions available to select.",
+          "noResultsTitle": "No sessions match “{{query}}”",
+          "noResultsHint": "Try another keyword, paste a session ID, or turn on “Include background sessions” below. Already selected sessions stay checked.",
+          "loadFailed": "Could not load sessions. Try again.",
+          "saveFailed": "Couldn't save. Try again.",
+          "selectionStale": "One of the checked sessions can no longer be selected. Search again and try saving.",
+          "retry": "Retry",
+          "loadMore": "Load more",
+          "countZero": "0 selected",
+          "countSelected": "{{count}} selected",
+          "countSelectedWithActive": "{{total}} selected ({{active}} active)"
+        }
       }
     }
   },
@@ -3451,6 +3519,7 @@
     },
     "probe": {
       "native_cli_unavailable": "Can't use the CLI's sign-in",
+      "request_refused": "Request refused",
       "no_candidate": {
         "waiting": "Every provider is cooling down",
         "interrupted": "No provider can serve this model right now"
@@ -4508,7 +4577,7 @@
     "appSecret": "App Secret",
     "appSecretPlaceholder": "Enter your App Secret",
     "appSecretHint": "Click to reveal and copy from the Open Platform",
-    "proxyUrlLarkLimitation": "Heads-up: lark-oapi has no proxy hook today, so the SDK message path bypasses this proxy. Auth and direct REST calls honor it.",
+    "proxyUrlLarkLimitation": "Heads-up: only the credential check uses this proxy. Feishu messages and events connect directly.",
     "validateCredentials": "Validate Credentials",
     "credentialsValidated": "Credentials validated",
     "authFailed": "Validation failed",
@@ -5905,6 +5974,8 @@
       "pinToDock": "Pin to Dock",
       "pinToDockCaption": "Opens as an app from the Dock",
       "pinnedConfirm": "Pinned — “{{title}}” is in your Dock",
+      "addToHomeBodyInApp": "On the page that opens, tap Share, then choose “Add to Home Screen”.",
+      "homeScreenOpenFailed": "Could not open the page. Try opening it in your browser or copying the link.",
       "addToHomeTitle": "Add to Home Screen",
       "addToHomeBodySafari": "Open this Show Page, then use Share → “Add to Home Screen”.",
       "addToDockTitle": "Add to Dock",
@@ -5915,6 +5986,14 @@
       "systemEntryUnavailableTitle": "Can’t add to Home Screen or Dock",
       "systemEntryUnavailableBody": "There is no share link here to open in Safari. Ask the instance owner to connect Avibe Cloud in Remote Access.",
       "openInBrowser": "Open in browser",
+      "macAppBody": "Open this Show from Finder or the macOS Dock.",
+      "macAppInstall": "Install as App",
+      "macAppInstalling": "Installing…",
+      "macAppInstalled": "Installed",
+      "macAppReveal": "Show in Finder",
+      "macAppInstallFailed": "The app entry could not be installed. Reopen this Show in Avibe and try again.",
+      "macAppOpenFailedTitle": "This Show could not be opened",
+      "macAppOpenFailedBody": "Check that its instance is available and you still have access. Open the Show in Avibe to sign in or install its app entry again.",
       "openInBrowserBody": "Open this Show Page in your default browser. If it is not Safari, copy the link into Safari."
     },
     "titlePlaceholder": "Session title",
@@ -6434,6 +6513,7 @@
         "recovery": "Recovering",
         "manual": "Switched manually",
         "credential_expired": "Credential expired",
+        "request_refused": "Request refused",
         "credential_revoked": "Credential invalid or lacks permission",
         "balance_exhausted": "Balance exhausted",
         "account_banned": "Account suspended",
@@ -7339,6 +7419,7 @@
       "api_key": "API Key",
       "subscriptionConnected": "Subscription connected",
       "api_keyConnected": "API Key connected",
+      "agent_platformConnected": "Agent Platform connected",
       "externalConnected": "Ready to start",
       "externalConnectedHint": "Claude Code manages authentication when you run it. This is not a sign-in check.",
       "claudeGuide": "Sign in with Claude or enter an API key",
@@ -7348,6 +7429,7 @@
       "installFirstNamed": "Install {{name}} first",
       "subscriptionConnectedHint": "Subscription saved. Enter the workspace to use it.",
       "api_keyConnectedHint": "API Key saved. Enter the workspace to use it.",
+      "agent_platformConnectedHint": "Agent Platform connection verified. Enter the workspace to use it.",
       "configureRoute": "Choose a model",
       "defaultModel": "Default model",
       "defaultModelNamed": "Default model for {{name}}, choose another",
@@ -8115,11 +8197,14 @@
       "expired": "This request has expired. Ask for a new one in the conversation.",
       "canceled": "This request was canceled.",
       "needsUpdate": "This iPhone’s Avibe does not support health data. Update Avibe first.",
-      "needsUpdateExpansion": "Update Avibe on this iPhone to add these. Your current sync keeps running."
+      "needsUpdateExpansion": "Update Avibe on this iPhone to add these. Your current sync keeps running.",
+      "retired": "This request is no longer active. If you still need the data, ask again here."
     },
     "landing": {
       "authorize": "Read this iPhone’s {{metrics}}, and sync them to this instance. Next, choose access in Avibe and iOS.",
-      "openConversations": "Open conversations"
+      "openConversations": "Open conversations",
+      "retiredTitle": "Health data request no longer active",
+      "retiredBody": "If you still need the data, ask again in a conversation."
     },
     "metric": {
       "steps": "Steps",
@@ -8136,6 +8221,7 @@
   "devices": {
     "title": "Devices",
     "subtitle": "Which devices can open this Avibe, and what each can do.",
+    "deviceChannelWait": "Device features are waiting for another program to end before the update can finish: {{label}} (PID {{pid}}).",
     "listSeparator": ", ",
     "partSeparator": " · ",
     "dot": "·",
@@ -8244,7 +8330,8 @@
       "computerUseReady": "Ready",
       "computerUseNeedsPermission": "Needs permission",
       "computerUseUnavailable": "Unavailable right now",
-      "healthOff": "Not connected. To use it, connect Health in the Avibe App on the iPhone."
+      "healthOff": "Not connected. To use it, connect Health in the Avibe App on the iPhone.",
+      "healthUpdateRequired": "Update Avibe on this iPhone and open it once to keep syncing."
     },
     "health": {
       "steps": "steps",
@@ -8253,7 +8340,9 @@
       "sleep": "sleep",
       "heartRate": "heart rate",
       "restingHeartRate": "resting heart rate",
-      "hrv": "heart rate variability"
+      "hrv": "heart rate variability",
+      "clearAction": "Clear Health data",
+      "clearedToast": "Cleared Health data"
     },
     "detail": {
       "connection": "Connection",
@@ -8312,6 +8401,9 @@
       "healthOffTitle": "Turn off Health?",
       "healthOffBody": "Sync stops; Health data already synced stays. To sync again, connect Health on the iPhone.",
       "healthOffAction": "Turn off Health",
+      "healthClearTitle": "Clear Health data?",
+      "healthClearBody": "All Health data on this Avibe is deleted and Health is disconnected on every phone. This cannot be undone.",
+      "healthClearAction": "Clear",
       "removeOthersTitle": "Sign out all other devices?",
       "removeOthersBody": "Every device but this one, {{count}} in all, is signed out of {{account}}.",
       "removeOthersAction": "Sign out all",

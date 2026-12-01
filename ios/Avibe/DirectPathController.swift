@@ -177,8 +177,6 @@ enum DirectOtherDocument: String, Equatable, Sendable {
     /// Nothing: the caller is the only live document of its store with the
     /// host loaded.
     case sole = "none"
-    /// A voice take's hidden WebView.
-    case voice
     /// A window a page of the runtime opened.
     case child
     /// A runtime's own page: an earlier runtime not freed yet, or the page
@@ -382,13 +380,6 @@ struct DirectPathTiming: Sendable {
     /// checked again, attempt by attempt; the last one repeats for as long
     /// as the App stays in the foreground.
     let retrySeconds: [TimeInterval]
-    /// In the background (`backgroundLoadCheck`): how long the listener's
-    /// own socket may take to be closed after the App left the foreground
-    /// (a close takes up to a second, and an attempt that was under way
-    /// ends first), and how long the port may take to accept or refuse one
-    /// connection attempt.
-    let ownCloseSeconds: TimeInterval
-    let portProbeSeconds: TimeInterval
     /// A change of a host's 「仅直连和中继」 policy closes its connections.
     /// How long that waits for the host's tunnel connections to carry
     /// nothing for a second, so that what the page is loading right then
@@ -409,8 +400,6 @@ struct DirectPathTiming: Sendable {
         foregroundSeconds: TimeInterval = 5,
         strictOpenSeconds: TimeInterval = 10,
         retrySeconds: [TimeInterval] = [0.25, 0.5, 1, 2, 5],
-        ownCloseSeconds: TimeInterval = 3,
-        portProbeSeconds: TimeInterval = 0.3,
         cutoverQuietSeconds: TimeInterval = 5,
         backgroundRouteSettleSeconds: TimeInterval = 0.05
     ) {
@@ -421,8 +410,6 @@ struct DirectPathTiming: Sendable {
         self.rebindSeconds = rebindSeconds
         self.foregroundSeconds = foregroundSeconds
         self.retrySeconds = retrySeconds
-        self.ownCloseSeconds = ownCloseSeconds
-        self.portProbeSeconds = portProbeSeconds
     }
 
     static let standard = DirectPathTiming(listenerWaitSeconds: 2, rebindSeconds: 2)
@@ -522,35 +509,6 @@ enum DirectListenerState: Equatable, Sendable {
     /// interrupted. (A listener no route points at is not kept when it
     /// fails: it is stopped, and the next open makes another.)
     case failed
-}
-
-/// What a load made while the App is in the background would meet
-/// (`DirectPathController.backgroundLoadCheck`).
-enum DirectBackgroundCheck: Equatable, Sendable {
-    /// The load may go by this gate: the port refused, or the App is back
-    /// in front. Never `.fault`: that is `foreign`.
-    case gate(DirectLoadGate)
-    /// Something else holds the port: it accepted, or the synchronous gate
-    /// already says so.
-    case foreign
-    /// Nothing could be told.
-    case undecided(Reason)
-
-    enum Reason: String, Sendable {
-        /// The port gave no answer within the bound (or the attempt failed
-        /// some other way).
-        case noAnswer = "no_answer"
-        /// The App's own listening socket was not closed within its bound.
-        case ownSocketOpen = "own_socket_open"
-        /// The App came to the front and left again while the question was
-        /// open.
-        case stayChanged = "stay_changed"
-    }
-
-    /// The answer `loadGate` alone gives: `foreign` where it is `fault`.
-    init(_ gate: DirectLoadGate) {
-        self = gate == .fault ? .foreign : .gate(gate)
-    }
 }
 
 /// Whether the shell may create or reload a runtime's WebView now. Derived,
@@ -1130,6 +1088,35 @@ final class DirectPathController {
         }
     }
 
+    /// Records one full WebView load of `origin`'s page in the same minute
+    /// bucket that carries `path_use`. Counts only; no URL or host is sent.
+    func recordPageLoad(
+        _ reason: DirectPathUse.PageLoadReason,
+        foreground: Bool,
+        for origin: WebOrigin
+    ) {
+        let host = origin.host
+        pathUse.pageLoad(reason, foreground: foreground, scope: useScope(host), path: pathInUse(for: host))
+    }
+
+    /// Records a page-initiated reload reason reported over the native bridge.
+    func recordPageReloadReason(
+        _ reason: DirectPathUse.PageReloadReason,
+        for origin: WebOrigin
+    ) {
+        let host = origin.host
+        pathUse.pageReload(reason, scope: useScope(host), path: pathInUse(for: host))
+    }
+
+    /// Records a live `/api/events` stream reconnect reported over the bridge.
+    func recordStreamReconnect(
+        _ reason: DirectPathUse.StreamReconnectReason,
+        for origin: WebOrigin
+    ) {
+        let host = origin.host
+        pathUse.streamReconnect(reason, scope: useScope(host), path: pathInUse(for: host))
+    }
+
     /// Answers `direct.status()` for `origin`. While the App returns from the
     /// background the answer is held until the listener is ready again and
     /// the pending closure is published, or until the return's first
@@ -1341,109 +1328,18 @@ final class DirectPathController {
         return gate
     }
 
-    /// What a load made while the App is in the background (an Action
-    /// Button voice take) would meet. In the foreground it is `loadGate`, at
-    /// once. In the background `loadGate` cannot say what a load would
-    /// meet: the listener is closed there on purpose, a load of a routed
-    /// host goes to the listener's port all the same, and that port may
-    /// have been taken by another process since the App left. So the port
-    /// is asked, right before the load:
-    ///
-    /// - something accepts a connection there: `foreign`. It is not this
-    ///   App's listener, and the load would go to it;
-    /// - the connection is refused: `gate(loadGate)`. Nothing listens
-    ///   there, and the load goes as it does today;
-    /// - neither within `timing.portProbeSeconds`: `undecided(.noAnswer)`.
-    ///
-    /// "It is not this App's listener" holds only once the listener's own
-    /// socket is closed, which only this controller and its listener know:
-    /// right after the App leaves the foreground the close is still under
-    /// way, and an attempt to bind that was running ends first. That is
-    /// waited for, up to `timing.ownCloseSeconds`; a socket still not
-    /// closed then is `undecided(.ownSocketOpen)`, since nothing could be
-    /// told from an answer on the port. A return to the front and a new
-    /// stay in the background while it was asked is `undecided(.stayChanged)`.
-    /// Wherever `loadGate` itself is `fault`, the answer is `foreign`.
-    ///
-    /// Nothing is recorded or changed by asking, so an undecided answer may
-    /// be asked again. What it cannot cover: the port can be taken between
-    /// this answer and the load's own connection, a few milliseconds later;
-    /// and it is asked for one load, so a page that is already loaded makes
-    /// its later connections without it.
-    func backgroundLoadCheck(forInstanceURL url: URL) async -> DirectBackgroundCheck {
-        let gate = loadGate(forInstanceURL: url)
-        guard
-            isInBackground,
-            gate != .fault,
-            let stay = leftForegroundAt,
-            let authority = DirectAuthority(instanceURL: url),
-            routeOwner.routes(authority.host, store: websiteDataStore.identifier),
-            let listener,
-            let port = listenerPort
-        else {
-            return DirectBackgroundCheck(gate)
+    /// The route a native foreground request to `url`'s host takes now (the
+    /// device channel, #4510): the one the page's store has for that host,
+    /// so the request meets the path and the failover policy the page's
+    /// requests meet. Read only, like `loadGate`.
+    func nativeRoute(forInstanceURL url: URL) -> DeviceChannelRoute {
+        guard let authority = DirectAuthority(instanceURL: url) else { return .normal }
+        guard loadGate(forInstanceURL: url) == .open else { return .unavailable }
+        let store = websiteDataStore.identifier
+        guard routeOwner.routes(authority.host, store: store), let port = listenerPort else {
+            return .normal
         }
-        // The same stay in the background throughout: after a return the
-        // listener binds this port again, and an answer on it is its own.
-        let stayNow = { [weak self] () -> BackgroundStay in
-            guard let self, self.isInBackground else {
-                return .ended
-            }
-            return self.leftForegroundAt == stay && self.listener === listener ? .same : .another
-        }
-        let closeBy = ContinuousClock.now.advanced(by: .seconds(timing.ownCloseSeconds))
-        while true {
-            // An attempt still running binds the port, or has, and is
-            // closed by its own completion.
-            if !rebinds.inFlight, await listener.holdsNoListeningSocket(), !rebinds.inFlight {
-                break
-            }
-            guard stayNow() == .same, ContinuousClock.now < closeBy, !Task.isCancelled else {
-                return Self.backgroundCheck(nil, stay: stayNow(), otherwise: loadGate(forInstanceURL: url))
-            }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        guard stayNow() == .same else {
-            return Self.backgroundCheck(nil, stay: stayNow(), otherwise: loadGate(forInstanceURL: url))
-        }
-        let probe = await DirectConnectListener.probe(port: port, within: timing.portProbeSeconds)
-        return Self.backgroundCheck(probe, stay: stayNow(), otherwise: loadGate(forInstanceURL: url))
-    }
-
-    /// Where the App is when an answer about the background is ready.
-    enum BackgroundStay: Equatable {
-        /// In the background, as when the question was asked.
-        case same
-        /// In the background again, after a return in between.
-        case another
-        /// In the foreground.
-        case ended
-    }
-
-    /// What the port's answer makes of the gate. In the stay it was asked
-    /// in: a refused connection leaves the gate as it is, an accepted one is
-    /// `foreign`, and no answer is `undecided`. `probe` nil: the App's own
-    /// socket was not closed in time, and the port was not asked. Back in
-    /// the foreground the gate alone answers, as it does there. In another
-    /// stay nothing was learnt about this one, and the port may be the
-    /// listener's own again or someone else's.
-    nonisolated static func backgroundCheck(
-        _ probe: DirectPortProbe?,
-        stay: BackgroundStay,
-        otherwise gate: DirectLoadGate
-    ) -> DirectBackgroundCheck {
-        switch (stay, probe) {
-        case (.ended, _), (.same, .refused):
-            return DirectBackgroundCheck(gate)
-        case (.another, _):
-            return .undecided(.stayChanged)
-        case (.same, .accepted):
-            return .foreign
-        case (.same, .undecided):
-            return .undecided(.noAnswer)
-        case (.same, nil):
-            return .undecided(.ownSocketOpen)
-        }
+        return .listener(port: port, allowsFailover: routeOwner.allowsFailover(authority.host, store: store))
     }
 
     /// The gate of a host routed to `listener`, from its lifecycle and from
@@ -1483,9 +1379,7 @@ final class DirectPathController {
 
     /// Records a real load decision, not a presentation read of the load gate.
     /// A load of a host whose route has no failover cannot leave that route
-    /// while the listener does not serve (it fails), so it needs no relaunch:
-    /// the Action Button's hidden view loads in the background, where the
-    /// listener is closed.
+    /// while the listener does not serve (it fails), so it needs no relaunch.
     func noteInstanceLoad(forInstanceURL url: URL) {
         guard let host = DirectAuthority(instanceURL: url)?.host else { return }
         let store = websiteDataStore.identifier
@@ -1497,10 +1391,6 @@ final class DirectPathController {
             onAvailabilityChanged()
         }
     }
-
-    /// Hosts whose route was opened to failover for a voice take
-    /// (`noteVoiceLoad`): it stays so for the rest of this process.
-    private var failoverOpenedForTakes: Set<String> = []
 
     // MARK: No fail-over while the App is in the background
 
@@ -1515,16 +1405,16 @@ final class DirectPathController {
     // until the return: the repeat fails where it is, and the returned page
     // starts through the App's port.
     //
-    // A request the App itself makes in the background (a voice take, the
-    // Lock Screen card's registration, the account's requests to the
-    // control plane) comes from another WebView of the same store and needs
+    // A request the account's own WebView makes to the control plane in the
+    // background comes from another WebView of the same store and needs
     // fail-over there, as before: it says so first (`beginAppRequest`), and
     // the routes get fail-over back for the rest of that stay. One that
     // began in the foreground and is still under way when the App leaves
     // keeps fail-over for that stay too: its GET would otherwise fail where
-    // WebKit's repeat used to carry it. A return after such a request
-    // behaves as it did before this rule: the connection that request left
-    // takes the page.
+    // WebKit's repeat used to carry it. The App's requests to an instance
+    // (a voice take, the Lock Screen card's registration) are not of this
+    // kind: their WebView has a store of its own, with no route
+    // (`InstanceSessionCopy`), and changes nothing here.
 
     /// The App itself asked for the routes in this stay in the background,
     /// or had a request under way when the stay began.
@@ -1535,12 +1425,9 @@ final class DirectPathController {
     private var appRequestEpoch = 0
 
     /// Whether `host`'s route allows fail-over now. 「仅直连和中继」 is
-    /// unchanged: none, unless a voice take opened it for this process.
+    /// unchanged: none.
     private func routeAllowsFailover(_ host: String) -> Bool {
-        if requestedStrict.contains(host) {
-            return failoverOpenedForTakes.contains(host)
-        }
-        return !isInBackground || appRequestedInBackground
+        !requestedStrict.contains(host) && (!isInBackground || appRequestedInBackground)
     }
 
     /// Writes the current store's routes as `routeAllowsFailover` says, for
@@ -1584,7 +1471,7 @@ final class DirectPathController {
         }
     }
 
-    /// The App itself is about to make a request through a WebView of the
+    /// The account's own WebView is about to make a request, on the
     /// account's store (`DirectAppRequests`). In the background its routes
     /// get fail-over back, in this turn, before the request leaves: with the
     /// App's port closed that is the only way it can arrive. The answer is
@@ -1614,39 +1501,6 @@ final class DirectPathController {
         }
         appRequestedInBackground = true
         writeFailoverPolicyAndSettle()
-    }
-
-    /// The Action Button's hidden view is starting a load of the instance.
-    /// A voice message must arrive. Where the host's route has no failover
-    /// and the listener does not serve (the background, where it is
-    /// closed), the load would fail: the host is marked as taking
-    /// 「仅直连和中继」 only at the next launch, and in the same turn its
-    /// route is opened to failover, so nothing leaves before the mark. The
-    /// route then stays open for this process; the next launch is strict
-    /// again by the normal path. Any other load is the page's kind
-    /// (`noteInstanceLoad`). Only that hidden view calls this: the page's
-    /// view never loads while its gate is held.
-    func noteVoiceLoad(forInstanceURL url: URL) {
-        // A load of the App's own: an automatic host's route gets fail-over
-        // back if the background took it.
-        reopenFailoverForAppRequest()
-        guard let host = DirectAuthority(instanceURL: url)?.host else { return }
-        let store = websiteDataStore.identifier
-        var serving = false
-        if let listener, case .serving = listener.lifecycle.phase { serving = true }
-        guard routeOwner.routes(host, store: store), !serving,
-              !routeOwner.allowsFailover(host, store: store), let port = listenerPort else {
-            noteInstanceLoad(forInstanceURL: url)
-            return
-        }
-        hostsNeedingColdStore.insert(host)
-        failoverOpenedForTakes.insert(host)
-        armed.remove(host)
-        policyGeneration[host, default: 0] &+= 1
-        if target?.authority.host == host { lossWake?.cancel(); lossWake = nil }
-        _ = routeOwner.rewrite(host, store: store, dataStore: websiteDataStore.dataStore,
-                               port: port, allowsFailover: true)
-        onAvailabilityChanged()
     }
 
     private func needsListener(_ host: String) -> Bool {
@@ -1740,8 +1594,8 @@ final class DirectPathController {
                 let strict = self.requestedStrict.contains(host) && !self.hostsNeedingColdStore.contains(host)
                     && self.target?.authority.host == host && self.isUsable && !self.isInBackground
                     && self.listenerState == .ready
-                // A route opened for a voice take is never closed again
-                // here; an automatic host's has none in the background.
+                // An automatic host's route has no fail-over in the
+                // background.
                 let allowsFailover = self.routeAllowsFailover(host)
                 if self.routeOwner.rewrite(host, store: store, dataStore: self.websiteDataStore.dataStore,
                                            port: port, allowsFailover: allowsFailover), strict {
@@ -3790,14 +3644,11 @@ final class DirectWebViewRegistry {
         case runtime
         /// A window a page of the runtime opened.
         case child
-        /// A voice take's hidden WebView.
-        case voice
 
         var other: DirectOtherDocument {
             switch self {
             case .runtime: return .runtime
             case .child: return .child
-            case .voice: return .voice
             }
         }
     }
@@ -3824,8 +3675,8 @@ final class DirectWebViewRegistry {
 
     /// What else of `webView`'s data store has `host` loaded or loading:
     /// `sole` when nothing has. Of several, one that has the host loaded is
-    /// named before one with no address yet, and among those a voice take
-    /// before a child window before a runtime's page. `unknown` when the
+    /// named before one with no address yet, and among those a child
+    /// window before a runtime's page. `unknown` when the
     /// caller is not listed.
     func otherDocument(than webView: WKWebView, host: String) -> DirectOtherDocument {
         entries.removeAll { $0.webView == nil }
@@ -3854,7 +3705,7 @@ final class DirectWebViewRegistry {
                 loaded.append(entry.kind)
             }
         }
-        for kind in [Kind.voice, .child, .runtime] where loaded.contains(kind) {
+        for kind in [Kind.child, .runtime] where loaded.contains(kind) {
             return kind.other
         }
         return unloaded ? .unloaded : .sole

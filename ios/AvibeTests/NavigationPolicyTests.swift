@@ -5239,6 +5239,242 @@ extension NavigationPolicyTests {
         }
     }
 
+    /// The old bridge's legacy evidence (#4510 D1): the verified primary
+    /// document's own fresh `/api/version`, a 200 JSON object naming its
+    /// version and no `device_channel`. Anything else is no evidence.
+    @MainActor
+    func testLegacyEvidenceComesOnlyFromAFreshVersionAnswerOfAVerifiedDocument() async throws {
+        let page = "<!doctype html><title>workbench</title>"
+        let rows: [(name: String, marked: Bool, version: LocalHTTPResponse, expected: Bool?)] = [
+            ("legacy instance", true, .json(#"{"current":"3.2.9","latest":null}"#), true),
+            ("v1 instance", true, .json(#"{"current":"3.3.0","device_channel":1}"#), false),
+            ("no version answer", true, .status(404), nil),
+            ("redirected", true, LocalHTTPResponse(status: 302, headers: [("Location", "/elsewhere")], body: Data()), nil),
+            ("not JSON", true, .html("<p>hello</p>"), nil),
+            ("no version field", true, .json(#"{"ok":true}"#), nil),
+            ("unverified document", false, .json(#"{"current":"3.2.9"}"#), nil),
+        ]
+        for row in rows {
+            let marked = row.marked
+            let version = row.version
+            let server = try LocalHTTPServer { request in
+                switch request.path {
+                case "/": return marked ? .html(page, headers: [("X-Avibe-Workbench", "1")]) : .html(page)
+                case "/api/version": return version
+                case "/elsewhere": return .json(#"{"current":"3.2.9"}"#)
+                default: return .status(404)
+                }
+            }
+            let baseURL = try await server.start()
+            defer { server.stop() }
+            let origin = try XCTUnwrap(WebOrigin(url: baseURL, requiresHTTPS: false))
+            var events: [RuntimeNavigationEvent] = []
+            let controller = WebViewController(
+                instanceOrigin: origin,
+                websiteDataStore: .nonPersistent(),
+                runtimeNavigationChanged: { events.append($0) },
+                didStartLoading: {},
+                didFinishLoading: {},
+                didFailLoading: {}
+            )
+            let window = host(controller)
+            defer { window.isHidden = true }
+            try await waitUntil { events.contains { $0.stage == .finished } }
+            if marked { try await waitUntil { controller.hasLivePrimaryDocument } }
+            let evidence = await controller.legacyVersionEvidence()
+            XCTAssertEqual(evidence, row.expected, row.name)
+        }
+    }
+
+    /// A live document counts for the device link only on positive evidence
+    /// (#4510): a main-frame 200 for a Workbench URL of the instance, no
+    /// redirect, and no service worker controlling it. A wrong status, a
+    /// redirect, a Show page, an unreachable instance or a worker's answer
+    /// each leave it not live.
+    @MainActor
+    func testALiveDocumentCountsOnlyOnPositiveEvidence() async throws {
+        let page = "<!doctype html><title>workbench</title>"
+        let worker = """
+            self.addEventListener('install', e => self.skipWaiting());
+            self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+            self.addEventListener('fetch', e => e.respondWith(new Response(
+              '<!doctype html><title>worker</title>', {headers: {'Content-Type': 'text/html'}})));
+            """
+        let rows: [(name: String, path: String, live: Bool)] = [
+            ("200 at the root", "/", true),
+            ("200 deeper in the Workbench", "/chat/abc", true),
+            ("200 without the Workbench mark", "/notice", false),
+            ("404", "/missing", false),
+            ("500", "/broken", false),
+            ("redirected", "/moved", false),
+            ("a Show page", "/show/ses1/", false),
+            ("unreachable", "/", false),
+            ("answered by a service worker", "/", false),
+        ]
+        for row in rows {
+            let server = try LocalHTTPServer { request in
+                switch request.path {
+                case "/", "/chat/abc", "/landing", "/show/ses1/": return .html(page, headers: [("X-Avibe-Workbench", "1")])
+                case "/notice": return .html(page)
+                case "/broken": return LocalHTTPResponse(status: 500, headers: [("Content-Type", "text/html")], body: Data(page.utf8))
+                case "/moved": return LocalHTTPResponse(status: 302, headers: [("Location", "/landing")], body: Data())
+                case "/sw.js": return LocalHTTPResponse(status: 200, headers: [("Content-Type", "text/javascript")], body: Data(worker.utf8))
+                case "/api/session": return .json(#"{"authenticated":true}"#)
+                default: return LocalHTTPResponse(status: 404, headers: [("Content-Type", "text/html")], body: Data(page.utf8))
+                }
+            }
+            let baseURL = try await server.start()
+            defer { server.stop() }
+            let origin = try XCTUnwrap(WebOrigin(url: baseURL, requiresHTTPS: false))
+            if row.name == "unreachable" { server.stop() }
+            var events: [RuntimeNavigationEvent] = []
+            let path = row.path
+            let controller = WebViewController(
+                instanceOrigin: origin,
+                websiteDataStore: .nonPersistent(),
+                runtimeNavigationChanged: { events.append($0) },
+                startURL: { path == "/" ? nil : origin.url.appendingPathComponent(String(path.dropFirst())) },
+                didStartLoading: {},
+                didFinishLoading: {},
+                didFailLoading: {}
+            )
+            let window = host(controller)
+            defer { window.isHidden = true }
+            let webView = try primaryWebView(of: controller)
+            try await waitUntil { events.contains { $0.stage == .finished || $0.stage == .failed } }
+            if row.name == "answered by a service worker" {
+                // Only where this WebView offers service workers at all.
+                let offered = try await webView.evaluateJavaScript("'serviceWorker' in navigator") as? Bool
+                guard offered == true else { continue }
+                _ = try? await webView.callAsyncJavaScript(
+                    "await navigator.serviceWorker.register('/sw.js'); await navigator.serviceWorker.ready; return true",
+                    contentWorld: .page
+                )
+                try await waitUntil {
+                    (try? await webView.evaluateJavaScript("Boolean(navigator.serviceWorker.controller)") as? Bool) == true
+                }
+                let before = events.count
+                webView.reload()
+                try await waitUntil { events.dropFirst(before).contains { $0.stage == .finished } }
+            }
+            if row.live {
+                try await waitUntil { controller.hasLivePrimaryDocument }
+            } else {
+                let clock = ContinuousClock()
+                let settled = clock.now.advanced(by: .seconds(1))
+                while clock.now < settled {
+                    XCTAssertFalse(controller.hasLivePrimaryDocument, row.name)
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+            }
+        }
+    }
+
+    /// What counts as the instance's own live document for the device
+    /// link's admission (#4510): a live commit, or the cached page once the
+    /// instance positively served the same bytes at its own URL in this
+    /// navigation generation. Connecting, a redirect to the same bytes, or a
+    /// cached page left behind by a held live load does not count.
+    @MainActor
+    func testOnlyALiveOrPositivelyMatchedDocumentCountsAsLive() async throws {
+        let cached = "<!doctype html><title>cached</title>"
+        let rows: [(name: String, cache: Bool, signedIn: Bool, redirects: Bool, holdAfterCache: Bool, live: Bool, back: Bool)] = [
+            ("live load", false, true, false, false, true, false),
+            ("cached, matched", true, true, false, false, true, false),
+            // Captured before the instance marked its Workbench: the fresh
+            // answer's mark does not make the old copy one. (Its replacement
+            // by the live page is held, so the old copy stays on screen.)
+            ("cached without the mark, matched bytes", true, true, false, true, false, false),
+            ("cached, same bytes behind a redirect", true, true, true, false, false, false),
+            ("cached, sign-in needed, live load held", true, false, false, true, false, false),
+            // Away to another live page and back: the cached document may
+            // come back from WebKit's back-forward cache, with no response.
+            ("cached, matched, away and back", true, true, false, false, true, true),
+        ]
+        for row in rows {
+            let signedIn = row.signedIn
+            let redirects = row.redirects
+            let server = try LocalHTTPServer { request in
+                switch request.path {
+                case "/api/session":
+                    return .json(signedIn ? #"{"authenticated":true}"# : #"{"remote":true,"authenticated":false}"#)
+                case "/" where redirects:
+                    return LocalHTTPResponse(status: 302, headers: [("Location", "/landing")], body: Data())
+                case "/other":
+                    return .html("<!doctype html><title>other</title>", headers: [("X-Avibe-Workbench", "1")])
+                case "/", "/landing":
+                    return .html(cached, headers: [("X-Avibe-Workbench", "1")])
+                default:
+                    return .status(404)
+                }
+            }
+            let baseURL = try await server.start()
+            defer { server.stop() }
+            let origin = try XCTUnwrap(WebOrigin(url: baseURL, requiresHTTPS: false))
+            var cachedHeaders = ["Content-Type": "text/html; charset=utf-8"]
+            if !row.name.contains("without the mark") { cachedHeaders["X-Avibe-Workbench"] = "1" }
+            let page = RuntimeCachedPage(
+                url: origin.url,
+                headers: cachedHeaders,
+                body: Data(cached.utf8),
+                capturedAt: Date()
+            )
+            var gate = DirectLoadGate.open
+            var connected = 0
+            var events: [RuntimeNavigationEvent] = []
+            let holdAfterCache = row.holdAfterCache
+            let controller = WebViewController(
+                instanceOrigin: origin,
+                websiteDataStore: .nonPersistent(),
+                directLoadGate: { gate },
+                runtimeNavigationChanged: { event in
+                    events.append(event)
+                    if holdAfterCache, event.stage == .finished, event.fromCache { gate = .held }
+                },
+                pageCache: row.cache ? RuntimePageCacheAccess(load: { page }, store: { _ in }) : nil,
+                cachedPageConnected: { connected += 1 },
+                didStartLoading: {},
+                didFinishLoading: {},
+                didFailLoading: {}
+            )
+            let window = host(controller)
+            defer { window.isHidden = true }
+            try await waitUntil { events.contains { $0.stage == .finished } }
+            if row.back {
+                let webView = try primaryWebView(of: controller)
+                try await waitUntil { controller.hasLivePrimaryDocument }
+                // A mark only the cached page's own document carries.
+                _ = try await webView.evaluateJavaScript("window.shownFromCache = true; true")
+                var before = events.count
+                _ = try await webView.evaluateJavaScript("location.href = '/other'; true")
+                try await waitUntil { events.dropFirst(before).contains { $0.stage == .finished } }
+                XCTAssertTrue(controller.hasLivePrimaryDocument, row.name)
+                XCTAssertTrue(webView.canGoBack, row.name)
+                before = events.count
+                webView.goBack()
+                try await waitUntil { events.dropFirst(before).contains { $0.stage == .finished } }
+                // Restored as it was (the mark is there): no live document.
+                // Loaded again from the instance: live.
+                let restored = try await webView.evaluateJavaScript("window.shownFromCache === true") as? Bool
+                XCTAssertEqual(controller.hasLivePrimaryDocument, restored != true, row.name)
+            } else if row.live {
+                try await waitUntil { controller.hasLivePrimaryDocument }
+            } else {
+                // Whatever the instance answered has been answered.
+                try await waitUntil { connected == 1 || events.contains { $0.stage == .started && !$0.fromCache } }
+                let clock = ContinuousClock()
+                let settled = clock.now.advanced(by: .seconds(2))
+                while clock.now < settled {
+                    XCTAssertFalse(controller.hasLivePrimaryDocument, row.name)
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+                let webView = try primaryWebView(of: controller)
+                let title = try await webView.evaluateJavaScript("document.title") as? String
+                XCTAssertEqual(title, "cached", row.name)
+            }
+        }
+    }
+
     /// A cached page of another build than the instance's is replaced by the
     /// live page through the load gate: held while the gate is held, with the
     /// cached page on screen and nothing failed, then made once when it

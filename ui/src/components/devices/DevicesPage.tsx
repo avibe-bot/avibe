@@ -408,6 +408,21 @@ export function DevicesPage() {
     if (confirm === 'health-off' && opened) {
       return void act(async () => { await api.revokeHealth(opened.id); });
     }
+    if (confirm === 'health-clear') {
+      return void act(async () => {
+        await api.clearHealth();
+        setSnapshot((current) => ({
+          ...current,
+          healthHistory: false,
+          unlinkedHealth: [],
+          devices: current.devices.map((each) => ({
+            ...each,
+            functions: each.functions.filter((fn) => fn.kind !== 'health'),
+          })),
+        }));
+        showToast(t('devices.health.clearedToast'), 'success');
+      });
+    }
     if (confirm === 'remove-others' || confirm === 'remove-all-remote') {
       return void act(async () => {
         const answer = await api.signOutOthers();
@@ -465,6 +480,7 @@ export function DevicesPage() {
       viewerAccount={selfAccount}
       bulk={snapshot.bulk}
       unlinkedHealth={snapshot.unlinkedHealth}
+      healthHistory={snapshot.healthHistory}
       unrecognizedChange={unrecognizedChange}
       // 「解除绑定」 as the instance reports it: running, or done, with the name it had and its day
       // (30 days where the instance gives none).
@@ -477,6 +493,7 @@ export function DevicesPage() {
           }
           : undefined}
       proxyAccess={snapshot.proxyAccess}
+      deviceChannelWait={snapshot.deviceChannelWait}
       rebindOffered={rebindOffered}
       problem={problem}
       detail={detail}
@@ -519,6 +536,7 @@ export function DevicesPage() {
       }}
       onSignOutOthers={() => setConfirm(snapshot.bulk === 'all_remote' ? 'remove-all-remote' : 'remove-others')}
       onDisconnectHealth={(id) => setConfirm({ unlinkedHealth: id })}
+      onClearHealth={() => setConfirm('health-clear')}
       onConfirm={confirmed}
       onCancelConfirm={() => setConfirm(undefined)}
       onDismissNotice={() => { setProblem(undefined); }}

@@ -331,8 +331,10 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(monkeypat
     the instance is the owner's own access setting, not a Health eligibility rule."""
     from sqlalchemy import select
     from core import web_push
+    from core.caller_context import caller_env_for_platform_payload
     from core.handlers import mobile_health
-    from storage import mobile_store, web_push_service
+    from modules.im import MessageContext
+    from storage import mobile_store, resource_access_service, web_push_service
     from storage.db import get_cached_sqlite_engine
     from storage.models import agent_sessions, messages
     from storage.settings_service import upsert_scope
@@ -344,6 +346,12 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(monkeypat
     config = _save_config(tmp_path, paired=True, instance_kind=instance_kind)
     config.language = "zh"
     config.save()
+    transition = remote_access_authorization_service.begin_instance_binding_transition(
+        instance_id=IDENTITY['id'], instance_kind=instance_kind,
+    )
+    assert remote_access_authorization_service.complete_instance_binding_transition(
+        instance_id=IDENTITY['id'], instance_kind=instance_kind, generation=transition['generation'],
+    )
     organization = instance_kind == "organization"
     projection = {
         "instance": {"id": IDENTITY["id"], "name": IDENTITY["name"], "access_mode": "allowlist",
@@ -382,8 +390,20 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(monkeypat
         )
     sent = []
     monkeypatch.setattr(web_push, "send_web_push", lambda **kwargs: sent.append(kwargs["payload"]))
-    monkeypatch.setenv("AVIBE_SESSION_ID", session_id)
-    monkeypatch.setenv("AVIBE_CALLER_REMOTE", "1")
+    # The Agent represents the signed-in Workbench owner; the Session label and
+    # a remote flag alone carry no account. Use the same snapshot/env producers as Chat.
+    cookie = remote_session_cookie(config, IDENTITY['owner'], 'synthetic-owner')
+    signed = remote_access.parse_session_cookie(config, cookie)
+    assert signed is not None and signed['sub'] == 'synthetic-owner'
+    actor = resource_access_service.current_resource_context(signed, is_remote=True)
+    env = caller_env_for_platform_payload(
+        {'agent_session_id': session_id,
+         'message_metadata': resource_access_service.metadata_with_resource_user_context({}, actor)},
+        message=MessageContext(platform='avibe', channel_id=session_id, user_id=f'remote:{actor.subject}'),
+    )
+    assert env['AVIBE_CALLER_REMOTE'] == '1' and 'AVIBE_CALLER_RESOURCE_CONTEXT' in env
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
     monkeypatch.setenv("AVIBE_AGENT_NAME", "伙伴")
     store = mobile_store.MobileStore()
     client = app.test_client()
@@ -2074,8 +2094,25 @@ def test_organization_remote_session_idles_out_renews_daily_and_ends_at_the_cap(
     _remote_session_lifetime_scenario(monkeypatch, tmp_path, "organization", 7 * 24 * 60 * 60)
 
 
+@pytest.fixture
+def device_owner_permissions(monkeypatch):
+    """The Devices list now contacts the paired issuer, as well as the sign-in endpoints."""
+    from vibe import permissions
+    monkeypatch.setattr(permissions, '_get_current_permissions', lambda cfg: SimpleNamespace(
+        source='live', projection={'instance': {'id': cfg.remote_access.vibe_cloud.instance_id},
+                                   'access': {'owner': {'user_id': 'owner-1'}}}))
+    grants = dict(_REMOTE_SESSION_OWNER_CLAIMS)
+
+    def device_request(cfg, method, suffix, payload, **_):
+        assert (method, suffix, payload['sub']) == ('POST', 'authorization-context', grants.get('sub', 'owner-1'))
+        return {**grants, **payload, 'instance_kind': 'personal'}
+
+    monkeypatch.setattr(remote_access, '_device_json_request', device_request)
+    return grants
+
+
 @pytest.mark.parametrize('caller_source', ['owner', 'email'])
-def test_device_account_signout_from_verified_exchange(monkeypatch, tmp_path, caller_source):
+def test_device_account_signout_from_verified_exchange(monkeypatch, tmp_path, caller_source, device_owner_permissions):
     """Scenario: AUTH-SETUP-915. The exchange, nonce, enrollment, routes and worker are real."""
     import jwt
     from cryptography.hazmat.primitives.asymmetric import rsa
@@ -2109,6 +2146,7 @@ def test_device_account_signout_from_verified_exchange(monkeypatch, tmp_path, ca
     for client, ref in ((a, ref_a), (b, ref_b)):
         response = callback(client, ref, source=caller_source if client is b else 'owner')
         assert response.status_code == 302 and ref not in _remote_session_set_cookie(response)[0]
+    device_owner_permissions['vibe_instance_access_source'] = caller_source
     def view():
         return b.get('/api/devices', base_url=origin).get_json()
     target = next(row['id'] for row in view()['mine'] if row['kind'] != 'host' and not row['current'])
@@ -2154,7 +2192,79 @@ def test_device_account_signout_from_verified_exchange(monkeypatch, tmp_path, ca
 
 
 
-def test_the_same_browser_signing_in_again_keeps_one_device_row(monkeypatch, tmp_path):
+@pytest.mark.parametrize('role', ['viewer', 'editor', 'member', 'owner'])
+def test_signed_account_reports_iphone_and_enrolls_then_withdraws_channel(monkeypatch, tmp_path, device_owner_permissions, role):
+    """Scenario: AUTH-SETUP-935. The cookie, installation report and channel registry are real."""
+    import base64
+    import hashlib
+    import secrets
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from tests.device_channel_fixture import enable_channel
+    from vibe import ui_device_channel_routes as routes
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    enable_channel(monkeypatch)
+    cfg = _save_remote_session_authorization_config('personal')
+    cloud = cfg.remote_access.vibe_cloud
+    cloud.issuer = 'https://issuer.invalid'
+    cloud.token_endpoint = cloud.issuer + '/token'
+    cloud.jwks_uri = cloud.issuer + '/keys'
+    cfg.save()
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    monkeypatch.setattr(remote_access, 'PyJWKClient', lambda _: SimpleNamespace(
+        get_signing_key_from_jwt=lambda _: SimpleNamespace(key=key.public_key())))
+    page, native = app.test_client(), app.test_client()
+    origin = cloud.public_url
+    authorize = httpx.URL(page.get('/auth/login?next=/inbox', base_url=origin).headers['Location'])
+    subject = 'owner-1' if role == 'owner' else 'phone-account'
+    device_owner_permissions.update(sub=subject, vibe_instance_role=role,
+                                    vibe_instance_access_source='owner' if role == 'owner' else 'email')
+    claims = {**device_owner_permissions, 'iss': cloud.issuer, 'aud': cloud.client_id,
+              'email': 'phone@example.invalid', 'email_verified': True,
+              'nonce': authorize.params['nonce'], 'exp': int(time.time()) + 300}
+    signed = jwt.encode(claims, key, algorithm='RS256')
+    monkeypatch.setattr(remote_access.requests, 'post', lambda *a, **kw: SimpleNamespace(
+        raise_for_status=lambda: None, json=lambda: {'id_token': signed}))
+    callback = page.get('/auth/callback', base_url=origin,
+                        params={'state': authorize.params['state'], 'code': 'fixture'})
+    assert callback.status_code == 302 and _remote_session_set_cookie(callback)
+    assert page.get('/api/session', base_url=origin).get_json()['authenticated'] is True
+
+    def signed_post(path, data):
+        return page.post(path, base_url=origin, headers=csrf_headers(page, origin), json=data)
+
+    report = signed_post('/api/devices/self', {'kind': 'iphone_app', 'display_name': 'Scenario iPhone',
+                         'installation_id': 'scenario-phone', 'aliases': [], 'app_version': '1.0 (42)',
+                         'system_version': 'iOS 26.1'})
+    assert report.status_code == 200, report.text
+    current, = [row for row in page.get('/api/devices', base_url=origin).get_json()['mine']
+                if row['kind'] == 'iphone_app' and row['current']]
+    credential = secrets.token_urlsafe(32)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(credential.encode()).digest()).decode().rstrip('=')
+    issued = signed_post(routes.SIGNED_LINK_PATH, {'challenge': challenge})
+    assert issued.status_code == 200, issued.text
+    redeemed = native.post(routes.REDEEM_PATH, base_url=origin,
+                           json={'code': issued.get_json()['code'], 'credential': credential})
+    assert redeemed.status_code == 200, redeemed.text
+    assert redeemed.get_json()['device_id'] == current['id']
+    auth = {'Authorization': 'Bearer ' + credential}
+    manifest = {'contract': 1, 'app_version': '1', 'os_version': '1', 'timezone': 'UTC',
+                'capabilities': {'alarm': 'authorized'}}
+    from core.handlers import devices
+    monkeypatch.setattr(devices, '_existing_store', lambda: pytest.fail('manifest opened private Health storage'))
+    live = native.put(routes.MANIFEST_PATH, base_url=origin, headers=auth, json=manifest)
+    assert live.status_code == 200, live.text
+    recovered = live.get_json()
+    assert (recovered['device_id'], recovered['link_epoch']) == (current['id'], redeemed.get_json()['link_epoch'])
+    assert 'grant_id' not in recovered and 'history' not in recovered
+    closed = native.delete(routes.LINK_PATH, base_url=origin, headers=auth)
+    assert closed.status_code == 204 and not closed.content
+    ended = native.put(routes.MANIFEST_PATH, base_url=origin, headers=auth, json=manifest)
+    assert ended.status_code == 403 and ended.get_json()['code'] == 'link_revoked'
+
+
+def test_the_same_browser_signing_in_again_keeps_one_device_row(monkeypatch, tmp_path, device_owner_permissions):
     """Scenario: AUTH-SETUP-917. The handshake, id_token verification, registry and routes are real."""
     import jwt
     from cryptography.hazmat.primitives.asymmetric import rsa
@@ -2211,9 +2321,9 @@ def test_the_same_browser_signing_in_again_keeps_one_device_row(monkeypatch, tmp
 
 
 
-def test_an_owner_sign_out_without_a_reference_is_finished_at_the_next_owner_sign_in(monkeypatch, tmp_path):
+def test_an_owner_sign_out_without_a_reference_is_finished_at_the_next_owner_sign_in(monkeypatch, tmp_path, device_owner_permissions):
     """Scenario: AUTH-SETUP-918. The handshake, id_token verification, registry, routes and worker are real;
-    only avibe.bot's token endpoint, keys and revoke endpoint are fixtures."""
+    only avibe.bot's token, keys, permissions and revoke endpoints are fixtures."""
     import jwt
     from cryptography.hazmat.primitives.asymmetric import rsa
     from tests.test_device_account_signout import fake_issuer

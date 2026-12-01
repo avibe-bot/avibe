@@ -188,10 +188,19 @@ impl Client {
             published: None,
         })
     }
-    /// The shell says which build this app is (its package version), for
-    /// the account of which leg carried the windows' connections: each
-    /// `path_use` entry then names it. A string the instance would not
-    /// accept there is no build, and the entries go without it.
+    /// A new subscriber watches changes, not the initial empty slot. Only a
+    /// published link being removed wakes redial; changes can coalesce to a
+    /// replacement and must not retire or spuriously re-ask for its successor.
+    async fn wait_link_loss(links: &mut watch::Receiver<Option<Arc<Link>>>) -> Result<(), watch::error::RecvError> {
+        loop {
+            links.changed().await?;
+            if links.borrow_and_update().is_none() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The shell supplies its build for the optional path_use entries.
     pub fn built_as(self, build: &str) -> Self {
         self.listener.access.usage.named(build);
         self
@@ -327,6 +336,7 @@ impl Client {
             None => (Duration::ZERO, None),
             Some(link) => match link.check_path(Stage::Handover) {
                 Ok(()) => (link.remaining(), None),
+                Err(Fault(_, FaultCode::PathUnselected)) if link.retainable() => (link.remaining(), None),
                 Err(Fault(_, lost)) => (Duration::ZERO, Some(lost)),
             },
         };
@@ -534,6 +544,22 @@ impl Client {
                 if remaining.is_zero() {
                     break FaultCode::Expired;
                 }
+                let path = match link.path_state() {
+                    Ok(path) => path,
+                    Err(reason) => break reason,
+                };
+                {
+                    let _writer = writer.lock().unwrap();
+                    if !tx.borrow().as_ref().is_some_and(|current| Arc::ptr_eq(current, &link)) {
+                        break FaultCode::Superseded;
+                    }
+                    if let Some(path) = path {
+                        link.remember(path);
+                    }
+                    if accepting && health.has_changed().is_ok() {
+                        PathStatus::publish(&status, path, false);
+                    }
+                }
                 // Tokio's timer may pause during suspend. Bound idle teardown
                 // latency after wake; stream admissions and I/O check directly.
                 tokio::select! {
@@ -548,15 +574,9 @@ impl Client {
                         }
                     },
                     next=paths.next()=>{
-                        let Some(snapshot) = next else {break FaultCode::ConnectionEnded};
-                        let path = match link.judged(snapshot) {
-                            Ok(path) => path,
-                            Err(code) => break code,
-                        };
-                        link.remember(path);
-                        let _writer=writer.lock().unwrap();
-                        if !tx.borrow().as_ref().is_some_and(|current|Arc::ptr_eq(current,&link)) {break FaultCode::Superseded;}
-                        if accepting && health.has_changed().is_ok() {PathStatus::publish(&status,Some(path),false);}
+                        // Notification only: snapshot positives cannot supersede an
+                        // ordered refusal. Sample the shared authority at loop entry.
+                        if next.is_none() { break FaultCode::ConnectionEnded; }
                     }
                 }
             };
