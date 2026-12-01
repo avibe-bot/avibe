@@ -23,7 +23,8 @@ pytestmark = pytest.mark.no_sqlite_template
     (['-sXutf8', '-c', 'from vibe.ui_server import run_ui_server; run_ui_server()'], 'ui'),
     (['-future', 'operand', '-m', 'vibe.service_main'], 'unknown'),
     (['-m', 'unrelated', '-m', 'vibe.service_main'], None),
-    (['tool.py', '-c', 'from vibe.ui_server import run_ui_server; run_ui_server()'], None),
+    (['tool.py', '-c', 'from vibe.ui_server import run_ui_server; run_ui_server()'], 'unknown'),
+    (['/absolute/tool.py', '-c', 'from vibe.ui_server import run_ui_server; run_ui_server()'], None),
     (['-c', 'pass', '/some/vibe/service_main.py'], None),
 ])
 def test_entry_boundary(flags, role, tmp_path, monkeypatch):
@@ -35,7 +36,129 @@ def test_entry_boundary(flags, role, tmp_path, monkeypatch):
     proc = SimpleNamespace(pid=os.getpid(), cwd=lambda: str(tmp_path), environ=lambda: {},
                            create_time=lambda: float('inf'))
     monkeypatch.chdir(tmp_path)  # /proc/<pid>/cwd on Linux must agree.
+    flags = [str(tmp_path/'tool.py') if arg == '/absolute/tool.py' else arg for arg in flags]
     assert handoff.processes._role(proc, ['python', *flags]) == role
+
+
+def test_dangling_registry_refusal_preserves_evidence_and_off_creates_only_the_target(tmp_path, monkeypatch):
+    import main
+
+    path = paths.get_sqlite_state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    target = tmp_path/'volume'/'registry.sqlite'
+    target.parent.mkdir()
+    path.symlink_to(target)
+    link_before = path.lstat()
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    monkeypatch.setattr(handoff.processes, 'discover', lambda **_: pytest.fail('dangling link reached census'))
+    journal = target.with_name(target.name+'-journal')
+    for evidence in (False, True):
+        if evidence:
+            journal.write_bytes(b'test-owned recovery evidence')
+            before = journal.stat()
+        try:
+            with pytest.raises(handoff.InvalidCutoverState, match='link target is missing'), main._shipping_preparation():
+                pytest.fail('dangling registry admitted preparation')
+            assert handoff.local_status()['reason'] == 'registry_link_target_missing'
+        finally:
+            runtime.release_service_instance_lock(verify_owner=True)
+        assert path.readlink() == target and path.lstat().st_ino == link_before.st_ino
+        assert set(target.parent.iterdir()) == ({journal} if evidence else set())
+        if evidence:
+            assert journal.stat().st_mtime_ns == before.st_mtime_ns
+            assert journal.read_bytes() == b'test-owned recovery evidence'
+    journal.unlink()  # End this test-owned evidence fixture before exercising OFF.
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', False)
+    from core import managed_skills, process_diagnostics
+    monkeypatch.setattr(main, 'observe_service_startup', lambda: None)
+    monkeypatch.setattr(main, 'raise_open_file_limit', lambda: None)
+    monkeypatch.setattr(main, 'setup_logging', lambda *_: None)
+    monkeypatch.setattr(main, 'shutdown_service_logging', lambda: None)
+    monkeypatch.setattr(main, 'start_macos_session_diagnostics', lambda *_: None)
+    monkeypatch.setattr(process_diagnostics, 'log_process_snapshot', lambda *_: None)
+    monkeypatch.setattr(managed_skills, 'prepare_builtin_skills', lambda: None)
+    monkeypatch.setattr(main, 'load_config', lambda: SimpleNamespace(platform='avibe', runtime=SimpleNamespace(
+        default_cwd=str(tmp_path), log_level='INFO')))
+    monkeypatch.setattr(main, '_shipping_preparation', lambda: pytest.fail('OFF entered handoff'))
+    class Prepared(BaseException):
+        pass
+    ordinary = main.prepare_sqlite_state
+    def prepare(config):
+        assert ordinary(config).db_path == target
+        raise Prepared  # Stop before controller, background workers, or a listener.
+    monkeypatch.setattr(main, 'prepare_sqlite_state', prepare)
+    with pytest.raises(Prepared):
+        main.main()
+    assert path.readlink() == target and path.lstat().st_ino == link_before.st_ino
+    with closing(sqlite3.connect(target.as_uri()+'?mode=ro', uri=True)) as db:
+        assert db.execute('SELECT version_num FROM alembic_version').fetchone()[0]
+
+
+@pytest.mark.parametrize('release_during_read', [True, False], ids=['400ms-holder', 'ordinary-timeout'])
+def test_exclusive_registry_holder_is_contention_not_a_phase(tmp_path, monkeypatch, release_during_read):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    import time
+    import main
+
+    config = SimpleNamespace(platform='avibe')
+    path = main.prepare_sqlite_state(config).db_path
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    def incomplete(**_):
+        raise handoff.processes.CoverageUnknown
+    monkeypatch.setattr(handoff.processes, 'discover', incomplete)
+    # Synchronize with the actual read, not candidate setup time.
+    entered, locked, done = threading.Event(), threading.Event(), threading.Event()
+    read = handoff._read_cut_state
+    def observed(**kw):
+        entered.set()
+        return read(**kw)
+    monkeypatch.setattr(handoff, '_read_cut_state', observed)
+    def holder():
+        with closing(sqlite3.connect(path)) as db:
+            db.execute('PRAGMA journal_mode=DELETE')
+            db.execute('BEGIN EXCLUSIVE')
+            locked.set()
+            assert entered.wait(10)
+            if release_during_read:
+                time.sleep(0.4)
+            else:
+                assert done.wait(10)
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(holder)
+        try:
+            assert locked.wait(5)
+            if release_during_read:
+                with main._shipping_preparation() as prepare:
+                    assert prepare(config).db_path == path
+            else:
+                start = time.monotonic()
+                with pytest.raises(sqlite3.OperationalError, match='database is locked'), main._shipping_preparation():
+                    pytest.fail('locked registry admitted preparation')
+                assert time.monotonic() - start >= 4.8
+                assert handoff.local_status() is None
+        finally:
+            done.set()
+            runtime.release_service_instance_lock(verify_owner=True)
+        pending.result(timeout=5)
+
+
+def test_locked_read_retries_only_within_one_budget(monkeypatch):
+    # SQLITE_LOCKED may return before SQLite spends the BUSY timeout. Preserve
+    # the original error and don't restart a full timeout on every attempt.
+    clock, budgets = [0.0], []
+    error = sqlite3.OperationalError('database table is locked')
+    def locked(*, timeout):
+        budgets.append(timeout)
+        clock[0] += 1
+        raise error
+    monkeypatch.setattr(handoff, 'time', SimpleNamespace(monotonic=lambda: clock[0],
+                        sleep=lambda n: clock.__setitem__(0, clock[0]+n)))
+    monkeypatch.setattr(handoff, '_read_cut_state', locked)
+    with pytest.raises(sqlite3.OperationalError) as caught:
+        handoff._startup_phase()
+    assert caught.value is error and len(budgets) == 5
+    assert budgets[0] == 5 and all(a > b for a, b in zip(budgets, budgets[1:]))
 
 
 def test_hot_registry_with_incomplete_coverage_is_not_pre_cut_or_partial(tmp_path, monkeypatch):

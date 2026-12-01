@@ -21,7 +21,9 @@ def test_unrecorded_process_of_aliased_home_remains_until_os_exit(tmp_path, monk
     home = paths.get_vibe_remote_dir()
     home.mkdir(exist_ok=True, parents=True)
     alias = tmp_path / 'alias'
-    alias.symlink_to(home, target_is_directory=True)
+    via = tmp_path / 'instance-location'
+    via.symlink_to(home, target_is_directory=True)
+    alias.symlink_to(via, target_is_directory=True)
     pkg = prior_install(tmp_path)
     (pkg / '__init__.py').touch()
     wait = 'import sys; print("ready", flush=True); sys.stdin.readline()'
@@ -56,6 +58,14 @@ def test_unrecorded_process_of_aliased_home_remains_until_os_exit(tmp_path, monk
         q.wait(timeout=5)
         live = inventory.discover(retained=set(), recorded=inventory.recorded_pids())
         assert {(item.pid, item.role) for item in live} == {(p.pid, 'ui'), (prior.pid, 'service')}
+        # On *first* discovery after a retarget, today's different home cannot
+        # rule out the live P. The outer argv/env spelling did not change.
+        replacement = tmp_path/'replacement'
+        replacement.symlink_to(other, target_is_directory=True)
+        replacement.replace(via)
+        assert alias.samefile(other)
+        with pytest.raises(inventory.CoverageUnknown):
+            inventory.discover(retained=set(), recorded=set())
         # Publication disappeared and the next enumeration omitted P. Still
         # wait for its exact retained execution, not merely its lock or port.
         pids.remove(p.pid)
@@ -69,6 +79,31 @@ def test_unrecorded_process_of_aliased_home_remains_until_os_exit(tmp_path, monk
         p.stdin.close()
         p.wait(timeout=5)
         assert not inventory.discover(retained=live, recorded=set())
+
+
+@pytest.mark.parametrize('suffix', ['.zip', '.pyz'])
+def test_script_identity_precedes_archive_extension(tmp_path, monkeypatch, suffix):
+    from types import SimpleNamespace
+
+    pkg = prior_install(tmp_path/'prior')
+    root = pkg.parent
+    main = root/'main.py'
+    main.write_text('pass\n')
+    alias = root/('launcher'+suffix)
+    alias.hardlink_to(main)
+    assert alias.samefile(main)
+    proc = SimpleNamespace(pid=os.getpid(), create_time=lambda: float('inf'))
+    assert inventory._role(proc, ['python', str(alias)]) == 'service'
+    # Outside a recognizable install the same multi-link inode is still not
+    # a user zipapp by suffix; no positive match means no stop or cut.
+    remote_alias = tmp_path/('outside'+suffix)
+    remote_alias.hardlink_to(main)
+    assert inventory._role(proc, ['python', str(remote_alias)]) == 'unknown'
+    import zipfile
+    archive = tmp_path/('tool'+suffix)
+    with zipfile.ZipFile(archive, 'w') as output:
+        output.writestr('__main__.py', 'pass\n')
+    assert inventory._role(proc, ['python', str(archive)]) is None
 
 
 @pytest.mark.parametrize('failure', ['cwd', 'replaced', 'unresolved-module', 'unresolved-ui'])
@@ -122,6 +157,9 @@ def test_only_plausible_unresolvable_process_blocks(monkeypatch, tmp_path):
 
         def name(self):
             return 'unrelated-helper'
+
+        def exe(self):
+            return '/test-owned/bin/unrelated-helper'
 
         def environ(self):
             raise psutil.AccessDenied(self.pid)

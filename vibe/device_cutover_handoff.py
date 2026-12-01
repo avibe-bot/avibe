@@ -84,7 +84,11 @@ class Paired:
 
 @dataclass(frozen=True)
 class RegistryUnknown:
+    reason: str = 'registry_phase_unknown'
+
     def before_preparation(self):
+        if self.reason == 'registry_link_target_missing':
+            raise InvalidCutoverState('Registry link target is missing')
         raise InvalidCutoverState('Cannot establish the device storage registry phase')
 
 
@@ -92,20 +96,42 @@ class InvalidCutoverState(RuntimeError):
     pass
 
 
+class _MissingRegistryTarget(InvalidCutoverState):
+    pass
+
+
+def _sqlite_contention(exc):
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, 'sqlite_errorcode', None)
+    if code is not None:
+        return code & 0xff in (5, 6)  # SQLITE_BUSY / SQLITE_LOCKED, including extended codes.
+    return str(exc).split(':', 1)[0] in ('database is locked', 'database table is locked', 'database schema is locked')
+
+
 def cut_state() -> str:
-    try:
-        return _read_cut_state()
-    except sqlite3.OperationalError as exc:
-        from storage.migrations import _needs_hot_journal_recovery
+    # Share the ordinary sqlite3.connect read budget (5 seconds), not one
+    # budget per retry. LOCKED can return before SQLite's busy handler waits.
+    deadline = time.monotonic() + 5.0
+    while True:
+        try:
+            return _read_cut_state(timeout=max(0, deadline - time.monotonic()))
+        except sqlite3.OperationalError as exc:
+            if _sqlite_contention(exc):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise  # Preserve ordinary preparation's SQLite error.
+                time.sleep(min(0.05, remaining))
+                continue
+            from storage.migrations import _needs_hot_journal_recovery
 
-        if not _needs_hot_journal_recovery(exc, paths.get_sqlite_state_path()):
-            raise
-        # This is not fresh or evidence of a phase. Only the migration owner's
-        # capacity-admitted recovery may resolve it, after all predecessors exit.
-        return 'registry_recovery'
+            if not _needs_hot_journal_recovery(exc, paths.get_sqlite_state_path()):
+                raise
+            # Only admitted recovery can establish the phase of a hot journal.
+            return 'registry_recovery'
 
 
-def _read_cut_state() -> str:
+def _read_cut_state(*, timeout) -> str:
     """Decide from the main registry only. No ordinary store/ORM/repair path.
 
     In particular a corrupt paired receipt must not send startup back through
@@ -114,15 +140,20 @@ def _read_cut_state() -> str:
     """
     path = paths.get_sqlite_state_path()
     try:
-        path.lstat()
+        entry = path.lstat()
     except FileNotFoundError:
         if any(os.path.lexists(str(path) + suffix) for suffix in ('-wal', '-shm', '-journal')):
             raise InvalidCutoverState('Main registry missing with SQLite recovery files present') from None
         return 'initial'
-    info = path.stat()  # Ordinary startup follows a registry alias; a cut guard never does.
+    try:
+        info = path.stat()  # Ordinary startup follows a registry alias; a cut guard never does.
+    except FileNotFoundError:
+        if stat.S_ISLNK(entry.st_mode):
+            raise _MissingRegistryTarget('Registry link target is missing') from None
+        raise
     if not stat.S_ISREG(info.st_mode):
         raise InvalidCutoverState('Cannot identify the device storage registry')
-    with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+    with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True, timeout=timeout)) as db:
         db.execute('PRAGMA query_only=ON')
         db.execute('BEGIN')
         epoch = read_compatibility_epoch(db)
@@ -184,7 +215,11 @@ def _require_cut_revision(db, path, cut):
 def _startup_phase():
     try:
         return cut_state()
-    except (sqlite3.DatabaseError, OSError, CompatibilityEpochError, InvalidCutoverState, admission.CutoverNotReady):
+    except _MissingRegistryTarget:
+        return 'registry_link_target_missing'
+    except (sqlite3.DatabaseError, OSError, CompatibilityEpochError, InvalidCutoverState, admission.CutoverNotReady) as exc:
+        if _sqlite_contention(exc):
+            raise
         return 'unknown'
 
 
@@ -199,7 +234,9 @@ def _unguarded(phase, reason, generation=None):
         from storage.migrations import IncompatibleDatabaseRevisionError, preflight_database
         try:
             preflight_database(paths.get_sqlite_state_path(), read_only=True)
-        except (IncompatibleDatabaseRevisionError, sqlite3.DatabaseError, OSError):
+        except (IncompatibleDatabaseRevisionError, sqlite3.DatabaseError, OSError) as exc:
+            if _sqlite_contention(exc):
+                raise
             phase = 'unknown'
     if phase in ('initial', 'uninitialized', 'predecessor'):
         _status(reason, generation)
@@ -207,12 +244,13 @@ def _unguarded(phase, reason, generation=None):
     if phase in ('main', 'sealed'):
         _status('partial_cut_waiting_for_recovery')
         return PartialCutDeferred(reason)
-    _status('registry_phase_unknown')
-    return RegistryUnknown()
+    refusal = 'registry_link_target_missing' if phase == 'registry_link_target_missing' else 'registry_phase_unknown'
+    _status(refusal)
+    return RegistryUnknown(refusal)
 
 
 def _ordinary_start(phase):
-    if phase in ('paired', 'unknown', 'uninitialized'):
+    if phase in ('paired', 'unknown', 'registry_link_target_missing', 'uninitialized'):
         return _unguarded(phase, 'registry_uninitialized')
     if phase == 'predecessor':
         info = paths.get_sqlite_state_path().lstat()
@@ -241,7 +279,7 @@ def local_status() -> dict | None:
     if not isinstance(entry, dict) or entry.get('reason') not in {
         'waiting_for_previous_ui', 'waiting_for_previous_service', 'waiting_for_new_listener',
         'coverage_unknown', 'waiting_for_admission', 'sealing', 'registry_uninitialized',
-        'partial_cut_waiting_for_recovery', 'registry_phase_unknown', 'installer_busy',
+        'partial_cut_waiting_for_recovery', 'registry_phase_unknown', 'registry_link_target_missing', 'installer_busy',
     }:
         return None
     # A dead startup/supervisor cannot still be waiting or sealing. Keep an
@@ -249,7 +287,7 @@ def local_status() -> dict | None:
     pid, start = entry.get('writer_pid'), entry.get('writer_start')
     if type(pid) is not int or pid <= 0 or not isinstance(start, str) or not start:
         return None
-    refusals = ('coverage_unknown', 'partial_cut_waiting_for_recovery', 'registry_phase_unknown')
+    refusals = ('coverage_unknown', 'partial_cut_waiting_for_recovery', 'registry_phase_unknown', 'registry_link_target_missing')
     if entry['reason'] not in refusals and runtime.process_start_token(pid) != start:
         return None
     return entry

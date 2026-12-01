@@ -84,6 +84,40 @@ def _target_path(proc: psutil.Process, value: str) -> Path:
     return Path(cwd) / target
 
 
+def _path_at_birth(path: Path, born: float) -> Path:
+    """Resolve every link that contributes to the lookup, including indirect targets.
+
+    A changed link vetoes an identification. A missing component or an
+    unverifiable lookup is not evidence that the original path led elsewhere.
+    """
+    resolved = Path(path.anchor)
+    parts = list(reversed(path.parts[1:]))
+    links = 0
+    while parts:
+        part = parts.pop()
+        if part == '..':
+            resolved = resolved.parent
+            continue
+        candidate = resolved / part
+        info = candidate.lstat()
+        if not stat.S_ISLNK(info.st_mode):
+            resolved = candidate
+            continue
+        links += 1
+        if links > 40 or info.st_ctime > born:
+            raise CoverageUnknown
+        target = candidate.readlink()
+        after = candidate.lstat()
+        if not os.path.samestat(after, info) or after.st_ctime_ns != info.st_ctime_ns:
+            raise CoverageUnknown
+        if target.is_absolute():
+            resolved = Path(target.anchor)
+        parts.extend(reversed(target.parts[1:] if target.is_absolute() else target.parts))
+    if not resolved.samefile(path):
+        raise CoverageUnknown
+    return resolved
+
+
 def _same_home(proc: psutil.Process, home: os.stat_result) -> bool | None:
     env = _read(proc.environ)
     if not env:
@@ -102,11 +136,14 @@ def _same_home(proc: psutil.Process, home: os.stat_result) -> bool | None:
         candidates = [str(Path(user_home) / name) for name in (paths.AVIBE_HOME_DIRNAME, paths.LEGACY_HOME_DIRNAME)]
     else:
         return None
-    known_other = False
+    all_resolved = True
+    born = proc.create_time()
     for name in candidates:
         try:
-            info = _target_path(proc, name).stat()
+            resolved = _path_at_birth(_target_path(proc, name), born)
+            info = resolved.stat()
         except FileNotFoundError:
+            all_resolved = False
             continue
         except _READ_ERRORS:
             return None
@@ -114,12 +151,13 @@ def _same_home(proc: psutil.Process, home: os.stat_result) -> bool | None:
             return None
         if os.path.samestat(info, home):
             return True
-        known_other = True
+        if info.st_ctime > born:
+            all_resolved = False  # A new directory cannot disprove a former binding.
         # A long-lived process may have selected the legacy directory before
         # the modern default was created. Consider both physical identities.
     # A long-lived process can chdir after expanding a relative AVIBE_HOME.
     # Its current directory proves no negative about the originally selected home.
-    return False if known_other and all(Path(name).is_absolute() for name in candidates) else None
+    return False if all_resolved and all(Path(name).is_absolute() for name in candidates) else None
 
 
 def _python_entry(args):
@@ -178,10 +216,7 @@ def _entry_file(proc, path):
     # A newly published file or retargeted link is not evidence of what a
     # still-live interpreter ran. Timestamps can veto a match, never prove one.
     born = proc.create_time()
-    for part in (path, *path.parents):
-        if part.is_symlink() and part.lstat().st_ctime > born:
-            raise CoverageUnknown
-    file = path.resolve(strict=True)
+    file = _path_at_birth(path, born)
     info = file.stat()
     if not stat.S_ISREG(info.st_mode) or info.st_ctime > born:
         raise CoverageUnknown
@@ -222,18 +257,29 @@ def _import_role(proc, argv, switches, leaf, role):
 
 
 def _role(proc: psutil.Process, argv: list[str]) -> Role | Literal['unknown'] | None:
-    if not argv or runtime._systemd_scope_target_argv(argv):
-        return None  # Only the independently enumerated child opens the stores.
+    if not argv:
+        return 'unknown'
+    if runtime._systemd_scope_target_argv(argv):
+        image = _read(proc.exe)
+        return None if image and Path(image).name == 'systemd-run' else 'unknown'
     executable = Path(argv[0]).name.lower()
     if executable in ('service_main.py', 'main.py'):
         kind, entry, uncertain, switches = 'script', argv[0], False, set()
     else:
         kind, entry, uncertain, switches = _python_entry(argv[1:])
-        uncertain |= not executable.startswith(('python', 'pypy'))
+        if not executable.startswith(('python', 'pypy')):
+            # A wrapper's arguments do not identify a service. A disguised
+            # interpreter or an unavailable OS image is not a negative either.
+            image = _read(proc.exe)
+            if not image or Path(image).name.lower().startswith(('python', 'pypy')):
+                return 'unknown'
+            return None
+    if uncertain:
+        return 'unknown'
     if kind == 'c':
         if not _UI_ENTRY.match(entry):
             return None
-        if uncertain or len(entry) > 8192:
+        if len(entry) > 8192:
             return 'unknown'
         try:
             called = any(isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
@@ -246,20 +292,21 @@ def _role(proc: psutil.Process, argv: list[str]) -> Role | Literal['unknown'] | 
         leaf = {'main': 'main.py', 'vibe.service_main': 'vibe/service_main.py'}.get(entry)
         if leaf is None:
             return None
-        return 'unknown' if uncertain else _import_role(proc, argv, switches, leaf, 'service')
+        return _import_role(proc, argv, switches, leaf, 'service')
     if kind != 'script' or entry in ('', '-'):
         return None
     plausible = Path(entry).name.lower() in ('service_main.py', 'main.py')
-    if uncertain:
-        return 'unknown' if plausible else None
-    if not plausible and Path(entry).suffix.lower() in ('.pyz', '.zip') and not _target_path(proc, entry).is_symlink():
-        return None  # A user zipapp with no visible supported entry.
+    # Includes .zip and .pyz: Python can execute a hard-linked service script
+    # under either suffix. A suffix never overrides an inode or link count.
     file = _entry_file(proc, _target_path(proc, entry))
     if any(_product_entry(file, leaf) for leaf in ('main.py', 'vibe/service_main.py')):
         return 'service'
     # A moved install or changed cwd can leave a different accessible main.py.
     # Lack of a layout match is not sufficient to dismiss that execution.
-    if plausible or file.name in ('main.py', 'service_main.py') or file.stat().st_nlink != 1:
+    if (plausible or file.name in ('main.py', 'service_main.py') or file.stat().st_nlink != 1
+            or not Path(entry).is_absolute()):
+        # A different file at a relative name after chdir cannot rule out the
+        # original entry, even if the new file itself predates this process.
         return 'unknown'
     return None
 
@@ -270,6 +317,8 @@ def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, r
         owner = _read(proc.username)
         if owner is not None and os.path.normcase(owner) != user:
             return None
+        if proc.status() == psutil.STATUS_ZOMBIE:
+            return None
         start = runtime.process_start_token(pid)
         argv = _read(proc.cmdline)
         if argv:
@@ -277,27 +326,27 @@ def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, r
                 role = _role(proc, argv)
             except (psutil.AccessDenied, OSError, RuntimeError):
                 role = 'unknown'
-            if role is None:
-                return None
         else:
-            # Many OS entries deny argv. Only a known record or an interpreter
-            # that could run a supported entry is positive evidence here.
-            name = _read(proc.name) or ''
-            if pid not in recorded and not name.lower().startswith(('python', 'pypy')):
-                return None
+            # Unavailable argv is not a negative by itself. Only an unrecorded
+            # non-interpreter with a corroborating OS image is out of scope.
             role = 'unknown'
-        if proc.status() == psutil.STATUS_ZOMBIE:
-            return None
-        matches = _same_home(proc, home)
-        if matches is False:
-            return None
-        if not matches or owner is None or role == 'unknown' or not start:
+            name = _read(proc.name) or ''
+            if name and pid not in recorded and not name.lower().startswith(('python', 'pypy')):
+                image = _read(proc.exe)
+                if image and not Path(image).name.lower().startswith(('python', 'pypy')):
+                    role = None
+        matches = None if role is None else _same_home(proc, home)
+        if not start:
             raise CoverageUnknown
         if runtime.process_start_token(pid) != start:
             # Never combine fields read from different occupants. Reclassify
             # once; recurring churn is not evidence of an empty slot.
             if retry:
                 return _observe(pid, recorded, home, user, retry=False)
+            raise CoverageUnknown
+        if role is None or matches is False:
+            return None
+        if not matches or owner is None or role == 'unknown':
             raise CoverageUnknown
         return Generation(pid, start, role)
     except psutil.NoSuchProcess:
