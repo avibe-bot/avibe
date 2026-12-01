@@ -102,6 +102,20 @@ describe("a standalone Runtime's own report of an install", () => {
     // From POST /api/upgrade synchronous restart scheduling failure (ok: true, restarting: false).
     expect(modelFromRuntime(runtime(null), { ...idle, result: { ok: true, target: '3.2.11', outcome: blocked } }).status)
       .toEqual({ kind: 'restart-blocked' });
+    // Manual restart from the blocked state shows restarting (info), not green updated.
+    expect(modelFromRuntime({ ...runtime(null), upgrade_result: blocked }, { ...idle, restarting: true }).status)
+      .toEqual({ kind: 'restarting' });
+
+    // A fresher server state clears a stale local blocked result (installed_and_running or current catches up).
+    const running = { state: 'installed_and_running' as const, installed_version: '3.2.11', running_version: '3.2.11' };
+    expect(modelFromRuntime(
+      { current: '3.2.11', latest: '3.2.11', has_update: false, error: null, install: null, upgrade_result: running },
+      { ...idle, result: { ok: true, target: '3.2.11', outcome: blocked } },
+    ).status).toEqual({ kind: 'current', awaitingStable: false });
+    expect(modelFromRuntime(
+      { current: '3.2.11', latest: '3.2.11', has_update: false, error: null, install: null },
+      { ...idle, result: { ok: true, target: '3.2.11', outcome: blocked } },
+    ).status).toEqual({ kind: 'current', awaitingStable: false });
 
     // install_failed keeps today's failure state.
     const failed = { state: 'install_failed' as const, installed_version: null, running_version: '3.2.10' };
@@ -115,7 +129,6 @@ describe("a standalone Runtime's own report of an install", () => {
       idle,
     ).status).toEqual({ kind: 'updated', version: '3.2.11', restarting: true });
 
-    const running = { state: 'installed_and_running' as const, installed_version: '3.2.11', running_version: '3.2.11' };
     expect(modelFromRuntime(
       { current: '3.2.11', latest: '3.2.11', has_update: false, error: null, install: null, upgrade_result: running },
       idle,

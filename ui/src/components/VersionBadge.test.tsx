@@ -1593,4 +1593,32 @@ describe('host-started desktop update discovery and follow', () => {
     fireEvent.click(screen.getByRole('button', { name: i18n.t('common.restart') }));
     await waitFor(() => expect(control).toHaveBeenCalledWith('restart'));
   });
+
+  it('keeps the blocked message in place and shows existing restartRefused copy when Restart is refused', async () => {
+    const refused = Object.assign(new Error('refused'), { code: 'restart_refused' });
+    const control = vi.fn(async () => { throw refused; });
+    api.getVersion.mockResolvedValue({
+      current: '3.2.10',
+      latest: '3.2.11',
+      has_update: true,
+      error: null,
+      install: null,
+      upgrade_result: {
+        state: 'installed_restart_blocked',
+        installed_version: '3.2.11',
+        running_version: '3.2.10',
+      },
+    });
+    render(
+      <StatusContext.Provider value={{ status: { state: 'running' }, health: true, refreshStatus: async () => null, control }}>
+        <I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>
+      </StatusContext.Provider>,
+    );
+    const trigger = await screen.findByTitle('v3.2.10');
+    fireEvent.click(trigger);
+    expect(await screen.findByText(i18n.t('update.status.restartBlocked'))).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('common.restart') }));
+    expect(await screen.findByText(i18n.t('settings.restartRefused'))).toBeTruthy();
+    expect(screen.getByText(i18n.t('update.status.restartBlocked'))).toBeTruthy();
+  });
 });

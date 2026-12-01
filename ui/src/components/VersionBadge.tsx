@@ -99,6 +99,7 @@ export const VersionBadge: React.FC<{
   const [checking, setChecking] = React.useState(false);
   const [upgrading, setUpgrading] = React.useState(false);
   const [restarting, setRestarting] = React.useState(false);
+  const [restartRefused, setRestartRefused] = React.useState(false);
   const [upgradeResult, setUpgradeResult] = React.useState<UpgradeResult | null>(null);
   // The version an install was asked for, so its result never names a later offer.
   const [upgradeTarget, setUpgradeTarget] = React.useState<string | null>(null);
@@ -205,6 +206,16 @@ export const VersionBadge: React.FC<{
       setRemoteUpdateTimedOut(false);
       setRemoteDisconnected(false);
     }
+    setUpgradeResult((previous) => {
+      if (!previous || !('upgrade_result' in previous)) return previous;
+      const local = previous.upgrade_result;
+      if (local?.state !== 'installed_restart_blocked') return previous;
+      if (info.upgrade_result?.state === 'installed_and_running') return null;
+      if (local.installed_version && normalizeVersion(info.current) === normalizeVersion(local.installed_version)) {
+        return null;
+      }
+      return previous;
+    });
   }, [reconcileInstall]);
   const failControl = (
     action: 'check' | 'prereleases' | 'auto_update',
@@ -597,6 +608,7 @@ export const VersionBadge: React.FC<{
   const handleRestart = async () => {
     if (!statusContext || restarting || upgrading) return;
     setRestarting(true);
+    setRestartRefused(false);
     try {
       await statusContext.control('restart');
       scheduleUpgradeReload(() => {
@@ -605,6 +617,9 @@ export const VersionBadge: React.FC<{
       });
     } catch (error) {
       console.error('Failed to restart Avibe:', error);
+      if ((error as { code?: unknown } | null)?.code === 'restart_refused') {
+        setRestartRefused(true);
+      }
       setRestarting(false);
     }
   };
@@ -852,6 +867,7 @@ export const VersionBadge: React.FC<{
   const refresh = () => {
     // A new check supersedes the last install's result.
     setUpgradeResult(null);
+    setRestartRefused(false);
     setRemoteRequestError(null);
     nativeInstall.reset();
     resetOutage();
@@ -990,6 +1006,9 @@ export const VersionBadge: React.FC<{
                 )}
                 {upgradeResult?.ok && upgradeResult.activation_notice && (
                   <p className="whitespace-pre-wrap break-words text-xs text-muted">{upgradeResult.activation_notice}</p>
+                )}
+                {restartRefused && (
+                  <p role="alert" className="text-xs text-destructive-ink">{t('settings.restartRefused')}</p>
                 )}
               </>}
             /></Suspense>
