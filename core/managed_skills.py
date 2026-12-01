@@ -83,6 +83,7 @@ class ManagedSkill:
     frontmatter_bytes: int = 0
     disable_model_invocation: bool = False
     requires: str = ""
+    availability_disabled: bool = False
 
 
 @dataclass
@@ -1051,7 +1052,7 @@ def _with_availability(skill: ManagedSkill) -> ManagedSkill:
     except Exception:
         logger.info("Skill availability unknown, not advertised: %s", skill.name)
         available = False
-    return skill if available else replace(skill, disable_model_invocation=True)
+    return skill if available else replace(skill, disable_model_invocation=True, availability_disabled=True)
 
 
 def catalog_page_of(
@@ -1087,9 +1088,19 @@ def catalog_page_of(
     return pages[page - 1], page + 1 if page < len(pages) else None
 
 
-def catalog_page(skills: Sequence[ManagedSkill], page: int) -> tuple[Sequence[ManagedSkill], int | None]:
+def catalog_page(
+    skills: Sequence[ManagedSkill],
+    page: int,
+    *,
+    include_manual: bool = False,
+) -> tuple[Sequence[ManagedSkill], int | None]:
     listed = sorted(
-        (skill for skill in skills if not skill.disable_model_invocation),
+        (
+            skill
+            for skill in skills
+            if not skill.disable_model_invocation
+            or (include_manual and not skill.availability_disabled)
+        ),
         key=lambda item: (item.name.casefold(), item.name, item.description, str(item.directory)),
     )
     return catalog_page_of(listed, lambda skill: f"- {skill.name}: {skill.description}", page)
@@ -1106,8 +1117,11 @@ def render_skill_catalog_prompt(skills: Sequence[ManagedSkill]) -> str:
 def render_skill_catalog_blocks(skills: Sequence[ManagedSkill]) -> list[RenderedPromptBlock]:
     entries, next_page = catalog_page(skills, 1)
     rows = "\n".join(_skill_list_rows(entries))
+    has_manual_skills = any(
+        skill.disable_model_invocation and not skill.availability_disabled for skill in skills
+    )
     if not rows:
-        if any(skill.disable_model_invocation for skill in skills):
+        if has_manual_skills:
             return [render_prompt_block("skills-manual-prompt")]
         return []
     blocks = [render_prompt_block("skills-prompt"), render_prompt_block("skills-catalog-heading")]
@@ -1128,7 +1142,11 @@ def render_skill_content(skill: ManagedSkill) -> str:
     directory = "".join(
         f"&#x{ord(char):X};" if unicodedata.category(char).startswith("C") else char for char in directory
     )
-    return f'<skill_content name="{name}" directory="{directory}">\n{skill.body}</skill_content>'
+    manual_attribute = ' disable-model-invocation="true"' if skill.disable_model_invocation else ""
+    return (
+        f'<skill_content name="{name}" directory="{directory}"{manual_attribute}>\n'
+        f'{skill.body}</skill_content>'
+    )
 
 
 def _open_selected_directory(skill: ManagedSkill) -> tuple[int | None, tuple[int, int]]:
@@ -1246,6 +1264,7 @@ def load_skill(
             frontmatter_bytes=loaded.frontmatter_bytes,
             disable_model_invocation=loaded.disable_model_invocation,
             requires=loaded.requires,
+            availability_disabled=winner.availability_disabled,
         )
     except OSError:
         return None
