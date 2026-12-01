@@ -494,8 +494,14 @@ fn update_hold(v: &Value) -> Result<Value, ClientError> {
     let mut out = Map::new();
     out.insert("reason".into(), json!(reason));
     if let (Some(pid), Some(label)) = (
-        object.get("pid").and_then(Value::as_u64).filter(|&pid| pid > 0 && pid <= u32::MAX as u64),
-        object.get("label").and_then(Value::as_str).filter(|value| !value.trim().is_empty() && value.len() <= 128),
+        object
+            .get("pid")
+            .and_then(Value::as_u64)
+            .filter(|&pid| pid > 0 && pid <= u32::MAX as u64),
+        object
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty() && value.len() <= 128),
     ) {
         out.insert("pid".into(), json!(pid));
         out.insert("label".into(), json!(label));

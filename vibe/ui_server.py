@@ -11648,11 +11648,10 @@ async def upgrade():
         return jsonify({"ok": False, "error": "invalid_request"}), 422
     # Missing preserves the released endpoint: old Workbenches continue without
     # acquiring a new confirmation contract.
-    from vibe.device_update_hold import update_hold_async
+    from vibe.device_update_hold import hold_upgrade_response, update_hold_async
 
-    if await update_hold_async() is not None:
-        result = await asyncio.to_thread(api.do_upgrade, target_version=target)
-        return jsonify(result)
+    if (hold := await update_hold_async()) is not None:
+        return jsonify(await asyncio.to_thread(hold_upgrade_response, hold))
     if confirm_interrupt is False:
         interruptions = await count_upgrade_interruptions()
         if interruptions.requires_confirmation:

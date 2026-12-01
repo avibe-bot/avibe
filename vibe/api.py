@@ -8096,23 +8096,10 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
             "restarting": False,
             "code": "desktop_managed_runtime",
         }
-    from vibe.device_update_hold import format_panel_hold_message, hold_upgrade_result, update_hold
+    from vibe.device_update_hold import hold_upgrade_response, update_hold
 
     if (hold := update_hold()) is not None:
-        try:
-            language = V2Config.load().language
-        except Exception:
-            language = "en"
-        return {
-            "ok": False,
-            "code": "update_held_by_cutover",
-            "update_hold": hold,
-            "upgrade_result": hold_upgrade_result(hold, __version__),
-            "message": format_panel_hold_message(hold, language),
-            "output": None,
-            "activation_notice": None,
-            "restarting": False,
-        }
+        return hold_upgrade_response(hold, running_version=__version__)
 
     current_vibe_path = get_running_vibe_path()
     source_build = get_build_identity().kind == "source"

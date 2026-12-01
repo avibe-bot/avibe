@@ -80,7 +80,7 @@ def test_update_hold_names_process_only_when_verified_and_readable(monkeypatch: 
         _enable_switch(monkeypatch, bad, token="1700000000.0")
         assert device_update_hold.update_hold() == {"reason": "waiting_for_previous_service"}
 
-    # Record conflict -> never names a process
+    # Record conflict -> never names a process (top-level or nested blocker reason)
     for conflict in ("record_conflict", "partial_cut_record_conflict"):
         conflict_status = {
             "reason": conflict,
@@ -93,6 +93,33 @@ def test_update_hold_names_process_only_when_verified_and_readable(monkeypatch: 
         }
         _enable_switch(monkeypatch, conflict_status, token="1700000000.0")
         assert device_update_hold.update_hold() == {"reason": conflict}
+
+    for top_reason, expected in (
+        ("coverage_unknown", "record_conflict"),
+        ("partial_cut_waiting_for_recovery", "partial_cut_record_conflict"),
+    ):
+        nested_conflict = {
+            "reason": top_reason,
+            "last_observed_blocker": {
+                "pid": 4242,
+                "start": "1700000000.0",
+                "label": "python main.py",
+                "reason": "record_conflict",
+            },
+        }
+        _enable_switch(monkeypatch, nested_conflict, token="1700000000.0")
+        assert device_update_hold.update_hold() == {"reason": expected}
+
+
+def test_update_hold_preserved_when_cut_state_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
+    monkeypatch.setattr(device_cutover_handoff, "local_status", lambda: {"reason": "registry_phase_unknown"})
+    monkeypatch.setattr(
+        device_cutover_handoff,
+        "cut_state",
+        lambda: (_ for _ in ()).throw(device_cutover_handoff.InvalidCutoverState("unreadable")),
+    )
+    assert device_update_hold.update_hold() == {"reason": "registry_phase_unknown"}
 
 
 def test_cmd_upgrade_declines_before_lookup_or_plan(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -288,13 +315,18 @@ def test_ui_server_endpoints_idle_desktop_request_and_upgrade(monkeypatch: pytes
     assert body["update_hold"] == {"reason": "coverage_unknown"}
     assert body["upgrade_result"]["state"] == "update_held_by_cutover"
 
-    # 4. POST /api/upgrade declines before interruption count or plan
+    # 4. POST /api/upgrade declines directly from observed hold without calling count_upgrade_interruptions or do_upgrade
     monkeypatch.setattr(upgrade, "is_desktop_managed_runtime", lambda *_a, **_kw: False)
     monkeypatch.setattr(api, "is_desktop_managed_runtime", lambda *_a, **_kw: False)
     monkeypatch.setattr(api.V2Config, "load", classmethod(lambda cls: SimpleNamespace(language="en")))
     monkeypatch.setattr(
         "vibe.upgrade_interruptions.count_upgrade_interruptions",
         AsyncMock(side_effect=AssertionError("must not count interruptions when held")),
+    )
+    monkeypatch.setattr(
+        api,
+        "do_upgrade",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not invoke do_upgrade on held branch")),
     )
     r_upg = client.post(
         "/api/upgrade",

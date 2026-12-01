@@ -34,13 +34,27 @@ def update_hold() -> dict[str, Any] | None:
     status = device_cutover_handoff.local_status()
     if status is None:
         return None
-    if device_cutover_handoff.cut_state() == "paired":
-        return None
+    try:
+        if device_cutover_handoff.cut_state() == "paired":
+            return None
+    except Exception:
+        # Unreadable registry phase (e.g. registry_phase_unknown or
+        # registry_link_target_missing) means cutover is not confirmed paired.
+        pass
 
     reason = str(status["reason"])
-    hold: dict[str, Any] = {"reason": reason}
     blocker = status.get("last_observed_blocker")
-    if reason not in RECORD_CONFLICT_REASONS and isinstance(blocker, Mapping):
+    blocker_reason = blocker.get("reason") if isinstance(blocker, Mapping) else None
+    if reason in RECORD_CONFLICT_REASONS or blocker_reason == "record_conflict":
+        normalized_reason = (
+            "partial_cut_record_conflict"
+            if reason in ("partial_cut_waiting_for_recovery", "partial_cut_record_conflict")
+            else "record_conflict"
+        )
+        return {"reason": normalized_reason}
+
+    hold: dict[str, Any] = {"reason": reason}
+    if isinstance(blocker, Mapping):
         pid = blocker.get("pid")
         label = _readable_label(blocker.get("label"))
         start = blocker.get("start")
@@ -81,6 +95,36 @@ def hold_upgrade_result(hold: Mapping[str, Any], running_version: str | None) ->
         result["pid"] = pid
         result["label"] = label
     return result
+
+
+def hold_upgrade_response(
+    hold: Mapping[str, Any],
+    *,
+    running_version: str | None = None,
+    language: str | None = None,
+) -> dict[str, Any]:
+    """Structured refusal payload returned by `do_upgrade` and `POST /api/upgrade`."""
+    if running_version is None:
+        from vibe import __version__
+
+        running_version = __version__
+    if language is None:
+        try:
+            from config.v2_config import V2Config
+
+            language = V2Config.load().language
+        except Exception:
+            language = "en"
+    return {
+        "ok": False,
+        "code": "update_held_by_cutover",
+        "update_hold": dict(hold),
+        "upgrade_result": hold_upgrade_result(hold, running_version),
+        "message": format_panel_hold_message(hold, language),
+        "output": None,
+        "activation_notice": None,
+        "restarting": False,
+    }
 
 
 def format_cli_hold_message(hold: Mapping[str, Any]) -> str:
