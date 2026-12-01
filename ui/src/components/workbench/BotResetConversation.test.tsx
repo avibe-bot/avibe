@@ -309,10 +309,15 @@ describe('safety refusal error action', () => {
     ).toBe(false);
   });
 
-  it('gates the reset button to only the latest backend-failure notice when no conversation_reset follows it', () => {
+  it('gates the reset button to only the latest failed-Turn row (notify or failed final error) when no conversation_reset follows it', () => {
     const userMsg = { type: 'user', author: 'user', source: 'user', metadata: {} };
     const fail1 = failureNotice('turn-1');
     const fail2 = failureNotice('turn-2');
+    const errorFinal = {
+      ...failureNotice('turn-error-final'),
+      type: 'error',
+      metadata: { turn_id: 'turn-error-final', error_kind: 'refusal' },
+    };
     const resetDivider = {
       type: 'notify',
       author: 'system',
@@ -323,8 +328,34 @@ describe('safety refusal error action', () => {
     expect(latestResettableFailureIndex([userMsg])).toBe(-1);
     expect(latestResettableFailureIndex([userMsg, fail1])).toBe(1);
     expect(latestResettableFailureIndex([userMsg, fail1, userMsg, fail2])).toBe(3);
+    expect(latestResettableFailureIndex([userMsg, errorFinal])).toBe(1);
     expect(latestResettableFailureIndex([userMsg, fail1, resetDivider])).toBe(-1);
+    expect(latestResettableFailureIndex([userMsg, errorFinal, resetDivider])).toBe(-1);
     expect(latestResettableFailureIndex([userMsg, fail1, resetDivider, userMsg, fail2])).toBe(4);
+  });
+
+  it('renders the Reset conversation button on a failed final error row when provenance reports refusal', async () => {
+    const onReset = vi.fn();
+    vi.spyOn(modelsApi, 'getTurnProvenance').mockResolvedValue(
+      provenanceWith({
+        source_id: 'src_1',
+        configured_model_id: 'claude-sonnet-5-5',
+        channel: 'hub',
+        reason: 'backend_error',
+        stream_started: null,
+        error_kind: 'refusal',
+      }),
+    );
+    const failedFinalRow: WorkbenchMessage = {
+      ...failureNotice('turn-final-refusal'),
+      type: 'error',
+      metadata: { turn_id: 'turn-final-refusal', error_kind: 'refusal' },
+    };
+
+    render(wrap(<FailureResetConversation message={failedFinalRow} onReset={onReset} />));
+    const button = await screen.findByRole('button', { name: 'Reset conversation' });
+    fireEvent.click(button);
+    expect(onReset).toHaveBeenCalledTimes(1);
   });
 
   it('renders the Reset conversation button on a failed Turn notice only for an explicit refusal error_kind', async () => {

@@ -23,9 +23,27 @@ export function isSafetyRefusalProvenance(record: TurnProvenance | null | undefi
 }
 
 /**
- * Index of the only backend-failure notice eligible to show a Reset button:
- * the latest backend-failure notice, and ONLY when no `conversation_reset`
- * divider follows it. Older failures stay inert and fire no provenance fetch.
+ * Whether a transcript row represents a failed Turn that may carry the
+ * in-transcript Reset action (subject to explicit refusal/safety provenance).
+ * Covers both `backend_failure` notify rows and failed final `error` rows
+ * emitted by Vibey when a model refusal/safety stop ends a completed response.
+ */
+export function isResettableFailureRow(message: {
+  type: string;
+  author: string;
+  source?: string | null;
+  metadata?: Record<string, unknown> | null;
+}): boolean {
+  if (message.metadata?.detached || message.metadata?.replayed) return false;
+  if (isBackendFailureNotice(message)) return true;
+  return message.type === 'error' && message.author === 'agent';
+}
+
+/**
+ * Index of the only failure row eligible to show a Reset button:
+ * the latest failed-Turn row (`backend_failure` notify or failed final `error`),
+ * and ONLY when no `conversation_reset` divider follows it. Older failures stay
+ * inert and fire no provenance fetch.
  */
 export function latestResettableFailureIndex(
   messages: ReadonlyArray<{
@@ -38,7 +56,7 @@ export function latestResettableFailureIndex(
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const message = messages[i];
     if (isConversationResetNotice(message)) return -1;
-    if (isBackendFailureNotice(message)) return i;
+    if (isResettableFailureRow(message)) return i;
   }
   return -1;
 }

@@ -3816,26 +3816,30 @@ export const ChatPage: React.FC = () => {
       if (result.ok) {
         setResetDialogSessionId(null);
         setResetError(null);
-        appendMessage({
-          id: result.message_id,
-          scope_id: session.scope_id ?? '',
-          session_id: result.session_id,
-          platform: 'avibe',
-          author: 'system',
-          type: 'notify',
-          source: 'system',
-          author_id: null,
-          author_name: null,
-          native_message_id: null,
-          parent_native_message_id: null,
-          text: '',
-          content: {},
-          metadata: { event: 'conversation_reset' },
-          created_at: result.reset_at,
-          updated_at: result.reset_at,
-          delivered_at: result.reset_at,
-          read_at: result.reset_at,
-        });
+        if (historicalWindowRef.current) {
+          void reloadLatestMessages();
+        } else {
+          appendMessage({
+            id: result.message_id,
+            scope_id: session.scope_id ?? '',
+            session_id: result.session_id,
+            platform: 'avibe',
+            author: 'system',
+            type: 'notify',
+            source: 'system',
+            author_id: null,
+            author_name: null,
+            native_message_id: null,
+            parent_native_message_id: null,
+            text: '',
+            content: {},
+            metadata: { event: 'conversation_reset' },
+            created_at: result.reset_at,
+            updated_at: result.reset_at,
+            delivered_at: result.reset_at,
+            read_at: result.reset_at,
+          });
+        }
         void syncTurnState();
         return;
       }
@@ -3852,7 +3856,7 @@ export const ChatPage: React.FC = () => {
       resetBusyRef.current = false;
       setResetBusy(false);
     }
-  }, [session, appendMessage, syncTurnState, t]);
+  }, [session, appendMessage, reloadLatestMessages, syncTurnState, t]);
 
   const observationAgentName = conversationBotName ?? agentDisplayName;
   useLiveActivityObservation(routeSurfaceActive && observationAgentName && session && session.id === sessionId && viewState !== 'loading' && viewState !== 'failed' ? {

@@ -4,8 +4,7 @@ import { useTranslation } from 'react-i18next';
 
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
-import { isSafetyRefusalProvenance } from '../../lib/botReset';
-import { isBackendFailureNotice } from '../../lib/chatMessageTypes';
+import { isResettableFailureRow, isSafetyRefusalProvenance } from '../../lib/botReset';
 import { ApiCallError } from '../settings/models/modelsApi';
 import { Button } from '../ui/button';
 import { readRecord } from './failureDetailsReads';
@@ -36,9 +35,7 @@ export function FailureResetConversation({
   const turnId =
     !readOnly
     && capabilities.can_manage_instance
-    && isBackendFailureNotice(message)
-    && !message.metadata?.detached
-    && !message.metadata?.replayed
+    && isResettableFailureRow(message)
     && typeof rawTurnId === 'string'
     && rawTurnId.trim()
       ? rawTurnId.trim()
