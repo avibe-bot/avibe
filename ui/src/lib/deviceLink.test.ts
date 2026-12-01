@@ -189,21 +189,24 @@ describe('deviceLink (signed page half of device channel v1)', () => {
       const redirected = jsonResponse({ current: '3.2.10' }, 200);
       Object.defineProperty(redirected, 'redirected', { value: true });
 
-      for (const response of [
-        jsonResponse({ current: '3.2.11', device_channel: 0 }),
-        jsonResponse({ current: '3.2.11', device_channel: 2 }),
-        jsonResponse({ current: '3.2.11', device_channel: '1' }),
-        jsonResponse({ current: '3.2.11', device_channel: null }),
-        jsonResponse({ current: '3.2.11', device_channel: true }),
-        jsonResponse({ latest: '3.2.10' }),
-        jsonResponse(['not-an-object']),
-        new Response('null', { status: 200 }),
-        redirected,
-        jsonResponse({ ok: false, code: 'registry_unavailable' }, 503, { 'Retry-After': '30' }),
-      ]) {
+      for (const [response, expectedSwitched] of [
+        [jsonResponse({ current: '3.2.11', device_channel: 0 }), true],
+        [jsonResponse({ current: '3.2.11', device_channel: 2 }), true],
+        [jsonResponse({ current: '3.2.11', device_channel: '1' }), true],
+        [jsonResponse({ current: '3.2.11', device_channel: null }), true],
+        [jsonResponse({ current: '3.2.11', device_channel: true }), true],
+        [jsonResponse({ latest: '3.2.10' }), false],
+        [jsonResponse(['not-an-object']), false],
+        [new Response('null', { status: 200 }), false],
+        [redirected, false],
+        [jsonResponse({ ok: false, code: 'registry_unavailable' }, 503, { 'Retry-After': '30' }), false],
+      ] as const) {
         request.mockResolvedValueOnce(response);
         const result = await probeDeviceChannelVersion(request);
         expect(result.kind).toBe('indeterminate');
+        if (result.kind === 'indeterminate') {
+          expect(Boolean(result.switched)).toBe(expectedSwitched);
+        }
       }
     });
 
@@ -273,6 +276,87 @@ describe('deviceLink (signed page half of device channel v1)', () => {
       expect(reprobeDeviceChannelOnStreamReconnect(request)).toBeNull();
       await expect(requestDeviceChannelVersion(request)).resolves.toEqual({ kind: 'v1' });
       expect(request).toHaveBeenCalledTimes(6);
+    });
+
+    it('keeps cached legacy on failed re-probe (503, network error, redirect, missing current) and leaves only on device_channel', async () => {
+      vi.useFakeTimers();
+      installIosBridge(async () => described, { device: 1 });
+      const changes: string[] = [];
+      const unsubscribe = subscribeDeviceChannelVersion(() => {
+        changes.push(getDeviceChannelVersionStatus());
+      });
+      cleanups.push(unsubscribe);
+
+      const request = vi.fn<DeviceLinkRequestFn>();
+      request.mockResolvedValueOnce(jsonResponse({ current: '3.2.10' }));
+      await expect(ensureDeviceChannelVersion(request)).resolves.toEqual({ kind: 'legacy' });
+      expect(getDeviceChannelVersionStatus()).toBe('legacy');
+      expect(changes).toEqual(['legacy']);
+
+      const redirected = jsonResponse({ current: '3.2.10' }, 200);
+      Object.defineProperty(redirected, 'redirected', { value: true });
+
+      // 503, network error, redirect, and 200 without current all keep `legacy` and arm no retry timers.
+      request.mockResolvedValueOnce(jsonResponse({ error: 'down' }, 503));
+      await expect(reprobeDeviceChannelOnStreamReconnect(request)).resolves.toEqual({ kind: 'legacy' });
+      request.mockRejectedValueOnce(new TypeError('offline'));
+      await expect(requestDeviceChannelVersion(request, undefined, { reprobeLegacy: true, scheduleAutoRetry: true })).resolves.toEqual({ kind: 'legacy' });
+      request.mockResolvedValueOnce(redirected);
+      await expect(reprobeDeviceChannelOnStreamReconnect(request)).resolves.toEqual({ kind: 'legacy' });
+      request.mockResolvedValueOnce(jsonResponse({ latest: '3.2.10' }));
+      await expect(reprobeDeviceChannelOnStreamReconnect(request)).resolves.toEqual({ kind: 'legacy' });
+
+      expect(getDeviceChannelVersionStatus()).toBe('legacy');
+      expect(changes).toEqual(['legacy']);
+      const callsAfterFailures = request.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(60_000);
+      await flushMicrotasks();
+      expect(request).toHaveBeenCalledTimes(callsAfterFailures);
+
+      // Fresh 200 JSON carrying device_channel: 0 leaves `legacy` into `indeterminate` (switched, not ready).
+      request.mockResolvedValueOnce(jsonResponse({ current: '3.2.11', device_channel: 0 }));
+      await expect(reprobeDeviceChannelOnStreamReconnect(request)).resolves.toEqual({
+        kind: 'indeterminate',
+        retryAfterMs: null,
+        switched: true,
+      });
+      expect(getDeviceChannelVersionStatus()).toBe('indeterminate');
+      expect(changes).toEqual(['legacy', 'indeterminate']);
+    });
+
+    it('wakes an active v1-capable link session when a reconnect re-probe discovers device_channel: 1', async () => {
+      let switched = false;
+      const { call } = installIosBridge(async (method) => {
+        if (method === 'device.describe') return described;
+        if (method === 'device.linkChallenge') return { state: 'linked', device_id: 'dev_1' };
+        throw new Error(`unexpected ${method}`);
+      });
+      const request = vi.fn<DeviceLinkRequestFn>(async (url) => {
+        if (url === '/api/version') {
+          return switched
+            ? jsonResponse({ current: '3.2.11', device_channel: 1 })
+            : jsonResponse({ current: '3.2.10' });
+        }
+        if (url === '/api/devices/self') return jsonResponse({ ok: true });
+        throw new Error(`unexpected ${url}`);
+      });
+
+      const stop = startDeviceLinkSession({ request, principal: 'remote:sub_1' });
+      cleanups.push(stop);
+      await flushMicrotasks();
+
+      expect(getDeviceChannelVersionStatus()).toBe('legacy');
+      expect(window.avibeDevice).toBeUndefined();
+      expect(call).not.toHaveBeenCalledWith('device.linkChallenge', expect.anything());
+
+      // Instance upgrades in place; workbench reconnect re-probe pins v1 and immediately resumes the link session.
+      switched = true;
+      await reprobeDeviceChannelOnStreamReconnect(request);
+      await flushMicrotasks();
+
+      expect(getDeviceChannelVersionStatus()).toBe('v1');
+      expect(window.avibeDevice).toBeDefined();
+      expect(call).toHaveBeenCalledWith('device.linkChallenge', {});
     });
 
     it('retries indeterminate /api/version under bounded backoff (honoring Retry-After) and links when v1 arrives', async () => {

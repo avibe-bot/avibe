@@ -63,8 +63,9 @@ async function claimNext(
   excludeLeaseTokens: string[],
   allowCreate: boolean,
   kinds: Array<'alarm' | 'reminder'>,
+  signal?: AbortSignal,
 ): Promise<ScheduleClaim | null> {
-  return withApiDeadline(CLAIM_TIMEOUT_MS, undefined, async (signal) => {
+  return withApiDeadline(CLAIM_TIMEOUT_MS, signal, async (reqSignal) => {
     const response = await apiFetch('/api/system-schedule/claim', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -75,7 +76,7 @@ async function claimNext(
         allow_create: allowCreate,
         kinds,
       }),
-      signal,
+      signal: reqSignal,
     });
     if (!response.ok) throw new Error(`system schedule claim failed (${response.status})`);
     const payload = await response.json();
@@ -123,6 +124,7 @@ export const SystemScheduleForwarder: FC = () => {
     && !provisional
     && (channelVersion === 'legacy' || channelVersion === 'indeterminate');
   const enabledRef = useRef(false);
+  const reconcileAbortRef = useRef<AbortController | null>(null);
   const claimMutexRef = useRef(false);
   // A reconcile asked for while another runs (for example when a Native call
   // finishes): run once more after it, instead of dropping the request.
@@ -183,7 +185,7 @@ export const SystemScheduleForwarder: FC = () => {
         reconcileImmediately = false;
       } finally {
         inFlightLeasesRef.current.delete(key);
-        if (reconcileImmediately) {
+        if (reconcileImmediately && enabledRef.current) {
           window.setTimeout(() => void reconcileRef.current(), 0);
         }
       }
@@ -196,7 +198,9 @@ export const SystemScheduleForwarder: FC = () => {
       const outcome = await deliverReceipt(pending);
       if (outcome !== 'retry' && pendingReceiptsRef.current.get(key) === pending) {
         pendingReceiptsRef.current.delete(key);
-        window.setTimeout(() => void reconcileRef.current(), 0);
+        if (enabledRef.current) {
+          window.setTimeout(() => void reconcileRef.current(), 0);
+        }
       }
     })().finally(() => {
       receiptDeliveryByLeaseRef.current.delete(key);
@@ -216,7 +220,7 @@ export const SystemScheduleForwarder: FC = () => {
     rerunRequestedRef.current = false;
     try {
       const identity = await readIdentity();
-      if (!identity) return;
+      if (!enabledRef.current || !identity) return;
 
       for (const [key, pending] of pendingReceiptsRef.current) {
         if (
@@ -230,7 +234,9 @@ export const SystemScheduleForwarder: FC = () => {
       }
 
       const kinds = await nativeSystemScheduleKinds();
+      if (!enabledRef.current) return;
       for (let index = 0; index < MAX_CLAIMS_PER_RECONCILE; index += 1) {
+        if (!enabledRef.current) break;
         const inFlight = [...inFlightLeasesRef.current.values()];
         const excludeLeaseTokens = [
           ...inFlight.map(({ leaseToken }) => leaseToken),
@@ -245,17 +251,20 @@ export const SystemScheduleForwarder: FC = () => {
           [...new Set(excludeLeaseTokens)],
           allowCreate,
           kinds,
+          reconcileAbortRef.current?.signal,
         );
-        if (!claim) break;
+        if (!enabledRef.current || !claim) break;
         startClaim(identity, claim);
       }
     } catch {
       // Opening or returning to the App retries; this path owns no visible error UI.
     } finally {
       claimMutexRef.current = false;
-      if (rerunRequestedRef.current) {
+      if (rerunRequestedRef.current && enabledRef.current) {
         rerunRequestedRef.current = false;
         window.setTimeout(() => void reconcileRef.current(), 0);
+      } else {
+        rerunRequestedRef.current = false;
       }
     }
   }, [startClaim, startReceiptDelivery]);
@@ -264,6 +273,8 @@ export const SystemScheduleForwarder: FC = () => {
     reconcileRef.current = reconcile;
     enabledRef.current = active;
     if (!active) return undefined;
+    const abortController = new AbortController();
+    reconcileAbortRef.current = abortController;
     // Claims run when the page opens, each time it comes back to the
     // foreground, when an Agent turn ends (the turn that asked for an alarm
     // has queued it by then) and when the event stream (re)connects. Never on
@@ -284,6 +295,10 @@ export const SystemScheduleForwarder: FC = () => {
     });
     return () => {
       enabledRef.current = false;
+      abortController.abort();
+      if (reconcileAbortRef.current === abortController) {
+        reconcileAbortRef.current = null;
+      }
       stopReactivation();
     };
   }, [active, reconcile]);

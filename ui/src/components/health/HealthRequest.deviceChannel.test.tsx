@@ -206,6 +206,119 @@ describe('HealthRequestCard and HealthLandingPage · device channel flip gate', 
     expect(fetchMock.mock.calls.filter(([u]) => u === `/api/mobile/requests/${liveReq.id}`)).toHaveLength(readsBeforeSwitch);
   });
 
+  it('keeps legacy Health card mounted and landing pairing un-aborted on 503 reactivation/reconnect, and goes inert on device_channel: 0', async () => {
+    vi.useFakeTimers();
+    const call = installIosBridge();
+    const cardReq: HealthRequest = { ...baseRequest, id: 'mreq_11111111111111111111111111111111' };
+    const landingReq: HealthRequest = { ...baseRequest, id: 'mreq_22222222222222222222222222222222' };
+    let versionMode: 'legacy' | '503' | 'switched0' = 'legacy';
+    let resolvePairing!: (res: Response) => void;
+    let pairingAborted = false;
+
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === '/api/version') {
+        if (versionMode === '503') return Promise.resolve(Response.json({ error: 'down' }, { status: 503 }));
+        if (versionMode === 'switched0') return Promise.resolve(Response.json({ current: '3.2.11', device_channel: 0 }));
+        return Promise.resolve(Response.json({ current: '3.2.10' }));
+      }
+      if (url === `/api/mobile/requests/${cardReq.id}`) return Promise.resolve(Response.json(cardReq));
+      if (url === `/api/mobile/requests/${landingReq.id}`) return Promise.resolve(Response.json(landingReq));
+      if (url === '/api/mobile/pairings') {
+        return new Promise<Response>((resolve) => {
+          init?.signal?.addEventListener('abort', () => { pairingAborted = true; }, { once: true });
+          resolvePairing = resolve;
+        });
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+
+    const view = mount(
+      <>
+        <HealthRequestCard request={cardReq} />
+        <Routes><Route path="/mobile/health/:requestId" element={<HealthLandingPage />} /></Routes>
+      </>,
+      `/mobile/health/${landingReq.id}`,
+    );
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const buttons = screen.getAllByRole('button', { name: en.health.authorize }) as HTMLButtonElement[];
+    expect(buttons).toHaveLength(2);
+    expect(buttons[0].disabled).toBe(false);
+    expect(buttons[1].disabled).toBe(false);
+
+    // Start pairing on the landing page; keep /api/mobile/pairings in flight.
+    fireEvent.click(buttons[1]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(resolvePairing).toBeTypeOf('function');
+
+    // Transient 503 on both page reactivation and stream reconnect keeps legacy mounted and pairing un-aborted.
+    versionMode = '503';
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    await act(async () => {
+      Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      await reprobeDeviceChannelOnStreamReconnect(apiFetch);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(pairingAborted).toBe(false);
+    expect(screen.queryByText(en.health.loadError)).toBeNull();
+    expect(screen.getAllByRole('button').length).toBeGreaterThanOrEqual(1);
+
+    // Pairing resolves and dispatches native health.connect cleanly.
+    resolvePairing(Response.json({ pairing_code: 'keep-alive-code' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(call).toHaveBeenCalledWith('health.connect', { requestId: landingReq.id, pairingCode: 'keep-alive-code' });
+
+    // A fresh device_channel: 0 answer on reconnect switches both to indeterminate/inert.
+    versionMode = 'switched0';
+    const mobileCallsBeforeSwitch = fetchMock.mock.calls.filter(([u]) => String(u).startsWith('/api/mobile/')).length;
+    await act(async () => {
+      await reprobeDeviceChannelOnStreamReconnect(apiFetch);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getAllByText(en.health.loadError)).toHaveLength(2);
+    expect(screen.queryByRole('button')).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(fetchMock.mock.calls.filter(([u]) => String(u).startsWith('/api/mobile/'))).toHaveLength(mobileCallsBeforeSwitch);
+    view.unmount();
+  });
+
+  it('preserves an observed terminal Health result on cutover to v1 instead of replacing it with retired copy', async () => {
+    vi.useFakeTimers();
+    installIosBridge();
+    const observedReq: HealthRequest = { ...baseRequest, id: 'mreq_33333333333333333333333333333333' };
+    let switched = false;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === '/api/version') {
+        return switched
+          ? Response.json({ current: '3.2.11', device_channel: 1 })
+          : Response.json({ current: '3.2.10' });
+      }
+      if (url === `/api/mobile/requests/${observedReq.id}`) {
+        return Response.json({ ...observedReq, state: 'succeeded' });
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+
+    mount(<HealthRequestCard request={observedReq} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.getByText(en.health.status.succeeded)).toBeTruthy();
+    expect(screen.getByText(en.health.note.succeeded)).toBeTruthy();
+
+    // Instance switches in place to v1; card keeps the observed succeeded status without polling.
+    switched = true;
+    await act(async () => {
+      await reprobeDeviceChannelOnStreamReconnect(apiFetch);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByText(en.health.status.succeeded)).toBeTruthy();
+    expect(screen.getByText(en.health.note.succeeded)).toBeTruthy();
+    expect(screen.queryByText(en.health.note.retired)).toBeNull();
+    expect(fetchMock.mock.calls.filter(([u]) => u === `/api/mobile/requests/${observedReq.id}`)).toHaveLength(1);
+  });
+
   it('preserves already-terminal saved metadata on HealthRequestCard without polling on v1', async () => {
     installIosBridge();
     fetchMock.mockImplementation(async (url: string) => {

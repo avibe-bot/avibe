@@ -1172,6 +1172,91 @@ describe('SystemScheduleForwarder · device channel flip gate', () => {
     expect(callsFor('/api/system-schedule/claim')).toHaveLength(claimsBeforeSwitch);
   });
 
+  it('keeps legacy forwarder claiming on 503 reactivation/reconnect, and goes inert on device_channel: 0', async () => {
+    vi.useFakeTimers();
+    installFreshBridge();
+    const reactivators: Array<() => void> = [];
+    activity.onPageReactivated.mockImplementation((callback: () => void) => {
+      reactivators.push(callback);
+      return () => undefined;
+    });
+    let versionMode: 'legacy' | '503' | 'switched0' = 'legacy';
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/version') {
+        if (versionMode === '503') return Response.json({ ok: false }, { status: 503 });
+        if (versionMode === 'switched0') return Response.json({ current: '3.2.11', device_channel: 0 });
+        return Response.json({ current: '3.2.10' });
+      }
+      if (path === '/api/system-schedule/claim') return Response.json({ ok: true, claim: null });
+      throw new Error(`unexpected ${path}`);
+    });
+
+    render(<SystemScheduleForwarder />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(callsFor('/api/system-schedule/claim')).toHaveLength(1);
+
+    // 503 on reactivation keeps legacy and still runs the reactivation claim.
+    versionMode = '503';
+    await act(async () => {
+      for (const fn of reactivators) fn();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(callsFor('/api/system-schedule/claim')).toHaveLength(2);
+
+    // 503 on stream reconnect also keeps legacy and still runs the reconnect claim.
+    await act(async () => {
+      events.connected();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(callsFor('/api/system-schedule/claim')).toHaveLength(3);
+
+    // Fresh device_channel: 0 on reconnect transitions to indeterminate and stops claiming.
+    versionMode = 'switched0';
+    await act(async () => {
+      events.connected();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(callsFor('/api/system-schedule/claim')).toHaveLength(3);
+  });
+
+  it('fences an in-flight legacy claim that resolves after cutover to v1, dispatching no native call or next claim', async () => {
+    vi.useFakeTimers();
+    installFreshBridge();
+    let switched = false;
+    let resolvePendingClaim!: (res: Response) => void;
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/version') {
+        return switched
+          ? Response.json({ current: '3.2.11', device_channel: 1 })
+          : Response.json({ current: '3.2.10' });
+      }
+      if (path === '/api/system-schedule/claim') {
+        return new Promise<Response>((resolve) => { resolvePendingClaim = resolve; });
+      }
+      throw new Error(`unexpected ${path}`);
+    });
+
+    render(<SystemScheduleForwarder />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(callsFor('/api/system-schedule/claim')).toHaveLength(1);
+    expect(resolvePendingClaim).toBeTypeOf('function');
+
+    // Cutover arrives while the legacy claim request is still in flight.
+    switched = true;
+    await act(async () => {
+      events.connected();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // Even if the in-flight claim resolves afterward, it is fenced: no native dispatch and no second claim.
+    await act(async () => {
+      resolvePendingClaim(Response.json({ ok: true, claim: createClaim }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(native.nativeSystemScheduleRequest).not.toHaveBeenCalled();
+    expect(callsFor('/api/system-schedule/claim')).toHaveLength(1);
+  });
+
   it('waits while provisional is true and runs only after positive legacy probe', async () => {
     installFreshBridge();
     state.provisional = true;

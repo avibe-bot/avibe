@@ -59,6 +59,8 @@ type VersionProbeStore = {
   inFlightController: AbortController | null;
   /** Subscribers notified when `status` changes. */
   listeners: Set<() => void>;
+  /** Active link-session owners notified when `v1Pinned` transitions from false to true. */
+  v1Listeners: Set<() => void>;
 };
 
 type DocumentLinkState = {
@@ -104,6 +106,7 @@ function probeStoreFor(key: object): VersionProbeStore {
       inFlight: null,
       inFlightController: null,
       listeners: new Set(),
+      v1Listeners: new Set(),
     };
     probeStores.set(key, store);
   }
@@ -323,14 +326,15 @@ export function isEligiblePrimaryWorkbenchPath(): boolean {
 export type VersionProbeResult =
   | { kind: 'v1' }
   | { kind: 'legacy' }
-  | { kind: 'indeterminate'; retryAfterMs: number | null };
+  | { kind: 'indeterminate'; retryAfterMs: number | null; switched?: boolean };
 
 /**
  * Reads `/api/version` directly (same-origin, no cache, no redirect) without
  * using ApiContext's cached snapshot.
  * - `v1`: fresh 200 JSON object with exact numeric `device_channel === 1`.
  * - `legacy`: fresh 200 JSON object with non-empty string `current` and no `device_channel` key.
- * - `indeterminate`: everything else (503, redirect, timeout, unknown `device_channel`, etc.).
+ * - `indeterminate`: everything else (`switched: true` when fresh 200 JSON carries a non-1
+ *   `device_channel` key; otherwise transport/HTTP/timeout/redirect/missing-`current` failure).
  */
 export async function probeDeviceChannelVersion(
   request: DeviceLinkRequestFn,
@@ -361,7 +365,7 @@ export async function probeDeviceChannelVersion(
       if (Object.prototype.hasOwnProperty.call(body, 'device_channel')) {
         return body.device_channel === 1
           ? { kind: 'v1' }
-          : { kind: 'indeterminate', retryAfterMs: null };
+          : { kind: 'indeterminate', retryAfterMs: null, switched: true };
       }
       if (typeof body.current === 'string' && body.current.length > 0) {
         return { kind: 'legacy' };
@@ -436,6 +440,7 @@ function runSharedVersionProbe(
     }
   }
   clearStoreRetryTimer(store);
+  const wasLegacy = store.status === 'legacy';
   const controller = new AbortController();
   store.inFlightController = controller;
   const run = probeDeviceChannelVersion(request, controller.signal).then((result): VersionProbeResult => {
@@ -445,6 +450,7 @@ function runSharedVersionProbe(
     store.inFlight = null;
     store.inFlightController = null;
     if (result.kind === 'v1') {
+      const becameV1 = !store.v1Pinned;
       store.v1Pinned = true;
       store.retryNotBefore = 0;
       store.autoRetryCount = 0;
@@ -452,6 +458,11 @@ function runSharedVersionProbe(
       if (store.status !== 'v1') {
         store.status = 'v1';
         notifyProbeStore(store);
+      }
+      if (becameV1) {
+        for (const listener of [...store.v1Listeners]) {
+          listener();
+        }
       }
       return result;
     }
@@ -468,6 +479,12 @@ function runSharedVersionProbe(
       }
       return result;
     }
+    if (wasLegacy && store.status === 'legacy' && !result.switched) {
+      // A legacy re-probe leaves `legacy` only on a fresh 200 JSON response carrying
+      // `device_channel`. Transport errors, non-200 answers, timeouts, redirects, and
+      // missing `current` keep the cached `legacy` state and arm nothing.
+      return { kind: 'legacy' };
+    }
     const baseDelay = BACKOFF_DELAYS_MS[Math.min(store.autoRetryCount, BACKOFF_DELAYS_MS.length - 1)];
     const delayMs = result.retryAfterMs !== null && result.retryAfterMs > 0
       ? result.retryAfterMs
@@ -477,7 +494,7 @@ function runSharedVersionProbe(
     } else if (result.retryAfterMs !== null && result.retryAfterMs > 0) {
       store.retryNotBefore = Math.max(store.retryNotBefore, Date.now() + result.retryAfterMs);
     }
-    if (store.status !== 'indeterminate' && (store.status !== 'legacy' || options.reprobeLegacy)) {
+    if (store.status !== 'indeterminate') {
       store.status = 'indeterminate';
       notifyProbeStore(store);
     }
@@ -1131,6 +1148,13 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
     const stopReactivation = onPageReactivated(() => {
       void drive(true);
     });
+    const onV1Discovered = () => {
+      if (!fence.isCurrent() || state.activeAttempt !== null || state.terminal !== null) return;
+      state.autoRetryCount = 0;
+      state.retryNotBefore = 0;
+      void drive(false);
+    };
+    probeStore.v1Listeners.add(onV1Discovered);
 
     window.addEventListener('pagehide', onPageHide);
     window.addEventListener(REMOTE_AUTH_REQUIRED_EVENT, onRemoteAuthRequired);
@@ -1152,6 +1176,7 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
         removeHealthApproval = null;
       }
       stopReactivation();
+      probeStore.v1Listeners.delete(onV1Discovered);
       stopSnapshotEpoch();
       stopSnapshotPrincipal();
       window.removeEventListener('pagehide', onPageHide);

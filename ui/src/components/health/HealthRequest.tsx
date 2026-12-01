@@ -5,7 +5,7 @@ import { Badge, type BadgeProps } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import type { HealthRequest, HealthViewState } from '@/lib/healthRequests';
-import { healthRequestView } from '@/lib/healthRequests';
+import { getHealthConnection, healthRequestView } from '@/lib/healthRequests';
 import type { DeviceChannelVersionStatus } from '@/lib/deviceLink';
 import { hasNativeCapability } from '@/lib/native';
 import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
@@ -117,13 +117,15 @@ function InertHealthRequestCard({ request, channelVersion }: {
   channelVersion: Exclude<DeviceChannelVersionStatus, 'legacy' | 'pending'>;
 }) {
   const { t } = useTranslation();
-  const savedTerminal = savedTerminalHealthView(request);
+  const observedEntry = getHealthConnection().entries.get(request.id);
+  const resolved = observedEntry?.kind === 'terminal' ? observedEntry.request : request;
+  const savedTerminal = savedTerminalHealthView(resolved);
   if (!savedTerminal && channelVersion === 'v1') {
     return (
       <HealthRequestRetiredCardView
-        operation={request.operation}
-        metrics={request.metrics}
-        minimumHealthVersion={request.minimum_health_version ?? 1}
+        operation={resolved.operation}
+        metrics={resolved.metrics}
+        minimumHealthVersion={resolved.minimum_health_version ?? 1}
       />
     );
   }
@@ -131,7 +133,7 @@ function InertHealthRequestCard({ request, channelVersion }: {
     | 'health.note.needsUpdateExpansion'
     | `health.note.${TerminalHealthViewState}`
     | 'health.loadError' = savedTerminal
-    ? (savedTerminal === 'needsUpdate' && request.operation === 'health.connect' && (request.minimum_health_version ?? 1) >= 2
+    ? (savedTerminal === 'needsUpdate' && resolved.operation === 'health.connect' && (resolved.minimum_health_version ?? 1) >= 2
       ? 'health.note.needsUpdateExpansion'
       : `health.note.${savedTerminal}`)
     : 'health.loadError';
@@ -142,10 +144,10 @@ function InertHealthRequestCard({ request, channelVersion }: {
       </div>
       <div className="flex min-w-0 flex-1 basis-(--health-card-copy-basis) flex-col gap-0.5" aria-live="polite">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-xs text-muted">{t(request.operation === 'health.connect' ? 'health.title.connect' : 'health.title.refresh')}</span>
+          <span className="text-xs text-muted">{t(resolved.operation === 'health.connect' ? 'health.title.connect' : 'health.title.refresh')}</span>
           {savedTerminal && <Badge variant={variants[savedTerminal]}>{t(`health.status.${savedTerminal}`)}</Badge>}
         </div>
-        <span className="text-health-metric font-semibold text-foreground">{displayedMetrics(request.operation, request.metrics, request.minimum_health_version ?? 1).map(metric => t(`health.metric.${metric}`, { defaultValue: metric })).join(t('health.metricSeparator'))}</span>
+        <span className="text-health-metric font-semibold text-foreground">{displayedMetrics(resolved.operation, resolved.metrics, resolved.minimum_health_version ?? 1).map(metric => t(`health.metric.${metric}`, { defaultValue: metric })).join(t('health.metricSeparator'))}</span>
         <span className="text-xs leading-5 text-muted">{t(noteKey)}</span>
       </div>
     </div>
