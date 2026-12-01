@@ -1,0 +1,1212 @@
+import Foundation
+import XCTest
+
+/// Real-App-against-real-instance iOS CI gate (`ios-real-instance-gate.yml`).
+///
+/// Runs against the real `Avibe` App built with `DeviceChannelRelease.shipsV1 = true`
+/// (ephemeral job-only patch) on a clean hosted iOS 27.2 simulator:
+/// 1. Seeds one deterministic closed day (yesterday: 4321 steps, 420 min asleepCore)
+///    using the test-only `AvibeHealthSeedHelper` app.
+/// 2. Launches `Avibe`, signs in via the bundled onboarding password form using
+///    `GATE_EMAIL` / `GATE_PASSWORD` (never logged, never screenshotted, never
+///    forwarded into `Avibe`'s launch environment), and opens the target instance
+///    matching `GATE_INSTANCE_URL`.
+/// 3. Keeps `Avibe` in the foreground within a bounded window (`GATE_TIMEOUT_MINUTES`,
+///    default 20 min) while the instance-side gate script issues:
+///    - an alarm create request -> asserts confirmation overlay appears, taps Confirm,
+///      and waits for overlay dismissal as the App sends its typed `permission_denied`
+///      result on simulator;
+///    - a Health connect request -> drives Avibe's native consent sheet (`health.allow`)
+///      and iOS 27's `HealthPrivacyService` read sheet (Select All -> scroll -> Continue ->
+///      "All Recorded Data and Future Data" -> Allow), then stays in foreground so the
+///      page approval, consent POST, and upload of the seeded day finish cleanly.
+final class RealInstanceGateUITests: XCTestCase {
+    private let avibeBundleID = "bot.avibe.ios"
+    private let seedHelperBundleID = "bot.avibe.ios.health-seed-helper"
+    private let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+    private let healthPrivacy = XCUIApplication(bundleIdentifier: "com.apple.HealthPrivacyService")
+
+    /// Expected deterministic values written by `AvibeHealthSeedHelper`.
+    private let expectedSeededSteps = 4321.0
+    private let expectedSeededSleepMinutes = 420
+
+    /// Foreground dwell after the iOS Health sheet dismisses so page approval,
+    /// consent POST, manifest, recent-first Health upload, and claim settlement finish.
+    private let postHealthUploadDwellSeconds: TimeInterval = 45
+
+    private struct GateConfig {
+        let email: String
+        let password: String
+        let instanceURL: String
+        let instanceHost: String
+        let timeoutMinutes: Int
+    }
+
+    override func setUp() {
+        super.setUp()
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+    }
+
+    func testRealInstanceGate() {
+        let suiteStart = Date()
+        let config = loadConfigOrFail()
+        let globalDeadline = suiteStart.addingTimeInterval(TimeInterval(config.timeoutMinutes * 60))
+
+        var summary: [String: Any] = [
+            "startedAt": ISO8601DateFormatter().string(from: suiteStart),
+            "instanceHost": config.instanceHost,
+            "timeoutMinutes": config.timeoutMinutes,
+        ]
+
+        defer {
+            summary["totalElapsedSeconds"] = roundElapsed(since: suiteStart)
+            attachJSON(summary, named: "real-instance-gate-summary")
+            if let data = try? JSONSerialization.data(withJSONObject: summary, options: [.prettyPrinted, .sortedKeys]),
+               let text = String(data: data, encoding: .utf8) {
+                print("REAL_INSTANCE_GATE_SUMMARY_BEGIN\n\(text)\nREAL_INSTANCE_GATE_SUMMARY_END")
+            }
+        }
+
+        // Stage 1: Seed deterministic Health day (4321 steps, 420 min sleep for yesterday).
+        let seedResult = XCTContext.runActivity(named: "01-health-seed") { _ in
+            runHealthSeedStage(deadline: globalDeadline)
+        }
+        summary["healthSeed"] = seedResult
+
+        // Stage 2: Launch real Avibe and complete password sign-in (NO screenshots, NO AX dumps).
+        let avibe = XCUIApplication(bundleIdentifier: avibeBundleID)
+        avibe.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        avibe.launch()
+        defer { avibe.terminate() }
+
+        guard avibe.wait(for: .runningForeground, timeout: 30) else {
+            XCTFail("Stage 2 (sign-in): Avibe did not reach runningForeground within 30s (state=\(avibe.state.rawValue))")
+            return
+        }
+
+        let signInResult = XCTContext.runActivity(named: "02-sign-in") { _ in
+            runPasswordSignInStage(in: avibe, config: config, deadline: globalDeadline)
+        }
+        summary["signIn"] = signInResult
+
+        // Stage 3: Select and open the target instance (NO screenshots of instance list).
+        let openResult = XCTContext.runActivity(named: "03-open-instance") { _ in
+            runOpenInstanceStage(in: avibe, host: config.instanceHost, deadline: globalDeadline)
+        }
+        summary["openInstance"] = openResult
+
+        // Stage 4 & 5: Bounded foreground gate loop for Alarm leg + Health leg.
+        let gateResult = XCTContext.runActivity(named: "04-05-foreground-gate-loop") { _ in
+            runForegroundGateLoop(in: avibe, deadline: globalDeadline, timeoutMinutes: config.timeoutMinutes)
+        }
+        summary["foregroundGate"] = gateResult
+    }
+
+    // MARK: - Configuration
+
+    private func loadConfigOrFail() -> GateConfig {
+        let env = ProcessInfo.processInfo.environment
+        let email = (env["GATE_EMAIL"] ?? env["TEST_RUNNER_GATE_EMAIL"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let password = env["GATE_PASSWORD"] ?? env["TEST_RUNNER_GATE_PASSWORD"] ?? ""
+        let instanceURL = (env["GATE_INSTANCE_URL"] ?? env["TEST_RUNNER_GATE_INSTANCE_URL"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTimeout = (env["GATE_TIMEOUT_MINUTES"] ?? env["TEST_RUNNER_GATE_TIMEOUT_MINUTES"] ?? "20")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if email.isEmpty {
+            XCTFail("Stage 0 (config): GATE_EMAIL environment variable is missing or empty")
+        }
+        if password.isEmpty {
+            XCTFail("Stage 0 (config): GATE_PASSWORD environment variable is missing or empty")
+        }
+        guard let parsed = URL(string: instanceURL),
+              parsed.scheme?.lowercased() == "https",
+              let host = parsed.host?.lowercased(),
+              !host.isEmpty else {
+            XCTFail("Stage 0 (config): GATE_INSTANCE_URL must be a valid https:// origin")
+            return GateConfig(email: "", password: "", instanceURL: "", instanceHost: "", timeoutMinutes: 20)
+        }
+        let parsedTimeout = Int(rawTimeout) ?? 20
+        let timeoutMinutes = max(5, min(30, parsedTimeout))
+        return GateConfig(
+            email: email,
+            password: password,
+            instanceURL: instanceURL,
+            instanceHost: host,
+            timeoutMinutes: timeoutMinutes
+        )
+    }
+
+    // MARK: - Stage 1: Seed Health Day
+
+    private func runHealthSeedStage(deadline: Date) -> [String: Any] {
+        let stageStart = Date()
+        let helper = XCUIApplication(bundleIdentifier: seedHelperBundleID)
+        helper.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        helper.launch()
+        defer { helper.terminate() }
+
+        let button = helper.buttons["seed-authorize-and-write"]
+        guard button.waitForExistence(timeout: 20) else {
+            attachScreenshot(named: "01-health-seed-missing-button")
+            XCTFail("Stage 1 (health-seed): AvibeHealthSeedHelper button 'seed-authorize-and-write' did not appear")
+            return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
+        }
+        button.tap()
+
+        let statusNode = helper.otherElements["seed-status"]
+        let sheetTimeout = min(90, max(10, deadline.timeIntervalSinceNow))
+        let driveReport = driveHealthPermissionSheet(
+            hostApp: helper,
+            labelPrefix: "01-health-seed-sheet",
+            captureTreeText: false,
+            isDone: {
+                guard let status = self.readStatusJSON(from: statusNode) else { return false }
+                return (status["done"] as? Bool) == true
+            },
+            timeout: sheetTimeout
+        )
+
+        attachScreenshot(named: "01-health-seed-result")
+        guard let status = readStatusJSON(from: statusNode),
+              (status["done"] as? Bool) == true else {
+            XCTFail("Stage 1 (health-seed): AvibeHealthSeedHelper timed out before completing sample write")
+            return ["ok": false, "sheetDrive": driveReport, "elapsedSeconds": roundElapsed(since: stageStart)]
+        }
+        guard (status["ok"] as? Bool) == true else {
+            let err = status["error"] as? String ?? "unknown error"
+            XCTFail("Stage 1 (health-seed): AvibeHealthSeedHelper failed: \(err)")
+            return ["ok": false, "status": status, "sheetDrive": driveReport, "elapsedSeconds": roundElapsed(since: stageStart)]
+        }
+
+        let steps = (status["stepsWritten"] as? NSNumber)?.doubleValue ?? 0
+        let sleepMinutes = (status["sleepMinutesWritten"] as? NSNumber)?.intValue ?? 0
+        if steps != expectedSeededSteps || sleepMinutes != expectedSeededSleepMinutes {
+            XCTFail("Stage 1 (health-seed): unexpected seeded values (steps=\(steps), sleepMinutes=\(sleepMinutes))")
+        }
+
+        return [
+            "ok": true,
+            "day": status["day"] as? String ?? "",
+            "timezone": status["timezone"] as? String ?? "",
+            "stepsWritten": steps,
+            "sleepMinutesWritten": sleepMinutes,
+            "sheetDrive": driveReport,
+            "elapsedSeconds": roundElapsed(since: stageStart),
+        ]
+    }
+
+    // MARK: - Stage 2: Password Sign-In (Zero Screenshots / Zero AX Dumps)
+
+    private func runPasswordSignInStage(
+        in app: XCUIApplication,
+        config: GateConfig,
+        deadline: Date
+    ) -> [String: Any] {
+        let stageStart = Date()
+        let webView = app.webViews.firstMatch
+        guard webView.waitForExistence(timeout: 30) else {
+            XCTFail("Stage 2 (sign-in): Avibe onboarding WebView did not appear within 30s")
+            return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
+        }
+
+        // Wait for Welcome, Email form, or already-signed-in Instances page.
+        // Use WebKit's 120s cold-start budget on hosted CI simulators.
+        let readyDeadline = min(deadline, Date().addingTimeInterval(120))
+        var landedOnInstances = false
+        var landedOnEmailStep = false
+        while Date() < readyDeadline {
+            _ = dismissSystemAlertsIfPresent()
+            if isOnInstancesOrEmptyScreen(in: webView) {
+                landedOnInstances = true
+                break
+            }
+            let continueEmail = webView.buttons["Continue with email"].firstMatch
+            if continueEmail.exists && continueEmail.isHittable {
+                continueEmail.tap()
+                landedOnEmailStep = true
+                break
+            }
+            if webView.buttons["Sign in with password"].firstMatch.exists
+                || webView.secureTextFields.firstMatch.exists {
+                landedOnEmailStep = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.4)
+        }
+
+        if landedOnInstances {
+            return ["ok": true, "alreadySignedIn": true, "elapsedSeconds": roundElapsed(since: stageStart)]
+        }
+        guard landedOnEmailStep else {
+            XCTFail("Stage 2 (sign-in): neither Welcome ('Continue with email') nor Email entry screen appeared within 45s")
+            return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
+        }
+
+        // Switch from email-code mode into password mode if needed.
+        let passwordModeDeadline = min(deadline, Date().addingTimeInterval(25))
+        while Date() < passwordModeDeadline {
+            if webView.secureTextFields.firstMatch.exists {
+                break
+            }
+            let switchToPassword = webView.buttons["Sign in with password"].firstMatch
+            if switchToPassword.exists {
+                if !switchToPassword.isHittable {
+                    webView.swipeUp(velocity: .slow)
+                    Thread.sleep(forTimeInterval: 0.3)
+                }
+                if switchToPassword.isHittable {
+                    switchToPassword.tap()
+                    Thread.sleep(forTimeInterval: 0.6)
+                    break
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+
+        // Fill Email field.
+        let emailField = webView.textFields["Email"].firstMatch.exists
+            ? webView.textFields["Email"].firstMatch
+            : webView.textFields.firstMatch
+        guard emailField.waitForExistence(timeout: 15) else {
+            XCTFail("Stage 2 (sign-in): Email text field did not appear on password sign-in form")
+            return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
+        }
+        if !emailField.isHittable {
+            webView.swipeDown(velocity: .slow)
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+        emailField.tap()
+        Thread.sleep(forTimeInterval: 0.25)
+        emailField.typeText(config.email)
+
+        // Fill Password field — strictly require a SecureTextField so characters remain masked.
+        let passwordField = webView.secureTextFields["Password"].firstMatch.exists
+            ? webView.secureTextFields["Password"].firstMatch
+            : webView.secureTextFields.firstMatch
+        guard passwordField.waitForExistence(timeout: 15) else {
+            XCTFail("Stage 2 (sign-in): Password SecureTextField did not appear on password sign-in form")
+            return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
+        }
+        XCTAssertEqual(
+            passwordField.elementType,
+            .secureTextField,
+            "Stage 2 (sign-in): password input must be a SecureTextField"
+        )
+        if !passwordField.isHittable {
+            webView.swipeUp(velocity: .slow)
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+        passwordField.tap()
+        Thread.sleep(forTimeInterval: 0.25)
+        passwordField.typeText(config.password)
+
+        // Submit the sign-in form.
+        let signInButton = webView.buttons["Sign in"].firstMatch
+        guard signInButton.waitForExistence(timeout: 10) else {
+            XCTFail("Stage 2 (sign-in): 'Sign in' button did not appear")
+            return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
+        }
+        if !signInButton.isHittable {
+            webView.swipeUp(velocity: .slow)
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+        if signInButton.isHittable {
+            signInButton.tap()
+        } else {
+            // Fallback: tap keyboard Go / Return key if the button sits under the keyboard.
+            let goKey = app.keyboards.buttons["Go"].firstMatch
+            let returnKey = app.keyboards.buttons["Return"].firstMatch
+            if goKey.exists && goKey.isHittable {
+                goKey.tap()
+            } else if returnKey.exists && returnKey.isHittable {
+                returnKey.tap()
+            } else {
+                signInButton.tap()
+            }
+        }
+
+        // Wait for sign-in completion (handle optional Save Password alert and WeakPasswordNotice).
+        let postSignInDeadline = min(deadline, Date().addingTimeInterval(60))
+        var dismissedWeakPassword = false
+        while Date() < postSignInDeadline {
+            _ = dismissSystemAlertsIfPresent()
+
+            if isOnInstancesOrEmptyScreen(in: webView) {
+                return [
+                    "ok": true,
+                    "alreadySignedIn": false,
+                    "dismissedWeakPassword": dismissedWeakPassword,
+                    "elapsedSeconds": roundElapsed(since: stageStart),
+                ]
+            }
+
+            // One-time weak-password interstitial ("Time for a new password." -> "Continue").
+            if webView.staticTexts["Time for a new password."].firstMatch.exists {
+                let continueButton = webView.buttons["Continue"].firstMatch
+                if continueButton.exists && continueButton.isHittable {
+                    continueButton.tap()
+                    dismissedWeakPassword = true
+                    Thread.sleep(forTimeInterval: 0.8)
+                    continue
+                }
+            }
+
+            // Detect explicit sign-in errors immediately (never echoing credentials).
+            if let errorReason = detectSignInError(in: webView) {
+                XCTFail("Stage 2 (sign-in): password sign-in rejected by avibe.bot (\(errorReason))")
+                return ["ok": false, "error": errorReason, "elapsedSeconds": roundElapsed(since: stageStart)]
+            }
+
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+
+        XCTFail("Stage 2 (sign-in): timed out after 60s waiting for signed-in instance list")
+        return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
+    }
+
+    private func isOnInstancesOrEmptyScreen(in webView: XCUIElement) -> Bool {
+        if webView.staticTexts["Where shall we begin?"].firstMatch.exists { return true }
+        if webView.staticTexts["Bring your work along."].firstMatch.exists { return true }
+        if webView.buttons["Refresh instances"].firstMatch.exists { return true }
+        if webView.staticTexts["You’re in"].firstMatch.exists { return true }
+        return false
+    }
+
+    private func detectSignInError(in webView: XCUIElement) -> String? {
+        let knownErrors: [(String, String)] = [
+            ("Wrong email or password", "invalid_credentials"),
+            ("Enter a valid email address", "invalid_email"),
+            ("isn’t confirmed yet", "email_unconfirmed"),
+            ("Too many attempts", "rate_limited"),
+            ("Two-step verification", "unexpected_two_factor"),
+            ("Turn on two-step verification", "unexpected_two_factor_setup"),
+            ("Couldn’t sign in", "sign_in_failed"),
+        ]
+        for (needle, code) in knownErrors {
+            let match = webView.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", needle)).firstMatch
+            if match.exists {
+                return code
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Stage 3: Open Target Instance
+
+    private func runOpenInstanceStage(
+        in app: XCUIApplication,
+        host: String,
+        deadline: Date
+    ) -> [String: Any] {
+        let stageStart = Date()
+        let webView = app.webViews.firstMatch
+
+        // Poll (and refresh) up to 90s for the instance host to appear online in the catalog,
+        // accommodating slight startup overlap with the instance-side account-add script.
+        let catalogDeadline = min(deadline, Date().addingTimeInterval(90))
+        var tappedInstance = false
+        var lastRefreshAt = Date.distantPast
+        var seenOffline = false
+
+        while Date() < catalogDeadline {
+            _ = dismissSystemAlertsIfPresent()
+
+            if let match = findInstanceRow(matchingHost: host, in: webView) {
+                let label = match.label
+                if label.localizedCaseInsensitiveContains("Offline ·") || label.localizedCaseInsensitiveContains("is offline") {
+                    seenOffline = true
+                } else {
+                    if !match.isHittable {
+                        webView.swipeUp(velocity: .slow)
+                        Thread.sleep(forTimeInterval: 0.3)
+                    }
+                    match.tap()
+                    tappedInstance = true
+                    break
+                }
+            }
+
+            if Date().timeIntervalSince(lastRefreshAt) >= 6 {
+                let refreshButton = webView.buttons["Refresh instances"].firstMatch
+                let pairedRefresh = webView.buttons["I have paired · Refresh"].firstMatch
+                if refreshButton.exists && refreshButton.isHittable {
+                    refreshButton.tap()
+                    lastRefreshAt = Date()
+                } else if pairedRefresh.exists && pairedRefresh.isHittable {
+                    pairedRefresh.tap()
+                    lastRefreshAt = Date()
+                }
+            }
+
+            Thread.sleep(forTimeInterval: 0.6)
+        }
+
+        guard tappedInstance else {
+            let reason = seenOffline
+                ? "target instance '\(host)' stayed Offline in the catalog"
+                : "target instance '\(host)' did not appear in the instance catalog within 90s"
+            XCTFail("Stage 3 (open-instance): \(reason)")
+            return ["ok": false, "seenOffline": seenOffline, "elapsedSeconds": roundElapsed(since: stageStart)]
+        }
+
+        // Wait for the runtime page to finish opening (instance list gone, loading overlays gone).
+        let openDeadline = min(deadline, Date().addingTimeInterval(90))
+        var stableLoadedTicks = 0
+        while Date() < openDeadline {
+            _ = dismissSystemAlertsIfPresent()
+
+            // Fail fast on explicit native/instance-open failures.
+            if app.descendants(matching: .any)["listener-recovery-failure"].firstMatch.exists {
+                XCTFail("Stage 3 (open-instance): native listener recovery failure screen appeared while opening '\(host)'")
+                return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
+            }
+            if app.descendants(matching: .any)["runtime-open-timeout-notice"].firstMatch.exists {
+                XCTFail("Stage 3 (open-instance): runtime-open-timeout-notice appeared while opening '\(host)'")
+                return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
+            }
+            if app.descendants(matching: .any)["runtime-open-awaiting-user"].firstMatch.exists {
+                XCTFail("Stage 3 (open-instance): instance OIDC requested interactive user sign-in (runtime-open-awaiting-user)")
+                return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
+            }
+            let openFailed = webView.staticTexts.matching(
+                NSPredicate(format: "label CONTAINS %@", "Couldn’t open")
+            ).firstMatch
+            if openFailed.exists {
+                XCTFail("Stage 3 (open-instance): instance list reported '\(openFailed.label)'")
+                return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
+            }
+
+            let stillOnList = isOnInstancesOrEmptyScreen(in: webView)
+            let loadingOverlay = app.descendants(matching: .any)["runtime-open-progress"].firstMatch.exists
+                || app.descendants(matching: .any)["listener-recovery-progress"].firstMatch.exists
+                || app.descendants(matching: .any)["held-retry-progress"].firstMatch.exists
+                || app.descendants(matching: .any)["runtime-skeleton"].firstMatch.exists
+
+            if !stillOnList && !loadingOverlay && webView.exists && app.state == .runningForeground {
+                stableLoadedTicks += 1
+                if stableLoadedTicks >= 4 {
+                    return [
+                        "ok": true,
+                        "host": host,
+                        "elapsedSeconds": roundElapsed(since: stageStart),
+                    ]
+                }
+            } else {
+                stableLoadedTicks = 0
+            }
+
+            Thread.sleep(forTimeInterval: 0.6)
+        }
+
+        XCTFail("Stage 3 (open-instance): timed out after 90s waiting for '\(host)' runtime page to finish loading")
+        return ["ok": false, "elapsedSeconds": roundElapsed(since: stageStart)]
+    }
+
+    private func findInstanceRow(matchingHost host: String, in webView: XCUIElement) -> XCUIElement? {
+        let predicate = NSPredicate(format: "label CONTAINS[c] %@", host)
+        let button = webView.buttons.matching(predicate).firstMatch
+        if button.exists {
+            return button
+        }
+        return nil
+    }
+
+    // MARK: - Stage 4 & 5: Bounded Foreground Gate Loop (Alarm + Health)
+
+    private func runForegroundGateLoop(
+        in app: XCUIApplication,
+        deadline: Date,
+        timeoutMinutes: Int
+    ) -> [String: Any] {
+        let loopStart = Date()
+        var alarmEvents: [[String: Any]] = []
+        var healthEvents: [[String: Any]] = []
+        var alertsDismissed: [String] = []
+        var alarmLegDone = false
+        var healthLegDone = false
+        var healthUploadSettleDeadline: Date?
+
+        while Date() < deadline {
+            if app.state != .runningForeground {
+                // Keep Avibe strictly in front unless HealthPrivacyService is active.
+                if !hasHealthSheetIndicators(in: healthPrivacy) {
+                    app.activate()
+                    Thread.sleep(forTimeInterval: 0.5)
+                }
+            }
+
+            if let dismissed = dismissSystemAlertsIfPresent() {
+                alertsDismissed.append(dismissed)
+                Thread.sleep(forTimeInterval: 0.4)
+                continue
+            }
+
+            // Detect Health error alerts from HealthConsentHost.
+            if let healthAlertMessage = inspectHealthAlert(in: app) {
+                if healthAlertMessage.localizedCaseInsensitiveContains("will ask again") {
+                    healthEvents.append([
+                        "kind": "retryable_alert",
+                        "message": healthAlertMessage,
+                        "elapsedSeconds": roundElapsed(since: loopStart),
+                    ])
+                    // Reset settle deadline so we catch the re-asked consent sheet.
+                    healthUploadSettleDeadline = nil
+                    healthLegDone = false
+                    Thread.sleep(forTimeInterval: 0.5)
+                    continue
+                } else {
+                    attachScreenshot(named: "05-health-consent-error-alert")
+                    XCTFail("Stage 5 (health-connect): Avibe displayed Health error alert: \(healthAlertMessage)")
+                    return [
+                        "ok": false,
+                        "alarmLegDone": alarmLegDone,
+                        "healthLegDone": healthLegDone,
+                        "alarmEvents": alarmEvents,
+                        "healthEvents": healthEvents,
+                        "elapsedSeconds": roundElapsed(since: loopStart),
+                    ]
+                }
+            }
+
+            // Leg A: Alarm confirmation overlay (`system-schedule-confirmation`).
+            if isAlarmOverlayVisible(in: app) {
+                let event = handleAlarmConfirmation(in: app, index: alarmEvents.count + 1, deadline: deadline)
+                alarmEvents.append(event)
+                if (event["ok"] as? Bool) == true {
+                    alarmLegDone = true
+                }
+                continue
+            }
+
+            // Leg B: Avibe Health consent sheet (`health.allow`) -> iOS 27 Health sheet -> upload dwell.
+            if app.buttons["health.allow"].firstMatch.exists {
+                let event = handleHealthConnect(in: app, index: healthEvents.count + 1, deadline: deadline)
+                healthEvents.append(event)
+                if (event["ok"] as? Bool) == true {
+                    healthUploadSettleDeadline = min(
+                        deadline,
+                        Date().addingTimeInterval(postHealthUploadDwellSeconds)
+                    )
+                }
+                continue
+            }
+
+            // Complete Health leg once the post-Health foreground upload dwell elapses cleanly.
+            if let settleDeadline = healthUploadSettleDeadline, Date() >= settleDeadline {
+                healthLegDone = true
+                healthUploadSettleDeadline = nil
+                attachScreenshot(named: "07-gate-complete")
+            }
+
+            if alarmLegDone && healthLegDone {
+                return [
+                    "ok": true,
+                    "alarmLegDone": true,
+                    "healthLegDone": true,
+                    "alarmEvents": alarmEvents,
+                    "healthEvents": healthEvents,
+                    "alertsDismissed": alertsDismissed,
+                    "elapsedSeconds": roundElapsed(since: loopStart),
+                ]
+            }
+
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+
+        let waitingFor: String
+        if !alarmLegDone && !healthLegDone {
+            waitingFor = "neither alarm confirmation ('system-schedule-confirmation') nor Health consent ('health.allow') completed"
+        } else if !alarmLegDone {
+            waitingFor = "alarm confirmation ('system-schedule-confirmation') did not arrive"
+        } else if healthUploadSettleDeadline != nil {
+            waitingFor = "post-Health foreground upload settle window did not finish before deadline"
+        } else {
+            waitingFor = "Health consent sheet ('health.allow') did not arrive"
+        }
+
+        XCTFail(
+            "Stage 4/5 (foreground-gate): timed out after \(timeoutMinutes)m — "
+                + "alarmLegDone=\(alarmLegDone), healthLegDone=\(healthLegDone) (\(waitingFor))"
+        )
+        return [
+            "ok": false,
+            "alarmLegDone": alarmLegDone,
+            "healthLegDone": healthLegDone,
+            "alarmEvents": alarmEvents,
+            "healthEvents": healthEvents,
+            "alertsDismissed": alertsDismissed,
+            "elapsedSeconds": roundElapsed(since: loopStart),
+        ]
+    }
+
+    // MARK: - Alarm Leg
+
+    private func isAlarmOverlayVisible(in app: XCUIApplication) -> Bool {
+        app.buttons["system-schedule-confirm"].firstMatch.exists
+            || app.descendants(matching: .any)["system-schedule-confirmation"].firstMatch.exists
+    }
+
+    private func handleAlarmConfirmation(
+        in app: XCUIApplication,
+        index: Int,
+        deadline: Date
+    ) -> [String: Any] {
+        let start = Date()
+        Thread.sleep(forTimeInterval: 0.4)
+        attachScreenshot(named: "04-alarm-confirmation-\(index)")
+
+        let confirmButton = app.buttons["system-schedule-confirm"].firstMatch
+        guard confirmButton.waitForExistence(timeout: 10) && confirmButton.isHittable else {
+            XCTFail("Stage 4 (alarm-leg): 'system-schedule-confirmation' appeared but 'system-schedule-confirm' button was not hittable")
+            return ["ok": false, "index": index, "elapsedSeconds": roundElapsed(since: start)]
+        }
+
+        let confirmLabel = confirmButton.label
+        confirmButton.tap()
+
+        // On iOS 27.2 simulator, LiveSystemSchedulePlatform receives AlarmKit `.denied`
+        // without a prompt, dismisses the confirmation overlay, and settles the claim
+        // with the typed `permission_denied` result.
+        let dismissDeadline = min(deadline, Date().addingTimeInterval(30))
+        var dismissed = false
+        while Date() < dismissDeadline {
+            _ = dismissSystemAlertsIfPresent()
+            if !app.buttons["system-schedule-confirm"].firstMatch.exists
+                && !app.descendants(matching: .any)["system-schedule-submitting"].firstMatch.exists
+                && !app.descendants(matching: .any)["system-schedule-confirmation"].firstMatch.exists {
+                dismissed = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+
+        attachScreenshot(named: "04-alarm-post-confirm-\(index)")
+        guard dismissed else {
+            XCTFail("Stage 4 (alarm-leg): 'system-schedule-confirmation' did not dismiss within 30s after tapping '\(confirmLabel)'")
+            return ["ok": false, "index": index, "confirmLabel": confirmLabel, "elapsedSeconds": roundElapsed(since: start)]
+        }
+
+        return [
+            "ok": true,
+            "index": index,
+            "confirmLabel": confirmLabel,
+            "dismissed": true,
+            "elapsedSeconds": roundElapsed(since: start),
+        ]
+    }
+
+    // MARK: - Health Leg
+
+    private func handleHealthConnect(
+        in app: XCUIApplication,
+        index: Int,
+        deadline: Date
+    ) -> [String: Any] {
+        let start = Date()
+        Thread.sleep(forTimeInterval: 0.4)
+        attachScreenshot(named: "05-health-consent-\(index)")
+
+        let allowButton = app.buttons["health.allow"].firstMatch
+        guard allowButton.waitForExistence(timeout: 10) && allowButton.isHittable else {
+            XCTFail("Stage 5 (health-connect): Avibe Health consent 'health.allow' button was not hittable")
+            return ["ok": false, "index": index, "elapsedSeconds": roundElapsed(since: start)]
+        }
+        allowButton.tap()
+
+        // Wait up to 20s for iOS 27's HealthPrivacyService read sheet to appear.
+        // On a retry (`index > 1`), Health read permission was already granted on attempt 1,
+        // so iOS may skip the system sheet and return directly to Avibe.
+        let appearDeadline = min(deadline, Date().addingTimeInterval(index == 1 ? 20 : 8))
+        var sheetAppeared = false
+        while Date() < appearDeadline {
+            if hasHealthSheetIndicators(in: healthPrivacy) {
+                sheetAppeared = true
+                break
+            }
+            if index > 1 && !app.buttons["health.allow"].firstMatch.exists && app.state == .runningForeground {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.4)
+        }
+
+        if !sheetAppeared {
+            if index > 1 && !app.buttons["health.allow"].firstMatch.exists && app.state == .runningForeground {
+                return [
+                    "ok": true,
+                    "index": index,
+                    "alreadyAuthorizedOnRetry": true,
+                    "elapsedSeconds": roundElapsed(since: start),
+                ]
+            }
+            attachScreenshot(named: "06-health-sheet-missing-\(index)")
+            XCTFail("Stage 5 (health-connect): iOS HealthPrivacyService sheet did not appear within 20s after tapping 'health.allow'")
+            return ["ok": false, "index": index, "elapsedSeconds": roundElapsed(since: start)]
+        }
+
+        // Drive the proven iOS 27 8-topic Health Read sheet:
+        // Select All N Topics -> scroll -> Continue (UIA.Health.Allow.Button) ->
+        // "All Recorded Data and Future Data" -> Allow -> sheet dismissed back to Avibe.
+        var consecutiveDismissedChecks = 0
+        let driveTimeout = min(90, max(15, deadline.timeIntervalSinceNow))
+        let driveReport = driveHealthPermissionSheet(
+            hostApp: app,
+            labelPrefix: "06-health-sheet-\(index)",
+            captureTreeText: false,
+            isDone: {
+                if self.hasHealthSheetIndicators(in: self.healthPrivacy) {
+                    consecutiveDismissedChecks = 0
+                    return false
+                }
+                if app.state == .runningForeground && !app.buttons["health.allow"].firstMatch.exists {
+                    consecutiveDismissedChecks += 1
+                    return consecutiveDismissedChecks >= 2
+                }
+                return false
+            },
+            timeout: driveTimeout
+        )
+
+        attachScreenshot(named: "06-health-sheet-dismissed-\(index)")
+        guard (driveReport["completed"] as? Bool) == true else {
+            XCTFail("Stage 5 (health-connect): iOS 27 Health permission sheet did not complete and dismiss within \(Int(driveTimeout))s")
+            return [
+                "ok": false,
+                "index": index,
+                "sheetDrive": driveReport,
+                "elapsedSeconds": roundElapsed(since: start),
+            ]
+        }
+
+        return [
+            "ok": true,
+            "index": index,
+            "sheetDrive": driveReport,
+            "elapsedSeconds": roundElapsed(since: start),
+        ]
+    }
+
+    private func inspectHealthAlert(in app: XCUIApplication) -> String? {
+        let alert = app.alerts["Connect Apple Health"].firstMatch
+        guard alert.exists else { return nil }
+        var alertTexts: [String] = []
+        if let root = try? alert.snapshot() {
+            var stack: [XCUIElementSnapshot] = [root]
+            while let node = stack.popLast() {
+                for child in node.children.reversed() {
+                    stack.append(child)
+                }
+                if node.elementType == .staticText {
+                    let label = node.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !label.isEmpty && label != "Connect Apple Health" && label != "OK" {
+                        alertTexts.append(label)
+                    }
+                }
+            }
+        }
+        let message = alertTexts.isEmpty ? "unknown Health alert" : alertTexts.joined(separator: " ")
+        let okButton = alert.buttons["OK"].firstMatch
+        if okButton.exists && okButton.isHittable {
+            okButton.tap()
+        }
+        return message
+    }
+
+    // MARK: - System Alert Handling (Notifications / Save Password)
+
+    private func dismissSystemAlertsIfPresent() -> String? {
+        let alert = springboard.alerts.firstMatch
+        guard alert.exists else { return nil }
+        let title = alert.label
+        let lower = title.lowercased()
+        let preferredButtons: [String]
+        if lower.contains("password") || lower.contains("autofill") || lower.contains("keychain") {
+            preferredButtons = ["Not Now", "Never for This Website", "Cancel"]
+        } else if lower.contains("notification") {
+            preferredButtons = ["Allow", "Don’t Allow", "Don't Allow"]
+        } else {
+            preferredButtons = ["Not Now", "Allow", "OK", "Continue", "Cancel"]
+        }
+        for candidate in preferredButtons {
+            let button = alert.buttons[candidate].firstMatch
+            if button.exists && button.isHittable {
+                button.tap()
+                return "\(title) -> \(candidate)"
+            }
+        }
+        return nil
+    }
+
+    // MARK: - iOS 27 Health Permission Sheet Driver (Proven in Phase 1 Probe)
+
+    private func driveHealthPermissionSheet(
+        hostApp: XCUIApplication,
+        labelPrefix: String,
+        captureTreeText: Bool,
+        isDone: () -> Bool,
+        timeout: TimeInterval
+    ) -> [String: Any] {
+        let start = Date()
+        let deadline = start.addingTimeInterval(timeout)
+        var screenIndex = 0
+        var lastSignature = ""
+        var actions: [[String: Any]] = []
+        var screens: [[String: Any]] = []
+        var tappedSelectAllOnSignature = Set<String>()
+        var tappedDataRangeOnSignature = Set<String>()
+        var swipeCountOnSignature: [String: Int] = [:]
+
+        Thread.sleep(forTimeInterval: 1.2)
+
+        while Date() < deadline {
+            if isDone() { break }
+
+            if let alertAction = dismissSystemAlertsIfPresent() {
+                actions.append(["kind": "alert", "detail": alertAction])
+                Thread.sleep(forTimeInterval: 0.6)
+                continue
+            }
+
+            let (surface, surfaceName) = activeHealthSheetContainer(hostApp: hostApp)
+            let snapshotSummary = snapshotControls(in: surface)
+            let signature = "\(surfaceName)|\(snapshotSummary.signature)"
+
+            if !snapshotSummary.isEmpty && signature != lastSignature {
+                lastSignature = signature
+                screenIndex += 1
+                attachScreenshot(named: "\(labelPrefix)-screen-\(screenIndex)")
+                if captureTreeText {
+                    attachText(surface.debugDescription, named: "\(labelPrefix)-screen-\(screenIndex)-tree")
+                }
+                screens.append([
+                    "screen": screenIndex,
+                    "surface": surfaceName,
+                    "navBars": snapshotSummary.navBars,
+                    "buttons": snapshotSummary.buttons,
+                    "switches": snapshotSummary.switches,
+                    "cells": Array(snapshotSummary.cells.prefix(20)),
+                    "staticTexts": Array(snapshotSummary.staticTexts.prefix(25)),
+                ])
+            }
+
+            // 1. Tap iOS 27 "Select All N Topics" (UIA.Health.AuthSheet.AllCategoryButton)
+            //    or legacy "Turn On All" ONLY while it says "Select All"/"Turn On All"
+            //    (never tap once it changes to "Deselect N Topics" — off-screen cells in
+            //    the UITableView keep value=0 until scrolled into view).
+            let alreadySelectedAll = snapshotSummary.staticTexts.contains {
+                $0.hasPrefix("Deselect") || $0 == "Turn Off All"
+            }
+            if !alreadySelectedAll,
+               !tappedSelectAllOnSignature.contains(signature),
+               let (selectAll, selectAllName) = findSelectAllControl(in: surface, snapshot: snapshotSummary) {
+                selectAll.tap()
+                tappedSelectAllOnSignature.insert(signature)
+                actions.append(["screen": screenIndex, "surface": surfaceName, "action": "tap \(selectAllName)"])
+                Thread.sleep(forTimeInterval: 0.8)
+                continue
+            }
+
+            // 2. Only flip individual switches when there is no "Deselect ..." state.
+            let offSwitchIDs = alreadySelectedAll ? [] : snapshotSummary.offSwitchIdentifiers
+            if !offSwitchIDs.isEmpty {
+                var flipped = 0
+                for id in offSwitchIDs {
+                    let sw = surface.switches[id].firstMatch
+                    if sw.exists && sw.isHittable && (sw.value as? String) == "0" {
+                        sw.tap()
+                        flipped += 1
+                        Thread.sleep(forTimeInterval: 0.3)
+                    }
+                }
+                if flipped > 0 {
+                    actions.append(["screen": screenIndex, "surface": surfaceName, "action": "flipped \(flipped) switches"])
+                    Thread.sleep(forTimeInterval: 0.8)
+                    continue
+                }
+            }
+
+            // 3. On iOS 27's HKAuthorizationTimeBoundedView, select
+            //    "All Recorded Data and Future Data" before tapping Allow.
+            if !tappedDataRangeOnSignature.contains(signature),
+               let (choiceElement, choiceLabel) = findDataRangeAllOption(in: surface, snapshot: snapshotSummary) {
+                choiceElement.tap()
+                tappedDataRangeOnSignature.insert(signature)
+                actions.append(["screen": screenIndex, "surface": surfaceName, "action": "tap data-range \(choiceLabel)"])
+                Thread.sleep(forTimeInterval: 0.8)
+                continue
+            }
+
+            // 4. Advance/confirm: exact identifiers/labels only so we never match "Don't Allow".
+            //    On iOS 27's 8-topic Read sheet, UIA.Health.Allow.Button lives below the fold
+            //    and only materializes once scrolled into view.
+            if let (confirmButton, confirmLabel) = findConfirmButton(in: surface) {
+                if confirmButton.isEnabled && confirmButton.isHittable {
+                    confirmButton.tap()
+                    actions.append(["screen": screenIndex, "surface": surfaceName, "action": "tap \(confirmLabel)"])
+                    Thread.sleep(forTimeInterval: 1.2)
+                    continue
+                } else if (swipeCountOnSignature[signature] ?? 0) < 4 {
+                    let scrollTarget = surface.tables.firstMatch.exists ? surface.tables.firstMatch : surface
+                    scrollTarget.swipeUp()
+                    swipeCountOnSignature[signature, default: 0] += 1
+                    actions.append(["screen": screenIndex, "surface": surfaceName, "action": "swipeUp (\(confirmLabel) not ready)"])
+                    Thread.sleep(forTimeInterval: 0.8)
+                    continue
+                }
+            } else if alreadySelectedAll && (swipeCountOnSignature[signature] ?? 0) < 4 {
+                let scrollTarget = surface.tables.firstMatch.exists ? surface.tables.firstMatch : surface
+                scrollTarget.swipeUp()
+                swipeCountOnSignature[signature, default: 0] += 1
+                actions.append(["screen": screenIndex, "surface": surfaceName, "action": "swipeUp (reveal Allow button)"])
+                Thread.sleep(forTimeInterval: 0.8)
+                continue
+            }
+
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+
+        return [
+            "completed": isDone(),
+            "screensSeen": screens,
+            "actions": actions,
+            "elapsedSeconds": roundElapsed(since: start),
+        ]
+    }
+
+    private func activeHealthSheetContainer(hostApp: XCUIApplication) -> (XCUIApplication, String) {
+        if hasHealthSheetIndicators(in: healthPrivacy) {
+            return (healthPrivacy, "HealthPrivacyService")
+        }
+        if hasHealthSheetIndicators(in: hostApp) {
+            return (hostApp, "host-app")
+        }
+        if hasHealthSheetIndicators(in: springboard) {
+            return (springboard, "springboard")
+        }
+        return (hostApp, "host-app-fallback")
+    }
+
+    private func hasHealthSheetIndicators(in app: XCUIApplication) -> Bool {
+        let summary = snapshotControls(in: app)
+        if summary.navBars.contains(where: { $0.contains("Health") }) { return true }
+        if summary.buttonIdentifiers.contains(where: { $0.hasPrefix("UIA.Health.") }) { return true }
+        if summary.cellIdentifiers.contains(where: { $0.hasPrefix("UIA.Health.") }) { return true }
+        if !summary.switches.isEmpty { return true }
+        if summary.buttonLabels.contains("Allow") || summary.buttonLabels.contains("Turn On All")
+            || summary.buttonLabels.contains("Continue") || summary.buttonLabels.contains("Next") {
+            return true
+        }
+        return false
+    }
+
+    private struct ControlSummary {
+        let navBars: [String]
+        let buttons: [String]
+        let buttonLabels: [String]
+        let buttonIdentifiers: [String]
+        let switches: [String]
+        let offSwitchIdentifiers: [String]
+        let cells: [String]
+        let cellIdentifiers: [String]
+        let staticTexts: [String]
+        var isEmpty: Bool { navBars.isEmpty && buttons.isEmpty && switches.isEmpty && cells.isEmpty && staticTexts.isEmpty }
+        var signature: String {
+            [
+                navBars.joined(separator: ","),
+                buttons.joined(separator: ","),
+                switches.joined(separator: ","),
+                cellIdentifiers.joined(separator: ","),
+            ].joined(separator: "|")
+        }
+    }
+
+    /// Atomic snapshot walk: never throws `Element at index N disappeared` when
+    /// HealthPrivacyService updates its UI mid-query.
+    private func snapshotControls(in app: XCUIApplication) -> ControlSummary {
+        guard let root = try? app.snapshot() else {
+            return ControlSummary(
+                navBars: [], buttons: [], buttonLabels: [], buttonIdentifiers: [],
+                switches: [], offSwitchIdentifiers: [], cells: [], cellIdentifiers: [], staticTexts: []
+            )
+        }
+        var navBars: [String] = []
+        var buttons: [String] = []
+        var buttonLabels: [String] = []
+        var buttonIdentifiers: [String] = []
+        var switches: [String] = []
+        var offSwitchIdentifiers: [String] = []
+        var cells: [String] = []
+        var cellIdentifiers: [String] = []
+        var staticTexts: [String] = []
+
+        var stack: [XCUIElementSnapshot] = [root]
+        while let node = stack.popLast() {
+            for child in node.children.reversed() {
+                stack.append(child)
+            }
+            let id = node.identifier
+            let label = node.label
+            switch node.elementType {
+            case .navigationBar:
+                let name = !id.isEmpty ? id : label
+                if !name.isEmpty { navBars.append(name) }
+            case .button:
+                let desc = !id.isEmpty ? "\(id):\(label)(enabled=\(node.isEnabled))" : "\(label)(enabled=\(node.isEnabled))"
+                buttons.append(desc)
+                if !label.isEmpty { buttonLabels.append(label) }
+                if !id.isEmpty { buttonIdentifiers.append(id) }
+            case .switch:
+                let val = (node.value as? String) ?? String(describing: node.value ?? "nil")
+                let key = !id.isEmpty ? id : label
+                switches.append("\(key)=\(val)")
+                if val == "0" && !key.isEmpty {
+                    offSwitchIdentifiers.append(key)
+                }
+            case .cell:
+                let cellText = !id.isEmpty ? "\(id):\(label)" : label
+                if !cellText.isEmpty { cells.append(cellText) }
+                if !id.isEmpty { cellIdentifiers.append(id) }
+            case .staticText:
+                if !label.isEmpty { staticTexts.append(label) }
+            default:
+                break
+            }
+        }
+        return ControlSummary(
+            navBars: navBars,
+            buttons: buttons,
+            buttonLabels: buttonLabels,
+            buttonIdentifiers: buttonIdentifiers,
+            switches: switches,
+            offSwitchIdentifiers: offSwitchIdentifiers,
+            cells: cells,
+            cellIdentifiers: cellIdentifiers,
+            staticTexts: staticTexts
+        )
+    }
+
+    private func findSelectAllControl(in app: XCUIApplication, snapshot: ControlSummary) -> (XCUIElement, String)? {
+        if snapshot.cellIdentifiers.contains("UIA.Health.AuthSheet.AllCategoryButton") {
+            let hasSelectAllText = snapshot.staticTexts.contains { $0.hasPrefix("Select All") || $0 == "Turn On All" }
+            if hasSelectAllText {
+                let cell = app.cells["UIA.Health.AuthSheet.AllCategoryButton"].firstMatch
+                if cell.exists && cell.isHittable {
+                    return (cell, "UIA.Health.AuthSheet.AllCategoryButton")
+                }
+            }
+        }
+        if let legacy = findExactControl(named: "Turn On All", in: app) {
+            return (legacy, "Turn On All")
+        }
+        return nil
+    }
+
+    private func findExactControl(named label: String, in app: XCUIApplication) -> XCUIElement? {
+        let button = app.buttons[label].firstMatch
+        if button.exists && button.isHittable { return button }
+        let cell = app.cells.containing(.staticText, identifier: label).firstMatch
+        if cell.exists && cell.isHittable { return cell }
+        let text = app.staticTexts[label].firstMatch
+        if text.exists && text.isHittable { return text }
+        return nil
+    }
+
+    private func findDataRangeAllOption(in app: XCUIApplication, snapshot: ControlSummary) -> (XCUIElement, String)? {
+        let excluded: Set<String> = ["Allow", "Don't Allow", "Don’t Allow", "Turn On All", "Turn Off All"]
+        let exactCandidates = [
+            "All Recorded Data and Future Data",
+            "All Data",
+            "All Health Data",
+            "All Historical Data",
+            "All Records",
+            "All Time",
+            "Share All Data",
+            "Allow All Data",
+            "All Available Data",
+        ]
+        for label in exactCandidates {
+            if let element = findExactControl(named: label, in: app) {
+                return (element, label)
+            }
+        }
+        for text in snapshot.staticTexts {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !excluded.contains(trimmed), !trimmed.hasSuffix("?") else { continue }
+            let lower = trimmed.lowercased()
+            let matchesAllRange = lower.contains("all recorded")
+                || lower.contains("all data")
+                || lower.contains("all health")
+                || lower.contains("all historical")
+                || lower.contains("all records")
+                || lower.contains("all time")
+                || lower.contains("all available")
+            if matchesAllRange && !lower.contains("select all") && !lower.contains("deselect all")
+                && !lower.contains("unselect all") && !lower.contains("topics") {
+                if let element = findExactControl(named: trimmed, in: app) {
+                    return (element, trimmed)
+                }
+            }
+        }
+        return nil
+    }
+
+    private func findConfirmButton(in app: XCUIApplication) -> (XCUIElement, String)? {
+        let healthAllow = app.buttons["UIA.Health.Allow.Button"].firstMatch
+        if healthAllow.exists {
+            return (healthAllow, "UIA.Health.Allow.Button")
+        }
+        for label in ["Continue", "Next", "Allow", "Done", "OK"] {
+            let navButton = app.navigationBars.buttons[label].firstMatch
+            if navButton.exists {
+                return (navButton, label)
+            }
+            let button = app.buttons[label].firstMatch
+            if button.exists {
+                return (button, label)
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Helpers
+
+    private func readStatusJSON(from element: XCUIElement) -> [String: Any]? {
+        guard element.exists,
+              let raw = element.value as? String,
+              let data = raw.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return object
+    }
+
+    private func roundElapsed(since start: Date) -> Double {
+        (Date().timeIntervalSince(start) * 100).rounded() / 100
+    }
+
+    private func attachScreenshot(named name: String) {
+        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    private func attachText(_ text: String, named name: String) {
+        let attachment = XCTAttachment(string: text)
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    private func attachJSON(_ object: [String: Any], named name: String) {
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]) else {
+            return
+        }
+        let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.json")
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+}

@@ -1,0 +1,180 @@
+"""Security and wiring contract tests for the real-instance iOS CI gate."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import re
+import xml.etree.ElementTree as ET
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ROOT / ".github/workflows/ios-real-instance-gate.yml"
+PBXPROJ = ROOT / "ios/Avibe.xcodeproj/project.pbxproj"
+SCHEME = ROOT / "ios/Avibe.xcodeproj/xcshareddata/xcschemes/AvibeRealGate.xcscheme"
+GATE_TEST = ROOT / "ios/AvibeRealGateUITests/RealInstanceGateUITests.swift"
+SEED_HELPER = ROOT / "ios/AvibeHealthSeedHelper/HealthSeedHelperApp.swift"
+DEVICE_LINK = ROOT / "ios/Avibe/DeviceLink.swift"
+
+SECRET_NAMES = ("AVIBE_CI_PAIRING_EMAIL", "AVIBE_CI_PAIRING_PASSWORD")
+
+
+def _load_workflow() -> tuple[str, dict]:
+    raw = WORKFLOW.read_text(encoding="utf-8")
+    data = yaml.safe_load(raw)
+    assert isinstance(data, dict)
+    return raw, data
+
+
+def test_workflow_is_dispatch_only_master_environment_and_sha_pinned():
+    _, wf = _load_workflow()
+    triggers = wf.get("on", wf.get(True))
+    assert isinstance(triggers, dict)
+    assert set(triggers) == {"workflow_dispatch"}
+
+    inputs = triggers["workflow_dispatch"]["inputs"]
+    assert {"source_sha", "instance_url", "timeout_minutes", "run_label"} <= set(inputs)
+    assert inputs["source_sha"]["required"] is True
+    assert inputs["instance_url"]["required"] is True
+
+    assert wf.get("permissions") == {"contents": "read"}
+
+    jobs = wf["jobs"]
+    assert list(jobs) == ["gate"]
+    job = jobs["gate"]
+    assert job["runs-on"] == "xcode-27"
+    assert job["environment"] == "ios-real-pairing"
+    assert job["timeout-minutes"] <= 45
+
+    sha_pin = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+    for step in job["steps"]:
+        if "uses" in step:
+            assert sha_pin.match(step["uses"]), f"Action not pinned by 40-hex SHA: {step['uses']}"
+
+
+def test_secrets_are_scoped_only_to_single_test_without_building_step():
+    _, wf = _load_workflow()
+    job = wf["jobs"]["gate"]
+
+    assert "secrets." not in yaml.safe_dump(wf.get("env", {}))
+    assert "secrets." not in yaml.safe_dump(job.get("env", {}))
+
+    secret_steps = []
+    for step in job["steps"]:
+        serialized = yaml.safe_dump(step)
+        if any(name in serialized for name in SECRET_NAMES) or "secrets." in serialized:
+            secret_steps.append(step)
+
+    assert len(secret_steps) == 1, f"Expected exactly 1 secret step, found {len(secret_steps)}"
+    step = secret_steps[0]
+    assert step["name"] == "Run RealInstanceGateUITests"
+
+    step_env = step.get("env", {})
+    assert step_env.get("TEST_RUNNER_GATE_EMAIL") == "${{ secrets.AVIBE_CI_PAIRING_EMAIL }}"
+    assert step_env.get("TEST_RUNNER_GATE_PASSWORD") == "${{ secrets.AVIBE_CI_PAIRING_PASSWORD }}"
+
+    run_script = step["run"]
+    assert "secrets." not in run_script
+    assert "set -x" not in run_script
+    assert "set -o xtrace" not in run_script
+    assert "test-without-building" in run_script
+    assert "build-for-testing" not in run_script
+    assert "ios/scripts/" not in run_script
+    assert "npm " not in run_script
+    assert "trap cleanup EXIT INT TERM" in run_script
+    assert "rm -rf" in run_script and "$xcresult" in run_script
+    assert "isAssociatedWithFailure" in run_script
+
+
+def test_checkout_verifies_master_ancestor_and_no_shell_input_interpolation():
+    _, wf = _load_workflow()
+    steps = wf["jobs"]["gate"]["steps"]
+
+    checkout_steps = [s for s in steps if s.get("uses", "").startswith("actions/checkout@")]
+    assert len(checkout_steps) == 1
+    checkout = checkout_steps[0]
+    assert checkout["with"]["ref"] == "${{ inputs.source_sha }}"
+    assert checkout["with"]["fetch-depth"] == 0
+    assert checkout["with"]["persist-credentials"] is False
+
+    verify_idx = next(
+        i for i, s in enumerate(steps) if "Verify master dispatch" in s.get("name", "")
+    )
+    patch_idx = next(
+        i for i, s in enumerate(steps) if "Flip DeviceChannelRelease.shipsV1" in s.get("name", "")
+    )
+    grep_idx = next(
+        i for i, s in enumerate(steps) if "Verify DeviceChannelRelease.shipsV1" in s.get("name", "")
+    )
+    build_idx = next(
+        i for i, s in enumerate(steps) if "Build real Avibe" in s.get("name", "")
+    )
+    secret_idx = next(
+        i for i, s in enumerate(steps) if s.get("name") == "Run RealInstanceGateUITests"
+    )
+    upload_idx = next(
+        i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/upload-artifact@")
+    )
+
+    assert verify_idx < patch_idx < grep_idx < build_idx < secret_idx < upload_idx
+
+    verify_run = steps[verify_idx]["run"]
+    assert '[ "$GITHUB_REF" = "refs/heads/master" ]' in verify_run
+    assert '[[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]' in verify_run
+    assert '[ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]' in verify_run
+    assert 'git merge-base --is-ancestor "$SOURCE_SHA" origin/master' in verify_run
+
+    # No step may interpolate `${{ inputs.* }}` directly into a `run:` shell body.
+    for step in steps:
+        run_body = step.get("run", "")
+        assert "inputs." not in run_body, f"Direct inputs.* interpolation in step {step.get('name')!r}"
+        assert "set -x" not in run_body, f"set -x forbidden in step {step.get('name')!r}"
+
+    upload_paths = steps[upload_idx]["with"]["path"]
+    assert ".xcresult" not in upload_paths
+    assert "raw-gate" not in upload_paths
+
+
+def test_committed_ships_v1_remains_false_and_no_email_literals_committed():
+    device_link = DEVICE_LINK.read_text(encoding="utf-8")
+    assert "    static let shipsV1 = false" in device_link
+    assert "static let shipsV1 = true" not in device_link
+
+    email_pattern = re.compile(r"[A-Za-z0-9._%+-]+@avibe\.bot", re.IGNORECASE)
+    for path in (WORKFLOW, GATE_TEST, SEED_HELPER, SCHEME):
+        text = path.read_text(encoding="utf-8")
+        assert not email_pattern.search(text), f"Email literal found in {path}"
+
+
+def test_gate_swift_test_enforces_secure_password_entry_and_clipboard_isolation():
+    text = GATE_TEST.read_text(encoding="utf-8")
+    assert "UIPasteboard" not in text
+    assert ".secureTextField" in text
+    assert "avibe.launchEnvironment" not in text
+    assert 'env["GATE_EMAIL"]' in text
+    assert 'env["GATE_PASSWORD"]' in text
+    assert "system-schedule-confirmation" in text
+    assert "system-schedule-confirm" in text
+    assert 'buttons["health.allow"]' in text
+    assert "All Recorded Data and Future Data" in text
+
+
+def test_pbxproj_and_scheme_isolate_seed_helper_and_gate_uitests():
+    project = PBXPROJ.read_text(encoding="utf-8")
+    sources_section = project.split("/* Begin PBXSourcesBuildPhase section */", 1)[1].split(
+        "/* End PBXSourcesBuildPhase section */", 1
+    )[0]
+    avibe_sources = sources_section.split("900000000000000000000001 /* Sources */", 1)[1].split(
+        "runOnlyForDeploymentPostprocessing", 1
+    )[0]
+    assert "HealthSeedHelperApp.swift" not in avibe_sources
+    assert "RealInstanceGateUITests.swift" not in avibe_sources
+    assert "AvibeRealGateProbe" not in project
+
+    scheme_root = ET.fromstring(SCHEME.read_text(encoding="utf-8"))
+    buildables = {
+        ref.attrib.get("BlueprintName")
+        for ref in scheme_root.findall(".//BuildableReference")
+    }
+    assert buildables == {"Avibe", "AvibeHealthSeedHelper", "AvibeRealGateUITests"}

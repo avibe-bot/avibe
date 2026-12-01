@@ -1,0 +1,423 @@
+name: ios-real-instance-gate
+
+# Manually dispatched real-App-against-real-instance iOS CI gate.
+#
+# Security & release-pipeline boundaries:
+# - workflow_dispatch only (no push or pull_request triggers).
+# - Runs under the master-only GitHub environment `ios-real-pairing`.
+# - Checks out an explicit 40-hex `source_sha` verified to be an ancestor of
+#   `origin/master` before any code from the checkout executes.
+# - Flips `DeviceChannelRelease.shipsV1` to `true` only inside this ephemeral
+#   job (never committed) and builds all products before any secret is loaded.
+# - Exposes `AVIBE_CI_PAIRING_EMAIL` and `AVIBE_CI_PAIRING_PASSWORD` ONLY to
+#   the single `test-without-building` step that drives the prebuilt test
+#   against the verified master-ancestor build.
+# - Redacts XCTest input activity lines and discards `.xcresult` / raw logs
+#   before uploading only allowlisted post-sign-in evidence attachments.
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: "Exact 40-character lowercase commit SHA (must be an ancestor of origin/master)"
+        required: true
+        type: string
+      instance_url:
+        description: "Public HTTPS origin of the regression instance (e.g. https://example.avibe.bot)"
+        required: true
+        type: string
+      timeout_minutes:
+        description: "Bounded foreground gate window in minutes (integer 5-30, default 20)"
+        required: false
+        default: "20"
+        type: string
+      run_label:
+        description: "Optional run identifier appended to the evidence artifact name (A-Za-z0-9._-)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-real-instance-gate-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  gate:
+    runs-on: xcode-27
+    environment: ios-real-pairing
+    timeout-minutes: 45
+    steps:
+      - name: Record job start time
+        run: |
+          set -euo pipefail
+          echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify master dispatch, exact source_sha ancestor, inputs, and toolchain
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          INSTANCE_URL: ${{ inputs.instance_url }}
+          TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+          RUN_LABEL: ${{ inputs.run_label }}
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_REF" = "refs/heads/master" ]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ]
+          git merge-base --is-ancestor "$SOURCE_SHA" origin/master
+
+          /usr/bin/python3 - <<'PY'
+          import os
+          import re
+          from urllib.parse import urlparse
+
+          raw_url = os.environ["INSTANCE_URL"]
+          if not raw_url or raw_url != raw_url.strip() or any(ord(ch) < 33 or ord(ch) == 127 for ch in raw_url):
+              raise SystemExit("instance_url must be a clean HTTPS origin without whitespace or control characters")
+          parsed = urlparse(raw_url)
+          if parsed.scheme != "https":
+              raise SystemExit("instance_url must use https://")
+          if parsed.username is not None or parsed.password is not None:
+              raise SystemExit("instance_url must not contain credentials")
+          if parsed.params or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+              raise SystemExit("instance_url must be a bare origin without path, query, or fragment")
+          host = parsed.hostname or ""
+          if not host or "." not in host or not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+              raise SystemExit("instance_url must have a valid public hostname")
+          if host.startswith((".", "-")) or host.endswith((".", "-")) or ".." in host:
+              raise SystemExit("instance_url hostname is malformed")
+          port = parsed.port
+          normalized = f"https://{host}:{port}" if port else f"https://{host}"
+
+          raw_timeout = os.environ.get("TIMEOUT_MINUTES", "20").strip()
+          if not re.fullmatch(r"[0-9]{1,2}", raw_timeout):
+              raise SystemExit("timeout_minutes must be an integer between 5 and 30")
+          timeout = int(raw_timeout)
+          if not (5 <= timeout <= 30):
+              raise SystemExit("timeout_minutes must be between 5 and 30")
+
+          label = os.environ.get("RUN_LABEL", "").strip()
+          if label and not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", label):
+              raise SystemExit("run_label must match [A-Za-z0-9._-]{1,64}")
+
+          short_sha = os.environ["SOURCE_SHA"][:12]
+          artifact_name = f"ios-real-instance-gate-{short_sha}" + (f"-{label}" if label else "")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"GATE_INSTANCE_URL={normalized}\n")
+              env_file.write(f"GATE_TIMEOUT_MINUTES={timeout}\n")
+              env_file.write(f"GATE_ARTIFACT_NAME={artifact_name}\n")
+          PY
+
+          [ -d "$DEVELOPER_DIR" ]
+          xcodebuild -version
+          [ "$(xcodebuild -version | sed -n '1p')" = "Xcode 27.2" ]
+          [ "$(xcrun --sdk iphonesimulator --show-sdk-version)" = "27.2" ]
+          printf '%s\n' "$SOURCE_SHA" > "$RUNNER_TEMP/gate-source-sha.txt"
+
+      - name: Flip DeviceChannelRelease.shipsV1 to true (job-only patch)
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("ios/Avibe/DeviceLink.swift")
+          text = path.read_text(encoding="utf-8")
+          target = "    static let shipsV1 = false"
+          replacement = "    static let shipsV1 = true"
+          count = text.count(target)
+          if count != 1:
+              raise SystemExit(f"Expected 1 occurrence of shipsV1=false, found {count}")
+          path.write_text(text.replace(target, replacement, 1), encoding="utf-8")
+          PY
+
+      - name: Verify DeviceChannelRelease.shipsV1 is true
+        run: |
+          set -euo pipefail
+          grep -qE '^[[:space:]]*static let shipsV1 = true$' ios/Avibe/DeviceLink.swift
+          ! grep -qE '^[[:space:]]*static let shipsV1 = false$' ios/Avibe/DeviceLink.swift
+
+      - name: Select the pinned iOS 27.2 simulator
+        run: |
+          set -euo pipefail
+          xcrun simctl list devices available --json > "$RUNNER_TEMP/ios-simulators.json"
+          simulator_id="$(
+            /usr/bin/python3 - "$RUNNER_TEMP/ios-simulators.json" <<'PY'
+          import json
+          import sys
+
+          runtime = "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
+          with open(sys.argv[1], encoding="utf-8") as source:
+              devices = json.load(source)["devices"].get(runtime, [])
+          avail = [d for d in devices if d.get("isAvailable")]
+          for want in ("iPhone 18 Pro Max", "iPhone 18 Pro"):
+              matches = sorted(d["udid"] for d in avail if d.get("name") == want)
+              if matches:
+                  print(f"Picked simulator: {want} ({matches[0]})", file=sys.stderr)
+                  print(matches[0])
+                  raise SystemExit(0)
+          raise SystemExit(f"No available iPhone 18 Pro Max / iPhone 18 Pro for {runtime}")
+          PY
+          )"
+          echo "SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"
+
+      - name: Request early simulator boot
+        run: xcrun simctl boot "$SIMULATOR_ID" || echo "Early boot did not start; checking readiness later."
+
+      - name: Prepare published iroh App artifact
+        run: python3 ios/scripts/prepare_iroh_app.py stage --staging ios/Avibe/IrohLib
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build bundled mobile UI
+        working-directory: ui
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build:mobile
+
+      - name: Generate license notices and verify mobile bundle
+        run: |
+          set -euo pipefail
+          python3 ios/scripts/app_licenses.py generate --bundle ios/Avibe/Resources/MobileApp --support-zip ios/Avibe/IrohLib/IrohLib-support.zip
+          ios/scripts/verify_mobile_bundle.sh ios/Avibe/Resources/MobileApp
+
+      - name: Build real Avibe, Health seed helper, and RealInstanceGateUITests
+        id: gate-build
+        run: |
+          set -euo pipefail
+          build_start="$(date +%s)"
+          # Use Xcode's native iOS Simulator ad-hoc signing so ProcessProductPackaging
+          # embeds com.apple.developer.healthkit into Mach-O __TEXT,__entitlements
+          # while keeping LC_CODE_SIGNATURE AMFI-valid on Apple Silicon.
+          xcodebuild \
+            -project ios/Avibe.xcodeproj \
+            -scheme AvibeRealGate \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -derivedDataPath "$RUNNER_TEMP/RealGateDerivedData" \
+            -parallel-testing-enabled NO \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            build-for-testing
+          build_end="$(date +%s)"
+          echo "BUILD_SECONDS=$((build_end - build_start))" >> "$GITHUB_ENV"
+          ios/scripts/verify_iroh_app_product.sh \
+            ios/Avibe/IrohLib \
+            "$RUNNER_TEMP/RealGateDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app/Avibe" \
+            "$RUNNER_TEMP/RealGateDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app/Avibe.debug.dylib" \
+            YES
+
+      - name: Verify simulator HealthKit entitlements and code signatures
+        run: |
+          set -euo pipefail
+          PRODUCTS="$RUNNER_TEMP/RealGateDerivedData/Build/Products/Debug-iphonesimulator"
+          for name in Avibe AvibeHealthSeedHelper; do
+            app="$PRODUCTS/$name.app"
+            bin="$app/$name"
+            codesign -dv "$app" 2>&1
+            if ! strings "$bin" | grep -q "com.apple.developer.healthkit"; then
+              echo "::error::$name binary does not embed com.apple.developer.healthkit in __TEXT,__entitlements"
+              exit 1
+            fi
+          done
+
+      - name: Boot simulator and install Avibe and Health seed helper
+        run: |
+          set -euo pipefail
+          xcrun simctl boot "$SIMULATOR_ID" 2>/dev/null || true
+          xcrun simctl bootstatus "$SIMULATOR_ID" -b
+          PRODUCTS="$RUNNER_TEMP/RealGateDerivedData/Build/Products/Debug-iphonesimulator"
+          xcrun simctl install "$SIMULATOR_ID" "$PRODUCTS/Avibe.app"
+          xcrun simctl install "$SIMULATOR_ID" "$PRODUCTS/AvibeHealthSeedHelper.app"
+
+      - name: Run RealInstanceGateUITests
+        env:
+          TEST_RUNNER_GATE_EMAIL: ${{ secrets.AVIBE_CI_PAIRING_EMAIL }}
+          TEST_RUNNER_GATE_PASSWORD: ${{ secrets.AVIBE_CI_PAIRING_PASSWORD }}
+          TEST_RUNNER_GATE_INSTANCE_URL: ${{ env.GATE_INSTANCE_URL }}
+          TEST_RUNNER_GATE_TIMEOUT_MINUTES: ${{ env.GATE_TIMEOUT_MINUTES }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TEST_RUNNER_GATE_EMAIL:-}" ] || [ -z "${TEST_RUNNER_GATE_PASSWORD:-}" ]; then
+            echo "::error::Required ios-real-pairing credentials are not configured."
+            exit 1
+          fi
+
+          raw_log="$RUNNER_TEMP/raw-gate.log"
+          xcresult="$RUNNER_TEMP/RealInstanceGate.xcresult"
+          raw_attach="$RUNNER_TEMP/raw-gate-attachments"
+          safe_dir="$RUNNER_TEMP/real-instance-gate-evidence"
+
+          cleanup() {
+            rm -rf "$xcresult" "$raw_attach" "$raw_log"
+          }
+          trap cleanup EXIT INT TERM
+
+          mkdir -p "$safe_dir"
+          gate_start="$(date +%s)"
+          status=0
+          # Runs only the prebuilt test-without-building binary from the verified
+          # master-ancestor source_sha; no repository script runs in this step.
+          /usr/bin/xcodebuild \
+            -project ios/Avibe.xcodeproj \
+            -scheme AvibeRealGate \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -derivedDataPath "$RUNNER_TEMP/RealGateDerivedData" \
+            -parallel-testing-enabled NO \
+            -only-testing:AvibeRealGateUITests/RealInstanceGateUITests \
+            -resultBundlePath "$xcresult" \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            test-without-building \
+            > "$raw_log" 2>&1 || status=$?
+          gate_end="$(date +%s)"
+          echo "GATE_SECONDS=$((gate_end - gate_start))" >> "$GITHUB_ENV"
+
+          if [ -d "$xcresult" ]; then
+            xcrun xcresulttool export attachments \
+              --path "$xcresult" \
+              --output-path "$raw_attach" >/dev/null 2>&1 || true
+          fi
+
+          /usr/bin/python3 - "$raw_log" "$raw_attach" "$safe_dir" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import sys
+          from urllib.parse import quote
+
+          raw_log_path = Path(sys.argv[1])
+          raw_attach_dir = Path(sys.argv[2])
+          safe_dir = Path(sys.argv[3])
+
+          email_val = os.environ.get("TEST_RUNNER_GATE_EMAIL", "")
+          email_pattern = re.compile(re.escape(email_val), re.IGNORECASE) if email_val else None
+
+          redactions = []
+          for key in ("TEST_RUNNER_GATE_EMAIL", "TEST_RUNNER_GATE_PASSWORD"):
+              val = os.environ.get(key, "")
+              if val:
+                  for candidate in {
+                      val,
+                      val.lower(),
+                      json.dumps(val)[1:-1],
+                      quote(val, safe=""),
+                  }:
+                      if candidate:
+                          redactions.append(candidate)
+          # Longest first so partial overlaps cannot leak fragments.
+          redactions.sort(key=len, reverse=True)
+
+          type_pattern = re.compile(r"(Type\s+)(['\"])(?:\\.|(?!\2).)*\2")
+          typing_pattern = re.compile(r"(Typing\s+)(['\"])(?:\\.|(?!\2).)*\2")
+
+          def scrub(text: str) -> str:
+              out = type_pattern.sub(r"\1'[REDACTED_INPUT]'", text)
+              out = typing_pattern.sub(r"\1'[REDACTED_INPUT]'", out)
+              if email_pattern is not None:
+                  out = email_pattern.sub("[REDACTED]", out)
+              for needle in redactions:
+                  out = out.replace(needle, "[REDACTED]")
+              return out
+
+          if raw_log_path.is_file():
+              sanitized = scrub(raw_log_path.read_text(encoding="utf-8", errors="replace"))
+              (safe_dir / "gate-run.log").write_text(sanitized, encoding="utf-8")
+              sys.stdout.write(sanitized)
+              if sanitized and not sanitized.endswith("\n"):
+                  sys.stdout.write("\n")
+
+          # Copy ONLY explicit, non-failure, post-sign-in native-sheet/summary
+          # attachments; never retain automatic XCTest failure screenshots,
+          # sign-in/instance-list screens, or the `.xcresult` database.
+          allowed_prefixes = (
+              "01-health-seed",
+              "04-alarm",
+              "05-health-consent",
+              "06-health-sheet",
+              "07-gate",
+              "real-instance-gate-summary",
+          )
+          manifest_path = raw_attach_dir / "manifest.json"
+          if manifest_path.is_file():
+              entries = json.loads(manifest_path.read_text(encoding="utf-8"))
+              for entry in entries:
+                  for att in entry.get("attachments", []):
+                      if att.get("isAssociatedWithFailure"):
+                          continue
+                      human_name = att.get("suggestedHumanReadableName", "")
+                      exported = att.get("exportedFileName", "")
+                      if not human_name.startswith(allowed_prefixes):
+                          continue
+                      if not exported or "/" in exported or "\\" in exported:
+                          continue
+                      src = raw_attach_dir / exported
+                      if not src.is_file():
+                          continue
+                      suffix = src.suffix.lower()
+                      if suffix not in (".png", ".json", ".txt"):
+                          continue
+                      safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", human_name)
+                      dst = safe_dir / safe_name
+                      if suffix in (".json", ".txt"):
+                          dst.write_text(
+                              scrub(src.read_text(encoding="utf-8", errors="replace")),
+                              encoding="utf-8",
+                          )
+                      else:
+                          shutil.copy2(src, dst)
+          PY
+
+          exit "$status"
+
+      - name: Record gate timing summary
+        if: ${{ always() && !cancelled() }}
+        run: |
+          set -euo pipefail
+          now_epoch="$(date +%s)"
+          total_seconds=$((now_epoch - JOB_START_EPOCH))
+          {
+            echo "build_seconds=${BUILD_SECONDS:-unknown}"
+            echo "gate_seconds=${GATE_SECONDS:-unknown}"
+            echo "total_seconds=${total_seconds}"
+            echo "total_minutes=$(/usr/bin/python3 -c "print(round(${total_seconds} / 60, 2))")"
+          } | tee "$RUNNER_TEMP/gate-timing.txt"
+
+      - name: Upload non-sensitive gate evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.GATE_ARTIFACT_NAME || format('ios-real-instance-gate-run-{0}', github.run_id) }}
+          path: |
+            ${{ runner.temp }}/real-instance-gate-evidence
+            ${{ runner.temp }}/gate-timing.txt
+            ${{ runner.temp }}/gate-source-sha.txt
+          if-no-files-found: ignore
+          retention-days: 14
