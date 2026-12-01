@@ -217,6 +217,18 @@ describe('ShowPageShareControl installation guidance', () => {
     expect(openNativeExternal).toHaveBeenCalledWith(showUrl);
   });
 
+  it.each(['safari', 'standalone'])('shows text-only iOS guidance in %s and retains Copy link', async (entry) => {
+    platform.ios = true;
+    platform.safari = entry === 'safari';
+    platform.standalone = entry === 'standalone';
+    await renderOpenControl();
+
+    expect(screen.getByText(en.chat.showPage.addToHomeTitle)).toBeTruthy();
+    expect(screen.getByText(en.chat.showPage.addToHomeBodySafari)).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'Open Show Page' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Copy link' })).toBeTruthy();
+  });
+
   it.each(['limited', 'public'])('keeps the %s recipient Safari guide identical with native capability present', async (visibility) => {
     platform.safari = true;
     const shareUrl = 'https://alice.avibe.bot/p/original-share/';
