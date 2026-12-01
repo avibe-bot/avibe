@@ -5,6 +5,8 @@
 // English set draws the same screens with English demo content.
 import { HealthLandingView } from '@/components/health/HealthRequest';
 import { InboxPage } from '@/components/workbench/InboxPage';
+import en from '@/i18n/en.json';
+import zh from '@/i18n/zh.json';
 
 import dashboardPage from '../../assets/show-page-dashboard-phone.svg';
 import dashboardPageZh from '../../assets/show-page-dashboard-phone-zh.svg';
@@ -17,6 +19,7 @@ import healthLanding from '../health/landing.design';
 import switcher from '../mobile-app/switcher.design';
 import showSharing from '../show-pages/ios-sharing.design';
 import { showPages } from '../show-pages/fixtures';
+import { copyFor } from '../desktop/instances-fixtures';
 import { settingsConfig } from '../settings/fixtures';
 import { phoneShell, workbenchFixtures } from '../workbench/fixtures';
 
@@ -87,6 +90,9 @@ const healthChatFor = (lang: Lang) => [
   message('ses_main', 'h4', 'agent', byLang(lang, '已经记下：周六 9:00–10:00 散步。前一晚我会提醒你。', 'Done: Saturday 9:00–10:00, walk. I’ll remind you the evening before.'), 1),
 ];
 const config = (lang: Lang) => ({ '/api/config': { ...settingsConfig, language: lang } });
+// The UI's own words in the frame's language, whatever language the capture runs in (a conversation
+// frame has no AppShell to adopt `/api/config`'s).
+const copy = (lang: Lang) => copyFor(lang === 'en' ? en : zh);
 
 const designFrames = frames([
   ...(['en', 'zh'] as const).flatMap((lang): FrameSpec[] => {
@@ -98,7 +104,7 @@ const designFrames = frames([
       // 1. A conversation with your AI partner, which is still working.
       own(`1-conversation-${lang}`, `App Store 1 · Conversation · ${lang}`, {
         route: '/chat/ses_main',
-        fixtures: { ...mainRunningFixtures, bots, inboxSessions: inbox, api: noModel({ ...agentsApi, ...botConversationApi(main, bots, mainTranscriptFor(lang), true), ...config(lang) }) },
+        fixtures: { ...mainRunningFixtures, bots, inboxSessions: inbox, copy: copy(lang), api: noModel({ ...agentsApi, ...botConversationApi(main, bots, mainTranscriptFor(lang), true), ...config(lang) }) },
         render: () => <PhoneConversation />,
       }),
       // 2. Hold to talk, to the Product Manager.
@@ -108,6 +114,7 @@ const designFrames = frames([
           ...teamFixtures,
           bots,
           inboxSessions: inbox,
+          copy: copy(lang),
           botStatus: {},
           unreadBySession: { ses_main: 1, ses_site: 3 },
           api: noModel({ ...agentsApi, ...botConversationApi(pm, bots, pmTranscriptFor(lang)), '/api/asr/status': { available: true }, '/api/cloud/token': { ok: false }, ...config(lang) }),
@@ -119,7 +126,7 @@ const designFrames = frames([
       // 3. Inbox.
       own(`3-inbox-${lang}`, `App Store 3 · Inbox · ${lang}`, {
         route: '/inbox',
-        fixtures: workbenchFixtures(config(lang), { bots, inboxSessions: inbox, unreadBySession: { ses_pm: 2, ses_site: 3, ses_main: 1, ses_cso: 1 } }),
+        fixtures: workbenchFixtures(config(lang), { bots, inboxSessions: inbox, copy: copy(lang), unreadBySession: { ses_pm: 2, ses_site: 3, ses_main: 1, ses_cso: 1 } }),
         render: phoneShell('/inbox', <InboxPage onOpenSearch={() => {}} />),
       }),
     ];
@@ -160,6 +167,7 @@ const designFrames = frames([
         ...teamFixtures,
         bots,
         inboxSessions: inboxFor(lang),
+        copy: copy(lang),
         botStatus: {},
         unreadBySession: { ses_pm: 2, ses_site: 3 },
         api: noModel({ ...agentsApi, ...botConversationApi(main, bots, healthChatFor(lang)), ...config(lang) }),
