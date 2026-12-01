@@ -1474,6 +1474,8 @@ scenarios:
     layer: contract
     backend: shared
     test:
+      - "ui/src/sign-in/signInMatrix.test.tsx::AUTH-SETUP-182 Desktop: preserves the edit when paste cannot supply a complete code"
+      - "ui/src/sign-in/signInMatrix.test.tsx::AUTH-SETUP-182 iPhone: preserves the edit when paste cannot supply a complete code"
       - "ui/src/sign-in/signInMatrix.test.tsx::AUTH-SETUP-182 iPhone: signs in with an email code on the same steps"
       - "ui/src/sign-in/signInMatrix.test.tsx::AUTH-SETUP-182 Desktop: signs in with an email code on the same steps"
       - "ui/src/sign-in/signInMatrix.test.tsx::AUTH-SETUP-182 iPhone: drops a verification an account change ended while it ran"
