@@ -99,6 +99,7 @@ from vibe.setup_network_stream import serve_setup_connection
 from vibe.http_request_diagnostics import RequestCounterMiddleware, RequestCounters
 from core import device_channel_release
 from vibe.ui_mobile_routes import register_mobile_routes
+from vibe.ui_assistant_routes import register_assistant_routes
 from vibe.ui_connection_routes import register_connection_routes
 from vibe.i18n import get_supported_languages, t
 from vibe.logging_config import (
@@ -214,6 +215,7 @@ if device_channel_release.SHIPS_V1:
     register_device_channel_routes(app)
 register_mobile_routes(app)
 register_connection_routes(app)
+register_assistant_routes(app)
 
 
 @app.exception_handler(StarletteHTTPException)
