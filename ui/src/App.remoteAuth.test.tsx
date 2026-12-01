@@ -490,7 +490,7 @@ describe('AuthGuard checks a signal behind the mounted shell', () => {
       </MemoryRouter>,
     );
     expect(await screen.findByText('shell')).toBeTruthy();
-    expect(mounts).toBe(1);
+    await waitFor(() => expect(mounts).toBe(1));
   };
   const signal = (state: string) => act(async () => {
     window.dispatchEvent(new CustomEvent(REMOTE_AUTH_STATE_EVENT, { detail: { state } }));
@@ -521,7 +521,7 @@ describe('AuthGuard checks a signal behind the mounted shell', () => {
     });
     await signal('changed');
     expect(await screen.findByText('shell with projects')).toBeTruthy();
-    expect(mounts).toBe(2);
+    await waitFor(() => expect(mounts).toBe(2));
 
     api.getAuthSession.mockResolvedValueOnce({
       remote: true, authenticated: true, email: member.email, instance_kind: 'personal', authorization_state: 'revoked',
@@ -669,6 +669,7 @@ describe('AuthGuard checks a signal behind the mounted shell', () => {
     expect(screen.getByText('shell')).toBeTruthy();
     expect(screen.queryByText('setup wizard')).toBeNull();
     expect(screen.queryByText('remoteAuthorization.unavailable.title')).toBeNull();
+    await act(async () => undefined);
     expect(mounts).toBe(1);
     consoleError.mockRestore();
   });
