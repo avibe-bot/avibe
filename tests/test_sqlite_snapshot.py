@@ -46,6 +46,35 @@ def _value(path: Path) -> str:
         return conn.execute('SELECT value FROM records').fetchone()[0]
 
 
+@pytest.mark.parametrize('boundary', ['clone-open', 'online-fallback'])
+def test_redirected_registry_never_publishes_rollback_point(tmp_path, monkeypatch, boundary):
+    from core import device_channel_release
+    from storage.migrations import IncompatibleDatabaseRevisionError
+
+    source, other, alias = (tmp_path / name for name in ('source.sqlite', 'other.sqlite', 'selected.sqlite'))
+    for path in (source, other):
+        _database(path)
+    alias.symlink_to(source)
+    before = [path.read_bytes() for path in (source, other)]
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    clone = backups._try_clone_sqlite_snapshot
+    attempted = []
+    def redirect(*args, **kwargs):
+        attempted.append(args[0])
+        alias.unlink()
+        alias.symlink_to(other)
+        if boundary == 'online-fallback':
+            return False
+        return clone(*args, **kwargs)
+    monkeypatch.setattr(backups, '_try_clone_sqlite_snapshot', redirect)
+    monkeypatch.setattr(sqlite3, 'connect', lambda *a, **kw: pytest.fail('opened after alias changed'))
+    with pytest.raises(IncompatibleDatabaseRevisionError, match='changed since selection'):
+        backups.create_sqlite_migration_backup(alias)
+    assert attempted == [source]
+    assert not list((tmp_path / 'backups').glob('*/manifest.json'))
+    assert [path.read_bytes() for path in (source, other)] == before
+
+
 @pytest.mark.parametrize("wal_tail", [False, True])
 def test_checkpoint_and_clone_exclude_sqlite_writers_and_keep_committed_data(tmp_path, monkeypatch, wal_tail):
     db = tmp_path / "vibe.sqlite"

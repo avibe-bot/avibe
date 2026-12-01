@@ -521,6 +521,7 @@ def _run_migrations_locked(
         try:
             backup_path = create_sqlite_migration_backup(
                 target_db, to_revisions=target_revisions, clone_first=decision.clone_first_backup,
+                binding=_migration_binding(target_db, cfg),
             )
         except BackupCopySpaceUnavailableError:
             if not decision.clone_first_backup:

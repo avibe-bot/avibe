@@ -16,7 +16,10 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import TYPE_CHECKING, Iterable
+
+if TYPE_CHECKING:
+    from storage.db import RegistryBinding
 
 from storage.lock import MigrationFileLock, MigrationLockTimeout, migration_lock_path_for
 
@@ -566,7 +569,22 @@ def _clone_file(source: Path, destination: Path) -> None:
         raise OSError(errno.ENOTSUP, "Filesystem cloning is unavailable")
 
 
-def _try_clone_sqlite_snapshot(source_path: Path, destination_path: Path, *, strict: bool = False) -> bool:
+def _backup_binding(path: Path, binding: RegistryBinding | None) -> RegistryBinding | None:
+    from core import device_channel_release
+
+    if binding is None and not device_channel_release.SHIPS_V1:
+        return None
+    from storage.db import RegistryBinding
+    from storage.migrations import IncompatibleDatabaseRevisionError
+
+    binding = binding or RegistryBinding(path)
+    if path.expanduser().absolute() not in (binding.original, binding.path) or binding.check() is None:
+        raise IncompatibleDatabaseRevisionError('Backup source is not the selected existing registry')
+    return binding
+
+
+def _try_clone_sqlite_snapshot(source_path: Path, destination_path: Path, *, strict: bool = False,
+                               binding: RegistryBinding | None = None) -> bool:
     """Checkpoint and clone while SQLite itself excludes every other writer.
 
     The caller holds MigrationFileLock, but ordinary SQL writers do not. Keep
@@ -577,14 +595,19 @@ def _try_clone_sqlite_snapshot(source_path: Path, destination_path: Path, *, str
     """
     if sys.platform != "darwin" and not sys.platform.startswith("linux"):
         return False
+    binding = _backup_binding(source_path, binding)
     try:
-        with closing(sqlite3.connect(f"{source_path.as_uri()}?mode=rw", uri=True, timeout=0)) as source:
+        source_db = (binding.open_writer(sqlite3.connect, timeout=0) if binding is not None else
+                     sqlite3.connect(f"{source_path.as_uri()}?mode=rw", uri=True, timeout=0))
+        with closing(source_db) as source:
             source.execute("PRAGMA locking_mode = EXCLUSIVE")
             source.execute("BEGIN EXCLUSIVE")
             source.execute("COMMIT")
             checkpoint = source.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
             if checkpoint is None or checkpoint[0] != 0:
                 return False
+            if binding is not None:
+                binding.check()
             _clone_file(source_path, destination_path)
         return True
     except (OSError, sqlite3.Error, AttributeError, subprocess.SubprocessError) as exc:
@@ -623,10 +646,14 @@ def create_sqlite_migration_backup(
     to_revisions: Iterable[str] = (),
     now: datetime | None = None,
     clone_first: bool = False,
+    binding: RegistryBinding | None = None,
 ) -> Path:
-    with MigrationFileLock(migration_lock_path_for(db_path), timeout_seconds=None):
+    binding = _backup_binding(db_path, binding)
+    source = binding.path if binding is not None else db_path
+    with MigrationFileLock(migration_lock_path_for(source), timeout_seconds=None):
         return _create_sqlite_migration_backup_locked(
-            db_path, backups_dir=backups_dir, to_revisions=to_revisions, now=now, clone_first=clone_first
+            source, backups_dir=backups_dir, to_revisions=to_revisions, now=now, clone_first=clone_first,
+            binding=binding,
         )
 
 
@@ -637,6 +664,7 @@ def _create_sqlite_migration_backup_locked(
     to_revisions: Iterable[str] = (),
     now: datetime | None = None,
     clone_first: bool = False,
+    binding: RegistryBinding | None = None,
 ) -> Path:
     """Hold a rollback point for the database as it stands, in a bounded window.
 
@@ -678,7 +706,8 @@ def _create_sqlite_migration_backup_locked(
     that steps backward between two attempts reports the order reversed.
     """
 
-    source_path = db_path.expanduser().resolve()
+    binding = _backup_binding(db_path, binding)
+    source_path = binding.path if binding is not None else db_path.expanduser().resolve()
     created_at = now or datetime.now(timezone.utc)
     target_root = (backups_dir or source_path.parent / "backups").expanduser().resolve()
     from storage.migration_space import InsufficientMigrationSpaceError, plan_space
@@ -702,10 +731,12 @@ def _create_sqlite_migration_backup_locked(
 
     try:
         copy_started = time.monotonic()
-        cloned = (
-            _try_clone_sqlite_snapshot(source_path, temp_db, strict=True)
-            if clone_first else _try_clone_sqlite_snapshot(source_path, temp_db)
-        )
+        options = {'strict': True} if clone_first else {}
+        if binding is not None:
+            options['binding'] = binding
+        cloned = _try_clone_sqlite_snapshot(source_path, temp_db, **options)
+        if binding is not None:
+            binding.check()
         if clone_first and not cloned:
             try:
                 plan_space(source_path, backups_dir=target_root).require()
@@ -713,6 +744,8 @@ def _create_sqlite_migration_backup_locked(
                 raise BackupCopySpaceUnavailableError(exc.plan) from exc
         with closing(sqlite3.connect(temp_db)) as destination:
             if not cloned:
+                if binding is not None:
+                    binding.check()
                 with closing(sqlite3.connect(f"{source_path.as_uri()}?mode=ro", uri=True)) as source:
                     source.backup(destination)
             copy_seconds = time.monotonic() - copy_started
