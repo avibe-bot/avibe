@@ -28,6 +28,7 @@ from storage.backups import _fsync_directory, _fsync_file
 from storage.compatibility import advance_compatibility_epoch, read_compatibility_epoch
 from storage.device_cutover_admission import CutoverAdmissionGuard, CutoverBusy, CutoverNotReady, sqlite_contention
 from storage.device_cutover_predecessor import released_shape
+from storage.device_verified_image import open_verified_image
 from storage.lock import MigrationFileLock, MigrationLockTimeout, migration_lock_path_for
 from storage.mobile_store import MobileStore, install_mobile_schema
 
@@ -222,7 +223,7 @@ def _check_private(db, cut):
     _require(db.execute('PRAGMA user_version').fetchone()[0] == ns.VERSION)
     names = _names(db)
     _require(ns.TABLES.keys().isdisjoint(names) and set(ns.TABLES.values()) <= names)
-    _require(db.execute(f'SELECT cut FROM {PRIVATE_SEAL}').fetchall() == [(cut,)])
+    _require([tuple(row) for row in db.execute(f'SELECT cut FROM {PRIVATE_SEAL}')] == [(cut,)])
 
 
 def _seal_private(db, cut):
@@ -313,6 +314,18 @@ class SealedSource:
     private: Path | None
     baseline: Path
     file_identity: tuple[int, int] | None
+    manifest_digest: str
+
+    @contextmanager
+    def evidence(self, role):
+        # Keep only the receipt anchor; do not take an expected image digest
+        # from a manifest that no longer matches the admitted raw bytes.
+        with _not_ready():
+            hashes, digest = _manifest(self.baseline, self.cut, self.private is not None)
+            _require(digest == self.manifest_digest and role in ('main', 'private'))
+            expected = hashes[role + '.sqlite3']
+        with open_verified_image(role=role, expected_sha256=expected, path=self.baseline / (role + '.sqlite3')) as db:
+            yield db
 
     def existing_store(self):
         """None only for a witnessed empty root; never touch the constructor lock."""
@@ -470,15 +483,15 @@ def _manifest(path, cut, present):
     return hashes, hashlib.sha256(raw).hexdigest()
 
 
-def _verify_pair(path, cut, present, sealed_epoch):
+def _verify_pair(path, cut, present, sealed_epoch, *, expected_manifest=None):
     hashes, digest = _manifest(path, cut, present)
+    _require(expected_manifest is None or expected_manifest == digest)
     _require({p.name for p in path.iterdir()} == hashes.keys() | {'manifest'})
-    _require(all(_digest(path / name) == checksum for name, checksum in hashes.items()))
-    with closing(_connect(path / 'main.sqlite3', 'ro')) as db:
+    with open_verified_image(role='main', expected_sha256=hashes['main.sqlite3'], path=path / 'main.sqlite3') as db:
         _main_names(db)
         _require(_phase(db)['cut'] == cut and read_compatibility_epoch(db) == sealed_epoch)
     if present:
-        with closing(_connect(path / 'private.sqlite3', 'ro')) as db:
+        with open_verified_image(role='private', expected_sha256=hashes['private.sqlite3'], path=path / 'private.sqlite3') as db:
             _check_private(db, cut)
     return digest
 
@@ -527,7 +540,10 @@ def _baseline_contents(record, baseline, *, check_bytes):
     _require(record['manifest'] == digest)
     if check_bytes:
         _require({p.name for p in baseline.iterdir()} == hashes.keys() | {'manifest'})
-        _require(all(_digest(baseline / name) == checksum for name, checksum in hashes.items()))
+        for role in (('main', 'private') if record['file'] is not None else ('main',)):
+            name = role + '.sqlite3'
+            with open_verified_image(role=role, expected_sha256=hashes[name], path=baseline / name):
+                pass
 
 
 def _missing_entry(path):
@@ -614,7 +630,7 @@ def open_paired_source(registry: sqlite3.Connection | Connection) -> SealedSourc
         _baseline_contents(record, baseline, check_bytes=False)
         if _check_live_private(record):
             _require(not _registered(db))
-        return SealedSource(cut, main, old if file is not None else None, baseline, tuple(file) if file else None)
+        return SealedSource(cut, main, old if file is not None else None, baseline, tuple(file) if file else None, record['manifest'])
 
 
 @_retry_on_contention()
@@ -685,7 +701,7 @@ def verify_sealed_source(*, guard: CutoverAdmissionGuard) -> SealedSource:
             private_path = path if present else None
             if record['phase'] == 'sealed':
                 _publish_pair(main, private_path, pair, record, db, guard)
-            digest = _verify_pair(pair, cut, present, sealed_epoch)
+            digest = _verify_pair(pair, cut, present, sealed_epoch, expected_manifest=record.get('manifest'))
             db.execute('BEGIN IMMEDIATE')
             _require(_phase(db) == record)
             if record['phase'] == 'paired':
@@ -695,4 +711,4 @@ def verify_sealed_source(*, guard: CutoverAdmissionGuard) -> SealedSource:
             guard.require_live()
             db.commit()
             file = record['file']
-            return SealedSource(cut, main, private_path, pair, tuple(file) if file else None)
+            return SealedSource(cut, main, private_path, pair, tuple(file) if file else None, digest)
