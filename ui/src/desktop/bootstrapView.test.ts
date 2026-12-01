@@ -7,7 +7,6 @@ import { SUPPORT_EMAIL } from '../lib/support';
 import { applyBootstrapCardView, mountBootstrapCard } from './bootstrapDom';
 import {
   DEFAULT_SUPPORT_EMAIL,
-  localizeNotice,
   projectBootstrapCard,
   selectLocale,
   type BootstrapCatalog,
@@ -148,7 +147,7 @@ describe('projectBootstrapCard', () => {
   });
 });
 
-describe('selectLocale and localizeNotice', () => {
+describe('selectLocale and notice fallbacks', () => {
   it('selects zh or en from navigator languages with en fallback', () => {
     expect(selectLocale(['zh-CN', 'en-US'])).toBe('zh');
     expect(selectLocale(['en-GB', 'zh-Hans'])).toBe('en');
@@ -156,10 +155,12 @@ describe('selectLocale and localizeNotice', () => {
   });
 
   it('falls back to genericFailure for unknown notice codes or invalid timeout seconds', () => {
-    expect(localizeNotice({ code: 'unknown_code' }, enCatalog)).toBe(enCatalog.genericFailure);
-    expect(localizeNotice({ code: 'ready_timeout' }, enCatalog)).toBe(enCatalog.genericFailure);
-    expect(localizeNotice({ code: 'ready_timeout', seconds: -1 }, enCatalog)).toBe(enCatalog.genericFailure);
-    expect(localizeNotice({ code: 'ready_timeout', seconds: 45 }, enCatalog)).toBe(
+    const projectMessage = (notice: BootstrapStatus['notice']) =>
+      projectBootstrapCard(status({ phase: 'failed', notice, retryable: true }), enCatalog).message;
+    expect(projectMessage({ code: 'unknown_code' })).toBe(enCatalog.genericFailure);
+    expect(projectMessage({ code: 'ready_timeout' })).toBe(enCatalog.genericFailure);
+    expect(projectMessage({ code: 'ready_timeout', seconds: -1 })).toBe(enCatalog.genericFailure);
+    expect(projectMessage({ code: 'ready_timeout', seconds: 45 })).toBe(
       enCatalog.notices.ready_timeout.replace('{{seconds}}', '45'),
     );
   });
@@ -227,9 +228,18 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
     expect(unreadable.showHint).toBe(true);
     expect(unreadable.origin).toBe(LOOPBACK_ORIGIN);
 
-    expect(
-      localizeNotice({ code: 'partial_cut_waiting_for_process', pid: 0, label: 'python main.py' }, zhCatalog),
-    ).toBe(a1NoProcZh.do);
+    const invalidPidZh = projectBootstrapCard(
+      status({
+        phase: 'failed',
+        origin: LOOPBACK_ORIGIN,
+        notice: { code: 'partial_cut_waiting_for_process', pid: 0, label: 'python main.py' },
+        retryable: true,
+      }),
+      zhCatalog,
+    );
+    expect(invalidPidZh.message).toBe(a1NoProcZh.do);
+    expect(invalidPidZh.hint).toBe(a1NoProcZh.why);
+    expect(invalidPidZh.origin).toBe(LOOPBACK_ORIGIN);
 
     // A1 with valid pid and closed-vocabulary label renders do/why + "{label} (PID {pid})" on the mono line.
     const a1Process = projectBootstrapCard(
@@ -258,9 +268,15 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
       expect(missing.showHint).toBe(false);
       expect(missing.origin).toBe(LOOPBACK_ORIGIN);
 
-      expect(localizeNotice({ code, path: '/tmp/bad\npath' }, enCatalog)).toBe(enCatalog.genericFailure);
-      expect(localizeNotice({ code, path: '/Users/a\u202eb/vibe.sqlite' }, enCatalog)).toBe(enCatalog.genericFailure);
-      expect(localizeNotice({ code, path: '/Users/a\u2066b/vibe.sqlite' }, enCatalog)).toBe(enCatalog.genericFailure);
+      for (const badPath of ['/tmp/bad\npath', '/Users/a\u202eb/vibe.sqlite', '/Users/a\u2066b/vibe.sqlite']) {
+        const bad = projectBootstrapCard(
+          status({ phase: 'failed', origin: LOOPBACK_ORIGIN, notice: { code, path: badPath }, retryable: true }),
+          enCatalog,
+        );
+        expect(bad.message).toBe(enCatalog.genericFailure);
+        expect(bad.showHint).toBe(false);
+        expect(bad.origin).toBe(LOOPBACK_ORIGIN);
+      }
     }
 
     // A4 renders do in #message, why with a single mailto link in #hint, and hostile path verbatim on #origin.

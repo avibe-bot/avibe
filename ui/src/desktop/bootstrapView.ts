@@ -283,22 +283,6 @@ function resolveNotice(
   return renderNoticeEntry(entry, {}, supportEmail);
 }
 
-export function localizeNoticeParts(
-  notice: BootstrapNotice,
-  catalog: BootstrapCatalog,
-  supportEmail = DEFAULT_SUPPORT_EMAIL,
-): readonly BootstrapMessagePart[] {
-  return resolveNotice(notice, catalog, supportEmail).messageParts;
-}
-
-export function localizeNotice(
-  notice: BootstrapNotice,
-  catalog: BootstrapCatalog,
-  supportEmail = DEFAULT_SUPPORT_EMAIL,
-): string {
-  return joinParts(localizeNoticeParts(notice, catalog, supportEmail));
-}
-
 export function showInstallHelp(notice: BootstrapNotice): boolean {
   return (
     notice.code === 'runtime_not_found'
