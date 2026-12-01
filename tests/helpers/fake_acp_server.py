@@ -168,13 +168,13 @@ class FakeAcpServer:
             return None
         return self._state["sessions"][session_id]
 
-    @staticmethod
-    def _session_payload(session: dict[str, Any]) -> dict[str, Any]:
+    def _session_payload(self, session: dict[str, Any]) -> dict[str, Any]:
         return {
             "sessionId": session["sessionId"],
             "configOptions": _copy(session["configOptions"]),
             "modes": {"currentModeId": session["mode"], "availableModes": [{"id": m, "name": m.title()} for m in DEFAULT_MODES]},
-            "models": {"currentModelId": session["model"], "availableModels": [{"modelId": m, "name": m} for m in DEFAULT_MODELS]},
+            **({"models": {"currentModelId": session["model"], "availableModels": [{"modelId": m, "name": m} for m in DEFAULT_MODELS]}}
+               if self._config.get("legacyModels", True) else {}),
         }
 
     async def run(self) -> None:
@@ -236,7 +236,7 @@ class FakeAcpServer:
         if method == "initialize":
             return self._send_result(
                 req_id,
-                {"protocolVersion": params.get("protocolVersion", 1), "agentInfo": self._agent_info, "agentCapabilities": self._agent_capabilities, "authMethods": self._auth_methods},
+                {"protocolVersion": self._config.get("protocolVersion", params.get("protocolVersion", 1)), "agentInfo": self._agent_info, "agentCapabilities": self._agent_capabilities, "authMethods": self._auth_methods},
             )
         if method == "authenticate":
             method_id = params.get("methodId")

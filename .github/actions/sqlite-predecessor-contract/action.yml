@@ -1,6 +1,6 @@
 name: Verify published SQLite predecessor
 
-description: Run the real predecessor reader/writer contract before packaging
+description: Verify migration and compact-writer capabilities against the released wheel before packaging
 
 inputs:
   release-tag:

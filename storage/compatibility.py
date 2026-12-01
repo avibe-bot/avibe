@@ -21,18 +21,18 @@ READER_COMPATIBILITY_EPOCH = 3
 SUPPORTED_COMPATIBILITY_EPOCHS = frozenset({1, VIBEY_TOOL_PROJECTION_EPOCH, READER_COMPATIBILITY_EPOCH})
 BRIDGE_REVISION = "20261108_0076"
 PRE_BRIDGE_REVISION = "20261107_0075"
-# The actual 3.2.6 wheel passed the epoch-3 read/write/cleanup round trip,
-# including existing tool projection. CI rechecks; the publisher independently
-# fills this literal before packaging. None keeps unverified builds conservative.
-# This is binary capability, not a persisted DB marker/version gate.
+# Published-predecessor proof for the migration snapshot policy at the graph head.
 VERIFIED_PREDECESSOR_EPOCH: int | None = 3
+# Separately verified on a database held at epoch 3, even if head is newer.
+# CI checks both source claims; the publisher fills (or clears) each before build.
+VERIFIED_COMPACT_WRITER_EPOCH: int | None = 3
 COORDINATED_WRITER_EPOCH = 3
 
 
 def permits_compact_writes(conn: Connection) -> bool:
     """All three writers share the same released-reader proof and DB boundary."""
     return (
-        VERIFIED_PREDECESSOR_EPOCH == COORDINATED_WRITER_EPOCH
+        VERIFIED_COMPACT_WRITER_EPOCH == COORDINATED_WRITER_EPOCH
         and read_compatibility_epoch(conn.connection.driver_connection) == COORDINATED_WRITER_EPOCH
     )
 
@@ -43,11 +43,11 @@ def permits_tool_trace_suppression(conn: Connection) -> bool:
     The build's released-reader proof and this transaction's database marker
     must both authorize the representation. Never infer it from Session.backend.
     """
-    if VERIFIED_PREDECESSOR_EPOCH not in (VIBEY_TOOL_PROJECTION_EPOCH, COORDINATED_WRITER_EPOCH):
+    if VERIFIED_COMPACT_WRITER_EPOCH not in (VIBEY_TOOL_PROJECTION_EPOCH, COORDINATED_WRITER_EPOCH):
         return False
     epoch = read_compatibility_epoch(conn.connection.driver_connection)
     return epoch == VIBEY_TOOL_PROJECTION_EPOCH or (
-        epoch == COORDINATED_WRITER_EPOCH and VERIFIED_PREDECESSOR_EPOCH == COORDINATED_WRITER_EPOCH
+        epoch == COORDINATED_WRITER_EPOCH and VERIFIED_COMPACT_WRITER_EPOCH == COORDINATED_WRITER_EPOCH
     )
 
 

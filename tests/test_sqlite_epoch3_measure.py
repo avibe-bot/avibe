@@ -15,7 +15,7 @@ from storage import compatibility
 def test_matched_workload_uses_real_stores_and_counts_all_pages(tmp_path, monkeypatch, group, proof):
     # Distinct risk from writer tests: the acceptance harness must exercise real
     # stores successfully on both inline and compact paths, not measure no-ops.
-    monkeypatch.setattr(compatibility, "VERIFIED_PREDECESSOR_EPOCH", proof)
+    monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", proof)
     workload.seed(tmp_path)
     before = workload.history_facts(tmp_path)
     result = workload.workload(tmp_path, group, 3)
