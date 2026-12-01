@@ -84,11 +84,11 @@ def _target_path(proc: psutil.Process, value: str) -> Path:
     return Path(cwd) / target
 
 
-def _path_at_birth(path: Path, born: float) -> Path:
-    """Resolve every link that contributes to the lookup, including indirect targets.
+def _observed_path(path: Path, born: float) -> Path:
+    """Resolve the current path, rejecting links observed to change after birth.
 
-    A changed link vetoes an identification. A missing component or an
-    unverifiable lookup is not evidence that the original path led elsewhere.
+    This detects changed links, not historical directory moves. Path negatives
+    assume no external swap of an ancestor while this generation is live.
     """
     resolved = Path(path.anchor)
     parts = list(reversed(path.parts[1:]))
@@ -140,7 +140,7 @@ def _same_home(proc: psutil.Process, home: os.stat_result) -> bool | None:
     born = proc.create_time()
     for name in candidates:
         try:
-            resolved = _path_at_birth(_target_path(proc, name), born)
+            resolved = _observed_path(_target_path(proc, name), born)
             info = resolved.stat()
         except FileNotFoundError:
             all_resolved = False
@@ -187,7 +187,7 @@ def _python_entry(args):
                     operand = args[i] if i < len(args) else ''
                     i += 1
                 if flag in 'mc':
-                    return flag, operand, ambiguous, switches
+                    return flag, operand, ambiguous or not operand, switches
                 break
             switches.add(flag)
             if flag not in 'bBdEhiIOPqRsSuvVx':
@@ -216,7 +216,7 @@ def _entry_file(proc, path):
     # A newly published file or retargeted link is not evidence of what a
     # still-live interpreter ran. Timestamps can veto a match, never prove one.
     born = proc.create_time()
-    file = _path_at_birth(path, born)
+    file = _observed_path(path, born)
     info = file.stat()
     if not stat.S_ISREG(info.st_mode) or info.st_ctime > born:
         raise CoverageUnknown
@@ -256,24 +256,16 @@ def _import_role(proc, argv, switches, leaf, role):
     return 'unknown'
 
 
-def _role(proc: psutil.Process, argv: list[str]) -> Role | Literal['unknown'] | None:
-    if not argv:
+def _role(proc: psutil.Process, argv: list[str]) -> Role | Literal['unknown', 'different_script'] | None:
+    """None is a grammar exclusion; different_script depends on a current path."""
+    if not argv or not argv[0]:
         return 'unknown'
-    if runtime._systemd_scope_target_argv(argv):
-        image = _read(proc.exe)
-        return None if image and Path(image).name == 'systemd-run' else 'unknown'
-    executable = Path(argv[0]).name.lower()
-    if executable in ('service_main.py', 'main.py'):
+    if Path(argv[0]).name.lower() in ('service_main.py', 'main.py'):
         kind, entry, uncertain, switches = 'script', argv[0], False, set()
     else:
+        # sys.executable may have any name. Interpret the entry shape, without
+        # giving wrappers an exemption or assigning a role from their names.
         kind, entry, uncertain, switches = _python_entry(argv[1:])
-        if not executable.startswith(('python', 'pypy')):
-            # A wrapper's arguments do not identify a service. A disguised
-            # interpreter or an unavailable OS image is not a negative either.
-            image = _read(proc.exe)
-            if not image or Path(image).name.lower().startswith(('python', 'pypy')):
-                return 'unknown'
-            return None
     if uncertain:
         return 'unknown'
     if kind == 'c':
@@ -308,7 +300,7 @@ def _role(proc: psutil.Process, argv: list[str]) -> Role | Literal['unknown'] | 
         # A different file at a relative name after chdir cannot rule out the
         # original entry, even if the new file itself predates this process.
         return 'unknown'
-    return None
+    return 'different_script'
 
 
 def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, retry: bool = True) -> Generation | None:
@@ -321,21 +313,11 @@ def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, r
             return None
         start = runtime.process_start_token(pid)
         argv = _read(proc.cmdline)
-        if argv:
-            try:
-                role = _role(proc, argv)
-            except (psutil.AccessDenied, OSError, RuntimeError):
-                role = 'unknown'
-        else:
-            # Unavailable argv is not a negative by itself. Only an unrecorded
-            # non-interpreter with a corroborating OS image is out of scope.
+        try:
+            role = _role(proc, argv or [])
+        except (psutil.AccessDenied, OSError, RuntimeError):
             role = 'unknown'
-            name = _read(proc.name) or ''
-            if name and pid not in recorded and not name.lower().startswith(('python', 'pypy')):
-                image = _read(proc.exe)
-                if image and not Path(image).name.lower().startswith(('python', 'pypy')):
-                    role = None
-        matches = None if role is None else _same_home(proc, home)
+        matches = _same_home(proc, home) if role not in (None, 'different_script') else None
         if not start:
             raise CoverageUnknown
         if runtime.process_start_token(pid) != start:
@@ -344,7 +326,13 @@ def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, r
             if retry:
                 return _observe(pid, recorded, home, user, retry=False)
             raise CoverageUnknown
-        if role is None or matches is False:
+        if role is None:
+            return None  # Parsed an entry outside the released grammar.
+        if role == 'different_script' or matches is False:
+            # A home-scoped PID hint conflicts with this path-only negative.
+            # Neither the hint nor the path resolves its historical identity.
+            if pid in recorded:
+                raise CoverageUnknown
             return None
         if not matches or owner is None or role == 'unknown':
             raise CoverageUnknown

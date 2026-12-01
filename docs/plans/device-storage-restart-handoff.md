@@ -20,19 +20,18 @@ Predecessor waits under the UI gate are bounded. An interpreter option does not 
 | --- | --- |
 | Same user and physical home; the script is the same file as the checkout `main.py` or wheel `vibe/service_main.py` in this or a recognizable older installation; or the supported `-m` / UI `-c` entry resolves there | Keep the PID and birth identity; wait for OS exit. Aliases and relative script paths do not create a new entry. |
 | An already witnessed generation changes argv or disappears from the PID files | Keep waiting for that exact birth; a retained witness alone never selects a stop target. |
-| OS owner is a different user | Outside the supported same-user instance. |
-| OS image and argv identify a `systemd-run --scope` wrapper | Exclude the wrapper; enumerate its child separately. |
-| Both argv and the OS executable image identify a non-interpreter launcher | Exclude the launcher, not its children. |
-| An unambiguous `-c` entry is not the released UI import/call prefix | No supported entry in this execution; application arguments are not evidence. |
-| An unambiguous `-m` entry names neither `main` nor `vibe.service_main` | A different module is the entry. |
-| The interpreter has no script, command or module, or reads stdin | No visible supported entry (external embedding limit). |
-| An absolute script resolves to a stable, single-link, non-entry file, with neither a supported basename nor a physical match in a recognized install | Unrelated. `.zip` and `.pyz` have no exemption before identity and link count. Unmatched relative paths are not proof after a possible chdir. |
-| Argv is inaccessible, the PID is not recorded, and both process name and OS executable identify a non-interpreter | No supported interpreter or retained role evidence. |
-| All candidate home spellings are absolute, resolve through unchanged links to pre-existing directories and differ by device/inode from this home | Different physical home. A missing candidate, changed link anywhere in the chain, or unprovable binding is not a negative. |
-| The OS reports no such process or an exact generation is a zombie | Exited, not a role classification. A live negative from role/home observations is checked against its birth token; churn gets one fresh observation, then defers. |
+| The OS owner is a different user | Scope filter, before birth sampling; not a role decision. |
+| Complete, unambiguous argv selects an unrelated `-m` module, a `-c` command outside the released UI entry, or stdin/no entry | No supported released entry under the external-embedding limit. These are grammar decisions, not statements about process history. A direct supported script in argv[0] is preserved. |
+| Argv is missing, empty, inaccessible or ambiguous | Unknown unless independently excluded. No executable name, image basename, wrapper name or missing PID record grants an exemption. A wrapper's child is independently enumerated. |
+| An absolute, single-link script currently differs by physical identity from the supported entries and neither basename is supported | Different script **under the external-move assumption below**. A supported basename with a nonmatch, an unresolved multi-link alias or an unmatched relative spelling stays unknown. A suffix alone excludes nothing. |
+| All observed home candidates currently resolve to pre-existing, physically different directories via absolute paths without observed link changes | Different home **under the same assumption**, not a birth-time binding. Unresolved candidates or changed links cannot supply this negative. |
+| A current home-scoped role/PID record conflicts with either path-only negative | Unknown even if the PID might be stale. A PID alone cannot select a stop. A current match suffices to wait, not to confer new stop authority. |
+| No such process, zombie, or a different birth at a retained PID | The original generation exited. A new occupant is observed afresh; live negative observations are bracketed by a birth-token check, which does not freeze paths. |
 | Plausible entry, but path replaced or gone, cwd or namespace unavailable, ambiguous options, import origin or home unproved | `coverage_unknown`: no guard and no signal by name. A later attempt rediscovers. |
 
 A wrapper that spawns or execs a supported entry is covered at the child. A user-written embedded entry or zipapp without visible product entry or retained evidence is an operator-stop limit. Open files are not a role inventory: a CLI can open a registry and a retiring worker can close it before exit.
+
+If a folder on the path to the Avibe home or to its installation is moved or swapped for another outside Avibe while an older Avibe service or page server is still running, that process may not be recognised and the storage cutover may proceed while it runs. Fully stop every Avibe service and page-server process first; closing the Desktop window is not enough. Avibe's own upgrade, runtime repair, restore and home migration are not affected.
 
 **Registry decisions before repair.** No file and no SQLite sidecars means fresh; guarded first publication remains exclusive. An existing zero-byte file, no tables, empty `alembic_version`, or unstamped ordinary tables without cut evidence means uninitialized: preserve the file and let ordinary preparation decide whether and how to repair it. A stamp below the cut with no cut evidence is pre-cut, not permission to cross it. Incomplete ordinary schemas and incompatible revisions still face the migration owner's checks. A hot journal proves no phase. Only admitted recovery can settle it; no journal is removed by the probe.
 

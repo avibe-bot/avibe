@@ -24,7 +24,8 @@ pytestmark = pytest.mark.no_sqlite_template
     (['-future', 'operand', '-m', 'vibe.service_main'], 'unknown'),
     (['-m', 'unrelated', '-m', 'vibe.service_main'], None),
     (['tool.py', '-c', 'from vibe.ui_server import run_ui_server; run_ui_server()'], 'unknown'),
-    (['/absolute/tool.py', '-c', 'from vibe.ui_server import run_ui_server; run_ui_server()'], None),
+    (['/absolute/tool.py', '-c', 'from vibe.ui_server import run_ui_server; run_ui_server()'], 'different_script'),
+    ([], None), (['-'], None), (['-m'], 'unknown'), (['-c'], 'unknown'),
     (['-c', 'pass', '/some/vibe/service_main.py'], None),
 ])
 def test_entry_boundary(flags, role, tmp_path, monkeypatch):
