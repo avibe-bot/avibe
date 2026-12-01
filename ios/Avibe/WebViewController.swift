@@ -334,6 +334,7 @@ final class WebViewFactory {
     private let instanceName: () -> String?
     private let liveActivity: LiveActivityAction
     private let healthConnect: HealthConnectAction
+    private let openShowInSafari: (WKWebView, URL) -> Bool
     private let showShare = ShowShareCoordinator.shared
     private let instanceID: () -> String?
     private let deviceID: () -> String?
@@ -342,6 +343,7 @@ final class WebViewFactory {
     private let directStatus: DirectStatusProvider?
     private let directHandover: DirectHandoverProvider?
     private let directPreference: DirectPreferenceProvider?
+    private let directPageDiagnostics: DirectPageDiagnosticsProvider?
     private let pushCoordinator: NativePushCoordinator?
     private let pushOpenedAck: (String, WebOrigin) -> Bool
     private let setBadgeCount: (Int, WebOrigin) -> Bool
@@ -362,6 +364,7 @@ final class WebViewFactory {
         SystemScheduleAdmission
     ) async -> [String: Any]?
     private let deviceLinkAdmission: (WKWebView, WebOrigin) -> DeviceLinkAdmission?
+    private let deviceLinkEnabled: Bool
     private var outerScrollLockControllers: [
         ObjectIdentifier: OuterScrollLockController
     ] = [:]
@@ -388,8 +391,10 @@ final class WebViewFactory {
         directStatus: directStatus,
         directHandover: directHandover,
         directPreference: directPreference,
+        directPageDiagnostics: directPageDiagnostics,
         liveActivity: liveActivity,
         healthConnect: healthConnect,
+        openShowInSafari: openShowInSafari,
         showShare: showShare,
         pushStatus: { [weak self] vapidPublicKey, origin in
             guard let coordinator = self?.pushCoordinator else {
@@ -441,12 +446,14 @@ final class WebViewFactory {
         },
         deviceLinkAdmission: { [weak self] webView, origin in
             self?.deviceLinkAdmission(webView, origin)
-        }
+        },
+        deviceLinkEnabled: deviceLinkEnabled
     )
 
     init(
         instanceOrigin: WebOrigin,
         websiteDataStore: WKWebsiteDataStore,
+        openShowInSafari: @escaping (WKWebView, URL) -> Bool = { _, _ in false },
         setAccountActionAvailable: @escaping (WKWebView, Bool) -> Bool = { _, _ in false },
         historyDidChange: @escaping (WKWebView) -> Bool = { _ in false },
         colorSchemeDidChange: @escaping (WKWebView, PageColorScheme?) -> Bool = { _, _ in false },
@@ -461,6 +468,7 @@ final class WebViewFactory {
         directStatus: DirectStatusProvider? = nil,
         directHandover: DirectHandoverProvider? = nil,
         directPreference: DirectPreferenceProvider? = nil,
+        directPageDiagnostics: DirectPageDiagnosticsProvider? = nil,
         liveActivity: @escaping LiveActivityAction = { _, _ in throw NativeBridgeError.unsupported },
         healthConnect: @escaping HealthConnectAction = { _, _, _, _ in "failed" },
         pushOpenedAck: @escaping (String, WebOrigin) -> Bool = { _, _ in false },
@@ -482,10 +490,12 @@ final class WebViewFactory {
             SystemScheduleAdmission
         ) async -> [String: Any]? = { _, _, _ in nil },
         deviceLinkAdmission: @escaping (WKWebView, WebOrigin) -> DeviceLinkAdmission? = { _, _ in nil },
+        deviceLinkEnabled: Bool = DeviceChannelRelease.shipsV1,
         pushCoordinator: NativePushCoordinator? = nil
     ) {
         self.instanceOrigin = instanceOrigin
         self.websiteDataStore = websiteDataStore
+        self.openShowInSafari = openShowInSafari
         self.setAccountActionAvailable = setAccountActionAvailable
         self.historyDidChange = historyDidChange
         self.colorSchemeDidChange = colorSchemeDidChange
@@ -500,6 +510,7 @@ final class WebViewFactory {
         self.directStatus = directStatus
         self.directHandover = directHandover
         self.directPreference = directPreference
+        self.directPageDiagnostics = directPageDiagnostics
         self.liveActivity = liveActivity
         self.healthConnect = healthConnect
         self.pushOpenedAck = pushOpenedAck
@@ -510,6 +521,7 @@ final class WebViewFactory {
         self.systemScheduleRequest = systemScheduleRequest
         self.systemScheduleCancel = systemScheduleCancel
         self.deviceLinkAdmission = deviceLinkAdmission
+        self.deviceLinkEnabled = deviceLinkEnabled
         self.pushCoordinator = pushCoordinator
     }
 
@@ -728,6 +740,52 @@ final class WebViewController: UIViewController {
     /// Whether a service worker controls the primary document, asked in the
     /// App's own content world so the page cannot answer for itself.
     private static let controlledScript = "return Boolean(navigator.serviceWorker && navigator.serviceWorker.controller);"
+
+    /// The instance's own version answer, fresh and uncached, read from the
+    /// primary document in the App's content world.
+    private static let versionScript = """
+        if (navigator.serviceWorker && navigator.serviceWorker.controller) return null;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
+        try {
+          const response = await fetch('/api/version', {
+            cache: 'no-store', credentials: 'same-origin', redirect: 'manual', signal: controller.signal
+          });
+          if (response.status !== 200 || response.redirected || response.type !== 'basic') return null;
+          const body = await response.json();
+          if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.current !== 'string') return null;
+          return Object.prototype.hasOwnProperty.call(body, 'device_channel') ? 'v1' : 'legacy';
+        } catch (error) {
+          return null;
+        } finally {
+          clearTimeout(timer);
+        }
+        """
+
+    /// The navigation generation the primary document is in, while it is a
+    /// verified live document of the instance; nil otherwise.
+    var verifiedDocumentEpoch: Int? {
+        hasLivePrimaryDocument && !isInvalidatedForAccountTransition ? systemScheduleNavigationEpoch : nil
+    }
+
+    /// Positive evidence that the instance behind the verified primary
+    /// document speaks no device channel (#4510 D1): its own fresh version
+    /// answer, a 200 JSON object naming its version and no `device_channel`.
+    /// True for that evidence, false for a v1 answer, nil when there is no
+    /// answer to trust (silence, a timeout, a redirect, an error, a cached
+    /// or unverified document, a worker, or a change of document meanwhile).
+    func legacyVersionEvidence() async -> Bool? {
+        guard let epoch = verifiedDocumentEpoch, let webView = retainedWebView else { return nil }
+        let answer = try? await webView.callAsyncJavaScript(
+            Self.versionScript, contentWorld: Self.pageCacheWorld
+        ) as? String
+        guard retainedWebView === webView, verifiedDocumentEpoch == epoch else { return nil }
+        switch answer {
+        case "legacy": return true
+        case "v1": return false
+        default: return nil
+        }
+    }
     /// Whether the primary WebView has had a live document of the instance.
     private var hasLoadedLive = false
     /// The cache serves only a runtime's first load (not a reload after the
@@ -785,6 +843,10 @@ final class WebViewController: UIViewController {
     private let directStatus: DirectStatusProvider?
     private let directHandover: DirectHandoverProvider?
     private let directPreference: DirectPreferenceProvider?
+    private let directPageDiagnostics: DirectPageDiagnosticsProvider?
+    private let initialLoadReason: () -> DirectPathUse.PageLoadReason
+    private let isForeground: () -> Bool
+    private let onInstancePageLoad: ((DirectPathUse.PageLoadReason, Bool) -> Void)?
     /// Whether this runtime's WebView may be loaded now; `nil` without a
     /// direct transport, which loads as before.
     private let directLoadGate: DirectLoadGateProvider?
@@ -796,6 +858,9 @@ final class WebViewController: UIViewController {
     /// not a queue: repeated requests coalesce, and it is consumed before
     /// the one load it stands for.
     private var hasPendingAutoLoad = false
+    private var pendingAutoLoadReason: DirectPathUse.PageLoadReason?
+    private var nextLoadReason: DirectPathUse.PageLoadReason?
+    private var navigationLoadReasons: [ObjectIdentifier: DirectPathUse.PageLoadReason] = [:]
     /// The WebView holds an automatic load for the gate: it has nothing of
     /// the instance on screen until the gate opens.
     var isHoldingAutomaticLoad: Bool { hasPendingAutoLoad }
@@ -814,6 +879,9 @@ final class WebViewController: UIViewController {
         SystemScheduleAdmission
     ) async -> [String: Any]?
     private let deviceLinkAdmission: (WebOrigin) -> DeviceLinkAdmission?
+    /// Whether this App announces the device channel: the App's own switch
+    /// (`AppModel.deviceChannelEnabled`), so the bridge never differs from it.
+    let deviceLinkEnabled: Bool
     private var popupRecords: [ObjectIdentifier: PopupRecord] = [:]
     private var activeDownloads: [ObjectIdentifier: WKDownload] = [:]
     private var downloadContexts: [ObjectIdentifier: DownloadContext] = [:]
@@ -855,6 +923,12 @@ final class WebViewController: UIViewController {
         let factory = WebViewFactory(
             instanceOrigin: instanceOrigin,
             websiteDataStore: websiteDataStore,
+            openShowInSafari: { [weak self] webView, url in
+                guard let self, !self.isInvalidatedForAccountTransition,
+                      self.mainFrameIsTrusted(in: webView),
+                      self.popupPresentationContext(for: webView) != nil else { return false }
+                return self.presentExternalURL(url)
+            },
             setAccountActionAvailable: { [weak self] sourceWebView, available in
                 self?.setAccountActionAvailable(
                     available,
@@ -899,6 +973,7 @@ final class WebViewController: UIViewController {
             directStatus: directStatus,
             directHandover: directHandover,
             directPreference: directPreference,
+            directPageDiagnostics: directPageDiagnostics,
             liveActivity: { [weak self] request, origin in
                 guard let self, !self.isInvalidatedForAccountTransition else { throw NativeBridgeError.forbidden }
                 return try await self.liveActivity(request, origin)
@@ -949,6 +1024,7 @@ final class WebViewController: UIViewController {
                 }
                 return self.deviceLinkAdmission(origin)
             },
+            deviceLinkEnabled: deviceLinkEnabled,
             pushCoordinator: pushCoordinator
         )
         retainedWebViewFactory = factory
@@ -976,6 +1052,75 @@ final class WebViewController: UIViewController {
             return nil
         }
         return systemScheduleNavigationEpoch
+    }
+
+    /// A document is asked for Health's approval once at a time: a call whose
+    /// promise never settles is not asked again in the same navigation.
+    private var healthApprovalOutstanding: Int?
+
+    /// The page's own half of Health's signed approval (#4510 D7, part b):
+    /// `window.avibeDevice.healthApproval({id, metrics, display_id})`, asked of
+    /// the live verified primary document of this instance, in its own world,
+    /// and answered within `timeout` or not at all. The document, its
+    /// navigation generation and the WebView must be the ones the caller
+    /// captured, at the moment the call is handed to WebKit (the same actor
+    /// turn as the check) and again when it returns; anything else is no
+    /// answer. Only a small, bounded answer leaves the page (the wrapper
+    /// returns one bounded string: the approval as JSON,
+    /// `source_changed`, or null); the caller validates it again. It is
+    /// untrusted and never logged.
+    func askPageForHealthApproval(
+        origin: WebOrigin, navigationEpoch: Int, webViewIdentity: UUID,
+        id: String, metrics: [String], displayID: String, timeout: TimeInterval
+    ) async -> Any? {
+        func stillTheDocument() -> Bool {
+            hasLivePrimaryDocument && primaryScheduleWebViewIdentity == webViewIdentity
+                && trustedPrimaryScheduleNavigationEpoch(origin: origin) == navigationEpoch
+        }
+        guard stillTheDocument(), let webView = retainedWebView, timeout > 0,
+              healthApprovalOutstanding != navigationEpoch
+        else {
+            return nil
+        }
+        healthApprovalOutstanding = navigationEpoch
+        let answer: Any? = await withCheckedContinuation { continuation in
+            let once = HealthApprovalOnce(continuation)
+            // Handed to WebKit now, in the turn that checked the document.
+            webView.callAsyncJavaScript(
+                """
+                const api = window.avibeDevice;
+                if (!api || typeof api.healthApproval !== 'function') { return null; }
+                const answer = await api.healthApproval({ id: id, metrics: metrics, display_id: displayID });
+                if (answer === null || typeof answer !== 'object') { return null; }
+                // Each property is read once, and only a bounded string leaves.
+                const keys = Object.keys(answer);
+                if (keys.length === 1 && keys[0] === 'error') {
+                    return answer.error === 'source_changed' ? 'source_changed' : null;
+                }
+                if (keys.length !== 2 || !keys.includes('approval') || !keys.includes('expires_at')) { return null; }
+                const approval = answer.approval;
+                const expiresAt = answer.expires_at;
+                if (typeof approval !== 'string' || typeof expiresAt !== 'string'
+                    || approval.length > 512 || expiresAt.length > 64) { return null; }
+                return JSON.stringify({ approval: approval, expires_at: expiresAt });
+                """,
+                arguments: ["id": id, "metrics": metrics, "displayID": displayID],
+                in: nil, in: .page
+            ) { [weak self] result in
+                let value = try? result.get()
+                Task { @MainActor in
+                    if self?.healthApprovalOutstanding == navigationEpoch { self?.healthApprovalOutstanding = nil }
+                    once.finish(value)
+                }
+            }
+            // A page that never answers does not hold the caller's lease.
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(timeout))
+                once.finish(nil)
+            }
+        }
+        guard stillTheDocument(), retainedWebView === webView else { return nil }
+        return answer
     }
 
     func hasTrustedPrimaryScheduleSource(origin: WebOrigin) -> Bool {
@@ -1017,6 +1162,10 @@ final class WebViewController: UIViewController {
         directStatus: DirectStatusProvider? = nil,
         directHandover: DirectHandoverProvider? = nil,
         directPreference: DirectPreferenceProvider? = nil,
+        directPageDiagnostics: DirectPageDiagnosticsProvider? = nil,
+        initialLoadReason: @escaping () -> DirectPathUse.PageLoadReason = { .first },
+        isForeground: @escaping () -> Bool = { UIApplication.shared.applicationState != .background },
+        onInstancePageLoad: ((DirectPathUse.PageLoadReason, Bool) -> Void)? = nil,
         liveActivity: @escaping LiveActivityAction = { _, _ in throw NativeBridgeError.unsupported },
         healthConnect: @escaping HealthConnectAction = { _, _, _, _ in "failed" },
         directLoadGate: DirectLoadGateProvider? = nil,
@@ -1037,6 +1186,7 @@ final class WebViewController: UIViewController {
             SystemScheduleAdmission
         ) async -> [String: Any]? = { _, _ in nil },
         deviceLinkAdmission: @escaping (WebOrigin) -> DeviceLinkAdmission? = { _ in nil },
+        deviceLinkEnabled: Bool = DeviceChannelRelease.shipsV1,
         accountFallbackVisibilityChanged: @escaping (Bool) -> Void = { _ in },
         pageColorSchemeChanged: @escaping (PageColorScheme?) -> Void = { _ in },
         runtimeNavigationChanged: @escaping (RuntimeNavigationEvent) -> Void = { _ in },
@@ -1063,6 +1213,10 @@ final class WebViewController: UIViewController {
         self.directStatus = directStatus
         self.directHandover = directHandover
         self.directPreference = directPreference
+        self.directPageDiagnostics = directPageDiagnostics
+        self.initialLoadReason = initialLoadReason
+        self.isForeground = isForeground
+        self.onInstancePageLoad = onInstancePageLoad
         self.liveActivity = liveActivity
         self.healthConnect = healthConnect
         self.directLoadGate = directLoadGate
@@ -1080,6 +1234,7 @@ final class WebViewController: UIViewController {
         self.systemScheduleRequest = systemScheduleRequest
         self.systemScheduleCancel = systemScheduleCancel
         self.deviceLinkAdmission = deviceLinkAdmission
+        self.deviceLinkEnabled = deviceLinkEnabled
         self.didStartLoading = didStartLoading
         self.didFinishLoading = didFinishLoading
         self.didFailLoading = didFailLoading
@@ -1160,7 +1315,7 @@ final class WebViewController: UIViewController {
             object: nil
         )
 
-        loadConfiguredInstance()
+        loadConfiguredInstance(reason: initialLoadReason())
     }
 
     override func viewDidLayoutSubviews() {
@@ -1210,6 +1365,23 @@ final class WebViewController: UIViewController {
         retainedWebViewFactory?.resetLockedContentOffsetsForKeyboardChange()
     }
 
+    @discardableResult
+    private func startTaggedLoad(
+        _ reason: DirectPathUse.PageLoadReason,
+        perform: () -> WKNavigation?
+    ) -> WKNavigation? {
+        nextLoadReason = reason
+        let navigation = perform()
+        if let navigation, let remaining = nextLoadReason {
+            if navigationLoadReasons.count >= 16 {
+                navigationLoadReasons.removeAll()
+            }
+            navigationLoadReasons[ObjectIdentifier(navigation)] = remaining
+        }
+        nextLoadReason = nil
+        return navigation
+    }
+
     /// Every load of the instance the shell itself starts: the first load,
     /// and the reload after the web content process ended. With a direct
     /// transport it passes the load gate here, in this same turn. Held (the
@@ -1218,25 +1390,31 @@ final class WebViewController: UIViewController {
     /// `directAvailabilityDidChange()` loads once when the gate opens.
     /// Fault (something else may hold that port): the same, for as long as
     /// that lasts.
-    private func loadConfiguredInstance() {
+    private func loadConfiguredInstance(reason: DirectPathUse.PageLoadReason? = nil) {
         guard !isInvalidatedForAccountTransition else {
             hasPendingAutoLoad = false
+            pendingAutoLoadReason = nil
             return
         }
+        let effectiveReason = reason ?? pendingAutoLoadReason ?? .other
         switch directLoadGate?() ?? .open {
         case .open:
             hasPendingAutoLoad = false
+            pendingAutoLoadReason = nil
             // The load is decided: the path controller hears of it now, before
             // the WebView's first connection (a cached page's subresources
             // reach the instance too).
             directInstanceLoad?()
             let start = takeStartURL()
-            if start == nil, !hasLoadedLive, !hasUsedCache, loadCachedPage() {
+            if start == nil, !hasLoadedLive, !hasUsedCache, loadCachedPage(reason: effectiveReason) {
                 return
             }
-            retainedWebView?.load(URLRequest(url: start ?? instanceOrigin.url))
+            startTaggedLoad(effectiveReason) {
+                retainedWebView?.load(URLRequest(url: start ?? instanceOrigin.url))
+            }
         case .held, .fault:
             hasPendingAutoLoad = true
+            pendingAutoLoadReason = effectiveReason
         }
     }
 
@@ -1275,7 +1453,9 @@ final class WebViewController: UIViewController {
             return
         }
         directInstanceLoad?()
-        webView.load(URLRequest(url: url))
+        startTaggedLoad(.cutWhileLoading) {
+            webView.load(URLRequest(url: url))
+        }
     }
 
     /// The first load's own URL, once: a reopen where the page was (this
@@ -1298,7 +1478,7 @@ final class WebViewController: UIViewController {
     /// it (its status, headers and bytes), at the instance's own URL. The
     /// page is live to touch; `probeCachedPage` then waits for the instance
     /// to answer. False when there is no usable page.
-    private func loadCachedPage() -> Bool {
+    private func loadCachedPage(reason: DirectPathUse.PageLoadReason) -> Bool {
         guard
             let webView = retainedWebView,
             let page = pageCache?.load(),
@@ -1311,16 +1491,18 @@ final class WebViewController: UIViewController {
         shownCachedPage = page
         var request = URLRequest(url: instanceOrigin.url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        cachedNavigation = webView.loadSimulatedRequest(
-            request,
-            response: HTTPURLResponse(
-                url: instanceOrigin.url,
-                statusCode: 200,
-                httpVersion: "HTTP/1.1",
-                headerFields: page.headers
-            ) ?? response,
-            responseData: page.body
-        )
+        cachedNavigation = startTaggedLoad(reason) {
+            webView.loadSimulatedRequest(
+                request,
+                response: HTTPURLResponse(
+                    url: instanceOrigin.url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: page.headers
+                ) ?? response,
+                responseData: page.body
+            )
+        }
         return cachedNavigation != nil
     }
 
@@ -1330,7 +1512,7 @@ final class WebViewController: UIViewController {
     /// which signs in natively as any first load does, or waits for the
     /// instance as before. The page stays covered throughout.
     /// `uncovered`: the page is already shown uncovered (asking again).
-    private func probeCachedPage(uncovered: Bool = false) {
+    private func probeCachedPage(uncovered: Bool = false, fromReturn: Bool = false) {
         cachedPageProbe?.cancel()
         guard retainedWebView != nil else { return }
         // A page whose bytes declare that they keep their shell while the
@@ -1397,7 +1579,7 @@ final class WebViewController: UIViewController {
                             destination: .instance
                         )
                     )
-                    self.loadConfiguredInstance()
+                    self.loadConfiguredInstance(reason: fromReturn ? .return : .other)
                     return
                 }
             }
@@ -1410,7 +1592,7 @@ final class WebViewController: UIViewController {
         guard cachedPageUncovered, cachedNavigation != nil, !isInvalidatedForAccountTransition else {
             return
         }
-        probeCachedPage(uncovered: true)
+        probeCachedPage(uncovered: true, fromReturn: true)
     }
 
     private func leaveCachedPage() {
@@ -1582,7 +1764,9 @@ final class WebViewController: UIViewController {
         }
         hasPendingStaleReplacement = false
         directInstanceLoad?()
-        staleReplacementNavigation = webView.load(URLRequest(url: url))
+        staleReplacementNavigation = startTaggedLoad(.staleReplacement) {
+            webView.load(URLRequest(url: url))
+        }
     }
 
     /// The instance's response to its root URL, fetched from the page's own
@@ -1637,6 +1821,7 @@ final class WebViewController: UIViewController {
         }
         guard !isInvalidatedForAccountTransition else {
             hasPendingAutoLoad = false
+            pendingAutoLoadReason = nil
             return
         }
         loadConfiguredInstance()
@@ -1989,12 +2174,10 @@ final class WebViewController: UIViewController {
         return releaseBarrier
     }
 
-    private func presentExternalURL(_ url: URL) {
+    @discardableResult
+    private func presentExternalURL(_ url: URL) -> Bool {
         let host = topViewController(from: self)
-        guard host.viewIfLoaded?.window != nil else {
-            return
-        }
-        host.present(SFSafariViewController(url: url), animated: true)
+        return InAppSafariPresenter.present(url, from: host)
     }
 
     private func openExternalApplication(_ url: URL) {
@@ -2156,6 +2339,9 @@ final class WebViewController: UIViewController {
         let error = error as NSError
         guard error.domain != NSURLErrorDomain || error.code != NSURLErrorCancelled else {
             return
+        }
+        if let navigation {
+            navigationLoadReasons.removeValue(forKey: ObjectIdentifier(navigation))
         }
         guard claimPrimaryNavigationSettlement(in: webView) else {
             return
@@ -2925,6 +3111,15 @@ extension WebViewController: WKNavigationDelegate {
         }
         cancelPendingDialogs(for: webView)
         if isPrimaryWebView(webView) {
+            let loadReason = navigation.flatMap {
+                navigationLoadReasons.removeValue(forKey: ObjectIdentifier($0))
+            } ?? nextLoadReason
+            nextLoadReason = nil
+            let destination = primaryNavigationDestination
+                ?? runtimeDestination(in: webView)
+            if destination == .instance {
+                onInstancePageLoad?(loadReason ?? .other, isForeground())
+            }
             if navigation !== cachedNavigation, !cachedPageUncovered {
                 // A live navigation: the covered cached page is leaving. An
                 // uncovered one stays until a document replaces it.
@@ -2944,8 +3139,7 @@ extension WebViewController: WKNavigationDelegate {
             runtimeNavigationChanged(
                 RuntimeNavigationEvent(
                     stage: .started,
-                    destination: primaryNavigationDestination
-                        ?? runtimeDestination(in: webView),
+                    destination: destination,
                     fromCache: navigation != nil && navigation === cachedNavigation
                 )
             )
@@ -3039,6 +3233,9 @@ extension WebViewController: WKNavigationDelegate {
         guard isPrimaryWebView(webView) else {
             return
         }
+        if let navigation {
+            navigationLoadReasons.removeValue(forKey: ObjectIdentifier(navigation))
+        }
         guard claimPrimaryNavigationSettlement(in: webView) else {
             return
         }
@@ -3073,6 +3270,9 @@ extension WebViewController: WKNavigationDelegate {
             return
         }
         if isPrimaryWebView(webView) {
+            if let navigation {
+                navigationLoadReasons.removeValue(forKey: ObjectIdentifier(navigation))
+            }
             primaryNavigationInProgress = false
         }
         reportLoadFailure(error, in: webView, navigation: navigation)
@@ -3083,6 +3283,9 @@ extension WebViewController: WKNavigationDelegate {
             return
         }
         if isPrimaryWebView(webView) {
+            if let navigation {
+                navigationLoadReasons.removeValue(forKey: ObjectIdentifier(navigation))
+            }
             primaryNavigationInProgress = false
         }
         reportLoadFailure(error, in: webView, navigation: navigation)
@@ -3141,7 +3344,9 @@ extension WebViewController: WKNavigationDelegate {
                 in: webView,
                 evenWithoutPending: true
             )
-            loadConfiguredInstance()
+            navigationLoadReasons.removeAll()
+            nextLoadReason = nil
+            loadConfiguredInstance(reason: .processEnded)
         } else {
             closePopup(webView)
         }
@@ -3625,5 +3830,17 @@ private final class PopupWebViewController: UIViewController {
         }
         didRequestClose = true
         onClose()
+    }
+}
+
+/// One result for a continuation, from whichever of an answer or a deadline
+/// comes first.
+@MainActor
+private final class HealthApprovalOnce {
+    private var continuation: CheckedContinuation<Any?, Never>?
+    init(_ continuation: CheckedContinuation<Any?, Never>) { self.continuation = continuation }
+    func finish(_ value: Any?) {
+        continuation?.resume(returning: value)
+        continuation = nil
     }
 }

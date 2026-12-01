@@ -26,7 +26,8 @@ type Fake = {
     nativeCapture?: boolean | { adopt: string };
     pressedAt?: number;
     holdMiss?: string;
-    holdStart?: { ms: number; source: 'status' | 'default' };
+    holdStart?: { ms: number; source: 'mouse_status' | 'status' | 'default' };
+    holdSurface?: 'composer' | 'bot_avatar' | 'main_bot_tab';
     stream?: Promise<MediaStream>;
   };
   done: Promise<string>;
@@ -246,6 +247,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   delete (window as { __AVIBE_DESKTOP_SHELL__?: true }).__AVIBE_DESKTOP_SHELL__;
+  Reflect.deleteProperty(window, '__AVIBE_DESKTOP_MIC__');
   // A Desktop take keeps the Mac's answer for later pages: none of it reaches the next test.
   window.localStorage.removeItem('avibe.voice.desktopMicOpened');
   cleanup();
@@ -569,8 +571,8 @@ describe('useHoldToTalk', () => {
   describe('the microphone during a press', () => {
     // Most of these were written for a start at 150 ms, the number before one was set for every
     // surface: the instance says it here, as it may.
-    beforeEach(() => noteAppVoice({ app_hold_start_ms: 150 }));
-    afterEach(() => noteAppVoice({ app_hold_start_ms: null }));
+    beforeEach(() => noteAppVoice({ app_hold_start_ms: 150, mouse_hold_start_ms: null }));
+    afterEach(() => noteAppVoice({ app_hold_start_ms: null, mouse_hold_start_ms: null }));
     const openStream = () => {
       const track = { stop: vi.fn() };
       vi.mocked(navigator.mediaDevices.getUserMedia).mockImplementation(async () => ({ getTracks: () => [track] }) as unknown as MediaStream);
@@ -836,6 +838,136 @@ describe('useHoldToTalk', () => {
       expect(window.localStorage.getItem(key)).toBe('1');
     });
 
+    describe('Desktop macOS microphone authorization marker', () => {
+      const setMicMarker = (value: 'authorized' | 'denied' | 'restricted' | 'notDetermined' | undefined) => {
+        if (value === undefined) {
+          Reflect.deleteProperty(window, '__AVIBE_DESKTOP_MIC__');
+        } else {
+          Object.defineProperty(window, '__AVIBE_DESKTOP_MIC__', {
+            configurable: true,
+            writable: false,
+            value,
+          });
+        }
+      };
+
+      const mountFreshMouse = async () => {
+        vi.resetModules();
+        const {
+          MOUSE_HOLD_GESTURE: freshMouseGesture,
+          useHoldToTalk: useFreshHoldToTalk,
+        } = await import('./useHoldToTalk');
+        function FreshHarness() {
+          const value = useFreshHoldToTalk({
+            send,
+            onTap,
+            gesture: (pointerType) => (pointerType === 'mouse' ? freshMouseGesture : {}),
+          });
+          useLayoutEffect(() => {
+            probe.current = value;
+          });
+          const { attachSurface, bind } = value;
+          return <button type="button" data-testid="held" ref={attachSurface} {...bind} />;
+        }
+        render(<FreshHarness />);
+        await act(async () => undefined); // the ASR status read
+        return screen.getByTestId('held');
+      };
+
+      it('opens the microphone early on a fresh Desktop page when the marker is authorized', async () => {
+        Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+        setMicMarker('authorized');
+        openStream();
+        expect(window.localStorage.getItem('avibe.voice.desktopMicOpened')).toBeNull();
+
+        const el = await mountFreshMouse();
+        down(el, 500, 'mouse');
+        await elapse(50);
+        await flush();
+        expect(opened()).toBe(1);
+        await elapse(300);
+        await flush();
+        expect(pipeline.takes.at(-1)!.input.stream).toBeDefined();
+        expect(opened()).toBe(1);
+        fireEvent.keyDown(window, { key: 'Escape' });
+        await flush();
+      });
+
+      it.each([
+        ['notDetermined', 'notDetermined'],
+        ['denied', 'denied'],
+        ['restricted', 'restricted'],
+        ['absent', undefined],
+      ] as const)('keeps today\'s behavior on a fresh Desktop page when the marker is %s', async (_label, marker) => {
+        Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+        setMicMarker(marker);
+        openStream();
+        expect(window.localStorage.getItem('avibe.voice.desktopMicOpened')).toBeNull();
+
+        const el = await mountFreshMouse();
+        down(el, 500, 'mouse');
+        await elapse(349);
+        await flush();
+        expect(opened()).toBe(0);
+        await elapse(1);
+        await flush();
+        await elapse(0);
+        await flush();
+        expect(pipeline.takes.at(-1)!.input.stream).toBeUndefined();
+        fireEvent.keyDown(window, { key: 'Escape' });
+        await flush();
+      });
+
+      it('ignores the authorized marker for the rest of the page after a not-allowed refusal', async () => {
+        Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+        setMicMarker('authorized');
+        openStream();
+
+        const el = await mountFreshMouse();
+        // A non-denial failure (missing device) does not invalidate macOS authorization.
+        vi.mocked(navigator.mediaDevices.getUserMedia).mockRejectedValueOnce(new DOMException('Missing', 'NotFoundError'));
+        down(el, 500, 'mouse');
+        await elapse(50);
+        await flush();
+        expect(opened()).toBe(1);
+        up(el);
+        await flush();
+
+        // Next press still uses the authorized marker; now macOS refuses (withdrawn grant).
+        vi.mocked(navigator.mediaDevices.getUserMedia).mockRejectedValueOnce(new DOMException('Blocked', 'NotAllowedError'));
+        down(el, 500, 'mouse');
+        await elapse(50);
+        await flush();
+        expect(opened()).toBe(2);
+        up(el);
+        await flush();
+        expect(window.localStorage.getItem('avibe.voice.desktopMicOpened')).toBeNull();
+
+        // Subsequent presses ignore the stale snapshot for the rest of this page's life.
+        expect(window.__AVIBE_DESKTOP_MIC__).toBe('authorized');
+        down(el, 500, 'mouse');
+        await elapse(349);
+        await flush();
+        expect(opened()).toBe(2);
+        up(el);
+        await flush();
+      });
+
+      it('does not affect non-Desktop pages even if the marker property is present', async () => {
+        setMicMarker('authorized');
+        openStream();
+        vi.mocked(navigator.permissions.query).mockRejectedValueOnce(new TypeError('unsupported'));
+
+        const el = await mountFreshMouse();
+        down(el, 500, 'mouse');
+        await elapse(349);
+        await flush();
+        expect(opened()).toBe(0);
+        up(el);
+        await flush();
+      });
+    });
+
     it('in a browser, keeps no earlier page\'s answer', async () => {
       const key = 'avibe.voice.desktopMicOpened';
       try {
@@ -874,11 +1006,11 @@ describe('useHoldToTalk', () => {
       native.capture.mockReturnValue(true);
       native.permission.mockResolvedValue('granted');
       openStream();
-      const el = await mount();
+      const el = await mount({ holdSurface: 'composer' });
       new VoiceCaptureTrace('hold').finish('cancelled');
       telemetry.emit.mockClear();
 
-      // Plain tap in the iOS App: counted natively by the App, not in page holdTaps.
+      // Plain tap in the iOS App: counted natively by the App, not in page holdTapsBySurface.
       down(el);
       await elapse(90);
       up(el);
@@ -888,9 +1020,10 @@ describe('useHoldToTalk', () => {
       expect(opened()).toBe(0);
       expect(pipeline.takes[0].input.stream).toBeUndefined();
       expect(pipeline.takes[0].input.holdStart).toBeUndefined();
+      expect(pipeline.takes[0].input.holdSurface).toBeUndefined();
 
       const flushed = new VoiceCaptureTrace('hold').toEvent('sent');
-      expect(flushed).not.toHaveProperty('holdTaps');
+      expect(flushed).not.toHaveProperty('holdTapsBySurface');
       expect(flushed).not.toHaveProperty('holdStartThresholdMs');
     });
 
@@ -906,7 +1039,10 @@ describe('useHoldToTalk', () => {
       try {
         openStream();
         noteAppVoice({ app_hold_start_ms: 100 });
-        const el = await mouse();
+        const el = await mount({
+          gesture: (pointerType) => (pointerType === 'mouse' ? MOUSE_HOLD_GESTURE : {}),
+          holdSurface: 'composer',
+        });
         // Start from an empty click batch.
         new VoiceCaptureTrace('hold').finish('cancelled');
         telemetry.emit.mockClear();
@@ -937,30 +1073,40 @@ describe('useHoldToTalk', () => {
         // No per-click telemetry emitted.
         expect(telemetry.emit).not.toHaveBeenCalled();
 
-        // Next hold receives the applied threshold & source on its dictation input.
+        // Next hold receives the applied threshold, source, and surface on its dictation input.
         down(el, 500, 'mouse');
         await elapse(350);
         await flush();
         expect(pipeline.takes.at(-1)!.input.holdStart).toEqual({ ms: 100, source: 'status' });
+        expect(pipeline.takes.at(-1)!.input.holdSurface).toBe('composer');
         fireEvent.keyDown(window, { key: 'Escape' });
         await flush();
 
-        // Flushing the trace carries the aggregate click stats and applied threshold.
+        // Flushing the trace carries the per-surface click stats and the hold's applied threshold.
         const flushed = new VoiceCaptureTrace('hold');
+        flushed.holdSurface('composer');
         flushed.holdStart(100, 'status');
         flushed.finish('sent');
         const event = telemetry.emit.mock.calls.map(([e]) => e).find((e) => e.event === 'capture_trace');
         expect(event).toMatchObject({
+          holdSurface: 'composer',
           holdStartThresholdMs: 100,
           holdStartSource: 'status',
-          holdTaps: 3,
-          holdTapsOpen: 1,
-          holdTapsW50: 2,
-          holdTapsW80: 2,
-          holdTapsW100: 1,
-          holdTapsW120: 0,
-          holdTapsMedianMs: 90,
+          holdTapsBySurface: {
+            composer: {
+              holdTaps: 3,
+              holdTapsOpen: 1,
+              holdTapsW50: 2,
+              holdTapsW80: 2,
+              holdTapsW100: 1,
+              holdTapsW120: 0,
+              holdTapsMedianMs: 90,
+              holdStartThresholdMs: 100,
+              holdStartSource: 'status',
+            },
+          },
         });
+        expect(event).not.toHaveProperty('holdTaps');
 
         // When status sets no override, source is `default` at 50 ms.
         noteAppVoice({ app_hold_start_ms: null });
@@ -973,6 +1119,101 @@ describe('useHoldToTalk', () => {
       } finally {
         window.localStorage.removeItem(key);
       }
+    });
+
+    it('uses mouse_hold_start_ms for mouse presses while touch and pen keep app_hold_start_ms, and opens at recognition when >= holdMs', async () => {
+      openStream();
+      noteAppVoice({ app_hold_start_ms: 100, mouse_hold_start_ms: 180 });
+      const el = await mount({
+        gesture: (pointerType) => (pointerType === 'mouse' ? MOUSE_HOLD_GESTURE : {}),
+        holdSurface: 'bot_avatar',
+      });
+      new VoiceCaptureTrace('hold').finish('cancelled');
+      telemetry.emit.mockClear();
+
+      // Mouse uses mouse_hold_start_ms (180 ms), not app_hold_start_ms (100 ms).
+      down(el, 500, 'mouse');
+      await elapse(179);
+      await flush();
+      expect(opened()).toBe(0);
+      await elapse(1);
+      await flush();
+      expect(opened()).toBe(1);
+      await elapse(170);
+      await flush();
+      expect(pipeline.takes.at(-1)!.input.holdStart).toEqual({ ms: 180, source: 'mouse_status' });
+      expect(pipeline.takes.at(-1)!.input.holdSurface).toBe('bot_avatar');
+      fireEvent.keyDown(window, { key: 'Escape' });
+      await flush();
+
+      // Touch and pen ignore mouse_hold_start_ms and keep app_hold_start_ms (100 ms).
+      for (const pointerType of ['touch', 'pen'] as const) {
+        const before = opened();
+        down(el, 500, pointerType);
+        await elapse(99);
+        await flush();
+        expect(opened()).toBe(before);
+        await elapse(1);
+        await flush();
+        expect(opened()).toBe(before + 1);
+        await elapse(100);
+        await flush();
+        expect(pipeline.takes.at(-1)!.input.holdStart).toEqual({ ms: 100, source: 'status' });
+        fireEvent.keyDown(window, { key: 'Escape' });
+        await flush();
+      }
+
+      // Mouse threshold at or above holdMs (350 ms): no pre-open timer races recognition.
+      for (const highMs of [350, 450]) {
+        const before = opened();
+        noteAppVoice({ app_hold_start_ms: 100, mouse_hold_start_ms: highMs });
+        down(el, 500, 'mouse');
+        await elapse(349);
+        await flush();
+        expect(opened()).toBe(before);
+        await elapse(1);
+        await flush();
+        // Take opens its own microphone at recognition; no press stream was pre-opened.
+        expect(opened()).toBe(before);
+        expect(pipeline.takes.at(-1)!.input.stream).toBeUndefined();
+        expect(pipeline.takes.at(-1)!.input.holdStart).toEqual({ ms: highMs, source: 'mouse_status' });
+        fireEvent.keyDown(window, { key: 'Escape' });
+        await flush();
+      }
+
+      // Plain click on bot_avatar tags its clicks under bot_avatar with mouse_status.
+      noteAppVoice({ app_hold_start_ms: 100, mouse_hold_start_ms: 200 });
+      down(el, 500, 'mouse');
+      await elapse(110);
+      await flush();
+      up(el);
+      await flush();
+      expect(onTap).toHaveBeenCalledTimes(1);
+
+      const flushed = new VoiceCaptureTrace('hold');
+      flushed.holdSurface('composer');
+      flushed.holdStart(200, 'mouse_status');
+      flushed.finish('sent');
+      const event = telemetry.emit.mock.calls.map(([e]) => e).find((e) => e.event === 'capture_trace');
+      expect(event).toMatchObject({
+        holdSurface: 'composer',
+        holdStartThresholdMs: 200,
+        holdStartSource: 'mouse_status',
+        holdTapsBySurface: {
+          bot_avatar: {
+            holdTaps: 1,
+            holdTapsOpen: 0,
+            holdTapsW50: 1,
+            holdTapsW80: 1,
+            holdTapsW100: 1,
+            holdTapsW120: 0,
+            holdTapsMedianMs: 110,
+            holdStartThresholdMs: 200,
+            holdStartSource: 'mouse_status',
+          },
+        },
+      });
+      expect(event).not.toHaveProperty('holdTaps');
     });
   });
 

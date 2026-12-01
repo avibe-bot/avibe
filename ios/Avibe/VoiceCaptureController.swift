@@ -1366,6 +1366,18 @@ final class VoiceCaptureController {
             // is over, and provably nothing went out, the POST included.
             if failure == .closed { return .superseded }
             guard posted ? generation == sendGeneration : current else { return .superseded }
+            // The POST was never made (no document to make it in): as if
+            // it had not begun. Its marker goes, and the take waits to be
+            // sent again. A repeat stays one: its first POST's fate is
+            // unchanged.
+            if failure == .notSent {
+                if posted, !repeating, var entry = take.entry {
+                    entry.posted = false
+                    try? environment.outbox?.update(entry)
+                    take.entry = entry
+                }
+                return .kept(.offline, automatic: true)
+            }
             // Made again later, word for word: the instance will not deliver
             // it twice. Only where the answer was lost on the way (the
             // instance unreachable, or a 5xx such as its `dispatch_pending`);

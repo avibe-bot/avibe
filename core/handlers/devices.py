@@ -10,10 +10,11 @@ from config.v2_config import V2Config, config_file_lock
 from core import device_channel_release
 from core import device_channel_contract as wire
 from core.handlers.mobile_health import live_owner
-from core.mobile_health_contract import MobileError, object_fields
+from core.mobile_health_contract import MobileError, metrics, object_fields, text
 from storage import device_channel_registry as registry
 from storage.db import get_cached_sqlite_engine
 from storage.mobile_store import MobileStore, mobile_store_path
+from vibe.connection_settings import suspend_elapsed
 from vibe.account_session_revoke import pairing_epoch
 from vibe.binding_admission import reset_intent_path
 from vibe.remote_access import device_binding
@@ -41,22 +42,33 @@ def _enabled():
 
 
 @contextmanager
-def _scope_write(expected):
-    with config_file_lock(), get_cached_sqlite_engine().begin() as db:
+def _preflight_read():
+    # SQLite does not pin a physical snapshot for SELECT on a plain connection.
+    # Release it before any Cloud I/O; the live writer rechecks independently.
+    with get_cached_sqlite_engine().connect() as db:
+        db.exec_driver_sql('BEGIN')
+        yield db
+
+
+@contextmanager
+def _scope_write(expected, *, callback=False):
+    from storage.background import run_update_event_transaction
+    engine = get_cached_sqlite_engine()
+    with config_file_lock(), (run_update_event_transaction(engine) if callback else engine.begin()) as db:
         db.exec_driver_sql('BEGIN IMMEDIATE')
         if expected != _scope(V2Config.load()) or registry.device_registry.binding_retired(db, expected[1]):
             raise MobileError('instance_eligibility_unavailable', 503)
         yield db
 
 
-@contextmanager
-def _live_transaction():
+def _live_observation():
+    """Commit the ordered owner observation before trying any operation."""
     _enabled()
     config = V2Config.load()
     expected = _scope(config)
     with _scope_write(expected) as db:
         ticket = registry.reserve_observation(db, expected[1], expected[0])
-    started = time.monotonic()
+    started = suspend_elapsed()
     observed = live_owner(config)
     if not observed.get('owner_subject') or observed['id'] != expected[0]:
         raise MobileError('instance_not_eligible', 403)
@@ -67,10 +79,102 @@ def _live_transaction():
     if not accepted:
         # Refuse only after the observation transaction commits its revocations.
         raise MobileError('instance_eligibility_unavailable', 503)
-    with _scope_write(expected) as db:
-        if not registry.observation_current(db, owner, ticket) or not 0 <= time.monotonic() - started < 180:
+    return owner, ticket, started
+
+
+@contextmanager
+def _observed_transaction(observation, *, callback=False):
+    owner, ticket, started = observation
+    expected = owner.instance, owner.binding, owner.pairing_epoch
+    with _scope_write(expected, callback=callback) as db:
+        if not registry.observation_current(db, owner, ticket) or not 0 <= suspend_elapsed() - started < 180:
             raise MobileError('instance_eligibility_unavailable', 503)
-        yield db, owner, int(time.time())
+        yield db, owner, int(time.time()), started
+
+
+@contextmanager
+def _live_transaction(*, callback=False):
+    with _observed_transaction(_live_observation(), callback=callback) as result:
+        yield result
+
+
+def run_with_output(write, command, *args, **kwargs):
+    """CLI adapter: write(response) renders and flushes once; do not print the return value."""
+    _enabled()
+    from core.handlers.device_schedule_admission import run_with_output as deliver
+    return deliver(write, command, *args, **kwargs)
+
+
+def invocation():
+    _enabled()
+    from core.handlers import device_schedule
+    return device_schedule.invocation()
+
+
+def create_request(ctx, operation, args, *, device=None, wait=0):
+    _enabled()
+    from core.handlers import device_schedule
+    return device_schedule.create_request(ctx, operation, args, device=device, wait=wait)
+
+
+def health_status(ctx):
+    _enabled()
+    from core.handlers.device_health_service import status
+    return status(ctx)
+
+
+def health_read(ctx, names, *, period=None, start=None, end=None, by=None, max_age=None):
+    _enabled()
+    from core.handlers.device_health_service import read
+    return read(ctx,names,period=period,start=start,end=end,by=by,max_age=max_age)
+
+
+def disconnect_health(ctx, *, device=None):
+    _enabled()
+    from core.handlers.device_health_service import disconnect
+    return disconnect(ctx,device=device)
+
+
+def erase_health(ctx, *, device=None):
+    _enabled()
+    from core.handlers.device_health_service import erase
+    return erase(ctx,device=device)
+
+
+def list_devices(ctx):
+    _enabled()
+    from core.handlers.device_discovery import list_devices as discover
+    return discover(ctx)
+
+
+def list_items(ctx, capability, *, device=None):
+    _enabled()
+    from core.handlers import device_schedule
+    return device_schedule.list_items(ctx, capability, device=device)
+
+
+def show_request(ctx, request_id):
+    _enabled()
+    from core.handlers import device_schedule
+    return device_schedule.show_request(ctx, request_id)
+
+
+def wait_request(ctx, request_id, seconds):
+    _enabled()
+    from core.handlers import device_schedule
+    return device_schedule.wait_request(ctx, request_id, seconds)
+
+
+def cancel_request(ctx, request_id):
+    _enabled()
+    from core.handlers import device_schedule
+    return device_schedule.cancel_request(ctx, request_id)
+
+
+def cancel_item(ctx, capability, item_id, *, device=None, wait=0):
+    _enabled()
+    from core.handlers import device_schedule
+    return device_schedule.cancel_item(ctx, capability, item_id, device=device, wait=wait)
 
 
 def issue_link(viewer, instance, data):
@@ -78,25 +182,32 @@ def issue_link(viewer, instance, data):
     object_fields(data, {'challenge'}, {'mode'})
     if ('mode' in data and data['mode'] != 'rotate') or not isinstance(data['challenge'], str) or not registry.TOKEN.fullmatch(data['challenge']):
         raise MobileError('invalid_payload')
-    if not viewer or not viewer[2] or not viewer[3] or not instance:
+    if not viewer or not viewer[1] or not viewer[3] or not instance:
         raise MobileError('instance_not_eligible', 403)
     binding, subject, _, sid = viewer
-    expected = registry.Owner(binding, instance, subject, _scope(V2Config.load())[2])
-    with get_cached_sqlite_engine().connect() as db:
-        registry.issuer(db, expected, sid, int(time.time()))
-    with _live_transaction() as (db, owner, now):
-        if expected != owner:
+    expected = _scope(V2Config.load())
+    if (instance, binding) != expected[:2]:
+        raise MobileError('instance_not_eligible', 403)
+    with _preflight_read() as db:
+        registry.issuer(db, binding, subject, sid, int(time.time()))
+    with _live_transaction() as (db, owner, now, _):
+        if expected != (owner.instance, owner.binding, owner.pairing_epoch):
             raise MobileError('instance_not_eligible', 403)
-        return registry.issue(db, owner, sid, now, challenge=data['challenge'], rotate='mode' in data)
+        return registry.issue(db, owner, subject, sid, now, challenge=data['challenge'], rotate='mode' in data)
 
 
 def redeem_link(data, prior):
     _enabled()
     object_fields(data, {'code', 'credential'})
     registry.digest(data['credential'])
-    with get_cached_sqlite_engine().connect() as db:
-        registry.precheck_redeem(db, data['code'], data['credential'], prior, int(time.time()))
-    with _live_transaction() as (db, owner, now):
+    with _preflight_read() as db:
+        code, _ = registry.precheck_redeem(db, data['code'], data['credential'], prior, int(time.time()), adoption=True)
+        adoption = prior is not None and code['prior_digest'] is None
+    if adoption:
+        from core.handlers.device_health_transaction import live_writer
+        with live_writer() as w:
+            return w.adopt(data['code'], data['credential'], prior)
+    with _live_transaction() as (db, owner, now, _):
         return registry.redeem(db, owner, data['code'], data['credential'], prior, now)
 
 
@@ -108,32 +219,71 @@ def _existing_store():
 
 def report_manifest(token, data):
     _enabled()
-    with get_cached_sqlite_engine().connect() as db:
+    with _preflight_read() as db:
         registry.known_device(db, token, int(time.time()))
+    from core.handlers.device_health_transaction import changed, private_writer
+    from storage import mobile_health_history
     manifest = wire.manifest(data)
-    with _live_transaction() as (db, owner, now):
+    w = None
+    with _live_transaction() as (db, owner, now, started):
         row = registry.known_device(db, token, now)
-        registry.require_owner(row, owner)
+        registry.require_pairing(row, owner)
         result = {'device_channel': 1, 'device_id': row['device_id'], 'link_epoch': row['epoch'],
                   'accepted_at': datetime.fromtimestamp(now, timezone.utc).isoformat()}
-        if row['grant_id']:
-            result.update(grant_id=row['grant_id'], history=_history(row))
-        db.execute(registry.links.update().where(registry.links.c.credential_hash == row['credential_hash']).values(
-            manifest=json.dumps(manifest, separators=(',', ':')), last_seen=now))
-        return result
+        if row['grant_id'] is not None:
+            with private_writer(db, owner, started=started, token=token) as w:
+                try:
+                    grant, _, _ = w.recover(token, row['grant_id'])
+                except MobileError as exc:
+                    if exc.code == 'grant_retired':  # registry and proposal disagree; never report an absent grant
+                        raise MobileError('registry_unavailable', 503) from None
+                    raise
+                cursor, seq = mobile_health_history.progress(w.private, grant.mobile)
+                result.update(grant_id=grant.id, history={'version': 1, 'accepted_seq': seq,
+                                                          **(cursor or {'from': None, 'complete': False})})
+        db.execute(registry.links.update().where(registry.scoped(registry.links, owner, row['device_id'], link_subject=row['subject']),
+            registry.links.c.epoch == row['epoch'], registry.links.c.pairing_epoch == owner.pairing_epoch,
+            registry.links.c.credential_hash == row['credential_hash']).values(
+            manifest=json.dumps(manifest, separators=(',', ':')), **({'last_seen':now} if w is None else {})))
+    if w and w.work_changed:
+        changed()
+    return result
 
 
-def _history(row):
-    # The Health history expansion owns its private schema and frontier. Never
-    # substitute a default frontier when its storage/implementation is absent.
-    try:
-        from storage import mobile_health_history
-    except ImportError:
-        raise MobileError('registry_unavailable', 503) from None
-    with _existing_store().transaction() as private:
-        current = private.execute('SELECT instance_id,owner_subject,revoked_at FROM devices WHERE id=?',
-                                  (row['health_device_id'],)).fetchone()
-        if not current or tuple(current) != (row['instance_id'], row['subject'], None):
-            raise MobileError('instance_not_eligible', 403)
-        cursor, seq = mobile_health_history.progress(private, row['health_device_id'])
-        return {'version': 1, 'accepted_seq': seq, **(cursor or {'from': None, 'complete': False})}
+def issue_health_approval(context, viewer, data):
+    _enabled()
+    from core.handlers.device_health_transaction import live_writer
+    from core.mobile_health_authority import require_health_authority
+    object_fields(data, {'id', 'metrics', 'display_id'})
+    text(data['id']); metrics(data['metrics'])
+    if not registry.usable_epoch(data['display_id']):
+        raise MobileError('invalid_payload')
+    require_health_authority(context)
+    if not viewer or not context.is_remote or not viewer[3] or viewer[1] != context.subject:
+        raise MobileError('instance_not_eligible', 403)
+    with _preflight_read() as db:
+        registry.issuer(db, viewer[0], viewer[1], viewer[3], int(time.time()))
+    with live_writer() as w:
+        return w.approve(context, viewer, data['id'], data['metrics'], data['display_id'])
+
+
+def consume_health_consent(token, data):
+    _enabled()
+    from core.handlers.device_health_transaction import live_writer
+    from core.handlers.device_schedule import _lease_input
+    from storage.device_health_consent import precheck_consent
+    object_fields(data, {'id', 'lease_token', 'metrics', 'approval'})
+    text(data['id']); metrics(data['metrics']); _lease_input(data['lease_token'])
+    with _preflight_read() as db:
+        precheck_consent(db, token, data['approval'], int(time.time()))
+    with live_writer(token=token) as w:
+        return w.consume(token, data['id'], data['lease_token'], data['metrics'], data['approval'])
+
+
+def upload_health_days(token, data):
+    _enabled()
+    from core.handlers.device_health_transaction import live_writer
+    with _preflight_read() as db:
+        registry.known_device(db, token, int(time.time()))
+    with live_writer(token=token, upload=data) as w:
+        return w.upload(token, data)

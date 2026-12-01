@@ -684,6 +684,24 @@ function askAccountPresentation(detail: unknown, cancelable = true) {
   return event;
 }
 
+it('Account readiness is reported after its actual listener is installed, once per mounted document', async () => {
+  const assign = capturePresentationUrls();
+  const ready = vi.fn(() => {
+    expect(askAccountPresentation({ view: 'instances', presentationToken: 'ready-probe' }).defaultPrevented).toBe(true);
+  });
+  vi.stubGlobal('__AVIBE_ACCOUNT_PRESENTATION_READY__', ready);
+  const invoke = mount(states.signed_in, (request) => ({ ...replies.success, request_id: request.request_id }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+  expect(ready).toHaveBeenCalledOnce();
+  expect(assign).toHaveBeenCalledExactlyOnceWith('avibe://desktop/instances?native_request=ready-probe&locale=en');
+  fireEvent(window, new CustomEvent(DESKTOP_CLIENT_STATE_EVENT, { detail: {
+    ...states.signed_in, generation: states.signed_in.generation + 1,
+  } }));
+  expect(ready).toHaveBeenCalledOnce();
+  cleanup();
+  expect(askAccountPresentation({ view: 'account', presentationToken: 'retired' }).defaultPrevented).toBe(false);
+});
+
 it.each(['en', 'zh'] as const)('account native presentation preserves all five views, exact token and current locale (%s)', async (lang) => {
   const assign = capturePresentationUrls();
   const invoke = mount(states.signed_in, (request) => ({ ...replies.success, request_id: request.request_id }));
@@ -725,6 +743,53 @@ it('account native presentation rejects malformed or incompatible input without 
   expect(askAccountPresentation({ view: 'account', presentationToken: 'embedded' }).defaultPrevented).toBe(false);
   expect(assign).not.toHaveBeenCalled();
 });
+
+it.each(['acknowledge', 'generation', 'ordinary', 'unmount'] as const)(
+  'Show departure keeps recovery material and only resumes the latest valid token: %s', async (finish) => {
+    window.history.replaceState(null, '', '/account/index.html?view=account');
+    const assign = capturePresentationUrls();
+    const completed = { ...states.signed_in, enrollment: {
+      ...states.signed_in.enrollment, status: 'paired_this_account', error_code: null,
+    } };
+    const invoke = mount(states.enroll, (request) => ({
+      ...(request.action.type === 'begin_totp_enrollment' ? replies.totp_enrollment
+        : request.action.type === 'finish_totp_enrollment' ? { ...replies.totp_enrolled, state: completed }
+        : { ...replies.success, state: request.action.type === 'return_home' ? completed : states.enroll }),
+      request_id: request.request_id,
+    }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole('button', { name: 'Add authenticator' }));
+    await screen.findByText(replies.totp_enrollment.result.secret);
+    fireEvent.change(screen.getByLabelText('Authenticator code'), { target: { value: '123456' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Verify and enable' }));
+    expect(await screen.findByText(replies.totp_enrolled.result.recoveryCodes[0])).toBeTruthy();
+    for (const token of ['show-a', 'show-b']) {
+      const detail = { view: 'account', presentationToken: token, resumeShow: true, protectedRefusal: null };
+      expect(askAccountPresentation(detail).defaultPrevented).toBe(true);
+      expect(detail.protectedRefusal).toBeNull(); // retained for acknowledgement, not refused
+    }
+    expect(assign).not.toHaveBeenCalled();
+    expect(screen.getByText(replies.totp_enrolled.result.recoveryCodes[0])).toBeTruthy();
+    if (finish === 'unmount') cleanup();
+    else if (finish === 'generation') {
+      fireEvent(window, new CustomEvent(DESKTOP_CLIENT_STATE_EVENT, { detail: {
+        ...completed, generation: completed.generation + 1, revision: completed.revision + 1,
+        account: { ...completed.account, status: 'signed_out', identity: null },
+      } }));
+    } else {
+      if (finish === 'ordinary') {
+        const detail = { view: 'instances', presentationToken: 'ordinary', protectedRefusal: null };
+        expect(askAccountPresentation(detail).defaultPrevented).toBe(true);
+        expect(detail.protectedRefusal).toBe('ordinary');
+      }
+      fireEvent.click(screen.getByRole('button', { name: 'I have saved these codes' }));
+      await waitFor(() => expect(screen.queryByText(replies.totp_enrolled.result.recoveryCodes[0])).toBeNull());
+    }
+    if (finish === 'acknowledge') {
+      expect(assign).toHaveBeenCalledExactlyOnceWith('avibe://desktop/account?native_request=show-b&locale=en');
+      expect(invoke.mock.calls.some((call) => call[1].request.action.type === 'return_home')).toBe(false);
+    } else expect(assign).not.toHaveBeenCalled();
+  });
 
 it.each(['acknowledge', 'generation', 'native-sign-out', 'failure', 'unmount', 'generation-inflight'] as const)(
   'account native presentation protects finalization and pre-commit material, then retires on %s', async (retire) => {

@@ -282,6 +282,39 @@ const designFrames = frames([
   // the page from a signed-in device, and not at the computer itself, which has no sign-in.
   frame('on', '已开启 · 在运行 Avibe 的电脑上看（这里没有登录账号，所以域名下面不显示账号）：主机、iPhone（打洞直连）、另一台电脑（Cloudflare 隧道）、两个浏览器', TALL,
     { reach: on, devices: all('host'), activity, bulk: 'all_remote' }, { themes: ['light', 'dark'] }),
+  ...(['zh', 'en'] as const).flatMap((lang) => {
+    const copy = lang === 'en' ? { copy: copyFor(en) } : {};
+    const wait = { pid: 41827, label: 'python main.py', since: ago(3) };
+    const longWait = {
+      pid: 41827,
+      label: 'process module vibe.service_main',
+      since: ago(3),
+    };
+    const extra = { themes: ['light', 'dark'] as ('light' | 'dark')[], fixtures: fixtures(copy) };
+    return [
+      frame(
+        `device-channel-wait-${lang}`,
+        `设备功能等待另一个程序结束 · 仅次要文字一行，无徽章/图标/按钮 · ${lang}`,
+        TALL,
+        { reach: on, devices: all('host'), activity, bulk: 'all_remote', deviceChannelWait: wait },
+        extra,
+      ),
+      frame(
+        `device-channel-wait-phone-${lang}`,
+        `设备功能等待另一个程序结束 · 390 宽 · ${lang}`,
+        PHONE_390,
+        { reach: on, devices: all('host'), activity, bulk: 'all_remote', deviceChannelWait: wait },
+        extra,
+      ),
+      frame(
+        `device-channel-wait-long-phone-${lang}`,
+        `设备功能等待另一个程序结束 · 最长合法标签 · 390 宽 · ${lang}`,
+        PHONE_390,
+        { reach: on, devices: all('host'), activity, bulk: 'all_remote', deviceChannelWait: longWait },
+        { themes: ['light'], fixtures: fixtures(copy) },
+      ),
+    ];
+  }),
   frame('on-proxy-declared', '已开启 · 这台电脑声明了自有反向代理：经它进来的浏览器不登录、不在名单里，「我的设备」最后一行平实地说明', TALL,
     { reach: on, devices: all('host'), activity, bulk: 'all_remote', proxyAccess: { origins: ['https://avibe.example.com'], peerScope: 'single_address' } }),
   frame('on-proxy-declared-range', '同上 · 受信任的代理写的是一段地址：多一句，只有这一句用警告色', TALL,
@@ -343,6 +376,23 @@ const designFrames = frames([
     { ...remote, devices: all('safari'), activity, detail: 'iphone' }),
   frame('detail-health-off', '设备详情 · 健康没有连接：只说状态和去哪连，没有开关', TALL,
     { reach: on, activity, detail: 'iphone', devices: [macbook({ self: true }), iphone({ functions: [iphoneFunctions[0], { kind: 'health', on: false, canChange: false, data: [] }, iphoneFunctions[2]] })] }),
+  ...(() => {
+    const iphoneUpdateRequired = iphone({
+      functions: [
+        iphoneFunctions[0],
+        { kind: 'health', on: true, canChange: true, data: ['steps', 'activity', 'workouts', 'sleep'], syncedAt: ago(468), awaitingAdoption: true },
+        iphoneFunctions[2],
+      ],
+    });
+    const withUpdateRequired = (self: string): Device[] =>
+      [macbook(), iphoneUpdateRequired, macMini, safari, chrome].map((each) => (each.id === self ? { ...each, self: true } : each));
+    return [
+      frame('health-update-required', '设备详情 · 旧版 App 手机：健康行副文案换为更新提示（纯次要文字，无徽章/红字/按钮）', TALL,
+        { reach: on, devices: withUpdateRequired('host'), activity, detail: 'iphone', healthHistory: true }),
+      frame('health-update-required-phone', '设备详情 · 旧版 App 手机 · 390 宽', { width: 390, height: 900 },
+        { ...remote, devices: withUpdateRequired('safari'), activity, detail: 'iphone', healthHistory: true }),
+    ];
+  })(),
   frame('detail-browser', '设备详情 · 浏览器：退出不需要确认，和所有设备一样', at(860),
     { reach: on, devices: all('host'), activity, detail: 'chrome' }),
   frame('detail-host', '设备详情 · 运行 Avibe 的电脑：没有「退出」；电脑操作只读', at(860),
@@ -412,12 +462,12 @@ const designFrames = frames([
       frame('health-clear-no-phone-phone', '没有手机连接健康但仍有健康历史 · 390 宽', PHONE_390,
         { reach: on, devices: devicesWithoutHealth, activity, bulk: 'all_remote', healthHistory: true }),
       frame('health-clear-unlinked', '已有未关联健康配对：UnlinkedHealthPanel 页脚的「清空健康数据」', at(1200),
-        { reach: on, devices: devicesWithoutHealth, activity, bulk: 'all_remote', unlinkedHealth: [
+        { reach: on, devices: devicesWithoutHealth, activity, bulk: 'all_remote', healthHistory: true, unlinkedHealth: [
           { id: 'p1', device: 'iPhone 13 mini', data: ['steps', 'sleep'], lastSeenAt: ago(9 * DAY) },
           { id: 'p2', device: '', data: [], lastSeenAt: undefined },
         ] }),
       frame('health-clear-unlinked-phone', '已有未关联健康配对 · 390 宽', { width: 390, height: 1450 },
-        { reach: on, devices: devicesWithoutHealth, activity, bulk: 'all_remote', unlinkedHealth: [
+        { reach: on, devices: devicesWithoutHealth, activity, bulk: 'all_remote', healthHistory: true, unlinkedHealth: [
           { id: 'p1', device: 'iPhone 13 mini', data: ['steps', 'sleep'], lastSeenAt: ago(9 * DAY) },
           { id: 'p2', device: '', data: [], lastSeenAt: undefined },
         ] }),

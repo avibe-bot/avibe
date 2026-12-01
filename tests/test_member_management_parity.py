@@ -164,7 +164,6 @@ _RETAINED_OWNER_ROUTES = {
     ("GET", "/api/mobile/requests/{request_id}"),
     ("POST", "/api/mobile/device/v1/pair"),
     ("POST", "/api/mobile/device/v1/binding-ticket"),
-    ("POST", "/api/devices/health/clear"),
     ("POST", "/api/devices/{device_id}/health/revoke"),
     ("POST", "/api/devices/unlinked-health/{device_id}/revoke"),
     ("PUT", "/api/mobile/device/v1/manifest"),
@@ -235,10 +234,10 @@ def test_complete_registered_api_management_inventory():
     # + 3 Owner-only Settings › Experimental › Source filter methods (settings and Session candidates).
     # + 2 Member Direct picker removal/restore methods (write and the read of what it hides).
     # + 1 Viewer session transcript find method (GET /api/sessions/{session_id}/messages/find).
-    # + 1 Owner-only clear-Health-data method (POST /api/devices/health/clear).
+    # + 1 clear-Health-data method (Viewer; the handler also requires live human instance access).
     assert len(endpoints) == 402
     assert ("POST", "/api/devices/health/clear") in endpoints
-    assert http_authorization_policy("POST", "/api/devices/health/clear").minimum_role == "owner"
+    assert http_authorization_policy("POST", "/api/devices/health/clear").minimum_role == "viewer"
     assert ("GET", "/api/sessions/{session_id}/messages/find") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_1/messages/find").minimum_role == "viewer"
     for method in ("GET", "POST"):
@@ -321,6 +320,7 @@ def test_complete_registered_api_management_inventory():
     baseline_read_roles.update({
         "GET /api/antigravity/models": "editor",
         "GET /api/devices/activity": "viewer",
+        "POST /api/devices/health/clear": "viewer",
         "GET /api/devices/example/health": "viewer",
         "GET /api/devices/example/health/reads": "viewer",
         "PUT /api/devices/example/notifications": "viewer",

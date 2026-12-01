@@ -25,7 +25,7 @@ from modules.agents.catalog import (
     is_builtin_backend,
 )
 from storage.agent_session_rows import reserve_write_lock
-from storage.db import SqliteInvalidationProbe, create_sqlite_engine
+from storage.db import SqliteInvalidationProbe, create_sqlite_engine, get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
 from storage.migrations import guard_source_checkout_default_state_migration, run_migrations
 from storage.models import (
@@ -739,7 +739,7 @@ class AgentImportResult:
 
 
 class VibeAgentStore:
-    def __init__(self, db_path: Optional[Path] = None, *, read_only: bool = False):
+    def __init__(self, db_path: Optional[Path] = None, *, read_only: bool = False, track_changes: bool = True):
         self.db_path = db_path or paths.get_sqlite_state_path()
         # Read-only callers own readiness; opening a reader must never repair or
         # materialize legacy Agent models as a side effect of discovery.
@@ -750,23 +750,23 @@ class VibeAgentStore:
                 ensure_sqlite_state(primary_platform=resolve_primary_platform_from_config(paths.get_state_dir()))
             else:
                 run_migrations(self.db_path)
-        self.engine = (
-            create_sqlite_engine(self.db_path, read_only=True) if read_only else create_sqlite_engine(self.db_path)
-        )
+        factory = create_sqlite_engine if track_changes else get_cached_sqlite_engine
+        self.engine = factory(self.db_path, read_only=read_only)
         if not read_only:
             self.prefill_missing_models()
         try:
-            self._probe = SqliteInvalidationProbe(self.engine)
+            self._probe = SqliteInvalidationProbe(self.engine) if track_changes else None
         except BaseException:
             self.engine.dispose()
             raise
 
     def close(self) -> None:
-        self._probe.close()
-        self.engine.dispose()
+        if self._probe is not None:
+            self._probe.close()
+            self.engine.dispose()
 
     def maybe_reload(self) -> bool:
-        return self._probe.has_external_write()
+        return self._probe is None or self._probe.has_external_write()
 
     def prefill_missing_models(self) -> int:
         """Materialize release recommendations on legacy model-less Agents."""

@@ -38,7 +38,7 @@ from storage.agent_session_rows import (
     session_openable_in_chat,
     unchanged_text,
 )
-from storage.db import SqliteInvalidationProbe, create_sqlite_engine, retry_sqlite_write
+from storage.db import SqliteInvalidationProbe, create_sqlite_engine, get_cached_sqlite_engine, retry_sqlite_write
 from storage.migrations import (
     background_tables_ready,
     ensure_background_indexes,
@@ -3567,7 +3567,8 @@ def _runs_blocked_by_live_activities(
 
 class SQLiteBackgroundTaskStore:
     def __init__(
-        self, db_path: Optional[Path] = None, *, include_private_metadata: bool = True, read_only: bool = False
+        self, db_path: Optional[Path] = None, *, include_private_metadata: bool = True, read_only: bool = False,
+        track_changes: bool = True,
     ):
         self._include_private_metadata = include_private_metadata
         self.db_path = db_path or paths.get_sqlite_state_path()
@@ -3581,21 +3582,21 @@ class SQLiteBackgroundTaskStore:
             if not background_tables_ready(self.db_path):
                 initialize_background_tables(self.db_path)
             ensure_background_indexes(self.db_path)
-        self.engine = (
-            create_sqlite_engine(self.db_path, read_only=True) if read_only else create_sqlite_engine(self.db_path)
-        )
+        factory = create_sqlite_engine if track_changes else get_cached_sqlite_engine
+        self.engine = factory(self.db_path, read_only=read_only)
         try:
-            self._probe = SqliteInvalidationProbe(self.engine)
+            self._probe = SqliteInvalidationProbe(self.engine) if track_changes else None
         except BaseException:
             self.engine.dispose()
             raise
 
     def close(self) -> None:
-        self._probe.close()
-        self.engine.dispose()
+        if self._probe is not None:
+            self._probe.close()
+            self.engine.dispose()
 
     def maybe_reload(self) -> bool:
-        return self._probe.has_external_write()
+        return self._probe is None or self._probe.has_external_write()
 
     def get_definition_record(self, definition_type: str, definition_id: str) -> Optional[dict[str, Any]]:
         """One definition and, for a consumed Task, its exact owning Run.
@@ -4437,6 +4438,17 @@ class SQLiteBackgroundTaskStore:
             return True
 
         return _retry_run_update_write(self.engine, write)
+
+    def admit_callback_run(self, conn, payload):
+        """Insert once in the caller's registry writer, never requeue an existing Run."""
+        values = self._run_values(payload)
+        prior = conn.execute(select(agent_runs.c.session_id, agent_runs.c.source_actor).where(
+            agent_runs.c.id == values['id'])).first()
+        if prior is not None:
+            if tuple(prior) != (values['session_id'], values['source_actor']):
+                raise ValueError('callback_run_conflict')
+            return
+        enqueue_run_in_connection(conn, values)
 
     def enqueue_run(
         self,

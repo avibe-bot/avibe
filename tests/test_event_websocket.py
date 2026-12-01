@@ -317,3 +317,142 @@ async def test_event_socket_over_real_direct_ingress_keeps_remote_admission(monk
         assert error.value.response.status_code == 403
         frame = await asyncio.to_thread(subscribe, cookie)
         assert '"via":"direct"' in frame
+
+
+def test_workbench_socket_advertises_ping_and_answers_rate_limited_ping(monkeypatch, tmp_path):
+    from vibe import event_websocket, ui_server
+    from vibe.sse_broker import broker
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    clock = [100.0]
+    monkeypatch.setattr(event_websocket, "_now", lambda: clock[0])
+
+    # Legacy HTTP SSE cannot receive client frames, so it must not advertise ping.
+    assert '"ping":true' not in ui_server._workbench_event_connected_frame(1)
+    assert '"ping":true' in ui_server._workbench_event_connected_frame(1, ping=True)
+
+    before = broker.subscriber_count()
+    with ui_server.app.test_client().websocket_connect(
+        "ws://127.0.0.1/api/events",
+        headers={"Origin": "http://127.0.0.1", TEST_REMOTE_ADDR_HEADER: "127.0.0.1"},
+    ) as socket:
+        assert socket.receive_text() == ": stream connected\n\n"
+        connected = socket.receive_text()
+        assert "event: connected" in connected
+        assert '"ping":true' in connected
+        assert "workbench.events.bridge.status" in socket.receive_text()
+
+        # First literal "ping" is answered immediately with a heartbeat frame.
+        socket.send_text("ping")
+        reply = socket.receive_text()
+        assert reply.startswith("event: heartbeat\n")
+        assert '"interval_ms":' in reply
+
+        # A second "ping" inside the 1s rate-limit window is silently ignored:
+        # publish two ordered marker events and assert neither is preceded or
+        # interleaved by an extra heartbeat reply.
+        clock[0] += 0.2
+        socket.send_text("ping")
+        broker.publish("projects.changed", {})
+        broker.publish("bots.changed", {"handle": "marker"})
+        first_marker = socket.receive_text()
+        second_marker = socket.receive_text()
+        assert "event: projects.changed" in first_marker
+        assert "event: bots.changed" in second_marker
+
+        # Once the rate-limit interval elapses, "ping" is answered again.
+        clock[0] += 1.0
+        socket.send_text("ping")
+        second_reply = socket.receive_text()
+        assert second_reply.startswith("event: heartbeat\n")
+    assert broker.subscriber_count() == before
+
+
+@pytest.mark.asyncio
+async def test_pre_accept_ping_is_ignored_without_sending():
+    allow_response = asyncio.Event()
+    incoming = asyncio.Queue()
+    incoming.put_nowait({"type": "websocket.connect"})
+    incoming.put_nowait({"type": "websocket.receive", "text": "ping"})
+    sent = []
+    clock = [10.0]
+
+    async def frames():
+        yield ": connected\n\n"
+        incoming.put_nowait({"type": "websocket.disconnect", "code": 1000})
+
+    async def response():
+        await allow_response.wait()
+        return StreamingResponse(frames(), media_type="text/event-stream")
+
+    async def send(message):
+        sent.append(message)
+
+    socket = WebSocket({"type": "websocket", "path": "/api/events"}, incoming.get, send)
+    task = asyncio.create_task(
+        stream_event_response(
+            socket,
+            response,
+            allow_ping=True,
+            clock=lambda: clock[0],
+        )
+    )
+    # Yield so wait_for_disconnect consumes the pre-accept "ping" while
+    # send_response is still parked before websocket.accept().
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert sent == []
+    allow_response.set()
+    await task
+    assert [m["type"] for m in sent[:2]] == ["websocket.accept", "websocket.send"]
+    assert sent[1]["text"] == ": connected\n\n"
+    assert not any(
+        m["type"] == "websocket.send" and "event: heartbeat" in m.get("text", "")
+        for m in sent
+    )
+
+
+@pytest.mark.parametrize("payload", ["PING", "ping ", "x" * 20, '{"type":"ping"}', b"ping"])
+def test_ping_enabled_socket_still_rejects_other_frames_with_1008(monkeypatch, tmp_path, payload):
+    from vibe import ui_server
+    from vibe.sse_broker import broker
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    before = broker.subscriber_count()
+    with ui_server.app.test_client().websocket_connect(
+        "ws://127.0.0.1/api/events",
+        headers={"Origin": "http://127.0.0.1", TEST_REMOTE_ADDR_HEADER: "127.0.0.1"},
+    ) as socket:
+        for _ in range(3):
+            socket.receive_text()
+        if isinstance(payload, bytes):
+            socket.send_bytes(payload)
+        else:
+            socket.send_text(payload)
+        with pytest.raises(WebSocketDisconnect) as error:
+            socket.receive_text()
+        assert error.value.code == 1008
+    assert broker.subscriber_count() == before
+
+
+def test_show_socket_still_rejects_ping_with_1008(monkeypatch, tmp_path):
+    from tests.test_ui_show_pages import _create_agent_session, _create_show_page
+    from tests.ui_server_test_helpers import _save_config
+    from vibe import ui_server
+    from vibe.sse_broker import broker
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    _save_config(tmp_path)
+    _create_agent_session("ses_ping")
+    _create_show_page("ses_ping", "private")
+    before = broker.subscriber_count()
+    with ui_server.app.test_client().websocket_connect(
+        "ws://127.0.0.1/show/ses_ping/__show/events?stream=1",
+        headers={"Origin": "http://127.0.0.1", TEST_REMOTE_ADDR_HEADER: "127.0.0.1"},
+    ) as socket:
+        assert socket.receive_text() == ": show events connected\n\n"
+        socket.send_text("ping")
+        with pytest.raises(WebSocketDisconnect) as error:
+            socket.receive_text()
+        assert error.value.code == 1008
+    assert broker.subscriber_count() == before

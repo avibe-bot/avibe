@@ -26,12 +26,13 @@ import { clientText, connectionText, deviceName, deviceTime, healthText, joinPar
 import { BackToDevices, Confirm, IconTile, Notice, OptimizeRow } from './parts';
 import { SUPPORT_EMAIL } from '@/lib/support';
 import { claimProblemText, unbindNameKeptText } from './texts';
+import { sanitizeDeviceChannelWaitLabel } from './wire';
 import {
   RECENT_ACTIVITY_LIMIT, TESTFLIGHT_INVITE_URL, activityText, functionControl, instanceUrl, lockedOutCount,
   newestFirst, othersSignedIn, remoteDevices,
 } from './rules';
 import type {
-  AddKind, Device, DeviceActivity, DeviceFunction, DevicesConfirm, FunctionKind, OptimizeState, ProxyAccess, Reach,
+  AddKind, Device, DeviceActivity, DeviceChannelWait, DeviceFunction, DevicesConfirm, FunctionKind, OptimizeState, ProxyAccess, Reach,
   UnlinkedHealth,
 } from './types';
 
@@ -102,8 +103,9 @@ export type DevicesPageViewProps = DevicesPageActions & {
    *  every remote device. Null: nothing to sign out in bulk. */
   bulk?: 'other_sessions' | 'all_remote' | null;
   unlinkedHealth?: UnlinkedHealth[];
-  /** The owner only: whether synced Health history is kept on this Avibe. */
-  healthHistory?: boolean;
+  /** Whether synced Health history is kept on this Avibe: boolean when read, `null` when the read
+   *  failed (clearing is still available), omitted when clearing is unavailable. */
+  healthHistory?: boolean | null;
   /** The address was changed somewhere else, with this computer's device key. */
   unrecognizedChange?: { hostname: string };
   /** 「解除绑定」 as the Devices page says it: running (it continues by itself), or just done, with
@@ -123,6 +125,8 @@ export type DevicesPageViewProps = DevicesPageActions & {
   problem?: 'functionNeedsDevice' | 'failed' | 'gone' | 'lost' | 'offFromAfar' | 'closedFromAfar' | 'restrictedFromAfar';
   /** The Owner only: origins an operator's declared reverse proxy lets in without a sign-in. */
   proxyAccess?: ProxyAccess;
+  /** Present only while device features have waited >60 s on another program (`device_channel_wait`). */
+  deviceChannelWait?: DeviceChannelWait;
   /** The device whose detail is open. */
   detail?: string;
   /** A way out was pressed and something would be lost: the confirmation. */
@@ -312,6 +316,7 @@ function functionDetail(t: TFunction, language: string, device: Device, fn: Devi
       return t(device.kind === 'host' ? 'devices.capability.notificationsHost' : 'devices.capability.notificationsPush');
     case 'health': {
       if (!fn.on) return t('devices.capability.healthOff');
+      if (fn.awaitingAdoption === true) return t('devices.capability.healthUpdateRequired');
       const data = upperFirst(healthText(t, language, fn.data));
       const synced = fn.syncedAt ? timeParts(fn.syncedAt, language) : null;
       return synced ? t(healthSyncedKeys[synced.day], { data, date: synced.date, time: synced.time }) : data;
@@ -393,7 +398,7 @@ function ActivityRow({ item, wide }: { item: DeviceActivity; wide?: boolean }) {
 
 /** A device's detail: where it is, what it offers, what it did lately, one way out. */
 function DeviceDetail({ device, account, member, healthHistory, actions }: {
-  device: Device; account?: string; member: boolean; healthHistory?: boolean; actions: DevicesPageActions;
+  device: Device; account?: string; member: boolean; healthHistory?: boolean | null; actions: DevicesPageActions;
 }) {
   const { t, i18n } = useTranslation();
   const Icon = deviceIcon[device.kind];
@@ -455,7 +460,7 @@ function DeviceDetail({ device, account, member, healthHistory, actions }: {
             {functions.map((each) => {
               const FunctionIcon = functionIcon[each.kind];
               const name = t(functionKeys[each.kind]);
-              const showClearHealth = each.kind === 'health' && !member && ((each.on && each.canChange) || healthHistory === true);
+              const showClearHealth = each.kind === 'health' && healthHistory !== undefined && ((each.on && each.canChange) || healthHistory === true);
               return (
                 <div key={each.kind} className="px-6 py-2.5 max-md:px-5">
                   <div className="flex items-center gap-3">
@@ -625,7 +630,7 @@ function UnlinkedHealthPanel({ items, canClear = false, onDisconnect, onClearHea
 
 export function DevicesPageView({
   reach, devices, list, activity = [], moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
-  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, detail, confirm, busy, view = 'page', add, ...actions
+  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, detail, confirm, busy, view = 'page', add, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
   // The notice about an address changed elsewhere sends the owner to binding again (and then
@@ -763,8 +768,20 @@ export function DevicesPageView({
         </Notice>
       )}
 
+      {/* ui/design: settings/devices/device-channel-wait-zh */}
       <SettingsPanel
         title={t('devices.list.mine')}
+        descriptionFullWidth={Boolean(deviceChannelWait)}
+        description={deviceChannelWait
+          ? (
+            <span className="[overflow-wrap:anywhere]">
+              {t('devices.deviceChannelWait', {
+                label: sanitizeDeviceChannelWaitLabel(deviceChannelWait.label),
+                pid: deviceChannelWait.pid,
+              })}
+            </span>
+          )
+          : undefined}
         actions={on && !onlyHost
           ? <Button variant="text" size="compact" onClick={actions.onAddDevice}><Plus />{t('devices.list.add')}</Button>
           : undefined}
@@ -841,13 +858,13 @@ export function DevicesPageView({
       {unlinkedHealth.length > 0 && (
         <UnlinkedHealthPanel
           items={unlinkedHealth}
-          canClear={owner}
+          canClear={healthHistory !== undefined}
           onDisconnect={actions.onDisconnectHealth}
-          onClearHealth={owner ? actions.onClearHealth : undefined}
+          onClearHealth={healthHistory !== undefined ? actions.onClearHealth : undefined}
         />
       )}
 
-      {owner && healthHistory && unlinkedHealth.length === 0 && !devices.some((each) => each.functions.some((fn) => fn.kind === 'health' && fn.on)) && (
+      {healthHistory === true && unlinkedHealth.length === 0 && !devices.some((each) => each.functions.some((fn) => fn.kind === 'health' && fn.on)) && (
         <SettingsPanel>
           <div className="flex flex-col gap-2 px-5 py-3 md:flex-row md:items-center md:gap-3.5">
             <div className="flex min-w-0 flex-1 items-center gap-3.5">

@@ -376,6 +376,27 @@ class FakeAcpServer:
                 sys.stderr.write("fatal: simulated peer crash\n")
                 sys.stderr.flush()
                 os._exit(2)
+            if text == "thought_then_answer":
+                self._send_text(sid, "Checking.", "agent_thought_chunk")
+                return self._finish_reply(req_id, session, text, "Original answer.")
+            if text == "thought_then_crash":
+                self._send_text(sid, "Checking.", "agent_thought_chunk")
+                self._send_text(sid, "Partial answer before EOF.")
+                sys.stderr.write("INERT_STDERR_MARKER_7391\n")
+                sys.stderr.flush()
+                os._exit(2)
+            if text == "tool_read_content":
+                self._send_update(sid, {"sessionUpdate": "tool_call", "toolCallId": "read-1", "title": "Read file", "kind": "read", "status": "in_progress", "locations": [{"path": str(Path(session["cwd"]) / "notes.txt"), "line": 3}]})
+                self._send_update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "read-1", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": f"line {i} from notes"}} for i in range(1, 6)]})
+                return self._finish_reply(req_id, session, text, "Read completed.")
+            if text == "gate_ignore_cancel":
+                self._send_update(sid, {"sessionUpdate": "usage_update", "used": 42, "size": 128000})
+                gate = Path(session["cwd"]) / "release-original"
+                while not gate.is_file():
+                    await asyncio.sleep(0.01)
+                return self._finish_reply(req_id, session, text, "late marker from A")
+            if text == "reject_followup":
+                return self._send_error(req_id, -32603, "follow-up unavailable")
             if text == "wait_cancel":
                 self._send_update(sid, {"sessionUpdate": "usage_update", "used": 100, "size": 128000})
                 self._send_text(sid, "working")

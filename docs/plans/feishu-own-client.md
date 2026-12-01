@@ -22,20 +22,20 @@ reconnects and error texts.
 1. **Message calls** (`modules/im/feishu_api.py`). The five endpoints go over
    aiohttp, like the calls the adapter already sent itself, with the adapter's
    own tenant-token cache.
-2. **Event parsing.** Our own dispatch of the four event types. The SDK keeps
-   its socket client, imported as before and run so that it can be stopped
-   (`modules/im/feishu_sdk_ws.py`). No gain yet: importing any part of the SDK
-   costs all of it.
+2. **Event parsing.** Our own dispatch of the four event types, while the
+   SDK's socket client still delivered them, run so that it could be stopped.
+   No gain yet: importing any part of the SDK costs all of it.
 3. **Long connection** (`modules/im/feishu_ws.py`). Our own client beside the
-   SDK's behind one switch, `long_connection` in the Lark config (`sdk`,
-   `listen`, `parallel`, `own`; default `sdk`). Changing it rebuilds the
-   adapter in the running service, like a credential change. A local fake
-   Feishu server and differential tests drive both clients with the same
-   script. Each connection runs on a thread and loop of its own, so that
-   answers do not wait behind the adapter's loop. In `own` the SDK is not
-   imported at all: this is where the start-up and memory gain arrives.
-4. **Removal.** `lark-oapi` moves from the runtime dependencies to the test
-   dependencies, where it stays as the reference for the differential tests.
+   SDK's behind a temporary switch (`sdk`, `listen`, `parallel`, `own`), with a
+   local fake Feishu server and differential tests driving both clients with
+   the same script. The connection runs on a thread and loop of its own, so
+   that answers do not wait behind the adapter's loop.
+4. **Removal.** After the shadow stages, our client is the only one: the
+   switch, the frame tap, the history check and the SDK's connection are gone,
+   and `lark-oapi` leaves the dependencies altogether. What it sent, read and
+   delivered in the differential tests was recorded first
+   (`tests/fixtures/feishu_lark_oapi_1_7_5.json`) and the tests now hold our
+   client to that recording.
 
 ## The long-connection protocol
 
@@ -90,23 +90,25 @@ nothing by default.
 
 ## Equivalence
 
-- **Differential tests in CI.** For the calls, a loopback stub records what the
-  SDK and `FeishuApi` each send for the same call and what each makes of the
-  same reply (`tests/test_feishu_api.py`). For the long connection, both
-  clients connect to the same fake server and must dispatch the same events and
-  send the same acknowledgement bytes.
-- **Shadow on a live instance,** in three stages behind the switch: listen (our
-  codec runs on the SDK connection's frames and handles nothing: it must decode
-  each received frame, join each event and build each answer the same, byte
-  for byte), parallel (both connections; whichever receives an event handles
-  it, through one entry and one `event_id` table), own (the SDK connection off,
-  still installed). Outside `sdk` the adapter logs which connection each event
-  came by (id and type only) and, every ten minutes, each connection's counts.
-- **History check,** outside `sdk`: every ten minutes the history of each
-  direct chat is read back from Feishu and every message a person sent is
-  matched against the message events received. One without an event is logged
-  by id. There is no probe: an app set up by our guide subscribes to no event
-  a bot can cause by itself.
+- **Differential tests, then a recording.** For the calls, a loopback stub
+  recorded what the SDK and `FeishuApi` each sent for the same call and what
+  each made of the same reply. For the long connection, both clients connected
+  to the same fake server and had to dispatch the same events and send the
+  same acknowledgement bytes, and the codec was held against the SDK's
+  generated protobuf class. Before the SDK was dropped, its side of each test
+  was recorded from 1.7.5; the tests compare with that recording now.
+- **Shadow on the owner's instance,** behind the switch, from 11-21 to 11-30:
+  listen (our codec ran on the SDK connection's frames: 0 mismatches over
+  every frame of 5 real messages, 9 card clicks and more than 3,000 pings and
+  pongs), parallel (both connections; 0 failures on ours over three days, one
+  real card click handled by it), own (ours alone: the record is in the step-3
+  pull request). A history check matched each direct chat's history against
+  the events received while the switch was not `sdk`; it found nothing
+  missing, though the owner's messages of those days were in a group, which
+  it does not read.
+- **The switch on a running instance** was walked on the local regression
+  environment (sdk, listen, parallel, own, back): one connection after each
+  step, two in parallel, and the stopped one never came back.
 
 ## Known by design
 
@@ -131,7 +133,9 @@ nothing by default.
 - Requests carry aiohttp's `User-Agent`, not the SDK's.
 - Calls that miss the token cache together share one token request; the SDK
   got the same effect by blocking the loop while it fetched.
-- The configured `proxy_url` is still not applied to Feishu traffic.
+- The configured `proxy_url` is still not applied to Feishu traffic; with the
+  SDK gone nothing stands in the way of applying it, but that is a change of
+  behaviour for anyone who set it, and is not part of this work.
 - Our connection differs from the SDK's client where the SDK was at fault:
   the endpoint request gives up when the peer says nothing for 30 seconds
   (the SDK's has no timeout), a stop is a cancellation of the one task that
@@ -151,37 +155,13 @@ nothing by default.
   spellings no filter can list.
 - On bytes that are not well-formed protobuf our codec is stricter than the
   SDK's parser; such a frame is logged as unreadable and not answered.
-- `long_connection` is not validated when the config is loaded: an unknown
-  value means `sdk`, with a warning, so that a slip in a temporary field
-  cannot take Feishu down.
-- The setup wizard's temporary connection refuses every event (answer 500), as
-  the SDK's empty dispatcher did, so that Feishu sends it again and a running
-  adapter receives it.
-- Loading the SDK's socket client without its API tree was tried in three
-  designs (placeholders in `sys.modules`, a deferred package `__init__`, a
-  private renamed copy) and dropped: it is code for a few weeks on the path
-  that carries every Feishu message, and each design needed more machinery
-  than the weeks justify. The gain arrives when our own connection replaces
-  the SDK's.
-- The SDK's connections run only through `SdkLongConnection`, one at a time,
-  each on a thread and loop of its own. The SDK's client was not written to be
-  stopped: one module-level loop for all clients, tasks that never end, a
-  `start` that runs one step after another. What a stop guarantees:
-  - once `stop()` has returned true, nothing of the connection is left (no
-    socket, no task, its loop closed) and it cannot come back;
-  - from the moment `stop()` is called, the client is given no endpoint, so
-    it begins no new connection, and an event whose hand-over begins after
-    that moment is refused, so that Feishu sends it again;
-  - a handshake that already had its endpoint may complete; the socket is
-    closed within moments. An event already handed over is handled to its
-    end, but its answer may not reach Feishu, which then sends it again
-    (at least once, as Feishu's delivery is throughout);
-  - a peer that does not complete the close is cut off after 3 seconds;
-  - `stop()` returns false while the thread is inside a blocking call of the
-    SDK that cannot be interrupted: its endpoint request has no timeout, as
-    before. The thread ends, under the rules above, when that call returns.
-- The event shapes are those of lark-oapi 1.7.5, the release the lock file
-  pins; `pyproject.toml` now asks for no older one.
+- `lark.long_connection`, written by 3.2.8 and 3.2.9 for the shadow stages, is
+  ignored when a config is loaded and dropped at the next save.
+- The setup wizard's temporary connection (our client) refuses every event
+  (answer 500), as the SDK's empty dispatcher did, so that Feishu sends it
+  again and a running adapter receives it.
+- The event shapes are those of lark-oapi 1.7.5, the last release the adapter
+  used.
 - A malformed envelope (a schema or uuid that is not text, a 2.0 event without
   a header, a body of the wrong shape) is refused as the SDK refused it. Only
   a well-formed event of a type we do not handle is acknowledged and ignored.
@@ -190,6 +170,6 @@ nothing by default.
 
 - [x] 1. Message calls and the 7-hour event memory (#4047)
 - [x] 2. Event parsing; the SDK's connection made stoppable (#4057)
-- [ ] 3. Own long connection, fake server, differential tests, switch, probe
-- [ ] 4. Shadow stages on a live instance
-- [ ] 5. `lark-oapi` out of the runtime dependencies
+- [x] 3. Own long connection, fake server, differential tests, switch (#4067)
+- [x] 4. Shadow stages on the owner's instance (listen, parallel, own)
+- [x] 5. `lark-oapi` out of the dependencies; the switch and its diagnostics removed

@@ -14,7 +14,7 @@ import { SetupCompleteView } from './SetupCompleteView';
 import { BindDialog, ComputerBindingCard, LocalTooOldLine } from './BindComputerView';
 import { useDesktopClaim, type LocalUpgrade } from './useDesktopClaim';
 import { AddInstanceView } from './AddInstanceView';
-import { DESKTOP_CLAIM_VIEW, DESKTOP_PRESENT_EVENT, desktopLocale, hasDesktopClient, presentDesktopClient, isDesktopClientView, type DesktopClientAction, type DesktopClientDirectResult, type DesktopClientReply, type DesktopClientState, type DesktopClientView, type SignOutIntent } from './bridge';
+import { DESKTOP_CLAIM_VIEW, DESKTOP_PRESENT_EVENT, accountPresentationReady, desktopLocale, hasDesktopClient, presentDesktopClient, isDesktopClientView, type DesktopClientAction, type DesktopClientDirectResult, type DesktopClientReply, type DesktopClientState, type DesktopClientView, type SignOutIntent } from './bridge';
 import { useAccountClient } from './useAccountClient';
 import { UpdatePanel, UpdateSubjectsPanel } from '../components/update/UpdatePanel';
 import { instanceSection } from './instanceUpdateModel';
@@ -219,6 +219,11 @@ export function AccountApp() {
   // Synchronous eligibility spans the request and direct result before React
   // commits material. Native still owns authoritative invalidation/cleanup.
   const recoveryProtection = useRef<{ generation: number } | null>(null);
+  // Native owns the target and authorization. This document retains only the
+  // latest protected-departure token until its existing protection is released.
+  const showDeparture = useRef<{ view: DesktopClientView; token: string; generation: number | undefined } | null>(null);
+  const showDepartureSent = useRef(false);
+  const presentationReadyReported = useRef(false);
   const direct = material && material.generation === state?.generation ? material.result : null;
   // Recovery codes a binding's authenticator setup returned are shown once, like the ordinary ones:
   // nothing leaves the document until the person says they saved them.
@@ -235,8 +240,18 @@ export function AccountApp() {
   }
   useLayoutEffect(() => {
     if (recoveryProtection.current && recoveryProtection.current.generation !== state?.generation) recoveryProtection.current = null;
+    if (showDeparture.current && showDeparture.current.generation !== state?.generation) showDeparture.current = null;
   }, [state?.generation]);
   useEffect(() => () => { epoch.current += 1; recoveryProtection.current = null; }, []);
+  const resumeShowDeparture = useCallback(() => {
+    const departure = showDeparture.current;
+    if (!departure || requestBusy.current || recoveryProtection.current || claimCodesShown.current) return false;
+    showDeparture.current = null;
+    showDepartureSent.current = true;
+    setCompletedSignIn(null);
+    presentDesktopClient(departure.view, departure.token, desktopLocale(i18n.resolvedLanguage ?? i18n.language));
+    return true;
+  }, [i18n]);
   useEffect(() => {
     if (popover) return;
     const present = (event: Event) => {
@@ -246,13 +261,34 @@ export function AccountApp() {
       const detail: unknown = (event as CustomEvent).detail;
       const view: unknown = (detail as { view?: unknown } | null)?.view;
       const token: unknown = (detail as { presentationToken?: unknown } | null)?.presentationToken;
+      const resumeShow = (detail as { resumeShow?: unknown } | null)?.resumeShow === true;
+      showDeparture.current = null;
+      showDepartureSent.current = false;
       if (!isDesktopClientView(view) || typeof token !== 'string' || !token.length
-        || new TextEncoder().encode(token).length > 128 || recoveryProtection.current || claimCodesShown.current) return;
+        || new TextEncoder().encode(token).length > 128) return;
+      if (resumeShow) {
+        showDeparture.current = { view, token, generation: state?.generation };
+        resumeShowDeparture();
+        return;
+      }
+      if (recoveryProtection.current || claimCodesShown.current) {
+        // A terminal refusal of this ordinary request, not approval of a new
+        // request. Native correlates this result to its original guarded event.
+        (detail as { protectedRefusal?: string }).protectedRefusal = token;
+        return;
+      }
       presentDesktopClient(view, token, desktopLocale(i18n.resolvedLanguage ?? i18n.language));
     };
     window.addEventListener(DESKTOP_PRESENT_EVENT, present);
+    if (!presentationReadyReported.current) {
+      presentationReadyReported.current = true;
+      accountPresentationReady();
+    }
     return () => window.removeEventListener(DESKTOP_PRESENT_EVENT, present);
-  }, [i18n, popover]);
+  }, [i18n, popover, resumeShowDeparture, state?.generation]);
+  useEffect(() => {
+    if (!busy && !awaitingRecoveryAcknowledgement) resumeShowDeparture();
+  }, [busy, awaitingRecoveryAcknowledgement, resumeShowDeparture]);
   const act = useCallback(async (action: DesktopClientAction): Promise<boolean> => {
     if (requestBusy.current) return false;
     setInstanceAction(action.type.startsWith('instance_update_') ? Date.now() : null);
@@ -309,6 +345,9 @@ export function AccountApp() {
   const leave = useCallback(async (type: 'cancel' | 'return_home' | 'return_local' | 'sign_out', recoveryAcknowledged = false) => {
     // Only the saved-codes action acknowledges; native invalidation remains independent.
     if ((recoveryProtection.current || claimCodesShown.current) && !recoveryAcknowledged) return null;
+    if (type === 'return_home' && (resumeShowDeparture() || showDepartureSent.current)) return null;
+    showDeparture.current = null;
+    showDepartureSent.current = false;
     epoch.current += 1;
     recoveryProtection.current = null;
     setCompletedSignIn(null);
@@ -319,7 +358,7 @@ export function AccountApp() {
     setSelection(null);
     // Escape remains usable during a blocked or slow request. Native fences late completion.
     return await send({ type });
-  }, [send]);
+  }, [send, resumeShowDeparture]);
   // A broadcast can precede a failed persistence result or one-time recovery codes.
   // Only a successful direct sign-in reply authorizes returning home.
   const sendSignIn = useCallback<typeof send>(async (action) => {
@@ -518,6 +557,10 @@ export function AccountApp() {
     content = <RecoveryCodesView codes={direct.recoveryCodes} busy={busy} onSaved={() => {
       recoveryProtection.current = null;
       setMaterial(null);
+      if (resumeShowDeparture()) {
+        setView('account');
+        return;
+      }
       // The claim view goes on to the name; elsewhere a finished sign-in returns to the Workbench.
       if (claimDocument) setView('claim');
       else if (state.account.status === 'signed_in' && !errorMessage) {

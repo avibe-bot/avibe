@@ -24,7 +24,18 @@ export type HealthData = 'steps' | 'activity' | 'workouts' | 'sleep' | 'heart_ra
  *  the page never infers it from the group or the kind). */
 export type DeviceFunction =
   | { kind: 'notifications' | 'schedule'; on: boolean; canChange: boolean }
-  | { kind: 'health'; on: boolean; canChange: boolean; data: HealthData[]; syncedAt?: string }
+  | {
+    kind: 'health';
+    on: boolean;
+    canChange: boolean;
+    data: HealthData[];
+    syncedAt?: string;
+    /** Set only when `GET /api/devices` marks this phone's active Health enrollment with
+     *  `legacy_health_awaiting_adoption: true` (released App Health pairing awaiting adoption after
+     *  device-channel cutover). Display-only; never inferred from app version, sync time, or
+     *  unlinked Health rows. */
+    awaitingAdoption?: boolean;
+  }
   /** The computer that runs Avibe only, and never changed from this page. */
   | { kind: 'computerUse'; status: 'ready' | 'needs_permission' | 'off' | 'unavailable' };
 export type FunctionKind = DeviceFunction['kind'];
@@ -136,6 +147,10 @@ export type DevicesConfirm = 'health-off' | 'health-clear' | 'turn-off' | 'remov
  *  signing in (`unauthenticated_proxy_access` of `/api/devices`, the Owner only). `range`: the
  *  trusted proxy is declared as more than one address. */
 export type ProxyAccess = { origins: string[]; peerScope: 'single_address' | 'range' };
+
+/** Optional notice (`device_channel_wait` of `GET /api/devices`): present only while device
+ *  features have waited more than a minute on another program before finishing an update. */
+export type DeviceChannelWait = { pid: number; label: string; since: string };
 
 /** The instance's direct state (`GET /api/devices/connection`). */
 export type DirectState = 'ready' | 'off' | 'awaiting-permission' | 'denied' | 'awaiting-certificate' | 'not-running' | 'unknown';

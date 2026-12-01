@@ -1,0 +1,149 @@
+"""Child process of test_device_health_release_compat; run from a disposable home only."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import os
+import sys
+from types import SimpleNamespace
+
+
+def main(tree: Path, home: Path, phase: str):
+    assert home == Path.cwd() == Path.home() and Path(os.environ['AVIBE_HOME']) == home / 'instance'
+    sys.path.insert(0, str(tree))
+
+    # Never send to a service (even loopback or AF_UNIX), Cloud, or the desktop.
+    def isolate(event, args):
+        if event in {'socket.connect', 'socket.getaddrinfo', 'subprocess.Popen', 'os.system'}:
+            raise PermissionError('external effects disabled in Health compatibility probe')
+
+    sys.addaudithook(isolate)
+    from storage import mobile_store
+    from tests.test_instance_device_registry import ORIGIN, client, login
+    from tests.test_mobile_health import heart_manifest, upload_payload
+    from tests.test_remote_access_vibe_cloud import _config
+    from tests.ui_server_test_helpers import csrf_headers
+    from vibe import permissions, ui_server
+
+    assert Path(mobile_store.__file__).resolve().is_relative_to(tree)
+    assert mobile_store.mobile_store_path().resolve().is_relative_to(home)
+    # Only the external permissions response and the scheduling bus are doubles.
+    owner = {'id': 'inst_123', 'name': 'Fixture', 'owner_subject': 'owner', 'owner': 'owner@test.invalid'}
+    projection = {'instance': {'id': owner['id'], 'name': owner['name'], 'access_mode': 'allowlist'},
+                  'access': {'owner': {'email': owner['owner'], 'user_id': owner['owner_subject']}, 'entries': []}}
+    permissions.get_current_permissions = lambda *_args, **_kw: SimpleNamespace(source='live', projection=projection)
+    mobile_store.publish_mobile_schedule_changed = lambda: None
+    mobile = '/api/mobile/device/v1/'
+    native = ui_server.app.test_client()
+    identity_path = home / 'phone.json'
+    if phase == 'pair':
+        assert not mobile_store.mobile_store_path().exists()
+        config = _config()
+        config.remote_access.vibe_cloud.instance_secret = 'synthetic-test-only'
+        config.remote_access.vibe_cloud.instance_kind = 'personal'
+        config.save()
+        signed = client(login(config, 'owner', 'owner', installation='test-iphone'))
+        store = mobile_store.MobileStore()
+        req, _ = store.create_request('health.connect', owner)
+        code = signed.post('/api/mobile/pairings', base_url=ORIGIN, json={'request_id': req['id']},
+                           headers=csrf_headers(signed, ORIGIN))
+        assert code.status_code == 200, code.status_code
+        pair = native.post(mobile + 'pair', json={'pairing_code': code.get_json()['pairing_code'],
+                           'device_name': 'Test iPhone', 'platform': 'ios', 'app_version': '1',
+                           'metrics': ['steps'], 'installation_id': 'test-iphone'})
+        assert pair.status_code == 200, pair.status_code
+        phone = pair.get_json()
+        headers = {'Authorization': 'Bearer ' + phone['credential']}
+        manifest = native.put(mobile + 'manifest', json=heart_manifest(['steps']), headers=headers)
+        assert manifest.status_code == 200
+        payload = upload_payload(seq=20, day='2026-11-17', names=('steps',))
+        history = 'health_history' in manifest.get_json()
+        if history:
+            payload['stream'] = 'recent'
+        accepted = native.put(mobile + 'health/days', json=payload, headers=headers)
+        assert accepted.status_code == 200 and accepted.get_json()['accepted_seq'] == 20
+        phone.update(request=req['id'], history=history, now=datetime.now(timezone.utc).isoformat())
+        identity_path.write_text(json.dumps(phone))
+        return
+
+    assert phase in {'resume','legacy-read','channel-read'} and mobile_store.mobile_store_path().is_file()
+    from core import device_channel_release
+    from core.handlers.mobile_health import current_identity
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from sqlalchemy import select
+    from storage.models import device_health_links
+
+    assert device_channel_release.SHIPS_V1 is False
+    phone = json.loads(identity_path.read_text())
+    mobile_store._now = lambda: phone['now']  # identical receipt clock on both copies
+    headers = {'Authorization': 'Bearer ' + phone['credential']}
+    ensure_sqlite_state()
+    with get_cached_sqlite_engine().connect() as db:
+        association = db.execute(select(device_health_links).where(
+            device_health_links.c.mobile_id == phone['device_id'])).mappings().one()
+        assert association['subject'] == 'owner' and association['linked_at'] and not association['cleanup_pending']
+    if phase in {'legacy-read','channel-read'}:
+        store = mobile_store.MobileStore(existing_only=True)
+        def audits():
+            with store.transaction(read_only=True) as db:
+                return [tuple(r) for r in db.execute("SELECT at,caller,session_id,metrics,from_day,to_day,device_id,grouping "
+                    "FROM accesses WHERE operation='health.read' ORDER BY id")]
+        before = audits()
+        if phase == 'legacy-read':
+            from vibe import cli, cli_mobile
+            result = cli_mobile.execute(cli.build_parser().parse_args(['mobile','health','read','--metric','steps',
+                    '--from','2026-11-17','--to','2026-11-18','--max-age','1h']))
+            assert result.pop('kind') == 'mobile_health'
+        else:
+            from core.handlers import devices, mobile_health
+            from storage import device_health_source as sources
+            device_channel_release.SHIPS_V1 = True
+            # Model the explicit cutover's exact legacy index. Neither this
+            # index nor a native credential is created by the read itself.
+            with devices._live_transaction() as (reg, who, now, _):
+                mobile_health.reconcile_live_owner(store,owner,store.active_device(),True,reg,who.binding)
+                with store.transaction() as private:
+                    sources.index_legacy(reg,private,who,now)
+            result = devices.health_read(devices.invocation(),['steps'],start='2026-11-17',end='2026-11-18',max_age=3600)
+        assert audits()[:-1] == before and len(audits()) == len(before)+1
+        assert result['metrics']['steps']['items'][0]['value']['count'] == 987654321
+        (home / 'observed.json').write_text(json.dumps([result,audits()[-1]]))
+        return
+    issued = native.post(mobile + 'binding-ticket', json={}, headers=headers)
+    assert issued.status_code == 200 and issued.get_json()['health_binding_ticket']
+    manifest = native.put(mobile + 'manifest', headers=headers, json=heart_manifest(['steps']))
+    assert manifest.status_code == 200
+    data = manifest.get_json()
+    assert 'grant_id' not in data and data['confirmed_metrics'] == ['steps']
+    assert data['health_history']['from'] == ('2026-11-17' if phone['history'] else None)
+    claim = native.post(mobile + 'requests/claim', headers=headers, json={'wait_seconds': 0, 'max': 1})
+    assert claim.status_code == 200
+    request, = claim.get_json()['requests']
+    assert request['id'] == phone['request']
+    payload = upload_payload(seq=21, day='2026-11-18', names=('steps',))
+    payload['items'][0]['value'] = {'count': 42}
+    ack = native.put(mobile + 'health/days', headers=headers, json=payload)
+    assert ack.status_code == 200 and ack.get_json()['accepted_seq'] == 21
+    receipt = native.post(mobile + f"requests/{request['id']}/result", headers=headers,
+                          json={'claim_token': request['claim_token'], 'outcome': 'succeeded',
+                                'result': {'metrics': {'steps': 'ok'}}})
+    assert receipt.status_code == 200 and receipt.get_json()['state'] == 'succeeded'
+    store = mobile_store.MobileStore(existing_only=True)
+    assert current_identity(store)['owner_subject'] == 'owner'
+    read = store.read(['steps'], '2026-11-17', '2026-11-18', caller='compatibility-test')
+    assert [day['value']['count'] for day in read['metrics']['steps']['items']] == [987654321, 42]
+    withdrawn = native.delete(mobile + 'health', headers=headers)
+    assert withdrawn.status_code == 200 and not store.status()['connected']
+    retry = native.put(mobile + 'health/days', headers=headers, json=payload)
+    assert retry.status_code == 403 and retry.get_json()['code'] == 'device_revoked'
+    with store.transaction(read_only=True) as private:
+        assert not private.execute("SELECT 1 FROM sqlite_master WHERE name GLOB 'channel_*'").fetchone()
+        assert private.execute('SELECT count(*) FROM health_days').fetchone()[0] == 2
+    (home / 'observed.json').write_text(json.dumps([data, ack.get_json(), receipt.get_json(), read,
+                                                   withdrawn.get_json(), retry.get_json()]))
+
+
+if __name__ == '__main__':
+    main(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), sys.argv[3])

@@ -276,6 +276,11 @@ MACHINE_ERROR_FAMILY_FIXTURES = {
     "auth": (
         "authentication_error",
         "invalid_api_key",
+        "api_key_revoked",
+        "token_revoked",
+        "access_token_revoked",
+        "refresh_token_revoked",
+        "credential_revoked",
         "account_banned",
         "account_disabled",
         "account_suspended",
@@ -300,6 +305,7 @@ MACHINE_ERROR_FAMILY_FIXTURES = {
     "transient": (
         "rate_limit_error",
         "rate_limit_exceeded",
+        "quota_exhausted",
         "quota_exceeded",
         "insufficient_quota",
         "usage_limit_reached",
@@ -560,6 +566,8 @@ def test_settlement_generations_are_reserved_only_at_attempt_start() -> None:
         }
         assert owners == expected
         if path == SERVICE:
+            # Manual Tests order only other Tests at admission; a failed Test must
+            # never reserve a Source-wide verdict over a real in-flight call.
             admission = _functions(tree)["_invoke_admitted"]
             source = ast.get_source_segment(path.read_text(encoding="utf-8"), admission)
             assert source is not None

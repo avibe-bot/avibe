@@ -1,0 +1,30 @@
+{
+  "request": {
+    "body": {
+      "generation": 1,
+      "id": "dreq_3ae2cca32ccde5f768daaa76131aee77",
+      "item_id": "dreq_3ae2cca32ccde5f768daaa76131aee77",
+      "lease_token": "RR1Ua-9WCY6CXoVilliUUp5nYOXUeaxtMwKukJcdDgE",
+      "operation": "alarm.create",
+      "receipt": {
+        "authorization": "authorized",
+        "contract": 1,
+        "error": null,
+        "fireAt": "2026-11-30T15:00:00.000Z",
+        "kind": "alarm",
+        "operationId": "dreq_3ae2cca32ccde5f768daaa76131aee77",
+        "requestId": "dreq_3ae2cca32ccde5f768daaa76131aee77",
+        "state": "scheduled",
+        "systemIdentifier": "stale-os-id",
+        "timeZone": "America/Los_Angeles"
+      }
+    },
+    "method": "POST",
+    "path": "/api/device/v1/requests/result"
+  },
+  "response": {
+    "code": "request_terminal",
+    "ok": false
+  },
+  "status": 410
+}

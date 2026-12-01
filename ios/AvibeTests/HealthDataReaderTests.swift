@@ -49,6 +49,44 @@ final class HealthDataReaderTests: XCTestCase {
         }
     }
 
+    /// The connect page and its privacy details claim nothing that is untrue on any instance
+    /// version a phone can connect to (Product, 11-30): Health connects to organization
+    /// instances too, and instances on 3.2.9 keep 30 days and delete the data when Health is
+    /// turned off on the Devices page. So no "personal" instance, no "kept until you clear
+    /// it", no "stays after you turn it off"; and the details still say it can be cleared.
+    func testTheConnectPageAndItsDetailsClaimNoRetentionOrInstanceKindThatIsNotAlwaysTrue() throws {
+        let keys = ["health.summary", "health.explanation", "health.explanation.history", "health.stop",
+                    "health.ai_disclosure", "health.single_instance"] + HealthConsentView.disclosures
+        let untrue = [
+            "en": ["personal", "until you choose", "keep it there", "already synced stays", "only you", "your own"],
+            "zh-Hans": ["个人实例", "直到你选择", "一直保留", "已同步的数据会保留", "只有你", "你自己的"],
+        ]
+        let clearable = ["en": "clear it at any time", "zh-Hans": "可随时清空"]
+        for language in ["en", "zh-Hans"] {
+            let path = try XCTUnwrap(Bundle.main.path(forResource: language, ofType: "lproj"), language)
+            let bundle = try XCTUnwrap(Bundle(path: path))
+            for key in keys {
+                let text = bundle.localizedString(forKey: key, value: nil, table: nil)
+                XCTAssertNotEqual(text, key, "\(language) \(key)")
+                for claim in untrue[language]! {
+                    XCTAssertFalse(text.localizedCaseInsensitiveContains(claim), "\(language) \(key): \(text)")
+                }
+            }
+            for key in ["health.explanation", "health.explanation.history"] {
+                let text = bundle.localizedString(forKey: key, value: nil, table: nil)
+                XCTAssertTrue(text.contains(clearable[language]!), "\(language) \(key): \(text)")
+            }
+            // The Health permission prompt iOS shows right after this page.
+            let prompt = bundle.localizedString(forKey: "NSHealthShareUsageDescription", value: nil, table: "InfoPlist")
+            XCTAssertNotEqual(prompt, "NSHealthShareUsageDescription", language)
+            for claim in untrue[language]! {
+                XCTAssertFalse(prompt.localizedCaseInsensitiveContains(claim), "\(language) prompt: \(prompt)")
+            }
+            let summary = bundle.localizedString(forKey: "health.summary", value: nil, table: nil)
+            XCTAssertTrue(String(format: summary, "Personal Workbench").contains("Personal Workbench"), "\(language) \(summary)")
+        }
+    }
+
     @MainActor
     func testHeartStatisticsQueryCombinesSourcesAndUsesTheLocalDSTCalendar() throws {
         let aggregation = try window(days: 2, now: "2026-11-02T12:00:00-08:00", timezone: "America/Los_Angeles")

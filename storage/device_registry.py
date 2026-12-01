@@ -540,15 +540,16 @@ def list_devices(binding, subject, *, owner, caller, now, paths=None, conn=None)
     # address, sign-in time, push subscription or current login role.
     if device_channel_release.SHIPS_V1 and owner and binding and not binding_retired(conn, binding):
         from storage import device_channel_registry as channel
-        active = select(channel.links.c.device_id, channel.links.c.subject, channel.links.c.display_name).where(
-            channel.links.c.binding == binding, channel.links.c.revoked_at.is_(None),
-            channel.links.c.credential_hash.is_not(None), channel.links.c.last_seen > now - channel.IDLE)
+        c = channel.links.c
+        predicate = (c.binding == binding) & c.credential_hash.is_not(None)
         if caller:
-            active = active.where(channel.links.c.subject == subject)
-        for linked in conn.execute(active):
-            grouped.setdefault(linked.device_id, dict(
-                id=linked.device_id, kind='iphone_app', display_name=linked.display_name or 'iPhone',
-                account={'subject': linked.subject, 'email': '', 'login_role': None},
+            predicate &= c.subject == subject
+        for linked in channel.read_links(conn, predicate, now):
+            if linked['link_state'] != 'usable':
+                continue
+            grouped.setdefault(linked['device_id'], dict(
+                id=linked['device_id'], kind='iphone_app', display_name=linked['display_name'] or 'iPhone',
+                account={'subject': linked['subject'], 'email': '', 'login_role': None},
                 app_version=None, system_version=None, signed_in_at=None, last_active_at=None,
                 current_path=None, current=False, push_only=False, capabilities={'push_enabled': False},
             ))
@@ -560,6 +561,9 @@ def _end_functions(conn,binding,subject,device,now,sids,keep,actor,actor_subject
     pending = device_health_registry.queue_disconnect(conn, binding, subject, device, sids=sids,
                                                       remove_pairing=visible and not keep, codes_only=codes_only)
     if not keep:
+        if device_channel_release.SHIPS_V1:
+            from storage.device_legacy_attach import detach
+            detach(conn, binding, subject, device, now)
         conn.execute(settings.delete().where(settings.c.binding==binding,settings.c.subject==subject,settings.c.device_id==device))
     device_activity.record(conn,kind='signedOut',binding=binding,subject=subject,device=device,now=now,
                            actor=actor,actor_subject=actor_subject)
@@ -600,8 +604,15 @@ def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_
         sessions.c.binding == binding,
         sessions.c.expires_at > now,
     )
-    with get_cached_sqlite_engine().begin() as conn:
-        conn.exec_driver_sql("BEGIN IMMEDIATE")
+    channel_writer = device_channel_release.SHIPS_V1
+    if channel_writer:
+        from storage.device_channel_registry import settings_writer
+        transaction = settings_writer()
+    else:
+        transaction = get_cached_sqlite_engine().begin()
+    with transaction as conn:
+        if not channel_writer:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
         if prepare is not None:
             prepare(conn)
         keeper = None
@@ -649,6 +660,13 @@ def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_
                         keeper_device=keeper.device_id if keeper else None, target=device_id,
                         selection=stmt.whereclause, push_devices=stopped, now=now, receipt_scope=receipt_scope)
         keys = {(r.device_id, r.subject) for r in rows}
+        if channel_writer:
+            from storage.device_legacy_attach import detach
+            # The push attestation outlives the cookie. Reuse the sign-out's
+            # actual selection; an unattributed subscription has no account.
+            for target, account in stopped.keys() - keys:
+                if account is not None and not (device_id is None and keeper and target == keeper.device_id):
+                    detach(conn, binding, account, target, now)
         from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
         # Match list_devices' live-session predicate, excluding push-only and revoked rows.
         visible_rows = stmt.with_only_columns(sessions.c.device_id, sessions.c.subject, sessions.c.email).where(
@@ -707,7 +725,9 @@ def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_
             conn.execute(ext.delete().where(ext.c.session_id.in_(selected_ids)))
             conn.execute(sessions.delete().where(stmt.whereclause))
         prune(conn, now)
+    from vibe.account_signout_worker import notify_committed
+    notify_committed()
     if retired_channel_devices is not None:
-        retired_channel_devices.update(row.device_id for row in retired)
+        retired_channel_devices.update(row['device_id'] for row in retired)
     deferred = device_health_registry.finish_pending(get_cached_sqlite_engine(), pending)
     return ids, visible_count, results, deferred

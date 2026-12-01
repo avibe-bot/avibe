@@ -84,7 +84,9 @@ async def dispatch_model_hub_rpc(
     if operation == "create_source":
         return await service.create_source(payload.get("source"))
     if operation == "probe_source":
-        return await service.probe_source(payload.get("source_id"), payload.get("probe"))
+        return await service.probe_source(
+            payload.get("source_id"), payload.get("probe"), language="zh" if payload.get("language") == "zh" else "en",
+        )
     if operation == "patch_source":
         return await service.patch_source(payload.get("source_id"), payload.get("patch"))
     if operation == "replace_credential":

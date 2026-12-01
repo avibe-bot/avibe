@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 import json
 
+import pytest
+
 from modules.agents.native_sessions.base import (
     build_resume_preview,
     build_tail_preview,
@@ -690,3 +692,194 @@ def test_native_session_titles_preserve_button_like_user_prompt_content() -> Non
     text = "Compare these values:\n[A] | [B]"
 
     assert normalize_title_text(text) == "Compare these values: [A] | [B]"
+
+
+def test_resume_picker_skips_disabled_antigravity_provider_before_limit(tmp_path: Path) -> None:
+    """Native resume picker filters eligible providers before listing and imposing the 25-row limit."""
+    from core.handlers.command_handlers import CommandHandlers
+    from modules.im import MessageContext
+
+    class _StubProvider:
+        def __init__(self, agent_name: str, items: list[NativeResumeSession]) -> None:
+            self.agent_name = agent_name
+            self.items = items
+            self.list_calls = 0
+
+        def list_metadata(self, working_path: str) -> list[NativeResumeSession]:
+            del working_path
+            self.list_calls += 1
+            return list(self.items)
+
+        def hydrate_preview(self, item: NativeResumeSession) -> NativeResumeSession:
+            return item
+
+    def _row(agent: str, prefix: str, sid: str, sort_ts: int) -> NativeResumeSession:
+        return NativeResumeSession(
+            agent=agent,
+            agent_prefix=prefix,
+            native_session_id=sid,
+            working_path=str(tmp_path),
+            created_at=None,
+            updated_at=None,
+            sort_ts=sort_ts,
+        )
+
+    codex_provider = _StubProvider("codex", [_row("codex", "cx", f"cx{i:02}", 100 + i) for i in range(25)])
+    agy_provider = _StubProvider("antigravity", [_row("antigravity", "ag", "old-agy", 50)])
+    service = AgentNativeSessionService(providers=[codex_provider, agy_provider])
+
+    ctrl = SimpleNamespace(
+        config=SimpleNamespace(platform="discord"),
+        im_client=SimpleNamespace(),
+        settings_manager=SimpleNamespace(),
+        session_manager=SimpleNamespace(),
+        agent_service=SimpleNamespace(agents={"codex": object()}),
+        get_cwd=lambda _ctx: str(tmp_path),
+        get_native_session_service=lambda: service,
+    )
+    ctx = MessageContext(user_id="U", channel_id="C", platform="discord", message_id="42")
+    _, sessions = CommandHandlers(ctrl)._list_recent_native_sessions(ctx, limit=25)
+    assert [s.native_session_id for s in sessions] == [f"cx{i:02}" for i in range(24, -1, -1)]
+    assert codex_provider.list_calls == 1
+    assert agy_provider.list_calls == 0
+
+    # Explicitly empty agent registry lists zero providers and returns [].
+    ctrl.agent_service = SimpleNamespace(agents={})
+    _, empty_sessions = CommandHandlers(ctrl)._list_recent_native_sessions(ctx, limit=25)
+    assert empty_sessions == []
+    assert codex_provider.list_calls == 1
+    assert agy_provider.list_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_scope_default_native_agent_resume_binding_and_model_effort_parity(tmp_path: Path) -> None:
+    """Resuming with a scope-default native agent binds the namespaced destination and matches prefix model/effort."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from core.handlers.command_handlers import CommandHandlers
+    from core.handlers.message_handler import MessageHandler
+    from core.handlers.session_handler import SessionHandler
+    from core.message_context import build_context_session_key, resolve_context_scope_settings_key
+    from core.vibe_agents import VibeAgentStore
+    from modules.agents.native_sessions.service import AgentNativeSessionService
+    from modules.im import MessageContext
+    from modules.settings_manager import ChannelRouting, SettingsManager
+    from storage.importer import ensure_sqlite_state
+    from tests.helpers.antigravity_harness import make_agent_harness, make_native_provider, make_request
+
+    ensure_sqlite_state()
+    store = VibeAgentStore()
+    try:
+        va = store.ensure_builtin_default_agent(backend="antigravity")
+        va = store.update(va.name, model="model-alpha", reasoning_effort=None)
+        sm = SettingsManager(platform="wechat")
+        sm.store.add_user("U", "Fixture", platform="wechat")
+
+        async with make_agent_harness(tmp_path, record_rpc=True, sessions=sm.sessions) as h:
+            c = h.controller
+            c.config.platform = "wechat"
+            c.primary_platform = "wechat"
+            c.settings_manager = sm
+            c.session_manager = sm.sessions
+            c.receiver_tasks = {}
+            c.claude_sessions = {}
+            c.stored_session_mappings = {}
+            c.get_cwd = lambda _: str(h.workdir)
+            c.resolve_agent_for_context = lambda _: "antigravity"
+            c.resolve_vibe_agent_for_context = lambda _, **kw: va
+            c.get_settings_manager_for_context = lambda _: sm
+            c.get_im_client_for_context = lambda _: c.im_client
+            c._get_settings_key = resolve_context_scope_settings_key
+            c._get_session_key = build_context_session_key
+            c.processing_indicator = SimpleNamespace(
+                start=AsyncMock(return_value=None),
+                apply_to_request=lambda *a, **kw: None,
+                finish=AsyncMock(),
+            )
+
+            async def _dispatch(backend, req):
+                assert backend == "antigravity"
+                await h.agent.handle_message(req)
+
+            c.agent_service = SimpleNamespace(agents={"antigravity": h.agent}, handle_message=_dispatch)
+            sent: list[str] = []
+
+            async def _send(_ctx, text, **kw):
+                sent.append(text)
+                return str(len(sent))
+
+            c.im_client.send_message = _send
+            c.im_client.should_use_thread_for_dm_session = lambda: False
+            c.session_handler = SessionHandler(c)
+            handler = MessageHandler(c)
+            handler.set_session_handler(c.session_handler)
+            handler._attach_backend_handoff = AsyncMock()
+            handler._claim_native_human_event = lambda *_a, **kw: True
+
+            def _ctx(n: int) -> MessageContext:
+                return MessageContext(
+                    user_id="U",
+                    channel_id="U",
+                    platform="wechat",
+                    message_id=str(n),
+                    platform_specific={"is_dm": True},
+                )
+
+            native_dir = h.workdir / ".agents" / "agents"
+            native_dir.mkdir(parents=True, exist_ok=True)
+            (native_dir / "reviewer.md").write_text(
+                "---\nname: reviewer\nmodel: model-beta\nthought_level: high\n---\nReview project changes.\n",
+                encoding="utf-8",
+            )
+            (native_dir / "other.md").write_text(
+                "---\nname: other\nmodel: model-alpha\n---\nOther agent.\n",
+                encoding="utf-8",
+            )
+
+            src = make_request(
+                message="marker-from-imported-session",
+                workdir=h.workdir,
+                base_session_id="source:reviewer",
+                session_key="wechat::user::OTHER",
+                subagent_name="reviewer",
+                model="model-beta",
+                effort="high",
+            )
+            await h.agent.handle_message(src)
+            assert h.rpcs("session/prompt")[-1]["params"]["sessionId"] == "sess-1"
+            await h.agent.release_native_runtime(src)
+
+            c.native_session_service = AgentNativeSessionService(providers=[make_native_provider(config=h.agy_cfg)])
+            sm.set_channel_routing("U", ChannelRouting(agent_name="antigravity", antigravity_agent="reviewer"))
+            await CommandHandlers(c).handle_resume(_ctx(10), "ag sess-1")
+
+            # Binding targets the namespaced scope-default destination.
+            assert sm.sessions.get_agent_session_id("wechat::user::U", "wechat_U:reviewer", "antigravity") == "sess-1"
+
+            # Next ordinary turn resumes sess-1 and uses reviewer's model/effort parity with explicit prefix.
+            observations: list[tuple[str, str, str]] = []
+            for n, text in ((11, "recall"), (12, "reviewer: check project")):
+                c.emitted.clear()
+                err = await handler.handle_user_message(_ctx(n), text)
+                assert err is None, err
+                sid = h.rpcs("session/prompt")[-1]["params"]["sessionId"]
+                state = json.loads(h.state_file.read_text(encoding="utf-8"))["sessions"][sid]
+                opts = {o["id"]: o["currentValue"] for o in state["configOptions"]}
+                observations.append((sid, opts["model"], opts["thought_level"]))
+
+            assert observations[0] == observations[1]
+            assert observations[0][0] == "sess-1"
+            assert observations[0][2] == "high"
+            assert len(h.rpcs("session/resume")) >= 1
+            source_history = json.loads(h.state_file.read_text(encoding="utf-8"))["sessions"]["sess-1"]["history"]
+            assert "marker-from-imported-session" in str(source_history)
+            assert "recall" in str(source_history)
+
+            # Unrelated explicit subagent does not inherit the parent/reviewer transcript.
+            err = await handler.handle_user_message(_ctx(13), "other: independent task")
+            assert err is None, err
+            other_sid = h.rpcs("session/prompt")[-1]["params"]["sessionId"]
+            assert other_sid != "sess-1"
+    finally:
+        store.close()

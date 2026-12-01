@@ -38,6 +38,7 @@ ReasonClass = Literal[
     "self_healing",
     "non_self_healing",
     "structural",
+    "request_scoped",
     "transition",
 ]
 
@@ -53,6 +54,7 @@ EVENT_REASON_AUTHORITY: dict[str, ReasonClass] = {
     "upstream_tiers": "transition",
     "catalog_tiers": "transition",
     "credential_expired": "non_self_healing",
+    "request_refused": "request_scoped",
     "credential_revoked": "non_self_healing",
     "balance_exhausted": "non_self_healing",
     "account_banned": "non_self_healing",
@@ -271,6 +273,8 @@ def build_resolution_event(
         or from_source != to_source
     ):
         raise ValueError("Invalid channel_switch event")
+    if reason_class == "request_scoped" and kind != "switch":
+        raise ValueError("Request refusals can only explain a switch")
     if kind == "switch" and (
         model_id is None or from_source is None or to_source is None
     ):

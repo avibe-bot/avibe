@@ -1,0 +1,2 @@
++0.5s desktop shell starting
++12.4s desktop direct: a session started

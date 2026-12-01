@@ -5,8 +5,11 @@ It serves what a long-connection client needs: the endpoint request
 adapter makes at start (tenant token, bot info). A test pushes events down the
 socket and reads back what the client sent: acknowledgements and pings.
 
-Frames are encoded and decoded with ``lark-oapi``'s generated protobuf class, so
-the fake does not share a codec with any client of ours that it tests.
+Frames are written and read by the few lines of protobuf below, not by the
+client's codec, so the fake shares no code with the client it tests. They
+write a frame as ``lark-oapi``'s generated class did (fields in number order,
+every field that is set): ``tests/test_feishu_ws.py`` pins the codec to bytes
+recorded from that class, and ``bytes_without_timing`` relies on the same.
 """
 
 from __future__ import annotations
@@ -23,10 +26,103 @@ from unittest.mock import patch
 
 from aiohttp import WSMsgType, web
 
-def _frame_class() -> Any:
-    from lark_oapi.ws.pb.pbbp2_pb2 import Frame
+def _varint(value: int) -> bytes:
+    value &= (1 << 64) - 1  # a negative int32 is written in ten bytes, as protobuf does
+    out = bytearray()
+    while value > 0x7F:
+        out.append(value & 0x7F | 0x80)
+        value >>= 7
+    out.append(value)
+    return bytes(out)
 
-    return Frame
+
+def _field(number: int, value: Any) -> bytes:
+    if isinstance(value, int):
+        return _varint(number << 3) + _varint(value)
+    data = value.encode("utf-8") if isinstance(value, str) else value
+    return _varint(number << 3 | 2) + _varint(len(data)) + data
+
+
+@dataclass
+class _Frame:
+    """``pbbp2.Frame``: SeqID 1, LogID 2, service 3, method 4, headers 5 (key 1, value 2),
+    payload_encoding 6, payload_type 7, payload 8, LogIDNew 9; any other field is kept as it came, last."""
+
+    seq_id: int = 0
+    log_id: int = 0
+    service: int = 0
+    method: int = 0
+    headers: List[List[str]] = field(default_factory=list)
+    payload_encoding: Optional[str] = None
+    payload_type: Optional[str] = None
+    payload: Optional[bytes] = None
+    log_id_new: Optional[str] = None
+    others: List[Any] = field(default_factory=list)
+
+    def write(self) -> bytes:
+        out = _field(1, self.seq_id) + _field(2, self.log_id) + _field(3, self.service) + _field(4, self.method)
+        for key, value in self.headers:
+            out += _field(5, _field(1, key) + _field(2, value))
+        for number, value in ((6, self.payload_encoding), (7, self.payload_type), (8, self.payload), (9, self.log_id_new)):
+            if value is not None:
+                out += _field(number, value)
+        for number, value in self.others:
+            out += _field(number, value)
+        return out
+
+    @classmethod
+    def read(cls, data: bytes) -> "_Frame":
+        frame = cls()
+        for number, value in _fields(data):
+            if number == 1:
+                frame.seq_id = value
+            elif number == 2:
+                frame.log_id = value
+            elif number == 3:
+                frame.service = value - (1 << 64) if value >= 1 << 63 else value
+            elif number == 4:
+                frame.method = value
+            elif number == 5:
+                header = dict(_fields(value))
+                frame.headers.append([header[1].decode("utf-8"), header[2].decode("utf-8")])
+            elif number == 6:
+                frame.payload_encoding = value.decode("utf-8")
+            elif number == 7:
+                frame.payload_type = value.decode("utf-8")
+            elif number == 8:
+                frame.payload = value
+            elif number == 9:
+                frame.log_id_new = value.decode("utf-8")
+            else:
+                frame.others.append((number, value))
+        return frame
+
+
+def _fields(data: bytes) -> Iterator[Any]:
+    """(number, value) for each varint or length-delimited field: all a client's frame has."""
+    at = 0
+
+    def varint() -> int:
+        nonlocal at
+        value = shift = 0
+        while True:
+            byte = data[at]
+            at += 1
+            value |= (byte & 0x7F) << shift
+            shift += 7
+            if byte < 0x80:
+                return value
+
+    while at < len(data):
+        key = varint()
+        if key & 7 == 0:
+            yield key >> 3, varint()
+        elif key & 7 == 2:
+            length = varint()
+            yield key >> 3, data[at : at + length]
+            at += length
+        else:
+            raise ValueError(f"wire type {key & 7} is not one a client sends")
 
 
 @dataclass
@@ -49,12 +145,11 @@ class ReceivedFrame:
 
     def bytes_without_timing(self) -> bytes:
         """The frame as sent, with the handling time (the one field two runs cannot share) set to zero."""
-        frame = _frame_class()()
-        frame.ParseFromString(self.raw)
+        frame = _Frame.read(self.raw)
         for header in frame.headers:
-            if header.key == "biz_rt":
-                header.value = "0"
-        return frame.SerializeToString()
+            if header[0] == "biz_rt":
+                header[1] = "0"
+        return frame.write()
 
 
 @dataclass
@@ -87,12 +182,6 @@ class FakeFeishu:
         self.endpoint_trickles: List[float] = []
         self.connections_opened = 0
         self.close_codes: List[Optional[int]] = []
-        self.history: Dict[str, List[Any]] = {}
-        self.history_refused: set = set()
-        self.history_delay = 0.0
-        # Answers for the next history requests, before the normal one: (HTTP status, body).
-        self.history_replies: List[Any] = []
-        self.history_requests: List[Dict[str, str]] = []
         # The configuration sent with each pong; ``None`` repeats the endpoint's.
         self.pong_config: Optional[Dict[str, Any]] = None
         self.url = ""
@@ -136,7 +225,6 @@ class FakeFeishu:
         app.router.add_get("/ws/v2", self._socket)
         app.router.add_post("/open-apis/auth/v3/tenant_access_token/internal", self._token)
         app.router.add_get("/open-apis/bot/v3/info", self._bot_info)
-        app.router.add_get("/open-apis/im/v1/messages", self._history)
         self._runner = web.AppRunner(app)
         await self._runner.setup()
         site = web.TCPSite(self._runner, "127.0.0.1", 0, shutdown_timeout=1)
@@ -177,31 +265,6 @@ class FakeFeishu:
     async def _token(self, _request: web.Request) -> web.Response:
         return web.json_response({"code": 0, "msg": "ok", "tenant_access_token": "t-fake", "expire": 7200})
 
-    async def _history(self, request: web.Request) -> web.Response:
-        """A chat's history: ``self.history[chat_id]`` is a list of (message id, sender type, seconds)."""
-        query = request.query
-        self.history_requests.append(dict(query))
-        if self.history_delay:
-            await asyncio.sleep(self.history_delay)
-        chat_id = query["container_id"]
-        if self.history_replies:
-            status, body = self.history_replies.pop(0)
-            return web.json_response(body, status=status)
-        if chat_id in self.history_refused:
-            return web.json_response({"code": 230027, "msg": "Lack of necessary permissions"}, status=400)
-        start, end = int(query["start_time"]), int(query["end_time"])
-        items = [
-            {"message_id": message_id, "sender": {"sender_type": sender_type}, "create_time": str(at * 1000)}
-            for message_id, sender_type, at in self.history.get(chat_id, [])
-            if start <= at <= end
-        ]
-        offset = int(query.get("page_token") or 0)
-        page = items[offset : offset + 2]  # small pages, so that paging is exercised
-        more = offset + 2 < len(items)
-        return web.json_response(
-            {"code": 0, "msg": "ok", "data": {"items": page, "has_more": more, "page_token": str(offset + 2) if more else ""}}
-        )
-
     async def _bot_info(self, _request: web.Request) -> web.Response:
         return web.json_response({"code": 0, "msg": "ok", "bot": {"open_id": self.bot_open_id}})
 
@@ -230,13 +293,12 @@ class FakeFeishu:
                 break
             if message.type != WSMsgType.BINARY:
                 continue
-            frame = _frame_class()()
-            frame.ParseFromString(message.data)
+            frame = _Frame.read(message.data)
             received = ReceivedFrame(
                 method=frame.method,
                 service=frame.service,
-                headers={header.key: header.value for header in frame.headers},
-                payload=frame.payload,
+                headers={key: value for key, value in frame.headers},
+                payload=frame.payload or b"",
                 connection=index,
                 raw=message.data,
             )
@@ -270,25 +332,22 @@ class FakeFeishu:
         chunks = [payload[start : start + size] for start in range(0, len(payload), size)] or [b""]
         frames = []
         for seq, chunk in enumerate(chunks):
-            frame = _frame_class()()
-            frame.SeqID = 100 + seq
-            frame.LogID = 200
-            frame.service = 33554678
-            frame.method = 1
-            for key, value in (
-                ("type", "event"),
-                ("message_id", message_id),
-                ("sum", str(len(chunks))),
-                ("seq", str(seq)),
-                ("trace_id", f"trace-{message_id}"),
-            ):
-                if key == without_header:
-                    continue
-                header = frame.headers.add()
-                header.key = key
-                header.value = value
-            frame.payload = chunk
-            frames.append(frame.SerializeToString())
+            headers = [
+                ["type", "event"],
+                ["message_id", message_id],
+                ["sum", str(len(chunks))],
+                ["seq", str(seq)],
+                ["trace_id", f"trace-{message_id}"],
+            ]
+            frame = _Frame(
+                seq_id=100 + seq,
+                log_id=200,
+                service=33554678,
+                method=1,
+                headers=[header for header in headers if header[0] != without_header],
+                payload=chunk,
+            )
+            frames.append(frame.write())
         return frames
 
     def push_frames(self, frames: List[bytes], *, connection: int = -1) -> None:
@@ -328,17 +387,7 @@ class FakeFeishu:
     # --- internals ------------------------------------------------------------
 
     def _control(self, kind: str, payload: bytes = b"") -> bytes:
-        frame = _frame_class()()
-        frame.SeqID = 0
-        frame.LogID = 0
-        frame.service = 33554678
-        frame.method = 0
-        header = frame.headers.add()
-        header.key = "type"
-        header.value = kind
-        if payload:
-            frame.payload = payload
-        return frame.SerializeToString()
+        return _Frame(service=33554678, method=0, headers=[["type", kind]], payload=payload or None).write()
 
     async def _send(self, frames: List[bytes], connection: int = -1) -> None:
         socket = self._sockets[connection]

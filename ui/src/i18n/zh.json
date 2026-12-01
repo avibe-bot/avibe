@@ -1137,7 +1137,7 @@
       "antigravityOauthBusinessSignedIn": "Antigravity 已通过 Gemini Enterprise 登录。",
       "antigravitySignInEnterprise": "使用 Gemini Enterprise 登录",
       "antigravityEnterpriseTerminalTitle": "终端登录",
-      "antigravityEnterpriseTerminalHint": "如果当前环境无法使用浏览器或粘贴授权码登录，请在终端运行以下命令完成 Gemini Enterprise 登录，然后在此刷新状态。",
+      "antigravityEnterpriseTerminalHint": "当前环境无法通过浏览器或粘贴授权码完成 Gemini Enterprise 登录。你可以在终端运行以下命令，但 Avibe 无法验证终端登录的账号类型，且尚未更改你已保存的连接方式。",
       "antigravityOauthSignedIn": "Antigravity 已登录。",
       "antigravitySignInButton": "登录 Antigravity",
       "antigravityCallbackCodeLabel": "授权码",
@@ -2732,7 +2732,7 @@
         "empty": "没有检测到可迁移的配置。",
         "sharedFiles": "这些后端共用文件中保存的认证，需要一起迁移：{{backends}}。勾选或取消其中一个，会同时更新全部关联后端。",
         "scanFailed": "扫描 Agent 配置失败，请重试",
-        "applyFailed": "迁移失败，请重试",
+        "applyFailed": "迁移失败，请重试。如果登录已失效，可在模型网关的对应供应商里点「重新登录」。",
         "blocked": {
           "config": "配置文件格式有误。",
           "environment": "环境变量里的密钥无法迁移，请手动添加。",
@@ -2756,7 +2756,7 @@
           "recoveryPending": "迁移尚未完成，请重试以继续。",
           "itemConflict": "无法安全迁移所选配置。请重新打开迁移窗口以扫描最新配置；若仍然失败，请检查配置文件格式和访问权限。",
           "configurationBlocked": "请先调整原生配置，再重新扫描。",
-          "credentialsInvalid": "认证已过期，请在模型网关中重新登录。",
+          "credentialsInvalid": "登录已失效，请在模型网关的对应供应商里点「重新登录」。",
           "reauthorizationRequired": "此后端已迁移过，无法确认改动后的原生登录是否是新授权。原配置文件未改动，请在模型网关中为已有供应商重新登录，不要再次导入这份登录。"
         },
         "applied_one": "迁移完成",
@@ -2792,7 +2792,18 @@
         "success": "{{model}} 调用成功 · {{ms}} 毫秒",
         "failure": "{{model}} 本次测试未通过：{{reason}}",
         "unknown": "模型请求失败。",
-        "requestFailed": "暂时无法确认测试结果，供应商配置仍已保存。"
+        "requestFailed": "暂时无法确认测试结果，供应商配置仍已保存。",
+        "providerResponse": "供应商返回",
+        "expand": "展开",
+        "collapse": "收起",
+        "truncated": "已截断",
+        "unreached": {
+          "network": "未能连接到供应商",
+          "timeout": "请求超时，未收到供应商返回",
+          "credential": "缺少可用凭据，未向供应商发请求",
+          "engine": "模型网关暂不可用",
+          "generic": "未收到供应商返回"
+        }
       },
       "sourceDetail": {
         "advanced": "高级设置",
@@ -3508,6 +3519,7 @@
     },
     "probe": {
       "native_cli_unavailable": "无法使用 Agent 的登录",
+      "request_refused": "请求被拒绝",
       "no_candidate": {
         "waiting": "所有供应商都在等待重试",
         "interrupted": "现在没有供应商能提供这个模型"
@@ -4565,7 +4577,7 @@
     "appSecret": "App Secret",
     "appSecretPlaceholder": "输入 App Secret",
     "appSecretHint": "在开放平台点击显示并复制",
-    "proxyUrlLarkLimitation": "提示：当前 lark-oapi 没有代理钩子，SDK 消息通道不会走此代理；身份验证及直连 REST 调用会遵循该代理。",
+    "proxyUrlLarkLimitation": "提示：此代理只用于凭证验证；飞书的消息和事件直接连接，不经过此代理。",
     "validateCredentials": "验证凭证",
     "credentialsValidated": "凭证验证通过",
     "authFailed": "验证失败",
@@ -5962,6 +5974,8 @@
       "pinToDock": "固定到应用栏",
       "pinToDockCaption": "作为应用从应用栏打开",
       "pinnedConfirm": "已固定 —「{{title}}」已在你的应用栏中",
+      "addToHomeBodyInApp": "在打开的页面中点分享，选择“添加到主屏幕”。",
+      "homeScreenOpenFailed": "未能打开页面。请尝试在浏览器中打开或复制链接。",
       "addToHomeTitle": "添加到主屏幕",
       "addToHomeBodySafari": "打开此 Show Page，然后通过「分享」→「添加到主屏幕」。",
       "addToDockTitle": "添加到程序坞",
@@ -5972,6 +5986,14 @@
       "systemEntryUnavailableTitle": "无法添加到主屏幕或程序坞",
       "systemEntryUnavailableBody": "这里没有可在 Safari 中打开的分享链接。请联系实例所有者，在「远程访问」中连接 Avibe Cloud。",
       "openInBrowser": "在浏览器中打开",
+      "macAppBody": "从程序坞或访达打开这个 Show。",
+      "macAppInstall": "安装为 App",
+      "macAppInstalling": "正在安装…",
+      "macAppInstalled": "已安装",
+      "macAppReveal": "在访达中显示",
+      "macAppInstallFailed": "未能安装应用入口。请在 Avibe 中重新打开这个 Show 后再试。",
+      "macAppOpenFailedTitle": "无法打开这个 Show",
+      "macAppOpenFailedBody": "请确认所属实例可用且你仍有访问权限。在 Avibe 中打开这个 Show，完成登录或重新安装应用入口。",
       "openInBrowserBody": "在默认浏览器中打开此 Show Page；如果不是 Safari，请复制链接到 Safari。"
     },
     "titlePlaceholder": "会话标题",
@@ -6491,6 +6513,7 @@
         "recovery": "恢复中",
         "manual": "手动切换",
         "credential_expired": "凭据已过期",
+        "request_refused": "请求被拒绝",
         "credential_revoked": "凭据无效或无权限",
         "balance_exhausted": "余额不足",
         "account_banned": "账号被封禁",
@@ -7396,6 +7419,7 @@
       "api_key": "API Key",
       "subscriptionConnected": "订阅已连接",
       "api_keyConnected": "API Key 已连接",
+      "agent_platformConnected": "Agent Platform 已连接",
       "externalConnected": "可以启动",
       "externalConnectedHint": "执行时由 Claude Code 管理认证；此状态不表示已验证登录。",
       "claudeGuide": "通过 Claude 登录或填入 API Key",
@@ -7405,6 +7429,7 @@
       "installFirstNamed": "先安装 {{name}}",
       "subscriptionConnectedHint": "订阅已保存，进入工作台即可使用",
       "api_keyConnectedHint": "API Key 已保存，进入工作台即可使用",
+      "agent_platformConnectedHint": "Agent Platform 连接已验证，进入工作台即可使用",
       "configureRoute": "选择模型",
       "defaultModel": "默认模型",
       "defaultModelNamed": "{{name}} 的默认模型，点击更换",
@@ -8172,11 +8197,14 @@
       "expired": "这个请求已过期。请在会话里重新发起。",
       "canceled": "这个请求已取消。",
       "needsUpdate": "这台 iPhone 上的 Avibe 版本不支持健康数据，请先更新 Avibe。",
-      "needsUpdateExpansion": "更新这台 iPhone 上的 Avibe 后才能添加这些数据，现有同步不受影响。"
+      "needsUpdateExpansion": "更新这台 iPhone 上的 Avibe 后才能添加这些数据，现有同步不受影响。",
+      "retired": "这条请求已失效。如果还需要这些数据，可以在这里再问一次。"
     },
     "landing": {
       "authorize": "读取这台 iPhone 的{{metrics}}，并同步到当前实例。接下来在 Avibe 和 iOS 中选择授权。",
-      "openConversations": "打开会话列表"
+      "openConversations": "打开会话列表",
+      "retiredTitle": "健康数据请求已失效",
+      "retiredBody": "如果还需要这些数据，可以在会话里再问一次。"
     },
     "metric": {
       "steps": "步数",
@@ -8193,6 +8221,7 @@
   "devices": {
     "title": "设备",
     "subtitle": "哪些设备能打开这个 Avibe，它们各自能做什么。",
+    "deviceChannelWait": "设备功能在等另一个程序结束后才能完成更新：{{label}}（进程 {{pid}}）。",
     "listSeparator": "、",
     "partSeparator": " · ",
     "dot": "·",
@@ -8301,7 +8330,8 @@
       "computerUseReady": "已就绪",
       "computerUseNeedsPermission": "需要授权",
       "computerUseUnavailable": "暂时不可用",
-      "healthOff": "没有连接。要用的话，在 iPhone 的 Avibe App 里连接健康。"
+      "healthOff": "没有连接。要用的话，在 iPhone 的 Avibe App 里连接健康。",
+      "healthUpdateRequired": "请在这台 iPhone 上更新并打开一次 Avibe，才能继续同步。"
     },
     "health": {
       "steps": "步数",
