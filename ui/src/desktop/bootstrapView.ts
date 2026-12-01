@@ -327,9 +327,7 @@ export function projectBootstrapCard(
     };
   }
   if (!status) {
-    const preparing = typeof catalog.notices.preparing === 'string'
-      ? catalog.notices.preparing
-      : catalog.notices.preparing.do;
+    const preparing = catalog.notices.preparing;
     const messageParts = plainParts(preparing);
     const hintParts = slow ? plainParts(catalog.slowStart) : [];
     return {

@@ -209,9 +209,6 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
 
     const a1NoProcEn = enCatalog.notices.partial_cut_waiting_for_recovery;
     const a1NoProcZh = zhCatalog.notices.partial_cut_waiting_for_recovery;
-    if (typeof a1NoProcEn === 'string' || typeof a1NoProcZh === 'string') {
-      throw new Error('expected structured do/why notice for partial_cut_waiting_for_recovery');
-    }
 
     // A1 with invalid/unreadable label falls back to A1 without process (keeps loopback origin).
     const unreadable = projectBootstrapCard(
