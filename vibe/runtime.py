@@ -196,7 +196,11 @@ MAINTENANCE_LOCK_HELD = "maintenance_lock_held"
 
 
 def offline_maintenance_holds_service_lock() -> bool:
-    """A settled raw lock, without a service's live record (restore/compaction)."""
+    """Offline maintenance holds *both* the UI startup gate and the raw service lock."""
+    from storage.lock import probe_lock_holder
+
+    if probe_lock_holder(paths.get_runtime_dir() / "ui-start.lock") != "held":
+        return False
     try:
         with get_service_lock_path().open("r+", encoding="utf-8") as lock_file:
             if _take_service_lock(lock_file):

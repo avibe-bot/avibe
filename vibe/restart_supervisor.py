@@ -44,6 +44,7 @@ from vibe.upgrade import (
     get_restart_invocation_command,
     get_safe_cwd,
     install_restart_result,
+    upgrade_result,
     record_install_restart_locked,
     is_desktop_managed_runtime,
 )
@@ -164,6 +165,13 @@ def _prune_restart_logs(limit: int = _RESTART_LOG_RETENTION) -> None:
 
 def _write_status(payload: dict) -> None:
     status = {**payload, "updated_at": _now_iso()}
+    outcome = status.get("upgrade_result")
+    if outcome and status["ok"] is not None:
+        installed = outcome["installed_version"]
+        status["upgrade_result"] = upgrade_result(
+            "installed_and_running" if status["ok"] else "installed_restart_blocked",
+            installed, installed if status["ok"] else outcome["running_version"],
+        )
     path = runtime.get_restart_status_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     runtime.write_json(path, status)
@@ -272,8 +280,6 @@ def _fail(payload: dict, error: str, log, return_code: int, *, started_at: float
         durations = dict(payload.get("stage_durations") or {})
         durations["restart_total_seconds"] = _rounded_seconds(time.monotonic() - started_at)
         payload["stage_durations"] = durations
-    if outcome := payload.get("upgrade_result"):
-        outcome["state"] = "installed_restart_blocked"
     payload.update(ok=False, state=RestartState.FAILED.value, error=error)
     _write_status(payload)
     log.write(f"{_now_iso()} {error}\n")
@@ -619,8 +625,6 @@ def _run_restart_job(
 
         mark_duration("restart_total_seconds", restart_started_at)
         payload.pop("detail", None)
-        if outcome := payload.get("upgrade_result"):
-            outcome.update(state="installed_and_running", running_version=outcome["installed_version"])
         payload.update(ok=True, state=RestartState.SUCCEEDED.value, new_pid=new_pid, error=None)
         _write_status(payload)
         write(f"restart job succeeded new_pid={new_pid}")
@@ -938,8 +942,6 @@ def _schedule_restart_locked(
         # (bad cached vibe path, missing executable, permission/log-open error) no
         # child will ever overwrite it, leaving a permanently pending restart in
         # `vibe status`. Mark it failed before propagating.
-        if outcome := payload.get("upgrade_result"):
-            outcome["state"] = "installed_restart_blocked"
         payload.update(
             ok=False,
             state=RestartState.FAILED.value,
