@@ -83,6 +83,18 @@ afterEach(() => {
 });
 
 describe('standalone Show window lifecycle', () => {
+  it('updates the reused Show window to the clicked subpage, query and fragment', async () => {
+    state.snapshot = { appId: 'showpage', sessionId: 'ses-live', source: 'show-link', windowId: 'native-show', requestId: 'one', params: { path: '/show/ses-live/wake-routing?q=two#faces' } };
+    const element = <MemoryRouter initialEntries={['/apps/show/ses-live']}><Routes><Route path="/apps/show/:sessionId" element={<StandaloneAppRoute appId="showpage" />} /></Routes></MemoryRouter>;
+    const view = render(element);
+    await waitFor(() => expect(screen.getByTestId('show-host').getAttribute('data-src')).toBe('/show/ses-live/wake-routing?q=two&vibe-embed=1#faces'));
+    const host = screen.getByTestId('show-host');
+    state.snapshot = { ...state.snapshot, requestId: 'two', params: { path: '/show/ses-live/second?mode=full#end' } };
+    view.rerender(<MemoryRouter initialEntries={['/apps/show/ses-live']}><Routes><Route path="/apps/show/:sessionId" element={<StandaloneAppRoute appId="showpage" />} /></Routes></MemoryRouter>);
+    expect(screen.getByTestId('show-host')).toBe(host);
+    expect(host.getAttribute('data-src')).toBe('/show/ses-live/second?mode=full&vibe-embed=1#end');
+  });
+
   it('withdraws the page when its session is archived, ignoring other sessions', async () => {
     const src = renderShow('ses-live');
     await waitFor(() => expect(src()).not.toBe(''));

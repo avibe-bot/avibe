@@ -250,6 +250,7 @@ async fn advance(app: &AppHandle, delivery: &Arc<Mutex<Delivery>>) -> Result<boo
         return Ok(false);
     }
     let request = crate::app_windows::Request {
+        shared_url: None,
         app_id: "showpage".into(),
         session_id: Some(entry.session_id),
         title: Some(entry.title),
