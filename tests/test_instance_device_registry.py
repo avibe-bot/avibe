@@ -481,7 +481,7 @@ def test_declared_proxy_is_an_owner_disclosure_not_a_device_or_device_viewer(ins
     assert rows(after) == rows(before)
     assert not any(field in row for group in ('mine', 'others', 'unattributed') for row in after[group])
     assert '192.0.2.' not in json.dumps(after)
-    assert {check['sub'] for check in checks} == {'owner', 'member'}
+    assert checks == []  # Listing devices asks the issuer nothing, for anyone.
 
 
 def test_demotion_is_not_overridden_by_registry_login_role(install):

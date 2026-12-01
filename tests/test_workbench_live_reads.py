@@ -154,12 +154,14 @@ def test_owner_revoked_during_workbench_projection_cannot_receive_the_selected_f
         assert closed.value.code == 4401
 
 
-def test_devices_read_does_not_end_the_accounts_event_streams(monkeypatch):
-    """The Devices list proves access live, which re-stamps the account's shared claims row.
+def test_a_live_proof_does_not_end_the_accounts_event_streams(monkeypatch):
+    """A request that proves access live (the Health clear) re-stamps the account's shared claims row.
 
     A new ``claims_issued_at`` is not a new authority: every stream of that account, on whatever
-    page, must stay open. When it ended them, each page re-validated, the Devices page read the
-    list again, and the instance's clients remounted together without end (3.2.10).
+    page, must stay open. In 3.2.10 the device list made that proof on every read and each stream
+    ended; the pages re-validated, the Devices page read again, and the account's clients remounted
+    together without end. The list no longer proves (``test_device_health_clear``); what still does
+    must not end streams either.
     """
     from sqlalchemy import text
     from storage.db import get_cached_sqlite_engine
@@ -173,7 +175,7 @@ def test_devices_read_does_not_end_the_accounts_event_streams(monkeypatch):
     config.save()
     pair_health_install(config, monkeypatch)
     watching, reading = login(config, "owner", "owner"), login(config, "owner", "owner")
-    # The stream is admitted on claims stamped a minute ago, as any stream older than the read is.
+    # The stream is admitted on claims stamped a minute ago, as any stream older than the proof is.
     with get_cached_sqlite_engine().begin() as conn:
         conn.execute(text("update remote_access_authorizations set claims_json="
                           "json_set(claims_json,'$.claims_issued_at',json_extract(claims_json,'$.claims_issued_at')-60)"))
@@ -190,7 +192,10 @@ def test_devices_read_does_not_end_the_accounts_event_streams(monkeypatch):
         for _ in range(3):
             socket.receive_text()
         listing(client(reading))
-        assert stamp() > before  # the read did re-stamp the shared row
-        broker.publish("message.new", {"text": "after-devices-read"})
+        assert stamp() == before  # a Devices read stamps nothing
+        identity = remote_access.parse_session_identity(config, reading)
+        assert remote_access.resolve_current_authorization(config, identity, require_live=True).current
+        assert stamp() > before  # the proof did re-stamp the shared row
+        broker.publish("message.new", {"text": "after-live-proof"})
         frame = socket.receive_text()
-    assert frame.startswith("event: message.new\n") and "after-devices-read" in frame
+    assert frame.startswith("event: message.new\n") and "after-live-proof" in frame
