@@ -796,10 +796,11 @@ def _reconciled_storage(held, gate, borrow, previous):
         held.close()  # No borrowed guard. Keep only ordinary service lifetime ownership.
         yield ordinary if ordinary is not None else _unguarded('unknown', 'registry_phase_unknown')
         return
+    registry = admission.RegistryBinding(paths.get_sqlite_state_path())
     binding = admission._location()
-    if binding[:3] != origin:
+    if binding[:3] != origin or registry.identity != binding[-1]:
         raise processes.CoverageUnknown
-    guard = admission.CutoverAdmissionGuard(gate, acquisition, borrow, holder, binding)
+    guard = admission.CutoverAdmissionGuard(gate, acquisition, borrow, holder, binding, registry)
     token = admission._completed_handoff.set(guard)
     try:
         guard.require_live()

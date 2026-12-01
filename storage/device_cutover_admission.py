@@ -17,6 +17,7 @@ import time
 from sqlalchemy import Connection
 
 from config import paths
+from storage.db import RegistryBinding
 from storage.lock import MigrationFileLock, _acquire_file_lock, _release_file_lock, migration_lock_path_for
 from vibe import runtime
 
@@ -113,6 +114,7 @@ class CutoverAdmissionGuard:
     _service_borrow: object
     _holder: tuple
     _location: tuple
+    _registry: RegistryBinding
     _registries: set = field(default_factory=set, repr=False)
 
     def require_live(self) -> None:
@@ -122,6 +124,8 @@ class CutoverAdmissionGuard:
             if (type(self) is not CutoverAdmissionGuard or _completed_handoff.get() is not self
                     or self._holder[:2] != (os.getpid(), threading.current_thread())
                     or not self._holder[2] or self._holder[2] != runtime.process_start_token(os.getpid())
+                    or self._registry.original != paths.get_sqlite_state_path().expanduser().absolute()
+                    or self._registry.identity != self._location[-1]
                     or self._location != _location() or not runtime.service_borrow_is_live(self._service_borrow)
                     or type(self._gate) is not CutoverUILease or self._acquisition is None
                     or self._gate.held_acquisition(paths.get_runtime_dir() / 'ui-start.lock') is not self._acquisition):
@@ -136,14 +140,19 @@ class CutoverAdmissionGuard:
         pathname (a pooled handle could predate replacement at that name).
         The migration owner holds the ordinary registry migration exclusion.
         """
+        db = self._open_registry()
+        self._registries.add(db)
+        return db
+
+    def _open_registry(self, **options) -> sqlite3.Connection:
+        # Both guarded main writers borrow this exact selection. Only the
+        # Alembic creator registers its driver as eligible for seal_schedule.
         self.require_live()
-        main = paths.get_sqlite_state_path()
-        with MigrationFileLock(migration_lock_path_for(main), timeout_seconds=0):
+        with MigrationFileLock(migration_lock_path_for(self._registry.path), timeout_seconds=0):
             self.require_live()
-            db = sqlite3.connect(main.as_uri() + '?mode=rw', uri=True, timeout=0)
+            db = self._registry.open_writer(sqlite3.connect, timeout=0, **options)
             try:
                 self.require_live()
-                self._registries.add(db)
                 return db
             except BaseException:
                 db.close()

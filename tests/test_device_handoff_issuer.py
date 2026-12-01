@@ -34,6 +34,17 @@ def test_service_issues_on_real_exclusion_through_alembic_commit_and_pair(monkey
         try:
             with handoff.storage_start():
                 guard = handoff.current_guard()
+                # Same file via another parent spelling still is not the path
+                # selected by this handoff. Neither guarded writer may open it.
+                alias = tmp_path / 'registry-dir-alias'
+                alias.symlink_to(main.parent, target_is_directory=True)
+                with monkeypatch.context() as changed:
+                    changed.setattr(paths, 'get_sqlite_state_path', lambda: alias / main.name)
+                    changed.setattr(sqlite3, 'connect', lambda *a, **kw: pytest.fail('unbound registry open'))
+                    with pytest.raises(cut.CutoverNotReady):
+                        guard.connect_registry()
+                    with pytest.raises(cut.CutoverNotReady):
+                        cut.verify_sealed_source(guard=guard)
                 with pytest.raises(RuntimeError, match='borrowed'):
                     runtime.release_service_instance_lock()
                 ordinary = create_engine(migrations.sqlite_url(main), poolclass=NullPool)

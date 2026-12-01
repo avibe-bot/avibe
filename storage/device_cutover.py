@@ -623,7 +623,7 @@ def verify_sealed_source(*, guard: CutoverAdmissionGuard) -> SealedSource:
     CutoverAdmissionGuard.require_live(guard)
     main, path = paths.get_sqlite_state_path(), _legacy_path()
     _check_file(main)
-    with MigrationFileLock(migration_lock_path_for(main), timeout_seconds=0), closing(_connect(main, 'rw')) as db:
+    with MigrationFileLock(migration_lock_path_for(main), timeout_seconds=0), closing(guard._open_registry(isolation_level=None)) as db:
         guard.require_live()
         db.execute('BEGIN IMMEDIATE')
         _main_names(db)
