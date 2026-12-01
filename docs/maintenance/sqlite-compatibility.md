@@ -58,6 +58,10 @@ unverified or pre-protocol predecessor keep conservative upgrade snapshots.
 
 Provision requests have a seven-day deadline and expire when their Session is archived. At upgrade, the importer silently expires pending provision requests with no deadline or an already-archived owner. Expiry and the `migrations.vault_provision_expiry.v1` receipt commit together. A missing receipt disqualifies the read-only readiness shortcut and no-copy path. No schema or epoch changes: older binaries can read the existing `expired` / `skipped` states and still write their original row shape. Downgrade does not reopen retired requests.
 
+## Device cut: exact-edge exception (inactive until switch integration)
+
+Only the installed revision marked `DEVICE_STORAGE_CUT`, reached directly from its single declared parent under the live registry handoff, may omit the whole-main rollback point (including a clone). An earlier upgrade, a multi-head target, a missing guard or a different breaking revision retains ordinary backup policy. The cut transaction records `device.storage.cut_no_rollback_point.v1` beside the seal, epoch and revision change. It does not mark a backup complete or adopt an older copy. If that transaction hits ENOSPC, only a fresh guarded comparison of the physical main, schema, stamp, epoch and cut markers after transaction teardown can confirm rollback. A confirmed rollback does not establish how many bytes are missing. After the main seal commits, recovery is forward only. This exception gives up a fresh independent offline copy if the original main is lost before commit; neither the journal nor the evidence slice substitutes for it.
+
 ## Pre-mutation capacity admission
 
 A pending copy-backed upgrade first uses read-only SQLite admission, before
