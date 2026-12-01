@@ -5,7 +5,7 @@ this thread. Restart status, command arguments and environment never grant admis
 """
 from __future__ import annotations
 
-from contextlib import closing, contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass
 import json
 import math
@@ -56,7 +56,8 @@ class GuardHeld:
 
     def before_preparation(self):
         require_service_owner()
-        self.guard.require_live()
+        with guarded_storage_result():
+            self.guard.require_live()
 
 
 @dataclass(frozen=True)
@@ -134,6 +135,14 @@ def _sqlite_contention(exc):
     return isinstance(exc, admission.CutoverBusy) or admission.sqlite_contention(exc)
 
 
+def guarded_storage_result():
+    """Report only for the service issuer's thread; never for ordinary preparation."""
+    guard = admission._completed_handoff.get()
+    if guard is None or guard._holder[:2] != (os.getpid(), threading.current_thread()):
+        return nullcontext()
+    return _terminal_storage_check('device_recovery_failed', busy_reason='device_recovery_busy')
+
+
 @contextmanager
 def _terminal_storage_check(reason, *, busy_reason='registry_busy'):
     """Record failure of this storage operation, never substitute a diagnostic error."""
@@ -141,7 +150,10 @@ def _terminal_storage_check(reason, *, busy_reason='registry_busy'):
         yield
     except Exception as exc:
         try:
-            busy = isinstance(exc, MigrationLockTimeout) or _sqlite_contention(exc)
+            from sqlalchemy.exc import DBAPIError
+
+            storage_error = exc.orig if isinstance(exc, DBAPIError) else exc
+            busy = isinstance(storage_error, MigrationLockTimeout) or _sqlite_contention(storage_error)
             _status(busy_reason if busy else reason)
         except Exception:
             # A full or unreadable volume can also prevent publication. The

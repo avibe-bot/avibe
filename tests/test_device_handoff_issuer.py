@@ -76,6 +76,68 @@ def test_service_issues_on_real_exclusion_through_alembic_commit_and_pair(monkey
             runtime.release_service_instance_lock()
 
 
+@pytest.mark.parametrize('fault', ['stamp-abort', 'wrong-url', 'configuration'])
+def test_guarded_service_preparation_reports_only_storage_failure_after_exit(tmp_path, monkeypatch, fault):
+    from tests.test_device_health_release_compat import phone_env
+
+    home = tmp_path / 'home'
+    home.mkdir(mode=0o700)
+    env = {**phone_env(home), 'TMPDIR': os.environ.get('TMPDIR', str(tmp_path))}
+    monkeypatch.setenv('AVIBE_HOME', env['AVIBE_HOME'])
+    ensure_sqlite_state()
+    registry = paths.get_sqlite_state_path()
+    with closing(sqlite3.connect(registry)) as db, db:
+        parent = db.execute('SELECT version_num FROM alembic_version').fetchone()
+        if fault == 'stamp-abort':
+            db.execute("CREATE TRIGGER abort_fixture BEFORE UPDATE ON alembic_version "
+                       "BEGIN SELECT RAISE(ABORT, 'fixture stamp rejected'); END")
+    code = '''
+import os, sys
+from pathlib import Path
+from types import SimpleNamespace
+import main
+from sqlalchemy.exc import IntegrityError
+from storage import migrations
+from tests.fixtures.device_handoff_graph import cut_graph
+from vibe import device_cutover_handoff as h, runtime
+h.processes.psutil.pids = lambda: [os.getpid()]
+fault, graph = sys.argv[1], Path(sys.argv[2])
+config = SimpleNamespace(platform='avibe') if fault != 'configuration' else object()
+with cut_graph(graph):
+    if fault == 'wrong-url':
+        upgrade = migrations.command.upgrade
+        def redirected(cfg, revision):
+            cfg.set_main_option('sqlalchemy.url', 'sqlite:///' + str(graph / 'unrelated.sqlite'))
+            return upgrade(cfg, revision)
+        migrations.command.upgrade = redirected
+    try:
+        with main._shipping_preparation() as prepare:
+            prepare(config)
+        raise AssertionError('entered ordinary service after a failed guarded preparation')
+    except (IntegrityError, h.InvalidCutoverState, AttributeError) as exc:
+        if fault == 'stamp-abort':
+            assert isinstance(exc, IntegrityError) and 'fixture stamp rejected' in str(exc)
+        elif fault == 'wrong-url':
+            assert isinstance(exc, h.InvalidCutoverState) and 'not the instance registry' in str(exc)
+        else:
+            assert isinstance(exc, AttributeError) and 'platform' in str(exc)
+    finally:
+        runtime.release_service_instance_lock()
+'''
+    graph = tmp_path / 'graph'
+    started = time.time()
+    with subprocess.Popen([sys.executable, '-c', code, fault, str(graph)], cwd=Path(__file__).resolve().parents[1], env=env) as child:
+        birth = runtime.process_start_token(child.pid)
+        assert birth is not None and child.wait(timeout=40) == 0
+    result = handoff.refused_start_result(pid=child.pid, writer_start=birth, since=started)
+    assert result == (None if fault == 'configuration' else {'reason': 'device_recovery_failed'})
+    with closing(sqlite3.connect(registry)) as db:
+        assert db.execute('SELECT version_num FROM alembic_version').fetchone() == parent
+        assert not db.execute('SELECT 1 FROM state_meta WHERE key=?', (cut.PHASE_KEY,)).fetchone()
+    assert not (graph / 'unrelated.sqlite').exists()
+    assert not list((registry.parent / 'mobile').glob('baseline-*'))
+
+
 @pytest.mark.parametrize('live_main', ['paired', 'missing'])
 def test_pre_cut_rollback_point_cannot_overwrite_a_physically_paired_home(tmp_path, monkeypatch, live_main):
     """Offline restore barrier on physical seals; not proof of the release cut."""
