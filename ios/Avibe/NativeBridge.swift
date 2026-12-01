@@ -299,6 +299,7 @@ enum PageColorScheme: String, Equatable {
     case dark
 }
 
+/// Single registration source for runtime bridge methods; contract invariants are guarded by `MobileOnboardingTests.testRuntimeBridgeKeepsCapabilityMethodsAndInternalHistorySignalClosed`.
 enum NativeBridgeMethod: String, CaseIterable {
     case appearanceColorSchemeChanged = "appearance.colorSchemeChanged"
     case appInfo = "app.info"
