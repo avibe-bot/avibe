@@ -131,12 +131,7 @@ class _RegistryRecoveryFiles(InvalidCutoverState):
 
 
 def _sqlite_contention(exc):
-    if not isinstance(exc, sqlite3.OperationalError):
-        return False
-    code = getattr(exc, 'sqlite_errorcode', None)
-    if code is not None:
-        return code & 0xff in (5, 6)  # SQLITE_BUSY / SQLITE_LOCKED, including extended codes.
-    return str(exc).split(':', 1)[0] in ('database is locked', 'database table is locked', 'database schema is locked')
+    return isinstance(exc, admission.CutoverBusy) or admission.sqlite_contention(exc)
 
 
 @contextmanager
@@ -146,7 +141,7 @@ def _terminal_storage_check(reason, *, busy_reason='registry_busy'):
         yield
     except Exception as exc:
         try:
-            busy = isinstance(exc, (admission.CutoverBusy, MigrationLockTimeout)) or _sqlite_contention(exc)
+            busy = isinstance(exc, MigrationLockTimeout) or _sqlite_contention(exc)
             _status(busy_reason if busy else reason)
         except Exception:
             # A full or unreadable volume can also prevent publication. The
@@ -162,7 +157,7 @@ def cut_state() -> str:
     while True:
         try:
             return _read_cut_state(timeout=max(0, deadline - time.monotonic()))
-        except sqlite3.OperationalError as exc:
+        except (sqlite3.OperationalError, admission.CutoverBusy) as exc:
             if _sqlite_contention(exc):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -315,6 +310,7 @@ def _unguarded(phase, reason, generation=None, blocker=None):
             preflight_database(paths.get_sqlite_state_path(), read_only=True)
         except (IncompatibleDatabaseRevisionError, sqlite3.DatabaseError, OSError) as exc:
             if _sqlite_contention(exc):
+                _status('registry_busy')
                 raise
             phase = 'unknown'
     if generation is not None:

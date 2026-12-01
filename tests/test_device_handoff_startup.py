@@ -175,6 +175,43 @@ def test_exclusive_registry_holder_is_contention_not_a_phase(tmp_path, monkeypat
         pending.result(timeout=5)
 
 
+@pytest.mark.parametrize('phase', ['predecessor', 'paired'])
+def test_unguarded_registry_reread_reports_contention_after_exit(tmp_path, monkeypatch, phase):
+    """At the second read the previously observed phase does not establish availability."""
+    import time
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'instance'))
+    path = paths.get_sqlite_state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    code = '''
+import sqlite3, sys
+from storage.device_cutover_admission import CutoverBusy
+from vibe import runtime, device_cutover_handoff as h
+runtime.acquire_service_instance_lock()
+try:
+    try:
+        h._unguarded(sys.argv[1], 'coverage_unknown')
+    except (sqlite3.OperationalError, CutoverBusy) as exc:
+        if sys.argv[1] == 'paired':
+            assert isinstance(exc, CutoverBusy) and isinstance(exc.__cause__, sqlite3.OperationalError)
+        else:
+            assert isinstance(exc, sqlite3.OperationalError)
+    else:
+        raise AssertionError('returned an outcome for a locked registry')
+finally:
+    runtime.release_service_instance_lock()
+'''
+    with closing(sqlite3.connect(path)) as holder:
+        holder.execute('CREATE TABLE marker(x)')
+        holder.execute('BEGIN EXCLUSIVE')
+        started = time.time()
+        with subprocess.Popen([sys.executable, '-c', code, phase], cwd=Path(__file__).resolve().parents[1]) as child:
+            birth = runtime.process_start_token(child.pid)
+            assert birth is not None and child.wait(timeout=30) == 0
+        assert handoff.refused_start_result(pid=child.pid, writer_start=birth, since=started) == {'reason': 'registry_busy'}
+        assert not (path.parent / 'mobile').exists()
+
+
 def test_starter_can_read_only_its_exited_childs_refusal(tmp_path, monkeypatch):
     import time
 

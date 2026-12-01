@@ -26,7 +26,7 @@ from core.private_fs import ensure_private_directory, is_private
 from storage import device_private_namespace as ns
 from storage.backups import _fsync_directory, _fsync_file
 from storage.compatibility import advance_compatibility_epoch, read_compatibility_epoch
-from storage.device_cutover_admission import CutoverAdmissionGuard, CutoverBusy, CutoverNotReady
+from storage.device_cutover_admission import CutoverAdmissionGuard, CutoverBusy, CutoverNotReady, sqlite_contention
 from storage.device_cutover_predecessor import released_shape
 from storage.lock import MigrationFileLock, MigrationLockTimeout, migration_lock_path_for
 from storage.mobile_store import MobileStore, install_mobile_schema
@@ -50,7 +50,9 @@ def _require(ok):
 def _not_ready():
     try:
         yield
-    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError):
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError) as exc:
+        if sqlite_contention(exc):
+            raise CutoverBusy('Device storage is busy; retry the cutover.') from exc
         raise CutoverNotReady('device storage cut not verified') from None
 
 
@@ -61,10 +63,7 @@ def _retry_on_contention():
     except MigrationLockTimeout:
         raise CutoverBusy('Device storage lock is busy; retry the cutover.') from None
     except sqlite3.OperationalError as exc:
-        code = getattr(exc, 'sqlite_errorcode', None)
-        if ((code is not None and code & 0xff in (5, 6)) or  # SQLITE_BUSY / SQLITE_LOCKED
-                (code is None and str(exc).split(':', 1)[0] in (  # Python 3.10
-                    'database is locked', 'database table is locked', 'database schema is locked'))):
+        if sqlite_contention(exc):
             raise CutoverBusy('Device storage is busy; retry the cutover.') from None
         raise
 

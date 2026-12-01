@@ -29,6 +29,16 @@ class CutoverBusy(CutoverNotReady):
     """Verification was not completed because another writer holds storage."""
 
 
+def sqlite_contention(exc):
+    """BUSY or LOCKED prevented this check; neither is a format diagnosis."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, 'sqlite_errorcode', None)
+    if code is not None:
+        return code & 0xff in (5, 6)
+    return str(exc).split(':', 1)[0] in ('database is locked', 'database table is locked', 'database schema is locked')
+
+
 def _reject():
     raise CutoverNotReady('Device storage requires a live, exclusive restart handoff.')
 
