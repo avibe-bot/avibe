@@ -343,9 +343,13 @@ window.addEventListener('avibe:app-launch',event=>window.fixtureLaunches.push(ev
         wait("native_ready")
         wait("loaded", lambda event: "/account/index.html" in event["url"])
         presentation_ready("account")
-        deadline = time.monotonic() + 8
-        while not js("return Boolean(document.querySelector('h1'));"):
-            assert time.monotonic() < deadline, "actual AccountApp has not rendered"
+        # Send one result only after mount. Repeated fixture-result navigations
+        # during module loading can cancel WebKit's pending document work.
+        assert js("return await new Promise(resolve=>{"
+                  "const poll=setInterval(()=>{if(document.querySelector('h1')){"
+                  "clearInterval(poll);clearTimeout(timeout);resolve(true);}},20);"
+                  "const timeout=setTimeout(()=>{clearInterval(poll);resolve(false);},8000);"
+                  "});"), "actual AccountApp has not rendered"
         if options.get("apps") or options.get("actual_ui"):
             send(action="presentation_snapshot")
             snapshot = wait("presentation_snapshot")
@@ -3054,10 +3058,13 @@ def test_show_https_links_keep_subpage_reuse_and_instance_cookies(account_native
     link_origin = "https://local.avibe.bot" if mode == "public-local" else origin
 
     def click(url, modifiers=None):
-        f["js"]("const a=document.createElement('a');a.href=" + json.dumps(url) + ";a.target='_blank';"
-                "a.textContent='Show link';document.body.append(a);"
-                "a.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,button:0,..."
-                + json.dumps(modifiers or {}) + "}));a.remove();return true;")
+        # Observe the native outcome directly; a JS-result wait can consume a
+        # faster browser fallback event before the caller starts waiting for it.
+        f["send"](action="eval", script="(()=>{const a=document.createElement('a');a.href="
+                  + json.dumps(url) + ";a.target='_blank';"
+                  "a.textContent='Show link';document.body.append(a);"
+                  "a.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,button:0,..."
+                  + json.dumps(modifiers or {}) + "}));a.remove();})();")
 
     path = "/show/fixture-session/wake-routing?q=two#faces"
     click(link_origin + path)
@@ -3111,3 +3118,8 @@ def test_show_https_links_keep_subpage_reuse_and_instance_cookies(account_native
     limited = link_origin + "/p/limited-one/?invite=fixture#faces"
     click(limited)
     assert f["wait"]("external_browser_request")["url"] == limited
+    shared_requests = [call for call in f["calls"] if call[1].startswith("/p/")]
+    assert len(shared_requests) >= 3
+    for _, _, headers, _ in shared_requests:
+        assert ("__Host-vibe_remote_session=fixture" in headers.get("cookie", "")) == remote
+        assert "account=synthetic" not in headers.get("cookie", "")

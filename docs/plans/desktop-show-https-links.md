@@ -45,6 +45,15 @@ navigation is handed to the browser, never admitted as privileged content.
   reuses the expected native window and receives projected fixture cookies.
 - Build, native tests, exact-head Codex review, required CI; no merge.
 
+The native test `test_show_https_links_keep_subpage_reuse_and_instance_cookies`
+runs local, verified local public alias and selected remote modes. It serves
+the built React UI and synthetic `/show/.../wake-routing?q=two#faces` content,
+checks private and shared reuse, checks actual HTTP cookie headers, and follows
+a synthetic limited-share admission redirect to the browser-effect boundary.
+The archive fixture isolates home directories, credentials, HTTP and stores,
+and suppresses OS show/focus effects. It proves native routing and real WebKit
+documents, not visible focus, physical modifier gestures or live provider login.
+
 ## Manual acceptance
 
 On a newly installed desktop package, click a local public private Show link,

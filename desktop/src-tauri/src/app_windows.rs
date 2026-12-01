@@ -1725,6 +1725,27 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn show_landing_metadata_is_canonical_and_bound_to_its_session() {
+        let path = "/show/legacy%3Asession.1/wake-routing?q=two#faces";
+        let input = request("showpage", json!({"path":path}));
+        assert!(input.target(true).is_ok());
+        assert_eq!(input.params.unwrap().path.as_deref(), Some(path));
+        for path in [
+            "/show/other/",
+            "/show/legacy%3Asession.1/../other/",
+            "//external.example/show/legacy%3Asession.1/",
+            "/settings",
+        ] {
+            assert!(
+                request("showpage", json!({"path":path})).target(true).is_err(),
+                "{path}"
+            );
+        }
+        let mut payload = serde_json::to_value(request("showpage", json!({}))).unwrap();
+        payload["sharedUrl"] = json!("https://external.example/p/share/");
+        assert!(serde_json::from_value::<Request>(payload).is_err());
+    }
     // Review of 9b67dcd0: a Show renamed since a Dock tile, a search result or an
     // in-flight request took its name must not have that old name written back
     // when the request reuses the open window. The page names a Show window.
