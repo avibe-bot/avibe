@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { useApi } from '@/context/ApiContext';
 import {
   formatTrialDuration,
+  isTrialMessageOnlyError,
   type CustomAssistant,
   type TrialErrorKey,
   type TrialResult,
@@ -108,6 +109,9 @@ export const CustomAssistantRow: React.FC<{
         command: commandName || assistant.command.split(/\s+/)[0] || assistant.command,
       });
     }
+    if (isTrialMessageOnlyError(key)) {
+      return t('settings.backends.addAssistant.errors.connection_failed');
+    }
     switch (key) {
       case 'unsupported_protocol':
         return t('settings.backends.addAssistant.errors.unsupported_protocol');
@@ -115,12 +119,6 @@ export const CustomAssistantRow: React.FC<{
         return t('settings.backends.addAssistant.errors.session_failed');
       case 'timed_out':
         return t('settings.backends.addAssistant.errors.timed_out');
-      case 'incomplete_response':
-        return t('settings.backends.addAssistant.errors.incomplete_response');
-      case 'empty_response':
-        return t('settings.backends.addAssistant.errors.empty_response');
-      case 'reply_too_large':
-        return t('settings.backends.addAssistant.errors.reply_too_large');
       case 'needs_sign_in':
         return t('settings.backends.addAssistant.errors.needs_sign_in');
       case 'connection_failed':
@@ -160,11 +158,12 @@ export const CustomAssistantRow: React.FC<{
               }
             />
             {assistant.enabled
-              ? t('settings.backends.addAssistant.statusReady')
+              ? t('onboarding.setup.enabled')
               : t('settings.backends.addAssistant.statusDisabled')}
           </Badge>
           <ToggleSwitch
             enabled={assistant.enabled}
+            label={t('onboarding.setup.enableNamed', { name: assistant.name }) as string}
             onClick={() => onToggle(assistant, !assistant.enabled)}
           />
           <Button

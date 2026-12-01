@@ -185,7 +185,7 @@ describe('backend attention', () => {
     expect(screen.queryByRole('link', { name: 'Open Models page' })).toBeNull();
   });
 
-  it('gates the custom-assistant entry row on backend endpoint support', async () => {
+  it('gates the custom-assistant entry row on backend endpoint support and labels custom rows honestly', async () => {
     mocks.api.listCustomAssistants.mockResolvedValueOnce({ ok: false, assistants: [] });
     renderBackends();
 
@@ -193,10 +193,24 @@ describe('backend attention', () => {
     expect(screen.queryByRole('button', { name: 'Add' })).toBeNull();
 
     cleanup();
-    mocks.api.listCustomAssistants.mockResolvedValueOnce({ ok: true, assistants: [] });
+    mocks.api.listCustomAssistants.mockResolvedValueOnce({
+      ok: true,
+      assistants: [
+        {
+          id: 'acp_gemini_cli',
+          name: 'Gemini CLI',
+          command: 'gemini --acp',
+          enabled: true,
+          capabilities: { can_resume: true, offers_models: true },
+        },
+      ],
+    });
     renderBackends();
 
-    await rowOf('Vibey');
+    const gemini = await rowOf('Gemini CLI');
+    expect(within(gemini).getByText('Enabled')).toBeTruthy();
+    expect(within(gemini).queryByText('Ready')).toBeNull();
+    expect(within(gemini).getByRole('switch', { name: 'Enable Gemini CLI' })).toBeTruthy();
     expect(await screen.findByRole('button', { name: 'Add' })).toBeTruthy();
   });
 });

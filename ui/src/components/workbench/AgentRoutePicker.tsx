@@ -272,7 +272,17 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   // else its Agent's default.
   const lockedModel = agentLocked ? effectiveModel : null;
   const lockedModelLabel = useRememberedModelLabel(backend, lockedModel) ?? lockedModel;
-  const currentAgentLabel = displayedAgent?.display_name || currentAgent;
+  const agentDisplayLabel = (agent: VibeAgentBrief): string => {
+    if (
+      agent.backend_display_name &&
+      agent.name === agent.backend &&
+      (!agent.display_name || agent.display_name === agent.name)
+    ) {
+      return agent.backend_display_name;
+    }
+    return agent.display_name || agent.name;
+  };
+  const currentAgentLabel = displayedAgent ? agentDisplayLabel(displayedAgent) : currentAgent;
   const triggerLabel = (routeIsDefault && defaultLabel) || currentAgentLabel || defaultLabel || t('chat.pickAgent');
   const agentLabel = currentAgentLabel || defaultLabel || t('chat.pickAgent');
 
@@ -1131,7 +1141,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
                       }}
                     >
                       <BackendAvatar backend={agent.backend} className="size-3.5 shrink-0" />
-                      <span className="flex-1 truncate font-semibold">{agent.display_name || agent.name}</span>
+                      <span className="flex-1 truncate font-semibold">{agentDisplayLabel(agent)}</span>
                       {agent.model && <span className="truncate font-mono text-[9px] text-muted">{agent.model}</span>}
                       {active && <Check className="size-3.5 shrink-0" />}
                     </RouteItem>
@@ -1438,7 +1448,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
                         active={!routeIsDefault && agent.name === currentAgent}
                         onClick={() => pickAgent(agent)}
                       >
-                        <span className="flex-1 truncate font-semibold">{agent.display_name || agent.name}</span>
+                        <span className="flex-1 truncate font-semibold">{agentDisplayLabel(agent)}</span>
                         {agent.model && <span className="truncate font-mono text-[9px] text-muted">{agent.model}</span>}
                       </RouteItem>
                     ))}

@@ -97,6 +97,8 @@ export const CapabilityResultCard: React.FC<{
     <div
       className="shrink-0 divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0"
       data-acp-result-card=""
+      aria-live="polite"
+      aria-busy={checking || undefined}
     >
       {rows.map((row) => {
         const settled = row.state !== 'pending';
@@ -150,6 +152,9 @@ export const CapabilityResultCard: React.FC<{
               )}
             >
               {row.label}
+              {row.state === 'pending' && (
+                <span className="sr-only"> {t('common.loading')}</span>
+              )}
             </span>
           </div>
         );

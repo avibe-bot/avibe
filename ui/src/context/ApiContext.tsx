@@ -109,11 +109,10 @@ import {
   configMutationsToPayload,
   type ConfigMutation,
 } from '../lib/configMutations';
-import {
-  streamAssistantTrial,
-  type CustomAssistant,
-  type TrialProgressEvent,
-  type TrialResult,
+import type {
+  CustomAssistant,
+  TrialProgressEvent,
+  TrialResult,
 } from '../lib/customAssistants';
 
 export type { CustomAssistant, TrialProgressEvent, TrialResult };
@@ -5789,7 +5788,10 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         assistants: valid ? data.assistants! : [],
       };
     },
-    trialCustomAssistant: (payload, options) => streamAssistantTrial(payload, options),
+    trialCustomAssistant: async (payload, options) => {
+      const { streamAssistantTrial } = await import('../lib/customAssistants');
+      return streamAssistantTrial(payload, options);
+    },
     createCustomAssistant: (payload) => postJson('/api/settings/assistants', payload),
     updateCustomAssistant: async (id, payload) => {
       const { payloadJson } = await requestJson(

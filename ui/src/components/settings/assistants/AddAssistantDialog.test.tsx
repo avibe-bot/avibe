@@ -43,23 +43,55 @@ afterEach(() => {
 });
 
 describe('AddAssistantDialog', () => {
-  it('renders preset list without chevrons or duplicate command input, and filters with no-match guidance', () => {
-    renderDialog();
+  it('renders preset radiogroup without chevrons or duplicate command input, starts unselected, disables Test when filtered out, and moves focus inside dialog', () => {
+    const outerTrigger = document.createElement('button');
+    outerTrigger.textContent = 'Trigger';
+    document.body.appendChild(outerTrigger);
+    outerTrigger.focus();
 
+    renderDialog();
     const dialog = screen.getByRole('dialog');
+
+    // Focus moves inside the dialog instead of staying behind it.
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
     // No Start command input on the preset list tab.
     expect(within(dialog).queryByLabelText('Start command')).toBeNull();
-    // Selected option carries aria-selected="true"; unselected options render no chevron svg.
-    const options = within(dialog).getAllByRole('option');
-    expect(options.length).toBeGreaterThan(10);
-    expect(options[0].getAttribute('aria-selected')).toBe('true');
-    expect(options[1].querySelector('svg')).toBeNull();
 
-    // No-match search points explicitly to the "Enter command" tab.
-    fireEvent.change(within(dialog).getByRole('searchbox'), { target: { value: 'zzzz-unknown-agent' } });
+    // Presets render as a radiogroup with no chevrons and no pre-selected command.
+    const radios = [...dialog.querySelectorAll('[data-preset-id]')];
+    expect(radios.length).toBeGreaterThan(10);
+    expect(radios[0].getAttribute('aria-checked')).toBe('false');
+    expect(radios[0].querySelector('svg')).toBeNull();
+
+    // No preset pre-selected: Test connection stays disabled until user picks one.
+    const testBtn = within(dialog).getByRole('button', { name: 'Test connection' }) as HTMLButtonElement;
+    expect(testBtn.disabled).toBe(true);
+
+    // Pick Gemini CLI -> Test connection becomes enabled.
+    const geminiRow = dialog.querySelector('[data-preset-id="gemini"]') as HTMLButtonElement;
+    fireEvent.click(geminiRow);
+    expect(testBtn.disabled).toBe(false);
+
+    // Filter to Cursor -> Gemini CLI is hidden, so Test connection disables again.
+    const search = within(dialog).getByRole('searchbox');
+    fireEvent.change(search, { target: { value: 'cursor' } });
+    expect(dialog.querySelector('[data-preset-id="gemini"]')).toBeNull();
+    expect(dialog.querySelector('[data-preset-id="cursor"]')).toBeTruthy();
+    expect(testBtn.disabled).toBe(true);
+
+    // Selecting the visible Cursor row re-enables Test connection.
+    fireEvent.click(dialog.querySelector('[data-preset-id="cursor"]') as HTMLButtonElement);
+    expect(testBtn.disabled).toBe(false);
+
+    // Unmatched query shows empty state.
+    fireEvent.change(search, { target: { value: 'definitely-nonexistent-agent' } });
     expect(
       within(dialog).getByText('No matching assistants. Switch to "Enter command" to add it directly.'),
     ).toBeTruthy();
+    expect(testBtn.disabled).toBe(true);
+
+    outerTrigger.remove();
   });
 
   it('reveals capability rows incrementally on NDJSON progress, supports optional trial reply, and saves with trial_id', async () => {
@@ -87,6 +119,7 @@ describe('AddAssistantDialog', () => {
     renderDialog({ onSaved });
     const dialog = screen.getByRole('dialog');
 
+    fireEvent.click(dialog.querySelector('[data-preset-id="gemini"]') as HTMLButtonElement);
     fireEvent.click(within(dialog).getByRole('button', { name: 'Test connection' }));
     expect(within(dialog).getByText('Testing connection to Gemini CLI…')).toBeTruthy();
 
@@ -116,6 +149,11 @@ describe('AddAssistantDialog', () => {
     // Secondary button is always Cancel, and Edit sits beside the name.
     expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeTruthy();
     expect(within(dialog).getByRole('button', { name: 'Edit' })).toBeTruthy();
+
+    // IME composition Enter must not send the trial message.
+    const trialInput = within(dialog).getByLabelText('Send a trial message');
+    fireEvent.keyDown(trialInput, { key: 'Enter', keyCode: 229, isComposing: true });
+    expect(mocks.api.trialCustomAssistant).toHaveBeenCalledTimes(1);
 
     // Trial message error must not block Save.
     mocks.api.trialCustomAssistant.mockResolvedValueOnce({
@@ -161,6 +199,7 @@ describe('AddAssistantDialog', () => {
 
     renderDialog();
     const dialog = screen.getByRole('dialog');
+    fireEvent.click(dialog.querySelector('[data-preset-id="gemini"]') as HTMLButtonElement);
     fireEvent.click(within(dialog).getByRole('button', { name: 'Test connection' }));
 
     await within(dialog).findByRole('button', { name: 'Try again' });
@@ -205,11 +244,84 @@ describe('AddAssistantDialog', () => {
 
     renderDialog();
     const dialog = screen.getByRole('dialog');
+    fireEvent.click(dialog.querySelector('[data-preset-id="gemini"]') as HTMLButtonElement);
     fireEvent.click(within(dialog).getByRole('button', { name: 'Test connection' }));
 
     await within(dialog).findByText('Command gemini was not found on this computer');
     expect(within(dialog).getByRole('button', { name: 'Try again' })).toBeTruthy();
     expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeTruthy();
+  });
+
+  it('maps trial-message-only errors during initial probe to connection_failed instead of send-again text', async () => {
+    mocks.api.trialCustomAssistant.mockResolvedValueOnce({
+      can_converse: false,
+      can_resume: null,
+      offers_models: null,
+      sign_in: 'unknown',
+      error: 'empty_response',
+      command_name: null,
+      reply: null,
+      duration_ms: 120,
+      trial_id: null,
+    });
+
+    renderDialog();
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(dialog.querySelector('[data-preset-id="gemini"]') as HTMLButtonElement);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Test connection' }));
+
+    await within(dialog).findByText(
+      "Couldn't connect to this assistant. Make sure it runs in your terminal, then try again.",
+    );
+    expect(within(dialog).queryByText(/Send it again/)).toBeNull();
+  });
+
+  it('does not drop onSaved when Escape is pressed while Save is in flight', async () => {
+    let resolveCreate!: (value: { ok: true; assistant: CustomAssistant }) => void;
+    mocks.api.trialCustomAssistant.mockResolvedValueOnce({
+      can_converse: true,
+      can_resume: true,
+      offers_models: true,
+      sign_in: 'usable',
+      error: null,
+      command_name: null,
+      reply: 'Hi',
+      duration_ms: 200,
+      trial_id: 'trl_inflight',
+    });
+    mocks.api.createCustomAssistant.mockImplementationOnce(
+      () =>
+        new Promise<{ ok: true; assistant: CustomAssistant }>((resolve) => {
+          resolveCreate = resolve;
+        }),
+    );
+
+    const onClose = vi.fn();
+    const onSaved = vi.fn();
+    const created: CustomAssistant = {
+      id: 'acp_gemini_cli',
+      name: 'Gemini CLI',
+      command: 'gemini --acp',
+      enabled: true,
+      capabilities: { can_resume: true, offers_models: true },
+    };
+
+    renderDialog({ onClose, onSaved });
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(dialog.querySelector('[data-preset-id="gemini"]') as HTMLButtonElement);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Test connection' }));
+    const saveBtn = await within(dialog).findByRole('button', { name: 'Save' });
+    fireEvent.click(saveBtn);
+
+    // Pressing Escape while saving must not dismiss the dialog.
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+
+    resolveCreate({ ok: true, assistant: created });
+    await waitFor(() => {
+      expect(onSaved).toHaveBeenCalledWith(created);
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('uses edited name and command when retrying a failed preset', async () => {
@@ -250,6 +362,7 @@ describe('AddAssistantDialog', () => {
 
     renderDialog({ onSaved });
     const dialog = screen.getByRole('dialog');
+    fireEvent.click(dialog.querySelector('[data-preset-id="gemini"]') as HTMLButtonElement);
     fireEvent.click(within(dialog).getByRole('button', { name: 'Test connection' }));
 
     await within(dialog).findByText('Command gemini was not found on this computer');

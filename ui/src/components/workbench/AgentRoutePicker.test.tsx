@@ -1250,7 +1250,7 @@ describe('AgentRoutePicker Vibey new-model hint', () => {
     const customAgent = {
       id: 'agt_acp_kimi',
       name: 'acp_kimi',
-      display_name: 'Kimi',
+      display_name: 'acp_kimi',
       description: null,
       backend: 'acp_kimi',
       backend_display_name: 'Kimi',

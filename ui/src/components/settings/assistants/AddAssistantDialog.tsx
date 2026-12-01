@@ -11,10 +11,12 @@ import { useApi } from '@/context/ApiContext';
 import { useToast } from '@/context/ToastContext';
 import {
   formatTrialDuration,
+  isTrialMessageOnlyError,
   type CustomAssistant,
   type TrialErrorKey,
 } from '@/lib/customAssistants';
 import { errorMessage } from '@/lib/errorMessage';
+import { isComposingKey } from '@/lib/imeComposition';
 
 import { ACP_ASSISTANT_PRESETS } from './acpPresets';
 import { CapabilityResultCard, type CapabilitySnapshot } from './CapabilityResultCard';
@@ -76,7 +78,7 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
   const [mode, setMode] = useState<InputMode>(isEdit ? 'custom' : 'preset');
   const [stage, setStage] = useState<DialogStage>('pick');
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedPresetId, setSelectedPresetId] = useState<string>(ACP_ASSISTANT_PRESETS[0].id);
+  const [selectedPresetId, setSelectedPresetId] = useState<string | null>(null);
   const [customName, setCustomName] = useState(assistant?.name ?? '');
   const [customCommand, setCustomCommand] = useState(assistant?.command ?? '');
 
@@ -102,6 +104,8 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
 
   const abortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
+  const dialogTitleRef = useRef<HTMLHeadingElement | null>(null);
+  const presetButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -120,13 +124,13 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
   }, [searchQuery]);
 
   const selectedPreset = useMemo(
-    () => ACP_ASSISTANT_PRESETS.find((item) => item.id === selectedPresetId) ?? ACP_ASSISTANT_PRESETS[0],
-    [selectedPresetId],
+    () => (selectedPresetId ? filteredPresets.find((item) => item.id === selectedPresetId) ?? null : null),
+    [filteredPresets, selectedPresetId],
   );
 
   const usePresetSelection = !isEdit && mode === 'preset' && stage === 'pick';
-  const activeName = usePresetSelection ? selectedPreset.name : customName.trim();
-  const activeCommand = usePresetSelection ? selectedPreset.command : customCommand.trim();
+  const activeName = usePresetSelection ? (selectedPreset?.name ?? '') : customName.trim();
+  const activeCommand = usePresetSelection ? (selectedPreset?.command ?? '') : customCommand.trim();
 
   const commandChangedInEdit = Boolean(
     isEdit && assistant && customCommand.trim() !== assistant.command.trim(),
@@ -142,6 +146,7 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
   };
 
   const handleClose = () => {
+    if (saving || removing) return;
     cancelInFlight();
     onClose();
   };
@@ -149,8 +154,10 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
   const handleEditDetails = () => {
     cancelInFlight();
     if (!isEdit && mode === 'preset') {
-      setCustomName(selectedPreset.name);
-      setCustomCommand(selectedPreset.command);
+      if (selectedPreset) {
+        setCustomName(selectedPreset.name);
+        setCustomCommand(selectedPreset.command);
+      }
       setMode('custom');
     }
     setStage('pick');
@@ -232,7 +239,11 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
 
       if (result.error || !result.can_converse) {
         setMode('custom');
-        setErrorKey(result.error ?? 'connection_failed');
+        const probeError =
+          !result.error || isTrialMessageOnlyError(result.error)
+            ? 'connection_failed'
+            : result.error;
+        setErrorKey(probeError);
         setStage('error');
         return;
       }
@@ -319,9 +330,9 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
           patch.trial_id = trialId;
         }
         const res = await api.updateCustomAssistant(assistant.id, patch);
+        onSaved(res.assistant);
         if (!mountedRef.current) return;
         showToast(t('common.saved') as string, 'success');
-        onSaved(res.assistant);
         onClose();
       } else if (trialId) {
         const res = await api.createCustomAssistant({
@@ -330,9 +341,9 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
           trial_id: trialId,
           enabled: true,
         });
+        onSaved(res.assistant);
         if (!mountedRef.current) return;
         showToast(t('common.saved') as string, 'success');
-        onSaved(res.assistant);
         onClose();
       }
     } catch (err) {
@@ -348,8 +359,8 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
     setRemoving(true);
     try {
       await api.removeCustomAssistant(assistant.id);
-      if (!mountedRef.current) return;
       onRemoved?.(assistant.id);
+      if (!mountedRef.current) return;
       onClose();
     } catch (err) {
       if (!mountedRef.current) return;
@@ -407,7 +418,14 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
         keepOnOutsideClick
         closeLabel={t('common.close') as string}
         mobileSheetHeight="tall"
-        onOpenAutoFocus={(event) => event.preventDefault()}
+        {...(isEdit ? { 'aria-describedby': undefined } : {})}
+        onOpenAutoFocus={(event) => {
+          event.preventDefault();
+          dialogTitleRef.current?.focus();
+        }}
+        onEscapeKeyDown={(event) => {
+          if (saving || removing) event.preventDefault();
+        }}
         className="flex flex-col gap-0 overflow-hidden p-0 md:h-[620px] md:max-w-[540px] max-md:h-[85dvh] max-md:pt-2.5"
       >
         {/* Fixed header */}
@@ -416,15 +434,21 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
             <div className="flex size-9 shrink-0 items-center justify-center rounded-[10px] bg-mint-soft text-mint-ink">
               <Terminal className="size-[18px]" />
             </div>
-            <DialogTitle className="text-[16px] font-semibold tracking-tight text-foreground">
+            <DialogTitle
+              ref={dialogTitleRef}
+              tabIndex={-1}
+              className="text-[16px] font-semibold tracking-tight text-foreground outline-none"
+            >
               {isEdit && assistant
                 ? t('settings.backends.addAssistant.configureTitle', { name: assistant.name })
                 : t('settings.backends.addAssistant.dialogTitle')}
             </DialogTitle>
           </div>
-          <DialogDescription className="text-[12px] leading-relaxed text-muted">
-            {t('settings.backends.addAssistant.dialogDescription')}
-          </DialogDescription>
+          {!isEdit && (
+            <DialogDescription className="text-[12px] leading-relaxed text-muted">
+              {t('settings.backends.addAssistant.dialogDescription')}
+            </DialogDescription>
+          )}
         </div>
 
         {/* Stable scrolling middle */}
@@ -481,19 +505,45 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
                     </div>
                   ) : (
                     <div
-                      role="listbox"
+                      role="radiogroup"
                       aria-label={t('settings.backends.addAssistant.tabList') as string}
                       className="min-h-0 flex-1 divide-y divide-border overflow-y-auto rounded-xl border border-edge bg-surface shadow-elevation-0"
                     >
-                      {filteredPresets.map((preset) => {
-                        const selected = preset.id === selectedPreset.id;
+                      {filteredPresets.map((preset, index) => {
+                        const selected = preset.id === selectedPreset?.id;
+                        const isTabStop = selected || (!selectedPreset && index === 0);
                         return (
                           <button
                             key={preset.id}
+                            ref={(el) => {
+                              presetButtonRefs.current[index] = el;
+                            }}
                             type="button"
-                            role="option"
-                            aria-selected={selected}
+                            role="radio"
+                            aria-checked={selected}
+                            data-preset-id={preset.id}
+                            tabIndex={isTabStop ? 0 : -1}
                             onClick={() => setSelectedPresetId(preset.id)}
+                            onKeyDown={(e) => {
+                              if (isComposingKey(e)) return;
+                              let nextIndex = -1;
+                              if (e.key === 'ArrowDown') {
+                                nextIndex = (index + 1) % filteredPresets.length;
+                              } else if (e.key === 'ArrowUp') {
+                                nextIndex =
+                                  (index - 1 + filteredPresets.length) % filteredPresets.length;
+                              } else if (e.key === 'Home') {
+                                nextIndex = 0;
+                              } else if (e.key === 'End') {
+                                nextIndex = filteredPresets.length - 1;
+                              }
+                              if (nextIndex >= 0) {
+                                e.preventDefault();
+                                const nextPreset = filteredPresets[nextIndex];
+                                setSelectedPresetId(nextPreset.id);
+                                presetButtonRefs.current[nextIndex]?.focus();
+                              }
+                            }}
                             className={clsx(
                               'flex w-full items-center gap-3 px-3.5 py-2.5 text-left transition-colors',
                               selected ? 'bg-mint-soft/45' : 'hover:bg-wash',
@@ -760,7 +810,8 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
                 <Button
                   type="button"
                   variant="ghost"
-                  size="2xs"
+                  size="xs"
+                  className="min-h-[36px] px-2.5"
                   onClick={handleEditDetails}
                   disabled={sendingTrial || saving}
                 >
@@ -784,7 +835,7 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
                       value={trialDraft}
                       onChange={(e) => setTrialDraft(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter' && !e.shiftKey) {
+                        if (e.key === 'Enter' && !e.shiftKey && !isComposingKey(e)) {
                           e.preventDefault();
                           void runTrialMessage();
                         }
@@ -837,7 +888,8 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
                 <Button
                   type="button"
                   variant="ghost"
-                  size="2xs"
+                  size="xs"
+                  className="min-h-[36px] px-2.5"
                   onClick={handleEditDetails}
                   disabled={saving}
                 >

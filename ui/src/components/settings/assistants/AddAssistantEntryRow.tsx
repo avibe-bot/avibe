@@ -26,7 +26,6 @@ export const AddAssistantEntryRow: React.FC<{
       <div
         className="onboarding-assistant onboarding-assistant-row"
         data-add-acp-entry="setup"
-        aria-label={title}
       >
         <div className="onboarding-card-identity onboarding-row-main">
           <span

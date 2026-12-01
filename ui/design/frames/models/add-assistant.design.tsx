@@ -208,7 +208,10 @@ const designFrames = frames([
   },
 
   // 03. Add dialog — preset list choice (no chevrons, no duplicate command field)
-  ...dialogPair('03-dialog-list', '03 · 添加弹窗 · 从常见名单选择', {}, openAddDialog),
+  ...dialogPair('03-dialog-list', '03 · 添加弹窗 · 从常见名单选择', {}, [
+    ...openAddDialog,
+    '[role="dialog"] >> [data-preset-id="gemini"]',
+  ]),
 
   // 04. Add dialog — own command
   ...dialogPair('04-dialog-custom', '04 · 添加弹窗 · 自己填写名称与启动命令', {}, [
@@ -223,7 +226,7 @@ const designFrames = frames([
     '05-dialog-trying',
     '05 · 添加弹窗 · 试连中（固定高度不跳动）',
     { 'POST /api/settings/assistants/trial': UNANSWERED },
-    [...openAddDialog, ...clickTestInDialog],
+    [...openAddDialog, '[role="dialog"] >> [data-preset-id="gemini"]', ...clickTestInDialog],
   ),
 
   // 06. Add dialog — result card all ticks (Cancel + Save, optional trial input)
@@ -231,7 +234,7 @@ const designFrames = frames([
     '06-dialog-result-ok',
     '06 · 添加弹窗 · 结果卡全部通过',
     { 'POST /api/settings/assistants/trial': TRIAL_ALL_OK },
-    [...openAddDialog, ...clickTestInDialog],
+    [...openAddDialog, '[role="dialog"] >> [data-preset-id="gemini"]', ...clickTestInDialog],
   ),
 
   // 07. Add dialog — result card with gaps (sign-in first, no chat row, Cancel + Try again)
@@ -253,7 +256,7 @@ const designFrames = frames([
     '08-dialog-not-found',
     '08 · 添加弹窗 · 试连失败（未找到命令，平实引导）',
     { 'POST /api/settings/assistants/trial': TRIAL_NOT_FOUND },
-    [...openAddDialog, ...clickTestInDialog],
+    [...openAddDialog, '[role="dialog"] >> [data-preset-id="gemini"]', ...clickTestInDialog],
   ),
 
   // 09. Add dialog — trial message reply received & ready to save
@@ -263,6 +266,7 @@ const designFrames = frames([
     { 'POST /api/settings/assistants/trial': TRIAL_ALL_OK },
     [
       ...openAddDialog,
+      '[role="dialog"] >> [data-preset-id="gemini"]',
       ...clickTestInDialog,
       '[role="dialog"] >> role=button[name="{t:settings.backends.addAssistant.trialSend}"]',
     ],
