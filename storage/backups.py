@@ -1374,9 +1374,9 @@ def _check_restore_boundaries(staged: Path, registry: Path) -> None:
             if (read_compatibility_epoch(db) or 0) >= epoch:
                 raise IncompatibleDatabaseRevisionError(refusal)
     except (sqlite3.DatabaseError, CompatibilityEpochError):
-        pass  # Missing/corrupt live registry: fall through to the independent private evidence.
-    else:
-        return
+        pass  # An unreadable main alone is not affirmative cut evidence.
+    # A readable pre-cut main may have been put beside a surviving sealed store.
+    # The two sides independently veto a single-registry restore.
     directory = registry.parent / 'mobile'
     if not directory.exists():
         return

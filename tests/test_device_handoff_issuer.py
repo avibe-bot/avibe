@@ -138,7 +138,7 @@ with cut_graph(graph):
     assert not list((registry.parent / 'mobile').glob('baseline-*'))
 
 
-@pytest.mark.parametrize('live_main', ['paired', 'missing'])
+@pytest.mark.parametrize('live_main', ['paired', 'missing', 'readable-pre-cut'])
 def test_pre_cut_rollback_point_cannot_overwrite_a_physically_paired_home(tmp_path, monkeypatch, live_main):
     """Offline restore barrier on physical seals; not proof of the release cut."""
     import json
@@ -170,8 +170,12 @@ def test_pre_cut_rollback_point_cannot_overwrite_a_physically_paired_home(tmp_pa
             assert cut.read_compatibility_epoch(db) == 3
         backup_bytes = image.read_bytes()
         baseline_manifest = (source.baseline / 'manifest').read_bytes()
-        if live_main == 'missing':
+        if live_main != 'paired':
             main.rename(main.with_suffix('.retained'))
+        if live_main == 'readable-pre-cut':
+            main.write_bytes(backup_bytes)
+            with closing(sqlite3.connect(main.as_uri() + '?mode=ro', uri=True)) as db:
+                assert cut.read_compatibility_epoch(db) == 3
         with pytest.raises(migrations.IncompatibleDatabaseRevisionError, match='device update has already begun') as refused:
             backups.restore_sqlite_backup(point, main)
         assert 'No database was replaced.' in str(refused.value)
@@ -181,6 +185,8 @@ def test_pre_cut_rollback_point_cannot_overwrite_a_physically_paired_home(tmp_pa
         assert not (point / backups.REPLACED_DATABASE_NAME).exists()
         if live_main == 'missing':
             assert not os.path.lexists(main)
+        elif live_main == 'readable-pre-cut':
+            assert main.read_bytes() == backup_bytes
         else:
             with closing(sqlite3.connect(main)) as db:
                 db.execute('BEGIN')
