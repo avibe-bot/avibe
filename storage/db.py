@@ -270,7 +270,9 @@ def dispose_cached_sqlite_engines(db_path: Path | None = None) -> None:
             _cached_engines.clear()
             _checked_sqlite_paths.clear()
         else:
-            path = resolve_sqlite_path(db_path)
+            # Disposing an idle pool is not opening the database. Offline
+            # recovery must be able to evict it even if live storage is gone.
+            path = db_path.expanduser().resolve()
             engines = [_cached_engines.pop(key) for key in ((path, False), (path, True)) if key in _cached_engines]
             _checked_sqlite_paths.pop(path, None)
     for engine in engines:

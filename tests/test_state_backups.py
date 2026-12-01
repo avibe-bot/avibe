@@ -896,7 +896,7 @@ def test_a_restore_leaves_no_journal_from_the_displaced_generation(restore_state
     assert replaced is not None and replaced.exists()
 
 
-def test_restore_refuses_missing_live_registry_and_preserves_orphan_journal(restore_state_dir: Path) -> None:
+def test_a_restore_over_a_missing_database_leaves_no_orphan_journal(restore_state_dir: Path) -> None:
     # Same rule, on the branch that has nothing to displace. A migration can end
     # with the live name holding no database and its log still beside it, and a
     # log is paired to a database by name -- SQLite validates the log's own
@@ -921,16 +921,11 @@ def test_restore_refuses_missing_live_registry_and_preserves_orphan_journal(rest
     assert [orphan.name for orphan in orphans if orphan.exists()] == [orphan.name for orphan in orphans]
     db_path.unlink()
 
-    evidence = {sidecar: sidecar.read_bytes() for sidecar in orphans}
-    from storage.migrations import IncompatibleDatabaseRevisionError
+    replaced = backups.restore_sqlite_backup(rollback_point, db_path)
 
-    with pytest.raises(IncompatibleDatabaseRevisionError, match='recovery files present'):
-        backups.restore_sqlite_backup(rollback_point, db_path)
-
-    assert not db_path.exists()
-    assert {sidecar: sidecar.read_bytes() for sidecar in orphans} == evidence
-    assert _db_contents(rollback_point / 'vibe.sqlite') == point_contents
-    assert not (rollback_point / backups.REPLACED_DATABASE_NAME).exists()
+    assert replaced is None
+    assert [orphan.name for orphan in orphans if orphan.exists()] == []
+    assert _db_contents(db_path) == point_contents
 
 
 def test_a_restore_that_cannot_be_staged_leaves_the_database_alone(restore_state_dir: Path) -> None:

@@ -1341,7 +1341,53 @@ def _require_pre_cut_restore_registry(registry: Path) -> None:
         decision.compatible_open or len(decision.stored_revisions) != 1
         or "" in decision.stored_revisions or (decision.compatibility_epoch or 0) >= 4
     ):
-        raise IncompatibleDatabaseRevisionError("Single-database restore requires verified pre-cut registries on both sides")
+        raise IncompatibleDatabaseRevisionError("This backup is not a verified database from before the device storage update. Keep it and select a compatible pre-update backup.")
+
+
+def _check_live_restore_boundary(registry: Path) -> None:
+    """The damaged live file is not the image being admitted. Look for cut evidence."""
+    from storage.compatibility import CompatibilityEpochError, read_compatibility_epoch
+    from storage.device_cutover import MAIN_TABLES, PHASE_KEY, PREFIX, PRIVATE_SEAL
+    from storage.device_migration_target import device_boundary, _descendants
+    from alembic.script import ScriptDirectory
+    from storage.migrations import IncompatibleDatabaseRevisionError, alembic_dir
+
+    # The installed revision graph does not depend on the live file's ability
+    # to pass writable-open admission (it may not even exist).
+    graph = ScriptDirectory(str(alembic_dir()))
+    boundary = device_boundary(graph)
+    if boundary is None:
+        return
+    refusal = ('Device storage has already been updated. Restoring this database alone could undo device '
+               'pairing or repeat phone actions. Keep the database and backups; recover with the updated version.')
+    try:
+        with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
+            db.execute('BEGIN')
+            tables = {row[0] for row in db.execute('SELECT name FROM sqlite_schema')}
+            if (any(PREFIX + t in tables for t in MAIN_TABLES) or ('alembic_version' in tables and any(
+                row[0] in _descendants(graph, boundary) for row in db.execute('SELECT version_num FROM alembic_version')
+            )) or ('state_meta' in tables and db.execute('SELECT 1 FROM state_meta WHERE key=?', (PHASE_KEY,)).fetchone())):
+                raise IncompatibleDatabaseRevisionError(refusal)
+            if (read_compatibility_epoch(db) or 0) >= boundary.module.COMPATIBILITY_EPOCH:
+                raise IncompatibleDatabaseRevisionError(refusal)
+    except (sqlite3.DatabaseError, CompatibilityEpochError):
+        pass  # Missing/corrupt live registry: fall through to the independent private evidence.
+    else:
+        return
+    directory = registry.parent / 'mobile'
+    if not directory.exists():
+        return
+    legacy = directory / 'mobile.sqlite3'
+    if (legacy.is_dir() or os.path.lexists(directory / 'device-v1.sqlite3') or
+            any(p.name.startswith('baseline-') and p.is_dir() for p in directory.iterdir())):
+        raise IncompatibleDatabaseRevisionError(refusal)
+    if legacy.is_file() and not legacy.is_symlink():
+        try:
+            with closing(sqlite3.connect(legacy.as_uri() + '?mode=ro', uri=True)) as db:
+                if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (PRIVATE_SEAL,)).fetchone():
+                    raise IncompatibleDatabaseRevisionError(refusal)
+        except sqlite3.DatabaseError:
+            pass  # Not affirmative private seal evidence; never initialize or repair it here.
 
 
 def restore_sqlite_backup(backup_dir: Path, db_path: Path) -> Path | None:
@@ -1440,7 +1486,7 @@ def _restore_sqlite_backup_locked(backup_dir: Path, db_path: Path) -> Path | Non
         # Check the image being promoted. If that image is bad, do not open
         # live SQLite at all: even a read-only open can initialize its shm.
         _require_pre_cut_restore_registry(staged)
-        _require_pre_cut_restore_registry(target)
+        _check_live_restore_boundary(target)
         _record_restore_verification(source_db.parent, status="passed")
     except Exception:
         for stale in staged_paths:

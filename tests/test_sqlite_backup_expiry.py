@@ -314,8 +314,9 @@ def test_restore_revokes_all_prior_expiry_and_preserves_displaced_writes(restore
     )
 
 
-@pytest.mark.parametrize("side", ["live", "incoming"])
-@pytest.mark.parametrize("reason", ["unknown-revision", "partial-cut-evidence"])
+@pytest.mark.parametrize(('side', 'reason'), [
+    ('incoming', 'unknown-revision'), ('incoming', 'partial-cut-evidence'), ('live', 'partial-cut-evidence'),
+])
 def test_restore_phase_refusal_holds_expiry_without_promoting(restore_state_dir, side, reason):
     from contextlib import closing
     from storage.migrations import IncompatibleDatabaseRevisionError
