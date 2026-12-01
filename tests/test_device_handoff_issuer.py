@@ -16,7 +16,7 @@ from config import paths
 from storage import device_cutover as cut, migrations
 from storage.importer import ensure_sqlite_state
 from storage.mobile_store import MobileStore
-from tests.fixtures.device_handoff_entry import prior_install
+from tests.fixtures.device_handoff_entry import prior_install, settle_launch_files
 from tests.fixtures.device_handoff_graph import cut_graph
 from vibe import device_cutover_handoff as handoff, runtime
 
@@ -161,6 +161,7 @@ raise AssertionError('did not die at the selected boundary')
     pkg = prior_install(tmp_path/'retiree')
     (pkg/'__init__.py').touch()
     (pkg/'ui_server.py').write_text('def run_ui_server():\n    pass\n')
+    settle_launch_files()
     with subprocess.Popen([sys.executable,'-c', 'from vibe.ui_server import run_ui_server; '
                            'run_ui_server(); import sys; print("draining", flush=True); sys.stdin.readline()'],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=pkg.parent, env=env) as p:

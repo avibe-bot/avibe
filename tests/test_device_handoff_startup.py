@@ -12,7 +12,7 @@ import pytest
 
 from config import paths
 from core import device_channel_release
-from tests.fixtures.device_handoff_entry import prior_install
+from tests.fixtures.device_handoff_entry import fixture_birth, prior_install, settle_launch_files
 from vibe import device_cutover_handoff as handoff, runtime
 
 pytestmark = pytest.mark.no_sqlite_template
@@ -43,7 +43,7 @@ def test_entry_boundary(flags, role, tmp_path, monkeypatch):
     (tmp_path/'main.py').touch()
     # This is a synthetic observation, not the candidate's interpreter state.
     proc = SimpleNamespace(pid=os.getpid(), cwd=lambda: str(tmp_path), environ=lambda: {},
-                           create_time=lambda: float('inf'))
+                           create_time=fixture_birth)
     monkeypatch.chdir(tmp_path)  # /proc/<pid>/cwd on Linux must agree.
     flags = [str(tmp_path/'tool.py') if arg == '/absolute/tool.py' else arg for arg in flags]
     assert handoff.processes._role(proc, ['python', *flags]) == role
@@ -335,6 +335,7 @@ def test_published_child_can_register_while_deferred_service_prepares_and_runs(m
     env['PYTHONPATH'] = str(Path(__file__).resolve().parents[1])
     code = ('from vibe.ui_server import run_ui_server; import sys; print("born",flush=True); sys.stdin.readline(); '
             'run_ui_server(); print("registered",flush=True); sys.stdin.readline()')
+    settle_launch_files()
     with subprocess.Popen([sys.executable, '-u', '-c', code], cwd=tmp_path, env=env, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True) as child:
         try:

@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from config import paths
-from tests.fixtures.device_handoff_entry import prior_install
+from tests.fixtures.device_handoff_entry import prior_install, settle_launch_files
 from vibe import device_cutover_handoff as handoff, runtime
 
 pytestmark = pytest.mark.no_sqlite_template
@@ -115,6 +115,7 @@ sys.stdin.readline()
         alias.symlink_to(pkg, target_is_directory=True)
         arg = str(alias/script.name)
     entry = ['-u', '-m', 'vibe.service_main'] if shape == 'module' else ['-BsO', '-X', 'utf8', arg]
+    settle_launch_files()
     with subprocess.Popen([sys.executable, *entry], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                           cwd=cwd, env={**env, 'PYTHONPATH': str(root)}) as child:
         try:

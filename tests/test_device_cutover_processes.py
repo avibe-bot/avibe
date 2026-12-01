@@ -7,13 +7,12 @@ from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
-import time
 
 import psutil
 import pytest
 
 from config import paths
-from tests.fixtures.device_handoff_entry import prior_install
+from tests.fixtures.device_handoff_entry import after_fixture_birth, fixture_birth, prior_install, settle_launch_files
 from vibe import device_cutover_processes as inventory
 from vibe import runtime
 
@@ -34,6 +33,7 @@ def test_unrecorded_process_of_aliased_home_remains_until_os_exit(tmp_path, monk
     service.write_text(wait)
     other = tmp_path / 'elsewhere'
     other.mkdir()
+    settle_launch_files()
     with ExitStack() as stack:
         def child(args, directory):
             env = {key: os.environ[key] for key in ('PATH', 'SYSTEMROOT') if key in os.environ}
@@ -95,7 +95,7 @@ def test_renamed_entry_without_a_released_token_is_outside_first_discovery(tmp_p
     alias = root/('launcher'+suffix)
     alias.hardlink_to(main)
     assert alias.samefile(main)
-    proc = SimpleNamespace(pid=os.getpid(), create_time=lambda: float('inf'))
+    proc = SimpleNamespace(pid=os.getpid(), create_time=fixture_birth)
     assert inventory._role(proc, [str(main)]) == 'service'
     assert inventory._role(proc, ['python', str(alias)]) is None  # L7, even at the same inode.
     visible = tmp_path/'main.py'
@@ -111,8 +111,9 @@ def test_plausible_live_execution_with_unproved_origin_never_becomes_a_stop_targ
     file = pkg/'service_main.py'
     file.touch()
     monkeypatch.chdir(pkg)
-    born = time.time()
+    born = fixture_birth()
     if failure == 'replaced':
+        after_fixture_birth(born)
         new = pkg/'new'
         new.write_text('# different program')
         new.replace(file)
@@ -191,6 +192,7 @@ def test_neutral_interpreter_alias_runs_checkout_entry(tmp_path, monkeypatch):
     script.write_text('import sys; print("live", flush=True); sys.stdin.readline()')
     env = {key: os.environ[key] for key in ('PATH', 'HOME', 'SYSTEMROOT') if key in os.environ}
     env.update(AVIBE_HOME=str(home), PYTHONHOME=sys.base_prefix)
+    settle_launch_files()
     with subprocess.Popen([str(neutral), str(script)], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           text=True) as child:
         try:
@@ -218,7 +220,7 @@ def test_clustered_isolated_module_resolves_in_observed_install(tmp_path, monkey
     (pkg/'__init__.py').touch()
     (pkg/'service_main.py').touch()
     proc = SimpleNamespace(pid=os.getpid(), _proc=SimpleNamespace(exe=lambda: sys.executable), environ=lambda: {},
-                           cwd=lambda: pytest.fail('isolated module used cwd'), create_time=lambda: time.time())
+                           cwd=lambda: pytest.fail('isolated module used cwd'), create_time=fixture_birth)
     assert inventory._role(proc, [str(binary), '-Im', 'vibe.service_main'], image=inventory._native_image(proc)) == 'service'
 
 
@@ -249,7 +251,7 @@ def test_role_needs_native_interpreter_evidence(tmp_path, monkeypatch, name, ent
     proc = SimpleNamespace(pid=pid, _proc=SimpleNamespace(exe=native),
                            exe=lambda: pytest.fail('public exe can guess from argv[0]'),
                            cmdline=lambda: [sys.executable, *args], environ=lambda: {'HOME': str(tmp_path),
-                           'USERPROFILE': str(tmp_path)}, cwd=lambda: str(pkg.parent), create_time=lambda: time.time(),
+                           'USERPROFILE': str(tmp_path)}, cwd=lambda: str(pkg.parent), create_time=fixture_birth,
                            uids=lambda: SimpleNamespace(real=os.getuid(), effective=os.getuid()), username=lambda: 'user',
                            status=lambda: psutil.STATUS_SLEEPING)
     if sys.platform.startswith('linux'):
@@ -351,6 +353,33 @@ def test_unrelated_complete_argv_does_not_inspect_the_filesystem(monkeypatch, ar
     assert inventory._observe(37, {37}, None, 'user') is None
 
 
+@pytest.mark.parametrize('age, older', [(-.1, False), (.001, False), (4.0, False), (4.01, True)])
+def test_path_order_at_birth_clock_boundary(tmp_path, age, older):
+    # Independent clocks: a later mutation can be stamped just BEFORE the
+    # reported birth. Only the last row may support a role or path negative.
+    root = tmp_path.resolve()
+    entry = root/'main.py'
+    entry.touch()
+    home = root/'home'
+    home.mkdir()
+    alias = root/'alias'
+    alias.symlink_to(entry)
+    proc = SimpleNamespace(pid=os.getpid(), environ=lambda: {'AVIBE_HOME': str(home)})
+    for obj, check in ((entry, lambda born: inventory._entry_file(proc, entry)),
+                       (alias, lambda born: inventory._observed_path(alias, born))):
+        born = obj.lstat().st_ctime + age
+        proc.create_time = lambda: born
+        if older:
+            assert check(born) == entry
+        else:
+            with pytest.raises(inventory.CoverageUnknown):
+                check(born)
+    proc.create_time = lambda: home.stat().st_ctime + age
+    assert inventory._same_home(proc, root.stat()) is (False if older else None)
+    if os.name == 'posix':
+        assert inventory._stable_missing(root, ('runtime.py',), root.stat().st_ctime + age) is older
+
+
 @pytest.mark.parametrize('shape', ['relative', 'changed', 'unlink-runtime', 'wheel-link', 'recorded',
                                    'wrapper-project', 'wrapper-avibe', 'mixed', 'dangling', 'second-script'])
 def test_structural_negative_requires_stable_absence_for_every_script(tmp_path, monkeypatch, shape):
@@ -380,7 +409,9 @@ def test_structural_negative_requires_stable_absence_for_every_script(tmp_path, 
     if shape == 'second-script':
         argv += [str(wheel)]
     monkeypatch.chdir(project)  # Match the test-owned process cwd/root on Linux.
-    born = time.time()
+    born = fixture_birth()
+    if shape in ('changed', 'unlink-runtime'):
+        after_fixture_birth(born)
     if shape == 'changed':
         (project/'post-birth').touch()
         assert project.stat().st_ctime > born

@@ -7,6 +7,7 @@ The caller freezes UI admission and service entry before relying on the result.
 from __future__ import annotations
 
 import ast
+import math
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -131,6 +132,17 @@ def _target_path(proc: psutil.Process, value: str) -> Path:
     return Path(cwd) / target
 
 
+# Whole-second boot time plus a process clock tick on Linux; allow coarse
+# local filesystem timestamps as well. Use the same conservative window on
+# macOS and Windows rather than treating a nanosecond stat field as accuracy.
+_PATH_BIRTH_MARGIN = 4.0  # seconds
+
+
+def _predates_birth(info: os.stat_result, born: float) -> bool:
+    """Only a change strictly outside the uncertainty window can predate launch."""
+    return math.isfinite(born) and 0 < info.st_ctime < born - _PATH_BIRTH_MARGIN
+
+
 def _observed_path(path: Path, born: float) -> Path:
     """Resolve the current path, rejecting links observed to change after birth.
 
@@ -151,7 +163,7 @@ def _observed_path(path: Path, born: float) -> Path:
             resolved = candidate
             continue
         links += 1
-        if links > 40 or info.st_ctime > born:
+        if links > 40 or not _predates_birth(info, born):
             raise CoverageUnknown
         target = candidate.readlink()
         after = candidate.lstat()
@@ -198,7 +210,7 @@ def _same_home(proc: psutil.Process, home: os.stat_result) -> bool | None:
             return None
         if os.path.samestat(info, home):
             return True
-        if info.st_ctime > born:
+        if not _predates_birth(info, born):
             all_resolved = False  # A new directory cannot disprove a former binding.
         # A long-lived process may have selected the legacy directory before
         # the modern default was created. Consider both physical identities.
@@ -287,7 +299,7 @@ def _entry_file(proc, path):
     born = proc.create_time()
     file = _observed_path(path, born)
     info = file.stat()
-    if not stat.S_ISREG(info.st_mode) or info.st_ctime > born:
+    if not stat.S_ISREG(info.st_mode) or not _predates_birth(info, born):
         raise CoverageUnknown
     return file
 
@@ -362,7 +374,7 @@ def _stable_missing(directory: Path, names: tuple[str, ...], born: float) -> boo
             except FileNotFoundError:
                 after = directory.stat()
                 return (before.st_ino != 0 and os.path.samestat(before, after)
-                        and 0 < before.st_ctime_ns == after.st_ctime_ns and after.st_ctime <= born)
+                        and 0 < before.st_ctime_ns == after.st_ctime_ns and _predates_birth(after, born))
         finally:
             os.close(fd)
         directory = physical / name
