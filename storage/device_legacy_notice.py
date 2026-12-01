@@ -119,7 +119,11 @@ def _run_fact(rows, n):
     return 'delivered' if len(rows)==1 and tuple(rows[0]) == expected else 'uncertain'
 
 
-def _settle(reg, frozen, private_history, n, source, now):
+class _LanguageRequired(Exception):
+    """Only a new append requires the current language, not suppression or replay."""
+
+
+def _settle(reg, frozen, private_history, n, source, now, language):
     from storage import device_evidence_read as history
     digest = hashlib.sha256((source.cut+':'+n.request).encode()).hexdigest()
     key, mid = 'device.legacy.notice.v1:'+digest, 'msg_'+digest
@@ -177,8 +181,8 @@ def _settle(reg, frozen, private_history, n, source, now):
         return False
     receipt = 'suppressed'
     if not suppress:
-        from config.v2_config import V2Config
-        language = V2Config.load().language
+        if language is None:
+            raise _LanguageRequired
         text = render(n.reason, n.kind, n.request, language)
         reg.execute(messages.insert().values(id=mid,scope_id=destination.scope_id,session_id=n.session,platform='web',
                     author='system',type=NOTIFY_TYPE,source='device_update',content_text=text,content_json=json.dumps({'text':text}),
@@ -186,6 +190,23 @@ def _settle(reg, frozen, private_history, n, source, now):
         receipt = {'disposition': 'appended', 'language': language}
     reg.execute(state_meta.insert().values(key=key,value_json=json.dumps(receipt),updated_at=now))
     return True
+
+
+def _settle_row(engine, frozen, private_history, notice, source):
+    def attempt(language):
+        with engine.begin() as reg:
+            reg.exec_driver_sql('BEGIN IMMEDIATE')
+            return _settle(reg, frozen, private_history, notice, source, datetime.now(timezone.utc).isoformat(), language)
+
+    try:
+        return attempt(None)
+    except _LanguageRequired:
+        pass
+    # Release the registry writer before loading config. Then recheck the
+    # destination, prior delivery and receipt before committing the append.
+    from config.v2_config import V2Config
+    language = V2Config.load().language
+    return attempt(language) if language in LANGUAGES else False
 
 
 def reconcile(source: SealedSource, engine):
@@ -203,9 +224,7 @@ def reconcile(source: SealedSource, engine):
             for row in rows:
                 n = Notice(*row)
                 try:
-                    with engine.begin() as reg:
-                        reg.exec_driver_sql('BEGIN IMMEDIATE')
-                        decided = _settle(reg,frozen,private_history,n,source,datetime.now(timezone.utc).isoformat())
+                    decided = _settle_row(engine, frozen, private_history, n, source)
                 except (ValueError, TypeError, RecursionError, sqlite3.Error, SQLAlchemyError, OSError, MobileError):
                     decided = False  # leave private debt, try the next recorded destination
                 if decided:

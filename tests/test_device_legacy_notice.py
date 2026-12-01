@@ -1,6 +1,8 @@
 """The old callback producer can die on either side of its Run commit. Never enqueue its replacement."""
 import hashlib
 import json
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -119,8 +121,22 @@ def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):
     key = 'device.legacy.notice.v1:'+digest
     marker = state_meta.c.key == key
     mid = 'msg_'+digest
-    preference = Mock(return_value=SimpleNamespace(language='zh'))
+    preference = Mock(side_effect=FileNotFoundError('no test preference yet'))
     monkeypatch.setattr(V2Config, 'load', preference)
+    notices.reconcile(source,engine)
+    with store.transaction(read_only=True) as db:
+        states = dict(db.execute('SELECT request,settled FROM channel_legacy_notices'))
+        assert states[by_case['owed']] == 0 and states[by_case['archived']] == 1
+    with engine.connect() as reg:
+        assert reg.scalar(select(messages.c.id).where(messages.c.source == 'device_update')) is None
+
+    def read_preference():
+        with closing(sqlite3.connect(source.main, timeout=0)) as other:
+            other.execute('BEGIN IMMEDIATE')
+            other.rollback()
+        return SimpleNamespace(language='zh')
+
+    preference.side_effect = read_preference
     with engine.begin() as reg:
         reg.exec_driver_sql(f"CREATE TRIGGER refuse_receipt BEFORE INSERT ON state_meta WHEN NEW.key='{key}' "
                             "BEGIN SELECT RAISE(ABORT, 'fixture: lost receipt'); END")
@@ -150,6 +166,7 @@ def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):
         assert db.execute('SELECT state FROM requests WHERE id=?',(by_case['optout'],)).fetchone()[0]=='expired'
         db.execute('UPDATE channel_legacy_notices SET settled=0')  # crash before the private checkpoint
     preference.reset_mock()
+    preference.side_effect = None
     preference.return_value = SimpleNamespace(language='en')
     assert notices.stage(source)
     notices.reconcile(source,engine)
