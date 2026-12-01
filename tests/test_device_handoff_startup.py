@@ -231,7 +231,10 @@ def test_pre_stop_registry_failure_belongs_to_supervisor_not_an_unlaunched_child
     status = runtime.read_json(runtime.get_restart_status_path())
     assert rc == 3 and status['ok'] is False and status['state'] == 'failed'
     assert status['job_id'] == 'prestop-registry' and status['new_pid'] is None
-    assert 'device storage startup check failed' in status['error']
+    # The supervisor owns both records: actionable status, technical cause in
+    # the job log. Neither may be attributed to a service that never launched.
+    assert str(path) in status['error']
+    assert 'device storage startup check failed' in Path(status['log_path']).read_text()
     assert (receipt.read_bytes(), receipt.stat().st_mtime_ns, path.read_bytes()) == before
 
 
