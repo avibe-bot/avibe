@@ -84,6 +84,30 @@ def test_service_issues_on_real_exclusion_through_alembic_commit_and_pair(monkey
             runtime.release_service_instance_lock()
 
 
+def test_sealed_connection_admits_its_stamp_without_planning_a_successor(tmp_path, monkeypatch):
+    from storage.device_migration_target import check_connection_cut
+
+    main = paths.get_sqlite_state_path()
+    ensure_sqlite_state()
+    monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
+    with cut_graph(tmp_path) as revision:
+        try:
+            with handoff.storage_start():
+                migrations.run_migrations(main, revision=revision)
+        finally:
+            runtime.release_service_instance_lock()
+        successor = '20991231_9999'
+        (tmp_path / 'alembic' / 'versions' / 'successor.py').write_text(
+            f'revision = {successor!r}\ndown_revision = {revision!r}\n'
+            'MIGRATION_COMPATIBILITY = "additive"\ndef upgrade(): pass\n')
+        assert migrations._script_directory(migrations.alembic_config(main)).get_current_head() == successor
+        monkeypatch.setattr(cut, 'open_paired_source', lambda *_: pytest.fail('connection consulted private files'))
+        with closing(sqlite3.connect(main.as_uri() + '?mode=ro', uri=True)) as db:
+            db.execute('BEGIN')
+            assert check_connection_cut(db, main)
+            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(revision,)]
+
+
 @pytest.mark.parametrize('fault', ['stamp-abort', 'wrong-url', 'configuration'])
 def test_guarded_service_preparation_reports_only_storage_failure_after_exit(tmp_path, monkeypatch, fault):
     from tests.test_device_health_release_compat import phone_env

@@ -70,8 +70,16 @@ def check_connection_cut(db, path) -> bool:
               if 'alembic_version' in tables else set())
     try:
         epoch = read_compatibility_epoch(db) if 'state_meta' in tables else None
-        target(graph, 'head', path, db=db, epoch=epoch, tables=tables, stamps=stamps)
-        return epoch is not None and epoch >= cut_epoch(cut)
+        sealed = epoch is not None and epoch >= cut_epoch(cut)
+        requested = 'head'
+        if sealed:
+            # A new connection asks to use its stored revision, not to advance
+            # to an installed successor (which would require private evidence).
+            if len(stamps) != 1 or not stamps.issubset(_descendants(graph, cut)):
+                raise CompatibilityEpochError('Unverified sealed registry revision')
+            requested = next(iter(stamps))
+        target(graph, requested, path, db=db, epoch=epoch, tables=tables, stamps=stamps)
+        return sealed
     except CompatibilityEpochError as exc:
         raise IncompatibleDatabaseRevisionError(str(exc)) from exc
 
