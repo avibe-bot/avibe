@@ -164,7 +164,7 @@ def predecessor(tmp_path, exact_epoch3_graph):
 
 
 @pytest.fixture
-def released_3210_home(tmp_path, monkeypatch):
+def released_3210_home(tmp_path, monkeypatch, request):
     import os
     import subprocess
     import sys
@@ -173,7 +173,7 @@ def released_3210_home(tmp_path, monkeypatch):
 
     tree = tmp_path / 'released'
     tree.mkdir()
-    source('v3.2.10', tree)
+    source(getattr(request, 'param', 'v3.2.10'), tree)
     home = tmp_path / 'home'
     home.mkdir()
     env = {**phone_env(home), 'TMPDIR': os.environ.get('TMPDIR', str(tmp_path))}
@@ -184,7 +184,8 @@ def released_3210_home(tmp_path, monkeypatch):
     return paths.get_sqlite_state_path()
 
 
-def test_low_space_released_home_defers_at_declared_parent(released_3210_home, monkeypatch):
+@pytest.mark.parametrize('released_3210_home', ['v3.2.9', 'v3.2.10'], indirect=True)
+def test_low_space_released_home_defers_at_declared_parent(released_3210_home, monkeypatch, request):
     import main
     from storage.device_migration_target import device_boundary
     from vibe import device_cutover_handoff as handoff, runtime
@@ -192,6 +193,17 @@ def test_low_space_released_home_defers_at_declared_parent(released_3210_home, m
     path = released_3210_home
     boundary = device_boundary(ScriptDirectory.from_config(migrations.alembic_config(path)))
     capacity(monkeypatch, 1)
+    if request.node.callspec.params['released_3210_home'] == 'v3.2.9':
+        # This positive case models a released home whose ordinary data
+        # imports are complete, not every newly created 3.2.9 home.
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute('INSERT OR REPLACE INTO state_meta(key,value_json,updated_at) VALUES (?,?,?)',
+                       (DATA_MARKER, json.dumps(COMPLETED), COMPLETED['updated_at']))
+            assert importer.completed_sqlite_imports(db)
+        decision = migrations.preflight_database(path, read_only=True)
+        assert decision.stored_revisions != {boundary.down_revision}
+        assert decision.compatibility_epoch == 3
+        assert decision.effective_revision == boundary.down_revision and decision.skip_snapshot
     monkeypatch.setattr(migrations, 'create_sqlite_migration_backup', lambda *a, **k: pytest.fail('unexpected snapshot'))
     runtime.acquire_service_instance_lock()
     try:
