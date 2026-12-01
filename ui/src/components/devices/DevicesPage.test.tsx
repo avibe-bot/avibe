@@ -1242,8 +1242,9 @@ describe('DevicesPageView · device_channel_wait line', () => {
         />,
       );
       const section = screen.getByRole('heading', { name: heading }).closest('section')!;
-      const line = within(section).getByText(expectedLine);
-      expect(line.tagName).toBe('P');
+      const textNode = within(section).getByText(expectedLine);
+      expect(textNode.className).toContain('[overflow-wrap:anywhere]');
+      const line = textNode.closest('p')!;
       expect(line.className).toContain('text-muted');
       expect(line.querySelector('button, a, svg, [data-badge]')).toBeNull();
       view.unmount();
@@ -1255,6 +1256,22 @@ describe('DevicesPageView · device_channel_wait line', () => {
     expect(header.querySelector('p')).toBeNull();
     expect(withoutWait.container.textContent).not.toContain('python main.py');
     withoutWait.unmount();
+  });
+
+  it('wraps long unbroken path labels cleanly with overflow-wrap anywhere', async () => {
+    await i18n.changeLanguage('en');
+    const longLabel = '/Users/example/.local/share/uv/tools/avibe-os/bin/python3.15-long-unbroken';
+    const parsed = devicesFromWire({
+      mine: [{ id: 'host', group: 'mine', kind: 'host', display_name: 'MacBook Pro', current: true, functions: [] }],
+      device_channel_wait: { pid: 41827, label: longLabel, since: '2026-12-01T03:00:00Z' },
+    });
+    const view = render(
+      <DevicesPageView reach={on} devices={parsed.devices} deviceChannelWait={parsed.deviceChannelWait} />,
+    );
+    const expected = `Device features are waiting for another program to end before the update can finish: ${longLabel} (PID 41827).`;
+    const node = screen.getByText(expected);
+    expect(node.className).toContain('[overflow-wrap:anywhere]');
+    view.unmount();
   });
 
   it('renders label strictly as plain text and never as markup', async () => {

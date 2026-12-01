@@ -7,8 +7,10 @@ import {
   getDeviceChannelVersionStatus,
   isEligiblePrimaryWorkbenchPath,
   probeDeviceChannelVersion,
+  reprobeDeviceChannelOnStreamReconnect,
   requestDeviceChannelVersion,
   startDeviceLinkSession,
+  subscribeDeviceChannelVersion,
   type DeviceLinkRequestFn,
 } from './deviceLink';
 import { bumpSignOutGeneration, SIGN_OUT_GENERATION_KEY } from './signOutGeneration';
@@ -205,11 +207,15 @@ describe('deviceLink (signed page half of device channel v1)', () => {
       }
     });
 
-    it('coalesces concurrent shared probes, does not re-probe indeterminate on mount, and preserves the v1 pin across forgetDeviceLinkAttempts', async () => {
+    it('coalesces shared probes, retries indeterminate on bounded backoff (2/5/15 s, Retry-After), re-probes unpinned legacy on reconnect, and preserves the v1 pin', async () => {
+      vi.useFakeTimers();
       installIosBridge(async () => described, { device: 1 });
-      let resolveProbe!: (res: Response) => void;
+      const unsubscribe = subscribeDeviceChannelVersion(() => undefined);
+      cleanups.push(unsubscribe);
+
+      let resolveFirst!: (res: Response) => void;
       const request = vi.fn<DeviceLinkRequestFn>(
-        () => new Promise<Response>((resolve) => { resolveProbe = resolve; }),
+        () => new Promise<Response>((resolve) => { resolveFirst = resolve; }),
       );
 
       expect(getDeviceChannelVersionStatus()).toBe('pending');
@@ -218,31 +224,55 @@ describe('deviceLink (signed page half of device channel v1)', () => {
       await Promise.resolve();
       expect(request).toHaveBeenCalledTimes(1);
 
-      resolveProbe(jsonResponse({ current: '3.2.11', device_channel: 0 }));
+      resolveFirst(jsonResponse({ ok: false }, 503, { 'Retry-After': '10' }));
       await expect(Promise.all([p1, p2])).resolves.toEqual([
-        { kind: 'indeterminate', retryAfterMs: null },
-        { kind: 'indeterminate', retryAfterMs: null },
+        { kind: 'indeterminate', retryAfterMs: 10_000 },
+        { kind: 'indeterminate', retryAfterMs: 10_000 },
       ]);
       expect(getDeviceChannelVersionStatus()).toBe('indeterminate');
 
-      // Mounting another consumer does not fire another /api/version after indeterminate.
-      await expect(ensureDeviceChannelVersion(request)).resolves.toEqual({
-        kind: 'indeterminate',
-        retryAfterMs: null,
-      });
+      // Before Retry-After (10 s): another mount respects retryNotBefore and does not fire early.
+      await vi.advanceTimersByTimeAsync(9_000);
+      await ensureDeviceChannelVersion(request);
       expect(request).toHaveBeenCalledTimes(1);
 
-      // Explicit retry (e.g. reactivation) re-probes once and pins v1.
-      request.mockResolvedValueOnce(jsonResponse({ current: '3.2.11', device_channel: 1 }));
-      await expect(requestDeviceChannelVersion(request)).resolves.toEqual({ kind: 'v1' });
+      // Bounded automatic retries: Retry-After (10 s) -> 5 s -> 15 s -> stops after 3 auto retries (4 total calls).
+      request.mockResolvedValue(jsonResponse({ ok: false }, 503));
+      await vi.advanceTimersByTimeAsync(1_000);
+      await flushMicrotasks();
       expect(request).toHaveBeenCalledTimes(2);
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      await flushMicrotasks();
+      expect(request).toHaveBeenCalledTimes(3);
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      await flushMicrotasks();
+      expect(request).toHaveBeenCalledTimes(4);
+
+      // No further automatic timers fire once the 3 automatic retries are spent.
+      await vi.advanceTimersByTimeAsync(120_000);
+      await flushMicrotasks();
+      expect(request).toHaveBeenCalledTimes(4);
+
+      // Once retryNotBefore has passed, a new consumer mount re-probes and recovers to legacy.
+      request.mockResolvedValueOnce(jsonResponse({ current: '3.2.10' }));
+      await expect(ensureDeviceChannelVersion(request)).resolves.toEqual({ kind: 'legacy' });
+      expect(request).toHaveBeenCalledTimes(5);
+      expect(getDeviceChannelVersionStatus()).toBe('legacy');
+
+      // On stream reconnect, an unpinned legacy cache re-probes and pins v1 when the instance switches.
+      request.mockResolvedValueOnce(jsonResponse({ current: '3.2.11', device_channel: 1 }));
+      await expect(reprobeDeviceChannelOnStreamReconnect(request)).resolves.toEqual({ kind: 'v1' });
+      expect(request).toHaveBeenCalledTimes(6);
       expect(getDeviceChannelVersionStatus()).toBe('v1');
 
       // One-way v1 pin survives sign-out reset and never re-probes or falls back to legacy.
       forgetDeviceLinkAttempts();
       expect(getDeviceChannelVersionStatus()).toBe('v1');
+      expect(reprobeDeviceChannelOnStreamReconnect(request)).toBeNull();
       await expect(requestDeviceChannelVersion(request)).resolves.toEqual({ kind: 'v1' });
-      expect(request).toHaveBeenCalledTimes(2);
+      expect(request).toHaveBeenCalledTimes(6);
     });
 
     it('retries indeterminate /api/version under bounded backoff (honoring Retry-After) and links when v1 arrives', async () => {

@@ -47,8 +47,12 @@ type VersionProbeStore = {
   v1Pinned: boolean;
   /** Resolved version probe status for this document/bridge context. */
   status: DeviceChannelVersionStatus;
-  /** Earliest timestamp (ms) when a Retry-After-bounded retry may run. */
+  /** Earliest timestamp (ms) when the next retry after `indeterminate` may run. */
   retryNotBefore: number;
+  /** Automatic bounded backoff attempts consumed while `indeterminate`. */
+  autoRetryCount: number;
+  /** Shared bounded backoff timer for subscribed consumers while `indeterminate`. */
+  retryTimer: ReturnType<typeof setTimeout> | null;
   /** Coalesced in-flight `/api/version` probe, if any. */
   inFlight: Promise<VersionProbeResult> | null;
   /** Abort controller for the active in-flight probe (aborted on auth/pagehide reset). */
@@ -95,6 +99,8 @@ function probeStoreFor(key: object): VersionProbeStore {
       v1Pinned: false,
       status: 'pending',
       retryNotBefore: 0,
+      autoRetryCount: 0,
+      retryTimer: null,
       inFlight: null,
       inFlightController: null,
       listeners: new Set(),
@@ -102,6 +108,32 @@ function probeStoreFor(key: object): VersionProbeStore {
     probeStores.set(key, store);
   }
   return store;
+}
+
+function clearStoreRetryTimer(store: VersionProbeStore): void {
+  if (store.retryTimer !== null) {
+    clearTimeout(store.retryTimer);
+    store.retryTimer = null;
+  }
+}
+
+function armStoreRetryTimer(
+  store: VersionProbeStore,
+  request: DeviceLinkRequestFn,
+  delayMs: number,
+): void {
+  clearStoreRetryTimer(store);
+  if (store.listeners.size === 0) return;
+  store.retryTimer = setTimeout(() => {
+    store.retryTimer = null;
+    if (store.v1Pinned || store.status === 'legacy' || store.listeners.size === 0) return;
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+    void runSharedVersionProbe(store, request, {
+      allowRetryIndeterminate: true,
+      honorRetryNotBefore: true,
+      scheduleAutoRetry: true,
+    });
+  }, Math.max(0, delayMs));
 }
 
 function currentProbeStore(): VersionProbeStore {
@@ -118,10 +150,12 @@ function notifyProbeStore(store: VersionProbeStore): void {
 }
 
 function resetProbeStore(store: VersionProbeStore): void {
+  clearStoreRetryTimer(store);
   store.inFlightController?.abort();
   store.inFlightController = null;
   store.inFlight = null;
   store.retryNotBefore = 0;
+  store.autoRetryCount = 0;
   if (!store.v1Pinned && store.status !== 'pending') {
     store.status = 'pending';
     notifyProbeStore(store);
@@ -188,6 +222,9 @@ export function subscribeDeviceChannelVersion(listener: () => void): () => void 
   store.listeners.add(listener);
   return () => {
     store.listeners.delete(listener);
+    if (store.listeners.size === 0) {
+      clearStoreRetryTimer(store);
+    }
   };
 }
 
@@ -361,10 +398,18 @@ function awaitProbeWithSignal(
 function runSharedVersionProbe(
   store: VersionProbeStore,
   request: DeviceLinkRequestFn,
-  options: { allowRetryIndeterminate: boolean; honorRetryNotBefore?: boolean; signal?: AbortSignal },
+  options: {
+    allowRetryIndeterminate: boolean;
+    honorRetryNotBefore?: boolean;
+    reprobeLegacy?: boolean;
+    scheduleAutoRetry?: boolean;
+    signal?: AbortSignal;
+  },
 ): Promise<VersionProbeResult> {
   if (store.v1Pinned) return Promise.resolve({ kind: 'v1' });
-  if (store.status === 'legacy') return Promise.resolve({ kind: 'legacy' });
+  if (store.status === 'legacy' && !options.reprobeLegacy) {
+    return Promise.resolve({ kind: 'legacy' });
+  }
   if (options.signal?.aborted) {
     return Promise.resolve({ kind: 'indeterminate', retryAfterMs: null });
   }
@@ -375,13 +420,22 @@ function runSharedVersionProbe(
     if (!options.allowRetryIndeterminate) {
       return Promise.resolve({ kind: 'indeterminate', retryAfterMs: null });
     }
-    if (options.honorRetryNotBefore && Date.now() < store.retryNotBefore) {
+    const remainingMs = store.retryNotBefore - Date.now();
+    if (options.honorRetryNotBefore && remainingMs > 0) {
+      if (
+        options.scheduleAutoRetry
+        && store.retryTimer === null
+        && store.autoRetryCount < BACKOFF_DELAYS_MS.length
+      ) {
+        armStoreRetryTimer(store, request, remainingMs);
+      }
       return Promise.resolve({
         kind: 'indeterminate',
-        retryAfterMs: Math.max(0, store.retryNotBefore - Date.now()),
+        retryAfterMs: remainingMs,
       });
     }
   }
+  clearStoreRetryTimer(store);
   const controller = new AbortController();
   store.inFlightController = controller;
   const run = probeDeviceChannelVersion(request, controller.signal).then((result): VersionProbeResult => {
@@ -393,6 +447,8 @@ function runSharedVersionProbe(
     if (result.kind === 'v1') {
       store.v1Pinned = true;
       store.retryNotBefore = 0;
+      store.autoRetryCount = 0;
+      clearStoreRetryTimer(store);
       if (store.status !== 'v1') {
         store.status = 'v1';
         notifyProbeStore(store);
@@ -404,18 +460,34 @@ function runSharedVersionProbe(
     }
     if (result.kind === 'legacy') {
       store.retryNotBefore = 0;
+      store.autoRetryCount = 0;
+      clearStoreRetryTimer(store);
       if (store.status !== 'legacy') {
         store.status = 'legacy';
         notifyProbeStore(store);
       }
       return result;
     }
-    if (result.retryAfterMs !== null && result.retryAfterMs > 0) {
+    const baseDelay = BACKOFF_DELAYS_MS[Math.min(store.autoRetryCount, BACKOFF_DELAYS_MS.length - 1)];
+    const delayMs = result.retryAfterMs !== null && result.retryAfterMs > 0
+      ? result.retryAfterMs
+      : baseDelay;
+    if (options.scheduleAutoRetry) {
+      store.retryNotBefore = Math.max(store.retryNotBefore, Date.now() + delayMs);
+    } else if (result.retryAfterMs !== null && result.retryAfterMs > 0) {
       store.retryNotBefore = Math.max(store.retryNotBefore, Date.now() + result.retryAfterMs);
     }
-    if (store.status !== 'legacy' && store.status !== 'indeterminate') {
+    if (store.status !== 'indeterminate' && (store.status !== 'legacy' || options.reprobeLegacy)) {
       store.status = 'indeterminate';
       notifyProbeStore(store);
+    }
+    if (
+      options.scheduleAutoRetry
+      && store.listeners.size > 0
+      && store.autoRetryCount < BACKOFF_DELAYS_MS.length
+    ) {
+      store.autoRetryCount += 1;
+      armStoreRetryTimer(store, request, Math.max(0, store.retryNotBefore - Date.now()));
     }
     return result;
   });
@@ -425,32 +497,61 @@ function runSharedVersionProbe(
 
 /**
  * Ensures the single shared `/api/version` probe has run for the current document/bridge.
- * Never re-probes after an `indeterminate` outcome merely because another consumer mounted.
+ * On `indeterminate`, respects `retryNotBefore` and schedules bounded automatic backoff
+ * (2 s, 5 s, 15 s, honoring `Retry-After`) while any consumer is subscribed.
  */
 export function ensureDeviceChannelVersion(
   request: DeviceLinkRequestFn,
   signal?: AbortSignal,
 ): Promise<VersionProbeResult> {
   return runSharedVersionProbe(currentProbeStore(), request, {
-    allowRetryIndeterminate: false,
+    allowRetryIndeterminate: true,
+    honorRetryNotBefore: true,
+    scheduleAutoRetry: true,
     signal,
   });
 }
 
 /**
  * Runs or coalesces the shared `/api/version` probe, allowing a retry after an earlier
- * `indeterminate` outcome (for reactivation or bounded backoff). Never re-probes once
- * `v1` is pinned or `legacy` is cached.
+ * `indeterminate` outcome (once `retryNotBefore` passes) and optional re-probing of an
+ * unpinned `legacy` cache (e.g. on stream reconnect or reactivation). Never re-probes
+ * once `v1` is pinned.
  */
 export function requestDeviceChannelVersion(
   request: DeviceLinkRequestFn,
   signal?: AbortSignal,
-  options?: { honorRetryNotBefore?: boolean },
+  options?: {
+    honorRetryNotBefore?: boolean;
+    reprobeLegacy?: boolean;
+    scheduleAutoRetry?: boolean;
+  },
 ): Promise<VersionProbeResult> {
   return runSharedVersionProbe(currentProbeStore(), request, {
     allowRetryIndeterminate: true,
     honorRetryNotBefore: options?.honorRetryNotBefore,
+    reprobeLegacy: options?.reprobeLegacy,
+    scheduleAutoRetry: options?.scheduleAutoRetry,
     signal,
+  });
+}
+
+/**
+ * Re-probes an already-probed unpinned document (`legacy` or `indeterminate`) after a
+ * workbench stream reconnect so an in-place instance switch to `v1` makes legacy consumers
+ * inert without a full page reload, and transient `indeterminate` failures recover once
+ * `retryNotBefore` passes. Does nothing on documents that have not probed or are `v1`-pinned.
+ */
+export function reprobeDeviceChannelOnStreamReconnect(
+  request: DeviceLinkRequestFn,
+): Promise<VersionProbeResult> | null {
+  const store = currentProbeStore();
+  if (store.v1Pinned || store.status === 'pending') return null;
+  return runSharedVersionProbe(store, request, {
+    allowRetryIndeterminate: true,
+    honorRetryNotBefore: true,
+    reprobeLegacy: true,
+    scheduleAutoRetry: store.listeners.size > 0,
   });
 }
 

@@ -8198,13 +8198,13 @@
       "canceled": "This request was canceled.",
       "needsUpdate": "This iPhone’s Avibe does not support health data. Update Avibe first.",
       "needsUpdateExpansion": "Update Avibe on this iPhone to add these. Your current sync keeps running.",
-      "retired": "This earlier request is no longer active. Ask in the conversation if you still need it."
+      "retired": "This earlier request is no longer active. Ask again in the conversation if you still need it."
     },
     "landing": {
       "authorize": "Read this iPhone’s {{metrics}}, and sync them to this instance. Next, choose access in Avibe and iOS.",
       "openConversations": "Open conversations",
-      "retiredTitle": "Request ended",
-      "retiredBody": "This earlier health request is no longer active. Open your conversations to ask again if you still need it."
+      "retiredTitle": "Request no longer active",
+      "retiredBody": "This earlier health data request can't be used any more. If you still need it, ask again in a conversation."
     },
     "metric": {
       "steps": "Steps",

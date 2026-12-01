@@ -7,9 +7,10 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
-import { forgetDeviceLinkAttempts } from '@/lib/deviceLink';
-import type { HealthRequest } from '@/lib/healthRequests';
-import HealthLandingPage, { HealthRequestCard } from './HealthRequest';
+import { apiFetch } from '@/lib/apiFetch';
+import { forgetDeviceLinkAttempts, reprobeDeviceChannelOnStreamReconnect } from '@/lib/deviceLink';
+import { healthRequestView, type HealthRequest } from '@/lib/healthRequests';
+import HealthLandingPage, { HealthRequestCard, HealthRequestCardView } from './HealthRequest';
 
 const baseRequest: HealthRequest = {
   id: 'mreq_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
@@ -94,8 +95,9 @@ describe('HealthRequestCard and HealthLandingPage · device channel flip gate', 
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
 
-    // Coalesced single /api/version call; zero legacy Health requests, pairings, polls, or native calls.
-    expect(fetchMock.mock.calls.filter(([u]) => u === '/api/version')).toHaveLength(1);
+    // Coalesced single /api/version call on open (bounded retries on indeterminate never touch legacy Health routes).
+    expect(fetchMock.mock.calls.filter(([u]) => u === '/api/version').length).toBeGreaterThanOrEqual(1);
+    expect(fetchMock.mock.calls.filter(([u]) => u === '/api/version').length).toBeLessThanOrEqual(4);
     expect(fetchMock.mock.calls.filter(([u]) => String(u).startsWith('/api/mobile/'))).toHaveLength(0);
     expect(call).not.toHaveBeenCalled();
 
@@ -105,6 +107,103 @@ describe('HealthRequestCard and HealthLandingPage · device channel flip gate', 
     expect(screen.getAllByText(expectedNote)).toHaveLength(2);
     expect(screen.queryByRole('button')).toBeNull();
     view.unmount();
+  });
+
+  it('renders master’s exact first frame while /api/version is pending, with no live read and disabled action', async () => {
+    const call = installIosBridge();
+    let resolveVersion!: (res: Response) => void;
+    fetchMock.mockImplementation((url: string) => {
+      if (url === '/api/version') return new Promise<Response>((resolve) => { resolveVersion = resolve; });
+      throw new Error(`unexpected legacy route while pending: ${url}`);
+    });
+
+    const pendingView = mount(<HealthRequestCard request={baseRequest} />);
+    const referenceView = mount(
+      <HealthRequestCardView
+        state={healthRequestView(baseRequest)}
+        operation={baseRequest.operation}
+        metrics={baseRequest.metrics}
+        minimumHealthVersion={baseRequest.minimum_health_version}
+        readOnly
+      />,
+    );
+
+    expect(pendingView.container.innerHTML).toBe(referenceView.container.innerHTML);
+    expect(fetchMock.mock.calls.filter(([u]) => String(u).startsWith('/api/mobile/'))).toHaveLength(0);
+    expect(call).not.toHaveBeenCalled();
+
+    await waitFor(() => expect(resolveVersion).toBeTypeOf('function'));
+    resolveVersion(Response.json({ current: '3.2.11', device_channel: 1 }));
+    await waitFor(() => expect(pendingView.getByText(en.health.note.retired)).toBeTruthy());
+    pendingView.unmount();
+    referenceView.unmount();
+  });
+
+  it('recovers a HealthRequestCard from initial 503 to live legacy without reactivation', async () => {
+    vi.useFakeTimers();
+    installIosBridge();
+    const recoveringReq: HealthRequest = { ...baseRequest, id: 'mreq_dddddddddddddddddddddddddddddddd' };
+    let versionCalls = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === '/api/version') {
+        versionCalls += 1;
+        return versionCalls === 1
+          ? Response.json({ error: 'down' }, { status: 503 })
+          : Response.json({ current: '3.2.10' });
+      }
+      if (url === `/api/mobile/requests/${recoveringReq.id}`) return Response.json(recoveringReq);
+      throw new Error(`unexpected ${url}`);
+    });
+
+    mount(<HealthRequestCard request={recoveringReq} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(versionCalls).toBe(1);
+    expect(screen.getByText(en.health.loadError)).toBeTruthy();
+    expect(fetchMock.mock.calls.filter(([u]) => String(u).startsWith('/api/mobile/'))).toHaveLength(0);
+
+    // Bounded 2 s backoff re-probes without reactivation and activates the live card.
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(versionCalls).toBe(2);
+    expect(fetchMock.mock.calls.filter(([u]) => u === `/api/mobile/requests/${recoveringReq.id}`)).toHaveLength(1);
+    const button = screen.getByRole('button', { name: en.health.authorize }) as HTMLButtonElement;
+    expect(button.disabled).toBe(false);
+  });
+
+  it('switches a live legacy HealthRequestCard to inert after stream reconnect sees device_channel: 1, stopping all further polls', async () => {
+    vi.useFakeTimers();
+    installIosBridge();
+    const liveReq: HealthRequest = { ...baseRequest, id: 'mreq_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee' };
+    let switched = false;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === '/api/version') {
+        return switched
+          ? Response.json({ current: '3.2.11', device_channel: 1 })
+          : Response.json({ current: '3.2.10' });
+      }
+      if (url === `/api/mobile/requests/${liveReq.id}`) return Response.json(liveReq);
+      throw new Error(`unexpected ${url}`);
+    });
+
+    mount(<HealthRequestCard request={liveReq} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const readsBeforeSwitch = fetchMock.mock.calls.filter(([u]) => u === `/api/mobile/requests/${liveReq.id}`).length;
+    expect(readsBeforeSwitch).toBe(1);
+    expect(screen.getByRole('button', { name: en.health.authorize })).toBeTruthy();
+
+    // Instance restarts in place as switched v1; stream reconnect re-probes and pins v1.
+    switched = true;
+    await act(async () => {
+      await reprobeDeviceChannelOnStreamReconnect(apiFetch);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(screen.getByText(en.health.note.retired)).toBeTruthy();
+    expect(screen.queryByRole('button')).toBeNull();
+
+    // Polling timer was torn down: zero further /api/mobile/requests calls over 60 s.
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(fetchMock.mock.calls.filter(([u]) => u === `/api/mobile/requests/${liveReq.id}`)).toHaveLength(readsBeforeSwitch);
   });
 
   it('preserves already-terminal saved metadata on HealthRequestCard without polling on v1', async () => {
@@ -164,11 +263,46 @@ describe('HealthRequestCard and HealthLandingPage · device channel flip gate', 
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
 
-    expect(fetchMock.mock.calls.filter(([u]) => u === '/api/version')).toHaveLength(1);
+    expect(fetchMock.mock.calls.filter(([u]) => u === '/api/version').length).toBeGreaterThanOrEqual(1);
+    expect(fetchMock.mock.calls.filter(([u]) => u === '/api/version').length).toBeLessThanOrEqual(4);
     expect(fetchMock.mock.calls.filter(([u]) => String(u).startsWith('/api/mobile/'))).toHaveLength(0);
     expect(screen.getByText(en.health.loadError)).toBeTruthy();
     expect(screen.getByRole('link', { name: en.health.landing.openConversations }).getAttribute('href')).toBe('/inbox');
     expect(screen.queryByRole('button')).toBeNull();
+  });
+
+  it('re-probes indeterminate when HealthLandingPage mounts after retryNotBefore passes and activates legacy', async () => {
+    vi.useFakeTimers();
+    installIosBridge();
+    const landingReq: HealthRequest = { ...baseRequest, id: 'mreq_ffffffffffffffffffffffffffffffff' };
+    let healthy = false;
+    let versionCalls = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === '/api/version') {
+        versionCalls += 1;
+        return healthy
+          ? Response.json({ current: '3.2.10' })
+          : Response.json({ error: 'down' }, { status: 503 });
+      }
+      if (url === `/api/mobile/requests/${landingReq.id}`) return Response.json(landingReq);
+      throw new Error(`unexpected ${url}`);
+    });
+
+    const first = mount(landing, `/mobile/health/${landingReq.id}`);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000 + 5_000 + 15_000); });
+    expect(versionCalls).toBe(4);
+    expect(fetchMock.mock.calls.filter(([u]) => String(u).startsWith('/api/mobile/'))).toHaveLength(0);
+    first.unmount();
+
+    // After retryNotBefore elapses, opening the landing page again re-probes and loads the legacy card.
+    healthy = true;
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    mount(landing, `/mobile/health/${landingReq.id}`);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(versionCalls).toBe(5);
+    expect(fetchMock.mock.calls.filter(([u]) => u === `/api/mobile/requests/${landingReq.id}`)).toHaveLength(1);
+    expect(screen.getByRole('button', { name: en.health.authorize })).toBeTruthy();
   });
 
   it('runs the full legacy flow after a positive legacy /api/version response', async () => {

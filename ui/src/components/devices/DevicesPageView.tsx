@@ -771,7 +771,11 @@ export function DevicesPageView({
       <SettingsPanel
         title={t('devices.list.mine')}
         description={deviceChannelWait
-          ? t('devices.deviceChannelWait', { label: deviceChannelWait.label, pid: deviceChannelWait.pid })
+          ? (
+            <span className="[overflow-wrap:anywhere]">
+              {t('devices.deviceChannelWait', { label: deviceChannelWait.label, pid: deviceChannelWait.pid })}
+            </span>
+          )
           : undefined}
         actions={on && !onlyHost
           ? <Button variant="text" size="compact" onClick={actions.onAddDevice}><Plus />{t('devices.list.add')}</Button>

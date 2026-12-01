@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { cleanup, render, waitFor } from '@testing-library/react';
+import { act, cleanup, render, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const apiFetch = vi.hoisted(() => vi.fn(async (_input: string, _init?: RequestInit) => new Response('{"ok":true}')));
@@ -80,6 +80,7 @@ describe('NativeDeviceReporter', () => {
     delete (window as unknown as Record<string, unknown>).__AVIBE_DESKTOP_DEVICE__;
     delete (window as unknown as Record<string, unknown>).avibeNative;
     delete (window as unknown as Record<string, unknown>).avibeDevice;
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -259,6 +260,7 @@ describe('NativeDeviceReporter', () => {
       ['device_channel: 0', () => new Response(JSON.stringify({ current: '3.2.11', device_channel: 0 }))],
       ['503 indeterminate', () => new Response('{"error":"down"}', { status: 503 })],
     ])('stays inert (no health_binding ticket, no self report) on an off-iOS shell when /api/version is %s', async (_label, makeVersion) => {
+      vi.useFakeTimers();
       const call = vi.fn(async (method: string) => {
         if (method === 'device.describe') return { ...iphone, health_binding_ticket: 't'.repeat(43) };
         throw new Error(`unexpected ${method}`);
@@ -281,20 +283,17 @@ describe('NativeDeviceReporter', () => {
         </InstanceAuthorizationContext.Provider>,
       );
 
-      await waitFor(() => expect(apiFetch.mock.calls.filter(([u]) => u === '/api/version')).toHaveLength(1));
-      await Promise.resolve();
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(apiFetch.mock.calls.filter(([u]) => u === '/api/version')).toHaveLength(1);
       expect(call).not.toHaveBeenCalled();
       expect(apiFetch.mock.calls.filter(([u]) => u === '/api/devices/self')).toHaveLength(0);
 
-      // Once the instance becomes ready (v1) and the page reactivates, it sends only the ticketless description.
-      vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+      // Once the instance becomes ready (v1) and bounded backoff (2 s) elapses, it sends only the ticketless description.
       versionReady = true;
-      Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
-      document.dispatchEvent(new Event('visibilitychange'));
-      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
-      document.dispatchEvent(new Event('visibilitychange'));
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
 
-      await waitFor(() => expect(apiFetch.mock.calls.filter(([u]) => u === '/api/devices/self')).toHaveLength(1));
+      expect(apiFetch.mock.calls.filter(([u]) => u === '/api/devices/self')).toHaveLength(1);
       expect(call).toHaveBeenCalledWith('device.describe', {});
       expect(call).not.toHaveBeenCalledWith('device.describe', { health_binding: true });
       expect(JSON.parse(String(apiFetch.mock.calls.find(([u]) => u === '/api/devices/self')?.[1]?.body))).toEqual(iphone);

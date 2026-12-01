@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, type FC } from 'react';
 import { useApi } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { apiFetch, withApiDeadline } from '@/lib/apiFetch';
+import { requestDeviceChannelVersion } from '@/lib/deviceLink';
 import {
   hasNativeCapability,
   nativeAppInfo,
@@ -118,6 +119,9 @@ export const SystemScheduleForwarder: FC = () => {
   const hasScheduleBridge = capabilities.can_chat && hasNativeCapability('systemSchedule');
   const channelVersion = useDeviceChannelVersion(hasScheduleBridge && !provisional);
   const active = hasScheduleBridge && !provisional && channelVersion === 'legacy';
+  const canSubscribeEvents = hasScheduleBridge
+    && !provisional
+    && (channelVersion === 'legacy' || channelVersion === 'indeterminate');
   const enabledRef = useRef(false);
   const claimMutexRef = useRef(false);
   // A reconcile asked for while another runs (for example when a Native call
@@ -266,7 +270,18 @@ export const SystemScheduleForwarder: FC = () => {
     // a timer. Interim: #3967 replaces these triggers with a push of the
     // request itself.
     void reconcile();
-    const stopReactivation = onPageReactivated(() => void reconcile());
+    const stopReactivation = onPageReactivated(() => {
+      void (async () => {
+        const probe = await requestDeviceChannelVersion(apiFetch, undefined, {
+          honorRetryNotBefore: true,
+          reprobeLegacy: true,
+          scheduleAutoRetry: true,
+        });
+        if (probe.kind === 'legacy' && enabledRef.current) {
+          void reconcileRef.current();
+        }
+      })();
+    });
     return () => {
       enabledRef.current = false;
       stopReactivation();
@@ -274,14 +289,35 @@ export const SystemScheduleForwarder: FC = () => {
   }, [active, reconcile]);
 
   useEffect(() => {
-    if (!active) return undefined;
+    if (!canSubscribeEvents) return undefined;
     return connectWorkbenchEvents({
-      onTurnEnd: () => void reconcileRef.current(),
+      onTurnEnd: () => {
+        if (enabledRef.current) {
+          void reconcileRef.current();
+          return;
+        }
+        void requestDeviceChannelVersion(apiFetch, undefined, {
+          honorRetryNotBefore: true,
+          scheduleAutoRetry: true,
+        });
+      },
       // The stream replays nothing it missed: catch up on a turn end lost
-      // while it was down (the documented use of `onConnected`).
-      onConnected: () => void reconcileRef.current(),
+      // while it was down (the documented use of `onConnected`), after
+      // re-probing an unpinned version state so an in-place switch goes inert.
+      onConnected: () => {
+        void (async () => {
+          const probe = await requestDeviceChannelVersion(apiFetch, undefined, {
+            honorRetryNotBefore: true,
+            reprobeLegacy: true,
+            scheduleAutoRetry: true,
+          });
+          if (probe.kind === 'legacy' && enabledRef.current) {
+            void reconcileRef.current();
+          }
+        })();
+      },
     });
-  }, [active, connectWorkbenchEvents]);
+  }, [canSubscribeEvents, connectWorkbenchEvents]);
 
   return null;
 };

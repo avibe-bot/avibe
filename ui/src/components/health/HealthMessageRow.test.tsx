@@ -31,12 +31,27 @@ describe('Health metadata in the real transcript row', () => {
     expect(html).not.toContain('Authorize on iPhone');
   });
 
-  it('keeps the historical health record visible and non-acting when the version probe is not legacy', () => {
+  it('renders master’s first frame while the version probe is pending, without starting the live hook', () => {
     const html = draw(message);
     expect(html).toContain('Connect health data');
     expect(html).toContain('Steps, Sleep');
-    expect(html).not.toContain('Waiting for iPhone');
+    expect(html).toContain('Waiting for iPhone');
     expect(html).not.toContain('Authorize on iPhone');
+  });
+
+  it('keeps the historical health record visible with the retired note on a switched (v1) instance', async () => {
+    Object.defineProperty(globalThis, 'window', { value: { avibeNative: {} }, configurable: true, writable: true });
+    try {
+      await ensureDeviceChannelVersion(async () => Response.json({ current: '3.2.11', device_channel: 1 }));
+      const html = draw(message);
+      expect(html).toContain('Connect health data');
+      expect(html).toContain('Steps, Sleep');
+      expect(html).toContain(en.health.note.retired);
+      expect(html).not.toContain('Waiting for iPhone');
+      expect(html).not.toContain('Authorize on iPhone');
+    } finally {
+      Reflect.deleteProperty(globalThis, 'window');
+    }
   });
 
   it('leaves malformed request metadata in the ordinary notification renderer', () => {
