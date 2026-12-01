@@ -151,6 +151,36 @@ def test_physical_writer_refuses_orphan_before_sqlite_open(tmp_path, monkeypatch
         engine.dispose()
 
 
+@pytest.mark.parametrize('entry', ['preflight', 'reset', 'repair', 'stamp'])
+def test_migration_reopen_does_not_create_a_vanished_registry(tmp_path, monkeypatch, entry):
+    from core import device_channel_release
+
+    path = tmp_path / 'established.sqlite'
+    with closing(sqlite3.connect(path)) as db:
+        db.execute('CREATE TABLE retained(x)')
+    retained = tmp_path / 'retained.sqlite'
+    cfg = migrations.alembic_config(path)
+    # Exercise the physical re-open only, not the release cut. Remove the
+    # already-observed file at the DBAPI boundary, after all existence checks.
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    original = sqlite3.connect
+    opened = []
+    def disappear(database, *args, **kwargs):
+        opened.append(database)
+        path.rename(retained)
+        return original(database, *args, **kwargs)
+    monkeypatch.setattr(sqlite3, 'connect', disappear)
+    operations = {
+        'preflight': lambda: migrations.preflight_database(path, cfg=cfg),
+        'reset': lambda: migrations._reset_unreleased_initial_schema_drift(path),
+        'repair': lambda: migrations._repair_unreleased_head_schema_drift(path),
+        'stamp': lambda: migrations._stamp_existing_initial_schema(path, cfg),
+    }
+    with pytest.raises(sqlite3.OperationalError):
+        operations[entry]()
+    assert len(opened) == 1 and retained.is_file() and not path.exists()
+
+
 def test_session_lookup_on_historical_precut_db_preserves_metadata_bootstrap(tmp_path):
     from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
 

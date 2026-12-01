@@ -614,6 +614,15 @@ def require_upgrade_space(db_path: Path, decision: MigrationPreflight):
     return plan
 
 
+def _open_existing_for_write(path: Path) -> sqlite3.Connection:
+    """Reopen an observed database, not a replacement if the observed file vanished."""
+    from core import device_channel_release
+
+    if not device_channel_release.SHIPS_V1:
+        return sqlite3.connect(path)
+    return sqlite3.connect(resolve_sqlite_path(path).as_uri() + '?mode=rw', uri=True)
+
+
 def preflight_database(
     db_path: Path, *, cfg: Config | None = None, revision: str = "head", read_only: bool = False
 ) -> MigrationPreflight:
@@ -640,8 +649,9 @@ def preflight_database(
     try:
         # An ordinary connection preserves SQLite's hot-journal recovery. BEGIN
         # makes marker, stamp and schema observations one committed snapshot.
-        database = f"{db_path.resolve().as_uri()}?mode=ro" if read_only else db_path
-        with closing(sqlite3.connect(database, uri=read_only)) as conn:
+        connection = (sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)
+                      if read_only else _open_existing_for_write(db_path))
+        with closing(connection) as conn:
             conn.execute("BEGIN")
             tables = _table_names(conn)
             current_revisions = (
@@ -858,7 +868,7 @@ def ensure_background_indexes(db_path: Path | None = None) -> None:
     with MigrationFileLock(migration_lock_path_for(target_db), timeout_seconds=None):
         if preflight_database(target_db, read_only=True).compatibility_epoch is not None:
             return
-        with sqlite3.connect(target_db) as conn:
+        with _open_existing_for_write(target_db) as conn:
             conn.execute("BEGIN IMMEDIATE")
             if not _agent_runs_managed_indexes_ready(conn):
                 _ensure_agent_runs_managed_indexes(conn)
@@ -918,7 +928,7 @@ def _reset_unreleased_initial_schema_drift(db_path: Path) -> None:
     if not path.exists():
         return
 
-    with sqlite3.connect(path) as conn:
+    with _open_existing_for_write(path) as conn:
         tables = _table_names(conn)
         if INITIAL_TABLES.issubset(tables):
             return
@@ -942,7 +952,7 @@ def _repair_unreleased_head_schema_drift(db_path: Path) -> None:
     if not path.exists():
         return
 
-    with sqlite3.connect(path) as conn:
+    with _open_existing_for_write(path) as conn:
         tables = _table_names(conn)
         _rename_legacy_background_tables(conn, tables)
         tables = _table_names(conn)
@@ -968,7 +978,7 @@ def _stamp_existing_initial_schema(db_path: Path, cfg: Config) -> None:
     if not path.exists():
         return
 
-    with sqlite3.connect(path) as conn:
+    with _open_existing_for_write(path) as conn:
         tables = _table_names(conn)
         _rename_legacy_background_tables(conn, tables)
         tables = _table_names(conn)
