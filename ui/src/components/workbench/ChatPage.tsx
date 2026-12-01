@@ -10,7 +10,7 @@ import { useDesktopWindowChrome } from '../../context/DesktopWindowChromeContext
 import { Fragment, forwardRef, memo, useCallback, useContext, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { Activity, ArrowLeft, ArrowRight, ArrowUpRight, Bell, Bot, ChevronDown, ChevronRight, Clock, Eye, EyeOff, GitFork, Image as ImageIcon, Info, Loader2, MapPin, MessageSquare, MessageSquareQuote, Pencil, Search, Terminal, Undo2, UploadCloud, X } from 'lucide-react';
+import { Activity, ArrowLeft, ArrowRight, ArrowUpRight, Bell, Bot, ChevronDown, ChevronRight, Clock, Eye, EyeOff, GitFork, Image as ImageIcon, Info, Loader2, MapPin, MessageSquare, MessageSquareQuote, Pencil, RotateCcw, Search, Terminal, Undo2, UploadCloud, X } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type { TFunction } from 'i18next';
 import clsx from 'clsx';
@@ -39,7 +39,7 @@ import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
 import { setConfigField } from '../../lib/configMutations';
 import { refreshFastModels } from '../../lib/modelLabelMemory';
 import { annotationStandIn, annotationTitleKey, readAnnotationView } from '../../lib/annotationView';
-import { isAgentActivityBoundaryMessage, isRetriedFailureNotice, isRetryableFailureNotice, isTerminalAgentMessage, offersContinueOnVibey, isTranscriptMessage, shouldRefreshAgentActivityForMessage } from '../../lib/chatMessageTypes';
+import { isAgentActivityBoundaryMessage, isConversationResetNotice, isRetriedFailureNotice, isRetryableFailureNotice, isTerminalAgentMessage, offersContinueOnVibey, isTranscriptMessage, shouldRefreshAgentActivityForMessage } from '../../lib/chatMessageTypes';
 import { chatRowKind, drawsEmptyBodyPlaceholder, isAgentAuthored } from '../../lib/chatRowKind';
 import { useIosKeyboardInset } from '../../lib/useIosKeyboardInset';
 import { dismissSoftKeyboard } from '../../lib/softKeyboard';
@@ -87,6 +87,9 @@ import {
 import { AnnotationMessage } from './AnnotationMessage';
 import { FailureDetails } from './FailureDetails';
 import { FailureRetry, type FailureRetryOptions } from './FailureRetry';
+import { FailureResetConversation } from './FailureResetConversation';
+import { ResetConversationDialog } from './ResetConversationDialog';
+import { isBotResetSupported, requestResetConversation, resetConversationErrorKey } from '../../lib/botReset';
 import { WorkspaceNoticeActions } from './WorkspaceNoticeActions';
 import { workspaceNoticeSource } from '../../lib/workspaceNoticeSource';
 import { requestFailureRetry, retryAdmitted } from '../../lib/failureRetryRequest';
@@ -3772,6 +3775,89 @@ export const ChatPage: React.FC = () => {
   const conversationBotName = conversationBot
     ? botDisplayName(conversationBot)
     : botConversation ? session?.title?.trim() || t('bots.mainDefaultName') : null;
+  const [resetDialogSessionId, setResetDialogSessionId] = useState<string | null>(null);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
+  const [unsupportedResetSessionIds, setUnsupportedResetSessionIds] = useState<Set<string>>(() => new Set());
+  const resetBusyRef = useRef(false);
+
+  useEffect(() => {
+    setResetDialogSessionId(null);
+    setResetError(null);
+  }, [sessionId]);
+
+  const canResetConversation = Boolean(
+    session
+    && conversationBot
+    && writable
+    && isBotResetSupported(session, agents, unsupportedResetSessionIds),
+  );
+  const resetDialogOpen = Boolean(session && conversationBot && writable && resetDialogSessionId === session.id);
+
+  const openResetDialog = useCallback(() => {
+    if (!session) return;
+    setResetError(null);
+    setResetDialogSessionId(session.id);
+  }, [session]);
+
+  const handleResetDialogOpenChange = useCallback((next: boolean) => {
+    if (resetBusyRef.current) return;
+    if (!next) {
+      setResetDialogSessionId(null);
+      setResetError(null);
+    }
+  }, []);
+
+  const handleConfirmReset = useCallback(async () => {
+    if (!session || resetBusyRef.current) return;
+    const targetSessionId = session.id;
+    resetBusyRef.current = true;
+    setResetBusy(true);
+    setResetError(null);
+    try {
+      const result = await requestResetConversation(targetSessionId);
+      if (sessionIdRef.current !== targetSessionId) return;
+      if (result.ok) {
+        setResetDialogSessionId(null);
+        setResetError(null);
+        appendMessage({
+          id: result.message_id,
+          scope_id: session.scope_id ?? '',
+          session_id: result.session_id,
+          platform: 'avibe',
+          author: 'system',
+          type: 'notify',
+          source: 'system',
+          author_id: null,
+          author_name: null,
+          native_message_id: null,
+          parent_native_message_id: null,
+          text: '',
+          content: {},
+          metadata: { event: 'conversation_reset' },
+          created_at: result.reset_at,
+          updated_at: result.reset_at,
+          delivered_at: result.reset_at,
+          read_at: result.reset_at,
+        });
+        void syncTurnState();
+        return;
+      }
+      if (result.reason === 'unsupported') {
+        setUnsupportedResetSessionIds((prev) => {
+          if (prev.has(targetSessionId)) return prev;
+          const next = new Set(prev);
+          next.add(targetSessionId);
+          return next;
+        });
+      }
+      setResetError(t(resetConversationErrorKey(result.reason)));
+    } finally {
+      resetBusyRef.current = false;
+      setResetBusy(false);
+    }
+  }, [session, appendMessage, syncTurnState, t]);
+
   const observationAgentName = conversationBotName ?? agentDisplayName;
   useLiveActivityObservation(routeSurfaceActive && observationAgentName && session && session.id === sessionId && viewState !== 'loading' && viewState !== 'failed' ? {
     sessionId: session.id,
@@ -3892,6 +3978,7 @@ export const ChatPage: React.FC = () => {
           canPinToDock={capabilities.can_chat}
           sessionActions={sessionActions}
           onOpenFind={chatFind.openFind}
+          onResetConversation={canResetConversation ? openResetDialog : undefined}
           titleFieldRef={titleFieldRef}
         />
 
@@ -4000,6 +4087,7 @@ export const ChatPage: React.FC = () => {
           messageFontSize={messageFontSize}
           onQuickReply={handleQuickReply}
           onFailureRetry={handleFailureRetry}
+          onResetConversation={canResetConversation ? openResetDialog : undefined}
           provisionRequestsByMessage={provisionPlacement.byMessageId}
           onVaultRequestResolved={refreshVaultRequests}
           onQuoteSelection={quoteSelectionToComposer}
@@ -4120,6 +4208,17 @@ export const ChatPage: React.FC = () => {
       {/* Archive confirm — mounted at the chat surface (not inside the header's
           popover) so the ⌘⇧D chord can open it in Show Page mode too. */}
       {sessionArchiveDialog}
+      {conversationBotName && (
+        <ResetConversationDialog
+          open={resetDialogOpen}
+          onOpenChange={handleResetDialogOpenChange}
+          botName={conversationBotName}
+          busy={resetBusy}
+          confirmDisabled={session ? unsupportedResetSessionIds.has(session.id) : false}
+          error={resetError}
+          onConfirm={handleConfirmReset}
+        />
+      )}
       </div>
       </VaultProvisionDialogProvider>
       </MediaSessionContext.Provider>
@@ -4957,13 +5056,15 @@ interface ChatHeaderBarProps {
   sessionActions?: SessionActionDescriptor[];
   /** Open the in-conversation Find bar (avibe-bot/avibe#4238). */
   onOpenFind?: () => void;
+  /** Open the reset-conversation confirmation for a Bot's permanent Session. */
+  onResetConversation?: () => void;
   // Lets the menu's Rename row focus the title field that already lives here.
   titleFieldRef?: React.Ref<TitleFieldHandle>;
 }
 
 // Exported for the read-only regression test (ChatArchivedReadOnly.test.tsx),
 // which renders the header alone rather than mounting the whole page.
-export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, titleFieldRef }) => {
+export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onResetConversation, titleFieldRef }) => {
   const { t } = useTranslation();
   // A Bot's conversation (docs/plans/bots.md D5) shows the Bot — avatar and display
   // name, on a phone also the switch to the other Bots (BotConversationTitle) — in
@@ -5006,6 +5107,17 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
             });
           },
         },
+        ...(onResetConversation
+          ? [
+              {
+                id: 'reset' as const,
+                group: 'lifecycle' as const,
+                icon: RotateCcw,
+                label: t('bots.conversation.reset'),
+                onSelect: onResetConversation,
+              },
+            ]
+          : []),
       ]
     : [];
   const findActions: SessionActionDescriptor[] = onOpenFind && !showPageMode
@@ -5316,6 +5428,7 @@ interface TranscriptProps {
   messageFontSize: number;
   onQuickReply: (messageId: string, choice: string) => boolean | void | Promise<boolean | void>;
   onFailureRetry?: (messageId: string, options?: FailureRetryOptions) => Promise<boolean>;
+  onResetConversation?: () => void;
   provisionRequestsByMessage: Map<string, VaultRequest[]>;
   onVaultRequestResolved: () => void;
   // Chat-selection toolbar: quote the selection into the composer, or fork +
@@ -5411,6 +5524,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
   messageFontSize,
   onQuickReply,
   onFailureRetry,
+  onResetConversation,
   provisionRequestsByMessage,
   onVaultRequestResolved,
   onQuoteSelection,
@@ -5735,6 +5849,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
           messageFontSize={messageFontSize}
           onQuickReply={onQuickReply}
           onFailureRetry={onFailureRetry}
+          onResetConversation={onResetConversation}
           retryDisabled={working || index < latestRetryBoundary}
           vaultRequests={provisionRequestsByMessage.get(message.id)}
           onVaultRequestResolved={onVaultRequestResolved}
@@ -6854,6 +6969,7 @@ type MessageRowProps = {
   messageFontSize: number;
   onQuickReply?: (messageId: string, choice: string) => boolean | void | Promise<boolean | void>;
   onFailureRetry?: (messageId: string, options?: FailureRetryOptions) => Promise<boolean>;
+  onResetConversation?: () => void;
   retryDisabled?: boolean;
   vaultRequests?: VaultRequest[];
   onVaultRequestResolved?: () => void;
@@ -6903,6 +7019,7 @@ export const MessageRow = memo(function MessageRow({
   messageFontSize,
   onQuickReply,
   onFailureRetry,
+  onResetConversation,
   retryDisabled,
   vaultRequests,
   onVaultRequestResolved,
@@ -7128,6 +7245,33 @@ export const MessageRow = memo(function MessageRow({
     </div>;
   }
 
+  // ----- Conversation reset: quiet centered divider line in place -----
+  if (isConversationResetNotice(message)) {
+    const resetTime = formatLocalDateTime(message.created_at);
+    return (
+      <div
+        data-message-id={message.id}
+        data-conversation-reset=""
+        role="separator"
+        className={rowClass('my-2 items-center gap-3')}
+      >
+        <span className="h-px flex-1 bg-border" aria-hidden="true" />
+        <span className="inline-flex shrink-0 items-center gap-1.5 text-[11px] text-muted">
+          <span>{t('bots.conversation.resetDivider')}</span>
+          {resetTime && (
+            <>
+              <span aria-hidden="true">·</span>
+              <time dateTime={message.created_at} className="font-mono text-[10px]">
+                {resetTime}
+              </time>
+            </>
+          )}
+        </span>
+        <span className="h-px flex-1 bg-border" aria-hidden="true" />
+      </div>
+    );
+  }
+
   // ----- Notify: compact gold pill, left-aligned (a status marker) -----
   if (isNotify) {
     // A notice in the workspace thread reports on another Session (ui/design: chat/workspace-notices/*).
@@ -7191,6 +7335,13 @@ export const MessageRow = memo(function MessageRow({
                 readOnly={readOnly}
                 disabled={retryDisabled}
                 onRetry={onFailureRetry}
+              />
+            )}
+            {onResetConversation && (
+              <FailureResetConversation
+                message={message}
+                readOnly={readOnly}
+                onReset={onResetConversation}
               />
             )}
           </div>
