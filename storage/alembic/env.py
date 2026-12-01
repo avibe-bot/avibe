@@ -34,11 +34,28 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
+    from core import device_channel_release
+
+    guard = None
+    if device_channel_release.SHIPS_V1:
+        from vibe.device_cutover_handoff import alembic_guard
+
+        guard = alembic_guard(config.get_main_option('sqlalchemy.url'))
     connectable = engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        **({'creator': guard.connect_registry} if guard is not None else {}),
     )
+    if guard is not None:
+        # The revision returns before Alembic stamps and commits. Revalidate
+        # the same driver at the outer commit, not on a later pooled checkout.
+        @event.listens_for(connectable, 'commit')
+        def check_handoff_at_commit(conn):
+            if conn.connection.driver_connection.in_transaction:
+                guard.require_registry(conn)
+            else:
+                guard.require_live()  # e.g. the initial connection PRAGMAs
 
     # Only migration DDL emits this notice. Keep the revision itself literal
     # so the additive migration classifier can prove the operation as usual.

@@ -16511,12 +16511,18 @@ def cmd_stop(*, expect_runtime_id: str | None = None):
 
 
 def cmd_status():
+    from core import device_channel_release
     from vibe.upgrade import blocked_upgrade_for_cli
 
-    status = json.loads(_render_status())
+    payload = json.loads(_render_status())
     if blocked := blocked_upgrade_for_cli(__version__):
-        status["upgrade_result"] = blocked
-    _print_cli_payload("service_status", **status)
+        payload["upgrade_result"] = blocked
+    if device_channel_release.SHIPS_V1:
+        from vibe.device_cutover_handoff import local_status
+
+        if (handoff := local_status()) is not None:
+            payload['device_upgrade'] = handoff
+    _print_cli_payload("service_status", **payload)
     return 0
 
 

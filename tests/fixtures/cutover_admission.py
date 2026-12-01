@@ -1,4 +1,4 @@
-"""The sole issuer in this change. Only for a controlled synthetic home and child set."""
+"""Storage-only test issuer, restricted to a controlled synthetic home and child set."""
 from contextlib import contextmanager
 import os
 import threading
