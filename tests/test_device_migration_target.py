@@ -96,7 +96,11 @@ def test_first_transaction_crash_leaves_a_recoverable_registry(tmp_path):
 
 @pytest.mark.parametrize('empty_main,suffix', [(False, '-journal'), (False, '-wal'), (False, '-shm'),
                                                 (True, '-wal'), (True, '-shm')])
-def test_unattributable_registry_sidecar_is_preserved(tmp_path, empty_main, suffix):
+def test_unattributable_registry_sidecar_is_preserved(tmp_path, monkeypatch, empty_main, suffix):
+    from core import device_channel_release
+
+    # Exercise only the file-open rule here, never claim switch evidence.
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     db = tmp_path / 'vibe.sqlite'
     if empty_main:
         db.touch()
@@ -109,6 +113,42 @@ def test_unattributable_registry_sidecar_is_preserved(tmp_path, empty_main, suff
     assert db.exists() == empty_main
     if empty_main:
         assert db.stat().st_size == 0
+
+
+@pytest.mark.parametrize('reconnect', [False, True])
+def test_physical_writer_refuses_orphan_before_sqlite_open(tmp_path, monkeypatch, reconnect):
+    import subprocess
+    import sys
+    from core import device_channel_release
+    from storage.db import create_sqlite_engine
+
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    path = tmp_path / 'vibe.sqlite'
+    engine = create_sqlite_engine(path)
+    try:
+        if reconnect:
+            with engine.connect() as conn:
+                conn.exec_driver_sql('SELECT 1')
+            engine.dispose()
+            path.rename(path.with_suffix('.original'))
+        child = subprocess.run([sys.executable, '-c', (
+            'import sqlite3, os, sys\n'
+            'db = sqlite3.connect(sys.argv[1])\n'
+            'db.execute("PRAGMA journal_mode=DELETE")\n'
+            'db.execute("BEGIN IMMEDIATE")\n'
+            'db.execute("CREATE TABLE interrupted(x)")\n'
+            'os._exit(42)\n'
+        ), str(path)])
+        assert child.returncode == 42 and path.stat().st_size == 0
+        path.rename(path.with_suffix('.interrupted'))
+        journal = path.with_name(path.name + '-journal')
+        before = journal.read_bytes()
+        assert before
+        with pytest.raises(migrations.IncompatibleDatabaseRevisionError, match='recovery files present'), engine.connect():
+            pytest.fail('physical open of orphan journal succeeded')
+        assert not path.exists() and journal.read_bytes() == before
+    finally:
+        engine.dispose()
 
 
 def test_session_lookup_on_historical_precut_db_preserves_metadata_bootstrap(tmp_path):

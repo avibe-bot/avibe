@@ -59,7 +59,7 @@ def inspect_registry_path(path: Path, *, require_link_target: bool) -> Path:
         ):
             raise RegistryPathError('registry_link_target_missing', path, 'Registry link target is missing') from None
     resolved = path.resolve()
-    if empty:
+    if empty and require_link_target:
         # A crash in the first transaction can leave the original empty main
         # and its rollback journal. SQLite owns recovery of that pair. With no
         # main, no journal can be attributed; WAL/SHM also do not identify an
@@ -142,6 +142,36 @@ def create_sqlite_engine(db_path: Path | None = None, *, read_only: bool = False
         hide_parameters=True,
         connect_args={"factory": loop_writers.CensusConnection},
     )
+
+    from core import device_channel_release
+
+    if device_channel_release.SHIPS_V1 and not read_only:
+        # The normal SQLite URL permits creation. Engine construction is lazy,
+        # and disposal or invalidation can reconnect long after the preflight.
+        # Never let DBAPI create a missing main while opening existing sidecars.
+        original_path = db_path or paths.get_sqlite_state_path()
+        established = path.exists()
+
+        @event.listens_for(engine, 'do_connect')
+        def open_existing(dialect, _record, args, kwargs):
+            from storage.lock import MigrationFileLock, migration_lock_path_for
+            from storage.migrations import IncompatibleDatabaseRevisionError
+
+            nonlocal established
+            if resolve_sqlite_path(original_path) != path:
+                raise IncompatibleDatabaseRevisionError('Registry path changed before open')
+            if not established:
+                with MigrationFileLock(migration_lock_path_for(path), timeout_seconds=None):
+                    if resolve_sqlite_path(original_path) != path:
+                        raise IncompatibleDatabaseRevisionError('Registry path changed before creation')
+                    try:
+                        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    except FileExistsError:
+                        pass  # Another owner established the registry under the same exclusion.
+                    else:
+                        os.close(fd)
+                    established = True
+            return dialect.connect(path.as_uri() + '?mode=rw', **{**kwargs, 'uri': True})
 
     @event.listens_for(engine, "connect")
     def _set_sqlite_pragmas(dbapi_connection, _connection_record) -> None:
