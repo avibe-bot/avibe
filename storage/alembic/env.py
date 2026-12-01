@@ -36,34 +36,40 @@ def run_migrations_offline() -> None:
 def run_migrations_online() -> None:
     from core import device_channel_release
 
-    guard = None
+    guard = binding = None
     if device_channel_release.SHIPS_V1:
+        from pathlib import Path
+        from sqlalchemy.engine import make_url
+        from storage.db import RegistryBinding, bind_registry_engine
+        from storage.migrations import IncompatibleDatabaseRevisionError
         from vibe.device_cutover_handoff import alembic_guard
 
-        guard = alembic_guard(config.get_main_option('sqlalchemy.url'))
+        raw = config.get_main_option('sqlalchemy.url')
+        # Preserve the issuer's typed refusal of a redirected guarded run.
+        # This checks authority; it does not open the SQLite target.
+        guard = alembic_guard(raw)
+        selected = config.attributes.get('device_registry_open')
+        if selected is not None:
+            expected_url, binding = selected
+            if raw != expected_url:
+                raise IncompatibleDatabaseRevisionError('Registry URL changed after migration configuration')
+            binding.check()
+        else:
+            url = make_url(raw)
+            if (url.drivername not in ('sqlite', 'sqlite+pysqlite') or url.query
+                    or url.host or url.username or url.password or url.port is not None
+                    or (url.database or '').startswith('file:')):
+                raise IncompatibleDatabaseRevisionError('Unsupported Alembic registry URL')
+            if url.database not in (None, '', ':memory:'):
+                binding = RegistryBinding(Path(url.database))
     connectable = engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
         **({'creator': guard.connect_registry} if guard is not None else {}),
     )
-    if device_channel_release.SHIPS_V1 and guard is None:
-        from pathlib import Path
-        from storage.db import guard_physical_registry_open, resolve_sqlite_path
-        from storage.migrations import IncompatibleDatabaseRevisionError
-
-        binding = config.attributes.get('device_registry_open')
-        if binding is not None:
-            expected_url, original, path, established = binding
-            if config.get_main_option('sqlalchemy.url') != expected_url:
-                raise IncompatibleDatabaseRevisionError('Registry URL changed after migration configuration')
-            guard_physical_registry_open(connectable, original, path, established=established)
-        elif (connectable.url.get_backend_name() == 'sqlite' and connectable.url.database
-              and connectable.url.database != ':memory:' and not connectable.url.query):
-            # Plain file configuration supplied by bare Alembic, not by the service.
-            original = Path(connectable.url.database)
-            path = resolve_sqlite_path(original)
-            guard_physical_registry_open(connectable, original, path, established=path.exists())
+    if binding is not None and guard is None:
+        bind_registry_engine(connectable, binding, allow_create=True)
     if guard is not None:
         # The revision returns before Alembic stamps and commits. Revalidate
         # the same driver at the outer commit, not on a later pooled checkout.

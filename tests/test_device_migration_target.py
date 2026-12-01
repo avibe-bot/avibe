@@ -250,11 +250,29 @@ def test_migration_reopen_does_not_create_a_vanished_registry(tmp_path, monkeypa
     assert len(opened) == 1 and retained.is_file() and not path.exists()
 
 
+@pytest.mark.parametrize('query', ['?timeout=1', '?uri=true&mode=rwc'])
+def test_unsupported_bare_alembic_disk_url_refuses_before_connect(tmp_path, monkeypatch, query):
+    from alembic import command
+    from alembic.config import Config
+    from core import device_channel_release
+
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    path = tmp_path / 'bare.sqlite'
+    journal = tmp_path / 'bare.sqlite-journal'
+    journal.write_bytes(b'preserve')
+    cfg = Config()
+    migrations.set_literal_main_option(cfg, 'script_location', str(migrations.alembic_dir()))
+    migrations.set_literal_main_option(cfg, 'sqlalchemy.url', f'sqlite:///{path}{query}')
+    monkeypatch.setattr(sqlite3.dbapi2, 'connect', lambda *_a, **_kw: pytest.fail('physical SQLite open'))
+    with pytest.raises(migrations.IncompatibleDatabaseRevisionError, match='Unsupported Alembic registry URL'):
+        command.upgrade(cfg, migrations.INITIAL_REVISION)
+    assert not path.exists() and journal.read_bytes() == b'preserve'
+
+
 @pytest.mark.parametrize('change', ['removed', 'orphan', 'redirected'])
 def test_alembic_config_does_not_recreate_or_redirect_registry(tmp_path, monkeypatch, change):
     from alembic import command
     from core import device_channel_release
-    from sqlalchemy.exc import OperationalError
 
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)  # physical file admission only
     path = tmp_path / 'registry.sqlite'
@@ -272,8 +290,7 @@ def test_alembic_config_does_not_recreate_or_redirect_registry(tmp_path, monkeyp
     journal = path.with_name(path.name + '-journal')
     if change == 'orphan':
         journal.write_bytes(b'preserve the recovery file')
-    error = OperationalError if change == 'removed' else migrations.IncompatibleDatabaseRevisionError
-    with pytest.raises(error):
+    with pytest.raises(migrations.IncompatibleDatabaseRevisionError):
         command.upgrade(cfg, migrations.INITIAL_REVISION)
     assert path.exists() == (change == 'redirected') and retained.read_bytes() == b''
     if change == 'redirected':
