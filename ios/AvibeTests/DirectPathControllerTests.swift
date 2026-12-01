@@ -1025,7 +1025,7 @@ final class DirectPathControllerTests: XCTestCase {
 
     /// A host the listener gave up every connection of, and carried none
     /// for (both legs failing, as under a VPN whose addresses the public leg
-    /// refuses), may leave the route: once, for the rest of the process, and
+    /// refuses, such as an IPv6 fake prefix), may leave the route: once, for the rest of the process, and
     /// its loads then go by WebKit's own path (no route, an open gate). A
     /// host the listener has carried for keeps its route, unless asked with
     /// `force` (the second 重试).
