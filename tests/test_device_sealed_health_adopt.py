@@ -70,9 +70,9 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
         legacy.prepare(verified,engine,0)
         if notice.stage(verified):
             notice.reconcile(verified,engine)
-        with devices._live_transaction() as (reg,owner,_,_):
+        with index.prepared_health_index(verified) as index_pair, devices._live_transaction() as (reg,owner,_,_):
             assert schedule._incarnation(reg) is None
-            assert index.index_health(verified,reg,owner)
+            assert index_pair(reg,owner)
         # This is a real signed GET of a visible row with both reconcile aliases fatal.
         from tests.test_instance_device_registry import client, listing, ORIGIN
         browser = client(signed)

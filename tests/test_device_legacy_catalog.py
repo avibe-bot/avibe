@@ -36,8 +36,8 @@ def test_signed_devices_only_marks_the_exact_waiting_source(install, seal_home, 
         reg.execute(sessions.update().where(sessions.c.session_id==viewer[3]).values(expires_at=1,cookie_exp=1))
     src = seal_home()
     monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
-    with devices._live_transaction() as (reg,owner,_,_):
-        assert device_legacy_health.index_health(src,reg,owner)
+    with device_legacy_health.prepared_health_index(src) as index, devices._live_transaction() as (reg,owner,_,_):
+        assert index(reg,owner)
     from tests.test_device_channel_service import candidate
     raw,challenge = candidate()
     with pytest.raises(MobileError):

@@ -47,7 +47,7 @@ def control(tmp_path_factory):
 
 
 def phone_env(home):
-    return {**{k: os.environ[k] for k in ('PATH', 'SYSTEMROOT') if k in os.environ},
+    return {**{k: os.environ[k] for k in ('PATH', 'SYSTEMROOT', 'TMPDIR') if k in os.environ},
            'HOME': str(home), 'USERPROFILE': str(home), 'AVIBE_HOME': str(home / 'instance'),
            **{f'XDG_{k}_HOME': str(home / k.lower()) for k in ('CACHE', 'CONFIG', 'STATE', 'DATA')},
            'CLAUDE_CONFIG_DIR': str(home / '.claude'), 'CODEX_HOME': str(home / '.codex')}

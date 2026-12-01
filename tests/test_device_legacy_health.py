@@ -37,8 +37,8 @@ def test_index_exact_private_commit_not_a_reservation(install, seal_home, dispos
     sealed = seal_home()
     monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
     store = sealed.mobile_store()
-    with devices._live_transaction() as (reg,owner,now,_):
-        accepted = device_legacy_health.index_health(sealed,reg,owner)
+    with device_legacy_health.prepared_health_index(sealed) as index, devices._live_transaction() as (reg,owner,now,_):
+        accepted = index(reg,owner)
         assert accepted is (disposition in ('committed','code_only'))
         indexed = device_health_source.current(reg,owner,now).legacy
         if accepted:

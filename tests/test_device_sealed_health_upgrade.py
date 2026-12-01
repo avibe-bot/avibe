@@ -83,8 +83,8 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
         monkeypatch.setattr(health,'_prepare',lambda reg,*a,**kw: prepare(reg,*a,**{**kw,'source':cut.open_paired_source(reg)}))
         monkeypatch.setattr(tx,'private_writer',lambda reg,*a,**kw: writer(reg,*a,**kw,source=cut.open_paired_source(reg)))
         legacy.prepare(paired, engine, 1)
-        with devices._live_transaction() as (reg, owner, _now, _start):
-            assert not index.index_health(paired, reg, owner)
+        with index.prepared_health_index(paired) as index_pair, devices._live_transaction() as (reg, owner, _now, _start):
+            assert not index_pair(reg, owner)
             assert schedule._incarnation(reg) is None and sources.slot(reg, owner) is None
         def before_work():
             with paired.mobile_store().transaction(read_only=True) as db:
