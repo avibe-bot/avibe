@@ -11,12 +11,15 @@ from sqlalchemy import update
 
 from core.agent_core.agent.loop import Agent
 from core.agent_core.ai.anthropic import wire_request
-from core.agent_core.ai.provider import Done
+from core.agent_core.ai.provider import Done, ProviderError
+from core.agent_core.harness.context import compaction_payload
 from core.agent_core.harness.projection import context_view
-from core.agent_core.messages import UserMessage
+from core.agent_core.messages import ToolCallBlock, UserMessage, text
+from core.agent_core.tools.base import JobStatus, ToolResult
 from core.agent_input import AgentInputMetadata, format_harness_time
 from core.control_requests import OPERATIONS
 from core.session_turns import DeliveryRequest, SessionTurnManager, Turn
+from modules.agents.vibey.tools import ToolSuite
 from storage import message_deliveries
 from storage.background import SQLiteBackgroundTaskStore
 from storage.models import agent_sessions
@@ -25,6 +28,7 @@ from tests.test_vibey_agent import (  # noqa: F401 (fixtures)
     _SCOPES,
     _Harness,
     _insert_session,
+    _owner_settled,
     engine,
     session,
 )
@@ -49,7 +53,7 @@ async def test_reset_is_a_silent_drop_and_prefixes_only_the_first_model_request(
     await bot.agent.handle_message(bot.request("old user conversation"))
     before = [*bot.rows("user"), *bot.rows("result")]
 
-    result = await bot.agent.store.reset_conversation(bot_id, notice="Conversation reset")
+    result = await bot.agent.reset_conversation(bot_id, notice="Conversation reset")
     assert result["ok"]
     reset_at = result["message"]["created_at"]
     assert [*bot.rows("user"), *bot.rows("result")] == before
@@ -83,6 +87,91 @@ async def test_reset_is_a_silent_drop_and_prefixes_only_the_first_model_request(
     assert b"old user conversation" not in _wire_bytes(first) + _wire_bytes(second)
     assert b"old Bot reply" not in _wire_bytes(first) + _wire_bytes(second)
     assert b"Conversation reset" not in _wire_bytes(first) + _wire_bytes(second)
+
+
+@pytest.mark.parametrize("retry_on_wire", [True, False])
+async def test_reset_notice_survives_failed_attempts_until_a_response_commits(engine, session, tmp_path, retry_on_wire):
+    bot_id = "ses_main"
+    with engine.begin() as conn:
+        _insert_session(conn, bot_id, _SCOPES["avibe"])
+    failed = (
+        ProviderError("rate_limit", "try again", True, status=429)
+        if retry_on_wire else
+        ProviderError("network", "connection closed", False, partial=assistant("partial", stop_reason="error"))
+    )
+    bot = _Harness(engine, tmp_path, "avibe", [[failed], [Done(assistant("answered"))], [Done(assistant("later"))]],
+                   session_id=bot_id)
+    assert (await bot.agent.reset_conversation(bot_id, notice="Conversation reset"))["ok"]
+    await bot.agent.handle_message(bot.request("first input"))
+    if not retry_on_wire:
+        assert len(bot.provider.requests) == 1
+        # A later context drop and restart must not lose the unanswered reset.
+        store = bot.agent.store
+        view = context_view(await store.load(bot_id))
+        await store.append_payload(bot_id, "compaction", compaction_payload(
+            view, 1, mode="dropped", reason="overflow", checkpoint="", state=(), earlier_record=None,
+            tokens_before=0, threshold=0, window=0, summarizer=None, usage=None,
+        ))
+        bot.new_agent()
+        await bot.agent.handle_message(bot.request("try again"))
+    bot.new_agent()
+    await bot.agent.handle_message(bot.request("later input"))
+    assert [b"conversation reset by the user" in _wire_bytes(request) for request in bot.provider.requests] == [
+        True, True, False,
+    ]
+    assert all("conversation reset by the user" not in repr(row.message) for row in await bot.context_rows())
+
+
+@pytest.mark.parametrize("recovering", [False, True])
+async def test_reset_serializes_with_recovery_and_settles_old_calls(
+    engine, session, tmp_path, monkeypatch, recovering,
+):
+    bot_id = "ses_main"
+    with engine.begin() as conn:
+        _insert_session(conn, bot_id, _SCOPES["avibe"])
+    jobs = FakeJobHost()
+    jobs.states["old_job"] = JobStatus("running")
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def render(call, job_id, status, watch_id):
+        started.set()
+        await release.wait()
+        return ToolResult((text("old job recovered"),))
+
+    suite = ToolSuite(jobs=jobs, create_tools=lambda *_: [], render_recovered=render, find_job=lambda _: "old_job")
+    bot = _Harness(engine, tmp_path, "avibe", [], session_id=bot_id, suite=suite)
+    store = bot.agent.store
+    request = bot.request("old input")
+    bot.controller._native_start(request.context)
+    await store.consume_input(bot_id, request.context.platform_specific["delivery_id"], UserMessage((text("old input"),)))
+    call = ToolCallBlock(id="old_call", name="bash", arguments={})
+    await store.append_response(bot_id, assistant("", calls=(call,)), final=False)
+    _owner_settled(engine, request)
+    controller = TurnController()
+    controller.agent_service.agents["vibey"] = bot.agent
+    manager = SessionTurnManager(controller, build_context=_context)
+    manager._engine = engine
+
+    if recovering:
+        # Hold a real T2 pass just before the late result can be committed.
+        monkeypatch.setattr(bot.agent, "_sweep_media", AsyncMock())
+        recovery = asyncio.create_task(bot.agent.recover_runtime_state(bot_id))
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            assert await manager.reset_bot_conversation(bot_id, notice="Conversation reset") == {
+                "ok": False, "session_id": bot_id, "code": "session_reset_busy",
+            }
+            assert not bot.rows("notify")
+        finally:
+            release.set()
+            assert await asyncio.wait_for(recovery, 3) == []
+    release.set()
+    assert (await manager.reset_bot_conversation(bot_id, notice="Conversation reset"))["ok"]
+    rows = await bot.context_rows()
+    assert [row.kind for row in rows] == ["input", "response", "tool_result", "compaction"]
+    assert "old job recovered" in rows[-2].message.content[0].text
+    assert context_view(rows).messages == ()
 
 
 async def test_other_session_wire_bytes_do_not_change(engine, session, tmp_path):

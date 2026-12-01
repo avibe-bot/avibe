@@ -152,7 +152,6 @@ from core.agent_core.harness.projection import (
     ContextView,
     ProjectionError,
     _borrowed_context_view,
-    is_conversation_reset,
     open_tool_calls,
     validate_message_append,
 )
@@ -188,7 +187,6 @@ logger = logging.getLogger(__name__)
 _SKIPPED = "[skipped by policy]"
 #: Safe model-visible result for a provider tool call whose arguments failed strict JSON validation.
 _MALFORMED_TOOL_CALL = "[tool call skipped: provider returned malformed JSON arguments; no tool was executed]"
-_RESET_NOTICE_RECEIPT = "conversation_reset_notice_seq"
 
 
 class _Ended(Exception):
@@ -451,7 +449,6 @@ class Agent:
         self.prompt_notice = False
         self._cache_tracker = CacheTracker()
         self._cache_fork = False
-        self._reset_notice_seq: int | None = None
         self._seq = 0
     @property
     def tools(self) -> tuple[Tool, ...]:
@@ -1105,12 +1102,6 @@ class Agent:
                     yield retry_error, tools
                     return
                 self._scope.check()
-                if purpose == "conversation" and self._reset_notice_seq is not None:
-                    # The existing context-state commit is the admission receipt. The
-                    # overlay was never part of the stored input or its later replay.
-                    self._ctx.state[_RESET_NOTICE_RECEIPT] = self._reset_notice_seq
-                    await self._save_state()
-                    self._reset_notice_seq = None
                 cache = None
                 if self.context is not None:
                     cache = await self._scope.call(lambda: asyncio.to_thread(
@@ -1888,12 +1879,10 @@ class Agent:
         view, history, anchor = await self._scope.call(lambda: read_in_worker(
             conversation_history, tuple(self._rows), self.context is not None,
         ))
-        self._reset_notice_seq = None
-        checkpoint = view.compaction
-        if (history and isinstance(history[0], UserMessage) and checkpoint is not None
-                and is_conversation_reset(checkpoint) and checkpoint.session_id == self.session_id
-                and self._ctx.state.get(_RESET_NOTICE_RECEIPT) != checkpoint.context_seq):
-            instant = datetime.fromtimestamp(checkpoint.created_at or 0, timezone.utc).astimezone()
+        reset = view.reset
+        if (history and isinstance(history[0], UserMessage) and reset is not None
+                and reset.session_id == self.session_id and not view.reset_answered):
+            instant = datetime.fromtimestamp(reset.created_at or 0, timezone.utc).astimezone()
             line = (
                 f"[Harness: conversation reset by the user at {format_harness_time(instant)}. "
                 "Nothing said before this point is in your context. Your memory directory and the stored "
@@ -1907,7 +1896,6 @@ class Agent:
             else:
                 rendered = replace(first, content=(text(line), *first.content))
             history = (rendered, *history[1:])
-            self._reset_notice_seq = checkpoint.context_seq
         request, tools = await self._request(
             system, selected, owned_messages=(*deepcopy(self._rehydrated()), *history),
         )

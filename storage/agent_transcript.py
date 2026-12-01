@@ -574,9 +574,9 @@ class SQLiteTranscriptStore:
 
         def prepare():
             view = context_view(runtime.entries)
-            return view, messages_tokens(view.messages)
+            return view, messages_tokens(view.messages), bool(open_tool_calls(runtime.entries))
 
-        view, tokens_before = await asyncio.to_thread(prepare)
+        view, tokens_before, has_open_calls = await asyncio.to_thread(prepare)
 
         def work(conn: Connection) -> dict[str, Any]:
             session = conn.execute(
@@ -589,7 +589,7 @@ class SQLiteTranscriptStore:
             if session.agent_backend != CONTEXT_WRITER:
                 return {"ok": False, "code": "session_reset_unsupported_backend"}
             seq = _next_context_seq(conn, session_id)
-            if view.context_seq != seq - 1:
+            if has_open_calls or view.context_seq != seq - 1:
                 return {"ok": False, "code": "session_reset_busy"}
             payload = compaction_payload(
                 view, len(view.units), mode="dropped", reason="overflow", checkpoint="", state=(),

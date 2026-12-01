@@ -9834,19 +9834,22 @@ class SessionTurnManager:
                 predecessor = str(owner["id"])
             elif turn is not None:
                 predecessor = turn.logical_turn_id
+            # Let Stop finish recording its durable interrupt receipt; only the
+            # subsequent join is interruptible by the reset deadline.
+            deadline = asyncio.get_running_loop().time() + 20
+            if owner is not None or (turn is not None and not turn.task.done()):
+                stopped = await self.cancel(session_id)
+                if not stopped.get("ok") and stopped.get("code") != "not_in_flight":
+                    return failure("session_reset_stop_failed")
             try:
-                async with asyncio.timeout(20):
-                    if owner is not None or (turn is not None and not turn.task.done()):
-                        stopped = await self.cancel(session_id)
-                        if not stopped.get("ok") and stopped.get("code") != "not_in_flight":
-                            return failure("session_reset_stop_failed")
+                async with asyncio.timeout_at(deadline):
                     if turn is not None:
                         await asyncio.wait({turn.task})  # Wait without propagating Stop or canceling the Turn.
                     if await self._run_off_loop(active) is not None or session_id in self.in_flight:
                         return failure("session_reset_stop_failed")
             except TimeoutError:
                 return failure("session_reset_stop_failed")
-            result = await adapter.store.reset_conversation(session_id, notice=notice)
+            result = await adapter.reset_conversation(session_id, notice=notice)
             if not result.get("ok"):
                 return failure(result["code"])
             from core.inbox_events import bus

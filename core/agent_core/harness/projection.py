@@ -25,6 +25,7 @@ from core.agent_core.messages import (
     ToolCallBlock,
     ToolResultMessage,
     UserMessage,
+    has_reply,
     origin_from_dict,
     require_json_value,
     text,
@@ -89,6 +90,9 @@ class ContextView:
     #: Row ids of tool results a ``context_edit`` replaced, cleared or cut to fit: their projection no longer holds
     #: their whole original content.
     edited: frozenset[str] = frozenset()
+    #: The most recent reset and whether an admitted response answered it.
+    reset: Optional[ContextEntry] = None
+    reset_answered: bool = False
 
     @property
     def messages(self) -> tuple[Message, ...]:
@@ -345,6 +349,8 @@ def _borrowed_context_view(entries: Sequence[ContextEntry], *, fork_point: Optio
     rows_by_id = {row.row_id: row for row in rows}
     state: Mapping[str, Any] = {}
     compaction: Optional[ContextEntry] = None
+    reset: Optional[ContextEntry] = None
+    reset_answered = False
     edits: dict[str, str] = {}
     reasons: dict[str, str] = {}
     refused: set[tuple[Optional[str], str]] = set()
@@ -359,6 +365,11 @@ def _borrowed_context_view(entries: Sequence[ContextEntry], *, fork_point: Optio
             compaction = row
             if is_conversation_reset(row):
                 state = {}
+                reset, reset_answered = row, False
+        elif row.kind == "response" and reset is not None and not reset_answered:
+            message = row.message
+            if isinstance(message, AssistantMessage) and message.stop_reason not in {"error", "aborted"}:
+                reset_answered = message.stop_reason == "tool_use" or bool(message.tool_calls) or has_reply(message)
         elif row.kind == "context_edit":
             target = rows_by_id.get(row.payload["target_event_id"])
             if target is None or target.kind != "tool_result" or target.context_seq >= row.context_seq:
@@ -407,6 +418,8 @@ def _borrowed_context_view(entries: Sequence[ContextEntry], *, fork_point: Optio
         pinned=len(kept),
         opaque_refused=frozenset(refused),
         edited=frozenset(reasons),
+        reset=reset,
+        reset_answered=reset_answered,
     )
 
 
