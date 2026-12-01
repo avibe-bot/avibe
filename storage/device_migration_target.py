@@ -32,6 +32,34 @@ def live_guard(url):
     return alembic_guard(url)
 
 
+def check_connection_cut(db, path):
+    """Recheck the device boundary on this physical handle, not the factory's inode memo.
+
+    The caller owns the transaction. This is not migration or capacity admission:
+    inspect only the revision, cut metadata and the relevant schema names.
+    """
+    from storage.compatibility import read_compatibility_epoch
+    from storage.device_cutover import MAIN_TABLES, PREFIX
+    from storage.migrations import IncompatibleDatabaseRevisionError, _script_directory, alembic_config
+
+    if not db.in_transaction:
+        raise RuntimeError('Registry admission requires a physical SQLite transaction')
+    graph = _script_directory(alembic_config(path))
+    cut = device_boundary(graph)
+    if cut is None:
+        return
+    names = ('alembic_version', 'state_meta', *MAIN_TABLES, *(PREFIX + t for t in MAIN_TABLES))
+    params = ','.join('?' for _ in names)
+    tables = {row[0] for row in db.execute(f'SELECT name FROM sqlite_schema WHERE name IN ({params})', names)}
+    stamps = ({row[0] for row in db.execute('SELECT version_num FROM alembic_version LIMIT 2')}
+              if 'alembic_version' in tables else set())
+    try:
+        epoch = read_compatibility_epoch(db) if 'state_meta' in tables else None
+        target(graph, 'head', path, db=db, epoch=epoch, tables=tables, stamps=stamps)
+    except CompatibilityEpochError as exc:
+        raise IncompatibleDatabaseRevisionError(str(exc)) from exc
+
+
 def target(script, requested, registry_path, *, db=None, epoch=None, tables=(), stamps=()):
     """Caller owns the SQLite snapshot (None only for a fresh registry)."""
     cut = device_boundary(script)

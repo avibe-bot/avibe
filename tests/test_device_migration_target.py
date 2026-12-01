@@ -57,6 +57,32 @@ def test_unguarded_successor_request_stops_at_declared_parent(tmp_path, monkeypa
     assert not (db.parent / 'backups').exists()
 
 
+@pytest.mark.parametrize('read_only', [False, True])
+def test_new_connection_on_cached_engine_rechecks_in_place_partial_evidence(tmp_path, read_only):
+    from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
+
+    db = tmp_path / 'vibe.sqlite'
+    migrations.run_migrations(db)
+    engine = get_cached_sqlite_engine(db, read_only=read_only)
+    try:
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql('SELECT 1').scalar_one() == 1
+        engine.dispose()  # Same factory memo and Engine; next checkout must physically reopen.
+        identity = db.stat().st_ino
+        with closing(sqlite3.connect(db)) as writer:
+            assert writer.execute('PRAGMA journal_mode=DELETE').fetchone() == ('delete',)
+            writer.execute('ALTER TABLE system_schedule_attempts RENAME TO device_sealed_system_schedule_attempts')
+        assert db.stat().st_ino == identity
+        assert get_cached_sqlite_engine(db, read_only=read_only) is engine
+        with pytest.raises(migrations.IncompatibleDatabaseRevisionError):
+            with engine.connect() as conn:
+                conn.exec_driver_sql('SELECT 1')
+        with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as check:
+            assert check.execute('PRAGMA journal_mode').fetchone() == ('delete',)
+    finally:
+        dispose_cached_sqlite_engines(db)
+
+
 def test_partial_evidence_never_treated_as_an_uncut_parent(tmp_path):
     db = tmp_path / 'vibe.sqlite'
     migrations.run_migrations(db)

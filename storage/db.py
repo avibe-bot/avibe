@@ -118,6 +118,15 @@ def create_sqlite_engine(db_path: Path | None = None, *, read_only: bool = False
 
     @event.listens_for(engine, "connect")
     def _set_sqlite_pragmas(dbapi_connection, _connection_record) -> None:
+        from storage.device_migration_target import check_connection_cut
+
+        # The engine may outlive the factory's inode memo. Inspect the newly
+        # opened handle before changing its journal mode or exposing it.
+        dbapi_connection.execute('BEGIN')
+        try:
+            check_connection_cut(dbapi_connection, path)
+        finally:
+            dbapi_connection.rollback()
         cursor = dbapi_connection.cursor()
         if read_only:
             cursor.execute("PRAGMA query_only = ON")
@@ -220,6 +229,9 @@ def try_admitted_sqlite_writer():
     with engine.begin() as conn:
         conn.exec_driver_sql('PRAGMA foreign_keys=ON')
         conn.exec_driver_sql('BEGIN IMMEDIATE')
+        from storage.device_migration_target import check_connection_cut
+
+        check_connection_cut(conn.connection.driver_connection, path)
         yield conn
 
 
