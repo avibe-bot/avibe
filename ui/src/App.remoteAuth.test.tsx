@@ -13,6 +13,7 @@ import { useInstanceAuthorization } from './context/InstanceAuthorizationContext
 import { DENIED_INSTANCE_CAPABILITIES, OWNER_INSTANCE_CAPABILITIES } from './lib/sessionInfo';
 import { isOwnerOnlyPath } from './lib/adminNavigation';
 import { reportRemoteAuthorizationState, REMOTE_AUTH_STATE_EVENT } from './lib/remoteAuth';
+import { apiFetch } from './lib/apiFetch';
 import { DESKTOP_OPEN_SETTINGS_EVENT } from './lib/desktopShell';
 import { DesktopSettingsCommand } from './components/DesktopSettingsCommand';
 import { SettingsOverlayNavigationBoundary } from './components/settings/SettingsOverlayNavigationBoundary';
@@ -548,6 +549,104 @@ describe('AuthGuard checks a signal behind the mounted shell', () => {
     expect(screen.queryByText('remoteAuthorization.unavailable.body')).toBeNull();
     expect(mounts).toBe(1);
     warned.mockRestore();
+  });
+
+  const hold = async () => {
+    api.getAuthSession.mockResolvedValue(member);
+    for (let n = 0; n < 4; n += 1) await signal('changed');
+    expect(screen.getByText('remoteAuthorization.unavailable.body')).toBeTruthy();
+  };
+
+  it('AUTH-SETUP-194 never holds a signal that ends access, and a late answer does not reopen the shell', async () => {
+    await mountShell();
+    const warned = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    // A check that left before the revocation, still out when it arrives.
+    let answer: (value: unknown) => void = () => {};
+    api.getAuthSession.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    await signal('changed');
+    await hold();
+
+    await signal('revoked');
+    expect(screen.getByText('remoteAuthorization.revoked.title')).toBeTruthy();
+    expect(screen.queryByText('shell')).toBeNull();
+
+    await act(async () => { answer(member); });
+    expect(screen.getByText('remoteAuthorization.revoked.title')).toBeTruthy();
+    expect(screen.queryByText('shell')).toBeNull();
+    warned.mockRestore();
+  });
+
+  it('AUTH-SETUP-195 takes the shell down when the check behind it answers signed out', async () => {
+    await mountShell();
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    api.getAuthSession.mockResolvedValueOnce({ remote: true, authenticated: false });
+
+    await signal('changed');
+    await waitFor(() => expect(screen.queryByText('shell')).toBeNull());
+    expect(screen.queryByText('remoteAuthorization.unavailable.body')).toBeNull();
+    consoleError.mockRestore();
+  });
+
+  it('AUTH-SETUP-196 applies a narrower role sent during a hold when the hold ends, whatever the wall clock did', async () => {
+    await mountShell();
+    vi.useFakeTimers();
+    const warned = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    api.getAuthSession.mockResolvedValueOnce({
+      ...member, capabilities: { ...member.capabilities, can_manage_projects: true }, access_digest: 'digest-2',
+    });
+    await signal('changed');
+    expect(screen.getByText('shell with projects')).toBeTruthy();
+    await hold();
+
+    // The role was narrowed while signals were held, and the device clock stepped back an hour.
+    api.getAuthSession.mockResolvedValue(member);
+    vi.setSystemTime(Date.now() - 3_600_000);
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(screen.getByText('shell')).toBeTruthy();
+    expect(screen.queryByText('shell with projects')).toBeNull();
+    expect(screen.queryByText('remoteAuthorization.unavailable.body')).toBeNull();
+    warned.mockRestore();
+  });
+
+  it('AUTH-SETUP-198 reads the session anew for a signal, never joining a read that left before it', async () => {
+    await mountShell();
+    const answers: Array<(session: unknown) => void> = [];
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => {
+      answers.push((session) => resolve(new Response(JSON.stringify(session), { status: 200, headers: { 'Content-Type': 'application/json' } })));
+    })));
+    // The guard's own read, as the app wires it: through the shared single-flight GET.
+    api.getAuthSession.mockImplementation(() => apiFetch('/api/session').then((response) => response.json()));
+    // Another reader's session read (a stream catch-up) is on its way when the authority changes.
+    const earlier = apiFetch('/api/session').then((response) => response.json());
+    await waitFor(() => expect(answers).toHaveLength(1));
+
+    await signal('changed');
+    await waitFor(() => expect(answers).toHaveLength(2));
+    // The read from before answers with what was true then; the guard's own carries the change.
+    await act(async () => {
+      answers[0](member);
+      answers[1]({ ...member, capabilities: { ...member.capabilities, can_manage_projects: true }, access_digest: 'digest-2' });
+      await earlier;
+    });
+    expect(await screen.findByText('shell with projects')).toBeTruthy();
+    vi.stubGlobal('fetch', realFetch);
+  });
+
+  it('AUTH-SETUP-197 does not take a replayed shell for a confirmed one when a signal lands during its first check', async () => {
+    await mountShell();
+    cleanup();
+    // The next start replays the recorded session; its first check is still out when a signal arrives.
+    api.getAuthSession.mockReturnValueOnce(new Promise(() => {})).mockResolvedValueOnce({
+      remote: true, authenticated: true, email: member.email, instance_kind: 'personal', authorization_state: 'unavailable',
+    });
+    render(<MemoryRouter initialEntries={['/']}><AuthGuard><Shell /></AuthGuard></MemoryRouter>);
+    expect(screen.getByText('shell')).toBeTruthy();
+
+    await signal('changed');
+    // No verdict has confirmed the replay this start: it goes to the gate, as a first check does.
+    expect(await screen.findByText('remoteAuthorization.unavailable.title')).toBeTruthy();
+    expect(screen.queryByText('shell')).toBeNull();
   });
 
   it.each([

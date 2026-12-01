@@ -85,6 +85,7 @@ import {
     shouldDeferRemoteAuthRedirect,
 } from './lib/remoteAuth';
 import { reportNativePageReloadReason } from './lib/native';
+import { invalidateInFlightGets } from './lib/inFlightGets';
 import { useIsDesktop } from './lib/useIsDesktop';
 import { onPageReactivated } from './lib/pageActivity';
 
@@ -465,7 +466,8 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
             }
         };
         const recheckOnSignal = (cause: 'changed' | 'recovered') => {
-            const now = Date.now();
+            // Not the wall clock: one that steps back would stretch the hold by the step.
+            const now = performance.now();
             const recent = signalRechecksRef.current.filter((at) => now - at < SIGNAL_RECHECK_WINDOW_MS);
             signalRechecksRef.current = recent;
             if (recent.length >= SIGNAL_RECHECK_LIMIT) {
@@ -523,8 +525,13 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
         // that check is what confirms the shell, so it runs behind it.
         // So does a check a signal asked for while the shell is up: the shell
         // stays through it, and is replaced only by what the check answers.
-        const behindShell = signalRecheckRef.current && guardStatusRef.current === 'ready';
+        const signalAsked = signalRecheckRef.current;
         signalRecheckRef.current = false;
+        // What a signal asks about is the state after it. A read already on its
+        // way may carry the answer from before, so this check never joins one.
+        if (signalAsked) invalidateInFlightGets();
+        // A replayed shell is not a confirmed one: its first check keeps the replay's own rules.
+        const behindShell = signalAsked && guardStatusRef.current === 'ready' && !provisionalRef.current;
         const settleReady = (session: SessionInfo) => {
             // Mounted again only where what it rendered may no longer hold: the
             // authority differs, or an outage its reads failed in has ended.

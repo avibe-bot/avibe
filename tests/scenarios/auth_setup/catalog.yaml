@@ -273,6 +273,41 @@ scenarios:
     test:
       - ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-193 keeps the shell, with the unavailable notice, when the check cannot reach the instance
       - ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-193 keeps the shell, with the unavailable notice, when the check is answered that access cannot be verified now
+  - id: AUTH-SETUP-194
+    name: A signal that ends access is never held, and an answer from a check that left before it does not reopen the shell
+    status: covered
+    kind: negative_path
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-194 never holds a signal that ends access, and a late answer does not reopen the shell
+  - id: AUTH-SETUP-195
+    name: A check behind the mounted shell that answers signed out takes the shell down
+    status: covered
+    kind: negative_path
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-195 takes the shell down when the check behind it answers signed out
+  - id: AUTH-SETUP-196
+    name: A narrower role sent while signals are held is applied when the hold ends, and the hold does not follow the wall clock
+    status: covered
+    kind: authorization
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-196 applies a narrower role sent during a hold when the hold ends, whatever the wall clock did
+  - id: AUTH-SETUP-197
+    name: A signal during a replayed shell's first check does not make the replay a confirmed session
+    status: covered
+    kind: concurrency
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-197 does not take a replayed shell for a confirmed one when a signal lands during its first check
+  - id: AUTH-SETUP-198
+    name: The check a signal asks for reads the session anew and never joins a read that left before the signal
+    status: covered
+    kind: concurrency
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-198 reads the session anew for a signal, never joining a read that left before it
   - id: AUTH-SETUP-201
     name: Re-entering setup replaces the active flow
     status: covered
