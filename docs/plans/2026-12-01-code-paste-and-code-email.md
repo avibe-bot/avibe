@@ -98,7 +98,9 @@ avibe (`ui/design/frames/sign-in/code-paste.design.tsx`, kit `ui/design/kit/sign
   is detected (which is today, pixel for pixel)
 - `C-silent-desktop-{zh,en}` — macOS/Windows only
 - `refused-{phone,desktop}-{zh,en}` — the clipboard could not be read: the step names the gesture
-  that still works on that device, keeps what was typed, and raises no error. A and B both need it.
+  that still works on that device ("长按输入框，选择「粘贴」。" on a phone, "按 ⌘V 或 Ctrl+V 粘贴。"
+  in the account window, which runs on Windows too), keeps what was typed, and raises no error.
+  A and B both need it.
 - `form-inline-phone`, `form-focus-desktop-{idle,active}`, `system-bar-phone` — where a button can
   sit, and the system bar as it is today
 - `option-enroll-cells-desktop-{zh,en}` — optional, see below
