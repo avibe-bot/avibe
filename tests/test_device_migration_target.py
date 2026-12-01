@@ -30,6 +30,20 @@ def test_bare_candidate_stops_at_exact_released_parent(tmp_path, requested):
         assert list(conn.iterdump()) == before
 
 
+def test_invalid_parent_upgrade_rolls_back_before_parent_stamp(tmp_path):
+    db = tmp_path / 'vibe.sqlite'
+    graph = ScriptDirectory.from_config(migrations.alembic_config(db))
+    parent = graph.get_revision(device_boundary(graph).down_revision)
+    previous = parent.down_revision
+    migrations.run_migrations(db, revision=previous)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute('DROP INDEX ix_messages_turn_id')
+    with pytest.raises(RuntimeError, match='missing required index ix_messages_turn_id'):
+        migrations.run_migrations(db)
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(previous,)]
+
+
 def test_unguarded_successor_request_stops_at_declared_parent(tmp_path, monkeypatch):
     import shutil
 

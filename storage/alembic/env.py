@@ -144,7 +144,13 @@ def run_migrations_online() -> None:
             # The release-graph guard drives historical version_locations with
             # today's env.py. A historical head must not require today's new
             # columns; only the actual installed head owns this schema check.
-            if heads == set(script.get_heads()) == set(ScriptDirectory.from_config(alembic_config()).get_heads()):
+            from storage.device_migration_target import device_boundary
+
+            installed_graph = set(ScriptDirectory.from_config(alembic_config()).get_heads()) == set(script.get_heads())
+            boundary = device_boundary(script) if installed_graph else None
+            at_parent_target = (boundary is not None and heads == {boundary.down_revision}
+                                and context.get_revision_argument() == boundary.down_revision)
+            if installed_graph and (heads == set(script.get_heads()) or at_parent_target):
                 require_supported_compatibility_epoch(epoch)
                 problem = _compatible_schema_problem(raw)
                 if problem:
