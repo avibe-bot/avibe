@@ -414,6 +414,12 @@ describe('AddAssistantDialog', () => {
     renderDialog({ assistant: existing, onSaved, onRemoved });
     const dialog = screen.getByRole('dialog');
     expect(within(dialog).getByRole('heading', { name: 'Configure Gemini CLI' })).toBeTruthy();
+    // Configure mode does not repeat the add-time permission note.
+    expect(
+      within(dialog).queryByText(
+        'Like other assistants, it runs commands directly on your computer without asking each time.',
+      ),
+    ).toBeNull();
 
     fireEvent.change(within(dialog).getByLabelText('Assistant name'), { target: { value: 'My Gemini' } });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
@@ -424,16 +430,26 @@ describe('AddAssistantDialog', () => {
     });
     expect(mocks.api.trialCustomAssistant).not.toHaveBeenCalled();
 
-    // Open inline remove confirmation and remove.
+    // Open inline remove confirmation: Configure footer hides while confirm is open and returns on cancel.
     cleanup();
     renderDialog({ assistant: existing, onSaved, onRemoved });
     const editDialog = screen.getByRole('dialog');
+    expect(within(editDialog).getByRole('button', { name: 'Save' })).toBeTruthy();
     fireEvent.click(within(editDialog).getByRole('button', { name: 'Remove assistant' }));
     expect(
       within(editDialog).getByText(
         "After removing it, you can't start or continue sessions with it. Existing history stays.",
       ),
     ).toBeTruthy();
+    expect(within(editDialog).queryByRole('button', { name: 'Save' })).toBeNull();
+    expect(within(editDialog).getAllByRole('button', { name: 'Cancel' })).toHaveLength(1);
+
+    // Closing the confirmation brings the Configure footer back.
+    fireEvent.click(within(editDialog).getByRole('button', { name: 'Cancel' }));
+    expect(within(editDialog).getByRole('button', { name: 'Save' })).toBeTruthy();
+
+    // Re-open confirmation and confirm removal.
+    fireEvent.click(within(editDialog).getByRole('button', { name: 'Remove assistant' }));
     const removeButtons = within(editDialog).getAllByRole('button', { name: 'Remove assistant' });
     fireEvent.click(removeButtons[removeButtons.length - 1]);
 

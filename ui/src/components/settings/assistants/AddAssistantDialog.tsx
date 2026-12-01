@@ -688,9 +688,11 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
                     </div>
                   )}
 
-                  <div className="mt-auto shrink-0 pt-2">
-                    <PermissionNote />
-                  </div>
+                  {!isEdit && (
+                    <div className="mt-auto shrink-0 pt-2">
+                      <PermissionNote />
+                    </div>
+                  )}
                 </>
               )}
             </div>
@@ -760,9 +762,11 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
                 )}
               </div>
 
-              <div className="mt-auto shrink-0 pt-2">
-                <PermissionNote />
-              </div>
+              {!isEdit && (
+                <div className="mt-auto shrink-0 pt-2">
+                  <PermissionNote />
+                </div>
+              )}
             </div>
           )}
 
@@ -866,9 +870,11 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
                 </div>
               )}
 
-              <div className="mt-auto shrink-0">
-                <PermissionNote />
-              </div>
+              {!isEdit && (
+                <div className="mt-auto shrink-0">
+                  <PermissionNote />
+                </div>
+              )}
             </div>
           )}
 
@@ -929,38 +935,57 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
                 </div>
               </div>
 
-              <div className="mt-auto shrink-0">
-                <PermissionNote />
-              </div>
+              {!isEdit && (
+                <div className="mt-auto shrink-0">
+                  <PermissionNote />
+                </div>
+              )}
             </div>
           )}
         </div>
 
-        {/* Fixed footer — secondary button is always Cancel */}
-        <div className="flex shrink-0 items-center justify-end gap-2.5 border-t border-border bg-popover px-6 py-4 max-md:px-5 max-md:pb-[calc(1rem+env(safe-area-inset-bottom))]">
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            onClick={handleClose}
-            disabled={saving || removing}
-          >
-            {t('common.cancel')}
-          </Button>
+        {/* Fixed footer — secondary button is always Cancel; hidden while Configure's remove confirmation is open */}
+        {!(isEdit && stage === 'pick' && confirmRemove) && (
+          <div className="flex shrink-0 items-center justify-end gap-2.5 border-t border-border bg-popover px-6 py-4 max-md:px-5 max-md:pb-[calc(1rem+env(safe-area-inset-bottom))]">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={handleClose}
+              disabled={saving || removing}
+            >
+              {t('common.cancel')}
+            </Button>
 
-          {stage === 'pick' ? (
-            canSaveDirectlyInEdit ? (
-              <Button
-                type="button"
-                variant="brand"
-                size="sm"
-                onClick={() => void handleSave()}
-                disabled={saving || removing}
-              >
-                {saving && <Loader2 className="size-3.5 motion-safe:animate-spin" />}
-                {t('settings.backends.addAssistant.saveAction')}
+            {stage === 'pick' ? (
+              canSaveDirectlyInEdit ? (
+                <Button
+                  type="button"
+                  variant="brand"
+                  size="sm"
+                  onClick={() => void handleSave()}
+                  disabled={saving || removing}
+                >
+                  {saving && <Loader2 className="size-3.5 motion-safe:animate-spin" />}
+                  {t('settings.backends.addAssistant.saveAction')}
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  variant="brand"
+                  size="sm"
+                  onClick={() => void runProbe()}
+                  disabled={!canSubmitProbe}
+                >
+                  {t('settings.backends.addAssistant.testAction')}
+                </Button>
+              )
+            ) : stage === 'trying' ? (
+              <Button type="button" variant="brand" size="sm" disabled>
+                <Loader2 className="size-3.5 motion-safe:animate-spin" />
+                {t('settings.backends.addAssistant.testingAction')}
               </Button>
-            ) : (
+            ) : stage === 'error' || needsSignIn ? (
               <Button
                 type="button"
                 variant="brand"
@@ -968,37 +993,22 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
                 onClick={() => void runProbe()}
                 disabled={!canSubmitProbe}
               >
-                {t('settings.backends.addAssistant.testAction')}
+                {t('settings.backends.addAssistant.retryAction')}
               </Button>
-            )
-          ) : stage === 'trying' ? (
-            <Button type="button" variant="brand" size="sm" disabled>
-              <Loader2 className="size-3.5 motion-safe:animate-spin" />
-              {t('settings.backends.addAssistant.testingAction')}
-            </Button>
-          ) : stage === 'error' || needsSignIn ? (
-            <Button
-              type="button"
-              variant="brand"
-              size="sm"
-              onClick={() => void runProbe()}
-              disabled={!canSubmitProbe}
-            >
-              {t('settings.backends.addAssistant.retryAction')}
-            </Button>
-          ) : (
-            <Button
-              type="button"
-              variant="brand"
-              size="sm"
-              onClick={() => void handleSave()}
-              disabled={!canSaveAfterTrial || saving || sendingTrial}
-            >
-              {saving && <Loader2 className="size-3.5 motion-safe:animate-spin" />}
-              {t('settings.backends.addAssistant.saveAction')}
-            </Button>
-          )}
-        </div>
+            ) : (
+              <Button
+                type="button"
+                variant="brand"
+                size="sm"
+                onClick={() => void handleSave()}
+                disabled={!canSaveAfterTrial || saving || sendingTrial}
+              >
+                {saving && <Loader2 className="size-3.5 motion-safe:animate-spin" />}
+                {t('settings.backends.addAssistant.saveAction')}
+              </Button>
+            )}
+          </div>
+        )}
       </DialogContent>
     </Dialog>
   );
