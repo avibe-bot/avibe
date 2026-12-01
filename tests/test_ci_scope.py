@@ -586,6 +586,7 @@ def test_named_files_and_manual_request_select_real_proofs():
     assert selected(scope(marker))[1] == LINUX | EXTRA
     assert selected(scope(marker, 'config/v2_config.py'))[1] == LINUX | EXTRA | {'windows-model-hub'}
     assert selected(scope('config/v2_config.py')) == ({'identity', 'windows-config'}, LINUX | IDENTITY_PRODUCERS | {'windows-model-hub'})
+    assert selected(scope('core/live_database_files.py')) == ({'windows-file-kinds'}, LINUX | {'windows-agent'})
     assert selected(scope('tests/test_config_snapshots.py')) == ({'windows-config'}, LINUX | {'windows-model-hub'})
 
 
@@ -729,7 +730,7 @@ def test_ui_bundle_inputs_are_built_on_linux_without_the_simulator(path):
 def test_portfolio_aggregate_rejects_missing_cancelled_skipped_or_red(gate):
     from scripts.ci_fast_pr import LINUX, EXTRA, verify
 
-    jobs = LINUX if gate == 'fast-gate' else EXTRA | {'windows-model-hub'}
+    jobs = LINUX if gate == 'fast-gate' else EXTRA | {'windows-model-hub', 'windows-agent'}
     dispatch = dict.fromkeys(jobs, 'run')
     needs = {name: {'result': 'success'} for name in jobs}
     if gate == 'sensitive-proof':
