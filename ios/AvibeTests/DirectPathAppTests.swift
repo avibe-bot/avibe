@@ -5332,8 +5332,7 @@ final class DirectPathAppTests: XCTestCase {
         let returnToTheForeground = {
             center.post(name: UIApplication.willEnterForegroundNotification, object: nil)
         }
-        _ = try app.mobileSessionCoordinator.selectInstance(id: "instance-1")
-        let runtime = try await waitForBrowser("instance-1", in: app, timeout: WebKitReadiness.launchedTransportOperation)
+        let runtime = try await select("instance-1", in: app)
         let opened = try XCTUnwrap(app.runtimeOpenAttempt).id
 
         // Confirmed within a week: a return reads nothing.
@@ -5381,7 +5380,7 @@ final class DirectPathAppTests: XCTestCase {
         XCTAssertEqual(app.route, .loading)
         XCTAssertNil(app.runtimeOpenAttempt)
         release.signal()
-        _ = try await waitForBrowser("instance-1", in: app, timeout: WebKitReadiness.launchedTransportOperation)
+        _ = try await waitForBrowser("instance-1", in: app)
         XCTAssertGreaterThan(try XCTUnwrap(app.runtimeOpenAttempt).id, opened)
         XCTAssertTrue(app.mobileSessionCoordinator.sessionConfirmationIsCurrent)
 
@@ -5399,7 +5398,7 @@ final class DirectPathAppTests: XCTestCase {
         )
         XCTAssertEqual(app.route, .loading)
         releaseAgain.signal()
-        _ = try await waitForBrowser("instance-2", in: app, timeout: WebKitReadiness.launchedTransportOperation)
+        _ = try await waitForBrowser("instance-2", in: app)
 
         // A shortcut (or a notification tap) that arrives while avibe.bot
         // is being asked waits for the answer, then opens what it names:
@@ -5417,7 +5416,7 @@ final class DirectPathAppTests: XCTestCase {
         XCTAssertEqual(app.route, .loading)
         XCTAssertNil(app.runtimeOpenAttempt)
         releaseForAPath.signal()
-        let reopened = try await waitForBrowser("instance-2", in: app, timeout: WebKitReadiness.launchedTransportOperation)
+        let reopened = try await waitForBrowser("instance-2", in: app)
         let controller = try makeRuntimeController(app, reopened, fixtureDocumentOnly: true)
         app.registerRuntimeController(controller, for: reopened)
         let page = try RuntimePage(controller: controller)
@@ -8855,20 +8854,24 @@ final class DirectPathAppTests: XCTestCase {
     @MainActor
     private func select(
         _ instanceID: String,
-        in app: AppModel
+        in app: AppModel,
+        file: StaticString = #filePath,
+        line: UInt = #line
     ) async throws -> MobileRuntimeContext {
         _ = try app.mobileSessionCoordinator.selectInstance(id: instanceID)
-        return try await waitForBrowser(instanceID, in: app)
+        return try await waitForBrowser(instanceID, in: app, file: file, line: line)
     }
 
     @MainActor
     private func waitForBrowser(
         _ instanceID: String,
         in app: AppModel,
-        timeout: Duration = .seconds(30)
+        timeout: Duration = .seconds(30),
+        file: StaticString = #filePath,
+        line: UInt = #line
     ) async throws -> MobileRuntimeContext {
         var opened: MobileRuntimeContext?
-        try await eventually(timeout: timeout) {
+        try await eventually(timeout: timeout, file: file, line: line) {
             if case .browser(let runtime) = app.route,
                runtime.instance.id == instanceID
             {
@@ -8877,7 +8880,7 @@ final class DirectPathAppTests: XCTestCase {
             }
             return false
         }
-        return try XCTUnwrap(opened)
+        return try XCTUnwrap(opened, file: file, line: line)
     }
 
     /// The runtime controller the root view would create for `runtime`,

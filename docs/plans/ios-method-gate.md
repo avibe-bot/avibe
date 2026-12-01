@@ -28,7 +28,7 @@ Three gate workers (four for a full nightly) use longest-first assignment, with 
 
 Any change that touches a boundary test for sign-in, sessions, credentials, instance isolation or bridge authorization needs **five consecutive, independent hosted runs on the same candidate commit** before merge.
 
-- Record, for each run: run ID and attempt, the actual terminal state of every affected method, and its duration. These come from that run's own `gate-evidence` and `gate-xcresults`, the same hosted PR proof the gate already produces; no separate harness is added.
+- Record, for each run: run ID and attempt, the actual terminal state of every affected method, and its duration. Take them from the current workflow's own records for that attempt: the `ios-shell-xcresult` bundle and test log, and `ios-pr-result-<attempt>-<shard>` where the split workers ran. `gate-evidence` and `gate-xcresults` belong to the planned gate above, which is not wired in; do not cite them until it is. A method with no record in that attempt does not count. No separate harness is added.
 - A skipped, cancelled, missing, failed or orphan-rerun-turned-green result is not a pass. A rerun of failed jobs only does not count; rerun the complete workflow.
 - A new commit restarts the count. The first red on a commit stays on record and is never replaced by a later green.
 - Runs are strictly serial and low-footprint. The release candidate has priority. Runs beyond the PR's ordinary hosted checks wait until the release lead confirms the candidate has yielded the Mac runners, or for an idle window. Never start a batch of Mac jobs unprompted, and never hide a failure behind a whole-suite rerun.
