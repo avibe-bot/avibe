@@ -80,7 +80,11 @@ def candidate(home, work, fault):
     try:
         with cut_graph(work) as revision:
             with handoff.storage_start() as outcome:  # No fallback to an unguarded migration.
-                assert isinstance(outcome, handoff.GuardHeld)
+                if not isinstance(outcome, handoff.GuardHeld):
+                    blocker = getattr(outcome, 'last_observed_blocker', None)
+                    print(json.dumps({'outcome': type(outcome).__name__, 'reason': getattr(outcome, 'reason', None),
+                                      'last_observed_blocker': blocker.fields() if blocker else None}), flush=True)
+                    raise AssertionError('candidate did not acquire the storage guard')
                 if fault != 'resume':
                     migrations.run_migrations(revision=revision)
                     assert handoff.cut_state() == 'main'

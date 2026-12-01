@@ -21,18 +21,26 @@ pytestmark = pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('flags,role', [
     (['-EusB', '-W', 'ignore', '-X', 'utf8', '-m', 'vibe.service_main'], 'service'),
     (['-sXutf8', '-c', 'from vibe.ui_server import run_ui_server; run_ui_server()'], 'ui'),
+    (['main.py'], 'service'),  # Docker full, relative to the released working directory.
+    (['-mvibe.service_main'], 'service'),
+    (['-Im', 'vibe.service_main'], 'unknown'),  # Isolated: cwd is not an import root.
+    (['-Bmvibe.service_main'], 'service'),
+    (['-Im', 'main'], 'unknown'),
+    (['-Bc\nfrom vibe.ui_server import run_ui_server\nrun_ui_server()'], 'ui'),
+    (['-c', '\nfrom vibe.ui_server import run_ui_server\nrun_ui_server()\n'], 'ui'),
     (['-future', 'operand', '-m', 'vibe.service_main'], 'unknown'),
-    (['-m', 'unrelated', '-m', 'vibe.service_main'], None),
+    (['-m', 'unrelated', '-m', 'vibe.service_main'], 'unknown'),
     (['tool.py', '-c', 'from vibe.ui_server import run_ui_server; run_ui_server()'], 'unknown'),
-    (['/absolute/tool.py', '-c', 'from vibe.ui_server import run_ui_server; run_ui_server()'], 'different_script'),
-    ([], None), (['-'], None), (['-m'], 'unknown'), (['-c'], 'unknown'),
-    (['-c', 'pass', '/some/vibe/service_main.py'], None),
+    (['/absolute/tool.py', '-c', 'from vibe.ui_server import run_ui_server; run_ui_server()'], 'unknown'),
+    ([], None), (['-'], None), (['-m'], None), (['-c'], None),
+    (['-c', 'pass', 'service_main.py'], 'unknown'),
 ])
 def test_entry_boundary(flags, role, tmp_path, monkeypatch):
     pkg = prior_install(tmp_path)
     for name in ('__init__.py', 'service_main.py', 'ui_server.py'):
         (pkg/name).touch()
     (tmp_path/'tool.py').touch()
+    (tmp_path/'main.py').touch()
     # This is a synthetic observation, not the candidate's interpreter state.
     proc = SimpleNamespace(pid=os.getpid(), cwd=lambda: str(tmp_path), environ=lambda: {},
                            create_time=lambda: float('inf'))
@@ -428,7 +436,7 @@ def test_unpublished_ui_never_turns_timeout_into_permission(monkeypatch, serving
     monkeypatch.setattr(supervisor, 'schedule_restart', lambda **kw: restarts.append(kw))
     try:
         with handoff.storage_start() as outcome:
-            assert outcome == handoff.PreCutDeferred('waiting_for_previous_ui')
+            assert outcome == handoff.PreCutDeferred('waiting_for_previous_ui', previous.blocker('awaiting_exit'))
             with runtime.ui_start_exclusion(timeout_seconds=0), pytest.raises(handoff.DeviceNotReady):
                 handoff.current_guard()
             assert not paths.get_sqlite_state_path().exists()

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import ast
 import os
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import re
 import stat
@@ -23,8 +23,51 @@ from vibe import runtime
 Role = Literal['service', 'ui']
 
 
+_SCRIPTS = ('main.py', 'service_main.py')
+_MODULES = {'main': 'main.py', 'vibe.service_main': 'vibe/service_main.py'}
+_ENTRIES = (*_SCRIPTS, 'module main', 'module vibe.service_main', 'page server', 'command unreadable')
+_LABELS = frozenset(f'{exe} {entry}' for exe in ('python', 'process') for entry in _ENTRIES)
+_REASONS = frozenset(('argv_unavailable', 'entry_unresolved', 'origin_unresolved', 'home_unplaced',
+                      'record_conflict', 'identity_unverified', 'awaiting_exit', 'respawning_ui'))
+_BIRTH = re.compile(r'(?:[0-9]{1,18}(?:\.[0-9]{1,12})?|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:[0-9]{1,20})\Z')
+
+
+def valid_birth(value):
+    return isinstance(value, str) and len(value) <= 60 and _BIRTH.fullmatch(value) is not None
+
+
+@dataclass(frozen=True)
+class Blocker:
+    """Last observed only; never a stop target. Unknown birth is explicitly null."""
+    pid: int
+    start: str | None
+    label: str
+    reason: str
+
+    def __post_init__(self):
+        if (type(self.pid) is not int or not 0 < self.pid <= 2**32-1
+                or self.start is not None and not valid_birth(self.start)
+                or self.label not in _LABELS or self.reason not in _REASONS):
+            raise ValueError('Invalid blocker')
+
+    @classmethod
+    def from_status(cls, data):
+        if isinstance(data, dict):
+            try:
+                return cls(**{key: data[key] for key in ('pid', 'start', 'label', 'reason')})
+            except (KeyError, ValueError, TypeError):
+                pass
+        return None
+
+    def fields(self):
+        return asdict(self)
+
+
 class CoverageUnknown(RuntimeError):
     """A plausible predecessor could not be identified or ruled out."""
+    def __init__(self, blocker: Blocker | None = None):
+        super().__init__('Process coverage unknown')
+        self.blocker = blocker
 
 
 @dataclass(frozen=True)
@@ -32,6 +75,10 @@ class Generation:
     pid: int
     start: str
     role: Role
+    label: str = field(default='process command unreadable', compare=False)
+
+    def blocker(self, reason):
+        return Blocker(self.pid, self.start if valid_birth(self.start) else None, self.label, reason)
 
     def exited(self) -> bool:
         try:
@@ -42,12 +89,12 @@ class Generation:
             if token is None:
                 if not proc.is_running():
                     return True
-                raise CoverageUnknown
+                raise CoverageUnknown(self.blocker('identity_unverified'))
             return token != self.start
         except psutil.NoSuchProcess:
             return True
-        except (psutil.Error, OSError) as exc:
-            raise CoverageUnknown from exc
+        except (psutil.Error, OSError):
+            raise CoverageUnknown(self.blocker('identity_unverified')) from None
 
 
 _READ_ERRORS = (psutil.AccessDenied, OSError)
@@ -160,6 +207,28 @@ def _same_home(proc: psutil.Process, home: os.stat_result) -> bool | None:
     return False if all_resolved and all(Path(name).is_absolute() for name in candidates) else None
 
 
+def _tokens(argv):
+    """Plausibility only: scan *all* argv without opening an entry, cwd, image or home."""
+    for i, arg in enumerate(argv):
+        name = os.path.normcase(os.path.basename(arg))
+        if name in _SCRIPTS:
+            yield name, arg
+        opt = re.match(r'^-[bBdEhiIOPqRsSuvVx]*([mc])', arg)
+        if opt:
+            value = arg[opt.end():] or (argv[i+1] if i+1 < len(argv) else '')
+            if opt[1] == 'm' and value in _MODULES:
+                yield 'module ' + value, value
+            elif opt[1] == 'c' and _UI_ENTRY.match(value):
+                yield 'page server', value
+
+
+def _label(argv, entry):
+    # The executable spelling is diagnostic only; never echo it or use it for scope.
+    python = argv and re.fullmatch(r'python(?:w|[23](?:\.[0-9]+)?)?(?:\.exe)?',
+                                   os.path.basename(argv[0]).lower())
+    return ('python ' if python else 'process ') + entry
+
+
 def _python_entry(args):
     """Parse only interpreter switches. Arguments after the entry belong to the application."""
     i = 0
@@ -256,21 +325,56 @@ def _import_role(proc, argv, switches, leaf, role):
     return 'unknown'
 
 
-def _role(proc: psutil.Process, argv: list[str]) -> Role | Literal['unknown', 'different_script'] | None:
-    """None is a grammar exclusion; different_script depends on a current path."""
+def _stable_missing(directory: Path, names: tuple[str, ...], born: float) -> bool:
+    """Pin the directory owning the first missing name; don't follow a dangling marker."""
+    for name in names:
+        physical = _observed_path(directory, born)
+        fd = os.open(physical, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            before = os.fstat(fd)
+            try:
+                os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                after = directory.stat()
+                return (before.st_ino != 0 and os.path.samestat(before, after)
+                        and 0 < before.st_ctime_ns == after.st_ctime_ns and after.st_ctime <= born)
+        finally:
+            os.close(fd)
+        directory = physical / name
+    return False
+
+
+def _nonproduct_script(proc, value, relative_entry):
+    # Shipped relative script launches do not chdir. A wrapper argument does
+    # not identify its child's cwd. Windows ctime is not a directory change time.
+    if os.name == 'nt' or (not os.path.isabs(value) and value != relative_entry):
+        return False
+    born = proc.create_time()
+    file = _entry_file(proc, _target_path(proc, value))
+    before = file.stat()
+    if (not before.st_ino or before.st_nlink != 1 or not before.st_ctime_ns
+            or any(_product_entry(file, leaf) for leaf in _MODULES.values())):
+        return False
+    if not all(_stable_missing(file.parent, names, born) for names in (('vibe', 'runtime.py'), ('runtime.py',))):
+        return False
+    after = _entry_file(proc, _target_path(proc, value)).stat()
+    return os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns and after.st_nlink == 1
+
+
+def _role(proc: psutil.Process, argv: list[str], tokens=None) -> Role | Literal['unknown', 'different_script'] | None:
+    """None excludes by grammar. A structural negative requires every script token."""
     if not argv or not argv[0]:
         return 'unknown'
-    if Path(argv[0]).name.lower() in ('service_main.py', 'main.py'):
+    tokens = list(_tokens(argv)) if tokens is None else tokens
+    if not tokens:
+        return None
+    if os.path.normcase(os.path.basename(argv[0])) in _SCRIPTS:
         kind, entry, uncertain, switches = 'script', argv[0], False, set()
     else:
         # sys.executable may have any name. Interpret the entry shape, without
         # giving wrappers an exemption or assigning a role from their names.
         kind, entry, uncertain, switches = _python_entry(argv[1:])
-    if uncertain:
-        return 'unknown'
-    if kind == 'c':
-        if not _UI_ENTRY.match(entry):
-            return None
+    if not uncertain and kind == 'c' and _UI_ENTRY.match(entry):
         if len(entry) > 8192:
             return 'unknown'
         try:
@@ -280,67 +384,72 @@ def _role(proc: psutil.Process, argv: list[str]) -> Role | Literal['unknown', 'd
         except (SyntaxError, ValueError, RecursionError):
             called = False
         return _import_role(proc, argv, switches, 'vibe/ui_server.py', 'ui') if called else 'unknown'
-    if kind == 'm':
-        leaf = {'main': 'main.py', 'vibe.service_main': 'vibe/service_main.py'}.get(entry)
-        if leaf is None:
-            return None
-        return _import_role(proc, argv, switches, leaf, 'service')
-    if kind != 'script' or entry in ('', '-'):
-        return None
-    plausible = Path(entry).name.lower() in ('service_main.py', 'main.py')
-    # Includes .zip and .pyz: Python can execute a hard-linked service script
-    # under either suffix. A suffix never overrides an inode or link count.
-    file = _entry_file(proc, _target_path(proc, entry))
-    if any(_product_entry(file, leaf) for leaf in ('main.py', 'vibe/service_main.py')):
-        return 'service'
-    # A moved install or changed cwd can leave a different accessible main.py.
-    # Lack of a layout match is not sufficient to dismiss that execution.
-    if (plausible or file.name in ('main.py', 'service_main.py') or file.stat().st_nlink != 1
-            or not Path(entry).is_absolute()):
-        # A different file at a relative name after chdir cannot rule out the
-        # original entry, even if the new file itself predates this process.
-        return 'unknown'
-    return 'different_script'
+    if not uncertain and kind == 'm' and entry in _MODULES:
+        return _import_role(proc, argv, switches, _MODULES[entry], 'service')
+    actual = entry if not uncertain and kind == 'script' and os.path.normcase(os.path.basename(entry)) in _SCRIPTS else None
+    if actual:
+        file = _entry_file(proc, _target_path(proc, actual))
+        if any(_product_entry(file, leaf) for leaf in _MODULES.values()):
+            return 'service'
+    if (all(label in _SCRIPTS for label, _ in tokens)
+            and all(_nonproduct_script(proc, value, actual) for _, value in tokens)):
+        return 'different_script'
+    return 'unknown'
 
 
 def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, retry: bool = True) -> Generation | None:
+    label, start = 'process command unreadable', None
+    def unknown(reason):
+        return CoverageUnknown(Blocker(pid, start if valid_birth(start) else None, label, reason) if pid > 0 else None)
     try:
         proc = psutil.Process(pid)
-        owner = _read(proc.username)
-        if owner is not None and os.path.normcase(owner) != user:
-            return None
+        if os.name == 'posix':
+            ids = _read(proc.uids)
+            if ids is not None and (ids.real != os.getuid() or ids.effective != os.getuid()):
+                return None
+        else:
+            owner = _read(proc.username)
+            if owner is not None and os.path.normcase(owner) != user:
+                return None
+        argv = _read(proc.cmdline)
+        tokens = list(_tokens(argv)) if argv and argv[0] else []
+        if argv and argv[0] and not tokens:
+            return None  # Released grammar: no birth, entry or home lookup.
+        label = _label(argv, tokens[0][0] if tokens else 'command unreadable')
         if proc.status() == psutil.STATUS_ZOMBIE:
             return None
         start = runtime.process_start_token(pid)
-        argv = _read(proc.cmdline)
+        if not tokens:
+            raise unknown('argv_unavailable')
+        if not start or _read(proc.cmdline) != argv:
+            raise unknown('identity_unverified')
         try:
-            role = _role(proc, argv or [])
-        except (psutil.AccessDenied, OSError, RuntimeError):
+            role = _role(proc, argv, tokens)
+        except (CoverageUnknown, psutil.AccessDenied, OSError):
             role = 'unknown'
-        matches = _same_home(proc, home) if role not in (None, 'different_script') else None
-        if not start:
-            raise CoverageUnknown
+        try:
+            matches = _same_home(proc, home) if role != 'different_script' else None
+        except (CoverageUnknown, psutil.AccessDenied, OSError):
+            matches = None
         if runtime.process_start_token(pid) != start:
-            # Never combine fields read from different occupants. Reclassify
-            # once; recurring churn is not evidence of an empty slot.
             if retry:
                 return _observe(pid, recorded, home, user, retry=False)
-            raise CoverageUnknown
-        if role is None:
-            return None  # Parsed an entry outside the released grammar.
+            raise unknown('identity_unverified')
         if role == 'different_script' or matches is False:
-            # A home-scoped PID hint conflicts with this path-only negative.
-            # Neither the hint nor the path resolves its historical identity.
             if pid in recorded:
-                raise CoverageUnknown
+                raise unknown('record_conflict')
             return None
-        if not matches or owner is None or role == 'unknown':
-            raise CoverageUnknown
-        return Generation(pid, start, role)
+        if role not in ('service', 'ui'):
+            raise unknown('entry_unresolved' if tokens[0][0] in _SCRIPTS else 'origin_unresolved')
+        if not matches:
+            raise unknown('home_unplaced')
+        if os.name != 'posix' and owner is None:
+            raise unknown('identity_unverified')
+        return Generation(pid, start, role, label)
     except psutil.NoSuchProcess:
         return None
-    except (psutil.Error, OSError) as exc:
-        raise CoverageUnknown from exc
+    except (psutil.Error, OSError):
+        raise unknown('identity_unverified') from None
 
 
 def has_listener(generation: Generation) -> bool:
@@ -352,8 +461,8 @@ def has_listener(generation: Generation) -> bool:
         return any(c.status == psutil.CONN_LISTEN for c in proc.net_connections(kind='inet'))
     except psutil.NoSuchProcess:
         return False
-    except (psutil.Error, OSError) as exc:
-        raise CoverageUnknown from exc
+    except (psutil.Error, OSError):
+        raise CoverageUnknown(generation.blocker('identity_unverified')) from None
 
 
 def has_container_ui_supervisor(generation: Generation) -> bool:
@@ -373,8 +482,8 @@ def has_container_ui_supervisor(generation: Generation) -> bool:
                 and (len(args) == 2 or Path(args[0]).name == 'bash') and not generation.exited())
     except psutil.NoSuchProcess:
         return False
-    except (psutil.Error, OSError) as exc:
-        raise CoverageUnknown from exc
+    except (psutil.Error, OSError):
+        raise CoverageUnknown(generation.blocker('identity_unverified')) from None
 
 
 def recorded_pids() -> set[int]:
@@ -389,7 +498,7 @@ def discover(*, retained: set[Generation], recorded: set[int]) -> set[Generation
     """A missing record or scan entry never releases a retained generation."""
     try:
         home = paths.get_vibe_remote_dir().stat()
-        user = os.path.normcase(psutil.Process().username())
+        user = os.path.normcase(psutil.Process().username()) if os.name == 'nt' else ''
         live = {generation for generation in retained if not generation.exited()}
         pids = set(psutil.pids())
         if os.getpid() not in pids:

@@ -62,22 +62,25 @@ def test_startup_classifies_authoritative_registry_without_creating_a_private_st
 
 
 def test_cannot_enter_storage_behind_an_inaccessible_predecessor(monkeypatch):
+    blocker = handoff.processes.Blocker(71, '1234.5', 'process command unreadable', 'argv_unavailable')
     def unknown(**_):
-        raise handoff.processes.CoverageUnknown
+        raise handoff.processes.CoverageUnknown(blocker)
     monkeypatch.setattr(handoff.processes, 'discover', unknown)
     monkeypatch.setattr(handoff.admission, 'CutoverAdmissionGuard', lambda *_: pytest.fail('issued before exit'))
     try:
         with handoff.storage_start() as outcome:
-            assert outcome == handoff.PreCutDeferred('coverage_unknown')
+            assert outcome == handoff.PreCutDeferred('coverage_unknown', blocker)
             assert runtime.current_process_owns_service_instance()
-            with runtime.ui_start_exclusion(timeout_seconds=0), pytest.raises(handoff.DeviceNotReady):
+            with runtime.ui_start_exclusion(timeout_seconds=0), pytest.raises(handoff.DeviceNotReady) as refused:
                 handoff.current_guard()
+            assert refused.value.last_observed_blocker == blocker
     finally:
         runtime.release_service_instance_lock()
     status = handoff.local_status()
     assert (status['code'], status['reason'], status['writer_pid']) == (
         'device_channel_not_ready', 'coverage_unknown', os.getpid(),
     )
+    assert status['last_observed_blocker'] == blocker.fields()
     assert not paths.get_sqlite_state_path().exists()
 
 
@@ -230,7 +233,7 @@ def test_active_job_waits_for_known_retiree_not_a_respawning_source(monkeypatch,
     try:
         if unknown:
             with handoff.storage_start() as outcome:
-                assert outcome == handoff.PreCutDeferred('coverage_unknown')
+                assert outcome == handoff.PreCutDeferred('coverage_unknown', p.blocker('respawning_ui'))
                 with pytest.raises(handoff.DeviceNotReady):
                     handoff.current_guard()
             assert handoff.local_status()['reason'] == 'coverage_unknown'
@@ -309,10 +312,22 @@ def test_local_wait_status_expires_with_its_writer_and_never_enters_shared_statu
     monkeypatch.setattr(cli, '_render_status', runtime.render_status)
     shown = []
     monkeypatch.setattr(cli, '_print_cli_payload', lambda _kind, **data: shown.append(data))
-    handoff._status('waiting_for_previous_ui', handoff.processes.Generation(71, 'retiring-P', 'ui'))
+    handoff._status('waiting_for_previous_ui', handoff.processes.Generation(71, '1024.25', 'ui', 'python page server'))
     assert 'device_upgrade' not in json.loads(runtime.render_status())
     assert cli.cmd_status() == 0
-    assert shown[-1]['device_upgrade']['start'] == 'retiring-P'
+    assert shown[-1]['device_upgrade']['start'] == '1024.25'
+    # Treat the record as input: neither unknown fields nor malformed diagnostics escape.
+    path = handoff._status_path()
+    record = json.loads(path.read_text())
+    record['unrelated'] = record['code'] = record['start'] = 'not-for-display'
+    record['last_observed_blocker']['raw_argument'] = 'not-for-display'
+    path.write_text(json.dumps(record))
+    assert 'not-for-display' not in json.dumps(handoff.local_status())
+    for field, invalid in (('pid', True), ('start', 'raw-name'), ('label', '/secret/main.py'), ('reason', ['oops'])):
+        bad = {**record, 'last_observed_blocker': {**record['last_observed_blocker'], field: invalid}}
+        path.write_text(json.dumps(bad))
+        status = handoff.local_status()
+        assert 'last_observed_blocker' not in status and 'pid' not in status and 'start' not in status
     monkeypatch.setattr(runtime, 'process_start_token', lambda _pid: 'different-writer')
     assert cli.cmd_status() == 0
     assert 'device_upgrade' not in shown[-1]
@@ -371,7 +386,7 @@ def test_direct_candidate_abandons_gate_before_request_and_never_uses_stop_recei
     monkeypatch.setattr(supervisor, 'schedule_restart', schedule)
     try:
         with handoff.storage_start() as outcome:
-            assert outcome == handoff.PreCutDeferred('waiting_for_previous_ui')
+            assert outcome == handoff.PreCutDeferred('waiting_for_previous_ui', ui.blocker('awaiting_exit'))
             assert runtime.current_process_owns_service_instance()
             with pytest.raises(handoff.DeviceNotReady):
                 handoff.current_guard()

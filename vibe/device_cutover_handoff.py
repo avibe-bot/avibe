@@ -38,6 +38,10 @@ _DRAIN_SECONDS = 15.0
 class DeviceNotReady(RuntimeError):
     code = 'device_channel_not_ready'
 
+    def __init__(self, message, last_observed_blocker: processes.Blocker | None = None):
+        super().__init__(message)
+        self.last_observed_blocker = last_observed_blocker
+
 
 def require_service_owner():
     if not runtime.current_process_owns_service_instance():
@@ -56,6 +60,7 @@ class GuardHeld:
 @dataclass(frozen=True)
 class PreCutDeferred:
     reason: str
+    last_observed_blocker: processes.Blocker | None = None
 
     def before_preparation(self):
         require_service_owner()
@@ -71,9 +76,10 @@ class PreCutDeferred:
 @dataclass(frozen=True)
 class PartialCutDeferred:
     reason: str
+    last_observed_blocker: processes.Blocker | None = None
 
     def before_preparation(self):
-        raise DeviceNotReady('Partial device storage cut requires fresh recovery admission')
+        raise DeviceNotReady('Partial device storage cut requires fresh recovery admission', self.last_observed_blocker)
 
 
 @dataclass(frozen=True)
@@ -223,7 +229,7 @@ def _startup_phase():
         return 'unknown'
 
 
-def _unguarded(phase, reason, generation=None):
+def _unguarded(phase, reason, generation=None, blocker=None):
     require_service_owner()
     if phase == 'paired':
         return Paired()
@@ -238,12 +244,14 @@ def _unguarded(phase, reason, generation=None):
             if _sqlite_contention(exc):
                 raise
             phase = 'unknown'
+    if generation is not None:
+        blocker = generation.blocker('awaiting_exit')
     if phase in ('initial', 'uninitialized', 'predecessor'):
-        _status(reason, generation)
-        return PreCutDeferred(reason)
+        _status(reason, generation, blocker=blocker)
+        return PreCutDeferred(reason, blocker)
     if phase in ('main', 'sealed'):
-        _status('partial_cut_waiting_for_recovery')
-        return PartialCutDeferred(reason)
+        _status('partial_cut_waiting_for_recovery', blocker=blocker)
+        return PartialCutDeferred(reason, blocker)
     refusal = 'registry_link_target_missing' if phase == 'registry_link_target_missing' else 'registry_phase_unknown'
     _status(refusal)
     return RegistryUnknown(refusal)
@@ -266,17 +274,20 @@ def _status_path() -> Path:
     return paths.get_runtime_dir() / 'device-handoff.json'
 
 
-def _status(reason: str, generation: processes.Generation | None = None) -> None:
+def _status(reason: str, generation: processes.Generation | None = None, *, blocker: processes.Blocker | None = None) -> None:
     payload = {'reason': reason, 'code': DeviceNotReady.code,
                'writer_pid': os.getpid(), 'writer_start': runtime.process_start_token(os.getpid())}
     if generation is not None:
-        payload.update(pid=generation.pid, start=generation.start)
+        blocker = generation.blocker('awaiting_exit')
+        payload.update(pid=blocker.pid, start=blocker.start)
+    if blocker is not None:
+        payload['last_observed_blocker'] = blocker.fields()
     write_atomic(_status_path(), json.dumps(payload))
 
 
 def local_status() -> dict | None:
     entry = runtime.read_json(_status_path())
-    if not isinstance(entry, dict) or entry.get('reason') not in {
+    if not isinstance(entry, dict) or not isinstance(entry.get('reason'), str) or entry['reason'] not in {
         'waiting_for_previous_ui', 'waiting_for_previous_service', 'waiting_for_new_listener',
         'coverage_unknown', 'waiting_for_admission', 'sealing', 'registry_uninitialized',
         'partial_cut_waiting_for_recovery', 'registry_phase_unknown', 'registry_link_target_missing', 'installer_busy',
@@ -285,12 +296,23 @@ def local_status() -> dict | None:
     # A dead startup/supervisor cannot still be waiting or sealing. Keep an
     # explicit refusal: it is the last attempt's outcome, not an active wait.
     pid, start = entry.get('writer_pid'), entry.get('writer_start')
-    if type(pid) is not int or pid <= 0 or not isinstance(start, str) or not start:
+    if type(pid) is not int or not 0 < pid <= 2**31-1 or not processes.valid_birth(start):
         return None
     refusals = ('coverage_unknown', 'partial_cut_waiting_for_recovery', 'registry_phase_unknown', 'registry_link_target_missing')
     if entry['reason'] not in refusals and runtime.process_start_token(pid) != start:
         return None
-    return entry
+    result = dict(reason=entry['reason'], code=DeviceNotReady.code, writer_pid=pid, writer_start=start)
+    blocker = processes.Blocker.from_status(entry.get('last_observed_blocker'))
+    if blocker:
+        result['last_observed_blocker'] = blocker.fields()
+        if entry['reason'] in ('waiting_for_previous_ui', 'waiting_for_previous_service'):
+            result.update(pid=blocker.pid, start=blocker.start)
+    return result
+
+
+def _not_ready(message):
+    # Only diagnostic. A local record never grants admission or authorizes a stop.
+    return DeviceNotReady(message, processes.Blocker.from_status((local_status() or {}).get('last_observed_blocker')))
 
 
 def previous_service() -> set[processes.Generation]:
@@ -337,13 +359,13 @@ def stopped_generations() -> set[processes.Generation]:
             recorded = processes.recorded_pids() | {g.pid for g in retained}
             observed = processes.discover(retained=set(), recorded=recorded)
             retained = {g for g in retained if not g.exited()} | observed
-        except processes.CoverageUnknown:
-            _status('coverage_unknown')
+        except processes.CoverageUnknown as exc:
+            _status('coverage_unknown', blocker=exc.blocker)
             raise
         if _unchanged_stop(records, observed):
             return {g for g in retained if g.role == 'service' or g.pid == records['ui']}
     _status('coverage_unknown')
-    raise processes.CoverageUnknown('Recorded restart targets could not be verified')
+    raise processes.CoverageUnknown
 
 
 def wait_for_stopped(generations: set[processes.Generation]) -> None:
@@ -356,8 +378,8 @@ def wait_for_stopped(generations: set[processes.Generation]) -> None:
                     if time.monotonic() >= deadline:
                         return  # Not an exit proof. The candidate must rediscover.
                     time.sleep(0.1)
-    except processes.CoverageUnknown:
-        _status('coverage_unknown')
+    except processes.CoverageUnknown as exc:
+        _status('coverage_unknown', blocker=exc.blocker)
         raise
 
 
@@ -365,7 +387,7 @@ def service_ready_before_ui(service_pid: int) -> int:
     """One ordinary readiness budget, including its bounded database-prep allowance."""
     pid = runtime.wait_for_service_ready(service_pid, timeout=runtime.SERVICE_SLOW_START_TIMEOUT_SECONDS)
     if pid is None:
-        raise DeviceNotReady('Service did not complete its device storage handoff')
+        raise _not_ready('Service did not complete its device storage handoff')
     return pid
 
 
@@ -378,8 +400,8 @@ def _active_supervisor() -> dict | None:
 
 
 class _Abandon(Exception):
-    def __init__(self, reason, generation=None):
-        self.reason, self.generation = reason, generation
+    def __init__(self, reason, generation=None, *, blocker=None):
+        self.reason, self.generation, self.blocker = reason, generation, blocker
 
 
 class _RequestRestart(_Abandon):
@@ -416,7 +438,7 @@ def _drain(previous: set[processes.Generation]) -> None:
             serving = next((g for g in live if g.role == 'ui' and g != published and processes.has_listener(g)), None)
             stopped = job is not None and 'wait_service_lock_release_seconds' in (job.get('stage_durations') or {})
             if published is not None and stopped and processes.has_container_ui_supervisor(published):
-                raise processes.CoverageUnknown
+                raise processes.CoverageUnknown(published.blocker('respawning_ui'))
             incumbent = published or serving
             if incumbent is not None and (job is None or stopped or serving is not None):
                 if job is not None:
@@ -541,7 +563,7 @@ def current_guard():
     """Borrowed by the breaking revision on this same startup thread only."""
     guard = admission._completed_handoff.get()
     if guard is None:
-        raise DeviceNotReady('Device storage migration requires the service handoff')
+        raise _not_ready('Device storage migration requires the service handoff')
     guard.require_live()
     return guard
 
@@ -602,8 +624,8 @@ def _admitted_start(previous: set[processes.Generation]):
                     return
             with _reconciled_storage(held, gate, borrow, previous) as outcome:
                 yield outcome
-    except processes.CoverageUnknown:
-        raise _Abandon('coverage_unknown') from None
+    except processes.CoverageUnknown as exc:
+        raise _Abandon('coverage_unknown', blocker=exc.blocker) from None
 
 
 @contextmanager
@@ -616,6 +638,7 @@ def storage_start():
     previous = previous_service()
     with ExitStack() as held:
         for attempt in range(3):
+            blocker = None
             try:
                 outcome = held.enter_context(_admitted_start(previous))
                 break
@@ -651,11 +674,11 @@ def storage_start():
                             import logging
                             logging.getLogger(__name__).warning('Device restart was not scheduled', exc_info=True)
             except _Abandon as refused:
-                reason, generation = refused.reason, refused.generation
+                reason, generation, blocker = refused.reason, refused.generation, refused.blocker
             require_service_owner()
             # The other candidate may have committed while we were waiting to
             # reacquire. A wait reason says nothing about the current phase.
-            outcome = _unguarded(_startup_phase(), reason, generation)
+            outcome = _unguarded(_startup_phase(), reason, generation, blocker)
             break
         # Outside the exception/retry boundary: never re-enter a failed migration.
         require_service_owner()

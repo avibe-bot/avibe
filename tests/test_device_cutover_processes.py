@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
+import time
 
 import psutil
 import pytest
@@ -84,8 +86,7 @@ def test_unrecorded_process_of_aliased_home_remains_until_os_exit(tmp_path, monk
 
 
 @pytest.mark.parametrize('suffix', ['.zip', '.pyz'])
-def test_script_identity_precedes_archive_extension(tmp_path, monkeypatch, suffix):
-    from types import SimpleNamespace
+def test_renamed_entry_without_a_released_token_is_outside_first_discovery(tmp_path, suffix):
 
     pkg = prior_install(tmp_path/'prior')
     root = pkg.parent
@@ -94,34 +95,16 @@ def test_script_identity_precedes_archive_extension(tmp_path, monkeypatch, suffi
     alias = root/('launcher'+suffix)
     alias.hardlink_to(main)
     assert alias.samefile(main)
-    proc = SimpleNamespace(pid=os.getpid(), create_time=lambda: float('inf'), username=lambda: 'test-user',
-                           status=lambda: psutil.STATUS_SLEEPING, cmdline=lambda: ['python', str(archive)])
-    stable = runtime.process_start_token(os.getpid())
-    assert stable
-    assert inventory._role(proc, [str(main)]) == 'service'  # A direct script remains an entry.
-    assert inventory._role(proc, ['python', str(alias)]) == 'service'
-    # Outside a recognizable install the same multi-link inode is still not
-    # a user zipapp by suffix; no positive match means no stop or cut.
-    remote_alias = tmp_path/('outside'+suffix)
-    remote_alias.hardlink_to(main)
-    assert inventory._role(proc, ['python', str(remote_alias)]) == 'unknown'
-    import zipfile
-    archive = tmp_path/('tool'+suffix)
-    with zipfile.ZipFile(archive, 'w') as output:
-        output.writestr('__main__.py', 'pass\n')
-    assert inventory._role(proc, ['python', str(archive)]) == 'different_script'
-    monkeypatch.setattr(psutil, 'Process', lambda pid: proc)
-    monkeypatch.setattr(runtime, 'process_start_token', lambda pid: stable)
-    assert inventory._observe(proc.pid, set(), root.stat(), 'test-user') is None
-    with pytest.raises(inventory.CoverageUnknown):
-        inventory._observe(proc.pid, {proc.pid}, root.stat(), 'test-user')
+    proc = SimpleNamespace(pid=os.getpid(), create_time=lambda: float('inf'))
+    assert inventory._role(proc, [str(main)]) == 'service'
+    assert inventory._role(proc, ['python', str(alias)]) is None  # L7, even at the same inode.
+    visible = tmp_path/'main.py'
+    visible.hardlink_to(main)
+    assert inventory._role(proc, ['python', str(visible)]) == 'unknown'  # Outside recognizable layout.
 
 
 @pytest.mark.parametrize('failure', ['cwd', 'replaced', 'unresolved-module', 'unresolved-ui'])
 def test_plausible_live_execution_with_unproved_origin_never_becomes_a_stop_target(tmp_path, monkeypatch, failure):
-    import time
-    from types import SimpleNamespace
-
     home = paths.get_vibe_remote_dir()
     home.mkdir(parents=True, exist_ok=True)
     pkg = prior_install(tmp_path)
@@ -144,7 +127,7 @@ def test_plausible_live_execution_with_unproved_origin_never_becomes_a_stop_targ
         return str(pkg)
     proc = SimpleNamespace(pid=os.getpid(), create_time=lambda: born, cmdline=lambda: argv, cwd=cwd,
                            status=lambda: psutil.STATUS_SLEEPING, environ=lambda: {'AVIBE_HOME': str(home)},
-                           username=lambda: 'test-user')
+                           username=lambda: 'test-user', uids=lambda: SimpleNamespace(real=os.getuid(), effective=os.getuid()))
     monkeypatch.setattr(psutil, 'Process', lambda _: proc)
     monkeypatch.setattr(runtime, 'process_start_token', lambda _: 'stable-birth')
     # Use an actual test-owned cwd/root, no host census. Even a published PID
@@ -219,6 +202,21 @@ def test_neutral_interpreter_alias_runs_checkout_entry(tmp_path, monkeypatch):
             child.wait(timeout=5)
 
 
+def test_clustered_isolated_module_resolves_in_observed_install(tmp_path, monkeypatch):
+    prefix = tmp_path/'private-runtime'
+    binary = prefix/('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+    binary.parent.mkdir(parents=True)
+    binary.symlink_to(sys.executable)
+    (prefix/'pyvenv.cfg').touch()
+    site = prefix/('Lib/site-packages' if os.name == 'nt' else 'lib/python3.12/site-packages')
+    pkg = prior_install(site)
+    (pkg/'__init__.py').touch()
+    (pkg/'service_main.py').touch()
+    proc = SimpleNamespace(pid=os.getpid(), exe=lambda: sys.executable, environ=lambda: {},
+                           cwd=lambda: pytest.fail('isolated module used cwd'), create_time=lambda: time.time())
+    assert inventory._role(proc, [str(binary), '-Im', 'vibe.service_main']) == 'service'
+
+
 def test_inaccessible_argv_is_unknown_without_a_name_exemption(monkeypatch, tmp_path):
     home = paths.get_vibe_remote_dir()
     home.mkdir(exist_ok=True, parents=True)
@@ -228,6 +226,9 @@ def test_inaccessible_argv_is_unknown_without_a_name_exemption(monkeypatch, tmp_
 
         def username(self):
             return user
+
+        def uids(self):
+            return SimpleNamespace(real=os.getuid(), effective=os.getuid())
 
         def cmdline(self):
             raise psutil.AccessDenied(self.pid)
@@ -246,9 +247,11 @@ def test_inaccessible_argv_is_unknown_without_a_name_exemption(monkeypatch, tmp_
 
     monkeypatch.setattr(psutil, 'pids', lambda: [os.getpid(), 37])
     monkeypatch.setattr(psutil, 'Process', lambda pid=None: Process())
-    monkeypatch.setattr(runtime, 'process_start_token', lambda pid: 'this-boot:1')
-    with pytest.raises(inventory.CoverageUnknown):
+    monkeypatch.setattr(runtime, 'process_start_token', lambda pid: '1234.5')
+    with pytest.raises(inventory.CoverageUnknown) as refused:
         inventory.discover(retained=set(), recorded=set())
+    assert refused.value.blocker.fields() == dict(pid=37, start='1234.5', label='process command unreadable',
+                                                  reason='argv_unavailable')
     with pytest.raises(inventory.CoverageUnknown):
         inventory.discover(retained=set(), recorded={37})
     monkeypatch.setattr(Process, 'cmdline', lambda self: [])
@@ -259,4 +262,93 @@ def test_inaccessible_argv_is_unknown_without_a_name_exemption(monkeypatch, tmp_
     class Foreign(Process):
         def username(self):
             return 'other-user'
+
+        def uids(self):
+            return SimpleNamespace(real=os.getuid(), effective=os.getuid()+1)
+
+        def cmdline(self):
+            pytest.fail('different effective UID must be excluded before argv')
     assert not inventory.discover(retained=set(), recorded={37})
+    if os.name == 'posix':
+        def unreadable(_):
+            raise psutil.AccessDenied(37)
+        monkeypatch.setattr(Foreign, 'uids', unreadable)
+        monkeypatch.setattr(Foreign, 'cmdline', unreadable)
+        with pytest.raises(inventory.CoverageUnknown) as refused:
+            inventory.discover(retained=set(), recorded=set())
+        assert refused.value.blocker.reason == 'argv_unavailable'
+
+
+@pytest.mark.parametrize('argv', [
+    ['private-python', '-I', '-B', '-m', 'vibe', 'start'], ['sleep', '30'], ['tool', '--config', 'settings'],
+    ['maturin', 'develop', '-i', '/abs/python'], ['python', '/abs/other.py'],
+])
+def test_unrelated_complete_argv_does_not_inspect_the_filesystem(monkeypatch, argv):
+    proc = SimpleNamespace(cmdline=lambda: argv, uids=lambda: SimpleNamespace(real=os.getuid(), effective=os.getuid()),
+                           username=lambda: 'user')
+    monkeypatch.setattr(psutil, 'Process', lambda _: proc)
+    def forbidden(*_):
+        pytest.fail('tokenless command reached path, birth, or interpreter lookup')
+    for name in ('_target_path', '_observed_path', '_same_home', '_python_entry', '_role'):
+        monkeypatch.setattr(inventory, name, forbidden)
+    monkeypatch.setattr(runtime, 'process_start_token', forbidden)
+    assert inventory._observe(37, {37}, None, 'user') is None
+
+
+@pytest.mark.parametrize('shape', ['relative', 'changed', 'unlink-runtime', 'wheel-link', 'recorded',
+                                   'wrapper-project', 'wrapper-avibe', 'mixed', 'dangling', 'second-script'])
+def test_structural_negative_requires_stable_absence_for_every_script(tmp_path, monkeypatch, shape):
+    home = tmp_path/'home'
+    home.mkdir()
+    project = tmp_path/'project'
+    project.mkdir()
+    script = project/'main.py'
+    script.touch()
+    package = prior_install(tmp_path/'install')
+    wheel = package/'service_main.py'
+    wheel.touch()
+    checkout = package.parent/'main.py'
+    checkout.touch()
+    if shape == 'wheel-link':
+        script.unlink()
+        script.symlink_to(wheel)
+    if shape == 'dangling':
+        (project/'vibe').symlink_to(tmp_path/'missing')
+    argv = ['python', 'main.py']
+    if shape == 'unlink-runtime':
+        argv = ['python', str(checkout)]
+    if shape.startswith('wrapper-'):
+        argv = [*runtime.SYSTEMD_SCOPE_PREFIX, '/abs/python', str(checkout if shape == 'wrapper-avibe' else script)]
+    if shape == 'mixed':
+        argv += ['-m', 'main']
+    if shape == 'second-script':
+        argv += [str(wheel)]
+    monkeypatch.chdir(project)  # Match the test-owned process cwd/root on Linux.
+    born = time.time()
+    if shape == 'changed':
+        (project/'post-birth').touch()
+        assert project.stat().st_ctime > born
+    if shape == 'unlink-runtime':
+        (package/'runtime.py').unlink()
+        assert package.stat().st_ctime > born
+    pid = os.getpid()
+    proc = SimpleNamespace(pid=pid, uids=lambda: SimpleNamespace(real=os.getuid(), effective=os.getuid()),
+                           username=lambda: 'user', cmdline=lambda: argv, create_time=lambda: born,
+                           status=lambda: psutil.STATUS_SLEEPING, cwd=lambda: str(project),
+                           environ=lambda: {'AVIBE_HOME': str(home)})
+    monkeypatch.setattr(psutil, 'Process', lambda _: proc)
+    monkeypatch.setattr(runtime, 'process_start_token', lambda _: '1234.5')
+    def observe():
+        return inventory._observe(pid, {pid} if shape == 'recorded' else set(), home.stat(), 'user')
+    if shape == 'wheel-link':
+        assert observe().role == 'service'
+    elif shape in ('relative', 'wrapper-project') and os.name == 'posix':
+        assert observe() is None
+    else:
+        with pytest.raises(inventory.CoverageUnknown) as refused:
+            observe()
+        assert refused.value.blocker.pid == pid
+        if shape == 'wrapper-avibe':
+            assert refused.value.blocker.label == 'process main.py'
+        if shape == 'recorded' and os.name == 'posix':
+            assert refused.value.blocker.reason == 'record_conflict'

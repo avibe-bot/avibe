@@ -127,16 +127,20 @@ raise AssertionError('did not die at the selected boundary')
     # config/bootstrap, not enter the pre-cut parent or attempt a private open.
     if fault == 'after-main':
         import main
+        blocker = handoff.processes.Blocker(72, '987.25', 'python module main', 'origin_unresolved')
         def incomplete(**_):
-            raise handoff.processes.CoverageUnknown
+            raise handoff.processes.CoverageUnknown(blocker)
         with cut_graph(tmp_path/'deferred'), monkeypatch.context() as m:
             m.setattr(handoff.processes, 'discover', incomplete)
             m.setattr(cut, 'verify_sealed_source', lambda **_: pytest.fail('private recovery on deferral'))
             m.setattr(main, 'prepare_sqlite_state', lambda *_: pytest.fail('ordinary migration on partial cut'))
             try:
-                with pytest.raises(handoff.DeviceNotReady, match='Partial device storage cut'), main._shipping_preparation():
+                with pytest.raises(handoff.DeviceNotReady, match='Partial device storage cut') as refused, main._shipping_preparation():
                     pytest.fail('partial cut entered service initialization')
-                assert handoff.local_status()['reason'] == 'partial_cut_waiting_for_recovery'
+                assert refused.value.last_observed_blocker == blocker
+                status = handoff.local_status()
+                assert status['reason'] == 'partial_cut_waiting_for_recovery'
+                assert status['last_observed_blocker'] == blocker.fields()
                 assert handoff.cut_state() == 'main'
             finally:
                 runtime.release_service_instance_lock()
