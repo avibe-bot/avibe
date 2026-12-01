@@ -749,8 +749,7 @@ def test_direct_candidate_abandons_gate_before_request_and_never_uses_stop_recei
 
 
 def test_off_fresh_interpreter_never_imports_handoff_or_reads_handoff_status(tmp_path):
-    # Stop the real service entry at config load; stop the real supervisor at
-    # its normal operations. This checks runtime behavior, not source spelling.
+    # Stop the real service at database preparation, before controller startup.
     code = '''
 import sys
 from unittest.mock import patch
@@ -768,10 +767,18 @@ class Stop(BaseException): pass
 with ExitStack() as stack:
     stack.enter_context(patch.object(main, 'observe_service_startup'))
     stack.enter_context(patch.object(main, 'raise_open_file_limit'))
-    stack.enter_context(patch.object(main, 'load_config', side_effect=Stop))
+    from types import SimpleNamespace
+    cfg = SimpleNamespace(platform='avibe', runtime=SimpleNamespace(log_level='INFO', default_cwd='.'))
+    stack.enter_context(patch.object(main, 'load_config', return_value=cfg))
+    stack.enter_context(patch.object(main, 'setup_logging'))
+    stack.enter_context(patch.object(main, 'start_macos_session_diagnostics'))
+    stack.enter_context(patch('core.managed_skills.prepare_builtin_skills'))
+    stack.enter_context(patch('core.process_diagnostics.log_process_snapshot'))
+    repair = stack.enter_context(patch('storage.importer.repair_sqlite_state', side_effect=Stop))
     try: main.main()
     except Stop: pass
-    else: raise AssertionError('normal config entry not reached')
+    else: raise AssertionError('ordinary database preparation not reached')
+    repair.assert_called_once_with(primary_platform='avibe', include_counts=False)
     stack.enter_context(patch.object(cli, '_render_status', return_value='{}'))
     emitted = stack.enter_context(patch.object(cli, '_print_cli_payload'))
     cli.cmd_status()
@@ -795,7 +802,7 @@ command.stamp(alembic_config(path), 'base')
 '''
     home = tmp_path / 'subprocess-home'
     home.mkdir()
-    env = {name: os.environ[name] for name in ('PATH', 'SYSTEMROOT') if name in os.environ}
+    env = {name: os.environ[name] for name in ('PATH', 'SYSTEMROOT', 'TMPDIR') if name in os.environ}
     env.update(HOME=str(home), USERPROFILE=str(home), AVIBE_HOME=str(home / 'instance'),
                XDG_CONFIG_HOME=str(home / 'config'), XDG_DATA_HOME=str(home / 'data'),
                XDG_STATE_HOME=str(home / 'state'), XDG_CACHE_HOME=str(home / 'cache'))
