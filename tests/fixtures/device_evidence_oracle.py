@@ -36,3 +36,35 @@ def runs(db, request, run):
 
 def destination(db, session):
     return db.execute('SELECT status FROM agent_sessions WHERE id=?', (session,)).fetchone()
+
+
+def use_full_sources(stack, patch, source):
+    """Freeze only tiny test-owned inputs, before any consumer mutates live facts."""
+    from contextlib import closing, nullcontext
+    import sqlite3
+    from storage import device_legacy_cut as cut, device_evidence_read as sliced
+    snapshots = {}
+    for role, path in [('main',source.main), ('private',source.private)]:
+        if path is None:
+            continue
+        dest = stack.enter_context(closing(sqlite3.connect(':memory:')))
+        with cut.readonly(path) as src:
+            src.backup(dest)
+        dest.row_factory = sqlite3.Row
+        snapshots[role] = dest
+    patch.setattr(cut, 'witness', lambda _, role: nullcontext(snapshots[role]))
+    for name, reader in [('schedule',schedule),('enrollment',enrollment),('association',association),('runs',runs),
+                         ('destination',lambda db,k,r,s: destination(db,s)),
+                         ('requests',lambda db: db.execute('SELECT id,state,callback_run,callback_session,callback_state '
+                                                           'FROM device_private_requests')),
+                         ('pairing',lambda db,c: db.execute('SELECT 1 FROM device_private_pairings WHERE code_hash=?',
+                                                            (c,)).fetchone()),('prior_notice',prior_notice)]:
+        patch.setattr(sliced,name,reader)
+
+
+def prior_notice(db, kind, request):
+    if kind == 'health':
+        return db.execute('SELECT callback_session,callback_run FROM device_private_requests WHERE id=?', (request,)).fetchone()
+    return db.execute('SELECT o.session_id,o.kind FROM device_sealed_system_schedule_attempts a '
+                      'JOIN device_sealed_system_schedule_operations o USING(operation_id) WHERE a.request_id=?',
+                      (request,)).fetchone()

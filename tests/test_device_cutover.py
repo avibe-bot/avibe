@@ -65,6 +65,28 @@ def test_postseal_baseline_and_channel_writer(sealed_source):
         verified()
 
 
+def test_unanchored_or_obsolete_publication_is_not_adopted(sealed_source):
+    s = sealed_source
+    with closing(sqlite3.connect(s.main)) as db:
+        record = cut._phase(db)
+        record['phase'] = 'sealed'
+        del record['manifest']  # internally consistent image, no trusted extraction receipt
+        cut._record(db, record)
+        db.commit()
+        with pytest.raises(cut.CutoverNotReady):
+            verified()
+        assert cut._phase(db) == record
+        record['phase'] = 'paired'
+        import hashlib
+        old = json.dumps({'cut':s.cut,'files':{name:cut._digest(s.baseline/name) for name in ('main.sqlite3','private.sqlite3')}}).encode()
+        (s.baseline/'manifest').write_bytes(old)
+        record['manifest'] = hashlib.sha256(old).hexdigest()
+        cut._record(db, record)
+        db.commit()
+        with pytest.raises(cut.CutoverNotReady):
+            verified()
+
+
 def test_no_service_or_busy_before_seals(service):
     old = MobileStore()
     with old.transaction(), pytest.raises(cut.CutoverNotReady, match='busy; retry'):

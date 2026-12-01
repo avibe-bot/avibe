@@ -23,7 +23,7 @@ def released_home(tmp_path, release, monkeypatch, probe='released_schedule_items
     source(release, tree)
     home = tmp_path/'phone'
     home.mkdir(mode=0o700)
-    env = dict(PATH=os.environ['PATH'], HOME=str(home), USERPROFILE=str(home), AVIBE_HOME=str(home/'instance'),
+    env = dict(PATH=os.environ['PATH'], HOME=str(home), TMPDIR=str(home), USERPROFILE=str(home), AVIBE_HOME=str(home/'instance'),
                **{f'XDG_{k}_HOME':str(home/k.lower()) for k in ('CACHE','CONFIG','STATE','DATA')})
     subprocess.run([sys.executable, '-IB', str(ROOT/'tests/fixtures'/probe), str(tree),str(home),*args],
                    env=env, cwd=home, check=True,timeout=90)
@@ -32,6 +32,7 @@ def released_home(tmp_path, release, monkeypatch, probe='released_schedule_items
     return home
 
 
+@pytest.mark.parametrize('seal_home', ['full','slice'], indirect=True)
 @pytest.mark.parametrize('release', RELEASES)
 def test_released_items_first_committed_link(tmp_path, monkeypatch, release, seal_home):
     from core import device_channel_release

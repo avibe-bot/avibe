@@ -12,6 +12,7 @@ from tests.test_device_health_cleanup import code_for, install, phone, pair_heal
 from tests.test_mobile_health import upload_payload
 
 
+@pytest.mark.parametrize('seal_home', ['full','slice'], indirect=True)
 @pytest.mark.parametrize('disposition', ['committed', 'code_only', 'full_disconnect', 'reserved_only'])
 def test_index_exact_private_commit_not_a_reservation(install, seal_home, disposition, monkeypatch):
     from core import device_channel_release
