@@ -45,6 +45,8 @@ def _main_input(db,count,private_rows,width):
         db.execute('INSERT INTO device_schedule_links(operation_id,registry_binding,registry_subject,registry_device,'
                    "registry_activity_id) VALUES (?,?,'owner',?,?)",(op,key,key,i+1))
         if i<private_rows:
+            if i%4==2:
+                db.execute("INSERT INTO state_meta(key,value_json,updated_at) VALUES (?,'true','0')",('device.health.disconnect.'+str(i),))
             db.execute("INSERT INTO device_health_links(mobile_id,binding,subject,device_id,linked_at) VALUES (?,?,'owner',?,'0')",
                        (str(i),key,key))
             # Two distinct answers to the same request, versus one matching both arms.
@@ -144,10 +146,11 @@ def test_measure_device_cut(tmp_path, monkeypatch):
                 if file.exists():
                     db = life.enter_context(closing(sqlite3.connect(file)))
                     db.execute('PRAGMA wal_autocheckpoint=0')
-                    db.execute(sql)
-                    db.commit()
+                    for _ in range(8):
+                        db.execute(sql)
+                        db.commit()
                     wal_bytes[label]=Path(str(file)+'-wal').stat().st_size
-                    assert wal_bytes[label]>0
+                    assert wal_bytes[label]>=32+8*(24+page)
         with ExitStack() as reads:
             def snapshot(path):
                 conn = reads.enter_context(closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)))
@@ -159,6 +162,19 @@ def test_measure_device_cut(tmp_path, monkeypatch):
         def available(p):
             stat = os.statvfs(p)
             return stat.f_bavail*stat.f_frsize
+        # On an isolated Linux loop filesystem only, constrain free blocks at
+        # the actual start of the cut, not before populating the source fixture.
+        budget=os.environ.get('DEVICE_MOBILE_FREE_BYTES')
+        if budget is not None:
+            file=life.enter_context(tempfile.TemporaryFile(dir=mobile))
+            block=os.statvfs(mobile).f_frsize
+            target=int(budget)
+            assert 0<target<available(mobile)
+            os.posix_fallocate(file.fileno(),0,(available(mobile)-target)//block*block)
+            os.fsync(file.fileno())
+            actual=available(mobile)
+            print(f'BRACKET requested={target} actual={actual}',flush=True)
+            assert abs(actual-target)<=8*block
         groups={}
         for role,path in dirs.items():
             groups.setdefault(path.stat().st_dev,[]).append(role)
@@ -202,4 +218,6 @@ def test_measure_device_cut(tmp_path, monkeypatch):
                               main_rows=main_rows,key_width=width,page_size=page,prewritten_wal_bytes=wal_bytes,
                               idle_peak_bytes={k:before[k]-idle_min[k] for k in samples},
                               observed_peak_bytes={k:start[k]-min(minimum[k],available(v)) for k,v in samples.items()},
+                              pre_cut_available=start,
+                              image_sha256={p.name:cut._digest(p) for p in source.baseline.glob('*.sqlite3')},
                               image_bytes={p.name:p.stat().st_size for p in source.baseline.iterdir()}),sort_keys=True))

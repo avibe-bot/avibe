@@ -146,6 +146,22 @@ if sys.platform == 'win32':
 
 def require_directory_publication(parent: Path) -> None:
     """Exercise the actual filesystem before the issuer commits either seal."""
+    # The constructor lock excludes another issuer. Clean only the private,
+    # empty directory shapes left by TemporaryDirectory/mkdir/rename below.
+    # Never follow links (including Windows junctions) or remove files.
+    for old in parent.glob('.publication-check-*'):
+        suffix = old.name.removeprefix('.publication-check-')
+        def plain_dir(p):
+            st = p.lstat()
+            return (stat.S_ISDIR(st.st_mode) and not getattr(st,'st_file_attributes',0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    and (not hasattr(os,'geteuid') or st.st_uid==os.geteuid()))
+        if len(suffix)!=8 or any(c not in 'abcdefghijklmnopqrstuvwxyz0123456789_' for c in suffix) or not plain_dir(old):
+            continue
+        entries=list(old.iterdir())
+        if all(p.name in ('src','dst') and plain_dir(p) and not any(p.iterdir()) for p in entries):
+            for p in entries:
+                p.rmdir()
+            old.rmdir()
     with tempfile.TemporaryDirectory(dir=parent, prefix='.publication-check-') as tmp:
         src, dst = Path(tmp) / 'src', Path(tmp) / 'dst'
         src.mkdir()

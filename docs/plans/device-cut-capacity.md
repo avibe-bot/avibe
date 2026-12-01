@@ -19,7 +19,7 @@ Run each row in both WAL (an actual prewritten, held WAL) and DELETE, on each fi
 
 | Shape | Private rows | Main rows | Unrelated MiB | Key width | Page bytes |
 |---|---:|---:|---:|---:|---:|
-| empty | 0 | 0 | 0 | 8 | 4096 |
+| empty | 0 | 0 | 0 | 8 | 16384 (pilot P1) |
 | current | 1000 | 0 | 0 and 1024 | 8 | 4096 |
 | current | 1000 | 1000 | 0 and 1024 | 8 | 4096 |
 | current | 1000 | 1000 | 0 | 96 | 4096 and 16384 |

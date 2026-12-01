@@ -262,6 +262,21 @@ def test_exclusive_directory_primitive_keeps_existing_empty_destination(tmp_path
         assert runpy.run_path(mobile_store_file.__file__)['rename_exclusive'] is os.rename
 
 
+def test_interrupted_publication_probe_cleans_only_its_empty_shape(service):
+    from storage.mobile_store import mobile_store_path
+    root=mobile_store_path().parent
+    root.mkdir(mode=0o700,exist_ok=True)
+    stale=root/'.publication-check-abcdefgh'
+    keep=root/'.publication-check-bcdefghi'
+    for p in (stale,keep):
+        p.mkdir(mode=0o700)
+        (p/'src').mkdir()
+        (p/'dst').mkdir()
+    (keep/'src'/'neighbor').write_text('untouched')
+    main_seal()
+    assert not stale.exists() and (keep/'src'/'neighbor').read_text()=='untouched' and (keep/'dst').is_dir()
+
+
 def test_publication_primitive_refuses_before_main_seal(service,monkeypatch):
     from storage import mobile_store_file
     import errno
