@@ -273,6 +273,28 @@ def test_observer_text_says_what_to_do_and_the_cleanup_it_made_is_called_back_he
     assert "call this one back" not in body["cleanup_request"]["next"]
 
 
+def test_a_cancel_that_reused_a_removal_does_not_promise_this_session_the_callback(monkeypatch, capsys):
+    removal = request(capability="alarm", operation="alarm.cancel", state="waiting_for_device", notified=False)
+    observer = "The Session that made this request (not necessarily this one) is called back"
+    # Fresh cancel: this Session made the removal.
+    _code, body, _ = run(monkeypatch, capsys, "vibe device alarm cancel dreq_1", FakeService(cancel_item=removal))
+    assert "This Session is called back" in body["request"]["next"] and "reused" not in body
+    # Reused removal: it may be another Session's.
+    reused = {**removal, "reused": True}
+    _code, body, _ = run(monkeypatch, capsys, "vibe device alarm cancel dreq_1", FakeService(cancel_item=reused))
+    assert observer in body["request"]["next"] and "If it was not this Session" in body["request"]["next"]
+    assert "reused" not in body
+    # request cancel: a fresh cleanup is this Session's; a reused one is not.
+    create = request(capability="alarm", operation="alarm.create", state="canceled", reason="withdrawn", notified=False)
+    cleanup = {"cleanup_request": removal["request"]}
+    _code, body, _ = run(monkeypatch, capsys, "vibe device request cancel dreq_1",
+                         FakeService(cancel_request={**create, **cleanup}))
+    assert "This Session is called back" in body["cleanup_request"]["next"]
+    _code, body, _ = run(monkeypatch, capsys, "vibe device request cancel dreq_1",
+                         FakeService(cancel_request={**create, **cleanup, "cleanup_reused": True}))
+    assert observer in body["cleanup_request"]["next"] and "cleanup_reused" not in body
+
+
 def test_request_wait_help_says_it_waits_only_in_the_session_that_made_it(capsys):
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(["device", "request", "--help"])

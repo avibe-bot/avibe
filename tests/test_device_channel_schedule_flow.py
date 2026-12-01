@@ -257,7 +257,7 @@ def test_cli_schedule_through_native_receipt(flow):
     removal = devices.cancel_item(ctx, 'alarm', req['id'])['request']
     assert removal['operation'] == 'alarm.cancel' and removal['id'] != req['id']
     assert 'title' not in removal
-    assert devices.cancel_item(ctx, 'alarm', req['id']) == {'request': removal}
+    assert devices.cancel_item(ctx, 'alarm', req['id']) == {'request': removal, 'reused': True}
     proof.pairing_epoch = 'retired'
     with pytest.raises(MobileError,match='instance_eligibility_unavailable'):
         devices.list_items(ctx,'alarm')

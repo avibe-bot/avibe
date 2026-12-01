@@ -1164,10 +1164,11 @@ _CLEANUP_NEXT = (
 
 def present(kind: str, body: dict, observer: bool = False) -> dict:
     if kind == "device_request":
+        # A cancel that came back with an existing removal may belong to another Session.
+        observe = {"request": observer or bool(body.get("reused")), "cleanup_request": bool(body.get("cleanup_reused"))}
         shown = {
-            key: present_request(value, observer and key == "request")
-            if key in {"request", "cleanup_request"} else value
-            for key, value in body.items()
+            key: present_request(value, observe[key]) if key in observe else value
+            for key, value in body.items() if key not in {"reused", "cleanup_reused"}
         }
         if shown.get("already_connected"):
             shown["next"] = next_for_error(HEALTH, "already_connected", {})

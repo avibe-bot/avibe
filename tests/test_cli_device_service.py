@@ -85,3 +85,44 @@ def test_cancelling_an_unconfirmed_alarm_withdraws_it(flow, monkeypatch):  # noq
     assert (withdrawn["operation"], withdrawn["state"]) == ("alarm.create", "canceled")
     assert withdrawn["next"].startswith("Withdrawn.")
     assert vibe_device("vibe device alarm list")["items"] == []
+
+
+def _set_alarm(post, request):
+    claim, = post(routes.CLAIM_PATH, {"wait_seconds": 0, "allow_create": True, "exclude": [],
+                                       "request_id": request["id"]}).json()["requests"]
+    receipt = dict(contract=1, requestId=claim["id"], operationId=claim["item_id"], kind="alarm", state="scheduled",
+                   systemIdentifier="fixture-os-id", fireAt=claim["args"]["fire_at"], timeZone="UTC",
+                   authorization="authorized", error=None)
+    payload = {key: claim[key] for key in ("id", "item_id", "generation", "lease_token", "operation")}
+    assert post(routes.RESULT_PATH, {**payload, "receipt": receipt}).json() == {"state": "done"}
+
+
+def test_a_cancel_that_returns_an_existing_removal_says_so(flow, monkeypatch):  # noqa: F811
+    """A second cancel of the same item reuses the pending removal, whichever Session asks; only then is
+    `reused` set, so the CLI does not promise the second Session a callback that goes to the first."""
+
+    from storage.db import get_cached_sqlite_engine
+    from storage.models import agent_sessions
+
+    _ctx, _proof, _provider, post = flow
+    monkeypatch.setattr(cli_device, "_service", lambda: devices)
+    with get_cached_sqlite_engine().begin() as db:
+        db.execute(agent_sessions.insert().values(
+            id="other", agent_backend="fixture", agent_variant="default", session_anchor="other",
+            native_session_id="other", status="active", metadata_json="{}", created_at="2026-01-01T00:00:00Z",
+            updated_at="2026-01-01T00:00:00Z"))
+    created = vibe_device("vibe device alarm create --title 'Wake up' --at 2099-12-01T07:00 --wait 0")["request"]
+    _set_alarm(post, created)
+
+    raw = devices.cancel_item(devices.invocation(), "alarm", created["id"])
+    assert "reused" not in raw  # a fresh removal
+    removal = raw["request"]
+
+    for session in ("other", "source"):
+        monkeypatch.setenv("AVIBE_SESSION_ID", session)
+        again = devices.cancel_item(devices.invocation(), "alarm", created["id"])
+        assert again["request"]["id"] == removal["id"] and again["reused"] is True, session
+        shown = vibe_device(f"vibe device alarm cancel {created['id']} --wait 0")
+        assert "reused" not in shown and shown["request"]["id"] == removal["id"]
+        assert "The Session that made this request (not necessarily this one) is called back" in shown["request"]["next"]
+        assert "If it was not this Session" in shown["request"]["next"]

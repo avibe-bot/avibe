@@ -142,7 +142,8 @@ class AcceptedReceipt:
         return facts
 
     def stage(self, response):
-        self.pending = {k:self.facts(v) for k,v in response.items()}
+        # Flags such as ``reused`` ride beside the request facts unchanged.
+        self.pending = {k:self.facts(v) if isinstance(v, dict) else v for k,v in response.items()}
 
     def committed(self):
         self.accepted = self.pending
