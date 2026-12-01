@@ -8292,6 +8292,15 @@ final class DirectPathAppTests: XCTestCase {
         return timing
     }()
 
+    /// Bounds no committed-relay test should reach on a loaded runner, so that
+    /// a slow first bind is waited for instead of sending the first load on
+    /// the public path.
+    private static let patientDirectPathTiming = DirectPathTiming(
+        listenerWaitSeconds: 30,
+        rebindSeconds: 10,
+        foregroundSeconds: 35
+    )
+
     /// An App whose transport is the iroh transport over a stand-in for the
     /// binding, with its path to instance-1 up through the runtime's
     /// primary WebView, and one direct relay committed through the App's
@@ -8320,7 +8329,10 @@ final class DirectPathAppTests: XCTestCase {
             isInBackground: false
         )
         var listening: Set<ListeningSocket> = []
-        let app = try await makeApp(directTransport: transport) {
+        let app = try await makeApp(
+            directTransport: transport,
+            directPathTiming: Self.patientDirectPathTiming
+        ) {
             listening = try listeningSockets()
         }
         source.appModel = app
@@ -8418,6 +8430,7 @@ final class DirectPathAppTests: XCTestCase {
     @MainActor
     private func makeApp(
         directTransport: DirectTransporting?,
+        directPathTiming: DirectPathTiming = .standard,
         listenerRecoveryPatience: Duration = .seconds(10),
         pushHolds: [PushHold] = [],
         sessionResponse: (@Sendable () -> LocalHTTPResponse?)? = nil,
@@ -8554,6 +8567,7 @@ final class DirectPathAppTests: XCTestCase {
                     defaults: defaults,
                     controlPlane: controlPlane,
                     directTransport: directTransport,
+                    directPathTiming: directPathTiming,
                     listenerRecoveryPatience: listenerRecoveryPatience,
                     pushKeychain: notifications?.keychain
                         ?? pushKeychain ?? InMemoryPushKeychainStore(),
