@@ -174,7 +174,36 @@ def test_promoted_stop_rediscovers_when_record_changes_and_rejects_pid_reuse(mon
     stable = {'ui': 72, 'service': None}
     monkeypatch.setattr(handoff, '_role_pids', lambda: stable)
     monkeypatch.setattr(runtime, 'process_start_token', lambda pid: 'new-occupant')
-    assert not handoff._unchanged_stop(stable, {q})
+    assert handoff._stop_refusal(stable, {q}) is not None
+
+
+@pytest.mark.parametrize('churn', [False, True], ids=['stable-record', 'changing-publication'])
+def test_supervisor_refusal_only_attributes_a_stable_published_birth(monkeypatch, churn):
+    # One synthetic tokenless command, no real process selection or signals.
+    pid = 72
+    published = iter((pid, None) * 3)
+    monkeypatch.setattr(handoff, '_role_pids', lambda: {'service': next(published) if churn else pid, 'ui': None})
+    monkeypatch.setattr(handoff, 'previous_service', set)
+    monkeypatch.setattr(handoff.processes, 'recorded_pids', lambda: {pid})
+    paths.get_vibe_remote_dir().mkdir(parents=True, exist_ok=True)
+    paths.get_runtime_dir().mkdir(parents=True, exist_ok=True)
+    proc = SimpleNamespace(status=lambda: 'sleeping', cmdline=lambda: ['sleep', '30'],
+                           uids=lambda: SimpleNamespace(real=os.getuid(), effective=os.getuid()),
+                           username=lambda: 'test-user')
+    real_proc, real_start = handoff.psutil.Process, runtime.process_start_token
+    monkeypatch.setattr(handoff.psutil, 'Process', lambda n=None: proc if n == pid else real_proc(n))
+    monkeypatch.setattr(handoff.psutil, 'pids', lambda: [os.getpid(), pid])
+    monkeypatch.setattr(runtime, 'process_start_token', lambda n: '1234.5' if n == pid else real_start(n))
+    assert not handoff.processes.discover(recorded={pid}, retained=set())
+    with pytest.raises(handoff.processes.CoverageUnknown) as refused:
+        handoff.stopped_generations()
+    status = handoff.local_status()
+    assert status['reason'] == 'coverage_unknown'
+    if churn:
+        assert refused.value.blocker is None and 'last_observed_blocker' not in status
+    else:
+        assert refused.value.blocker == handoff.processes.Blocker(pid, '1234.5', 'process command unreadable', 'record_conflict')
+        assert status['last_observed_blocker'] == refused.value.blocker.fields()
 
 
 def test_contended_start_rechecks_state_in_canonical_lock_order(monkeypatch):
@@ -360,24 +389,30 @@ def test_repeated_owed_restart_requests_join_one_job_but_not_a_different_target(
     assert other['job_id'] != a['job_id'] and len(spawned) == 2
 
 
-def test_direct_candidate_abandons_gate_before_request_and_never_uses_stop_receipt(monkeypatch):
+@pytest.mark.parametrize('conflict', [False, True], ids=['verified-selection', 'stable-record-conflict'])
+def test_direct_candidate_abandons_gate_before_request_and_never_uses_stop_receipt(monkeypatch, conflict):
     from vibe import restart_supervisor as supervisor
 
     # No real process or signal: the stop boundary sees the original role/birth
     # selection, but can take the gate and cannot borrow a storage grant.
     ui = handoff.processes.Generation(71, 'old-ui', 'ui')
-    tick = iter(range(10))
+    # The conflict path rediscovers on all three attempts. Advance time per read,
+    # rather than imposing a separate limit on the number of clock samples.
+    from itertools import count
+    tick = count()
     monkeypatch.setattr(handoff, 'time', SimpleNamespace(monotonic=lambda: next(tick), sleep=lambda _: None))
-    monkeypatch.setattr(handoff, '_role_pids', lambda: {'ui': ui.pid, 'service': os.getpid()})
-    monkeypatch.setattr(handoff.processes, 'recorded_pids', lambda: {ui.pid})
+    records = {'ui': ui.pid, 'service': 72 if conflict else os.getpid()}
+    monkeypatch.setattr(handoff, '_role_pids', lambda: records.copy())
+    monkeypatch.setattr(handoff.processes, 'recorded_pids', lambda: set(records.values()) - {os.getpid()})
     monkeypatch.setattr(handoff.processes, 'discover', lambda **_: {ui})
     monkeypatch.setattr(handoff.processes.Generation, 'exited', lambda _: False)
     monkeypatch.setattr(handoff, '_active_supervisor', lambda: None)
     # No OS lookup ever touches the synthetic pid. Other identities are real.
     proc, start = handoff.psutil.Process, runtime.process_start_token
+    births = {ui.pid: ui.start, 72: '1234.5'}
     monkeypatch.setattr(handoff.psutil, 'Process', lambda pid=None: SimpleNamespace(status=lambda: 'sleeping')
-                        if pid == ui.pid else proc(pid))
-    monkeypatch.setattr(runtime, 'process_start_token', lambda pid: ui.start if pid == ui.pid else start(pid))
+                        if pid in births else proc(pid))
+    monkeypatch.setattr(runtime, 'process_start_token', lambda pid: births[pid] if pid in births else start(pid))
     requested = []
     def schedule(*, trigger, scope, **_):
         with runtime.ui_start_exclusion(timeout_seconds=0), pytest.raises(handoff.DeviceNotReady):
@@ -386,11 +421,17 @@ def test_direct_candidate_abandons_gate_before_request_and_never_uses_stop_recei
     monkeypatch.setattr(supervisor, 'schedule_restart', schedule)
     try:
         with handoff.storage_start() as outcome:
-            assert outcome == handoff.PreCutDeferred('waiting_for_previous_ui', ui.blocker('awaiting_exit'))
+            if conflict:
+                blocker = handoff.processes.Blocker(72, '1234.5', 'process command unreadable', 'record_conflict')
+                assert outcome == handoff.PreCutDeferred('coverage_unknown', blocker)
+                assert handoff.local_status()['last_observed_blocker'] == blocker.fields()
+            else:
+                assert outcome == handoff.PreCutDeferred('waiting_for_previous_ui', ui.blocker('awaiting_exit'))
             assert runtime.current_process_owns_service_instance()
-            with pytest.raises(handoff.DeviceNotReady):
+            with pytest.raises(handoff.DeviceNotReady) as refused:
                 handoff.current_guard()
-        assert requested == [('device-storage-handoff','all')]
+            assert refused.value.last_observed_blocker == outcome.last_observed_blocker
+        assert requested == ([] if conflict else [('device-storage-handoff','all')])
         assert not paths.get_sqlite_state_path().exists()
     finally:
         runtime.release_service_instance_lock()

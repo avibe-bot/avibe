@@ -329,9 +329,10 @@ def _role_pids() -> dict[str, int | None]:
             'service': runtime._read_pid_file(paths.get_runtime_pid_path())}
 
 
-def _unchanged_stop(records: dict[str, int | None], generations: set[processes.Generation]) -> bool:
+def _stop_refusal(records: dict[str, int | None], generations: set[processes.Generation]) -> processes.CoverageUnknown | None:
+    """None only for an unchanged, freshly verified selection. A refusal never names a stop target."""
     if records != _role_pids():
-        return False
+        return processes.CoverageUnknown()
     for role, pid in records.items():
         if not pid:
             continue
@@ -339,13 +340,21 @@ def _unchanged_stop(records: dict[str, int | None], generations: set[processes.G
             if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
                 continue
             token = runtime.process_start_token(pid)
-            if token is None or processes.Generation(pid, token, role) not in generations:
-                return False
+            if token is None:
+                return processes.CoverageUnknown()
+            if processes.Generation(pid, token, role) not in generations:
+                # Attribute the refusal only if publication and birth still agree.
+                # No command evidence for this selection; don't invent an entry.
+                if (processes.valid_birth(token) and records == _role_pids()
+                        and runtime.process_start_token(pid) == token):
+                    return processes.CoverageUnknown(processes.Blocker(
+                        pid, token, 'process command unreadable', 'record_conflict'))
+                return processes.CoverageUnknown()
         except psutil.NoSuchProcess:
             continue  # This recorded process no longer needs a stop.
         except (psutil.Error, OSError):
-            return False
-    return True
+            return processes.CoverageUnknown()
+    return None
 
 
 def stopped_generations() -> set[processes.Generation]:
@@ -362,10 +371,11 @@ def stopped_generations() -> set[processes.Generation]:
         except processes.CoverageUnknown as exc:
             _status('coverage_unknown', blocker=exc.blocker)
             raise
-        if _unchanged_stop(records, observed):
+        refusal = _stop_refusal(records, observed)
+        if refusal is None:
             return {g for g in retained if g.role == 'service' or g.pid == records['ui']}
-    _status('coverage_unknown')
-    raise processes.CoverageUnknown
+    _status('coverage_unknown', blocker=refusal.blocker)
+    raise refusal
 
 
 def wait_for_stopped(generations: set[processes.Generation]) -> None:
@@ -646,14 +656,15 @@ def storage_start():
                 from vibe.restart_supervisor import schedule_restart
 
                 require_service_owner()
-                if not _unchanged_stop(request.records, request.generations):
+                refusal = _stop_refusal(request.records, request.generations)
+                if refusal is not None:
                     if attempt < 2:
                         previous |= {g for g in request.generations if g.pid != os.getpid()}
                         require_service_owner()
                         runtime.release_service_instance_lock(verify_owner=True)
                         previous |= previous_service()
                         continue
-                    reason, generation = 'coverage_unknown', None
+                    reason, generation, blocker = 'coverage_unknown', None, refusal.blocker
                 else:
                     reason, generation = request.reason, request.generation
                     if _active_supervisor() is None:

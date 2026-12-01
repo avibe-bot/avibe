@@ -196,6 +196,11 @@ def test_neutral_interpreter_alias_runs_checkout_entry(tmp_path, monkeypatch):
         try:
             assert child.stdout.readline().strip() == 'live'
             monkeypatch.setattr(psutil, 'pids', lambda: [os.getpid(), child.pid])
+            with pytest.raises(inventory.CoverageUnknown) as denied:
+                inventory.discover(retained=set(), recorded=set())
+            assert denied.value.blocker.label == 'process main.py'
+            # Only the test candidate's known interpreter changes; the child's birth and image do not.
+            monkeypatch.setattr(sys, '_base_executable', str(original))
             assert {(g.pid, g.role) for g in inventory.discover(retained=set(), recorded=set())} == {(child.pid, 'service')}
         finally:
             child.stdin.close()
@@ -212,9 +217,60 @@ def test_clustered_isolated_module_resolves_in_observed_install(tmp_path, monkey
     pkg = prior_install(site)
     (pkg/'__init__.py').touch()
     (pkg/'service_main.py').touch()
-    proc = SimpleNamespace(pid=os.getpid(), exe=lambda: sys.executable, environ=lambda: {},
+    proc = SimpleNamespace(pid=os.getpid(), _proc=SimpleNamespace(exe=lambda: sys.executable), environ=lambda: {},
                            cwd=lambda: pytest.fail('isolated module used cwd'), create_time=lambda: time.time())
-    assert inventory._role(proc, [str(binary), '-Im', 'vibe.service_main']) == 'service'
+    assert inventory._role(proc, [str(binary), '-Im', 'vibe.service_main'], image=inventory._native_image(proc)) == 'service'
+
+
+@pytest.mark.parametrize('name,entry,accepted', [
+    ('editor', 'service', False), ('editor', 'ui', False), ('python-editor', 'service', False),
+    (None, 'service', False), ('', 'ui', False), ('python3.12', 'service', True), ('PyPy3', 'ui', True),
+])
+def test_role_needs_native_interpreter_evidence(tmp_path, monkeypatch, name, entry, accepted):
+    from vibe import device_cutover_handoff as handoff
+
+    # Synthetic observations only. Neither an editor nor a page server is run or signalled.
+    pid = os.getpid()
+    home = tmp_path/paths.AVIBE_HOME_DIRNAME
+    home.mkdir()
+    pkg = prior_install(tmp_path/'checkout')
+    (pkg/'__init__.py').touch()
+    (pkg/'ui_server.py').touch()
+    script = pkg.parent/'main.py'
+    script.touch()
+    monkeypatch.chdir(pkg.parent)
+    args = [str(script)] if entry == 'service' else ['-c', 'from vibe.ui_server import run_ui_server; run_ui_server()']
+    image = tmp_path/(name or 'unknown-image')
+    image.touch()
+    def native():
+        if name is None:
+            raise psutil.AccessDenied(pid)
+        return str(image) if name else ''
+    proc = SimpleNamespace(pid=pid, _proc=SimpleNamespace(exe=native),
+                           exe=lambda: pytest.fail('public exe can guess from argv[0]'),
+                           cmdline=lambda: [sys.executable, *args], environ=lambda: {'HOME': str(tmp_path),
+                           'USERPROFILE': str(tmp_path)}, cwd=lambda: str(pkg.parent), create_time=lambda: time.time(),
+                           uids=lambda: SimpleNamespace(real=os.getuid(), effective=os.getuid()), username=lambda: 'user',
+                           status=lambda: psutil.STATUS_SLEEPING)
+    if sys.platform.startswith('linux'):
+        # Model the live exe object independently from the name the native lookup returned.
+        stat_path = Path.stat
+        obj = Path('/proc')/str(pid)/'exe'
+        monkeypatch.setattr(Path, 'stat', lambda p, *a, **kw: stat_path(image if p == obj else p, *a, **kw))
+    monkeypatch.setattr(psutil, 'Process', lambda _: proc)
+    monkeypatch.setattr(runtime, 'process_start_token', lambda _: '1234.5')
+    records = {'service': pid if entry == 'service' else None, 'ui': pid if entry == 'ui' else None}
+    monkeypatch.setattr(handoff, '_role_pids', lambda: records)
+    if accepted:
+        g = inventory._observe(pid, {pid}, home.stat(), 'user')
+        assert (g.pid, g.role, g.start) == (pid, entry, '1234.5')
+        assert handoff._stop_refusal(records, {g}) is None
+    else:
+        with pytest.raises(inventory.CoverageUnknown) as refused:
+            inventory._observe(pid, {pid}, home.stat(), 'user')
+        label = 'process main.py' if entry == 'service' else 'process page server'
+        assert refused.value.blocker == inventory.Blocker(pid, '1234.5', label, 'identity_unverified')
+        assert handoff._stop_refusal(records, set()) is not None
 
 
 def test_inaccessible_argv_is_unknown_without_a_name_exemption(monkeypatch, tmp_path):
@@ -332,7 +388,8 @@ def test_structural_negative_requires_stable_absence_for_every_script(tmp_path, 
         (package/'runtime.py').unlink()
         assert package.stat().st_ctime > born
     pid = os.getpid()
-    proc = SimpleNamespace(pid=pid, uids=lambda: SimpleNamespace(real=os.getuid(), effective=os.getuid()),
+    proc = SimpleNamespace(pid=pid, _proc=SimpleNamespace(exe=lambda: sys.executable),
+                           uids=lambda: SimpleNamespace(real=os.getuid(), effective=os.getuid()),
                            username=lambda: 'user', cmdline=lambda: argv, create_time=lambda: born,
                            status=lambda: psutil.STATUS_SLEEPING, cwd=lambda: str(project),
                            environ=lambda: {'AVIBE_HOME': str(home)})

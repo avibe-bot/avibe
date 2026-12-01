@@ -292,7 +292,32 @@ def _entry_file(proc, path):
     return file
 
 
-def _import_role(proc, argv, switches, leaf, role):
+def _native_image(proc):
+    """Return the native image object and its reported name; never infer either from argv."""
+    # psutil.Process.exe() guesses argv[0] on denial or an empty native result.
+    native = getattr(getattr(proc, '_proc', None), 'exe', None)
+    name = _read(native) if native is not None else None
+    if not name or not os.path.isabs(name):
+        return None
+    obj = Path('/proc') / str(proc.pid) / 'exe' if sys.platform.startswith('linux') else Path(name)
+    return obj, os.path.basename(name)
+
+
+_INTERPRETER = re.compile(r'(?:pythonw?|pypy)(?:[23](?:\.[0-9]+)?)?(?:\.exe)?', re.ASCII | re.IGNORECASE)
+
+
+def _interpreter_image(image):
+    if image is None:
+        return False
+    obj, name = image
+    # On Linux samefile must stat the live procfs object, not the readlink pathname.
+    for known in (sys.executable, getattr(sys, '_base_executable', None)):
+        if known and _read(lambda: obj.samefile(known)):
+            return True
+    return _INTERPRETER.fullmatch(name) is not None
+
+
+def _import_role(proc, argv, switches, leaf, role, image):
     """Inspect ordinary launch roots only. Never load a module, .pth file or entry code."""
     env = proc.environ()
     ignore_env = bool({'I', 'E'} & switches)
@@ -302,9 +327,9 @@ def _import_role(proc, argv, switches, leaf, role):
     # The supported installed launcher uses the absolute venv interpreter. Do
     # not infer its import root from our sys.path or the base Python symlink.
     python = Path(argv[0])
-    if python.is_absolute() and 'S' not in switches:
+    if image is not None and python.is_absolute() and 'S' not in switches:
         prefix = _target_path(proc, str(python.parent.parent))
-        if (prefix/'pyvenv.cfg').is_file() and _target_path(proc, str(python)).samefile(proc.exe()):
+        if (prefix/'pyvenv.cfg').is_file() and _target_path(proc, str(python)).samefile(image[0]):
             sites = [prefix/'Lib/site-packages'] if os.name == 'nt' else list(prefix.glob('lib/python*/site-packages'))
             if len(sites) == 1:
                 # Already in the process's filesystem context.
@@ -361,8 +386,8 @@ def _nonproduct_script(proc, value, relative_entry):
     return os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns and after.st_nlink == 1
 
 
-def _role(proc: psutil.Process, argv: list[str], tokens=None) -> Role | Literal['unknown', 'different_script'] | None:
-    """None excludes by grammar. A structural negative requires every script token."""
+def _role(proc: psutil.Process, argv: list[str], tokens=None, *, image=None) -> Role | Literal['unknown', 'different_script'] | None:
+    """Identify the entry, not its executor. None excludes by grammar; a path negative needs every script token."""
     if not argv or not argv[0]:
         return 'unknown'
     tokens = list(_tokens(argv)) if tokens is None else tokens
@@ -383,9 +408,9 @@ def _role(proc: psutil.Process, argv: list[str], tokens=None) -> Role | Literal[
                          for node in ast.parse(entry).body)
         except (SyntaxError, ValueError, RecursionError):
             called = False
-        return _import_role(proc, argv, switches, 'vibe/ui_server.py', 'ui') if called else 'unknown'
+        return _import_role(proc, argv, switches, 'vibe/ui_server.py', 'ui', image) if called else 'unknown'
     if not uncertain and kind == 'm' and entry in _MODULES:
-        return _import_role(proc, argv, switches, _MODULES[entry], 'service')
+        return _import_role(proc, argv, switches, _MODULES[entry], 'service', image)
     actual = entry if not uncertain and kind == 'script' and os.path.normcase(os.path.basename(entry)) in _SCRIPTS else None
     if actual:
         file = _entry_file(proc, _target_path(proc, actual))
@@ -423,14 +448,18 @@ def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, r
             raise unknown('argv_unavailable')
         if not start or _read(proc.cmdline) != argv:
             raise unknown('identity_unverified')
+        image = _native_image(proc)
         try:
-            role = _role(proc, argv, tokens)
+            role = _role(proc, argv, tokens, image=image)
         except (CoverageUnknown, psutil.AccessDenied, OSError):
             role = 'unknown'
         try:
             matches = _same_home(proc, home) if role != 'different_script' else None
         except (CoverageUnknown, psutil.AccessDenied, OSError):
             matches = None
+        # A native image is affirmative evidence only for a matching entry and home;
+        # its absence cannot veto a grammar or structural exclusion.
+        launch = role in ('service', 'ui') and matches and _interpreter_image(image)
         if runtime.process_start_token(pid) != start:
             if retry:
                 return _observe(pid, recorded, home, user, retry=False)
@@ -445,7 +474,10 @@ def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, r
             raise unknown('home_unplaced')
         if os.name != 'posix' and owner is None:
             raise unknown('identity_unverified')
-        return Generation(pid, start, role, label)
+        if not launch:
+            label = 'process ' + tokens[0][0]
+            raise unknown('identity_unverified')
+        return Generation(pid, start, role, 'python ' + tokens[0][0])
     except psutil.NoSuchProcess:
         return None
     except (psutil.Error, OSError):
