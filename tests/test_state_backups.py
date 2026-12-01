@@ -827,6 +827,39 @@ def test_a_copy_written_before_the_counter_existed_is_never_offered(tmp_path: Pa
     assert backups.find_restorable_backup(backups_dir, written_at_or_after=0) is None
 
 
+@pytest.mark.parametrize('live_state', ['corrupt', 'newer'])
+def test_restore_real_epoch_three_parent_over_unusable_live_main(restore_state_dir, live_state):
+    from contextlib import closing
+    from storage import migrations
+    from storage.device_migration_target import device_boundary
+
+    db = restore_state_dir / 'vibe.sqlite'
+    graph = migrations._script_directory(migrations.alembic_config(db))
+    parent = device_boundary(graph).down_revision
+    run_migrations(db, revision=parent)
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(parent,)]
+        assert conn.execute("SELECT value_json FROM state_meta WHERE key='compatibility_epoch'").fetchall() == [('3',)]
+    point = create_sqlite_migration_backup(db)
+    if live_state == 'corrupt':
+        damaged = b'unreadable live registry, preserve for recovery'
+        db.write_bytes(damaged)
+    else:
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("UPDATE alembic_version SET version_num='20991231_9999'")
+    displaced = backups.restore_sqlite_backup(point, db)
+    assert displaced is not None
+    if live_state == 'corrupt':
+        assert displaced.read_bytes() == damaged
+    else:
+        with closing(sqlite3.connect(displaced)) as conn:
+            assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [('20991231_9999',)]
+    for image in (db, point / 'vibe.sqlite'):
+        with closing(sqlite3.connect(image)) as conn:
+            assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(parent,)]
+            assert conn.execute("SELECT value_json FROM state_meta WHERE key='compatibility_epoch'").fetchall() == [('3',)]
+
+
 def test_restoring_a_rollback_point_destroys_neither_side(restore_state_dir: Path) -> None:
     # A restore is a swap, and the property is that both sides survive it. The
     # database being rolled back FROM is the only copy of whatever the failing
