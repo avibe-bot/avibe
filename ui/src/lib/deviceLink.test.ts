@@ -2,8 +2,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  ensureDeviceChannelVersion,
+  forgetDeviceLinkAttempts,
+  getDeviceChannelVersionStatus,
   isEligiblePrimaryWorkbenchPath,
   probeDeviceChannelVersion,
+  requestDeviceChannelVersion,
   startDeviceLinkSession,
   type DeviceLinkRequestFn,
 } from './deviceLink';
@@ -184,6 +188,7 @@ describe('deviceLink (signed page half of device channel v1)', () => {
       Object.defineProperty(redirected, 'redirected', { value: true });
 
       for (const response of [
+        jsonResponse({ current: '3.2.11', device_channel: 0 }),
         jsonResponse({ current: '3.2.11', device_channel: 2 }),
         jsonResponse({ current: '3.2.11', device_channel: '1' }),
         jsonResponse({ current: '3.2.11', device_channel: null }),
@@ -198,6 +203,46 @@ describe('deviceLink (signed page half of device channel v1)', () => {
         const result = await probeDeviceChannelVersion(request);
         expect(result.kind).toBe('indeterminate');
       }
+    });
+
+    it('coalesces concurrent shared probes, does not re-probe indeterminate on mount, and preserves the v1 pin across forgetDeviceLinkAttempts', async () => {
+      installIosBridge(async () => described, { device: 1 });
+      let resolveProbe!: (res: Response) => void;
+      const request = vi.fn<DeviceLinkRequestFn>(
+        () => new Promise<Response>((resolve) => { resolveProbe = resolve; }),
+      );
+
+      expect(getDeviceChannelVersionStatus()).toBe('pending');
+      const p1 = ensureDeviceChannelVersion(request);
+      const p2 = ensureDeviceChannelVersion(request);
+      await Promise.resolve();
+      expect(request).toHaveBeenCalledTimes(1);
+
+      resolveProbe(jsonResponse({ current: '3.2.11', device_channel: 0 }));
+      await expect(Promise.all([p1, p2])).resolves.toEqual([
+        { kind: 'indeterminate', retryAfterMs: null },
+        { kind: 'indeterminate', retryAfterMs: null },
+      ]);
+      expect(getDeviceChannelVersionStatus()).toBe('indeterminate');
+
+      // Mounting another consumer does not fire another /api/version after indeterminate.
+      await expect(ensureDeviceChannelVersion(request)).resolves.toEqual({
+        kind: 'indeterminate',
+        retryAfterMs: null,
+      });
+      expect(request).toHaveBeenCalledTimes(1);
+
+      // Explicit retry (e.g. reactivation) re-probes once and pins v1.
+      request.mockResolvedValueOnce(jsonResponse({ current: '3.2.11', device_channel: 1 }));
+      await expect(requestDeviceChannelVersion(request)).resolves.toEqual({ kind: 'v1' });
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(getDeviceChannelVersionStatus()).toBe('v1');
+
+      // One-way v1 pin survives sign-out reset and never re-probes or falls back to legacy.
+      forgetDeviceLinkAttempts();
+      expect(getDeviceChannelVersionStatus()).toBe('v1');
+      await expect(requestDeviceChannelVersion(request)).resolves.toEqual({ kind: 'v1' });
+      expect(request).toHaveBeenCalledTimes(2);
     });
 
     it('retries indeterminate /api/version under bounded backoff (honoring Retry-After) and links when v1 arrives', async () => {

@@ -39,6 +39,29 @@ describe('devicesFromWire · what the instance says about its own network', () =
       expect(fact(value)).toBeUndefined();
     }
   });
+
+  it('parses optional device_channel_wait strictly and omits absent or malformed values', () => {
+    const wait = (value: unknown) => devicesFromWire({ mine: [], device_channel_wait: value }).deviceChannelWait;
+    expect(wait({ pid: 41827, label: 'python main.py', since: '2026-12-01T03:00:00Z' }))
+      .toEqual({ pid: 41827, label: 'python main.py', since: '2026-12-01T03:00:00.000Z' });
+    expect(devicesFromWire({ mine: [] })).not.toHaveProperty('deviceChannelWait');
+    for (const bad of [
+      undefined,
+      null,
+      'python main.py',
+      [],
+      {},
+      { pid: 0, label: 'python main.py', since: '2026-12-01T03:00:00Z' },
+      { pid: -5, label: 'python main.py', since: '2026-12-01T03:00:00Z' },
+      { pid: 1.5, label: 'python main.py', since: '2026-12-01T03:00:00Z' },
+      { pid: '41827', label: 'python main.py', since: '2026-12-01T03:00:00Z' },
+      { pid: 41827, label: '   ', since: '2026-12-01T03:00:00Z' },
+      { pid: 41827, label: 'python main.py', since: 'not-a-date' },
+      { pid: 41827, label: 'python main.py' },
+    ]) {
+      expect(wait(bad)).toBeUndefined();
+    }
+  });
 });
 
 describe('devicesFromWire', () => {

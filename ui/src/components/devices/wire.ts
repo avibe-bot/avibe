@@ -6,7 +6,7 @@
 import type { RemoteAccessSettings, RemoteAccessStatus } from '@/context/ApiContext';
 import { getTunnelQualityDisplayState, getTunnelRequestPathDisplayState } from '@/lib/tunnelQuality';
 import type {
-  AddressState, ClaimProblem, ConnectionState, Device, DeviceActivity, DeviceFunction, DeviceKind,
+  AddressState, ClaimProblem, ConnectionState, Device, DeviceActivity, DeviceChannelWait, DeviceFunction, DeviceKind,
   DirectState, HealthData, ProxyAccess, RebindRefusal, RebindState, RelayState, RenameDevice, RenameRefusal, RetiredName,
   SignedOutDevice, SwitchSetting, TunnelChange, TunnelSetting, TunnelStatus, UnlinkedHealth,
 } from './types';
@@ -115,6 +115,21 @@ function proxyAccessFromWire(raw: unknown): ProxyAccess | undefined {
   return { origins, peerScope: fact.peer_scope };
 }
 
+/** Optional instance-wide notice while device features wait >60 s on another program (`device_channel_wait`). */
+function deviceChannelWaitFromWire(raw: unknown): DeviceChannelWait | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const wait = record(raw);
+  const pid = typeof wait.pid === 'number' && Number.isSafeInteger(wait.pid) && wait.pid > 0
+    ? wait.pid
+    : undefined;
+  const label = typeof wait.label === 'string' && wait.label.trim().length > 0
+    ? wait.label
+    : undefined;
+  const since = instant(wait.since);
+  if (pid === undefined || !label || !since) return undefined;
+  return { pid, label, since };
+}
+
 export type DevicesSnapshot = {
   devices: Device[];
   unlinkedHealth: UnlinkedHealth[];
@@ -126,6 +141,8 @@ export type DevicesSnapshot = {
   proxyAccess?: ProxyAccess;
   /** 「解除绑定」 as the instance reports it to the owner (`unbind`, for the current binding only). */
   unbind?: UnbindReport;
+  /** Present only while device features have waited >60 s on another program (`device_channel_wait`). */
+  deviceChannelWait?: DeviceChannelWait;
 };
 
 /** `unbinding`: running, continues by itself. `unbound`: done. `notUnbound`: avibe.bot refused it,
@@ -162,6 +179,7 @@ export function devicesFromWire(raw: unknown): DevicesSnapshot {
   const devices = (['mine', 'others', 'unattributed'] as const)
     .flatMap((group) => list(body[group]).map((each) => deviceFromWire(each, group)))
     .filter((each): each is Device => each !== null);
+  const deviceChannelWait = deviceChannelWaitFromWire(body.device_channel_wait);
   return {
     devices,
     unlinkedHealth: list(body.unlinked_health).flatMap((each) => {
@@ -174,6 +192,7 @@ export function devicesFromWire(raw: unknown): DevicesSnapshot {
     ...(typeof body.health_history === 'boolean' || body.health_history === null ? { healthHistory: body.health_history } : {}),
     proxyAccess: proxyAccessFromWire(body.unauthenticated_proxy_access),
     unbind: unbindFromWire(body.unbind),
+    ...(deviceChannelWait ? { deviceChannelWait } : {}),
   };
 }
 

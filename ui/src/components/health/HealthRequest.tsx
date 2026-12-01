@@ -5,7 +5,10 @@ import { Badge, type BadgeProps } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import type { HealthRequest, HealthViewState } from '@/lib/healthRequests';
+import type { DeviceChannelVersionStatus } from '@/lib/deviceLink';
 import { hasNativeCapability } from '@/lib/native';
+import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
+import { useDeviceChannelVersion } from '@/lib/useDeviceChannelVersion';
 import { useHealthRequest } from './useHealthRequest';
 
 const variants: Record<HealthViewState, BadgeProps['variant']> = {
@@ -62,10 +65,69 @@ export function HealthRequestCardView({ state, operation = 'health.connect', met
   );
 }
 
-export function HealthRequestCard({ request, readOnly }: { request: HealthRequest; readOnly?: boolean }) {
+type TerminalHealthViewState = 'succeeded' | 'declined' | 'failed' | 'expired' | 'canceled' | 'needsUpdate';
+
+function savedTerminalHealthView(request: HealthRequest): TerminalHealthViewState | null {
+  if (request.state === 'queued' || request.state === 'claimed') return null;
+  if (request.state === 'failed') {
+    if (request.error?.code === 'user_declined') return 'declined';
+    if (request.error?.code === 'capability_unavailable') return 'needsUpdate';
+    return 'failed';
+  }
+  return request.state;
+}
+
+function LiveHealthRequestCard({ request, readOnly }: { request: HealthRequest; readOnly?: boolean }) {
   const live = useHealthRequest(request.id, request);
   return <HealthRequestCardView state={live.state ?? 'waiting'} operation={request.operation}
     readOnly={readOnly || !live.canAuthorize} metrics={live.request?.metrics ?? request.metrics} minimumHealthVersion={live.request?.minimum_health_version ?? request.minimum_health_version} busy={live.busy} busyPhase={live.busyPhase} retryable={live.retryable} loadError={live.loadError} onAuthorize={readOnly ? undefined : live.authorize} />;
+}
+
+/** Non-acting historical card shown on switched (`v1`) or indeterminate instances without starting live polling. */
+function InertHealthRequestCard({ request, channelVersion }: {
+  request: HealthRequest;
+  channelVersion: Exclude<DeviceChannelVersionStatus, 'legacy'>;
+}) {
+  const { t } = useTranslation();
+  const savedTerminal = savedTerminalHealthView(request);
+  const noteKey:
+    | 'health.note.needsUpdateExpansion'
+    | `health.note.${TerminalHealthViewState}`
+    | 'health.note.retired'
+    | 'health.loadError'
+    | null = savedTerminal
+    ? (savedTerminal === 'needsUpdate' && request.operation === 'health.connect' && (request.minimum_health_version ?? 1) >= 2
+      ? 'health.note.needsUpdateExpansion'
+      : `health.note.${savedTerminal}`)
+    : channelVersion === 'v1'
+      ? 'health.note.retired'
+      : channelVersion === 'indeterminate'
+        ? 'health.loadError'
+        : null;
+  return (
+    <div className="flex flex-wrap items-center gap-3 rounded-xl border border-edge bg-surface px-3.5 py-3 shadow-elevation-0">
+      <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-pink/15 text-pink-ink">
+        <HeartPulse className="size-4" />
+      </div>
+      <div className="flex min-w-0 flex-1 basis-(--health-card-copy-basis) flex-col gap-0.5" aria-live="polite">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-xs text-muted">{t(request.operation === 'health.connect' ? 'health.title.connect' : 'health.title.refresh')}</span>
+          {savedTerminal && <Badge variant={variants[savedTerminal]}>{t(`health.status.${savedTerminal}`)}</Badge>}
+        </div>
+        <span className="text-health-metric font-semibold text-foreground">{displayedMetrics(request.operation, request.metrics, request.minimum_health_version ?? 1).map(metric => t(`health.metric.${metric}`, { defaultValue: metric })).join(t('health.metricSeparator'))}</span>
+        {noteKey && <span className="text-xs leading-5 text-muted">{t(noteKey)}</span>}
+      </div>
+    </div>
+  );
+}
+
+export function HealthRequestCard({ request, readOnly }: { request: HealthRequest; readOnly?: boolean }) {
+  const routeActive = useRouteSurfaceActive();
+  const channelVersion = useDeviceChannelVersion(routeActive);
+  if (channelVersion === 'legacy') {
+    return <LiveHealthRequestCard request={request} readOnly={readOnly} />;
+  }
+  return <InertHealthRequestCard request={request} channelVersion={channelVersion} />;
 }
 
 /** ui/design: health/landing — a notification trampoline; no health values or settings. */
@@ -109,5 +171,31 @@ function HealthLandingRequest({ id }: { id: string }) {
 
 export default function HealthLandingPage() {
   const { requestId = '' } = useParams();
-  return <HealthLandingRequest key={requestId} id={requestId} />;
+  const routeActive = useRouteSurfaceActive();
+  const channelVersion = useDeviceChannelVersion(routeActive);
+  const { t } = useTranslation();
+
+  if (channelVersion === 'legacy') {
+    return <HealthLandingRequest key={requestId} id={requestId} />;
+  }
+  if (channelVersion === 'v1') {
+    return (
+      <div className="mx-auto flex min-h-(--health-landing-min-h) w-full max-w-(--health-landing-max-w) flex-col items-center justify-center px-5 py-10 text-center">
+        <div className="flex size-14 items-center justify-center rounded-2xl bg-pink/15 text-pink-ink">
+          <HeartPulse className="size-7" />
+        </div>
+        <h1 className="mt-5 text-xl font-semibold leading-tight text-foreground">{t('health.landing.retiredTitle')}</h1>
+        <p className="mt-3 text-sm leading-6 text-muted">{t('health.landing.retiredBody')}</p>
+        <div className="mt-7 flex w-full flex-col gap-2.5">
+          <Button asChild variant="outline" size="lg" className="w-full"><Link to="/inbox">{t('health.landing.openConversations')}</Link></Button>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="mx-auto flex min-h-(--health-landing-min-h) max-w-(--health-landing-max-w) flex-col justify-center gap-5 px-5 text-center">
+      <p role="status">{t(channelVersion === 'indeterminate' ? 'health.loadError' : 'health.loading')}</p>
+      <Button asChild variant="outline"><Link to="/inbox">{t('health.landing.openConversations')}</Link></Button>
+    </div>
+  );
 }

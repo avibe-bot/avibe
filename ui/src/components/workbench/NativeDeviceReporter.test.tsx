@@ -178,12 +178,17 @@ describe('NativeDeviceReporter', () => {
       expect(window.avibeDevice).toBeUndefined();
     });
 
-    it('runs the exact released flow on an off-iOS shell (no deviceLink capability)', async () => {
+    it('runs the exact released flow on an off-iOS shell (no deviceLink capability) only on positive legacy probe', async () => {
       const fetchSpy = vi.spyOn(globalThis, 'fetch');
       const addEventSpy = vi.spyOn(window, 'addEventListener');
       const call = vi.fn(async (method: string) => {
-        if (method === 'device.describe') return iphone;
+        if (method === 'device.describe') return { ...iphone, health_binding_ticket: 't'.repeat(43) };
         throw new Error(`unexpected ${method}`);
+      });
+      apiFetch.mockImplementation(async (url: string) => {
+        if (url === '/api/version') return new Response(JSON.stringify({ current: '3.2.10' }));
+        if (url === '/api/devices/self') return new Response('{"ok":true}');
+        throw new Error(`unexpected ${url}`);
       });
       installIosShell(call, { device: 1, health: 2, systemSchedule: 1 });
 
@@ -193,19 +198,20 @@ describe('NativeDeviceReporter', () => {
         </InstanceAuthorizationContext.Provider>,
       );
 
-      await waitFor(() => expect(apiFetch).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(apiFetch.mock.calls.filter(([u]) => u === '/api/devices/self')).toHaveLength(1));
+      expect(apiFetch.mock.calls.filter(([u]) => u === '/api/version')).toHaveLength(1);
       expect(call).toHaveBeenCalledTimes(1);
       expect(call).toHaveBeenCalledWith('device.describe', { health_binding: true });
       expect(apiFetch).toHaveBeenCalledWith('/api/devices/self', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(iphone),
+        body: JSON.stringify({ ...iphone, health_binding_ticket: 't'.repeat(43) }),
       });
       expect(fetchSpy).not.toHaveBeenCalled();
       expect(window.avibeDevice).toBeUndefined();
       expect(addEventSpy.mock.calls.map(([type]) => type)).not.toContain('beforeunload');
 
-      // Auth context updates do not re-run the released effect.
+      // Auth context updates do not re-run the released effect or re-probe /api/version.
       addEventSpy.mockClear();
       rerender(
         <InstanceAuthorizationContext.Provider value={signedInAuth}>
@@ -214,8 +220,84 @@ describe('NativeDeviceReporter', () => {
       );
       await Promise.resolve();
       expect(addEventSpy).not.toHaveBeenCalled();
-      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(apiFetch.mock.calls.filter(([u]) => u === '/api/devices/self')).toHaveLength(1);
+      expect(apiFetch.mock.calls.filter(([u]) => u === '/api/version')).toHaveLength(1);
       expect(call).toHaveBeenCalledTimes(1);
+    });
+
+    it('sends only the ordinary ticketless description on an off-iOS shell against a switched (v1) instance', async () => {
+      const call = vi.fn(async (method: string) => {
+        if (method === 'device.describe') return { ...iphone, health_binding_ticket: 't'.repeat(43) };
+        throw new Error(`unexpected ${method}`);
+      });
+      apiFetch.mockImplementation(async (url: string) => {
+        if (url === '/api/version') return new Response(JSON.stringify({ current: '3.2.11', device_channel: 1 }));
+        if (url === '/api/devices/self') return new Response('{"ok":true}');
+        throw new Error(`unexpected ${url}`);
+      });
+      installIosShell(call, { device: 1, health: 2, systemSchedule: 1 });
+
+      render(
+        <InstanceAuthorizationContext.Provider value={signedInAuth}>
+          <NativeDeviceReporter />
+        </InstanceAuthorizationContext.Provider>,
+      );
+
+      await waitFor(() => expect(apiFetch.mock.calls.filter(([u]) => u === '/api/devices/self')).toHaveLength(1));
+      expect(call).toHaveBeenCalledTimes(1);
+      expect(call).toHaveBeenCalledWith('device.describe', {});
+      expect(call).not.toHaveBeenCalledWith('device.describe', { health_binding: true });
+      expect(apiFetch).toHaveBeenCalledWith('/api/devices/self', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(iphone),
+      });
+      expect(window.avibeDevice).toBeUndefined();
+    });
+
+    it.each([
+      ['device_channel: 0', () => new Response(JSON.stringify({ current: '3.2.11', device_channel: 0 }))],
+      ['503 indeterminate', () => new Response('{"error":"down"}', { status: 503 })],
+    ])('stays inert (no health_binding ticket, no self report) on an off-iOS shell when /api/version is %s', async (_label, makeVersion) => {
+      const call = vi.fn(async (method: string) => {
+        if (method === 'device.describe') return { ...iphone, health_binding_ticket: 't'.repeat(43) };
+        throw new Error(`unexpected ${method}`);
+      });
+      let versionReady = false;
+      apiFetch.mockImplementation(async (url: string) => {
+        if (url === '/api/version') {
+          return versionReady
+            ? new Response(JSON.stringify({ current: '3.2.11', device_channel: 1 }))
+            : makeVersion();
+        }
+        if (url === '/api/devices/self') return new Response('{"ok":true}');
+        throw new Error(`unexpected ${url}`);
+      });
+      installIosShell(call, { device: 1, health: 2, systemSchedule: 1 });
+
+      render(
+        <InstanceAuthorizationContext.Provider value={signedInAuth}>
+          <NativeDeviceReporter />
+        </InstanceAuthorizationContext.Provider>,
+      );
+
+      await waitFor(() => expect(apiFetch.mock.calls.filter(([u]) => u === '/api/version')).toHaveLength(1));
+      await Promise.resolve();
+      expect(call).not.toHaveBeenCalled();
+      expect(apiFetch.mock.calls.filter(([u]) => u === '/api/devices/self')).toHaveLength(0);
+
+      // Once the instance becomes ready (v1) and the page reactivates, it sends only the ticketless description.
+      vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+      versionReady = true;
+      Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+
+      await waitFor(() => expect(apiFetch.mock.calls.filter(([u]) => u === '/api/devices/self')).toHaveLength(1));
+      expect(call).toHaveBeenCalledWith('device.describe', {});
+      expect(call).not.toHaveBeenCalledWith('device.describe', { health_binding: true });
+      expect(JSON.parse(String(apiFetch.mock.calls.find(([u]) => u === '/api/devices/self')?.[1]?.body))).toEqual(iphone);
     });
   });
 

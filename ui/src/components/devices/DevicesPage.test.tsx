@@ -1210,3 +1210,67 @@ describe('DevicesPageView · health update required line', () => {
     off.unmount();
   });
 });
+
+describe('DevicesPageView · device_channel_wait line', () => {
+  it.each([
+    [
+      'zh',
+      '我的设备',
+      '设备功能在等另一个程序结束后才能完成更新：python main.py（进程 41827）。',
+    ],
+    [
+      'en',
+      'My devices',
+      'Device features are waiting for another program to end before the update can finish: python main.py (PID 41827).',
+    ],
+  ] as const)('shows one secondary text line with no badge, button, or icon when device_channel_wait is present, for both owner and member (%s)', async (
+    language, heading, expectedLine,
+  ) => {
+    await i18n.changeLanguage(language);
+    const parsed = devicesFromWire({
+      mine: [{ id: 'host', group: 'mine', kind: 'host', display_name: 'MacBook Pro', current: true, functions: [] }],
+      device_channel_wait: { pid: 41827, label: 'python main.py', since: '2026-12-01T03:00:00Z' },
+    });
+
+    for (const viewer of ['owner', 'member'] as const) {
+      const view = render(
+        <DevicesPageView
+          reach={on}
+          devices={parsed.devices}
+          viewer={viewer}
+          deviceChannelWait={parsed.deviceChannelWait}
+        />,
+      );
+      const section = screen.getByRole('heading', { name: heading }).closest('section')!;
+      const line = within(section).getByText(expectedLine);
+      expect(line.tagName).toBe('P');
+      expect(line.className).toContain('text-muted');
+      expect(line.querySelector('button, a, svg, [data-badge]')).toBeNull();
+      view.unmount();
+    }
+
+    // Absent field: identical to master (no description paragraph in the My devices header).
+    const withoutWait = render(<DevicesPageView reach={on} devices={parsed.devices} />);
+    const header = screen.getByRole('heading', { name: heading }).parentElement!;
+    expect(header.querySelector('p')).toBeNull();
+    expect(withoutWait.container.textContent).not.toContain('python main.py');
+    withoutWait.unmount();
+  });
+
+  it('renders label strictly as plain text and never as markup', async () => {
+    await i18n.changeLanguage('en');
+    const maliciousLabel = '<img src=x onerror=alert(1)>';
+    const parsed = devicesFromWire({
+      mine: [{ id: 'host', group: 'mine', kind: 'host', display_name: 'MacBook Pro', current: true, functions: [] }],
+      device_channel_wait: { pid: 99, label: maliciousLabel, since: '2026-12-01T03:00:00Z' },
+    });
+    const view = render(
+      <DevicesPageView reach={on} devices={parsed.devices} deviceChannelWait={parsed.deviceChannelWait} />,
+    );
+    const expected = `Device features are waiting for another program to end before the update can finish: ${maliciousLabel} (PID 99).`;
+    const line = screen.getByText(expected);
+    expect(line.querySelector('img')).toBeNull();
+    expect(view.container.querySelector('img')).toBeNull();
+    view.unmount();
+  });
+});

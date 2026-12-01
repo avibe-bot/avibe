@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import { act, cleanup, render, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { ensureDeviceChannelVersion, forgetDeviceLinkAttempts } from '@/lib/deviceLink';
 import { SystemScheduleForwarder } from './SystemScheduleForwarder';
 
 const { apiFetch, native, activity, events } = vi.hoisted(() => ({
@@ -28,7 +29,7 @@ const { apiFetch, native, activity, events } = vi.hoisted(() => ({
   activity: { onPageReactivated: vi.fn() },
 }));
 
-const state = vi.hoisted(() => ({ canChat: true }));
+const state = vi.hoisted(() => ({ canChat: true, provisional: false }));
 
 vi.mock('@/context/ApiContext', () => {
   // As in the App, the API context's functions keep their identity.
@@ -43,6 +44,7 @@ vi.mock('@/context/ApiContext', () => {
 vi.mock('@/context/InstanceAuthorizationContext', () => ({
   useInstanceAuthorization: () => ({
     capabilities: { can_chat: state.canChat },
+    provisional: state.provisional,
   }),
 }));
 vi.mock('@/lib/apiFetch', async (importOriginal) => ({
@@ -95,8 +97,12 @@ function callsFor(path: string) {
   return apiFetch.mock.calls.filter(([calledPath]) => calledPath === path);
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   state.canChat = true;
+  state.provisional = false;
+  forgetDeviceLinkAttempts();
+  // Prime the shared version probe with a positive legacy response for legacy behavior tests.
+  await ensureDeviceChannelVersion(async () => Response.json({ current: '3.2.10' }));
   native.hasNativeCapability.mockReturnValue(true);
   native.nativeAppInfo.mockResolvedValue({
     contract: 1,
@@ -115,6 +121,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   events.handlers.clear();
+  forgetDeviceLinkAttempts();
+  delete (window as { avibeNative?: unknown }).avibeNative;
   vi.useRealTimers();
   vi.clearAllMocks();
 });
@@ -998,3 +1006,58 @@ it.each(contractVectors.claimFilters.filter((vector: { kinds: unknown }) => vect
     expect(JSON.parse(callsFor('/api/system-schedule/claim')[0][1].body).kinds).toEqual(vector.kinds);
   },
 );
+
+describe('SystemScheduleForwarder · device channel flip gate', () => {
+  const installFreshBridge = () => {
+    Object.defineProperty(window, 'avibeNative', {
+      value: { contract: 1, platform: 'ios', shellVersion: '3.2.11', capabilities: { systemSchedule: 1 } },
+      configurable: true,
+      writable: true,
+    });
+  };
+
+  it.each([
+    ['v1 (device_channel: 1)', () => Response.json({ current: '3.2.11', device_channel: 1 })],
+    ['switched not ready (device_channel: 0)', () => Response.json({ current: '3.2.11', device_channel: 0 })],
+    ['503 indeterminate', () => Response.json({ ok: false }, { status: 503 })],
+    ['missing current', () => Response.json({ latest: '3.2.10' })],
+  ])('stays completely inert on %s: no claim, no receipt, no native call, no event subscription', async (_label, makeVersion) => {
+    installFreshBridge();
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/version') return makeVersion();
+      throw new Error(`unexpected legacy route: ${path}`);
+    });
+
+    render(<SystemScheduleForwarder />);
+    await waitFor(() => expect(callsFor('/api/version')).toHaveLength(1));
+    await Promise.resolve();
+
+    expect(callsFor('/api/system-schedule/claim')).toHaveLength(0);
+    expect(callsFor('/api/system-schedule/receipt')).toHaveLength(0);
+    expect(native.nativeAppInfo).not.toHaveBeenCalled();
+    expect(native.nativeSystemScheduleKinds).not.toHaveBeenCalled();
+    expect(native.nativeSystemScheduleRequest).not.toHaveBeenCalled();
+    expect(native.nativeSystemScheduleCancel).not.toHaveBeenCalled();
+    expect(events.handlers.size).toBe(0);
+  });
+
+  it('waits while provisional is true and runs only after positive legacy probe', async () => {
+    installFreshBridge();
+    state.provisional = true;
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/version') return Response.json({ current: '3.2.10' });
+      if (path === '/api/system-schedule/claim') return Response.json({ ok: true, claim: null });
+      throw new Error(`unexpected ${path}`);
+    });
+
+    const view = render(<SystemScheduleForwarder />);
+    await Promise.resolve();
+    expect(apiFetch).not.toHaveBeenCalled();
+    expect(native.nativeAppInfo).not.toHaveBeenCalled();
+
+    state.provisional = false;
+    view.rerender(<SystemScheduleForwarder />);
+    await waitFor(() => expect(callsFor('/api/system-schedule/claim')).toHaveLength(1));
+    expect(callsFor('/api/version')).toHaveLength(1);
+  });
+});

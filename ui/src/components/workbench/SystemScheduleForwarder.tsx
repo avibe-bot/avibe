@@ -14,6 +14,7 @@ import {
   type NativeSystemScheduleRequest,
 } from '@/lib/native';
 import { onPageReactivated } from '@/lib/pageActivity';
+import { useDeviceChannelVersion } from '@/lib/useDeviceChannelVersion';
 
 const MAX_CLAIMS_PER_RECONCILE = 16;
 const CLAIM_TIMEOUT_MS = 15_000;
@@ -113,8 +114,10 @@ async function deliverReceipt(pending: PendingReceipt): Promise<'accepted' | 'di
 /** Forwards durable Runtime requests through independent trusted native bridge leases. */
 export const SystemScheduleForwarder: FC = () => {
   const { connectWorkbenchEvents } = useApi();
-  const { capabilities } = useInstanceAuthorization();
-  const active = capabilities.can_chat && hasNativeCapability('systemSchedule');
+  const { capabilities, provisional } = useInstanceAuthorization();
+  const hasScheduleBridge = capabilities.can_chat && hasNativeCapability('systemSchedule');
+  const channelVersion = useDeviceChannelVersion(hasScheduleBridge && !provisional);
+  const active = hasScheduleBridge && !provisional && channelVersion === 'legacy';
   const enabledRef = useRef(false);
   const claimMutexRef = useRef(false);
   // A reconcile asked for while another runs (for example when a Native call
@@ -256,6 +259,7 @@ export const SystemScheduleForwarder: FC = () => {
   useEffect(() => {
     reconcileRef.current = reconcile;
     enabledRef.current = active;
+    if (!active) return undefined;
     // Claims run when the page opens, each time it comes back to the
     // foreground, when an Agent turn ends (the turn that asked for an alarm
     // has queued it by then) and when the event stream (re)connects. Never on
