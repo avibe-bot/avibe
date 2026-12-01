@@ -154,6 +154,26 @@ def test_completed_cut_restarts_without_using_unavailable_private_store(tmp_path
             assert handoff.local_status()['start_result'] == {'reason': 'registry_phase_unknown'}
         finally:
             runtime.release_service_instance_lock()
+        # A damaged baseline is a refusal, but the whole private directory
+        # positively missing is a distinct state. Re-open the actual service
+        # preparation path with cold caches; do not recreate any private file.
+        private.parent.rename(private.parent.with_name('retained-mobile'))
+        dispose_cached_sqlite_engines()
+        reset_ensured_sqlite_state()
+        try:
+            with service._shipping_preparation() as prepare:
+                assert handoff.local_status()['start_result'] == {'reason': 'private_store_unavailable'}
+                prepare(SimpleNamespace(platform='avibe'))
+            assert not os.path.lexists(private.parent)
+            with closing(sqlite3.connect(main)) as db:
+                db.execute('BEGIN')
+                cut.require_completed_main(db)
+                with pytest.raises(cut.CutoverNotReady):
+                    cut.open_paired_source(db)
+                assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(revision,)]
+            assert not os.path.lexists(private.parent)
+        finally:
+            runtime.release_service_instance_lock()
 
 
 @pytest.mark.parametrize('fault', ['before-proof', 'during-bootstrap', 'after-main', 'after-private'])
