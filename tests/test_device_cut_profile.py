@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from storage.device_cut_profile import MARGIN_BYTES, estimate
+from tests.fixtures.device_cut_profile import MARGIN_BYTES, estimate
 from storage.device_cut_space_inputs import Footprint, UnknownPlan
 
 

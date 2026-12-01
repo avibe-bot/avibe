@@ -39,7 +39,6 @@ class Pool:
     roles: tuple[str, ...]
     required: int
     available: int
-    identity: str
 
     @property
     def deficit(self):
@@ -72,21 +71,15 @@ def plan(facts: Footprint, profile: Profile, *, main: Location, mobile: Location
     costs = {'main': (main, main_journals + state * profile.journal_factor),
              'mobile': (mobile, private_journals + store * profile.journal_factor),
              'temp': (temp, indexes * profile.sort_factor)}
-    return _group(costs, profile.margin_bytes)
-
-
-def _group(costs, margin):
     groups = {}
     for role,(loc,cost) in costs.items():
         if cost == 0:
             continue
-        if (not isinstance(loc, Location) or type(loc.pool) is not str or not loc.pool
-                or not isinstance(loc.directory, Path) or not loc.directory.is_absolute()
-                or type(loc.available) is not int or loc.available < 0):
+        if not loc.pool or not loc.directory.is_absolute() or type(loc.available) is not int or loc.available<0:
             raise UnknownPlan('unknown pool or quota')
         groups.setdefault(loc.pool,[]).append((role,loc.available,cost))
-    pools = tuple(Pool(tuple(t[0] for t in group), margin + sum(t[2] for t in group),
-                       min(t[1] for t in group), identity) for identity, group in groups.items())
+    pools = tuple(Pool(tuple(t[0] for t in group), profile.margin_bytes+sum(t[2] for t in group),
+                       min(t[1] for t in group)) for group in groups.values())
     return Plan(pools, tuple((role,loc.directory,cost) for role,(loc,cost) in costs.items() if cost))
 
 

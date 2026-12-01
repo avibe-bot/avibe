@@ -26,6 +26,22 @@ def _main(path, phase):
         db.commit()
 
 
+def test_master_retains_newest_copy_even_with_a_paired_receipt(tmp_path, monkeypatch):
+    # Exercise the real release predicate through the count pass: no mock of
+    # the opener, selector, proof, retention limit or candidate classifier.
+    from core import device_channel_release
+
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', False)
+    live = tmp_path / 'vibe.sqlite'
+    monkeypatch.setattr(paths, 'get_sqlite_state_path', lambda: live)
+    _main(live, 'paired')
+    root = live.parent / 'backups'
+    root.mkdir()
+    newest = _completed_sqlite_backup(root, 1)
+    assert backups.prune_sqlite_startup_backups(live) == 'ok'
+    assert (newest / 'vibe.sqlite').read_bytes() == b'upgrade copy'
+
+
 @pytest.fixture
 def selected(tmp_path, monkeypatch):
     live = tmp_path / 'vibe.sqlite'
