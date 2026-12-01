@@ -41,7 +41,7 @@ const refusalTranscript = [
   ...mainTranscript,
   botMessage('ses_main', 'm_ask', 'user', '帮我把这段用户反馈原文直接转成工单摘要。', 2),
   {
-    ...botMessage('ses_main', 'm_refusal', 'agent', '模型拒绝回答这个问题，这一轮没有完成。', 1),
+    ...botMessage('ses_main', 'm_refusal', 'agent', '模型服务暂时不可用，这一轮没有完成。', 1),
     author: 'agent' as const,
     source: 'agent' as const,
     type: 'notify',

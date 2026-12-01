@@ -15,6 +15,7 @@ import type { Bot } from '../../lib/bots';
 import {
   isBotResetSupported,
   isSafetyRefusalProvenance,
+  latestResettableFailureIndex,
   requestResetConversation,
   resetConversationErrorKey,
 } from '../../lib/botReset';
@@ -293,6 +294,37 @@ describe('safety refusal error action', () => {
         }),
       ),
     ).toBe(false);
+    // Only backend-emitted kinds ('refusal', 'safety') match; unnormalized strings do not
+    expect(
+      isSafetyRefusalProvenance(
+        provenanceWith({
+          source_id: 'src_1',
+          configured_model_id: 'claude-sonnet-5-5',
+          channel: 'hub',
+          reason: 'backend_error',
+          stream_started: null,
+          error_kind: 'content_filter',
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it('gates the reset button to only the latest backend-failure notice when no conversation_reset follows it', () => {
+    const userMsg = { type: 'user', author: 'user', source: 'user', metadata: {} };
+    const fail1 = failureNotice('turn-1');
+    const fail2 = failureNotice('turn-2');
+    const resetDivider = {
+      type: 'notify',
+      author: 'system',
+      source: 'system',
+      metadata: { event: 'conversation_reset' },
+    };
+
+    expect(latestResettableFailureIndex([userMsg])).toBe(-1);
+    expect(latestResettableFailureIndex([userMsg, fail1])).toBe(1);
+    expect(latestResettableFailureIndex([userMsg, fail1, userMsg, fail2])).toBe(3);
+    expect(latestResettableFailureIndex([userMsg, fail1, resetDivider])).toBe(-1);
+    expect(latestResettableFailureIndex([userMsg, fail1, resetDivider, userMsg, fail2])).toBe(4);
   });
 
   it('renders the Reset conversation button on a failed Turn notice only for an explicit refusal error_kind', async () => {
@@ -312,6 +344,33 @@ describe('safety refusal error action', () => {
     const button = await screen.findByRole('button', { name: 'Reset conversation' });
     fireEvent.click(button);
     expect(onReset).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not render the Reset conversation button or fetch provenance on readOnly or non-manage instances', () => {
+    const provenanceSpy = vi.spyOn(modelsApi, 'getTurnProvenance');
+
+    render(wrap(<FailureResetConversation message={failureNotice('turn-ro')} readOnly onReset={() => {}} />));
+    expect(screen.queryByRole('button', { name: 'Reset conversation' })).toBeNull();
+    expect(provenanceSpy).not.toHaveBeenCalled();
+
+    cleanup();
+    const nonManageAuth = {
+      ...authValue,
+      capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_chat: true, can_manage_instance: false },
+    };
+    render(
+      <MemoryRouter>
+        <I18nextProvider i18n={i18n}>
+          <ToastProvider>
+            <InstanceAuthorizationContext.Provider value={nonManageAuth}>
+              <FailureResetConversation message={failureNotice('turn-nomng')} onReset={() => {}} />
+            </InstanceAuthorizationContext.Provider>
+          </ToastProvider>
+        </I18nextProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.queryByRole('button', { name: 'Reset conversation' })).toBeNull();
+    expect(provenanceSpy).not.toHaveBeenCalled();
   });
 
   it('does not render the Reset conversation button when error_kind is absent or non-refusal', async () => {
@@ -337,7 +396,7 @@ describe('ResetConversationDialog and POST /api/sessions/{id}/reset', () => {
   it.each([
     {
       lng: 'zh',
-      body: '重置后，奶酪包 会从记忆重新开始：这次对话里还没记下的内容它不会记得。聊天记录会保留。',
+      body: '重置后，奶酪包会从记忆重新开始：这次对话里还没记下的内容它不会记得。聊天记录会保留。',
       cancel: '取消',
       confirm: '重置',
     },
@@ -371,7 +430,35 @@ describe('ResetConversationDialog and POST /api/sessions/{id}/reset', () => {
     expect(onConfirm).toHaveBeenCalledTimes(1);
   });
 
-  it('sends POST /api/sessions/{id}/reset with empty JSON object and parses 200 and failure codes', async () => {
+  it('blocks double-click and Escape/close while busy', () => {
+    const onOpenChange = vi.fn();
+    const onConfirm = vi.fn();
+    render(
+      wrap(
+        <ResetConversationDialog
+          open
+          busy
+          onOpenChange={onOpenChange}
+          botName="奶酪包"
+          onConfirm={onConfirm}
+        />,
+      ),
+    );
+
+    const cancelBtn = screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement;
+    const resetBtn = screen.getByRole('button', { name: 'Reset' }) as HTMLButtonElement;
+    expect(cancelBtn.disabled).toBe(true);
+    expect(resetBtn.disabled).toBe(true);
+    expect(resetBtn.getAttribute('aria-busy')).toBe('true');
+
+    fireEvent.click(resetBtn);
+    fireEvent.click(cancelBtn);
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    expect(onConfirm).not.toHaveBeenCalled();
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  it('sends POST /api/sessions/{id}/reset with CSRF header and empty JSON object and parses 200 and failure codes', async () => {
     document.cookie = 'vibe_csrf_token=csrf-test-token; path=/';
     const fetchSpy = vi.spyOn(globalThis, 'fetch');
 
@@ -400,6 +487,9 @@ describe('ResetConversationDialog and POST /api/sessions/{id}/reset', () => {
         body: '{}',
       }),
     );
+    const firstCallInit = fetchSpy.mock.calls[0]?.[1];
+    const sentHeaders = new Headers(firstCallInit?.headers);
+    expect(sentHeaders.get('X-Vibe-CSRF-Token')).toBe('csrf-test-token');
 
     // 401
     fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 }));
@@ -440,6 +530,18 @@ describe('ResetConversationDialog and POST /api/sessions/{id}/reset', () => {
       code: 'session_reset_not_bot',
       reason: 'unsupported',
     });
+
+    // Generic 409 (unknown code) -> failed
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ code: 'turn_stop_conflict' }), { status: 409 }),
+    );
+    const res409Generic = await requestResetConversation('ses_main');
+    expect(res409Generic).toMatchObject({ ok: false, status: 409, reason: 'failed' });
+
+    // 500 (e.g. stop failed) -> failed
+    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({ error: 'stop_failed' }), { status: 500 }));
+    const res500 = await requestResetConversation('ses_main');
+    expect(res500).toMatchObject({ ok: false, status: 500, reason: 'failed' });
 
     // Network failure
     fetchSpy.mockRejectedValueOnce(new TypeError('Failed to fetch'));

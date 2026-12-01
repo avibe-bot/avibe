@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { RotateCcw } from 'lucide-react';
+import { MessageSquarePlus } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import type { WorkbenchMessage } from '../../context/ApiContext';
@@ -76,7 +76,7 @@ export function FailureResetConversation({
       variant="secondary"
       onClick={onReset}
     >
-      <RotateCcw />
+      <MessageSquarePlus />
       {t('bots.conversation.reset')}
     </Button>
   );

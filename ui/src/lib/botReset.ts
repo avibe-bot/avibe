@@ -1,5 +1,6 @@
 import { apiFetch } from './apiFetch';
 import { isBotSessionId } from './bots';
+import { isBackendFailureNotice, isConversationResetNotice } from './chatMessageTypes';
 import type { TurnProvenance } from '../components/settings/models/types';
 
 /**
@@ -10,8 +11,6 @@ import type { TurnProvenance } from '../components/settings/models/types';
 export const SAFETY_REFUSAL_ERROR_KINDS: ReadonlySet<string> = new Set([
   'refusal',
   'safety',
-  'content_filter',
-  'safety_refusal',
 ]);
 
 export function isSafetyRefusalErrorKind(kind: unknown): boolean {
@@ -21,6 +20,27 @@ export function isSafetyRefusalErrorKind(kind: unknown): boolean {
 export function isSafetyRefusalProvenance(record: TurnProvenance | null | undefined): boolean {
   const terminal = record?.terminal_error as { error_kind?: unknown } | null | undefined;
   return isSafetyRefusalErrorKind(terminal?.error_kind);
+}
+
+/**
+ * Index of the only backend-failure notice eligible to show a Reset button:
+ * the latest backend-failure notice, and ONLY when no `conversation_reset`
+ * divider follows it. Older failures stay inert and fire no provenance fetch.
+ */
+export function latestResettableFailureIndex(
+  messages: ReadonlyArray<{
+    type: string;
+    author: string;
+    source?: string | null;
+    metadata?: Record<string, unknown> | null;
+  }>,
+): number {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
+    if (isConversationResetNotice(message)) return -1;
+    if (isBackendFailureNotice(message)) return i;
+  }
+  return -1;
 }
 
 /**

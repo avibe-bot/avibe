@@ -10,7 +10,7 @@ import { useDesktopWindowChrome } from '../../context/DesktopWindowChromeContext
 import { Fragment, forwardRef, memo, useCallback, useContext, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { Activity, ArrowLeft, ArrowRight, ArrowUpRight, Bell, Bot, ChevronDown, ChevronRight, Clock, Eye, EyeOff, GitFork, Image as ImageIcon, Info, Loader2, MapPin, MessageSquare, MessageSquareQuote, Pencil, RotateCcw, Search, Terminal, Undo2, UploadCloud, X } from 'lucide-react';
+import { Activity, ArrowLeft, ArrowRight, ArrowUpRight, Bell, Bot, ChevronDown, ChevronRight, Clock, Eye, EyeOff, GitFork, Image as ImageIcon, Info, Loader2, MapPin, MessageSquare, MessageSquarePlus, MessageSquareQuote, Pencil, Search, Terminal, Undo2, UploadCloud, X } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type { TFunction } from 'i18next';
 import clsx from 'clsx';
@@ -61,7 +61,7 @@ import { downloadFile, fileMeta } from '../../lib/filesApi';
 import { isEditableFile, isEditableMeta, previewOverlayKind } from '../../lib/filePreview';
 import { recentPathLabel } from '../../lib/editorRecents';
 import type { LocalFileLinkTarget } from '../../lib/localFileLinks';
-import { formatLocalDateTime, formatRelativeTime } from '../../lib/relativeTime';
+import { formatLocalClockTime, formatLocalDateTime, formatRelativeTime } from '../../lib/relativeTime';
 import { canMarkConversationRead, usePageActive, usePagePresented } from '../../lib/pageActivity';
 import { useRouteSurfaceActive, useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
 import { isDesktopViewport, useIsDesktop } from '../../lib/useIsDesktop';
@@ -89,7 +89,7 @@ import { FailureDetails } from './FailureDetails';
 import { FailureRetry, type FailureRetryOptions } from './FailureRetry';
 import { FailureResetConversation } from './FailureResetConversation';
 import { ResetConversationDialog } from './ResetConversationDialog';
-import { isBotResetSupported, requestResetConversation, resetConversationErrorKey } from '../../lib/botReset';
+import { isBotResetSupported, latestResettableFailureIndex, requestResetConversation, resetConversationErrorKey } from '../../lib/botReset';
 import { WorkspaceNoticeActions } from './WorkspaceNoticeActions';
 import { workspaceNoticeSource } from '../../lib/workspaceNoticeSource';
 import { requestFailureRetry, retryAdmitted } from '../../lib/failureRetryRequest';
@@ -5108,7 +5108,7 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
               {
                 id: 'reset' as const,
                 group: 'lifecycle' as const,
-                icon: RotateCcw,
+                icon: MessageSquarePlus,
                 label: t('bots.conversation.reset'),
                 onSelect: onResetConversation,
               },
@@ -5586,6 +5586,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
   const latestRetryBoundary = messages.reduce((last, message, index) =>
     message.type === 'user' || message.type === 'harness' || isRetryableFailureNotice(message)
       ? index : last, -1);
+  const latestResetFailureIndex = useMemo(() => latestResettableFailureIndex(messages), [messages]);
   const forkSourceSessionId =
     typeof session.metadata?.fork_source_session_id === 'string'
       ? session.metadata.fork_source_session_id
@@ -5845,7 +5846,9 @@ export const Transcript: React.FC<TranscriptProps> = ({
           messageFontSize={messageFontSize}
           onQuickReply={onQuickReply}
           onFailureRetry={onFailureRetry}
-          onResetConversation={onResetConversation}
+          onResetConversation={
+            onResetConversation && index === latestResetFailureIndex ? onResetConversation : undefined
+          }
           retryDisabled={working || index < latestRetryBoundary}
           vaultRequests={provisionRequestsByMessage.get(message.id)}
           onVaultRequestResolved={onVaultRequestResolved}
@@ -7243,7 +7246,7 @@ export const MessageRow = memo(function MessageRow({
 
   // ----- Conversation reset: quiet centered divider line in place -----
   if (isConversationResetNotice(message)) {
-    const resetTime = formatLocalDateTime(message.created_at);
+    const resetTime = formatLocalClockTime(message.created_at);
     return (
       <div
         data-message-id={message.id}
@@ -7255,7 +7258,7 @@ export const MessageRow = memo(function MessageRow({
         <span className="inline-flex shrink-0 items-center gap-2 text-[11px] text-muted">
           <span>{t('bots.conversation.resetDivider')}</span>
           {resetTime && (
-            <time dateTime={message.created_at} className="font-mono text-[10px]">
+            <time dateTime={message.created_at} className="tabular-nums">
               {resetTime}
             </time>
           )}
