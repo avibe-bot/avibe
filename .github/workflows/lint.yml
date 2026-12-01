@@ -168,7 +168,7 @@ jobs:
 
   sensitive-proof:
     permissions: {contents: read, actions: read}
-    needs: [changes, model-hub-hosted-wire, ui-browser-checks, windows-control-ipc, windows-model-hub, install-upgrade-shards, windows-install-smoke-runners, desktop-shell, ios-shell, manifest-consistency, unit-tests, install-upgrade-regression, windows-install-smoke]
+    needs: [changes, model-hub-hosted-wire, ui-browser-checks, windows-control-ipc, windows-model-hub, windows-agent, install-upgrade-shards, windows-install-smoke-runners, desktop-shell, ios-shell, manifest-consistency, unit-tests, install-upgrade-regression, windows-install-smoke]
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && (needs.changes.outputs.portfolio != 'true' || needs.changes.outputs.sensitive == 'true')
     runs-on: ubuntu-latest
     steps:
@@ -1666,7 +1666,8 @@ jobs:
           -k "not without_walking_it and not bounded_by_lines and not stays_linear and not nfkc_expansion"
           tests/agent_core/tools/test_read.py tests/agent_core/tools/test_write_edit.py
           tests/agent_core/tools/test_file_kinds.py tests/agent_core/tools/test_normalize.py
-          tests/agent_core/tools/test_args.py
+          tests/agent_core/tools/test_args.py tests/agent_core/tools/test_database_file_reads.py
+          tests/test_file_browser_backend.py::test_entry_ops_handle_cyclic_symlink
 
       - name: Verify Vibey's tool lines
         run: python -m pytest -q -ra tests/test_vibey_agent.py -k relative_tool_path

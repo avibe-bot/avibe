@@ -77,6 +77,9 @@ def selected(scope: Scope) -> tuple[set[str], set[str]]:
     if 'config/v2_config.py' in paths or 'tests/test_config_snapshots.py' in paths:
         groups = groups | {'windows-config'}
         jobs = jobs | {'windows-model-hub'}
+    if 'core/live_database_files.py' in paths or 'tests/agent_core/tools/test_file_kinds.py' in paths:
+        groups = groups | {'windows-file-kinds'}
+        jobs = jobs | {'windows-agent'}
     return groups, jobs
 
 
@@ -123,7 +126,7 @@ def verify(gate: str, needs: dict) -> None:
     if outputs['portfolio'] not in ('true', 'false'):
         raise ValueError('Missing portfolio disposition')
     routed = json.loads(outputs['dispatch_jobs'])
-    jobs = LINUX if gate == 'fast-gate' else EXTRA | {'windows-model-hub'}
+    jobs = LINUX if gate == 'fast-gate' else EXTRA | {'windows-model-hub', 'windows-agent'}
     legacy = {'unit-tests', 'install-upgrade-regression', 'windows-install-smoke'} if gate == 'sensitive-proof' else set()
     if set(needs) != {'changes', *jobs, *legacy}:
         raise ValueError('Missing or unexpected gate dependencies')
