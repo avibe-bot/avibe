@@ -235,7 +235,9 @@ jobs:
             app="$PRODUCTS/$name.app"
             bin="$app/$name"
             codesign -dv "$app" 2>&1
-            if ! strings "$bin" | grep -q "com.apple.developer.healthkit"; then
+            # Do not use `grep -q` under `pipefail`: closing the pipe early sends
+            # SIGPIPE (141) to `strings` on large binaries.
+            if ! strings "$bin" | grep -F "com.apple.developer.healthkit" >/dev/null; then
               echo "::error::$name binary does not embed com.apple.developer.healthkit in __TEXT,__entitlements"
               exit 1
             fi

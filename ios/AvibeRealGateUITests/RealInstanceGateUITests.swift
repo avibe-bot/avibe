@@ -159,7 +159,6 @@ final class RealInstanceGateUITests: XCTestCase {
         let statusNode = helper.otherElements["seed-status"]
         let sheetTimeout = min(90, max(10, deadline.timeIntervalSinceNow))
         let driveReport = driveHealthPermissionSheet(
-            hostApp: helper,
             labelPrefix: "01-health-seed-sheet",
             captureTreeText: false,
             isDone: {
@@ -747,7 +746,6 @@ final class RealInstanceGateUITests: XCTestCase {
         var consecutiveDismissedChecks = 0
         let driveTimeout = min(90, max(15, deadline.timeIntervalSinceNow))
         let driveReport = driveHealthPermissionSheet(
-            hostApp: app,
             labelPrefix: "06-health-sheet-\(index)",
             captureTreeText: false,
             isDone: {
@@ -836,7 +834,6 @@ final class RealInstanceGateUITests: XCTestCase {
     // MARK: - iOS 27 Health Permission Sheet Driver (Proven in Phase 1 Probe)
 
     private func driveHealthPermissionSheet(
-        hostApp: XCUIApplication,
         labelPrefix: String,
         captureTreeText: Bool,
         isDone: () -> Bool,
@@ -863,7 +860,13 @@ final class RealInstanceGateUITests: XCTestCase {
                 continue
             }
 
-            let (surface, surfaceName) = activeHealthSheetContainer(hostApp: hostApp)
+            guard let (surface, surfaceName) = activeHealthSheetContainer() else {
+                // No active HealthPrivacyService surface (e.g. animating in or
+                // already dismissed while waiting for the confirmation poll):
+                // never capture or inspect the underlying host app page.
+                Thread.sleep(forTimeInterval: 0.5)
+                continue
+            }
             let snapshotSummary = snapshotControls(in: surface)
             let signature = "\(surfaceName)|\(snapshotSummary.signature)"
 
@@ -969,17 +972,11 @@ final class RealInstanceGateUITests: XCTestCase {
         ]
     }
 
-    private func activeHealthSheetContainer(hostApp: XCUIApplication) -> (XCUIApplication, String) {
+    private func activeHealthSheetContainer() -> (XCUIApplication, String)? {
         if hasHealthSheetIndicators(in: healthPrivacy) {
             return (healthPrivacy, "HealthPrivacyService")
         }
-        if hasHealthSheetIndicators(in: hostApp) {
-            return (hostApp, "host-app")
-        }
-        if hasHealthSheetIndicators(in: springboard) {
-            return (springboard, "springboard")
-        }
-        return (hostApp, "host-app-fallback")
+        return nil
     }
 
     private func hasHealthSheetIndicators(in app: XCUIApplication) -> Bool {

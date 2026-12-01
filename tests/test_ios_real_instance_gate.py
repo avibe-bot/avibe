@@ -140,6 +140,7 @@ def test_checkout_verifies_master_ancestor_and_no_shell_input_interpolation():
         run_body = step.get("run", "")
         assert "inputs." not in run_body, f"Direct inputs.* interpolation in step {step.get('name')!r}"
         assert "set -x" not in run_body, f"set -x forbidden in step {step.get('name')!r}"
+        assert "strings \"$bin\" | grep -q" not in run_body, "grep -q under pipefail triggers SIGPIPE on large binaries"
 
     upload_paths = steps[upload_idx]["with"]["path"]
     assert ".xcresult" not in upload_paths
@@ -177,6 +178,8 @@ def test_gate_swift_test_enforces_secure_password_entry_and_clipboard_isolation(
     allowed_shot_prefixes = ("01-health-seed", "05-health-consent", "06-health-sheet", r"\(labelPrefix)")
     for name in shot_names:
         assert name.startswith(allowed_shot_prefixes), f"Disallowed screenshot name: {name!r}"
+    assert "host-app-fallback" not in text
+    assert "guard let (surface, surfaceName) = activeHealthSheetContainer" in text
 
 
 def test_pbxproj_and_scheme_isolate_seed_helper_and_gate_uitests():
