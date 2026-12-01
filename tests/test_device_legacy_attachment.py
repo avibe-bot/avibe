@@ -41,7 +41,7 @@ def link(engine, sid, now, *, owner=OWNER):
         return links.redeem(reg,owner,code,raw,None,now)
 
 
-@pytest.mark.parametrize('path', ['renew','sign_out','reinstall','promotion_after_seal','keep_installation','claim-after-return','pruned-return'])
+@pytest.mark.parametrize('path', ['renew','sign_out','push_only_sign_out','reinstall','promotion_after_seal','keep_installation','claim-after-return','pruned-return'])
 def test_first_epoch_only_after_proved_continuity(tmp_path, monkeypatch, seal_home, path):
     opts = ['--session-only'] if path=='promotion_after_seal' else []
     if path in ('claim-after-return','pruned-return'):
@@ -61,6 +61,35 @@ def test_first_epoch_only_after_proved_continuity(tmp_path, monkeypatch, seal_ho
         with write(engine) as reg:
             device_registry.revoke_sid(reg,'signed',now+4000,now)
         signin('returning',now,installation='first')
+    elif path == 'push_only_sign_out':
+        from storage import web_push_service
+        identity = dict(browser_session_id='signed', sub=OWNER.subject, _device_binding=OWNER.binding)
+        with engine.begin() as reg:
+            assert device_registry.begin_push_change(reg, identity, now=now)
+            sub = web_push_service.upsert_subscription(reg, user_key='remote:'+OWNER.subject, device_id='phone-push',
+                    payload={'endpoint':'https://example.invalid/first', 'keys':{'auth':'fixture','p256dh':'fixture'}})
+            device_registry.attach_push(reg, identity, sub)
+            web_push_service.upsert_subscription(reg, user_key='remote:'+OWNER.subject, device_id='unattributed',
+                    payload={'endpoint':'https://example.invalid/unattributed', 'keys':{'auth':'fixture','p256dh':'fixture'}})
+        now += 5000  # both the released browser cookie and registry session have expired
+        signin('settings',now,installation='settings-device')
+        def devices_in_settings():
+            return device_registry.list_devices(OWNER.binding,OWNER.subject,owner=True,caller='settings',now=now)
+        visible = [d for d in devices_in_settings() if d['push_only']]
+        phone, = [d['id'] for d in visible if d['account'] and d['account']['subject'] == OWNER.subject]
+        unattributed, = [d['id'] for d in visible if not d['account']]
+        for selected in (unattributed, phone):
+            ids, live_count, _, _ = device_registry.sign_out(OWNER.binding,OWNER.subject,owner=True,
+                    caller='settings',device_id=selected,now=now,lifetime=4000)
+            assert not ids and live_count == 0
+            assert selected not in {d['id'] for d in devices_in_settings()}
+            with engine.connect() as reg:
+                # Only the actual installation/account gets a fence; no identity is guessed for the bucket.
+                assert attach._get(reg,attach._key('detached',OWNER.binding,None,unattributed)) is None
+                assert attach._get(reg,attach._key('detached',OWNER.binding,OWNER.subject,unattributed)) is None
+                assert bool(attach._get(reg,attach._key('detached',OWNER.binding,OWNER.subject,phone))) == (selected == phone)
+        signin('returning',now+1,installation='first')
+        now += 1
     elif path == 'keep_installation':
         signin('sibling',now,installation='first')
         device_registry.sign_out(OWNER.binding,OWNER.subject,owner=True,caller='signed',device_id=None,now=now,lifetime=4000)
@@ -80,6 +109,13 @@ def test_first_epoch_only_after_proved_continuity(tmp_path, monkeypatch, seal_ho
     inherited = path in ('renew','keep_installation','claim-after-return','pruned-return')
     with write(engine) as reg:
         assert bool(attach._get(reg,attach._key('epoch',actual['link_epoch']))) is inherited
+        if path == 'push_only_sign_out':
+            from storage import device_request_store as queue
+            assert actual['device_id'] == phone
+            row, = links.read_links(reg, links.links.c.epoch == actual['link_epoch'], now)
+            with source.mobile_store().transaction() as private:
+                attach.publish(reg, private, OWNER, row, now)
+                assert queue.items(private, schedule._target(row), 'alarm', now) == []
         if inherited:
             from storage import device_request_store as queue
             row, = links.read_links(reg, links.links.c.epoch == actual['link_epoch'], now)

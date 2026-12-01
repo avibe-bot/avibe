@@ -660,6 +660,13 @@ def sign_out(binding, subject, *, owner, caller, device_id, now, lifetime, host_
                         keeper_device=keeper.device_id if keeper else None, target=device_id,
                         selection=stmt.whereclause, push_devices=stopped, now=now, receipt_scope=receipt_scope)
         keys = {(r.device_id, r.subject) for r in rows}
+        if channel_writer:
+            from storage.device_legacy_attach import detach
+            # The push attestation outlives the cookie. Reuse the sign-out's
+            # actual selection; an unattributed subscription has no account.
+            for target, account in stopped.keys() - keys:
+                if account is not None and not (device_id is None and keeper and target == keeper.device_id):
+                    detach(conn, binding, account, target, now)
         from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
         # Match list_devices' live-session predicate, excluding push-only and revoked rows.
         visible_rows = stmt.with_only_columns(sessions.c.device_id, sessions.c.subject, sessions.c.email).where(
