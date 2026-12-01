@@ -1,7 +1,7 @@
 """Admit the Health database without disturbing SQLite's locks."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import errno
 import os
 from pathlib import Path
@@ -144,24 +144,31 @@ if sys.platform == 'win32':
     rename_exclusive = os.rename
 
 
+def _clean_stale_publication_probe(old: Path) -> None:
+    # Called under the constructor lock. Never follow links (including Windows
+    # junctions), unlink files, or recurse into an unknown directory shape.
+    def plain_dir(p):
+        st = p.lstat()
+        return (stat.S_ISDIR(st.st_mode) and not getattr(st,'st_file_attributes',0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                and (not hasattr(os,'geteuid') or st.st_uid==os.geteuid()))
+    suffix = old.name.removeprefix('.publication-check-')
+    if len(suffix)!=8 or any(c not in 'abcdefghijklmnopqrstuvwxyz0123456789_' for c in suffix) or not plain_dir(old):
+        return
+    entries=list(old.iterdir())
+    if all(p.name in ('src','dst') and plain_dir(p) and not any(p.iterdir()) for p in entries):
+        for p in entries:
+            p.rmdir()
+        old.rmdir()
+
+
 def require_directory_publication(parent: Path) -> None:
     """Exercise the actual filesystem before the issuer commits either seal."""
-    # The constructor lock excludes another issuer. Clean only the private,
-    # empty directory shapes left by TemporaryDirectory/mkdir/rename below.
-    # Never follow links (including Windows junctions) or remove files.
-    for old in parent.glob('.publication-check-*'):
-        suffix = old.name.removeprefix('.publication-check-')
-        def plain_dir(p):
-            st = p.lstat()
-            return (stat.S_ISDIR(st.st_mode) and not getattr(st,'st_file_attributes',0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-                    and (not hasattr(os,'geteuid') or st.st_uid==os.geteuid()))
-        if len(suffix)!=8 or any(c not in 'abcdefghijklmnopqrstuvwxyz0123456789_' for c in suffix) or not plain_dir(old):
-            continue
-        entries=list(old.iterdir())
-        if all(p.name in ('src','dst') and plain_dir(p) and not any(p.iterdir()) for p in entries):
-            for p in entries:
-                p.rmdir()
-            old.rmdir()
+    # Leftovers are housekeeping, not evidence of present publication support.
+    # Keep even enumeration failures separate from the mandatory fresh probe.
+    with suppress(OSError):
+        for old in parent.glob('.publication-check-*'):
+            with suppress(OSError):
+                _clean_stale_publication_probe(old)
     with tempfile.TemporaryDirectory(dir=parent, prefix='.publication-check-') as tmp:
         src, dst = Path(tmp) / 'src', Path(tmp) / 'dst'
         src.mkdir()

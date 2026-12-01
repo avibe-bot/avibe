@@ -277,6 +277,41 @@ def test_interrupted_publication_probe_cleans_only_its_empty_shape(service):
     assert not stale.exists() and (keep/'src'/'neighbor').read_text()=='untouched' and (keep/'dst').is_dir()
 
 
+@pytest.mark.parametrize('fresh_probe_fails', [False, True])
+def test_unremovable_stale_probe_does_not_decide_publication(tmp_path, monkeypatch, fresh_probe_fails):
+    import errno
+    from pathlib import Path
+    from storage import mobile_store_file as store
+
+    probe_parent = tmp_path / 'probe-parent'
+    probe_parent.mkdir()
+    stale = probe_parent / '.publication-check-abcdefgh'
+    stale.mkdir()
+    (stale / 'src').mkdir()
+    rmdir = Path.rmdir
+    def deny_stale(path):
+        if path == stale / 'src':
+            raise PermissionError(errno.EACCES, 'stale directory is busy')
+        return rmdir(path)
+    monkeypatch.setattr(Path, 'rmdir', deny_stale)
+
+    rename = store.rename_exclusive
+    calls = []
+    def fresh(src, dst):
+        calls.append((src, dst))
+        if fresh_probe_fails:
+            raise OSError(errno.ENOTSUP, 'fresh probe refused')
+        return rename(src, dst)
+    monkeypatch.setattr(store, 'rename_exclusive', fresh)
+    if fresh_probe_fails:
+        with pytest.raises(OSError, match='fresh probe refused'):
+            store.require_directory_publication(probe_parent)
+    else:
+        store.require_directory_publication(probe_parent)
+    assert len(calls) == (1 if fresh_probe_fails else 2)
+    assert list(probe_parent.iterdir()) == [stale] and (stale / 'src').is_dir()
+
+
 def test_publication_primitive_refuses_before_main_seal(service,monkeypatch):
     from storage import mobile_store_file
     import errno
