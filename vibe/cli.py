@@ -15923,6 +15923,16 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
     return 0
 
 
+_CLI_UPGRADE_RESTART_BLOCKED_MESSAGE = (
+    "The new version is installed, but Avibe couldn't restart by itself. "
+    "Restart Avibe to finish the update."
+)
+_CLI_MAINTENANCE_LOCK_HELD_MESSAGE = (
+    "Avibe can't start yet: a maintenance operation (restore or compaction) "
+    "is using its data. It starts normally once that has finished."
+)
+
+
 def cmd_start(
     *,
     open_browser: bool | None = None,
@@ -15936,7 +15946,7 @@ def cmd_start(
     invoked_at = time.time()
     _guard_cli_default_state_migration()
     if runtime.offline_maintenance_holds_service_lock():
-        print(runtime.MAINTENANCE_LOCK_HELD, file=sys.stderr)
+        print(_CLI_MAINTENANCE_LOCK_HELD_MESSAGE, file=sys.stderr)
         return 1
     paths.ensure_data_dirs()
     config = _ensure_config()
@@ -16193,8 +16203,12 @@ def cmd_start(
             _print_provenance_refusal("claim", exc)
             return 3
         if isinstance(exc, runtime.ServiceAlreadyRunningError):
-            print(runtime.MAINTENANCE_LOCK_HELD if runtime.offline_maintenance_holds_service_lock() else str(exc),
-                  file=sys.stderr)
+            print(
+                _CLI_MAINTENANCE_LOCK_HELD_MESSAGE
+                if runtime.offline_maintenance_holds_service_lock()
+                else str(exc),
+                file=sys.stderr,
+            )
             return 1
         raise
     if service_ready and not desktop_receipt:
@@ -18457,7 +18471,6 @@ def cmd_upgrade():
         restart_is_pending,
         should_skip_show_runtime_prepare,
         upgrade_download_help,
-        upgrade_result,
         verify_upgrade_candidate,
     )
 
@@ -18465,8 +18478,8 @@ def cmd_upgrade():
     if is_desktop_managed_runtime():
         print("This Runtime is managed by the Avibe desktop app. Update the app to update Avibe.")
         return 0
-    if blocked := blocked_upgrade_for_cli(__version__):
-        _emit_upgrade_advisory(json.dumps(blocked))
+    if blocked_upgrade_for_cli(__version__):
+        _emit_upgrade_advisory(_CLI_UPGRADE_RESTART_BLOCKED_MESSAGE)
         return 2
     print("Checking for updates...")
 
@@ -18581,6 +18594,7 @@ def cmd_upgrade():
                 except Exception as exc:
                     restart_error = exc
                     record_install_blocked_locked()
+                    logger.debug("Upgrade installed, but restart scheduling failed: %s", exc)
         if result.returncode == 0:
             if not deferred_activation and restart is None and restart_error is None:
                 _prepare_show_runtime_after_install(current_vibe_path)
@@ -18605,7 +18619,7 @@ def cmd_upgrade():
                     print("Restart will be scheduled by the activation helper.")
                 return 0
             if restart_error is not None:
-                _emit_upgrade_advisory(json.dumps(upgrade_result("installed_restart_blocked", info.get("latest"), __version__)))
+                _emit_upgrade_advisory(_CLI_UPGRADE_RESTART_BLOCKED_MESSAGE)
                 return 2
             if restart is not None:
                 print("Restart scheduled to use the new version.")
@@ -18624,7 +18638,7 @@ def cmd_upgrade():
         if plan.activation is not None and not activation_committed:
             discard_atomic_uv_install_generation(plan.activation.candidate_launcher)
         if restart_error is not None:
-            _emit_upgrade_advisory(json.dumps(upgrade_result("installed_restart_blocked", info.get("latest"), __version__)))
+            _emit_upgrade_advisory(_CLI_UPGRADE_RESTART_BLOCKED_MESSAGE)
             return 2
         if activation_committed:
             _emit_upgrade_advisory(
@@ -19370,7 +19384,7 @@ def _cmd_restart_with_delay(delay_seconds: float) -> int:
     from vibe.restart_supervisor import schedule_restart
 
     if runtime.offline_maintenance_holds_service_lock():
-        print(runtime.MAINTENANCE_LOCK_HELD, file=sys.stderr)
+        print(_CLI_MAINTENANCE_LOCK_HELD_MESSAGE, file=sys.stderr)
         return 1
     if _desktop_provenance_refused("restart"):
         return 3

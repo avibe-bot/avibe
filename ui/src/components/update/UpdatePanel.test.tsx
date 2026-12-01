@@ -7,11 +7,12 @@ import { createInstance } from 'i18next';
 import { I18nextProvider } from 'react-i18next';
 import { afterEach, expect, it, vi } from 'vitest';
 import en from '../../i18n/en.json';
+import zh from '../../i18n/zh.json';
 import { UpdatePanel, UpdateSubjectsPanel, type UpdateSubjectSection } from './UpdatePanel';
 import { modelFromDesktopState, modelFromRuntime } from './updatePanelModel';
 
 const i18n = createInstance();
-await i18n.init({ lng: 'en', resources: { en: { translation: en } } });
+await i18n.init({ lng: 'en', resources: { en: { translation: en }, zh: { translation: zh } } });
 afterEach(cleanup);
 
 const CHECKED = '2026-11-20T07:00:00Z';
@@ -130,4 +131,65 @@ it('keeps the single panel as it ships: "Current version", one "Update", the off
   expect(screen.getByText(en.update.row.current)).toBeTruthy();
   expect(screen.getByRole('button', { name: en.update.action.update })).toBeTruthy();
   expect(screen.getByText(en.update.status.availableDetail)).toBeTruthy();
+});
+
+it('shows approved restart-blocked copy with a single Restart button in en and zh, and keeps old copy for install_failed and missing result', async () => {
+  const blocked = { state: 'installed_restart_blocked' as const, installed_version: '3.2.11', running_version: '3.2.10' };
+  const restart = vi.fn();
+  const update = vi.fn();
+  const check = vi.fn();
+
+  // Blocked with restart action available (en).
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel model={instance({ upgrade_result: blocked })} actions={{ update: { run: update }, restart: { run: restart }, check: { run: check } }} />
+  </I18nextProvider>);
+  expect(screen.getByText("The new version is installed, but Avibe couldn't restart by itself. Restart Avibe to finish the update.")).toBeTruthy();
+  expect(screen.queryByText(en.update.failure.install.title)).toBeNull();
+  expect(screen.queryByRole('button', { name: en.update.action.update })).toBeNull();
+  expect(screen.queryByRole('button', { name: en.update.action.retry })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: en.common.restart }));
+  expect(restart).toHaveBeenCalledOnce();
+  expect(update).not.toHaveBeenCalled();
+  cleanup();
+
+  // Blocked without restart action (e.g. non-manager or remote desktop panel): message only, no action button.
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel model={instance({ upgrade_result: blocked })} actions={{ update: { run: update }, check: { run: check } }} />
+  </I18nextProvider>);
+  expect(screen.getByText("The new version is installed, but Avibe couldn't restart by itself. Restart Avibe to finish the update.")).toBeTruthy();
+  expect(screen.queryByRole('button', { name: en.common.restart })).toBeNull();
+  expect(screen.queryByRole('button', { name: en.update.action.retry })).toBeNull();
+  expect(screen.queryByRole('button', { name: en.update.action.update })).toBeNull();
+  cleanup();
+
+  // Blocked in zh.
+  await i18n.changeLanguage('zh');
+  try {
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel model={instance({ upgrade_result: blocked })} actions={{ restart: { run: restart } }} />
+    </I18nextProvider>);
+    expect(screen.getByText('新版本已安装，但没能自动重启。请重启 Avibe 完成更新。')).toBeTruthy();
+    expect(screen.queryByText(zh.update.failure.install.title)).toBeNull();
+    expect(screen.getByRole('button', { name: zh.common.restart })).toBeTruthy();
+  } finally {
+    await i18n.changeLanguage('en');
+    cleanup();
+  }
+
+  // install_failed keeps old failure copy.
+  const failed = { state: 'install_failed' as const, installed_version: null, running_version: '3.2.10' };
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel model={instance({}, { result: { ok: false, target: '3.2.11', outcome: failed } })} actions={{ update: { run: update }, restart: { run: restart } }} />
+  </I18nextProvider>);
+  expect(screen.getByText(en.update.failure.install.title)).toBeTruthy();
+  expect(screen.getByRole('button', { name: en.update.action.retry })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: en.common.restart })).toBeNull();
+  cleanup();
+
+  // Missing upgrade_result (old server) keeps old behavior.
+  render(<I18nextProvider i18n={i18n}>
+    <UpdatePanel model={instance({}, { result: { ok: false, target: '3.2.11' } })} actions={{ update: { run: update }, restart: { run: restart } }} />
+  </I18nextProvider>);
+  expect(screen.getByText(en.update.failure.install.title)).toBeTruthy();
+  expect(screen.getByRole('button', { name: en.update.action.retry })).toBeTruthy();
 });

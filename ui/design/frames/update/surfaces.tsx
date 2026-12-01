@@ -8,6 +8,7 @@ import { UpdatePanel, type UpdatePanelActions } from '@/components/update/Update
 import {
   modelFromDesktopRelay,
   modelFromDesktopState,
+  modelFromRuntime,
   type UpdatePanelModel,
 } from '@/components/update/updatePanelModel';
 
@@ -111,6 +112,51 @@ export function TrustedView({ desktop }: { desktop: DesktopUpdateState }) {
           <UpdatePanel model={model} actions={actionsFor(model)} />
         </div>
       </div>
+    </div>
+  );
+}
+
+/** Standalone Runtime whose update installed, but automatic restart was blocked: desktop popover or phone width, with or without Restart. */
+export function RestartBlockedFrame({
+  info,
+  checkedAt,
+  manager,
+  phone = false,
+}: {
+  info: VersionInfo;
+  checkedAt: string;
+  manager: boolean;
+  phone?: boolean;
+}) {
+  const model = modelFromRuntime(info, {
+    checking: false,
+    installing: false,
+    restarting: false,
+    result: null,
+    prereleases: manager ? true : null,
+    autoUpdate: manager ? false : null,
+    checkedAt,
+  });
+  const actions: UpdatePanelActions = {
+    check: { run: () => {} },
+    ...(manager ? { restart: { run: () => {} }, setPrereleases: () => {}, setAutoUpdate: () => {} } : {}),
+    close: () => {},
+  };
+  if (phone) {
+    return (
+      <div className="relative h-full bg-background">
+        <div className="absolute inset-0 bg-foreground/10" aria-hidden="true" />
+        <div className="absolute inset-x-3 top-[calc(4.5rem+env(safe-area-inset-top))] overflow-hidden rounded-xl border border-edge bg-popover shadow-elevation-2">
+          <UpdatePanel model={model} actions={actions} />
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="flex h-full items-start justify-center bg-background p-6 text-foreground">
+      <Popover>
+        <UpdatePanel model={model} actions={actions} />
+      </Popover>
     </div>
   );
 }

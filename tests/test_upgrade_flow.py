@@ -1996,13 +1996,80 @@ def test_cmd_upgrade_reports_restart_scheduling_failure_as_partial_success(monke
     )
 
     assert cli.cmd_upgrade() == 2
-    output = capsys.readouterr().out
-    assert json.loads(output.splitlines()[-1]) == {
-        "state": "installed_restart_blocked", "installed_version": "2.2.0", "running_version": cli.__version__,
-    }
+    captured = capsys.readouterr()
+    output = captured.out
+    assert (
+        "The new version is installed, but Avibe couldn't restart by itself. "
+        "Restart Avibe to finish the update."
+    ) in output
     assert "Upgrade successful!" not in output
     assert "Upgrade failed" not in output
+    assert "Traceback" not in output
+    assert "Traceback" not in captured.err
+    assert captured.err == ""
     assert prepared == []
+
+
+def test_cmd_upgrade_reports_prior_blocked_restart_with_approved_sentence(monkeypatch, capsys):
+    monkeypatch.setattr(vibe.upgrade, "is_desktop_managed_runtime", lambda: False)
+    monkeypatch.setattr(
+        vibe.upgrade,
+        "blocked_upgrade_for_cli",
+        lambda version: {
+            "state": "installed_restart_blocked",
+            "installed_version": version,
+            "running_version": "3.2.10",
+        },
+    )
+
+    assert cli.cmd_upgrade() == 2
+    captured = capsys.readouterr()
+    assert (
+        "The new version is installed, but Avibe couldn't restart by itself. "
+        "Restart Avibe to finish the update."
+    ) in captured.out
+    assert "Traceback" not in captured.out
+    assert "Traceback" not in captured.err
+
+
+def test_cmd_start_and_restart_report_maintenance_lock_refusal_without_traceback(monkeypatch, capsys):
+    from vibe import runtime
+
+    expected = (
+        "Avibe can't start yet: a maintenance operation (restore or compaction) "
+        "is using its data. It starts normally once that has finished."
+    )
+    monkeypatch.setattr(cli, "_guard_cli_default_state_migration", lambda: None)
+    monkeypatch.setattr(runtime, "offline_maintenance_holds_service_lock", lambda: True)
+
+    assert cli.cmd_start() == 1
+    captured = capsys.readouterr()
+    assert captured.err.strip() == expected
+    assert "Traceback" not in captured.err
+
+    assert cli._cmd_restart_with_delay(0.0) == 1
+    captured = capsys.readouterr()
+    assert captured.err.strip() == expected
+    assert "Traceback" not in captured.err
+
+    # Also cover the ServiceAlreadyRunningError race during start.
+    calls = iter([False, True])
+    monkeypatch.setattr(runtime, "offline_maintenance_holds_service_lock", lambda: next(calls))
+    monkeypatch.setattr(cli.paths, "ensure_data_dirs", lambda: None)
+    monkeypatch.setattr(cli, "_ensure_config", lambda: SimpleNamespace(has_configured_platform_credentials=lambda: True))
+    monkeypatch.setattr(cli, "_handover_superseded_desktop_runtime", lambda **kwargs: 0)
+    monkeypatch.setattr(runtime, "claim_desktop_runtime_start", lambda: None)
+    monkeypatch.setattr(cli, "_write_status", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        runtime,
+        "start_service",
+        lambda **kwargs: (_ for _ in ()).throw(runtime.ServiceAlreadyRunningError(lock_path=Path("/tmp/service.lock"))),
+    )
+
+    assert cli.cmd_start() == 1
+    captured = capsys.readouterr()
+    assert captured.err.strip() == expected
+    assert "Traceback" not in captured.err
 
 
 @pytest.mark.parametrize("sink", ["cp1252", "closed-pipe"])
@@ -2051,7 +2118,7 @@ def test_cmd_upgrade_preserves_restart_failure_when_advisory_output_fails(
                 self.parts: list[str] = []
 
             def write(self, text):
-                if "installed_restart_blocked" in text:
+                if "Restart Avibe to finish the update." in text:
                     raise BrokenPipeError("closed pipe")
                 self.parts.append(text)
                 return len(text)
@@ -2065,7 +2132,10 @@ def test_cmd_upgrade_preserves_restart_failure_when_advisory_output_fails(
 
     assert cli.cmd_upgrade() == 2
     if sink == "cp1252":
-        assert "installed_restart_blocked" in stream.getvalue()
+        assert (
+            "The new version is installed, but Avibe couldn't restart by itself. "
+            "Restart Avibe to finish the update."
+        ) in stream.getvalue()
 
 
 def test_cmd_upgrade_keeps_runtime_stopped_when_it_was_not_running(monkeypatch):
