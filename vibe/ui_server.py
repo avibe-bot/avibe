@@ -9989,8 +9989,9 @@ def _device_read_scope(viewer):
             fields = {'health_history': has_health_history()}
         except MobileError:
             pass
-    # Without Health admission, or without a Health store, the list names no Health link.
-    identity = owner if fields and owner and mobile_store_path().exists() else {}
+    # Without Health admission, or without a Health store, the list names no Health link. (The
+    # device channel keeps its store elsewhere and decides that itself.)
+    identity = owner if fields and owner and (device_channel_release.SHIPS_V1 or mobile_store_path().exists()) else {}
     return ((instance, email) if instance else (None, None)), identity, fields, identity if recent else {}
 
 

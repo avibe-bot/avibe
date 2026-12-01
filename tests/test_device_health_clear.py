@@ -219,11 +219,16 @@ def test_this_computer_asks_once_when_it_has_never_been_told_the_owner(install, 
 @pytest.mark.parametrize('route', ['clear', 'health', 'health-reads', 'health-revoke'])
 def test_health_data_and_its_removal_still_ask_the_issuer_on_the_request(install, monkeypatch, route, lapse):
     """The session still says owner; the issuer no longer does. What reads or removes Health data
-    asks on the request and is refused. The list above is not such a route."""
+    asks on the request and is refused. The list above is not such a route.
+
+    The clear asks about the caller (`authorization-context`). The three Health routes ask who
+    owns the instance (the owner projection), so for them every lapse is the issuer no longer
+    naming this account the owner."""
     from vibe import permissions
 
     store, cookie, target = seed(install)
     swept(store)
+    store.read(['steps'], '2026-11-18', '2026-11-18', caller='synthetic-agent')  # there is a Health read to leak
     remember_owner(install)
     browser, before, asked = client(cookie), counts(store), []
 
