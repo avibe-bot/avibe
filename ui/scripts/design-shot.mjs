@@ -22,6 +22,7 @@ import { createServer } from 'vite';
 import { launchSafeBrowser, assertSafePage } from './safe-browser.mjs';
 
 import { parseShotShard, selectShotTasks } from './design-shot-selection.mjs';
+import { assertPageFontWeights } from './design-shot-fonts.mjs';
 
 const uiRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -137,6 +138,9 @@ async function shoot(frame, t) {
       ))),
       new Promise((resolve) => setTimeout(resolve, 5_000)),
     ]));
+    // Re-await document.fonts.ready right before capture so any font weight introduced by
+    // click/hover/press interactions has finished loading before the PNG is taken.
+    await page.evaluate(() => document.fonts.ready);
     const file = join(out, `${frame.id}.${t}.png`);
     await mkdir(dirname(file), { recursive: true });
     // The viewport is the frame, so popovers and dialogs portaled to <body> are captured too.
@@ -162,6 +166,7 @@ try {
   const list = await context.newPage();
   await list.goto(`${base}design.html?list&lang=${lang}`);
   await list.waitForFunction(() => window.__DESIGN__);
+  await assertPageFontWeights(list, lang);
   all = await list.evaluate(() => window.__DESIGN__.frames);
   await list.close();
   const tasks = selectShotTasks(all, prefixes, theme, shard);
