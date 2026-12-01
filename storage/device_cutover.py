@@ -494,7 +494,7 @@ def _registry_transaction(registry):
 
 def _completed_main(db):
     """Only the final receipt on the supported, sealed, physical registry counts."""
-    from storage.compatibility import require_supported_compatibility_epoch
+    from storage.compatibility import require_recognized_storage_epoch
     from storage.device_migration_target import cut_epoch, device_boundary, _descendants
     from storage.migrations import alembic_config, _script_directory, declared_compatibility_epoch
 
@@ -507,7 +507,7 @@ def _completed_main(db):
     stamps = db.execute('SELECT version_num FROM alembic_version LIMIT 2').fetchall()
     _require(boundary is not None and len(stamps) == 1 and stamps[0][0] in _descendants(graph, boundary))
     epoch = read_compatibility_epoch(db)
-    require_supported_compatibility_epoch(epoch)
+    require_recognized_storage_epoch(epoch)  # format evidence, not ordinary application admission
     first = cut_epoch(boundary)
     stamp = stamps[0][0]
     expected = first if stamp == boundary.revision else declared_compatibility_epoch(graph, {stamp})

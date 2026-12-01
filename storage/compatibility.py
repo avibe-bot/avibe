@@ -11,14 +11,26 @@ import sqlite3
 
 from sqlalchemy import Connection
 
+from core import device_channel_release
+
 COMPATIBILITY_EPOCH_KEY = "compatibility_epoch"
 # Epoch 2 activates C-alt's projection-only tool steps. RC19 shipped support for
 # both epochs before the representation transition; older readers must refuse.
 VIBEY_TOOL_PROJECTION_EPOCH = 2
 # 3.2.6 shipped the epoch-3 reader bridge before 3.2.7's coordinated activation.
 # Reader admission remains independent of the writer capability below.
-READER_COMPATIBILITY_EPOCH = 4
-SUPPORTED_COMPATIBILITY_EPOCHS = frozenset({1, VIBEY_TOOL_PROJECTION_EPOCH, 3, READER_COMPATIBILITY_EPOCH})
+# Recognizing the sealed representation for offline inspection is not admission
+# for application reads or writes. An OFF build serves only the pre-cut epochs.
+_PRE_DEVICE_READER_EPOCHS = frozenset({1, VIBEY_TOOL_PROJECTION_EPOCH, 3})
+_KNOWN_READER_EPOCHS = _PRE_DEVICE_READER_EPOCHS | {4}
+
+
+def supported_reader_epochs() -> frozenset[int]:
+    return _KNOWN_READER_EPOCHS if device_channel_release.SHIPS_V1 else _PRE_DEVICE_READER_EPOCHS
+
+
+SUPPORTED_COMPATIBILITY_EPOCHS = supported_reader_epochs()
+READER_COMPATIBILITY_EPOCH = max(SUPPORTED_COMPATIBILITY_EPOCHS)
 BRIDGE_REVISION = "20261108_0076"
 PRE_BRIDGE_REVISION = "20261107_0075"
 # Published-predecessor proof for the migration snapshot policy at the graph head.
@@ -73,10 +85,15 @@ def parse_compatibility_epoch(value: object) -> int:
 
 def require_supported_compatibility_epoch(epoch: int) -> None:
     """Admission for application reads/writes, not for a known forward migration."""
-    if epoch not in SUPPORTED_COMPATIBILITY_EPOCHS:
-        raise CompatibilityEpochError(
-            f"unsupported compatibility_epoch {epoch}; supported: {sorted(SUPPORTED_COMPATIBILITY_EPOCHS)}"
-        )
+    supported = supported_reader_epochs()
+    if epoch not in supported:
+        raise CompatibilityEpochError(f"unsupported compatibility_epoch {epoch}; supported: {sorted(supported)}")
+
+
+def require_recognized_storage_epoch(epoch: int) -> None:
+    """Format inspection only: never substitute this check for application admission."""
+    if epoch not in _KNOWN_READER_EPOCHS:
+        raise CompatibilityEpochError(f'unknown storage representation epoch {epoch}')
 
 
 def read_compatibility_epoch(conn: sqlite3.Connection) -> int | None:

@@ -85,8 +85,16 @@ def test_completed_main_does_not_read_or_recreate_unavailable_private(sealed_sou
         with pytest.raises(cut.CutoverNotReady):
             cut.open_paired_source(db)
     assert cut_state() == 'paired'
-    decision = migrations.preflight_database(source.main, read_only=True)
-    assert decision.compatibility_epoch == 4 and decision.backup_revisions is None
+    from core import device_channel_release
+    if device_channel_release.SHIPS_V1:
+        decision = migrations.preflight_database(source.main, read_only=True)
+        assert decision.compatibility_epoch == 4 and decision.backup_revisions is None
+    else:
+        # Format recognition is useful for offline diagnostics. It cannot let
+        # an OFF application run against sealed schedule tables.
+        with pytest.raises(migrations.IncompatibleDatabaseRevisionError, match='unsupported compatibility_epoch'):
+            migrations.preflight_database(source.main, read_only=True)
+        assert not migrations.background_tables_ready(source.main)
     assert (old.read_bytes() if old.exists() else None) == before
     assert sidecar.read_bytes() == b'foreign sidecar, not for recovery'
 
@@ -329,7 +337,19 @@ def test_resolver_uses_only_borrowed_wal_snapshot(service, monkeypatch):
         service.close()
         with pytest.raises(cut.CutoverNotReady):
             cut.open_paired_source(old)
-        with get_cached_sqlite_engine().connect() as live:
+        from core import device_channel_release
+        from storage.migrations import IncompatibleDatabaseRevisionError
+        engine = get_cached_sqlite_engine()
+        if not device_channel_release.SHIPS_V1:
+            with pytest.raises(IncompatibleDatabaseRevisionError, match='unsupported compatibility_epoch 4'):
+                with engine.connect():
+                    pytest.fail('OFF application opened the sealed registry')
+            # Storage-format inspection only. Borrow a real read-only handle
+            # without claiming an OFF application can admit it for serving.
+            from sqlalchemy import create_engine
+            from sqlalchemy.pool import NullPool
+            engine = create_engine('sqlite:///' + main.as_uri() + '?mode=ro&uri=true', poolclass=NullPool)
+        with engine.connect() as live:
             live.exec_driver_sql('BEGIN')
             db = live.connection.driver_connection
             monkeypatch.setattr(sqlite3, 'connect', lambda *a, **k: pytest.fail('opened SQLite'))
