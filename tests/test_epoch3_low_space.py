@@ -37,7 +37,7 @@ NOTICE_LOG = (
 
 
 # I3 review D7: pin both the historical ancestor graph and its historical schema validator.
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def exact_epoch3_graph(tmp_path, monkeypatch):
     """Keep these historical boundary tests on the exact 0089 graph.
 
@@ -144,7 +144,7 @@ def exact_epoch3_graph(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def predecessor(tmp_path):
+def predecessor(tmp_path, exact_epoch3_graph):
     path = tmp_path / "state" / "vibe.sqlite"
     migrations.run_migrations(path, revision="20261112_0088")
     with closing(sqlite3.connect(path)) as conn, conn:
@@ -161,6 +161,84 @@ def predecessor(tmp_path):
             ('{"entries":[{"name":"old inline content"}]}',),
         )
     return path
+
+
+@pytest.fixture
+def released_3210_home(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+    from config import paths
+    from tests.test_device_health_release_compat import phone_env, source
+
+    tree = tmp_path / 'released'
+    tree.mkdir()
+    source('v3.2.10', tree)
+    home = tmp_path / 'home'
+    home.mkdir()
+    env = {**phone_env(home), 'TMPDIR': os.environ.get('TMPDIR', str(tmp_path))}
+    subprocess.run([sys.executable, '-IB', '-c',
+                    'import sys; sys.path.insert(0, sys.argv[1]); from storage.importer import ensure_sqlite_state; '
+                    'ensure_sqlite_state()', str(tree)], env=env, cwd=home, check=True, timeout=60)
+    monkeypatch.setenv('AVIBE_HOME', env['AVIBE_HOME'])
+    return paths.get_sqlite_state_path()
+
+
+def test_low_space_released_home_defers_at_declared_parent(released_3210_home, monkeypatch):
+    import main
+    from storage.device_migration_target import device_boundary
+    from vibe import device_cutover_handoff as handoff, runtime
+
+    path = released_3210_home
+    boundary = device_boundary(ScriptDirectory.from_config(migrations.alembic_config(path)))
+    capacity(monkeypatch, 1)
+    monkeypatch.setattr(migrations, 'create_sqlite_migration_backup', lambda *a, **k: pytest.fail('unexpected snapshot'))
+    runtime.acquire_service_instance_lock()
+    try:
+        handoff.PreCutDeferred('installer_busy').before_preparation()
+        assert main.prepare_sqlite_state(SimpleNamespace(platform='avibe')).db_path == path
+    finally:
+        runtime.release_service_instance_lock()
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(boundary.down_revision,)]
+        assert migrations.read_compatibility_epoch(db) == 3
+    assert not list((path.parent / 'mobile').glob('baseline-*'))
+
+
+def test_copy_required_guarded_cut_refuses_low_space(released_3210_home, tmp_path, monkeypatch):
+    """Inherited single-break fixture; the shipping revision still needs switched-head proof."""
+    import os
+    import subprocess
+    import sys
+    from tests.fixtures.device_handoff_graph import cut_graph
+    from vibe import device_cutover_handoff as handoff, runtime
+
+    path = released_3210_home
+    # A read-only WAL probe may create empty sidecars. Instead of ignoring a
+    # new WAL, leave a *committed* frame with no live writer and compare every
+    # protected byte, including the WAL, across the refused migration.
+    subprocess.run([sys.executable, '-IB', '-c', '''
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+assert db.execute('PRAGMA journal_mode').fetchone() == ('wal',)
+db.execute('PRAGMA wal_autocheckpoint=0')
+db.execute("INSERT INTO state_meta(key,value_json,updated_at) VALUES ('space-fixture','1','now')")
+db.commit()
+os._exit(0)
+''', str(path)], check=True, timeout=15)
+    assert Path(str(path) + '-wal').stat().st_size > 32
+    before = protected_bytes(path)
+    capacity(monkeypatch, 1)
+    monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
+    monkeypatch.setattr(migrations.command, 'upgrade', lambda *a, **k: pytest.fail('low space admitted DDL'))
+    with cut_graph(tmp_path / 'cut') as revision:
+        try:
+            with pytest.raises(migration_space.InsufficientMigrationSpaceError), handoff.storage_start():
+                migrations.run_migrations(path, revision=revision)
+        finally:
+            runtime.release_service_instance_lock()
+    assert protected_bytes(path) == before
+    assert not list((path.parent / 'mobile').glob('baseline-*'))
 
 
 def capacity(monkeypatch, value):
