@@ -86,7 +86,7 @@ def asset_server():
 
 
 @pytest.mark.parametrize("to_file", [False, True])
-@pytest.mark.parametrize("status", [429, 500, 504, 599, 400, 401, 403, 404, 408, 425])
+@pytest.mark.parametrize("status", [429, 500, 504, 599, 618, 400, 401, 403, 404, 408, 425])
 def test_http_retries_only_transient_statuses(asset_server, retry_clock, tmp_path, to_file, status):
     asset_server.responses = [(status, b"unavailable"), (200, b"verified bytes")]
     target = tmp_path / "asset"
@@ -411,3 +411,122 @@ def test_other_urls_keep_plain_retry_without_api_credentials(asset_server, retry
     assert asset_server.requests == [path, path]
     assert all("Authorization" not in headers for headers in asset_server.headers)
     assert retry_clock.sleeps == [1.5]
+
+
+def test_direct_download_retries_618_twice_then_succeeds(asset_server, capsys):
+    asset_server.responses = [
+        (618, b"jwt:expired"),
+        (618, b"jwt:expired"),
+        (200, b"verified bytes"),
+    ]
+    sleeps: list[float] = []
+    assert downloads.fetch_url_bytes(asset_server.url, sleep=sleeps.append) == b"verified bytes"
+    assert len(asset_server.requests) == 3
+    assert sleeps == [2.0, 6.0]
+    assert capsys.readouterr().err.splitlines() == [
+        "download retry 1/2: HTTP 618",
+        "download retry 2/2: HTTP 618",
+    ]
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404])
+def test_direct_download_4xx_fails_at_once(asset_server, capsys, status):
+    asset_server.responses = [(status, b"nope"), (200, b"unused")]
+    sleeps: list[float] = []
+    with pytest.raises(urllib.error.HTTPError) as error:
+        downloads.fetch_url_bytes(asset_server.url, sleep=sleeps.append)
+    assert error.value.code == status
+    assert len(asset_server.requests) == 1
+    assert sleeps == []
+    assert capsys.readouterr().err == ""
+
+
+def test_direct_download_three_618_fails_with_last_error(asset_server, capsys):
+    asset_server.responses = [(618, b"jwt:expired")] * 3
+    sleeps: list[float] = []
+    with pytest.raises(urllib.error.HTTPError) as error:
+        downloads.fetch_url_bytes(asset_server.url, sleep=sleeps.append)
+    assert error.value.code == 618
+    assert len(asset_server.requests) == 3
+    assert sleeps == [2.0, 6.0]
+    assert capsys.readouterr().err.splitlines() == [
+        "download retry 1/2: HTTP 618",
+        "download retry 2/2: HTTP 618",
+    ]
+
+
+@pytest.mark.parametrize("error", [
+    TimeoutError("timed out"),
+    ConnectionResetError("reset"),
+    urllib.error.URLError(TimeoutError("wrapped timeout")),
+    urllib.error.URLError(ConnectionResetError("wrapped reset")),
+])
+def test_direct_download_retries_timeout_and_connection_reset(capsys, error):
+    calls = 0
+
+    def opener(request, *, timeout):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise error
+        return io.BytesIO(b"ok")
+
+    sleeps: list[float] = []
+    assert downloads.fetch_url_bytes("https://example.invalid/asset", opener=opener, sleep=sleeps.append) == b"ok"
+    assert calls == 2
+    assert sleeps == [2.0]
+    expected_name = type(error.reason).__name__ if isinstance(error, urllib.error.URLError) else type(error).__name__
+    assert capsys.readouterr().err.splitlines() == [f"download retry 1/2: {expected_name}"]
+
+
+@pytest.mark.parametrize("case", ["618-then-ok", "404", "checksum-mismatch", "three-618"])
+def test_prepare_iroh_app_download_retry_and_integrity_contract(asset_server, monkeypatch, capsys, case):
+    import importlib.util
+    import time as stdlib_time
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[1] / "ios" / "scripts" / "prepare_iroh_app.py"
+    spec = importlib.util.spec_from_file_location("prepare_iroh_app_test", script)
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+
+    payload = b"pinned-iroh-bytes"
+    digest = hashlib.sha256(payload).hexdigest()
+    item = {
+        "url": asset_server.url,
+        "size": len(payload),
+        "sha256": "0" * 64 if case == "checksum-mismatch" else digest,
+    }
+    sleeps: list[float] = []
+    monkeypatch.setattr(stdlib_time, "sleep", sleeps.append)
+
+    if case == "618-then-ok":
+        asset_server.responses = [(618, b"jwt:expired"), (618, b"jwt:expired"), (200, payload)]
+        assert module.download(item, limit=1024) == payload
+        assert len(asset_server.requests) == 3
+        assert sleeps == [2.0, 6.0]
+        assert capsys.readouterr().err.splitlines() == [
+            "download retry 1/2: HTTP 618",
+            "download retry 2/2: HTTP 618",
+        ]
+    elif case == "404":
+        asset_server.responses = [(404, b"missing"), (200, payload)]
+        with pytest.raises(urllib.error.HTTPError) as error:
+            module.download(item, limit=1024)
+        assert error.value.code == 404
+        assert len(asset_server.requests) == 1
+        assert sleeps == []
+    elif case == "checksum-mismatch":
+        asset_server.responses = [(200, payload), (200, payload)]
+        with pytest.raises(ValueError, match="checksum differs"):
+            module.download(item, limit=1024)
+        assert len(asset_server.requests) == 1
+        assert sleeps == []
+    else:
+        asset_server.responses = [(618, b"jwt:expired")] * 3
+        with pytest.raises(urllib.error.HTTPError) as error:
+            module.download(item, limit=1024)
+        assert error.value.code == 618
+        assert len(asset_server.requests) == 3
+        assert sleeps == [2.0, 6.0]

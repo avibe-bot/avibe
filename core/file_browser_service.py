@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
-from core.live_database_files import require_non_database_file
+from core.live_database_files import is_link_resolution_loop, require_non_database_file
 from core.media_types import is_inline_safe_type
 from core.mobile_storage_boundary import MobileStorageBoundary, is_mobile_private_path
 
@@ -186,7 +186,7 @@ def _require_non_database_entry(path: str | Path, *, dir_fd: int | None = None) 
     except PermissionError as exc:
         raise FileBrowserError("permission_denied", "Permission denied", 403) from exc
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
+        if is_link_resolution_loop(exc):
             # A cyclic symlink has no file to open; metadata describes the link itself.
             return
         raise FileBrowserError("fs_error", str(exc), 400) from exc

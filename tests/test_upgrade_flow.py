@@ -1225,6 +1225,10 @@ def test_do_upgrade_keeps_active_launcher_when_staged_install_fails(monkeypatch,
     result = api.do_upgrade(auto_restart=False)
 
     assert result["ok"] is False
+    assert result["upgrade_result"] == {
+        "state": "install_failed", "installed_version": None, "running_version": vibe.__version__,
+    }
+    assert not result["restarting"] and result["output"]
     assert launcher.resolve() == old.resolve()
 
 
@@ -1725,6 +1729,9 @@ def test_do_upgrade_reports_restart_scheduling_failure_as_partial_success(monkey
 
     assert result["ok"] is True
     assert result["restarting"] is False
+    assert result["upgrade_result"] == {
+        "state": "installed_restart_blocked", "installed_version": "99.0", "running_version": vibe.__version__,
+    }
     assert result["message"] == "Upgrade successful, but restart scheduling failed. Please restart vibe."
     assert "Restart scheduling failed" in result["output"]
     assert "bad launcher" in result["output"]
@@ -2013,7 +2020,6 @@ def test_cmd_upgrade_reports_prior_blocked_restart_with_approved_sentence(monkey
             "installed_version": version,
             "running_version": "3.2.10",
         },
-        raising=False,
     )
 
     assert cli.cmd_upgrade() == 2
@@ -2034,7 +2040,7 @@ def test_cmd_start_and_restart_report_maintenance_lock_refusal_without_traceback
         "is using its data. It starts normally once that has finished."
     )
     monkeypatch.setattr(cli, "_guard_cli_default_state_migration", lambda: None)
-    monkeypatch.setattr(runtime, "offline_maintenance_holds_service_lock", lambda: True, raising=False)
+    monkeypatch.setattr(runtime, "offline_maintenance_holds_service_lock", lambda: True)
 
     assert cli.cmd_start() == 1
     captured = capsys.readouterr()
@@ -2048,7 +2054,7 @@ def test_cmd_start_and_restart_report_maintenance_lock_refusal_without_traceback
 
     # Also cover the ServiceAlreadyRunningError race during start.
     calls = iter([False, True])
-    monkeypatch.setattr(runtime, "offline_maintenance_holds_service_lock", lambda: next(calls), raising=False)
+    monkeypatch.setattr(runtime, "offline_maintenance_holds_service_lock", lambda: next(calls))
     monkeypatch.setattr(cli.paths, "ensure_data_dirs", lambda: None)
     monkeypatch.setattr(cli, "_ensure_config", lambda: SimpleNamespace(has_configured_platform_credentials=lambda: True))
     monkeypatch.setattr(cli, "_handover_superseded_desktop_runtime", lambda **kwargs: 0)

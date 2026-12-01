@@ -365,7 +365,7 @@ def test_live_runtime_refuses_restore_without_touching_state(rollback_point, chi
     assert owner.process.poll() is None
 
 
-def test_offline_restore_excludes_concurrent_starts_through_final_fsync(rollback_point, children, monkeypatch, tmp_path):
+def test_offline_restore_excludes_concurrent_starts_through_final_fsync(rollback_point, children, monkeypatch, tmp_path, capsys):
     target, backup = rollback_point
     # A service for another home is not an owner of this target.
     with monkeypatch.context() as other:
@@ -379,6 +379,14 @@ def test_offline_restore_excludes_concurrent_starts_through_final_fsync(rollback
         sync(path)
         if path == target.parent and (backup / backups.REPLACED_DATABASE_NAME).exists():
             _probe(children, [False, False])  # service lock and UI startup gate in another process
+            monkeypatch.setattr(runtime, "_SERVICE_LOCK_SETTLE_SECONDS", 0.02)
+            for command in (cli.cmd_start, cli.cmd_restart):
+                assert command() == 1
+                captured = capsys.readouterr()
+                assert (captured.out + captured.err).splitlines() == [
+                    "Avibe can't start yet: a maintenance operation (restore or compaction) "
+                    "is using its data. It starts normally once that has finished."
+                ]
             probed.append(path)
 
     monkeypatch.setattr(backups, "_fsync_directory", check)

@@ -7,12 +7,13 @@ import os
 from pathlib import Path
 import platform
 import re
+from runpy import run_path
 import tarfile
-import urllib.request
 
 
 def main() -> None:
     repo = Path(__file__).resolve().parents[3]
+    fetch_url_bytes = run_path(str(repo / 'scripts/release_asset_download.py'))['fetch_url_bytes']
     manifest = json.loads((repo / 'vibe/direct_transport_runtime_manifest.json').read_text())
     system = {'Darwin': 'darwin', 'Windows': 'win32'}[platform.system()]
     arch = {'amd64': 'x64', 'x86_64': 'x64', 'arm64': 'arm64', 'aarch64': 'arm64'}[platform.machine().lower()]
@@ -27,8 +28,7 @@ def main() -> None:
         raise ValueError('invalid fixture URL or size')
     root = Path(os.environ['RUNNER_TEMP']) / 'desktop-direct-interop'
     root.mkdir(mode=0o700)
-    with urllib.request.urlopen(url, timeout=60) as response:
-        archive = response.read(entry['size'] + 1)
+    archive = fetch_url_bytes(url, timeout=60, read_limit=entry['size'] + 1)
     if len(archive) != entry['size'] or hashlib.sha256(archive).hexdigest() != entry['sha256']:
         raise ValueError('fixture archive mismatch')
     binary = 'avibe-direct-transport' + ('.exe' if system == 'win32' else '')

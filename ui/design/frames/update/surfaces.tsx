@@ -116,36 +116,47 @@ export function TrustedView({ desktop }: { desktop: DesktopUpdateState }) {
   );
 }
 
-/** Standalone Runtime whose update installed, but automatic restart was blocked: with Restart (manager) and message-only. */
-export function RestartBlockedSurfaces({ info, checkedAt }: { info: VersionInfo; checkedAt: string }) {
-  const d = useDraft();
-  const base = { checking: false, installing: false, restarting: false, result: null, checkedAt };
-  const managerModel = modelFromRuntime(info, { ...base, prereleases: true, autoUpdate: false });
-  const memberModel = modelFromRuntime(info, { ...base, prereleases: null, autoUpdate: null });
+/** Standalone Runtime whose update installed, but automatic restart was blocked: desktop popover or phone width, with or without Restart. */
+export function RestartBlockedFrame({
+  info,
+  checkedAt,
+  manager,
+  phone = false,
+}: {
+  info: VersionInfo;
+  checkedAt: string;
+  manager: boolean;
+  phone?: boolean;
+}) {
+  const model = modelFromRuntime(info, {
+    checking: false,
+    installing: false,
+    restarting: false,
+    result: null,
+    prereleases: manager ? true : null,
+    autoUpdate: manager ? false : null,
+    checkedAt,
+  });
+  const actions: UpdatePanelActions = {
+    check: { run: () => {} },
+    ...(manager ? { restart: { run: () => {} }, setPrereleases: () => {}, setAutoUpdate: () => {} } : {}),
+    close: () => {},
+  };
+  if (phone) {
+    return (
+      <div className="relative h-full bg-background">
+        <div className="absolute inset-0 bg-foreground/10" aria-hidden="true" />
+        <div className="absolute inset-x-3 top-[calc(4.5rem+env(safe-area-inset-top))] overflow-hidden rounded-xl border border-edge bg-popover shadow-elevation-2">
+          <UpdatePanel model={model} actions={actions} />
+        </div>
+      </div>
+    );
+  }
   return (
-    <div className="flex h-full items-start justify-center gap-8 bg-background p-8 text-foreground">
-      <Column label={d('独立运行（可管理）', 'Standalone (operator)')} where={d('带重启按钮', 'With Restart action')}>
-        <Popover>
-          <UpdatePanel
-            model={managerModel}
-            actions={{
-              check: { run: () => {} },
-              restart: { run: () => {} },
-              setPrereleases: () => {},
-              setAutoUpdate: () => {},
-              close: () => {},
-            }}
-          />
-        </Popover>
-      </Column>
-      <Column label={d('独立运行（仅查看）', 'Standalone (message-only)')} where={d('无重启入口时只显示说明', 'No reachable Restart action')}>
-        <Popover>
-          <UpdatePanel
-            model={memberModel}
-            actions={{ check: { run: () => {} }, close: () => {} }}
-          />
-        </Popover>
-      </Column>
+    <div className="flex h-full items-start justify-center bg-background p-6 text-foreground">
+      <Popover>
+        <UpdatePanel model={model} actions={actions} />
+      </Popover>
     </div>
   );
 }
