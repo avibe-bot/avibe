@@ -212,6 +212,29 @@ finally:
         assert not (path.parent / 'mobile').exists()
 
 
+def test_pre_stop_registry_failure_belongs_to_supervisor_not_an_unlaunched_child(tmp_path, monkeypatch):
+    from vibe import restart_supervisor as supervisor
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'instance'))
+    paths.ensure_data_dirs()
+    path = paths.get_sqlite_state_path()
+    path.write_bytes(b'not a SQLite registry' * 50)
+    handoff._status('registry_busy')
+    receipt = handoff._status_path()
+    before = (receipt.read_bytes(), receipt.stat().st_mtime_ns, path.read_bytes())
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)  # supervisor branch, not release proof
+    def forbidden(*args, **kwargs):
+        pytest.fail('supervisor reached runtime stop or launch after failed pre-stop check')
+    monkeypatch.setattr(supervisor, '_stop_runtime_for_restart', forbidden)
+    monkeypatch.setattr(supervisor, '_start_runtime_processes', forbidden)
+    rc = supervisor._run_restart_job(job_id='prestop-registry', delay_seconds=0, vibe_path=None, trigger='test')
+    status = runtime.read_json(runtime.get_restart_status_path())
+    assert rc == 3 and status['ok'] is False and status['state'] == 'failed'
+    assert status['job_id'] == 'prestop-registry' and status['new_pid'] is None
+    assert 'device storage startup check failed' in status['error']
+    assert (receipt.read_bytes(), receipt.stat().st_mtime_ns, path.read_bytes()) == before
+
+
 def test_starter_can_read_only_its_exited_childs_refusal(tmp_path, monkeypatch):
     import time
 
