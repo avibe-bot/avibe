@@ -1,30 +1,34 @@
 # Device channel: local startup diagnostics
 
-A wait is not a failed service start. A verified pre-cut instance can run ordinary work while device activation waits. An interrupted cut that cannot obtain fresh exclusion refuses ordinary startup. No diagnostic, path, PID, or receipt grants permission to migrate, signal a process, restore files, or erase Health.
+`device_upgrade.start_result` is a presentation value: `{reason, pid?, label?, path?}`. A wait is not a failed start. A verified pre-cut home can run ordinary work while activation waits, including a compatible open on an unfamiliar additive revision. An interrupted cut cannot enter ordinary startup without fresh recovery admission. No diagnostic grants permission to migrate, signal a process, replace storage or erase Health.
 
-`device_upgrade.start_result` is the presentation contract: `{reason}` plus only the fields listed below. The existing outer `reason` and blocker metadata remain handoff diagnostics. The launcher's post-exit reader is `vibe.device_cutover_handoff.refused_start_result(pid=child_pid, since=invocation_wall_time)`. It reads the same bounded `runtime/device-handoff.json` record and returns the same projection, or `None` for waits, a different PID, an old record or an invalid record. An attributable PID/label is a last observation, not a live stop target. `path` is derived from the current home, never copied from the record. Neither surface changes the existing Desktop receipt.
+After a service child exits, its launcher calls `vibe.device_cutover_handoff.refused_start_result(pid=child_pid, writer_start=birth_observed_at_spawn, since=invocation_wall_time)`. A wait, mismatched generation, stale or invalid record, or unavailable safe read returns `None`. A supervisor failure before child launch belongs to the restart job, not this reader.
 
-| Local start reason | Outcome | What clears it | Local fields |
-|---|---|---|---|
-| `registry_link_target_missing` | Refuses | Restore the missing link target, or intentionally select a fresh home | path |
-| `registry_unreadable` | Refuses | The database becomes readable | path |
-| `registry_recovery_files_present` | Refuses before opening SQLite | Recover the matching database generation together, or preserve the directory and select a new home | none |
-| `registry_phase_unknown` | Refuses | Establish consistent main/receipt/baseline evidence; no automatic repair based on this reason | none |
-| `registry_busy` | Refuses this attempt after the bounded read timeout | Release the lock and retry | none |
-| `partial_cut_waiting_for_recovery` | Refuses | Fresh recovery admission under exclusion | none |
-| `partial_cut_waiting_for_process` | Refuses | The blocker exits and fresh exclusion succeeds | last observed PID, label |
-| `partial_cut_record_conflict` | Refuses | Process attribution and records agree, then fresh exclusion succeeds | last observed PID, label; not a stop target |
-| `coverage_unknown` | Ordinary pre-cut start can run; device features wait | Eligibility and exclusion become provable | none |
-| `coverage_unknown_process` | Ordinary pre-cut start can run; device features wait | The observation becomes classifiable or the process exits | last observed PID, label |
-| `record_conflict` | Ordinary pre-cut start can run; device features wait | Process attribution and records agree | last observed PID, label; not a stop target |
-| `waiting_for_previous_service`, `waiting_for_previous_ui` | Handoff waits | The observed generation exits | last observed PID, label |
-| `waiting_for_admission` | Handoff waits; a proven pre-cut service can defer | Admission becomes available | none |
-| `registry_uninitialized` | Ordinary initialization is allowed; device activation deferred | Ordinary preparation establishes a recognized predecessor and a subsequent handoff obtains exclusion | none |
-| `installer_busy` | Ordinary pre-cut start can run; device features wait | The installer releases exclusion and a later attempt succeeds | none |
-| `sealing` | Handoff in progress | The authorized cut completes | none |
-| `waiting_for_new_listener` | Storage preparation finished; not a readiness acknowledgement | A new listener is verified | none |
-| `private_store_unavailable` | Ordinary owned start can run; Health and private work cannot proceed | Reverify the original pair, or finish an authorized replacement when supported | none; not itself evidence of permanent loss |
+The reader accepts only a bounded, private, singly linked regular file at `runtime/device-handoff.json`. This does not authenticate the record against another process running as the same user. A projected path is derived from the selected home. A PID and label are projected only for an identified predecessor whose birth still matches and whose label is readable. Conflicting records do not identify anyone. Outer handoff metadata is not part of the projection.
 
-On an absent main, `-journal`, `-wal`, or `-shm` at the registry name blocks initialization. On an existing zero-byte main, unattributed WAL/SHM blocks it, but a rollback journal alone does not: a first transaction can legitimately leave the original empty file and its journal. Never tell someone to delete the individual files to clear this condition.
+| Reason | Meaning | Optional fields |
+|---|---|---|
+| `registry_link_target_missing` | Registry link has no target; start refused | `path` |
+| `registry_unreadable` | Registry could not be read; start refused | `path` |
+| `registry_recovery_files_present` | Recovery files cannot be attributed; refused before SQLite opens | `path` |
+| `registry_phase_unknown` | Safe ordinary preparation could not be established; start refused | none |
+| `registry_busy` | Contention prevented a required registry check; this attempt refused | none |
+| `device_recovery_busy` | Storage was busy during guarded update or recovery; this attempt refused | none |
+| `device_recovery_failed` | Guarded update or recovery failed; no inference about a particular file or rollback | none |
+| `partial_cut_waiting_for_recovery` | An incomplete cut requires fresh exclusion; ordinary start refused | none |
+| `partial_cut_waiting_for_process` | An identified predecessor blocks that recovery | `pid`, `label` |
+| `partial_cut_record_conflict` | Conflicting process records block that recovery | none |
+| `coverage_unknown` | Process coverage is incomplete; verified pre-cut work can run | none |
+| `coverage_unknown_process` | Coverage is incomplete with an identified predecessor | `pid`, `label` |
+| `record_conflict` | Process records conflict; verified pre-cut work can run | none |
+| `waiting_for_previous_service`, `waiting_for_previous_ui` | Waiting for the observed generation to exit | `pid`, `label` |
+| `waiting_for_admission` | Exclusion is not available; verified pre-cut work can defer the update | none |
+| `registry_uninitialized` | Ordinary initialization is allowed; device activation is deferred | none |
+| `installer_busy` | Verified pre-cut work can run while the installer holds exclusion | none |
+| `sealing` | The authorized update is in progress | none |
+| `waiting_for_new_listener` | Storage preparation finished; this is not a readiness acknowledgement | none |
+| `private_store_unavailable` | Ordinary startup can run; private Health work cannot. Not proof of permanent loss | none |
 
-This backend contract is not proof that every Desktop version or launcher displays the reasons. Bundled and attached Desktop startup, the CLI start output and localized presentation require their own exercised consumers. Neither this table nor a `paired` phase is a device-channel readiness or release claim.
+With no main database, a `-journal`, `-wal` or `-shm` at its name blocks first creation. An existing zero-byte main with only a rollback journal can be an interrupted first transaction; it is not equivalent to missing main with an orphan journal. Do not delete individual recovery files on this evidence.
+
+The storage failure record is best effort: a full or inaccessible volume can also prevent writing it. The service retains the original exception. This backend contract does not change the Desktop receipt vocabulary or prove that a particular launcher displays a reason. Neither this record nor a `paired` phase establishes device readiness.
