@@ -172,8 +172,10 @@ def _probe_current_sqlite_state(db_path: Path | None, *, previously_ensured: boo
     snapshot. This does not extend that snapshot to the caller's later operation;
     the existing process-lifetime ensure contract is unchanged.
     """
+    from storage.device_cutover import MAIN_TABLES, PHASE_KEY, PREFIX
     from storage.resource_access_service import LEGACY_DEFERRED_CONTEXT_MIGRATION_KEY
 
+    sealed_names = tuple(PREFIX + name for name in MAIN_TABLES)
     try:
         target_db = resolve_sqlite_path(db_path)
         with closing(sqlite3.connect(f"{target_db.as_uri()}?mode=ro", uri=True, timeout=0)) as conn:
@@ -186,13 +188,13 @@ def _probe_current_sqlite_state(db_path: Path | None, *, previously_ensured: boo
                 "(SELECT value_json FROM state_meta WHERE key = ?), "
                 "(SELECT value_json FROM state_meta WHERE key = ?), "
                 "(SELECT value_json FROM state_meta WHERE key = ?), "
-                "EXISTS(SELECT 1 FROM state_meta WHERE key='device.storage.cut.v1'), "
-                "EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN "
-                "('device_sealed_system_schedule_operations','device_sealed_system_schedule_attempts')) "
+                "EXISTS(SELECT 1 FROM state_meta WHERE key=?), "
+                f"EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ({','.join('?' for _ in sealed_names)})) "
                 "FROM alembic_version LIMIT 2"
             )
             parameters = (JSON_IMPORT_MARKER, BACKGROUND_IMPORT_MARKER, LEGACY_DEFERRED_CONTEXT_MIGRATION_KEY,
-                          PROVISION_EXPIRY_MARKER, COMPATIBILITY_EPOCH_KEY, 'storage.epoch3_backup_skipped')
+                          PROVISION_EXPIRY_MARKER, COMPATIBILITY_EPOCH_KEY, 'storage.epoch3_backup_skipped',
+                          PHASE_KEY, *sealed_names)
             rows = conn.execute(query, parameters).fetchall()
             if len(rows) != 1:
                 return False

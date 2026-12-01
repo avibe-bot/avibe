@@ -31,7 +31,6 @@ from vibe import runtime
 from vibe.device_start_result import REFUSALS, REGISTRY_REFUSALS as _REGISTRY_REFUSALS, start_result
 
 _CUT_EPOCH = 4
-_PHASE_KEY = 'device.storage.cut.v1'
 _RESTART_TRIGGER = 'device-storage-handoff'
 # Leave ordinary controller startup its own budget. A deadline abandons this
 # attempt; it is never evidence that a generation exited.
@@ -188,7 +187,9 @@ def _read_cut_state(*, timeout) -> str:
         # A cut receipt with a missing epoch is damage, not a predecessor.
         # The metadata table itself is absent in some pre-protocol registries.
         has_meta = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='state_meta'").fetchone()
-        row = (db.execute('SELECT 1 FROM state_meta WHERE key=?', (_PHASE_KEY,)).fetchone() if has_meta else None)
+        from storage.device_cutover import PHASE_KEY
+
+        row = (db.execute('SELECT 1 FROM state_meta WHERE key=?', (PHASE_KEY,)).fetchone() if has_meta else None)
         if row is None and (epoch is None or epoch < _CUT_EPOCH):
             # Missing receipt alone is not evidence of pre-cut state if sealed
             # tables survived. Never restore, stamp or repair a partial cut here.
