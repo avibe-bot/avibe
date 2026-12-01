@@ -1610,8 +1610,8 @@ def test_cmd_start_refuses_occupied_ui_port_even_if_health_probe_would_succeed(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == (
-        f"Avibe didn't start: port {port} is already in use by another program or another Avibe instance. "
-        "Change ui.setup_port to a free port and start again.\n"
+        f"Avibe didn't start: port {port} is already used by another program or another Avibe instance. "
+        f"Open {paths.get_config_path()}, set ui.setup_port to a free port, then start again.\n"
     )
     assert not start_runtime.opened
     assert "running" not in statuses

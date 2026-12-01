@@ -16274,7 +16274,10 @@ def cmd_start(
             )
             return 1
         if isinstance(exc, runtime.UIPortInUseError):
-            print(i18n_t("startup.uiPortInUse", lang="en", port=exc.port), file=sys.stderr)
+            print(
+                i18n_t("startup.uiPortInUse", port=exc.port, path=str(paths.get_config_path())),
+                file=sys.stderr,
+            )
             return 1
         if handoff_refusal is not None and failure is None:
             runtime.write_status("error", handoff_refusal.message, refused_service_pid, ui_start.pid)

@@ -1323,7 +1323,7 @@
     }
   },
   "startup": {
-    "uiPortInUse": "Avibe didn't start: port {port} is already in use by another program or another Avibe instance. Change ui.setup_port to a free port and start again."
+    "uiPortInUse": "Avibe didn't start: port {port} is already used by another program or another Avibe instance. Open {path}, set ui.setup_port to a free port, then start again."
   },
   "runtime": {
     "prepare": {
