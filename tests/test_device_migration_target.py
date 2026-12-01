@@ -71,9 +71,15 @@ def test_unguarded_successor_request_stops_at_declared_parent(tmp_path, monkeypa
     assert not (db.parent / 'backups').exists()
 
 
-def test_first_transaction_crash_leaves_a_recoverable_registry(tmp_path):
+@pytest.mark.parametrize('ships,missing_main', [(False, False), (True, False), (False, True), (True, True)])
+def test_first_transaction_crash_leaves_a_recoverable_registry(tmp_path, monkeypatch, ships, missing_main):
+    import os
     import subprocess
     import sys
+    from core import device_channel_release
+
+    # Differential file-open contract only; not device activation evidence.
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', ships)
 
     db = tmp_path / 'vibe.sqlite'
     child = subprocess.run([sys.executable, '-c', (
@@ -85,8 +91,19 @@ def test_first_transaction_crash_leaves_a_recoverable_registry(tmp_path):
         'os._exit(42)\n'
     ), str(db)])
     assert child.returncode == 42
-    assert db.stat().st_size == 0 and db.with_name('vibe.sqlite-journal').exists()
+    journal = db.with_name('vibe.sqlite-journal')
+    original = db.stat()
+    assert original.st_size == 0 and journal.is_file()
+    if missing_main:
+        db.rename(tmp_path / 'retained-original')
+        if ships:
+            before = journal.read_bytes()
+            with pytest.raises(migrations.IncompatibleDatabaseRevisionError, match='recovery files present'):
+                migrations.run_migrations(db)
+            assert not os.path.lexists(db) and journal.read_bytes() == before
+            return
     migrations.run_migrations(db)
+    assert os.path.samestat(original, db.stat()) == (not missing_main)
     graph = ScriptDirectory.from_config(migrations.alembic_config(db))
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(device_boundary(graph).down_revision,)]
