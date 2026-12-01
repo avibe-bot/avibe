@@ -4,7 +4,7 @@
 // the dialog finishes (a seed-phrase wallet's done screen, a failed restriction's retry), so the
 // section keeps the dialog until the user closes it. The Inbox drops a request as soon as a read no
 // longer lists it, which is how the dialog would otherwise vanish mid-step.
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 
@@ -14,8 +14,13 @@ import { LazyVaultApprovalDialog } from './vault-approval-dialog-lazy';
 import { VaultPendingRequests } from './vault-pending-requests';
 import { LazyVaultSecretDialog } from './vault-secret-dialog-lazy';
 
-vi.mock('@/context/ApiContext', async (original) => ({ ...await original<typeof import('@/context/ApiContext')>(), useApi: () => ({}) }));
-vi.mock('@/context/ToastContext', () => ({ useToast: () => ({ showToast: vi.fn() }) }));
+const mockApi = vi.hoisted(() => ({
+  getVaultRequest: vi.fn(),
+}));
+const mockShowToast = vi.hoisted(() => vi.fn());
+
+vi.mock('@/context/ApiContext', async (original) => ({ ...await original<typeof import('@/context/ApiContext')>(), useApi: () => mockApi }));
+vi.mock('@/context/ToastContext', () => ({ useToast: () => ({ showToast: mockShowToast }) }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock('./vault-approval-dialog', () => ({
   VaultApprovalDialog: ({ request }: { request: VaultRequest | null }) => (request ? <div role="dialog">{`approve:${request.id}`}</div> : null),
@@ -71,4 +76,27 @@ it.each([
   expect(Boolean(screen.queryByText('vaults.protected'))).toBe(isProtected);
   fireEvent.click(screen.getByRole('button', { name: 'vaults.requests.review' }));
   expect(screen.getByRole('dialog').textContent).toBe('approve:vrq_btc');
+});
+
+it('keeps a focused hand-off unconsumed if loading its lazy dialog fails', async () => {
+  mockShowToast.mockReset();
+  mockApi.getVaultRequest.mockResolvedValue({ request: { ...request('vrq_handoff', 'access'), status: 'pending' } });
+  const preloadSpy = vi.spyOn(LazyVaultApprovalDialog, 'preload')
+    .mockRejectedValue(new TypeError('Failed to fetch dynamically imported module'));
+  const onFocusRequestOpened = vi.fn();
+
+  render(
+    <MemoryRouter>
+      <VaultPendingRequests
+        requests={[]}
+        focusRequestId="vrq_handoff"
+        onFocusRequestOpened={onFocusRequestOpened}
+        onSettled={vi.fn()}
+      />
+    </MemoryRouter>,
+  );
+
+  await waitFor(() => expect(mockShowToast).toHaveBeenCalledWith('errorBoundary.chunkLoadBody', 'error'));
+  expect(onFocusRequestOpened).not.toHaveBeenCalled();
+  preloadSpy.mockRestore();
 });

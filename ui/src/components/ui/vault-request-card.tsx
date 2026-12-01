@@ -1,4 +1,4 @@
-import { createContext, Suspense, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { ArrowRight, ExternalLink, KeyRound, LockKeyhole, PenTool, Trash2, Wallet } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -11,7 +11,7 @@ import { partitionTags } from '@/lib/vaultTags';
 import { Badge } from './badge';
 import { Button } from './button';
 import { LazyDialog } from './lazy-dialog';
-import { LazyVaultApprovalDialog } from './vault-approval-dialog-lazy';
+import { LazyVaultApprovalDialog, VaultApprovalDialogHost } from './vault-approval-dialog-lazy';
 import { LazyVaultSecretDialog } from './vault-secret-dialog-lazy';
 
 type RequestType = 'access' | 'sign' | 'provision' | 'delete';
@@ -75,7 +75,7 @@ export const VaultProvisionDialogProvider: React.FC<{
     >
       {children}
       {activeRequest ? (
-        <Suspense fallback={null}>
+        <LazyDialog onFailed={() => setActiveRequestId(null)}>
         <LazyVaultSecretDialog
           open={!disabled}
           onOpenChange={(open) => {
@@ -90,7 +90,7 @@ export const VaultProvisionDialogProvider: React.FC<{
             onResolved();
           }}
         />
-        </Suspense>
+        </LazyDialog>
       ) : null}
     </VaultProvisionDialogContext.Provider>
   );
@@ -184,7 +184,7 @@ export const VaultRequestCard: React.FC<{ request: VaultRequest; onResolved: () 
 
       {type === 'provision' && !externallyOwnedProvision ? (
         open ? (
-          <Suspense fallback={null}>
+          <LazyDialog onFailed={() => setOpen(false)}>
             <LazyVaultSecretDialog
               open={open}
               onOpenChange={setOpen}
@@ -194,19 +194,17 @@ export const VaultRequestCard: React.FC<{ request: VaultRequest; onResolved: () 
                 onResolved();
               }}
             />
-          </Suspense>
+          </LazyDialog>
         ) : null
-      ) : type !== 'provision' && open ? (
-        <LazyDialog onFailed={() => setOpen(false)}>
-          <LazyVaultApprovalDialog
-            request={request}
-            onResolved={() => {
-              setOpen(false);
-              onResolved();
-            }}
-            onClose={() => setOpen(false)}
-          />
-        </LazyDialog>
+      ) : type !== 'provision' ? (
+        <VaultApprovalDialogHost
+          request={open ? request : null}
+          onResolved={() => {
+            setOpen(false);
+            onResolved();
+          }}
+          onClose={() => setOpen(false)}
+        />
       ) : null}
     </>
   );

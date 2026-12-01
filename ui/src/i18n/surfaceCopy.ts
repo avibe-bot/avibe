@@ -21,7 +21,11 @@ function loadNamespacePart(part: string): Promise<void> {
         settle((done) => i18n.loadNamespaces(part, done)),
         switching ? settle((done) => i18n.reloadResources(switching, part, done as () => void)) : undefined,
       ]);
-    })();
+    })().catch((error) => {
+      // Drop a failed load so a retry after a transient blip can succeed.
+      pending.delete(part);
+      throw error;
+    });
     pending.set(part, loading);
   }
   return loading;

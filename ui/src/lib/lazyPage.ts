@@ -1,4 +1,4 @@
-import { createElement, use } from 'react';
+import { createElement, use, useRef } from 'react';
 import type { ComponentType } from 'react';
 
 /** A component whose code is its own chunk, fetched by `preload` or on first render. */
@@ -18,12 +18,21 @@ export function lazyPage<P extends object>(load: () => Promise<ComponentType<P>>
   let loaded: ComponentType<P> | null = null;
   let pending: Promise<ComponentType<P>> | null = null;
   const preload = () => {
-    pending ??= load().then((component) => {
-      loaded = component;
-      return component;
-    });
+    pending ??= load().then(
+      (component) => {
+        loaded = component;
+        return component;
+      },
+      (error) => {
+        pending = null;
+        throw error;
+      },
+    );
     return pending;
   };
-  const Page = (props: P) => createElement(loaded ?? use(preload()), props);
+  const Page = (props: P) => {
+    const initial = useRef(loaded);
+    return createElement(initial.current ?? use(preload()), props);
+  };
   return Object.assign(Page, { preload });
 }

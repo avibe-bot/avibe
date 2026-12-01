@@ -179,9 +179,7 @@ export function getBackendUiMeta(id: string): BackendUiMeta {
       defaultEnabled: false,
       builtin: false,
       settingsRoute: `/settings/backends/${id}`,
-      // Known backends supply their exact key from BACKEND_CATALOG; leaving unknown
-      // backends blank avoids a wildcard `settings.backends.` prefix in a first-screen module.
-      descriptionKey: '',
+      descriptionKey: `settings.backends.${id}Description`,
       capabilities: {
         supports_cli: false,
         supports_native_sessions: false,

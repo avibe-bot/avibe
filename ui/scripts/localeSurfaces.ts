@@ -88,7 +88,7 @@ const PAGE_LOADERS = [
   'src/apps/ModelHubApp.tsx',
   'src/lib/useAddModelDialog.tsx',
   'src/components/ui/vault-secret-dialog-lazy.ts',
-  'src/components/ui/vault-approval-dialog-lazy.ts',
+  'src/components/ui/vault-approval-dialog-lazy.tsx',
 ];
 /**
  * The catalog's top-level keys whose copy may move off the first screen: the
@@ -267,6 +267,39 @@ export function deriveList(copy: Copy, nameOwners: Map<string, Set<string>>): Su
   return list;
 }
 
+/** Which surface owners may legally reference a key listed under `surface`. */
+export function allowedOwnersFor(surface: string): readonly string[] {
+  if (surface === OTHER_APPS_SURFACE) return [];
+  return SHARED_SURFACES[surface] ?? [surface];
+}
+
+/**
+ * Finds modules whose `names` can reach a listed surface key even though the
+ * module can run outside that surface's allowed owners.
+ */
+export function findSurfaceConflicts(
+  list: SurfaceList,
+  names: Map<string, Set<string>>,
+  owners: Map<string, Set<string>>,
+  labelOf: (id: string) => string = (id) => id,
+): string[] {
+  const listed = Object.entries(list).flatMap(([surface, paths]) => paths.map((path) => [surface, path] as const));
+  const conflicts: string[] = [];
+  for (const [id, set] of names) {
+    const moduleOwner = owners.get(id);
+    if (!moduleOwner) continue;
+    for (const name of set) {
+      const hit = listed.find(([surface, path]) => {
+        if (!reaches(name, path)) return false;
+        const allowed = allowedOwnersFor(surface);
+        return moduleOwner.size === 0 || ![...moduleOwner].every((o) => allowed.includes(o));
+      });
+      if (hit) conflicts.push(`${name} (${labelOf(id)}, runs with ${[...moduleOwner].join(', ')}) is ${hit[0]} copy (${hit[1]})`);
+    }
+  }
+  return conflicts;
+}
+
 /** The parts a page loader may load: every surface with copy of its own, plus shared parts per surface. */
 const loadersModule = (list: SurfaceList) => {
   const surfaces = Object.keys(list).filter((surface) => list[surface].length);
@@ -396,25 +429,13 @@ function copyParts(): Plugin {
         console.log(`i18n surfaces: wrote ${Object.entries(list).map(([surface, paths]) => `${surface} ${paths.length}`).join(', ')} subtrees to src/i18n/surfaces.json`);
         return;
       }
-      const listed = Object.entries(readList()).flatMap(([surface, paths]) => paths.map((path) => [surface, path] as const));
+      const list = readList();
+      const listed = Object.entries(list).flatMap(([surface, paths]) => paths.map((path) => [surface, path] as const));
       const catalog = mergeCopy(readCopy('en'), readCopy('zh'));
-      const conflicts: string[] = listed.filter(([, path]) => !has(catalog, path)).map(([surface, path]) => `${path} (${surface}) is in no catalog`);
-      const allowedOwners = (surface: string): readonly string[] => {
-        if (surface === OTHER_APPS_SURFACE) return [];
-        return SHARED_SURFACES[surface] ?? [surface];
-      };
-      for (const [id, set] of names) {
-        const moduleOwner = owners.get(id);
-        if (!moduleOwner) continue;
-        for (const name of set) {
-          const hit = listed.find(([surface, path]) => {
-            if (!reaches(name, path)) return false;
-            const allowed = allowedOwners(surface);
-            return moduleOwner.size === 0 || ![...moduleOwner].every((o) => allowed.includes(o));
-          });
-          if (hit) conflicts.push(`${name} (${id.slice(UI.length + 1)}, runs with ${[...moduleOwner].join(', ')}) is ${hit[0]} copy (${hit[1]})`);
-        }
-      }
+      const conflicts: string[] = [
+        ...listed.filter(([, path]) => !has(catalog, path)).map(([surface, path]) => `${path} (${surface}) is in no catalog`),
+        ...findSurfaceConflicts(list, names, owners, (id) => id.slice(UI.length + 1)),
+      ];
       if (conflicts.length) {
         this.error(
           `i18n surfaces: a module can draw copy that loads only with another page:\n  ${conflicts.slice(0, 20).join('\n  ')}`

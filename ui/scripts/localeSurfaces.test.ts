@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
 
-import { deriveList, moduleOwners, unwrappedPageImports } from './localeSurfaces';
+import { deriveList, findSurfaceConflicts, moduleOwners, unwrappedPageImports } from './localeSurfaces';
 
 // Which copy may leave the first screen is decided from the module graph
 // (localeSurfaces.ts). The build exercises it on the real graph; these pin the
@@ -115,5 +115,51 @@ describe('a loader', () => {
     const code = "withCopy('agents', () => import('./agents')); preload(() => import('./agents')); withCopy('agents', () => import('./harness'));";
 
     expect(unwrappedPageImports(code, resolve)).toEqual([['agents', './agents'], ['harness', './harness']]);
+  });
+});
+
+describe('conflict checking for shared and other-app surfaces', () => {
+  const list = {
+    settings: ['settings.only'],
+    settingsSetup: ['devices.shared'],
+    otherApps: ['mobileApp'],
+  };
+
+  it('allows settingsSetup copy in settings, setup, or both, and rejects first or unrelated surfaces', () => {
+    const names = new Map([
+      ['ok-settings', new Set(['devices.shared'])],
+      ['ok-setup', new Set(['devices.shared'])],
+      ['ok-both', new Set(['devices.shared'])],
+      ['bad-first', new Set(['devices.shared'])],
+      ['bad-agents', new Set(['devices.shared'])],
+    ]);
+    const owners = new Map([
+      ['ok-settings', new Set(['settings'])],
+      ['ok-setup', new Set(['setup'])],
+      ['ok-both', new Set(['settings', 'setup'])],
+      ['bad-first', new Set(['first'])],
+      ['bad-agents', new Set(['settings', 'agents'])],
+    ]);
+
+    expect(findSurfaceConflicts(list, names, owners)).toEqual([
+      'devices.shared (bad-first, runs with first) is settingsSetup copy (devices.shared)',
+      'devices.shared (bad-agents, runs with settings, agents) is settingsSetup copy (devices.shared)',
+    ]);
+  });
+
+  it('rejects any Web UI module referencing an otherApps root', () => {
+    const names = new Map([
+      ['in-first', new Set(['mobileApp.welcome.greeting'])],
+      ['in-settings', new Set(['mobileApp.account.delete'])],
+    ]);
+    const owners = new Map([
+      ['in-first', new Set(['first'])],
+      ['in-settings', new Set(['settings'])],
+    ]);
+
+    expect(findSurfaceConflicts(list, names, owners)).toEqual([
+      'mobileApp.welcome.greeting (in-first, runs with first) is otherApps copy (mobileApp)',
+      'mobileApp.account.delete (in-settings, runs with settings) is otherApps copy (mobileApp)',
+    ]);
   });
 });

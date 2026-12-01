@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 
 import { useApi, type VaultRequest } from '@/context/ApiContext';
 import { useToast } from '@/context/ToastContext';
+import { isChunkLoadError } from '@/lib/chunkLoadError';
 import { cn } from '@/lib/utils';
 import { openVaultsInBrowser, useVaultPasskeyHandoff } from '@/lib/vaultBrowserHandoff';
 import { vaultErrorMessage } from '@/lib/vaultErrors';
@@ -15,7 +16,7 @@ import { Badge } from './badge';
 import { Button } from './button';
 import { LazyDialog } from './lazy-dialog';
 import type { ApprovalOutcome } from './vault-approval-card';
-import { LazyVaultApprovalDialog } from './vault-approval-dialog-lazy';
+import { LazyVaultApprovalDialog, VaultApprovalDialogHost } from './vault-approval-dialog-lazy';
 import { vaultRequestSessionDisplay } from './vault-request-session';
 import { VaultRequestSessionLink } from './vault-request-session-link';
 import { LazyVaultSecretDialog } from './vault-secret-dialog-lazy';
@@ -147,9 +148,19 @@ const PendingRequestsBody: React.FC<PendingRequestsProps & { open: OpenDialogs }
   useEffect(() => {
     if (!focusRequestId) return undefined;
     const controller = new AbortController();
-    void readFullVaultRequest(api, focusRequestId, controller.signal).then((read) => {
+    void readFullVaultRequest(api, focusRequestId, controller.signal).then(async (read) => {
       if (controller.signal.aborted) return;
       if (read.phase === 'ready') {
+        const isProvision = vaultRequestReviewType(read.request) === 'provision';
+        try {
+          await (isProvision ? LazyVaultSecretDialog.preload() : LazyVaultApprovalDialog.preload());
+        } catch (err) {
+          if (controller.signal.aborted) return;
+          // Keep the hand-off unconsumed so a reload tries again.
+          showToast(t(isChunkLoadError(err) ? 'errorBoundary.chunkLoadBody' : 'errorBoundary.body'), 'error');
+          return;
+        }
+        if (controller.signal.aborted) return;
         openRequest(read.request, focusStartProtected);
         onFocusRequestOpened?.();
       } else if (read.code === 'request_not_pending' || read.code === 'request_not_found') {
@@ -214,11 +225,7 @@ const PendingRequestsBody: React.FC<PendingRequestsProps & { open: OpenDialogs }
       {requests.map((r) => (
         <RequestRow key={r.id} request={r} onReview={(request) => openRequest(request)} />
       ))}
-      {reviewing != null ? (
-        <LazyDialog onFailed={() => setReviewing(null)}>
-          <LazyVaultApprovalDialog request={reviewing} onResolved={handleOutcome} onClose={() => setReviewing(null)} />
-        </LazyDialog>
-      ) : null}
+      <VaultApprovalDialogHost request={reviewing} onResolved={handleOutcome} onClose={() => setReviewing(null)} />
       {provisioning != null ? (
         <LazyDialog onFailed={() => setProvisioning(null)}>
           <LazyVaultSecretDialog

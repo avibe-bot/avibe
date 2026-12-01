@@ -211,4 +211,20 @@ describe('the surfaces\' copy', () => {
       window.localStorage.clear();
     }
   });
+
+  it('recovers when a surface copy fetch fails once and is retried', async () => {
+    const key = keyOf('vaults');
+    const i18n = await open('zh');
+    const loadSpy = vi.spyOn(i18n, 'loadNamespaces').mockImplementationOnce((_ns, callback) => {
+      callback?.([new Error('transient network blip')], i18n.t);
+      return Promise.resolve(i18n.t);
+    });
+
+    const { loadSurfaceCopy } = await import('./surfaceCopy');
+    await expect(loadSurfaceCopy('vaults')).rejects.toThrow('transient network blip');
+    loadSpy.mockRestore();
+
+    await loadSurfaceCopy('vaults');
+    expect(i18n.t(key as never)).toBe(lookup(zh, key));
+  });
 });
