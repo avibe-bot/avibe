@@ -666,7 +666,10 @@ def preflight_database(
                 problem = _compatible_schema_problem(conn)
                 if problem:
                     raise CompatibilityEpochError(problem)
-                return MigrationPreflight(compatible_open=True, compatibility_epoch=epoch)
+                return MigrationPreflight(
+                    compatible_open=True, compatibility_epoch=epoch, effective_revision=effective_revision,
+                    stored_revisions=frozenset(current_revisions),
+                )
             if current_revisions and current_revisions != {""}:
                 tuple(script.iterate_revisions(tuple(target_revisions), tuple(current_revisions)))
             if epoch is not None:

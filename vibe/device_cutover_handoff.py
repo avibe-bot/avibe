@@ -68,16 +68,26 @@ class PreCutDeferred:
         require_service_owner()
         # Recheck the actual registry before any configuration-backed store
         # bootstraps. The migration owner repeats the selection under its lock.
+        from storage.device_migration_target import cut_epoch, device_boundary
         from storage.migrations import alembic_config, declared_compatibility_epoch, preflight_database
         from alembic.script import ScriptDirectory
 
         path = paths.get_sqlite_state_path()
-        with _terminal_storage_check('deferred_registry_not_verified'):
+        with _terminal_storage_check('registry_phase_unknown'):
             cfg = alembic_config(path)
             decision = preflight_database(path, cfg=cfg, read_only=True)
             graph = ScriptDirectory.from_config(cfg)
+            cut = device_boundary(graph)
+            if decision.compatible_open:
+                # target() excluded cut evidence in the same snapshot in which
+                # preflight verified the unfamiliar stamp, epoch and schema.
+                # The parent is a fence, not a request to restamp the database.
+                if (cut is not None and decision.effective_revision == cut.down_revision
+                        and decision.compatibility_epoch is not None and decision.compatibility_epoch < cut_epoch(cut)):
+                    return
+                raise InvalidCutoverState('Compatible open did not verify a pre-cut registry')
             targets = {rev.revision for rev in graph.get_revisions(decision.effective_revision)}
-            if decision.compatible_open or declared_compatibility_epoch(graph, targets) >= _CUT_EPOCH:
+            if declared_compatibility_epoch(graph, targets) >= (cut_epoch(cut) if cut is not None else _CUT_EPOCH):
                 raise InvalidCutoverState('Deferred device start requires the pre-cut migration fence')
 
 

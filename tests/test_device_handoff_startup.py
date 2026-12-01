@@ -442,6 +442,53 @@ def test_busy_installer_does_not_seed_or_hold_up_deferred_service(monkeypatch):
         installing.result(timeout=3)
 
 
+@pytest.mark.parametrize('cut_evidence', [False, True], ids=['compatible-pre-cut', 'sealed-name'])
+def test_deferred_prepare_on_unfamiliar_additive_revision(monkeypatch, cut_evidence):
+    import main
+    from storage import device_cutover as cut, importer, migrations
+    from tests.test_sqlite_migration_preflight import _snapshot
+
+    registry = paths.get_sqlite_state_path()
+    importer.ensure_sqlite_state()
+    with closing(sqlite3.connect(registry)) as db, db:
+        db.execute("UPDATE alembic_version SET version_num='20990101_0003'")
+        db.execute('ALTER TABLE agents ADD COLUMN future_optional TEXT')
+        if cut_evidence:
+            db.execute(f'CREATE TABLE {cut.PREFIX + cut.MAIN_TABLES[0]} (id INTEGER)')
+    before = _snapshot(registry)
+    ddl = []
+    original = sqlite3.connect
+    def observe(name, *args, **kwargs):
+        assert '/mobile/' not in str(name), 'private open on ordinary compatible preparation'
+        conn = original(name, *args, **kwargs)
+        def authorize(op, name, *_):
+            if op in (sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_CREATE_INDEX, sqlite3.SQLITE_DROP_TABLE,
+                      sqlite3.SQLITE_DROP_INDEX, sqlite3.SQLITE_ALTER_TABLE):
+                ddl.append((op, name))
+            return sqlite3.SQLITE_OK
+        conn.set_authorizer(authorize)
+        return conn
+    runtime.acquire_service_instance_lock()
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(sqlite3, 'connect', observe)
+            m.setattr(sqlite3.dbapi2, 'connect', observe)
+            handoff._status('installer_busy')
+            outcome = handoff.PreCutDeferred('installer_busy')
+            if cut_evidence:
+                with pytest.raises(migrations.IncompatibleDatabaseRevisionError):
+                    outcome.before_preparation()
+                assert handoff.local_status()['start_result'] == {'reason': 'registry_phase_unknown'}
+            else:
+                outcome.before_preparation()
+                report = main.prepare_sqlite_state(SimpleNamespace(platform='avibe'))
+                assert report.db_path == registry and not report.imported
+                assert handoff.local_status()['reason'] == 'installer_busy'
+    finally:
+        runtime.release_service_instance_lock()
+    assert not ddl and _snapshot(registry) == before
+
+
 def test_deferred_preparation_rejects_registered_cut_before_repair(monkeypatch, tmp_path):
     import main
     from tests.fixtures.device_handoff_graph import cut_graph
@@ -456,7 +503,7 @@ def test_deferred_preparation_rejects_registered_cut_before_repair(monkeypatch, 
         with cut_graph(tmp_path, declares_device_boundary=False), main._shipping_preparation() as prepare:
             with pytest.raises(handoff.InvalidCutoverState, match='pre-cut migration fence'):
                 prepare(SimpleNamespace(platform='avibe'))
-            assert handoff.local_status()['start_result'] == {'reason': 'deferred_registry_not_verified'}
+            assert handoff.local_status()['start_result'] == {'reason': 'registry_phase_unknown'}
         assert not paths.get_sqlite_state_path().exists()
     finally:
         runtime.release_service_instance_lock()
