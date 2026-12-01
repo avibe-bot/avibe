@@ -28,7 +28,7 @@ from storage.compatibility import CompatibilityEpochError, read_compatibility_ep
 from storage.lock import MigrationLockTimeout
 from vibe import device_cutover_processes as processes
 from vibe import runtime
-from vibe.device_start_result import REFUSALS, REGISTRY_REFUSALS as _REGISTRY_REFUSALS, start_result
+from vibe.device_start_result import REFUSALS, REGISTRY_REFUSALS as _REGISTRY_REFUSALS, STORAGE_REFUSALS, start_result
 
 _CUT_EPOCH = 4
 _RESTART_TRIGGER = 'device-storage-handoff'
@@ -130,13 +130,14 @@ def _sqlite_contention(exc):
 
 
 @contextmanager
-def _terminal_storage_check(reason):
+def _terminal_storage_check(reason, *, busy_reason='registry_busy'):
     """Record failure of this storage operation, never substitute a diagnostic error."""
     try:
         yield
     except Exception as exc:
         try:
-            _status('registry_busy' if _sqlite_contention(exc) else reason)
+            busy = isinstance(exc, (admission.CutoverBusy, MigrationLockTimeout)) or _sqlite_contention(exc)
+            _status(busy_reason if busy else reason)
         except Exception:
             # A full or unreadable volume can also prevent publication. The
             # launch must still fail with the original storage exception.
@@ -389,8 +390,7 @@ def _read_local_status(*, child_pid=None, child_start=None, since=None):
         entry = json.loads(data)
     except (OSError, ValueError, RecursionError):
         return None
-    if not isinstance(entry, dict) or not isinstance(entry.get('reason'), str) or entry['reason'] not in _REGISTRY_REFUSALS | {
-        'deferred_registry_not_verified',
+    if not isinstance(entry, dict) or not isinstance(entry.get('reason'), str) or entry['reason'] not in _REGISTRY_REFUSALS | STORAGE_REFUSALS | {
         'waiting_for_previous_ui', 'waiting_for_previous_service', 'waiting_for_new_listener',
         'coverage_unknown', 'waiting_for_admission', 'sealing', 'registry_uninitialized',
         'partial_cut_waiting_for_recovery', 'installer_busy', 'private_store_unavailable',
@@ -406,7 +406,7 @@ def _read_local_status(*, child_pid=None, child_start=None, since=None):
         if (pid != child_pid or start != child_start or type(stamp) not in (float, int) or not since <= stamp <= wall_time()
                 or not math.isfinite(stamp)):
             return None
-    refusals = _REGISTRY_REFUSALS | {'deferred_registry_not_verified', 'coverage_unknown', 'partial_cut_waiting_for_recovery'}
+    refusals = _REGISTRY_REFUSALS | STORAGE_REFUSALS | {'coverage_unknown', 'partial_cut_waiting_for_recovery'}
     if entry['reason'] not in refusals and runtime.process_start_token(pid) != start:
         return None
     result = dict(reason=entry['reason'], code=DeviceNotReady.code, writer_pid=pid, writer_start=start)
@@ -769,12 +769,12 @@ def _reconciled_storage(held, gate, borrow, previous):
         if phase in ('main', 'sealed'):
             # The main migration already committed. Finish forward before
             # letting normal startup construct a store or a controller.
-            with runtime.service_database_preparation():
+            with _terminal_storage_check('device_recovery_failed', busy_reason='device_recovery_busy'), runtime.service_database_preparation():
                 verify_sealed_source(guard=guard)
             yield GuardHeld(guard)
         else:
             yield GuardHeld(guard)  # Includes Alembic stamp and outer commit.
-            with runtime.service_database_preparation():
+            with _terminal_storage_check('device_recovery_failed', busy_reason='device_recovery_busy'), runtime.service_database_preparation():
                 verify_sealed_source(guard=guard)
     finally:
         admission._completed_handoff.reset(token)

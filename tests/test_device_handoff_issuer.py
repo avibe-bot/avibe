@@ -225,6 +225,55 @@ def test_completed_cut_restarts_without_using_unavailable_private_store(tmp_path
             runtime.release_service_instance_lock()
 
 
+def _check_partial_recovery_refusals(root, tmp_path, env):
+    """Both failures leave the same main-only cut available for a later retry."""
+    from contextlib import ExitStack
+    from storage.lock import MigrationFileLock
+
+    private = paths.get_state_dir() / 'mobile' / 'mobile.sqlite3'
+    contents = private.read_bytes()
+    with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
+        receipt = cut._phase(db)
+    assert receipt['phase'] == 'main' and receipt['file'] is not None
+    code = '''
+import os, sys
+from pathlib import Path
+from storage import device_cutover as cut
+from tests.fixtures.device_handoff_graph import cut_graph
+from vibe import device_cutover_handoff as h, runtime
+h.processes.psutil.pids = lambda: [os.getpid()]
+with cut_graph(Path(sys.argv[1])):
+    try:
+        with h.storage_start():
+            raise AssertionError('ordinary preparation reached during failed recovery')
+    except cut.CutoverNotReady as exc:
+        if sys.argv[2] == 'busy':
+            assert isinstance(exc, cut.CutoverBusy)
+        else:
+            assert type(exc) is cut.CutoverNotReady and 'Private Health storage' in str(exc)
+    finally:
+        runtime.release_service_instance_lock()
+'''
+    for case, reason in [('missing', 'device_recovery_failed'), ('busy', 'device_recovery_busy')]:
+        with ExitStack() as stack:
+            if case == 'missing':
+                retained = private.rename(tmp_path / 'retained-private')
+                stack.callback(retained.rename, private)
+            else:
+                stack.enter_context(MigrationFileLock(private.with_suffix('.migration.lock'), timeout_seconds=0))
+            started = time.time()
+            with subprocess.Popen([sys.executable, '-c', code, str(tmp_path / case), case], cwd=root, env=env) as child:
+                birth = runtime.process_start_token(child.pid)
+                assert birth is not None and child.wait(timeout=40) == 0
+            assert handoff.refused_start_result(pid=child.pid, writer_start=birth, since=started) == {'reason': reason}
+            with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
+                assert cut._phase(db) == receipt
+            assert not list(private.parent.glob('baseline-*'))
+            if case == 'missing':
+                assert not os.path.lexists(private)
+        assert private.read_bytes() == contents
+
+
 @pytest.mark.parametrize('fault', ['before-proof', 'during-bootstrap', 'after-main', 'after-private'])
 def test_dead_holder_never_leaves_admission_for_the_next_start(monkeypatch, tmp_path, fault):
     # No listeners, signals, or machine-wide process inventory on a developer
@@ -233,7 +282,7 @@ def test_dead_holder_never_leaves_admission_for_the_next_start(monkeypatch, tmp_
 
     home = tmp_path / 'home'
     home.mkdir(mode=0o700)
-    env = phone_env(home)
+    env = {**phone_env(home), 'TMPDIR': os.environ.get('TMPDIR', str(tmp_path))}
     monkeypatch.setenv('AVIBE_HOME', env['AVIBE_HOME'])
     if fault != 'during-bootstrap':
         ensure_sqlite_state()
@@ -279,6 +328,7 @@ raise AssertionError('did not die at the selected boundary')
     # With the exact main cut committed, incomplete coverage must refuse even
     # config/bootstrap, not enter the pre-cut parent or attempt a private open.
     if fault == 'after-main':
+        _check_partial_recovery_refusals(root, tmp_path, env)
         import main
         blocker = handoff.processes.Blocker(72, '987.25', 'python module main', 'origin_unresolved')
         def incomplete(**_):

@@ -25,6 +25,10 @@ class CutoverNotReady(RuntimeError):
     """No serving, projection or downgrade without complete evidence."""
 
 
+class CutoverBusy(CutoverNotReady):
+    """Verification was not completed because another writer holds storage."""
+
+
 def _reject():
     raise CutoverNotReady('Device storage requires a live, exclusive restart handoff.')
 

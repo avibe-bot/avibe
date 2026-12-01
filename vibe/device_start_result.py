@@ -8,7 +8,8 @@ REGISTRY_REFUSALS = frozenset({
     'registry_phase_unknown', 'registry_unreadable', 'registry_link_target_missing',
     'registry_recovery_files_present', 'registry_busy',
 })
-REFUSALS = REGISTRY_REFUSALS | {'deferred_registry_not_verified', 'partial_cut_waiting_for_recovery', 'partial_cut_waiting_for_process',
+STORAGE_REFUSALS = frozenset({'deferred_registry_not_verified', 'device_recovery_busy', 'device_recovery_failed'})
+REFUSALS = REGISTRY_REFUSALS | STORAGE_REFUSALS | {'partial_cut_waiting_for_recovery', 'partial_cut_waiting_for_process',
                                 'partial_cut_record_conflict'}
 WAITS = frozenset({
     'coverage_unknown', 'coverage_unknown_process', 'record_conflict', 'waiting_for_previous_ui',
