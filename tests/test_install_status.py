@@ -136,10 +136,15 @@ def test_other_client_sees_install_until_its_restart_finishes(standalone, monkey
         assert not upgrade.blocked_upgrade_for_cli("2.0")
         monkeypatch.setattr("vibe.__version__", "2.0")
         assert api.get_version_info()["upgrade_result"]["state"] == "installed_restart_blocked"
-        monkeypatch.setattr(runtime, "verified_service_running", lambda: True)
-        assert api.get_version_info()["upgrade_result"] == {
-            "state": "installed_and_running", "installed_version": "2.0", "running_version": "2.0",
-        }
+        with runtime.get_service_lock_path().open("a+", encoding="utf-8") as held:
+            assert runtime._take_lock_file(held)
+            for service_version, state in (("1.0", "installed_restart_blocked"), ("2.0", "installed_and_running")):
+                with monkeypatch.context() as controller:
+                    controller.setattr("vibe.__version__", service_version)
+                    runtime._write_service_instance_lock_record(held, runtime.SERVICE_PHASE_RUNNING)
+                assert api.get_version_info()["upgrade_result"] == {
+                    "state": state, "installed_version": "2.0", "running_version": service_version,
+                }
 
 
 @pytest.mark.parametrize("crash", [False, True], ids=["install-fails", "installer-dies"])

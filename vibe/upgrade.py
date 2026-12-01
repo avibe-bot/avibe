@@ -456,10 +456,13 @@ def install_restart_result(job_id: str) -> dict | None:
 def _observed_restart_result(result: dict, previous: str | None, current: str | None) -> dict | None:
     installed = result.get("installed_version")
     if current and current == installed:
-        # A new Web UI can serve even if its controller failed startup.
-        if result.get("state") == "installed_and_running" or runtime_mod.verified_service_running():
+        # A new Web UI can serve over the old, healthy controller after a
+        # partial stop. Only the controller can attest to its release.
+        if result.get("state") == "installed_and_running":
             return upgrade_result("installed_and_running", installed, current)
-        return upgrade_result("installed_restart_blocked", installed, None)
+        service_version = runtime_mod.running_service_version()
+        state = "installed_and_running" if service_version == installed else "installed_restart_blocked"
+        return upgrade_result(state, installed, service_version)
     if result.get("state") == "installed_restart_blocked" and current == previous:
         return upgrade_result("installed_restart_blocked", installed, current)
     return None

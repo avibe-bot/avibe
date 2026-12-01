@@ -512,6 +512,8 @@ def _open_service_instance_lock():
 
 
 def _write_service_instance_lock_record(lock_file, phase: str) -> None:
+    from vibe import __version__
+
     lock_file.seek(0)
     lock_file.truncate()
     lock_file.write(
@@ -522,6 +524,7 @@ def _write_service_instance_lock_record(lock_file, phase: str) -> None:
                 "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "started_at": process_create_time(os.getpid()),
                 "start_token": process_start_token(os.getpid()),
+                "avibe_version": __version__,
                 "phase": phase,
                 "command": get_process_command(os.getpid()),
             },
@@ -656,6 +659,20 @@ def service_instance_started(pid: int) -> bool:
     if record is None:
         return False
     return record.get("pid") == pid and record.get("phase") == SERVICE_PHASE_RUNNING
+
+
+def running_service_version() -> str | None:
+    """The started controller's own version, never the reading UI or CLI's."""
+    available, pid = service_instance_lock_available()
+    if available or not pid:
+        return None
+    record = read_service_instance_lock_record() or {}
+    if record.get("pid") != pid or record.get("phase") != SERVICE_PHASE_RUNNING:
+        return None
+    token, version = record.get("start_token"), record.get("avibe_version")
+    if token and token == process_start_token(pid) and isinstance(version, str):
+        return version
+    return None
 
 
 def service_instance_still_starting(pid: int) -> bool:
@@ -3007,9 +3024,8 @@ def register_ui_start() -> None:
 class OfflineMaintenanceUnavailable(RuntimeError):
     def __init__(self, reason: str):
         super().__init__(
-            f"Offline compaction refused: {reason}. --compact requires both the Avibe service and Web UI "
-            "to be stopped. Run 'vibe stop' explicitly from a separate terminal, then retry; "
-            "omit --compact to run retention online. No retention was performed."
+            f"Offline maintenance refused: {reason}. The Avibe service and Web UI must be stopped. "
+            "Run 'vibe stop' from a separate terminal, then retry."
         )
 
 
