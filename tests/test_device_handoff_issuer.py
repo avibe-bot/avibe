@@ -110,8 +110,9 @@ def test_pre_cut_rollback_point_cannot_overwrite_a_physically_paired_home(tmp_pa
         baseline_manifest = (source.baseline / 'manifest').read_bytes()
         if live_main == 'missing':
             main.rename(main.with_suffix('.retained'))
-        with pytest.raises(migrations.IncompatibleDatabaseRevisionError, match='already been updated'):
+        with pytest.raises(migrations.IncompatibleDatabaseRevisionError, match='device update has already begun') as refused:
             backups.restore_sqlite_backup(point, main)
+        assert 'No database was replaced.' in str(refused.value)
         assert image.read_bytes() == backup_bytes
         assert (source.baseline / 'manifest').read_bytes() == baseline_manifest
         assert json.loads(manifest.read_text())['expiry_lifecycle']['phase'] == 'restoring'

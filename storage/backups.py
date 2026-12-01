@@ -1346,14 +1346,23 @@ def _check_restore_boundaries(staged: Path, registry: Path) -> None:
     graph = _script_directory(cfg)
     boundary = device_boundary(graph)
     epoch = cut_epoch(boundary) if boundary is not None else None
-    decision = preflight_database(staged, cfg=cfg, read_only=True)
+    staged_refusal = ("This backup cannot be restored: Avibe cannot confirm that it is a database from before "
+                      "its device update. No database was replaced. Keep the backup and choose one made before "
+                      "that update.")
+    try:
+        decision = preflight_database(staged, cfg=cfg, read_only=True)
+    except IncompatibleDatabaseRevisionError as exc:
+        raise IncompatibleDatabaseRevisionError(staged_refusal) from exc
     if (decision.compatible_open or len(decision.stored_revisions) != 1 or '' in decision.stored_revisions
             or (epoch is not None and (decision.compatibility_epoch or 0) >= epoch)):
-        raise IncompatibleDatabaseRevisionError("This backup is not a verified database from before the device storage update. Keep it and select a compatible pre-update backup.")
+        raise IncompatibleDatabaseRevisionError(staged_refusal)
     if epoch is None:
         return
-    refusal = ('Device storage has already been updated. Restoring this database alone could undo device '
-               'pairing or repeat phone actions. Keep the database and backups; recover with the updated version.')
+    refusal = ("Avibe's device update has already begun on this computer, and from that point a database backup "
+               "can no longer be restored: putting one back could bring back signed-out devices or repeat actions "
+               "on a phone. No database was replaced. Keep the database, the backups and every other Avibe file "
+               "as they are, and start Avibe: it finishes the update or says what to do next. If the database is "
+               "damaged, send the output of vibe status and the newest log file to support@avibe.bot.")
     try:
         with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
             db.execute('BEGIN')
