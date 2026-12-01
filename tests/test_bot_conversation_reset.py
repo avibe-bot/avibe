@@ -6,6 +6,7 @@ import json
 from datetime import datetime
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from sqlalchemy import update
 
@@ -279,11 +280,34 @@ async def test_reset_joins_stop_and_defers_fifo_while_preserving_definitions(eng
         definitions.close()
 
 
-def test_web_reset_permissions_and_csrf(monkeypatch, tmp_path):
+@pytest.mark.parametrize(("language", "expected"), [("en", "Conversation reset"), ("zh", "已重置对话")])
+async def test_internal_reset_writes_localized_divider(engine, session, tmp_path, monkeypatch, language, expected):
+    from core import inbox_events, internal_server
+    from vibe.i18n import t
+
+    bot_id = "ses_main"
+    with engine.begin() as conn:
+        _insert_session(conn, bot_id, _SCOPES["avibe"])
+    bot = _Harness(engine, tmp_path, "avibe", [], session_id=bot_id)
+    controller = TurnController()
+    controller.agent_service.agents["vibey"] = bot.agent
+    controller.session_turns = SessionTurnManager(controller)
+    controller.session_turns._engine = engine
+    # create_app marks the process as the controller; restore the previous flag after this test.
+    monkeypatch.setattr(inbox_events, "_CONTROLLER_PROCESS", False)
+    app = internal_server.create_app(controller)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        response = await client.post(f"/internal/bots/reset-conversation/{bot_id}", params={"language": language})
+    assert response.status_code == 200, response.text
+    divider, = bot.rows("notify")
+    assert divider["id"] == response.json()["message_id"]
+    assert divider["content_text"] == t("error.conversationReset.divider", language) == expected
+
+
+@pytest.fixture
+def reset_web_app(monkeypatch, tmp_path):
     from core.vibe_agents import VibeAgentStore
     from storage.importer import ensure_sqlite_state
-    from vibe import internal_client, remote_access
-    from vibe.authorization import http_authorization_policy
     from vibe.ui_server import app
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
@@ -293,8 +317,16 @@ def test_web_reset_permissions_and_csrf(monkeypatch, tmp_path):
         store.ensure_builtin_default_agents([])
     finally:
         store.close()
+    assert app.test_client().get("/api/bots").status_code == 200  # Ensure the Bot's permanent Session exists.
+    return app
+
+
+def test_web_reset_permissions_and_csrf(monkeypatch, tmp_path, reset_web_app):
+    from vibe import internal_client, remote_access
+    from vibe.authorization import http_authorization_policy
+
+    app = reset_web_app
     local = app.test_client()
-    assert local.get("/api/bots").status_code == 200  # Ensure the Bot's permanent Session exists.
     reset = AsyncMock(return_value={"status_code": 200, "body": {"ok": True}})
     monkeypatch.setattr(internal_client, "reset_bot_conversation", reset)
     path = "/api/sessions/ses_main/reset"
@@ -321,3 +353,28 @@ def test_web_reset_permissions_and_csrf(monkeypatch, tmp_path):
                                base_url=url, environ_base=remote_peer())
         assert response.status_code == code, response.get_json()
     assert reset.await_count == 2
+
+
+@pytest.mark.parametrize("language", ["en", "zh"])
+def test_web_reset_errors_use_localized_catalog_text(monkeypatch, reset_web_app, language):
+    from tests.test_i18n_backend_keys import _bundle
+    from vibe import internal_client
+    from vibe.i18n import t
+
+    catalog = _bundle(language)
+    client = reset_web_app.test_client()
+    headers = {**csrf_headers(client), "Accept-Language": language}
+    for code, status in (
+        ("session_reset_not_bot", 409),
+        ("session_reset_unsupported_backend", 409),
+        ("session_reset_busy", 409),
+        ("session_reset_stop_failed", 409),
+        ("session_reset_unavailable", 503),
+    ):
+        reset = AsyncMock(return_value={"status_code": status, "body": {"ok": False, "code": code}})
+        monkeypatch.setattr(internal_client, "reset_bot_conversation", reset)
+        response = client.post("/api/sessions/ses_main/reset", json={}, headers=headers)
+        assert response.status_code == status
+        reset.assert_awaited_once_with("ses_main", language=language)
+        key = f"error.conversationReset.{code}"
+        assert response.get_json()["message"] == t(key, language) == catalog[key] != key
