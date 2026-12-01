@@ -113,8 +113,8 @@ def test_empty_pair_main_read_failure_is_not_private_loss(service):
         assert not lazy.exists()
 
 
-@pytest.mark.parametrize('damage', ['wrong-stamp', 'view-not-table', 'bad-manifest'])
-def test_no_completed_main_on_damaged_registry_or_baseline(sealed_source, damage):
+@pytest.mark.parametrize('damage', ['wrong-stamp', 'view-not-table', 'bad-receipt-digest'])
+def test_no_completed_main_on_damaged_registry(sealed_source, damage):
     with closing(sqlite3.connect(sealed_source.main)) as db:
         db.execute('BEGIN')
         if damage == 'wrong-stamp':
@@ -124,9 +124,40 @@ def test_no_completed_main_on_damaged_registry_or_baseline(sealed_source, damage
             db.execute(f'ALTER TABLE {name} RENAME TO retained')
             db.execute(f'CREATE VIEW {name} AS SELECT * FROM retained')
         else:
-            (sealed_source.baseline / 'manifest').write_bytes(b'{}')
+            record = cut._phase(db)
+            cut._record(db, {**record, 'manifest': 'not a digest'})
         with pytest.raises(cut.CutoverNotReady):
             cut.require_completed_main(db)
+
+
+@pytest.mark.parametrize('remaining', ['directory-gone', 'neither', 'original', 'orphan', 'link', 'baseline-damaged'])
+def test_original_generation_absence_requires_positive_evidence(sealed_source, remaining):
+    s = sealed_source
+    old = s.private
+    if remaining == 'directory-gone':
+        old.parent.rename(old.parent.with_name('retained-mobile'))
+    elif remaining == 'baseline-damaged':
+        (s.baseline / 'main.sqlite3').write_bytes(b'not the sealed image')
+    else:
+        s.baseline.rename(s.baseline.with_suffix('.retained'))
+        if remaining != 'original':
+            old.rename(old.with_suffix('.retained'))
+        if remaining == 'orphan':
+            old.with_name(old.name + '-journal').write_bytes(b'retain')
+        elif remaining == 'link':
+            old.symlink_to(old.with_suffix('.missing'))
+    with closing(sqlite3.connect(s.main)) as db:
+        db.execute('BEGIN')
+        assert cut.require_completed_main(db) is None
+        if remaining in ('directory-gone', 'neither'):
+            assert cut.completed_start_private_available(db) is False
+            assert not old.exists() and not s.baseline.exists()
+        else:
+            with pytest.raises(cut.CutoverNotReady):
+                cut.completed_start_private_available(db)
+        if remaining != 'baseline-damaged':  # paired lookup uses the bounded manifest, not a full hash scan
+            with pytest.raises(cut.CutoverNotReady):
+                cut.open_paired_source(db)
 
 
 def test_no_service_or_busy_before_seals(service):

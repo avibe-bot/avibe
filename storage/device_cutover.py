@@ -499,14 +499,29 @@ def _completed_main(db):
     _main_names(db)
     for name in MAIN_TABLES:
         _require(db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (PREFIX + name,)).fetchone())
-    directory = _legacy_path().parent
-    _private_dir(directory)
-    baseline = directory / ('baseline-' + record['cut'])
-    info = baseline.lstat()
-    _require(_identity(record.get('stage_id')) and record['stage_id'] == [info.st_dev, info.st_ino])
-    _, digest = _manifest(baseline, record['cut'], record['file'] is not None)
-    _require(record.get('manifest') == digest)
+    _require(_identity(record.get('stage_id')) and isinstance(record.get('manifest'), str)
+             and re.fullmatch('[a-f0-9]{64}', record['manifest']))
     return record
+
+
+def _baseline_contents(record, baseline, *, check_bytes):
+    info = baseline.lstat()
+    _require([info.st_dev, info.st_ino] == record['stage_id'])
+    hashes, digest = _manifest(baseline, record['cut'], record['file'] is not None)
+    _require(record['manifest'] == digest)
+    if check_bytes:
+        _require({p.name for p in baseline.iterdir()} == hashes.keys() | {'manifest'})
+        _require(all(_digest(baseline / name) == checksum for name, checksum in hashes.items()))
+
+
+def _missing_entry(path):
+    # lexists()/exists() collapse access errors into absence. Inspect the parent
+    # separately before calling this, so a dangling ancestor cannot do the same.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    return False
 
 
 def require_completed_main(registry: sqlite3.Connection | Connection) -> None:
@@ -534,23 +549,32 @@ def _check_live_private(record) -> bool:
 def completed_start_private_available(registry: sqlite3.Connection) -> bool:
     """Start diagnostic, never a private handle or permission to erase or serve.
 
-    The exceptional main-only start needs an intact baseline. Check its bytes
-    without opening SQLite on it or on the missing/foreign live generation.
-    No baseline scan on ordinary paired opens or on request/worker connections.
+    The expected digest in main does not verify the bytes. Check a present
+    baseline here, not on ordinary main-only connections. Loss of the whole
+    original generation is not authority to recreate or replay it.
     """
     with _not_ready():
         db = _registry_transaction(registry)
         record = _completed_main(db)  # failures here must never become degraded success
         # Reads of this main must succeed independently of private availability.
         registered = _registered(db) if record['file'] is None else None
+        old = _legacy_path()
+        if _missing_entry(old.parent):
+            return False
+        _private_dir(old.parent)
+        baseline = old.parent / ('baseline-' + record['cut'])
+        if _missing_entry(baseline):
+            lazy = old.with_name('device-v1.sqlite3')
+            _require(all(_missing_entry(p) for p in (*_sidecars(old), lazy, *_sidecars(lazy))))
+            if not _missing_entry(old):
+                # A surviving sentinel can identify a lost late-created store;
+                # an original populated store or intact empty layout cannot.
+                _require(record['file'] is None and _absent(old, record['cut'], install=False) is not None)
+            return False
+        _baseline_contents(record, baseline, check_bytes=True)
         try:
-            with _not_ready():
-                empty = _check_live_private(record)
-        except CutoverNotReady:
-            baseline = _legacy_path().parent / ('baseline-' + record['cut'])
-            hashes, digest = _manifest(baseline, record['cut'], record['file'] is not None)
-            _require(record['manifest'] == digest and {p.name for p in baseline.iterdir()} == hashes.keys() | {'manifest'})
-            _require(all(_digest(baseline / name) == checksum for name, checksum in hashes.items()))
+            empty = _check_live_private(record)
+        except (FileNotFoundError, CutoverNotReady):
             return False
         _require(not empty or not registered)
         return True
@@ -570,6 +594,8 @@ def open_paired_source(registry: sqlite3.Connection | Connection) -> SealedSourc
         main, old = paths.get_sqlite_state_path(), _legacy_path()
         cut, file = record['cut'], record['file']
         baseline = old.parent / ('baseline-' + cut)
+        _private_dir(old.parent)
+        _baseline_contents(record, baseline, check_bytes=False)
         if _check_live_private(record):
             _require(not _registered(db))
         return SealedSource(cut, main, old if file is not None else None, baseline, tuple(file) if file else None)
