@@ -287,7 +287,7 @@ const designFrames = frames([
     const wait = { pid: 41827, label: 'python main.py', since: ago(3) };
     const longWait = {
       pid: 41827,
-      label: '/Users/example/.local/share/uv/tools/avibe-os/bin/python3.15',
+      label: 'process module vibe.service_main',
       since: ago(3),
     };
     const extra = { themes: ['light', 'dark'] as ('light' | 'dark')[], fixtures: fixtures(copy) };
@@ -308,7 +308,7 @@ const designFrames = frames([
       ),
       frame(
         `device-channel-wait-long-phone-${lang}`,
-        `设备功能等待另一个程序结束 · 长无空格路径自动换行 · 390 宽 · ${lang}`,
+        `设备功能等待另一个程序结束 · 最长合法标签 · 390 宽 · ${lang}`,
         PHONE_390,
         { reach: on, devices: all('host'), activity, bulk: 'all_remote', deviceChannelWait: longWait },
         { themes: ['light'], fixtures: fixtures(copy) },

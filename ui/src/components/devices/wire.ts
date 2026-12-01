@@ -115,6 +115,30 @@ function proxyAccessFromWire(raw: unknown): ProxyAccess | undefined {
   return { origins, peerScope: fact.peer_scope };
 }
 
+const DEVICE_CHANNEL_WAIT_LABELS = new Set<string>([
+  'python main.py',
+  'python service_main.py',
+  'python module main',
+  'python module vibe.service_main',
+  'python page server',
+  'python command unreadable',
+  'process main.py',
+  'process service_main.py',
+  'process module main',
+  'process module vibe.service_main',
+  'process page server',
+  'process command unreadable',
+]);
+
+/**
+ * Accepts only the instance's fixed `device_channel_wait.label` vocabulary; any
+ * other non-empty text falls back to the generic label `"process"` so raw paths
+ * or commands are never shown.
+ */
+export function sanitizeDeviceChannelWaitLabel(label: string): string {
+  return DEVICE_CHANNEL_WAIT_LABELS.has(label) ? label : 'process';
+}
+
 /** Optional instance-wide notice while device features wait >60 s on another program (`device_channel_wait`). */
 function deviceChannelWaitFromWire(raw: unknown): DeviceChannelWait | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
@@ -122,12 +146,12 @@ function deviceChannelWaitFromWire(raw: unknown): DeviceChannelWait | undefined 
   const pid = typeof wait.pid === 'number' && Number.isSafeInteger(wait.pid) && wait.pid > 0
     ? wait.pid
     : undefined;
-  const label = typeof wait.label === 'string' && wait.label.trim().length > 0
+  const rawLabel = typeof wait.label === 'string' && wait.label.trim().length > 0
     ? wait.label
     : undefined;
   const since = instant(wait.since);
-  if (pid === undefined || !label || !since) return undefined;
-  return { pid, label, since };
+  if (pid === undefined || !rawLabel || !since) return undefined;
+  return { pid, label: sanitizeDeviceChannelWaitLabel(rawLabel), since };
 }
 
 export type DevicesSnapshot = {

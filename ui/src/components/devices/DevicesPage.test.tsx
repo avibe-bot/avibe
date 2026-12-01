@@ -1242,52 +1242,70 @@ describe('DevicesPageView · device_channel_wait line', () => {
         />,
       );
       const section = screen.getByRole('heading', { name: heading }).closest('section')!;
+      const headingEl = within(section).getByRole('heading', { name: heading });
       const textNode = within(section).getByText(expectedLine);
       expect(textNode.className).toContain('[overflow-wrap:anywhere]');
       const line = textNode.closest('p')!;
       expect(line.className).toContain('text-muted');
       expect(line.querySelector('button, a, svg, [data-badge]')).toBeNull();
+      // Full-width description sits directly under the shared title+action row (not squeezed beside the button).
+      expect(line.parentElement).toBe(headingEl.parentElement!.parentElement);
       view.unmount();
     }
 
     // Absent field: identical to master (no description paragraph in the My devices header).
     const withoutWait = render(<DevicesPageView reach={on} devices={parsed.devices} />);
-    const header = screen.getByRole('heading', { name: heading }).parentElement!;
+    const header = screen.getByRole('heading', { name: heading }).parentElement!.parentElement!;
     expect(header.querySelector('p')).toBeNull();
     expect(withoutWait.container.textContent).not.toContain('python main.py');
     withoutWait.unmount();
   });
 
-  it('wraps long unbroken path labels cleanly with overflow-wrap anywhere', async () => {
+  it('shows the longest legal vocabulary label with overflow-wrap anywhere', async () => {
     await i18n.changeLanguage('en');
-    const longLabel = '/Users/example/.local/share/uv/tools/avibe-os/bin/python3.15-long-unbroken';
+    const longestLegal = 'process module vibe.service_main';
     const parsed = devicesFromWire({
       mine: [{ id: 'host', group: 'mine', kind: 'host', display_name: 'MacBook Pro', current: true, functions: [] }],
-      device_channel_wait: { pid: 41827, label: longLabel, since: '2026-12-01T03:00:00Z' },
+      device_channel_wait: { pid: 41827, label: longestLegal, since: '2026-12-01T03:00:00Z' },
     });
     const view = render(
       <DevicesPageView reach={on} devices={parsed.devices} deviceChannelWait={parsed.deviceChannelWait} />,
     );
-    const expected = `Device features are waiting for another program to end before the update can finish: ${longLabel} (PID 41827).`;
+    const expected = `Device features are waiting for another program to end before the update can finish: ${longestLegal} (PID 41827).`;
     const node = screen.getByText(expected);
     expect(node.className).toContain('[overflow-wrap:anywhere]');
     view.unmount();
   });
 
-  it('renders label strictly as plain text and never as markup', async () => {
+  it.each([
+    ['path-like label', '/Users/example/.local/share/uv/tools/avibe-os/bin/python3.15'],
+    ['markup', '<img src=x onerror=alert(1)>'],
+    ['unknown word', 'celery worker'],
+  ])('normalizes an out-of-vocabulary %s to the generic "process" label', async (_kind, rawLabel) => {
     await i18n.changeLanguage('en');
-    const maliciousLabel = '<img src=x onerror=alert(1)>';
     const parsed = devicesFromWire({
       mine: [{ id: 'host', group: 'mine', kind: 'host', display_name: 'MacBook Pro', current: true, functions: [] }],
-      device_channel_wait: { pid: 99, label: maliciousLabel, since: '2026-12-01T03:00:00Z' },
+      device_channel_wait: { pid: 99, label: rawLabel, since: '2026-12-01T03:00:00Z' },
     });
     const view = render(
       <DevicesPageView reach={on} devices={parsed.devices} deviceChannelWait={parsed.deviceChannelWait} />,
     );
-    const expected = `Device features are waiting for another program to end before the update can finish: ${maliciousLabel} (PID 99).`;
-    const line = screen.getByText(expected);
-    expect(line.querySelector('img')).toBeNull();
+    const expected = 'Device features are waiting for another program to end before the update can finish: process (PID 99).';
+    expect(screen.getByText(expected)).toBeTruthy();
+    expect(view.container.textContent).not.toContain(rawLabel);
     expect(view.container.querySelector('img')).toBeNull();
     view.unmount();
+
+    // Direct view props outside the vocabulary also sanitize to "process".
+    const direct = render(
+      <DevicesPageView
+        reach={on}
+        devices={parsed.devices}
+        deviceChannelWait={{ pid: 99, label: rawLabel, since: '2026-12-01T03:00:00.000Z' }}
+      />,
+    );
+    expect(screen.getByText(expected)).toBeTruthy();
+    expect(direct.container.textContent).not.toContain(rawLabel);
+    direct.unmount();
   });
 });

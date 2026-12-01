@@ -26,6 +26,7 @@ import { clientText, connectionText, deviceName, deviceTime, healthText, joinPar
 import { BackToDevices, Confirm, IconTile, Notice, OptimizeRow } from './parts';
 import { SUPPORT_EMAIL } from '@/lib/support';
 import { claimProblemText, unbindNameKeptText } from './texts';
+import { sanitizeDeviceChannelWaitLabel } from './wire';
 import {
   RECENT_ACTIVITY_LIMIT, TESTFLIGHT_INVITE_URL, activityText, functionControl, instanceUrl, lockedOutCount,
   newestFirst, othersSignedIn, remoteDevices,
@@ -770,10 +771,14 @@ export function DevicesPageView({
       {/* ui/design: settings/devices/device-channel-wait-zh */}
       <SettingsPanel
         title={t('devices.list.mine')}
+        descriptionFullWidth
         description={deviceChannelWait
           ? (
             <span className="[overflow-wrap:anywhere]">
-              {t('devices.deviceChannelWait', { label: deviceChannelWait.label, pid: deviceChannelWait.pid })}
+              {t('devices.deviceChannelWait', {
+                label: sanitizeDeviceChannelWaitLabel(deviceChannelWait.label),
+                pid: deviceChannelWait.pid,
+              })}
             </span>
           )
           : undefined}
