@@ -82,6 +82,7 @@ class _BackupCandidate:
     #: first, and every rule that reads write order out of timestamps then reads
     #: it backwards.
     sequence: int | None = None
+    directory_identity: tuple[int, int] | None = None
 
     @property
     def position_key(self) -> tuple[str, str]:
@@ -155,9 +156,13 @@ def _plain_stat(path: Path) -> os.stat_result | None:
     return info
 
 
-def _plain_directory(path: Path) -> bool:
+def _directory_identity(path: Path) -> tuple[int, int] | None:
     info = _plain_stat(path)
-    return info is not None and stat.S_ISDIR(info.st_mode)
+    return (info.st_dev, info.st_ino) if info is not None and stat.S_ISDIR(info.st_mode) else None
+
+
+def _plain_directory(path: Path) -> bool:
+    return _directory_identity(path) is not None
 
 
 def _plain_file(path: Path) -> os.stat_result | None:
@@ -198,7 +203,7 @@ def _directory_candidate(path: Path, *, require_database: bool = True) -> _Backu
     json_match = _JSON_BACKUP_RE.fullmatch(path.name)
     sqlite_match = _SQLITE_BACKUP_RE.fullmatch(path.name)
     match = json_match or sqlite_match
-    if match is None or not _plain_directory(path):
+    if match is None or (identity := _directory_identity(path)) is None:
         return None
 
     manifest = _read_manifest(path / "manifest.json", limit=_SQLITE_MANIFEST_LIMIT if sqlite_match else None)
@@ -233,6 +238,7 @@ def _directory_candidate(path: Path, *, require_database: bool = True) -> _Backu
         suffix=int(match.group("suffix") or 0),
         position=_manifest_position(manifest),
         sequence=_manifest_sequence(manifest),
+        directory_identity=identity,
     )
 
 
@@ -401,16 +407,76 @@ def _rmdir_if_empty(path: Path) -> None:
         logger.warning("Preserving files outside Avibe's SQLite backup inventory in %s", path)
 
 
-def _finish_sqlite_directory(path: Path) -> None:
-    # A retirement receipt stays until the removals are durable. In particular,
-    # an older binary can never see a live manifest beside a partially removed
-    # copy, and a newer binary can finish after a crash anywhere in this loop.
-    for name in _COPY_FILES:
-        _unlink_regular(path / name)
-    _fsync_directory(path)
-    _unlink_regular(path / _PRUNING_MANIFEST)
-    _rmdir_if_empty(path)
-    _fsync_directory(path.parent)
+def _finish_sqlite_directory(
+    path: Path, identity: tuple[int, int], *, retire: bool = False, failed_creation: bool = False
+) -> None:
+    """Remove only reserved regular files from the directory that was admitted."""
+    fd = None
+    if os.name != "nt":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+    def check_path() -> None:
+        if _directory_identity(path) != identity:
+            raise OSError(f"SQLite backup directory changed during pruning: {path}")
+
+    def regular_info(name: str) -> os.stat_result | None:
+        if fd is None:
+            check_path()
+            return _plain_file(path / name)
+        try:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        return info if stat.S_ISREG(info.st_mode) else None
+
+    def unlink_regular(name: str) -> None:
+        if regular_info(name) is None:
+            return
+        if fd is None:
+            (path / name).unlink(missing_ok=True)
+        else:
+            try:
+                os.unlink(name, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+
+    def sync() -> None:
+        if fd is None:
+            check_path()
+            _fsync_directory(path)
+        else:
+            _fsync_directory_fd(fd, path)
+
+    try:
+        if fd is None:
+            check_path()
+        else:
+            opened = os.fstat(fd)
+            if (opened.st_dev, opened.st_ino) != identity:
+                raise OSError(f"SQLite backup directory changed before pruning: {path}")
+        if retire:
+            if regular_info("manifest.json") is None:
+                raise OSError(f"SQLite backup manifest changed before pruning: {path}")
+            if fd is None:
+                (path / "manifest.json").rename(path / _PRUNING_MANIFEST)
+            else:
+                os.rename("manifest.json", _PRUNING_MANIFEST, src_dir_fd=fd, dst_dir_fd=fd)
+            sync()
+        elif failed_creation:
+            unlink_regular("manifest.json")
+            sync()
+        # Older binaries require the original manifest. Keep the retirement
+        # receipt until the copy is durably gone so a restart can finish it.
+        for name in _COPY_FILES:
+            unlink_regular(name)
+        sync()
+        unlink_regular(_PRUNING_MANIFEST)
+        check_path()
+        _rmdir_if_empty(path)
+        _fsync_directory(path.parent)
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def _finish_legacy_sqlite(path: Path) -> None:
@@ -435,12 +501,10 @@ def _remove_candidate(candidate: _BackupCandidate) -> bool:
             if not _plain_directory(path):
                 return False
             shutil.rmtree(path)
-        elif _plain_directory(path):
+        elif candidate.directory_identity is not None:
             if _directory_candidate(path) != candidate:
                 return False
-            (path / "manifest.json").rename(path / _PRUNING_MANIFEST)
-            _fsync_directory(path)
-            _finish_sqlite_directory(path)
+            _finish_sqlite_directory(path, candidate.directory_identity, retire=True)
         elif _legacy_sqlite_candidate(path) == candidate:
             path.rename(path.with_name(path.name + _PRUNING_SUFFIX))
             _fsync_directory(path.parent)
@@ -527,7 +591,7 @@ def prune_state_backups(
     ]
 
 
-def _sqlite_prune_remnant(path: Path) -> str | None:
+def _sqlite_prune_remnant(path: Path) -> tuple[str, tuple[int, int] | None] | None:
     if (match := _SQLITE_BACKUP_RE.fullmatch(path.name)) is not None:
         info = _plain_stat(path)
         if (
@@ -540,7 +604,7 @@ def _sqlite_prune_remnant(path: Path) -> str | None:
         marker = path / _PRUNING_MANIFEST
         if os.path.lexists(marker):
             if _is_sqlite_manifest(_read_manifest(marker, limit=_SQLITE_MANIFEST_LIMIT)):
-                return "directory"
+                return ("directory", (info.st_dev, info.st_ino))
             return None
         # Windows does not encode POSIX rwx bits, so cannot establish the 0700
         # fingerprint of unlabelled directories from a previous release.
@@ -548,7 +612,7 @@ def _sqlite_prune_remnant(path: Path) -> str | None:
             return None
         with os.scandir(path) as entries:
             if all(entry.name in _COPY_FILES and _plain_file(path / entry.name) is not None for entry in entries):
-                return "directory"
+                return ("directory", (info.st_dev, info.st_ino))
     elif path.name.endswith(_PRUNING_SUFFIX):
         original = path.name.removesuffix(_PRUNING_SUFFIX)
         match = _LEGACY_SQLITE_REPAIR_RE.fullmatch(original)
@@ -556,7 +620,7 @@ def _sqlite_prune_remnant(path: Path) -> str | None:
             match is not None and _parse_timestamp(match["timestamp"]) is not None
             and _plain_file(path) is not None and not os.path.lexists(path.with_name(original))
         ):
-            return "legacy"
+            return ("legacy", None)
     return None
 
 
@@ -598,15 +662,17 @@ def prune_sqlite_startup_backups(db_path: Path, *, cancel_event=None) -> str:
                     if cancel_event is not None and cancel_event.is_set():
                         return "cancelled"
                     path = root / entry.name
-                    kind = _sqlite_prune_remnant(path)
-                    if kind is None:
+                    remnant = _sqlite_prune_remnant(path)
+                    if remnant is None:
                         continue
                     if budget == 0:
                         return "more"
                     budget -= 1
                     try:
+                        kind, identity = remnant
                         if kind == "directory":
-                            _finish_sqlite_directory(path)
+                            assert identity is not None
+                            _finish_sqlite_directory(path, identity)
                         else:
                             _finish_legacy_sqlite(path.with_name(path.name.removesuffix(_PRUNING_SUFFIX)))
                     except OSError:
@@ -671,13 +737,18 @@ def _fsync_directory(path: Path) -> None:
         logger.debug("Directory sync is unavailable for %s on this platform", path)
         return
     try:
+        _fsync_directory_fd(fd, path)
+    finally:
+        os.close(fd)
+
+
+def _fsync_directory_fd(fd: int, path: Path) -> None:
+    try:
         os.fsync(fd)
     except OSError as error:
         if error.errno not in _UNSUPPORTED_SYNC_ERRNOS:
             raise
         logger.debug("Directory sync is unavailable for %s on this filesystem", path)
-    finally:
-        os.close(fd)
 
 
 def _stamped_revisions(connection: sqlite3.Connection) -> tuple[str, ...]:
@@ -881,6 +952,7 @@ def _create_sqlite_migration_backup_locked(
 
     backup_dir = _unique_backup_dir(target_root, now=created_at)
     backup_dir.mkdir(mode=0o700)
+    identity = _directory_identity(backup_dir)
     temp_db = backup_dir / "vibe.sqlite.tmp"
     backup_db = backup_dir / "vibe.sqlite"
 
@@ -948,10 +1020,8 @@ def _create_sqlite_migration_backup_locked(
         _fsync_directory(target_root)
     except Exception:
         try:
-            if _plain_directory(backup_dir) and _plain_directory(target_root):
-                _unlink_regular(backup_dir / "manifest.json")
-                _fsync_directory(backup_dir)
-                _finish_sqlite_directory(backup_dir)
+            if identity is not None and _plain_directory(target_root):
+                _finish_sqlite_directory(backup_dir, identity, failed_creation=True)
         except OSError:
             logger.warning("Could not remove incomplete SQLite backup %s", backup_dir, exc_info=True)
         raise

@@ -295,8 +295,9 @@ SQLite count rule on an ordinary restart, even if no new copy was taken. It
 cleans up abandoned, exactly recognized copy and restore staging under the same
 lock used by their writers. Recognition uses names, metadata, and small
 manifests, not database contents. Deletion runs in batches; a busy lock defers
-maintenance without holding up readiness. The elapsed-time expiry conditions
-are the same as for the hourly maintenance pass.
+maintenance without holding up readiness. The 72-hour eligibility rules are
+unchanged, but both passes leave linked state paths alone instead of resolving
+through a symlink, junction or reparse point.
 
 SQLite pruning removes only the copy, its reserved SQLite sidecars, and the
 pruning receipt. It preserves unrelated files and displaced databases
@@ -305,7 +306,10 @@ The retired copy is no longer a rollback point even if its folder remains.
 Before unlinking any copy data, pruning renames and syncs the manifest as
 `manifest.json.pruning` (or renames the database for a legacy flat repair
 copy). Older builds ignore the retired name rather than discovering a partial
-rollback point; later starts can finish the cleanup. This does not change the
+rollback point; later starts can finish the cleanup. On POSIX, file removal
+stays within the originally opened directory even if its name is exchanged.
+Windows rechecks the directory identity, but cannot pin relative deletion or
+sync the directory with the Python interfaces used here. This does not change the
 importer's separate JSON retention or explicit repeated restores into the same
 point. Unlabelled folders are cleaned only where their original `0700` mode
 can be confirmed; inconclusive Windows folders are left alone.

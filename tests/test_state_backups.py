@@ -227,15 +227,15 @@ def test_pruning_resumes_after_interruption_before_unlinking_database(tmp_path, 
     wal.write_bytes(b"sidecar")
     notes = copy / "user.txt"
     notes.write_bytes(b"keep")
-    original = Path.unlink
+    original = os.unlink
 
     def interrupted(path, *args, **kwargs):
-        if path == copy / "vibe.sqlite":
+        if Path(path).name == "vibe.sqlite":
             raise KeyboardInterrupt
         original(path, *args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "unlink", interrupted)
+        patch.setattr(os, "unlink", interrupted)
         with pytest.raises(KeyboardInterrupt):
             prune_state_backups(root, json_retention=None, sqlite_retention=0)
     assert not wal.exists()
@@ -244,6 +244,30 @@ def test_pruning_resumes_after_interruption_before_unlinking_database(tmp_path, 
     assert backups.find_restorable_backup(root, written_at_or_after=0) is None
     assert backups.prune_sqlite_startup_backups(live) == "ok"
     assert list(copy.iterdir()) == [notes]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory descriptor")
+def test_count_eviction_does_not_follow_directory_exchanged_after_admission(tmp_path, monkeypatch):
+    root = tmp_path / "backups"
+    root.mkdir()
+    candidate = _completed_sqlite_backup(root, 1)
+    renamed = root / "moved"
+    live = tmp_path / "vibe.sqlite"
+    live.write_bytes(b"live generation")
+    original = backups._fsync_directory_fd
+
+    def exchange_after_mark(fd, path):
+        original(fd, path)
+        if path == candidate and not renamed.exists():
+            # Another process exchanges the pathname after the receipt is
+            # retired but before the first data unlink.
+            candidate.rename(renamed)
+            candidate.symlink_to(tmp_path, target_is_directory=True)
+
+    monkeypatch.setattr(backups, "_fsync_directory_fd", exchange_after_mark)
+    prune_state_backups(root, json_retention=None, sqlite_retention=0)
+    assert live.read_bytes() == b"live generation"
+    assert candidate.is_symlink()
 
 
 def test_startup_decision_cost_is_metadata_only_with_four_sparse_copies(tmp_path, monkeypatch):
