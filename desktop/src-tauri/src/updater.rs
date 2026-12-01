@@ -1248,6 +1248,15 @@ fn decision_current(app: &AppHandle, presentation: CheckPresentation) -> bool {
         _ => true,
     }
 }
+fn run_check_with_background_hold<H, F>(hold_refresh: H, check: F)
+where
+    H: std::future::Future<Output = ()> + Send + 'static,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    tauri::async_runtime::spawn(hold_refresh);
+    tauri::async_runtime::spawn(check);
+}
+
 fn check_with_presentation(app: AppHandle, interactive: bool, presentation: CheckPresentation) -> Result<(), String> {
     let updater = app.state::<Updater>();
     if updater.busy.swap(true, Ordering::SeqCst) {
@@ -1270,46 +1279,48 @@ fn check_with_presentation(app: AppHandle, interactive: bool, presentation: Chec
     updater.state.lock().expect("updater state").availability_interactive = interactive;
     set_state(&app, Phase::Checking, None);
     let hold_app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let hold = activity::update_hold(&hold_app).await;
-        if set_update_hold(&hold_app, hold) {
-            emit_state(&hold_app);
-        }
-    });
-    tauri::async_runtime::spawn(async move {
-        match find_update(&app, channel, Discovery::of(interactive)).await {
-            Ok(Some(manifest)) => settle_discovered_update(&app, manifest),
-            Ok(None) => {
-                set_state(&app, Phase::Current, None);
-                publish_check(&app);
-                settle_update(&app, None, Settlement::Completed);
-                if decision_current(&app, presentation)
-                    && should_show_current_dialog(interactive, presentation, workbench_ready(&app))
-                {
-                    let latest = app
-                        .state::<Updater>()
-                        .state
-                        .lock()
-                        .expect("updater state")
-                        .latest
-                        .clone();
-                    show(&app, &catalog().up_to_date, latest.as_deref());
+    run_check_with_background_hold(
+        async move {
+            let hold = activity::update_hold(&hold_app).await;
+            if set_update_hold(&hold_app, hold) {
+                emit_state(&hold_app);
+            }
+        },
+        async move {
+            match find_update(&app, channel, Discovery::of(interactive)).await {
+                Ok(Some(manifest)) => settle_discovered_update(&app, manifest),
+                Ok(None) => {
+                    set_state(&app, Phase::Current, None);
+                    publish_check(&app);
+                    settle_update(&app, None, Settlement::Completed);
+                    if decision_current(&app, presentation)
+                        && should_show_current_dialog(interactive, presentation, workbench_ready(&app))
+                    {
+                        let latest = app
+                            .state::<Updater>()
+                            .state
+                            .lock()
+                            .expect("updater state")
+                            .latest
+                            .clone();
+                        show(&app, &catalog().up_to_date, latest.as_deref());
+                    }
+                }
+                Err(error) => {
+                    eprintln!("desktop update check: {error}");
+                    set_state(&app, Phase::Error, None);
+                    publish_check(&app);
+                    settle_update(&app, None, Settlement::Failed("check_failed"));
+                    if interactive
+                        && decision_current(&app, presentation)
+                        && !matches!(presentation, CheckPresentation::TrustedPanel(_))
+                    {
+                        show(&app, &catalog().check_failed, None);
+                    }
                 }
             }
-            Err(error) => {
-                eprintln!("desktop update check: {error}");
-                set_state(&app, Phase::Error, None);
-                publish_check(&app);
-                settle_update(&app, None, Settlement::Failed("check_failed"));
-                if interactive
-                    && decision_current(&app, presentation)
-                    && !matches!(presentation, CheckPresentation::TrustedPanel(_))
-                {
-                    show(&app, &catalog().check_failed, None);
-                }
-            }
-        }
-    });
+        },
+    );
     Ok(())
 }
 
@@ -3067,5 +3078,17 @@ mod tests {
                 assert!(!label(phase, &c).is_empty());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn check_discovery_completes_while_hold_probe_stays_pending() {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        run_check_with_background_hold(std::future::pending::<()>(), async move {
+            let _ = done_tx.send(());
+        });
+        tokio::time::timeout(Duration::from_millis(500), done_rx)
+            .await
+            .expect("discovery must not wait on a pending hold probe")
+            .expect("discovery task dropped");
     }
 }

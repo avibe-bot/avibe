@@ -182,20 +182,6 @@ def test_python_install_edges_reread_hold_inside_upgrade_lock(monkeypatch: pytes
     assert res["code"] == "update_held_by_cutover"
 
 
-def test_desktop_check_does_not_await_hold_before_find_update() -> None:
-    from pathlib import Path
-
-    updater_rs = (Path(__file__).resolve().parents[1] / "desktop" / "src-tauri" / "src" / "updater.rs").read_text(
-        encoding="utf-8"
-    )
-    fn_start = updater_rs.index("fn check_with_presentation(")
-    fn_end = updater_rs.index("pub fn desktop_update_state(", fn_start)
-    body = updater_rs[fn_start:fn_end]
-    # Hold refresh is spawned in its own task, not awaited in the task that runs find_update.
-    find_task = body[body.index("match find_update(") - 80 : body.index("match find_update(")]
-    assert "activity::update_hold" not in find_task
-
-
 def test_cmd_upgrade_declines_before_lookup_or_plan(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(upgrade, "is_desktop_managed_runtime", lambda *_a, **_kw: False)
     monkeypatch.setattr(cli, "get_latest_version", lambda: (_ for _ in ()).throw(AssertionError("must not look up version")))
