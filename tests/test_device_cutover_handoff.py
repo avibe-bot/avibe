@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from config import paths
-from tests.fixtures.device_handoff_entry import prior_install, settle_launch_files
+from tests.fixtures.device_handoff_entry import prior_install, runtime_overlay, settle_launch_files
 from vibe import device_cutover_handoff as handoff, runtime
 
 pytestmark = pytest.mark.no_sqlite_template
@@ -89,7 +89,7 @@ def test_prior_service_worker_outlives_released_lock_and_missing_record(monkeypa
     # The worker owns no record when the new startup takes service.lock. Only
     # an inert test-owned process runs; no controller or listener is started.
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'instance'))
-    pkg = prior_install(tmp_path / 'released')
+    pkg = runtime_overlay(tmp_path / 'released')
     script = pkg.parent/'main.py' if shape == 'checkout' else pkg/'service_main.py'
     script.write_text('''from vibe import runtime
 import sys
@@ -102,8 +102,6 @@ sys.stdin.readline()
 ''')
     root = Path(__file__).resolve().parents[1]
     env = {key: os.environ[key] for key in ('PATH', 'HOME', 'SYSTEMROOT', 'AVIBE_HOME') if key in os.environ}
-    # A tiny module overlay runs only this worker, never the real service main.
-    (pkg/'__init__.py').write_text('from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n')
     cwd = pkg.parent
     arg = str(script)
     if shape == 'relative':

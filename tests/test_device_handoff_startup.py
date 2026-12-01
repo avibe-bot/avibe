@@ -12,7 +12,7 @@ import pytest
 
 from config import paths
 from core import device_channel_release
-from tests.fixtures.device_handoff_entry import fixture_birth, prior_install, settle_launch_files
+from tests.fixtures.device_handoff_entry import fixture_birth, prior_install, runtime_overlay, settle_launch_files
 from vibe import device_cutover_handoff as handoff, runtime
 
 pytestmark = pytest.mark.no_sqlite_template
@@ -328,8 +328,7 @@ def test_published_child_can_register_while_deferred_service_prepares_and_runs(m
     monkeypatch.setattr(handoff, '_active_supervisor', lambda: {'stage_durations': {'wait_service_lock_release_seconds': 0}})
     # A released supervisor published the child immediately after service spawn.
     # This child uses the real registration lock, but never constructs a server.
-    pkg = prior_install(tmp_path)
-    (pkg/'__init__.py').write_text('from pkgutil import extend_path\n__path__=extend_path(__path__,__name__)\n')
+    pkg = runtime_overlay(tmp_path)
     (pkg/'ui_server.py').write_text('from vibe.runtime import register_ui_start as run_ui_server\n')
     env = {k: os.environ[k] for k in ('HOME', 'AVIBE_HOME', 'PATH')}
     env['PYTHONPATH'] = str(Path(__file__).resolve().parents[1])
