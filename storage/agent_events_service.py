@@ -83,6 +83,7 @@ def append(
     source: Optional[str] = "agent",
     sequence: Optional[int] = None,
     context_seq: Optional[int] = None,
+    created_at: str | None = None,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {}
     if content:
@@ -94,7 +95,7 @@ def append(
         body.setdefault("text", text)
     plain = text if text is not None else body.get("text") or None
 
-    now = _utc_now_iso()
+    now = created_at or _utc_now_iso()
     payload = {
         "id": _new_event_id(),
         "scope_id": scope_id,

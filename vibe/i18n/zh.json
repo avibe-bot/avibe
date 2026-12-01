@@ -409,6 +409,14 @@
         "hint": "请选择使用相同 backend 的已启用 Agent 作为覆盖项。"
       }
     },
+    "conversationReset": {
+      "divider": "已重置对话",
+      "session_reset_not_bot": "只能重置伙伴的对话。",
+      "session_reset_unsupported_backend": "这个伙伴的后端无法重置对话。",
+      "session_reset_busy": "对话正在重置，请稍后再试。",
+      "session_reset_stop_failed": "当前轮次未能停止，对话没有重置。",
+      "session_reset_unavailable": "暂时无法重置对话，请稍后再试。"
+    },
     "sessionArchived": "该会话已归档，无法再修改。",
     "sessionArchiveUnavailable": "Avibe 控制器当前不可用，暂时无法归档该会话。请稍后重试。",
     "projectAccessDenied": "你没有权限在这个项目中创建会话。",

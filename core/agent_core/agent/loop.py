@@ -20,6 +20,7 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager, suppress
 from copy import copy, deepcopy
+from datetime import datetime, timezone
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Literal, Mapping, Optional, Sequence, TypeVar
 
@@ -151,6 +152,7 @@ from core.agent_core.harness.projection import (
     ContextView,
     ProjectionError,
     _borrowed_context_view,
+    is_conversation_reset,
     open_tool_calls,
     validate_message_append,
 )
@@ -175,6 +177,7 @@ from core.agent_core.messages import (
     usage_to_dict,
 )
 from core.agent_core.tools.base import CallInstance, JobHost, Tool, ToolContext, ToolResult
+from core.agent_input import format_harness_time
 from core.loop_watchdog import model_stream_closed, model_stream_opened
 from core.agent_core.tools.paths import read_in_worker, to_thread_joined
 
@@ -185,6 +188,7 @@ logger = logging.getLogger(__name__)
 _SKIPPED = "[skipped by policy]"
 #: Safe model-visible result for a provider tool call whose arguments failed strict JSON validation.
 _MALFORMED_TOOL_CALL = "[tool call skipped: provider returned malformed JSON arguments; no tool was executed]"
+_RESET_NOTICE_RECEIPT = "conversation_reset_notice_seq"
 
 
 class _Ended(Exception):
@@ -447,8 +451,8 @@ class Agent:
         self.prompt_notice = False
         self._cache_tracker = CacheTracker()
         self._cache_fork = False
+        self._reset_notice_seq: int | None = None
         self._seq = 0
-
     @property
     def tools(self) -> tuple[Tool, ...]:
         """The configured tools, before a run takes its own fixed set."""
@@ -1101,6 +1105,12 @@ class Agent:
                     yield retry_error, tools
                     return
                 self._scope.check()
+                if purpose == "conversation" and self._reset_notice_seq is not None:
+                    # The existing context-state commit is the admission receipt. The
+                    # overlay was never part of the stored input or its later replay.
+                    self._ctx.state[_RESET_NOTICE_RECEIPT] = self._reset_notice_seq
+                    await self._save_state()
+                    self._reset_notice_seq = None
                 cache = None
                 if self.context is not None:
                     cache = await self._scope.call(lambda: asyncio.to_thread(
@@ -1878,6 +1888,26 @@ class Agent:
         view, history, anchor = await self._scope.call(lambda: read_in_worker(
             conversation_history, tuple(self._rows), self.context is not None,
         ))
+        self._reset_notice_seq = None
+        checkpoint = view.compaction
+        if (history and isinstance(history[0], UserMessage) and checkpoint is not None
+                and is_conversation_reset(checkpoint) and checkpoint.session_id == self.session_id
+                and self._ctx.state.get(_RESET_NOTICE_RECEIPT) != checkpoint.context_seq):
+            instant = datetime.fromtimestamp(checkpoint.created_at or 0, timezone.utc).astimezone()
+            line = (
+                f"[Harness: conversation reset by the user at {format_harness_time(instant)}. "
+                "Nothing said before this point is in your context. Your memory directory and the stored "
+                f"record of this Session (messages table, session_id = '{self.session_id}') still hold it: "
+                "read what you need for the message below, and no more than that.]"
+            )
+            first = history[0]
+            if first.content and isinstance(first.content[0], TextBlock):
+                head, *tail = first.content
+                rendered = replace(first, content=(replace(head, text=f"{line}\n{head.text}"), *tail))
+            else:
+                rendered = replace(first, content=(text(line), *first.content))
+            history = (rendered, *history[1:])
+            self._reset_notice_seq = checkpoint.context_seq
         request, tools = await self._request(
             system, selected, owned_messages=(*deepcopy(self._rehydrated()), *history),
         )
