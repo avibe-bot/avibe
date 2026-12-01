@@ -25,6 +25,29 @@ IDENTITY = re.compile(r'auth|sign.?in|log.?in|log.?out|sign.?out|admission|onboa
 SHARED = re.compile(r'(^|/)([^/]*\.lock|package-lock\.json|pnpm-lock\.yaml|requirements[^/]*\.txt|pyproject\.toml|package\.json|cargo\.toml|go\.mod|go\.sum|package\.resolved|tsconfig[^/]*\.json|vite\.config\.[^/]+|conftest\.py|\.pre-commit-config\.yaml|dockerfile[^/]*)$', re.I)
 LEGACY_SENSITIVE_REQUEST = '.github/request-sensitive-checks.md'
 SENSITIVE_REQUEST_MARKER = re.compile(r'\.github/sensitive-requests/(?!\.)[^/\\\r\n]+\.md')
+WINDOWS_AGENT_PATHS = frozenset({
+    'core/agent_core/tools/args.py',
+    'core/agent_core/tools/base.py',
+    'core/agent_core/tools/edit.py',
+    'core/agent_core/tools/edit_diff.py',
+    'core/agent_core/tools/normalize.py',
+    'core/agent_core/tools/paths.py',
+    'core/agent_core/tools/read.py',
+    'core/agent_core/tools/text.py',
+    'core/agent_core/tools/truncate.py',
+    'core/agent_core/tools/windows_files.py',
+    'core/agent_core/tools/write.py',
+    'core/file_browser_service.py',
+    'core/live_database_files.py',
+    'tests/agent_core/tools/test_args.py',
+    'tests/agent_core/tools/test_database_file_reads.py',
+    'tests/agent_core/tools/test_file_kinds.py',
+    'tests/agent_core/tools/test_normalize.py',
+    'tests/agent_core/tools/test_read.py',
+    'tests/agent_core/tools/test_write_edit.py',
+    'tests/test_file_browser_backend.py',
+    'tests/test_file_browser_database_reads.py',
+})
 
 
 def is_sensitive_request_marker(path: str) -> bool:
@@ -77,6 +100,11 @@ def selected(scope: Scope) -> tuple[set[str], set[str]]:
     if 'config/v2_config.py' in paths or 'tests/test_config_snapshots.py' in paths:
         groups = groups | {'windows-config'}
         jobs = jobs | {'windows-model-hub'}
+    # Agent file tools, the file browser, and their shared live-DB path guard
+    # need real Windows filesystem semantics on both supported Windows runners.
+    if any(p in WINDOWS_AGENT_PATHS for p in paths):
+        groups = groups | {'windows-file-kinds'}
+        jobs = jobs | {'windows-agent'}
     return groups, jobs
 
 
@@ -108,7 +136,7 @@ def _standard_portfolio(paths: tuple[str, ...]) -> tuple[set[str], set[str]]:
         groups.add('desktop')
     if 'admission' in named:
         groups.add('identity')
-    if 'core/update_checker.py' in paths:
+    if 'upgrade-runtime' in named:
         groups.add('install')
     return groups, set(LINUX).union(*(PROOFS[g] for g in groups))
 
@@ -123,7 +151,7 @@ def verify(gate: str, needs: dict) -> None:
     if outputs['portfolio'] not in ('true', 'false'):
         raise ValueError('Missing portfolio disposition')
     routed = json.loads(outputs['dispatch_jobs'])
-    jobs = LINUX if gate == 'fast-gate' else EXTRA | {'windows-model-hub'}
+    jobs = LINUX if gate == 'fast-gate' else EXTRA | {'windows-model-hub', 'windows-agent'}
     legacy = {'unit-tests', 'install-upgrade-regression', 'windows-install-smoke'} if gate == 'sensitive-proof' else set()
     if set(needs) != {'changes', *jobs, *legacy}:
         raise ValueError('Missing or unexpected gate dependencies')

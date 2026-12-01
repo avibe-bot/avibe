@@ -2243,6 +2243,8 @@ final class MobileOnboardingTests: XCTestCase {
                 "appearance.colorSchemeChanged",
                 "app.info",
                 "app.openExternal",
+                // Show Home Screen Safari entry (#4619).
+                "app.openShowInSafari",
                 "app.setAccountActionAvailable",
                 "appLock.setPolicy",
                 "appLock.status",
@@ -2270,6 +2272,9 @@ final class MobileOnboardingTests: XCTestCase {
                 "liveActivity.stop",
                 "navigation.historyChanged",
                 "notifications.reconcile",
+                // Observation-only page diagnostics methods (#4638).
+                "page.reloadReason",
+                "page.streamReconnect",
                 "push.status",
                 "push.subscribe",
                 "push.unsubscribe",

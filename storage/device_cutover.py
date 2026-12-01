@@ -310,13 +310,13 @@ class SealedSource:
         with _not_ready():
             _private_dir(old.parent)
             if self.private is not None:
-                return SealedMobileStore(self.private, self.cut, self.file_identity)
+                return SealedMobileStore(self.private, self.cut, self.file_identity, source=self)
             new = old.with_name('device-v1.sqlite3')
             witness = _absent(old, self.cut, install=False)
             if witness is None:
                 _require(not any(os.path.lexists(p) for p in [new, *_sidecars(new)]))
                 return None
-            return SealedMobileStore(new, self.cut, witness)
+            return SealedMobileStore(new, self.cut, witness, source=self)
 
     def mobile_store(self, *, create=False):
         """Only a separately admitted real operation may request lazy creation."""
@@ -348,7 +348,7 @@ class SealedSource:
                             staged.rename(new)
                             _fsync_directory(new.parent)
                     witness = _witness_lazy_file(new, old, self.cut)
-                return SealedMobileStore(new, self.cut, witness)
+                return SealedMobileStore(new, self.cut, witness, source=self)
 
 
 def _witness_lazy_file(new, old, cut):
@@ -366,7 +366,8 @@ class SealedMobileStore(MobileStore):
     """Use channel Health's existing transaction/upload API over the new physical names."""
     connection_factory = ns.SealedConnection
 
-    def __init__(self, path: Path, cut: str, identity):
+    def __init__(self, path: Path, cut: str, identity, *, source=None):
+        self.source = source
         self.path, self.cut, self.identity = path, cut, tuple(identity)
         _require(tuple(_check_file(path, private=True)) == self.identity)
 
@@ -375,6 +376,9 @@ class SealedMobileStore(MobileStore):
             _require(tuple(_check_file(self.path, private=True)) == self.identity)
             _require(db.execute('PRAGMA user_version').fetchone()[0] == ns.VERSION)
             _require(db.execute(f'SELECT 1 FROM {PRIVATE_SEAL} WHERE cut=?', (self.cut,)).fetchone())
+            # Shared catalog consumers receive only the transaction. Carry the already
+            # admitted capability after verification, never select policy from a path or schema.
+            db.paired_source = self.source
 
     def open_reader(self, timeout):
         db = sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True, timeout=timeout, factory=self.connection_factory)

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, type FC } from 'react';
 import { useApi } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { apiFetch, withApiDeadline } from '@/lib/apiFetch';
+import { requestDeviceChannelVersion } from '@/lib/deviceLink';
 import {
   hasNativeCapability,
   nativeAppInfo,
@@ -14,6 +15,7 @@ import {
   type NativeSystemScheduleRequest,
 } from '@/lib/native';
 import { onPageReactivated } from '@/lib/pageActivity';
+import { useDeviceChannelVersion } from '@/lib/useDeviceChannelVersion';
 
 const MAX_CLAIMS_PER_RECONCILE = 16;
 const CLAIM_TIMEOUT_MS = 15_000;
@@ -61,8 +63,9 @@ async function claimNext(
   excludeLeaseTokens: string[],
   allowCreate: boolean,
   kinds: Array<'alarm' | 'reminder'>,
+  signal?: AbortSignal,
 ): Promise<ScheduleClaim | null> {
-  return withApiDeadline(CLAIM_TIMEOUT_MS, undefined, async (signal) => {
+  return withApiDeadline(CLAIM_TIMEOUT_MS, signal, async (reqSignal) => {
     const response = await apiFetch('/api/system-schedule/claim', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -73,7 +76,7 @@ async function claimNext(
         allow_create: allowCreate,
         kinds,
       }),
-      signal,
+      signal: reqSignal,
     });
     if (!response.ok) throw new Error(`system schedule claim failed (${response.status})`);
     const payload = await response.json();
@@ -113,9 +116,15 @@ async function deliverReceipt(pending: PendingReceipt): Promise<'accepted' | 'di
 /** Forwards durable Runtime requests through independent trusted native bridge leases. */
 export const SystemScheduleForwarder: FC = () => {
   const { connectWorkbenchEvents } = useApi();
-  const { capabilities } = useInstanceAuthorization();
-  const active = capabilities.can_chat && hasNativeCapability('systemSchedule');
+  const { capabilities, provisional } = useInstanceAuthorization();
+  const hasScheduleBridge = capabilities.can_chat && hasNativeCapability('systemSchedule');
+  const channelVersion = useDeviceChannelVersion(hasScheduleBridge && !provisional);
+  const active = hasScheduleBridge && !provisional && channelVersion === 'legacy';
+  const canSubscribeEvents = hasScheduleBridge
+    && !provisional
+    && (channelVersion === 'legacy' || channelVersion === 'indeterminate');
   const enabledRef = useRef(false);
+  const reconcileAbortRef = useRef<AbortController | null>(null);
   const claimMutexRef = useRef(false);
   // A reconcile asked for while another runs (for example when a Native call
   // finishes): run once more after it, instead of dropping the request.
@@ -176,7 +185,7 @@ export const SystemScheduleForwarder: FC = () => {
         reconcileImmediately = false;
       } finally {
         inFlightLeasesRef.current.delete(key);
-        if (reconcileImmediately) {
+        if (reconcileImmediately && enabledRef.current) {
           window.setTimeout(() => void reconcileRef.current(), 0);
         }
       }
@@ -189,7 +198,9 @@ export const SystemScheduleForwarder: FC = () => {
       const outcome = await deliverReceipt(pending);
       if (outcome !== 'retry' && pendingReceiptsRef.current.get(key) === pending) {
         pendingReceiptsRef.current.delete(key);
-        window.setTimeout(() => void reconcileRef.current(), 0);
+        if (enabledRef.current) {
+          window.setTimeout(() => void reconcileRef.current(), 0);
+        }
       }
     })().finally(() => {
       receiptDeliveryByLeaseRef.current.delete(key);
@@ -209,7 +220,7 @@ export const SystemScheduleForwarder: FC = () => {
     rerunRequestedRef.current = false;
     try {
       const identity = await readIdentity();
-      if (!identity) return;
+      if (!enabledRef.current || !identity) return;
 
       for (const [key, pending] of pendingReceiptsRef.current) {
         if (
@@ -223,7 +234,9 @@ export const SystemScheduleForwarder: FC = () => {
       }
 
       const kinds = await nativeSystemScheduleKinds();
+      if (!enabledRef.current) return;
       for (let index = 0; index < MAX_CLAIMS_PER_RECONCILE; index += 1) {
+        if (!enabledRef.current) break;
         const inFlight = [...inFlightLeasesRef.current.values()];
         const excludeLeaseTokens = [
           ...inFlight.map(({ leaseToken }) => leaseToken),
@@ -238,17 +251,20 @@ export const SystemScheduleForwarder: FC = () => {
           [...new Set(excludeLeaseTokens)],
           allowCreate,
           kinds,
+          reconcileAbortRef.current?.signal,
         );
-        if (!claim) break;
+        if (!enabledRef.current || !claim) break;
         startClaim(identity, claim);
       }
     } catch {
       // Opening or returning to the App retries; this path owns no visible error UI.
     } finally {
       claimMutexRef.current = false;
-      if (rerunRequestedRef.current) {
+      if (rerunRequestedRef.current && enabledRef.current) {
         rerunRequestedRef.current = false;
         window.setTimeout(() => void reconcileRef.current(), 0);
+      } else {
+        rerunRequestedRef.current = false;
       }
     }
   }, [startClaim, startReceiptDelivery]);
@@ -256,28 +272,67 @@ export const SystemScheduleForwarder: FC = () => {
   useEffect(() => {
     reconcileRef.current = reconcile;
     enabledRef.current = active;
+    if (!active) return undefined;
+    const abortController = new AbortController();
+    reconcileAbortRef.current = abortController;
     // Claims run when the page opens, each time it comes back to the
     // foreground, when an Agent turn ends (the turn that asked for an alarm
     // has queued it by then) and when the event stream (re)connects. Never on
     // a timer. Interim: #3967 replaces these triggers with a push of the
     // request itself.
     void reconcile();
-    const stopReactivation = onPageReactivated(() => void reconcile());
+    const stopReactivation = onPageReactivated(() => {
+      void (async () => {
+        const probe = await requestDeviceChannelVersion(apiFetch, undefined, {
+          honorRetryNotBefore: true,
+          reprobeLegacy: true,
+          scheduleAutoRetry: true,
+        });
+        if (probe.kind === 'legacy' && enabledRef.current) {
+          void reconcileRef.current();
+        }
+      })();
+    });
     return () => {
       enabledRef.current = false;
+      abortController.abort();
+      if (reconcileAbortRef.current === abortController) {
+        reconcileAbortRef.current = null;
+      }
       stopReactivation();
     };
   }, [active, reconcile]);
 
   useEffect(() => {
-    if (!active) return undefined;
+    if (!canSubscribeEvents) return undefined;
     return connectWorkbenchEvents({
-      onTurnEnd: () => void reconcileRef.current(),
+      onTurnEnd: () => {
+        if (enabledRef.current) {
+          void reconcileRef.current();
+          return;
+        }
+        void requestDeviceChannelVersion(apiFetch, undefined, {
+          honorRetryNotBefore: true,
+          scheduleAutoRetry: true,
+        });
+      },
       // The stream replays nothing it missed: catch up on a turn end lost
-      // while it was down (the documented use of `onConnected`).
-      onConnected: () => void reconcileRef.current(),
+      // while it was down (the documented use of `onConnected`), after
+      // re-probing an unpinned version state so an in-place switch goes inert.
+      onConnected: () => {
+        void (async () => {
+          const probe = await requestDeviceChannelVersion(apiFetch, undefined, {
+            honorRetryNotBefore: true,
+            reprobeLegacy: true,
+            scheduleAutoRetry: true,
+          });
+          if (probe.kind === 'legacy' && enabledRef.current) {
+            void reconcileRef.current();
+          }
+        })();
+      },
     });
-  }, [active, connectWorkbenchEvents]);
+  }, [canSubscribeEvents, connectWorkbenchEvents]);
 
   return null;
 };

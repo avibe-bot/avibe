@@ -192,6 +192,29 @@ def _rounded_seconds(seconds: float) -> float:
     return round(max(0.0, seconds), 3)
 
 
+MAINTENANCE_LOCK_HELD = "maintenance_lock_held"
+
+
+def offline_maintenance_holds_service_lock() -> bool:
+    """Offline maintenance holds *both* the UI startup gate and the raw service lock."""
+    from storage.lock import probe_lock_holder
+
+    if probe_lock_holder(paths.get_runtime_dir() / "ui-start.lock") != "held":
+        return False
+    try:
+        with get_service_lock_path().open("r+", encoding="utf-8") as lock_file:
+            if _take_service_lock(lock_file):
+                _unlock_file(lock_file)
+                return False
+            # Older services can have a pid but no verifiable start token. A
+            # live recorded pid is not positive evidence of offline maintenance.
+            pid = _lock_file_pid(lock_file)
+            return not pid or not pid_alive(pid)
+    except OSError:
+        # No lock file, or a probe that itself failed: not a maintenance signal.
+        return False
+
+
 class ServiceAlreadyRunningError(RuntimeError):
     def __init__(self, *, lock_path: Path, holder_pid: int | None = None):
         self.lock_path = lock_path
@@ -493,6 +516,8 @@ def _open_service_instance_lock():
 
 
 def _write_service_instance_lock_record(lock_file, phase: str) -> None:
+    from vibe import __version__
+
     lock_file.seek(0)
     lock_file.truncate()
     lock_file.write(
@@ -503,6 +528,7 @@ def _write_service_instance_lock_record(lock_file, phase: str) -> None:
                 "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "started_at": process_create_time(os.getpid()),
                 "start_token": process_start_token(os.getpid()),
+                "avibe_version": __version__,
                 "phase": phase,
                 "command": get_process_command(os.getpid()),
             },
@@ -639,6 +665,20 @@ def service_instance_started(pid: int) -> bool:
     return record.get("pid") == pid and record.get("phase") == SERVICE_PHASE_RUNNING
 
 
+def running_service_version() -> str | None:
+    """The started controller's own version, never the reading UI or CLI's."""
+    available, pid = service_instance_lock_available()
+    if available or not pid:
+        return None
+    record = read_service_instance_lock_record() or {}
+    if record.get("pid") != pid or record.get("phase") != SERVICE_PHASE_RUNNING:
+        return None
+    token, version = record.get("start_token"), record.get("avibe_version")
+    if token and token == process_start_token(pid) and isinstance(version, str):
+        return version
+    return None
+
+
 def service_instance_still_starting(pid: int) -> bool:
     """Whether ``pid``'s own record says it is still on its way up.
 
@@ -702,7 +742,7 @@ def service_borrow_is_live(token: object) -> bool:
             and handle.owner == (os.getpid(), threading.current_thread()) and current_process_owns_service_instance())
 
 
-def release_service_instance_lock() -> None:
+def release_service_instance_lock(*, verify_owner: bool = False) -> None:
     global _SERVICE_INSTANCE_LOCK_HANDLE, _SERVICE_INSTANCE_LOCK_OWNER_PID, _PENDING_SQLITE_BACKUP_READINESS
     lock_file = _SERVICE_INSTANCE_LOCK_HANDLE
     # Test the very object this call would release. There is no mutable
@@ -712,9 +752,14 @@ def release_service_instance_lock() -> None:
     _PENDING_SQLITE_BACKUP_READINESS = None
     if lock_file is None:
         return
+    remove_records = not verify_owner or current_process_owns_service_instance()
     _SERVICE_INSTANCE_LOCK_HANDLE = None
     _SERVICE_INSTANCE_LOCK_OWNER_PID = None
     try:
+        if not remove_records:
+            # The pathname may already belong to a successor. Close only our
+            # original descriptor; neither of the current records is ours.
+            return
         try:
             paths.get_runtime_pid_path().unlink(missing_ok=True)
         except OSError:
@@ -1770,6 +1815,10 @@ class _RuntimePidRecord:
             raise RuntimeError(f"Cannot verify process identity for {path}") from exc
         if not isinstance(identities, list) or not all(isinstance(item, dict) for item in identities):
             raise RuntimeError(f"Invalid process identity for {path}")
+        return cls._from_identities(pid, path, stamp, identities)
+
+    @classmethod
+    def _from_identities(cls, pid, path, stamp, identities):
         for identity in identities:
             if identity.get("pid") == pid and identity.get("stamp") == stamp:
                 return cls(pid, path, stamp, identity["start_token"])
@@ -2988,9 +3037,8 @@ def register_ui_start() -> None:
 class OfflineMaintenanceUnavailable(RuntimeError):
     def __init__(self, reason: str):
         super().__init__(
-            f"Offline compaction refused: {reason}. --compact requires both the Avibe service and Web UI "
-            "to be stopped. Run 'vibe stop' explicitly from a separate terminal, then retry; "
-            "omit --compact to run retention online. No retention was performed."
+            f"Offline maintenance refused: {reason}. The Avibe service and Web UI must be stopped. "
+            "Run 'vibe stop' from a separate terminal, then retry."
         )
 
 

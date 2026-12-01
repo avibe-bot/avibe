@@ -56,6 +56,7 @@ from vibe.ui_compat import (
 
 from config import paths
 from config.v2_config import CONFIG_LOCK, V2Config
+from core.live_database_files import require_non_database_file
 from core.computer_use import (
     ComputerUseStatus,
     desktop_computer_use_shell_is_live,
@@ -2595,6 +2596,11 @@ def enforce_remote_access_cookie():
     if http_authorization_policy(request.method, request.path).direct_loopback_only:
         if not _is_direct_loopback_connection():
             return jsonify({"ok": False, "error": "direct_loopback_required"}), 403
+    if request.method == "GET" and request.path == "/health" and _is_direct_loopback_connection():
+        from vibe.authorization import instance_owner_context
+
+        g.authorization_context = instance_owner_context()
+        return None
     config = _load_remote_access_config()
     if request.path == "/remote/claim/callback":
         # Never route a credential-bearing callback through ordinary login's `next` URL.
@@ -2609,15 +2615,20 @@ def enforce_remote_access_cookie():
 
     local_request = _is_local_request(config)
     docker_probe_request = _is_trusted_docker_loopback_probe()
-    from vibe.ui_mobile_routes import canonical_device_route, is_device_route
+    from vibe.ui_mobile_routes import canonical_device_route, is_device_route, retired_device_response, retired_device_route
 
     channel_route = False
     if device_channel_release.SHIPS_V1:
         from vibe.ui_device_channel_routes import CHANNEL_NATIVE_ROUTES
         channel_route = (request.method, request.path) in CHANNEL_NATIVE_ROUTES
     if channel_route or is_device_route(request.method, request.path):
-        canonical = (request._request.scope.get('raw_path') == request.path.encode('ascii')
-                     and not request._request.scope.get('query_string')) if channel_route else canonical_device_route(request._request)
+        if channel_route:
+            canonical = (request._request.scope.get('raw_path') == request.path.encode('ascii')
+                         and not request._request.scope.get('query_string'))
+        elif device_channel_release.SHIPS_V1:
+            canonical = retired_device_route(request._request)
+        else:
+            canonical = canonical_device_route(request._request)
         if not canonical:
             return jsonify({"ok": False, "code": "device_unauthorized"}), 401
         # Keep the existing origin-host fence, then delegate authentication to
@@ -2635,6 +2646,8 @@ def enforce_remote_access_cookie():
         if _auth_rate_limited():
             return _auth_rate_limit_response()
         g.mobile_device_route = True
+        if device_channel_release.SHIPS_V1 and not channel_route:
+            return retired_device_response()
         return None
     if config is None:
         if local_request or docker_probe_request:
@@ -2662,12 +2675,17 @@ def enforce_remote_access_cookie():
         return jsonify({"ok": False, "error": "remote_access_session_secret_missing"}), 503
     cookie = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
     stream_path = re.fullmatch(r"/show/([^/]+)/(?:__show/events|__events)/*", request.path)
-    if stream_path and request.method == "GET" and request.args.get("stream") == "1":
-        from vibe.show_live_authority import ShowAccessEnded, ShowFence
+    workbench_stream = request.method == "GET" and request.path == "/api/events"
+    if workbench_stream or (stream_path and request.method == "GET" and request.args.get("stream") == "1"):
+        from vibe.show_live_authority import InstanceStreamFence, ShowAccessEnded, ShowFence
 
         try:
-            fence = ShowFence.remote(stream_path[1], cookie, _effective_normalized_host())
-            g.show_stream_fence = fence
+            if workbench_stream:
+                fence = InstanceStreamFence.admit(cookie, _effective_normalized_host())
+                g.workbench_stream_fence = fence
+            else:
+                fence = ShowFence.remote(stream_path[1], cookie, _effective_normalized_host())
+                g.show_stream_fence = fence
             identity, resolution = fence.identity, fence.resolution
         except ShowAccessEnded as exc:
             identity, resolution = None, remote_access.AuthorizationResolution(exc.state)
@@ -3657,22 +3675,21 @@ class _InstanceAddressRoleMiddleware:
             finally:
                 instance_address.end_cleanup_response(host)
             return True
-        from vibe.ui_mobile_routes import DEVICE_PREFIX
+        from vibe.ui_mobile_routes import DEVICE_PREFIX, retired_device_response, retired_device_route
 
         path = scope.get("path") or "/"
         method = scope["method"]
-        raw_path = (scope.get("raw_path") or path.encode("utf-8", "ignore")).decode("latin-1")
-        request_headers = {key: value.decode("latin-1") for key, value in scope.get("headers") or ()}
-        cookie_header = "; ".join(
-            value.decode("latin-1") for key, value in scope.get("headers") or () if key == b"cookie"
-        )
-        status, content_type, body = 410, "text/html; charset=utf-8", b""
-        clear = instance_address_responses.CLEAR_SITE_DATA
         if path == DEVICE_PREFIX or path.startswith(f"{DEVICE_PREFIX}/"):
-            # The phone stops and clears locally on 401. Its body is never read.
+            # Only the exact retired contract gets 426. All other device-prefix
+            # traffic keeps the released refusal; neither answer reads the body.
+            retired = (retired_device_response()
+                       if device_channel_release.SHIPS_V1 and retired_device_route(FastAPIRequest(scope)) else None)
             if not await self._begin_cleanup(host):
                 return False
             try:
+                if retired is not None:
+                    await retired(scope, receive, send)
+                    return True
                 await send({
                     "type": "http.response.start",
                     "status": 401,
@@ -3682,6 +3699,13 @@ class _InstanceAddressRoleMiddleware:
             finally:
                 instance_address.end_cleanup_response(host)
             return True
+        raw_path = (scope.get("raw_path") or path.encode("utf-8", "ignore")).decode("latin-1")
+        request_headers = {key: value.decode("latin-1") for key, value in scope.get("headers") or ()}
+        cookie_header = "; ".join(
+            value.decode("latin-1") for key, value in scope.get("headers") or () if key == b"cookie"
+        )
+        status, content_type, body = 410, "text/html; charset=utf-8", b""
+        clear = instance_address_responses.CLEAR_SITE_DATA
         reported_receipt = ""
         if method == "POST" and path == instance_address.CLEARED_REPORT_PATH:
             reported_receipt = (await _bounded_request_text(receive, 256)).strip()
@@ -4433,13 +4457,11 @@ async def show_runtime_hmr_websocket(websocket: WebSocket, session_id: str):
     await _serve_show_hmr(websocket, fence)
 
 
-async def _serve_show_hmr(websocket, fence, *, external_prefix=None):
-    from vibe.show_live_authority import ShowAccessEnded
+async def _monitor_instance_stream(fence):
     from vibe.sse_broker import broker, SSE_BROKER_CLOSED_EVENT
 
     sub_id, queue = broker.subscribe_authorization()
-
-    async def monitor():
+    try:
         while True:
             try:
                 kind, _ = await asyncio.wait_for(queue.get(), _AUTHORIZATION_REVISION_RECHECK_SECONDS)
@@ -4448,10 +4470,16 @@ async def _serve_show_hmr(websocket, fence, *, external_prefix=None):
             except asyncio.TimeoutError:
                 pass
             await fence.check()
+    finally:
+        broker.unsubscribe(sub_id)
+
+
+async def _serve_show_hmr(websocket, fence, *, external_prefix=None):
+    from vibe.show_live_authority import ShowAccessEnded
 
     tasks = (asyncio.create_task(_proxy_show_runtime_websocket(websocket, fence.session_id, fence=fence,
                                                                external_prefix=external_prefix)),
-             asyncio.create_task(monitor()))
+             asyncio.create_task(_monitor_instance_stream(fence)))
     code = None
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -4468,7 +4496,6 @@ async def _serve_show_hmr(websocket, fence, *, external_prefix=None):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        broker.unsubscribe(sub_id)
     if code is not None:
         await websocket.close(code=code)
 
@@ -4506,7 +4533,7 @@ async def _event_websocket(
     websocket: WebSocket,
     handler: Callable,
     *,
-    ping_reply_frame: str | None = None,
+    allow_ping: bool = False,
 ):
     from vibe.event_websocket import stream_event_response
 
@@ -4528,7 +4555,7 @@ async def _event_websocket(
         }
         return await app.dispatch_native_request(FastAPIRequest(scope), handler, parse_json=False)
 
-    await stream_event_response(websocket, response, ping_reply_frame=ping_reply_frame)
+    await stream_event_response(websocket, response, allow_ping=allow_ping)
 
 
 @app.websocket("/api/events")
@@ -4539,7 +4566,7 @@ async def workbench_events_websocket(websocket: WebSocket):
     await _event_websocket(
         websocket,
         response,
-        ping_reply_frame=_workbench_event_heartbeat_frame(),
+        allow_ping=True,
     )
 
 
@@ -4578,35 +4605,28 @@ async def terminal_websocket(websocket: WebSocket, session_id: str):
         return
     config = _load_remote_access_config()
     local_request = _websocket_is_local_request(websocket, config)
-    remote_identity = None
-    remote_payload = None
-    remote_session_cookie = None
-    remote_request_host = None
+    from vibe.show_live_authority import InstanceStreamFence, ShowAccessEnded
+
+    fence = remote_payload = None
     if not local_request:
         from vibe import remote_access
-
-        remote_session_cookie = getattr(websocket, "cookies", {}).get(
-            remote_access.SESSION_COOKIE_NAME
-        )
-        remote_request_host = _websocket_normalized_host(websocket)
-        remote_identity, resolution = await _remote_access_websocket_authorization(
-            websocket,
-            config,
-        )
-        if resolution is None or not resolution.current:
-            await _close_websocket_for_authorization(
-                websocket,
-                resolution.state if resolution is not None else "invalid_identity",
-            )
-            return
-        remote_payload = resolution.payload
         from vibe.authorization import context_from_session_payload
 
-        if not _websocket_context_authorized(
-            context_from_session_payload(remote_payload),
-            minimum_role="editor",
-        ):
-            await websocket.close(code=1008)
+        try:
+            fence = await asyncio.to_thread(
+                InstanceStreamFence.admit, getattr(websocket, "cookies", {}).get(remote_access.SESSION_COOKIE_NAME),
+                _websocket_normalized_host(websocket),
+            )
+            remote_payload = fence.resolution.payload
+            if not _websocket_context_authorized(context_from_session_payload(remote_payload), minimum_role="editor"):
+                await websocket.close(code=1008)
+                return
+            await fence.check()
+        except ShowAccessEnded as exc:
+            await _close_websocket_for_authorization(websocket, exc.state)
+            return
+        except Exception:
+            await _close_websocket_for_authorization(websocket, "unavailable")
             return
     await websocket.accept()
     remote_addr = _websocket_client_host(websocket) or "unknown"
@@ -4632,20 +4652,11 @@ async def terminal_websocket(websocket: WebSocket, session_id: str):
                 websocket,
                 effective_session_id,
                 initial_cwd=initial_cwd,
+                **({"check_access": fence.check} if fence else {}),
             )
         )
         authorization_revision_task = (
-            asyncio.create_task(
-                _wait_for_remote_session_authorization_loss(
-                    config,
-                    remote_identity,
-                    remote_payload,
-                    session_cookie=remote_session_cookie,
-                    request_host=remote_request_host,
-                )
-            )
-            if config is not None and remote_identity is not None and remote_payload is not None
-            else None
+            asyncio.create_task(_monitor_instance_stream(fence)) if fence else None
         )
         waiters = {handler_task}
         if authorization_revision_task is not None:
@@ -4655,11 +4666,12 @@ async def terminal_websocket(websocket: WebSocket, session_id: str):
             return_when=asyncio.FIRST_COMPLETED,
         )
         if authorization_revision_task is not None and authorization_revision_task in done:
-            outcome = await authorization_revision_task
-            logger.info("terminal.authorization_%s session_ref=%s", outcome, session_ref)
-            await websocket.close(code=_authorization_websocket_close_code(outcome))
+            await authorization_revision_task
+            await websocket.close(code=1001)
         else:
             await handler_task
+    except ShowAccessEnded as exc:
+        await websocket.close(code=_authorization_websocket_close_code(exc.state))
     except TerminalServiceError as exc:
         # Transient "try again shortly" conditions (not server faults): too_many_sessions (cap
         # full) and session_opening (the id is mid-open or mid-teardown). Close with 1013 so
@@ -4816,35 +4828,6 @@ def _show_page_mutation_allowed(context: Any) -> bool:
     return context is not None and context.has_role("editor")
 
 
-async def _wait_for_remote_session_authorization_loss(
-    config: V2Config,
-    identity: Mapping[str, Any],
-    payload: Mapping[str, Any] | None = None,
-    *,
-    session_cookie: str | None,
-    request_host: str | None,
-) -> str:
-    """Return the terminal state for one accepted remote socket."""
-
-    from vibe.authorization import context_from_session_payload
-
-    if payload is None:
-        payload = identity
-    initial_context = context_from_session_payload(payload)
-    while True:
-        await asyncio.sleep(_AUTHORIZATION_REVISION_RECHECK_SECONDS)
-        resolution = await _live_remote_authorization_resolution(
-            config,
-            identity,
-            session_cookie=session_cookie,
-            request_host=request_host,
-        )
-        if resolution.state != "current" or resolution.payload is None:
-            return resolution.state
-        if context_from_session_payload(resolution.payload) != initial_context:
-            return "changed"
-
-
 def _show_runtime_hmr_origin_allowed(websocket: Any) -> bool:
     """Gate every Show HMR socket on the page's own exact origin.
 
@@ -4890,118 +4873,6 @@ def _remote_authorization_sse_frame(state: str) -> str:
         "event: remote.authorization\n"
         f"data: {json.dumps({'state': state, 'error': error}, separators=(',', ':'))}\n\n"
     )
-
-
-async def _remote_stream_authorization_state(
-    config: V2Config,
-    identity: Mapping[str, Any],
-    initial_payload: Mapping[str, Any],
-    *,
-    session_cookie: str | None,
-    request_host: str | None,
-) -> str:
-    from vibe.authorization import context_from_session_payload
-
-    resolution = await _live_remote_authorization_resolution(
-        config,
-        identity,
-        session_cookie=session_cookie,
-        request_host=request_host,
-    )
-    if not resolution.current or resolution.payload is None:
-        return resolution.state
-    if context_from_session_payload(resolution.payload) != context_from_session_payload(initial_payload):
-        return "changed"
-    return "current"
-
-
-async def _live_remote_authorization_resolution(
-    config: V2Config,
-    identity: Mapping[str, Any],
-    *,
-    session_cookie: str | None,
-    request_host: str | None,
-):
-    """Revalidate the accepted remote session before refreshing its authority."""
-
-    from vibe import remote_access
-
-    try:
-        live_config = await asyncio.to_thread(V2Config.load)
-    except Exception:
-        logger.warning("live remote authorization config reload failed", exc_info=True)
-        return remote_access.AuthorizationResolution(
-            "unavailable",
-            reason="remote_access_config_unavailable",
-        )
-
-    cloud = live_config.remote_access.vibe_cloud
-    if not cloud.enabled or not cloud.session_secret:
-        return remote_access.AuthorizationResolution(
-            "invalid_identity",
-            reason=(
-                "remote_access_disabled"
-                if not cloud.enabled
-                else "remote_access_session_secret_missing"
-            ),
-        )
-    if not request_host or not _remote_access_host_allowed(live_config, request_host):
-        return remote_access.AuthorizationResolution(
-            "invalid_identity",
-            reason="remote_access_host_mismatch",
-        )
-    live_identity = await asyncio.to_thread(
-        remote_access.parse_session_identity,
-        live_config,
-        session_cookie,
-    )
-    if live_identity is None or live_identity != dict(identity):
-        return remote_access.AuthorizationResolution(
-            "invalid_identity",
-            reason="identity_invalid",
-        )
-    return await remote_access.resolve_current_authorization_async(
-        live_config,
-        live_identity,
-    )
-
-
-async def _remote_access_websocket_authorization(
-    websocket: Any,
-    config: V2Config | None,
-) -> tuple[dict[str, Any] | None, Any]:
-    from vibe import remote_access
-
-    if config is None or _websocket_is_local_request(websocket, config):
-        return None, None
-    if not _remote_access_host_allowed(config, _websocket_normalized_host(websocket)):
-        return None, remote_access.AuthorizationResolution(
-            "invalid_identity",
-            reason="remote_access_host_mismatch",
-        )
-    cloud = config.remote_access.vibe_cloud
-    if not cloud.enabled or not cloud.session_secret:
-        return None, remote_access.AuthorizationResolution(
-            "invalid_identity",
-            reason=(
-                "remote_access_disabled"
-                if not cloud.enabled
-                else "remote_access_session_secret_missing"
-            ),
-        )
-    cookie_value = websocket.cookies.get(remote_access.SESSION_COOKIE_NAME)
-    identity = await asyncio.to_thread(
-        remote_access.parse_session_identity,
-        config,
-        cookie_value,
-    )
-    if identity is None:
-        return None, remote_access.AuthorizationResolution(
-            "invalid_identity",
-            reason="identity_invalid",
-        )
-    resolution = await remote_access.resolve_current_authorization_async(config, identity)
-    return identity, resolution
 
 
 def _remote_access_websocket_session_payload(websocket: Any, config: V2Config | None) -> dict[str, Any] | None:
@@ -10142,6 +10013,57 @@ def _device_health_access(viewer, *, clearing=False):
         yield live, conn, identity
 
 
+@contextmanager
+def _paired_device_catalog(viewer, *, write=False, require_health=False):
+    """Bind the signed viewer, account and verified storage to this one catalog operation."""
+    import sqlite3
+    from config.v2_config import config_file_lock
+    from contextlib import nullcontext
+    from sqlalchemy.exc import SQLAlchemyError
+    from core.mobile_health_contract import MobileError
+    from core.handlers.mobile_health import live_owner
+    from storage.device_channel_registry import settings_writer
+    from storage.device_cutover import CutoverNotReady, open_paired_source
+    from storage.device_functions import DeviceError
+    from core.handlers.devices import _preflight_read
+    try:
+        with _device_health_access(viewer) as (context, reg, identity):
+            allowed = bool(viewer[2] and context.is_instance_owner)
+            scoped_viewer = viewer[0],viewer[1],allowed,viewer[3]
+            if reg is None:
+                from core.handlers.devices import _scope
+                from vibe.binding_admission import reset_in_progress
+                config = _load_remote_access_config()
+                expected = _scope(config)
+                if allowed:
+                    try:
+                        identity = live_owner(config)
+                    except MobileError:
+                        if require_health:
+                            raise
+                        identity = {}
+                    if identity and identity['id'] != expected[0]:
+                        raise DeviceError('device_access_forbidden',403)
+            if require_health and not (allowed and identity and identity.get('owner_subject')):
+                raise DeviceError('device_access_forbidden',403)
+            transaction = nullcontext(reg) if reg is not None else settings_writer() if write else _preflight_read()
+            with (config_file_lock() if reg is None else nullcontext()), transaction as conn:
+                if reg is None and (reset_in_progress() or _scope(_load_remote_access_config()) != expected
+                                    or _device_viewer() != viewer):
+                    raise DeviceError('device_access_forbidden',403)
+                instance = expected[0] if reg is None else context.instance_id
+                owner_email = ((identity or {}).get('owner') if reg is None else context.email) if allowed else None
+                scope = instance, (owner_email or '').casefold() or None
+                health = identity if allowed and identity and identity.get('owner_subject') else {}
+                yield conn, scoped_viewer, health, open_paired_source(conn), scope
+    except SQLAlchemyError:
+        raise DeviceError('device_access_forbidden',403) from None
+    except (OSError, sqlite3.Error, CutoverNotReady):
+        raise DeviceError('private_storage_unavailable',503) from None
+    except MobileError as exc:
+        raise DeviceError(exc.code, exc.status) from None
+
+
 def _device_health_identity(viewer):
     """Verify Health separately from the unchanged general device permissions."""
     from core.handlers.mobile_health import current_identity, context_is_owner
@@ -10358,9 +10280,10 @@ async def device_list():
 
         list_viewer = viewer
 
-        def snapshot(conn, health_identity):
+        def snapshot(conn, health_identity, **storage):
             now = int(time.time())
-            snap = device_catalog.snapshot(conn, list_viewer, *scope, now, paths=paths, health_identity=health_identity)
+            snap = device_catalog.snapshot(conn, list_viewer, *scope, now, paths=paths, health_identity=health_identity,
+                                           **storage)
             sign_outs = recent(conn, _device_issuer_scope(list_viewer) or binding, subject, list_viewer[2], now)
             return *snap, sign_outs, list_viewer[2]
 
@@ -10369,11 +10292,33 @@ async def device_list():
                 conn.exec_driver_sql('BEGIN')
                 return snapshot(conn, health_identity)
 
+        def paired_catalog(reg, identity):
+            from storage.device_legacy_provider import catalog_store
+            try:
+                with catalog_store(reg) as store:
+                    history = False
+                    if store is not None:
+                        with store.transaction(read_only=True) as private:
+                            history = private.execute('SELECT 1 FROM health_days LIMIT 1').fetchone() is not None
+                    return *snapshot(reg, identity or {}, paired_store=store), {'health_history': history}
+            except ChannelRegistryUnavailable:
+                raise  # never widen authorization on a registry failure
+            except (MobileError, sqlite3.Error, OSError):
+                return *snapshot(reg, identity or {}, paired_store=None), {'health_history': None}
+
         try:
             with _device_health_access(viewer) as (context, conn, identity):
                 # Fresh access may narrow ordinary listing privileges, never widen them.
                 list_viewer = binding, subject, viewer[2] and context.is_instance_owner, caller
                 require_health_authority(context)
+                if device_channel_release.SHIPS_V1:
+                    if conn is not None:
+                        return paired_catalog(conn, identity)
+                    from core.handlers.mobile_health import live_owner
+                    identity = live_owner(_load_remote_access_config()) if list_viewer[2] and scope[0] else {}
+                    with get_cached_sqlite_engine().connect() as reg:
+                        reg.exec_driver_sql('BEGIN')
+                        return paired_catalog(reg, identity)
                 fields = {'health_history': has_health_history()}
                 try:
                     if conn is None:
@@ -10427,6 +10372,7 @@ async def device_health_clear(starlette_request: FastAPIRequest):
         from core.mobile_health_authority import admitted_health_command
         from core.mobile_health_contract import MobileError
         from storage.device_functions import DeviceError
+        from storage.device_cutover_admission import CutoverNotReady
         from storage.mobile_store import MobileStore, existing_mobile_store_path, publish_mobile_schedule_changed
 
         viewer = _device_viewer()
@@ -10436,13 +10382,16 @@ async def device_health_clear(starlette_request: FastAPIRequest):
                 from storage import device_health_retirement as retire
                 from storage.device_channel_registry import settings_writer
                 from core.handlers.device_health_transaction import changed
+                from storage.device_cutover import open_paired_source
+                def begin(reg):
+                    return retire.begin_erase(reg,caller='devices',source=retire.paired(reg,open_paired_source))
                 with _device_health_access(viewer, clearing=True) as (context, reg, _), admitted_health_command(context):
                     if reg is None:
                         with settings_writer() as reg:
-                            intent = retire.begin_erase(reg,caller='devices')
+                            intent = begin(reg)
                     else:
-                        intent = retire.begin_erase(reg,caller='devices')
-                retire.finish_erase(intent)
+                        intent = begin(reg)
+                retire.finish_erase(intent,open_source=open_paired_source)
                 changed()
                 return {'ok':True, 'purged':True}
             with _device_health_access(viewer, clearing=True) as (context, _, _), admitted_health_command(context):
@@ -10461,7 +10410,7 @@ async def device_health_clear(starlette_request: FastAPIRequest):
         except SQLAlchemyError:
             # An unreadable registry cannot prove the original SID / binding is still current.
             return jsonify({'error': 'device_access_forbidden'}), 403
-        except (OSError, sqlite3.Error):
+        except (OSError, sqlite3.Error, CutoverNotReady):
             return jsonify({'error': 'private_storage_unavailable'}), 503
         response = jsonify(result)
         response.headers['Cache-Control'] = 'no-store'
@@ -10476,28 +10425,54 @@ async def device_health_clear(starlette_request: FastAPIRequest):
 @app.route('/api/devices/<device_id>/health/revoke', methods=['POST'])
 @app.route('/api/devices/unlinked-health/<device_id>/revoke', methods=['POST'])
 def device_function(device_id):
+    import sqlite3
     from storage import device_catalog
     from storage.db import get_cached_sqlite_engine
     from storage.device_functions import DeviceError
     viewer = _device_viewer()
     if not viewer or not viewer[0]:
         return jsonify({'error':'device_access_forbidden'}),403
-    scope = _device_owner_scope(viewer)
-    health_identity = _device_health_identity(viewer)
+    if not device_channel_release.SHIPS_V1:
+        scope = _device_owner_scope(viewer)
+        health_identity = _device_health_identity(viewer)
+    else:
+        health_identity = {}
     if request.method=='PUT' and (not isinstance(request.json,dict) or set(request.json)!={'on'} or type(request.json['on']) is not bool):
         return jsonify({'error':'invalid_device_function'}),400
     kind = 'unlinkedHealth' if request.path.startswith('/api/devices/unlinked-health/') else request.path.split('/')[4]
     try:
         channel_writer = request.method != 'GET' and device_channel_release.SHIPS_V1
-        from contextlib import nullcontext
-        from config.v2_config import config_file_lock
-        channel_health = channel_writer and kind in ('health','unlinkedHealth')
+        if device_channel_release.SHIPS_V1 and kind in ('health','unlinkedHealth'):
+            from storage import device_health_retirement as retire
+            from storage.device_cutover import CutoverNotReady, open_paired_source
+            from core.mobile_health_contract import MobileError
+            from core.handlers.device_health_transaction import changed
+            with _paired_device_catalog(viewer, write=channel_writer, require_health=True) as (conn, viewer, identity, source, scope):
+                now = int(time.time())
+                if not channel_writer:
+                    rows,_,_ = device_catalog.snapshot(conn,viewer,*scope,now,health_identity=identity,paired_store=source.existing_store())
+                    feature = next((f for f in rows.get(device_id,{}).get('functions',[]) if f['kind']=='health'),None)
+                    if feature is None:
+                        raise DeviceError('device_not_found',404)
+                    return jsonify({'function':feature})
+                result = device_catalog.change(conn,viewer,*scope,device_id,kind,False,now,health_identity=identity,source=source)
+                obligation = retire.pending_withdrawal(conn)
+            try:
+                retire.finish_withdrawal(obligation,open_source=open_paired_source)
+            except (OSError, sqlite3.Error, CutoverNotReady):
+                raise DeviceError('private_storage_unavailable',503) from None
+            except MobileError as exc:
+                raise DeviceError(exc.code,exc.status) from None
+            finally:
+                changed()
+            return jsonify(result)
         if channel_writer:
+            scope = _device_owner_scope(viewer)
             from storage.device_channel_registry import settings_writer
             transaction = settings_writer()
         else:
             transaction = get_cached_sqlite_engine().begin()
-        with (config_file_lock() if channel_health else nullcontext()), transaction as conn:
+        with transaction as conn:
             now = int(time.time())
             if not channel_writer:
                 conn.exec_driver_sql('BEGIN' if request.method=='GET' else 'BEGIN IMMEDIATE')
@@ -10509,18 +10484,6 @@ def device_function(device_id):
                 result = {'function':feature}
             else:
                 result = device_catalog.change(conn,viewer,*scope,device_id,kind,request.json['on'] if request.method=='PUT' else False,now,health_identity=health_identity)
-                if channel_health:
-                    from storage import device_health_retirement as retire
-                    obligation = retire.pending_withdrawal(conn)
-        if channel_health:
-            from core.handlers.device_health_transaction import changed
-            from core.mobile_health_contract import MobileError
-            try:
-                retire.finish_withdrawal(obligation)
-            except MobileError as exc:
-                raise DeviceError(exc.code, exc.status) from None
-            finally:
-                changed()
         return jsonify(result)
     except DeviceError as exc:
         return jsonify({'error':exc.code}),exc.status
@@ -10539,12 +10502,19 @@ def device_activity_list(device_id=None):
         limit = int(request.args.get('limit','25'))
     except ValueError:
         return jsonify({'error':'invalid_activity_limit'}),400
-    health_identity = _device_health_identity(viewer)
+    if not device_channel_release.SHIPS_V1:
+        health_identity = _device_health_identity(viewer)
     try:
-        with get_cached_sqlite_engine().connect() as conn:
-            conn.exec_driver_sql('BEGIN')
-            result = device_activity_feed.list_page(conn,viewer,_request_authorization_context(),*_device_owner_scope(viewer),
-                limit=limit,raw_cursor=request.args.get('cursor'),device=device_id or request.args.get('device_id'),health_only=device_id is not None,health_identity=health_identity)
+        options = dict(limit=limit,raw_cursor=request.args.get('cursor'),device=device_id or request.args.get('device_id'),health_only=device_id is not None)
+        if device_channel_release.SHIPS_V1:
+            with _paired_device_catalog(viewer,require_health=device_id is not None) as (conn, viewer, identity, source, scope):
+                result = device_activity_feed.list_page(conn,viewer,_request_authorization_context(),*scope,
+                                                        health_identity=identity,source=source,**options)
+        else:
+            with get_cached_sqlite_engine().connect() as conn:
+                conn.exec_driver_sql('BEGIN')
+                result = device_activity_feed.list_page(conn,viewer,_request_authorization_context(),*_device_owner_scope(viewer),
+                                                        health_identity=health_identity,**options)
         response = jsonify(result)
         response.headers['Cache-Control']='no-store'
         return response
@@ -10619,8 +10589,12 @@ def device_sign_out(device_id=None):
         context = _request_authorization_context()
         delegate = bool(binding and owner and (not caller or context.instance_access_source == 'owner'))
         retired_channel_devices = set() if device_channel_release.SHIPS_V1 else None
+        selection = {}
+        if retired_channel_devices is not None:
+            from storage.device_cutover import open_paired_source
+            selection['open_source'] = open_paired_source
         ids, count, results, deferred = device_registry.sign_out(binding, subject, owner=owner, caller=caller, device_id=device_id,
-                                      retired_channel_devices=retired_channel_devices,
+                                      retired_channel_devices=retired_channel_devices, **selection,
                                       now=int(time.time()), lifetime=remote_access.SESSION_ABSOLUTE_TTL_SECONDS,
                                       delegate=delegate, host_epoch=host_epoch, receipt_scope=issuer_scope,
                                       # Only the real owner's action (or this computer): never a
@@ -15412,6 +15386,10 @@ def _registered_media_response(
     from core.media_types import is_inline_safe_type, resolve_media_row_type
 
     mime_type = resolve_media_row_type(row.get("content_type"), str(candidate))
+    try:
+        require_non_database_file(candidate)
+    except OSError:
+        return jsonify({"error": "not_found"}), 404
     response = send_file(candidate, mimetype=mime_type)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -17504,6 +17482,14 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
     )
 
 
+def _workbench_payload_for_delivery(context, event_type, payload):
+    # Per-event disclosure is independent of a socket's stable admission. Both
+    # operations can block on SQLite; keep them on one worker, in this order.
+    if not _workbench_event_visible_to_context(context, event_type, payload):
+        return None
+    return _workbench_event_payload_for_context(context, event_type, payload)
+
+
 @app.route("/api/events", methods=["GET"])
 async def workbench_events():
     """Server-Sent Events stream for the workbench."""
@@ -17526,7 +17512,8 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
 
     import asyncio
 
-    from fastapi.responses import StreamingResponse
+    from vibe.event_websocket import EventStreamResponse
+    from vibe.show_live_authority import ShowAccessEnded
 
     from core.inbox_events import WORKBENCH_EVENTS_BRIDGE_STATUS_EVENT
     from vibe.authorization import can_receive_workbench_event
@@ -17537,18 +17524,12 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
     authorization_context = getattr(g, "authorization_context", None)
     remote_session_identity = getattr(g, "remote_session_identity", None)
     remote_session_payload = getattr(g, "remote_session_payload", None)
-    remote_config = _load_remote_access_config() if remote_session_payload is not None else None
-    remote_session_cookie = None
-    remote_request_host = None
+    fence = getattr(g, "workbench_stream_fence", None)
     # The public name this stream was admitted under: its own Host, or the one a
     # trusted proxy forwards while it rewrites Host to a local address.
     stream_host = _effective_normalized_host()
     address_receipt = None
     if remote_session_payload is not None:
-        from vibe import remote_access
-
-        remote_session_cookie = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
-        remote_request_host = _effective_normalized_host()
         browser_session_id = (remote_session_identity or {}).get("browser_session_id")
         if isinstance(browser_session_id, str) and instance_address.is_managed_name(stream_host):
             address_receipt = await asyncio.to_thread(instance_address.receipt_for_session, browser_session_id)
@@ -17561,21 +17542,36 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
         destination = instance_address.retired_destination(stream_host)
         return _address_retired_frame(destination, address_receipt) if destination else None
 
-    async def authorization_state() -> str:
-        if remote_session_payload is None:
-            return "current"
-        if remote_config is None or remote_session_identity is None:
-            return "invalid_identity"
-        return await _remote_stream_authorization_state(
-            remote_config,
-            remote_session_identity,
-            remote_session_payload,
-            session_cookie=remote_session_cookie,
-            request_host=remote_request_host,
-        )
+    async def check():
+        if remote_session_payload is not None:
+            if fence is None:
+                raise ShowAccessEnded("unavailable")
+            await fence.check()
+
+    async def check_accept():
+        try:
+            await check()
+        except ShowAccessEnded as exc:
+            return _authorization_websocket_close_code(exc.state)
+        return None
+
+    ping_wakeup = object()
+    ping_pending = False
+    live_queue = None
+
+    def request_ping():
+        # Only wake this socket's writer. It formats and fences the heartbeat
+        # just like a periodic one. A full/nonempty queue needs no wakeup.
+        nonlocal ping_pending
+        if not ping_pending:
+            ping_pending = True
+            if live_queue is not None and live_queue.empty():
+                live_queue.put_nowait((ping_wakeup, None))
 
     async def generate():
+        nonlocal live_queue, ping_pending
         sub_id, queue = broker.subscribe()
+        live_queue = queue
         # Baselined here, before anything can suspend or reach the client. A
         # fresh subscription is owed everything from this instant on, so the
         # count is 0 by construction -- reading it late looked equivalent and is
@@ -17589,10 +17585,7 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
             if retired is not None:
                 yield retired
                 return
-            state = await authorization_state()
-            if state != "current":
-                yield address_retired_frame() or _remote_authorization_sse_frame(state)
-                return
+            await check()
             if (stream_via == "other" and remote_session_payload and remote_session_identity
                     and remote_session_identity.get("sub") == remote_session_payload.get("sub")
                     and remote_session_identity.get("_device_binding") and remote_session_identity.get("browser_session_id")):
@@ -17601,12 +17594,11 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
             # First chunk = handshake + sub_id so the client can include it in
             # subsequent debug logs / cancel calls if we ever need them.
             yield ": stream connected\n\n"
-            yield _workbench_event_connected_frame(
-                sub_id,
-                via=stream_via,
-                address_receipt=address_receipt,
-                ping=ping_supported,
+            frame = _workbench_event_connected_frame(
+                sub_id, via=stream_via, address_receipt=address_receipt, ping=ping_supported,
             )
+            await check()
+            yield frame
             payload = json.dumps(
                 {
                     "type": WORKBENCH_EVENTS_BRIDGE_STATUS_EVENT,
@@ -17615,16 +17607,14 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
-            yield f"event: {WORKBENCH_EVENTS_BRIDGE_STATUS_EVENT}\ndata: {payload}\n\n"
+            frame = f"event: {WORKBENCH_EVENTS_BRIDGE_STATUS_EVENT}\ndata: {payload}\n\n"
+            await check()
+            yield frame
             last_heartbeat_at = time.monotonic()
             while True:
                 retired = address_retired_frame()
                 if retired is not None:
                     yield retired
-                    return
-                state = await authorization_state()
-                if state != "current":
-                    yield address_retired_frame() or _remote_authorization_sse_frame(state)
                     return
                 # A subscriber that lost an event is not a subscriber any more,
                 # so end its stream and let it reconnect: the fresh subscription
@@ -17653,9 +17643,14 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
                 # be filtered out of all of them, and one unconditional clock
                 # means each side has exactly one thing to stamp.
                 since_heartbeat = time.monotonic() - last_heartbeat_at
-                if since_heartbeat >= WORKBENCH_EVENT_HEARTBEAT_INTERVAL_S:
-                    yield _workbench_event_heartbeat_frame()
-                    last_heartbeat_at = time.monotonic()
+                periodic = since_heartbeat >= WORKBENCH_EVENT_HEARTBEAT_INTERVAL_S
+                if periodic or ping_pending:
+                    ping_pending = False
+                    frame = _workbench_event_heartbeat_frame()
+                    await check()
+                    yield frame
+                    if periodic:
+                        last_heartbeat_at = time.monotonic()
                     continue
                 try:
                     # Floored so an event arriving just short of the deadline
@@ -17664,6 +17659,8 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
                         queue.get(),
                         timeout=max(0.25, WORKBENCH_EVENT_HEARTBEAT_INTERVAL_S - since_heartbeat),
                     )
+                    if event_type is ping_wakeup:
+                        continue
                     if event_type == SSE_BROKER_CLOSED_EVENT:
                         return
                     if event_type == instance_address.ADDRESS_RETIRED_EVENT:
@@ -17674,25 +17671,12 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
                     if retired is not None:
                         yield retired
                         return
-                    state = await authorization_state()
-                    if state != "current":
-                        yield address_retired_frame() or _remote_authorization_sse_frame(state)
-                        return
                     if not can_receive_workbench_event(authorization_context, event_type):
-                        continue
-                    visible = await asyncio.to_thread(
-                        _workbench_event_visible_to_context,
-                        authorization_context,
-                        event_type,
-                        payload,
-                    )
-                    if not visible:
+                        if event_type == "authorization.session-revoked":
+                            await check()
                         continue
                     payload = await asyncio.to_thread(
-                        _workbench_event_payload_for_context,
-                        authorization_context,
-                        event_type,
-                        payload,
+                        _workbench_payload_for_delivery, authorization_context, event_type, payload,
                     )
                     if payload is None:
                         continue
@@ -17708,18 +17692,22 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
                             },
                             separators=(",", ":"),
                         )
-                    yield f"event: {event_type}\ndata: {payload}\n\n"
+                    frame = f"event: {event_type}\ndata: {payload}\n\n"
+                    await check()
+                    yield frame
                 except asyncio.TimeoutError:
                     # Nothing to forward. Loop round so the heartbeat is emitted
                     # by the one branch that owns it, after a fresh auth check.
                     continue
-        except asyncio.CancelledError:
-            raise
+        except ShowAccessEnded as exc:
+            response.websocket_close_code = _authorization_websocket_close_code(exc.state)
+            yield address_retired_frame() or _remote_authorization_sse_frame(exc.state)
         finally:
+            live_queue = None
             broker.unsubscribe(sub_id)
 
-    return StreamingResponse(
-        generate(),
+    response = EventStreamResponse(
+        generate(), check_accept=check_accept, request_ping=request_ping if ping_supported else None,
         media_type="text/event-stream",
         headers={
             # Disable nginx/cloudflare body buffering on the response side
@@ -17728,6 +17716,7 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
             "X-Accel-Buffering": "no",
         },
     )
+    return response
 
 
 @app.route("/api/inbox", methods=["GET"])
@@ -19096,6 +19085,10 @@ def _show_page_file_response(root: Path, asset_path: str):
     if not candidate.exists() or not candidate.is_file():
         return _show_page_file_not_found_response()
     mime_type, _ = mimetypes.guess_type(str(candidate))
+    try:
+        require_non_database_file(candidate)
+    except OSError:
+        return _show_page_file_not_found_response()
     response = send_file(candidate, mimetype=mime_type or "application/octet-stream")
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -21432,8 +21425,8 @@ async def serve_private_show_page(session_id, asset_path):
                 reason, failure_class, recovery_action = _show_page_runtime_failure_evidence(exc)
                 if _is_show_api_asset(asset_path) or _is_show_annotation_asset(asset_path):
                     return _show_page_runtime_error_response(asset_path, exc)
-                response = _show_page_runtime_failure_response(
-                    page_dir,
+                response = await asyncio.to_thread(
+                    _show_page_runtime_failure_response, page_dir,
                     page.session_id,
                     asset_path,
                     request._request,
@@ -21444,7 +21437,7 @@ async def serve_private_show_page(session_id, asset_path):
                 )
                 _log_show_runtime_unavailable(reason, public=False, fallback=response is not None)
         if response is None:
-            response = _show_page_file_response(page_dir, asset_path)
+            response = await asyncio.to_thread(_show_page_file_response, page_dir, asset_path)
         if request.method in {"GET", "HEAD"}:
             if _is_show_runtime_immutable_asset_path(asset_path):
                 return response
@@ -22025,8 +22018,8 @@ async def serve_public_show_page(share_id, asset_path):
             token = asset_path.strip("/").removeprefix("__show/media/")
             if not token or "/" in token:
                 return _show_page_file_not_found_response()
-            return _registered_media_response(
-                token,
+            return await asyncio.to_thread(
+                _registered_media_response, token,
                 expected_session_id=page.session_id,
                 expected_source="show_annotation",
                 public_show_page=True,
@@ -22108,8 +22101,8 @@ async def serve_public_show_page(share_id, asset_path):
                 reason, failure_class, recovery_action = _show_page_runtime_failure_evidence(exc)
                 if _is_show_api_asset(asset_path) or _is_show_annotation_asset(asset_path):
                     return _show_page_runtime_error_response(asset_path, exc)
-                response = _show_page_runtime_failure_response(
-                    page_dir,
+                response = await asyncio.to_thread(
+                    _show_page_runtime_failure_response, page_dir,
                     page.session_id,
                     asset_path,
                     request._request,
@@ -22120,7 +22113,7 @@ async def serve_public_show_page(share_id, asset_path):
                 )
                 _log_show_runtime_unavailable(reason, public=True, fallback=response is not None)
         if response is None:
-            response = _show_page_file_response(page_dir, asset_path)
+            response = await asyncio.to_thread(_show_page_file_response, page_dir, asset_path)
         if limited_guest:
             return _with_limited_show_policy(response)
         if request.method in {"GET", "HEAD"}:

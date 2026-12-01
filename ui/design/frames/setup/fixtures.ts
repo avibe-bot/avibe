@@ -237,6 +237,7 @@ export function setupFixtures({
   const reads: Record<string, unknown> = {
     ...hubApi({ sources, agents: agentSpecs, runtime: runtime(health, !gatewayOff), migration }),
     '/api/config': config,
+    '/api/settings/assistants': { ok: true, assistants: [] },
     '/api/agents': { ok: true, agents, default_agent_name: 'vibey' },
     // The providers screen starts an engine that is not running; the start answers with the engine as it is.
     '/api/models/runtime/start': ok({ runtime: runtime(health, !gatewayOff) }),

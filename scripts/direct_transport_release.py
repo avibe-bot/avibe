@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts import ci_release_backstop as backstop  # noqa: E402
 from scripts import release_workflow_artifacts as artifacts  # noqa: E402
 from scripts.direct_transport_notices import policy_bytes  # noqa: E402
+from scripts.release_asset_download import retry_urlopen  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "avibe-bot/avibe"
@@ -245,12 +246,21 @@ def prepare(tag, source, run_id, attempt, output):
 def public_download(url, destination, size):
     # Deliberately no authenticated API fallback: these are public availability proofs.
     request = urllib.request.Request(url, headers={"User-Agent": "avibe-sidecar-public-readback/1"})
-    with urllib.request.urlopen(request, timeout=120) as incoming, destination.open("wb") as outgoing:
+
+    def write_stream(incoming):
         total = 0
-        while chunk := incoming.read(1024 * 1024):
-            total += len(chunk)
-            require(total <= size, "public asset exceeds pinned size")
-            outgoing.write(chunk)
+        try:
+            with destination.open("wb") as outgoing:
+                while chunk := incoming.read(1024 * 1024):
+                    total += len(chunk)
+                    require(total <= size, "public asset exceeds pinned size")
+                    outgoing.write(chunk)
+        except Exception:
+            destination.unlink(missing_ok=True)
+            raise
+        return total
+
+    total = retry_urlopen(request, write_stream, timeout=120)
     require(total == size, "public asset size mismatch")
 
 

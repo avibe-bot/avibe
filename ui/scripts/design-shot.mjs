@@ -8,6 +8,7 @@
 //   --canvas <dir>                           the canvas folder the manifest names, beside <file> (default: canvas)
 //   --jobs <n>                               frames shot at once (default: up to 4, one less than the CPUs)
 //   --shard <index/total>                    one-based CI partition after selection; no shared --manifest
+//   --scale <n>                              device pixels per CSS px, 1 to 4 (default 2; 3 for App Store sizes)
 //
 // Exits 1 when a frame logs a console error or fails to render, so it doubles as `design:check`.
 import { createHash } from 'node:crypto';
@@ -37,6 +38,8 @@ const manifestPath = option('manifest', null);
 const canvas = option('canvas', 'canvas');
 const jobs = Math.max(1, Number(option('jobs', String(Math.min(4, Math.max(1, availableParallelism() - 1))))));
 const shard = parseShotShard(option('shard', null));
+const scale = Number(option('scale', '2'));
+if (!Number.isInteger(scale) || scale < 1 || scale > 4) throw new Error('--scale must be a whole number from 1 to 4');
 if (shard && manifestPath) throw new Error('--shard cannot be combined with --manifest; use independent CI outputs');
 if (args.some((arg) => arg.startsWith('--'))) throw new Error('Unknown design-shot option; headed/focus/debug modes are not supported');
 const prefixes = args;
@@ -47,7 +50,7 @@ await server.listen();
 const base = server.resolvedUrls.local[0];
 let browser;
 try {
-  browser = await launchSafeBrowser({ contextOptions: { deviceScaleFactor: 2 } });
+  browser = await launchSafeBrowser({ contextOptions: { deviceScaleFactor: scale } });
 } catch (error) {
   await server.close();
   throw error;

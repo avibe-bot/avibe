@@ -3,7 +3,7 @@
 // desktop-managed host), and a standalone Runtime's package check all map onto
 // this one model, so the same computer reads the same on every surface.
 import type { DesktopUpdateState } from '../../lib/desktopShell';
-import type { UpdateSnapshot as VersionInfo } from './types';
+import type { UpdateSnapshot as VersionInfo, UpgradeOutcome } from './types';
 import { isPrereleaseVersion, normalizeVersion, releasePrecedes, remoteRequestSettled } from './versions';
 
 export { remoteRequestSettled };
@@ -31,6 +31,7 @@ export type UpdatePanelStatus =
   | { kind: 'downloading'; progress: number | null }
   | { kind: 'installing' }
   | { kind: 'restarting' }
+  | { kind: 'restart-blocked' }
   | { kind: 'verifying' }
   | { kind: 'updated'; version: string | null; restarting?: boolean }
   | { kind: 'update-failed'; reason?: UpdateFailure; retry?: boolean };
@@ -249,7 +250,7 @@ export function modelFromRuntime(info: VersionInfo, {
   checking: boolean;
   installing: boolean;
   restarting: boolean;
-  result: { ok: boolean; target: string | null } | null;
+  result: { ok: boolean; target: string | null; outcome?: UpgradeOutcome | null } | null;
   prereleases: boolean | null;
   autoUpdate?: boolean | null;
   checkedAt: string | null;
@@ -259,12 +260,27 @@ export function modelFromRuntime(info: VersionInfo, {
   // An install the Runtime reports is running wherever it was started: another page, the CLI, the automatic update.
   const reported = info.install ?? null;
   const reportedTarget = reported?.target ? normalizeVersion(reported.target) : latest;
-  const status: UpdatePanelStatus = restarting ? { kind: 'updated', version: latest, restarting: true }
+  const serverOutcome = info.upgrade_result ?? null;
+  const localOutcome = result?.outcome ?? null;
+  const localBlockedSuperseded = localOutcome?.state === 'installed_restart_blocked' && (
+    serverOutcome?.state === 'installed_and_running'
+    || (localOutcome.installed_version !== null
+      && normalizeVersion(info.current) === normalizeVersion(localOutcome.installed_version))
+  );
+  const activeResult = localBlockedSuperseded ? null : result;
+  const outcome = serverOutcome?.state === 'installed_and_running'
+    ? serverOutcome
+    : (localBlockedSuperseded ? null : localOutcome) ?? serverOutcome;
+  const status: UpdatePanelStatus = restarting
+    ? outcome?.state === 'installed_restart_blocked'
+      ? { kind: 'restarting' }
+      : { kind: 'updated', version: latest, restarting: true }
     : installing ? { kind: 'installing' }
       : reported?.phase === 'restarting' ? { kind: 'updated', version: reportedTarget, restarting: true }
       : reported ? { kind: 'installing' }
-      : result && !result.ok ? { kind: 'update-failed', reason: 'install', retry: true }
-        : result?.ok ? { kind: 'updated', version: result.target ? normalizeVersion(result.target) : null }
+      : outcome?.state === 'installed_restart_blocked' ? { kind: 'restart-blocked' }
+      : outcome?.state === 'install_failed' || (activeResult && !activeResult.ok) ? { kind: 'update-failed', reason: 'install', retry: true }
+        : activeResult?.ok ? { kind: 'updated', version: activeResult.target ? normalizeVersion(activeResult.target) : null }
           : checking ? { kind: 'checking' }
             : info.has_update && latest ? { kind: 'available', version: latest }
               : info.error ? { kind: 'check-failed' }

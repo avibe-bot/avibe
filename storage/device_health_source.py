@@ -167,6 +167,7 @@ class Source:
     link: dict | None = None
     legacy: dict | None = None
     prior_mobile: str | None = None
+    local_digest: str | None = None  # private half of an unindexed, non-adoptable generation
 
 
 def current(reg, owner, now):
@@ -235,13 +236,16 @@ def _link_key(owner, row):
             (c.credential_hash == row['credential_hash']) & (c.grant_revision == row['grant_revision']))
 
 
-def legacy_device(reg, private, owner, old, now, *, allow_ended=False):
+def legacy_device(reg, private, owner, old, now, *, allow_ended=False, source=None):
     """Classify the indexed row, never substitute an older surviving enrollment."""
-    row = private.execute('SELECT * FROM devices WHERE id=?',(old['mobile'],)).fetchone()
+    if source is None:
+        source = getattr(private, 'paired_source', None)
+    columns = '*' if source is None else 'id,instance_id,credential_hash,last_seen,metrics,revoked_at,device_seq'
+    row = private.execute(f'SELECT {columns} FROM devices WHERE id=?',(old['mobile'],)).fetchone()
     if reg.scalar(select(owner_checks.c.mobile_id).where(owner_checks.c.mobile_id == old['mobile'])):
         raise MobileError('instance_eligibility_unavailable', 503)
-    if (not row or (row['instance_id'],row['owner_subject'],row['credential_hash']) !=
-            (owner.instance, owner.subject,old['digest'])):
+    if (not row or (row['instance_id'], row['credential_hash']) != (owner.instance, old['digest'])
+            or (source is None and row['owner_subject'] != owner.subject)):
         raise MobileError('instance_eligibility_unavailable', 503)
     if row['revoked_at'] is not None:
         if allow_ended:
@@ -257,7 +261,11 @@ def legacy_device(reg, private, owner, old, now, *, allow_ended=False):
         if allow_ended:
             return None
         raise MobileError('device_revoked', 403)
-    latest = private.execute('SELECT id FROM devices WHERE revoked_at IS NULL ORDER BY created_at DESC LIMIT 1').fetchone()
+    if source is None:
+        latest = private.execute('SELECT id FROM devices WHERE revoked_at IS NULL ORDER BY created_at DESC LIMIT 1').fetchone()
+    else:
+        latest = private.execute('SELECT id FROM devices WHERE instance_id=? AND revoked_at IS NULL '
+                                 'ORDER BY created_at DESC,id LIMIT 1', (owner.instance,)).fetchone()
     if not latest or latest[0] != old['mobile']:
         raise MobileError('instance_eligibility_unavailable', 503)
     assoc = _association(reg,owner,old['account'],old['device'],old['mobile'])

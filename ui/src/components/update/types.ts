@@ -41,6 +41,18 @@ export type UpdateInstallInProgress = {
   started_at: string;
 };
 
+export type UpgradeOutcomeState =
+  | 'installed_restart_pending'
+  | 'installed_restart_blocked'
+  | 'installed_and_running'
+  | 'install_failed';
+
+export type UpgradeOutcome = {
+  state: UpgradeOutcomeState;
+  installed_version: string | null;
+  running_version: string | null;
+};
+
 /** What `/api/version` reports (vibe/api.py `get_version_info`). */
 export type UpdateSnapshot = {
   current: string;
@@ -61,6 +73,8 @@ export type UpdateSnapshot = {
   /** An install running now (standalone Runtime from Web/CLI/auto-update, or a desktop-managed host's
    *  own local/auto install), and the restart that follows it. Absent from older Runtimes or shells. */
   install?: UpdateInstallInProgress | null;
+  /** Optional standalone upgrade outcome from `/api/version` or `/api/upgrade`. Absent from older servers. */
+  upgrade_result?: UpgradeOutcome | null;
   remote_install_allowed?: boolean;
   remote_request?: DesktopRemoteUpdateRequest | null;
   build?: {

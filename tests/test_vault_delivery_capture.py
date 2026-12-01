@@ -114,7 +114,7 @@ def test_delivery_keeps_resolved_evidence_after_name_replacement(
     delivery_db, monkeypatch, tmp_path, capfd, mode, protection, one_shot, shared, proof,
 ):
     """B: replace after resolution; inline and reference evidence must retain identity."""
-    monkeypatch.setattr("storage.compatibility.VERIFIED_PREDECESSOR_EPOCH", proof)
+    monkeypatch.setattr("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", proof)
     names = ["KEY", "OTHER"] if shared and mode != "fetch" else ["KEY"]
     refs = [record for name in names for record in (name, f"{name}.username")]
     grant = None

@@ -359,8 +359,6 @@ enum DeviceConsentOutcome: Equatable {
     /// `409 source_changed`: the source the shown decision named is no
     /// longer current. The decision and approval are dropped.
     case sourceChanged
-    /// `409 link_changed`: a link admission changed; not the same as above.
-    case linkChanged
     /// Another definite refusal (the request is over or invisible, the
     /// approval unusable): nothing was consumed for this attempt.
     case refused
@@ -409,9 +407,18 @@ final class DeviceRequestLoop {
     /// upload's ACK): the receipt is kept and sent again later, without
     /// holding back the instance.
     static let pendingStates: Set<String> = ["waiting_for_device", "waiting_for_user"]
-    /// The result endpoint's definitive refusals: the request is invisible
-    /// to this link, or a different receipt already settled it.
-    static let resultRefusals: [Int: String] = [404: "request_not_found", 409: "receipt_conflict"]
+    /// The result endpoint's definitive refusals, by status: the request is
+    /// invisible to this link, a different receipt already settled it, or it
+    /// is already over with no receipt kept (410). None can ever be
+    /// accepted. (A typed `409 claim_mismatch` is not here: it proves only
+    /// that the lease the receipt was made under is not the request's now,
+    /// not that the request is settled; see `sendResult`.)
+    static let resultRefusals: [Int: Set<String>] = [
+        404: ["request_not_found"], 409: ["receipt_conflict"], 410: ["request_terminal"],
+    ]
+    /// Progress refusals that say only that the request is not (or no longer)
+    /// this lease's to report on: nothing is wrong with the link.
+    static let progressRefusals: Set<Int> = [404, 409, 410]
 
     private let links: DeviceLinkCoordinator
     private let client: DeviceChannelRequesting
@@ -421,6 +428,10 @@ final class DeviceRequestLoop {
     private let openInstanceID: @MainActor () -> String?
     private let isActive: @MainActor () -> Bool
     private let presentable: @MainActor (String) -> Bool
+    /// Whether an exact claim of this operation may lease new work for this
+    /// instance: a notification named it, so the instance need not be the
+    /// open one for a schedule decision.
+    private let exactPresentable: @MainActor (String, DeviceRequestOperation) -> Bool
     private let manifestBody: @MainActor () -> [String: Any]
     private let now: () -> Date
     private let sleep: (Duration) async throws -> Void
@@ -487,6 +498,7 @@ final class DeviceRequestLoop {
         openInstanceID: @escaping @MainActor () -> String?,
         isActive: @escaping @MainActor () -> Bool,
         presentable: @escaping @MainActor (String) -> Bool,
+        exactPresentable: (@MainActor (String, DeviceRequestOperation) -> Bool)? = nil,
         manifestBody: @escaping @MainActor () -> [String: Any],
         now: @escaping () -> Date = Date.init,
         sleep: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
@@ -499,6 +511,7 @@ final class DeviceRequestLoop {
         self.openInstanceID = openInstanceID
         self.isActive = isActive
         self.presentable = presentable
+        self.exactPresentable = exactPresentable ?? { instanceID, _ in presentable(instanceID) }
         self.manifestBody = manifestBody
         self.now = now
         self.sleep = sleep
@@ -700,7 +713,6 @@ final class DeviceRequestLoop {
         let typed = (response.body?["ok"] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && !$0.boolValue } == true
         switch response.status {
         case 409 where typed && response.errorCode == "source_changed": return .sourceChanged
-        case 409 where typed && response.errorCode == "link_changed": return .linkChanged
         case 404, 409, 410, 413, 422: return typed ? .refused : .unavailable
         case 429, 503:
             handleFailure(link, response)
@@ -747,19 +759,40 @@ final class DeviceRequestLoop {
     }
 
     /// The exact request a notification names, for its instance: zero wait,
-    /// nothing else drained. True only when it was handed to its handler.
-    func claimExact(requestID: String, instanceID: String) async -> Bool {
+    /// which never marks the link live, and nothing else drained (the
+    /// instance answers only that ID). A create is leased only if its
+    /// decision can be shown now (`exactPresentable`); a cancel is admitted
+    /// regardless. A lease it takes and the handler hands back unsettled is
+    /// not held back from the next exact claim of the same ID, so a banner
+    /// that follows a decision that did not come up leaves it claimable by
+    /// the tap. `operation` is the notification's: the gate depends on it
+    /// and the claim must be of it. `target` is the account and origin of the
+    /// push registration the notification came through: the link resolved for
+    /// the instance must be that account's and at that origin, so a
+    /// notification for one instance never starts a claim on another.
+    /// `stillWanted` is asked again right before the handler gets the claim
+    /// (a tap that was superseded while the claim was in flight shows
+    /// nothing; the lease is left as it is). True only when it was handed to
+    /// its handler.
+    func claimExact(
+        requestID: String, instanceID: String, operation: DeviceRequestOperation? = nil,
+        target: (accountID: String, origin: String)? = nil,
+        stillWanted: (@MainActor () -> Bool)? = nil
+    ) async -> Bool {
         guard requestID.hasPrefix("dreq_") || requestID.hasPrefix("ssr_") || requestID.hasPrefix("mreq_"),
               DeviceRequestClaim.validIdentifier(requestID) != nil,
               let accountID = accountID(),
               let link = links.use(accountID: accountID, instanceID: instanceID),
+              target.map({ $0.accountID == link.accountID && Self.sameOrigin($0.origin, link.origin) }) ?? true,
               stopped[instanceID]?.bearer != link.bearer,
-              let claims = await claim(link, wait: 0, allowCreate: presentable(instanceID), requestID: requestID),
-              let exact = claims.first(where: { $0.id == requestID })
+              let claims = await claim(link, wait: 0, allowCreate: operation.map { exactPresentable(instanceID, $0) } ?? presentable(instanceID), requestID: requestID),
+              // Exactly the request named, of the operation the notification
+              // named: anything else the instance answers with is not acted on.
+              let exact = claims.first(where: { $0.id == requestID && (operation == nil || $0.operation == operation) })
         else {
             return false
         }
-        return await dispatch(exact, still: { [weak self] in self?.isActive() == true })
+        return await dispatch(exact, still: { [weak self] in self?.isActive() == true && stillWanted?() != false })
     }
 
     /// How long a lease handed back is left out of claims: not past its
@@ -772,10 +805,22 @@ final class DeviceRequestLoop {
         return claim.leaseExpiresAt > now ? min(claim.leaseExpiresAt, ceiling) : ceiling
     }
 
+    /// Whether two origins are the same scheme, host and port.
+    static func sameOrigin(_ a: String, _ b: String) -> Bool {
+        func parts(_ value: String) -> [String]? {
+            guard let url = URL(string: value), let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased()
+            else { return nil }
+            let port = url.port ?? (scheme == "https" ? 443 : scheme == "http" ? 80 : 0)
+            return [scheme, host, String(port)]
+        }
+        guard let left = parts(a), let right = parts(b) else { return false }
+        return left == right
+    }
+
     /// The leases `link` issued that a claim to it excludes: running ones
     /// first, then those whose receipt waits to go out, then those held
     /// back. Never another link's.
-    private func excluded(for link: DeviceLinkUse, kept: [DeviceResultEntry]) -> [String] {
+    private func excluded(for link: DeviceLinkUse, kept: [DeviceResultEntry], exact: Bool = false) -> [String] {
         let now = now()
         heldBack = heldBack.filter { $0.value > now }
         func mine(_ key: DeviceLeaseKey) -> Bool {
@@ -784,7 +829,9 @@ final class DeviceRequestLoop {
         var list: [String] = []
         let ordered = inFlight.filter(mine).map(\.token).sorted()
             + kept.map(\.leaseKey).filter(mine).map(\.token).sorted()
-            + heldBack.keys.filter(mine).map(\.token).sorted()
+            // A hold-back keeps a poll from taking a lease again at once; an
+            // exact claim names its request, so it is the one thing it asks for.
+            + (exact ? [] : heldBack.keys.filter(mine).map(\.token).sorted())
         for token in ordered where !list.contains(token) { list.append(token) }
         return Array(list.prefix(Self.maxExclude))
     }
@@ -804,7 +851,7 @@ final class DeviceRequestLoop {
         var body: [String: Any] = [
             "wait_seconds": wait,
             "allow_create": allowCreate,
-            "exclude": excluded(for: link, kept: kept),
+            "exclude": excluded(for: link, kept: kept, exact: requestID != nil),
         ]
         if let requestID { body["request_id"] = requestID }
         guard let response = await send(
@@ -884,11 +931,18 @@ final class DeviceRequestLoop {
 
     fileprivate func sendProgress(_ claim: DeviceRequestClaim) async {
         guard links.isCurrent(claim.link) else { return }
-        _ = await send(
+        guard let response = await exchange(
             claim.link, method: "POST", path: .progress,
             body: ["id": claim.id, "lease_token": claim.leaseToken, "phase": "waiting_for_user"],
             timeout: Self.shortTimeout
-        )
+        ) else {
+            return
+        }
+        if (200..<300).contains(response.status) { return }
+        // A typed refusal of this request leaves the link alone; the request
+        // is left to its claim.
+        if response.typedErrorCode != nil, Self.progressRefusals.contains(response.status) { return }
+        handleFailure(claim.link, response)
     }
 
     fileprivate func settle(_ claim: DeviceRequestClaim, receipt: [String: Any]) async -> Bool {
@@ -904,6 +958,9 @@ final class DeviceRequestLoop {
         )
         do {
             var entries = try results.load()
+            // A receipt of the same lease is replaced; a receipt of another lease of
+            // the request stays: which lease is newer is never this App's guess,
+            // and each ends on its own definitive answer (see `sendResult`).
             entries.removeAll { $0.leaseKey == entry.leaseKey && $0.id == entry.id }
             entries.append(entry)
             try results.save(entries)
@@ -991,14 +1048,20 @@ final class DeviceRequestLoop {
 
     /// `.settled` when the instance settled it (a terminal `{state}`) or
     /// refused it for good in the protocol's own words (typed 404
-    /// invisible, 409 conflict); `.pending` when it accepted it and is still
-    /// at work; `.kept` for anything else.
+    /// invisible, 409 conflict, 410 over); `.pending` when it accepted it and
+    /// is still at work or answered a lease mismatch (kept, on its own floor);
+    /// `.kept` for anything else.
     private func sendResult(_ link: DeviceLinkUse, body: [String: Any]) async -> ResultAnswer {
         guard let response = await exchange(link, method: "POST", path: .result, body: body, timeout: Self.shortTimeout)
         else {
             return .kept
         }
         if (200..<300).contains(response.status) {
+            // Only the instance's `200` is its answer to a receipt.
+            guard response.status == 200 else {
+                backOff(link)
+                return .kept
+            }
             let state = response.body?["state"] as? String
             if let state, Self.resultStates.contains(state) { return .settled }
             if let state, Self.pendingStates.contains(state) { return .pending }
@@ -1006,7 +1069,14 @@ final class DeviceRequestLoop {
             return .kept
         }
         let typed = (response.body?["ok"] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && !$0.boolValue } == true
-        if typed, let code = Self.resultRefusals[response.status], response.errorCode == code { return .settled }
+        if typed, let code = response.errorCode, Self.resultRefusals[response.status]?.contains(code) == true { return .settled }
+        // A lease mismatch (a typed 409 claim_mismatch): it settles nothing. The
+        // receipt is kept as it is (never re-keyed, the effect never repeated)
+        // on its own per-receipt floor, with no hold on the link. Another
+        // lease's receipt of the request changes nothing: a mismatch says the
+        // lease is not current, not that the other one is, so each receipt
+        // ends only on its own definitive answer.
+        if typed, response.status == 409, response.errorCode == "claim_mismatch" { return .pending }
         handleFailure(link, response)
         return .kept
     }

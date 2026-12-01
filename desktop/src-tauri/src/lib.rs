@@ -30,6 +30,7 @@ mod instance_credentials;
 mod instance_downloads;
 mod instance_passkeys;
 pub mod instance_store;
+mod mic_authorization;
 mod native_frame;
 mod notifications;
 mod pet;
@@ -2070,6 +2071,7 @@ fn build_main_window(
         .initialization_script(show_entry::marker())
         .initialization_script(app_lock::MARKER)
         .initialization_script(app_lock::VOICE_MARKER)
+        .initialization_script(mic_authorization::marker_script())
         .initialization_script(window_return::DESKTOP_FOCUS_MARKER)
         .initialization_script(format!(
             "if (window.self === window.top) Object.defineProperty(window, '__AVIBE_DESKTOP_VERSION__', {{ value: {} }});",
@@ -2163,6 +2165,7 @@ fn build_main_child(
             .initialization_script(show_entry::marker())
             .initialization_script(app_lock::MARKER)
             .initialization_script(app_lock::VOICE_MARKER)
+            .initialization_script(mic_authorization::marker_script())
             .initialization_script(window_return::DESKTOP_FOCUS_MARKER)
             .initialization_script(format!(
         "if (window.self === window.top) Object.defineProperty(window, '__AVIBE_DESKTOP_VERSION__', {{ value: {} }});",
@@ -3036,6 +3039,14 @@ fn handle_menu(app: &AppHandle, id: &str) {
     if id == UNINSTALL_MENU_ID {
         request_private_runtime_removal(app.clone());
     }
+}
+
+#[cfg(all(feature = "show-window-probe", not(debug_assertions)))]
+compile_error!("show-window-probe must never ship in release builds");
+
+#[cfg(all(target_os = "macos", feature = "show-window-probe"))]
+pub fn run_show_window_probe() {
+    app_windows::run_probe();
 }
 
 fn desktop_context() -> tauri::Context<tauri::Wry> {

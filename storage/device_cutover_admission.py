@@ -1,4 +1,4 @@
-"""Storage consumer of a completed, in-process restart handoff. No production issuer.
+"""Storage consumer of the candidate service's completed, in-process restart handoff.
 
 The handoff owns discovery under ui_start_exclusion, not storage. Only its
 owning thread can finish or use the resulting scope. An inert binding by
@@ -145,6 +145,6 @@ class CutoverAdmissionGuard:
         return db
 
 
-# Intentionally never set by this release. The future trusted handoff issuer
-# binds exactly one guard *after* reconciliation under the same acquisition.
+# The candidate service binds one guard only after reconciliation under its
+# uninterrupted UI acquisition and service borrow. Serving never sets this.
 _completed_handoff: ContextVar[CutoverAdmissionGuard | None] = ContextVar('completed_cutover_handoff', default=None)

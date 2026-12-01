@@ -335,7 +335,10 @@ def _install_details(raw: object) -> dict | None:
     if not isinstance(started, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", started):
         return None
     target = target if isinstance(target, str) and 0 < len(target) <= 256 and _parse_version(target) else None
-    return {"target": target, "started_at": started}
+    details = {"target": target, "started_at": started}
+    if isinstance(raw.get("running_version"), str):
+        details["running_version"] = raw["running_version"]
+    return details
 
 
 def _publish_install_locked(details: dict) -> None:
@@ -351,7 +354,12 @@ def _publish_install_locked(details: dict) -> None:
 
 
 def record_install_locked(target: str | None) -> None:
-    _publish_install_locked({"target": target, "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    from vibe import __version__
+
+    _publish_install_locked({"target": target, "running_version": __version__,
+                             "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    # An older restart no longer describes this attempt, even if this install fails.
+    _save_install_handoff(_restart_handoff_path())
 
 
 def _active_install() -> dict | None:
@@ -399,7 +407,7 @@ def _status_record(path: Path) -> dict:
         return {}
 
 
-def _save_install_handoff(path: Path, **owner: str) -> None:
+def _save_install_handoff(path: Path, **owner: object) -> None:
     """Bind the install's display metadata to its exact next owner, before launch."""
     details = _active_install()
     if details:
@@ -409,8 +417,21 @@ def _save_install_handoff(path: Path, **owner: str) -> None:
             logger.warning("Could not hand off install progress", exc_info=True)
 
 
+def _replaced_processes() -> list[tuple[int, str]]:
+    identities = []
+    for path in (config_paths.get_runtime_ui_pid_path(), config_paths.get_runtime_pid_path()):
+        if (pid := runtime_mod._read_pid_file(path)) and (token := runtime_mod.process_start_token(pid)):
+            identities.append((pid, token))
+    return identities
+
+
 def record_install_restart_locked(job_id: str) -> None:
-    _save_install_handoff(_restart_handoff_path(), job_id=job_id)
+    _save_install_handoff(_restart_handoff_path(), job_id=job_id, replaced=_replaced_processes())
+
+
+def record_install_blocked_locked() -> None:
+    # Scheduling can fail before there is a job to own the result.
+    _save_install_handoff(_restart_handoff_path(), state="installed_restart_blocked", replaced=_replaced_processes())
 
 
 def resume_deferred_install_locked(candidate: Path) -> None:
@@ -420,16 +441,75 @@ def resume_deferred_install_locked(candidate: Path) -> None:
         _publish_install_locked(details)
 
 
-def get_install_status() -> dict | None:
+def upgrade_result(state: str, installed: str | None, running: str | None) -> dict:
+    return {"state": state, "installed_version": installed, "running_version": running}
+
+
+def install_restart_result(job_id: str) -> dict | None:
     record = _status_record(_restart_handoff_path())
     details = _install_details(record)
+    if details and record.get("job_id") == job_id:
+        return upgrade_result("installed_restart_pending", details["target"], details.get("running_version"))
+    return None
+
+
+def _observed_restart_result(result: dict, previous: str | None, current: str | None) -> dict | None:
+    installed = result.get("installed_version")
+    if current and current == installed:
+        # A new Web UI can serve over the old, healthy controller after a
+        # partial stop. Only the controller can attest to its release.
+        if result.get("state") == "installed_and_running":
+            return upgrade_result("installed_and_running", installed, current)
+        service_version = runtime_mod.running_service_version()
+        state = "installed_and_running" if service_version == installed else "installed_restart_blocked"
+        return upgrade_result(state, installed, service_version)
+    if result.get("state") == "installed_restart_blocked" and current == previous:
+        return upgrade_result("installed_restart_blocked", installed, current)
+    return None
+
+
+def install_snapshot(running_version: str | None = None) -> tuple[dict | None, dict | None]:
+    """Live install progress (released shape), and the outcome of its own restart."""
+    record = _status_record(_restart_handoff_path())
+    details = _install_details(record)
+    if details and record.get("state") == "installed_restart_blocked":
+        outcome = upgrade_result(record["state"], details["target"], details.get("running_version"))
+        return None, _observed_restart_result(outcome, details.get("running_version"), running_version)
     if details and record.get("job_id"):
         path = runtime_mod.get_restart_status_path()
         job = _status_record(path)
-        if job.get("job_id") == record["job_id"] and restart_record_is_pending(job, path):
-            return {"phase": "restarting", **details}
+        if job.get("job_id") == record["job_id"]:
+            outcome = job.get("upgrade_result") or {}
+            if restart_record_is_pending(job, path):
+                return {"phase": "restarting", "target": details["target"], "started_at": details["started_at"]}, (
+                    upgrade_result("installed_restart_pending", details["target"], running_version)
+                )
+            if isinstance(outcome, dict) and outcome.get("state") in {"installed_restart_blocked", "installed_and_running"}:
+                return None, _observed_restart_result(outcome, details.get("running_version"), running_version)
     active = _active_install()
-    return {"phase": "installing", **active} if active else None
+    if active:
+        return {"phase": "installing", "target": active["target"], "started_at": active["started_at"]}, None
+    return None, None
+
+
+def blocked_upgrade_for_cli(version: str) -> dict | None:
+    """A fresh CLI is already the installed code. Confirm a replaced process still lives."""
+    record = _status_record(_restart_handoff_path())
+    if record.get("state") == "installed_restart_blocked":
+        outcome = upgrade_result(record["state"], record.get("target"), record.get("running_version"))
+    elif record.get("job_id"):
+        job = _status_record(runtime_mod.get_restart_status_path())
+        outcome = job.get("upgrade_result") if job.get("job_id") == record["job_id"] else None
+    else:
+        return None
+    if not isinstance(outcome, dict) or outcome.get("state") != "installed_restart_blocked":
+        return None
+    if outcome.get("installed_version") != version:
+        return None
+    replaced = record.get("replaced")
+    if isinstance(replaced, list) and any(list(identity) in replaced for identity in _replaced_processes()):
+        return outcome
+    return None
 
 
 def restart_is_pending() -> bool:

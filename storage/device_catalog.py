@@ -16,7 +16,10 @@ def _owns_health(row, viewer, owner_email, identity):
                 and (viewer[1] is None or viewer[1] == subject))
 
 
-def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_identity=None):
+_RELEASED_STORE = object()
+
+
+def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_identity=None, paired_store=_RELEASED_STORE):
     binding, subject, owner, caller = viewer
     gates.live_caller(conn, viewer, now)
     listed = device_registry.list_devices(binding, subject, owner=owner, caller=caller, now=now, paths=paths, conn=conn)
@@ -52,10 +55,14 @@ def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_ide
     health_scope = health_identity if health_identity is not None else (
         {"id": instance, "owner": owner_email} if instance and owner_email else {}
     )
-    if owner and health_scope and mobile_store_path().exists():
-        store = MobileStore()
-        with store.transaction() as mobile:
-            for mid, func, legacy in mobile_registry.scoped_rows(mobile, health_scope["id"], health_scope["owner"], health_scope.get("owner_subject")):
+    store = paired_store
+    if owner and health_scope:
+        if store is _RELEASED_STORE:
+            store = MobileStore() if mobile_store_path().exists() else None
+    if owner and health_scope and store is not None:
+        with store.transaction(read_only=paired_store is not _RELEASED_STORE) as mobile:
+            for mid, func, legacy in mobile_registry.scoped_rows(mobile, health_scope["id"], health_scope["owner"], health_scope.get("owner_subject"),
+                                                                 registry=conn, binding=binding):
                 link = (
                     conn.execute(select(health).where(health.c.mobile_id == mid, health.c.binding == binding))
                     .mappings()
@@ -78,18 +85,19 @@ def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_ide
                     if func.get("syncedAt", "") > existing.get("syncedAt", ""):
                         existing["syncedAt"] = func["syncedAt"]
     if owner and health_scope.get('owner_subject') and health_scope.get('id') == instance:
-        _published_health(conn, rows, active_ids, viewer, instance, owner_email, health_scope, now)
+        _published_health(conn, rows, active_ids, viewer, instance, owner_email, health_scope, now,
+                          paired_store=None if paired_store is _RELEASED_STORE else paired_store)
     return rows, active_ids, unlinked
 
 
-def _published_health(conn, rows, active, viewer, instance, owner_email, identity, now):
+def _published_health(conn, rows, active, viewer, instance, owner_email, identity, now, *, paired_store=None):
     """Consent is published before the first private enrollment row exists."""
     from core import device_channel_release
     if not device_channel_release.SHIPS_V1:
         return
     from config.v2_config import V2Config
     from core.handlers.devices import _scope
-    from core.mobile_health_contract import MobileError
+    from core.mobile_health_contract import ChannelRegistryUnavailable, MobileError
     from storage import device_health_retirement as retire, device_health_source as sources
     try:
         scope = _scope(V2Config.load())
@@ -98,7 +106,27 @@ def _published_health(conn, rows, active, viewer, instance, owner_email, identit
         owner = retire.observed_owner(conn, scope)
         if owner is None or owner.subject != identity['owner_subject']:
             return
-        grant = sources.current(conn, owner, now).grant
+        current = sources.current(conn, owner, now)
+        grant = current.grant
+        legacy = current.legacy
+        if paired_store is not None and legacy and legacy['mobile'] in active.get(legacy['device'], ()):
+            from storage.models import state_meta
+            if conn.scalar(select(state_meta.c.key).where(state_meta.c.key == 'device.health.disconnect.'+legacy['mobile'])):
+                return
+            from storage.device_cutover import CutoverNotReady
+            import sqlite3
+            import time
+            try:
+                with paired_store.transaction(read_only=True) as private:
+                    proved = sources.legacy_device(conn, private, owner, legacy, time.time(), allow_ended=True)
+            except (sqlite3.Error, OSError, CutoverNotReady):
+                proved = None  # only this optional private read failed; keep ordinary data and history
+            if proved is not None:
+                for function in rows[legacy['device']]['functions']:
+                    if function['kind'] == 'health':
+                        function['legacy_health_awaiting_adoption'] = True
+    except ChannelRegistryUnavailable:
+        raise
     except MobileError:
         return  # no new Settings authority on unavailable evidence
     row = rows.get(grant.device) if grant else None
@@ -111,7 +139,7 @@ def _published_health(conn, rows, active, viewer, instance, owner_email, identit
         row['functions'].append({'kind':'health', 'on':True, 'data':[], 'can_change':True})
 
 
-def _channel_withdraw(conn, instance, binding, *, device=None, mobile=None):
+def _channel_withdraw(conn, instance, binding, *, device=None, mobile=None, source=None):
     from core import device_channel_release
     if not device_channel_release.SHIPS_V1:
         return False
@@ -124,7 +152,7 @@ def _channel_withdraw(conn, instance, binding, *, device=None, mobile=None):
         if scope[:2] != (instance,binding):
             raise DeviceError('device_access_forbidden',403)
         owner = retire.observed_owner(conn,scope)
-        retire.withdraw(conn,owner,scope=scope,device=device,mobile=mobile,caller='devices')
+        retire.withdraw(conn,owner,scope=scope,device=device,mobile=mobile,caller='devices',source=source)
         # A named non-source was adjudicated too. Never fall through to a
         # private revoke just because it was (correctly) a no-op.
         return True
@@ -132,12 +160,13 @@ def _channel_withdraw(conn, instance, binding, *, device=None, mobile=None):
         raise DeviceError(exc.code,exc.status) from None
 
 
-def change(conn, viewer, instance, owner_email, device, kind, on, now, *, health_identity=None):
-    rows, active, unlinked = snapshot(conn, viewer, instance, owner_email, now, health_identity=health_identity)
+def change(conn, viewer, instance, owner_email, device, kind, on, now, *, health_identity=None, source=None):
+    store = source.existing_store() if source is not None else _RELEASED_STORE
+    rows, active, unlinked = snapshot(conn, viewer, instance, owner_email, now, health_identity=health_identity, paired_store=store)
     if kind == "unlinkedHealth":
         if not viewer[2] or not any(h["pairing_id"] == device for h in unlinked):
             raise DeviceError("device_not_found", 404)
-        if not _channel_withdraw(conn,instance,viewer[0],mobile=device):
+        if not _channel_withdraw(conn,instance,viewer[0],mobile=device,source=source):
             MobileStore().revoke(device_id=device, caller="devices")
         return {"ok": True}
     row = rows.get(device)
@@ -151,7 +180,7 @@ def change(conn, viewer, instance, owner_email, device, kind, on, now, *, health
     if feature is None or not feature["can_change"]:
         raise DeviceError("device_enrollment_required", 409)
     if kind == "health":
-        if not _channel_withdraw(conn,instance,viewer[0],device=device):
+        if not _channel_withdraw(conn,instance,viewer[0],device=device,source=source):
             for mid in active[device]:
                 MobileStore(existing_only=True).revoke(device_id=mid, caller="devices")
         return {"function": {"kind": "health", "on": False, "data": [], "can_change": False}}

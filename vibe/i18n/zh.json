@@ -1945,6 +1945,19 @@
   "mcp_oauth_start_failure": "MCP OAuth 登录无法开始，请返回 Avibe 重试。",
   "mcp_oauth_start_rejected": "请从 Avibe 中打开此 MCP OAuth 链接。",
   "mobile": {
+    "cutoverNotice": {
+      "labels": {"alarm": "闹钟", "reminder": "提醒"},
+      "schedule_create_unissued": "Avibe 更新结束了请求 {id}，当时它还没有送到任何手机，所以没有任何效果：没有因此设下{label}。如果用户仍然需要，先确认这个时间还没过去，再运行 `vibe device {kind} create` 重新创建。",
+      "schedule_create_unconfirmed": "Avibe 更新结束了请求 {id}，当时手机还没有确认，所以这个{label}在手机上可能已经设好，也可能没有，而且 `vibe device {kind} list` 不会列出它。请用户到「时钟」或「提醒事项」里查看。只有那里没有，或用户接受可能出现重复时，才再次创建。",
+      "schedule_remove_unissued_last_set": "Avibe 更新结束了请求 {id}，当时它还没有送到任何手机，所以这次移除没有任何效果；这个{label}上一次确认时是设好的，但这个状态可能已经过时。运行 `vibe device {kind} list`：如果列表里有它，而用户仍想移除，就运行 `vibe device {kind} cancel ID`。如果列表里没有，它可能还在「时钟」或「提醒事项」里：Avibe 无法在那里移除，需要用户自己删除。",
+      "schedule_remove_unissued": "Avibe 更新结束了请求 {id}，当时它还没有送到任何手机，所以这次移除没有任何效果；Avibe 没有这个{label}的已确认状态。如果用户仍想移除，先在 `vibe device {kind} list` 里找到它，再运行 `vibe device {kind} cancel ID`。如果列表里没有，它可能还在「时钟」或「提醒事项」里：Avibe 无法在那里移除，需要用户自己删除。",
+      "schedule_remove_unconfirmed": "Avibe 更新结束了请求 {id}，当时手机还没有确认这次移除，所以这个{label}可能还在，也可能已经没有了。运行 `vibe device {kind} list`：如果列表里有它，而用户仍想移除，就再运行一次 `vibe device {kind} cancel ID`。如果列表里没有，Avibe 无法判断：请用户到「时钟」或「提醒事项」里查看，还在的话就在那里删除。",
+      "health_ended_at_upgrade": "Avibe 更新结束了健康请求 {id}，当时它还没有完成，所以「健康」可能已经连接，也可能没有：批准或上传可能刚好在更新前到达。先运行 `vibe device health status` 查看；仍有需要时，再连接一次（`vibe device health connect`）或再刷新一次（`vibe device health read --refresh`）。",
+      "health_previously_succeeded": "健康请求 {id} 在 Avibe 更新前就已经成功，它的结果还没有告知这个对话。这条消息不说明现在的连接或数据情况：要了解，请运行 `vibe device health status`。",
+      "health_previously_failed": "健康请求 {id} 在 Avibe 更新前就已经失败，它的结果还没有告知这个对话。这条消息只说明这一点：「健康」现在的情况请运行 `vibe device health status` 查看，仍有需要时再重新请求。",
+      "health_previously_expired": "健康请求 {id} 在 Avibe 更新前就已经过期（没有在限定时间内完成），它的结果还没有告知这个对话。这条消息只说明这一点：「健康」现在的情况请运行 `vibe device health status` 查看，仍有需要时再重新请求。",
+      "health_previously_canceled": "健康请求 {id} 在 Avibe 更新前就已经取消，它的结果还没有告知这个对话。这条消息只说明这一点：「健康」现在的情况请运行 `vibe device health status` 查看，仍有需要时再重新请求。"
+    },
     "health": {
       "owner": {
         "cloud_unavailable": "无法连接云端，健康同步已暂停，数据保留。请检查云端连接后重试。",

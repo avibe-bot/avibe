@@ -12,9 +12,11 @@ from __future__ import annotations
 import json
 import os
 import queue
+import sqlite3
 import subprocess
 import sys
 import threading
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,7 +25,7 @@ import pytest
 from sqlalchemy import event, select
 
 from config import paths
-from storage import agent_events_retention, agent_events_service, db
+from storage import agent_events_retention, agent_events_service, backups, db
 from storage.importer import ensure_sqlite_state
 from storage.models import agent_events
 from vibe import cli, runtime
@@ -328,6 +330,88 @@ def test_failed_maintenance_releases_both_locks_and_closes_database(state, child
     assert disposed == [True]
     _probe(children, [True, True])
     assert _rows(state) == 40
+
+
+@pytest.fixture
+def rollback_point(restore_state_dir):
+    target = restore_state_dir / "vibe.sqlite"
+    with closing(sqlite3.connect(target)) as conn:
+        conn.execute("create table notes (value text)")
+        conn.execute("insert into notes values ('before')")
+        conn.commit()
+        backup = backups.create_sqlite_migration_backup(target)
+        conn.execute("update notes set value = 'after'")
+        conn.commit()
+    return target, backup
+
+
+@pytest.mark.parametrize("holder_source", [_HOLD_SERVICE, _HOLD_UI], ids=["service", "independent-ui"])
+def test_live_runtime_refuses_restore_without_touching_state(rollback_point, children, holder_source):
+    target, backup = rollback_point
+    owner = children(holder_source)
+    owner.expect("held")
+    # Witnesses for early cleanup/invalidation, including the missing-pidfile UI.
+    for suffix in ("-wal", "-shm", ".restoring"):
+        target.with_name(target.name + suffix).write_bytes(b"must survive refusal")
+    backups._lifecycle_path(target).write_text('{"phase":"ready"}')
+
+    def snapshot():
+        return {p: p.read_bytes() for p in target.parent.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    with pytest.raises(runtime.OfflineMaintenanceUnavailable, match="must be stopped"):
+        backups.restore_sqlite_backup(backup, target)
+    assert snapshot() == before
+    assert owner.process.poll() is None
+
+
+def test_offline_restore_excludes_concurrent_starts_through_final_fsync(rollback_point, children, monkeypatch, tmp_path, capsys):
+    target, backup = rollback_point
+    # A service for another home is not an owner of this target.
+    with monkeypatch.context() as other:
+        other.setenv("AVIBE_HOME", str(tmp_path / "other"))
+        holder = children(_HOLD_SERVICE)
+        holder.expect("held")
+    sync = backups._fsync_directory
+    probed = []
+
+    def check(path):
+        sync(path)
+        if path == target.parent and (backup / backups.REPLACED_DATABASE_NAME).exists():
+            _probe(children, [False, False])  # service lock and UI startup gate in another process
+            monkeypatch.setattr(runtime, "_SERVICE_LOCK_SETTLE_SECONDS", 0.02)
+            for command in (cli.cmd_start, cli.cmd_restart):
+                assert command() == 1
+                captured = capsys.readouterr()
+                assert (captured.out + captured.err).splitlines() == [
+                    "Avibe can't start yet: a maintenance operation (restore or compaction) "
+                    "is using its data. It starts normally once that has finished."
+                ]
+            probed.append(path)
+
+    monkeypatch.setattr(backups, "_fsync_directory", check)
+    backups.restore_sqlite_backup(backup, target)
+    assert probed == [target.parent]
+    _probe(children, [True, True])
+    with closing(sqlite3.connect(target)) as conn:
+        assert conn.execute("select value from notes").fetchone() == ("before",)
+
+
+@pytest.mark.parametrize("layout", ["foreign", "unmanaged", "linked-state"])
+def test_restore_never_locks_an_unrelated_home(rollback_point, tmp_path, monkeypatch, layout):
+    target, backup = rollback_point
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.setenv("AVIBE_HOME", str(other))
+    if layout == "unmanaged":
+        target = tmp_path / "standalone.sqlite"
+    elif layout == "linked-state":
+        (other / "state").symlink_to(target.parent, target_is_directory=True)
+        target = other / "state" / "vibe.sqlite"
+    with pytest.raises(ValueError, match="selected Avibe home"):
+        backups.restore_sqlite_backup(backup, target)
+    assert not (backup / backups.REPLACED_DATABASE_NAME).exists()
+    assert not (other / "runtime").exists()
 
 
 def test_guard_preserves_service_identity_and_refuses_concurrent_maintenance(children):

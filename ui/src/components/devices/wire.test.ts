@@ -39,6 +39,51 @@ describe('devicesFromWire · what the instance says about its own network', () =
       expect(fact(value)).toBeUndefined();
     }
   });
+
+  it('parses optional device_channel_wait strictly, holds the fixed label vocabulary, and omits absent or malformed values', () => {
+    const wait = (value: unknown) => devicesFromWire({ mine: [], device_channel_wait: value }).deviceChannelWait;
+    for (const prefix of ['python', 'process']) {
+      for (const target of [
+        'main.py',
+        'service_main.py',
+        'module main',
+        'module vibe.service_main',
+        'page server',
+        'command unreadable',
+      ]) {
+        const label = `${prefix} ${target}`;
+        expect(wait({ pid: 41827, label, since: '2026-12-01T03:00:00Z' }))
+          .toEqual({ pid: 41827, label, since: '2026-12-01T03:00:00.000Z' });
+      }
+    }
+    // Any non-empty label outside the fixed vocabulary maps to the generic label "process".
+    for (const rawLabel of [
+      '/Users/example/.local/share/uv/tools/avibe-os/bin/python3.15',
+      '<img src=x onerror=alert(1)>',
+      'celery worker',
+      'python main.py --secret-flag',
+    ]) {
+      expect(wait({ pid: 41827, label: rawLabel, since: '2026-12-01T03:00:00Z' }))
+        .toEqual({ pid: 41827, label: 'process', since: '2026-12-01T03:00:00.000Z' });
+    }
+    expect(devicesFromWire({ mine: [] })).not.toHaveProperty('deviceChannelWait');
+    for (const bad of [
+      undefined,
+      null,
+      'python main.py',
+      [],
+      {},
+      { pid: 0, label: 'python main.py', since: '2026-12-01T03:00:00Z' },
+      { pid: -5, label: 'python main.py', since: '2026-12-01T03:00:00Z' },
+      { pid: 1.5, label: 'python main.py', since: '2026-12-01T03:00:00Z' },
+      { pid: '41827', label: 'python main.py', since: '2026-12-01T03:00:00Z' },
+      { pid: 41827, label: '   ', since: '2026-12-01T03:00:00Z' },
+      { pid: 41827, label: 'python main.py', since: 'not-a-date' },
+      { pid: 41827, label: 'python main.py' },
+    ]) {
+      expect(wait(bad)).toBeUndefined();
+    }
+  });
 });
 
 describe('devicesFromWire', () => {

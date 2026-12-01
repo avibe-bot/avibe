@@ -10,7 +10,7 @@ import { createRef, type ReactElement } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.hoisted(() => {
   Object.defineProperty(window, 'matchMedia', {
@@ -21,7 +21,7 @@ vi.hoisted(() => {
 
 import { ToastProvider } from '../../context/ToastProvider';
 import en from '../../i18n/en.json';
-import { ImageViewerProvider } from '../ui/image-viewer';
+import { ImageViewerProvider, LazyImageViewerLightbox } from '../ui/image-viewer';
 import { sessionDraftAttachmentsCache } from '../../lib/sessionDraftAttachmentsCache';
 
 const uploadWorkbenchAttachment = vi.hoisted(() => vi.fn());
@@ -83,6 +83,10 @@ const stageImages = async (...names: string[]) => {
     await screen.findByLabelText(previewLabel(name));
   }
 };
+
+beforeAll(async () => {
+  await LazyImageViewerLightbox.preload();
+});
 
 beforeEach(() => {
   onSend.mockReset();

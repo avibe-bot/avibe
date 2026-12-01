@@ -18,6 +18,7 @@ from typing import NamedTuple
 import psutil
 
 from config import paths
+from core import device_channel_release
 from core.process_isolation import isolated_subprocess_kwargs
 from vibe import internal_client, macos_session_diagnostics, runtime
 from vibe.desktop_runtime import (
@@ -43,6 +44,8 @@ from vibe.upgrade import (
     get_restart_environment,
     get_restart_invocation_command,
     get_safe_cwd,
+    install_restart_result,
+    upgrade_result,
     record_install_restart_locked,
     is_desktop_managed_runtime,
 )
@@ -163,6 +166,13 @@ def _prune_restart_logs(limit: int = _RESTART_LOG_RETENTION) -> None:
 
 def _write_status(payload: dict) -> None:
     status = {**payload, "updated_at": _now_iso()}
+    outcome = status.get("upgrade_result")
+    if outcome and status["ok"] is not None:
+        installed = outcome["installed_version"]
+        status["upgrade_result"] = upgrade_result(
+            "installed_and_running" if status["ok"] else "installed_restart_blocked",
+            installed, installed if status["ok"] else outcome["running_version"],
+        )
     path = runtime.get_restart_status_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     runtime.write_json(path, status)
@@ -290,6 +300,7 @@ def _start_runtime_processes(
     *,
     service_start: runtime.ProcessStartInfo | None = None,
     ui_start: runtime.ProcessStartInfo | None = None,
+    defer_ui_until_service_ready: bool = False,
 ) -> StartedRuntime:
     """Start the service, and the UI when this job owns it.
 
@@ -321,13 +332,21 @@ def _start_runtime_processes(
         start_info=service_start,
     )
     if start_ui:
+        if defer_ui_until_service_ready:
+            # The candidate holds UI admission across both commits. Do not
+            # launch a UI that might win that lock or wait for itself behind it.
+            from vibe.device_cutover_handoff import service_ready_before_ui
+
+            ready_pid = service_ready_before_ui(service_pid)
+            runtime.claim_ready_service(ready_pid, started_pid=service_pid)
+            service_pid = ready_pid
         bind_host = runtime.effective_ui_bind_host(config)
         ui_pid = runtime.start_ui(
             bind_host,
             config.ui.setup_port,
             wait_for_ready=False,
             start_info=ui_start,
-            )
+        )
     else:
         ui_pid = preserved_ui_pid
 
@@ -462,6 +481,15 @@ def _run_restart_job(
             "created_at": _now_iso(),
             "stage_durations": stage_durations,
         }
+        if trigger == "upgrade":
+            from vibe import __version__
+
+            # The supervisor runs from the newly selected launcher. A released
+            # scheduler may not have recorded which release it was replacing.
+            outcome = install_restart_result(job_id)
+            if outcome is not None:
+                outcome["installed_version"] = __version__
+                payload["upgrade_result"] = outcome
         _write_status(payload)
         restart_started_at = time.monotonic()
         write(f"restart job scheduled trigger={trigger!r} delay_seconds={delay_seconds!r} old_pid={old_pid!r}")
@@ -479,6 +507,17 @@ def _run_restart_job(
         # has been stopped yet, and nothing is. The ids it acts for are read
         # before the carry below rewrites its environment, and each stop asks
         # them again of the processes it is about to signal.
+        handoff = None
+        if device_channel_release.SHIPS_V1:
+            from vibe import device_cutover_handoff
+
+            try:
+                if device_cutover_handoff.cut_state() != 'paired':
+                    handoff = device_cutover_handoff
+                    restart_ui = True
+                    payload['scope'] = 'all'
+            except Exception as exc:
+                return fail(f'device storage startup check failed: {exc}', 3, started_at=restart_started_at)
         provenance = desktop_caller_provenance()
         refusal = runtime.desktop_provenance_refusal(include_ui=restart_ui, runtime_ids=provenance)
         if refusal is not None:
@@ -487,6 +526,8 @@ def _run_restart_job(
         write("stopping UI and service" if restart_ui else "stopping service (Web UI kept running)")
         stop_runtime_started_at = time.monotonic()
         try:
+            if handoff is not None:
+                stopped_generations = handoff.stopped_generations()
             ui_stopped, ui_timings, stop_ui_seconds, ui_pid, stopped, stop_service_seconds = _stop_runtime_for_restart(
                 stop_ui=restart_ui,
                 runtime_ids=provenance,
@@ -521,12 +562,20 @@ def _run_restart_job(
                     started_at=restart_started_at,
                 )
 
+        if handoff is not None:
+            try:
+                handoff.wait_for_stopped(stopped_generations)
+            except Exception as exc:
+                return fail(f'previous device process exit not established: {exc}', 2, started_at=restart_started_at)
         wait_lock_release_started_at = time.monotonic()
         if not _wait_for_service_lock_release():
             mark_duration("wait_service_lock_release_seconds", wait_lock_release_started_at)
             return fail("service lock did not release after stopping runtime", 2, started_at=restart_started_at)
         mark_duration("wait_service_lock_release_seconds", wait_lock_release_started_at)
 
+        if outcome := payload.get("upgrade_result"):
+            # The old runtime has stopped; no successor is confirmed yet.
+            outcome["running_version"] = None
         write("starting service")
         start_runtime_started_at = time.monotonic()
         service_start = runtime.ProcessStartInfo()
@@ -540,7 +589,9 @@ def _run_restart_job(
             return fail(f"restart refused: {exc}", 3, started_at=restart_started_at)
 
         try:
-            started = _start_runtime_processes(start_ui=restart_ui, service_start=service_start, ui_start=ui_start)
+            start_options = {'defer_ui_until_service_ready': True} if handoff is not None else {}
+            started = _start_runtime_processes(start_ui=restart_ui, service_start=service_start, ui_start=ui_start,
+                                               **start_options)
             new_pid, ui_pid = started.service_pid, started.ui_pid
         except runtime.DesktopRuntimeClaimRefused as exc:
             return refuse_start(exc)
@@ -747,6 +798,8 @@ def schedule_restart(
     scope: str = "all",
     prepare_show_runtime: bool = False,
     python_executable: str | None = None,
+    source_checkout: Path | None = None,
+    try_activation: bool = False,
 ) -> dict:
     """Serialize restart seeding with staged install activation.
 
@@ -768,9 +821,14 @@ def schedule_restart(
         "prepare_show_runtime": prepare_show_runtime,
         "python_executable": python_executable,
     }
+    if source_checkout is not None:
+        if (python_executable != sys.executable or source_checkout != runtime.get_project_root()
+                or not (source_checkout / 'pyproject.toml').is_file()):
+            raise ValueError('source restart must name this running checkout and interpreter')
+        arguments['source_checkout'] = source_checkout
     outside = outside_desktop_session()
-    with atomic_upgrade_lock():
-        if outside:
+    with atomic_upgrade_lock(timeout_seconds=0) if try_activation else atomic_upgrade_lock():
+        if outside and source_checkout is None:
             # Activation stays held here until the service answers: its seed is
             # serialized by this lock, which it therefore does not take.
             handed_over = _hand_over_to_service(arguments)
@@ -845,6 +903,7 @@ def _schedule_restart_locked(
     prepare_show_runtime: bool,
     python_executable: str | None,
     note: str | None = None,
+    source_checkout: Path | None = None,
 ) -> dict:
     """Spawn the detached restart job while the caller owns activation.
 
@@ -857,6 +916,30 @@ def _schedule_restart_locked(
         if python_executable
         else get_restart_invocation_command(vibe_path=vibe_path)
     )
+    join_path = None
+    if device_channel_release.SHIPS_V1:
+        from vibe.device_cutover_handoff import cut_state
+        from vibe.upgrade import restart_record_is_pending
+
+        if source_checkout is not None:
+            # The caller's source is not necessarily installed in this Python.
+            # -I excludes HOME/cwd and inherited paths. Pass only our own root.
+            invocation = [python_executable, '-I', '-c',
+                          'import sys; sys.path.insert(0, sys.argv.pop(1)); from vibe.cli import main; main()',
+                          str(source_checkout), 'restart']
+        if cut_state() != 'paired':
+            # This is a scheduling hint under the existing activation lock,
+            # never an exit witness. Keep launch identity out of HTTP status.
+            join_path = paths.get_runtime_dir() / 'device-restart-job.json'
+            join_key = {'launch': invocation, 'desktop': sorted(desktop_caller_provenance()),
+                        'delay': delay_seconds, 'prepare': prepare_show_runtime, 'trigger': trigger}
+            restart_path = runtime.get_restart_status_path()
+            active = runtime.read_json(restart_path) or {}
+            pending = active.get('job_id') and restart_record_is_pending(active, restart_path)
+            if pending and (trigger == 'device-storage-handoff' or
+                            runtime.read_json(join_path) == {'job_id': active['job_id'], 'key': join_key}):
+                return active
+            scope = 'all'
     command = [*invocation[:-1], "__restart-supervisor"] if invocation and invocation[-1] == "restart" else [
         *(invocation or ["vibe"]),
         "__restart-supervisor",
@@ -897,7 +980,11 @@ def _schedule_restart_locked(
     }
     if trigger == "upgrade":
         record_install_restart_locked(job_id=job_id)
+        if outcome := install_restart_result(job_id):
+            payload["upgrade_result"] = outcome
     _write_status(payload)
+    if join_path is not None:
+        runtime.write_json(join_path, {'job_id': job_id, 'key': join_key})
     try:
         with log_path.open("a", encoding="utf-8") as log:
             log.write(f"{_now_iso()} spawning restart supervisor job_id={job_id} delay_seconds={delay_seconds!r}\n")

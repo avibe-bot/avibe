@@ -61,7 +61,7 @@ async def test_writer_requires_epoch_proof_and_exact_committed_response(engine, 
             conn.execute(messages.update().where(messages.c.id == response.row_id).values(platform="telegram"))
         before = [tuple(row) for row in conn.execute(select(agent_events).where(agent_events.c.event_type == "tool_result"))]
         canonical = conn.execute(select(messages.c.content_json).where(messages.c.id == response.row_id)).scalar()
-    monkeypatch.setattr("storage.compatibility.VERIFIED_PREDECESSOR_EPOCH", None if case == "unverified" else 1 if case == "bridge-proof" else 3)
+    monkeypatch.setattr("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", None if case == "unverified" else 1 if case == "bridge-proof" else 3)
     monkeypatch.setattr("core.message_mirror.get_cached_sqlite_engine", lambda: engine)
     context = MessageContext(user_id="fixture", channel_id="fixture", platform="avibe",
                              platform_specific={"agent_session_id": SESSION, "suppress_delivery": True})

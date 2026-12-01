@@ -88,6 +88,9 @@
 		100000000000000000000013 /* MobileOnboardingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000016 /* MobileOnboardingTests.swift */; };
 		100000000000000000000014 /* MobileAuthTransportIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000017 /* MobileAuthTransportIntegrationTests.swift */; };
 		1000000000000000000000C0 /* NativePushCoordinatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000C0 /* NativePushCoordinatorTests.swift */; };
+		7A0000000000000000000041 /* DeviceRequestNotificationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A0000000000000000000042 /* DeviceRequestNotificationTests.swift */; };
+		7A0000000000000000000031 /* DeviceRequestExactClaimTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A0000000000000000000032 /* DeviceRequestExactClaimTests.swift */; };
+		7A0000000000000000000011 /* DeviceRequestPushTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A0000000000000000000012 /* DeviceRequestPushTests.swift */; };
 		100000000000000000000015 /* MobilePasskey.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000018 /* MobilePasskey.swift */; };
 		100000000000000000000152 /* MobileProviderSignIn.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000152 /* MobileProviderSignIn.swift */; };
 		100000000000000000000120 /* DirectIrohByteStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000120 /* DirectIrohByteStream.swift */; };
@@ -112,6 +115,7 @@
 		100000000000000000000138 /* SystemConfiguration.framework in Test Frameworks */ = {isa = PBXBuildFile; fileRef = 200000000000000000000137 /* SystemConfiguration.framework */; };
 		1000000000000000000000A1 /* FormAccessoryBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000A1 /* FormAccessoryBar.swift */; };
 		1000000000000000000000A2 /* NativePushCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000A2 /* NativePushCoordinator.swift */; };
+		7A0000000000000000000021 /* DeviceRequestNotifications.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A0000000000000000000022 /* DeviceRequestNotifications.swift */; };
 		1000000000000000000000A3 /* PushCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000A3 /* PushCrypto.swift */; };
 		1000000000000000000000A4 /* PushKeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000A4 /* PushKeychainStore.swift */; };
 		1000000000000000000000A5 /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000B0 /* NotificationService.swift */; };
@@ -152,6 +156,7 @@
 		91000000000000000000000E /* FixtureNativeBridgeSupport.swift in Fixture Sources */ = {isa = PBXBuildFile; fileRef = 920000000000000000000006 /* FixtureNativeBridgeSupport.swift */; };
 		3D0000000000000000000003 /* DirectPathPreference.swift in Fixture Sources */ = {isa = PBXBuildFile; fileRef = 3D0000000000000000000002 /* DirectPathPreference.swift */; };
 		3D0000000000000000000006 /* DirectPathSeams.swift in Fixture Sources */ = {isa = PBXBuildFile; fileRef = 3D0000000000000000000005 /* DirectPathSeams.swift */; };
+		A11300000000000000000001 /* ShowHomeScreenUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11300000000000000000002 /* ShowHomeScreenUITests.swift */; };
 		91000000000000000000000C /* RealBundleCaptureUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 930000000000000000000003 /* RealBundleCaptureUITests.swift */; };
 		910000000000000000000009 /* InstanceSheetGestureUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 930000000000000000000001 /* InstanceSheetGestureUITests.swift */; };
 		100000000000000000000141 /* DirectIrohInteropWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000141 /* DirectIrohInteropWire.swift */; };
@@ -330,6 +335,9 @@
 		200000000000000000000016 /* MobileOnboardingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileOnboardingTests.swift; sourceTree = "<group>"; };
 		200000000000000000000017 /* MobileAuthTransportIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileAuthTransportIntegrationTests.swift; sourceTree = "<group>"; };
 		2000000000000000000000C0 /* NativePushCoordinatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePushCoordinatorTests.swift; sourceTree = "<group>"; };
+		7A0000000000000000000042 /* DeviceRequestNotificationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceRequestNotificationTests.swift; sourceTree = "<group>"; };
+		7A0000000000000000000032 /* DeviceRequestExactClaimTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceRequestExactClaimTests.swift; sourceTree = "<group>"; };
+		7A0000000000000000000012 /* DeviceRequestPushTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceRequestPushTests.swift; sourceTree = "<group>"; };
 		200000000000000000000018 /* MobilePasskey.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobilePasskey.swift; sourceTree = "<group>"; };
 		200000000000000000000152 /* MobileProviderSignIn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileProviderSignIn.swift; sourceTree = "<group>"; };
 		200000000000000000000120 /* DirectIrohByteStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectIrohByteStream.swift; sourceTree = "<group>"; };
@@ -350,13 +358,15 @@
 		200000000000000000000137 /* SystemConfiguration.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemConfiguration.framework; path = System/Library/Frameworks/SystemConfiguration.framework; sourceTree = SDKROOT; };
 		2000000000000000000000A1 /* FormAccessoryBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FormAccessoryBar.swift; sourceTree = "<group>"; };
 		2000000000000000000000A2 /* NativePushCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePushCoordinator.swift; sourceTree = "<group>"; };
+		7A0000000000000000000022 /* DeviceRequestNotifications.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceRequestNotifications.swift; sourceTree = "<group>"; };
 		2000000000000000000000A3 /* PushCrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushCrypto.swift; sourceTree = "<group>"; };
 		2000000000000000000000A4 /* PushKeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushKeychainStore.swift; sourceTree = "<group>"; };
 		200000000000000000000019 /* Avibe.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Avibe.entitlements; sourceTree = "<group>"; };
 		2000000000000000000000B0 /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../Avibe/NotificationService.swift; sourceTree = "<group>"; };
 		2000000000000000000000B1 /* PushNotificationProcessor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../Avibe/PushNotificationProcessor.swift; sourceTree = "<group>"; };
 		920000000000000000000006 /* FixtureNativeBridgeSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FixtureNativeBridgeSupport.swift; sourceTree = "<group>"; };
-		2000000000000000000000B2 /* Localizable.strings */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; path = Localizable.strings; sourceTree = "<group>"; };
+		7A0000000000000000000001 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
+		7A0000000000000000000002 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		200000000000000000000150 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		2000000000000000000000B3 /* PushNotificationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushNotificationTests.swift; sourceTree = "<group>"; };
 		2000000000000000000000B4 /* relay-apns-envelope.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = relay-apns-envelope.json; sourceTree = "<group>"; };
@@ -373,6 +383,7 @@
 		920000000000000000000003 /* FixtureMobile */ = {isa = PBXFileReference; lastKnownFileType = folder; path = FixtureMobile; sourceTree = "<group>"; };
 		920000000000000000000004 /* AvibeSheetFixture.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AvibeSheetFixture.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		920000000000000000000005 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A11300000000000000000002 /* ShowHomeScreenUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShowHomeScreenUITests.swift; sourceTree = "<group>"; };
 		930000000000000000000003 /* RealBundleCaptureUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RealBundleCaptureUITests.swift; sourceTree = "<group>"; };
 		930000000000000000000001 /* InstanceSheetGestureUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstanceSheetGestureUITests.swift; sourceTree = "<group>"; };
 		930000000000000000000002 /* AvibeSheetFixtureTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AvibeSheetFixtureTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -545,6 +556,7 @@
 				8D1000000000000000000012 /* AppLockView.swift */,
 				8D1000000000000000000013 /* AppLockBridge.swift */,
 				2000000000000000000000A2 /* NativePushCoordinator.swift */,
+				7A0000000000000000000022 /* DeviceRequestNotifications.swift */,
 				200000000000000000000003 /* NavigationPolicy.swift */,
 				2000000000000000000000A3 /* PushCrypto.swift */,
 				2000000000000000000000A4 /* PushKeychainStore.swift */,
@@ -638,6 +650,9 @@
 				200000000000000000000161 /* WebKitReadinessTests.swift */,
 				2000000000000000000001F2 /* FixtureStoreRemoval.swift */,
 				2000000000000000000000C0 /* NativePushCoordinatorTests.swift */,
+				7A0000000000000000000042 /* DeviceRequestNotificationTests.swift */,
+				7A0000000000000000000032 /* DeviceRequestExactClaimTests.swift */,
+				7A0000000000000000000012 /* DeviceRequestPushTests.swift */,
 				2000000000000000000000B3 /* PushNotificationTests.swift */,
 				200000000000000000000125 /* DirectIrohByteStreamTests.swift */,
 				200000000000000000000126 /* DirectIrohTestSupport.swift */,
@@ -718,6 +733,7 @@
 				930000000000000000000004 /* HoldTouchUITests.swift */,
 				930000000000000000000001 /* InstanceSheetGestureUITests.swift */,
 				930000000000000000000003 /* RealBundleCaptureUITests.swift */,
+				A11300000000000000000002 /* ShowHomeScreenUITests.swift */,
 				930000000000000000000005 /* TurnLiveActivityLayoutUITests.swift */,
 			);
 			path = AvibeSheetFixtureTests;
@@ -1165,6 +1181,7 @@
 				8D1000000000000000000002 /* AppLockView.swift in Sources */,
 				8D1000000000000000000003 /* AppLockBridge.swift in Sources */,
 				1000000000000000000000A2 /* NativePushCoordinator.swift in Sources */,
+				7A0000000000000000000021 /* DeviceRequestNotifications.swift in Sources */,
 				100000000000000000000003 /* NavigationPolicy.swift in Sources */,
 				1000000000000000000000A3 /* PushCrypto.swift in Sources */,
 				1000000000000000000000A4 /* PushKeychainStore.swift in Sources */,
@@ -1244,6 +1261,9 @@
 				100000000000000000000161 /* WebKitReadinessTests.swift in Sources */,
 				1000000000000000000001F2 /* FixtureStoreRemoval.swift in Sources */,
 				1000000000000000000000C0 /* NativePushCoordinatorTests.swift in Sources */,
+				7A0000000000000000000041 /* DeviceRequestNotificationTests.swift in Sources */,
+				7A0000000000000000000031 /* DeviceRequestExactClaimTests.swift in Sources */,
+				7A0000000000000000000011 /* DeviceRequestPushTests.swift in Sources */,
 				1000000000000000000000AA /* PushNotificationTests.swift in Sources */,
 				100000000000000000000125 /* DirectIrohByteStreamTests.swift in Sources */,
 				100000000000000000000126 /* DirectIrohTestSupport.swift in Sources */,
@@ -1318,6 +1338,7 @@
 				910000000000000000000156 /* HoldTouchUITests.swift in Sources */,
 				910000000000000000000009 /* InstanceSheetGestureUITests.swift in Sources */,
 				91000000000000000000000C /* RealBundleCaptureUITests.swift in Sources */,
+				A11300000000000000000001 /* ShowHomeScreenUITests.swift in Sources */,
 				910000000000000000000157 /* TurnLiveActivityLayoutUITests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -1368,6 +1389,18 @@
 			targetProxy = 36000000000000000000000001 /* AvibeLiveActivity dependency proxy */;
 		};
 /* End PBXTargetDependency section */
+
+/* Begin PBXVariantGroup section */
+		2000000000000000000000B2 /* Localizable.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				7A0000000000000000000001 /* en */,
+				7A0000000000000000000002 /* zh-Hans */,
+			);
+			name = Localizable.strings;
+			sourceTree = "<group>";
+		};
+/* End PBXVariantGroup section */
 
 /* Begin XCBuildConfiguration section */
 		C00000000000000000000001 /* Debug */ = {

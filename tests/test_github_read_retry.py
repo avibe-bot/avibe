@@ -60,6 +60,7 @@ SUCCESS = {"stdout": json.dumps([[PREDECESSOR]])}
 
 @pytest.mark.parametrize("message", [
     "gh: Service Unavailable (HTTP 503)",
+    "gh: jwt:expired (HTTP 618)",
     "Get https://api.github.com: unexpected EOF",
     "read tcp: connection reset by peer",
     "error connecting to api.github.com",
@@ -135,11 +136,12 @@ def test_gh_rate_limits_never_retry_ahead_of_server_or_beyond_budget(fake_gh, re
         assert len(calls.read_text().splitlines()) == 1 and retry_clock.sleeps == []
 
 
-@pytest.mark.parametrize("failure", [None, "digest", "reader", "changed"])
+@pytest.mark.parametrize("failure", [None, "digest", "reader", "changed", "unproved_compact", "unproved_migration", "candidate"])
 def test_predecessor_download_replaces_partial_file_but_never_retries_contract(fake_gh, retry_clock, monkeypatch, failure):
     # This fake release/reader proves epoch 2. Pin its source proof too rather
     # than accidentally coupling download/retry behavior to the current build.
-    monkeypatch.setattr("storage.compatibility.VERIFIED_PREDECESSOR_EPOCH", 2)
+    monkeypatch.setattr("storage.compatibility.VERIFIED_PREDECESSOR_EPOCH", None if failure == "candidate" else 2)
+    monkeypatch.setattr("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", 3 if failure == "unproved_compact" else None)
     content = b"complete wheel fixture"
     digest = "0" * 64 if failure == "digest" else hashlib.sha256(content).hexdigest()
     release = {**PREDECESSOR, "assets": [{"name": "avibe_os-3.2.4-py3-none-any.whl", "digest": f"sha256:{digest}"}]}
@@ -154,21 +156,35 @@ def test_predecessor_download_replaces_partial_file_but_never_retries_contract(f
     monkeypatch.setattr(contract, "_run", lambda *args, **kwargs: real_run(*args, **kwargs) if args[0] == "gh" else "")
     verified = []
 
+    real_verify = contract.verify_predecessor
+
     def verify(*args, **kwargs):
         verified.append(True)
         if failure == "reader":
             raise RuntimeError("reader contract mismatch")
-        return 2
+        if failure == "candidate":
+            return real_verify(*args, **kwargs)
+        return contract.BuildCapabilities(None if failure == "unproved_migration" else 2, None)
 
+    def broken_candidate(python, action, home, *, current=False):
+        if action == "identity":
+            return {"version": "3.2.4", "storage": str(python.parent.parent / "storage"), "supported_epochs": [1, 2, 3]}
+        assert current and action == "epoch3-prepare"
+        raise RuntimeError("candidate fixture unavailable")
+
+    monkeypatch.setattr(contract, "run_probe", broken_candidate)
+    monkeypatch.setattr(contract, "_verify_migration", lambda *_args: None)
+    monkeypatch.setattr(contract, "activate_build", lambda *_args: pytest.fail("must not touch the build literals"))
     monkeypatch.setattr(contract, "verify_predecessor", verify)
     if failure:
         with pytest.raises(RuntimeError, match={"digest": "checksum mismatch", "reader": "reader contract mismatch",
-                                               "changed": "changed during verification"}[failure]):
-            contract.main(["--repo", "test/repo"])
+                                               "changed": "changed during verification", "candidate": "candidate fixture unavailable",
+                                               "unproved_migration": "enables no-copy", "unproved_compact": "enables compact writes"}[failure]):
+            contract.main(["--repo", "test/repo", "--activate"])
     else:
         assert contract.main(["--repo", "test/repo"]) == 0
     recorded = [json.loads(line) for line in calls.read_text().splitlines()]
-    assert len(recorded) == (3 if failure in ("digest", "reader") else 4)
+    assert len(recorded) == (3 if failure in ("digest", "reader", "candidate") else 4)
     assert len(verified) == (0 if failure == "digest" else 1)
     assert recorded[1] == recorded[2] and "--clobber" in recorded[1]
     assert retry_clock.sleeps == [1.5]
