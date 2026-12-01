@@ -8944,7 +8944,12 @@ final class DirectPathAppTests: XCTestCase {
         onScheduleDelivery: ((SystemScheduleAdmission) -> Void)? = nil
     ) throws -> WebViewController {
         let origin = try XCTUnwrap(WebOrigin(url: runtime.instance.url))
-        let loadGate: DirectLoadGateProvider? = fixtureDocumentOnly ? { .held } : nil
+        let loadGate: DirectLoadGateProvider?
+        if fixtureDocumentOnly {
+            loadGate = { DirectLoadGate.held }
+        } else {
+            loadGate = nil
+        }
         let controller = WebViewController(
             instanceOrigin: origin,
             websiteDataStore: app.runtimeWebsiteDataStore,
