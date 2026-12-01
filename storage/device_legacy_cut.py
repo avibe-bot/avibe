@@ -125,7 +125,7 @@ def stage_items(source: SealedSource) -> bool:
     Recovery may enumerate again; a committed disposition is never overwritten.
     Empty schedule roots do not materialize a private store.
     """
-    with readonly(source.main) as db, readonly(source.baseline / 'main.sqlite3', immutable=True) as witnesses:
+    with source.evidence('main') as witnesses, readonly(source.main) as db:
         ops = evidence.raw_rows(db, f'SELECT rowid AS source_rowid,* FROM {OPS} ORDER BY operation_id')
         store = None
         for op in ops:

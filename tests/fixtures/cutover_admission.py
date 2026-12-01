@@ -28,7 +28,8 @@ def admitted(gate, predecessors=()):
             pass
     with runtime.borrow_service_instance_lock() as borrow:
         guard = admission.CutoverAdmissionGuard(gate, generation, borrow,
-            (os.getpid(), threading.current_thread(), runtime.process_start_token(os.getpid())), admission._location())
+            (os.getpid(), threading.current_thread(), runtime.process_start_token(os.getpid())), admission._location(),
+            admission.RegistryBinding(paths.get_sqlite_state_path()))
         token = admission._completed_handoff.set(guard)
         try:
             guard.require_live()
