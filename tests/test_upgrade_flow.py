@@ -1989,7 +1989,8 @@ def test_cmd_upgrade_reports_restart_scheduling_failure_as_partial_success(monke
     )
 
     assert cli.cmd_upgrade() == 2
-    output = capsys.readouterr().out
+    captured = capsys.readouterr()
+    output = captured.out
     assert (
         "The new version is installed, but Avibe couldn't restart by itself. "
         "Restart Avibe to finish the update."
@@ -1997,6 +1998,8 @@ def test_cmd_upgrade_reports_restart_scheduling_failure_as_partial_success(monke
     assert "Upgrade successful!" not in output
     assert "Upgrade failed" not in output
     assert "Traceback" not in output
+    assert "Traceback" not in captured.err
+    assert captured.err == ""
     assert prepared == []
 
 

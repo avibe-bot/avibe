@@ -18593,7 +18593,7 @@ def cmd_upgrade():
                     )
                 except Exception as exc:
                     restart_error = exc
-                    logger.warning("Upgrade installed, but restart scheduling failed", exc_info=exc)
+                    logger.debug("Upgrade installed, but restart scheduling failed: %s", exc)
         if result.returncode == 0:
             if not deferred_activation and restart is None and restart_error is None:
                 _prepare_show_runtime_after_install(current_vibe_path)
