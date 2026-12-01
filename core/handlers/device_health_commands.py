@@ -49,7 +49,7 @@ def create_command(receipt, ctx, operation, args, device, until):
         return receipt.observed(schedule._follow_up(ctx, public, waiter, until, observation=observation))
 
 
-def request_hint(ctx,rid):
+def request_hint(ctx,rid, *, open_source=None):
     """Never emit hinted data. Select a policy, not a target or a grant."""
     text(rid)
     active = current_invocation_authority()
@@ -73,7 +73,9 @@ def request_hint(ctx,rid):
         marker = schedule._incarnation(reg)
         if marker is None:
             return None
-        with queue.snapshot(marker) as private:
+        from storage.device_legacy_provider import serving_errors
+        with (serving_errors() if open_source is not None else nullcontext()), queue.snapshot(
+                marker, source=open_source(reg) if open_source is not None else None) as private:
             row = private.execute('SELECT operation FROM channel_requests WHERE id=? AND instance_id=?',
                                   (rid,scope[0])).fetchone()
             return row[0] if row else None
@@ -97,11 +99,11 @@ def alert_release(ctx, rid, prepared):
 
 
 @contextmanager
-def stored(ctx, rid, *, receipt=None):
+def stored(ctx, rid, *, receipt=None, show=False):
     hinted = request_hint(ctx,rid)
     if hinted not in wire.HEALTH:
-        with schedule._release(ctx=ctx,existing_queue=True,receipt=receipt) as (reg,private,owner,now,_):
-            row, req = schedule._stored_schedule(private,reg,owner,now,rid)
+        with schedule._release(ctx=ctx,existing_queue=True,receipt=receipt,allow_empty=True) as (reg,private,owner,now,_):
+            row, req = schedule._stored_schedule(private,reg,owner,now,rid,show=show)
             yield reg, private, owner, now, row, req
         return
     with health.admitted(ctx), tx.live_writer(receipt=receipt) as w:
