@@ -23,6 +23,8 @@ def response(method, destination):
         return 404, "application/json", {"error": "fixture_asset_missing"}
     if path == "/" or path.startswith("/apps/"):
         return 200, "text/html", (root / "index.html").read_bytes()
+    if path.startswith("/p/"):
+        return 200, "text/html", '<p id="shared-route">Shared route, without author privileges</p>'
     if path.startswith("/show/"):
         return 200, "text/html", '<label>Show draft<textarea id="show-draft"></textarea></label>'
     if path == "/status":

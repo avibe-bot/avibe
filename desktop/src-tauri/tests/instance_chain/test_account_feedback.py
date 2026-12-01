@@ -3023,3 +3023,59 @@ def test_show_entry_account_cleanup_failure_blocks_next_click(account_native):
     (f["root"] / "account-cleanup-result.json").write_text(json.dumps(result, indent=2))
     assert second["event"] == "show_entry_failed", result
     assert result["apps"] == []
+
+
+@pytest.mark.parametrize("account_native", [{"shell": True, "apps": True, "actual_ui": True}], indirect=True)
+@pytest.mark.parametrize("remote", [False, True])
+def test_show_https_links_keep_subpage_reuse_and_instance_cookies(account_native, remote):
+    """The shipping click listener, native owner and React frame consume the same URL."""
+    f = account_native
+    if remote:
+        committed_remote(f)
+    else:
+        f["send"](action="escape")
+        assert f["wait"]("escaped")["ok"]
+    origin = f["js"]("return location.origin;")
+
+    def click(url, modifiers=None):
+        f["js"]("const a=document.createElement('a');a.href=" + json.dumps(url) + ";a.target='_blank';"
+                "a.textContent='Show link';document.body.append(a);"
+                "a.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,button:0,..."
+                + json.dumps(modifiers or {}) + "}));a.remove();return true;")
+
+    path = "/show/fixture-session/wake-routing?q=two#faces"
+    click(origin + path)
+    assert f["wait"]("app_launch_finished")["status"] == "opened"
+    windows = w1_windows(f)
+    assert len(windows) == 1
+    label = windows[0]["label"]
+    expected = origin + "/show/fixture-session/wake-routing?q=two&vibe-embed=1#faces"
+    w1_dom(f, "document.querySelector('iframe')?.contentWindow?.location.href===" + json.dumps(expected), label)
+    document = f["js"]("window.linkDocument=crypto.randomUUID();return window.linkDocument;", label)
+    second = "/show/fixture-session/second?mode=full#end"
+    click(origin + second)
+    assert f["wait"]("app_launch_finished")["status"] == "opened"
+    assert [window["label"] for window in w1_windows(f)] == [label]
+    expected = origin + "/show/fixture-session/second?mode=full&vibe-embed=1#end"
+    w1_dom(f, "document.querySelector('iframe')?.contentWindow?.location.href===" + json.dumps(expected), label)
+    assert f["js"]("return window.linkDocument;", label) == document
+    requests = [call for call in f["calls"] if call[1].startswith("/show/fixture-session/")]
+    assert len(requests) >= 2
+    for _, _, headers, _ in requests:
+        assert ("__Host-vibe_remote_session=fixture" in headers.get("cookie", "")) == remote
+        assert "account=synthetic" not in headers.get("cookie", "")
+
+    shared = origin + "/p/public-one/chapter?q=2#faces"
+    click(shared)
+    assert f["wait"]("app_launch_finished")["status"] == "opened"
+    shared_window = next(window for window in w1_windows(f) if window["snapshot"]["appId"] == "sharedshow")
+    w1_dom(f, "Boolean(document.querySelector('#shared-route'))", shared_window["label"])
+    assert f["js"]("return location.href;", shared_window["label"]) == shared
+    assert f["js"]("return window.__AVIBE_APP_LAUNCH_PROTOCOL__ ?? null;", shared_window["label"]) is None
+    assert len(w1_windows(f)) == 2
+    for url, modifiers in [(origin + path, {"metaKey": True}),
+                           ("https://other.avibe.bot/show/other-session/", {}),
+                           (origin + "/settings", {}), ("https://github.com/avibe-bot/avibe", {})]:
+        click(url, modifiers)
+        assert f["wait"]("app_browser_link")["url"] == url
+        assert len(w1_windows(f)) == 2

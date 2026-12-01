@@ -1,5 +1,10 @@
 //! Included only by build_native_probe.py's finite App-window archive adapter.
 use super::*;
+/// Record the final OS browser effect; URL selection remains the shipping shell's.
+pub fn open_browser(url: &str) -> Result<(), String> {
+    println!("{}", serde_json::json!({"event":"app_browser_link", "url":url}));
+    Ok(())
+}
 static HOLD: Mutex<Option<String>> = Mutex::new(None);
 static RELEASE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static FAIL: Mutex<Option<String>> = Mutex::new(None);

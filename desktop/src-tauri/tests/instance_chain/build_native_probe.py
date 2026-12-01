@@ -745,6 +745,14 @@ def adapt_app_windows(source):
     paths = (library, owner, example, store, popup, native, support, entry)
     before = {str(path.relative_to(source)): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
     library.write_text(library.read_text() + "\npub use app_windows::fixture as fixture_apps;\n")
+    library_text = library.read_text()
+    begin = library_text.index("pub(crate) fn handle_new_window_request(")
+    end = library_text.index("\n}\n", begin) + 2
+    handler = library_text[begin:end]
+    assert handler.count("tauri_plugin_opener::open_url(url.as_str(), None::<&str>)") == 1
+    handler = handler.replace("tauri_plugin_opener::open_url(url.as_str(), None::<&str>)",
+                              "crate::fixture_apps::open_browser(url.as_str())")
+    library.write_text(library_text[:begin] + handler + library_text[end:])
     text = owner.read_text()
     text += '\n#[path = "../examples/support/fixture_app_windows.rs"]\npub mod fixture;\n'
     text = text.replace(".center()", ".position(-20000., -20000.)")
@@ -773,9 +781,10 @@ def adapt_app_windows(source):
     # The strict system-entry consumer also captures a Source after rustfmt.
     # Instrument only the existing protocol consumer which owns request `id`.
     end = text.index("pub(crate) async fn open_system_entry(")
-    consumer, after = text[:end], text[end:]
+    begin = text.index("pub(crate) fn navigation(")
+    before_consumer, consumer, after = text[:begin], text[begin:end], text[end:]
     assert consumer.count(needle) == 1
-    text = consumer.replace(needle, needle + '        println!("{}",serde_json::json!({"event":"app_source_rejected","label":view.label(),"requestId":id}));\n') + after
+    text = before_consumer + consumer.replace(needle, needle + '        println!("{}",serde_json::json!({"event":"app_source_rejected","label":view.label(),"requestId":id}));\n') + after
     needle = "    let source_for_callback = source.clone();"
     assert text.count(needle) == 1
     text = text.replace(needle, '    println!("{}",serde_json::json!({"event":"app_source_captured","label":view.label(),"requestId":id}));\n' + needle)
