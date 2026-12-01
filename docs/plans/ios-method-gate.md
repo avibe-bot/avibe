@@ -23,3 +23,13 @@ Three gate workers (four for a full nightly) use longest-first assignment, with 
 - The Linux job must have a new unambiguous check name (`ios-shell / gate-verdict`), not `ios-shell / simulator`. Neither producer success nor a verdict-only receipt failure is a legacy simulator result. Release owners must verify consumers on the exact trusted workflow revision, without falling back to the historical topology.
 - Wire PR/master only after the release window and review. Verify genuine fixture, toolchain, synthetic-merge inputs, per-method results, and wall/queue times on authorized hosted runs. The offline toy exercises the transport and rejection paths; it is not simulator validation.
 - Nightly scheduling is separate. Before enabling it, demonstrate that a busy dispatch yields on Linux without allocating a Mac and an idle one completes all four shards. Recheck before allocating each Mac stage; a _trusted_ Linux watcher can preempt only its own nightly for a candidate. Unknown state is not idle; yielded/cancelled is not passed. Do not share a concurrency group that could displace a pending release or PR.
+
+## Standing rule: five consecutive hosted passes for boundary tests
+
+Any change that touches a boundary test for sign-in, sessions, credentials, instance isolation or bridge authorization needs **five consecutive, independent hosted runs on the same candidate commit** before merge.
+
+- Record, for each run: run ID and attempt, the actual terminal state of every affected method, and its duration. These come from that run's own `gate-evidence` and `gate-xcresults`, the same hosted PR proof the gate already produces; no separate harness is added.
+- A skipped, cancelled, missing, failed or orphan-rerun-turned-green result is not a pass. A rerun of failed jobs only does not count; rerun the complete workflow.
+- A new commit restarts the count. The first red on a commit stays on record and is never replaced by a later green.
+- Runs are strictly serial and low-footprint. The release candidate has priority. Runs beyond the PR's ordinary hosted checks wait until the release lead confirms the candidate has yielded the Mac runners, or for an idle window. Never start a batch of Mac jobs unprompted, and never hide a failure behind a whole-suite rerun.
+- This does not replace Codex review, the existing required CI or release authorization.
