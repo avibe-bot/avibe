@@ -1388,6 +1388,9 @@ def save_config(
             pass
         persisted = load_config()
         _ensure_builtin_default_agents(persisted)
+    if isinstance(pairing_fields, dict):
+        from vibe.account_signout_worker import notify_committed
+        notify_committed()
     return persisted
 
 

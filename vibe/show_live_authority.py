@@ -140,23 +140,24 @@ class ShowFence:
             raise ShowAccessEnded("invalid_identity")
         return _stamp(self.config_path), number, current
 
+    def _resource_allowed(self, conn):
+        row = conn.execute(
+            select(show_pages.c.access_mode, show_pages.c.offline_at, show_pages.c.share_id).where(
+                show_pages.c.session_id == self.session_id
+            )
+        ).first()
+        return bool(
+            row and row.offline_at is None and row.access_mode in {"private", "limited", "public"}
+            and (self.share_id is None or (row.access_mode == "public" and row.share_id == self.share_id))
+        )
+
     def _read(self, *, require_page=True):
         files = self._files() if self.identity else ()
         now = int(time.time())
         with get_cached_sqlite_engine().connect() as conn:
             # sqlite3 does not start a read transaction for SELECT implicitly.
             conn.exec_driver_sql("BEGIN")
-            row = conn.execute(
-                select(show_pages.c.access_mode, show_pages.c.offline_at, show_pages.c.share_id).where(
-                    show_pages.c.session_id == self.session_id
-                )
-            ).first()
-            allowed = bool(
-                row
-                and row.offline_at is None
-                and row.access_mode in {"private", "limited", "public"}
-                and (self.share_id is None or (row.access_mode == "public" and row.share_id == self.share_id))
-            )
+            allowed = self._resource_allowed(conn)
             if self.identity:
                 revoked, binding, record = live_authority_rows(conn, self.identity, now)
                 if revoked:
@@ -301,3 +302,15 @@ class ShowFence:
                     self.terminal = "unavailable"
             if self.terminal is not None:
                 raise ShowAccessEnded(self.terminal)
+
+
+class InstanceStreamFence(ShowFence):
+    """Private instance stream, not a Show Page. Its caller owns event/command policy."""
+
+    @classmethod
+    def admit(cls, cookie, host):
+        return cls.remote(None, cookie, host)
+
+    def _resource_allowed(self, conn):
+        # No anonymous/public variant of this fence.
+        return self.identity is not None

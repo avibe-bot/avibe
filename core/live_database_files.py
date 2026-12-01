@@ -1,4 +1,4 @@
-"""Descriptor-free admission for reads alongside this instance's SQLite connections."""
+"""Descriptor-free admission for file tools alongside this instance's SQLite connections."""
 from __future__ import annotations
 
 import errno
@@ -87,9 +87,9 @@ def require_non_database_file(path: str | Path, *, dir_fd: int | None = None) ->
     """Refuse before open: even closing an unread descriptor can cancel SQLite locks.
 
     This protects stable identities, while the checked name resolves to the same object
-    through open. It is not isolation from concurrent namespace changes. Never cache
+    through the open or mutation. It is not isolation from concurrent namespace changes. Never cache
     side-file identities: SQLite creates and retires them during normal operation.
-    For a dir_fd-relative copy the caller passes the single entry name it will open.
+    With dir_fd, pass the single entry name the caller will operate on.
     """
     selected = Path(path)
     try:

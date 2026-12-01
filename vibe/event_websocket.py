@@ -19,16 +19,17 @@ class EventStreamResponse(StreamingResponse):
 
     websocket_close_code = 1000
 
-    def __init__(self, *args, check_accept, **kwargs):
+    def __init__(self, *args, check_accept, request_ping: Callable[[], None] | None = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.check_accept = check_accept
+        self.request_ping = request_ping
 
 
 async def stream_event_response(
     websocket: WebSocket,
     response_factory: Callable[[], Awaitable[Response]],
     *,
-    ping_reply_frame: str | None = None,
+    allow_ping: bool = False,
     ping_min_interval_s: float = _DEFAULT_PING_MIN_INTERVAL_S,
     clock: Callable[[], float] | None = None,
 ) -> None:
@@ -36,11 +37,10 @@ async def stream_event_response(
     if (await websocket.receive())["type"] != "websocket.connect":
         return
     close_code = 1000
-    accepted = anyio.Event()
-    send_lock = anyio.Lock()
+    request_ping = None
 
     async def send_response() -> None:
-        nonlocal close_code
+        nonlocal close_code, request_ping
         response = await response_factory()
         if (
             response.status_code != 200
@@ -58,11 +58,12 @@ async def stream_event_response(
                     close_code = denial
                     return
             await websocket.accept(headers=headers)
-            accepted.set()
+            if isinstance(response, EventStreamResponse):
+                request_ping = response.request_ping
             async for chunk in response.body_iterator:
-                text = chunk if isinstance(chunk, str) else chunk.decode("utf-8")
-                async with send_lock:
-                    await websocket.send_text(text)
+                # Exactly one writer. No lock wait between the generator's final
+                # authority check and transport handoff, including ping replies.
+                await websocket.send_text(chunk if isinstance(chunk, str) else chunk.decode("utf-8"))
             if isinstance(response, EventStreamResponse):
                 close_code = response.websocket_close_code
         finally:
@@ -79,18 +80,17 @@ async def stream_event_response(
                 return
             text = message.get("text")
             if (
-                ping_reply_frame is not None
+                allow_ping
                 and message["type"] == "websocket.receive"
                 and message.get("bytes") is None
                 and isinstance(text, str)
                 and text == _PING_FRAME
             ):
-                if accepted.is_set():
+                if request_ping is not None:
                     now = now_fn()
                     if now - last_ping_at >= ping_min_interval_s:
                         last_ping_at = now
-                        async with send_lock:
-                            await websocket.send_text(ping_reply_frame)
+                        request_ping()
                 continue
             # This is a read-only subscription, never a publish channel.
             close_code = 1008

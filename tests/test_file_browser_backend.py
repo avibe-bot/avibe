@@ -1185,6 +1185,22 @@ def test_delete_undo_restores_file(files_undo_runtime, tmp_path, caplog):
     assert any("file_browser.delete_undo" in record.message for record in caplog.records)
 
 
+def test_delete_undo_cannot_restore_into_newly_reserved_side_file(files_undo_runtime, tmp_path, monkeypatch):
+    home = tmp_path / 'instance'
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    side = tmp_path / 'actual-wal'
+    side.write_bytes(b'old contents')
+    token = fs.delete_path(str(side))['undo_token']
+    # This name became a live database side-file name after the deletion.
+    database = home / 'state' / 'vibe.sqlite'
+    database.parent.mkdir(parents=True)
+    (tmp_path / 'actual').touch()
+    database.symlink_to(tmp_path / 'actual')
+    with pytest.raises(FileBrowserError) as error:
+        fs.undo_delete_path(token)
+    assert error.value.code == 'permission_denied' and not side.exists()
+
+
 def test_delete_undo_restores_directory(files_undo_runtime, tmp_path):
     folder = tmp_path / "folder"
     nested = folder / "nested"
