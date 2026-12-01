@@ -16077,6 +16077,8 @@ def cmd_start(
         ui_kwargs = {"start_info": ui_start}
         if desktop_receipt:
             ui_kwargs["wait_for_ready"] = False
+        else:
+            ui_kwargs["require_bind"] = True
         ui_pid = runtime.start_ui(bind_host, config.ui.setup_port, **ui_kwargs)
         if ui_pid is None:
             # No pid means start_ui found a stale UI it could not stop and refused
@@ -16270,6 +16272,9 @@ def cmd_start(
                 else str(exc),
                 file=sys.stderr,
             )
+            return 1
+        if isinstance(exc, runtime.UIPortInUseError):
+            print(i18n_t("startup.uiPortInUse", lang="en", port=exc.port), file=sys.stderr)
             return 1
         if handoff_refusal is not None and failure is None:
             runtime.write_status("error", handoff_refusal.message, refused_service_pid, ui_start.pid)
