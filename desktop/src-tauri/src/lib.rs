@@ -56,6 +56,8 @@ mod computer_use_process;
 #[cfg(target_os = "macos")]
 mod macos_deep_link;
 #[cfg(target_os = "macos")]
+mod macos_edit_history;
+#[cfg(target_os = "macos")]
 pub mod macos_first_responder;
 #[cfg(target_os = "macos")]
 mod macos_new_context;
@@ -2719,6 +2721,8 @@ fn application_menu<R: Runtime>(app: &AppHandle<R>, quit: &MenuItem<R>) -> tauri
         }
         submenu.append(quit)?;
     }
+    #[cfg(target_os = "macos")]
+    macos_edit_history::replace_items(app, &menu)?;
     Ok(menu)
 }
 
@@ -2994,6 +2998,14 @@ fn render_saved_checkmarks(app: &AppHandle) {
 mod checkmark_peer;
 
 fn handle_menu(app: &AppHandle, id: &str) {
+    // An edit command acts on the keyboard holder of the moment and is never
+    // kept for later. While the app is locked that is the lock's cover, which
+    // gets the system's action as before, never a page's key press.
+    #[cfg(target_os = "macos")]
+    if let Some(redo) = macos_edit_history::command(id) {
+        macos_edit_history::perform(app, redo, !app_lock::is_locked(app));
+        return;
+    }
     if id != QUIT_MENU_ID {
         let pending = id.to_owned();
         let kind = if id == OPEN_MENU_ID {
