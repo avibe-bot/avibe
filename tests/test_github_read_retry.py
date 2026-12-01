@@ -135,11 +135,12 @@ def test_gh_rate_limits_never_retry_ahead_of_server_or_beyond_budget(fake_gh, re
         assert len(calls.read_text().splitlines()) == 1 and retry_clock.sleeps == []
 
 
-@pytest.mark.parametrize("failure", [None, "digest", "reader", "changed"])
+@pytest.mark.parametrize("failure", [None, "digest", "reader", "changed", "unproved_compact"])
 def test_predecessor_download_replaces_partial_file_but_never_retries_contract(fake_gh, retry_clock, monkeypatch, failure):
     # This fake release/reader proves epoch 2. Pin its source proof too rather
     # than accidentally coupling download/retry behavior to the current build.
     monkeypatch.setattr("storage.compatibility.VERIFIED_PREDECESSOR_EPOCH", 2)
+    monkeypatch.setattr("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", 3 if failure == "unproved_compact" else None)
     content = b"complete wheel fixture"
     digest = "0" * 64 if failure == "digest" else hashlib.sha256(content).hexdigest()
     release = {**PREDECESSOR, "assets": [{"name": "avibe_os-3.2.4-py3-none-any.whl", "digest": f"sha256:{digest}"}]}
@@ -158,12 +159,13 @@ def test_predecessor_download_replaces_partial_file_but_never_retries_contract(f
         verified.append(True)
         if failure == "reader":
             raise RuntimeError("reader contract mismatch")
-        return 2
+        return contract.BuildCapabilities(2, None)
 
     monkeypatch.setattr(contract, "verify_predecessor", verify)
     if failure:
         with pytest.raises(RuntimeError, match={"digest": "checksum mismatch", "reader": "reader contract mismatch",
-                                               "changed": "changed during verification"}[failure]):
+                                               "changed": "changed during verification",
+                                               "unproved_compact": "enables compact writes"}[failure]):
             contract.main(["--repo", "test/repo"])
     else:
         assert contract.main(["--repo", "test/repo"]) == 0

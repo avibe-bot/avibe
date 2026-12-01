@@ -23,7 +23,7 @@ def run(action: str, home: Path) -> dict:
     from storage import agent_events_service, resource_access_service as acl, skill_observability as skills, vault_service as vault
     from storage.agent_transcript import SQLiteTranscriptStore
     from storage.db import create_sqlite_engine
-    from storage.models import agent_events, skill_catalogs, state_meta, vault_audit, vault_audit_access_snapshots, vault_secrets
+    from storage.models import agent_events, messages, skill_catalogs, state_meta, vault_audit, vault_audit_access_snapshots, vault_secrets
     from storage.sessions_service import SQLiteSessionsService
     from storage.vault_crypto import Sealed
     from vibe.authorization import AuthorizationContext
@@ -73,10 +73,12 @@ def run(action: str, home: Path) -> dict:
             observation["metadata"]["observed_at"] = skills.timestamp(now)
             second = deepcopy(observation)
             second["id"] += "-shared"
-            with patch("storage.compatibility.VERIFIED_PREDECESSOR_EPOCH", 3):
-                asyncio.run(store.append_response(session, message, final=True, cache=record))
+            with patch("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", 3):
+                response = asyncio.run(store.append_response(session, message, final=True, cache=record))
                 asyncio.run(store.append_audit(session, "attempt", {"version": 1, "cache": record, "cache_state": [record]}))
                 with engine.begin() as conn:
+                    raw = conn.execute(select(messages.c.content_json).where(messages.c.id == response.row_id)).scalar_one()
+                    assert "prefix" not in json.loads(raw)["model"]["cache"], "candidate wrote inline cache state"
                     for item in (observation, second):
                         assert skills.record(conn, item, enabled=lambda: True, now=now) == "accepted"
                     assert all("entries_ref" in json.loads(raw) for _, raw in raw_events(conn, [observation["id"], second["id"]]))
@@ -138,7 +140,7 @@ def run(action: str, home: Path) -> dict:
                 assert set(fixture["visible"]).issubset(row["id"] for row in vault.list_audit(conn, user_context=member))
                 high = conn.execute(select(state_meta.c.value_json).where(state_meta.c.key == "vault_audit_snapshot_high_water")).scalar_one()
                 assert int(high) >= 2
-            with patch("storage.compatibility.VERIFIED_PREDECESSOR_EPOCH", 3):
+            with patch("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", 3):
                 asyncio.run(store.append_audit(session, "attempt", {"version": 1, "cache": record, "cache_state": [newer]}))
                 assert asyncio.run(restored(session)) == [newer]
                 with engine.begin() as conn:
