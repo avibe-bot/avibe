@@ -621,12 +621,12 @@ def _run_restart_job(
             return fail(f"restart refused: {exc}", 3, started_at=restart_started_at)
 
         def matched_start_refusal(pid: int | None):
-            if not device_channel_release.SHIPS_V1 or not pid:
+            if not device_channel_release.SHIPS_V1 or (launch := service_start.launch) is None or launch.pid != pid:
                 return None
             try:
-                from vibe.device_start_messages import refused_start_result, resolve_service_start_token
+                from vibe.device_start_messages import refused_start_result
 
-                return refused_start_result(pid, resolve_service_start_token(pid))
+                return refused_start_result(pid=launch.pid, writer_start=launch.writer_start, since=launch.since)
             except Exception as fmt_exc:
                 write(f"device startup refusal lookup failed: {fmt_exc}")
                 return None

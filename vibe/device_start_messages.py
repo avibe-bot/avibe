@@ -16,8 +16,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-import json
 import sqlite3
+import time
 import unicodedata
 from typing import Literal
 
@@ -495,38 +495,6 @@ def _start_refusal_from_result(result: Mapping[str, object] | None) -> StartRefu
     return StartRefusal(reason=reason, message=message, pid=pid, label=label, path=path)
 
 
-def resolve_service_start_token(pid: int | None, cached_token: str | None = None) -> str | None:
-    """Resolve the process birth token for ``pid`` without modifying ``vibe/runtime.py``.
-
-    Checks ``cached_token`` first, then the companion identity list ``vibe.pid.json``
-    written by ``start_service`` on spawn, and falls back to ``runtime.process_start_token``.
-    """
-    if isinstance(cached_token, str) and cached_token:
-        return cached_token
-    if type(pid) is not int or pid <= 0:
-        return None
-    companion = paths.get_runtime_pid_path().with_suffix(".pid.json")
-    try:
-        identities = json.loads(companion.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        identities = None
-    if isinstance(identities, list):
-        for item in identities:
-            if (
-                isinstance(item, dict)
-                and item.get("pid") == pid
-                and isinstance(item.get("start_token"), str)
-                and item["start_token"]
-            ):
-                return item["start_token"]
-    from vibe import runtime
-
-    live = runtime.process_start_token(pid)
-    if isinstance(live, str) and live:
-        return live
-    return None
-
-
 def _matched_local_status(pid: int | None, start_token: str | None) -> dict[str, object] | None:
     """Return ``local_status()`` only when BOTH ``writer_pid`` and ``writer_start`` match."""
     if not device_channel_release.SHIPS_V1:
@@ -543,15 +511,13 @@ def _matched_local_status(pid: int | None, start_token: str | None) -> dict[str,
     return record
 
 
-def refused_start_result(
-    pid: int | None,
-    start_token: str | None,
-) -> StartRefusal | None:
-    """Read a startup refusal belonging to this exact service start by matching
-    master's ``local_status()`` on both ``writer_pid`` and ``writer_start``.
-    """
-    record = _matched_local_status(pid, start_token)
+def refused_start_result(*, pid: int, writer_start: str | None, since: float) -> StartRefusal | None:
+    """Only report a refusal written by the observed child during this invocation."""
+    record = _matched_local_status(pid, writer_start)
     if record is None:
+        return None
+    stamp = record.get("recorded_at")
+    if type(stamp) not in (int, float) or not since <= stamp <= time.time():
         return None
     return _start_refusal_from_result(project_handoff_status(record))
 

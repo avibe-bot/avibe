@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -273,24 +274,31 @@ def test_desktop_startup_receipt_v1_rejects_v2_and_v2_validates_fields():
     assert len(frame.encode("utf-8")) <= desktop_startup.DESKTOP_START_RECEIPT_MAX_BYTES
 
 
-def test_refused_start_result_requires_both_writer_pid_and_writer_start(monkeypatch):
+def test_refused_start_result_requires_observed_identity_and_invocation_time(monkeypatch):
     monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
     record = {
         "reason": "registry_link_target_missing",
         "code": "device_channel_not_ready",
         "writer_pid": 4242,
         "writer_start": "1700000000.5",
+        "recorded_at": 100,
     }
     monkeypatch.setattr(device_cutover_handoff, "local_status", lambda: record)
 
-    assert device_start_messages.refused_start_result(4242, "1700000000.5") is not None
-    assert device_start_messages.refused_start_result(4242, "1700000099.9") is None
-    assert device_start_messages.refused_start_result(9999, "1700000000.5") is None
-    assert device_start_messages.refused_start_result(4242, None) is None
+    def read(pid=4242, token="1700000000.5", since=100):
+        return device_start_messages.refused_start_result(pid=pid, writer_start=token, since=since)
 
-    # Switch off: returns None even with a matching record.
+    assert read().reason == "registry_link_target_missing"  # the boundary is inclusive
+    assert read(token="1700000099.9") is None
+    assert read(pid=9999) is None
+    assert read(token=None) is None
+    assert read(since=101) is None
+    del record["recorded_at"]  # master's untimestamped records cannot prove freshness
+    assert read() is None
+
     monkeypatch.setattr(device_channel_release, "SHIPS_V1", False)
-    assert device_start_messages.refused_start_result(4242, "1700000000.5") is None
+    monkeypatch.setattr(device_cutover_handoff, "local_status", lambda: pytest.fail("unexpected status read"))
+    assert read() is None
 
 
 def test_cmd_start_prints_single_sentence_and_negotiates_receipt_version(monkeypatch, capsys, tmp_path):
@@ -312,24 +320,32 @@ def test_cmd_start_prints_single_sentence_and_negotiates_receipt_version(monkeyp
     monkeypatch.setattr(runtime, "effective_ui_bind_host", lambda _config: "127.0.0.1")
     monkeypatch.setattr(runtime, "roll_back_start", lambda *args: None)
     monkeypatch.setattr(runtime, "service_start_failure", lambda **kwargs: None)
-    monkeypatch.setattr(runtime, "process_start_token", lambda pid: "svc-birth-1" if pid == 1234 else None)
+    monkeypatch.setattr(runtime, "extra_service_process_pids", lambda: [])
+    monkeypatch.setattr(runtime, "maybe_systemd_scope_prefix", lambda: [])
+    monkeypatch.setattr(runtime, "service_instance_lock_available", lambda **kwargs: (True, None))
+    monkeypatch.setattr(runtime, "_record_service_pid_reservation", lambda pid: None)
+    monkeypatch.setattr(runtime, "wait_for_service_pid", lambda pid, timeout: False)
+    monkeypatch.setattr(runtime, "_SERVICE_START_PROCESSES", {})
+    record = {"reason": "registry_link_target_missing", "writer_pid": 1234, "writer_start": "child"}
+    monkeypatch.setattr(device_cutover_handoff, "local_status", lambda: record)
+    observed = []
+    live_token = None
 
-    def failing_start_service(*, start_info=None, **kwargs):
-        if start_info is not None:
-            start_info.capture(1234, reused=False)
-        raise RuntimeError("Vibe service process pid=1234 exited with code 1 before acquiring the service lock")
+    def observe(pid):
+        observed.append((pid, live_token))
+        return live_token
 
-    monkeypatch.setattr(runtime, "start_service", failing_start_service)
-    monkeypatch.setattr(
-        device_cutover_handoff,
-        "local_status",
-        lambda: {
-            "reason": "registry_link_target_missing",
-            "code": "device_channel_not_ready",
-            "writer_pid": 1234,
-            "writer_start": "svc-birth-1",
-        },
-    )
+    def failing_spawn(*args, hand_over, **kwargs):
+        nonlocal live_token
+        live_token = "child"
+        record["recorded_at"] = time.time()
+        child = SimpleNamespace(pid=1234, poll=lambda: 1)
+        hand_over(child)
+        live_token = "replacement"  # same pid belongs to someone else by the time the CLI handles failure
+        return child
+
+    monkeypatch.setattr(runtime, "process_start_token", observe)
+    monkeypatch.setattr(runtime, "spawn_service_background_process", failing_spawn)
 
     # Switch OFF: unchanged RuntimeError and v1 receipt.
     monkeypatch.setattr(device_channel_release, "SHIPS_V1", False)
@@ -338,6 +354,7 @@ def test_cmd_start_prints_single_sentence_and_negotiates_receipt_version(monkeyp
     out = capsys.readouterr().out
     assert '"schema_version":1' in out
     assert '"reason":"runtime_not_ready"' in out
+    assert observed == []  # no new process inspection in ordinary builds
 
     # Switch ON, CLI (no receipt): prints one sentence to stderr, exits 1, no traceback.
     monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
@@ -346,6 +363,14 @@ def test_cmd_start_prints_single_sentence_and_negotiates_receipt_version(monkeyp
     assert str(db_path) in captured.err
     assert "Traceback" not in captured.err
     assert captured.out == ""
+    assert observed == [(1234, "child")]
+
+    # A different writer with the same PID cannot supply this launch's sentence.
+    record["writer_start"] = "replacement"
+    with pytest.raises(RuntimeError, match="Vibe service process pid=1234 exited"):
+        cli.cmd_start(open_browser=False)
+    record["writer_start"] = "child"
+    capsys.readouterr()
 
     # Switch ON, older Desktop (version 1): emits v1 frame only (never v2 reason or path).
     assert cli.cmd_start(open_browser=False, desktop_receipt=True) == 1
