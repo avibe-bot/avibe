@@ -9,7 +9,7 @@ import type { DesktopUpdateState } from '@/lib/desktopShell';
 
 import { frames, type FrameSpec } from '../../frame';
 import { IPHONE_17_PRO } from '../../shell/fixtures';
-import { Phone, Surfaces, TrustedView, type SurfaceState } from './surfaces';
+import { Phone, RestartBlockedSurfaces, Surfaces, TrustedView, type SurfaceState } from './surfaces';
 
 // The design clock reads 2026-11-01 08:00Z, so this check was eight minutes ago.
 const CHECKED_AT = '2026-11-01T07:52:00Z';
@@ -131,6 +131,29 @@ const designFrames = frames([...states.flatMap((state): FrameSpec[] => [
   height: 720,
   status: 'approved',
   render: () => <TrustedView desktop={native({ phase: 'available', latest: OFFERED })} />,
+}, {
+  name: 'restart-blocked',
+  title: '更新面板 · 已安装但没能自动重启 · 带重启按钮 / 仅说明',
+  width: 1136,
+  height: 720,
+  status: 'approved',
+  render: () => (
+    <RestartBlockedSurfaces
+      checkedAt={CHECKED_AT}
+      info={{
+        current: '3.2.10',
+        latest: '3.2.11',
+        has_update: true,
+        error: null,
+        install: null,
+        upgrade_result: {
+          state: 'installed_restart_blocked',
+          installed_version: '3.2.11',
+          running_version: '3.2.10',
+        },
+      }}
+    />
+  ),
 }]);
 
 export default designFrames;

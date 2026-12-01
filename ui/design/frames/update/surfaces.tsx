@@ -8,6 +8,7 @@ import { UpdatePanel, type UpdatePanelActions } from '@/components/update/Update
 import {
   modelFromDesktopRelay,
   modelFromDesktopState,
+  modelFromRuntime,
   type UpdatePanelModel,
 } from '@/components/update/updatePanelModel';
 
@@ -111,6 +112,40 @@ export function TrustedView({ desktop }: { desktop: DesktopUpdateState }) {
           <UpdatePanel model={model} actions={actionsFor(model)} />
         </div>
       </div>
+    </div>
+  );
+}
+
+/** Standalone Runtime whose update installed, but automatic restart was blocked: with Restart (manager) and message-only. */
+export function RestartBlockedSurfaces({ info, checkedAt }: { info: VersionInfo; checkedAt: string }) {
+  const d = useDraft();
+  const base = { checking: false, installing: false, restarting: false, result: null, checkedAt };
+  const managerModel = modelFromRuntime(info, { ...base, prereleases: true, autoUpdate: false });
+  const memberModel = modelFromRuntime(info, { ...base, prereleases: null, autoUpdate: null });
+  return (
+    <div className="flex h-full items-start justify-center gap-8 bg-background p-8 text-foreground">
+      <Column label={d('独立运行（可管理）', 'Standalone (operator)')} where={d('带重启按钮', 'With Restart action')}>
+        <Popover>
+          <UpdatePanel
+            model={managerModel}
+            actions={{
+              check: { run: () => {} },
+              restart: { run: () => {} },
+              setPrereleases: () => {},
+              setAutoUpdate: () => {},
+              close: () => {},
+            }}
+          />
+        </Popover>
+      </Column>
+      <Column label={d('独立运行（仅查看）', 'Standalone (message-only)')} where={d('无重启入口时只显示说明', 'No reachable Restart action')}>
+        <Popover>
+          <UpdatePanel
+            model={memberModel}
+            actions={{ check: { run: () => {} }, close: () => {} }}
+          />
+        </Popover>
+      </Column>
     </div>
   );
 }
