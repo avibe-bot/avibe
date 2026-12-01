@@ -16975,7 +16975,7 @@ async def sessions_reset(session_id: str):
     body = result["body"]
     if body.get("code") in {"session_reset_not_bot", "session_reset_unsupported_backend", "session_reset_busy",
                            "session_reset_stop_failed", "session_reset_unavailable"}:
-        body["message"] = t(f"errors.conversationReset.{body['code']}", _request_ui_language())
+        body["message"] = t(f"error.conversationReset.{body['code']}", _request_ui_language())
     return jsonify(body), status
 
 
