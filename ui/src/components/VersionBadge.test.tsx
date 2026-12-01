@@ -3,11 +3,12 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { StrictMode } from 'react';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { I18nextProvider } from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import i18n from '@/i18n';
 import { VersionBadge } from './VersionBadge';
+import { StatusContext } from '../context/StatusContext';
 import { DESKTOP_CLIENT_STATE_EVENT } from '../desktop/bridge';
 import clientStates from '../desktop/__fixtures__/instance-client-v1/states.json';
 import type { DesktopRemoteUpdateResult, UpdateControlResult, VersionInfo, UpgradeResult } from '../context/ApiContext';
@@ -1564,5 +1565,32 @@ describe('host-started desktop update discovery and follow', () => {
     fireEvent.click(screen.getByTitle('v3.2.6'));
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     expect(screen.getByText(i18n.t('update.status.downloadingProgress', { progress: 42 }))).toBeTruthy();
+  });
+
+  it('offers the existing Restart action when standalone upgrade_result is installed_restart_blocked', async () => {
+    const control = vi.fn(async () => ({ ok: true, action: 'restart' }));
+    api.getVersion.mockResolvedValue({
+      current: '3.2.10',
+      latest: '3.2.11',
+      has_update: true,
+      error: null,
+      install: null,
+      upgrade_result: {
+        state: 'installed_restart_blocked',
+        installed_version: '3.2.11',
+        running_version: '3.2.10',
+      },
+    });
+    render(
+      <StatusContext.Provider value={{ status: { state: 'running' }, health: true, refreshStatus: async () => null, control }}>
+        <I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>
+      </StatusContext.Provider>,
+    );
+    const trigger = await screen.findByTitle('v3.2.10');
+    fireEvent.click(trigger);
+    expect(await screen.findByText(i18n.t('update.status.restartBlocked'))).toBeTruthy();
+    expect(screen.queryByText(i18n.t('update.failure.install.title'))).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('common.restart') }));
+    await waitFor(() => expect(control).toHaveBeenCalledWith('restart'));
   });
 });

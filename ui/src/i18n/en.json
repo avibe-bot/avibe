@@ -8058,6 +8058,7 @@
       "installing": "Installing the update…",
       "restarting": "Restarting Avibe…",
       "restartingHost": "The computer running Avibe is restarting it. Reconnecting automatically…",
+      "restartBlocked": "The new version is installed, but Avibe couldn't restart by itself. Restart Avibe to finish the update.",
       "verifying": "Confirming the new version…",
       "updated": "Update installed",
       "updatedTo": "Updated to {{version}}",

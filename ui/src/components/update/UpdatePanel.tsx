@@ -36,6 +36,8 @@ export type UpdatePanelActions = {
   check?: { run: () => void; disabled?: boolean };
   /** Install the offered version (from a browser: ask the host to install it). */
   update?: { run: () => void; disabled?: boolean };
+  /** Restart the standalone Runtime when an installed update could not restart automatically. */
+  restart?: { run: () => void; disabled?: boolean };
   /** The desktop app's own prompt: skip this version, or ignore a remote request. */
   skip?: { run: () => void; ignoreRequest?: boolean; disabled?: boolean };
   setPrereleases?: (enabled: boolean) => void;
@@ -107,6 +109,8 @@ function useStatusCopy(status: UpdatePanelStatus | null, subject: UpdateSubject,
       return { tone: 'info', spin: true, title: t('update.status.installing') };
     case 'restarting':
       return { tone: 'info', spin: true, title: t(host ? 'update.status.restartingHost' : 'update.status.restarting') };
+    case 'restart-blocked':
+      return { tone: 'danger', title: t('update.status.restartBlocked') };
     case 'verifying':
       return { tone: 'info', spin: true, title: t('update.status.verifying') };
     case 'updated':
@@ -196,7 +200,7 @@ function CheckedAt({ model }: { model: UpdatePanelModel }) {
 function StatusNote({ status, copy }: { status: UpdatePanelStatus | null; copy: Copy | null }) {
   return (
     <>
-      {copy && <div role={status?.kind === 'check-failed' || status?.kind === 'update-failed' ? 'alert' : 'status'} className={cn('flex items-start gap-2 rounded-md border px-3 py-2 text-sm', TONE_CLASS[copy.tone])}>
+      {copy && <div role={status?.kind === 'check-failed' || status?.kind === 'update-failed' || status?.kind === 'restart-blocked' ? 'alert' : 'status'} className={cn('flex items-start gap-2 rounded-md border px-3 py-2 text-sm', TONE_CLASS[copy.tone])}>
         {copy.spin ? <RefreshCw size={16} className="mt-0.5 shrink-0 animate-spin" />
           : copy.offer ? <ArrowUpCircle size={16} className="mt-0.5 shrink-0" />
           : copy.tone === 'success' ? <Check size={16} className="mt-0.5 shrink-0" />
@@ -300,9 +304,13 @@ export function UpdatePanel({ model, actions, extra, title }: {
   const checkLabel = t(status ? 'update.action.check' : 'update.action.refreshBuild');
   const checking = status?.kind === 'checking';
 
-  // One lead action per state: install what is offered, or check again after a failure.
-  const lead = status?.kind === 'available' && actions.update
-    ? { label: t('update.action.update'), run: actions.update.run, disabled: actions.update.disabled, icon: <Download /> }
+  // One lead action per state: restart after a blocked restart, install what is offered, or check again after a failure.
+  const lead = status?.kind === 'restart-blocked'
+    ? actions.restart
+      ? { label: t('common.restart'), run: actions.restart.run, disabled: actions.restart.disabled, icon: <RefreshCw /> }
+      : null
+    : status?.kind === 'available' && actions.update
+      ? { label: t('update.action.update'), run: actions.update.run, disabled: actions.update.disabled, icon: <Download /> }
     : status?.kind === 'update-failed' && status.retry && actions.update
       ? { label: t('update.action.retry'), run: actions.update.run, disabled: actions.update.disabled, icon: <RefreshCw /> }
       // Without an install action (the desktop app dropped the failed offer), trying again starts with a check.
@@ -373,7 +381,7 @@ export type UpdateSubjectSection = {
   /** Install, the two switches, and a check of this subject alone, each as far as its updater takes it now: a
    *  failed or missing check, or a failed install with no offer left, is tried again through that check. The
    *  header's one check, which asks both, and the close are the panel's. */
-  actions: Pick<UpdatePanelActions, 'check' | 'update' | 'setPrereleases' | 'setAutoUpdate' | 'settingsBusy'>;
+  actions: Pick<UpdatePanelActions, 'check' | 'update' | 'restart' | 'setPrereleases' | 'setAutoUpdate' | 'settingsBusy'>;
   /** Shown under the state: a request that could not be sent, a hint for a member who cannot install. */
   extra?: ReactNode;
 };
@@ -388,8 +396,12 @@ function SubjectSection({ named, section, first }: { named: Named; section: Upda
   const copy = useStatusCopy(status, model?.subject ?? 'runtime', named);
   // Two buttons in one panel each say what they update.
   const updateLabel = named.kind === 'instance' ? t('update.action.updateNamed', { name: named.name }) : t('update.action.updateApp');
-  const lead = status?.kind === 'available' && actions.update
-    ? { label: updateLabel, run: actions.update.run, disabled: actions.update.disabled, icon: <Download /> }
+  const lead = status?.kind === 'restart-blocked'
+    ? actions.restart
+      ? { label: t('common.restart'), run: actions.restart.run, disabled: actions.restart.disabled, icon: <RefreshCw /> }
+      : null
+    : status?.kind === 'available' && actions.update
+      ? { label: updateLabel, run: actions.update.run, disabled: actions.update.disabled, icon: <Download /> }
     : status?.kind === 'update-failed' && status.retry && actions.update
       ? { label: t('update.action.retry'), run: actions.update.run, disabled: actions.update.disabled, icon: <RefreshCw /> }
       // Without an install action (the desktop app dropped the failed offer), trying again starts with a check,

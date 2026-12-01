@@ -8058,6 +8058,7 @@
       "installing": "正在安装更新…",
       "restarting": "正在重新启动 Avibe…",
       "restartingHost": "运行 Avibe 的电脑正在重新启动 Avibe，稍后会自动重新连接…",
+      "restartBlocked": "新版本已安装，但没能自动重启。请重启 Avibe 完成更新。",
       "verifying": "正在确认新版本…",
       "updated": "更新已安装",
       "updatedTo": "已更新到 {{version}}",

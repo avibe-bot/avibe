@@ -5,6 +5,7 @@ import {
   type VersionInfo,
   type UpgradeResult,
 } from '../context/ApiContext';
+import { StatusContext } from '../context/StatusContext';
 import { AlertCircle, GitCommitHorizontal, RefreshCw } from 'lucide-react';
 import { mobileHeaderPopoverClassName } from './ui/badge-variants';
 import { VersionChip } from './VersionChip';
@@ -77,6 +78,7 @@ export const VersionBadge: React.FC<{
   const client = useDesktopClientProjection();
   const { t } = useTranslation();
   const api = useApi();
+  const statusContext = React.useContext(StatusContext);
   const { capabilities } = useInstanceAuthorization();
   const inDesktopShell = isDesktopShell();
   const isDesktop = useIsDesktop();
@@ -592,6 +594,21 @@ export const VersionBadge: React.FC<{
     }
   };
 
+  const handleRestart = async () => {
+    if (!statusContext || restarting || upgrading) return;
+    setRestarting(true);
+    try {
+      await statusContext.control('restart');
+      scheduleUpgradeReload(() => {
+        reportNativePageReloadReason('upgrade_reload');
+        window.location.reload();
+      });
+    } catch (error) {
+      console.error('Failed to restart Avibe:', error);
+      setRestarting(false);
+    }
+  };
+
   const isRemoteInDesktopClient = client?.connection.committed.kind === 'remote';
   const isDesktopManaged = inDesktopShell || versionInfo?.managed_by === 'desktop';
   const standaloneManager = Boolean(versionInfo) && !isDesktopManaged && capabilities.can_manage_instance;
@@ -814,7 +831,11 @@ export const VersionBadge: React.FC<{
           checking,
           installing: upgrading,
           restarting,
-          result: upgradeResult && { ok: upgradeResult.ok, target: upgradeTarget },
+          result: upgradeResult && {
+            ok: upgradeResult.ok,
+            target: upgradeTarget,
+            outcome: 'upgrade_result' in upgradeResult ? upgradeResult.upgrade_result ?? null : null,
+          },
           prereleases: versionInfo && capabilities.can_manage_instance && !isSourceBuild ? prereleases : null,
           autoUpdate: versionInfo && capabilities.can_manage_instance && !isSourceBuild ? autoUpdate : null,
           checkedAt,
@@ -879,6 +900,9 @@ export const VersionBadge: React.FC<{
     panelActions.check = { run: refresh, disabled: checkDisabled };
     if (manager && !isSourceBuild) {
       panelActions.update = { run: () => void handleUpgrade(), disabled: upgrading || followingInstall };
+      if (statusContext) {
+        panelActions.restart = { run: () => void handleRestart(), disabled: restarting || upgrading || followingInstall };
+      }
       if (prereleases !== null) panelActions.setPrereleases = (enabled) => void handlePrereleasesToggle(enabled);
       if (autoUpdate !== null) panelActions.setAutoUpdate = (enabled) => void handleAutoUpdateToggle(enabled);
     }

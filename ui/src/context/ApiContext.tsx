@@ -2378,6 +2378,7 @@ export type UpgradeResult = UpdateConfirmationRequired | {
   output: string | null;
   activation_notice?: string | null;
   restarting: boolean;
+  upgrade_result?: UpdateSnapshot['upgrade_result'];
   code?: string;
   error?: never;
 };
