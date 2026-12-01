@@ -480,3 +480,18 @@ def test_callback_admission_and_retry_after_committed_run(flow, monkeypatch):
         assert (recovered['id'], recovered['status']) == (row['id'], 'completed')
     with MobileStore(existing_only=True).transaction(read_only=True) as db:
         assert db.execute('SELECT continuation FROM channel_requests').fetchone()[0] == 'sent'
+
+
+def test_receipt_stage_passes_only_reused_true_beside_request_facts():
+    from core.handlers.device_schedule_admission import AcceptedReceipt
+
+    row = {'id': 'dreq_1', 'capability': 'alarm', 'operation': 'alarm.cancel', 'device_id': 'phone', 'device': 'Phone',
+           'state': 'waiting_for_device', 'notified': False, 'secret': 'dropped'}
+    receipt = AcceptedReceipt()
+    receipt.stage({'request': row, 'reused': True})
+    assert receipt.pending == {'request': AcceptedReceipt.facts(row), 'reused': True}
+    # Anything else still has to be a request: another key, a non-request value, or a reused that is not True.
+    for bad in ({'request': row, 'other': True}, {'request': 'text'}, {'request': ['x']}, {'request': row, 'reused': False},
+                {'request': row, 'reused': 1}, {'request': row, 'reused': {'a': 1}}):
+        with pytest.raises((TypeError, KeyError)):
+            AcceptedReceipt().stage(bad)

@@ -284,15 +284,12 @@ def test_a_cancel_that_reused_a_removal_does_not_promise_this_session_the_callba
     _code, body, _ = run(monkeypatch, capsys, "vibe device alarm cancel dreq_1", FakeService(cancel_item=reused))
     assert observer in body["request"]["next"] and "If it was not this Session" in body["request"]["next"]
     assert "reused" not in body
-    # request cancel: a fresh cleanup is this Session's; a reused one is not.
+    # request cancel: the cleanup it made is this Session's.
     create = request(capability="alarm", operation="alarm.create", state="canceled", reason="withdrawn", notified=False)
     cleanup = {"cleanup_request": removal["request"]}
     _code, body, _ = run(monkeypatch, capsys, "vibe device request cancel dreq_1",
                          FakeService(cancel_request={**create, **cleanup}))
     assert "This Session is called back" in body["cleanup_request"]["next"]
-    _code, body, _ = run(monkeypatch, capsys, "vibe device request cancel dreq_1",
-                         FakeService(cancel_request={**create, **cleanup, "cleanup_reused": True}))
-    assert observer in body["cleanup_request"]["next"] and "cleanup_reused" not in body
 
 
 def test_request_wait_help_says_it_waits_only_in_the_session_that_made_it(capsys):
@@ -602,6 +599,126 @@ def test_withdrawing_a_create_the_phone_already_claimed_does_not_say_it_is_gone(
     assert "stays set until" in body["cleanup_request"]["next"]
 
 
+#: What an item can be on the phone after a request of this verb ends in this state. Written here, from
+#: storage/device_request_store.py (``_end``), and checked against the real store by
+#: test_item_after_matches_the_storage_lifecycle; the CLI keeps no copy.
+ITEM_AFTER = {
+    ("create", "done"): {"set"},
+    ("create", "declined"): {"absent", "unknown"},
+    ("create", "failed"): {"absent", "unknown"},
+    ("create", "expired"): {"absent", "unknown"},
+    ("create", "canceled"): {"absent", "unknown", "canceling"},  # canceling: the removal sent after a leased create
+    ("cancel", "done"): {"absent"},
+    ("cancel", "declined"): {"unknown"},
+    ("cancel", "failed"): {"unknown", "unmanaged"},  # unmanaged: reason item_not_managed
+    ("cancel", "expired"): {"set", "unknown"},
+    ("cancel", "canceled"): {"set", "unknown"},
+}
+
+
+def _item_states_after(tmp_path, verb, state, reason):
+    """Every item state the real store records when a request of this verb ends in this state, reached through
+    the store's own settle, withdraw and expire paths."""
+
+    from itertools import count
+    from storage import device_request_store as q
+    from storage.mobile_store import MobileStore
+    from tests.test_device_request_store import ARGS, NOW, PHONE, claim, receipt
+
+    serial = count()
+    found = set()
+
+    def fresh():
+        store = MobileStore(tmp_path / f"store{next(serial)}" / "mobile.sqlite3")
+        q.install(store)
+        return store
+
+    def item_state(db, item_id):
+        return db.execute("SELECT state FROM channel_items WHERE id=?", (item_id,)).fetchone()[0]
+
+    def finish(db, row, receipt_state, identifier=None, error=None):
+        data = {**receipt(row, receipt_state), "systemIdentifier": identifier, "error": error}
+        if verb == "cancel":
+            data["fireAt"] = data["timeZone"] = None
+        why = "item_not_managed" if error else None if state == "done" else receipt_state
+        q.settle(db, q.lookup(db, row["epoch"], row["id"]), receipt=data, state=state, reason=why, now=NOW + 3)
+
+    # Receipt states the phone sends for each (verb, state): see core/device_channel_contract.schedule_outcome.
+    sent = {
+        ("create", "done"): [("scheduled", "os-id", None)],
+        ("create", "declined"): [("user_denied", None, None), ("permission_denied", None, None),
+                                 ("user_denied", "os-id", None)],
+        ("create", "failed"): [("failed", None, None), ("failed", "os-id", None)],
+        ("create", "expired"): [("expired", None, None), ("expired", "os-id", None)],
+        ("create", "canceled"): [("cancelled", None, None), ("cancelled", "os-id", None)],
+        ("cancel", "done"): [("cancelled", None, None)],
+        ("cancel", "declined"): [("permission_denied", None, None)],
+        ("cancel", "failed"): [("failed", None, None)] if reason is None else [("failed", None, {"code": "item_not_found", "message": "gone"})],
+        ("cancel", "expired"): [("expired", None, None)],
+    }.get((verb, state), [])
+    for prior in ("set", "unknown"):
+        for receipt_state, identifier, error in sent:
+            if verb == "create" and prior == "unknown":
+                continue  # a create has no earlier item state
+            store = fresh()
+            with store.transaction() as db:
+                create, _ = q.create(db, PHONE, "alarm.create", ARGS, "origin", NOW)
+                claim(db, rid=create["id"])
+                if verb == "create":
+                    finish(db, create, receipt_state, identifier, error)
+                    found.add(item_state(db, create["item_id"]))
+                    continue
+                # The item is either set, or left uncertain by a failed create that may have set it.
+                first = q.lookup(db, create["epoch"], create["id"])
+                q.settle(db, first, receipt=receipt(first, "scheduled" if prior == "set" else "failed")
+                         | ({} if prior == "set" else {"systemIdentifier": "os-id"}),
+                         state="done" if prior == "set" else "failed", reason=None if prior == "set" else "failed",
+                         now=NOW + 1)
+                removal, _ = q.cancel_item(db, PHONE, "alarm", create["item_id"], "origin", NOW + 2)
+                claim(db, rid=removal["id"])
+                finish(db, removal, receipt_state, identifier, error)
+                found.add(item_state(db, create["item_id"]))
+    # Ends that need no phone answer: a withdrawal, or a deadline that passes before the phone took it.
+    for leased in (False, True):
+        if state == "expired" and leased:
+            continue  # a leased request is ended by its receipt, not by the deadline
+        if (verb, state) == ("create", "canceled") or (verb, state) in {("cancel", "canceled"), ("cancel", "expired"),
+                                                                        ("create", "expired")}:
+            for prior in ("set", "unknown"):
+                store = fresh()
+                with store.transaction() as db:
+                    create, _ = q.create(db, PHONE, "alarm.create", ARGS, "origin", NOW)
+                    if verb == "create":
+                        if leased:
+                            claim(db, rid=create["id"])
+                        if state == "canceled":
+                            q.withdraw(db, PHONE, create["id"], "origin", NOW + 1)
+                        else:
+                            q.expire(db, PHONE, NOW + 10**6)
+                        found.add(item_state(db, create["item_id"]))
+                        continue
+                    claim(db, rid=create["id"])
+                    first = q.lookup(db, create["epoch"], create["id"])
+                    q.settle(db, first, receipt=receipt(first, "scheduled" if prior == "set" else "failed")
+                             | ({} if prior == "set" else {"systemIdentifier": "os-id"}),
+                             state="done" if prior == "set" else "failed", reason=None if prior == "set" else "failed",
+                             now=NOW + 1)
+                    removal, _ = q.cancel_item(db, PHONE, "alarm", create["item_id"], "origin", NOW + 2)
+                    if state == "canceled":
+                        q.withdraw(db, PHONE, removal["id"], "origin", NOW + 3)
+                    else:
+                        q.expire(db, PHONE, NOW + 10**6)
+                    found.add(item_state(db, create["item_id"]))
+    return found
+
+
+@pytest.mark.parametrize(("verb", "state"), sorted(ITEM_AFTER))
+def test_item_after_matches_the_storage_lifecycle(tmp_path, verb, state):
+    reasons = (None, "item_not_managed") if (verb, state) == ("cancel", "failed") else (None,)
+    found = set().union(*(_item_states_after(tmp_path, verb, state, reason) for reason in reasons))
+    assert found == ITEM_AFTER[(verb, state)], (verb, state, found)
+
+
 #: Reasons the service sets with each terminal state of an alarm or reminder request.
 TIMED_REASONS = {
     "declined": (None, "user_denied", "permission_denied", "item_not_managed"),
@@ -617,9 +734,9 @@ def test_terminal_texts_claim_no_more_about_the_phone_than_the_service_knows():
     """For every terminal alarm/reminder request, the next asserts absence or presence only where the service
     established it (ITEM_AFTER, from device_request_store._end), and points to the list where it is unknown."""
 
-    assert {verb for verb, _state in cli_device.ITEM_AFTER} == {"create", "cancel"}
+    assert {verb for verb, _state in ITEM_AFTER} == {"create", "cancel"}
     for capability in (cli_device.ALARM, cli_device.REMINDER):
-        for (verb, state), possible in cli_device.ITEM_AFTER.items():
+        for (verb, state), possible in ITEM_AFTER.items():
             for reason in TIMED_REASONS.get(state, (None,)):
                 for notified in (True, False):
                     request = {"operation": f"{capability.name}.{verb}", "capability": capability.name,

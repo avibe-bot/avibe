@@ -619,9 +619,8 @@ def withdraw(db, target, rid, session, now, *, check=_direct, metadata=None):
     if row["state"] not in PENDING:
         return {"request": public(row)}
     if row["operation"].endswith(".create"):
-        cleanup, fresh = cancel_item(db, target, row["operation"].split(".")[0], row["item_id"], session, now, check=check, metadata=metadata)
-        # An existing pending removal may belong to another Session: say so, so its callback is not promised here.
-        extra = {"cleanup_request": public(cleanup), **({} if fresh else {"cleanup_reused": True})} if cleanup["id"] != rid else {}
+        cleanup, _ = cancel_item(db, target, row["operation"].split(".")[0], row["item_id"], session, now, check=check, metadata=metadata)
+        extra = {"cleanup_request": public(cleanup)} if cleanup["id"] != rid else {}
     else:
         _end(db, row, "canceled", "withdrawn", now, consume=bool(session and session == row["session_id"]))
         extra = {}

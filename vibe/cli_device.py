@@ -167,7 +167,7 @@ _TIMED_REQUEST_NEXT = {
         "{caller} is called back when it ends; it is not set yet."
     ),
     "waiting_for_user": "The user confirms on {device}. {caller} is called back when it ends; it is not set yet.",
-    # Terminal texts claim no more about the phone than ITEM_AFTER allows (tests/test_cli_device.py).
+    # Terminal texts claim no more about the phone than the storage lifecycle established (tests/test_cli_device.py).
     "create:declined": (
         "The user declined on {device}. Do not ask again unless they bring it up; if they ask whether it was set, "
         "check `vibe device {capability} list`."
@@ -223,22 +223,6 @@ _TIMED_REQUEST_NEXT = {
         "This cancel attempt expired before it started the removal, so the item keeps its state: see "
         "`vibe device {capability} list`. Run the same cancel again if the user still wants it removed."
     ),
-}
-
-
-#: What an alarm or reminder can be on the phone after its request ends, as storage/device_request_store.py
-#: (``_end``) records it. The ``next`` for each claims no more than this: tests/test_cli_device.py holds the rule.
-ITEM_AFTER = {
-    ("create", "done"): {"set"},
-    ("create", "declined"): {"absent", "unknown"},
-    ("create", "failed"): {"absent", "unknown"},
-    ("create", "expired"): {"absent", "unknown"},
-    ("create", "canceled"): {"absent", "unknown"},
-    ("cancel", "done"): {"absent"},
-    ("cancel", "declined"): {"unknown"},
-    ("cancel", "failed"): {"unknown"},
-    ("cancel", "expired"): {"set", "unknown"},
-    ("cancel", "canceled"): {"set", "unknown"},
 }
 
 
@@ -1164,11 +1148,11 @@ _CLEANUP_NEXT = (
 
 def present(kind: str, body: dict, observer: bool = False) -> dict:
     if kind == "device_request":
-        # A cancel that came back with an existing removal may belong to another Session.
-        observe = {"request": observer or bool(body.get("reused")), "cleanup_request": bool(body.get("cleanup_reused"))}
+        # A cancel that came back with an existing removal may belong to another Session; a cleanup it made is its own.
         shown = {
-            key: present_request(value, observe[key]) if key in observe else value
-            for key, value in body.items() if key not in {"reused", "cleanup_reused"}
+            key: present_request(value, observer or bool(body.get("reused")) if key == "request" else False)
+            if key in {"request", "cleanup_request"} else value
+            for key, value in body.items() if key != "reused"
         }
         if shown.get("already_connected"):
             shown["next"] = next_for_error(HEALTH, "already_connected", {})
