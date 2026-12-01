@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -35,18 +36,39 @@ def escape_sql_like(value: str) -> str:
     return str(value).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def _resolve_sqlite_path(db_path: Path | None = None) -> Path:
-    return (db_path or paths.get_sqlite_state_path()).expanduser().resolve()
+def resolve_sqlite_path(db_path: Path | None = None) -> Path:
+    """Preserve evidence of an interrupted registry before resolving aliases."""
+    path = (db_path or paths.get_sqlite_state_path()).expanduser()
+    try:
+        empty = path.stat().st_size == 0
+    except FileNotFoundError:
+        empty = True
+        from core import device_channel_release
+
+        # Released OFF startup follows a clean link to create its target. The
+        # switched build needs positive registry identity before doing that.
+        if device_channel_release.SHIPS_V1 and any(
+            part.is_symlink() and not part.exists() for part in (path, *path.parents)
+        ):
+            from storage.migrations import IncompatibleDatabaseRevisionError
+
+            raise IncompatibleDatabaseRevisionError("Registry link target is missing") from None
+    resolved = path.resolve()
+    if empty and any(os.path.lexists(str(p) + suffix) for p in {path, resolved} for suffix in ("-wal", "-shm", "-journal")):
+        from storage.migrations import IncompatibleDatabaseRevisionError
+
+        raise IncompatibleDatabaseRevisionError("Cannot initialize empty registry with SQLite recovery files present")
+    return resolved
 
 
 def sqlite_url(db_path: Path | None = None) -> str:
-    path = _resolve_sqlite_path(db_path)
+    path = resolve_sqlite_path(db_path)
     return URL.create("sqlite", database=str(path)).render_as_string(hide_password=False)
 
 
 def create_sqlite_engine(db_path: Path | None = None, *, read_only: bool = False) -> Engine:
     """Open normal state, or existing state without creation or journal changes."""
-    path = _resolve_sqlite_path(db_path)
+    path = resolve_sqlite_path(db_path)
     if path.exists() and path.stat().st_size:
         # Explicit-path stores also use this factory, sometimes without the
         # importer. Reject incompatible epochs before even changing WAL mode.
@@ -167,7 +189,7 @@ def get_cached_sqlite_engine(db_path: Path | None = None, *, read_only: bool = F
     and SQLite connection pool each time. Read-only and writable callers never
     share a pool; both follow the existing process/reset disposal lifecycle.
     """
-    key = (_resolve_sqlite_path(db_path), read_only)
+    key = (resolve_sqlite_path(db_path), read_only)
     with _cached_engine_lock:
         engine = _cached_engines.get(key)
         if engine is None:
@@ -181,7 +203,7 @@ def try_admitted_sqlite_writer():
     """Optional work only: never bootstrap a DB, run cold preflight or wait in the shared pool."""
     from sqlalchemy.pool import NullPool
 
-    path = _resolve_sqlite_path(None)
+    path = resolve_sqlite_path(None)
     if not _cached_engine_lock.acquire(blocking=False):
         raise TimeoutError('database factory busy')
     try:
@@ -209,7 +231,7 @@ def dispose_cached_sqlite_engines(db_path: Path | None = None) -> None:
             _cached_engines.clear()
             _checked_sqlite_paths.clear()
         else:
-            path = _resolve_sqlite_path(db_path)
+            path = resolve_sqlite_path(db_path)
             engines = [_cached_engines.pop(key) for key in ((path, False), (path, True)) if key in _cached_engines]
             _checked_sqlite_paths.pop(path, None)
     for engine in engines:

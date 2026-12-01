@@ -28,7 +28,7 @@ import os, sqlite3, sys
 conn = sqlite3.connect(sys.argv[1])
 conn.execute('CREATE TABLE records (id INTEGER PRIMARY KEY, value TEXT)')
 conn.execute('CREATE TABLE alembic_version (version_num TEXT)')
-conn.execute("INSERT INTO alembic_version VALUES ('before')")
+conn.execute("INSERT INTO alembic_version VALUES ('20260806_0047')")
 conn.commit()
 if sys.argv[2] == 'True':
     conn.execute('PRAGMA journal_mode=WAL')
@@ -81,7 +81,7 @@ sys.exit(1)
     snapshot = backups.create_sqlite_migration_backup(db)
     assert calls == [db]
     assert _value(snapshot / "vibe.sqlite") == "committed"
-    assert json.loads((snapshot / "manifest.json").read_text())["from_revisions"] == ["before"]
+    assert json.loads((snapshot / "manifest.json").read_text())["from_revisions"] == ["20260806_0047"]
     with closing(sqlite3.connect(db, timeout=0)) as conn:
         conn.execute("UPDATE records SET value='after snapshot'")
         conn.commit()

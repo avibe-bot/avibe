@@ -1064,12 +1064,14 @@ def expire_sqlite_migration_backups(
     return {"status": "ok" if removed else "not_due", "removed": removed}
 
 
-def _invalidate_backup_expiry_for_restore(db_path: Path) -> None:
+def _set_restore_expiry_phase(db_path: Path, *, completed: bool) -> None:
+    """Fence age-based deletion before inspecting either registry; record completion only after the swap."""
     lifecycle_path = _lifecycle_path(db_path)
     if not lifecycle_path.exists() and not lifecycle_path.is_symlink():
         return
-    record = _read_manifest(lifecycle_path) or {}
-    _write_backup_metadata(lifecycle_path, {**record, "phase": "restoring"})
+    if not completed:
+        record = _read_manifest(lifecycle_path) or {}
+        _write_backup_metadata(lifecycle_path, {**record, "phase": "restoring"})
     root = db_path.parent / "backups"
     if root.is_symlink():
         return
@@ -1080,7 +1082,9 @@ def _invalidate_backup_expiry_for_restore(db_path: Path) -> None:
         manifest = _read_manifest(manifest_path) or {}
         lifecycle = manifest.get("expiry_lifecycle")
         if isinstance(lifecycle, dict) and lifecycle.get("database") == str(db_path):
-            manifest["expiry_lifecycle"] = {**lifecycle, "phase": "restored"}
+            if lifecycle.get("phase") == "restored":
+                continue  # A prior completed restore remains a historical fact.
+            manifest["expiry_lifecycle"] = {**lifecycle, "phase": "restored" if completed else "restoring"}
             _write_backup_metadata(manifest_path, manifest)
 
 
@@ -1329,6 +1333,17 @@ def _restore_refusal(backup_dir: Path, error: Exception, *, retry_same: bool = F
     return message + "No older backup was restored."
 
 
+def _require_pre_cut_restore_registry(registry: Path) -> None:
+    from storage.migrations import IncompatibleDatabaseRevisionError, preflight_database
+
+    decision = preflight_database(registry, read_only=True)
+    if (
+        decision.compatible_open or len(decision.stored_revisions) != 1
+        or "" in decision.stored_revisions or (decision.compatibility_epoch or 0) >= 4
+    ):
+        raise IncompatibleDatabaseRevisionError("Single-database restore requires verified pre-cut registries on both sides")
+
+
 def restore_sqlite_backup(backup_dir: Path, db_path: Path) -> Path | None:
     from config import paths
     from vibe import runtime
@@ -1343,7 +1358,10 @@ def restore_sqlite_backup(backup_dir: Path, db_path: Path) -> Path | None:
     with runtime.offline_maintenance():
         target.parent.mkdir(parents=True, exist_ok=True)
         with MigrationFileLock(migration_lock_path_for(target), timeout_seconds=None):
-            _invalidate_backup_expiry_for_restore(target)
+            # Do not confuse a retention hold with permission to restore.
+            # A failure even to publish the verification receipt must leave the
+            # previous expiry clock unable to remove the requested backup.
+            _set_restore_expiry_phase(target, completed=False)
             return _restore_sqlite_backup_locked(backup_dir, target)
 
 
@@ -1419,6 +1437,10 @@ def _restore_sqlite_backup_locked(backup_dir: Path, db_path: Path) -> Path | Non
     # Persist the result before the swap. If publishing it fails, do not use the
     # candidate, and do not let an earlier verification stand in for this attempt.
     try:
+        # Check the image being promoted. If that image is bad, do not open
+        # live SQLite at all: even a read-only open can initialize its shm.
+        _require_pre_cut_restore_registry(staged)
+        _require_pre_cut_restore_registry(target)
         _record_restore_verification(source_db.parent, status="passed")
     except Exception:
         for stale in staged_paths:
@@ -1436,4 +1458,10 @@ def _restore_sqlite_backup_locked(backup_dir: Path, db_path: Path) -> Path | Non
     # decided in two places when the whole reason that function exists is that it
     # is decided in one.
     _fsync_directory(target.parent)
+    try:
+        _set_restore_expiry_phase(target, completed=True)
+    except OSError:
+        # The swap finished durably. Its expiry hold remains conservative;
+        # callers must not retry a completed swap to repair bookkeeping.
+        logger.warning("Restore completed but its retention receipt was not finalized", exc_info=True)
     return replaced

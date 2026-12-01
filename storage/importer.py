@@ -37,7 +37,7 @@ from storage.backups import (
 from storage.compatibility import (
     COMPATIBILITY_EPOCH_KEY, parse_compatibility_epoch, require_supported_compatibility_epoch,
 )
-from storage.db import create_sqlite_engine
+from storage.db import create_sqlite_engine, resolve_sqlite_path
 from storage.lock import MigrationFileLock, migration_lock_path_for
 from storage.migrations import _epoch3_omission_recorded, guard_source_checkout_default_state_migration, run_migrations
 from storage.models import (
@@ -157,7 +157,7 @@ def probe_current_sqlite_state(db_path: Path | None = None) -> bool:
     from storage.resource_access_service import LEGACY_DEFERRED_CONTEXT_MIGRATION_KEY
 
     try:
-        target_db = (db_path or paths.get_sqlite_state_path()).expanduser().resolve()
+        target_db = resolve_sqlite_path(db_path)
         with closing(sqlite3.connect(f"{target_db.as_uri()}?mode=ro", uri=True, timeout=0)) as conn:
             conn.execute("PRAGMA query_only = ON")
             rows = conn.execute(
@@ -167,21 +167,43 @@ def probe_current_sqlite_state(db_path: Path | None = None) -> bool:
                 "(SELECT value_json FROM state_meta WHERE key = ?), "
                 "(SELECT value_json FROM state_meta WHERE key = ?), "
                 "(SELECT value_json FROM state_meta WHERE key = ?), "
-                "(SELECT value_json FROM state_meta WHERE key = ?) "
+                "(SELECT value_json FROM state_meta WHERE key = ?), "
+                "EXISTS(SELECT 1 FROM state_meta WHERE key='device.storage.cut.v1'), "
+                "EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN "
+                "('device_sealed_system_schedule_operations','device_sealed_system_schedule_attempts')) "
                 "FROM alembic_version LIMIT 2",
                 (JSON_IMPORT_MARKER, BACKGROUND_IMPORT_MARKER, LEGACY_DEFERRED_CONTEXT_MIGRATION_KEY,
                  PROVISION_EXPIRY_MARKER, COMPATIBILITY_EPOCH_KEY, "storage.epoch3_backup_skipped"),
             ).fetchall()
-        expected_revision = _installed_schema_revision()
-        if expected_revision is None or len(rows) != 1 or rows[0][0] != expected_revision:
-            return False
-        epoch = parse_compatibility_epoch(rows[0][5])
-        require_supported_compatibility_epoch(epoch)
-        if epoch != _installed_schema_epoch():
-            return False
-        if expected_revision == "20261114_0089":
-            _epoch3_omission_recorded(rows[0][6])
-        return _valid_import_receipts(rows[0][1:5])
+            if len(rows) != 1:
+                return False
+            from storage.device_migration_target import device_boundary
+            from storage.migrations import alembic_config, _script_directory
+            cut = device_boundary(_script_directory(alembic_config(target_db)))
+            stamp, epoch = rows[0][0], parse_compatibility_epoch(rows[0][5])
+            require_supported_compatibility_epoch(epoch)
+            if epoch < 4 and (rows[0][7] or rows[0][8]):
+                return False
+            if cut is not None and stamp == cut.down_revision and epoch == 3:
+                # A memo for this predecessor must not short-circuit a later
+                # service-owned migration in the same interpreter.
+                from storage.db import sqlite_url
+                from storage.device_migration_target import live_guard
+                if live_guard(sqlite_url(target_db)) is not None:
+                    return False
+            elif stamp != _installed_schema_revision() or epoch != _installed_schema_epoch():
+                return False
+            elif epoch == 4:
+                # Validate receipt and file evidence in one physical snapshot;
+                # this transaction makes no migrating/creating store open.
+                from storage.device_cutover import open_paired_source
+                conn.execute('BEGIN')
+                if conn.execute('SELECT version_num FROM alembic_version').fetchall() != [(stamp,)]:
+                    return False
+                open_paired_source(conn)
+            if stamp == '20261114_0089':
+                _epoch3_omission_recorded(rows[0][6])
+            return _valid_import_receipts(rows[0][1:5])
     except (OSError, sqlite3.Error, TypeError, ValueError):
         return False
 
@@ -198,15 +220,15 @@ def ensure_sqlite_state(
     process-lifetime memo: a successful ensure is not a live replacement or
     concurrent-version exclusion protocol.
     """
-    target_db = (db_path or paths.get_sqlite_state_path()).expanduser().resolve()
+    target_db = resolve_sqlite_path(db_path)
     target_state_dir = (state_dir or paths.get_state_dir()).expanduser().resolve()
     ensured_key = (target_db, target_state_dir)
     with _ensured_lock:
         ensured = _ensured_targets.get(ensured_key)
-    if ensured is not None and target_db.exists():
-        return ensured
     guard_source_checkout_default_state_migration(target_db)
     if probe_current_sqlite_state(target_db):
+        if ensured is not None:
+            return ensured
         report = MigrationImportReport(db_path=target_db, imported=False)
         with _ensured_lock:
             _ensured_targets[ensured_key] = report
@@ -226,7 +248,7 @@ def repair_sqlite_state(
     Service startup does not consume diagnostic row counts; omit those scans
     there without bypassing migration or the service's own backup validation.
     """
-    target_db = (db_path or paths.get_sqlite_state_path()).expanduser().resolve()
+    target_db = resolve_sqlite_path(db_path)
     target_state_dir = (state_dir or paths.get_state_dir()).expanduser().resolve()
     ensured_key = (target_db, target_state_dir)
     guard_source_checkout_default_state_migration(target_db)

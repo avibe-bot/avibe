@@ -896,7 +896,7 @@ def test_a_restore_leaves_no_journal_from_the_displaced_generation(restore_state
     assert replaced is not None and replaced.exists()
 
 
-def test_a_restore_over_a_missing_database_leaves_no_orphan_journal(restore_state_dir: Path) -> None:
+def test_restore_refuses_missing_live_registry_and_preserves_orphan_journal(restore_state_dir: Path) -> None:
     # Same rule, on the branch that has nothing to displace. A migration can end
     # with the live name holding no database and its log still beside it, and a
     # log is paired to a database by name -- SQLite validates the log's own
@@ -921,11 +921,16 @@ def test_a_restore_over_a_missing_database_leaves_no_orphan_journal(restore_stat
     assert [orphan.name for orphan in orphans if orphan.exists()] == [orphan.name for orphan in orphans]
     db_path.unlink()
 
-    replaced = backups.restore_sqlite_backup(rollback_point, db_path)
+    evidence = {sidecar: sidecar.read_bytes() for sidecar in orphans}
+    from storage.migrations import IncompatibleDatabaseRevisionError
 
-    assert replaced is None
-    assert [orphan.name for orphan in orphans if orphan.exists()] == []
-    assert _db_contents(db_path) == point_contents
+    with pytest.raises(IncompatibleDatabaseRevisionError, match='recovery files present'):
+        backups.restore_sqlite_backup(rollback_point, db_path)
+
+    assert not db_path.exists()
+    assert {sidecar: sidecar.read_bytes() for sidecar in orphans} == evidence
+    assert _db_contents(rollback_point / 'vibe.sqlite') == point_contents
+    assert not (rollback_point / backups.REPLACED_DATABASE_NAME).exists()
 
 
 def test_a_restore_that_cannot_be_staged_leaves_the_database_alone(restore_state_dir: Path) -> None:
@@ -961,7 +966,8 @@ def test_failed_restore_names_only_the_next_eligible_older_copy(restore_state_di
     # even an eligible suggestion must never trigger an automatic second restore.
     db_path = restore_state_dir / "vibe.sqlite"
     copies = []
-    for index, revision in enumerate(("a", "a", "b", "b")):
+    # Two known pre-cut stamps; sequence, not revision, orders the copies.
+    for index, revision in enumerate(("20260806_0047",) * 2 + ("20260811_0051",) * 2):
         _stamp(db_path, revision)
         copies.append(create_sqlite_migration_backup(
             db_path, now=datetime(2026, 8, 4 - index, tzinfo=timezone.utc)
@@ -1008,7 +1014,7 @@ def test_staging_io_failure_preserves_actual_backup_verification(restore_state_d
     # Target I/O faults must neither disqualify a healthy copy nor erase known
     # corruption. Exercise every prior-result class, not only a fresh clone.
     db_path = restore_state_dir / "vibe.sqlite"
-    _stamp(db_path, "old")
+    _stamp(db_path, "20260806_0047")
 
     def clone(source, destination):
         if previous == "passed":
@@ -1032,7 +1038,7 @@ def test_staging_io_failure_preserves_actual_backup_verification(restore_state_d
             backups.restore_sqlite_backup(older, db_path)
     prior = json.loads((older / "manifest.json").read_text())["verification"]
     assert prior["status"] == previous
-    _stamp(db_path, "new")
+    _stamp(db_path, "20260811_0051")
     damaged = create_sqlite_migration_backup(db_path)
     before = db_path.read_bytes()
     connect = sqlite3.connect

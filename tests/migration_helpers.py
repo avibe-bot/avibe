@@ -35,12 +35,15 @@ def migration_seed_data(conn: sqlite3.Connection) -> list[str]:
 
 
 def latest_migration_revision() -> str:
-    """Expected completed stamp from the checkout's graph, not a stale literal."""
+    """Expected unguarded fixture stamp, not authority to reach the installed head."""
     from storage import migrations
+    from storage.device_migration_target import device_boundary
 
-    head = ScriptDirectory.from_config(migrations.alembic_config()).get_current_head()
+    script = ScriptDirectory.from_config(migrations.alembic_config())
+    head = script.get_current_head()
     assert head is not None
-    return head
+    cut = device_boundary(script)
+    return cut.down_revision if cut is not None else head
 
 
 def downgrade_legacy_schema(config: Config, revision: str) -> None:

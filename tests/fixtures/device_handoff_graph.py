@@ -1,4 +1,4 @@
-"""Install a breaking revision in a disposable Alembic graph, never the product graph."""
+"""Hand-over regression against one synthetic break, not evidence for the real device revision."""
 from contextlib import contextmanager
 from pathlib import Path
 import shutil
@@ -15,7 +15,13 @@ def cut_graph(root: Path):
     ordinary_config = migrations.alembic_config
     graph = root / 'alembic'
     shutil.copytree(migrations.alembic_dir(), graph, ignore=shutil.ignore_patterns('__pycache__'))
-    parent = ScriptDirectory.from_config(ordinary_config()).get_current_head()
+    from storage.device_migration_target import device_boundary
+    installed = ScriptDirectory.from_config(ordinary_config())
+    cut = device_boundary(installed)
+    assert cut is not None
+    parent = cut.down_revision
+    for successor in installed.iterate_revisions('heads', parent):
+        (graph / 'versions' / Path(successor.path).name).unlink()
     revision = 'handoff_local_cut'
     (graph / 'versions' / 'handoff_local_cut.py').write_text(
         "from alembic import op\nfrom storage.device_cutover import seal_schedule\n"

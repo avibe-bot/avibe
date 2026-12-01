@@ -17,12 +17,12 @@ COMPATIBILITY_EPOCH_KEY = "compatibility_epoch"
 VIBEY_TOOL_PROJECTION_EPOCH = 2
 # 3.2.6 shipped the epoch-3 reader bridge before 3.2.7's coordinated activation.
 # Reader admission remains independent of the writer capability below.
-READER_COMPATIBILITY_EPOCH = 3
-SUPPORTED_COMPATIBILITY_EPOCHS = frozenset({1, VIBEY_TOOL_PROJECTION_EPOCH, READER_COMPATIBILITY_EPOCH})
+READER_COMPATIBILITY_EPOCH = 4
+SUPPORTED_COMPATIBILITY_EPOCHS = frozenset({1, VIBEY_TOOL_PROJECTION_EPOCH, 3, READER_COMPATIBILITY_EPOCH})
 BRIDGE_REVISION = "20261108_0076"
 PRE_BRIDGE_REVISION = "20261107_0075"
 # Published-predecessor proof for the migration snapshot policy at the graph head.
-VERIFIED_PREDECESSOR_EPOCH: int | None = 3
+VERIFIED_PREDECESSOR_EPOCH: int | None = None
 # Separately verified on a database held at epoch 3, even if head is newer.
 # CI checks both source claims; the publisher fills (or clears) each before build.
 VERIFIED_COMPACT_WRITER_EPOCH: int | None = 3

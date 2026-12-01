@@ -34,7 +34,7 @@ from storage.compatibility import (
     BRIDGE_REVISION, VERIFIED_PREDECESSOR_EPOCH, CompatibilityEpochError,
     read_compatibility_epoch, require_supported_compatibility_epoch,
 )
-from storage.db import create_sqlite_engine, sqlite_url
+from storage.db import create_sqlite_engine, resolve_sqlite_path, sqlite_url
 from storage.migration_policy import classify_migration, declared_migration_epoch
 from storage.lock import MigrationFileLock, migration_lock_path_for
 
@@ -136,6 +136,8 @@ def _epoch3_omission_recorded(value: str | None) -> bool:
 class MigrationPreflight:
     """One decision shared by migration, bootstrap, explicit stores and readiness."""
 
+    effective_revision: str = 'head'
+    stored_revisions: frozenset[str] = frozenset()
     compatible_open: bool = False
     compatibility_epoch: int | None = None
     backup_revisions: tuple[set[str], set[str]] | None = None
@@ -469,7 +471,7 @@ def run_migrations(
     Waiting is logged with the holder's pid so the wait stays diagnosable.
     """
 
-    target_db = (db_path or paths.get_sqlite_state_path()).expanduser().resolve()
+    target_db = resolve_sqlite_path(db_path)
     guard_source_checkout_default_state_migration(target_db)
     with MigrationFileLock(migration_lock_path_for(target_db), timeout_seconds=None):
         with _MIGRATION_LOCK:
@@ -521,7 +523,7 @@ def _run_migrations_locked(
         _stamp_existing_initial_schema(target_db, cfg)
     rollback_witness = _epoch3_transaction_state(target_db) if decision.clone_first_backup else None
     try:
-        command.upgrade(cfg, revision)
+        command.upgrade(cfg, decision.effective_revision)
     except Exception as exc:
         if rollback_witness is None or not _is_disk_full_error(exc):
             raise
@@ -621,10 +623,13 @@ def preflight_database(
     Compatible-open is deliberately read-only *initialization*, not a read-only
     database: supported application readers/writers may operate afterwards.
     """
-    if not db_path.exists() or db_path.stat().st_size == 0:
-        return MigrationPreflight()
+    from storage.device_migration_target import device_boundary, target
+
+    db_path = resolve_sqlite_path(db_path)
     cfg = cfg or alembic_config(db_path)
     script = _script_directory(cfg)
+    if not db_path.exists() or db_path.stat().st_size == 0:
+        return MigrationPreflight(effective_revision=target(script, revision, db_path))
     installed_heads = set(script.get_heads())
     target_revisions: set[str] = set()
     current_revisions: set[str] = set()
@@ -633,7 +638,6 @@ def preflight_database(
     backup_omitted = False
     imports_complete = False
     try:
-        target_revisions = {item.revision for item in script.get_revisions(revision)}
         # An ordinary connection preserves SQLite's hot-journal recovery. BEGIN
         # makes marker, stamp and schema observations one committed snapshot.
         database = f"{db_path.resolve().as_uri()}?mode=ro" if read_only else db_path
@@ -645,6 +649,8 @@ def preflight_database(
                 if "alembic_version" in tables else set()
             )
             epoch = read_compatibility_epoch(conn)
+            effective_revision = target(script, revision, db_path, db=conn, epoch=epoch, tables=tables, stamps=current_revisions)
+            target_revisions = {item.revision for item in script.get_revisions(effective_revision)}
             installed_revisions = {item.revision for item in script.walk_revisions()}
             unknown = current_revisions - installed_revisions
             if unknown and current_revisions != {""}:
@@ -677,7 +683,10 @@ def preflight_database(
                 # A known forward upgrade may legitimately lack this binary's
                 # new columns until its pending migrations run. Check the
                 # required application schema only when opening current head.
-                if current_revisions == installed_heads:
+                boundary = device_boundary(script)
+                if current_revisions == installed_heads or (
+                    boundary is not None and current_revisions == target_revisions == {boundary.down_revision}
+                ):
                     require_supported_compatibility_epoch(epoch)
                     problem = _compatible_schema_problem(conn)
                     if problem:
@@ -738,6 +747,7 @@ def preflight_database(
         if tables - {"alembic_version"} and current_revisions != target_revisions else None
     )
     return MigrationPreflight(
+        effective_revision=effective_revision, stored_revisions=frozenset(current_revisions),
         compatibility_epoch=epoch, backup_revisions=backup, skip_snapshot=skip_snapshot,
         clone_first_backup=clone_first_backup, backup_omitted=backup_omitted, imports_complete=imports_complete,
     )
@@ -747,11 +757,19 @@ def _compatible_schema_problem(conn: sqlite3.Connection) -> str | None:
     """Bounded schema inspection, never a repair or a full-database scan."""
     from storage.models import metadata
 
+    from storage.device_cutover import MAIN_TABLES, PREFIX
+
     tables = _table_names(conn)
+    cut = read_compatibility_epoch(conn) == 4
     for table in metadata.tables.values():
-        if table.name not in tables:
-            return f"compatible schema is missing table {table.name}"
-        columns = {row[1]: row for row in conn.execute(f'PRAGMA table_info("{table.name}")')}
+        name = table.name
+        if cut and name in MAIN_TABLES:
+            if name in tables:
+                return f'cut registry contains released table {name}'
+            name = PREFIX + name
+        if name not in tables:
+            return f"compatible schema is missing table {name}"
+        columns = {row[1]: row for row in conn.execute(f'PRAGMA table_info("{name}")')}
         missing = set(table.columns.keys()) - columns.keys()
         if missing:
             return f"compatible schema is missing {table.name} columns: {sorted(missing)}"
@@ -775,7 +793,7 @@ def _compatible_schema_problem(conn: sqlite3.Connection) -> str | None:
 
 
 def background_tables_ready(db_path: Path | None = None) -> bool:
-    target_db = (db_path or paths.get_sqlite_state_path()).expanduser().resolve()
+    target_db = resolve_sqlite_path(db_path)
     if not target_db.exists():
         return False
     try:
@@ -806,7 +824,7 @@ def ensure_background_indexes(db_path: Path | None = None) -> None:
     rebuilt on ordinary opens.
     """
 
-    target_db = (db_path or paths.get_sqlite_state_path()).expanduser().resolve()
+    target_db = resolve_sqlite_path(db_path)
     if not target_db.exists():
         return
     if preflight_database(target_db, read_only=True).compatibility_epoch is not None:
@@ -1025,7 +1043,13 @@ def _column_names(conn: sqlite3.Connection, table: str) -> set[str]:
 
 
 def _head_schema_ready(conn: sqlite3.Connection, tables: set[str]) -> bool:
-    if not HEAD_TABLES.issubset(tables):
+    from storage.device_cutover import MAIN_TABLES, PREFIX
+    expected = HEAD_TABLES
+    if read_compatibility_epoch(conn) == 4:
+        if any(name in tables for name in MAIN_TABLES):
+            return False
+        expected = (expected - set(MAIN_TABLES)) | {PREFIX + name for name in MAIN_TABLES}
+    if not expected.issubset(tables):
         return False
     required = HEAD_REQUIRED_COLUMNS | HEAD_ONLY_REQUIRED_COLUMNS
     return all(required_columns.issubset(_column_names(conn, table)) for table, required_columns in required.items())

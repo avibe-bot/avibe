@@ -64,12 +64,17 @@ class PreCutDeferred:
 
     def before_preparation(self):
         require_service_owner()
-        # Only verified pre-cut callers are eligible for S3's parent-revision fence.
+        # Recheck the actual registry before any configuration-backed store
+        # bootstraps. The migration owner repeats the selection under its lock.
+        from storage.migrations import alembic_config, declared_compatibility_epoch, preflight_database
         from alembic.script import ScriptDirectory
-        from storage.migrations import alembic_config, declared_compatibility_epoch
 
-        graph = ScriptDirectory.from_config(alembic_config(paths.get_sqlite_state_path()))
-        if declared_compatibility_epoch(graph, set(graph.get_heads())) >= _CUT_EPOCH:
+        path = paths.get_sqlite_state_path()
+        cfg = alembic_config(path)
+        decision = preflight_database(path, cfg=cfg, read_only=True)
+        graph = ScriptDirectory.from_config(cfg)
+        targets = {rev.revision for rev in graph.get_revisions(decision.effective_revision)}
+        if decision.compatible_open or declared_compatibility_epoch(graph, targets) >= _CUT_EPOCH:
             raise InvalidCutoverState('Deferred device start requires the pre-cut migration fence')
 
 
