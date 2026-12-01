@@ -5,19 +5,16 @@ All copy here is English (the CLI rule) and only consulted when
 reason requires one row in ``_REASON_SPECS`` (plus its Desktop notice entry if
 the state refuses startup).
 
-Master adapter: until the switch PR adds ``device_upgrade.start_result`` and
-``vibe.device_cutover_handoff.refused_start_result``, this module projects
-master's ``local_status()`` shape into ``{reason, pid?, label?, path?}`` while
-matching ``writer_pid`` and ``writer_start`` strictly and verifying blocker
-process identity against ``runtime.process_start_token(pid)``.
+Status displays project the local hand-over record and verify any named blocker.
+A startup refusal instead comes only from the hand-over's launch-specific reader.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import math
 import sqlite3
-import time
 import unicodedata
 from typing import Literal
 
@@ -512,14 +509,19 @@ def _matched_local_status(pid: int | None, start_token: str | None) -> dict[str,
 
 
 def refused_start_result(*, pid: int, writer_start: str | None, since: float) -> StartRefusal | None:
-    """Only report a refusal written by the observed child during this invocation."""
-    record = _matched_local_status(pid, writer_start)
-    if record is None:
+    """Format only the refusal the hand-over attributes to this observed launch."""
+    if not device_channel_release.SHIPS_V1:
         return None
-    stamp = record.get("recorded_at")
-    if type(stamp) not in (int, float) or not since <= stamp <= time.time():
+    if type(pid) is not int or pid <= 0 or not isinstance(writer_start, str) or not writer_start:
         return None
-    return _start_refusal_from_result(project_handoff_status(record))
+    if type(since) not in (int, float) or not 0 < since < math.inf:
+        return None
+    from vibe import device_cutover_handoff
+
+    reader = getattr(device_cutover_handoff, "refused_start_result", None)
+    if reader is None:  # Older hand-overs have no launch-specific reader.
+        return None
+    return _start_refusal_from_result(reader(pid=pid, writer_start=writer_start, since=since))
 
 
 def matched_handoff_message(pid: int | None, start_token: str | None) -> str | None:
