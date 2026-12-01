@@ -19,6 +19,11 @@ const mocks = vi.hoisted(() => ({
     getBackendRuntime: vi.fn(),
     installAgent: vi.fn(),
     restartBackend: vi.fn(),
+    listCustomAssistants: vi.fn(),
+    trialCustomAssistant: vi.fn(),
+    createCustomAssistant: vi.fn(),
+    updateCustomAssistant: vi.fn(),
+    removeCustomAssistant: vi.fn(),
   },
   showToast: vi.fn(),
 }));
@@ -38,6 +43,7 @@ beforeEach(async () => {
   await i18n.changeLanguage('en');
   mocks.api.getConfig.mockResolvedValue({ agents: {} });
   mocks.api.detectCli.mockImplementation(async (binary: string) => ({ found: true, status: 'ok' as const, path: binary }));
+  mocks.api.listCustomAssistants.mockResolvedValue({ ok: true, assistants: [] });
 });
 
 afterEach(() => {
@@ -67,7 +73,7 @@ describe('built-in backend settings', () => {
     const vibey = await rowOf('Vibey');
     const rows = [...document.querySelectorAll('.rounded-xl')];
     expect(rows.map((row) => row.querySelector('span.font-semibold')?.textContent)).toEqual([
-      'Vibey', 'Claude Code', 'Codex', 'OpenCode', 'Antigravity',
+      'Vibey', 'Claude Code', 'Codex', 'OpenCode', 'Antigravity', 'Add another assistant',
     ]);
     expect(within(vibey).getByText('Built-in')).toBeTruthy();
     expect(within(vibey).queryByRole('switch')).toBeNull();

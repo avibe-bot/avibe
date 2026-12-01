@@ -7,6 +7,7 @@ import {
   ExternalLink,
   RefreshCw,
   Sliders,
+  Terminal,
 } from 'lucide-react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
@@ -24,7 +25,10 @@ import type { BackendId } from '../visual';
 import { BackendLifecycleChip, type BackendLifecycleVisual } from '../settings/BackendLifecycleChip';
 import { ToggleSwitch } from '../settings/SettingsPrimitives';
 import { BackendConnectionDialog } from '../onboarding/BackendConnectionDialog';
-import type { BackendConnectionState, BackendRuntimeInfo, CliStatus } from '@/context/ApiContext';
+import type { BackendConnectionState, BackendRuntimeInfo, CliStatus, CustomAssistant } from '@/context/ApiContext';
+import { Badge } from '../ui/badge';
+import { AddAssistantDialog } from '../settings/assistants/AddAssistantDialog';
+import { AddAssistantEntryRow } from '../settings/assistants/AddAssistantEntryRow';
 import { setConfigField } from '@/lib/configMutations';
 import { OpencodePermissionSetup } from '../settings/shared/OpencodePermissionSetup';
 import { hubSupplyBlocks, modelHubEnabledFromConfig } from '../settings/models/featureFlags';
@@ -138,6 +142,47 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
   // disclosure at the bottom of the grouped "Other assistants" container, while
   // primary assistants (Claude Code, Codex, Antigravity) stay immediately visible.
   const [moreShown, setMoreShown] = useState(false);
+  const [customAssistants, setCustomAssistants] = useState<CustomAssistant[]>([]);
+  const [customDialog, setCustomDialog] = useState<{
+    open: boolean;
+    assistant: CustomAssistant | null;
+  }>({ open: false, assistant: null });
+
+  useEffect(() => {
+    if (!active) return;
+    let cancelled = false;
+    api
+      .listCustomAssistants?.()
+      .then((res) => {
+        if (!cancelled && res?.assistants) {
+          setCustomAssistants(res.assistants);
+        }
+      })
+      .catch(() => {
+        // Leave custom assistants empty when endpoint is unavailable.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [active, api]);
+
+  const handleToggleCustomAssistant = async (assistant: CustomAssistant, enabled: boolean) => {
+    setCustomAssistants((prev) =>
+      prev.map((item) => (item.id === assistant.id ? { ...item, enabled } : item)),
+    );
+    try {
+      const res = await api.updateCustomAssistant(assistant.id, { enabled });
+      if (res?.assistant) {
+        setCustomAssistants((prev) =>
+          prev.map((item) => (item.id === assistant.id ? res.assistant : item)),
+        );
+      }
+    } catch {
+      setCustomAssistants((prev) =>
+        prev.map((item) => (item.id === assistant.id ? assistant : item)),
+      );
+    }
+  };
   const activation = useRef(0);
   const activeRef = useRef(active);
   useLayoutEffect(() => { activeRef.current = active; activation.current += 1; }, [active]);
@@ -1136,6 +1181,54 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
                     state={foldedAssistantState}
                   >
                     {FOLDED_ASSISTANTS.map(renderAssistantRow)}
+                    {customAssistants.map((assistant) => (
+                      <div
+                        key={assistant.id}
+                        className="onboarding-assistant onboarding-assistant-row"
+                        data-custom-assistant={assistant.id}
+                        data-enabled={assistant.enabled}
+                        aria-label={assistant.name}
+                      >
+                        <div className="onboarding-card-identity onboarding-row-main">
+                          <span
+                            className="onboarding-card-logo inline-flex items-center justify-center rounded-md bg-cyan-soft text-cyan-ink"
+                            aria-hidden="true"
+                          >
+                            <Terminal size={15} />
+                          </span>
+                          <div className="onboarding-row-meta">
+                            <div className="onboarding-assistant-headline">
+                              <h3 className="onboarding-card-name">{assistant.name}</h3>
+                              <span className="onboarding-assistant-state">
+                                <Badge variant={assistant.enabled ? 'success' : 'secondary'}>
+                                  <span
+                                    className={
+                                      assistant.enabled
+                                        ? 'size-1.5 rounded-full bg-mint'
+                                        : 'size-1.5 rounded-full bg-muted/60'
+                                    }
+                                  />
+                                  {t(assistant.enabled ? 'onboarding.setup.enabled' : 'onboarding.setup.notEnabled')}
+                                </Badge>
+                              </span>
+                            </div>
+                            <p className="onboarding-assistant-note font-mono">{assistant.command}</p>
+                          </div>
+                          <div className="onboarding-assistant-enable">
+                            <ToggleSwitch
+                              variant="onboarding"
+                              enabled={assistant.enabled}
+                              label={t('onboarding.setup.enableNamed', { name: assistant.name }) as string}
+                              onClick={() => void handleToggleCustomAssistant(assistant, !assistant.enabled)}
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                    <AddAssistantEntryRow
+                      surface="setup"
+                      onAdd={() => setCustomDialog({ open: true, assistant: null })}
+                    />
                   </MoreAssistantsCard>
                 )}
               </div>
@@ -1155,6 +1248,22 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
             if (chosen[0]) void choice.choose(backend, chosen[0]);
           }} />
       )}
+      <AddAssistantDialog
+        open={customDialog.open}
+        assistant={customDialog.assistant}
+        onClose={() => setCustomDialog((prev) => ({ ...prev, open: false }))}
+        onSaved={(saved) => {
+          setCustomAssistants((prev) => {
+            const exists = prev.some((item) => item.id === saved.id);
+            return exists
+              ? prev.map((item) => (item.id === saved.id ? saved : item))
+              : [...prev, saved];
+          });
+        }}
+        onRemoved={(id) => {
+          setCustomAssistants((prev) => prev.filter((item) => item.id !== id));
+        }}
+      />
       {asideNode}
     </div>
   );

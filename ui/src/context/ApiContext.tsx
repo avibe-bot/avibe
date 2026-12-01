@@ -109,6 +109,14 @@ import {
   configMutationsToPayload,
   type ConfigMutation,
 } from '../lib/configMutations';
+import {
+  streamAssistantTrial,
+  type CustomAssistant,
+  type TrialProgressEvent,
+  type TrialResult,
+} from '../lib/customAssistants';
+
+export type { CustomAssistant, TrialProgressEvent, TrialResult };
 
 export type { InstanceCapabilities, SessionInfo };
 export type { ShowPageAccess };
@@ -1201,6 +1209,22 @@ export type ApiContextType = {
   updateVibeAgent: (name: string, payload: VibeAgentUpdatePayload) => Promise<{ ok: boolean; agent: VibeAgentFull }>;
   setDefaultVibeAgent: (name: string) => Promise<{ ok: boolean; default_agent_name: string; agent: VibeAgentBrief }>;
   removeVibeAgent: (name: string) => Promise<{ ok: boolean; code?: string; message?: string; references?: Record<string, number>; removed_agent?: string; archived_agent?: VibeAgentBrief; default_agent_name?: string | null }>;
+  listCustomAssistants: () => Promise<{ ok: boolean; assistants: CustomAssistant[] }>;
+  trialCustomAssistant: (
+    payload: { command: string; message: string },
+    options?: { onProgress?: (event: TrialProgressEvent) => void; signal?: AbortSignal },
+  ) => Promise<TrialResult>;
+  createCustomAssistant: (payload: {
+    name: string;
+    command: string;
+    trial_id: string;
+    enabled?: boolean;
+  }) => Promise<{ ok: boolean; assistant: CustomAssistant }>;
+  updateCustomAssistant: (
+    id: string,
+    payload: { name?: string; command?: string; trial_id?: string; enabled?: boolean },
+  ) => Promise<{ ok: boolean; assistant: CustomAssistant }>;
+  removeCustomAssistant: (id: string) => Promise<{ ok: boolean }>;
   listVaultSecrets: (opts?: { cache?: boolean }) => Promise<{ ok: boolean; secrets: VaultSecret[] }>;
   getVaultVmk: () => Promise<VaultVmkResult>;
   getVaultPubkey: () => Promise<{ ok: boolean; public_key: string; fingerprint: string }>;
@@ -1471,6 +1495,10 @@ export type VibeAgentBrief = {
   updated_at: string;
   /** The Bot this Agent is, if any (docs/plans/bots.md D1). Absent on older servers. */
   bot?: AgentBotSummary | null;
+  /** Saved display name for user-added ACP backends (preserves original casing). */
+  backend_display_name?: string | null;
+  /** Optional capability flags for user-added ACP backends. */
+  backend_capabilities?: { can_resume?: boolean; offers_models?: boolean } | null;
 };
 
 export type VibeAgentFull = VibeAgentBrief & {
@@ -5733,6 +5761,41 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     },
     setDefaultVibeAgent: (name) => postJson('/api/agents/default', { name }),
     removeVibeAgent: (name) => deleteJson(`/api/agents/${encodeURIComponent(name)}`),
+    listCustomAssistants: async () => {
+      try {
+        const res = (await getJson(
+          '/api/settings/assistants',
+          { handleError: false },
+        )) as { ok?: boolean; assistants?: CustomAssistant[] } | null;
+        return {
+          ok: res?.ok !== false,
+          assistants: Array.isArray(res?.assistants) ? res.assistants : [],
+        };
+      } catch (err) {
+        // Older servers before the custom-assistants endpoint lands return 404; degrade cleanly.
+        const status = (err as { status?: number } | null)?.status;
+        if (status === 404) {
+          return { ok: true, assistants: [] };
+        }
+        throw err;
+      }
+    },
+    trialCustomAssistant: (payload, options) => streamAssistantTrial(payload, options),
+    createCustomAssistant: (payload) => postJson('/api/settings/assistants', payload),
+    updateCustomAssistant: async (id, payload) => {
+      const { payloadJson } = await requestJson(
+        `/api/settings/assistants/${encodeURIComponent(id)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        `PATCH /api/settings/assistants/${id}`,
+      );
+      return payloadJson as { ok: boolean; assistant: CustomAssistant };
+    },
+    removeCustomAssistant: (id) =>
+      deleteJson(`/api/settings/assistants/${encodeURIComponent(id)}`),
     getVaultVmk: () => getCachedJson('/api/vault/vmk', 1500, { handleError: false }),
     listVaultSecrets: (opts) => getCachedJson('/api/vault/secrets', 1500, opts),
     getVaultPubkey: () => getCachedJson('/api/vault/pubkey', 1500),

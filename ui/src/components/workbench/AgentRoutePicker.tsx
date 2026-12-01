@@ -248,6 +248,8 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   const backend = displayValue.agent_backend || displayedAgent?.backend || '';
   const currentAgent = displayValue.agent_name;
   const currentModel = displayValue.model;
+  const backendOffersModels = displayedAgent?.backend_capabilities?.offers_models !== false;
+  const backendCanResume = displayedAgent?.backend_capabilities?.can_resume !== false;
   const currentEffort = displayValue.reasoning_effort;
   // The closed trigger names the model as the menu does, from labels remembered
   // across pickers and loads; the raw id stays one hover away.
@@ -344,7 +346,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   // (`readHubBackendModels`).
   useEffect(() => {
     const loadedBackends = loadedModelBackendsRef.current;
-    if (!open || !surfaceActive || !backend || loadedBackends.has(backend)) return;
+    if (!open || !surfaceActive || !backend || !backendOffersModels || loadedBackends.has(backend)) return;
     loadedBackends.add(backend);
     let reloadOnNextOpen = true;
     setLoadingModels(true);
@@ -386,7 +388,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
       setLoadingModels(false);
       if (reloadOnNextOpen) loadedBackends.delete(backend);
     };
-  }, [open, surfaceActive, backend, api]);
+  }, [open, surfaceActive, backend, backendOffersModels, api]);
 
   // Start each open (and every backend switch) from the full, unfiltered list.
   useEffect(() => {
@@ -899,7 +901,16 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
           </div>
         </div>
       ) : null}
-      {loadingModels && models.length === 0 ? (
+      {!backendOffersModels ? (
+        <div className="flex flex-col gap-1 px-2 py-3 text-[11px] text-muted">
+          <span>{t('settings.backends.addAssistant.capModelFallback')}</span>
+          {!backendCanResume && (
+            <span className="text-[10px] text-muted/80">
+              {t('settings.backends.addAssistant.capResumeFallback')}
+            </span>
+          )}
+        </div>
+      ) : loadingModels && models.length === 0 ? (
         <div className="flex items-center gap-1.5 px-2 py-3 text-[11px] text-muted">
           <Loader2 className="size-3 animate-spin" />
           {t('common.loading')}
@@ -1095,29 +1106,40 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
           {visibleAgents.length === 0 && (
             <div className="px-2 py-3 text-center text-[11px] text-muted">{t('chat.noAgents')}</div>
           )}
-          {Object.entries(grouped).map(([be, list]) => (
-            <div key={be} className="flex flex-col gap-0.5 pb-1">
-              <div className="px-2 pt-1.5 font-mono text-[9px] font-bold uppercase tracking-[0.12em] text-muted">{be}</div>
-              {list.map((agent) => {
-                const active = !routeIsDefault && agent.name === currentAgent;
-                return (
-                  <RouteItem
-                    key={agent.id}
-                    active={active}
-                    onClick={() => {
-                      pickAgent(agent);
-                      setAgentPage(false);
-                    }}
-                  >
-                    <BackendAvatar backend={agent.backend} className="size-3.5 shrink-0" />
-                    <span className="flex-1 truncate font-semibold">{agent.name}</span>
-                    {agent.model && <span className="truncate font-mono text-[9px] text-muted">{agent.model}</span>}
-                    {active && <Check className="size-3.5 shrink-0" />}
-                  </RouteItem>
-                );
-              })}
-            </div>
-          ))}
+          {Object.entries(grouped).map(([be, list]) => {
+            const customHeading = list.find((a) => a.backend_display_name)?.backend_display_name || null;
+            return (
+              <div key={be} className="flex flex-col gap-0.5 pb-1">
+                {customHeading ? (
+                  <div className="px-2 pt-1.5 text-[10px] font-semibold tracking-[0.01em] text-muted">
+                    {customHeading}
+                  </div>
+                ) : (
+                  <div className="px-2 pt-1.5 font-mono text-[9px] font-bold uppercase tracking-[0.12em] text-muted">
+                    {be}
+                  </div>
+                )}
+                {list.map((agent) => {
+                  const active = !routeIsDefault && agent.name === currentAgent;
+                  return (
+                    <RouteItem
+                      key={agent.id}
+                      active={active}
+                      onClick={() => {
+                        pickAgent(agent);
+                        setAgentPage(false);
+                      }}
+                    >
+                      <BackendAvatar backend={agent.backend} className="size-3.5 shrink-0" />
+                      <span className="flex-1 truncate font-semibold">{agent.display_name || agent.name}</span>
+                      {agent.model && <span className="truncate font-mono text-[9px] text-muted">{agent.model}</span>}
+                      {active && <Check className="size-3.5 shrink-0" />}
+                    </RouteItem>
+                  );
+                })}
+              </div>
+            );
+          })}
           <PickerExitButton label={t('chat.picker.newAgent')} onClick={openNewAgent} />
         </div>
       </div>
@@ -1397,21 +1419,32 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
               {visibleAgents.length === 0 && (
                 <div className="px-2 py-3 text-center text-[11px] text-muted">{t('chat.noAgents')}</div>
               )}
-              {Object.entries(grouped).map(([be, list]) => (
-                <div key={be} className="flex flex-col gap-0.5 pb-1">
-                  <div className="px-2 pt-1.5 font-mono text-[9px] font-bold uppercase tracking-[0.12em] text-muted">{be}</div>
-                  {list.map((agent) => (
-                    <RouteItem
-                      key={agent.id}
-                      active={!routeIsDefault && agent.name === currentAgent}
-                      onClick={() => pickAgent(agent)}
-                    >
-                      <span className="flex-1 truncate font-semibold">{agent.name}</span>
-                      {agent.model && <span className="truncate font-mono text-[9px] text-muted">{agent.model}</span>}
-                    </RouteItem>
-                  ))}
-                </div>
-              ))}
+              {Object.entries(grouped).map(([be, list]) => {
+                const customHeading = list.find((a) => a.backend_display_name)?.backend_display_name || null;
+                return (
+                  <div key={be} className="flex flex-col gap-0.5 pb-1">
+                    {customHeading ? (
+                      <div className="px-2 pt-1.5 text-[10px] font-semibold tracking-[0.01em] text-muted">
+                        {customHeading}
+                      </div>
+                    ) : (
+                      <div className="px-2 pt-1.5 font-mono text-[9px] font-bold uppercase tracking-[0.12em] text-muted">
+                        {be}
+                      </div>
+                    )}
+                    {list.map((agent) => (
+                      <RouteItem
+                        key={agent.id}
+                        active={!routeIsDefault && agent.name === currentAgent}
+                        onClick={() => pickAgent(agent)}
+                      >
+                        <span className="flex-1 truncate font-semibold">{agent.display_name || agent.name}</span>
+                        {agent.model && <span className="truncate font-mono text-[9px] text-muted">{agent.model}</span>}
+                      </RouteItem>
+                    ))}
+                  </div>
+                );
+              })}
               <PickerExitButton label={t('chat.picker.newAgent')} onClick={openNewAgent} />
             </>
             )}
