@@ -53,7 +53,7 @@ _LEGACY_SNAPSHOT_ID_RE = re.compile(r"^[0-9a-f]{64}$")
 _PORTABLE_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _TOP_LEVEL_FIELD_RE = re.compile(r"^[^ \t#][^:]*:")
 _BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?[1-9]?$|^[|>][1-9]?[+-]?$")
-_CATALOG_FIELDS = frozenset({"name", "description", "disable-model-invocation", "requires"})
+_CATALOG_FIELDS = frozenset({"name", "description", "requires"})
 _WINDOWS_RESERVED = {
     "con",
     "prn",
@@ -532,12 +532,6 @@ def _read_skill_path(
     fields = _frontmatter_fields(frontmatter.splitlines(keepends=True))
     name = fields.get("name", "")
     description = fields.get("description", "")
-    disable_model_invocation = fields.get("disable-model-invocation", "").casefold() in {
-        "1",
-        "on",
-        "true",
-        "yes",
-    }
     requires = fields.get("requires", "").strip()
     if not description or not 1 <= len(name) <= 64 or _PORTABLE_NAME_RE.fullmatch(name) is None:
         return None, body_start
@@ -582,7 +576,6 @@ def _read_skill_path(
             source_directory=source,
             source_directory_identity=source_directory_identity or directory_identity,
             frontmatter_bytes=body_start,
-            disable_model_invocation=disable_model_invocation,
             requires=requires,
         ),
         body_start,
@@ -1033,9 +1026,9 @@ def _mobile_device_paired() -> bool:
 
 
 #: Capabilities a built-in Skill may declare with ``requires:``. An unmet or unknown
-#: requirement keeps the Skill loadable by name but out of every advertised catalog, the
-#: same as ``disable-model-invocation``; the check runs whenever a catalog is resolved,
-#: so a prompt built for the next Turn reflects pairing changes.
+#: requirement keeps the Skill loadable by name but out of every advertised catalog;
+#: the check runs whenever a catalog is resolved, so a prompt built for the next Turn
+#: reflects pairing changes.
 BUILTIN_SKILL_REQUIREMENTS: dict[str, Callable[[], bool]] = {
     "mobile-device": _mobile_device_paired,
 }
@@ -1244,7 +1237,6 @@ def load_skill(
             source_directory=winner.source_directory,
             source_directory_identity=winner.source_directory_identity,
             frontmatter_bytes=loaded.frontmatter_bytes,
-            disable_model_invocation=loaded.disable_model_invocation,
             requires=loaded.requires,
         )
     except OSError:

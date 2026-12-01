@@ -282,6 +282,7 @@ The native bridge method surface is fixed:
 | `accountPresentation: 2` | `app.setAccountActionAvailable({available})` | `null`; primary Workbench display hint used to suppress or restore the old-Web native fallback |
 | `app: 1` | `app.info()` | `{contract, platform, shellVersion, capabilities}` |
 | `app: 1` | `app.openExternal({url})` | `{opened}` for `http`/`https` URLs with a host and `mailto`/`tel` URLs with a target |
+| `showHomeScreen: 1` | `app.openShowInSafari({sessionId, url})` | `{opened}`; opens the server-authorized, credential-free HTTPS Show address in an in-app Safari view after isolated access reads |
 | `appLock: 1` | `appLock.status()`, `appLock.setPolicy({policy})` | The contract in `ui/src/lib/appLockContract.ts`: `{policy, available, biometry, biometryState}`, and for a change `{ok, reason?, status}`. A change is saved only after one `.deviceOwnerAuthentication`; see App Lock below |
 | `device: 1` | `device.describe()` | `{kind: "iphone_app", display_name, installation_id?, aliases, app_version, system_version}` for the selected instance's main frame only, else `forbidden`; the page sends it to that instance's `POST /api/devices/self` once per load. `display_name` is the model ("iPhone 16 Pro"; "iPhone" for one the App doesn't know yet); `installation_id` is HMAC-SHA256(push installation secret, `avibe-device:v1:` + instance id), 16 bytes hex, so it is new after a reinstall and can't be linked across instances; `aliases` are `{source: "health", id}` (only to the instance Health is paired with) and `{source: "schedule", id}`. Display and grouping only. `device.describe({health_binding: true})`, used by the page's report alone, also asks the paired instance for a one-use Health binding ticket (`POST /api/mobile/device/v1/binding-ticket`, at most 3 seconds, one every 30 seconds, only for a description with an installation id; after a 404, a 405 or an older tunnel's code-less 401 that instance is not asked again in this process) and adds it as `health_binding_ticket` only in front, on the current account, while Health is paired with this instance; otherwise, and on any failure, the property is left out. The ticket is kept nowhere, and no answer to that request changes the Health connection |
 | `haptics: 1` | `haptics.impact({style})` | `null`; styles are `light`, `medium`, `heavy`, `soft`, or `rigid` |
@@ -1879,6 +1880,15 @@ Settings › General › App Lock (Off by default, Immediately, After 1 minute, 
   Face ID device, passcode fallback, and Touch ID iPhone remain device checks.
 
 ## Sharing a Show from the iPhone App
+
+**Add to Home Screen** opens the current Show in an in-app Safari view. On that
+page, tap Share, choose Add to Home Screen (scroll the actions if needed), then
+tap Add. Safari may ask you to sign in separately; Avibe does not copy its login
+into Safari. Owners open `/show/<session-id>/`; recipients keep the authorized
+`/p/<share-id>/` link. This creates no public access and changes no sharing
+permission. Without an available HTTPS address, the panel keeps the remote-access
+guidance. Older shells retain Open in browser and Copy link. The bridge contract
+and validation boundaries are in `docs/plans/ios-show-home-screen.md`.
 
 Open the Show, then its share control. **Share link** passes the existing private,
 restricted, or public address to the iOS system share sheet; sharing never changes

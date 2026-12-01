@@ -85,18 +85,19 @@ def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_ide
                     if func.get("syncedAt", "") > existing.get("syncedAt", ""):
                         existing["syncedAt"] = func["syncedAt"]
     if owner and health_scope.get('owner_subject') and health_scope.get('id') == instance:
-        _published_health(conn, rows, active_ids, viewer, instance, owner_email, health_scope, now)
+        _published_health(conn, rows, active_ids, viewer, instance, owner_email, health_scope, now,
+                          paired_store=None if paired_store is _RELEASED_STORE else paired_store)
     return rows, active_ids, unlinked
 
 
-def _published_health(conn, rows, active, viewer, instance, owner_email, identity, now):
+def _published_health(conn, rows, active, viewer, instance, owner_email, identity, now, *, paired_store=None):
     """Consent is published before the first private enrollment row exists."""
     from core import device_channel_release
     if not device_channel_release.SHIPS_V1:
         return
     from config.v2_config import V2Config
     from core.handlers.devices import _scope
-    from core.mobile_health_contract import MobileError
+    from core.mobile_health_contract import ChannelRegistryUnavailable, MobileError
     from storage import device_health_retirement as retire, device_health_source as sources
     try:
         scope = _scope(V2Config.load())
@@ -105,7 +106,27 @@ def _published_health(conn, rows, active, viewer, instance, owner_email, identit
         owner = retire.observed_owner(conn, scope)
         if owner is None or owner.subject != identity['owner_subject']:
             return
-        grant = sources.current(conn, owner, now).grant
+        current = sources.current(conn, owner, now)
+        grant = current.grant
+        legacy = current.legacy
+        if paired_store is not None and legacy and legacy['mobile'] in active.get(legacy['device'], ()):
+            from storage.models import state_meta
+            if conn.scalar(select(state_meta.c.key).where(state_meta.c.key == 'device.health.disconnect.'+legacy['mobile'])):
+                return
+            from storage.device_cutover import CutoverNotReady
+            import sqlite3
+            import time
+            try:
+                with paired_store.transaction(read_only=True) as private:
+                    proved = sources.legacy_device(conn, private, owner, legacy, time.time(), allow_ended=True)
+            except (sqlite3.Error, OSError, CutoverNotReady):
+                proved = None  # only this optional private read failed; keep ordinary data and history
+            if proved is not None:
+                for function in rows[legacy['device']]['functions']:
+                    if function['kind'] == 'health':
+                        function['legacy_health_awaiting_adoption'] = True
+    except ChannelRegistryUnavailable:
+        raise
     except MobileError:
         return  # no new Settings authority on unavailable evidence
     row = rows.get(grant.device) if grant else None

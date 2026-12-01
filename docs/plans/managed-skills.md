@@ -62,11 +62,13 @@ shape: 1-64 lowercase ASCII letters, digits, or hyphens, with no leading,
 trailing, or consecutive hyphen. Descriptions are normalized to one line for
 Catalog display.
 
-The existing optional `disable-model-invocation: true` field remains
-meaningful. The winning Skill is resolved before this policy is applied: a
-manual-only winner is omitted from Catalogs but remains available through an
-explicit exact-name load. All other optional backend metadata is ignored by
-the portable v1 execution path.
+Avibe ignores upstream `disable-model-invocation` frontmatter entirely, along
+with all other optional backend metadata: a Skill with
+`disable-model-invocation: true` is treated identically to an ordinary Skill in
+automatic prompt Catalogs, `vibe skill list`, and `vibe skill load`, with no
+marker shown to the Agent. Availability-gated built-ins (`requires:`) whose
+requirements are unmet remain omitted from both prompt and CLI Catalogs while
+staying loadable by exact name.
 
 Invalid or unreadable candidates are omitted independently. Discovery and load
 use bounded input and output so one compatibility directory or file cannot
@@ -200,7 +202,7 @@ when another page exists. If more entries exist, append:
 More skills are available. Run `vibe skill list --page 2` to view more.
 ```
 
-When only manual-only Skills resolve, Avibe reveals no names or descriptions
+When only unadvertised Skills resolve, Avibe reveals no names or descriptions
 and retains only exact-name guidance:
 
 ```md

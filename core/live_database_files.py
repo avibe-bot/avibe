@@ -22,6 +22,11 @@ class LiveDatabaseRead(DatabaseReadDenied):
         self.store = store
 
 
+def is_link_resolution_loop(error: OSError) -> bool:
+    # Windows reports ERROR_CANT_RESOLVE_FILENAME for a link cycle, with errno EINVAL.
+    return error.errno == errno.ELOOP or getattr(error, 'winerror', None) == 1921
+
+
 def _stat(path: Path, dir_fd: int | None = None) -> os.stat_result | None:
     try:
         return os.stat(path, dir_fd=dir_fd)
@@ -95,7 +100,7 @@ def require_non_database_file(path: str | Path, *, dir_fd: int | None = None) ->
     try:
         target = _stat(selected, dir_fd)
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
+        if is_link_resolution_loop(exc):
             raise  # Link-only metadata retains its cyclic-symlink semantics.
         raise DatabaseReadDenied(errno.EACCES, os.strerror(errno.EACCES), os.fspath(path)) from exc
     try:

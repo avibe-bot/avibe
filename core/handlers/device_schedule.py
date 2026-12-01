@@ -1,7 +1,7 @@
 """Schedule commands and native receipts share one owner, registry and private-store fence."""
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 import json
 import os
@@ -18,6 +18,8 @@ from core.handlers.device_schedule_admission import Admission, AcceptedReceipt, 
 from core.mobile_health_contract import MobileError, integer, object_fields, text
 from storage import device_channel_registry as links, device_request_store as queue, workbench_sessions_service as sessions
 from storage.resource_access_service import metadata_with_resource_user_context
+from storage import device_legacy_attach as legacy
+from storage.device_legacy_provider import serving_errors
 from storage import mobile_read_proof
 from storage.db import get_cached_sqlite_engine
 from storage.lock import MigrationFileLock, probe_lock_holder, remove_unheld_lock, try_shared_file_lease
@@ -92,7 +94,7 @@ def _command_scope():
 
 
 @contextmanager
-def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False, registry_only=False, prepared=False, selected=None, callback=False, attachment=None, admission=None, receipt=None):
+def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False, registry_only=False, prepared=False, selected=None, callback=False, attachment=None, admission=None, receipt=None, open_source=None, first_work=None, allow_empty=False):
     from core.handlers.devices import _enabled, _scope
     _enabled()
     auth = _caller(ctx) if token is None else None
@@ -116,13 +118,26 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
                     from core.handlers.device_discovery import refuse_unlinked
                     refuse_unlinked(db, binding, auth.subject, selected)
                 raise MobileError('device_unavailable', 409)
-        initialize = not registry_only and not existing_queue and _incarnation(db) is None
+        initialize = (not registry_only and not existing_queue and _incarnation(db) is None and
+                      (open_source is None or first_work is not None))
     if initialize:
         # Establish the independent witness BEFORE admitting any request. A crash
         # after private initialization but before the registry commit admits no work.
-        with _release(ctx=ctx, token=token, registry_only=True, registry_write=True) as (registry, _, _, stamp, _):
+        with _release(ctx=ctx, token=token, registry_only=True, registry_write=True,
+                      open_source=open_source) as (registry, _, owner, stamp, _):
             if _incarnation(registry) is None:
-                identity = queue.install(MobileStore())
+                if open_source is None:
+                    store = MobileStore()
+                else:
+                    # Only an admitted create may materialize a sealed queue; reads,
+                    # linking, a bad target and an invalid request are not work.
+                    cap, args = first_work
+                    _, canonical = _select_args(registry, owner, stamp, selected, cap, args, auth)
+                    queue.new_deadline(cap + '.create', canonical, time.time())
+                    source = open_source(registry)
+                    legacy.require_empty_queue(registry, source, initializing=True)
+                    store = source.mobile_store(create=True)
+                identity = queue.install(store)
                 registry.execute(state_meta.insert().values(key=_QUEUE_KEY, value_json=json.dumps(identity),
                                                            updated_at=queue._instant(stamp)))
     if not prepared and not mobile_read_proof.prepare_schedule_proof():
@@ -133,7 +148,7 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
         transaction = run_update_event_transaction(engine)
     else:
         transaction = engine.begin()
-    with config_file_lock(), transaction as db:
+    with (serving_errors() if open_source is not None else nullcontext()), config_file_lock(), transaction as db:
         config = V2Config.load()
         instance, binding, pairing = _scope(config)
         db.exec_driver_sql('BEGIN IMMEDIATE' if registry_write or not registry_only else 'BEGIN')
@@ -165,8 +180,16 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
             return
         marker = _incarnation(db)
         if marker is None:
+            if open_source is not None and allow_empty:
+                legacy.require_empty_queue(db, open_source(db))
+                with admission.bind():
+                    try:
+                        yield db, None, owner, confirm(), row
+                    finally:
+                        confirm()
+                return
             raise MobileError('private_storage_unavailable', 503)
-        store = MobileStore(existing_only=True)
+        store = open_source(db).mobile_store() if open_source is not None else MobileStore(existing_only=True)
         with (ExitStack() as commit_guard, admission.bind(),
               store.transaction(exclusive=True, before_commit=receipt.attempting_commit if receipt else None,
                                 after_commit=receipt.committed if receipt else None) as private):
@@ -301,7 +324,7 @@ def _reserve_wait(stack, private, row, request, ctx, until):
 _wait_sleep = time.sleep
 
 
-def _finish_wait(ctx, rid, waiter, until, *, status_only=False, matched_item=False):
+def _finish_wait(ctx, rid, waiter, until, *, status_only=False):
     from core.handlers.device_health_commands import stored
     output = command_output()
     while True:
@@ -310,11 +333,10 @@ def _finish_wait(ctx, rid, waiter, until, *, status_only=False, matched_item=Fal
             remaining = until - time.monotonic()
             if terminal or remaining <= 0 or waiter != req['waiter']:
                 public = queue.public(req)
-                if matched_item:
+                if req['operation'] in ('alarm.create', 'reminder.create'):
                     item = queue.find_item(private, req['item_id'], instance=req['instance_id'], subject=req['subject'],
                                            device_id=req['device_id'], epoch=req['epoch'])
-                    if item and item['state'] in ('unknown', 'canceling'):
-                        public['item_state'] = item['state']
+                    public = queue.with_item_state(public, item)
                 response = {'request': AcceptedReceipt.facts(public) if status_only else public}
                 if not (terminal and output is not None and waiter == req['waiter']
                         and req['session_id'] == ctx.session_id and req['continuation'] == 'pending'):
@@ -364,8 +386,7 @@ def _create_command(receipt, ctx, operation, args, device, until):
 def _follow_up(ctx, request, waiter, until, *, status_only=False, observation=None):
     _schedule_changed()
     if waiter:
-        return _finish_wait(ctx, request['id'], waiter, until, status_only=status_only,
-                            matched_item='item_state' in request)
+        return _finish_wait(ctx, request['id'], waiter, until, status_only=status_only)
     return _after_enqueue(ctx, request, observation=observation) if observation else _after_enqueue(ctx, request)
 
 def _schedule_changed():
@@ -485,8 +506,9 @@ def _create_schedule(stack, ctx, operation, args, device, until, receipt):
     if operation not in {'alarm.create','reminder.create'}:
         raise MobileError('invalid_operation')
     cap = operation.split('.')[0]
-    with _release(ctx=ctx, selected=device, receipt=receipt) as (db, private, owner, now, _):
+    with _release(ctx=ctx, selected=device, receipt=receipt, first_work=(cap,args)) as (db, private, owner, now, _):
         row, canonical = checked(lambda: _select_args(db, owner, now, device, cap, args, ctx.authority))
+        legacy.publish(db, private, owner, row, now)
         request, _ = queue.create(private, _target(row), operation, canonical, ctx.session_id, now, check=_check_for(row), metadata=metadata_with_resource_user_context(None, ctx.authority))
         public = queue.public(request)
         receipt.stage({'request':public})
@@ -527,21 +549,41 @@ def _select_args(db, owner, now, device, capability, args, caller):
 def list_items(ctx, capability, *, device=None):
     if capability not in {'alarm','reminder'}:
         raise MobileError('invalid_operation')
-    with _release(ctx=ctx) as (db, private, owner, now, _):
+    with _release(ctx=ctx, allow_empty=True) as (db, private, owner, now, _):
         items = []
         for row in _rows(db, owner, now):
             if device is None and not _usable(row, now):
                 continue
             if device is None or row['device_id'] == device:
-                items.extend(queue.items(private, _target(_used(row)), capability, now))
+                row = _used(row)
+                if private is not None:
+                    legacy.publish(db, private, owner, row, now)
+                    items.extend(queue.items(private, _target(row), capability, now))
         return {'items':items}
 
 
-def _stored_schedule(private, db, owner, now, request_id):
+def _stored_schedule(private, db, owner, now, request_id, *, show=False):
     text(request_id)
+    if private is None:
+        raise MobileError('request_not_found', 404)
+    if show and queue.find_request(private, request_id, instance=owner.instance) is None:
+        target = legacy.staged_target(db, private, owner, request_id)
+        if target:
+            device, kind = target
+            for candidate in _rows(db, owner, now):
+                if candidate['device_id'] == device:
+                    legacy.publish(db, private, owner, _used(candidate), now)
+            row = checked(lambda: _item_target(private, db, owner, now, device, kind, request_id))
+            t = _target(row)
+            item = queue.find_item(private, request_id, **queue._scope(t))
+            if item is not None and item['legacy_identifier'] is not None:
+                return row, queue.retained_create(item, t)
     row = checked(lambda: _stored_target(private, db, owner, now, request_id))
     queue.expire(private, _target(row), now, schedule_only=True)
-    return row, queue.lookup(private, row['epoch'], request_id)
+    req = queue.lookup(private, row['epoch'], request_id)
+    if show and req['operation'].endswith('.create'):
+        req = queue.with_item_state(req, queue._related_item(private, req))
+    return row, req
 
 
 def _matching_link(db, owner, now, record):
@@ -567,7 +609,7 @@ def _stored_target(private, db, owner, now, request_id):
 
 def show_request(ctx, request_id):
     from core.handlers.device_health_commands import stored
-    with stored(ctx,request_id) as (_, _, _, _, _, request):
+    with stored(ctx,request_id,show=True) as (_, _, _, _, _, request):
         return {'request': queue.public(request)}
 
 
@@ -610,7 +652,15 @@ def _cancel_command(receipt, ctx, capability, item_id, device, until):
 
 def _cancel_schedule(stack, ctx, capability, item_id, device, until, receipt):
     text(item_id)
-    with _release(ctx=ctx, existing_queue=True, receipt=receipt) as (db, private, owner, now, _):
+    with _release(ctx=ctx, existing_queue=True, receipt=receipt, allow_empty=True) as (db, private, owner, now, _):
+        if private is None:
+            raise MobileError('item_not_found', 404)
+        staged = None if device else legacy.staged_target(db, private, owner, item_id)
+        target = device or (staged[0] if staged and staged[1] == capability else None)
+        if target is not None:
+            for candidate in _rows(db, owner, now):
+                if candidate['device_id'] == target:
+                    legacy.publish(db, private, owner, _used(candidate), now)
         row = checked(lambda: _item_target(private, db, owner, now, device, capability, item_id))
         req, _ = queue.cancel_item(private, _target(row), capability, item_id, ctx.session_id, now, check=_check_for(row), metadata=metadata_with_resource_user_context(None, ctx.authority))
         public = AcceptedReceipt.facts(queue.public(req))
