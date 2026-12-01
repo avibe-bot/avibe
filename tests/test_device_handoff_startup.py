@@ -208,6 +208,43 @@ finally:
     assert handoff.refused_start_result(pid=child.pid, writer_start=birth, since=time.time()) is None
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX receipt ownership and open flags')
+@pytest.mark.parametrize('shape', ['symlink', 'hardlink', 'public-mode', 'oversized', 'fifo'])
+def test_local_refusal_reader_rejects_nonprivate_or_nonregular_receipt(tmp_path, monkeypatch, shape):
+    import time
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'instance'))
+    since = time.time()
+    birth = runtime.process_start_token(os.getpid())
+    handoff._status('registry_phase_unknown')
+    path = handoff._status_path()
+    def read():
+        return handoff.refused_start_result(pid=os.getpid(), writer_start=birth, since=since)
+    assert read() == {'reason': 'registry_phase_unknown'}
+    if shape == 'public-mode':
+        path.chmod(0o644)
+    elif shape == 'oversized':
+        # Valid JSON with trailing whitespace: only the size rule rejects it.
+        with path.open('ab') as stream:
+            stream.write(b' ' * 4097)
+    elif shape == 'hardlink':
+        os.link(path, tmp_path / 'second-name')
+    elif shape == 'symlink':
+        other = path.rename(tmp_path / 'retained-receipt')
+        path.symlink_to(other)
+    else:
+        path.unlink()
+        os.mkfifo(path, 0o600)
+        # A test regression must fail rather than wait for a FIFO peer.
+        real_open = os.open
+        def no_blocking_open(name, flags, *args, **kwargs):
+            if os.fspath(name) == os.fspath(path):
+                assert flags & os.O_NONBLOCK
+            return real_open(name, flags, *args, **kwargs)
+        monkeypatch.setattr(os, 'open', no_blocking_open)
+    assert read() is None
+
+
 def test_locked_read_retries_only_within_one_budget(monkeypatch):
     # SQLITE_LOCKED may return before SQLite spends the BUSY timeout. Preserve
     # the original error and don't restart a full timeout on every attempt.
