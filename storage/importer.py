@@ -257,6 +257,16 @@ def ensure_sqlite_state(
     with _ensured_lock:
         memo = _ensured_targets.get(ensured_key)
     ensured = memo[1] if memo is not None and memo[0] == _registry_identity(target_db) else None
+    if ensured is not None:
+        from core import device_channel_release
+
+        if not device_channel_release.SHIPS_V1:
+            return ensured  # Ordinary OFF process: same inode, no writer can issue a cut here.
+        from storage.device_migration_target import device_boundary
+        from storage.migrations import _script_directory, alembic_config
+
+        if device_boundary(_script_directory(alembic_config(target_db))) is None:
+            return ensured
     guard_source_checkout_default_state_migration(target_db)
     if (_probe_current_sqlite_state(target_db, previously_ensured=True) if ensured is not None
             else probe_current_sqlite_state(target_db)):
