@@ -29,6 +29,7 @@ import psutil
 from config import paths
 from config.atomic_io import replace_snapshot, write_atomic
 from config.v2_config import V2Config
+from core import device_channel_release
 from core.process_isolation import fingerprint_process_marker, isolated_subprocess_kwargs, processes_carrying_marker
 from vibe.log_sink import RUNTIME_LOG_MAX_BYTES, RUNTIME_LOG_RETAIN_BYTES
 from vibe.login_path import runtime_environment
@@ -74,10 +75,18 @@ DATABASE_DISK_FULL_UNCONFIRMED_DETAIL = (
 )
 
 
+@dataclass(frozen=True)
+class ServiceLaunch:
+    pid: int
+    writer_start: str | None
+    since: float
+
+
 @dataclass
 class ProcessStartInfo:
     pid: int | None = None
     reused: bool = False
+    launch: ServiceLaunch | None = None
 
     def capture(self, pid: int, *, reused: bool) -> int:
         self.pid = pid
@@ -2706,7 +2715,12 @@ def _resolve_service_pid(
         # failure or a signal before the last of them kills the child instead of
         # leaving one that nothing can stop. Only a findable child is recorded as
         # created: whoever reads `start_info` may rely on the reservation too.
+        # Start the window before spawning: a fast child can publish before hand_over.
+        since = time.time() if device_channel_release.SHIPS_V1 and start_info is not None else None
+
         def hand_over(process: subprocess.Popen) -> None:
+            if since is not None and start_info is not None:
+                start_info.launch = ServiceLaunch(process.pid, process_start_token(process.pid), since)
             _SERVICE_START_PROCESSES[process.pid] = process
             _record_service_pid_reservation(process.pid)
             result(process.pid, reused=False)
