@@ -743,7 +743,7 @@ def test_release_workflows_split_core_publication_from_desktop_stage():
     assert dispatch["env"]["SOURCE_SHA"] == "${{ needs.resolve-tag.outputs.source_sha }}"
     assert set(stage2) == {
         "release-backstop", "resolve-desktop-release", "desktop-packages",
-        "certum-windows-sign", "windows-updater-finalize", "stage-desktop",
+        "certum-windows-sign", "windows-updater-finalize", "stage-desktop", "announce-stable", "dispatch-mirror",
     }
     assert stage2["stage-desktop"]["needs"] == [
         "release-backstop", "resolve-desktop-release", "desktop-packages",
@@ -760,17 +760,27 @@ def test_desktop_attachment_dispatches_live_mirror_last(tmp_path, dispatch_exit)
     # RC3 attached desktop assets without a follow-up mirror run. Checking
     # workflow_run names alone cannot prove the token-dispatched chain works.
     job = _job("desktop-release.yml", "stage-desktop")
-    step = _step(job, "Dispatch release mirror")
+    dispatch = _job("desktop-release.yml", "dispatch-mirror")
+    step = _step(dispatch, "Dispatch release mirror")
     attach = _step(job, "Attach verified desktop assets to the same release")
-    assert job["steps"][-2:] == [attach, step]
-    assert step.get("if", "success()") == "success()"
-    assert not step.get("continue-on-error", False)
-    assert job["permissions"]["actions"] == "write"
+    announce = _job("desktop-release.yml", "announce-stable")
+    assert "github_release.py announce" in announce["steps"][-1]["run"]
+    assert announce["needs"] == ["resolve-desktop-release", "stage-desktop"]
+    # No status override: a failed attach or byte readback skips the entire announcement job.
+    assert announce["if"] == "needs.resolve-desktop-release.outputs.deferred_announcement == 'true'"
+    assert not attach.get("continue-on-error", False)
+    for failed in [{"desktop_result": "failure"}, {"certum_result": "failure"}, {"cancelled": True}]:
+        assert not _evaluate_release_ai_if(job["if"], tag="v3.2.11", **failed)
+    assert dispatch["needs"] == ["stage-desktop", "announce-stable"]
+    # Even a failed announcement must dispatch the verified (still silent) asset set.
+    assert dispatch["if"] == "${{ !cancelled() && needs.stage-desktop.result == 'success' }}"
+    assert announce["permissions"] == job["permissions"] == {"contents": "write"}
+    assert dispatch["permissions"] == {"actions": "write"}
     assert step["env"]["GH_TOKEN"] == "${{ github.token }}"
     assert step["shell"] == "bash"
 
     # Execute the workflow's actual shell with only gh replaced: prove the
-    # destination, ref, write-mode input, and dispatch failures are preserved.
+    # destination, ref, write-mode input, and visible warning on dispatch failure.
     binary = tmp_path / "gh"
     binary.write_text(
         f"#!{sys.executable}\n"
@@ -793,7 +803,8 @@ def test_desktop_attachment_dispatches_live_mirror_last(tmp_path, dispatch_exit)
         "workflow", "run", "release-mirror.yml", "--repo", "fixture/release",
         "--ref", "master", "-f", "dry_run=false",
     ]
-    assert result.returncode == dispatch_exit, result.stdout + result.stderr
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert ("::warning::" in result.stdout) == bool(dispatch_exit)
 
 
 @pytest.mark.parametrize("tag", ["v3.1.0", "gh-v3.2.0rc1"])
