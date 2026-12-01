@@ -55,13 +55,239 @@ def test_postseal_baseline_and_channel_writer(sealed_source):
     assert dest.upload(device, upload_payload(seq=11, names=('steps',)))['accepted_seq'] == 11
     assert queue.install(dest)
     with closing(sqlite3.connect(s.baseline / 'private.sqlite3')) as db:
-        assert db.execute('SELECT count(*) FROM device_private_health_days').fetchone() == (0,)
+        assert db.execute('SELECT count(*) FROM devices').fetchone() == (0,)
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='device_private_health_days'").fetchone()
     with dest.transaction() as db:
         assert db.execute('SELECT device_seq FROM devices').fetchone()[0] == 11
     assert verified() == s
-    (s.baseline / 'manifest').write_text('{}')
+    manifest = s.baseline/'manifest'
+    manifest.write_bytes(manifest.read_bytes()+b' ')  # valid format, different anchored bytes
     with pytest.raises(cut.CutoverNotReady):
         verified()
+
+
+def test_unanchored_or_obsolete_publication_is_not_adopted(sealed_source):
+    s = sealed_source
+    with closing(sqlite3.connect(s.main)) as db:
+        record = cut._phase(db)
+        record['phase'] = 'sealed'
+        del record['manifest']  # internally consistent image, no trusted extraction receipt
+        cut._record(db, record)
+        db.commit()
+        with pytest.raises(cut.CutoverNotReady):
+            verified()
+        assert cut._phase(db) == record
+        record['phase'] = 'paired'
+        import hashlib
+        old = json.dumps({'cut':s.cut,'files':{name:cut._digest(s.baseline/name) for name in ('main.sqlite3','private.sqlite3')}}).encode()
+        (s.baseline/'manifest').write_bytes(old)
+        record['manifest'] = hashlib.sha256(old).hexdigest()
+        cut._record(db, record)
+        db.commit()
+        with pytest.raises(cut.CutoverNotReady):
+            verified()
+
+
+def test_separate_snapshots_keep_the_same_callback_keys_during_capture(service,monkeypatch):
+    from storage import device_evidence_slice as fmt, device_evidence_read as read, device_legacy_cut as legacy
+    from tests.fixtures import device_evidence_oracle as full
+    store = MobileStore()
+    req,_ = store.create_request('health.connect',dict(id='inst',owner='fixture',name='Fixture'),callback_session='original')
+    rid = req['id']
+    path = paths.get_sqlite_state_path()
+    with closing(sqlite3.connect(store.path)) as db:
+        assert db.execute('PRAGMA journal_mode=WAL').fetchone()[0]=='wal'
+    with closing(sqlite3.connect(path)) as main, main:
+        assert main.execute('PRAGMA journal_mode=WAL').fetchone()[0]=='wal'
+        main.execute("INSERT INTO agent_sessions(id,agent_backend,agent_variant,session_anchor,native_session_id,status,"
+                     "created_at,updated_at,metadata_json) VALUES ('original','fixture','fixture','a','n','active','0','0','{}')")
+    main_seal()
+    original = fmt.extract
+    expected = []
+    def mutate(role, main, private, dest):
+        if role=='private':
+            assert main.in_transaction and private.in_transaction
+            expected.append(tuple(full.prior_notice(private,'health',rid)))
+            expected.append(tuple(full.destination(main,'original')))
+            with closing(sqlite3.connect(store.path)) as db,db:
+                db.execute("UPDATE device_private_requests SET callback_session='replacement' WHERE id=?",(rid,))
+            with closing(sqlite3.connect(path)) as db,db:
+                db.execute("UPDATE agent_sessions SET status='archived' WHERE id='original'")
+        return original(role,main,private,dest)
+    monkeypatch.setattr(fmt,'extract',mutate)
+    s = verified()
+    with legacy.witness(s,'private') as p, legacy.witness(s,'main') as m:
+        assert read.prior_notice(p,'health',rid)==expected[0]
+        assert read.destination(m,'health',rid,'original')==expected[1]==('active',)
+        with pytest.raises(ValueError):
+            read.destination(m,'health',rid,'replacement')
+    assert verified()==s
+
+
+@pytest.mark.parametrize('stop', ['before-rename','after-rename'])
+def test_anchored_replay_validates_stage_or_publication_without_recapture(service,monkeypatch,stop):
+    from storage import mobile_store_file
+    MobileStore()
+    main_seal()
+    rename = mobile_store_file.rename_exclusive
+    def interrupt(stage,path):
+        with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
+            r = cut._phase(db)
+            assert r['phase']=='sealed' and r['manifest']==cut._digest(stage/'manifest')
+        if stop=='after-rename':
+            rename(stage,path)
+        raise InterruptedError
+    with monkeypatch.context() as m:
+        m.setattr(mobile_store_file,'rename_exclusive',interrupt)
+        with pytest.raises(InterruptedError):
+            verified()
+    monkeypatch.setattr(cut,'_capture',lambda *_:pytest.fail('re-extracted anchored evidence'))
+    with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
+        record = cut._phase(db)
+        root = mobile_store_path().parent
+        publication = root/(record['stage'] if stop=='before-rename' else 'baseline-'+record['cut'])
+        file = publication/'manifest'
+        data = file.read_bytes()
+        file.write_bytes(data+b' ')  # valid content, different raw digest
+        with pytest.raises(cut.CutoverNotReady):
+            verified()
+        assert cut._phase(db)==record
+        file.write_bytes(data)
+        if stop=='after-rename':
+            sync = cut._fsync_directory
+            def fail_parent(p):
+                if p==root:
+                    raise OSError('fixture: parent fsync failed')
+                sync(p)
+            with monkeypatch.context() as m:
+                m.setattr(cut,'_fsync_directory',fail_parent)
+                with pytest.raises(OSError,match='parent fsync'):
+                    verified()
+            assert cut._phase(db)==record
+        assert verified().cut==record['cut']
+        assert cut._phase(db)=={**record,'phase':'paired'}
+
+
+@pytest.mark.parametrize('damage',['unknown-version','domain','source','role-swap','short-image','missing-section','extra-section'])
+def test_manifest_refuses_incomplete_or_wrong_domain_before_admission(sealed_source,damage):
+    s = sealed_source
+    file = s.baseline/'manifest'
+    manifest = json.loads(file.read_bytes())
+    main = manifest['images']['main']
+    assert manifest['source']['main']==[s.main.stat().st_dev,s.main.stat().st_ino]
+    assert manifest['source']['private']==list(s.file_identity) and manifest['source']['revisions']==['fixture_cut']
+    assert manifest['layout']=='present' and file.stat().st_size>1024
+    if damage=='unknown-version':
+        manifest['version']+=1
+    elif damage=='domain':
+        main['domain']['health']['domain_sha256']='0'*64
+    elif damage=='source':
+        manifest['source']['private']=None
+    elif damage=='role-swap':
+        a,b = s.baseline/'main.sqlite3',s.baseline/'private.sqlite3'
+        tmp = s.baseline/'swap'
+        a.rename(tmp)
+        b.rename(a)
+        tmp.rename(b)
+        for role,image in manifest['images'].items():
+            image['sha256']=cut._digest(s.baseline/(role+'.sqlite3'))
+    elif damage=='short-image':
+        image = s.baseline/'main.sqlite3'
+        image.write_bytes(image.read_bytes()[:40])
+        main['sha256']=cut._digest(image)
+    elif damage=='missing-section':
+        del main['sections']['callback_runs']
+    else:
+        main['sections']['unexpected']=[0,'0'*64]
+    file.write_text(json.dumps(manifest))
+    with pytest.raises(cut.CutoverNotReady):
+        cut._verify_pair(s.baseline,s.cut,True)  # independent of mismatch to the outer anchor
+
+
+def test_registration_and_durability_precede_publication(service,monkeypatch):
+    from storage import mobile_store_file
+    MobileStore()
+    main_seal()
+    events=[]
+    connect, fsync, dirsync, rename = cut._connect,cut._fsync_file,cut._fsync_directory,mobile_store_file.rename_exclusive
+    root = mobile_store_path().parent
+    def phase():
+        with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
+            return cut._phase(db)
+    def open_db(path,mode):
+        if path.parent.name.startswith('.pair-') and mode=='rw':
+            r=phase()
+            assert (r['stage'],r['stage_id'])==(path.parent.name,[path.parent.stat().st_dev,path.parent.stat().st_ino])
+            assert events[0]=='parent' and 'manifest' not in r
+            events.append('write:'+path.name)
+        return connect(path,mode)
+    def file_sync(p):
+        fsync(p)
+        events.append('sync:'+p.name)
+    def dir_sync(p):
+        dirsync(p)
+        events.append('parent' if p==root else 'stage')
+    def publish(stage,path):
+        assert phase()['manifest']==cut._digest(stage/'manifest')
+        events.append('rename')
+        rename(stage,path)
+    monkeypatch.setattr(cut,'_connect',open_db)
+    monkeypatch.setattr(cut,'_fsync_file',file_sync)
+    monkeypatch.setattr(cut,'_fsync_directory',dir_sync)
+    monkeypatch.setattr(mobile_store_file,'rename_exclusive',publish)
+    verified()
+    assert events==['parent','write:private.sqlite3','sync:private.sqlite3','write:main.sqlite3','sync:main.sqlite3',
+                    'sync:manifest','stage','rename','parent']
+
+
+def test_exclusive_directory_primitive_keeps_existing_empty_destination(tmp_path,monkeypatch):
+    import os
+    import runpy
+    import sys
+    from storage import mobile_store_file
+    # Native first publication + negative against an empty (replaceable by a
+    # plain POSIX rename) destination. Existing inode and losing source survive.
+    first,next_one,dst=(tmp_path/n for n in ('first','second','dst'))
+    first.mkdir()
+    next_one.mkdir()
+    mobile_store_file.rename_exclusive(first,dst)
+    before=dst.stat()
+    with pytest.raises(OSError):
+        mobile_store_file.rename_exclusive(next_one,dst)
+    assert os.path.samestat(before,dst.stat()) and next_one.is_dir()
+    # Also exercise platform selection on POSIX CI: Windows must select the
+    # native no-replace API, not ctypes' Darwin/Linux-only implementation.
+    with monkeypatch.context() as patch:
+        patch.setattr(sys,'platform','win32')
+        assert runpy.run_path(mobile_store_file.__file__)['rename_exclusive'] is os.rename
+
+
+def test_interrupted_publication_probe_cleans_only_its_empty_shape(service):
+    from storage.mobile_store import mobile_store_path
+    root=mobile_store_path().parent
+    root.mkdir(mode=0o700,exist_ok=True)
+    stale=root/'.publication-check-abcdefgh'
+    keep=root/'.publication-check-bcdefghi'
+    for p in (stale,keep):
+        p.mkdir(mode=0o700)
+        (p/'src').mkdir()
+        (p/'dst').mkdir()
+    (keep/'src'/'neighbor').write_text('untouched')
+    main_seal()
+    assert not stale.exists() and (keep/'src'/'neighbor').read_text()=='untouched' and (keep/'dst').is_dir()
+
+
+def test_publication_primitive_refuses_before_main_seal(service,monkeypatch):
+    from storage import mobile_store_file
+    import errno
+    def unsupported(*_):
+        raise OSError(errno.ENOTSUP,'fixture: no directory rename')
+    monkeypatch.setattr(mobile_store_file,'rename_exclusive',unsupported)
+    with pytest.raises(OSError,match='no directory rename'):
+        main_seal()
+    with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
+        assert db.execute('SELECT count(*) FROM system_schedule_operations').fetchone()==(0,)
+        assert not db.execute('SELECT 1 FROM state_meta WHERE key=?',(cut.PHASE_KEY,)).fetchone()
 
 
 def test_no_service_or_busy_before_seals(service):
