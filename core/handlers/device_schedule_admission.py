@@ -134,6 +134,8 @@ class AcceptedReceipt:
     @staticmethod
     def facts(request):
         facts = {k:request[k] for k in ('id','capability','operation','device_id','device','state','notified')}
+        if request.get('reason') == 'item_not_managed' and request['operation'] in ('alarm.cancel','reminder.cancel') and request['state']=='failed':
+            facts['reason'] = 'item_not_managed'
         # An uncertain managed-item match is a status fact, not original intent.
         if request.get('item_state') in ('unknown', 'canceling'):
             facts['item_state'] = request['item_state']

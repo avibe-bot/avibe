@@ -12,6 +12,7 @@ import os
 import random
 import re
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -23,6 +24,7 @@ _T = TypeVar("_T")
 _MAX_ATTEMPTS = 3
 _REQUEST_TIMEOUT = 10.0
 _RETRY_WINDOW = 30.0
+_DIRECT_RETRY_BACKOFFS = (2.0, 6.0)
 
 
 class _GhReadError(RuntimeError):
@@ -73,15 +75,81 @@ def _server_delay(exc: Exception) -> float:
     return 0.0
 
 
-def _retryable(exc: Exception) -> bool:
-    if isinstance(exc, _GhReadError):
-        return exc.transient
-    if isinstance(exc, urllib.error.HTTPError):
-        return exc.code == 429 or 500 <= exc.code < 600 or (exc.code == 403 and _secondary_limit(exc))
+def _is_transient_transport_error(exc: Exception) -> bool:
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
     return isinstance(reason, (ConnectionResetError, TimeoutError, http.client.RemoteDisconnected,
                                http.client.IncompleteRead)) or (
         isinstance(reason, OSError) and reason.errno in {errno.ECONNRESET, errno.ETIMEDOUT}
+    )
+
+
+def _retryable(exc: Exception) -> bool:
+    if isinstance(exc, _GhReadError):
+        return exc.transient
+    if isinstance(exc, urllib.error.HTTPError):
+        # 5xx and GitHub release CDN 618 (jwt:expired) are transient.
+        return exc.code == 429 or exc.code >= 500 or (exc.code == 403 and _secondary_limit(exc))
+    return _is_transient_transport_error(exc)
+
+
+def _is_direct_retryable(exc: Exception) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code >= 500 or exc.code == 618
+    return _is_transient_transport_error(exc)
+
+
+def retry_urlopen(
+    request: str | urllib.request.Request,
+    consume: Callable[[Any], _T],
+    *,
+    timeout: float = 60,
+    opener: Callable[..., Any] | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> _T:
+    """Open a pinned URL and consume its response with bounded transport retries.
+
+    Retries up to 2 times (3 attempts total) with 2 s / 6 s backoff on HTTP >= 500
+    or 618 (GitHub release CDN jwt:expired) and transient timeout/connection-reset
+    errors. Never retries 4xx responses or caller size/checksum failures.
+    """
+    resolved_opener = opener or urllib.request.urlopen
+    resolved_sleep = sleep or time.sleep
+    total_retries = len(_DIRECT_RETRY_BACKOFFS)
+    for attempt in range(total_retries + 1):
+        try:
+            with resolved_opener(request, timeout=timeout) as response:
+                return consume(response)
+        except Exception as exc:
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+            if not _is_direct_retryable(exc) or attempt == total_retries:
+                raise
+            if isinstance(exc, urllib.error.HTTPError):
+                detail = f"HTTP {exc.code}"
+            elif isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException):
+                detail = type(exc.reason).__name__
+            else:
+                detail = type(exc).__name__
+            print(f"download retry {attempt + 1}/{total_retries}: {detail}", file=sys.stderr, flush=True)
+            resolved_sleep(_DIRECT_RETRY_BACKOFFS[attempt])
+    raise AssertionError("unreachable")
+
+
+def fetch_url_bytes(
+    request: str | urllib.request.Request,
+    *,
+    timeout: float = 60,
+    read_limit: int | None = None,
+    opener: Callable[..., Any] | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> bytes:
+    """Download a pinned URL into memory with bounded transport retries."""
+    return retry_urlopen(
+        request,
+        lambda response: response.read() if read_limit is None else response.read(read_limit),
+        timeout=timeout,
+        opener=opener,
+        sleep=sleep,
     )
 
 
@@ -155,7 +223,7 @@ def run_gh_read(*args: str, **kwargs) -> str:
             r"TLS handshake timeout|context deadline exceeded|temporary failure in name resolution|"
             r"network is unreachable|error connecting to api\.github\.com", detail, re.IGNORECASE,
         )
-        transient = limited or (code is not None and 500 <= code < 600) or (code is None and bool(network))
+        transient = limited or (code is not None and code >= 500) or (code is None and bool(network))
         hint = re.search(r"(?im)^Retry-After:\s*(.+)$", detail)
         delay = _retry_after(hint[1]) if hint else None
         if limited and delay is None:

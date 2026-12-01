@@ -682,7 +682,7 @@ def cmd_skill(args) -> int:
         observation_error = "internal_error"
         try:
             resolved = resolve_skills()
-            entries, next_page = catalog_page(resolved, args.page, include_manual=True)
+            entries, next_page = catalog_page(resolved, args.page)
             pagination = {
                 "page": args.page,
                 "returned": len(entries),
@@ -15935,6 +15935,9 @@ def cmd_start(
     # A service failure recorded from here on belongs to this start.
     invoked_at = time.time()
     _guard_cli_default_state_migration()
+    if runtime.offline_maintenance_holds_service_lock():
+        print(runtime.MAINTENANCE_LOCK_HELD, file=sys.stderr)
+        return 1
     paths.ensure_data_dirs()
     config = _ensure_config()
     receipt_origin = None
@@ -16189,6 +16192,10 @@ def cmd_start(
         if isinstance(exc, runtime.DesktopRuntimeClaimRefused):
             _print_provenance_refusal("claim", exc)
             return 3
+        if isinstance(exc, runtime.ServiceAlreadyRunningError):
+            print(runtime.MAINTENANCE_LOCK_HELD if runtime.offline_maintenance_holds_service_lock() else str(exc),
+                  file=sys.stderr)
+            return 1
         raise
     if service_ready and not desktop_receipt:
         from vibe.install_generations import collect_install_generations
@@ -16491,8 +16498,11 @@ def cmd_stop(*, expect_runtime_id: str | None = None):
 
 def cmd_status():
     from core import device_channel_release
+    from vibe.upgrade import blocked_upgrade_for_cli
 
     payload = json.loads(_render_status())
+    if blocked := blocked_upgrade_for_cli(__version__):
+        payload["upgrade_result"] = blocked
     if device_channel_release.SHIPS_V1:
         from vibe.device_cutover_handoff import local_status
 
@@ -18439,6 +18449,7 @@ def cmd_upgrade():
         activate_upgrade_candidate,
         activation_block_reason,
         atomic_upgrade_lock,
+        blocked_upgrade_for_cli,
         build_upgrade_plan,
         defer_upgrade_activation,
         discard_atomic_uv_install_generation,
@@ -18447,10 +18458,12 @@ def cmd_upgrade():
         get_safe_cwd,
         is_desktop_managed_runtime,
         launcher_is_current_process,
+        record_install_blocked_locked,
         record_install_locked,
         restart_is_pending,
         should_skip_show_runtime_prepare,
         upgrade_download_help,
+        upgrade_result,
         verify_upgrade_candidate,
     )
 
@@ -18458,6 +18471,9 @@ def cmd_upgrade():
     if is_desktop_managed_runtime():
         print("This Runtime is managed by the Avibe desktop app. Update the app to update Avibe.")
         return 0
+    if blocked := blocked_upgrade_for_cli(__version__):
+        _emit_upgrade_advisory(json.dumps(blocked))
+        return 2
     print("Checking for updates...")
 
     info = get_latest_version()
@@ -18570,10 +18586,12 @@ def cmd_upgrade():
                     )
                 except Exception as exc:
                     restart_error = exc
+                    record_install_blocked_locked()
         if result.returncode == 0:
             if not deferred_activation and restart is None and restart_error is None:
                 _prepare_show_runtime_after_install(current_vibe_path)
-            print("\033[32mUpgrade successful!\033[0m")
+            if restart_error is None:
+                print("\033[32mUpgrade successful!\033[0m")
             if activation_postcommit_error:
                 _emit_upgrade_advisory(
                     f"Upgrade activated the new version, but post-activation cleanup reported: "
@@ -18593,11 +18611,7 @@ def cmd_upgrade():
                     print("Restart will be scheduled by the activation helper.")
                 return 0
             if restart_error is not None:
-                _emit_upgrade_advisory(
-                    "\033[33mUpgrade installed, but restart scheduling failed.\033[0m\n"
-                    f"Restart error: {restart_error}\n"
-                    "Run `vibe restart` to use the new version."
-                )
+                _emit_upgrade_advisory(json.dumps(upgrade_result("installed_restart_blocked", info.get("latest"), __version__)))
                 return 2
             if restart is not None:
                 print("Restart scheduled to use the new version.")
@@ -18616,11 +18630,7 @@ def cmd_upgrade():
         if plan.activation is not None and not activation_committed:
             discard_atomic_uv_install_generation(plan.activation.candidate_launcher)
         if restart_error is not None:
-            _emit_upgrade_advisory(
-                "\033[33mUpgrade installed, but restart scheduling failed.\033[0m\n"
-                f"Restart error: {restart_error}\n"
-                "Run `vibe restart` to use the new version."
-            )
+            _emit_upgrade_advisory(json.dumps(upgrade_result("installed_restart_blocked", info.get("latest"), __version__)))
             return 2
         if activation_committed:
             _emit_upgrade_advisory(
@@ -19362,8 +19372,12 @@ def _generation_downgrade_blocks(command: str | None, *, allow_downgrade: bool =
 
 def _cmd_restart_with_delay(delay_seconds: float) -> int:
     # Checked again by the restart job, which acts on whatever runs by then.
+    from vibe import runtime
     from vibe.restart_supervisor import schedule_restart
 
+    if runtime.offline_maintenance_holds_service_lock():
+        print(runtime.MAINTENANCE_LOCK_HELD, file=sys.stderr)
+        return 1
     if _desktop_provenance_refused("restart"):
         return 3
     if delay_seconds > 0:

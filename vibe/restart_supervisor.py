@@ -44,6 +44,8 @@ from vibe.upgrade import (
     get_restart_environment,
     get_restart_invocation_command,
     get_safe_cwd,
+    install_restart_result,
+    upgrade_result,
     record_install_restart_locked,
     is_desktop_managed_runtime,
 )
@@ -164,6 +166,13 @@ def _prune_restart_logs(limit: int = _RESTART_LOG_RETENTION) -> None:
 
 def _write_status(payload: dict) -> None:
     status = {**payload, "updated_at": _now_iso()}
+    outcome = status.get("upgrade_result")
+    if outcome and status["ok"] is not None:
+        installed = outcome["installed_version"]
+        status["upgrade_result"] = upgrade_result(
+            "installed_and_running" if status["ok"] else "installed_restart_blocked",
+            installed, installed if status["ok"] else outcome["running_version"],
+        )
     path = runtime.get_restart_status_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     runtime.write_json(path, status)
@@ -472,6 +481,15 @@ def _run_restart_job(
             "created_at": _now_iso(),
             "stage_durations": stage_durations,
         }
+        if trigger == "upgrade":
+            from vibe import __version__
+
+            # The supervisor runs from the newly selected launcher. A released
+            # scheduler may not have recorded which release it was replacing.
+            outcome = install_restart_result(job_id)
+            if outcome is not None:
+                outcome["installed_version"] = __version__
+                payload["upgrade_result"] = outcome
         _write_status(payload)
         restart_started_at = time.monotonic()
         write(f"restart job scheduled trigger={trigger!r} delay_seconds={delay_seconds!r} old_pid={old_pid!r}")
@@ -555,6 +573,9 @@ def _run_restart_job(
             return fail("service lock did not release after stopping runtime", 2, started_at=restart_started_at)
         mark_duration("wait_service_lock_release_seconds", wait_lock_release_started_at)
 
+        if outcome := payload.get("upgrade_result"):
+            # The old runtime has stopped; no successor is confirmed yet.
+            outcome["running_version"] = None
         write("starting service")
         start_runtime_started_at = time.monotonic()
         service_start = runtime.ProcessStartInfo()
@@ -959,6 +980,8 @@ def _schedule_restart_locked(
     }
     if trigger == "upgrade":
         record_install_restart_locked(job_id=job_id)
+        if outcome := install_restart_result(job_id):
+            payload["upgrade_result"] = outcome
     _write_status(payload)
     if join_path is not None:
         runtime.write_json(join_path, {'job_id': job_id, 'key': join_key})

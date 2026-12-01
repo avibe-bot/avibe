@@ -53,7 +53,7 @@ _LEGACY_SNAPSHOT_ID_RE = re.compile(r"^[0-9a-f]{64}$")
 _PORTABLE_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _TOP_LEVEL_FIELD_RE = re.compile(r"^[^ \t#][^:]*:")
 _BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?[1-9]?$|^[|>][1-9]?[+-]?$")
-_CATALOG_FIELDS = frozenset({"name", "description", "disable-model-invocation", "requires"})
+_CATALOG_FIELDS = frozenset({"name", "description", "requires"})
 _WINDOWS_RESERVED = {
     "con",
     "prn",
@@ -83,7 +83,6 @@ class ManagedSkill:
     frontmatter_bytes: int = 0
     disable_model_invocation: bool = False
     requires: str = ""
-    availability_disabled: bool = False
 
 
 @dataclass
@@ -533,12 +532,6 @@ def _read_skill_path(
     fields = _frontmatter_fields(frontmatter.splitlines(keepends=True))
     name = fields.get("name", "")
     description = fields.get("description", "")
-    disable_model_invocation = fields.get("disable-model-invocation", "").casefold() in {
-        "1",
-        "on",
-        "true",
-        "yes",
-    }
     requires = fields.get("requires", "").strip()
     if not description or not 1 <= len(name) <= 64 or _PORTABLE_NAME_RE.fullmatch(name) is None:
         return None, body_start
@@ -583,7 +576,6 @@ def _read_skill_path(
             source_directory=source,
             source_directory_identity=source_directory_identity or directory_identity,
             frontmatter_bytes=body_start,
-            disable_model_invocation=disable_model_invocation,
             requires=requires,
         ),
         body_start,
@@ -1034,9 +1026,9 @@ def _mobile_device_paired() -> bool:
 
 
 #: Capabilities a built-in Skill may declare with ``requires:``. An unmet or unknown
-#: requirement keeps the Skill loadable by name but out of every advertised catalog, the
-#: same as ``disable-model-invocation``; the check runs whenever a catalog is resolved,
-#: so a prompt built for the next Turn reflects pairing changes.
+#: requirement keeps the Skill loadable by name but out of every advertised catalog;
+#: the check runs whenever a catalog is resolved, so a prompt built for the next Turn
+#: reflects pairing changes.
 BUILTIN_SKILL_REQUIREMENTS: dict[str, Callable[[], bool]] = {
     "mobile-device": _mobile_device_paired,
 }
@@ -1052,7 +1044,7 @@ def _with_availability(skill: ManagedSkill) -> ManagedSkill:
     except Exception:
         logger.info("Skill availability unknown, not advertised: %s", skill.name)
         available = False
-    return skill if available else replace(skill, disable_model_invocation=True, availability_disabled=True)
+    return skill if available else replace(skill, disable_model_invocation=True)
 
 
 def catalog_page_of(
@@ -1088,19 +1080,9 @@ def catalog_page_of(
     return pages[page - 1], page + 1 if page < len(pages) else None
 
 
-def catalog_page(
-    skills: Sequence[ManagedSkill],
-    page: int,
-    *,
-    include_manual: bool = False,
-) -> tuple[Sequence[ManagedSkill], int | None]:
+def catalog_page(skills: Sequence[ManagedSkill], page: int) -> tuple[Sequence[ManagedSkill], int | None]:
     listed = sorted(
-        (
-            skill
-            for skill in skills
-            if not skill.disable_model_invocation
-            or (include_manual and not skill.availability_disabled)
-        ),
+        (skill for skill in skills if not skill.disable_model_invocation),
         key=lambda item: (item.name.casefold(), item.name, item.description, str(item.directory)),
     )
     return catalog_page_of(listed, lambda skill: f"- {skill.name}: {skill.description}", page)
@@ -1117,11 +1099,8 @@ def render_skill_catalog_prompt(skills: Sequence[ManagedSkill]) -> str:
 def render_skill_catalog_blocks(skills: Sequence[ManagedSkill]) -> list[RenderedPromptBlock]:
     entries, next_page = catalog_page(skills, 1)
     rows = "\n".join(_skill_list_rows(entries))
-    has_manual_skills = any(
-        skill.disable_model_invocation and not skill.availability_disabled for skill in skills
-    )
     if not rows:
-        if has_manual_skills:
+        if any(skill.disable_model_invocation for skill in skills):
             return [render_prompt_block("skills-manual-prompt")]
         return []
     blocks = [render_prompt_block("skills-prompt"), render_prompt_block("skills-catalog-heading")]
@@ -1142,11 +1121,7 @@ def render_skill_content(skill: ManagedSkill) -> str:
     directory = "".join(
         f"&#x{ord(char):X};" if unicodedata.category(char).startswith("C") else char for char in directory
     )
-    manual_attribute = ' disable-model-invocation="true"' if skill.disable_model_invocation else ""
-    return (
-        f'<skill_content name="{name}" directory="{directory}"{manual_attribute}>\n'
-        f'{skill.body}</skill_content>'
-    )
+    return f'<skill_content name="{name}" directory="{directory}">\n{skill.body}</skill_content>'
 
 
 def _open_selected_directory(skill: ManagedSkill) -> tuple[int | None, tuple[int, int]]:
@@ -1262,9 +1237,7 @@ def load_skill(
             source_directory=winner.source_directory,
             source_directory_identity=winner.source_directory_identity,
             frontmatter_bytes=loaded.frontmatter_bytes,
-            disable_model_invocation=loaded.disable_model_invocation,
             requires=loaded.requires,
-            availability_disabled=winner.availability_disabled,
         )
     except OSError:
         return None

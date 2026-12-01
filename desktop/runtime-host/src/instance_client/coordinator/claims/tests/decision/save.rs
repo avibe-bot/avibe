@@ -18,6 +18,7 @@ pub(super) struct Memory {
     replace_after_read: Mutex<Option<Vec<u8>>>,
     attempts: AtomicU64,
     pub(super) changed: AtomicU64,
+    view_changed: Notify,
     boot: bool,
 }
 impl Memory {
@@ -84,6 +85,7 @@ impl ClientView for Memory {
             _ => panic!("unexpected account publication"),
         }
         self.changed.fetch_add(1, Ordering::SeqCst);
+        self.view_changed.notify_waiters();
     }
     fn invalidate(&self, _: u64) {
         assert!(self.boot, "ordinary jar publication is not a navigation");
@@ -256,6 +258,8 @@ pub(super) async fn exercise(c: &Arc<Coordinator>, mem: &Arc<Memory>, cut: &str)
         }
         waiter.abort();
         assert!(waiter.await.unwrap_err().is_cancelled());
+        // Subscribe after desktop_update's callback, while the credential writer is still held.
+        let published = mem.view_changed.notified();
         release.send(()).unwrap();
         let owner = c.credential_io.lock().await;
         let blocked = matches!(
@@ -277,6 +281,9 @@ pub(super) async fn exercise(c: &Arc<Coordinator>, mem: &Arc<Memory>, cut: &str)
             assert_eq!(mem.changed.load(Ordering::SeqCst), 0);
             return;
         }
+        // A successful writer drops credential_io before taking inner again for view.changed.
+        // Wait for that snapshot so the single-shot recovery inspect cannot race its try_lock.
+        published.await;
     }
     assert_eq!(recovery::inspect(c).await, json!({"state":"unavailable"}));
     assert!(recovery::resume(c, &save).await.is_err());

@@ -315,6 +315,21 @@ jobs:
           python src-tauri/tests/run_cookie_probe.py target/debug/examples/retired_workbench_probe \
             --timeout 120 --log "$RUNNER_TEMP/retired-workbench-probe.log"
 
+      # A real WebKit Show window opened through the shell's own launch path
+      # (`avibe-app://launch` -> `app_windows::navigation` -> `launch_owned`):
+      # proves the window is created hidden, navigated to
+      # `/apps/show/<session>?standalone=1`, activated visible, receives native
+      # launch context, and retires cleanly. Does not prove visual rendering or
+      # live Runtime backend behavior.
+      - name: Verify a Show window opens through the shell launch path
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          cargo build --locked -p avibe-desktop --example show_window_probe --all-features
+          python src-tauri/tests/run_cookie_probe.py target/debug/examples/show_window_probe \
+            --timeout 120 --log "$RUNNER_TEMP/show-window-probe.log"
+
       # A real WebKit window, clicked with AppKit events and read from its own
       # capture: the empty chat composer below a scrolled conversation must
       # draw its caret after a click. WebKit can keep the caret's state and not

@@ -1,0 +1,176 @@
+"""Attach a sealed set to the first committed link. Only opaque receipts live in main."""
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+
+from sqlalchemy import select
+from sqlalchemy.dialects.sqlite import insert
+
+from storage import device_channel_registry as registry, device_request_store as queue, device_legacy_schedule_evidence as evidence
+from core.mobile_health_contract import MobileError
+from typing import TYPE_CHECKING
+
+from storage.device_legacy_cut import OPS, require, stage_items
+
+if TYPE_CHECKING:
+    from storage.device_cutover import SealedSource
+from storage.models import state_meta
+
+ROOT = 'device.legacy.schedule.v1:'
+
+
+def _key(*parts):
+    return ROOT + hashlib.sha256(queue._json(parts).encode()).hexdigest()
+
+
+def _get(reg, key):
+    raw = reg.scalar(select(state_meta.c.value_json).where(state_meta.c.key == key))
+    return None if raw is None else json.loads(raw)
+
+
+def _record(reg, key, value, now):
+    reg.execute(insert(state_meta).values(key=key, value_json=queue._json(value), updated_at=queue._instant(now))
+                .on_conflict_do_nothing(index_elements=['key']))
+    require(_get(reg, key) == value)
+
+
+def prepare(source: SealedSource, engine, now):
+    """Service startup only, before serving. Never hold the registry writer during the scan."""
+    if not stage_items(source):
+        return  # A truly empty private root stays empty.
+    store = source.mobile_store()
+    groups = {}
+    with store.transaction() as db:
+        for raw in evidence.raw_rows(db, "SELECT rowid,binding,instance,subject,device,alias,since FROM channel_legacy_items "
+                                     "WHERE cut=? AND outcome='staged'", (source.cut,)):
+            try:
+                staged = evidence.decoded(raw)
+                target = tuple(staged[k] for k in ('binding','instance','subject','device','alias'))
+                evidence.expect(all(isinstance(value,str) and value for value in target) and type(staged['since']) is int)
+            except evidence.BAD_VALUE:
+                db.execute("UPDATE channel_legacy_items SET outcome='quarantine' WHERE rowid=?", (raw['rowid'],))
+                continue
+            count, since = groups.get(target, (0,staged['since']))
+            groups[target] = count + 1, min(since,staged['since'])
+    if not groups:
+        with engine.begin() as reg:
+            _record(reg, ROOT + 'no-targets', source.cut, now)
+        return
+    identity = queue.install(store)
+    with engine.begin() as reg:
+        reg.exec_driver_sql('BEGIN IMMEDIATE')
+        _record(reg, 'device_channel_queue_incarnation_v1', identity, now)
+        _record(reg, ROOT + 'cut', source.cut, now)
+        for target, (count, since) in groups.items():
+            _record(reg, _key('target', *target), [source.cut, count, since], now)
+
+
+def bind_first_link(reg, owner, installation, epoch, now):
+    """Called inside both kinds of successful redeem; rollback cannot consume the target."""
+    device, subject, alias = (installation[k] for k in ('device_id', 'subject', 'schedule_alias'))
+    if not alias:
+        return
+    key = _key('target', owner.binding, owner.instance, subject, device, alias)
+    stage = _get(reg, key)
+    if stage is None or _get(reg, key + ':first') is not None:
+        return
+    if _get(reg, _key('detached', owner.binding, subject, device)) is not None:
+        return
+    cut, count, _since = stage
+    if subject != owner.subject:
+        return
+    _record(reg, key + ':first', epoch, now)
+    _record(reg, _key('epoch', epoch), [cut, count, alias, owner.pairing_epoch, owner.subject], now)
+
+
+def detach(reg, binding, subject, device, now):
+    # Sign-out may precede first redeem by months, past ordinary activity retention.
+    if _get(reg, ROOT + 'cut'):
+        _record(reg, _key('detached', binding, subject, device), True, now)
+
+
+def publish(reg, db, owner, row, now):
+    """Same admitted private writer as list/create/cancel; all or nothing for this target."""
+    phase = _get(reg, _key('epoch', row['epoch']))
+    if phase is None:
+        return
+    registry.require_pairing(row, owner)
+    cut, count, alias, pairing, subject = phase
+    require((pairing, subject) == (owner.pairing_epoch, owner.subject) and type(count) is int and count > 0)
+    t = queue.Target(row['epoch'], row['device_id'], row['display_name'] or 'iPhone', owner.instance,
+                     row['subject'], row['grant_revision'], owner.binding)
+    done = db.execute('SELECT cut FROM channel_legacy_publications WHERE epoch=?', (t.epoch,)).fetchone()
+    if done:
+        require(done[0] == cut)
+        return
+    matched = 0
+    for raw in evidence.raw_rows(db, "SELECT rowid AS stage_rowid,* FROM channel_legacy_items WHERE cut=? AND binding=? AND instance=? AND subject=? "
+                           "AND device=? AND alias=? AND outcome='staged' ORDER BY id",
+                           (cut, t.binding, t.instance, t.subject, t.device_id, alias)):
+        matched += 1
+        # Decode the proposed item, not a query returning storage errors disguised as a bad row.
+        # Losing the group, a table or the store still fails the whole transaction.
+        try:
+            item = evidence.decoded(raw)
+            args = queue._object(item['args'])
+            op = evidence.released._kind(item['kind']) + '.create'
+            summary = {**args, 'id':item['request'], 'operation':op, 'capability':item['kind'], 'device_id':t.device_id,
+                       'device':t.name, 'state':'done', 'notified':False}
+            candidate = dict(id=item['id'], epoch=t.epoch, device_id=t.device_id, instance_id=t.instance, subject=t.subject,
+                             capability=item['kind'], args=queue._json(args), state='set', updated=now, last_removal=item['removal'],
+                             origin_session=item['session'], origin_intent=queue.request_dedup(t, op, args, item['session']),
+                             origin_request=queue._json(summary), legacy_identifier=item['identifier'])
+            evidence.identifier(item['identifier'], 'systemIdentifier')
+            queue.decode_row(candidate, **queue._scope(t))
+        except (MobileError, *evidence.BAD_VALUE):
+            candidate = None
+        if candidate is None or db.execute('SELECT 1 FROM channel_items WHERE id=?', (item['id'],)).fetchone():
+            db.execute('UPDATE channel_legacy_items SET publication=? WHERE rowid=?', ('quarantine', raw['stage_rowid']))
+            continue
+        db.execute(f"INSERT INTO channel_items ({','.join(candidate)}) VALUES ({','.join(':'+k for k in candidate)})", candidate)
+    require(matched == count)
+    db.execute('INSERT OR IGNORE INTO channel_epochs VALUES(?,?,?,?,?)', (t.epoch,t.binding,t.instance,t.subject,t.device_id))
+    db.execute('INSERT INTO channel_legacy_publications VALUES(?,?)', (t.epoch, cut))
+
+
+def require_empty_queue(reg, source, *, initializing=False):
+    """Marker absence alone is never an empty answer: check both paired sides."""
+    has_ops = reg.exec_driver_sql(f'SELECT 1 FROM {OPS} LIMIT 1').first() is not None
+    store = source.existing_store()
+    require(not has_ops or (store is not None and _get(reg, ROOT + 'no-targets') == source.cut))
+    require(_get(reg, ROOT + 'cut') is None)
+    if store is not None:
+        with store.transaction(read_only=True) as private:
+            has_queue = private.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name GLOB 'channel_*' "
+                                        "AND name NOT GLOB 'channel_legacy_*' LIMIT 1").fetchone()
+            if has_queue:
+                # Recover a private-only install after an interrupted first create. Never
+                # expose an empty answer or adopt an incarnation containing admitted work.
+                require(initializing)
+                identity = private.execute('SELECT incarnation FROM channel_identity WHERE singleton=1').fetchone()
+                require(identity)
+                queue.require_incarnation(private, identity[0])
+                for table in ('channel_epochs', 'channel_items', 'channel_requests', 'channel_pushes'):
+                    require(not private.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone())
+            if has_ops:
+                try:
+                    row = private.execute('SELECT outcome FROM channel_legacy_items WHERE cut=? LIMIT 1', (source.cut,)).fetchone()
+                    require(row and not private.execute("SELECT 1 FROM channel_legacy_items WHERE cut=? AND outcome='staged' LIMIT 1",
+                                                        (source.cut,)).fetchone())
+                except sqlite3.Error as exc:
+                    raise MobileError('private_storage_unavailable', 503) from exc
+
+
+def staged_target(reg, db, owner, item):
+    cut = _get(reg, ROOT + 'cut')
+    if cut is not None:
+        candidate = next(evidence.raw_rows(db, "SELECT device,kind FROM channel_legacy_items WHERE id=? AND cut=? AND instance=? AND binding=? "
+                              "AND outcome='staged' AND publication IS NULL", (item, cut, owner.instance, owner.binding)), None)
+        if candidate:
+            try:
+                return tuple(evidence.decode(v) for v in candidate)
+            except evidence.BAD_VALUE:
+                return None
+    return None

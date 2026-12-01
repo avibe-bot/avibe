@@ -334,6 +334,7 @@ final class WebViewFactory {
     private let instanceName: () -> String?
     private let liveActivity: LiveActivityAction
     private let healthConnect: HealthConnectAction
+    private let openShowInSafari: (WKWebView, URL) -> Bool
     private let showShare = ShowShareCoordinator.shared
     private let instanceID: () -> String?
     private let deviceID: () -> String?
@@ -393,6 +394,7 @@ final class WebViewFactory {
         directPageDiagnostics: directPageDiagnostics,
         liveActivity: liveActivity,
         healthConnect: healthConnect,
+        openShowInSafari: openShowInSafari,
         showShare: showShare,
         pushStatus: { [weak self] vapidPublicKey, origin in
             guard let coordinator = self?.pushCoordinator else {
@@ -451,6 +453,7 @@ final class WebViewFactory {
     init(
         instanceOrigin: WebOrigin,
         websiteDataStore: WKWebsiteDataStore,
+        openShowInSafari: @escaping (WKWebView, URL) -> Bool = { _, _ in false },
         setAccountActionAvailable: @escaping (WKWebView, Bool) -> Bool = { _, _ in false },
         historyDidChange: @escaping (WKWebView) -> Bool = { _ in false },
         colorSchemeDidChange: @escaping (WKWebView, PageColorScheme?) -> Bool = { _, _ in false },
@@ -492,6 +495,7 @@ final class WebViewFactory {
     ) {
         self.instanceOrigin = instanceOrigin
         self.websiteDataStore = websiteDataStore
+        self.openShowInSafari = openShowInSafari
         self.setAccountActionAvailable = setAccountActionAvailable
         self.historyDidChange = historyDidChange
         self.colorSchemeDidChange = colorSchemeDidChange
@@ -919,6 +923,12 @@ final class WebViewController: UIViewController {
         let factory = WebViewFactory(
             instanceOrigin: instanceOrigin,
             websiteDataStore: websiteDataStore,
+            openShowInSafari: { [weak self] webView, url in
+                guard let self, !self.isInvalidatedForAccountTransition,
+                      self.mainFrameIsTrusted(in: webView),
+                      self.popupPresentationContext(for: webView) != nil else { return false }
+                return self.presentExternalURL(url)
+            },
             setAccountActionAvailable: { [weak self] sourceWebView, available in
                 self?.setAccountActionAvailable(
                     available,
@@ -2164,12 +2174,10 @@ final class WebViewController: UIViewController {
         return releaseBarrier
     }
 
-    private func presentExternalURL(_ url: URL) {
+    @discardableResult
+    private func presentExternalURL(_ url: URL) -> Bool {
         let host = topViewController(from: self)
-        guard host.viewIfLoaded?.window != nil else {
-            return
-        }
-        host.present(SFSafariViewController(url: url), animated: true)
+        return InAppSafariPresenter.present(url, from: host)
     }
 
     private func openExternalApplication(_ url: URL) {

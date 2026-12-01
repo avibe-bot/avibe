@@ -16,7 +16,9 @@ _CALLBACK_REASONS = frozenset({'deadline_elapsed', 'withdrawn', 'permission_deni
 def callback_facts(req):
     facts = {k: req[k] for k in ('id', 'operation', 'state')}
     reason = req['reason']
-    if reason in _CALLBACK_REASONS or (req['operation'] in HEALTH and reason in PHONE_ERRORS) or (req['operation'],req['state'],reason) == (
+    if (req['operation'] in ('alarm.cancel','reminder.cancel') and req['state'] == 'failed' and reason == 'item_not_managed'):
+        facts['reason'] = reason
+    elif reason in _CALLBACK_REASONS or (req['operation'] in HEALTH and reason in PHONE_ERRORS) or (req['operation'],req['state'],reason) == (
             'health.connect','canceled',ALREADY_CONNECTED):
         facts['reason'] = reason
     return facts
@@ -108,6 +110,8 @@ def schedule_outcome(row, item, receipt):
         raise MobileError('recovery_required',409)
     mapped = {'scheduled':'done','cancelled':'done' if verb=='cancel' else 'canceled','permission_denied':'declined',
               'user_denied':'declined','expired':'expired'}.get(state,'failed')
+    if verb == 'cancel' and state == 'failed' and (receipt['error'] or {}).get('code') == 'item_not_found':
+        return receipt, 'failed', 'item_not_managed'
     return receipt, mapped, None if mapped == 'done' else state
 
 

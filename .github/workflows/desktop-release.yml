@@ -56,6 +56,7 @@ jobs:
     outputs:
       enabled: ${{ steps.resolve.outputs.enabled }}
       updater_enabled: ${{ steps.resolve.outputs.updater_enabled }}
+      deferred_announcement: ${{ steps.resolve.outputs.deferred_announcement }}
       source_sha: ${{ steps.resolve.outputs.source_sha }}
       version: ${{ steps.resolve.outputs.version }}
       tag: ${{ steps.resolve.outputs.tag }}
@@ -307,7 +308,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -343,8 +343,35 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             ${args[@]+"${args[@]}"}
 
-      # Stage 1 dispatches this workflow with GITHUB_TOKEN. Do not rely on a
-      # downstream workflow_run event to reconcile the newly attached assets.
+  announce-stable:
+    needs: [resolve-desktop-release, stage-desktop]
+    # Older tags' resolvers do not emit this output. Never reinterpret their notes.
+    if: needs.resolve-desktop-release.outputs.deferred_announcement == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.resolve-desktop-release.outputs.source_sha }}
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Announce stable after desktop readback
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          SOURCE_SHA: ${{ needs.resolve-desktop-release.outputs.source_sha }}
+        run: python3 scripts/github_release.py announce --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --source-sha "$SOURCE_SHA"
+
+  # Dispatch needs Actions write, not the release writer's Contents permission.
+  dispatch-mirror:
+    needs: [stage-desktop, announce-stable]
+    if: ${{ !cancelled() && needs.stage-desktop.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
       - name: Dispatch release mirror
         env:
           GH_TOKEN: ${{ github.token }}
@@ -354,4 +381,4 @@ jobs:
           gh workflow run release-mirror.yml \
             --repo "$GITHUB_REPOSITORY" \
             --ref master \
-            -f dry_run=false
+            -f dry_run=false || echo '::warning::Mirror dispatch failed; the hourly mirror will retry. Check the public index.'

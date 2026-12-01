@@ -60,6 +60,7 @@ SUCCESS = {"stdout": json.dumps([[PREDECESSOR]])}
 
 @pytest.mark.parametrize("message", [
     "gh: Service Unavailable (HTTP 503)",
+    "gh: jwt:expired (HTTP 618)",
     "Get https://api.github.com: unexpected EOF",
     "read tcp: connection reset by peer",
     "error connecting to api.github.com",

@@ -26,12 +26,13 @@ import { clientText, connectionText, deviceName, deviceTime, healthText, joinPar
 import { BackToDevices, Confirm, IconTile, Notice, OptimizeRow } from './parts';
 import { SUPPORT_EMAIL } from '@/lib/support';
 import { claimProblemText, unbindNameKeptText } from './texts';
+import { sanitizeDeviceChannelWaitLabel } from './wire';
 import {
   RECENT_ACTIVITY_LIMIT, TESTFLIGHT_INVITE_URL, activityText, functionControl, instanceUrl, lockedOutCount,
   newestFirst, othersSignedIn, remoteDevices,
 } from './rules';
 import type {
-  AddKind, Device, DeviceActivity, DeviceFunction, DevicesConfirm, FunctionKind, OptimizeState, ProxyAccess, Reach,
+  AddKind, Device, DeviceActivity, DeviceChannelWait, DeviceFunction, DevicesConfirm, FunctionKind, OptimizeState, ProxyAccess, Reach,
   UnlinkedHealth,
 } from './types';
 
@@ -124,6 +125,8 @@ export type DevicesPageViewProps = DevicesPageActions & {
   problem?: 'functionNeedsDevice' | 'failed' | 'gone' | 'lost' | 'offFromAfar' | 'closedFromAfar' | 'restrictedFromAfar';
   /** The Owner only: origins an operator's declared reverse proxy lets in without a sign-in. */
   proxyAccess?: ProxyAccess;
+  /** Present only while device features have waited >60 s on another program (`device_channel_wait`). */
+  deviceChannelWait?: DeviceChannelWait;
   /** The device whose detail is open. */
   detail?: string;
   /** A way out was pressed and something would be lost: the confirmation. */
@@ -627,7 +630,7 @@ function UnlinkedHealthPanel({ items, canClear = false, onDisconnect, onClearHea
 
 export function DevicesPageView({
   reach, devices, list, activity = [], moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
-  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, detail, confirm, busy, view = 'page', add, ...actions
+  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, detail, confirm, busy, view = 'page', add, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
   // The notice about an address changed elsewhere sends the owner to binding again (and then
@@ -765,8 +768,20 @@ export function DevicesPageView({
         </Notice>
       )}
 
+      {/* ui/design: settings/devices/device-channel-wait-zh */}
       <SettingsPanel
         title={t('devices.list.mine')}
+        descriptionFullWidth={Boolean(deviceChannelWait)}
+        description={deviceChannelWait
+          ? (
+            <span className="[overflow-wrap:anywhere]">
+              {t('devices.deviceChannelWait', {
+                label: sanitizeDeviceChannelWaitLabel(deviceChannelWait.label),
+                pid: deviceChannelWait.pid,
+              })}
+            </span>
+          )
+          : undefined}
         actions={on && !onlyHost
           ? <Button variant="text" size="compact" onClick={actions.onAddDevice}><Plus />{t('devices.list.add')}</Button>
           : undefined}
