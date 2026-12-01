@@ -15,12 +15,12 @@ import io
 import json
 from pathlib import Path, PurePosixPath
 import re
+from runpy import run_path
 import shutil
 import stat
 import subprocess
 import sys
 import urllib.error
-import urllib.request
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -89,8 +89,8 @@ def asset(pin: dict, name: str) -> dict:
 
 def download(item: dict, *, limit: int) -> bytes:
     require(item["size"] <= limit, "pinned asset exceeds the consumer size bound")
-    with urllib.request.urlopen(item["url"], timeout=90) as response:  # noqa: S310 - exact reviewed https URL
-        data = response.read(limit + 1)
+    fetch_url_bytes = run_path(str(ROOT / "scripts/release_asset_download.py"))["fetch_url_bytes"]
+    data = fetch_url_bytes(item["url"], timeout=90, read_limit=limit + 1)
     require(len(data) == item["size"], "downloaded asset size differs from the pin")
     require(sha256(data) == item["sha256"], "downloaded asset checksum differs from the pin")
     return data
