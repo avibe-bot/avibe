@@ -2069,6 +2069,17 @@ def test_bound_builtin_root_survives_avibe_home_change(monkeypatch, tmp_path: Pa
     assert [skill.name for skill in resolve_skills(cwd)] == ["builtin"]
 
 
+def _write_requiring_skill(root: Path, directory: str, name: str, requirement: str) -> Path:
+    skill_dir = root / directory
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    skill_file = skill_dir / "SKILL.md"
+    skill_file.write_text(
+        f"---\nname: {name}\ndescription: Needs {requirement}.\nrequires: {requirement}\n---\nBody\n",
+        encoding="utf-8",
+    )
+    return skill_file
+
+
 def test_flagged_skill_is_advertised_while_unavailable_builtin_remains_hidden(tmp_path: Path) -> None:
     ordinary_file = _write_skill(tmp_path / "skills", "ordinary", "ordinary", "Ordinary")
     flagged_file = tmp_path / "skills" / "flagged" / "SKILL.md"
@@ -2102,3 +2113,32 @@ def test_flagged_skill_is_advertised_while_unavailable_builtin_remains_hidden(tm
     assert "disable-model-invocation" not in unavailable_only_prompt
     assert "disable-model-invocation" not in render_skill_content(unavailable)
 
+
+def test_builtin_skill_with_an_unknown_requirement_is_hidden_but_loadable_and_user_skills_are_not_gated(
+    tmp_path: Path,
+) -> None:
+    builtin_root = tmp_path / "builtin"
+    _write_requiring_skill(builtin_root, "future", "future-only", "not-a-known-capability")
+    _write_skill(builtin_root, "always", "always", "Always listed.")
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    # A third-party Skill cannot be hidden by a built-in availability condition.
+    _write_requiring_skill(cwd / ".agents" / "skills", "user", "user-skill", "not-a-known-capability")
+
+    skills = _isolated_resolve(cwd, tmp_path, builtin_catalog_root=builtin_root)
+    assert [skill.name for skill in catalog_page(skills, 1)[0]] == ["always", "user-skill"]
+    assert "future-only" in {skill.name for skill in skills}  # still loadable by name
+    assert "future-only" not in render_skill_catalog_prompt(skills)
+
+
+def test_packaged_builtin_requirements_are_known_capabilities() -> None:
+    from core.managed_skills import BUILTIN_SKILL_REQUIREMENTS, builtin_skills_source, parse_skill_file
+
+    declared = {}
+    for skill_file in sorted(builtin_skills_source().glob("*/SKILL.md")):
+        skill = parse_skill_file(skill_file, priority=(0, 0, 0))
+        assert skill is not None
+        if skill.requires:
+            declared[skill.name] = skill.requires
+    assert declared == {}  # the thin device Skills declare no requirement and are always listed
+    assert set(declared.values()) <= set(BUILTIN_SKILL_REQUIREMENTS)
