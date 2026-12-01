@@ -61,6 +61,7 @@ export const SettingsBackendsPage: React.FC = () => {
 
   const [loaded, setLoaded] = useState(false);
   const [agents, setAgents] = useState<Record<string, AgentState>>(DEFAULT_AGENTS);
+  const [customAssistantsSupported, setCustomAssistantsSupported] = useState(false);
   const [customAssistants, setCustomAssistants] = useState<CustomAssistant[]>([]);
   const [assistantDialog, setAssistantDialog] = useState<{
     open: boolean;
@@ -98,12 +99,13 @@ export const SettingsBackendsPage: React.FC = () => {
     api
       .listCustomAssistants?.()
       .then((res) => {
-        if (!cancelled && res?.assistants) {
-          setCustomAssistants(res.assistants);
-        }
+        if (cancelled) return;
+        const supported = res?.ok === true;
+        setCustomAssistantsSupported(supported);
+        setCustomAssistants(supported && Array.isArray(res.assistants) ? res.assistants : []);
       })
       .catch(() => {
-        // Leave custom list empty when endpoint is unavailable.
+        if (!cancelled) setCustomAssistantsSupported(false);
       });
     return () => {
       cancelled = true;
@@ -299,29 +301,35 @@ export const SettingsBackendsPage: React.FC = () => {
             );
           })}
 
-          {customAssistants.map((assistant) => (
-            <CustomAssistantRow
-              key={assistant.id}
-              assistant={assistant}
-              onToggle={(target, enabled) => void handleToggleCustom(target, enabled)}
-              onConfigure={(target) => setAssistantDialog({ open: true, assistant: target })}
-            />
-          ))}
+          {customAssistantsSupported && (
+            <>
+              {customAssistants.map((assistant) => (
+                <CustomAssistantRow
+                  key={assistant.id}
+                  assistant={assistant}
+                  onToggle={(target, enabled) => void handleToggleCustom(target, enabled)}
+                  onConfigure={(target) => setAssistantDialog({ open: true, assistant: target })}
+                />
+              ))}
 
-          <AddAssistantEntryRow
-            surface="settings"
-            onAdd={() => setAssistantDialog({ open: true, assistant: null })}
-          />
+              <AddAssistantEntryRow
+                surface="settings"
+                onAdd={() => setAssistantDialog({ open: true, assistant: null })}
+              />
+            </>
+          )}
         </div>
       )}
 
-      <AddAssistantDialog
-        open={assistantDialog.open}
-        assistant={assistantDialog.assistant}
-        onClose={() => setAssistantDialog((prev) => ({ ...prev, open: false }))}
-        onSaved={handleSavedCustom}
-        onRemoved={handleRemovedCustom}
-      />
+      {customAssistantsSupported && (
+        <AddAssistantDialog
+          open={assistantDialog.open}
+          assistant={assistantDialog.assistant}
+          onClose={() => setAssistantDialog((prev) => ({ ...prev, open: false }))}
+          onSaved={handleSavedCustom}
+          onRemoved={handleRemovedCustom}
+        />
+      )}
     </SettingsPageShell>
   );
 };

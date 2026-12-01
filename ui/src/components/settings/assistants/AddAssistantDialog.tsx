@@ -11,7 +11,6 @@ import { useApi } from '@/context/ApiContext';
 import { useToast } from '@/context/ToastContext';
 import {
   formatTrialDuration,
-  isTrialMessageOnlyError,
   type CustomAssistant,
   type TrialErrorKey,
 } from '@/lib/customAssistants';
@@ -125,8 +124,9 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
     [selectedPresetId],
   );
 
-  const activeName = !isEdit && mode === 'preset' ? selectedPreset.name : customName.trim();
-  const activeCommand = !isEdit && mode === 'preset' ? selectedPreset.command : customCommand.trim();
+  const usePresetSelection = !isEdit && mode === 'preset' && stage === 'pick';
+  const activeName = usePresetSelection ? selectedPreset.name : customName.trim();
+  const activeCommand = usePresetSelection ? selectedPreset.command : customCommand.trim();
 
   const commandChangedInEdit = Boolean(
     isEdit && assistant && customCommand.trim() !== assistant.command.trim(),
@@ -165,10 +165,14 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
     const controller = new AbortController();
     abortRef.current = controller;
 
-    // Preserve active name/command into custom fields so Edit always reflects what was tested.
-    if (!isEdit && mode === 'preset') {
-      setCustomName(selectedPreset.name);
-      setCustomCommand(selectedPreset.command);
+    const targetName = activeName;
+    const targetCommand = activeCommand;
+
+    // Copy the picked preset into custom fields once when leaving pick so
+    // Edit, error-state edits, and retries all operate on the displayed fields.
+    if (usePresetSelection) {
+      setCustomName(targetName);
+      setCustomCommand(targetCommand);
     }
 
     setStage('trying');
@@ -182,7 +186,7 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
     try {
       const result = await api.trialCustomAssistant(
         {
-          command: activeCommand,
+          command: targetCommand,
           message: t('settings.backends.addAssistant.probePrompt') as string,
         },
         {
@@ -208,8 +212,9 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
       });
 
       if (result.error === 'command_not_found') {
+        setMode('custom');
         setErrorKey('command_not_found');
-        setMissingCommand(result.command_name || firstCommandToken(activeCommand));
+        setMissingCommand(result.command_name || firstCommandToken(targetCommand));
         setStage('error');
         return;
       }
@@ -226,6 +231,7 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
       }
 
       if (result.error || !result.can_converse) {
+        setMode('custom');
         setErrorKey(result.error ?? 'connection_failed');
         setStage('error');
         return;
@@ -235,6 +241,7 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
       setStage('result');
     } catch (err) {
       if (controller.signal.aborted || !mountedRef.current) return;
+      setMode('custom');
       setErrorKey('connection_failed');
       setStage('error');
       showToast(errorMessage(err) || (t('settings.backends.addAssistant.errors.connection_failed') as string), 'error');
@@ -356,8 +363,7 @@ const AddAssistantDialogBody: React.FC<AddAssistantDialogProps> = ({
   const canSaveAfterTrial =
     (stage === 'result' || stage === 'trial-reply') &&
     !needsSignIn &&
-    Boolean(trialId) &&
-    (!trialMessageError || isTrialMessageOnlyError(trialMessageError) || Boolean(trialId));
+    Boolean(trialId);
 
   const errorSentence = (key: TrialErrorKey): string => {
     switch (key) {

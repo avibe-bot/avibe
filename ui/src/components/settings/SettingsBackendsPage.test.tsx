@@ -184,4 +184,19 @@ describe('backend attention', () => {
     expect(await screen.findByText('Model Hub is disabled on this instance, so Vibey has no model to run on.')).toBeTruthy();
     expect(screen.queryByRole('link', { name: 'Open Models page' })).toBeNull();
   });
+
+  it('gates the custom-assistant entry row on backend endpoint support', async () => {
+    mocks.api.listCustomAssistants.mockResolvedValueOnce({ ok: false, assistants: [] });
+    renderBackends();
+
+    await rowOf('Vibey');
+    expect(screen.queryByRole('button', { name: 'Add' })).toBeNull();
+
+    cleanup();
+    mocks.api.listCustomAssistants.mockResolvedValueOnce({ ok: true, assistants: [] });
+    renderBackends();
+
+    await rowOf('Vibey');
+    expect(await screen.findByRole('button', { name: 'Add' })).toBeTruthy();
+  });
 });

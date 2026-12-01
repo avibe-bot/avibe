@@ -5762,23 +5762,32 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setDefaultVibeAgent: (name) => postJson('/api/agents/default', { name }),
     removeVibeAgent: (name) => deleteJson(`/api/agents/${encodeURIComponent(name)}`),
     listCustomAssistants: async () => {
-      try {
-        const res = (await getJson(
-          '/api/settings/assistants',
-          { handleError: false },
-        )) as { ok?: boolean; assistants?: CustomAssistant[] } | null;
-        return {
-          ok: res?.ok !== false,
-          assistants: Array.isArray(res?.assistants) ? res.assistants : [],
-        };
-      } catch (err) {
-        // Older servers before the custom-assistants endpoint lands return 404; degrade cleanly.
-        const status = (err as { status?: number } | null)?.status;
-        if (status === 404) {
-          return { ok: true, assistants: [] };
-        }
-        throw err;
+      const res = await apiFetch('/api/settings/assistants');
+      if (
+        res.status === 404 ||
+        res.status === 405 ||
+        res.status === 501 ||
+        res.status === 401 ||
+        res.status === 403
+      ) {
+        return { ok: false, assistants: [] };
       }
+      if (!res.ok) {
+        throw new ApiError(
+          `Request failed: /api/settings/assistants (${res.status})`,
+          res.status,
+          null,
+        );
+      }
+      const data = (await res.json()) as {
+        ok?: boolean;
+        assistants?: CustomAssistant[];
+      } | null;
+      const valid = data?.ok === true && Array.isArray(data.assistants);
+      return {
+        ok: valid,
+        assistants: valid ? data.assistants! : [],
+      };
     },
     trialCustomAssistant: (payload, options) => streamAssistantTrial(payload, options),
     createCustomAssistant: (payload) => postJson('/api/settings/assistants', payload),

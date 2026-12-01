@@ -212,6 +212,76 @@ describe('AddAssistantDialog', () => {
     expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeTruthy();
   });
 
+  it('uses edited name and command when retrying a failed preset', async () => {
+    const onSaved = vi.fn();
+    mocks.api.trialCustomAssistant
+      .mockResolvedValueOnce({
+        can_converse: false,
+        can_resume: null,
+        offers_models: null,
+        sign_in: 'unknown',
+        error: 'command_not_found',
+        command_name: 'gemini',
+        reply: null,
+        duration_ms: 20,
+        trial_id: null,
+      })
+      .mockResolvedValueOnce({
+        can_converse: true,
+        can_resume: true,
+        offers_models: true,
+        sign_in: 'usable',
+        error: null,
+        command_name: null,
+        reply: 'Hello',
+        duration_ms: 420,
+        trial_id: 'trl_retry_fixed',
+      });
+    mocks.api.createCustomAssistant.mockResolvedValueOnce({
+      ok: true,
+      assistant: {
+        id: 'acp_gemini_abs',
+        name: 'My Gemini',
+        command: '/opt/homebrew/bin/gemini --acp',
+        enabled: true,
+        capabilities: { can_resume: true, offers_models: true },
+      },
+    });
+
+    renderDialog({ onSaved });
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Test connection' }));
+
+    await within(dialog).findByText('Command gemini was not found on this computer');
+
+    // Edit name and command in place on the error screen, then retry.
+    fireEvent.change(within(dialog).getByLabelText('Assistant name'), {
+      target: { value: 'My Gemini' },
+    });
+    fireEvent.change(within(dialog).getByLabelText('Start command'), {
+      target: { value: '/opt/homebrew/bin/gemini --acp' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Try again' }));
+
+    await within(dialog).findByRole('button', { name: 'Save' });
+    expect(mocks.api.trialCustomAssistant).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ command: '/opt/homebrew/bin/gemini --acp' }),
+      expect.any(Object),
+    );
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await waitFor(() => {
+      expect(mocks.api.createCustomAssistant).toHaveBeenCalledWith({
+        name: 'My Gemini',
+        command: '/opt/homebrew/bin/gemini --acp',
+        trial_id: 'trl_retry_fixed',
+        enabled: true,
+      });
+      expect(onSaved).toHaveBeenCalled();
+    });
+  });
+
   it('supports editing name without re-trial and inline removal inside Configure', async () => {
     const existing: CustomAssistant = {
       id: 'acp_gemini_cli',
