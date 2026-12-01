@@ -21,6 +21,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
+from runpy import run_path
 from typing import Any
 
 
@@ -109,8 +110,17 @@ def download(source: dict[str, str], cache_dir: Path) -> Path:
     partial = destination.with_suffix(destination.suffix + ".partial")
     partial.unlink(missing_ok=True)
     request = urllib.request.Request(url, headers={"User-Agent": "Avibe-Desktop-Builder/1"})
-    with urllib.request.urlopen(request, timeout=120) as response, partial.open("wb") as output:
-        shutil.copyfileobj(response, output, COPY_CHUNK)
+
+    def write_stream(response) -> None:
+        try:
+            with partial.open("wb") as output:
+                shutil.copyfileobj(response, output, COPY_CHUNK)
+        except Exception:
+            partial.unlink(missing_ok=True)
+            raise
+
+    retry_urlopen = run_path(str(REPO_ROOT / "scripts" / "release_asset_download.py"))["retry_urlopen"]
+    retry_urlopen(request, write_stream, timeout=120)
     if sha256(partial) != expected:
         partial.unlink(missing_ok=True)
         raise SystemExit(f"Downloaded asset failed SHA-256 verification: {url}")
