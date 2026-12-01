@@ -1675,7 +1675,9 @@ jobs:
       # The job host's Windows backend: a job object instead of a process
       # group, and job files replaced and read in a way that cannot collide.
       - name: Verify the job host
-        run: python -m pytest -q -ra tests/agent_core/tools/test_jobs_windows.py
+        run: >-
+          python -m pytest -q -ra tests/agent_core/tools/test_jobs_windows.py
+          tests/agent_core/tools/test_jobs_retention.py
 
       # The command tool on Windows, under PowerShell 7 and under Windows
       # PowerShell 5.1, which every Windows has.

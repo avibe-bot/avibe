@@ -98,3 +98,12 @@ def test_signed_devices_only_marks_the_exact_waiting_source(install, seal_home, 
         patch.setattr(device_legacy_provider,'catalog_store',unreadable)
         row = next(r for r in listing(browser)['mine'] if r['id']==device)
         assert [f['on'] for f in row['functions'] if f['kind']=='health']==[True]
+    # An install whose only private store is the channel's own has no released store file. The
+    # list read still names the Health link: under the channel that file does not decide it.
+    from storage import mobile_store
+    with monkeypatch.context() as patch:
+        absent = mobile_store.mobile_store_path().with_name('never-created.sqlite3')
+        patch.setattr(mobile_store,'mobile_store_path',lambda: absent)
+        patch.setattr(device_legacy_provider,'catalog_store',unreadable)
+        row = next(r for r in listing(browser)['mine'] if r['id']==device)
+        assert [f['on'] for f in row['functions'] if f['kind']=='health']==[True]

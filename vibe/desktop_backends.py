@@ -528,7 +528,7 @@ def _npm_environment(
     base_env: Mapping[str, str] | None,
 ) -> dict[str, str]:
     source = os.environ if base_env is None else base_env
-    env = _safe_process_environment(source)
+    env = safe_process_environment(source)
     path_entries = [entry for entry in env.get("PATH", "").split(os.pathsep) if entry]
     node_dir = str(toolchain.node.parent)
     env["PATH"] = os.pathsep.join([node_dir, *(entry for entry in path_entries if entry != node_dir)])
@@ -555,7 +555,7 @@ def _backend_command_environment(
     backend: str | None = None,
 ) -> dict[str, str]:
     source = os.environ if base_env is None else base_env
-    env = _safe_process_environment(source)
+    env = safe_process_environment(source)
     if toolchain.node is not None:
         entries = [entry for entry in env.get("PATH", "").split(os.pathsep) if entry]
         node_dir = str(toolchain.node.parent)
@@ -1177,7 +1177,7 @@ def _prepend_path_entries(environment: dict[str, str], paths: tuple[Path, ...]) 
     )
 
 
-def _safe_process_environment(source: Mapping[str, str]) -> dict[str, str]:
+def safe_process_environment(source: Mapping[str, str]) -> dict[str, str]:
     allowed = {
         "APPDATA",
         "COMSPEC",

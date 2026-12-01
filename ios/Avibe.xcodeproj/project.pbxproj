@@ -209,6 +209,8 @@
 		A15B00000000000000000018 /* TurnActivityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000005 /* TurnActivityTests.swift */; };
 		1E00000000000000000000A7 /* system_schedule_contract_vectors.json in Resources */ = {isa = PBXBuildFile; fileRef = 2E00000000000000000000A7 /* system_schedule_contract_vectors.json */; };
 		A15B00000000000000000019 /* contract_vectors.json in Resources */ = {isa = PBXBuildFile; fileRef = A15A00000000000000000006 /* contract_vectors.json */; };
+		F10000000000000000000021 /* HealthSeedHelperApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000011 /* HealthSeedHelperApp.swift */; };
+		F30000000000000000000021 /* RealInstanceGateUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000000000000000000011 /* RealInstanceGateUITests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -253,6 +255,13 @@
 			proxyType = 1;
 			remoteGlobalIDString = 56000000000000000000000001;
 			remoteInfo = AvibeLiveActivity;
+		};
+		F30000000000000000000051 /* AvibeRealGateUITests host proxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 400000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 500000000000000000000001;
+			remoteInfo = Avibe;
 		};
 /* End PBXContainerItemProxy section */
 
@@ -433,6 +442,12 @@
 		A15A00000000000000000005 /* TurnActivityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TurnActivityTests.swift"; sourceTree = "<group>"; };
 		2E00000000000000000000A7 /* system_schedule_contract_vectors.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "../tests/fixtures/system_schedule_contract_vectors.json"; sourceTree = "<group>"; };
 		A15A00000000000000000006 /* contract_vectors.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "../tests/fixtures/live_activity/contract_vectors.json"; sourceTree = "<group>"; };
+		F10000000000000000000003 /* AvibeHealthSeedHelper.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AvibeHealthSeedHelper.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		F10000000000000000000011 /* HealthSeedHelperApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthSeedHelperApp.swift; sourceTree = "<group>"; };
+		F10000000000000000000012 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		F10000000000000000000013 /* AvibeHealthSeedHelper.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = AvibeHealthSeedHelper.entitlements; sourceTree = "<group>"; };
+		F30000000000000000000003 /* AvibeRealGateUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AvibeRealGateUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		F30000000000000000000011 /* RealInstanceGateUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RealInstanceGateUITests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -492,6 +507,20 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		F10000000000000000000032 /* Health Seed Helper Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F30000000000000000000032 /* Real Gate UI Tests Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -505,6 +534,8 @@
 				3F00000000000000000000A4 /* device_channel_wire */,
 				700000000000000000000009 /* AvibeSheetFixture */,
 				70000000000000000000000A /* AvibeSheetFixtureTests */,
+				F10000000000000000000002 /* AvibeHealthSeedHelper */,
+				F30000000000000000000002 /* AvibeRealGateUITests */,
 				700000000000000000000004 /* AvibeTests */,
 				76000000000000000000000001 /* AvibeLiveActivity */,
 				700000000000000000000006 /* NotificationService */,
@@ -710,6 +741,8 @@
 				200000000000000000000132 /* libIrohLib.a */,
 				920000000000000000000004 /* AvibeSheetFixture.app */,
 				930000000000000000000002 /* AvibeSheetFixtureTests.xctest */,
+				F10000000000000000000003 /* AvibeHealthSeedHelper.app */,
+				F30000000000000000000003 /* AvibeRealGateUITests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -753,6 +786,24 @@
 				A15A00000000000000000003 /* TurnLiveActivity.swift */,
 			);
 			path = AvibeLiveActivity;
+			sourceTree = "<group>";
+		};
+		F10000000000000000000002 /* AvibeHealthSeedHelper */ = {
+			isa = PBXGroup;
+			children = (
+				F10000000000000000000011 /* HealthSeedHelperApp.swift */,
+				F10000000000000000000012 /* Info.plist */,
+				F10000000000000000000013 /* AvibeHealthSeedHelper.entitlements */,
+			);
+			path = AvibeHealthSeedHelper;
+			sourceTree = "<group>";
+		};
+		F30000000000000000000002 /* AvibeRealGateUITests */ = {
+			isa = PBXGroup;
+			children = (
+				F30000000000000000000011 /* RealInstanceGateUITests.swift */,
+			);
+			path = AvibeRealGateUITests;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -886,6 +937,41 @@
 			productReference = 26000000000000000000000020 /* AvibeLiveActivity.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
+		F10000000000000000000001 /* AvibeHealthSeedHelper */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F10000000000000000000041 /* Build configuration list for PBXNativeTarget "AvibeHealthSeedHelper" */;
+			buildPhases = (
+				F10000000000000000000031 /* Health Seed Helper Sources */,
+				F10000000000000000000032 /* Health Seed Helper Frameworks */,
+				F10000000000000000000033 /* Health Seed Helper Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = AvibeHealthSeedHelper;
+			productName = AvibeHealthSeedHelper;
+			productReference = F10000000000000000000003 /* AvibeHealthSeedHelper.app */;
+			productType = "com.apple.product-type.application";
+		};
+		F30000000000000000000001 /* AvibeRealGateUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F30000000000000000000041 /* Build configuration list for PBXNativeTarget "AvibeRealGateUITests" */;
+			buildPhases = (
+				F30000000000000000000031 /* Real Gate UI Tests Sources */,
+				F30000000000000000000032 /* Real Gate UI Tests Frameworks */,
+				F30000000000000000000033 /* Real Gate UI Tests Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				F30000000000000000000052 /* AvibeRealGateUITests host dependency */,
+			);
+			name = AvibeRealGateUITests;
+			productName = AvibeRealGateUITests;
+			productReference = F30000000000000000000003 /* AvibeRealGateUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -916,6 +1002,13 @@
 						CreatedOnToolsVersion = 26.6;
 						TestTargetID = 500000000000000000000005;
 					};
+					F10000000000000000000001 = {
+						CreatedOnToolsVersion = 26.6;
+					};
+					F30000000000000000000001 = {
+						CreatedOnToolsVersion = 26.6;
+						TestTargetID = 500000000000000000000001;
+					};
 				};
 			};
 			buildConfigurationList = 800000000000000000000001 /* Build configuration list for PBXProject "Avibe" */;
@@ -939,6 +1032,8 @@
 				56000000000000000000000001 /* AvibeLiveActivity */,
 				500000000000000000000005 /* AvibeSheetFixture */,
 				500000000000000000000006 /* AvibeSheetFixtureTests */,
+				F10000000000000000000001 /* AvibeHealthSeedHelper */,
+				F30000000000000000000001 /* AvibeRealGateUITests */,
 			);
 		};
 /* End PBXProject section */
@@ -1008,6 +1103,20 @@
 				16000000000000000000000015 /* VoiceCapture.xcstrings in Live Activity Resources */,
 				16000000000000000000000018 /* Assets.xcassets in Live Activity Resources */,
 				A15B00000000000000000016 /* TurnActivity.xcstrings in Live Activity Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F10000000000000000000033 /* Health Seed Helper Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F30000000000000000000033 /* Real Gate UI Tests Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1355,6 +1464,22 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		F10000000000000000000031 /* Health Seed Helper Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F10000000000000000000021 /* HealthSeedHelperApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F30000000000000000000031 /* Real Gate UI Tests Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F30000000000000000000021 /* RealInstanceGateUITests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -1387,6 +1512,11 @@
 			isa = PBXTargetDependency;
 			target = 56000000000000000000000001 /* AvibeLiveActivity */;
 			targetProxy = 36000000000000000000000001 /* AvibeLiveActivity dependency proxy */;
+		};
+		F30000000000000000000052 /* AvibeRealGateUITests host dependency */ = {
+			isa = PBXTargetDependency;
+			target = 500000000000000000000001 /* Avibe */;
+			targetProxy = F30000000000000000000051 /* AvibeRealGateUITests host proxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -1814,6 +1944,78 @@
 			};
 			name = Release;
 		};
+		F10000000000000000000042 /* Health Seed Helper Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = AvibeHealthSeedHelper/AvibeHealthSeedHelper.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = AvibeHealthSeedHelper/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.4;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = bot.avibe.ios.health-seed-helper;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		F10000000000000000000043 /* Health Seed Helper Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = AvibeHealthSeedHelper/AvibeHealthSeedHelper.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = AvibeHealthSeedHelper/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.4;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = bot.avibe.ios.health-seed-helper;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		F30000000000000000000042 /* Real Gate UI Tests Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.4;
+				PRODUCT_BUNDLE_IDENTIFIER = bot.avibe.ios.real-gate.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_TARGET_NAME = Avibe;
+			};
+			name = Debug;
+		};
+		F30000000000000000000043 /* Real Gate UI Tests Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.4;
+				PRODUCT_BUNDLE_IDENTIFIER = bot.avibe.ios.real-gate.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_TARGET_NAME = Avibe;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -1885,6 +2087,24 @@
 			buildConfigurations = (
 				C6000000000000000000000001 /* Debug */,
 				C6000000000000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		F10000000000000000000041 /* Build configuration list for PBXNativeTarget "AvibeHealthSeedHelper" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F10000000000000000000042 /* Health Seed Helper Debug */,
+				F10000000000000000000043 /* Health Seed Helper Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		F30000000000000000000041 /* Build configuration list for PBXNativeTarget "AvibeRealGateUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F30000000000000000000042 /* Real Gate UI Tests Debug */,
+				F30000000000000000000043 /* Real Gate UI Tests Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

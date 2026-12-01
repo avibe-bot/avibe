@@ -424,6 +424,22 @@ An explicit new-window request creates an independent window. File paths and
 working directories travel as bounded metadata, never in a native URL or shell
 command. The bodies remain the existing Workbench Apps.
 
+Ordinary clicks on the current instance's `/show/<session>/…` and `/p/<share>/…`
+links open native Show windows. The local Runtime's verified public address also
+counts as current. Private Show links preserve the subpage, query and fragment;
+clicking another landing in the same Show updates the existing window. Shared
+links load their original URL and admission policy, navigating the reused window
+to that URL. Command-click on macOS and Ctrl-click on Windows retain browser
+behavior; macOS Ctrl-click retains its context menu. Other instances and ordinary
+external links keep opening in the browser.
+
+This behavior covers anchors in the top-level desktop Workbench and owner App
+documents. Direct `window.open` calls, explicit browser actions and links inside
+embedded Show content retain the browser path, because the URL-only native popup
+callback cannot establish ordinary-click intent. Shared pages receive no owner
+App launch protocol. Cross-origin admission redirects hand the original sharing
+URL to the browser so its own login flow can continue.
+
 The version-1 `avibe-app://launch` navigation protocol is advertised only on
 supported Runtime and App documents. It gives children no shell IPC capability.
 The owner derives authority from the actual published A5 Runtime and its source
@@ -522,9 +538,15 @@ is not part of the application or private Runtime.
 - Intel macOS (`x86_64-apple-darwin`);
 - Windows x64 (`x86_64-pc-windows-msvc`).
 
-Windows NSIS artifacts remain unsigned acceptance builds; Authenticode is
-tracked in [#1976](https://github.com/avibe-bot/avibe/issues/1976). Windows ARM64
-stays outside the current product gate.
+Windows tag builds are Certum Authenticode-signed since #3273; earlier Windows
+releases were unsigned. Up to and including 3.2.10 only the outer NSIS installer
+is signed. From `gh-v3.2.11rc1` and `v3.2.11` on, `avibe-desktop.exe` and
+`computer-use\cua-driver.exe` are signed before bundling, then the installer:
+three Authenticode signatures per tag, separate from the updater's Minisign
+signature. Upstream executables in `runtime.zip` keep their original bytes, and
+manual (`workflow_dispatch`) Windows builds stay unsigned. The job graph and
+release acceptance are in `docs/plans/certum-windows-rc-signing.md`.
+Windows ARM64 stays outside the current product gate.
 
 ### macOS signing and notarization
 
@@ -655,7 +677,9 @@ target-qualified `.SIGNATURE` metadata file records what was produced:
 | --- | --- |
 | Signed (every tag build) | `runtime-developer-id-signed`, `app-developer-id-notarized-stapled`, `dmg-developer-id-notarized-stapled` |
 | Manual without credentials | `runtime-unsigned`, `app-adhoc`, `dmg-unsigned-unnotarized` |
-| Windows | `installer-unsigned` |
+| Windows tag, Certum outer-only (#3273 to 3.2.10) | `installer-certum-authenticode-timestamped` |
+| Windows tag from 3.2.11 | `installer-certum-authenticode-timestamped`, `shell-certum-authenticode-timestamped`, `driver-certum-authenticode-timestamped` |
+| Windows manual, or a tag before #3273 | `installer-unsigned` |
 
 ### Initial test distribution
 
@@ -668,16 +692,24 @@ enabled. The core release and PyPI publication no longer wait for desktop
 packaging; Stage 2 attaches the verified installers to the same GitHub Release.
 
 The macOS app and DMG are Developer ID signed, notarized, and stapled as
-described above; the Windows NSIS installer is unsigned. Each raw
+described above; Windows is signed as in the policy above. Each raw
 DMG/EXE download has a target-qualified `.SHA256SUMS`, `.SIGNATURE`,
 `.SOURCE.json`, and `.runtime-manifest.json` alongside it. `SIGNATURE` describes
 the verified layer; it is not a cryptographic signature. Hashes and source
 metadata are checked before upload and downloaded desktop bytes are checked
-again before publication. New `.SOURCE.json` records use schema 3, which
+again before publication. New macOS `.SOURCE.json` records use schema 3, which
 requires the signed macOS layers; every macOS record includes the pinned Cua
 Driver source archive, patch, tool snapshot, prepared binary, packaged binary,
 and code-signing provenance. The verifier still accepts already published
 schema-1 and schema-2 records, with their ad-hoc macOS layers, as legacy input.
+Windows records up to 3.2.10 use schema 4 or earlier (schema 4: pinned,
+repository-built Cua Driver with identical prepared and packaged hashes). From
+3.2.11 they must use schema 5, which also records the signed driver read back
+from the installer and `installed_sha256` for both signed PEs; the verifier
+keeps the existing rules for earlier tags and accepts only schema 5 on the new
+line. Release CLIs from 3.2.7 and 3.2.8 cannot verify schema 5; installed apps
+are unaffected, since the updater trusts only its Minisign-signed update
+manifest and installer hash.
 A failed desktop build or check leaves the desktop set incomplete; the updater
 filters that release out until all target metadata and payloads are present.
 Existing asset bytes cannot be overwritten; a changed build requires a new rc.
@@ -1210,3 +1242,6 @@ installer cancellation/failure, and channel switching. Test Windows paths with
 spaces and non-ASCII, and macOS app replacement in a writable Applications
 folder. Run with the actual release key and actual OS-signing policy. Local
 fixture tests and CI do not claim that this real installation acceptance ran.
+For Windows inner signing, the first 3.2.11 stable release waits for an
+installed published RC updating itself to a second published RC; the procedure
+is in `docs/plans/certum-windows-rc-signing.md`.

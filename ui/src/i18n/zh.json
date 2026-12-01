@@ -59,7 +59,47 @@
       "ready_timeout": "Avibe Runtime 未能在 {{seconds}} 秒内就绪。",
       "workbench_navigation_failed": "Avibe 无法在当前窗口中打开工作台。",
       "database_disk_full": "磁盘已满，Avibe 无法更新数据库。数据没有任何改动。请在存放 Avibe 数据的磁盘上腾出一些空间，然后点击“重试”。",
-      "database_disk_full_unconfirmed": "磁盘已满，Avibe 无法更新数据库。请在存放 Avibe 数据的磁盘上腾出一些空间，然后点击“重试”。"
+      "database_disk_full_unconfirmed": "磁盘已满，Avibe 无法更新数据库。请在存放 Avibe 数据的磁盘上腾出一些空间，然后点击“重试”。",
+      "partial_cut_waiting_for_recovery": {
+        "do": "请重启电脑，然后重新打开 Avibe。",
+        "why": "上一次更新没有完成，旧的 Avibe 可能还在运行。"
+      },
+      "partial_cut_waiting_for_process": {
+        "do": "请退出下面这个程序，然后点「重试」；或者重启电脑，然后重新打开 Avibe。",
+        "why": "上一次更新没有完成，Avibe 在等它退出。"
+      },
+      "registry_link_target_missing": {
+        "do": "请把数据库文件放回原处（比如重新连接存放它的磁盘），然后点「重试」。",
+        "why": "Avibe 的数据库是一个链接，它指向的文件找不到了。没有改动任何东西。想从头开始的话，可以删除这个链接。"
+      },
+      "registry_unreadable": {
+        "do": "请确认存放数据库的磁盘已连接、文件可以读取，然后点「重试」。",
+        "why": "Avibe 读不了它的数据库。没有改动任何东西。"
+      },
+      "registry_recovery_files_present": {
+        "do": "请把数据库文件放回去（比如从备份恢复），旁边的文件不要动，然后点「重试」。",
+        "why": "Avibe 的数据库不见了，或者是空的。没有改动任何东西。没有备份的话，请把 vibe status 的输出和最新的日志文件发给 <mail>{{support}}</mail>。"
+      },
+      "registry_busy": {
+        "do": "请稍等一下再点「重试」；还是不行，就重启电脑。",
+        "why": "Avibe 的数据库正被另一个程序占用。"
+      },
+      "registry_phase_unknown": {
+        "do": "请重启电脑，然后重新打开 Avibe。",
+        "why": "Avibe 无法确定数据库的状态，所以没有启动，也没有改动任何东西；这不代表数据丢了。重启后还是这样的话，请不要删除、移动或替换 Avibe 的任何文件，把 vibe status 的输出和最新的日志文件发给 <mail>{{support}}</mail>。"
+      },
+      "partial_cut_record_conflict": {
+        "do": "请重启电脑，然后重新打开 Avibe。",
+        "why": "上一次更新没有完成，而且 Avibe 记录的旧进程和现在运行的对不上。重启后还是这样的话，请不要删除、移动或替换 Avibe 的任何文件，把 vibe status 的输出和最新的日志文件发给 <mail>{{support}}</mail>。"
+      },
+      "device_recovery_failed": {
+        "do": "请重启电脑，然后重新打开 Avibe。",
+        "why": "Avibe 没能完成这次更新，所以没有启动。重启后还是这样的话，请不要删除、移动或替换 Avibe 的任何文件，把 vibe status 的输出和最新的日志文件发给 <mail>{{support}}</mail>。"
+      },
+      "device_recovery_busy": {
+        "do": "请稍等一下再点「重试」；还是不行，就重启电脑。",
+        "why": "Avibe 的数据正被占用，所以这次更新没能完成。"
+      }
     },
     "tray": {
       "open": "打开应用",
@@ -8116,6 +8156,12 @@
       "restarting": "正在重新启动 Avibe…",
       "restartingHost": "运行 Avibe 的电脑正在重新启动 Avibe，稍后会自动重新连接…",
       "restartBlocked": "新版本已安装，但没能自动重启。请重启 Avibe 完成更新。",
+      "cutoverHoldNamedTitle": "请退出下面这个程序，或者重启运行 Avibe 的电脑，然后再更新。",
+      "cutoverHoldNamedDetail": "更新没有安装：上一次更新还没有完成，Avibe 在等这个程序退出。自动更新会自己重试。",
+      "cutoverHoldMono": "{{label}} (PID {{pid}})",
+      "cutoverHoldTitle": "请重启 Avibe；还是这样的话，重启运行它的电脑，然后再更新。",
+      "cutoverHoldDetail": "更新没有安装：上一次更新还没有完成。自动更新会自己重试。",
+      "cutoverHoldRestartComputerTitle": "请重启运行 Avibe 的电脑，然后再更新。",
       "verifying": "正在确认新版本…",
       "updated": "更新已安装",
       "updatedTo": "已更新到 {{version}}",

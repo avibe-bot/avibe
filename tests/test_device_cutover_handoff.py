@@ -614,7 +614,9 @@ def test_local_wait_status_expires_with_its_writer_and_never_enters_shared_statu
     monkeypatch.setattr(cli, '_render_status', runtime.render_status)
     shown = []
     monkeypatch.setattr(cli, '_print_cli_payload', lambda _kind, **data: shown.append(data))
-    handoff._status('waiting_for_previous_ui', handoff.processes.Generation(71, '1024.25', 'ui', 'python page server'))
+    from tests.fake_pid_helpers import fake_pid
+
+    handoff._status('waiting_for_previous_ui', handoff.processes.Generation(fake_pid(), '1024.25', 'ui', 'python page server'))
     assert 'device_upgrade' not in json.loads(runtime.render_status())
     assert cli.cmd_status() == 0
     assert shown[-1]['device_upgrade']['start'] == '1024.25'

@@ -271,6 +271,7 @@ mod tests {
             install: None,
             active_request: None,
             control_request: None,
+            update_hold: None,
         }
     }
 

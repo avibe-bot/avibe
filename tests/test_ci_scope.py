@@ -608,6 +608,15 @@ def test_file_tools_and_browser_paths_select_windows_agent_additively():
         'tests/test_file_browser_database_reads.py',
     )
     assert selected(scope(*pr_4663_paths)) == ({'windows-file-kinds'}, LINUX | {'windows-agent'})
+    # Job retention and recovery can fail on Windows even when the POSIX suite passes.
+    for path in ('core/agent_core/tools/jobs.py', 'tests/agent_core/tools/test_jobs_retention.py'):
+        assert selected(scope(path)) == ({'windows-file-kinds'}, LINUX | {'windows-agent'})
+    host_steps = workflow()['jobs']['windows-agent']['steps']
+    assert any(
+        'tests/agent_core/tools/test_jobs_windows.py' in step.get('run', '')
+        and 'tests/agent_core/tools/test_jobs_retention.py' in step.get('run', '')
+        for step in host_steps
+    )
     assert selected(scope('core/agent_core/tools/windows_files.py')) == (
         {'identity', 'windows-file-kinds'}, LINUX | IDENTITY_PRODUCERS | {'windows-agent'},
     )

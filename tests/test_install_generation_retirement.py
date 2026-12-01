@@ -818,8 +818,8 @@ def test_a_launcher_that_cannot_move_keeps_its_generation(installation, monkeypa
     ]
     assert [failure.reason_code for failure in outcome.peer_failures] == ["permission_denied"]
     for language, expected in (
-        ("en", "Upgrade activated the new version"),
-        ("zh", "升级已激活新版本"),
+        ("en", "Update activated the new version"),
+        ("zh", "更新已激活新版本"),
     ):
         notice = upgrade.format_activation_failures(outcome, language)
         assert notice is not None
