@@ -11,9 +11,10 @@ bound, and the same test on the same head passes on the next run.
 ``-only-testing:`` arguments that run every failed test once more to ``--out``,
 one per line, and exits 0, only when the run completed, no test process
 crashed or was restarted, at most ``--max-tests`` tests failed, and every
-failed test's first failure is a wait that ran out and its own lines before
-that failure show one of these stalls. Anything else exits 1 with the reason:
-that failure stands.
+failed test's first failure is a wait that ran out (or the evidenced
+auth-document stall onboarding assertion) and its own lines before that failure
+show one of these stalls. Anything else exits 1 with the reason: that failure
+stands.
 
 Each stalled test is written as a ``::warning::`` annotation, followed by the
 log lines that matched, and as a line of the job summary, so a test that
@@ -46,6 +47,22 @@ LAUNCH_STALL_SECONDS = 20.0
 # The test fixture's App took this long to settle its account bootstrap; the
 # stalled ones behind failed tests took 120-126 s.
 BOOTSTRAP_STALL_SECONDS = 60.0
+# The hidden auth document's readiness deadline is 120 s. When WebContent
+# stalls during DirectPathAppTests.testTenConsecutiveSwitchesOpenWithNotificationsOnWithATransport,
+# that deadline fires and returns the App to onboarding, so the first failure
+# is an onboarding-vs-browser assertion rather than a wait timeout.
+AUTH_DOCUMENT_STALL_MS = 100_000
+_AUTH_DOCUMENT_STALL_TESTS = frozenset({
+    "DirectPathAppTests.testTenConsecutiveSwitchesOpenWithNotificationsOnWithATransport",
+})
+_AUTH_DOCUMENT_FAILED = re.compile(
+    r"\[auth-transport\] auth document failed: .+ after (?P<ms>\d+) ms\b"
+)
+_AUTH_DOCUMENT_ONBOARDING_ASSERTION = re.compile(
+    r'XCTAssertEqual failed: \("onboarding\(Avibe\.MobileOnboardingStartScreen\.instances\)"\) '
+    r'is not equal to \("browser\(Avibe\.MobileRuntimeContext\('
+    r'.*\)"\) - switch \d+(?::|$)'
+)
 
 _CASE = re.compile(
     r"Test Case '-\[(?P<target>\w+)\.(?P<cls>\w+) (?P<method>\w+)\]' "
@@ -83,6 +100,20 @@ _SELECTED_END = re.compile(r"Test Suite 'Selected tests' failed at \d{4}-\d\d-\d
 _EXECUTE_FAILED = "** TEST EXECUTE FAILED **"
 _DRIVER_ERROR = re.compile(r"^\s*(?:xcodebuild:\s*)?(?:fatal\s+)?error:", re.I)
 _FILE_ERROR = re.compile(r":\d+(?::\d+)?:\s*(?:fatal\s+)?error:", re.I)
+_OSLOG_STAMP = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+[+-]\d{4}"
+# WebKit's ProcessAssertion::acquireSync diagnostic in the iOS simulator ends
+# with ", error: (null)". Concurrent OSLog writes from the same host process
+# can splice a timestamped system record right before "error: (null)", leaving
+# that exact continuation on the next line where _DRIVER_ERROR would otherwise
+# misclassify it as an independent xcodebuild error.
+_SPLIT_PROCESS_ASSERTION = re.compile(
+    rf"^{_OSLOG_STAMP} (?P<host>[^\s\[\]]+\[\d+):\d+\] \[ProcessSuspension\] "
+    r"0x[0-9a-f]+ - ProcessAssertion::acquireSync "
+    r"Failed to acquire RBS assertion '[A-Za-z0-9 _-]+' "
+    r"for process with PID=\d+,(?P<space> ?)"
+    rf"{_OSLOG_STAMP} (?P=host):\d+\] "
+    r"(?:\[(?P<category>[A-Za-z0-9._-]+)\] )?(?P<body>[^\[\]\s].*)$"
+)
 ARTIFACT = "ios-simulator-stall"
 _RESTARTED = "Restarting after unexpected exit, crash, or test timeout"
 
@@ -95,6 +126,9 @@ class _Case:
     stalls: list[str] = field(default_factory=list)
     evidence: list[str] = field(default_factory=list)
     first_error: str | None = None
+    has_webcontent_stall: bool = False
+    auth_document_stalls: list[str] = field(default_factory=list)
+    auth_document_evidence: list[str] = field(default_factory=list)
 
     @property
     def name(self) -> str:
@@ -119,6 +153,31 @@ def _stall(line: str) -> str | None:
     return None
 
 
+def _is_webcontent_stall(line: str) -> bool:
+    launch = _LAUNCH.search(line)
+    if launch and launch["process"] == "WebContent" and float(launch["seconds"]) >= LAUNCH_STALL_SECONDS:
+        return True
+    unresponsive = _UNRESPONSIVE.search(line)
+    return bool(unresponsive) and unresponsive["process"] == "Web"
+
+
+def _auth_document_stall(line: str) -> str | None:
+    match = _AUTH_DOCUMENT_FAILED.search(line)
+    if match and int(match["ms"]) >= AUTH_DOCUMENT_STALL_MS:
+        return f"auth document failed after {int(match['ms'])} ms"
+    return None
+
+
+def _is_auth_document_stall_failure(case: _Case) -> bool:
+    return (
+        case.name in _AUTH_DOCUMENT_STALL_TESTS
+        and case.first_error is not None
+        and _AUTH_DOCUMENT_ONBOARDING_ASSERTION.search(case.first_error) is not None
+        and case.has_webcontent_stall
+        and bool(case.auth_document_stalls)
+    )
+
+
 def _wait_ran_out(error: str | None) -> bool:
     if error is None:
         return False
@@ -128,6 +187,20 @@ def _wait_ran_out(error: str | None) -> bool:
     return bool(fixture) and float(fixture["seconds"]) >= BOOTSTRAP_STALL_SECONDS
 
 
+def _is_split_process_assertion_continuation(prev: str | None, curr: str) -> bool:
+    """Return True only when ``curr`` is the exact ``error: (null)`` tail of
+    a ``ProcessAssertion::acquireSync`` line interrupted on ``prev`` by a
+    timestamped OSLog record from the same host process.
+    """
+    if prev is None:
+        return False
+    match = _SPLIT_PROCESS_ASSERTION.fullmatch(prev)
+    if match is None or _DRIVER_ERROR.match(match["body"]):
+        return False
+    expected = "error: (null)" if match["space"] else " error: (null)"
+    return curr == expected
+
+
 def stalled_failures(lines: list[str], max_tests: int, *, selected: bool = False) -> tuple[list[_Case], str | None]:
     """Return the failed tests and ``None``, or ``[]`` and why they stand."""
     current: _Case | None = None
@@ -135,17 +208,23 @@ def stalled_failures(lines: list[str], max_tests: int, *, selected: bool = False
     erred: set[str] = set()
     ended = False
     driver_ended = False
+    prev_raw: str | None = None
     for line in lines:
+        raw = _ACTIONS_STAMP.sub("", line)
+        prev, prev_raw = prev_raw, raw
         error_of = _ERROR_OF.search(line)
         if selected:
-            record = _ACTIONS_STAMP.sub("", line).strip()
+            record = raw.strip()
             # A diagnostic belongs to the currently running method, not to a
             # name found somewhere in the finished bundle. Check even after
             # the first timeout: later in-window fallout is allowed, but a
             # late or cross-bundle assertion is an independent failure.
             if error_of and (current is None or error_of.groups() != (current.target, current.cls, current.method)):
                 return [], "XCTest error outside its own method execution"
-            if _DRIVER_ERROR.match(record) or (not error_of and _FILE_ERROR.search(record)):
+            if (
+                _DRIVER_ERROR.match(record)
+                and not _is_split_process_assertion_continuation(prev, raw)
+            ) or (not error_of and _FILE_ERROR.search(record)):
                 return [], f"independent xcodebuild error: {record}"
             if _SELECTED_END.fullmatch(record):
                 if ended or not failed or current is not None:
@@ -188,6 +267,13 @@ def stalled_failures(lines: list[str], max_tests: int, *, selected: bool = False
                 current.evidence.append(line.strip())
                 if stall not in current.stalls:
                     current.stalls.append(stall)
+                if _is_webcontent_stall(line):
+                    current.has_webcontent_stall = True
+            auth_stall = _auth_document_stall(line)
+            if auth_stall:
+                current.auth_document_evidence.append(line.strip())
+                if auth_stall not in current.auth_document_stalls:
+                    current.auth_document_stalls.append(auth_stall)
     if not ended or (selected and not driver_ended):
         return [], "the run did not complete"
     if not failed:
@@ -197,12 +283,24 @@ def stalled_failures(lines: list[str], max_tests: int, *, selected: bool = False
         return [], "a failure without its own failed line in " + ", ".join(unattributed)
     if len(failed) > max_tests:
         return [], f"{len(failed)} tests failed, more than one stall explains"
-    not_a_wait = [case.name for case in failed if not _wait_ran_out(case.first_error)]
+    not_a_wait = [
+        case.name
+        for case in failed
+        if not _wait_ran_out(case.first_error) and not _is_auth_document_stall_failure(case)
+    ]
     if not_a_wait:
         return [], "the first failure is not a wait that ran out in " + ", ".join(not_a_wait)
     unexplained = [case.name for case in failed if not case.stalls]
     if unexplained:
         return [], "no simulator stall before the first failure of " + ", ".join(unexplained)
+    for case in failed:
+        if not _wait_ran_out(case.first_error) and _is_auth_document_stall_failure(case):
+            for stall in case.auth_document_stalls:
+                if stall not in case.stalls:
+                    case.stalls.append(stall)
+            if "onboarding assertion after auth document stall" not in case.stalls:
+                case.stalls.append("onboarding assertion after auth document stall")
+            case.evidence.extend(case.auth_document_evidence)
     return failed, None
 
 

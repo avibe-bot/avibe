@@ -92,14 +92,15 @@ final class NotificationCenterQueueTests: XCTestCase {
     }
 
     /// A model that does not start at launch (the host's) sets up nothing
-    /// that runs: it does not take the voice capture's load gate, which a
-    /// started model sets synchronously in its init, in the same step that
-    /// starts its account, push, lifecycle and bootstrap work.
+    /// that runs: it does not take the direct path's seam for the App's own
+    /// requests, which a started model sets synchronously in its init, in
+    /// the same step that starts its account, push, lifecycle and bootstrap
+    /// work.
     @MainActor
     func testAModelThatDoesNotStartLeavesEverythingIdle() throws {
-        let earlier = VoiceCaptureLoadGate.provider
-        defer { VoiceCaptureLoadGate.provider = earlier }
-        VoiceCaptureLoadGate.provider = nil
+        let earlier = DirectAppRequests.begin
+        defer { DirectAppRequests.begin = earlier }
+        DirectAppRequests.begin = nil
         let suiteName = "NotificationCenterQueueTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -120,7 +121,7 @@ final class NotificationCenterQueueTests: XCTestCase {
             ),
             startsAtLaunch: false
         )
-        XCTAssertNil(VoiceCaptureLoadGate.provider)
+        XCTAssertNil(DirectAppRequests.begin)
         withExtendedLifetime(model) {}
     }
 }

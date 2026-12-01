@@ -8,6 +8,7 @@ import { Link } from 'react-router-dom';
 import { Check, Copy } from 'lucide-react';
 
 import { Badge } from '@/components/ui/badge';
+import { inlineMentionChipClassName } from '@/components/ui/badge-variants';
 import { ChatImage, LinkedImageContent, LinkedImageProvider } from '@/components/ui/chat-image';
 import { FileCard } from '@/components/ui/file-card';
 import { SecretRequestCard } from '@/components/ui/secret-request-card';
@@ -17,7 +18,6 @@ import {
   remapCitations,
   remarkCitationSpans,
   type CitationBinding,
-  type EditedText,
   type TextEdit,
 } from '@/lib/citations';
 import { inAppChatPath } from '@/lib/applicationRoutes';
@@ -34,8 +34,19 @@ import {
   linkifyMentions,
   parseMentionHref,
   type MentionReference,
+  type SessionReference,
 } from '@/lib/mentions';
+import {
+  CHAT_FIND_ACTIVE_MARK_CLASS,
+  CHAT_FIND_PASSIVE_MARK_CLASS,
+  linkifySecretRequests,
+  parseFindRangesAttr,
+  rehypeFindHighlights,
+  splitTextByFindRanges,
+  type FindHighlightRange,
+} from '@/lib/chatFind';
 import { BotMentionChip } from './bot-mention-chip';
+import { SessionMentionChip } from './session-mention-chip';
 import { cn, copyTextToClipboard } from '@/lib/utils';
 
 // Shared markdown renderer. react-markdown + remark-gfm (tables, strikethrough,
@@ -62,43 +73,6 @@ import { cn, copyTextToClipboard } from '@/lib/utils';
 // code lines are left verbatim so a marker shown in any code example never becomes a real
 // input card.
 const SECRET_LINK_SCHEME = 'avibe-secret';
-const SECRET_REQUEST_RE = /\$<([A-Za-z_][A-Za-z0-9_]*)>/g;
-const CODE_SPAN_RE = /```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`/g;
-const INDENTED_CODE_LINE_RE = /^(?: {4}|\t)/;
-
-// Like ``linkifyMentions``, this replaces marker text with a link of a different
-// length, so it reports each replacement in the coordinates of its input — that
-// is what lets a citation measured against this text survive the pass.
-function linkifySecretRequests(text: string): EditedText {
-  const edits: TextEdit[] = [];
-  if (!text.includes('$<')) return { text, edits };
-  // Within a non-fenced/non-inline-code segment, still skip indented code lines.
-  const rewrite = (segment: string, base: number) => {
-    let at = base;
-    return segment
-      .split('\n')
-      .map((line) => {
-        const lineAt = at;
-        at += line.length + 1; // the newline ``split`` consumed
-        if (INDENTED_CODE_LINE_RE.test(line)) return line;
-        return line.replace(SECRET_REQUEST_RE, (marker: string, name: string, offset: number) => {
-          const card = `[${name}](${SECRET_LINK_SCHEME}:${name})`;
-          edits.push({ start: lineAt + offset, end: lineAt + offset + marker.length, inserted: card.length });
-          return card;
-        });
-      })
-      .join('\n');
-  };
-  // Partition on code spans; rewrite only the non-code segments (code stays verbatim).
-  let result = '';
-  let last = 0;
-  CODE_SPAN_RE.lastIndex = 0;
-  for (let m = CODE_SPAN_RE.exec(text); m; m = CODE_SPAN_RE.exec(text)) {
-    result += rewrite(text.slice(last, m.index), last) + m[0];
-    last = m.index + m[0].length;
-  }
-  return { text: result + rewrite(text.slice(last), last), edits };
-}
 
 // The visible text of a rendered link, flattened back to a string. Only a
 // citation row persisted before provenance existed is still matched on it (see
@@ -107,6 +81,9 @@ function linkText(children: React.ReactNode): string {
   if (typeof children === 'string') return children;
   if (typeof children === 'number') return String(children);
   if (Array.isArray(children)) return children.map(linkText).join('');
+  if (React.isValidElement<{ children?: React.ReactNode }>(children)) {
+    return linkText(children.props.children);
+  }
   return '';
 }
 
@@ -410,7 +387,8 @@ const MarkdownImage: React.FC<{
   interactive: boolean;
   localFileWorkdir?: string | null;
   onOpenLocalFile?: (target: LocalFileLinkTarget) => void | Promise<void>;
-}> = ({ src, alt, interactive, localFileWorkdir, onOpenLocalFile }) => {
+  findRanges?: FindHighlightRange[];
+}> = ({ src, alt, interactive, localFileWorkdir, onOpenLocalFile, findRanges }) => {
   if (!src) return null;
 
   const url = String(src);
@@ -422,6 +400,21 @@ const MarkdownImage: React.FC<{
   }
 
   const label = `🖼 ${alt || url}`;
+  const labelNode: React.ReactNode = findRanges && findRanges.length > 0
+    ? splitTextByFindRanges(label, findRanges).map((seg, i) =>
+        seg.kind === 'plain' ? (
+          seg.text
+        ) : (
+          <mark
+            key={i}
+            data-chat-find-mark={seg.kind}
+            className={seg.kind === 'active' ? CHAT_FIND_ACTIVE_MARK_CLASS : CHAT_FIND_PASSIVE_MARK_CLASS}
+          >
+            {seg.text}
+          </mark>
+        ),
+      )
+    : label;
   const localFile = interactive && onOpenLocalFile
     ? resolveLocalFileLink(url, localFileWorkdir)
     : null;
@@ -437,22 +430,22 @@ const MarkdownImage: React.FC<{
         }}
         onAuxClick={(event) => event.preventDefault()}
       >
-        {label}
+        {labelNode}
       </a>
     );
   } else {
     unlinked = interactive ? (
       <a href={url} target="_blank" rel="noopener noreferrer nofollow">
-        {label}
+        {labelNode}
       </a>
     ) : (
-      <span>{label}</span>
+      <span>{labelNode}</span>
     );
   }
 
   // The surrounding Markdown link owns the click. Rendering another anchor
   // here would create invalid nested links and invoke both local-file handlers.
-  return <LinkedImageContent linked={<span>{label}</span>} unlinked={unlinked} />;
+  return <LinkedImageContent linked={<span>{labelNode}</span>} unlinked={unlinked} />;
 };
 
 export const Markdown: React.FC<{
@@ -463,6 +456,10 @@ export const Markdown: React.FC<{
   /** Mention sidecar — when present, `@<name>` / `#<id>` markers in `content`
    *  render as inline chips (see lib/mentions). */
   references?: MentionReference[];
+  /** Opt-in for Agent-authored replies: resolve `#<session-id>`, bare `#ses...`,
+   *  and `@<bot:handle>` only against resolved `references` (and live Bots),
+   *  leaving unresolved ids as exact plain text without broken chips. */
+  agentMentions?: boolean;
   /** Opt-in: render `$<NAME>` dynamic-ask markers as interactive SecretRequestCards. ONLY the
    *  agent-reply surface sets this — user bubbles, previews, and docs must NOT, or user-authored
    *  or quoted text could mint an "agent asked for this secret" card that creates a vault
@@ -486,23 +483,39 @@ export const Markdown: React.FC<{
    *  (images, file cards, links), which stay fully usable on a read-only
    *  transcript. Ignored unless `secretRequests` is on. */
   readOnly?: boolean;
+  /** Active in-conversation Find query to highlight inline with `<mark>` elements. */
+  findQuery?: string;
+  /** Zero-based match index inside this message to emphasize as the current match. */
+  findActiveOccurrence?: number | null;
 }> = ({
   content,
   className,
   interactive = true,
   softBreaks = false,
   references,
+  agentMentions = false,
   secretRequests = false,
   citations,
   localFileWorkdir,
   onOpenLocalFile,
   readOnly = false,
+  findQuery,
+  findActiveOccurrence = null,
 }) => {
+  const sessionRefMap = React.useMemo(() => {
+    const map = new Map<string, SessionReference>();
+    for (const ref of references ?? []) {
+      if (ref.kind === 'session') map.set(ref.session_id, ref);
+    }
+    return map;
+  }, [references]);
   // Mention markers are rewritten to `avibe-mention:` links BEFORE markdown sees
-  // them, and only when a sidecar is present — agent replies (no references) skip
-  // this so their code spans are never touched. The links render as chips via the
-  // `a` map. Secret `$<NAME>` markers are rewritten too, but only on the agent-reply
-  // surface (secretRequests) — user bubbles / previews / docs keep them as plain text.
+  // them, either when a sidecar is present or on Agent replies (`agentMentions`,
+  // which only turns resolved Sessions and Bots into chips and escapes unresolved
+  // `<…>` markers so CommonMark renders them as literal plain text). The links
+  // render as chips via the `a` map. Secret `$<NAME>` markers are rewritten too,
+  // but only on the agent-reply surface (secretRequests) — user bubbles / previews
+  // / docs keep them as plain text.
   //
   // Both are replacements, so both move the text after them. The caller measured
   // its citations against `content`; each pass hands back what it changed, and the
@@ -514,20 +527,27 @@ export const Markdown: React.FC<{
     let text = content;
     let binding = citations ?? null;
     const passes: TextEdit[][] = [];
-    if (references && references.length) {
-      const pass = linkifyMentions(text, references);
-      text = pass.text;
-      binding = remapCitations(binding, pass.edits);
-      passes.push(pass.edits);
-    }
+    // Run secret-request detection BEFORE mention rewriting so user-editable
+    // Session or Bot titles (e.g. a Session titled `$<API_KEY>`) inserted by
+    // `linkifyMentions` can never manufacture a SecretRequestCard.
     if (secretRequests) {
       const pass = linkifySecretRequests(text);
       text = pass.text;
       binding = remapCitations(binding, pass.edits);
       passes.push(pass.edits);
     }
+    if (agentMentions || (references && references.length)) {
+      const pass = linkifyMentions(
+        text,
+        references,
+        agentMentions ? { agentReply: true } : undefined,
+      );
+      text = pass.text;
+      binding = remapCitations(binding, pass.edits);
+      passes.push(pass.edits);
+    }
     return { text, binding, passes };
-  }, [content, references, secretRequests, citations]);
+  }, [content, references, agentMentions, secretRequests, citations]);
   const sourceRef = React.useCallback(
     (root: HTMLDivElement | null) => {
       if (root) bindMarkdownSource(root, { content, text: prepared.text, passes: prepared.passes });
@@ -577,13 +597,14 @@ export const Markdown: React.FC<{
       // render a real inline <img> for our OWN same-origin media proxy; every
       // other URL stays a click-through link (or plain text when
       // non-interactive) so nothing is fetched without an explicit action.
-      img: withSourceSpan(({ src, alt }) => (
+      img: withSourceSpan(({ src, alt, node }) => (
         <MarkdownImage
           src={src ? String(src) : undefined}
           alt={alt || undefined}
           interactive={interactive}
           localFileWorkdir={localFileWorkdir}
           onOpenLocalFile={onOpenLocalFile}
+          findRanges={parseFindRangesAttr((node as { properties?: Record<string, unknown> } | undefined)?.properties?.dataFindRanges)}
         />
       )),
       // Links to our media proxy are agent-produced files → render the
@@ -597,15 +618,27 @@ export const Markdown: React.FC<{
         // a clickable row, and never triggers a fetch or navigation.
         const mention = parseMentionHref(url);
         if (mention?.target === 'bot') {
-          return <BotMentionChip handle={mention.value} fallback={children} className="max-w-[18rem]" />;
+          return <BotMentionChip handle={mention.value} fallback={children} />;
+        }
+        if (mention?.target === 'session') {
+          const ref = sessionRefMap.get(mention.value);
+          const canOpen = interactive && (ref ? ref.openable !== false : false);
+          return (
+            <SessionMentionChip
+              sessionId={mention.value}
+              title={ref ? (ref.title ?? null) : undefined}
+              fallback={children}
+              interactive={canOpen}
+            />
+          );
         }
         if (mention) {
           return (
             <Badge
               variant={mention.kind === '@' ? 'success' : 'info'}
-              className="max-w-[18rem] truncate align-baseline font-medium"
+              className={inlineMentionChipClassName}
             >
-              {children}
+              <span className="min-w-0 truncate">{children}</span>
             </Badge>
           );
         }
@@ -693,7 +726,15 @@ export const Markdown: React.FC<{
             ),
           }),
     }),
-    [interactive, secretRequests, prepared.binding, readOnly, localFileWorkdir, onOpenLocalFile],
+    [interactive, secretRequests, prepared.binding, readOnly, localFileWorkdir, onOpenLocalFile, sessionRefMap],
+  );
+
+  const effectiveRehypePlugins = React.useMemo(
+    () =>
+      findQuery?.trim()
+        ? [...rehypePlugins, rehypeFindHighlights(findQuery, findActiveOccurrence, interactive ? prepared.binding : null)]
+        : rehypePlugins,
+    [findQuery, findActiveOccurrence, interactive, prepared.binding],
   );
 
   const urlTransform = (url: string, _key: string, node: { properties?: Record<string, unknown> }) =>
@@ -702,7 +743,7 @@ export const Markdown: React.FC<{
     <div ref={sourceRef} className={cn('vr-markdown', className)}>
       <ReactMarkdown
         remarkPlugins={remarkPlugins}
-        rehypePlugins={rehypePlugins}
+        rehypePlugins={effectiveRehypePlugins}
         components={components}
         urlTransform={urlTransform}
       >

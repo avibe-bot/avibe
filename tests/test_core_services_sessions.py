@@ -196,6 +196,10 @@ def test_public_surface_is_stable():
         "is_session_archived",
         "list_sessions",
         "list_sessions_page",
+        # Owner selection metadata and the bounded controller predicate.
+        "list_source_filter_sessions",
+        "source_filter_session_entries",
+        "source_filter_session_eligible",
         # Chat-authority guard the queue commands share with the HTTP routes:
         "require_session_chat_access",
         # Chat authority plus the session's Agent: what a producer of deferred

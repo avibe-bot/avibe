@@ -14,7 +14,8 @@ import { RouteSurfaceActiveContext } from '../../lib/routeSurfaceActivity';
 import { capabilitiesFor } from '../../lib/testing/instanceRoleCapabilities';
 import type { InstanceRole } from '../../lib/sessionInfo';
 import { ToastContext } from '../../context/ToastContext';
-import { modelsApi } from '../settings/models/modelsApi';
+import { ApiCallError, modelsApi } from '../settings/models/modelsApi';
+import type { AgentSupply, BackendModel, ModelCandidate } from '../settings/models/types';
 import { AgentRoutePicker } from './AgentRoutePicker';
 import type { AgentRoutePatch, AgentRouteValue } from './AgentRoutePicker';
 
@@ -38,8 +39,15 @@ vi.mock('../../lib/useSourceNames', () => ({ useSourceNames: () => sourceNames }
 let hubMode: 'hub' | 'direct' = 'direct';
 // Whether the next catalog read finds Model Hub unreadable (the native list, marked unread).
 let hubUnread = false;
+const updateHomePreferences = vi.fn().mockResolvedValue({
+  setup_later_on: null,
+  setup_not_needed: [],
+  tip_hidden_on: null,
+  tips_enabled: true,
+});
 const API = {
   readModelHubAgentCatalogForModelPicker: (backend: string) => Promise.resolve({ backend, mode: hubMode }),
+  updateHomePreferences,
 };
 vi.mock('../../context/ApiContext', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../context/ApiContext')>()),
@@ -927,5 +935,314 @@ describe('AgentRoutePicker compact presentation', () => {
     expect(effortGroup().getByRole('radio', { name: 'chat.picker.effortOptions.high' }).getAttribute('title'))
       .toBe('chat.picker.effortNotOn:relay-gpt');
     expect(effortGroup().getByRole('radio', { name: 'chat.picker.effortOptions.medium' }).getAttribute('title')).toBeNull();
+  });
+});
+
+describe('AgentRoutePicker Vibey new-model hint', () => {
+  const VIBEY_AGENTS = [
+    agent({ id: 'agt-vibey', name: 'vibey', display_name: 'vibey', backend: 'vibey', model: 'gpt-6-astra' }),
+    ...AGENTS,
+  ];
+  const VIBEY_ROUTE: AgentRouteValue = {
+    agent_name: 'vibey',
+    agent_id: 'agt-vibey',
+    agent_backend: 'vibey',
+    agent_variant: 'vibey',
+    model: 'sonnet',
+    reasoning_effort: 'high',
+  };
+  const candidate = (id: string, display_name: string, source_id: string, source_name: string, efforts: string[] = ['high']): ModelCandidate => ({
+    id,
+    display_name,
+    reasoning_efforts: efforts,
+    suppliers: [{ source_id, source_name, model_id: id }],
+    origin: 'provider',
+  });
+  const savedRow = (id: string, display_name: string, efforts: string[] = ['high']): BackendModel => ({
+    id,
+    display_name,
+    origin: 'provider',
+    models_dev_id: null,
+    context_window: null,
+    max_output_tokens: null,
+    input_modalities: [],
+    output_modalities: [],
+    supports_tools: null,
+    supports_reasoning: true,
+    reasoning_efforts: efforts,
+    locked: false,
+    routeable: true,
+  });
+  const vibeySupply = (models: BackendModel[]): AgentSupply => ({
+    backend: 'vibey',
+    cli_present: false,
+    mode: 'hub',
+    menu_kind: 'open',
+    catalog_models: models,
+  });
+
+  const VibeyOwner: React.FC<{
+    role?: InstanceRole;
+    initial?: AgentRouteValue;
+    presentation?: 'columns' | 'compact';
+    onWrite?: (patch: AgentRoutePatch) => void;
+    showToast?: (message: string, type?: 'success' | 'error' | 'warning') => void;
+  }> = ({ role = 'owner', initial = VIBEY_ROUTE, presentation = 'compact', onWrite = () => {}, showToast = () => {} }) => {
+    const [route, setRoute] = useState<AgentRouteValue>(initial);
+    return (
+      <ToastContext.Provider value={{ showToast }}>
+        <InstanceAuthorizationContext.Provider
+          value={{ remote: false, instanceKind: null, instanceRole: role, capabilities: capabilitiesFor(role) }}
+        >
+          <RouteSurfaceActiveContext.Provider value={true}>
+            <MemoryRouter>
+              <AgentRoutePicker
+                presentation={presentation}
+                value={route}
+                agents={VIBEY_AGENTS}
+                onChange={(patch) => {
+                  setRoute((prev) => ({ ...prev, ...patch }));
+                  onWrite(patch);
+                }}
+              />
+            </MemoryRouter>
+          </RouteSurfaceActiveContext.Provider>
+        </InstanceAuthorizationContext.Provider>
+      </ToastContext.Provider>
+    );
+  };
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    cleanup();
+    updateHomePreferences.mockClear();
+    hubMode = 'direct';
+    hubUnread = false;
+    catalogReasoning = {};
+    catalogMenus = {};
+    catalogLabels = {};
+  });
+
+  it('names a single new Vibey model, records one view per opening, and stays visible on that opening', async () => {
+    hubMode = 'hub';
+    const opus55 = candidate('claude-opus-5-5', 'Claude Opus 5.5', 'src_claude', 'Claude API', ['low', 'medium', 'high', 'max']);
+    const getCandidates = vi.spyOn(modelsApi, 'getAgentModelCandidates').mockResolvedValue({
+      builtin: [],
+      providers: [opus55],
+      in_list: [],
+      new_model_ids: ['claude-opus-5-5', 'unjoined-id'],
+    });
+    const user = userEvent.setup();
+    render(<VibeyOwner />);
+
+    // Closed menu fetches nothing (no badge, no background read).
+    expect(getCandidates).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: /vibey/i }));
+    const row = await screen.findByRole('button', { name: /Claude Opus 5\.5/ });
+    expect(row.textContent).toContain('chat.picker.newModel');
+    expect(row.textContent).toContain('chat.picker.newModelAdd');
+
+    // View is recorded once on open, and the row stays visible until the menu closes.
+    expect(updateHomePreferences).toHaveBeenCalledTimes(1);
+    expect(updateHomePreferences).toHaveBeenCalledWith({ vibey_hint_viewed: ['claude-opus-5-5'] });
+    expect(screen.getByRole('button', { name: /Claude Opus 5\.5/ })).toBeTruthy();
+
+    // Closing and reopening after the server suppresses the hint shows nothing and writes no view.
+    getCandidates.mockResolvedValue({ builtin: [], providers: [opus55], in_list: [], new_model_ids: [] });
+    await user.keyboard('{Escape}');
+    await user.click(screen.getByRole('button', { name: /vibey/i }));
+    await screen.findByText('chat.picker.model');
+    expect(screen.queryByRole('button', { name: /Claude Opus 5\.5/ })).toBeNull();
+    expect(updateHomePreferences).toHaveBeenCalledTimes(1);
+  });
+
+  it('expands multiple hints without recounting, adds with expected_suppliers, picks the model, and shrinks to empty', async () => {
+    hubMode = 'hub';
+    const opus55 = candidate('claude-opus-5-5', 'Claude Opus 5.5', 'src_claude', 'Claude API', ['low', 'max']);
+    const terra = candidate('gpt-6.1-terra', 'GPT-6.1 Terra', 'src_gpt', 'ChatGPT Pro', ['low', 'high']);
+    vi.spyOn(modelsApi, 'getAgentModelCandidates').mockResolvedValue({
+      builtin: [],
+      providers: [opus55, terra],
+      in_list: [],
+      new_model_ids: ['claude-opus-5-5', 'gpt-6.1-terra'],
+    });
+    const initialCatalog = [savedRow('sonnet', 'Sonnet'), savedRow('opus', 'Opus')];
+    const afterFirst = [...initialCatalog, savedRow('claude-opus-5-5', 'Claude Opus 5.5', ['low', 'max'])];
+    const afterSecond = [...afterFirst, savedRow('gpt-6.1-terra', 'GPT-6.1 Terra', ['low', 'high'])];
+    vi.spyOn(modelsApi, 'getAgentSources')
+      .mockResolvedValueOnce(vibeySupply(initialCatalog))
+      .mockResolvedValueOnce(vibeySupply(afterFirst));
+    const putModels = vi.spyOn(modelsApi, 'putAgentModels')
+      .mockResolvedValueOnce(vibeySupply(afterFirst))
+      .mockResolvedValueOnce(vibeySupply(afterSecond));
+    const onWrite = vi.fn();
+    const user = userEvent.setup();
+    render(<VibeyOwner onWrite={onWrite} />);
+
+    await user.click(screen.getByRole('button', { name: /vibey/i }));
+    const countButton = await screen.findByRole('button', { name: /chat\.picker\.newModelsAvailable/ });
+    expect(countButton.getAttribute('aria-expanded')).toBe('false');
+    expect(updateHomePreferences).toHaveBeenCalledTimes(1);
+    expect(updateHomePreferences).toHaveBeenCalledWith({ vibey_hint_viewed: ['claude-opus-5-5', 'gpt-6.1-terra'] });
+
+    // Opening the count row reveals both models without recording a second view.
+    await user.click(countButton);
+    expect(updateHomePreferences).toHaveBeenCalledTimes(1);
+    const opusRow = await screen.findByRole('button', { name: /Claude Opus 5\.5/ });
+    expect(screen.getByRole('button', { name: /GPT-6\.1 Terra/ })).toBeTruthy();
+
+    // Tapping Add writes expected_suppliers, picks the model (clearing unsupported effort `high`), and shrinks the hint to the remaining one.
+    await user.click(opusRow);
+    await screen.findByRole('button', { name: /chat\.picker\.newModel.*GPT-6\.1 Terra/ });
+    expect(putModels).toHaveBeenNthCalledWith(1, 'vibey', expect.objectContaining({
+      expected_suppliers: { 'claude-opus-5-5': [{ source_id: 'src_claude', model_id: 'claude-opus-5-5' }] },
+    }));
+    expect(onWrite).toHaveBeenNthCalledWith(1, { model: 'claude-opus-5-5', reasoning_effort: null });
+
+    // Tapping the last remaining model removes the hint row altogether.
+    await user.click(screen.getByRole('button', { name: /GPT-6\.1 Terra/ }));
+    expect(await screen.findByRole('button', { name: /^GPT-6\.1 Terra/ })).toBeTruthy();
+    expect(document.querySelector('[data-new-models]')).toBeNull();
+    expect(onWrite).toHaveBeenNthCalledWith(2, { model: 'gpt-6.1-terra' });
+  });
+
+  it('dismisses the hint on × and writes vibey_hint_dismissed', async () => {
+    hubMode = 'hub';
+    const opus55 = candidate('claude-opus-5-5', 'Claude Opus 5.5', 'src_claude', 'Claude API');
+    vi.spyOn(modelsApi, 'getAgentModelCandidates').mockResolvedValue({
+      builtin: [],
+      providers: [opus55],
+      in_list: [],
+      new_model_ids: ['claude-opus-5-5'],
+    });
+    const user = userEvent.setup();
+    render(<VibeyOwner />);
+
+    await user.click(screen.getByRole('button', { name: /vibey/i }));
+    const closeButton = await screen.findByRole('button', { name: 'chat.picker.newModelsDismiss' });
+    await user.click(closeButton);
+
+    expect(document.querySelector('[data-new-models]')).toBeNull();
+    expect(updateHomePreferences).toHaveBeenLastCalledWith({ vibey_hint_dismissed: ['claude-opus-5-5'] });
+  });
+
+  it('keeps the stale-supplier guard on one-tap add and refreshes hints on 409 even when server new_model_ids is now suppressed', async () => {
+    hubMode = 'hub';
+    const staleOpus = candidate('claude-opus-5-5', 'Claude Opus 5.5', 'src_old', 'Old Relay');
+    const freshOpus = candidate('claude-opus-5-5', 'Claude Opus 5.5', 'src_new', 'New Relay');
+    vi.spyOn(modelsApi, 'getAgentModelCandidates')
+      .mockResolvedValueOnce({ builtin: [], providers: [staleOpus], in_list: [], new_model_ids: ['claude-opus-5-5'] })
+      // On the 3rd opening, the view written on open already suppressed `new_model_ids` server-side.
+      .mockResolvedValueOnce({ builtin: [], providers: [freshOpus], in_list: [], new_model_ids: [] });
+    const initialCatalog = [savedRow('sonnet', 'Sonnet')];
+    const afterAdd = [...initialCatalog, savedRow('claude-opus-5-5', 'Claude Opus 5.5')];
+    vi.spyOn(modelsApi, 'getAgentSources').mockResolvedValue(vibeySupply(initialCatalog));
+    const putModels = vi.spyOn(modelsApi, 'putAgentModels')
+      .mockRejectedValueOnce(new ApiCallError('candidate_suppliers_changed', 'modelHub.errors.candidate_suppliers_changed', true))
+      .mockResolvedValueOnce(vibeySupply(afterAdd));
+    const showToast = vi.fn();
+    const onWrite = vi.fn();
+    const user = userEvent.setup();
+    render(<VibeyOwner onWrite={onWrite} showToast={showToast} />);
+
+    await user.click(screen.getByRole('button', { name: /vibey/i }));
+    await user.click(await screen.findByRole('button', { name: /Claude Opus 5\.5/ }));
+
+    expect(showToast).toHaveBeenCalledWith('settings.models.gateway.catalog.saveSuppliersChanged', 'error');
+    expect(onWrite).not.toHaveBeenCalled();
+
+    // The row stays visible with refreshed suppliers; retrying sends `src_new`.
+    await user.click(await screen.findByRole('button', { name: /Claude Opus 5\.5/ }));
+    expect(putModels).toHaveBeenNthCalledWith(2, 'vibey', expect.objectContaining({
+      expected_suppliers: { 'claude-opus-5-5': [{ source_id: 'src_new', model_id: 'claude-opus-5-5' }] },
+    }));
+    expect(onWrite).toHaveBeenCalledWith({ model: 'claude-opus-5-5' });
+  });
+
+  it('records only one view when browsing to another Agent and back to Vibey within the same opening', async () => {
+    hubMode = 'hub';
+    const opus55 = candidate('claude-opus-5-5', 'Claude Opus 5.5', 'src_claude', 'Claude API');
+    vi.spyOn(modelsApi, 'getAgentModelCandidates').mockResolvedValue({
+      builtin: [],
+      providers: [opus55],
+      in_list: [],
+      new_model_ids: ['claude-opus-5-5'],
+    });
+    const user = userEvent.setup();
+    render(<VibeyOwner presentation="columns" />);
+
+    await user.click(screen.getByRole('button', { name: /vibey/i }));
+    await screen.findByRole('button', { name: /Claude Opus 5\.5/ });
+    expect(updateHomePreferences).toHaveBeenCalledTimes(1);
+
+    // Switch to Claude and back to Vibey without closing the popover.
+    await user.click(screen.getByRole('button', { name: /^claude/i }));
+    expect(document.querySelector('[data-new-models]')).toBeNull();
+    await user.click(screen.getByRole('button', { name: /^vibey/i }));
+    await screen.findByRole('button', { name: /Claude Opus 5\.5/ });
+    expect(updateHomePreferences).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves a newer route pick made while a hinted-model add is still in flight', async () => {
+    hubMode = 'hub';
+    const opus55 = candidate('claude-opus-5-5', 'Claude Opus 5.5', 'src_claude', 'Claude API');
+    vi.spyOn(modelsApi, 'getAgentModelCandidates').mockResolvedValue({
+      builtin: [],
+      providers: [opus55],
+      in_list: [],
+      new_model_ids: ['claude-opus-5-5'],
+    });
+    const initialCatalog = [savedRow('sonnet', 'Sonnet'), savedRow('opus', 'Opus')];
+    const afterAdd = [...initialCatalog, savedRow('claude-opus-5-5', 'Claude Opus 5.5')];
+    vi.spyOn(modelsApi, 'getAgentSources').mockResolvedValue(vibeySupply(initialCatalog));
+    let finishPut!: (agent: AgentSupply) => void;
+    vi.spyOn(modelsApi, 'putAgentModels').mockReturnValue(new Promise<AgentSupply>((resolve) => { finishPut = resolve; }));
+    const onWrite = vi.fn();
+    const user = userEvent.setup();
+    render(<VibeyOwner onWrite={onWrite} />);
+
+    await user.click(screen.getByRole('button', { name: /vibey/i }));
+    await user.click(await screen.findByRole('button', { name: /Claude Opus 5\.5/ }));
+
+    // Before the save resolves, the user explicitly picks `opus`.
+    await user.click(screen.getByRole('button', { name: /^opus$/ }));
+    expect(onWrite).toHaveBeenCalledTimes(1);
+    expect(onWrite).toHaveBeenLastCalledWith({ model: 'opus' });
+
+    await act(async () => {
+      finishPut(vibeySupply(afterAdd));
+    });
+
+    // The newly added model is in the list and the hint is gone, but `opus` stays selected.
+    expect(await screen.findByRole('button', { name: /^Claude Opus 5\.5/ })).toBeTruthy();
+    expect(document.querySelector('[data-new-models]')).toBeNull();
+    expect(onWrite).toHaveBeenCalledTimes(1);
+  });
+
+  it('never fetches or shows Vibey hints for viewers/editors without add permission or non-Vibey backends', async () => {
+    hubMode = 'hub';
+    const getCandidates = vi.spyOn(modelsApi, 'getAgentModelCandidates').mockResolvedValue({
+      builtin: [],
+      providers: [candidate('claude-opus-5-5', 'Claude Opus 5.5', 'src_claude', 'Claude API')],
+      in_list: [],
+      new_model_ids: ['claude-opus-5-5'],
+    });
+    const user = userEvent.setup();
+    render(<VibeyOwner role="editor" />);
+
+    await user.click(screen.getByRole('button', { name: /vibey/i }));
+    await screen.findByText('chat.picker.model');
+    expect(getCandidates).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-new-models]')).toBeNull();
+    expect(updateHomePreferences).not.toHaveBeenCalled();
+
+    cleanup();
+    render(<VibeyOwner role="owner" initial={CLAUDE_ROUTE} />);
+    await user.click(screen.getByRole('button', { name: /claude/i }));
+    await screen.findByText('chat.picker.model');
+    expect(getCandidates).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-new-models]')).toBeNull();
+    expect(updateHomePreferences).not.toHaveBeenCalled();
   });
 });

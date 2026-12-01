@@ -675,6 +675,17 @@ describe('ConnectionPage · binding again', () => {
     expect(screen.queryByRole('button', { name: '解除绑定' })).toBeNull();
   });
 
+  it('says unbinding clears Health history kept with no phone linked', async () => {
+    vi.spyOn(devicesApi, 'address').mockResolvedValue(address({ healthConnected: false, healthHeld: true }));
+    vi.spyOn(devicesApi, 'unbindPreview').mockResolvedValue('unbind-1');
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue({ devices: [], unlinkedHealth: [], signedOut: [], bulk: null });
+    mount();
+
+    fireEvent.click(await screen.findByRole('button', { name: '解除绑定' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog.textContent).toContain('已同步的健康数据会清掉');
+  });
+
   it('follows binding as a new computer whose answer was lost, and goes on to Devices once it is unbound', async () => {
     vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'asNewOffered', reason: 'predecessor_unrecoverable' });
     vi.spyOn(devicesApi, 'rebindClaim').mockResolvedValue({ state: 'error', code: 'installation_unverified', reasonCode: 'predecessor_unrecoverable' });
@@ -978,7 +989,7 @@ describe('ConnectionPageView', () => {
     const choice = screen.getByRole('radiogroup', { name: '这台设备' });
     const radios = within(choice).getAllByRole('radio');
     expect(radios.map((each) => each.textContent?.slice(0, 2))).toEqual(['自动', '仅 ', '仅直']);
-    expect(radios[2].textContent).toContain('建立连接时经过一次 Cloudflare 隧道，之后只走直连和中继。');
+    expect(radios[2].textContent).toContain('每次打开先经 Cloudflare 隧道找到这台电脑，之后只走直连和中继；隧道不通时打不开。');
     unmount();
 
     // Chosen, then direct turned off on the instance: the choice made is still the one shown.

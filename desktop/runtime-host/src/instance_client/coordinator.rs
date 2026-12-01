@@ -24,15 +24,35 @@ pub use claim_binding::{AccountRecoveryRequest, RecoveryDelivery, RecoveryWork};
 pub mod claims;
 mod kept;
 mod local_upgrade;
+mod show_intent;
 mod updates;
 use super::instance_update::InstanceUpdate;
 use crate::LoopbackOrigin;
 use kept::KeptSessions;
+pub use show_intent::{ShowAccountSource, ShowDelivery, ShowDeparture, ShowEffect, ShowReady, ShowReceipt};
 use updates::CommittedUpdate;
 
 #[async_trait]
 pub trait ClientView: Send + Sync {
     fn changed(&self, state: &ClientState);
+    fn show_intent_changed(&self) {}
+    /// Await only windows already retired by a prior native invalidation.
+    async fn settle_retired(&self) -> Result<(), ClientError> {
+        Ok(())
+    }
+    /// Ask the current native Account document before leaving or selecting.
+    async fn show_departure(&self, _delivery: &ShowDelivery) -> Result<ShowDeparture, ClientError> {
+        Ok(ShowDeparture::Ready(None))
+    }
+    fn show_selection_consent(
+        &self,
+        _source: &ShowAccountSource,
+        _renewed: ShowReceipt,
+        _target: &crate::show_entry::Instance,
+        _state: &ClientState,
+    ) -> Result<(), ClientError> {
+        Ok(())
+    }
     /// Only the native shell implements local updater intents. They never use
     /// the selected Runtime's session, cookies or account persistence.
     fn desktop_update(&self, _action: ClientAction, _epoch: Epoch) -> Result<(), ClientError> {
@@ -103,18 +123,33 @@ struct Inner {
 /// An ordinary transaction publishes a working copy, so it excludes both descriptor
 /// publication and claim transitions. A descriptor poll publishes only local display
 /// fields: it is not a competing writer of the account, claim or credential slot.
-#[derive(Default)]
 struct Operations {
     descriptor: tokio::sync::Mutex<()>,
     claim: tokio::sync::Mutex<()>,
+    view: Arc<dyn ClientView>,
 }
-type OperationGuard<'a> = (tokio::sync::MutexGuard<'a, ()>, tokio::sync::MutexGuard<'a, ()>);
+struct OperationGuard<'a> {
+    locks: Option<(tokio::sync::MutexGuard<'a, ()>, tokio::sync::MutexGuard<'a, ()>)>,
+    view: &'a dyn ClientView,
+}
+impl Drop for OperationGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.locks.take());
+        self.view.show_intent_changed();
+    }
+}
 impl Operations {
     async fn lock(&self) -> OperationGuard<'_> {
-        (self.descriptor.lock().await, self.claim.lock().await)
+        OperationGuard {
+            locks: Some((self.descriptor.lock().await, self.claim.lock().await)),
+            view: self.view.as_ref(),
+        }
     }
     fn try_lock(&self) -> Result<OperationGuard<'_>, tokio::sync::TryLockError> {
-        Ok((self.descriptor.try_lock()?, self.claim.try_lock()?))
+        Ok(OperationGuard {
+            locks: Some((self.descriptor.try_lock()?, self.claim.try_lock()?)),
+            view: self.view.as_ref(),
+        })
     }
 }
 
@@ -131,6 +166,7 @@ pub struct Coordinator {
     credential_io: Arc<tokio::sync::Mutex<CredentialWrites>>,
     signing_out: Arc<AtomicBool>,
     restore_started: AtomicBool,
+    show_intents: Arc<show_intent::ShowIntents>,
     /// Public sign-in switch reads: the last one started, and the newest one
     /// shown. A read never waits on or for the account; only its own order counts.
     sign_in_reads: AtomicU64,
@@ -197,13 +233,18 @@ impl Coordinator {
             generation,
             action_generation,
             descriptor_refresh: tokio::sync::Mutex::new(()),
-            operation: Operations::default(),
+            operation: Operations {
+                descriptor: Default::default(),
+                claim: Default::default(),
+                view: view.clone(),
+            },
             credential_io: Arc::new(tokio::sync::Mutex::new(CredentialWrites {
                 ids: credential_ids,
                 cleanup_error: None,
             })),
             signing_out: Arc::new(AtomicBool::new(false)),
             restore_started: AtomicBool::new(false),
+            show_intents: Arc::default(),
             sign_in_reads: AtomicU64::new(0),
             sign_in_shown: AtomicU64::new(0),
             upgrading: AtomicBool::new(false),
@@ -248,11 +289,12 @@ impl Coordinator {
                 gate: None,
                 methods: vec![],
             };
-            let forget = inner
-                .record
-                .account_id
-                .take()
-                .map(|id| (id, inner.record.clone(), guard));
+            let forgotten = inner.record.account_id.take();
+            if forgotten.is_some() {
+                // The instance a launch opens again goes with its account.
+                inner.record.last_committed = inner.state.connection.committed.clone();
+            }
+            let forget = forgotten.map(|id| (id, inner.record.clone(), guard));
             (epoch, forget)
         };
         self.view.invalidate(epoch.value);
@@ -532,7 +574,16 @@ impl Coordinator {
     }
 
     pub async fn request(&self, request: ClientRequest) -> ClientReply {
-        self.request_owned(request, false).await
+        if matches!(
+            request.action,
+            ClientAction::GetState | ClientAction::RefreshSignInMethods
+        ) {
+            return self.request_owned(request, false).await;
+        }
+        let operation = self.show_operation(false, None);
+        let reply = self.request_owned(request, false).await;
+        operation.settle(self.view.settle_retired().await.err());
+        reply
     }
 
     /// A native link captures both values before scheduling its local return.
@@ -544,8 +595,12 @@ impl Coordinator {
         expected_generation: u64,
         action_owner: u64,
     ) -> Result<u64, ClientError> {
-        self.escape(ClientAction::ReturnLocal, Some(expected_generation), Some(action_owner))
-            .await
+        let operation = self.show_operation(false, None);
+        let result = self
+            .escape(ClientAction::ReturnLocal, Some(expected_generation), Some(action_owner))
+            .await;
+        operation.settle(self.view.settle_retired().await.err());
+        result
     }
 
     async fn request_owned(&self, request: ClientRequest, restoring: bool) -> ClientReply {
@@ -1029,9 +1084,12 @@ impl AccountCommit {
         // (2) committed is the old key erased. Every failure before (2) rolls
         // back with the old account untouched; a failure in (3) never
         // restores the old record or undoes the committed account.
+        // The instance a launch opens again belongs to the account it was
+        // opened under: another account that signs in starts from what is open.
+        let same_account = stored == working.record.account_id;
         let retired_id = stored.filter(|old| signed_in && working.record.account_id.as_ref() != Some(old));
         let committed_id = working.record.account_id.clone();
-        working.record.last_committed = working.state.connection.committed.clone();
+        working.record.last_committed = remembered(&working.record, &working.state, same_account, false);
         if let Some(id) = &written_id {
             // Own the key before the blocking write starts. Sign-out waits for
             // this lock and erases even a write whose public commit was fenced.
@@ -1193,7 +1251,7 @@ impl Coordinator {
             return;
         }
         let Ok((recovery_owner, recovery)) = self
-            .escape_outcome(ClientAction::ReturnLocal, Some(epoch.value), Some(owner))
+            .escape_outcome(ClientAction::ReturnLocal, Some(epoch.value), Some(owner), true)
             .await
         else {
             return;
@@ -1222,15 +1280,20 @@ impl Coordinator {
         expected: Option<u64>,
         native_owner: Option<u64>,
     ) -> Result<u64, ClientError> {
-        let (owner, result) = self.escape_outcome(action, expected, native_owner).await?;
+        let (owner, result) = self.escape_outcome(action, expected, native_owner, false).await?;
         result.map(|()| owner)
     }
 
+    /// `recovering`: the return to this computer is this coordinator's own,
+    /// after an opening that failed past the point of going back, and not
+    /// someone leaving the instance: it lands on this computer and forgets
+    /// nothing (`remembered`).
     async fn escape_outcome(
         &self,
         action: ClientAction,
         expected: Option<u64>,
         native_owner: Option<u64>,
+        recovering: bool,
     ) -> Result<(u64, Result<(), ClientError>), ClientError> {
         let signing_out = matches!(action, ClientAction::SignOut { .. });
         let signout_guard = SignoutGuard::acquire(&self.signing_out, signing_out)?;
@@ -1311,7 +1374,7 @@ impl Coordinator {
                 inner.state.instance_update = None;
                 inner.state.connection.committed = ClientTarget::Local {
                     name: inner.state.local.name.clone(),
-                    instance_id: inner.state.enrollment.instance_id.clone(),
+                    instance_id: inner.state.local.instance_id.clone(),
                 };
             }
             let target = inner.state.connection.committed.clone();
@@ -1325,7 +1388,11 @@ impl Coordinator {
             } else {
                 RemoteAuxiliary::DisabledIncomplete
             };
-            inner.record.last_committed = target.clone();
+            // Signing out and someone's own return to this computer leave the
+            // instance. A step back, the way home, and the return that follows
+            // a failed opening do not.
+            let left = signing_out || (matches!(action, ClientAction::ReturnLocal) && !recovering);
+            inner.record.last_committed = remembered(&inner.record, &inner.state, true, left);
             refresh_display(&mut inner);
             (epoch, target, inner.record.clone(), old_session, kept)
         };
@@ -1432,6 +1499,7 @@ impl Coordinator {
         if self.restore_started.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        let operation = self.show_operation(true, None);
         let restore = self.inner.lock().expect("client state").record.last_committed.clone();
         let result = loop {
             let result = self.restore_saved_account(&restore).await;
@@ -1455,6 +1523,7 @@ impl Coordinator {
                 self.view.changed(&state);
             }
         }
+        operation.settle(self.view.settle_retired().await.err());
         result
     }
 
@@ -1587,6 +1656,43 @@ fn order_catalog(inner: &mut Inner) {
             rank(server, &instance.id),
         )
     });
+}
+
+/// The instance the next launch opens again (`ConnectionRecord::last_committed`),
+/// as a commit or an escape leaves it.
+///
+/// An instance that is open is the one remembered. With this computer open,
+/// the instance remembered before stays remembered, so that a launch which
+/// has restored the account and not yet opened the instance, an opening that
+/// failed, or a launch that was cut short, is followed by another try at the
+/// next launch. It is forgotten only when:
+/// - someone left it (`left`: back to this computer, or signed out);
+/// - the account is no longer the one it was opened under (`same_account`);
+/// - the account's list, read while signed in, no longer has it at that
+///   address (deleted, unbound, transferred or renamed). A list that could
+///   not be read forgets nothing.
+fn remembered(record: &ConnectionRecord, state: &ClientState, same_account: bool, left: bool) -> ClientTarget {
+    let open = &state.connection.committed;
+    let ClientTarget::Remote {
+        instance_id,
+        canonical_origin,
+        ..
+    } = &record.last_committed
+    else {
+        return open.clone();
+    };
+    if left || !same_account || !open.is_local() {
+        return open.clone();
+    }
+    let read = state.account.status == AccountStatus::SignedIn && state.catalog.status == CatalogStatus::Ready;
+    let listed = state.catalog.instances.iter().any(|instance| {
+        instance.id == *instance_id
+            && instance_origin(instance).is_ok_and(|url| url.origin().ascii_serialization() == *canonical_origin)
+    });
+    if read && !listed {
+        return open.clone();
+    }
+    record.last_committed.clone()
 }
 
 fn committed_status(state: &ClientState) -> ConnectionStatus {

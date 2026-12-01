@@ -574,6 +574,8 @@ export function taskTimeout(row: HarnessDefinitionFacts): {
 
 export const TASK_ON_FAILURE_VALUES = ['none', 'agent', 'auto'] as const;
 export type TaskOnFailure = (typeof TASK_ON_FAILURE_VALUES)[number];
+export const TASK_ON_FAILURE_LABEL_KEYS = ['none', 'agent', 'auto', 'autoOneShot'] as const;
+export type TaskOnFailureLabelKey = (typeof TASK_ON_FAILURE_LABEL_KEYS)[number];
 
 // What a failed command run does. MIRROR of ``ScheduledTask.on_failure``: the
 // policy lives in ``metadata`` rather than a column, so absence, a non-object
@@ -586,8 +588,14 @@ export function taskOnFailure(row: HarnessDefinitionFacts): TaskOnFailure {
   const raw = (metadata as Record<string, unknown>).on_failure;
   if (typeof raw !== 'string') return 'none';
   const value = raw.trim().toLowerCase();
-  if (value === 'auto' && row.schedule_type === 'cron') return 'auto';
+  if (value === 'auto') return 'auto';
   return value === 'agent' ? 'agent' : 'none';
+}
+
+export function taskOnFailureLabelKey(row: HarnessDefinitionFacts): TaskOnFailureLabelKey {
+  const policy = taskOnFailure(row);
+  if (policy === 'auto' && row.schedule_type === 'at') return 'autoOneShot';
+  return policy;
 }
 
 // The last moment this row is known to have done anything.

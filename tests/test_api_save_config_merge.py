@@ -68,8 +68,6 @@ def _full_config_payload() -> dict:
                 "default_agent": None,
                 "default_model": None,
                 "default_reasoning_effort": None,
-                "error_retry_limit": 1,
-                "active_turn_timeout_seconds": 7200,
             },
             "claude": {
                 "enabled": True,
@@ -554,6 +552,20 @@ def test_save_config_merges_audio_asr_settings(monkeypatch, tmp_path, sqlite_sch
     for wrong in ("eighty", True, 80.5):
         with pytest.raises(ValueError):
             api.save_config({"audio_asr": {"app_hold_start_ms": wrong}})
+
+    # Separate mouse hold start on browser/Desktop: same schema and validation as app_hold_start_ms.
+    assert updated.audio_asr.mouse_hold_start_ms is None
+    mouse_timed = api.save_config({"audio_asr": {"mouse_hold_start_ms": 180}})
+    assert mouse_timed.audio_asr.mouse_hold_start_ms == 180
+    assert api.config_to_payload(mouse_timed)["audio_asr"]["mouse_hold_start_ms"] == 180
+    kept = api.save_config({"audio_asr": {"app_hold_start_ms": 100}})
+    assert kept.audio_asr.mouse_hold_start_ms == 180
+    assert kept.audio_asr.app_hold_start_ms == 100
+    assert api.save_config({"audio_asr": {"mouse_hold_start_ms": None}}).audio_asr.mouse_hold_start_ms is None
+    assert api.save_config({"audio_asr": {"mouse_hold_start_ms": "200"}}).audio_asr.mouse_hold_start_ms == 200
+    for wrong in ("two-hundred", True, 180.5):
+        with pytest.raises(ValueError):
+            api.save_config({"audio_asr": {"mouse_hold_start_ms": wrong}})
 
 
 def test_save_config_marks_explicit_audio_asr_disable_patch(monkeypatch, tmp_path, sqlite_schema_db_factory):
@@ -1345,7 +1357,8 @@ def test_full_config_serializers_cover_every_config_field(monkeypatch, tmp_path,
             f"{label} runtime missing: {runtime_field_names - set(payload['runtime'])}"
         )
         assert agents <= set(payload["agents"]), f"{label} agents missing: {agents - set(payload['agents'])}"
-        assert payload["agents"]["opencode"]["active_turn_timeout_seconds"] == 7200
+        assert "active_turn_timeout_seconds" not in payload["agents"]["opencode"]
+        assert "error_retry_limit" not in payload["agents"]["opencode"]
 
     _assert_complete("config_to_payload", api.config_to_payload(config))
 

@@ -42,6 +42,7 @@ import type {
   Source,
   SourceObservation,
   SourcePatch,
+  SourceProbeProviderResponse,
   SourceProbeResult,
   SourceRepaired,
   SupplyChannel,
@@ -283,6 +284,8 @@ export class ApiCallError extends Error {
   upstreamDetail?: string;
   /** The fresh quota summary a refusal carries (a reset card whose count changed). */
   quota?: QuotaSummary;
+  /** Additive provider-response block carried on pre-admission probe failures (e.g. HTTP 503 engine down). */
+  providerResponse?: SourceProbeProviderResponse;
   constructor(
     code: string,
     detail?: string,
@@ -474,6 +477,7 @@ export const apiFailure = (
   observation?: SourceObservation;
   upstreamStatus?: number;
   upstreamDetail?: string;
+  providerResponse?: SourceProbeProviderResponse;
 } | null =>
   err instanceof ApiCallError
     ? {
@@ -488,6 +492,7 @@ export const apiFailure = (
         observation: err.observation,
         upstreamStatus: err.upstreamStatus,
         upstreamDetail: err.upstreamDetail,
+        providerResponse: err.providerResponse,
       }
     : null;
 
@@ -541,6 +546,9 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
             typeof envelope.upstream_detail === 'string' ? envelope.upstream_detail : undefined,
           );
           if (envelope.quota && typeof envelope.quota === 'object') failure.quota = envelope.quota as QuotaSummary;
+          if (envelope.provider_response && typeof envelope.provider_response === 'object' && !Array.isArray(envelope.provider_response)) {
+            failure.providerResponse = envelope.provider_response as SourceProbeProviderResponse;
+          }
           throw failure;
         }
         return payload as T;
@@ -708,16 +716,22 @@ export const modelsApi: ModelsApi = {
   putAgentModels: (backend, body) => call<{ agent?: AgentSupply } & AgentSupply>(`/api/models/agents/${backend}/models`, jsonInit('PUT', body)).then((r) => (r.agent ?? r) as AgentSupply),
   getAgentModelCandidates: (backend) => call<{ candidates?: Record<string, unknown> }>(
     `/api/models/agents/${backend}/models/candidates`,
-  ).then((r) => ({
-    builtin: modelCandidates(r.candidates?.builtin, 'builtin'),
-    providers: modelCandidates(r.candidates?.providers, 'provider'),
-    // An in-list row's origin is whatever it was created as, so this group has
-    // no creation path of its own to fall back to. `manual` is the floor a row
-    // with no stated origin already carries (`blankBackendModel`), and nothing
-    // reads it here: these rows are disabled, and only a pickable candidate is
-    // ever poured into a draft.
-    in_list: modelCandidates(r.candidates?.in_list, 'manual'),
-  })),
+  ).then((r) => {
+    const newModelIds = Array.isArray(r.candidates?.new_model_ids)
+      ? r.candidates.new_model_ids.filter((id): id is string => typeof id === 'string' && id.length > 0)
+      : undefined;
+    return {
+      builtin: modelCandidates(r.candidates?.builtin, 'builtin'),
+      providers: modelCandidates(r.candidates?.providers, 'provider'),
+      // An in-list row's origin is whatever it was created as, so this group has
+      // no creation path of its own to fall back to. `manual` is the floor a row
+      // with no stated origin already carries (`blankBackendModel`), and nothing
+      // reads it here: these rows are disabled, and only a pickable candidate is
+      // ever poured into a draft.
+      in_list: modelCandidates(r.candidates?.in_list, 'manual'),
+      ...(newModelIds !== undefined ? { new_model_ids: newModelIds } : {}),
+    };
+  }),
   // The server treats this as a non-blocking, deduplicated gate rather than a
   // fetch command. Sending it on each debounced query lets the next keystroke
   // see a copy that arrived after the dialog's first search.

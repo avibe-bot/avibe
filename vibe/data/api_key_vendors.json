@@ -267,6 +267,51 @@
     }
   },
   {
+    "id": "keenable",
+    "label": "Keenable",
+    "official_base_url": "https://api.keenable.ai",
+    "protocol": "search",
+    "search": {
+      "service_id": "keenable/search",
+      "endpoint": "https://api.keenable.ai/v1/search",
+      "auth": "x-api-key",
+      "request": {
+        "method": "POST",
+        "query": "query",
+        "results": "max_results",
+        "defaults": {"snippet_max_length": 500}
+      },
+      "result": {
+        "results": "results",
+        "url": "url",
+        "title": "title",
+        "snippet": "snippet",
+        "page_age": "published_at"
+      },
+      "limits": {
+        "results_min": 1,
+        "results_max": 50,
+        "query_max_chars": null
+      },
+      "price": {
+        "unit": "search",
+        "usd_per_1k": 4.0,
+        "extra": [],
+        "as_of": "2026-11-28",
+        "url": "https://docs.keenable.ai/pricing"
+      },
+      "privacy": {
+        "provider": "Keenable",
+        "url": "https://docs.keenable.ai/data-privacy"
+      },
+      "free_check": null,
+      "service_refused_statuses": [400, 422],
+      "outcomes": {"credential": [401], "balance": [402], "limit": []},
+      "billing": {"nonempty_only": false, "unbilled_errors": []},
+      "tool_only": true
+    }
+  },
+  {
     "id": "exa-mcp",
     "label": "Exa (free)",
     "official_base_url": "https://mcp.exa.ai/mcp",
@@ -381,6 +426,58 @@
       },
       "tool_only": true,
       "default_enabled": false
+    }
+  },
+  {
+    "id": "keenable-public",
+    "label": "Keenable (free)",
+    "official_base_url": "https://api.keenable.ai/v1/search/public",
+    "protocol": "search",
+    "built_in": true,
+    "source_id": "src_keenablekeyless",
+    "search": {
+      "service_id": "keenable/public",
+      "default_enabled": false,
+      "default_in_chain": false,
+      "endpoint": "https://api.keenable.ai/v1/search/public",
+      "auth": "none",
+      "headers": {"X-Keenable-Title": "Avibe"},
+      "request": {
+        "method": "POST",
+        "query": "query",
+        "results": "max_results",
+        "defaults": {"snippet_max_length": 500}
+      },
+      "result": {
+        "results": "results",
+        "url": "url",
+        "title": "title",
+        "snippet": "snippet",
+        "page_age": "published_at"
+      },
+      "limits": {
+        "results_min": 1,
+        "results_max": 50,
+        "query_max_chars": null,
+        "attempt_seconds": 15,
+        "max_concurrent": 3
+      },
+      "price": {
+        "unit": "search",
+        "usd_per_1k": 0,
+        "extra": [],
+        "as_of": "2026-11-28",
+        "url": "https://docs.keenable.ai/api-reference/search"
+      },
+      "privacy": {
+        "provider": "Keenable",
+        "url": "https://docs.keenable.ai/data-privacy"
+      },
+      "free_check": null,
+      "service_refused_statuses": [400, 422],
+      "outcomes": {"credential": [], "balance": [], "limit": []},
+      "billing": {"nonempty_only": false, "unbilled_errors": []},
+      "tool_only": true
     }
   }
 ]

@@ -5,6 +5,7 @@ import { useEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const apiFetch = vi.hoisted(() => vi.fn());
+const recoverRemoteAuthFromSessionProbe = vi.hoisted(() => vi.fn(async () => {}));
 const showToast = vi.hoisted(() => vi.fn());
 
 // The local message store only learns about the stream through these two calls;
@@ -27,7 +28,7 @@ vi.mock('../lib/workbenchEventSource', () => ({
   createWorkbenchEventSource: (url: string) => new EventSource(url),
 }));
 
-vi.mock('../lib/apiFetch', () => ({ apiFetch }));
+vi.mock('../lib/apiFetch', () => ({ apiFetch, recoverRemoteAuthFromSessionProbe }));
 vi.mock('../lib/localStore', () => localStore);
 vi.mock('./ToastContext', () => ({ useToast: () => ({ showToast }) }));
 vi.mock('react-i18next', () => ({
@@ -37,6 +38,8 @@ vi.mock('react-i18next', () => ({
 import {
   WORKBENCH_EVENT_HEARTBEAT_FALLBACK_MS,
   WORKBENCH_EVENT_RETRY_INITIAL_MS,
+  WORKBENCH_EVENT_WAKE_PROOF_MS,
+  WORKBENCH_EVENT_WAKE_PROOF_RETRY_MS,
   workbenchEventStaleAfterMs,
 } from '../lib/workbenchEventConnection';
 import { liveStreamVia, setLiveStreamVia } from '../lib/liveStreamVia';
@@ -506,6 +509,8 @@ describe('ApiProvider workbench stream liveness', () => {
     mountConnectedStream();
     expect(localStore.noteLocalStoreStreamState).toHaveBeenLastCalledWith(true);
     awayAndBack({ awayMs: 5_000 });
+    // Separate later network return (outside the current foreground-wake tick).
+    vi.advanceTimersByTime(1);
     networkBack();
     emitControllerLeg(false);
     expect(localStore.noteLocalStoreStreamState).toHaveBeenLastCalledWith(false);
@@ -640,6 +645,57 @@ describe('ApiProvider workbench stream liveness', () => {
     FakeEventSource.latest().emit('connected', { type: 'connected' });
     vi.advanceTimersByTime(1_000);
     expect(declared.closed).toBe(true);
+  });
+
+  const sessionProbes = () => apiFetch.mock.calls.filter(([path]) => path === '/api/session').length;
+
+  it('asks the session why a stream failed, at once, in a browser, hidden or not', () => {
+    mountConnectedStream();
+    apiFetch.mockClear();
+    FakeEventSource.latest().onerror?.(new Event('error'));
+    expect(apiFetch).toHaveBeenCalledWith('/api/session', { cache: 'no-store' });
+    expect(sessionProbes()).toBe(1);
+
+    vi.advanceTimersByTime(WORKBENCH_EVENT_RETRY_INITIAL_MS);
+    emitHandshake(2);
+    apiFetch.mockClear();
+    setVisibility('hidden');
+    FakeEventSource.latest().onerror?.(new Event('error'));
+    expect(sessionProbes()).toBe(1);
+  });
+
+  it('in a shell with a direct path, sends nothing for a stream that fails while the page is hidden', async () => {
+    const shell = installDirectShell({ direct: 3 });
+    await mountDirectPage();
+    await shell.answer(0, 0);
+    emitHandshakeVia(1, 'direct');
+    emitControllerLeg(true);
+    emitHeartbeat();
+    const first = FakeEventSource.latest();
+
+    // The App goes to the background and closes its port: the stream's
+    // socket ends while the page is hidden. A request sent now would leave by
+    // a connection of WebKit's own, and the page would stay on it.
+    setVisibility('hidden');
+    apiFetch.mockClear();
+    first.onerror?.(new Event('error'));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(apiFetch).not.toHaveBeenCalled();
+    expect(first.closed).toBe(true);
+    expect(FakeEventSource.instances).toHaveLength(1);
+
+    // The return opens the stream again, as it always did for a stream that
+    // died while the page was away.
+    setVisibility('visible');
+    await shell.answer(1, 0);
+    expect(FakeEventSource.instances).toHaveLength(2);
+    expect(FakeEventSource.latest().closed).toBe(false);
+
+    // Shown, a failed stream is asked about as before.
+    emitHandshakeVia(2, 'direct');
+    apiFetch.mockClear();
+    FakeEventSource.latest().onerror?.(new Event('error'));
+    expect(sessionProbes()).toBe(1);
   });
 
   it('opens the first stream only after the direct baseline, and at once without the capability', async () => {
@@ -1784,5 +1840,93 @@ describe('ApiProvider workbench stream liveness', () => {
 
     setVisibility('visible');
     expect(FakeEventSource.instances).toHaveLength(2);
+  });
+
+  it('reports each live stream reconnect cycle with its reason when pageDiagnostics is available', async () => {
+    const shell = installDirectShell({ direct: 2, pageDiagnostics: 1 });
+    await mountDirectPage();
+    await shell.answer(0, 0);
+    emitHandshake(1);
+    emitControllerLeg(true);
+    emitHeartbeat();
+
+    const reconnectCalls = () =>
+      shell.call.mock.calls
+        .filter(([method]) => method === 'page.streamReconnect')
+        .map(([, params]) => params);
+
+    // Initial connect is not a reconnect.
+    expect(reconnectCalls()).toEqual([]);
+
+    // 1) Error -> reconnecting -> connected
+    FakeEventSource.latest().onerror?.(new Event('error'));
+    await vi.advanceTimersByTimeAsync(WORKBENCH_EVENT_RETRY_INITIAL_MS);
+    emitHandshake(2);
+    emitControllerLeg(true);
+    emitHeartbeat();
+    expect(reconnectCalls()).toEqual([{ reason: 'error' }]);
+
+    // 2) Heartbeat liveness timeout -> reconnecting -> connected
+    await vi.advanceTimersByTimeAsync(STALE_AFTER_MS);
+    await vi.advanceTimersByTimeAsync(WORKBENCH_EVENT_RETRY_INITIAL_MS);
+    emitHandshake(3);
+    emitControllerLeg(true);
+    emitHeartbeat();
+    expect(reconnectCalls()).toEqual([{ reason: 'error' }, { reason: 'liveness' }]);
+
+    // 3) Native shell closure (link_ended) -> reconnecting -> connected
+    shell.emit({ preferred: 'tunnel', sequence: 1, closure: 1 });
+    emitHandshake(4);
+    emitControllerLeg(true);
+    emitHeartbeat();
+    expect(reconnectCalls()).toEqual([
+      { reason: 'error' },
+      { reason: 'liveness' },
+      { reason: 'link_ended' },
+    ]);
+
+    // 4) Controller leg drop/recovery -> other
+    emitControllerLeg(false);
+    emitControllerLeg(true);
+    expect(reconnectCalls()).toEqual([
+      { reason: 'error' },
+      { reason: 'liveness' },
+      { reason: 'link_ended' },
+      { reason: 'other' },
+    ]);
+  });
+
+  it('reports wake-proof liveness recycles with reason "liveness"', async () => {
+    const shell = installDirectShell({ direct: 2, pageDiagnostics: 1 });
+    await mountDirectPage();
+    await shell.answer(0, 0);
+    const first = FakeEventSource.latest();
+    Object.assign(first, { ping: () => true });
+    first.emit('connected', {
+      sub_id: 1,
+      interval_ms: WORKBENCH_EVENT_HEARTBEAT_FALLBACK_MS,
+      ping: true,
+    });
+    emitControllerLeg(true);
+    emitHeartbeat();
+
+    const reconnectCalls = () =>
+      shell.call.mock.calls
+        .filter(([method]) => method === 'page.streamReconnect')
+        .map(([, params]) => params);
+
+    setVisibility('hidden');
+    vi.advanceTimersByTime(5_000);
+    setVisibility('visible');
+
+    vi.advanceTimersByTime(WORKBENCH_EVENT_WAKE_PROOF_MS);
+    vi.advanceTimersByTime(WORKBENCH_EVENT_WAKE_PROOF_RETRY_MS);
+    vi.advanceTimersToNextTimer();
+    expect(first.closed).toBe(true);
+    expect(FakeEventSource.instances).toHaveLength(2);
+
+    emitHandshake(2);
+    emitControllerLeg(true);
+    expect(reconnectCalls()).toEqual([{ reason: 'liveness' }]);
   });
 });

@@ -77,6 +77,9 @@ jobs:
 
   desktop-shell:
     needs: changes
+    permissions:
+      contents: read
+      actions: read  # post-merge cache inventory; no cache-management writes
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['desktop-shell'] == 'run'
     uses: ./.github/workflows/desktop-shell.yml
 
@@ -165,7 +168,7 @@ jobs:
 
   sensitive-proof:
     permissions: {contents: read, actions: read}
-    needs: [changes, model-hub-hosted-wire, ui-browser-checks, windows-control-ipc, install-upgrade-shards, windows-install-smoke-runners, desktop-shell, ios-shell, manifest-consistency, unit-tests, install-upgrade-regression, windows-install-smoke]
+    needs: [changes, model-hub-hosted-wire, ui-browser-checks, windows-control-ipc, windows-model-hub, windows-agent, install-upgrade-shards, windows-install-smoke-runners, desktop-shell, ios-shell, manifest-consistency, unit-tests, install-upgrade-regression, windows-install-smoke]
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && (needs.changes.outputs.portfolio != 'true' || needs.changes.outputs.sensitive == 'true')
     runs-on: ubuntu-latest
     steps:
@@ -243,7 +246,9 @@ jobs:
           path: ~/.cache/uv
           key: ${{ runner.os }}-${{ runner.arch }}-ci-uv-0.13.7-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
       - name: Install package and test dependencies
-        run: uv pip install --system -e . --group dev
+        # PyPI can expose the lxml sdist before its Linux wheels. Accept a
+        # compatible wheel instead of requiring XML headers on the runner.
+        run: uv pip install --system --only-binary lxml -e . --group dev
       - name: Validate removed-feature compatibility contract
         run: |
           pytest -q tests/test_memory_removal.py tests/test_admin_notifications.py \
@@ -376,7 +381,7 @@ jobs:
               npm run test:inbox-return
           - lane: 2
             suites: |
-              npm run test:workbench-general -- sidebar-floating.spec.ts desktop-window-chrome.spec.ts show-controls-cleanup.spec.ts composer-route-trigger.spec.ts skills-dialog.spec.ts bots.spec.ts project-expansion-return.spec.ts
+              npm run test:workbench-general -- sidebar-floating.spec.ts desktop-window-chrome.spec.ts show-controls-cleanup.spec.ts composer-route-trigger.spec.ts skills-dialog.spec.ts bots.spec.ts project-expansion-return.spec.ts cocoon-script-editor.spec.ts
               # Against the built app: StrictMode's dev double-mount drops the picker's first open.
               npm run test:workbench-general-build -- composer-mention-picker.spec.ts inbox-skeleton-loading.spec.ts
               npm run test:project-order
@@ -638,7 +643,7 @@ jobs:
         # jsonschema) cannot drift from pyproject.
         # Release dependency tests build/rebuild tiny wheel/sdist fixtures;
         # install their build frontends so those acceptance cases cannot skip.
-        run: uv pip install --system -e . --group dev hatchling hatch-vcs tomlkit editables
+        run: uv pip install --system --only-binary lxml -e . --group dev hatchling hatch-vcs tomlkit editables
 
       # Only the tests run with loopback alone, so no process a test starts can
       # reach past it; installing dependencies above still needs the network.
@@ -714,7 +719,7 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-ci-uv-0.13.7-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
       - name: Install package and test dependencies
         if: steps.manifest.outputs.changed == 'true'
-        run: uv pip install --system -e . --group dev
+        run: uv pip install --system --only-binary lxml -e . --group dev
       - name: Compare the hosted passthrough of both engines
         if: steps.manifest.outputs.changed == 'true'
         env:
@@ -873,7 +878,7 @@ jobs:
 
       # Deciding what a workflow's pytest command selects collects test modules.
       - name: Install package and test deps
-        run: uv pip install --system -e . --group dev
+        run: uv pip install --system --only-binary lxml -e . --group dev
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
@@ -921,13 +926,15 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-ci-uv-0.13.7-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
 
       - name: Install package and test deps
-        run: uv pip install --system -e . --group dev
+        run: uv pip install --system --only-binary lxml -e . --group dev
 
       - name: Guard the migration graph against every released version
         run: |
           set -o pipefail
           output="$RUNNER_TEMP/migration-release-guard.log"
-          python -m pytest tests/test_migration_release_guard.py tests/test_github_read_retry.py -ra | tee "$output"
+          python -m pytest tests/test_migration_release_guard.py tests/test_github_read_retry.py \
+            tests/test_device_health_release_compat.py tests/test_device_cutover_released.py \
+            tests/test_mobile_health_history.py::test_actual_4509_store_roundtrip_when_release_source_is_available -ra | tee "$output"
           # The release-history properties skip themselves when no tags are reachable so
           # the sharded unit job stays green on its shallow checkout. This job is the one
           # that supplies the history, so here a skip means the guard proved nothing.
@@ -1019,7 +1026,7 @@ jobs:
 
       - name: Install package and test dependencies
         run: |
-          uv pip install --system dist/*.whl pytest
+          uv pip install --system ${{ runner.os == 'Linux' && '--only-binary lxml' || '' }} dist/*.whl pytest
 
       - name: Prepare Show Runtime manifest for fixture wheels
         if: runner.os == 'Linux'
@@ -1659,7 +1666,8 @@ jobs:
           -k "not without_walking_it and not bounded_by_lines and not stays_linear and not nfkc_expansion"
           tests/agent_core/tools/test_read.py tests/agent_core/tools/test_write_edit.py
           tests/agent_core/tools/test_file_kinds.py tests/agent_core/tools/test_normalize.py
-          tests/agent_core/tools/test_args.py
+          tests/agent_core/tools/test_args.py tests/agent_core/tools/test_database_file_reads.py
+          tests/test_file_browser_backend.py::test_entry_ops_handle_cyclic_symlink
 
       - name: Verify Vibey's tool lines
         run: python -m pytest -q -ra tests/test_vibey_agent.py -k relative_tool_path

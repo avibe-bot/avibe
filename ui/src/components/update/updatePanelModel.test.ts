@@ -93,3 +93,49 @@ describe("a standalone Runtime's own report of an install", () => {
   });
 });
 
+describe('a host-started install on a desktop-managed host', () => {
+  const started = '2026-11-20T07:03:17Z';
+
+  it('beats an old offer, terminal receipt, control error, or prior remote timeout', () => {
+    const staleHost = relay({
+      phase: 'available',
+      latest: '3.2.7',
+      has_update: true,
+      remote_request: receipt('failed', '3.2.7', '2026-11-13T06:30:00Z'),
+      control_request: {
+        request_id: 'control-1', action: 'check', enabled: null, phase: 'failed',
+        error_code: 'update_in_progress', updated_at: '2026-11-20T07:04:00Z',
+      },
+      install: { phase: 'installing', target: '3.2.8-rc.1', started_at: started },
+    });
+    const installing = modelFromDesktopRelay(staleHost, {
+      requesting: false, error: 'update_in_progress', timedOut: true, disconnected: false,
+    });
+    expect(installing.status).toEqual({ kind: 'installing' });
+    expect(installing.latest).toBe('3.2.8rc1');
+
+    const restarting = modelFromDesktopRelay(
+      { ...staleHost, install: { phase: 'restarting', target: null, started_at: started } },
+      { requesting: false, error: null, timedOut: true, disconnected: true },
+    );
+    expect(restarting.status).toEqual({ kind: 'restarting' });
+    expect(restarting.latest).toBe('3.2.7');
+
+    // A host that drops offline while its last snapshot still said `installing` reads as restarting.
+    const disconnectedInstalling = modelFromDesktopRelay(
+      staleHost,
+      { requesting: false, error: null, timedOut: false, disconnected: true },
+    );
+    expect(disconnectedInstalling.status).toEqual({ kind: 'restarting' });
+  });
+
+  it('reports timeout only when following that host install timed out', () => {
+    const model = modelFromDesktopRelay(relay({
+      phase: 'available', latest: '3.2.7', has_update: true,
+      install: { phase: 'restarting', target: '3.2.7', started_at: started },
+    }), { ...quiet, installTimedOut: true });
+    expect(model.status).toEqual({ kind: 'update-failed', reason: 'timeout' });
+    expect(model.latest).toBe('3.2.7');
+  });
+});
+

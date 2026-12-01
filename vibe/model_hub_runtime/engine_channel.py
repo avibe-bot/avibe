@@ -123,14 +123,14 @@ def _open_index(request: urllib.request.Request, *, timeout: float) -> _BoundedR
     return _BoundedResponse(urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout))
 
 
-def fetch_channel_index() -> bytes:
+def fetch_channel_index(*, retry_log_level: int = logging.WARNING) -> bytes:
     """Download the index from its one fixed URL: no redirect, bounded size."""
 
     request = urllib.request.Request(
         CHANNEL_INDEX_URL,
         headers={"User-Agent": "avibe-model-hub-engine-channel", "Accept": "application/json"},
     )
-    return fetch_bytes(request, timeout=_FETCH_TIMEOUT_SECONDS, opener=_open_index)
+    return fetch_bytes(request, timeout=_FETCH_TIMEOUT_SECONDS, opener=_open_index, retry_log_level=retry_log_level)
 
 
 @dataclass(frozen=True)
@@ -157,7 +157,7 @@ class EngineChannel:
         *,
         roots: TrustRoots | None = None,
         verifier: SignatureVerifier | None = None,
-        fetch: Callable[[], bytes] = fetch_channel_index,
+        fetch: Callable[[], bytes] | None = None,
         avibe_version: str | None = None,
     ) -> None:
         self.manager = manager or EngineRuntimeManager()
@@ -166,7 +166,7 @@ class EngineChannel:
             _resolve_avault_binary, popen_kwargs=isolated_subprocess_kwargs(console=False)
         )
         self.store = ChannelStateStore(self.manager.runtime_dir / "channel")
-        self._fetch = fetch
+        self._fetch = fetch or (lambda: fetch_channel_index(retry_log_level=self._diagnostic_level()))
         # Authenticated withdrawals learned in THIS process may block execution
         # when state publication fails. Keep failures additive until a refresh
         # actually succeeds; rejecting another attempt cannot forget them. This
@@ -191,6 +191,27 @@ class EngineChannel:
         if not self.roots.commissioned:
             return "uncommissioned"
         return None
+
+    def _awaiting_first_index(self) -> bool:
+        # Only absence of the acceptance record hides controls. Do not read
+        # or authenticate it here: unreadable history must not hide recovery.
+        # Its presence is never authority to select or execute an engine.
+        try:
+            self.store.state_path.lstat()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            pass  # Unknown is not absent.
+        return False
+
+    def dependency_participation(self) -> str | None:
+        reason = self.opt_out_reason()
+        if reason:
+            return "opted_out" if reason == "manifest_override" else reason
+        return "awaiting_first_index" if self._awaiting_first_index() else None
+
+    def _diagnostic_level(self) -> int:
+        return logging.DEBUG if self._awaiting_first_index() else logging.WARNING
 
     def refresh(self) -> ChannelStatus:
         """Download, authenticate and record the index. Never raises.
@@ -222,7 +243,7 @@ class EngineChannel:
             except ChannelError as exc:
                 # This attempt never became authoritative. Neither publish its
                 # withdrawals nor discard restrictions from an earlier failure.
-                logger.warning("Model Hub engine channel index rejected: %s", exc)
+                logger.log(self._diagnostic_level(), "Model Hub engine channel index rejected: %s", exc)
                 return ChannelStatus("rejected", exc.reason, exc.detail)
             except Exception as exc:  # noqa: BLE001 - a refresh reports, it does not raise
                 if payload is not None:

@@ -51,6 +51,7 @@ capability:
     - tests/test_model_hub_migration_bearer.py
     - tests/test_model_hub_transport_leases.py
     - tests/test_model_hub_hosted_executor.py
+    - tests/test_model_hub_keenable.py
     - tests/test_model_hub_parallel.py
     - tests/test_model_hub_keyless_catalog.py
     - tests/test_model_hub_search_chain.py
@@ -627,6 +628,14 @@ scenarios:
       - 'ui/src/components/settings/models/imageModelCopy.test.ts::MH-HOSTED-UI-022: every bundled image model has a description in each locale'
       - 'ui/src/components/settings/models/ToolsTab.test.tsx::MH-HOSTED-UI-022: with every offered model refused, points at the clears rather than asking for a key'
       - 'ui/src/components/settings/models/ToolsTab.test.tsx::MH-HOSTED-UI-022: with no image model offered, names the vendors whose key would add one'
+  - id: MH-VIBEY-012
+    name: A newly listed model can be hinted without equipping it; three views or dismissal silence it for the account
+    status: covered
+    kind: contract
+    layer: contract
+    test: tests/test_model_hub_vibey_consumer.py::test_vibey_hint_only_names_newly_listed_first_party_chat_models
+    related_tests:
+      - tests/test_home_preferences.py::test_vibey_hint_views_follow_account_not_candidate_reads
   - id: MH-VIBEY-007
     name: Vibey starts once with the user's Sources and built-in Agent models, seeded when its first Source exists
     status: covered
@@ -3160,6 +3169,11 @@ scenarios:
     test: tests/test_model_hub_search_chain.py::test_vendor_request_mapping_meter_and_evidence
     related_tests:
       - tests/test_model_hub_keyless_catalog.py::test_json_only_keyless_vendor_roundtrip_dispatch_and_session_reuse
+      - tests/test_model_hub_keyless_catalog.py::test_json_only_keyless_http_vendor_headers_privacy_and_dispatch
+      - tests/test_model_hub_keenable.py::test_keenable_public_opt_in_dispatch_headers_and_outcomes
+      - tests/test_model_hub_keenable.py::test_keenable_public_persisted_collision_blocks_dispatch
+      - tests/test_model_hub_keenable.py::test_keenable_public_ignores_environment_https_proxy
+      - tests/test_model_hub_keenable.py::test_keenable_public_rejects_redirects_and_oversized_responses
       - tests/test_model_hub_parallel.py::test_parallel_opt_in_dispatch_headers_and_teardown
       - tests/test_model_hub_parallel.py::test_parallel_persisted_collision_blocks_registered_dispatch
       - tests/test_model_hub_parallel.py::test_parallel_ignores_environment_https_proxy
@@ -3317,7 +3331,7 @@ scenarios:
     kind: guard
     layer: unit
     test:
-      - tests/test_model_hub_engine_channel_client.py::test_this_avibe_ships_no_channel_key_so_the_channel_is_off
+      - tests/test_model_hub_engine_channel_client.py::test_an_avibe_without_a_channel_key_keeps_the_channel_off
       - tests/test_model_hub_engine_channel_client.py::test_a_recorded_withdrawal_stays_in_force_when_this_avibe_has_no_readable_key
   - id: MH-ENGINE-CHANNEL-006
     name: A manifest override opts out of the channel, and offline mode adopts nothing while a recorded withdrawal still applies
@@ -3372,15 +3386,15 @@ scenarios:
       - tests/test_model_hub_engine_qualification.py::test_an_artifact_holding_untrusted_reports_is_parsed_as_data
       - tests/test_model_hub_engine_qualification.py::test_an_assembled_authority_result_is_rejected_as_an_untrusted_rehearsal
   - id: MH-ENGINE-CHANNEL-011
-    name: Every engine release the channel lists, withdrawn ones and rollback targets included, stays under the release guard, which restores lost assets from a backup that still verifies and never overwrites published bytes
+    name: The release guard covers shipped engine bundles and live rollback targets, skips historical-only fallback metadata, and restores lost assets without overwriting published bytes
     status: covered
     kind: recovery
     layer: unit
     test:
       - tests/test_model_hub_engine_release_guard.py::test_assets_a_published_release_lost_are_restored_from_a_verified_backup_without_touching_the_rest
       - tests/test_model_hub_engine_release_guard.py::test_published_bytes_that_changed_under_their_names_are_never_overwritten
-      - tests/test_model_hub_engine_release_guard.py::test_the_guard_covers_the_packaged_engine_and_every_release_the_channel_lists
-      - tests/test_model_hub_engine_channel_producer.py::test_the_guard_is_given_every_listed_release_withdrawn_ones_and_rollback_targets_included
+      - tests/test_model_hub_engine_release_guard.py::test_guard_unions_shipped_bundles_with_live_channel_manifests
+      - tests/test_model_hub_engine_channel_producer.py::test_guard_lists_live_rollback_target_but_not_its_withdrawn_predecessor
   - id: MH-ENGINE-CHANNEL-012
     name: A channel sequence is only ever signed over the payload it was committed with, a retry republishes the identical envelope, and concurrent signers never share a sequence
     status: covered

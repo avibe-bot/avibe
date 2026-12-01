@@ -164,15 +164,51 @@ describe('NativePcmCapture', () => {
     expect(listeners).toHaveLength(0);
     expect(holdListeners).toHaveLength(0);
 
-    // Numbers and the variant only: nothing else of what the App said is kept.
+    // Numbers, the variant, and fixed-set route/why only: nothing else of what the App said is kept.
     const attempt = trace.toEvent('sent').attempts[0];
     expect(attempt).toMatchObject({
       kind: 'native', mic: 'ok', end: 'rendered',
-      hold: 'early', holdRecMs: 200, holdLiveMs: 61, holdBufMs: 160, holdAdoptMs: 231, holdUpMs: 2_480, holdActMs: 38, holdStartMs: 21,
+      hold: 'early', holdRoute: 'Speaker', holdRecMs: 200, holdLiveMs: 61, holdBufMs: 160, holdAdoptMs: 231, holdUpMs: 2_480, holdActMs: 38, holdStartMs: 21,
     });
     expect(Object.keys(attempt).filter((key) => key.startsWith('hold')).sort()).toEqual(
-      ['hold', 'holdActMs', 'holdAdoptMs', 'holdBufMs', 'holdLiveMs', 'holdRecMs', 'holdStartMs', 'holdUpMs'],
+      ['hold', 'holdActMs', 'holdAdoptMs', 'holdBufMs', 'holdLiveMs', 'holdRecMs', 'holdRoute', 'holdStartMs', 'holdUpMs'],
     );
+  });
+
+  it('keeps the App\'s hold why and output route from fixed sets, maps unknown values to unknown, and omits absent fields', async () => {
+    const runWithTimings = async (timings: Record<string, unknown>) => {
+      const on = handlers();
+      const trace = new VoiceCaptureTrace('hold', 'dictation-why');
+      adoptAnswer = async () => ({ sampleRate: 16_000, timings });
+      const capture = adoptedCaptureFactory('n0123456789abcdef')(emptyVoiceStream(), 16_000, 0, on, 5_000, trace) as NativePcmCapture;
+      await capture.start();
+      const attempt = trace.toEvent('sent').attempts[0];
+      capture.stop();
+      for (const listener of [...listeners]) listener({ take: 'n0123456789abcdef', ended: true });
+      return attempt;
+    };
+
+    const otherAudio = await runWithTimings({ variant: 'late', why: 'other', route: 'Speaker' });
+    expect(otherAudio).toMatchObject({ hold: 'late', holdWhy: 'other', holdRoute: 'Speaker' });
+
+    const bluetooth = await runWithTimings({ variant: 'late', why: 'bluetooth', route: 'BluetoothA2DPOutput' });
+    expect(bluetooth).toMatchObject({ hold: 'late', holdWhy: 'bluetooth', holdRoute: 'BluetoothA2DPOutput' });
+
+    const noOutput = await runWithTimings({ variant: 'early', route: 'none' });
+    expect(noOutput).toMatchObject({ hold: 'early', holdRoute: 'none' });
+    expect('holdWhy' in noOutput).toBe(false);
+
+    const unknownValues = await runWithTimings({ variant: 'late', why: 'call_audio', route: 'Owner AirPods Pro' });
+    expect(unknownValues).toMatchObject({ hold: 'late', holdWhy: 'unknown', holdRoute: 'unknown' });
+
+    const neither = await runWithTimings({ variant: 'early' });
+    expect(neither.hold).toBe('early');
+    expect('holdWhy' in neither).toBe(false);
+    expect('holdRoute' in neither).toBe(false);
+
+    const emptyAndNonString = await runWithTimings({ variant: 'early', why: 123, route: '' });
+    expect('holdWhy' in emptyAndNonString).toBe(false);
+    expect('holdRoute' in emptyAndNonString).toBe(false);
   });
 
   // From TestFlight 52.1: when the microphone could start, and the App's counts of the touches
@@ -201,6 +237,34 @@ describe('NativePcmCapture', () => {
       holdT: 50, holdDlyMs: 14, holdArmMs: 66, holdBeginMs: 66, holdCatMs: 9, holdPrepMs: 28,
       holdTaps: 19, holdTapsMoved: 2, holdTapsOpen: 1, holdTapsW50: 9, holdTapsW80: 4, holdTapsW100: 0, holdTapsW120: 0,
       holdTapsLost: 3, holdTapsC50: 0, holdTapsC80: 1, holdTapsC100: 2, holdTapsC120: 3,
+    });
+  });
+
+  it('keeps how the App\'s engine was started again after its configuration changed', async () => {
+    const on = handlers();
+    const trace = new VoiceCaptureTrace('hold', 'dictation-5');
+    adoptAnswer = async () => ({ sampleRate: 16_000, timings: { variant: 'early' } });
+    const capture = adoptedCaptureFactory('n0123456789abcdef')(emptyVoiceStream(), 16_000, 0, on, 5_000, trace) as NativePcmCapture;
+    await capture.start();
+    capture.stop();
+    for (const listener of [...holdListeners]) {
+      listener({
+        phase: 'timings',
+        take: 'n0123456789abcdef',
+        timings: {
+          variant: 'early', restarts: 1,
+          cfgFrom: 'MicrophoneBuiltIn', cfgFromHz: 48_000, cfgFromCh: 1,
+          cfgTo: 'AirPodsMicrophone', cfgToHz: 24_000, cfgToCh: 1,
+        },
+      });
+    }
+    for (const listener of [...listeners]) listener({ take: 'n0123456789abcdef', ended: true });
+    const attempt = trace.toEvent('sent').attempts[0];
+    expect(attempt).toMatchObject({
+      holdRestarts: 1,
+      holdCfgFrom: 'MicrophoneBuiltIn', holdCfgFromHz: 48_000, holdCfgFromCh: 1,
+      // A port the trace does not name is `other`.
+      holdCfgTo: 'other', holdCfgToHz: 24_000, holdCfgToCh: 1,
     });
   });
 

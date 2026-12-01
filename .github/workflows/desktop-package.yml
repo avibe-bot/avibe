@@ -245,8 +245,22 @@ jobs:
           --release-tag "$RELEASE_TAG" --env-file "$GITHUB_ENV"
           --work-dir "$RUNNER_TEMP/apple-signing"
 
+      - name: Prepare Show Runtime manifest
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        shell: bash
+        run: |
+          args=()
+          if [[ -n "$RELEASE_TAG" ]]; then args+=(--release-tag "$RELEASE_TAG"); fi
+          python scripts/prepare_local_show_runtime_manifest.py "${args[@]}" --output "$RUNNER_TEMP/show-runtime-manifest.json"
+
       # Reads AVIBE_CODESIGN_IDENTITY/KEYCHAIN when the identity was imported.
       - name: Build verified private Runtime
+        # A manual Stage 2 replay uses this workflow from master but the builder
+        # from the historical tag. Do not pass a new CLI flag to an old builder.
+        env:
+          AVIBE_DESKTOP_SHOW_MANIFEST: ${{ runner.temp }}/show-runtime-manifest.json
         run: >
           python desktop/scripts/build-runtime-bundle.py
           --target "${{ matrix.target }}"

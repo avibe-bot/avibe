@@ -94,6 +94,8 @@ export function MemberHome() {
                 triggerClassName="max-w-[min(60vw,360px)]"
                 speed={ns.speed}
                 onSpeedChange={ns.setSpeed}
+                shortcutEnabled={surfaceActive && !ns.sending && ns.loaded}
+                onReturnFocus={() => composerRef.current?.focusInput()}
               />
             }
             onSend={send}

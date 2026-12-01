@@ -151,6 +151,7 @@ def fetch_bytes(
     timeout: float,
     policy: RetryPolicy = DOWNLOAD_RETRY_POLICY,
     opener: Callable[..., Any] | None = None,
+    retry_log_level: int = logging.WARNING,
 ) -> bytes:
     resolved_opener = opener or urllib.request.urlopen
 
@@ -158,7 +159,7 @@ def fetch_bytes(
         with resolved_opener(request, timeout=timeout) as response:
             return response.read()
 
-    return _run_with_retry(request, operation, policy=policy)
+    return _run_with_retry(request, operation, policy=policy, retry_log_level=retry_log_level)
 
 
 def download_sources(url: str) -> list[str]:
@@ -360,6 +361,7 @@ def _run_with_retry(
     operation: Callable[[], T],
     *,
     policy: RetryPolicy,
+    retry_log_level: int = logging.WARNING,
 ) -> T:
     if policy.max_attempts < 1:
         raise ValueError("retry policy must allow at least one attempt")
@@ -375,7 +377,8 @@ def _run_with_retry(
             if not details.get("retryable") or attempt >= policy.max_attempts:
                 raise DependencyNetworkError(details) from exc
             delay = _retry_delay(details, attempt, policy)
-            logger.warning(
+            logger.log(
+                retry_log_level,
                 "Dependency request attempt %d/%d failed for %s (%s); retrying in %.1fs",
                 attempt,
                 policy.max_attempts,

@@ -10,6 +10,8 @@ export interface DockValue {
   order: string[];
   /** Installed AI pages (built-ins are implicitly installed, not listed here). */
   pins: DockPin[];
+  /** Authoritative visible built-in app ids from the Dock provider (server-backed when loaded). */
+  builtinIds?: string[];
   /** Whether a session's Show Page is installed (pinned). */
   isPinned: (sessionId: string) => boolean;
   /** Whether a Dock id (built-in or `show:<id>`) is currently in the Dock. */
@@ -35,4 +37,8 @@ export function useDock(): DockValue {
   const ctx = useContext(DockContext);
   if (!ctx) throw new Error('useDock must be used within a DockProvider');
   return ctx;
+}
+
+export function useOptionalDock(): DockValue | null {
+  return useContext(DockContext);
 }

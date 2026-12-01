@@ -21,7 +21,7 @@ import { GuardImpact } from './GuardImpact';
 import { HostedCapabilityChips } from './HostedCapabilityChips';
 import { modelCapabilities } from './hostedTools';
 import { searchServicesActive, serviceVendorForSource, webSearchTool, isSyntheticKeylessSource, keylessEndpoint as catalogKeylessEndpoint } from './searchServices';
-import { SearchServiceSettings, SearchVendorGlyph, ServiceMonthLine } from './SearchServiceParts';
+import { SearchServiceSettings, SearchVendorGlyph, SearchVendorPrivacy, ServiceMonthLine } from './SearchServiceParts';
 import { FetchServiceSettings } from './WebFetchOrder';
 import { webFetchTool, fetchVendorForSource } from './webFetch';
 import { confirmGuardPlan, sendAgreed, unansweredRefusal } from './guardedWrite';
@@ -61,7 +61,7 @@ import {
 import { reconcileUnknownWrite } from './reconcileUnknownWrite';
 import { foldRegionRead, loadingRegion, readRegion, regionFailed, type RegionRead } from './regionRead';
 import { serviceMonthUsage, type ServiceMonth } from './usageProjection';
-import { REPAIR_DESTINATION, REPAIR_LABEL_KEY, reauthBodyKey, reauthCost, repairAction, wasBlocked } from './repair';
+import { REPAIR_DESTINATION, REPAIR_LABEL_KEY, canReauth, reauthBodyKey, reauthCost, repairAction, wasBlocked } from './repair';
 import { QUOTA_EXHAUSTED, RATE_LIMITED } from './supply';
 import { activeSourceAdoption, sourceStatePresentation } from './sourceStatePresentation';
 import { useDeadlineClock } from './useDeadlineClock';
@@ -820,6 +820,10 @@ export const SourceDetailPanel: React.FC<{
   // Source's dedicated free-check/trial route.
   const repair = repairAction(source);
   const repairDestination = repair ? REPAIR_DESTINATION[repair] : null;
+  const reauthRepair = repairDestination === 'reauth_dialog';
+  // Hub subscriptions always offer elective re-sign (ui/design: models/source-detail/hub-subscription);
+  // native CLI subscriptions stay repair-only because starting a native re-sign clears sibling sources.
+  const canOfferReauth = reauthRepair || (canReauth(source) && source.supply_channel === 'hub' && source.protocol !== 'search');
   const editDialogOpen = manageStage.kind === 'editing'
     || manageStage.kind === 'edit_failed'
     || (manageStage.kind === 'submitting_edit' && manageStage.surface === 'edit');
@@ -847,8 +851,11 @@ export const SourceDetailPanel: React.FC<{
   const lastFetched = source.last_discovered_at
     ? formatRelativeTime(source.last_discovered_at, t)
     : t('settings.models.sourceDetail.metadata.neverFetched');
-  const testable = !keylessBuiltin && source.kind === 'api_key' && source.protocol !== 'search' && source.supply_channel === 'hub';
-  // An account has no test request of its own: its pause is lifted by asking the vendor for its quota.
+  const testable = !keylessBuiltin
+    && (source.kind === 'api_key' || source.kind === 'subscription')
+    && source.protocol !== 'search'
+    && source.supply_channel === 'hub';
+  // A subscription paused for quota or rate can also be resumed by asking the vendor for its quota.
   const quotaPaused = source.kind === 'subscription' && source.supply_channel === 'hub' && source.state.status === 'cooldown'
     && (source.state.detail_key === QUOTA_EXHAUSTED || source.state.detail_key === RATE_LIMITED);
   const refreshQuota = async () => {
@@ -899,6 +906,7 @@ export const SourceDetailPanel: React.FC<{
           {fetchSettings}
           <div className="model-hub-tool-note flex flex-col gap-2 px-5 py-4">
             {keylessBuiltin && keylessEndpoint && <p>{t('settings.models.searchServices.keylessQueryDestination', { endpoint: keylessEndpoint })}</p>}
+            <SearchVendorPrivacy privacy={serviceVendor?.privacy} />
             <p>{t(keylessBuiltin ? 'settings.models.searchServices.keylessCustody' : 'settings.models.searchServices.custody')}</p>
           </div>
         </div>
@@ -957,7 +965,7 @@ export const SourceDetailPanel: React.FC<{
           <Input value={query} onChange={(event) => setQuery(event.target.value)} aria-label={t('settings.models.sourceDetail.search') as string} placeholder={t('settings.models.sourceDetail.search') as string} className="model-hub-source-search h-8 pl-8 text-[11.5px]" />
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          {repairDestination === 'reauth_dialog' && <Button size="xs" className="model-hub-source-action" data-repair-kind={repair} data-repair-destination={repairDestination} disabled={busy} onClick={() => setConfirmingReauth(true)}><LogIn />{t(REPAIR_LABEL_KEY.reauth)}</Button>}
+          {canOfferReauth && <Button variant={reauthRepair ? 'default' : 'outline'} size="xs" className="model-hub-source-action" data-repair-kind={reauthRepair ? repair : undefined} data-repair-destination={reauthRepair ? repairDestination : undefined} disabled={busy} onClick={() => setConfirmingReauth(true)}><LogIn />{t(REPAIR_LABEL_KEY.reauth)}</Button>}
           {repairDestination === 'replace_key_dialog' && <Button size="xs" className="model-hub-source-action" data-repair-kind={repair} data-repair-destination={repairDestination} disabled={busy} onClick={() => setReplacingKey(true)}>{t(REPAIR_LABEL_KEY.replace_key)}</Button>}
           {repairDestination === 'reenable_button' && <Button size="xs" className="model-hub-source-action" data-repair-kind={repair} data-repair-destination={repairDestination} disabled={busy || source.trial_pending} onClick={() => void reenable()} aria-busy={reenabling}>{reenabling ? <Loader2 className="animate-spin" /> : <RefreshCw />}{t(REPAIR_LABEL_KEY.reenable)}</Button>}
           {source.supply_channel === 'hub' && source.protocol !== 'search' && <Button variant="outline" size="xs" className="model-hub-source-action" data-repair-kind={repairDestination === 'refetch_button' ? repair : undefined} data-repair-destination={repairDestination === 'refetch_button' ? repairDestination : undefined} disabled={busy} onClick={() => void refetch()} aria-busy={refetching}>{refetching ? <Loader2 className="animate-spin" /> : <RefreshCw />}{t('settings.models.sourceDetail.action.refetch')}</Button>}

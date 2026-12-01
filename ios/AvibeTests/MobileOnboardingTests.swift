@@ -2231,8 +2231,11 @@ final class MobileOnboardingTests: XCTestCase {
         XCTAssertNil(NativeShellMetadata.capabilities["navigation"])
         XCTAssertEqual(NativeShellMetadata.capabilities["systemSchedule"], 1)
         XCTAssertEqual(NativeShellMetadata.capabilities["device"], 1)
+        // Announced only once the whole #4510 App half ships.
+        XCTAssertNil(NativeShellMetadata(shellVersion: "1", userAgentVersion: "1").capabilities["deviceLink"])
         // Withdrawn (11-21): the methods stay recognized but refuse.
-        XCTAssertEqual(NativeShellMetadata.capabilities["lockScreenProgress"], 1)
+        // Lock Screen progress is switched off again (11-28).
+        XCTAssertNil(NativeShellMetadata.capabilities["lockScreenProgress"])
         XCTAssertNil(NativeShellMetadata.capabilities["liveActivities"])
         XCTAssertEqual(
             Set(NativeBridgeMethod.allCases.map(\.rawValue)),
@@ -2240,6 +2243,8 @@ final class MobileOnboardingTests: XCTestCase {
                 "appearance.colorSchemeChanged",
                 "app.info",
                 "app.openExternal",
+                // Show Home Screen Safari entry (#4619).
+                "app.openShowInSafari",
                 "app.setAccountActionAvailable",
                 "appLock.setPolicy",
                 "appLock.status",
@@ -2247,6 +2252,8 @@ final class MobileOnboardingTests: XCTestCase {
                 "app.showInstances",
                 "badge.set",
                 "device.describe",
+                "device.linkChallenge",
+                "device.linkRedeem",
                 "direct.handover",
                 "direct.measure",
                 "direct.preference",
@@ -2265,6 +2272,9 @@ final class MobileOnboardingTests: XCTestCase {
                 "liveActivity.stop",
                 "navigation.historyChanged",
                 "notifications.reconcile",
+                // Observation-only page diagnostics methods (#4638).
+                "page.reloadReason",
+                "page.streamReconnect",
                 "push.status",
                 "push.subscribe",
                 "push.unsubscribe",
@@ -3466,6 +3476,52 @@ final class MobileOnboardingTests: XCTestCase {
             refused,
             ["refresh: \(MobileAccountError.busy.code)", "select: \(MobileAccountError.busy.code)"]
         )
+    }
+
+    /// Signed out, a revoke a sign-out left owed holds no account operation:
+    /// an email code asked for meanwhile is not refused as busy. The
+    /// sign-in's new store ends the request, whose revoke stays owed.
+    func testASignedOutPushRequestDoesNotHoldUpASignIn() async throws {
+        let hold = HeldCall()
+        var pushCalls = 0
+        let transports = (0..<4).map { _ in
+            let transport = FakeMobileAuthTransport()
+            transport.pushManagementHandler = { _ in
+                pushCalls += 1
+                await hold.wait()
+                return PushManagementResponse(statusCode: 200, body: [:])
+            }
+            return transport
+        }
+        let coordinator = makeCoordinator(
+            defaults: makeDefaults(),
+            transports: transports
+        )
+        coordinator.activateAccountSurface()
+        XCTAssertNil(coordinator.currentAccount)
+
+        let request = Task { @MainActor in
+            try await coordinator.pushManagementRequest(
+                PushManagementRequest(
+                    method: "POST",
+                    path: "/api/push/apns/installations/current/revoke",
+                    headers: [:],
+                    body: nil
+                )
+            )
+        }
+        try await hold.waitUntilHeld()
+        XCTAssertFalse(coordinator.isHeldBySelectionKeepingOperation)
+
+        let cooldown = try await coordinator.requestOTP(email: "alex@example.com")
+        XCTAssertEqual(cooldown, 60)
+
+        hold.release()
+        do {
+            _ = try await request.value
+            XCTFail("The request outlived the sign-in's new store.")
+        } catch {}
+        XCTAssertEqual(pushCalls, 1)
     }
 
     /// The list's open (the current block after an open timed out, or any

@@ -61,6 +61,7 @@ STAGE_STREAM = "stream"
 class DeliveryEvidence:
     """Filled in by the notify branch; read by whoever owes the notice."""
 
+    accepted_run_id: Optional[str] = None
     delivered_id: Optional[str] = None
     persisted_row: Optional[dict[str, Any]] = None
     error: Optional[BaseException] = None
@@ -74,6 +75,8 @@ class DeliveryEvidence:
     def ack_evidence(self) -> Optional[str]:
         """How delivery was proved, or ``None`` when it was not."""
 
+        if self.accepted_run_id is not None:
+            return "session_run"
         if self.persisted_row is not None:
             return ACK_EVIDENCE_RECEIPT
         if self.delivered_id is not None:

@@ -1,5 +1,10 @@
 {
   "schema_version": 1,
-  "sequence_floor": 0,
-  "roots": []
+  "sequence_floor": 1,
+  "roots": [
+    {
+      "key_id": "model-hub-channel-2026",
+      "public_key": "031ad32248fe2bc3ee60eb0229d67adfc61bfce2f7dbb84ffe47612aa8db62363d"
+    }
+  ]
 }

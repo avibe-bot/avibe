@@ -19,6 +19,7 @@ describe('mobileRouteForDockId', () => {
     expect(mobileRouteForDockId('terminal')).toBe('/apps/terminal');
     expect(mobileRouteForDockId('editor')).toBe('/apps/editor');
     expect(mobileRouteForDockId('library')).toBe('/apps/library');
+    expect(mobileRouteForDockId('models')).toBe('/apps/models');
   });
 
   it('maps a show:<id> pin to the full-screen Show Page route', () => {

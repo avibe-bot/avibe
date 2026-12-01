@@ -259,12 +259,12 @@ def _search_chain(
     auto_model_services = [
         source for source in ordered
         if source.protocol != "search"
-        and source.id != KEYLESS_EXA_SOURCE_ID
+        and not is_builtin_search_source_id(source.id)
         and model_hub_search_service(source) is not None
     ]
     model_sources = [
         source for source in ordered
-        if source.id != KEYLESS_EXA_SOURCE_ID
+        if not is_builtin_search_source_id(source.id)
         and model_hub_search_service(source) is None
     ]
     sources = first + [source for source in tool_services if source not in first]
@@ -470,7 +470,9 @@ def admitted_image(config: ModelHubConfig, choice: ImageChoice, *, evidence: Hos
     return source
 
 
-def freeze_turn_tools(config: ModelHubConfig, *, evidence: HostedEvidence, spec_for: SpecLookup) -> TurnHostedTools:
+def freeze_turn_tools(
+    config: ModelHubConfig, *, evidence: HostedEvidence, spec_for: SpecLookup, source_filter: bool = False,
+) -> TurnHostedTools:
     """What a Vibey turn's first resolution freezes (§3.4). With no image model, ``image_generate`` is not declared."""
 
     enabled = enabled_tools(config)
@@ -494,8 +496,8 @@ def freeze_turn_tools(config: ModelHubConfig, *, evidence: HostedEvidence, spec_
     return TurnHostedTools(
         tools, executors, images,
         # The source filter needs every web_search call to reach the gateway, so the main model never searches natively.
-        prefer_native=False if search.source_filter else search.prefer_native if SEARCH_SERVICES_ACTIVE else None,
-        source_filter=search.source_filter,
+        prefer_native=False if source_filter else search.prefer_native if SEARCH_SERVICES_ACTIVE else None,
+        source_filter=source_filter,
     )
 
 
@@ -613,6 +615,7 @@ def _service_vendors(config: ModelHubConfig) -> list[dict[str, Any]]:
             "price": {**service["price"], "extra": [dict(part) for part in service["price"]["extra"]]},
             "free_tier": "Free; IP rate-limited" if vendor.built_in else None,
             **({"endpoint": service["endpoint"]} if vendor.built_in else {}),
+            **({"privacy": dict(service["privacy"])} if isinstance(service.get("privacy"), Mapping) else {}),
             "facts": {
                 "tool_only": service["tool_only"],
                 "auto_enroll": bool(service.get("auto_enroll")),

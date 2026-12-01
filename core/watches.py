@@ -58,6 +58,7 @@ from storage.background import (
     WATCH_HOOK_OUTCOME_METADATA_KEY,
     WATCH_HOOK_OUTCOME_RETRYING,
     WATCH_HOOK_OUTCOME_WAITER_FAILURE,
+    is_watch_failure_report,
     WATCH_LIFETIME_STARTED_AT_METADATA_KEY as LIFETIME_STARTED_AT_METADATA_KEY,
     WATCH_RETRY_NOTICE_ACTIVATION_METADATA_KEY as RETRY_NOTICE_ACTIVATION_METADATA_KEY,
     WATCH_RETRYING_SINCE_METADATA_KEY as RETRYING_SINCE_METADATA_KEY,
@@ -3118,6 +3119,10 @@ class ManagedWatchService:
                     WATCH_HOOK_OUTCOME_METADATA_KEY
                 ),
             }
+            if is_watch_failure_report(request.request_type, request.metadata) and error:
+                # Preserve the waiter's actual diagnostic, not the success instructions
+                # prepended to its Agent prompt, if no owner can receive the report.
+                request.metadata["watch_failure_detail"] = error
             if event_detected and acknowledge_event:
                 request.metadata[DELIVERY_ACK_METADATA_KEY] = _delivered_reports(watch) + 1
         atomic = request is not None and _shared_run_ledger_backend(

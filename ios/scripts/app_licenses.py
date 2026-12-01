@@ -25,9 +25,9 @@ import io
 import json
 from pathlib import Path, PurePosixPath
 import re
+from runpy import run_path
 import stat
 import sys
-import urllib.request
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -97,9 +97,8 @@ def check_published_pin(pin: dict) -> dict:
 
 
 def download(asset: dict) -> bytes:
-    with urllib.request.urlopen(asset["url"], timeout=60) as response:  # noqa: S310 - pinned https URL
-        data = response.read(MAX_ARCHIVE_BYTES + 1)
-    return data
+    fetch_url_bytes = run_path(str(ROOT / "scripts/release_asset_download.py"))["fetch_url_bytes"]
+    return fetch_url_bytes(asset["url"], timeout=60, read_limit=MAX_ARCHIVE_BYTES + 1)
 
 
 def open_archive(data: bytes, asset: dict) -> dict[str, bytes]:

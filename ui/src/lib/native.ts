@@ -8,13 +8,17 @@ export type NativeCapability =
   | 'app'
   | 'badge'
   | 'device'
+  | 'deviceHealthApproval'
+  | 'deviceLink'
   | 'health'
   | 'haptics'
   | 'instancePresentation'
   | 'keyboardResizesViewport'
   | 'lockScreenProgress'
   | 'notifications'
+  | 'pageDiagnostics'
   | 'push'
+  | 'showHomeScreen'
   | 'systemSchedule'
   | 'viewport'
   | 'voice'
@@ -145,10 +149,23 @@ interface AvibeNative {
   on(event: string, handler: (payload: unknown) => void): () => void;
 }
 
+export type AvibeDeviceHealthApprovalResult =
+  | { approval: string; expires_at: string }
+  | { error: 'source_changed' }
+  | null;
+
+export interface AvibeDevicePageApi {
+  readonly healthApproval: (
+    params: unknown,
+  ) => Promise<AvibeDeviceHealthApprovalResult>;
+}
+
 declare global {
   interface Window {
     /** Defined at document start by an Avibe native shell for a trusted main frame. */
     readonly avibeNative?: AvibeNative;
+    /** Installed only on a confirmed device channel v1 primary Workbench with deviceHealthApproval === 1. */
+    readonly avibeDevice?: AvibeDevicePageApi;
   }
 }
 
@@ -364,6 +381,53 @@ export async function nativeDeviceDescribe(params: { health_binding?: true } = {
   return callNative<unknown>('device', 'device.describe', params);
 }
 
+function isPrimaryTopFrame(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self === window.top;
+  } catch {
+    return false;
+  }
+}
+
+function iosDeviceLinkBridge(): AvibeNative | null {
+  if (!isPrimaryTopFrame()) return null;
+  const native = bridgeOn(['ios']);
+  if (!native || native.capabilities.deviceLink !== 1) return null;
+  return native;
+}
+
+/** True only in a top-frame iOS shell advertising exact numeric `capabilities.deviceLink === 1`. */
+export function hasNativeDeviceLinkV1(): boolean {
+  return iosDeviceLinkBridge() !== null;
+}
+
+/** True only when `hasNativeDeviceLinkV1()` and exact numeric `capabilities.deviceHealthApproval === 1`. */
+export function hasNativeDeviceHealthApprovalV1(): boolean {
+  const native = iosDeviceLinkBridge();
+  return native !== null && native.capabilities.deviceHealthApproval === 1;
+}
+
+/** Device channel v1: asks the iOS shell for the current link state or a fresh challenge. */
+export async function nativeDeviceLinkChallenge(): Promise<unknown> {
+  const native = iosDeviceLinkBridge();
+  if (!native) return null;
+  return native.call<unknown>('device.linkChallenge', {});
+}
+
+/** Device channel v1: hands the instance-issued code back to the iOS shell for the matching attempt. */
+export async function nativeDeviceLinkRedeem(params: {
+  attempt: string;
+  code: string;
+}): Promise<unknown> {
+  const native = iosDeviceLinkBridge();
+  if (!native) return null;
+  return native.call<unknown>('device.linkRedeem', {
+    attempt: params.attempt,
+    code: params.code,
+  });
+}
+
 /** Announces that the Desktop app has given this document its description (below). */
 export const DESKTOP_DEVICE_EVENT = 'avibe:desktop-device';
 
@@ -413,6 +477,22 @@ export async function nativeSystemScheduleCancel(
     'systemSchedule.cancel',
     request,
   );
+}
+
+export function hasNativeShowHomeScreen(): boolean {
+  return bridge()?.platform === 'ios' && hasNativeCapability('showHomeScreen');
+}
+
+export async function openNativeShowInSafari(sessionId: string, url: string): Promise<boolean> {
+  if (!hasNativeShowHomeScreen()) return false;
+  try {
+    const result = await callNative<{ opened: boolean }>(
+      'showHomeScreen', 'app.openShowInSafari', { sessionId, url },
+    );
+    return result?.opened === true;
+  } catch {
+    return false;
+  }
 }
 
 export async function openNativeExternal(url: string): Promise<boolean> {
@@ -1156,6 +1236,26 @@ export function nativeDirectAvailable(): boolean {
 }
 
 /**
+ * This page is hidden, in a shell with a direct path: it must not send a
+ * request of its own in answer to its event stream ending.
+ *
+ * The phone App closes its listener's port when it goes to the background,
+ * and that is what ends the stream. A request sent then goes by a connection
+ * of WebKit's own to the public address, and WebKit keeps every later request
+ * of the page on it, where no hand-over can reach it (measured,
+ * docs/plans/remote-direct-ios.md section 8). Whatever such a request would
+ * have fetched is fetched on the return, under the hold: the stream opens
+ * again there and its consumers catch up.
+ *
+ * Everything that reacts to the stream ending asks this, so the rule is one.
+ * The desktop app's listener keeps its port; it follows the same rule, and a
+ * hidden window catches up when it is shown.
+ */
+export function nativeDirectPageHidden(): boolean {
+  return directVersion() >= 1 && document.visibilityState !== 'visible';
+}
+
+/**
  * This document's baseline state. The first call with the `direct`
  * capability starts the baseline read; without it the answer is `absent` and
  * nothing is started.
@@ -1372,4 +1472,33 @@ export function nativeLiveActivityObserve(observation: NativeLiveActivityObserva
 
 export function nativeLiveActivityOpenSettings() {
   return callNative<{ ok: true }>('lockScreenProgress', 'liveActivity.openSettings');
+}
+
+export type NativePageReloadReason = 'upgrade_reload' | 'login_redirect' | 'error_reload';
+export type NativeStreamReconnectReason = 'link_ended' | 'error' | 'liveness' | 'other';
+
+/** The phone App counts page-initiated reloads and live-stream reconnects (`pageDiagnostics` v1).
+ *  False on Desktop, browsers, and older phone shells. */
+export function nativePageDiagnosticsAvailable(): boolean {
+  return hasNativeCapability('pageDiagnostics');
+}
+
+/** Tells the phone App why this page is about to reload itself (once, before the load).
+ *  Fire-and-forget; never throws; no-op outside a phone App with `pageDiagnostics`. */
+export function reportNativePageReloadReason(reason: NativePageReloadReason): boolean {
+  if (!nativePageDiagnosticsAvailable()) return false;
+  const native = bridge();
+  if (!native) return false;
+  void native.call<unknown>('page.reloadReason', { reason }).catch(() => {});
+  return true;
+}
+
+/** Tells the phone App that the live event stream completed a reconnect cycle.
+ *  Fire-and-forget; never throws; no-op outside a phone App with `pageDiagnostics`. */
+export function reportNativeStreamReconnect(reason: NativeStreamReconnectReason): boolean {
+  if (!nativePageDiagnosticsAvailable()) return false;
+  const native = bridge();
+  if (!native) return false;
+  void native.call<unknown>('page.streamReconnect', { reason }).catch(() => {});
+  return true;
 }

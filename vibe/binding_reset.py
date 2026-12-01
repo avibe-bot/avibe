@@ -30,6 +30,11 @@ def _stamp(cloud):
 
 def _save(intent):
     write_atomic(gate.reset_intent_path(), json.dumps(intent, sort_keys=True))
+    if intent.get('phase') in ('cloud', 'retire'):
+        # The real marker is authoritative and already sealed. This optional
+        # early veto is not what authorizes, performs or retires the reset.
+        from vibe.permissions import _observe_health_owner
+        _observe_health_owner(None)
 
 
 _CLOUD_PHASES = ('cloud', 'repair', 'invalid_credential', 'ineligible')
@@ -232,6 +237,7 @@ def _repair_reason(config):
 
 
 def _advance(record):
+    from core import device_channel_release
     from storage import device_registry
     from storage.models import (instance_address_clearings, instance_address_clearing_receipts,
                                 remote_access_authorizations, remote_device_sessions)
@@ -289,7 +295,18 @@ def _advance(record):
             conn.execute(instance_address_clearing_receipts.delete())
             conn.execute(instance_address_clearings.delete())
     elif phase == 'health':
-        if os.path.lexists(mobile_store_path()):
+        try:
+            os.lstat(mobile_store_path())
+            present = True
+        except FileNotFoundError:
+            present = False
+        except OSError:
+            raise ClaimError('reset_repair_required') from None  # Unknown is not absent: retry the purge.
+        if device_channel_release.SHIPS_V1:
+            from storage.device_health_retirement import erase
+            if not erase(caller='binding-reset').get('purged'):
+                raise ClaimError('reset_repair_required')
+        elif present:
             if not MobileStore(existing_only=True).revoke(caller='binding-reset').get('purged'):
                 raise ClaimError('reset_repair_required')
     elif phase == 'done':

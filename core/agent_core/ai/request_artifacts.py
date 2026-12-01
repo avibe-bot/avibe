@@ -25,9 +25,9 @@ Lifecycle. ``_ACTIVE`` holds the attempts this process may still send or stream;
   write runs to its end whoever waits for it, its outcome retrieved by a done-callback. The driver waits for a
   terminal's write at most ``ARTIFACT_WAIT_S`` and never past a Stop; on a closed or cancelled stream it does not
   wait at all. Endings:
-  - a semantically successful request is deleted: a ``Done``, or an Anthropic ``pause_turn`` sub-request that
-    ended normally;
-  - one that ended in an error is kept as ``failed``, or ``cancelled`` when the turn was stopped;
+  - a semantically successful request is deleted: a non-refusal ``Done``, or an Anthropic ``pause_turn`` sub-request
+    that ended normally;
+  - one that ended in an error or a model refusal is kept as ``failed``, or ``cancelled`` when the turn was stopped;
   - one stopped before it was sent is kept as ``cancelled`` with outcome ``not_sent``;
   - one whose consumer closed it, or whose task was cancelled, before any ending is ``unknown``.
 - An attempt whose final state was never written (the process died first) stays ``pending`` on disk. It reads

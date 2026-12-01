@@ -1309,7 +1309,7 @@ scenarios:
     kind: concurrency
     layer: scenario
     backend: desktop
-    reason: Native coordinator and isolated WebView receipt/cleanup consumers exist; these are owning-layer tests, not execution by the canonical Python harness or installed acceptance.
+    reason: Native coordinator and isolated WebView receipt/cleanup consumers exist; these are owning-layer tests, not execution by the canonical Python harness or installed acceptance. A restart that restored the account and did not open the remembered instance (it ended first, or the opening failed) keeps that instance for the next start; only a return to this computer, a sign-out, another account, or the account's list no longer having it forgets it (desktop/runtime-host tests/instance_coordinator.rs, which the citation checker does not collect).
     supporting_tests:
       - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_plain_admitted_signout_returns_native_receipt
       - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_receipt_cleanup_failure_is_visible_and_only_explicit_current_action_retries
@@ -1679,4 +1679,15 @@ scenarios:
     backend: shared
     scope: same_service_instance
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_abandoned_web_login_can_restart_and_complete
+  - id: AUTH-SETUP-935
+    name: A signed-in account of any recognized role reports an iPhone installation, enrolls its native channel, and withdraws the link
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: remote-access
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_signed_account_reports_iphone_and_enrolls_then_withdraws_channel
+    reason: >-
+      The signed callback sets the page cookie; the installation report and link issuance use that
+      cookie with CSRF. A separate native client redeems the code, recovers that exact device and epoch
+      on manifest without opening Health storage, withdraws, and observes retirement. Only test-owned state enables the dormant channel.
 next_priority: []

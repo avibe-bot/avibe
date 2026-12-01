@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
 
+import { invalidateInFlightGets } from './inFlightGets';
 import { isNativeShell } from './native';
 
 export type PageActivitySnapshot = {
@@ -176,6 +177,9 @@ const sample = () => {
     notifyReactivated(gapStart);
   } else if (wentFurtherAway) {
     awaySince = Date.now();
+    // Evict pre-away in-flight GETs as soon as the page steps away so a later
+    // return (even with a 0 ms timer gap) never joins a read from before it left.
+    invalidateInFlightGets();
   }
 };
 

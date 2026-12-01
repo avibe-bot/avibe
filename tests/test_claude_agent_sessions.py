@@ -2969,6 +2969,16 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assert_uncontained_settlement(controller.emit_agent_message, "-6")
 
+    async def test_failed_task_receiver_leaves_no_live_notify_but_still_settles(self):
+        key = "session-eof-task:/tmp/work"
+        controller, agent, request = self._eof_agent(key, contained=False, returncode=1)
+        request.context.platform_specific.update(task_trigger_kind="scheduled", task_execution_id="task-run")
+        with patch("core.message_mirror.persist_agent_message_async") as persist:
+            await agent._handle_receiver_eof(key, request.context)
+        persist.assert_not_awaited()
+        controller.emit_agent_message.assert_awaited_once()
+        self.assert_uncontained_settlement(controller.emit_agent_message, "1")
+
     async def test_receiver_eof_without_a_returncode_settles_as_a_backend_failure(self):
         """A live process that merely stopped talking was never classified at all.
 
@@ -4828,6 +4838,7 @@ class AdoptPendingTurnTokenTests(unittest.TestCase):
             context=SimpleNamespace(
                 platform_specific={
                     "task_trigger_kind": "agent_run",
+                    "source_kind": "harness_failure_report",
                     "task_execution_id": "run-new",
                     "accepted_agent_run_ids": accepted,
                 }
@@ -4837,6 +4848,7 @@ class AdoptPendingTurnTokenTests(unittest.TestCase):
         ClaudeAgent._adopt_pending_turn_token(ctx, pending)
 
         self.assertEqual(ctx.platform_specific["task_execution_id"], "run-new")
+        self.assertEqual(ctx.platform_specific["source_kind"], "harness_failure_report")
         self.assertEqual(ctx.platform_specific["accepted_agent_run_ids"], accepted)
         self.assertIsNot(ctx.platform_specific["accepted_agent_run_ids"], accepted)
 
@@ -4845,6 +4857,7 @@ class AdoptPendingTurnTokenTests(unittest.TestCase):
             platform_specific={
                 "turn_token": "T1",
                 "task_trigger_kind": "agent_run",
+                "source_kind": "harness_failure_report",
                 "task_execution_id": "run-old",
                 "accepted_agent_run_ids": ["run-old"],
             }
@@ -4857,6 +4870,7 @@ class AdoptPendingTurnTokenTests(unittest.TestCase):
 
         self.assertEqual(ctx.platform_specific["turn_token"], "T2")
         self.assertNotIn("task_trigger_kind", ctx.platform_specific)
+        self.assertNotIn("source_kind", ctx.platform_specific)
         self.assertNotIn("task_execution_id", ctx.platform_specific)
         self.assertNotIn("accepted_agent_run_ids", ctx.platform_specific)
 

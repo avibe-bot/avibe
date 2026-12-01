@@ -2,14 +2,15 @@
 
 import asyncio
 import copy
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from config.v2_config import ModelHubSourceStateConfig
-from core.handlers.model_hub.adapter import DiscoveredModel, MODEL_PROTOCOLS, RawOutcomeKind, SourceBinding
+from config.v2_config import ModelHubModelConfig, ModelHubSourceConfig, ModelHubSourceStateConfig
+from core.handlers.model_hub.adapter import DiscoveredModel, MODEL_PROTOCOLS, RawOutcomeKind
 from core.handlers.model_hub.classification import ResolutionDecision
 from core.handlers.model_hub.service import ModelHubError
 from core.handlers.model_hub import service as service_module
@@ -93,6 +94,9 @@ def test_probe_invokes_selected_source_even_without_agent_routes_and_isolates_fa
         after = store.config.to_payload()
         if answer["reachable"]:
             assert not store.config.sources[0].verification_pending
+            from core.handlers.model_hub.capability_evidence import identity_digest
+
+            assert after["sources"][0].pop("manual_test_identity") == identity_digest(store.config.sources[0])
             before["sources"][0].pop("verification_pending", None)
             after["sources"][0].pop("verification_pending", None)
         assert before == after
@@ -143,6 +147,78 @@ def test_successful_test_lifts_cooldown_only_for_its_own_current_attempt(tmp_pat
             assert recovered == []
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('listing_fails', [False, True])
+async def test_inventory_refresh_never_recovers_or_replaces_a_revoked_grant(tmp_path, listing_fails):
+    service, store, adapter = _service(tmp_path)
+    await service.create_source(_draft())
+    source = store.config.sources[0]
+    source.state = ModelHubSourceStateConfig(status='needs_action', detail_key='models.source.needs_action.credential_revoked')
+    adapter.invoke = AsyncMock(side_effect=AssertionError('listing is not a model Test'))
+    if listing_fails:
+        adapter.discover_models = AsyncMock(side_effect=ModelHubError('discovery_failed'))
+        with pytest.raises(ModelHubError, match='discovery_failed'):
+            await service.refresh_source(source.id)
+    else:
+        await service.refresh_source(source.id)
+    reloaded = type(store.config).from_payload(store.config.to_payload()).sources[0]
+    assert reloaded.state == source.state
+    assert reloaded.credential_ref == source.credential_ref
+    assert not [event for event in service.events.list() if event['kind'] == 'recover']
+    adapter.invoke.assert_not_called()
+
+
+@pytest.mark.parametrize('case', [
+    'unverified_200', 'test_refused', 'newer_attempt', 'replaced_grant', 'wrong_source', 'wrong_model',
+    'balance_exhausted', 'account_banned', 'oauth_expired', 'plan_excludes_product', 'spend_limit_reached',
+    'renewal_mark', 'replacement_blocker',
+])
+async def test_saved_test_requires_current_matching_proof_to_restore_a_blocker(tmp_path, case):
+    service, store, adapter = _service(tmp_path)
+    await service.create_source(_draft())
+    source = store.config.sources[0]
+    blockers = {'balance_exhausted', 'account_banned', 'oauth_expired', 'plan_excludes_product', 'spend_limit_reached'}
+    detail = 'models.source.needs_action.' + (case if case in blockers else 'credential_revoked')
+    source.state = ModelHubSourceStateConfig(status='needs_action', detail_key=detail)
+    if case == 'renewal_mark':
+        source.kind, source.vendor, source.billing = 'subscription', 'anthropic', 'monthly'
+        source.base_url = source.masked_credential = None
+        adapter.subscription_renewal_mark = AsyncMock(return_value=True)
+    original = adapter.invoke
+
+    async def invoke(*args, **kwargs):
+        handle = await original(*args, **kwargs)
+        if case == 'newer_attempt':
+            service._reserve_settlement_generation(source.id)
+        elif case == 'replaced_grant':
+            service._mark_source_unverified(store.config.sources[0])  # same credential_ref
+        elif case == 'replacement_blocker':
+            store.config.sources[0].state.detail_key = 'models.source.needs_action.oauth_expired'
+        outcome = await handle.outcome()
+        return FakeInvokeHandle(replace(
+            outcome, recovery_verified=case != 'unverified_200',
+            source_id='src_another00' if case == 'wrong_source' else outcome.source_id,
+            model_id='another-model' if case == 'wrong_model' else outcome.model_id,
+            kind=RawOutcomeKind.HTTP_ERROR if case == 'test_refused' else RawOutcomeKind.SUCCESS,
+            http_status=403 if case == 'test_refused' else 200,
+        ))
+
+    adapter.invoke = AsyncMock(side_effect=invoke)
+    result = await service.probe_source(source.id, {'model': source.models[0].id})
+    current = store.config.sources[0].state
+    recovered = [e for e in service.events.list() if e['kind'] == 'recover']
+    assert result['reachable'] is (case not in {'unverified_200', 'wrong_source', 'wrong_model', 'test_refused'})
+    if case in blockers | {'renewal_mark'}:
+        assert current.status == 'standby'
+        assert len(recovered) == 1
+        assert not store.config.sources[0].verification_pending
+    else:
+        assert current.status == 'needs_action'
+        assert current.detail_key == ('models.source.needs_action.oauth_expired' if case == 'replacement_blocker' else detail)
+        assert not recovered
+        assert store.config.sources[0].verification_pending
+    assert adapter.invoke.await_count == 1
 
 
 @pytest.mark.parametrize("change", ["delete", "replace", "same_handle"])
@@ -286,8 +362,27 @@ def test_optional_discovery_preserves_manual_inventory(tmp_path, listing):
     assert source["verification_pending"]
 
 
-@pytest.mark.parametrize("protocol", MODEL_PROTOCOLS)
-def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol):
+def test_probe_refuses_native_cli_subscription_before_runtime_work(tmp_path):
+    service, store, adapter = _service(tmp_path)
+    source = ModelHubSourceConfig(
+        id="src_native001", kind="subscription", vendor="anthropic", display_name="Claude",
+        protocol="anthropic", supply_channel="native_cli", billing="monthly", credential_ref=None,
+        state=ModelHubSourceStateConfig(status="standby"), models=[ModelHubModelConfig(id="claude-model", provenance="discovered")],
+    )
+    store.config.sources.append(source)
+    adapter.invoke = AsyncMock()
+    with pytest.raises(ModelHubError) as exc:
+        asyncio.run(service.probe_source(source.id, {"model": source.models[0].id}))
+    assert exc.value.code == "mapping_target_unavailable"
+    assert adapter.start_calls == 0
+    adapter.invoke.assert_not_awaited()
+
+
+@pytest.mark.parametrize("protocol,vendor", [
+    *((protocol, None) for protocol in MODEL_PROTOCOLS),
+    ("anthropic", "anthropic"), ("openai_responses", "openai"),
+])
+def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol, vendor, monkeypatch):
     from aiohttp import web
 
     from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
@@ -297,20 +392,40 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
 
     async def scenario():
         requests = []
+        refusal = None
+        status = 403
 
         async def handler(request):
             body = await request.json()
             requests.append((request.path, body))
+            if isinstance(refusal, bytes):
+                return web.Response(status=status, body=refusal)
+            if refusal is not None:
+                return web.json_response(refusal, status=status, headers={"Set-Cookie": "fixture=private"})
             if protocol == "google":
                 return web.json_response({
                     "candidates": [{"content": {"parts": [{"text": "pong"}]}, "finishReason": "STOP"}],
                     "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 1},
                 })
+            if protocol == "anthropic":
+                return web.json_response({
+                    "type": "message", "content": [{"type": "text", "text": "pong"}],
+                    "usage": {"input_tokens": 2, "output_tokens": 1},
+                })
+            if protocol == "openai_responses":
+                # Source tests always request the engine's buffered endpoint. Even if
+                # its assembled response arrives in separate writes, expose the final
+                # object including usage, never per-chunk frames.
+                response = web.StreamResponse(headers={"Content-Type": "application/json"})
+                await response.prepare(request)
+                await response.write(b'{"object":"response","status":"completed","output":')
+                await response.write(b'[{"type":"message","content":[{"type":"output_text","text":"pong"}]}],')
+                await response.write(b'"usage":{"input_tokens":2,"output_tokens":1}}')
+                await response.write_eof()
+                return response
             return web.json_response({
-                "choices": [{"message": {"content": "pong"}, "finish_reason": "stop"}],
-                "content": [{"type": "text", "text": "pong"}],
-                "output": [{"type": "message", "content": [{"type": "output_text", "text": "pong"}]}],
-                "usage": {"input_tokens": 2, "output_tokens": 1, "prompt_tokens": 2, "completion_tokens": 1},
+                "object": "chat.completion", "choices": [{"message": {"content": "pong"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1},
             })
 
         app = web.Application()
@@ -322,25 +437,54 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
         try:
             origin = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
             service, store, adapter = _service(tmp_path)
-            source = (await service.create_source(_draft(protocol=protocol)))["source"]
-            model_id = source["models"][0]["id"]
             runtime_store = EngineStateStore(tmp_path / "engine")
-            ref = runtime_store.store_api_key("fixture-key", protocol=protocol, base_url=source["base_url"])
-            binding = SourceBinding(
-                source_id=source["id"], vendor="custom", protocol=protocol,
-                base_url=source["base_url"], credential_ref=ref, allowed_origins=(), model_ids=(model_id,),
-            )
-            runtime_store.sync_sources([binding])
+            if vendor is None:
+                await service.create_source(_draft(protocol=protocol))
+                source = store.config.sources[0]
+                source.credential_ref = runtime_store.store_api_key("fixture-key", protocol=protocol, base_url=source.base_url)
+            else:
+                source_id = "src_huboauth01"
+                ref = runtime_store.bind_oauth_credential(source_id, vendor, "fixture.json")
+                runtime_store._secure_write_json(runtime_store.auth_dir / "fixture.json", {
+                    "type": "claude" if vendor == "anthropic" else "codex",
+                    "prefix": runtime_store.credential_metadata(ref)["prefix"],
+                    "access_token": "fixture-token", "account_id": "fixture-account",
+                })
+                source = ModelHubSourceConfig(
+                    id=source_id, kind="subscription", vendor=vendor, display_name="Hub subscription",
+                    protocol=protocol, supply_channel="hub", billing="monthly", credential_ref=ref,
+                    state=ModelHubSourceStateConfig(
+                        status="cooldown", retry_at="2026-07-23T02:59:00+00:00",
+                        detail_key="models.source.cooldown.server_error",
+                    ),
+                    models=[ModelHubModelConfig(id="fixture-model", provenance="discovered")],
+                )
+                store.config.sources.append(source)
+            model_id = source.models[0].id
+            runtime_store.sync_sources([service_module._binding(source)])
             transport = CLIProxyEngineAdapter(supervisor=LeaseSupervisor(origin), state_store=runtime_store)
             adapter.invoke = transport.invoke
             service._meter_call = AsyncMock()
             answer = await dispatch_model_hub_rpc(service, "probe_source", {
-                "source_id": source["id"], "probe": {"model": model_id},
+                "source_id": source.id, "probe": {"model": model_id},
             })
             assert answer["reachable"]
+            diagnostic = answer["provider_response"].copy()
+            assert diagnostic.pop("body_format") == "json" and diagnostic.pop("truncated") is False
+            document = json.loads(diagnostic.pop("body"))
+            assert "pong" in json.dumps(document)
+            if protocol == "openai_responses":
+                assert document["output"][0]["content"][0]["text"] == "pong"
+                assert document["usage"] == {"input_tokens": 2, "output_tokens": 1}
+            assert document["usageMetadata" if protocol == "google" else "usage"]
+            assert diagnostic == {
+                "reached": True, "http_status": 200, "stage": "success", "error_type": None,
+                "error_message": None, "reply_excerpt": "pong", "local_error": None,
+                "elapsed_ms": answer["latency_ms"],
+            }
             assert len(requests) == 1
             path, body = requests[0]
-            routed_model = f"{runtime_store.get_source(source['id']).prefix}/{model_id}"
+            routed_model = f"{runtime_store.get_source(source.id).prefix}/{model_id}"
             if protocol == "google":
                 assert path == f"/v1beta/models/{routed_model}:generateContent"
                 assert body == {
@@ -352,9 +496,159 @@ def test_source_probe_crosses_real_adapter_and_http_transport(tmp_path, protocol
                 assert body["model"] == routed_model
                 assert body["stream"] is False
             assert transport._active_transports == 0
+            if vendor is not None:
+                assert store.config.sources[0].state.status == "standby"
             assert not store.config.sources[0].verification_pending
             service._meter_call.assert_awaited_once()
             assert service._meter_call.call_args.kwargs["outcome"].usage is not None
+            if protocol == "anthropic":
+                # The RPC returns the provider's actual fields, not the old summary key,
+                # for either credential kind. Its body is pretty-printed only after redaction.
+                for message, shown in [
+                    ("Request not allowed", "Request not allowed"),
+                    ("refused for test@example.org", "[redacted]"),
+                    ("refused fixture-token" if vendor else "refused fixture-key", "[redacted]"),
+                    ("refused fixture-account" if vendor else "user_id: abc", "[redacted]"),
+                    ("Authorization: Basic dGVzdA==", "[redacted]"),
+                    ("Set-Cookie: sid=private", "[redacted]"),
+                    ('request was {"messages":["ping"]}', "[redacted]"),
+                ]:
+                    refusal = {"error": {"type": "forbidden", "message": message}}
+                    if message != "Request not allowed":
+                        refusal["details"] = [{"account_id": "private", "email": "private@example.org",
+                                              "headers": {"Authorization": "private"}, "request": {"secret": "private"}}]
+                    failed = await dispatch_model_hub_rpc(service, "probe_source", {
+                        "source_id": source.id, "probe": {"model": model_id}, "language": "zh",
+                    })
+                    assert not failed["reachable"]
+                    assert failed["error"] == "models.probe.request_refused"
+                    projected = {"error": {"type": "forbidden", "message": shown}}
+                    if message != "Request not allowed":
+                        projected["details"] = [dict.fromkeys(("account_id", "email", "headers", "request"), "[redacted]")]
+                    assert failed["provider_response"] == {
+                        "body": json.dumps(projected, indent=2), "body_format": "json", "truncated": False,
+                        "reached": True, "http_status": 403, "stage": "provider", "error_type": "forbidden",
+                        "error_message": shown, "reply_excerpt": None, "local_error": None,
+                        "elapsed_ms": failed["latency_ms"],
+                    }
+                # Interrupt a real response read halfway through the selected fixture
+                # credential: its prefix alone looks like ordinary displayable prose.
+                from aiohttp import ClientPayloadError
+                from vibe.model_hub_runtime import client as engine_client
+                refusal = b'Denied: fixture-token' if vendor else b'Denied: fixture-key'
+                async def interrupted(content, spool, **_kwargs):
+                    await spool.write_async(await content.readexactly(len(b'Denied: fixture-')))
+                    raise ClientPayloadError('incomplete response')
+                with monkeypatch.context() as patch:
+                    patch.setattr(engine_client, '_read_response_into', interrupted)
+                    partial = (await service.probe_source(source.id, {'model': model_id}))['provider_response']
+                assert partial['reached'] and partial['http_status'] == 403
+                assert partial['body'] is partial['body_format'] is partial['error_message'] is None
+                assert 'fixture-' not in json.dumps(partial)
+                # CPA v8.1.7's ordinary Claude handler rebuilds an upstream text
+                # error as a JSON envelope. Show that envelope, not reconstructed bytes.
+                refusal = {"type": "error", "error": {"type": "permission_error", "message": "Request not allowed"}}
+                wrapped = (await service.probe_source(source.id, {"model": model_id}))["provider_response"]
+                assert json.loads(wrapped["body"]) == refusal
+                # Display truncation must not erase a late machine error in the actual call.
+                refusal = {"padding": "padding " * 210000, "error": {"type": "invalid_api_key", "message": "Rejected"}}
+                failed = await service.probe_source(source.id, {"model": model_id})
+                assert failed["error"] == "models.source.needs_action.credential_revoked"
+                # Locally generated engine envelopes do not prove an upstream response.
+                for status, refusal, expected in [
+                    (502, {"type": "error", "error": {"type": "api_error", "message":
+                        'Post "https://relay.invalid/private": dial tcp: connection refused'}},
+                     (False, None, "network", "connection refused")),
+                    (503, {"type": "error", "error": {"type": "api_error", "message":
+                         "auth_not_found: no auth available (providers=claude, model=private; last upstream error: private)"}},
+                     (False, None, "credential", "auth_not_found")),
+                    (503, {"error": {"type": "server_error", "code": "internal_server_error", "message":
+                         "auth_unavailable: no auth available (providers=codex, model=private)"}},
+                     (False, None, "credential", "auth_unavailable")),
+                    (502, {"type": "error", "error": {"type": "api_error", "message":
+                         'Post "https://relay.invalid/private": x509: certificate signed by unknown authority'}},
+                     (False, None, "network", "x509: certificate signed by unknown authority")),
+                    (503, {"error": {"type": "auth_not_found", "message": "no auth available"}},
+                     (False, None, "credential", "auth_not_found")),
+                ]:
+                    response = (await service.probe_source(source.id, {"model": model_id}))["provider_response"]
+                    assert tuple(response[k] for k in ("reached", "http_status", "stage", "local_error")) == expected
+                    assert response["error_message"] is None
+                status = 200
+                for text, shown in [
+                    ("first line\nprivate second line", "first line"),
+                    ("pong " * 30, ("pong " * 30)[:120]),
+                    ("fixture-token" if vendor else "fixture-key", "[redacted]"),
+                    ("pong " * 4000, ("pong " * 4000)[:120]),
+                    ("pong " * 60000, ("pong " * 60000)[:120]),
+                    ("pong\n" * 320000, "pong"),
+                ]:
+                    refusal = {"type": "message", "content": [{"type": "text", "text": text}],
+                               "usage": {"input_tokens": 2, "output_tokens": 4}}
+                    response = (await service.probe_source(source.id, {"model": model_id}))["provider_response"]
+                    assert response["reply_excerpt"] == shown
+                    if len(text) > 4000:
+                        rendered = json.dumps(refusal, indent=2)
+                        assert response["body"] == rendered[:262144]
+                        assert response["truncated"] is (len(rendered) > 262144)
+                        assert response["stage"] == "success"
+                        assert service._meter_call.call_args.kwargs["outcome"].usage is not None
+                if vendor:
+                    # Freeze and meter before local rendering. Hold *only* display
+                    # past the 100ms wire deadline, after the transport has finished.
+                    import threading
+                    from vibe.model_hub_runtime import client as runtime_client
+
+                    entered, release = asyncio.Event(), threading.Event()
+                    loop = asyncio.get_running_loop()
+                    render = runtime_client.project_probe_text
+
+                    def slow_display(*args):
+                        loop.call_soon_threadsafe(entered.set)
+                        assert release.wait(3)
+                        return render(*args)
+
+                    with monkeypatch.context() as patch:
+                        patch.setattr(runtime_client, 'project_probe_text', slow_display)
+                        patch.setattr(service_module, '_SOURCE_PROBE_TIMEOUT_SECONDS', 0.1)
+                        refusal = {'type': 'message', 'content': [{'type': 'text', 'text': 'pong'}],
+                                   'usage': {'input_tokens': 2, 'output_tokens': 4}}
+                        service._meter_call.reset_mock()
+                        task = asyncio.create_task(service.probe_source(source.id, {'model': model_id}))
+                        try:
+                            await asyncio.wait_for(entered.wait(), 2)
+                            service._meter_call.assert_awaited_once()
+                            assert service._meter_call.call_args.kwargs['outcome'].usage is not None
+                            with pytest.raises(asyncio.TimeoutError):
+                                await asyncio.wait_for(asyncio.shield(task), 0.15)
+                        finally:
+                            release.set()
+                        assert (await task)['reachable']
+                    # With custody unavailable the engine may still explain why it didn't dial:
+                    # carry only its closed local credential code, never fields from that body.
+                    (runtime_store.auth_dir / "fixture.json").unlink()
+                    status = 503
+                    refusal = {"type": "error", "error": {"type": "api_error", "message":
+                        "auth_not_found: no auth available (providers=claude, model=private)"}}
+                    response = (await service.probe_source(source.id, {"model": model_id}))["provider_response"]
+                    assert (response["reached"], response["stage"], response["http_status"], response["local_error"]) == (
+                        False, "credential", None, "auth_not_found",
+                    )
+                    assert response["error_type"] is response["error_message"] is None
+            elif protocol in {"openai_chat", "openai_responses"}:
+                status = 200
+                for reply, expected in [("I cannot do that.\nDetails", "I cannot do that."),
+                                        ("test@example.org", "[redacted]")]:
+                    refusal = (
+                        {"object": "response", "status": "completed", "output": [{"type": "message", "content": [
+                            {"type": "refusal", "refusal": reply},
+                        ]}]}
+                        if protocol == "openai_responses" else
+                        {"object": "chat.completion", "choices": [{"message": {"content": None, "refusal": reply},
+                                                                   "finish_reason": "stop"}]}
+                    )
+                    response = (await service.probe_source(source.id, {"model": model_id}))["provider_response"]
+                    assert (response["stage"], response["reply_excerpt"]) == ("success", expected)
         finally:
             await runner.cleanup()
 
@@ -425,9 +719,12 @@ def test_pre_admission_timeout_is_a_request_failure_not_a_model_result(tmp_path,
             adapter.invoke = stalled
         try:
             with pytest.raises(ModelHubError) as error:
-                await service.probe_source(source["id"], {"model": source["models"][0]["id"]})
+                await service.probe_source(source["id"], {"model": source["models"][0]["id"]}, language="zh")
             assert error.value.code == "engine_down"
             assert error.value.status == 503
+            diagnostic = error.value.data["provider_response"]
+            assert not diagnostic["reached"] and diagnostic["http_status"] is None
+            assert diagnostic["local_error"] == "连接超时，请检查网络后重试。"
             assert service._mutation_lock.locked() is (phase == "selection_lock")
             assert store.config.to_payload() == before
             service._meter_call.assert_not_awaited()
@@ -446,7 +743,7 @@ def test_known_success_settles_once_despite_cancellation(tmp_path, phase, change
     async def scenario():
         source = (await service.create_source(_draft()))["source"]
         entered, release = asyncio.Event(), asyncio.Event()
-        original_invoke, original_verify = adapter.invoke, service._verify_successful_source
+        original_invoke, original_verify = adapter.invoke, service._record_recovery_success
         steps = []
 
         async def barrier(step):
@@ -455,9 +752,9 @@ def test_known_success_settles_once_despite_cancellation(tmp_path, phase, change
                 entered.set()
                 await release.wait()
 
-        async def verify(*args):
+        async def verify(*args, **kwargs):
             await barrier("verification")
-            await original_verify(*args)
+            await original_verify(*args, **kwargs)
 
         async def close():
             await barrier("close")
@@ -471,7 +768,7 @@ def test_known_success_settles_once_despite_cancellation(tmp_path, phase, change
             return handle
 
         adapter.invoke = AsyncMock(side_effect=invoke)
-        service._verify_successful_source = AsyncMock(side_effect=verify)
+        service._record_recovery_success = AsyncMock(side_effect=verify)
         service._meter_call = AsyncMock(side_effect=meter)
         task = asyncio.create_task(service.probe_source(source["id"], {"model": source["models"][0]["id"]}))
         await asyncio.wait_for(entered.wait(), timeout=1)
@@ -494,7 +791,7 @@ def test_known_success_settles_once_despite_cancellation(tmp_path, phase, change
         assert still_settling
         assert steps == ["verification", "close", "meter"]
         adapter.invoke.assert_awaited_once()
-        service._verify_successful_source.assert_awaited_once()
+        service._record_recovery_success.assert_awaited_once()
         service._meter_call.assert_awaited_once()
         assert service._meter_call.call_args.kwargs["outcome"].kind is RawOutcomeKind.SUCCESS
         assert not service._mutation_lock.locked()
@@ -566,7 +863,7 @@ def test_probe_latency_excludes_local_preparation_acquisition_and_settlement(tmp
         source = (await service.create_source(_draft()))["source"]
         clock = SimpleNamespace(now=0.0)
         monkeypatch.setattr(service_module, "time", SimpleNamespace(monotonic=lambda: clock.now))
-        prepare, invoke, verify = service._prepare_engine_for_demand, adapter.invoke, service._verify_successful_source
+        prepare, invoke, verify = service._prepare_engine_for_demand, adapter.invoke, service._record_recovery_success
 
         async def prepare_slowly():
             clock.now += 20
@@ -590,14 +887,14 @@ def test_probe_latency_excludes_local_preparation_acquisition_and_settlement(tmp
         async def meter_slowly(**kwargs):
             clock.now += 50
 
-        async def verify_slowly(*args):
+        async def verify_slowly(*args, **kwargs):
             clock.now += 60
-            await verify(*args)
+            await verify(*args, **kwargs)
 
         service._prepare_engine_for_demand = prepare_slowly
         adapter.invoke = invoke_after_acquisition
         service._meter_call = meter_slowly
-        service._verify_successful_source = verify_slowly
+        service._record_recovery_success = verify_slowly
         answer = await service.probe_source(source["id"], {"model": source["models"][0]["id"]})
         assert answer["reachable"]
         assert answer["latency_ms"] == 125

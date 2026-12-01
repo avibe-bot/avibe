@@ -154,3 +154,9 @@ struct NotificationReconcile: Equatable {
 enum VoiceCaptureAudioState {
     nonisolated(unsafe) static var active = false
 }
+
+/// The device link's source (DeviceLink.swift) reads a Retry-After header
+/// with the Health client's parser; the fixture never sends channel traffic.
+enum HealthDeviceClient {
+    static func retryDelay(_ value: String?, now: Date = Date()) -> TimeInterval? { nil }
+}

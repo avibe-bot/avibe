@@ -300,8 +300,9 @@ def load_models_dev_catalog_with_date() -> tuple[dict[str, Any], float | None, b
     the reader can read again soon.
     """
 
-    with _CACHE_LOCK:
-        cached = _read_cache()
+    # Atomic replacement gives readers a complete snapshot. The foreground
+    # loader can hold _CACHE_LOCK across a network fetch; never join that wait.
+    cached = _read_cache()
     catalog = _catalog_from_cache(cached) if cached.get("url") == _models_dev_url() else None
     fetched_at = cached.get("fetched_at")
     fetched = float(fetched_at) if isinstance(fetched_at, (int, float)) and not isinstance(fetched_at, bool) else None

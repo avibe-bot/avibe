@@ -19,7 +19,13 @@ import {
   type VoiceRecordingPipelineOptions,
 } from './voiceRecording';
 import { createVoiceActivity, reportVoiceSilenceGate, VOICE_SPEECH_RMS } from './voiceActivity';
-import { VoiceCaptureTrace, type VoiceCaptureClass, type VoiceCaptureEntry } from './voiceCaptureTrace';
+import {
+  VoiceCaptureTrace,
+  type HoldStartApplied,
+  type VoiceCaptureClass,
+  type VoiceCaptureEntry,
+  type VoiceHoldSurface,
+} from './voiceCaptureTrace';
 import { VoiceTakeKeeper, type VoiceTakeKeep } from './voiceTakeKeeper';
 import { requestVoiceInputStream } from './voiceInput';
 import { resolveVoiceContext, type VoiceContext, type VoiceContextSource } from './voiceContext';
@@ -74,6 +80,11 @@ export type ShowPageVoiceDictationInput = {
   /** In the iOS App, why the App did not follow the press this take came from (the trace's
    *  `holdMiss`; lib/nativeVoiceHold). */
   holdMiss?: HoldMiss;
+  /** On a page press-and-hold, the hold-start threshold actually applied to this press, and where
+   *  it came from (lib/voiceCaptureTrace). */
+  holdStart?: HoldStartApplied;
+  /** Which page press-and-hold surface produced this press (lib/voiceCaptureTrace). */
+  holdSurface?: VoiceHoldSurface;
 };
 
 /** Speech heard without one live preview for this long: the realtime path is taken as not
@@ -186,6 +197,8 @@ export class ShowPageVoiceDictation {
     this.dictationId = this.dependencies.newDictationId();
     this.trace = new VoiceCaptureTrace(input.entry ?? 'show_page', this.dictationId);
     if (input.holdMiss) this.trace.holdMiss = input.holdMiss;
+    if (input.holdStart) this.trace.holdStart(input.holdStart.ms, input.holdStart.source);
+    if (input.holdSurface) this.trace.holdSurface(input.holdSurface);
     if (input.pressedAt !== undefined) this.trace.pressed(input.pressedAt);
     this.keeper = input.keep ? new VoiceTakeKeeper(this.dictationId, input.keep) : null;
     this.context = resolveVoiceContext(input.context);

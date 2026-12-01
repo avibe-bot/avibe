@@ -1197,7 +1197,13 @@ ERROR_SITES = {
         "failed answer", "aborted", "local", [[Done(assistant("half", stop_reason="aborted"))]], {}
     ),
     "empty answer": ("empty answer", "empty_response", "source", [[Done(assistant(""))]], {}),
-    "refusal": ("empty answer", "refusal", "source", [[Done(assistant("", stop_reason="refusal"))]], {}),
+    "refusal": (
+        "empty answer",
+        "refusal",
+        "source",
+        [[Done(assistant("", stop_reason="refusal"))], [Done(assistant("", stop_reason="refusal"))]],
+        {},
+    ),
     "tool call cut by the output limit past the retries": (
         "length",
         "length",
@@ -1534,7 +1540,9 @@ async def test_tool_free_final_reply_is_committed_and_empty_success_is_an_error(
             assert await getattr(agent, continuation)(input_row("pending", "continue"))
         yield Done(message)
 
-    provider = ScriptedProvider([first, [Done(assistant("next visible reply"))]])
+    retried_refusal = continuation == "final" and stop_reason == "refusal" and shape != "visible"
+    scripts = [first, [Done(message)]] if retried_refusal else [first, [Done(assistant("next visible reply"))]]
+    provider = ScriptedProvider(scripts)
     agent = make_agent(provider)
     events = await collect(agent)
     rows = await agent.store.load("session")
@@ -1551,7 +1559,8 @@ async def test_tool_free_final_reply_is_committed_and_empty_success_is_an_error(
     assert [agent.store.final[row.row_id] for row in responses] == expected_finals
     assert [event.final for event in committed] == expected_finals
     assert [event.message_id for event in committed] == [row.row_id for row in responses]
-    assert len(provider.requests) == provider.closed_streams == (1 if retryable_empty else len(expected_finals))
+    expected_calls = 2 if retried_refusal else 1 if retryable_empty else len(expected_finals)
+    assert len(provider.requests) == provider.closed_streams == expected_calls
     assert [row.row_id for row in rows if row.kind == "input"] == (
         ["input"] if continuation == "final" else ["input", "pending"]
     )
@@ -2354,3 +2363,91 @@ async def test_a_reply_counts_the_images_of_the_tool_result_that_committed_not_t
 
     ended = events[-1]
     assert isinstance(ended, RunEnded) and ended.reason == ("completed" if theirs else "error")
+
+
+@pytest.mark.parametrize(
+    "refused_message",
+    [
+        replace(assistant("", stop_reason="refusal"), error_message="category: reasoning_extraction"),
+        replace(
+            assistant(
+                "",
+                calls=[ToolCallBlock("cut_1", "echo", {"x": 1})],
+                stop_reason="refusal",
+            ),
+            content=(ThinkingBlock("private"), ToolCallBlock("cut_1", "echo", {"x": 1})),
+            error_message="category: reasoning_extraction",
+        ),
+    ],
+    ids=["empty-refusal", "thinking-and-truncated-tool-call-refusal"],
+)
+async def test_conversation_refusal_retries_once_silently_and_logs_outcome(refused_message, caplog):
+    import logging
+
+    provider = ScriptedProvider([[Done(refused_message)], [Done(assistant("answered cleanly"))]])
+    store = InMemoryTranscriptStore()
+    agent = make_agent(provider, store=store, tools=[FakeTool()])
+
+    with caplog.at_level(logging.INFO, logger="core.agent_core.agent.loop"):
+        events = await collect(agent)
+
+    assert len(provider.requests) == 2
+    assert provider.requests[0].messages == provider.requests[1].messages
+    assert events[-1].reason == "completed"
+    assert not [event for event in events if isinstance(event, AgentError)]
+    rows = await store.load("session")
+    responses = [row for row in rows if row.kind == "response"]
+    assert len(responses) == 1 and responses[0].message.stop_reason == "stop"
+    assert any("Model refused a request; sending it once more" in r.getMessage() for r in caplog.records)
+    assert any("Model refusal retry answered" in r.getMessage() for r in caplog.records)
+
+
+async def test_conversation_refusal_retries_at_most_once_and_does_not_retry_after_visible_text(caplog):
+    import logging
+
+    refusal = replace(assistant("", stop_reason="refusal"), error_message="category: cyber")
+    provider = ScriptedProvider([[Done(refusal)], [Done(refusal)]])
+    agent = make_agent(provider)
+
+    with caplog.at_level(logging.INFO, logger="core.agent_core.agent.loop"):
+        events = await collect(agent)
+
+    assert len(provider.requests) == 2
+    assert events[-1].reason == "error"
+    assert [e.kind for e in events if isinstance(e, AgentError)] == ["refusal"]
+    assert any("Model refusal retry refused again" in r.getMessage() for r in caplog.records)
+
+    # Once visible text has already streamed, never silently resend the request.
+    partial_refusal = assistant("I started replying", stop_reason="refusal")
+    provider2 = ScriptedProvider([[TextDelta(0, "I started replying"), Done(partial_refusal)]])
+    events2 = await collect(make_agent(provider2))
+    assert len(provider2.requests) == 1
+    assert events2[-1].reason == "completed"
+
+
+async def test_refusal_retry_after_transient_error_resets_stale_retry_error(monkeypatch):
+    """A refusal arriving after a transient retry resets retry_error instead of expiring into the old error."""
+    from types import SimpleNamespace
+
+    import core.agent_core.agent.loop as loop_module
+
+    now = [0.0]
+    monkeypatch.setattr(loop_module, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    refusal = replace(assistant("", stop_reason="refusal"), error_message="category: reasoning_extraction")
+
+    async def refuse_after_elapsed(request, cancel):
+        # Advance past RetryPolicy.max_elapsed_s before the refusal is returned so a stale
+        # retry_error from the earlier server error would trip the deadline guard if not reset.
+        now[0] = 200.0
+        yield Done(refusal)
+
+    provider = ScriptedProvider(
+        [[ProviderError("server", "upstream 500", True)], refuse_after_elapsed, [Done(assistant("recovered"))]]
+    )
+    agent = make_agent(provider, retry=RetryPolicy(max_retries=1, initial_delay_s=0, max_elapsed_s=120.0))
+
+    events = await collect(agent)
+
+    assert len(provider.requests) == 3
+    assert events[-1].reason == "completed"
+    assert not [event for event in events if isinstance(event, AgentError)]

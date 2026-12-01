@@ -14,10 +14,12 @@ import re
 import shutil
 import tempfile
 import time
+import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from config import paths
 from modules.agents import acp
 from modules.agents.antigravity.models import (
     AntigravityModelSelectionError,
@@ -172,17 +174,60 @@ def create_antigravity_login_opener_shims() -> str | None:
     return directory
 
 
+def antigravity_auth_generation_path() -> Path:
+    return paths.get_state_dir() / "antigravity-auth-generation"
+
+
+def read_antigravity_auth_generation() -> str:
+    try:
+        return antigravity_auth_generation_path().read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def bump_antigravity_auth_epoch() -> None:
+    """Invalidate in-flight Antigravity passive auth probes after auth cutovers."""
+    generation = uuid.uuid4().hex
+    path = antigravity_auth_generation_path()
+    tmp_path: str | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            "w",
+            dir=path.parent,
+            encoding="utf-8",
+            delete=False,
+            prefix=".antigravity-auth-generation-",
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+            tmp_file.write(f"{generation}\n")
+            tmp_file.flush()
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except OSError as exc:
+        logger.warning("Failed to persist Antigravity auth generation marker: %s", exc)
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def build_antigravity_auth_env(
     config: Any | None = None,
     *,
     base_env: Mapping[str, str] | None = None,
     auth_mode: str | None = None,
-    opener_shim_dir: str | None = None,
+    cli_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, str]:
     """Build subprocess env for Antigravity ACP auth/status/logout/probe calls."""
     env = dict(os.environ if base_env is None else base_env)
-    if opener_shim_dir is not None:
-        env["PATH"] = opener_shim_dir + os.pathsep + env.get("PATH", os.defpath)
+    if cli_path is not None:
+        from vibe.desktop_backends import desktop_backend_subprocess_environment
+
+        desktop_env = desktop_backend_subprocess_environment("antigravity", cli_path, env)
+        if desktop_env is not None:
+            env = desktop_env
     env[AGY_CLI_DISABLE_AUTO_UPDATE_ENV] = "true"
     mode = normalize_antigravity_auth_mode(config, auth_mode)
 
@@ -286,6 +331,22 @@ def _passive_status(
     }
 
 
+def _resolve_and_prepare_auth_subprocess(
+    binary: str,
+    *,
+    config: Any | None = None,
+    base_env: Mapping[str, str] | None = None,
+    auth_mode: str | None = None,
+) -> tuple[str, dict[str, str]]:
+    resolved_binary = resolve_antigravity_cli_path(binary)
+    return resolved_binary, build_antigravity_auth_env(
+        config,
+        base_env=base_env,
+        auth_mode=auth_mode,
+        cli_path=resolved_binary,
+    )
+
+
 async def probe_antigravity_passive_status(
     binary: str,
     *,
@@ -299,14 +360,22 @@ async def probe_antigravity_passive_status(
     Never passes ``--dangerously-skip-permissions``, never opens a session,
     never runs inference, and discards returned session listings immediately.
     """
-    mode, env, local_creds, missing = _probe_context(config, base_env, auth_mode)
+    from vibe.desktop_backends import DesktopBackendError
+
+    mode, _env, local_creds, missing = _probe_context(config, base_env, auth_mode)
     if missing == "missing_api_key":
         return _passive_status(error="missing_api_key")
 
     try:
-        resolved_binary = await asyncio.to_thread(resolve_antigravity_cli_path, binary)
+        resolved_binary, subprocess_env = await asyncio.to_thread(
+            _resolve_and_prepare_auth_subprocess,
+            binary,
+            config=config,
+            base_env=base_env,
+            auth_mode=mode,
+        )
         cmd = antigravity_acp_command(resolved_binary, login=False)
-        async with acp.AcpClient(cmd, env=env, request_timeout=timeout) as client:
+        async with acp.AcpClient(cmd, env=subprocess_env, request_timeout=timeout) as client:
             await client.initialize(client_info=_ACP_CLIENT_INFO)
             meta = {
                 "auth_methods": [
@@ -334,7 +403,7 @@ async def probe_antigravity_passive_status(
         if mode == "agent-platform" and is_auth_err and not local_creds:
             extra["adc_command"] = ANTIGRAVITY_ADC_LOGIN_COMMAND
         return _passive_status(credentials_present=local_creds, uncertain=not is_auth_err, error=error, **extra)
-    except (acp.AcpTransportError, FileNotFoundError, OSError, asyncio.TimeoutError) as err:
+    except (DesktopBackendError, acp.AcpTransportError, FileNotFoundError, OSError, asyncio.TimeoutError) as err:
         detail = str(err)
         return _passive_status(
             ok=False,
@@ -353,11 +422,18 @@ async def logout_antigravity_via_acp(
     timeout: float = 20.0,
 ) -> tuple[bool, str | None]:
     """Sign out Antigravity via ACP ``logout`` when advertised (no permission bypass)."""
-    env = build_antigravity_auth_env(config, base_env=base_env, auth_mode="oauth-personal")
+    from vibe.desktop_backends import DesktopBackendError
+
     try:
-        resolved_binary = await asyncio.to_thread(resolve_antigravity_cli_path, binary)
+        resolved_binary, subprocess_env = await asyncio.to_thread(
+            _resolve_and_prepare_auth_subprocess,
+            binary,
+            config=config,
+            base_env=base_env,
+            auth_mode="oauth-personal",
+        )
         cmd = antigravity_acp_command(resolved_binary, login=False)
-        async with acp.AcpClient(cmd, env=env, request_timeout=timeout) as client:
+        async with acp.AcpClient(cmd, env=subprocess_env, request_timeout=timeout) as client:
             await client.initialize(client_info=_ACP_CLIENT_INFO)
             if client.supports_logout:
                 await client.logout()
@@ -373,7 +449,7 @@ async def logout_antigravity_via_acp(
             return False, "logout_unsupported"
     except acp.AcpRpcError as err:
         return (True, None) if err.code == acp.ACP_AUTH_REQUIRED else (False, str(err)[:400])
-    except (acp.AcpTransportError, FileNotFoundError, OSError, asyncio.TimeoutError) as err:
+    except (DesktopBackendError, acp.AcpTransportError, FileNotFoundError, OSError, asyncio.TimeoutError) as err:
         return False, str(err)[:400]
 
 
@@ -437,12 +513,20 @@ async def run_antigravity_connection_probe(
             ):
                 chunks.append(update.text)
 
+    from vibe.desktop_backends import DesktopBackendError
+
     async def _execute() -> dict[str, Any]:
         nonlocal active_session_id
         session_id: str | None = None
-        resolved_binary = await asyncio.to_thread(resolve_antigravity_cli_path, binary)
+        resolved_binary, subprocess_env = await asyncio.to_thread(
+            _resolve_and_prepare_auth_subprocess,
+            binary,
+            config=config,
+            base_env=base_env,
+            auth_mode=auth_mode,
+        )
         cmd = antigravity_acp_command(resolved_binary, login=False)
-        async with acp.AcpClient(cmd, cwd=cwd, env=env, request_timeout=timeout) as client:
+        async with acp.AcpClient(cmd, cwd=cwd, env=subprocess_env, request_timeout=timeout) as client:
             client.on_notification(_on_notification)
             await client.initialize(client_info=_ACP_CLIENT_INFO)
             await authenticate_antigravity_client(client, auth_mode)
@@ -517,7 +601,7 @@ async def run_antigravity_connection_probe(
         return _result(False, error="timed_out")
     except AntigravityModelSelectionError as exc:
         return _result(False, error=exc.reason, detail=str(exc)[:600])
-    except (acp.AcpRpcError, acp.AcpTransportError, FileNotFoundError, OSError) as err:
+    except (DesktopBackendError, acp.AcpRpcError, acp.AcpTransportError, FileNotFoundError, OSError) as err:
         detail = f"{err.code}: {err.message}" if isinstance(err, acp.AcpRpcError) else str(err).strip()
         is_missing = _is_cli_not_found(err, detail)
         is_auth_err = not is_missing and (

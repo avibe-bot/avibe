@@ -26,6 +26,12 @@ class MobileError(Exception):
         super().__init__(code)
 
 
+class ChannelRegistryUnavailable(MobileError):
+    """The enabled channel's registry query failed, not a Health authorization decision."""
+    def __init__(self):
+        super().__init__('instance_eligibility_unavailable', 503)
+
+
 def object_fields(value: Any, required: set[str], optional: set[str] = frozenset()) -> dict:
     if not isinstance(value, dict) or not required <= value.keys() or value.keys() - required - optional:
         raise MobileError("invalid_payload")
@@ -62,7 +68,10 @@ def day(value: Any) -> date:
     try:
         if not isinstance(value, str) or len(value) != 10:
             raise ValueError
-        return date.fromisoformat(value)
+        result = date.fromisoformat(value)
+        if result.isoformat() != value:
+            raise ValueError
+        return result
     except ValueError:
         raise MobileError("invalid_payload") from None
 
@@ -138,7 +147,23 @@ def _metric_value(metric: str, value: Any) -> None:
 
 
 def validate_upload(payload: Any, *, allowed_metrics: list[str]) -> dict:
-    object_fields(payload, {"device_seq", "computed_at", "window", "items", "failures"})
+    stream = payload.get("stream") if isinstance(payload, dict) else None
+    if stream == "history" and "window" not in payload:
+        object_fields(payload, {"stream", "device_seq", "metrics", "complete"})
+        integer(payload["device_seq"], 1, 2**63 - 1)
+        if payload["complete"] is not True:
+            raise MobileError("invalid_payload")
+        if set(metrics(payload["metrics"])) != set(allowed_metrics):
+            raise MobileError("unsupported_metric")
+        return payload
+    keys = {"device_seq", "computed_at", "window", "items", "failures"}
+    if stream == "recent":
+        keys.add("stream")
+    elif stream == "history":
+        keys.update(("stream", "complete"))
+        if type(payload.get("complete")) is not bool:
+            raise MobileError("invalid_payload")
+    object_fields(payload, keys)
     integer(payload["device_seq"], 1, 2**63 - 1)
     timestamp(payload["computed_at"])
     window = object_fields(payload["window"], {"metrics", "from", "to"})
@@ -146,7 +171,10 @@ def validate_upload(payload: Any, *, allowed_metrics: list[str]) -> dict:
     if not set(names) <= set(allowed_metrics):
         raise MobileError("unsupported_metric")
     start, end = day(window["from"]), day(window["to"])
-    if not 0 <= (end - start).days <= 30:
+    if stream == "history" and set(names) != set(allowed_metrics):
+        raise MobileError("unsupported_metric")
+    limit = 8 if stream == "recent" else 30 if stream == "history" else 31
+    if not 0 <= (end - start).days < limit:
         raise MobileError("invalid_payload")
     if not isinstance(payload["items"], list) or not isinstance(payload["failures"], list):
         raise MobileError("invalid_payload")
@@ -155,7 +183,8 @@ def validate_upload(payload: Any, *, allowed_metrics: list[str]) -> dict:
         object_fields(failure, {"metric", "at", "code"})
         if failure["metric"] not in names or failure["metric"] in failed:
             raise MobileError("invalid_payload")
-        if text(failure["code"]) not in PHONE_ERRORS:
+        if (text(failure["code"]) not in PHONE_ERRORS
+                or stream == "history" and failure["code"] in ("protected_data_unavailable", "user_declined")):
             raise MobileError("invalid_payload")
         timestamp(failure["at"])
         failed.add(failure["metric"])

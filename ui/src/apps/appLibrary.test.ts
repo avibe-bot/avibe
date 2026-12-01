@@ -1,22 +1,41 @@
 import { describe, expect, it } from 'vitest';
 
 import { deriveAppRows, filterShowPages, partitionByDock, type FilterablePage } from './appLibrary';
-import { APP_LIST } from './registry';
+import { APP_LIST, DEFAULT_DOCK_APP_LIST } from './registry';
+import { filterVisibleBuiltinApps } from './useVisibleBuiltinApps';
 
-const BUILTINS = ['files', 'terminal', 'editor', 'library'];
+const BUILTINS = ['files', 'terminal', 'editor', 'library', 'models'];
+const DEFAULT_DOCKED = ['files', 'terminal', 'editor', 'library'];
 const pin = (id: string) => ({ session_id: id });
 
 describe('deriveAppRows (installed set)', () => {
-  it('receives the complete built-in registry regardless of access capabilities', () => {
+  it('lists all built-in apps in APP_LIST while keeping optional apps out of DEFAULT_DOCK_APP_LIST', () => {
     expect(APP_LIST.map((app) => app.id)).toEqual(BUILTINS);
+    expect(DEFAULT_DOCK_APP_LIST.map((app) => app.id)).toEqual(DEFAULT_DOCKED);
+    expect(APP_LIST.filter((app) => app.defaultDocked !== false).map((app) => app.id)).toEqual(
+      DEFAULT_DOCK_APP_LIST.map((app) => app.id),
+    );
+  });
+
+  it('filters Model Hub by owner authorization and backend Model Hub capability', () => {
+    expect(
+      filterVisibleBuiltinApps(APP_LIST, { canManageInstance: true, modelHubEnabled: true }).map((app) => app.id),
+    ).toEqual(BUILTINS);
+    expect(
+      filterVisibleBuiltinApps(APP_LIST, { canManageInstance: false, modelHubEnabled: true }).map((app) => app.id),
+    ).toEqual(DEFAULT_DOCKED);
+    expect(
+      filterVisibleBuiltinApps(APP_LIST, { canManageInstance: true, modelHubEnabled: false }).map((app) => app.id),
+    ).toEqual(DEFAULT_DOCKED);
   });
 
   it('lists every built-in then every installed page, resolving kinds', () => {
     const rows = deriveAppRows(BUILTINS, [pin('s1'), pin('s2')], ['files', 'show:s1']);
-    expect(rows.map((r) => r.dockId)).toEqual(['files', 'terminal', 'editor', 'library', 'show:s1', 'show:s2']);
-    expect(rows.map((r) => r.kind)).toEqual(['builtin', 'builtin', 'builtin', 'builtin', 'showpage', 'showpage']);
-    expect(rows[4]).toMatchObject({ kind: 'showpage', sessionId: 's1', removable: true });
+    expect(rows.map((r) => r.dockId)).toEqual(['files', 'terminal', 'editor', 'library', 'models', 'show:s1', 'show:s2']);
+    expect(rows.map((r) => r.kind)).toEqual(['builtin', 'builtin', 'builtin', 'builtin', 'builtin', 'showpage', 'showpage']);
+    expect(rows[5]).toMatchObject({ kind: 'showpage', sessionId: 's1', removable: true });
     expect(rows[0]).toMatchObject({ kind: 'builtin', builtinId: 'files', removable: false });
+    expect(rows[4]).toMatchObject({ kind: 'builtin', builtinId: 'models', docked: false, removable: false });
   });
 
   it('includes the Library itself — it lists itself now (§7.1c)', () => {
@@ -58,7 +77,7 @@ describe('partitionByDock (docked / undocked split for the Apps view)', () => {
     // Docked rows follow the Dock order exactly, regardless of derivation order.
     expect(docked.map((r) => r.dockId)).toEqual(['show:s1', 'files', 'library']);
     // Undocked rows keep derivation order: built-ins canonical, then pins.
-    expect(undocked.map((r) => r.dockId)).toEqual(['terminal', 'editor', 'show:s2']);
+    expect(undocked.map((r) => r.dockId)).toEqual(['terminal', 'editor', 'models', 'show:s2']);
   });
 
   it('produces a docked sequence equal to the Dock order (a reorder maps 1:1 onto it)', () => {

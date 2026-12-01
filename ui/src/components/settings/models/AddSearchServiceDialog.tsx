@@ -8,7 +8,7 @@ import { AddApiKeyDialog } from './AddApiKeyDialog';
 import type { CollectionReadAuthority } from './collectionReadAuthority';
 import type { SourceCreated } from './modelsApi';
 import { keylessEndpoint, searchServicesActive, serviceDefaultEnabled, serviceSettings } from './searchServices';
-import { SearchServiceNotes, SearchServicePrice, SearchVendorFacts, SearchVendorGlyph } from './SearchServiceParts';
+import { SearchServiceNotes, SearchServicePrice, SearchVendorFacts, SearchVendorGlyph, SearchVendorPrivacy } from './SearchServiceParts';
 import type { HostedWebFetchToolStatus, HostedWebSearchToolStatus, Source } from './types';
 
 /** Both entry points use this catalog grid and the existing nonce-safe Source create journey. */
@@ -47,6 +47,7 @@ export const AddSearchServiceDialog: React.FC<{
             {fetchTool && <span className="flex gap-2"><span className="model-hub-pill model-hub-accent-pill--cyan border">{t('settings.models.webFetch.searchBadge')}</span>{fetchTool.service_vendors.some((item) => item.id === vendor.id) && <span className="model-hub-pill model-hub-accent-pill--cyan border">{t('settings.models.webFetch.fetchBadge')}</span>}</span>}
             <SearchVendorFacts vendor={vendor} />
             {builtIn && endpoint && <p className="model-hub-tool-note">{t('settings.models.searchServices.keylessQueryDestination', { endpoint })}</p>}
+            <SearchVendorPrivacy privacy={vendor.privacy} />
             <SearchServicePrice price={vendor.price} />
             {builtIn ? <>
               <span className="model-hub-pill model-hub-accent-pill--neutral self-start border">{t('settings.models.searchServices.builtIn')}</span>

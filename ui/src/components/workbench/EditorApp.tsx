@@ -847,6 +847,7 @@ export const EditorApp: React.FC<{
                             // also swallow ⌘S. When windowless AND no window is up, the page IS the
                             // foreground, so preview-mode ⌘S works there.
                             saveHotkey={active === tab.id && (windowId ? wm.focusedId === windowId : wm.focusedId === null)}
+                            active={active === tab.id && !picker}
                           />
                         </Suspense>
                       )}

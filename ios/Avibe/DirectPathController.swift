@@ -177,8 +177,6 @@ enum DirectOtherDocument: String, Equatable, Sendable {
     /// Nothing: the caller is the only live document of its store with the
     /// host loaded.
     case sole = "none"
-    /// A voice take's hidden WebView.
-    case voice
     /// A window a page of the runtime opened.
     case child
     /// A runtime's own page: an earlier runtime not freed yet, or the page
@@ -201,9 +199,13 @@ typealias DirectHandoverProvider = @MainActor (
 
 /// The only writer of `proxyConfigurations`. A store's route lists exact
 /// instance hosts and points at the App's one listener. Its host list only
-/// grows while the store lives: no host is removed and no route is cleared,
-/// because WebKit does not reliably apply a cleared or changed route
-/// (docs/plans/remote-direct-ios.md sections 2 and 5).
+/// grows while the store lives, because WebKit does not reliably apply a
+/// cleared or changed route while a connection of the host lives
+/// (docs/plans/remote-direct-ios.md sections 2 and 5). The one exception is
+/// `remove`: a host the listener could not carry at all, which therefore has
+/// no live connection through it, leaves the route for the rest of the
+/// process (the next connection follows the removal: section 2,
+/// `remove-close`).
 @MainActor
 final class DirectRouteOwner {
     /// The most hosts the process's routes may list together.
@@ -222,11 +224,20 @@ final class DirectRouteOwner {
         let allowsFailover: Bool
     }
     private var hostsByStore: [UUID: [RoutedHost]] = [:]
+    /// The port each store's route was last written with.
+    private var portByStore: [UUID: UInt16] = [:]
     /// Hosts a store loaded without a route and that get none there later:
     /// the listener was failed, closed or never started when they loaded.
     /// (A host that loaded while the first bind was still under way is not
     /// one of them: `DirectPathController.lateRoute`.)
     private var excluded: Set<StoreHost> = []
+
+    /// The hosts `store`'s route lists now. Unlike `allowedHosts`, a host
+    /// taken off the route (`remove`) is not among them, nor is a host only
+    /// another store routes.
+    func routedHosts(store: UUID) -> [String] {
+        (hostsByStore[store] ?? []).map(\.name)
+    }
 
     func routes(_ host: String, store: UUID) -> Bool {
         hostsByStore[store]?.contains { $0.name == host } == true
@@ -296,8 +307,29 @@ final class DirectRouteOwner {
         return true
     }
 
+    /// Takes `host` out of `store`'s route and excludes it there for the rest
+    /// of the process: its loads go by WebKit's own path. Only for a host
+    /// that has no live connection through the listener (it carried none).
+    /// `false` when the host was not routed on that store.
+    @discardableResult
+    func remove(_ host: String, store: UUID, dataStore: WKWebsiteDataStore) -> Bool {
+        guard let hosts = hostsByStore[store], hosts.contains(where: { $0.name == host }) else {
+            return false
+        }
+        let remaining = hosts.filter { $0.name != host }
+        if let port = portByStore[store] {
+            write(remaining, store: store, dataStore: dataStore, port: port)
+        } else {
+            hostsByStore[store] = remaining
+            dataStore.proxyConfigurations = []
+        }
+        excluded.insert(StoreHost(store: store, host: host))
+        return true
+    }
+
     private func write(_ hosts: [RoutedHost], store: UUID, dataStore: WKWebsiteDataStore, port: UInt16) {
         hostsByStore[store] = hosts
+        portByStore[store] = port
         dataStore.proxyConfigurations = [false, true].compactMap { allowsFailover in
             let domains = hosts.filter { $0.allowsFailover == allowsFailover }.map(\.name)
             guard !domains.isEmpty else { return nil }
@@ -348,13 +380,19 @@ struct DirectPathTiming: Sendable {
     /// checked again, attempt by attempt; the last one repeats for as long
     /// as the App stays in the foreground.
     let retrySeconds: [TimeInterval]
-    /// In the background (`backgroundLoadCheck`): how long the listener's
-    /// own socket may take to be closed after the App left the foreground
-    /// (a close takes up to a second, and an attempt that was under way
-    /// ends first), and how long the port may take to accept or refuse one
-    /// connection attempt.
-    let ownCloseSeconds: TimeInterval
-    let portProbeSeconds: TimeInterval
+    /// A change of a host's 「仅直连和中继」 policy closes its connections.
+    /// How long that waits for the host's tunnel connections to carry
+    /// nothing for a second, so that what the page is loading right then
+    /// (it has just opened) is not cut; what is still busy after it is
+    /// closed anyway.
+    let cutoverQuietSeconds: TimeInterval
+    /// At the background, how long the App waits between writing its routes
+    /// without fail-over and cutting the connections they carry, so that
+    /// WebKit's network process has the route before it sees the cut
+    /// (`closeFailoverForTheBackground`). A guess: on a simulator a few
+    /// milliseconds were enough and the wait did not need the main thread
+    /// (branch `experiment/webkit-rc6-gate`); no device has shown it.
+    let backgroundRouteSettleSeconds: TimeInterval
 
     init(
         listenerWaitSeconds: TimeInterval,
@@ -362,16 +400,16 @@ struct DirectPathTiming: Sendable {
         foregroundSeconds: TimeInterval = 5,
         strictOpenSeconds: TimeInterval = 10,
         retrySeconds: [TimeInterval] = [0.25, 0.5, 1, 2, 5],
-        ownCloseSeconds: TimeInterval = 3,
-        portProbeSeconds: TimeInterval = 0.3
+        cutoverQuietSeconds: TimeInterval = 5,
+        backgroundRouteSettleSeconds: TimeInterval = 0.05
     ) {
+        self.cutoverQuietSeconds = cutoverQuietSeconds
+        self.backgroundRouteSettleSeconds = backgroundRouteSettleSeconds
         self.strictOpenSeconds = strictOpenSeconds
         self.listenerWaitSeconds = listenerWaitSeconds
         self.rebindSeconds = rebindSeconds
         self.foregroundSeconds = foregroundSeconds
         self.retrySeconds = retrySeconds
-        self.ownCloseSeconds = ownCloseSeconds
-        self.portProbeSeconds = portProbeSeconds
     }
 
     static let standard = DirectPathTiming(listenerWaitSeconds: 2, rebindSeconds: 2)
@@ -473,35 +511,6 @@ enum DirectListenerState: Equatable, Sendable {
     case failed
 }
 
-/// What a load made while the App is in the background would meet
-/// (`DirectPathController.backgroundLoadCheck`).
-enum DirectBackgroundCheck: Equatable, Sendable {
-    /// The load may go by this gate: the port refused, or the App is back
-    /// in front. Never `.fault`: that is `foreign`.
-    case gate(DirectLoadGate)
-    /// Something else holds the port: it accepted, or the synchronous gate
-    /// already says so.
-    case foreign
-    /// Nothing could be told.
-    case undecided(Reason)
-
-    enum Reason: String, Sendable {
-        /// The port gave no answer within the bound (or the attempt failed
-        /// some other way).
-        case noAnswer = "no_answer"
-        /// The App's own listening socket was not closed within its bound.
-        case ownSocketOpen = "own_socket_open"
-        /// The App came to the front and left again while the question was
-        /// open.
-        case stayChanged = "stay_changed"
-    }
-
-    /// The answer `loadGate` alone gives: `foreign` where it is `fault`.
-    init(_ gate: DirectLoadGate) {
-        self = gate == .fault ? .foreign : .gate(gate)
-    }
-}
-
 /// Whether the shell may create or reload a runtime's WebView now. Derived,
 /// each time it is asked, from the current store's route and the listener's
 /// lifecycle; nothing keeps a copy.
@@ -564,6 +573,13 @@ final class DirectPathController {
     /// listener was closed for the background, a return was settled, an
     /// attempt to bind the listener's port again failed, or one succeeded.
     private let onAvailabilityChanged: () -> Void
+    /// Whether the shell is still loading this runtime's document (its
+    /// navigation has started and not finished). Asked just before a
+    /// cut-over closes the host's tunnel connections.
+    private let isLoadingDocument: (MobileRuntimeContext) -> Bool
+    /// A cut-over closed connections of this runtime's page while its
+    /// document was still loading: the shell loads the page again.
+    private let onLoadingPageCut: (MobileRuntimeContext) -> Void
     private var lifecycleObservers: [NSObjectProtocol] = []
 
     private var listener: DirectConnectListener?
@@ -652,12 +668,46 @@ final class DirectPathController {
     // a timed-out CONNECT still using a failover-enabled route during cutover.
     private var hostsNeedingColdStore: Set<String> = []
     private var armed: Set<String> = []
+    /// The control plane's host (avibe.bot). The only host the listener
+    /// carries without a route of its own (`carriesControlPlane`).
+    private let controlPlaneHost: String?
     private var rewriting: Set<String> = []
+    /// Hosts whose policy is changing: from the wait for their tunnel
+    /// connections to go quiet until the drain and rewrite are done.
+    private var cuttingOver: Set<String> = []
     private var policyGeneration: [String: UInt64] = [:]
     private var strictFailures: [String: UInt64] = [:]
     private var unlinkedAnswers: [String: UInt64] = [:]
     private var lossWake: Task<Void, Never>?
+    /// The transport reports a usable path, and the probation rule has
+    /// adopted its link: only then do plans, the preference and the status
+    /// speak of a direct path (`transportUsable`, `probation`).
     private var isUsable = false
+    /// The transport's own word: a path to the instance answers.
+    private var transportUsable = false
+    /// Probation before a direct path is adopted
+    /// (docs/plans/remote-direct-probation.md).
+    private var probation: DirectProbationGuard
+    private let probationStore: DirectProbationStoring
+    private let probationClock: DirectProbationClock
+    /// The link the transport has up, as the rule numbers it, and whose it
+    /// is. A link begins at a `usable` report while none is up, goes on
+    /// through a `verifying`, and ends at a loss, the background, or the end
+    /// of the selection.
+    private var probationLink: (number: Int, key: String, host: String)?
+    private var probationLinks = 0
+    /// The kind of path that link was last seen on, for the report: at its
+    /// loss the transport no longer names one.
+    private var probationPath = DirectPathUse.Path.none
+    /// What the store holds, so that it is written only when it changes.
+    private var storedProbation: [String: DirectProbationRecord] = [:]
+    /// The wait of a link that is not adopted yet (then, at a level above
+    /// 0, the time an adopted one must hold to clear it), and the probe a
+    /// waiting link is asked once a minute.
+    private var probationWake: Task<Void, Never>?
+    private var probationProbe: Task<Void, Never>?
+    /// How often a waiting link is asked whether it still answers.
+    private static let probationProbeMs: Int64 = 60_000
     /// The kind of path the usable transport's connection runs on, as last
     /// reported; nil when none is usable or the transport cannot tell.
     private var currentPath: DirectPathKind?
@@ -779,6 +829,77 @@ final class DirectPathController {
     /// `tunnel` meanwhile: nothing of theirs passes through the listener
     /// yet, so a hand-over could move nothing.
     private var awaitingFirstConnect: Set<String> = []
+    /// What the listener did with each routed host's connections on each
+    /// store in this process: how many it carried (on either leg) and how
+    /// many it gave up. A host it gave up on and never carried may be taken
+    /// off the route (`bypassListener`).
+    private struct Carry {
+        var carried = 0
+        var failed = 0
+    }
+    private var carries: [String: Carry] = [:]
+
+    private static func carryKey(_ host: String, _ store: UUID) -> String {
+        store.uuidString + " " + host
+    }
+
+    private func noteCarry(host: String, store: UUID, carried: Bool) {
+        let key = Self.carryKey(host, store)
+        var carry = carries[key] ?? Carry()
+        if carried { carry.carried += 1 } else { carry.failed += 1 }
+        carries[key] = carry
+    }
+
+    /// The listener gave up every connection of `url`'s host on the current
+    /// store, at least one, and carried none: neither leg could reach the
+    /// instance from here (for example a VPN whose addresses the public leg
+    /// refuses, or a network that drops its connections), while WebKit's own
+    /// path may.
+    func listenerCannotCarry(forInstanceURL url: URL) -> Bool {
+        guard let host = DirectAuthority(instanceURL: url)?.host else { return false }
+        let store = websiteDataStore.identifier
+        guard routeOwner.routes(host, store: store), let carry = carries[Self.carryKey(host, store)] else {
+            return false
+        }
+        return carry.failed > 0 && carry.carried == 0
+    }
+
+    /// Takes `url`'s host off the current store's route for the rest of the
+    /// process, so its loads go by WebKit's own path, as Safari's do. Only
+    /// for an automatic host (a 「仅直连和中继」 one must go back to
+    /// automatic first) that the listener has carried nothing for: no
+    /// connection of it lives through the listener, so the next one follows
+    /// the removal. The next launch tries the listener again. `false` when
+    /// nothing changed.
+    ///
+    /// `force` (the second 重试 on the failure screen): also when the
+    /// listener carried some of the host's connections earlier. One still
+    /// alive keeps its way through the listener; every new one goes by
+    /// WebKit's own path.
+    @discardableResult
+    func bypassListener(forInstanceURL url: URL, force: Bool = false) -> Bool {
+        guard let host = DirectAuthority(instanceURL: url)?.host, !needsListener(host) else { return false }
+        let store = websiteDataStore.identifier
+        if !force, let carry = carries[Self.carryKey(host, store)], carry.carried > 0 {
+            return false
+        }
+        if lateRoute?.host == host, lateRoute?.store == store {
+            lateRoute = nil
+            lateRouteTask?.cancel()
+            lateRouteTask = nil
+        }
+        guard routeOwner.remove(host, store: store, dataStore: websiteDataStore.dataStore) else {
+            routeOwner.exclude(host, store: store)
+            return false
+        }
+        armed.remove(host)
+        awaitingFirstConnect.remove(host)
+        Self.logger.notice("Direct path: a host the listener could not carry loads by WebKit's own path")
+        sequence += 1
+        notify()
+        onAvailabilityChanged()
+        return true
+    }
 
     init(
         websiteDataStore: AccountWebsiteDataStore,
@@ -789,10 +910,22 @@ final class DirectPathController {
         timing: DirectPathTiming = .standard,
         notificationCenter: NotificationCenter = .default,
         pathUse: DirectPathUse = .shared,
+        probationStore: DirectProbationStoring,
+        probationClock: DirectProbationClock = .system,
+        controlPlaneHost: String? = MobileControlPlaneConfiguration().baseURL.host,
         onStatusChanged: @escaping () -> Void,
-        onAvailabilityChanged: @escaping () -> Void = {}
+        onAvailabilityChanged: @escaping () -> Void = {},
+        isLoadingDocument: @escaping (MobileRuntimeContext) -> Bool,
+        onLoadingPageCut: @escaping (MobileRuntimeContext) -> Void
     ) {
+        self.isLoadingDocument = isLoadingDocument
+        self.onLoadingPageCut = onLoadingPageCut
         self.pathUse = pathUse
+        self.probationStore = probationStore
+        self.probationClock = probationClock
+        self.probation = DirectProbationGuard(stored: probationStore.load())
+        self.storedProbation = probation.stored
+        self.controlPlaneHost = controlPlaneHost?.lowercased()
         self.websiteDataStore = websiteDataStore
         self.transport = transport
         self.isCurrentRuntime = isCurrentRuntime
@@ -802,6 +935,9 @@ final class DirectPathController {
         self.notificationCenter = notificationCenter
         // The App can be launched into the background.
         self.isInBackground = UIApplication.shared.applicationState == .background
+        if !isInBackground {
+            probation.foreground()
+        }
         self.onStatusChanged = onStatusChanged
         self.onAvailabilityChanged = onAvailabilityChanged
 
@@ -952,6 +1088,35 @@ final class DirectPathController {
         }
     }
 
+    /// Records one full WebView load of `origin`'s page in the same minute
+    /// bucket that carries `path_use`. Counts only; no URL or host is sent.
+    func recordPageLoad(
+        _ reason: DirectPathUse.PageLoadReason,
+        foreground: Bool,
+        for origin: WebOrigin
+    ) {
+        let host = origin.host
+        pathUse.pageLoad(reason, foreground: foreground, scope: useScope(host), path: pathInUse(for: host))
+    }
+
+    /// Records a page-initiated reload reason reported over the native bridge.
+    func recordPageReloadReason(
+        _ reason: DirectPathUse.PageReloadReason,
+        for origin: WebOrigin
+    ) {
+        let host = origin.host
+        pathUse.pageReload(reason, scope: useScope(host), path: pathInUse(for: host))
+    }
+
+    /// Records a live `/api/events` stream reconnect reported over the bridge.
+    func recordStreamReconnect(
+        _ reason: DirectPathUse.StreamReconnectReason,
+        for origin: WebOrigin
+    ) {
+        let host = origin.host
+        pathUse.streamReconnect(reason, scope: useScope(host), path: pathInUse(for: host))
+    }
+
     /// Answers `direct.status()` for `origin`. While the App returns from the
     /// background the answer is held until the listener is ready again and
     /// the pending closure is published, or until the return's first
@@ -1074,6 +1239,11 @@ final class DirectPathController {
         // The listener accepts the host before WebKit can be routed to it.
         // Its list only grows: `plan(for:)` refuses a host no route lists.
         await listener.allowHost(authority.host)
+        // And the control plane's host, where WebKit will send it here too
+        // because it is this host's parent domain (`carriesControlPlane`).
+        if let controlPlaneHost, DirectAuthority.isParentDomain(controlPlaneHost, ofAny: [authority.host]) {
+            await listener.allowHost(controlPlaneHost)
+        }
         guard stillWanted(), websiteDataStore.identifier == store else {
             return
         }
@@ -1146,7 +1316,7 @@ final class DirectPathController {
     func loadGate(forInstanceURL url: URL) -> DirectLoadGate {
         guard let authority = DirectAuthority(instanceURL: url) else { return .open }
         let host = authority.host
-        if rewriting.contains(host) { return .held }
+        if rewriting.contains(host) || cuttingOver.contains(host) { return .held }
         let strict = needsListener(host)
         guard routeOwner.routes(host, store: websiteDataStore.identifier), let listener else {
             return strict ? .held : .open
@@ -1158,109 +1328,18 @@ final class DirectPathController {
         return gate
     }
 
-    /// What a load made while the App is in the background (an Action
-    /// Button voice take) would meet. In the foreground it is `loadGate`, at
-    /// once. In the background `loadGate` cannot say what a load would
-    /// meet: the listener is closed there on purpose, a load of a routed
-    /// host goes to the listener's port all the same, and that port may
-    /// have been taken by another process since the App left. So the port
-    /// is asked, right before the load:
-    ///
-    /// - something accepts a connection there: `foreign`. It is not this
-    ///   App's listener, and the load would go to it;
-    /// - the connection is refused: `gate(loadGate)`. Nothing listens
-    ///   there, and the load goes as it does today;
-    /// - neither within `timing.portProbeSeconds`: `undecided(.noAnswer)`.
-    ///
-    /// "It is not this App's listener" holds only once the listener's own
-    /// socket is closed, which only this controller and its listener know:
-    /// right after the App leaves the foreground the close is still under
-    /// way, and an attempt to bind that was running ends first. That is
-    /// waited for, up to `timing.ownCloseSeconds`; a socket still not
-    /// closed then is `undecided(.ownSocketOpen)`, since nothing could be
-    /// told from an answer on the port. A return to the front and a new
-    /// stay in the background while it was asked is `undecided(.stayChanged)`.
-    /// Wherever `loadGate` itself is `fault`, the answer is `foreign`.
-    ///
-    /// Nothing is recorded or changed by asking, so an undecided answer may
-    /// be asked again. What it cannot cover: the port can be taken between
-    /// this answer and the load's own connection, a few milliseconds later;
-    /// and it is asked for one load, so a page that is already loaded makes
-    /// its later connections without it.
-    func backgroundLoadCheck(forInstanceURL url: URL) async -> DirectBackgroundCheck {
-        let gate = loadGate(forInstanceURL: url)
-        guard
-            isInBackground,
-            gate != .fault,
-            let stay = leftForegroundAt,
-            let authority = DirectAuthority(instanceURL: url),
-            routeOwner.routes(authority.host, store: websiteDataStore.identifier),
-            let listener,
-            let port = listenerPort
-        else {
-            return DirectBackgroundCheck(gate)
+    /// The route a native foreground request to `url`'s host takes now (the
+    /// device channel, #4510): the one the page's store has for that host,
+    /// so the request meets the path and the failover policy the page's
+    /// requests meet. Read only, like `loadGate`.
+    func nativeRoute(forInstanceURL url: URL) -> DeviceChannelRoute {
+        guard let authority = DirectAuthority(instanceURL: url) else { return .normal }
+        guard loadGate(forInstanceURL: url) == .open else { return .unavailable }
+        let store = websiteDataStore.identifier
+        guard routeOwner.routes(authority.host, store: store), let port = listenerPort else {
+            return .normal
         }
-        // The same stay in the background throughout: after a return the
-        // listener binds this port again, and an answer on it is its own.
-        let stayNow = { [weak self] () -> BackgroundStay in
-            guard let self, self.isInBackground else {
-                return .ended
-            }
-            return self.leftForegroundAt == stay && self.listener === listener ? .same : .another
-        }
-        let closeBy = ContinuousClock.now.advanced(by: .seconds(timing.ownCloseSeconds))
-        while true {
-            // An attempt still running binds the port, or has, and is
-            // closed by its own completion.
-            if !rebinds.inFlight, await listener.holdsNoListeningSocket(), !rebinds.inFlight {
-                break
-            }
-            guard stayNow() == .same, ContinuousClock.now < closeBy, !Task.isCancelled else {
-                return Self.backgroundCheck(nil, stay: stayNow(), otherwise: loadGate(forInstanceURL: url))
-            }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        guard stayNow() == .same else {
-            return Self.backgroundCheck(nil, stay: stayNow(), otherwise: loadGate(forInstanceURL: url))
-        }
-        let probe = await DirectConnectListener.probe(port: port, within: timing.portProbeSeconds)
-        return Self.backgroundCheck(probe, stay: stayNow(), otherwise: loadGate(forInstanceURL: url))
-    }
-
-    /// Where the App is when an answer about the background is ready.
-    enum BackgroundStay: Equatable {
-        /// In the background, as when the question was asked.
-        case same
-        /// In the background again, after a return in between.
-        case another
-        /// In the foreground.
-        case ended
-    }
-
-    /// What the port's answer makes of the gate. In the stay it was asked
-    /// in: a refused connection leaves the gate as it is, an accepted one is
-    /// `foreign`, and no answer is `undecided`. `probe` nil: the App's own
-    /// socket was not closed in time, and the port was not asked. Back in
-    /// the foreground the gate alone answers, as it does there. In another
-    /// stay nothing was learnt about this one, and the port may be the
-    /// listener's own again or someone else's.
-    nonisolated static func backgroundCheck(
-        _ probe: DirectPortProbe?,
-        stay: BackgroundStay,
-        otherwise gate: DirectLoadGate
-    ) -> DirectBackgroundCheck {
-        switch (stay, probe) {
-        case (.ended, _), (.same, .refused):
-            return DirectBackgroundCheck(gate)
-        case (.another, _):
-            return .undecided(.stayChanged)
-        case (.same, .accepted):
-            return .foreign
-        case (.same, .undecided):
-            return .undecided(.noAnswer)
-        case (.same, nil):
-            return .undecided(.ownSocketOpen)
-        }
+        return .listener(port: port, allowsFailover: routeOwner.allowsFailover(authority.host, store: store))
     }
 
     /// The gate of a host routed to `listener`, from its lifecycle and from
@@ -1300,9 +1379,7 @@ final class DirectPathController {
 
     /// Records a real load decision, not a presentation read of the load gate.
     /// A load of a host whose route has no failover cannot leave that route
-    /// while the listener does not serve (it fails), so it needs no relaunch:
-    /// the Action Button's hidden view loads in the background, where the
-    /// listener is closed.
+    /// while the listener does not serve (it fails), so it needs no relaunch.
     func noteInstanceLoad(forInstanceURL url: URL) {
         guard let host = DirectAuthority(instanceURL: url)?.host else { return }
         let store = websiteDataStore.identifier
@@ -1315,38 +1392,115 @@ final class DirectPathController {
         }
     }
 
-    /// Hosts whose route was opened to failover for a voice take
-    /// (`noteVoiceLoad`): it stays so for the rest of this process.
-    private var failoverOpenedForTakes: Set<String> = []
+    // MARK: No fail-over while the App is in the background
 
-    /// The Action Button's hidden view is starting a load of the instance.
-    /// A voice message must arrive. Where the host's route has no failover
-    /// and the listener does not serve (the background, where it is
-    /// closed), the load would fail: the host is marked as taking
-    /// 「仅直连和中继」 only at the next launch, and in the same turn its
-    /// route is opened to failover, so nothing leaves before the mark. The
-    /// route then stays open for this process; the next launch is strict
-    /// again by the normal path. Any other load is the page's kind
-    /// (`noteInstanceLoad`). Only that hidden view calls this: the page's
-    /// view never loads while its gate is held.
-    func noteVoiceLoad(forInstanceURL url: URL) {
-        guard let host = DirectAuthority(instanceURL: url)?.host else { return }
+    // When the App leaves the foreground it cuts the connections its direct
+    // path carries. WebKit sends a GET that was in flight on one of them
+    // again by itself, within a tenth of a second, and with fail-over on the
+    // route and the App's port closed it sends it on a connection of its
+    // own. The page is told nothing, and after the return every request of
+    // the page rides that connection, which no hand-over can close
+    // (measured 2026-11-29, docs/plans/remote-direct-ios.md section 8). So
+    // an automatic host's route has no fail-over from just before that cut
+    // until the return: the repeat fails where it is, and the returned page
+    // starts through the App's port.
+    //
+    // A request the account's own WebView makes to the control plane in the
+    // background comes from another WebView of the same store and needs
+    // fail-over there, as before: it says so first (`beginAppRequest`), and
+    // the routes get fail-over back for the rest of that stay. One that
+    // began in the foreground and is still under way when the App leaves
+    // keeps fail-over for that stay too: its GET would otherwise fail where
+    // WebKit's repeat used to carry it. The App's requests to an instance
+    // (a voice take, the Lock Screen card's registration) are not of this
+    // kind: their WebView has a store of its own, with no route
+    // (`InstanceSessionCopy`), and changes nothing here.
+
+    /// The App itself asked for the routes in this stay in the background,
+    /// or had a request under way when the stay began.
+    private var appRequestedInBackground = false
+    /// The App's own requests under way now, and which account's they are:
+    /// an end that arrives after the account changed counts for nothing.
+    private var appRequestsUnderWay = 0
+    private var appRequestEpoch = 0
+
+    /// Whether `host`'s route allows fail-over now. 「仅直连和中继」 is
+    /// unchanged: none.
+    private func routeAllowsFailover(_ host: String) -> Bool {
+        !requestedStrict.contains(host) && (!isInBackground || appRequestedInBackground)
+    }
+
+    /// Writes the current store's routes as `routeAllowsFailover` says, for
+    /// every host it lists. `true` when a route changed.
+    @discardableResult
+    private func writeFailoverPolicy() -> Bool {
+        guard let port = listenerPort else {
+            return false
+        }
         let store = websiteDataStore.identifier
-        var serving = false
-        if let listener, case .serving = listener.lifecycle.phase { serving = true }
-        guard routeOwner.routes(host, store: store), !serving,
-              !routeOwner.allowsFailover(host, store: store), let port = listenerPort else {
-            noteInstanceLoad(forInstanceURL: url)
+        var changed = false
+        for host in routeOwner.routedHosts(store: store) {
+            let allows = routeAllowsFailover(host)
+            guard routeOwner.allowsFailover(host, store: store) != allows else {
+                continue
+            }
+            routeOwner.rewrite(
+                host, store: store, dataStore: websiteDataStore.dataStore, port: port, allowsFailover: allows
+            )
+            changed = true
+        }
+        return changed
+    }
+
+    /// The first thing the background does, before anything is cut: the
+    /// routes lose fail-over, and the main thread then waits a moment, here,
+    /// so that the cut that follows in this same turn cannot reach WebKit
+    /// before the route does. Waiting in place keeps the order certain: the
+    /// transport closes its connection as soon as this turn returns to it.
+    private func closeFailoverForTheBackground() {
+        // A request of the App's own that is under way keeps fail-over.
+        appRequestedInBackground = appRequestsUnderWay > 0
+        writeFailoverPolicyAndSettle()
+    }
+
+    /// Writes the policy and, when a route changed, waits in place for it to
+    /// reach WebKit before whatever depends on it follows in this turn.
+    private func writeFailoverPolicyAndSettle() {
+        if writeFailoverPolicy(), timing.backgroundRouteSettleSeconds > 0 {
+            Thread.sleep(forTimeInterval: timing.backgroundRouteSettleSeconds)
+        }
+    }
+
+    /// The account's own WebView is about to make a request, on the
+    /// account's store (`DirectAppRequests`). In the background its routes
+    /// get fail-over back, in this turn, before the request leaves: with the
+    /// App's port closed that is the only way it can arrive. The answer is
+    /// called once, when the request has ended: one still under way when
+    /// the App leaves the foreground keeps fail-over for that stay.
+    func beginAppRequest() -> @MainActor () -> Void {
+        appRequestsUnderWay += 1
+        reopenFailoverForAppRequest()
+        let epoch = appRequestEpoch
+        var ended = false
+        return { [weak self] in
+            guard let self, !ended, self.appRequestEpoch == epoch else {
+                return
+            }
+            ended = true
+            self.appRequestsUnderWay -= 1
+        }
+    }
+
+    /// In the background: fail-over back for the rest of the stay. The same
+    /// short wait follows the write as at the background, for the same
+    /// reason: the request must not reach WebKit before the route does.
+    /// Once per stay, and nothing is on screen then.
+    private func reopenFailoverForAppRequest() {
+        guard isInBackground, !appRequestedInBackground else {
             return
         }
-        hostsNeedingColdStore.insert(host)
-        failoverOpenedForTakes.insert(host)
-        armed.remove(host)
-        policyGeneration[host, default: 0] &+= 1
-        if target?.authority.host == host { lossWake?.cancel(); lossWake = nil }
-        _ = routeOwner.rewrite(host, store: store, dataStore: websiteDataStore.dataStore,
-                               port: port, allowsFailover: true)
-        onAvailabilityChanged()
+        appRequestedInBackground = true
+        writeFailoverPolicyAndSettle()
     }
 
     private func needsListener(_ host: String) -> Bool {
@@ -1374,8 +1528,11 @@ final class DirectPathController {
     func setDirectOnly(_ enabled: Bool, forInstanceURL url: URL) {
         guard let authority = DirectAuthority(instanceURL: url) else { return }
         let host = authority.host
+        // Whether the tunnel is ruled out in effect, before the change.
+        let wasStrict = needsListener(host)
         if enabled {
             guard requestedStrict.insert(host).inserted else { return }
+            choiceDidChangeOnLiveLink(host, wasStrict: wasStrict)
             policyGeneration[host, default: 0] &+= 1
             if needsListener(host), !directAuthorized(for: authority), let port = listenerPort {
                 _ = routeOwner.rewrite(host, store: websiteDataStore.identifier,
@@ -1384,6 +1541,7 @@ final class DirectPathController {
             if !hostsNeedingColdStore.contains(host), directAuthorized(for: authority) { cutover(host) }
         } else {
             guard requestedStrict.remove(host) != nil else { return }
+            choiceDidChangeOnLiveLink(host, wasStrict: wasStrict)
             if let wait = firstRouteWait, DirectAuthority(instanceURL: wait.runtime.instance.url)?.host == host {
                 cancelFirstRouteWait()
             }
@@ -1395,28 +1553,65 @@ final class DirectPathController {
         onAvailabilityChanged()
     }
 
-    /// One drain at a time per host. New plans wait; in-flight plans also
+    /// One change of policy at a time per host. It first waits, for a
+    /// bounded time, until the host's tunnel connections carry nothing: the
+    /// page has just opened and may still be using them. Plans go on as
+    /// they were meanwhile; a load the shell would start waits
+    /// (`loadGate`). Then the drain: new plans wait; in-flight plans also
     /// fail their commit check. Sample the latest choice after the drain so
-    /// a late completion cannot reverse a newer choice or touch another store.
+    /// a late completion cannot reverse a newer choice or touch another
+    /// store.
+    ///
+    /// A page that has loaded is told of what was closed as of any other
+    /// closure: it opens its stream again and catches up, and nothing is
+    /// reloaded. A page whose document was still loading cannot make a cut
+    /// script, stylesheet or first read again (a slow network: the wait ran
+    /// out, or a request was waiting for its answer through the quiet
+    /// second), so the shell loads it again, on the new policy. Whether it
+    /// was loading is asked before the drain, never after: a cut load ends
+    /// the navigation, and the page would look loaded.
     private func cutover(_ host: String) {
         let store = websiteDataStore.identifier
         guard routeOwner.routes(host, store: store), let listener, let port = listenerPort,
-              rewriting.insert(host).inserted else { return }
+              cuttingOver.insert(host).inserted else { return }
         policyGeneration[host, default: 0] &+= 1
+        let quietWait = timing.cutoverQuietSeconds
         Task { [weak self] in
-            await listener.drainHost(host)
+            await listener.waitUntilQuiet(
+                host: host, backend: .publicOrigin,
+                quietSeconds: Self.handoverQuietSeconds, waitSeconds: quietWait
+            )
             guard let self else { return }
+            let loading = self.runtime.flatMap { runtime in
+                DirectAuthority(instanceURL: runtime.instance.url)?.host == host
+                    && self.isLoadingDocument(runtime) ? runtime : nil
+            }
+            self.rewriting.insert(host)
+            let drained = await listener.drainHost(host)
             self.rewriting.remove(host)
+            self.cuttingOver.remove(host)
             if self.websiteDataStore.identifier == store, self.listener === listener {
                 let strict = self.requestedStrict.contains(host) && !self.hostsNeedingColdStore.contains(host)
                     && self.target?.authority.host == host && self.isUsable && !self.isInBackground
                     && self.listenerState == .ready
-                // A route opened for a voice take is never closed again here.
-                let allowsFailover = !self.requestedStrict.contains(host) || self.failoverOpenedForTakes.contains(host)
+                // An automatic host's route has no fail-over in the
+                // background.
+                let allowsFailover = self.routeAllowsFailover(host)
                 if self.routeOwner.rewrite(host, store: store, dataStore: self.websiteDataStore.dataStore,
                                            port: port, allowsFailover: allowsFailover), strict {
                     self.armed.insert(host)
                 } else { self.armed.remove(host) }
+            }
+            // After the policy is in force: the connections the page opens
+            // in answer are planned under it.
+            if drained > 0 {
+                if let loading, self.runtime == loading {
+                    // The gate is open again; the load goes by the policy
+                    // now in force. No closure: that document is replaced.
+                    self.onLoadingPageCut(loading)
+                } else {
+                    self.recordClosure(hosts: [host])
+                }
             }
             self.onAvailabilityChanged()
         }
@@ -1452,6 +1647,9 @@ final class DirectPathController {
     /// Every relay of both backends closes; nothing of the old account is
     /// kept. Not a closure: its documents are gone.
     func accountWillChange() {
+        // The App's requests of the old account are no longer counted.
+        appRequestsUnderWay = 0
+        appRequestEpoch += 1
         // Nothing counted for this account is sent after it.
         pathUse.removeAll()
         abandonLateRoute()
@@ -1503,6 +1701,10 @@ final class DirectPathController {
         if let host = target?.authority.host { armed.remove(host) }
         lossWake?.cancel()
         lossWake = nil
+        // The selection ends by a decision of this App's. The background
+        // has ended its link already, as its own.
+        endProbationLink(.choice)
+        transportUsable = false
         isUsable = false
         currentPath = nil
         stickyDropped = false
@@ -1544,28 +1746,22 @@ final class DirectPathController {
                 // A new instance endpoint key or address set.
                 replacedGenerations.insert(accepted)
                 advanceGeneration()
-                closeRelays(.direct, countsAsClosure: true, loss: (.generationReplaced, currentPath, target.authority.host))
+                closeRelays(
+                    .direct, countsAsClosure: true,
+                    loss: (.generationReplaced, currentPath, target.authority.host, .superseded)
+                )
             }
             acceptedGeneration = generation
-            let wasUsable = isUsable
-            isUsable = true
-            lossWake?.cancel()
-            lossWake = nil
-            let host = target.authority.host
-            if requestedStrict.contains(host), !hostsNeedingColdStore.contains(host) {
-                if !armed.contains(host) { cutover(host) }
-                else if !wasUsable { onAvailabilityChanged() }
+            transportUsable = true
+            // A link that is not adopted yet carries nothing and is not
+            // reported: the page goes on by the tunnel and asks nothing.
+            guard linkIsAdopted(for: target) else {
+                isUsable = false
+                currentPath = nil
+                updatePreference()
+                return
             }
-            let previous = currentPath
-            currentPath = transport.pathDiagnostics.current
-            stickyDropped = false
-            let wasDirect = preferred == .direct
-            updatePreference()
-            // The same preference on another kind of path is a change too.
-            if wasDirect, preferred == .direct, previous != currentPath {
-                sequence += 1
-                notify()
-            }
+            adoptedPathIsUsable(for: target)
             return
         case .pathChanged(let kind):
             // The connection moved between the relay and a direct address.
@@ -1576,6 +1772,7 @@ final class DirectPathController {
             }
             currentPath = kind
             stickyDropped = false
+            rememberProbationPath()
             if preferred == .direct {
                 sequence += 1
                 notify()
@@ -1585,10 +1782,13 @@ final class DirectPathController {
             // A network callback is not proof of loss: only the preference
             // changes until the transport validates the path again.
             isUsable = false
+            transportUsable = false
             currentPath = nil
             advanceGeneration()
-        case .lost:
+        case .lost(let cause):
             isUsable = false
+            transportUsable = false
+            endProbationLink(cause.linkEnd)
             let pathAtLoss = currentPath
             currentPath = nil
             advanceGeneration()
@@ -1596,7 +1796,10 @@ final class DirectPathController {
             // published in this turn: no status says `direct` for a path
             // that is gone.
             updatePreference()
-            closeRelays(.direct, countsAsClosure: true, loss: (.lost, pathAtLoss, target.authority.host))
+            closeRelays(
+                .direct, countsAsClosure: true,
+                loss: (.lost, pathAtLoss, target.authority.host, DirectPathUse.RetiredRule(cause))
+            )
         case .lostToBackground:
             // The transport heard the background first. It is this App's
             // background: entered here now, as the background observer
@@ -1636,12 +1839,250 @@ final class DirectPathController {
         transport.pathDidFail(for: tag)
     }
 
+    // MARK: Probation
+
+    /// A usable path of `target`: the link it belongs to is begun if none is
+    /// up, and asked whether it is adopted. A link the rule makes wait gets
+    /// its timer and its probe here.
+    private func linkIsAdopted(for target: DirectTarget) -> Bool {
+        let host = target.authority.host
+        if probationLink == nil {
+            probationLinks += 1
+            let key = DirectProbationDefaultsStore.entry(accountID: target.runtime.account.id, host: host)
+            let link = (number: probationLinks, key: key, host: host)
+            probationLink = link
+            probationPath = .none
+            let waitMs = probation.linkUp(
+                key, link: link.number, now: probationClock.now(), wall: probationClock.wall(),
+                // With the tunnel ruled out by the user there is nothing
+                // to wait on. Ruled out in effect: a choice that waits for
+                // the next launch still has the tunnel.
+                strict: needsListener(host)
+            )
+            if waitMs > 0 {
+                noteProbation(held: true)
+                waitOnProbation(link.number, milliseconds: waitMs)
+            }
+        }
+        guard let link = probationLink else {
+            return false
+        }
+        if !probation.isAdopted(link.key), !isInBackground,
+           probation.adopt(link.key, link: link.number, now: probationClock.now()) {
+            probationWake?.cancel()
+            probationWake = nil
+            probationProbe?.cancel()
+            probationProbe = nil
+            noteProbation(held: false)
+            clearLevelOnceHeld(link.number, key: link.key)
+        }
+        storeProbation()
+        return probation.isAdopted(link.key)
+    }
+
+    /// An adopted link that holds clears the level, and the rule sees that
+    /// only when it is read. So it is read when the time is up, and what it
+    /// then holds is stored: a launch soon after starts from the cleared
+    /// level, not from the one the link has outlived. Nothing to do at
+    /// level 0.
+    private func clearLevelOnceHeld(_ number: Int, key: String) {
+        guard probation.levelSeconds(key, now: probationClock.now(), wall: probationClock.wall()) > 0 else {
+            return
+        }
+        let clock = probationClock
+        probationWake = Task { [weak self] in
+            do { try await clock.sleep(DirectProbationGuard.heldMs) } catch { return }
+            guard let self, self.probationLink?.number == number else { return }
+            _ = self.probation.levelSeconds(key, now: clock.now(), wall: clock.wall())
+            self.storeProbation()
+        }
+    }
+
+    /// The wait of a link, and one probe a minute while it lasts: the
+    /// instance closes a connection that has had no stream, and keep-alives
+    /// do not show that a path carries anything.
+    private func waitOnProbation(_ number: Int, milliseconds: Int64) {
+        let clock = probationClock
+        probationWake?.cancel()
+        probationWake = Task { [weak self] in
+            do { try await clock.sleep(milliseconds) } catch { return }
+            self?.probationWaitDidEnd(number)
+        }
+        probationProbe?.cancel()
+        probationProbe = Task { [weak self] in
+            while true {
+                do { try await clock.sleep(Self.probationProbeMs) } catch { return }
+                guard let self, self.probationLink?.number == number else { return }
+                if self.transportUsable, !self.isInBackground {
+                    self.transport.probeWaitingPath()
+                }
+            }
+        }
+    }
+
+    /// The wait is over. The link is adopted only if it is still the one,
+    /// the transport still calls its path usable and the App is in the
+    /// foreground; otherwise the next `usable` report asks again.
+    private func probationWaitDidEnd(_ number: Int) {
+        guard let target, probationLink?.number == number, transportUsable, !isInBackground,
+              linkIsAdopted(for: target) else {
+            return
+        }
+        adoptedPathIsUsable(for: target)
+    }
+
+    /// The link's path is usable and adopted: it is published.
+    private func adoptedPathIsUsable(for target: DirectTarget) {
+        let wasUsable = isUsable
+        isUsable = true
+        lossWake?.cancel()
+        lossWake = nil
+        let host = target.authority.host
+        if requestedStrict.contains(host), !hostsNeedingColdStore.contains(host) {
+            if !armed.contains(host) { cutover(host) }
+            else if !wasUsable { onAvailabilityChanged() }
+        }
+        let previous = currentPath
+        currentPath = transport.pathDiagnostics.current
+        stickyDropped = false
+        let wasDirect = preferred == .direct
+        updatePreference()
+        rememberProbationPath()
+        // The same preference on another kind of path is a change too.
+        if wasDirect, preferred == .direct, previous != currentPath {
+            sequence += 1
+            notify()
+        }
+    }
+
+    /// The kind of path the link is on while the transport names one, kept
+    /// for the report: at the link's loss the transport names none.
+    private func rememberProbationPath() {
+        let diagnostics = transport.pathDiagnostics
+        guard let kind = diagnostics.current else {
+            return
+        }
+        probationPath = DirectPathUse.Path(
+            kind: kind, local: diagnostics.selected?.kind == kind ? diagnostics.selected?.local : nil
+        )
+    }
+
+    /// The link ended, and why. Only a loss can raise the level.
+    private func endProbationLink(_ cause: DirectLinkEnd) {
+        probationWake?.cancel()
+        probationWake = nil
+        probationProbe?.cancel()
+        probationProbe = nil
+        guard let link = probationLink else {
+            return
+        }
+        probation.linkDown(
+            link.key, link: link.number, cause: cause, now: probationClock.now(), wall: probationClock.wall()
+        )
+        noteProbation(held: false)
+        probationLink = nil
+        storeProbation()
+    }
+
+    /// The user ruled the tunnel out, or allowed it again, while a link is
+    /// up: the link's turn ends as a choice and it begins another under the
+    /// new choice, with a new number, so a timer of the old turn adopts
+    /// nothing. A link that was waiting is used at once; one that was used
+    /// at once waits the level's time from here.
+    private func choiceDidChangeOnLiveLink(_ host: String, wasStrict: Bool) {
+        guard let target, target.authority.host == host, probationLink != nil,
+              needsListener(host) != wasStrict else {
+            return
+        }
+        endProbationLink(.choice)
+        guard transportUsable else {
+            return
+        }
+        if linkIsAdopted(for: target) {
+            adoptedPathIsUsable(for: target)
+        } else {
+            isUsable = false
+            currentPath = nil
+            updatePreference()
+        }
+    }
+
+    /// The level, for the instance's log: only while it is above 0 or a
+    /// link is being held (`DirectPathUse`, `path_guard`).
+    private func noteProbation(held: Bool) {
+        guard let link = probationLink else {
+            return
+        }
+        let level = probation.levelSeconds(link.key, now: probationClock.now(), wall: probationClock.wall())
+        guard level > 0 || held else {
+            return
+        }
+        // The kind the transport names now, or the last it named for this
+        // link: at a loss it names none.
+        rememberProbationPath()
+        pathUse.probation(
+            scope: useScope(link.host),
+            path: probationPath,
+            levelSeconds: level,
+            rose: probation.rose(link.key),
+            held: held
+        )
+    }
+
+    /// Kept across launches, when it changed.
+    private func storeProbation() {
+        if probation.stored != storedProbation {
+            storedProbation = probation.stored
+            probationStore.save(probation.stored)
+        }
+    }
+
+    /// Whether a CONNECT for `host` is carried though no route lists it:
+    /// only the control plane's own host, only while it is exactly the
+    /// parent domain of a host the current account store's route lists now,
+    /// and not once it is routed itself (its own policy then decides). That
+    /// is read from the route as it stands, not from every host ever
+    /// routed: when the last host under it leaves the route
+    /// (`bypassListener`), or the account's store is replaced, WebKit no
+    /// longer sends the parent here, and anything else on this device that
+    /// asks the loopback port for it is refused again.
+    private func carriesControlPlane(_ host: String) -> Bool {
+        host == controlPlaneHost
+            && !routeOwner.allowedHosts.contains(host)
+            && DirectAuthority.isParentDomain(
+                host, ofAny: routeOwner.routedHosts(store: websiteDataStore.identifier)
+            )
+    }
+
     // MARK: Plans
 
     /// Decides one accepted CONNECT (section 6). `nil` refuses it.
     func plan(for authority: DirectAuthority) -> DirectConnectPlan? {
         let host = authority.host
-        guard routeOwner.allowedHosts.contains(host) else { return nil }
+        guard routeOwner.allowedHosts.contains(host) else {
+            // The control plane's own host, when it is the parent domain of
+            // a routed host (avibe.bot, for an instance under it): WebKit
+            // sends it here though no route lists it. It is not the
+            // instance: it goes straight to that host through the public
+            // opener and its address policy under every choice, never over
+            // the direct path, and is in no count of the instance's
+            // connections. Fenced as any public-only plan is, so nothing
+            // planned before a change of selection or account is granted
+            // after it; and no longer carried once the host is routed in
+            // its own right or stops being a routed host's parent.
+            guard carriesControlPlane(host) else { return nil }
+            let fence = Fence(selection: selection, pathGeneration: pathGeneration, accountEpoch: accountEpoch)
+            let publicBackend = publicBackend
+            return DirectConnectPlan(
+                scope: scope, generation: pathGeneration, openDirect: nil,
+                openPublic: { try await publicBackend.open(authority) },
+                isCurrent: { [weak self] in
+                    guard let self else { return false }
+                    return self.isCurrent(fence, lease: nil) && self.carriesControlPlane(host)
+                },
+                directFailed: {}
+            )
+        }
         if awaitingFirstConnect.remove(host) != nil {
             // WebKit brought a connection of this host to the listener: from
             // here on its documents hear what the transport prefers.
@@ -1762,7 +2203,12 @@ final class DirectPathController {
         // relay or given it up: a race that is fenced and planned again is
         // not a connection. Whichever instance is selected by then, the
         // connection was made, and it is counted for its own host.
-        plan.connectionSettled = { [pathUse] carried in
+        let carryStore = websiteDataStore.identifier
+        plan.connectionSettled = { [weak self, pathUse] carried in
+            let carriedAny = carried != nil
+            Task { @MainActor in
+                self?.noteCarry(host: host, store: carryStore, carried: carriedAny)
+            }
             guard let record = lastRace.last else {
                 return
             }
@@ -1979,7 +2425,7 @@ final class DirectPathController {
     private func closeRelays(
         _ backend: DirectRelayBackend?,
         countsAsClosure: Bool,
-        loss: (cause: DirectLossRecord.Cause, path: DirectPathKind?, host: String?)? = nil,
+        loss: (cause: DirectLossRecord.Cause, path: DirectPathKind?, host: String?, rule: DirectPathUse.RetiredRule)? = nil,
         then: (@MainActor () -> Void)? = nil
     ) {
         guard let listener else {
@@ -2004,6 +2450,7 @@ final class DirectPathController {
         // A close of direct relays for a path that is gone is recorded, with
         // its cause and the path the relays ran on.
         let cause = loss?.cause
+        let ruleAtClose = loss?.rule
         let pathAtClose = loss?.path
         // Whose connections these are and what their path was called, read
         // now: by the time the listener has closed them, a newer link may
@@ -2021,9 +2468,10 @@ final class DirectPathController {
             let result = await listener.closeRelaysTimed(backend: backend, before: generation)
             await MainActor.run {
                 self?.closeDidIssue()
-                if let cause {
+                if let cause, let ruleAtClose {
                     self?.recordLoss(
-                        result.quietMs, cause: cause, path: pathAtClose, use: useAtClose, accountEpoch: epoch
+                        result.quietMs, cause: cause, rule: ruleAtClose, path: pathAtClose, use: useAtClose,
+                        accountEpoch: epoch
                     )
                 }
                 then?()
@@ -2036,6 +2484,7 @@ final class DirectPathController {
     private func recordLoss(
         _ quietMs: [Int],
         cause: DirectLossRecord.Cause,
+        rule: DirectPathUse.RetiredRule,
         path: DirectPathKind?,
         use: (scope: DirectPathUse.Scope, path: DirectPathUse.Path)?,
         accountEpoch epoch: Int
@@ -2049,12 +2498,6 @@ final class DirectPathController {
             quietMs: Array(quietMs.prefix(DirectLossRecord.quietLimit)),
             path: path
         )
-        let rule: DirectPathUse.RetiredRule
-        switch cause {
-        case .lost: rule = .pathMonitor
-        case .generationReplaced: rule = .superseded
-        case .background: rule = .background
-        }
         if let use {
             pathUse.retired(rule, scope: use.scope, path: use.path)
         }
@@ -2760,6 +3203,7 @@ final class DirectPathController {
             return
         }
         isInBackground = true
+        closeFailoverForTheBackground()
         firstRouteWake?.cancel()
         firstRouteWake = nil
         leftForegroundAt = ContinuousClock.now
@@ -2776,6 +3220,10 @@ final class DirectPathController {
         // would no longer be there to count.
         let pathAtBackground = currentPath
         let hostAtBackground = target?.authority.host
+        // The link ends with the background, which is no death of its path,
+        // and nothing counts as one until the return.
+        endProbationLink(.background)
+        probation.background()
         deselect(stoppingTransport: false, keepingDiagnostics: true)
         advanceGeneration()
         // Out of service now, before any close runs, and on purpose: what a
@@ -2806,7 +3254,10 @@ final class DirectPathController {
             completionAwaitingCloses = nil
             rebindDidComplete(kept)
         }
-        closeRelays(.direct, countsAsClosure: true, loss: (.background, pathAtBackground, hostAtBackground)) { [weak self] in
+        closeRelays(
+            .direct, countsAsClosure: true,
+            loss: (.background, pathAtBackground, hostAtBackground, .background)
+        ) { [weak self] in
             // Unless a new selection was made meanwhile: selecting already
             // stops the transport's work for the previous target.
             guard let self, self.target == nil else {
@@ -2823,6 +3274,11 @@ final class DirectPathController {
             return
         }
         isInBackground = false
+        // Fail-over is back at once, whatever becomes of the listener: a
+        // return whose port cannot be bound again still loads.
+        appRequestedInBackground = false
+        writeFailoverPolicy()
+        probation.foreground()
         if let wait = firstRouteWait {
             firstRouteWait = FirstRouteWait(runtime: wait.runtime, store: wait.store)
         }
@@ -3188,14 +3644,11 @@ final class DirectWebViewRegistry {
         case runtime
         /// A window a page of the runtime opened.
         case child
-        /// A voice take's hidden WebView.
-        case voice
 
         var other: DirectOtherDocument {
             switch self {
             case .runtime: return .runtime
             case .child: return .child
-            case .voice: return .voice
             }
         }
     }
@@ -3222,8 +3675,8 @@ final class DirectWebViewRegistry {
 
     /// What else of `webView`'s data store has `host` loaded or loading:
     /// `sole` when nothing has. Of several, one that has the host loaded is
-    /// named before one with no address yet, and among those a voice take
-    /// before a child window before a runtime's page. `unknown` when the
+    /// named before one with no address yet, and among those a child
+    /// window before a runtime's page. `unknown` when the
     /// caller is not listed.
     func otherDocument(than webView: WKWebView, host: String) -> DirectOtherDocument {
         entries.removeAll { $0.webView == nil }
@@ -3252,7 +3705,7 @@ final class DirectWebViewRegistry {
                 loaded.append(entry.kind)
             }
         }
-        for kind in [Kind.voice, .child, .runtime] where loaded.contains(kind) {
+        for kind in [Kind.child, .runtime] where loaded.contains(kind) {
             return kind.other
         }
         return unloaded ? .unloaded : .sole

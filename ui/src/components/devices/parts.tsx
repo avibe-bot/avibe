@@ -54,17 +54,27 @@ export function Confirm({ title, body, action, busy, onConfirm, onCancel, childr
   children?: ReactNode; destructive?: boolean;
 }) {
   const { t } = useTranslation();
+  // Once pressed, nothing closes the dialog until the request settles.
+  const closable = !busy;
   return (
-    <Dialog open onOpenChange={(open) => { if (!open) onCancel?.(); }}>
-      <DialogContent className="max-w-md" closeLabel={t('common.close')}>
+    <Dialog open onOpenChange={(open) => { if (!open && closable) onCancel?.(); }}>
+      <DialogContent
+        className={`max-w-md ${closable ? '' : '[&>button.absolute]:hidden'}`}
+        keepOnOutsideClick={!closable}
+        onEscapeKeyDown={(event) => { if (!closable) event.preventDefault(); }}
+        closeLabel={t('common.close')}
+      >
         <DialogHeader>
           <DialogTitle className="text-balance">{title}</DialogTitle>
           {body && <DialogDescription><KeptTail text={body} /></DialogDescription>}
         </DialogHeader>
         {children}
         <DialogFooter>
-          <Button variant="ghost" onClick={onCancel}>{t('common.cancel')}</Button>
-          <Button variant={destructive ? 'destructive' : 'default'} disabled={busy} onClick={onConfirm}>{action}</Button>
+          <Button variant="ghost" disabled={!closable} onClick={onCancel}>{t('common.cancel')}</Button>
+          <Button variant={destructive ? 'destructive' : 'default'} disabled={busy} onClick={onConfirm}>
+            {busy && <LoaderCircle className="motion-safe:animate-spin" />}
+            {action}
+          </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

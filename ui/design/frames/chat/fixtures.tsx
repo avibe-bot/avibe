@@ -247,6 +247,7 @@ export function chatFixtures(chat: ChatFixture = {}): WorkbenchFixtures {
       ...(chat.voice ? { '/api/cloud/token': { token: 'design', base_url: 'https://avibe.bot', expires_at: DESIGN_NOW / 1000 + 3600 } } : {}),
       ...modelMenusApi,
       '/api/models/agents/vibey/models': ok({ agent: vibeyCatalog }),
+      '/api/models/agents/vibey/models/candidates': ok({ candidates: { builtin: [], providers: [], in_list: [] } }),
       ...chat.api,
     },
     chat.extra,

@@ -46,8 +46,8 @@ enum DirectRendezvousFetcher {
     static let defaultDeadlineMilliseconds = 5_000
 
     /// The answer's bytes, exactly as the instance sent them with `200`.
-    /// `listenerFaults`, `slowStoreRemovalsMs`, `pathUse`, `startup` and
-    /// `handovers` are reported with the request
+    /// `listenerFaults`, `slowStoreRemovalsMs`, `pathUse`, `startup`,
+    /// `handovers` and `pathGuard` are reported with the request
     /// (`DirectRendezvous.requestBody`).
     static func fetch(
         in webView: WKWebView,
@@ -58,6 +58,9 @@ enum DirectRendezvousFetcher {
         pathUse: [DirectPathUse.Report] = [],
         startup: [String] = [],
         handovers: [String] = [],
+        publicFaults: [String] = [],
+        routeFallbacks: [String] = [],
+        pathGuard: [String] = [],
         deadlineMilliseconds: Int = defaultDeadlineMilliseconds
     ) async throws -> Data {
         guard isShowing(origin, in: webView) else {
@@ -78,7 +81,10 @@ enum DirectRendezvousFetcher {
                         slowStoreRemovalsMs: slowStoreRemovalsMs,
                         pathUse: pathUse,
                         startup: startup,
-                        handovers: handovers
+                        handovers: handovers,
+                        publicFaults: publicFaults,
+                        routeFallbacks: routeFallbacks,
+                        pathGuard: pathGuard
                     ),
                     "deadlineMilliseconds": deadlineMilliseconds,
                     "maxBytes": DirectRendezvous.maxAnswerBytes,

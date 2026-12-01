@@ -12,7 +12,7 @@ import {
   interactiveBadgeTriggerClassName,
   mobileHeaderPopoverClassName,
 } from '../ui/badge-variants';
-import { getBackendUiMeta } from '@/lib/agentBackends';
+import { defaultCliForBackend, getBackendUiMeta } from '@/lib/agentBackends';
 import { setConfigField } from '@/lib/configMutations';
 import { cn } from '@/lib/utils';
 
@@ -66,6 +66,8 @@ interface BackendLifecycleChipProps {
       upgrade affordance on the state row — so the chip's popover cannot launch a
       second one against the same backend. */
   externallyBusy?: boolean;
+  /** Horizontal alignment of the desktop details popover relative to the badge. */
+  popoverAlign?: 'right' | 'left';
 }
 
 // Map lifecycle visual states to canonical Badge variants from the design
@@ -133,6 +135,7 @@ export const BackendLifecycleChip: React.FC<BackendLifecycleChipProps> = ({
   onVisual,
   refreshKey,
   externallyBusy = false,
+  popoverAlign = 'right',
 }) => {
   const { t } = useTranslation();
   const api = useApi();
@@ -183,16 +186,18 @@ export const BackendLifecycleChip: React.FC<BackendLifecycleChipProps> = ({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, [isOpen]);
 
+  const expectedCliPath = cliPath || defaultCliForBackend(name);
+
   const loadRuntime = React.useCallback(async (notifyHost = true) => {
     const myToken = ++loadTokenRef.current;
     const key = refreshKeyRef.current;
     setRuntimeLoading(true);
     let info: BackendRuntimeInfo | null = null;
     try {
-      info = await api.getBackendRuntime(name, cliPath || name);
+      info = await api.getBackendRuntime(name, expectedCliPath);
     } catch (e) {
       console.error(`Failed to load runtime for ${name}:`, e);
-      info = { ok: false, cli_path: cliPath || name, status: 'unknown' };
+      info = { ok: false, cli_path: expectedCliPath, status: 'unknown' };
     } finally {
       // Drop the result if a newer request superseded us, or the component
       // unmounted while we were in flight.
@@ -203,7 +208,7 @@ export const BackendLifecycleChip: React.FC<BackendLifecycleChipProps> = ({
         if (notifyHost && info) await onChangedRef.current?.({ observation: info });
       }
     }
-  }, [api, name, cliPath]);
+  }, [api, name, expectedCliPath]);
 
   // Refresh when the user toggles enabled or when the CLI path is freshly
   // detected. Runtime loading is independent from a long-running operation so
@@ -234,7 +239,7 @@ export const BackendLifecycleChip: React.FC<BackendLifecycleChipProps> = ({
 
   // The effect above probes whenever the host refreshes an enabled, detected CLI.
   const confirming = enabled && cliStatus === 'ok' && probedKey !== refreshKey;
-  const boundRuntime = runtime && (runtime.cli_path === (cliPath || name) || runtime.resolved_path === cliPath) ? runtime : null;
+  const boundRuntime = runtime && (runtime.cli_path === expectedCliPath || runtime.resolved_path === cliPath) ? runtime : null;
   const visual = deriveVisual(enabled, runtimeLoading ? 'unknown' : cliStatus, boundRuntime,
     externallyBusy && operation === 'idle' ? 'upgrading' : operation, confirming);
   const reportedStatus: CliStatus = cliStatus === 'broken' || boundRuntime?.status === 'broken' ? 'broken' : cliStatus;
@@ -354,7 +359,9 @@ export const BackendLifecycleChip: React.FC<BackendLifecycleChipProps> = ({
           className={clsx(
             'z-50 rounded-lg border border-edge bg-popover text-popover-foreground shadow-elevation-2',
             mobileHeaderPopoverClassName,
-            'md:absolute md:inset-x-auto md:right-0 md:top-full md:mt-2 md:w-72 md:max-h-none md:overflow-visible',
+            popoverAlign === 'left'
+              ? 'md:absolute md:inset-x-auto md:left-0 md:top-full md:mt-2 md:w-72 md:max-h-none md:overflow-visible'
+              : 'md:absolute md:inset-x-auto md:right-0 md:top-full md:mt-2 md:w-72 md:max-h-none md:overflow-visible',
           )}
         >
           <div className="flex items-center justify-between border-b border-border px-4 py-3">

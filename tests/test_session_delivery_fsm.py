@@ -976,6 +976,35 @@ def test_fifo_scheduled_segment_does_not_merge_different_source_sessions(manager
     assert _row(engine, str(queued[1].delivery_id))["turn_id"] is None
 
 
+@pytest.mark.parametrize("first_is_report", [False, True])
+def test_queued_owner_report_and_ordinary_prompt_start_separate_turns(managers, first_is_report):
+    manager, _other, engine, _engine_b, starts = managers
+    active, _ = asyncio.run(_activate(manager, text="active"))
+    inputs = []
+    for report in (first_is_report, not first_is_report):
+        text = "private diagnostic" if report else "ordinary request"
+        request = DeliveryRequest(
+            session_id="ses_fsm", priority="p3", content=text,
+            source="harness", author="harness", message_type="harness",
+            metadata={SCHEDULED_PROVENANCE_KEY: {"platform_specific": {
+                "task_trigger_kind": "agent_run", "source_kind": "harness_failure_report" if report else "cli",
+            }}},
+        )
+        result = asyncio.run(manager.deliver(request, context=_context()))
+        inputs.append((text, result.delivery_id))
+
+    assert asyncio.run(manager.terminalize_turn(active))
+    assert [text for turn, text in starts if turn != active] == [inputs[0][0]]
+    assert _row(engine, inputs[1][1])["state"] == "queued"
+    first_turn = _row(engine, inputs[0][1])["turn_id"]
+    context = _context()
+    context.platform_specific.update(turn_token=first_turn, agent_runtime_turn_token=f"runtime-{first_turn}")
+    manager.on_native_start(context, backend="codex", runtime_key=f"key-{first_turn}", runtime_turn_id=f"runtime-{first_turn}")
+    assert asyncio.run(manager.terminalize_turn(first_turn))
+    assert [text for turn, text in starts if turn != active] == [text for text, _ in inputs]
+    assert _row(engine, inputs[1][1])["turn_id"] != first_turn
+
+
 @pytest.mark.anyio
 async def test_scheduled_submit_passes_metadata_separately_to_native_steering(managers) -> None:
     manager, _other, engine, _engine_b, _starts = managers
@@ -1812,8 +1841,8 @@ async def test_pending_scheduled_batches_each_get_dispatch_metadata(managers) ->
 
     first = await manager._steer_input_metadata([deliveries[0]])
     second = await manager._steer_input_metadata([deliveries[1]])
-    assert first.harness_source == "agent run from #source-0"
-    assert second.harness_source == "agent run from #source-1"
+    assert first.harness_source == "agent run from #<source-0>"
+    assert second.harness_source == "agent run from #<source-1>"
     assert prepare.await_count == 2
 
 
@@ -6349,61 +6378,17 @@ async def test_concurrent_im_attachment_retry_keeps_one_reserved_owner(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("sender", "answer", "expected"),
-    [
-        ("U_OWNER", "yes", "confirmed"),
-        ("U_OWNER", "no", "confirm_refused"),
-        ("U_MEMBER", "yes", "pending"),
-    ],
-    ids=["approver-yes", "approver-no", "other-member"],
-)
-async def test_im_reply_answers_only_the_approvers_pending_script_confirm(
+@pytest.mark.parametrize("reply_text", ["yes", "好的"], ids=["en-yes", "zh-hao-de"])
+async def test_im_short_affirmative_replies_are_admitted_as_ordinary_messages(
     managers,
     monkeypatch,
-    sender: str,
-    answer: str,
-    expected: str,
+    reply_text: str,
 ) -> None:
-    """In a shared IM channel only the owner who launched the script answers it.
-
-    The answer is consumed before admission, so it neither queues behind nor
-    steers into the Turn the script is blocking. Another member's reply is an
-    ordinary message and leaves the confirm waiting.
-    """
-    from core.computer_script_interactions import (
-        ComputerScriptInteractionError,
-        ComputerScriptInteractionManager,
-    )
-
+    """Short affirmative IM replies during a running Turn are ordinary queued messages."""
     manager, _other, engine, _engine_b, starts = managers
     await _activate(manager, text="run the script")
     starts_before = list(starts)
     acks = _record_admission_acks(manager)
-    notices: list[str] = []
-
-    async def emit_agent_message(_context, _message_type, text, **_kwargs):
-        notices.append(text)
-        return f"notice-{len(notices)}"
-
-    launching_context = MessageContext(
-        user_id="U_OWNER", channel_id="C1", thread_id="T1", platform="slack"
-    )
-    binding = SimpleNamespace(
-        token="script-token",
-        session_id="ses_fsm",
-        turn=SimpleNamespace(context=launching_context),
-    )
-    interactions = ComputerScriptInteractionManager(
-        SimpleNamespace(
-            config=SimpleNamespace(language="en"),
-            emit_agent_message=emit_agent_message,
-        ),
-        SimpleNamespace(admit=lambda _token: binding),
-    )
-    manager.controller.computer_script_interactions = interactions
-    confirm = asyncio.create_task(interactions.confirm("script-token", "Send it?"))
-    await asyncio.sleep(0)
 
     handler = MessageHandler(
         SimpleNamespace(
@@ -6420,7 +6405,7 @@ async def test_im_reply_answers_only_the_approvers_pending_script_confirm(
     )
     monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda: engine)
     reply_context = MessageContext(
-        user_id=sender,
+        user_id="U_OWNER",
         channel_id="C1",
         thread_id="T1",
         message_id="native-reply-1",
@@ -6430,8 +6415,8 @@ async def test_im_reply_answers_only_the_approvers_pending_script_confirm(
     await handler._admit_human_delivery(
         manager=manager,
         context=reply_context,
-        dispatch_text=answer,
-        display_text=answer,
+        dispatch_text=reply_text,
+        display_text=reply_text,
         processed_files=[],
         session_key="slack::C1",
         # An explicit OpenCode subagent is the IM input the policy queues.
@@ -6445,28 +6430,8 @@ async def test_im_reply_answers_only_the_approvers_pending_script_confirm(
     )
     delivery = _row(engine, reply_context.platform_specific["delivery_id"])
     assert starts == starts_before
-
-    if expected == "pending":
-        assert confirm.done() is False
-        assert delivery["state"] == "queued"
-        assert [ack[2] for ack in acks] == ["queued"]
-        confirm.cancel()
-        await asyncio.gather(confirm, return_exceptions=True)
-        return
-
-    outcome = (await asyncio.wait_for(asyncio.gather(confirm, return_exceptions=True), 5))[0]
-    assert notices[0] == (
-        "Send it?\n\nReply yes or no. Only the person who started this task can answer."
-    )
-    assert delivery["state"] == "retired"
-    assert acks == []
-    if expected == "confirmed":
-        assert outcome["effect"] == "confirmed"
-        assert notices[-1] == "Confirmed. Continuing."
-    else:
-        assert isinstance(outcome, ComputerScriptInteractionError)
-        assert outcome.code == "confirm_refused"
-        assert notices[-1] == "Declined. The script will not take this step."
+    assert delivery["state"] == "queued"
+    assert [ack[2] for ack in acks] == ["queued"]
 
 
 def test_reserved_attachment_only_submission_recovers_exact_dispatch_inputs(
@@ -6702,6 +6667,43 @@ def _insert_queued_delivery_with_run(
                     metadata_json="{}",
                 )
             )
+
+
+@pytest.mark.parametrize(("denied_when", "cancel_requested"), [("fifo_claim", 0), ("native_start", 0), ("fifo_claim", 1)])
+def test_access_refused_report_handoff_owes_failure_instead_of_silent_cancellation(
+    managers, monkeypatch, denied_when: str, cancel_requested: int,
+) -> None:
+    """An ACL change can refuse a report before or after claim; neither starts a Turn."""
+    manager, _other, engine, _engine_b, starts = managers
+    delivery_id = delivery_store.new_delivery_id()
+    _insert_queued_delivery_with_run(
+        engine, delivery_id=delivery_id, text="triage", now="2026-08-01T00:00:01Z", run_id="report",
+        cancel_requested=cancel_requested,
+    )
+    with engine.begin() as conn:
+        conn.execute(update(agent_runs).where(agent_runs.c.id == "report").values(
+            run_type="agent_run", source_kind="harness_failure_report",
+        ))
+    if denied_when == "native_start":
+        with manager._runtime_start_owner("ses_fsm", "codex") as owner, engine.begin() as conn:
+            turn_id = manager._claim_fifo_batch_in_transaction(conn, owner=owner, session_id="ses_fsm", backend="codex")
+            assert turn_id
+    monkeypatch.setattr(type(manager), "_remote_delivery_execution_denial", staticmethod(lambda *_: "remote_project_access_forbidden"))
+    if denied_when == "native_start":
+        assert not asyncio.run(manager._start_persisted_turn(turn_id))
+    else:
+        asyncio.run(manager.drain_delivery_queue("ses_fsm"))
+    assert starts == []
+    assert _row(engine, delivery_id)["state"] == "retired"
+    with engine.connect() as conn:
+        run = conn.execute(select(agent_runs).where(agent_runs.c.id == "report")).mappings().one()
+    if cancel_requested:
+        assert run["status"] == "canceled"
+        assert "owed_failure_notice" not in json.loads(run["metadata_json"])
+    else:
+        assert run["status"] == "failed"
+        assert run["error"] == "remote_project_access_forbidden"
+        assert json.loads(run["metadata_json"])["owed_failure_notice"]["state"] == "pending"
 
 
 @pytest.mark.parametrize(
@@ -9054,7 +9056,8 @@ def test_turn_end_probes_seek_only_live_rows_in_fifo_order(managers):
     plans = []
 
     def explain(_conn, cursor, statement, parameters, *_):
-        plans.append([r[3] for r in cursor.execute("EXPLAIN QUERY PLAN " + statement, parameters)])
+        if "sqlite_schema" not in statement:  # the FIFO index check is not a probe
+            plans.append([r[3] for r in cursor.execute("EXPLAIN QUERY PLAN " + statement, parameters)])
 
     with engine.connect() as conn:
         event.listen(conn, "before_cursor_execute", explain)
@@ -9071,6 +9074,101 @@ def test_turn_end_probes_seek_only_live_rows_in_fifo_order(managers):
     for details, index in zip(plans, ["ix_message_deliveries_session_order"] * 4 + ["uq_session_turns_live_session"]):
         assert any("SEARCH" in d and f"{index} (session_id=?)" in d for d in details), details
         assert not any("TEMP B-TREE" in d for d in details), details
+
+
+@pytest.mark.parametrize(
+    "released_ddl",
+    [
+        None,  # the model's spelling, from create_all
+        "CREATE INDEX ix_message_deliveries_session_order ON message_deliveries (session_id, submitted_at, id) "
+        "WHERE state in ('reserved','queued','claimed','pending_steer','steering','reconciling_steer')",
+    ],
+    ids=["model_ddl", "migration_0044_ddl"],
+)
+def test_fifo_probes_keep_the_ordered_index_when_statistics_favor_session_state(managers, released_ddl):
+    """Planner statistics must not turn a FIFO head probe into a sort of every live row."""
+    from sqlalchemy import event
+
+    _, _, engine, *_ = managers
+    with engine.begin() as conn:
+        if released_ddl:
+            conn.exec_driver_sql("DROP INDEX ix_message_deliveries_session_order")
+            conn.exec_driver_sql(released_ddl)
+        conn.exec_driver_sql("ANALYZE")
+        conn.exec_driver_sql("DELETE FROM sqlite_stat1 WHERE tbl = 'message_deliveries'")
+        conn.exec_driver_sql(
+            "INSERT INTO sqlite_stat1 (tbl, idx, stat) VALUES "
+            "('message_deliveries', 'ix_message_deliveries_session_state', '1000000 100000 2 1 1'), "
+            "('message_deliveries', 'ix_message_deliveries_session_order', '1000000 100000 1 1')"
+        )
+    engine.dispose()  # reconnect so the planner loads the statistics
+    plans = []
+
+    def explain(_conn, cursor, statement, parameters, *_):
+        if "sqlite_schema" not in statement:  # the FIFO index check is not a probe
+            plans.append([r[3] for r in cursor.execute("EXPLAIN QUERY PLAN " + statement, parameters)])
+
+    with engine.connect() as conn:
+        event.listen(conn, "before_cursor_execute", explain)
+        for probe in (
+            delivery_store.ordering_head,
+            lambda c, s: delivery_store.ordering_head(c, s, include_claimable=False),
+            delivery_store.claimable_fifo_prefix,
+        ):
+            assert not probe(conn, "ses_fsm")
+
+    assert len(plans) == 3
+    for details in plans:
+        assert any("ix_message_deliveries_session_order (session_id=?)" in d for d in details), details
+        assert not any("TEMP B-TREE" in d for d in details), details
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        None,
+        "CREATE INDEX ix_message_deliveries_session_order ON message_deliveries "
+        "(session_id, submitted_at, id) WHERE state = 'reserved'",
+        "CREATE INDEX ix_message_deliveries_session_order ON message_deliveries (session_id, submitted_at, id) "
+        "WHERE state in ('reserved', 'Queued', 'claimed', 'pending_steer', 'steering', 'reconciling_steer')",
+        "CREATE INDEX ix_message_deliveries_session_order ON message_deliveries (submitted_at, id)",
+        "CREATE INDEX ix_message_deliveries_session_order ON message_deliveries (session_id, submitted_at, id)",
+    ],
+    ids=["dropped", "same_name_other_predicate", "same_name_other_literal", "same_name_other_keys", "same_name_full"],
+)
+def test_fifo_probes_read_an_admitted_layout_without_the_released_fifo_index(managers, replacement):
+    """A newer schema may drop or redefine the optional index; the probe must still answer."""
+    _, _, engine, *_ = managers
+    first, second = delivery_store.new_delivery_id(), delivery_store.new_delivery_id()
+    _insert_queued_delivery_with_run(engine, delivery_id=first, text="one", now="2026-11-28T00:00:00+00:00")
+    _insert_queued_delivery_with_run(engine, delivery_id=second, text="two", now="2026-11-28T00:00:01+00:00")
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DROP INDEX ix_message_deliveries_session_order")
+        if replacement:
+            conn.exec_driver_sql(replacement)
+    from sqlalchemy import event
+
+    plans = []
+
+    def explain(_conn, cursor, statement, parameters, *_):
+        if "FROM message_deliveries" in statement:
+            plans.append((" ".join(r[3] for r in cursor.execute("EXPLAIN QUERY PLAN " + statement, parameters)), statement))
+
+    with engine.connect() as conn:
+        event.listen(conn, "before_cursor_execute", explain)
+        assert delivery_store.ordering_head(conn, "ses_fsm")["id"] == first
+        assert delivery_store.claimable_fifo_head(conn, "ses_fsm")["id"] == first
+        assert [row["id"] for row in delivery_store.claimable_fifo_prefix(conn, "ses_fsm")] == [first, second]
+    # Unpinned on every layout: a session seek, never a scan.
+    assert plans and all("(session_id=?" in plan and "INDEXED BY" not in statement for plan, statement in plans), plans
+    # The refused pinned statement leaves an open write transaction usable.
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE message_deliveries SET dispatch_text = 'edited' WHERE id = ?", (second,))
+        assert delivery_store.ordering_head(conn, "ses_fsm")["id"] == first
+        conn.exec_driver_sql("UPDATE message_deliveries SET dispatch_text = 'after' WHERE id = ?", (first,))
+    with engine.connect() as conn:
+        texts = dict(conn.exec_driver_sql("SELECT id, dispatch_text FROM message_deliveries").all())
+    assert (texts[first], texts[second]) == ("after", "edited")
 
 
 def test_control_predecessor_lookup_seeks_both_link_ids(managers):

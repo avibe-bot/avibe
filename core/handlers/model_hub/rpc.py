@@ -78,14 +78,15 @@ async def dispatch_model_hub_rpc(
     payload: dict[str, Any],
 ) -> Any:
     if operation == "list_sources":
-        service.request_inventory_refresh()
-        return service.list_sources()
+        return await service.read_sources()
     if operation == "observe_source":
         return await service.observe_source(payload.get("observation"))
     if operation == "create_source":
         return await service.create_source(payload.get("source"))
     if operation == "probe_source":
-        return await service.probe_source(payload.get("source_id"), payload.get("probe"))
+        return await service.probe_source(
+            payload.get("source_id"), payload.get("probe"), language="zh" if payload.get("language") == "zh" else "en",
+        )
     if operation == "patch_source":
         return await service.patch_source(payload.get("source_id"), payload.get("patch"))
     if operation == "replace_credential":
@@ -224,8 +225,10 @@ async def dispatch_model_hub_rpc(
         return await asyncio.to_thread(service.hosted_tools_status)
     if operation == "source_filter_status":
         return await asyncio.to_thread(service.source_filter_status)
+    if operation == "source_filter_sessions":
+        return await asyncio.to_thread(service.source_filter_sessions, payload)
     if operation == "set_source_filter":
-        return await service.set_source_filter(payload.get("enabled"))
+        return await service.set_source_filter(payload)
     if operation == "set_hosted_tool":
         return await service.set_hosted_tool(payload.get("tool"), payload.get("setting"))
     if operation == "clear_hosted_refusals":

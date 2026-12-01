@@ -921,6 +921,7 @@ const NON_KEY_LITERALS = [
   'app.dismiss',
   'app.openExternal',
   'app.openPage',
+  'app.openShowInSafari',
   'app.returnToInstance',
   'app.setAccountActionAvailable',
   'app.showAccount',
@@ -939,6 +940,8 @@ const NON_KEY_LITERALS = [
   // A native capability key; the shell advertises it beside the method names.
   'c1.share_draft',
   'device.describe',
+  'device.linkChallenge',
+  'device.linkRedeem',
   'direct.handover',
   'direct.measure',
   'direct.preference',
@@ -953,6 +956,8 @@ const NON_KEY_LITERALS = [
   'liveActivity.setting',
   'liveActivity.setSetting',
   'notifications.reconcile',
+  'page.reloadReason',
+  'page.streamReconnect',
   'session.bootstrap',
   'session.logout',
   'session.refresh',
@@ -1017,8 +1022,6 @@ const NON_KEY_LITERALS = [
   'vibe.webPush.endpoints',
 
   // Config field paths, addressed against the V2 config rather than a bundle.
-  'agents.opencode.active_turn_timeout_seconds',
-  'agents.opencode.error_retry_limit',
   'platforms.enabled',
 
   // The Vault entry allowlist compares this hostname; it is not displayed copy.
@@ -1783,7 +1786,7 @@ describe('app i18n key coverage', () => {
         'card.total',
         'editor.background',
         'projects.changed',
-        'agents.opencode.error_retry_limit',
+        'agents.opencode.default_provider',
         'avibe.editor.fontSize.v1',
       ],
       [

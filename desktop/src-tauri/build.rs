@@ -1,9 +1,37 @@
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let source = "../show-entry/main.swift";
+        let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("build output")).join("show-entry");
+        println!("cargo:rerun-if-changed={source}");
+        let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+            Ok("aarch64") => "arm64",
+            Ok("x86_64") => "x86_64",
+            _ => panic!("unsupported macOS architecture"),
+        };
+        let status = std::process::Command::new("xcrun")
+            .args([
+                "swiftc",
+                "-O",
+                "-target",
+                &format!("{arch}-apple-macosx12.0"),
+                source,
+                "-o",
+            ])
+            .arg(&output)
+            .status()
+            .expect("build macOS Show entry launcher");
+        assert!(status.success(), "macOS Show entry launcher compilation failed");
+    }
     // Packaging cannot enable the native authentication test peer, including a
     // release profile that happens to retain debug assertions.
     if std::env::var_os("CARGO_FEATURE_APP_LOCK_E2E").is_some() && std::env::var("PROFILE").as_deref() == Ok("release")
     {
         panic!("app-lock-e2e authentication substitutes must never ship in release builds");
+    }
+    if std::env::var_os("CARGO_FEATURE_SHOW_WINDOW_PROBE").is_some()
+        && std::env::var("PROFILE").as_deref() == Ok("release")
+    {
+        panic!("show-window-probe must never ship in release builds");
     }
     println!("cargo:rerun-if-env-changed=AVIBE_DESKTOP_UPDATER_PUBLIC_KEY");
     // Application commands are ungated by default in Tauri v2: any page loaded in
@@ -63,6 +91,8 @@ fn main() {
         "pet_open",
         "focus_main_window",
         "desktop_show_share",
+        "desktop_show_install",
+        "desktop_show_status",
     ]);
     let mut attributes = tauri_build::Attributes::new().app_manifest(manifest);
     // tauri-build embeds its Windows application manifest, which binds Common

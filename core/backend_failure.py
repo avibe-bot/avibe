@@ -68,6 +68,27 @@ def harness_run_identity(context: Any, request: Any) -> str:
     return ""
 
 
+def harness_failure_origin_run_id(context: Any, request: Any = None) -> str | None:
+    """The Run whose failure Harness routes instead of this Turn's conversation reporting it.
+
+    A Run attached to an interactive Turn does not make it a Task/Watch Turn.
+    Use the dispatch that started the Turn, not merely its accepted Run ids.
+    """
+
+    source = getattr(request, "context", None) or context
+    payload = getattr(source, "platform_specific", None) or {}
+    trigger = payload.get("task_trigger_kind")
+    if (
+        trigger in {"scheduled", "watch"}
+        or payload.get("source_kind") == "harness_failure_report"
+        # A legacy command Task's on-failure Agent was dispatched as a hook;
+        # an ordinary hook send has no owning definition.
+        or (trigger == "hook" and bool(payload.get("task_definition_id")))
+    ):
+        return str(payload.get("task_execution_id") or "").strip() or None
+    return None
+
+
 def _turn_failure_identity(context: Any, request: Any) -> str:
     """Stable user-visible failure identity shared by every Run in one Turn."""
 
@@ -281,6 +302,10 @@ def terminal_backend_failure_output(
             or _acknowledges_target(context, ack_evidence),
         }
     )
+    if origin := harness_failure_origin_run_id(context, request):
+        # The elected fallback can be a different Run attached to this Turn;
+        # it owes delivery but must not choose where this failure belongs.
+        existing_notification["harness_failure_origin_run_id"] = origin
     metadata["turn_failure_notification"] = existing_notification
     return replace(terminal, metadata=metadata)
 
@@ -293,6 +318,7 @@ async def emit_replayed_backend_failure(
     *,
     failure_id: str,
     turn_id: str | None = None,
+    workspace_creator_session_id: str | None = None,
     local_error_detail: str | None = None,
     display_text: str | None = None,
     delivery: DeliveryEvidence | None = None,
@@ -353,6 +379,7 @@ async def emit_replayed_backend_failure(
             metadata={
                 "turn_id": str(turn_id or "").strip() or None,
                 "replayed": True,
+                **({"workspace_creator_session_id": workspace_creator_session_id} if workspace_creator_session_id is not None else {}),
                 **({"local_error_detail": local_error_detail} if local_error_detail else {}),
             },
         ),
@@ -379,11 +406,11 @@ async def emit_backend_failure(
 
     Backend adapters own structured failure recognition. This helper owns the
     shared representation and keeps visible delivery separate from lifecycle
-    settlement. A live Agent Turn is the primary owner of its user-visible error,
-    including a Turn entered through Harness. Linked Runs retain durable owed notices
-    only as one Turn-scoped fallback when this notification cannot be acknowledged.
-    Non-Harness callers retain immediate auth recovery. The return value is true when
-    auth recovery supplied that immediate notification.
+    settlement. An interactive or ordinary Agent Turn delivers its own error, with
+    linked Runs retaining a fallback if that notice was not acknowledged. Task and
+    Watch Turns, including their failure-report Turns, settle without notifying: their
+    durable Run notices are for Harness to route. Non-Harness callers retain immediate
+    auth recovery. The return value is true when auth recovery supplied that notification.
 
     ``cause`` is the exception the failure reports, when the adapter has one. A
     Model Hub refusal names its own cause, so it never reaches the text auth
@@ -416,6 +443,22 @@ async def emit_backend_failure(
         terminal = replace(
             terminal, metadata={**terminal.metadata, "local_error_detail": hub_failure[1]},
         )
+
+    async def settle_terminal_failure(identity: str | None, evidence: DeliveryEvidence | None = None) -> None:
+        terminal_output = terminal_backend_failure_output(
+            context, request=request, output=terminal, failure_id=identity, delivery=evidence,
+        )
+        await emit_output(
+            controller,
+            context,
+            TurnEnd(outcome=TurnOutcome.FAILED, silent=True, terminal_error=error, output=terminal_output),
+        )
+
+    if harness_failure_origin_run_id(context, request):
+        # No visible send was attempted here, so do not acknowledge the Run.
+        await settle_terminal_failure(failure_id)
+        return False
+
     # A Model Hub refusal whose fix is in Models ends with where to make it. The Workbench
     # draws notices as plain text, so it gets the step as data and renders its own link;
     # IM gets the line itself. The form follows where the notice goes, after a scheduled or
@@ -457,20 +500,6 @@ async def emit_backend_failure(
     if owns_failure_contract and live_delivery is None:
         live_delivery = DeliveryEvidence()
 
-    async def settle_terminal_failure() -> None:
-        terminal_output = terminal_backend_failure_output(
-            context,
-            request=request,
-            output=terminal,
-            failure_id=notification_identity,
-            delivery=live_delivery,
-        )
-        await emit_output(
-            controller,
-            context,
-            TurnEnd(outcome=TurnOutcome.FAILED, silent=True, terminal_error=error, output=terminal_output),
-        )
-
     # Auth recovery is unconditional for non-Harness live callers, and there is no
     # switch to turn it off. A real interactive 401 should offer its reset-OAuth
     # affordance immediately; a Harness Turn uses the ordinary backend failure
@@ -493,7 +522,7 @@ async def emit_backend_failure(
                 terminal_error=error,
             )
         except Exception:
-            await settle_terminal_failure()
+            await settle_terminal_failure(notification_identity, live_delivery)
             raise
         if handled_auth:
             return True
@@ -533,5 +562,5 @@ async def emit_backend_failure(
             live_delivery.delivered_id = str(receipt.message_id)
             live_delivery.send_returned = True
     finally:
-        await settle_terminal_failure()
+        await settle_terminal_failure(notification_identity, live_delivery)
     return False

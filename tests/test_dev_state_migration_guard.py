@@ -143,6 +143,21 @@ def test_paths_ensure_data_dirs_guard_blocks_legacy_home_before_migration(monkey
     assert not (home / ".avibe").exists()
 
 
+@pytest.mark.parametrize('persist_migrations', [False, True])
+def test_config_load_guard_precedes_recovery_backup_and_legacy_migration(monkeypatch, tmp_path, persist_migrations):
+    from config.v2_config import V2Config
+
+    db_path = _set_default_home_guard(monkeypatch, tmp_path)
+    home = db_path.parents[2]
+    legacy_config = home / '.vibe_remote' / 'config' / 'config.json'
+    legacy_config.parent.mkdir(parents=True)
+    legacy_config.write_bytes(b'not json')
+    with pytest.raises(UnsafeDefaultStateMigrationError):
+        V2Config.load(persist_migrations=persist_migrations)
+    assert list(legacy_config.parent.iterdir()) == [legacy_config]
+    assert not (home / '.avibe').exists()
+
+
 def test_runtime_ensure_config_guard_blocks_before_default_workdir(monkeypatch, tmp_path: Path) -> None:
     db_path = _set_default_home_guard(monkeypatch, tmp_path)
     home = db_path.parents[2]

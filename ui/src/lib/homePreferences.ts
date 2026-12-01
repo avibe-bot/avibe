@@ -17,6 +17,13 @@ export type HomePreferences = {
   tips_enabled: boolean;
 };
 
+/** Fields `PUT /api/home/preferences` accepts, including write-only Vibey
+ *  new-model hint acknowledgements persisted per owner alongside preferences. */
+export type HomePreferencesPatch = Partial<HomePreferences> & {
+  vibey_hint_viewed?: string[];
+  vibey_hint_dismissed?: string[];
+};
+
 export const DEFAULT_HOME_PREFERENCES: HomePreferences = {
   setup_later_on: null,
   setup_not_needed: [],

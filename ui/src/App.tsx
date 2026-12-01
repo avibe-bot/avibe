@@ -84,6 +84,7 @@ import {
     type RemoteAuthorizationState,
     shouldDeferRemoteAuthRedirect,
 } from './lib/remoteAuth';
+import { reportNativePageReloadReason } from './lib/native';
 import { useIsDesktop } from './lib/useIsDesktop';
 import { onPageReactivated } from './lib/pageActivity';
 
@@ -105,6 +106,7 @@ const AppsEditorPage = lazy(() =>
 // exempt only from the setup redirect (docs/plans/2026-10-01-desktop-pet.md).
 const PetPage = lazy(() => import('./pet/PetPage').then((m) => ({ default: m.PetPage })));
 const LibraryAppBody = lazy(() => import('./apps/LibraryApp').then((m) => ({ default: m.LibraryApp })));
+const ModelHubAppBody = lazy(() => import('./apps/ModelHubApp').then((m) => ({ default: m.ModelHubApp })));
 // The mobile full-screen Show Page route body. Lazy so the iframe frame + session
 // lookup load only when a pinned page is opened, not into the main entry.
 const ShowPageRoute = lazy(() =>
@@ -156,9 +158,18 @@ const RemoteLoginGate = ({ target }: { target: string }) => {
     const { t } = useTranslation();
     const requireUserAction = shouldDeferRemoteAuthRedirect();
     const loginPath = remoteLoginPath(target);
+    const redirectedRef = useRef(false);
+
+    const navigateToLogin = () => {
+        if (!redirectedRef.current) {
+            redirectedRef.current = true;
+            reportNativePageReloadReason('login_redirect');
+        }
+        window.location.assign(loginPath);
+    };
 
     useEffect(() => {
-        if (!requireUserAction) window.location.assign(loginPath);
+        if (!requireUserAction) navigateToLogin();
     }, [loginPath, requireUserAction]);
 
     if (requireUserAction) {
@@ -170,7 +181,7 @@ const RemoteLoginGate = ({ target }: { target: string }) => {
                         <CardDescription>{t('remoteLogin.body')}</CardDescription>
                     </CardHeader>
                     <CardContent>
-                        <Button onClick={() => window.location.assign(loginPath)}>{t('remoteLogin.action')}</Button>
+                        <Button onClick={navigateToLogin}>{t('remoteLogin.action')}</Button>
                     </CardContent>
                 </Card>
             </main>
@@ -856,9 +867,9 @@ const settingsRoute = () => (
     <Route index element={null} />
     <Route path="general" element={<SettingsGeneralPage />} />
     {/* Appearance was the theme page; General now owns the theme controls, so the
-        alias follows them. Account keeps pointing at Replies, which still owns it. */}
+        alias follows them. Account keeps pointing at Messages, which still owns it. */}
     <Route path="appearance" element={<Navigate to="/settings/general" replace />} />
-    <Route path="account" element={<Navigate to="/settings/replies" replace />} />
+    <Route path="account" element={<Navigate to="/settings/messages" replace />} />
     <Route path="notifications" element={<SettingsNotificationsPage />} />
     <Route path="shortcuts" element={<SettingsShortcutsPage />} />
     <Route path="microphone" element={<SettingsMicrophonePage />} />
@@ -889,7 +900,7 @@ const settingsRoute = () => (
       }
     />
     <Route path="dependencies" element={<SettingsDependenciesPage />} />
-    <Route path="replies" element={<SettingsMessagingPage />} />
+    <Route path="messages" element={<SettingsMessagingPage />} />
     <Route path="diagnostics" element={<SettingsDiagnosticsPage />} />
     <Route path="diagnostics/logs" element={<SettingsLogsPage />} />
     <Route path="access" element={<PermissionsPage />} />
@@ -955,6 +966,14 @@ const WorkbenchRouteSurface = () => {
       element={
         <Suspense fallback={<AppsRouteFallback />}>
           <StandaloneAppRoute appId="library"><LibraryRoute /></StandaloneAppRoute>
+        </Suspense>
+      }
+    />
+    <Route
+      path="/apps/models"
+      element={
+        <Suspense fallback={<AppsRouteFallback />}>
+          <StandaloneAppRoute appId="models"><ModelHubAppBody /></StandaloneAppRoute>
         </Suspense>
       }
     />

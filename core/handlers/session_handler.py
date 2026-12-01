@@ -2129,6 +2129,8 @@ class SessionHandler(BaseHandler):
                 )
             base_session_id = self.get_base_session_id(mapping_context)
             working_path = self.get_working_path(mapping_context)
+            if agent == "antigravity" and routing.antigravity_agent:
+                base_session_id = f"{base_session_id}:{routing.antigravity_agent}"
 
             await self._prepare_backend_for_resume(
                 agent,
@@ -2908,16 +2910,23 @@ class SessionHandler(BaseHandler):
         would classify a delayed old-generation ``-9`` against the healthy
         replacement and report it as a genuine failure.
         """
+        from core.backend_failure import harness_failure_origin_run_id
+
+        async def notify(message: str) -> None:
+            # Cleanup and intentional-teardown classification are still Claude's;
+            # a Task/Watch Run's failed settlement is the scheduler's to report.
+            if not harness_failure_origin_run_id(context):
+                await self._get_im_client(context).send_message(
+                    context, self._get_formatter(context).format_error(message)
+                )
+
         error_msg = str(error)
 
         # Check for specific error types
         if isinstance(error, ClaudeInputNotSentError):
             # This input never reached Claude. Keep existing background work,
             # persisted mappings and any replacement client intact.
-            await self._get_im_client(context).send_message(
-                context,
-                self._get_formatter(context).format_error(self._t(error.message_key)),
-            )
+            await notify(self._t(error.message_key))
             return False
         if isinstance(error, ClaudeSessionNotFoundError):
             logger.warning(
@@ -2925,26 +2934,14 @@ class SessionHandler(BaseHandler):
                 error.session_id,
                 error.working_path,
             )
-            await self._get_im_client(context).send_message(
-                context,
-                self._get_formatter(context).format_error(
-                    self._t(
-                        "error.claudeSessionNotFound",
-                        sessionId=error.session_id,
-                        path=error.working_path,
-                    )
-                ),
-            )
+            await notify(self._t("error.claudeSessionNotFound", sessionId=error.session_id, path=error.working_path))
             return False
         from modules.agents.model_hub import launch_refusal_copy
 
         refusal = launch_refusal_copy(self.controller, error)
         if refusal is not None:
             # The Hub refused this launch before any Claude process existed.
-            await self._get_im_client(context).send_message(
-                context,
-                self._get_formatter(context).format_error(refusal),
-            )
+            await notify(refusal)
             return False
 
         if client is None:
@@ -3003,10 +3000,7 @@ class SessionHandler(BaseHandler):
                     )
                 elif resource_failure.kind == "memory":
                     message = f"{message} {self._t('error.agentMemoryLimit')}"
-            await self._get_im_client(context).send_message(
-                context,
-                self._get_formatter(context).format_error(message),
-            )
+            await notify(message)
             return False
         if "read() called while another coroutine" in error_msg:
             logger.error(f"Session {composite_key} has concurrent read error - cleaning up")
@@ -3017,10 +3011,7 @@ class SessionHandler(BaseHandler):
             )
 
             # Notify user and suggest retry
-            await self._get_im_client(context).send_message(
-                context,
-                self._get_formatter(context).format_error(self._t("error.sessionReset")),
-            )
+            await notify(self._t("error.sessionReset"))
         elif (
             "Session is broken" in error_msg
             or "Connection closed" in error_msg
@@ -3037,17 +3028,11 @@ class SessionHandler(BaseHandler):
             )
 
             # Notify user
-            await self._get_im_client(context).send_message(
-                context,
-                self._get_formatter(context).format_error(self._t("error.sessionConnectionLost")),
-            )
+            await notify(self._t("error.sessionConnectionLost"))
         else:
             # Generic error handling
             logger.error(f"Error in session {composite_key}: {error}")
-            await self._get_im_client(context).send_message(
-                context,
-                self._get_formatter(context).format_error(self._t("error.sessionGeneric", error=error_msg)),
-            )
+            await notify(self._t("error.sessionGeneric", error=error_msg))
         return False
 
     def claude_error_diagnostic(

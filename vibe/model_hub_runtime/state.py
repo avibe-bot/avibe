@@ -1131,18 +1131,76 @@ class EngineStateStore:
                 {**metadata, "auth_name": auth_name},
             )
 
+    def probe_redactions(self, source: SourceRecord) -> tuple[str, ...]:
+        """Exact secrets for display projection inside the runtime only; fail closed on a stale binding."""
+        try:
+            credential = self.credential_metadata(source.credential_ref)
+            if credential.get("kind") == "api_key":
+                value = credential.get("value")
+                return (value, source.prefix, source.credential_ref) if isinstance(value, str) and value else ()
+            bound = self._bound_oauth_file(
+                source.credential_ref, source_id=source.source_id, vendor=source.vendor,
+                auth_provider=_oauth_provider_for_vendor(source.vendor),
+            )
+            if not bound:
+                return ()
+            # Include arbitrary grant extensions, nested token sets and account identifiers.
+            pending = [v for k, v in bound[1].items() if k != "type"]
+            values = [bound[0], source.credential_ref, source.prefix]
+            while pending:
+                item = pending.pop()
+                if isinstance(item, dict):
+                    pending.extend(item.values())
+                elif isinstance(item, list):
+                    pending.extend(item)
+                elif isinstance(item, (str, int)) and not isinstance(item, bool) and str(item):
+                    values.append(str(item))
+            return tuple(values)
+        except (OSError, ValueError, EngineStateError, RecursionError):
+            return ()
+
     def oauth_account_label(
         self, credential_ref: str, *, source_id: str, vendor: str, auth_provider: str,
     ) -> str | None:
         """Project optional identity without changing custody or repairing files."""
-        payload = self._bound_oauth_payload(
+        bound = self._bound_oauth_file(
             credential_ref, source_id=source_id, vendor=vendor, auth_provider=auth_provider,
         )
-        return _oauth_account_label(payload) if payload is not None else None
+        return _oauth_account_label(bound[1]) if bound else None
 
-    def _bound_oauth_payload(
+    def subscription_renewal_mark(
+        self, credential_ref: str, *, source_id: str, vendor: str, grant_identity: str, confirm: bool,
+    ) -> bool:
+        """Read or confirm terminal renewal on Avibe's private grant record, never CPA's watched file.
+
+        Older versions ignore the optional key. A same-ref reauthorization changes the
+        Source identity, so an old confirmation is inert even before any new engine read.
+        """
+        with self._lock:
+            record = self._read_replacement_credential_document(credential_ref)
+            if not record or (record.get("kind"), record.get("source_id"), record.get("vendor")) != (
+                "oauth", source_id, vendor,
+            ):
+                return False
+            if record.get("renewal_failed_identity") == grant_identity:
+                return True
+            if not confirm:
+                return False
+            self._secure_write_json(self._credential_path(credential_ref), {**record, "renewal_failed_identity": grant_identity})
+            return True
+
+    def bound_oauth_filename(
         self, credential_ref: str, *, source_id: str, vendor: str, auth_provider: str,
-    ) -> dict[str, Any] | None:
+    ) -> str | None:
+        """Expose only the filename, after proving the live file still has this Source's grant prefix."""
+        bound = self._bound_oauth_file(
+            credential_ref, source_id=source_id, vendor=vendor, auth_provider=auth_provider,
+        )
+        return bound[0] if bound else None
+
+    def _bound_oauth_file(
+        self, credential_ref: str, *, source_id: str, vendor: str, auth_provider: str,
+    ) -> tuple[str, dict[str, Any]] | None:
         """Read a Source's active grant as the engine holds it, or None; never repairs."""
         try:
             with self._lock:
@@ -1167,7 +1225,7 @@ class EngineStateStore:
                 if not isinstance(payload, dict):
                     return None
                 self._assert_oauth_payload_identity(metadata, auth_name, payload, auth_provider=auth_provider)
-                return payload
+                return auth_name, payload
         except (EngineStateError, OSError, ValueError, TypeError):
             # Grant metadata is optional. A missing/unsafe grant stays under
             # its existing auth recovery policy; reading must not repair it.

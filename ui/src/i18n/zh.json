@@ -740,7 +740,7 @@
       "notifications": "通知",
       "backends": "后端",
       "models": "模型",
-      "replies": "回复",
+      "messages": "消息",
       "platforms": "通讯平台",
       "platformConnections": "平台接入",
       "remoteAccess": "设备",
@@ -816,6 +816,10 @@
       "voiceInput": {
         "title": "Chat 聊天框语音输入",
         "description": "在聊天框开始语音输入，再按同一快捷键完成。"
+      },
+      "switchModel": {
+        "title": "切换对话模型",
+        "description": "在对话中打开模型选择器，快速切换模型和思考强度。"
       },
       "showPageAnnotation": {
         "title": "Show Page 标注模式",
@@ -1133,7 +1137,7 @@
       "antigravityOauthBusinessSignedIn": "Antigravity 已通过 Gemini Enterprise 登录。",
       "antigravitySignInEnterprise": "使用 Gemini Enterprise 登录",
       "antigravityEnterpriseTerminalTitle": "终端登录",
-      "antigravityEnterpriseTerminalHint": "如果当前环境无法使用浏览器或粘贴授权码登录，请在终端运行以下命令完成 Gemini Enterprise 登录，然后在此刷新状态。",
+      "antigravityEnterpriseTerminalHint": "当前环境无法通过浏览器或粘贴授权码完成 Gemini Enterprise 登录。你可以在终端运行以下命令，但 Avibe 无法验证终端登录的账号类型，且尚未更改你已保存的连接方式。",
       "antigravityOauthSignedIn": "Antigravity 已登录。",
       "antigravitySignInButton": "登录 Antigravity",
       "antigravityCallbackCodeLabel": "授权码",
@@ -1415,7 +1419,7 @@
     },
     "messagingTitle": "消息",
     "messagingSubtitle": "统一配置全局回复行为、ACK 策略以及消息显示默认值。",
-    "messagingCardDescription": "细调 Avibe 如何确认收到消息、如何在失败时重试，以及最终向用户展示哪些回复内容。",
+    "messagingCardDescription": "细调 Avibe 如何确认收到消息，以及最终向用户展示哪些回复内容。",
     "messagingAutosaved": "已自动保存",
     "messagingStatusIdle": "最近没有变更",
     "messagingStatusJustNow": "刚刚保存",
@@ -1425,7 +1429,7 @@
     "messagingAgentContextTitle": "Agent 上下文",
     "messagingAgentContextDescription": "随每次用户消息一起发送给 Agent 的上下文信息。",
     "messagingWorkFeedbackTitle": "工作反馈",
-    "messagingWorkFeedbackDescription": "配置 Avibe 如何确认、重试和展示运行中的工作。",
+    "messagingWorkFeedbackDescription": "配置 Avibe 如何确认和展示运行中的工作。",
     "messagingReplyExperienceTitle": "回复体验",
     "messagingReplyExperienceDescription": "控制 Avibe 发回聊天里的消息体验。",
     "messagingDisplayTitle": "聊天显示",
@@ -1654,6 +1658,7 @@
           "chooseDescription": "选择要使用的模型。",
           "use": "使用此模型",
           "search": "搜索模型或供应商",
+          "groupNew": "新模型",
           "groupBuiltin": "{{backend}} 内置",
           "groupProviders": "来自你的供应商",
           "groupListed": "已在列表中",
@@ -1988,6 +1993,8 @@
           "model": "{{model}} 每周额度",
           "modelSession": "{{model}} 5 小时额度",
           "monthly": "每月额度",
+          "primary": "主要额度",
+          "secondary": "次要额度",
           "span": {
             "hours": "{{hours}} 小时",
             "days": "{{days}} 天"
@@ -2725,7 +2732,7 @@
         "empty": "没有检测到可迁移的配置。",
         "sharedFiles": "这些后端共用文件中保存的认证，需要一起迁移：{{backends}}。勾选或取消其中一个，会同时更新全部关联后端。",
         "scanFailed": "扫描 Agent 配置失败，请重试",
-        "applyFailed": "迁移失败，请重试",
+        "applyFailed": "迁移失败，请重试。如果登录已失效，可在模型网关的对应供应商里点「重新登录」。",
         "blocked": {
           "config": "配置文件格式有误。",
           "environment": "环境变量里的密钥无法迁移，请手动添加。",
@@ -2749,7 +2756,7 @@
           "recoveryPending": "迁移尚未完成，请重试以继续。",
           "itemConflict": "无法安全迁移所选配置。请重新打开迁移窗口以扫描最新配置；若仍然失败，请检查配置文件格式和访问权限。",
           "configurationBlocked": "请先调整原生配置，再重新扫描。",
-          "credentialsInvalid": "认证已过期，请在模型网关中重新登录。",
+          "credentialsInvalid": "登录已失效，请在模型网关的对应供应商里点「重新登录」。",
           "reauthorizationRequired": "此后端已迁移过，无法确认改动后的原生登录是否是新授权。原配置文件未改动，请在模型网关中为已有供应商重新登录，不要再次导入这份登录。"
         },
         "applied_one": "迁移完成",
@@ -2775,6 +2782,7 @@
         "testNow": "立即测试",
         "title": "测试 {{source}}",
         "hint": "会发一次很短的请求，可能产生少量费用。",
+        "subscriptionHint": "会发一次很短的请求，消耗少量订阅额度。",
         "cooldownHint": "测试成功会立即恢复这个供应商。",
         "stillUnavailable": "供应商仍标记为暂不可用。",
         "model": "测试模型",
@@ -2784,7 +2792,18 @@
         "success": "{{model}} 调用成功 · {{ms}} 毫秒",
         "failure": "{{model}} 本次测试未通过：{{reason}}",
         "unknown": "模型请求失败。",
-        "requestFailed": "暂时无法确认测试结果，供应商配置仍已保存。"
+        "requestFailed": "暂时无法确认测试结果，供应商配置仍已保存。",
+        "providerResponse": "供应商返回",
+        "expand": "展开",
+        "collapse": "收起",
+        "truncated": "已截断",
+        "unreached": {
+          "network": "未能连接到供应商",
+          "timeout": "请求超时，未收到供应商返回",
+          "credential": "缺少可用凭据，未向供应商发请求",
+          "engine": "模型网关暂不可用",
+          "generic": "未收到供应商返回"
+        }
       },
       "sourceDetail": {
         "advanced": "高级设置",
@@ -3221,11 +3240,13 @@
         "keylessCustody": "已添加服务的密钥由模型网关保管；免费内置服务无需密钥，也不会把密钥交给模型或 Agent。",
         "queryDestination": "搜索词会发送给执行搜索的服务。",
         "queryVendor": "搜索词会发送给 {{vendor}}。",
+        "privacyNote": "搜索内容会发送给 {{provider}}，按它的数据政策处理。",
+        "privacyPolicy": "数据与隐私",
         "placement": "新增搜索服务会排在模型代搜之前，已保存的顺序也一样；可在 工具 › 网页搜索 中调整顺序。",
         "noModels": "搜索服务 · 不提供模型",
         "modelsAndSearch": "同一个供应商提供模型和网页搜索",
         "createModelSource": "将在官方接口添加普通 {{vendor}} 供应商，同一个密钥提供模型和网页搜索。",
-        "dialogDescription": "Tavily、Exa 只提供搜索，不提供模型。DeepSeek 通过普通模型供应商提供搜索，与模型共用密钥和健康状态。",
+        "dialogDescription": "搜索服务只提供网页搜索，不提供模型。",
         "added": "已添加",
         "inOrder": "已在搜索顺序中",
         "addedUnused": "已添加 · 未用于搜索",
@@ -3259,13 +3280,16 @@
         "monthReported": "厂商报告 {{usd}}",
         "openUsage": "查看用量",
         "vendorName": {
-          "exa-mcp": "Exa（免费）"
+          "exa-mcp": "Exa（免费）",
+          "keenable-public": "Keenable（免费）"
         },
         "vendor": {
           "deepseek": "通过官方 DeepSeek 供应商搜索，有结果才计费，空结果、失败和超时不计费。",
           "tavily": "为 AI Agent 设计的基础网页搜索，返回与搜索词相关的片段。",
           "exa": "语义网页搜索，查询相关的高亮片段已包含在搜索价格中。",
-          "exa-mcp": "无需密钥的 Exa 搜索，免费但按 IP 限流；无需设置。"
+          "keenable": "为 AI Agent 设计的网页搜索，返回与搜索词相关的片段。",
+          "exa-mcp": "无需密钥的 Exa 搜索，免费但按 IP 限流；无需设置。",
+          "keenable-public": "无需密钥的 Keenable 搜索，免费但按 IP 限流；无需设置。"
         },
         "noKey": "无需密钥",
         "priceFootnote": "价格为 API 标价；模型代搜另计模型 token，实际以账单为准。",
@@ -3328,17 +3352,75 @@
     },
     "experimental": {
       "subtitle": "这些功能还在试用，可能随版本调整。",
-      "loadFailed": "读取信源过滤失败，请重试。",
+      "loadFailed": "读取信息茧房失败，请重试。",
       "sourceFilter": {
-        "title": "信源过滤",
-        "summary": "用你自己的脚本处理 Vibey 的网页搜索和网页读取。",
-        "use": "启用信源过滤",
+        "title": "信息茧房",
+        "summary": "用你自己的脚本处理 Vibey 的网页搜索、网页读取、文件读取和命令结果。",
+        "use": "启用信息茧房",
+        "usageNote": "开启后，适用的 Vibey 会话改用 Avibe 的搜索工具，web_search、web_fetch、read 和 bash 都会先经过你的脚本。脚本可能调用模型，会让这些会话变慢，建议只在需要的会话里开启。",
         "guide": "脚本怎么写",
         "scripts": "脚本",
         "scriptsHint": "放在下面的目录里，没放的会跳过。",
         "copyFolder": "复制目录路径",
         "lastFailed": "上次运行失败",
-        "failure": "{{time}} · 那次调用已拦下"
+        "failure": "{{time}} · 那次调用已拦下",
+        "badgeAll": "已开启 · 所有会话",
+        "badgeEmpty": "已开启 · 未选会话",
+        "badgeZeroActive": "已开启 · 0 个生效",
+        "badgeSelected_one": "已开启 · {{count}} 个会话",
+        "badgeSelected_other": "已开启 · {{count}} 个会话",
+        "saveFailed": "没能保存信息茧房设置，请重试。",
+        "rememberedSelected_one": "已记住 {{count}} 个选中的会话，重新开启后沿用；关闭期间不影响任何会话。",
+        "rememberedSelected_other": "已记住 {{count}} 个选中的会话，重新开启后沿用；关闭期间不影响任何会话。",
+        "rememberedSelectedWithActive_one": "已记住 {{count}} 个选中的会话（其中 {{active}} 个生效），重新开启后沿用；关闭期间不影响任何会话。",
+        "rememberedSelectedWithActive_other": "已记住 {{count}} 个选中的会话（其中 {{active}} 个生效），重新开启后沿用；关闭期间不影响任何会话。",
+        "scope": {
+          "title": "适用范围",
+          "description": "决定哪些 Vibey 会话经过下方脚本；修改从对应会话的下一轮开始生效。",
+          "ariaLabel": "信息茧房适用范围",
+          "selected": "指定会话",
+          "all": "所有会话",
+          "selectedCount_one": "已选 {{count}} 个会话",
+          "selectedCount_other": "已选 {{count}} 个会话",
+          "selectedWithActiveCount": "已选 {{total}} 个（{{active}} 个生效）",
+          "chooseSessions": "选择会话",
+          "emptyTitle": "还没选会话，暂不生效",
+          "selectedFootnote": "仅上述 Vibey 会话从下一轮起启用信息茧房，其余会话维持正常行为；新建或派生的会话不会自动加入。",
+          "allWarning": "当前所有 Vibey 会话（含新建会话）从下一轮起都会经过下方脚本，日常会话可能变慢。若只想针对特定任务启用，可切换为「指定会话」。",
+          "removeSession": "移除 {{title}}",
+          "botSessionContext": "伙伴固定会话",
+          "badgeBot": "伙伴",
+          "badgeBackground": "后台",
+          "badgeArchived": "已归档",
+          "badgeUnavailable": "不可用",
+          "badgeBackendInactive": "{{backend}} · 不生效",
+          "badgeVibeyOnly": "{{backend}} · 仅支持 Vibey",
+          "metaPair": "{{origin}} · {{time}}"
+        },
+        "picker": {
+          "title": "选择启用信息茧房的会话",
+          "description": "按会话标题或会话 ID 搜索并勾选。仅 Vibey 会话生效；更改将在对应会话的下一轮生效。",
+          "searchPlaceholder": "搜索会话标题或粘贴会话 ID…",
+          "searchLabel": "搜索会话",
+          "clearSearch": "清空搜索",
+          "selectedGroup": "已选（{{count}}）",
+          "clearAll": "全部取消",
+          "recentGroup": "最近活跃的 Vibey 会话",
+          "matchingGroup": "匹配的 Vibey 会话（{{count}}）",
+          "unsupportedGroup": "暂不可选（{{count}}）",
+          "includeBackground": "包含后台会话",
+          "emptyRecent": "目前没有可选的 Vibey 会话。",
+          "noResultsTitle": "没有找到匹配「{{query}}」的会话",
+          "noResultsHint": "可尝试其他关键词、粘贴会话 ID，或开启下方「包含后台会话」。已勾选的会话保持勾选。",
+          "loadFailed": "加载会话列表失败，请重试。",
+          "saveFailed": "没能保存，请重试。",
+          "selectionStale": "已选会话中有项已不可选，请重新搜索并确认后再保存。",
+          "retry": "重试",
+          "loadMore": "加载更多",
+          "countZero": "未选会话",
+          "countSelected": "已选 {{count}} 个",
+          "countSelectedWithActive": "已选 {{total}} 个（{{active}} 个生效）"
+        }
       }
     }
   },
@@ -3437,6 +3519,7 @@
     },
     "probe": {
       "native_cli_unavailable": "无法使用 Agent 的登录",
+      "request_refused": "请求被拒绝",
       "no_candidate": {
         "waiting": "所有供应商都在等待重试",
         "interrupted": "现在没有供应商能提供这个模型"
@@ -3744,6 +3827,9 @@
       "missingTitle": "无法打开此应用",
       "missingBody": "这个会话的 Show Page 已丢失或被归档，若会话恢复它可能会重新出现。",
       "unpin": "从应用栏取消固定"
+    },
+    "modelHub": {
+      "label": "模型网关"
     },
     "fileBrowser": {
       "label": "文件",
@@ -4130,6 +4216,7 @@
     "sessionsEmpty": "项目里还没有会话。",
     "sessionsLoadMore": "加载更多",
     "untitledSession": "未命名会话",
+    "sessionMentionName": "#{{title}}",
     "sessionStatus": {
       "idle": "空闲",
       "running": "运行中",
@@ -4490,7 +4577,7 @@
     "appSecret": "App Secret",
     "appSecretPlaceholder": "输入 App Secret",
     "appSecretHint": "在开放平台点击显示并复制",
-    "proxyUrlLarkLimitation": "提示：当前 lark-oapi 没有代理钩子，SDK 消息通道不会走此代理；身份验证及直连 REST 调用会遵循该代理。",
+    "proxyUrlLarkLimitation": "提示：此代理只用于凭证验证；飞书的消息和事件直接连接，不经过此代理。",
     "validateCredentials": "验证凭证",
     "credentialsValidated": "凭证验证通过",
     "authFailed": "验证失败",
@@ -4640,6 +4727,7 @@
     "setupPermission": "在 opencode.json 写入 allow",
     "permissionGateHint": "请先在上方为 OpenCode 写入工具调用权限，才能继续。",
     "installHint": "未找到 Agent，点击自动安装。",
+    "antigravityCliNote": "Avibe 使用的是 Antigravity CLI（agy 命令），不是 Antigravity 桌面应用，因此需要单独安装 CLI。",
     "installAgent": "一键安装",
     "installing": "安装中...",
     "showOutput": "显示详情",
@@ -4874,10 +4962,6 @@
     "audioTranscriptionRequiresRemoteAccessTooltip": "请先在「设备」页开启远程访问，然后即可启用语音转文字。",
     "audioTranscriptEcho": "回显转写结果",
     "audioTranscriptEchoHint": "语音识别成功后，把转写文本也发回当前对话",
-    "errorRetryLimit": "错误重试次数",
-    "errorRetryLimitHint": "当 LLM 流式响应出错时，自动发送 'continue' 重试（0 = 不重试）",
-    "opencodeActiveTurnTimeout": "OpenCode Turn 上限",
-    "opencodeActiveTurnTimeoutHint": "已接受的 OpenCode Turn 在指定分钟内没有结果时中止并记为失败。0 表示不限制；出错时 Turn 仍会记为失败",
     "showDuration": "显示耗时",
     "showDurationHint": "在结果消息中显示任务耗时",
     "includeTimeInfo": "携带时间信息",
@@ -5691,9 +5775,10 @@
       "ownerSessionUnavailable": "管理这个 Task 的 Session 已不可用。请从可用的 Agent Session 创建替代 Task。"
     },
     "onFailure": {
-      "none": "仅通知（无 Agent）",
-      "agent": "升级给 Agent 处理",
-      "auto": "同一错误连续两次，只报告一次"
+      "none": "仅记录",
+      "agent": "每次失败都报告",
+      "auto": "同一错误连续两次，只报告一次",
+      "autoOneShot": "立即报告"
     },
     "sessionPolicy": {
       "createPerRun": "每次运行新建会话",
@@ -5889,6 +5974,8 @@
       "pinToDock": "固定到应用栏",
       "pinToDockCaption": "作为应用从应用栏打开",
       "pinnedConfirm": "已固定 —「{{title}}」已在你的应用栏中",
+      "addToHomeBodyInApp": "在打开的页面中点分享，选择“添加到主屏幕”。",
+      "homeScreenOpenFailed": "未能打开页面。请尝试在浏览器中打开或复制链接。",
       "addToHomeTitle": "添加到主屏幕",
       "addToHomeBodySafari": "打开此 Show Page，然后通过「分享」→「添加到主屏幕」。",
       "addToDockTitle": "添加到程序坞",
@@ -5899,6 +5986,14 @@
       "systemEntryUnavailableTitle": "无法添加到主屏幕或程序坞",
       "systemEntryUnavailableBody": "这里没有可在 Safari 中打开的分享链接。请联系实例所有者，在「远程访问」中连接 Avibe Cloud。",
       "openInBrowser": "在浏览器中打开",
+      "macAppBody": "从程序坞或访达打开这个 Show。",
+      "macAppInstall": "安装为 App",
+      "macAppInstalling": "正在安装…",
+      "macAppInstalled": "已安装",
+      "macAppReveal": "在访达中显示",
+      "macAppInstallFailed": "未能安装应用入口。请在 Avibe 中重新打开这个 Show 后再试。",
+      "macAppOpenFailedTitle": "无法打开这个 Show",
+      "macAppOpenFailedBody": "请确认所属实例可用且你仍有访问权限。在 Avibe 中打开这个 Show，完成登录或重新安装应用入口。",
       "openInBrowserBody": "在默认浏览器中打开此 Show Page；如果不是 Safari，请复制链接到 Safari。"
     },
     "titlePlaceholder": "会话标题",
@@ -5911,6 +6006,16 @@
     "missingSessionId": "URL 缺少 session id。",
     "transcriptEmpty": "在下方输入消息开始对话",
     "loadingOlder": "正在加载更早的消息",
+    "find": {
+      "menuAction": "在对话中查找",
+      "placeholder": "在对话中查找",
+      "previous": "上一处匹配",
+      "next": "下一处匹配",
+      "close": "关闭查找",
+      "noMatches": "无匹配",
+      "count": "{{current}} / {{total}}",
+      "loadingOlder": "正在加载更早的消息…"
+    },
     "noEarlierMessages": "没有更早的消息了",
     "olderLoadFailed": "加载更早的消息失败，点击重试",
     "offline": {
@@ -6015,9 +6120,23 @@
       "fastUnconfirmedNote": "最近一次请求，服务商没有确认以 Fast 运行（可能是中转不支持）。仍会继续尝试，确认生效后闪电会变回实心。",
       "newAgent": "新建 Agent",
       "addModel": "添加模型",
+      "newModel": "新模型",
+      "newModelAdd": "添加",
+      "newModelsDismiss": "不再提示",
+      "newModelsAvailable_one": "有 {{count}} 个新模型可以添加",
+      "newModelsAvailable_other": "有 {{count}} 个新模型可以添加",
       "noModels": "未找到模型",
       "searchModels": "搜索模型",
+      "clearFilter": "清除模型筛选",
       "noModelMatch": "无匹配模型",
+      "switchShortcutHint": "切换模型（{{shortcut}}）",
+      "switchShortcutHintWithModel": "{{model}} · 切换模型（{{shortcut}}）",
+      "keyboardHintWithEffort": "↑↓ 模型 · ←→ 强度 · Enter 确认 · Esc 取消",
+      "keyboardHint": "↑↓ 模型 · Enter 确认 · Esc 取消",
+      "srSelection": "{{model}}，{{effort}}",
+      "srFilterCount_one": "筛选 {{query}}，{{count}} 个模型",
+      "srFilterCount_other": "筛选 {{query}}，{{count}} 个模型",
+      "srFilterWithSelection": "{{filter}}，{{selection}}",
       "effortOptions": {
         "none": "关闭",
         "minimal": "极简",
@@ -6107,6 +6226,7 @@
     },
     "agentActivity": {
       "hosted": {
+        "keylessKeenable": "Keenable（免费）",
         "keylessParallel": "Parallel (free)",
         "keylessExa": "Exa（免费）",
         "rateLimitSwitch": "{{sources}}限流，已改用 {{provider}}。冷却结束后会自动重试，也可在 模型 › 工具 中立即重试。",
@@ -6192,8 +6312,8 @@
           "fetch_refused": "网页请求被拒绝。",
           "fetch_unavailable": "网页不可用。",
           "fetch_sources_blocked": "所有网页读取来源都被阻止或停用了。",
-          "source_filter_blocked": "信源过滤拦下了这次调用。",
-          "source_filter_failed": "信源过滤脚本运行失败，这次调用已拦下。"
+          "source_filter_blocked": "信息茧房拦下了这次调用。",
+          "source_filter_failed": "信息茧房脚本运行失败，这次调用已拦下。"
         },
         "mode": {
           "native": "原生 · {{provider}}",
@@ -6393,6 +6513,7 @@
         "recovery": "恢复中",
         "manual": "手动切换",
         "credential_expired": "凭据已过期",
+        "request_refused": "请求被拒绝",
         "credential_revoked": "凭据无效或无权限",
         "balance_exhausted": "余额不足",
         "account_banned": "账号被封禁",
@@ -7234,16 +7355,16 @@
     "welcome": {
       "getStarted": "立即开始",
       "title": "各有所长，接力完成",
-      "subtitle": "由 Vibey 统筹，Claude Code、Codex、OpenCode 接力完成",
+      "subtitle": "由内置的 Vibey 统筹，调度你的 AI 助手接力完成",
       "detecting": "检测中…",
       "detectionFailed": "未能检测助手，请重试"
     },
     "details": "查看详情",
     "story": {
       "label": "助手接力协作",
-      "description": "Vibey 规划任务，并通过 Harness 把各部分交给其他助手：Claude Code 编写代码，Codex 评审改动，OpenCode 执行测试，最后由 Vibey 汇总交付",
-      "caption": "规划 · 开发 · 评审 · 测试 · 交付",
-      "returnCaption": "测试通过，回传 Vibey",
+      "description": "Vibey 规划任务，并通过 Harness 把各部分交给你的 AI 助手：Claude Code 负责开发，Codex 负责评审，Antigravity 负责验证，最后由 Vibey 汇总交付",
+      "caption": "规划 · 开发 · 评审 · 验证 · 交付",
+      "returnCaption": "验证通过，回传 Vibey",
       "summary": "汇总结果，完成交付",
       "vibey": {
         "role": "统筹",
@@ -7253,23 +7374,28 @@
       "claude": {
         "role": "开发",
         "working": "编写功能代码",
-        "complete": "功能代码已就绪"
+        "complete": "功能代码已就绪",
+        "waiting": "等待开发任务"
       },
       "codex": {
         "role": "评审",
         "working": "评审代码改动",
-        "complete": "评审通过"
+        "complete": "评审通过",
+        "waiting": "等待代码改动"
       },
       "opencode": {
         "role": "测试",
         "working": "执行测试用例",
-        "complete": "测试全部通过"
+        "complete": "测试全部通过",
+        "waiting": "等待测试任务"
       },
       "antigravity": {
-        "role": "助手",
-        "working": "正在处理任务",
-        "complete": "任务已完成"
-      }
+        "role": "验证",
+        "waiting": "等待验证任务",
+        "working": "正在验证结果",
+        "complete": "验证全部通过"
+      },
+      "overflowHint": "可在下一步按需开启"
     },
     "access": {
       "label": "随时随地安排工作",
@@ -7283,7 +7409,7 @@
     },
     "setup": {
       "title": "选择你的 AI 助手",
-      "subtitle": "启用助手，确认默认模型，即可开始工作",
+      "subtitle": "确认默认模型，按需开启其他助手",
       "install": "安装",
       "notInstalled": "未安装",
       "installFailed": "安装失败",
@@ -7293,25 +7419,24 @@
       "api_key": "API Key",
       "subscriptionConnected": "订阅已连接",
       "api_keyConnected": "API Key 已连接",
+      "agent_platformConnected": "Agent Platform 已连接",
       "externalConnected": "可以启动",
       "externalConnectedHint": "执行时由 Claude Code 管理认证；此状态不表示已验证登录。",
       "claudeGuide": "通过 Claude 登录或填入 API Key",
       "codexGuide": "通过 ChatGPT 登录，或使用 OpenAI API Key",
       "opencodeGuide": "选择一种方式连接即可",
-      "antigravityGuide": "通过 Google 登录、使用 Gemini API Key 或 Agent Platform",
+      "antigravityGuide": "Google 登录、Gemini API Key 或 Agent Platform",
       "installFirstNamed": "先安装 {{name}}",
       "subscriptionConnectedHint": "订阅已保存，进入工作台即可使用",
       "api_keyConnectedHint": "API Key 已保存，进入工作台即可使用",
-      "forNamed": "用于 {{name}}",
+      "agent_platformConnectedHint": "Agent Platform 连接已验证，进入工作台即可使用",
       "configureRoute": "选择模型",
       "defaultModel": "默认模型",
       "defaultModelNamed": "{{name}} 的默认模型，点击更换",
       "noteEnabled": "使用模型网关路由",
       "notEnabled": "未启用",
       "installAndEnable": "安装并启用",
-      "installedNotEnabled": "已安装，未启用",
       "moreAssistants": "更多助手",
-      "moreAssistantsNote": "Claude Code、Codex 和 OpenCode 也能在 Avibe 里工作，现在或以后启用都可以。",
       "moreAssistantsShow": "展开更多助手",
       "moreAssistantsAttention": "需要处理",
       "noteNotEnabled": "启用后即可使用已添加的模型",
@@ -7335,7 +7460,13 @@
       "modelsUnreadable": "未能读取模型",
       "noModelsToPick": "还没有供应商提供模型",
       "suppliersChanged": "该模型的供应商已变化，请重新选择",
-      "modelPickFailed": "未能保存模型，请重试"
+      "modelPickFailed": "未能保存模型，请重试",
+      "otherAssistantsHeading": "其他助手（可随时在设置中调整）",
+      "moreAssistantsHide": "收起更多助手",
+      "moreAssistantsExpand": "展开",
+      "moreAssistantsCollapse": "收起",
+      "backupsShort_one": "· 1 个备选",
+      "backupsShort_other": "· {{count}} 个备选"
     },
     "connection": {
       "method": "连接方式",
@@ -7442,7 +7573,7 @@
       "subtitle": "添加订阅或 API Key，由模型网关统一路由",
       "stageLabel": "供应商接入模型网关，再统一路由到助手",
       "gatewayName": "模型网关",
-      "gatewayTagline": "一次接入，所有助手共用",
+      "gatewayTagline": "一次接入，多个助手共用",
       "gatewayInstalling": "正在安装模型网关…",
       "gatewayStarting": "正在启动模型网关…",
       "gatewayNotReady": "模型网关未就绪，请重试",
@@ -8066,11 +8197,14 @@
       "expired": "这个请求已过期。请在会话里重新发起。",
       "canceled": "这个请求已取消。",
       "needsUpdate": "这台 iPhone 上的 Avibe 版本不支持健康数据，请先更新 Avibe。",
-      "needsUpdateExpansion": "更新这台 iPhone 上的 Avibe 后才能添加这些数据，现有同步不受影响。"
+      "needsUpdateExpansion": "更新这台 iPhone 上的 Avibe 后才能添加这些数据，现有同步不受影响。",
+      "retired": "这条请求已失效。如果还需要这些数据，可以在这里再问一次。"
     },
     "landing": {
       "authorize": "读取这台 iPhone 的{{metrics}}，并同步到当前实例。接下来在 Avibe 和 iOS 中选择授权。",
-      "openConversations": "打开会话列表"
+      "openConversations": "打开会话列表",
+      "retiredTitle": "健康数据请求已失效",
+      "retiredBody": "如果还需要这些数据，可以在会话里再问一次。"
     },
     "metric": {
       "steps": "步数",
@@ -8087,6 +8221,7 @@
   "devices": {
     "title": "设备",
     "subtitle": "哪些设备能打开这个 Avibe，它们各自能做什么。",
+    "deviceChannelWait": "设备功能在等另一个程序结束后才能完成更新：{{label}}（进程 {{pid}}）。",
     "listSeparator": "、",
     "partSeparator": " · ",
     "dot": "·",
@@ -8195,7 +8330,8 @@
       "computerUseReady": "已就绪",
       "computerUseNeedsPermission": "需要授权",
       "computerUseUnavailable": "暂时不可用",
-      "healthOff": "没有连接。要用的话，在 iPhone 的 Avibe App 里连接健康。"
+      "healthOff": "没有连接。要用的话，在 iPhone 的 Avibe App 里连接健康。",
+      "healthUpdateRequired": "请在这台 iPhone 上更新并打开一次 Avibe，才能继续同步。"
     },
     "health": {
       "steps": "步数",
@@ -8204,7 +8340,9 @@
       "sleep": "睡眠",
       "heartRate": "心率",
       "restingHeartRate": "静息心率",
-      "hrv": "心率变异性"
+      "hrv": "心率变异性",
+      "clearAction": "清空健康数据",
+      "clearedToast": "已清空健康数据"
     },
     "detail": {
       "connection": "连接",
@@ -8248,9 +8386,6 @@
       "computerSignInPlain": "登录你的 Avibe 账号，在「实例」里选这个 Avibe。"
     },
     "confirm": {
-      "removeTitle": "退出 {{name}}？",
-      "removeBody": "这台设备同步到这个 Avibe 的健康数据会被删除。重新登录后要在它上面再授权一次。",
-      "removeAction": "退出并删除健康数据",
       "turnOffTitle": "关闭远程访问？",
       "turnOffFrom": "你正在用 {{device}} 远程打开它。",
       "turnOffLocked_one": "关闭后这台设备和其他 {{count}} 台都打不开，只能回到 {{host}} 上重新开启。",
@@ -8264,22 +8399,19 @@
       "turnOffBodyPlain": "{{locked}}{{kept}}",
       "turnOffAction": "关闭远程访问",
       "healthOffTitle": "关闭健康？",
-      "healthOffBody": "已同步的健康数据会删除。要再用，在 iPhone 上重新连接健康。",
+      "healthOffBody": "同步会停止，已同步的健康数据会保留。要再同步，在 iPhone 上重新连接健康。",
       "healthOffAction": "关闭健康",
+      "healthClearTitle": "清空健康数据？",
+      "healthClearBody": "这台 Avibe 上的健康数据会全部删除，所有手机也会断开健康连接。删除后不能恢复。",
+      "healthClearAction": "清空",
       "removeOthersTitle": "退出其他所有设备？",
       "removeOthersBody": "除了这台设备，其他 {{count}} 台都会退出 {{account}}。",
-      "removeOthersBodyHealth": "除了这台设备，其他 {{count}} 台都会退出 {{account}}。它们同步的健康数据会被删除。",
       "removeOthersAction": "全部退出",
       "removeOthersBodyPlain_one": "除了这台设备，其他 {{count}} 台都会退出。",
       "removeOthersBodyPlain_other": "除了这台设备，其他 {{count}} 台都会退出。",
-      "removeOthersBodyHealthPlain_one": "除了这台设备，其他 {{count}} 台都会退出。它们同步的健康数据会被删除。",
-      "removeOthersBodyHealthPlain_other": "除了这台设备，其他 {{count}} 台都会退出。它们同步的健康数据会被删除。",
       "removeAllRemoteTitle": "退出所有远程设备？",
       "removeAllRemoteBody": "所有远程登录的设备都会退出，包括别人的设备。这台电脑上的页面不受影响。",
-      "removeAllRemoteBodyHealth": "所有远程登录的设备都会退出，包括别人的设备。它们同步过来的健康数据，会在确认这个 Avibe 的所有者之后删除；确认不了就不会删。这台电脑上的页面不受影响。",
       "turnOffLockedAll": "关闭后，所有远程设备（包括这一台）都打不开，只能回到运行 Avibe 的电脑上重新开启。",
-      "removeBodyAtHost": "这台设备同步过来的健康数据，会在确认这个 Avibe 的所有者之后删除；确认不了就不会删，之后可以在这里单独断开健康。",
-      "removeActionAtHost": "退出",
       "turnOffKeptMember": "域名会保留。"
     },
     "activity": {
@@ -8396,7 +8528,7 @@
       "validUntil": "有效期至 {{date}}",
       "noCertificate": "没有有效的证书",
       "directOnly": "仅直连和中继",
-      "directOnlyHint": "建立连接时经过一次 Cloudflare 隧道，之后只走直连和中继。",
+      "directOnlyHint": "每次打开先经 Cloudflare 隧道找到这台电脑，之后只走直连和中继；隧道不通时打不开。",
       "choiceHintDesktop": "这个选择只管这台设备。选「仅直连和中继」后连不上，Avibe Desktop 会自己改回「自动」。",
       "choiceHintDesktopPlain": "这个选择只管这台设备。",
       "choiceRevertedDirectUndated": "「仅直连和中继」连不上，App 已自己改回「自动」。",
@@ -8434,7 +8566,7 @@
       "after": "改名后",
       "signedOut": "所有设备都会退出，要用新地址重新登录。",
       "links": "已经发出去的展示页和文件链接会失效。",
-      "health": "已同步的健康数据会被删除，要在 iPhone 上重新连接健康。",
+      "health": "健康会停止同步，已同步的数据会保留，要在 iPhone 上重新连接健康。",
       "confirmTitle": "改成 {{host}}？",
       "confirmBody": "这不能撤销。{{host}} 立即停用，所有设备都会退出，包括你现在用的这一台。{{date}}之前只有你的账号能把它拿回来。",
       "confirm": "更改域名",
@@ -8455,7 +8587,7 @@
       "howSelf": "就是这台：改名时会自己清理并跳到新地址。",
       "howHost": "运行 Avibe 的电脑：不用做什么。",
       "howIphone": "在 Avibe App 里打开「实例」，点你的账号，选「在此设备退出」。",
-      "howDesktop": "在 Avibe Desktop 里打开「实例」，点「账户」下的账号，选「在此设备退出」。",
+      "howDesktop": "在 Avibe Desktop 里点左下角的实例名称进入「实例」，在「账号」下选「在此设备退出」。",
       "howHomeScreen": "打开主屏幕上的 Avibe，在「更多」里选「退出登录」。",
       "howBrowser": "在那个浏览器里打开 {{host}}，点头像选「退出登录」（手机上在「更多」里）。",
       "howPushOnly": "只接收通知，没有登录：不用做什么。",

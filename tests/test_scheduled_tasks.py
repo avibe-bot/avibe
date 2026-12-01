@@ -3405,8 +3405,6 @@ def test_service_teardown_terminalizes_transferred_turn_without_starting_queued_
         assert live_turn["state"] == "active"
         assert session_id in manager.in_flight
         assert not manager.in_flight[session_id].task.done()
-        # Attended-only capabilities (script confirms) read this provenance.
-        assert manager.in_flight[session_id].source == SOURCE_SCHEDULED
         await service.stop()
         assert service._service_teardown_task is not None
 
@@ -10817,6 +10815,7 @@ def test_hfr_477_non_owner_manual_failure_preserves_retired_one_shot_projection(
         shell_command="echo manual failure >&2; exit 7",
         cwd=str(tmp_path),
         schedule_type="at",
+        metadata={"on_failure": "auto"},
     )
     if retirement_reason == "schedule_consumed":
         owner = requests.enqueue_task_run(
@@ -11538,8 +11537,11 @@ def test_one_shot_late_executor(tmp_path: Path, monkeypatch, late_seconds, comma
                 await recovered._drain_failure_notices()
                 await recovered._drain_failure_notices()
                 assert len(sent) == 1
-                assert sent[0][0] == "avibe::channel::creator"
-                assert "did not run" in sent[0][1]
+                # The creator ID has no Session row. Its channel is not an owner:
+                # only the workspace gets a plain fallback; the Run keeps the reason.
+                assert sent[0][0] == f"avibe::project::{scheduled_tasks.WORKSPACE_NOTICE_SESSION_ID}"
+                assert task.id in sent[0][1] and "\n" not in sent[0][1]
+                assert "did not run" in owner["error"]
                 assert requests._sqlite.owed_failure_notice(owner["id"])["state"] == "sent"
                 requests._sqlite.enqueue_run({
                     "id": "later-manual-failure", "definition_id": task.id,
@@ -13653,6 +13655,53 @@ def test_execute_request_forwards_request_metadata_into_the_context(
 
     assert error is None
     assert contexts[0].platform_specific["harness_display_prompt"] == "check the deploy"
+
+
+@pytest.mark.parametrize(("run_type", "outcome", "expect_echo"), [
+    ("agent_run", None, False),
+    ("task_escalation", None, False),
+    ("watch", "waiter_failure", False),
+    ("watch", "circuit_repair", False),
+    ("watch", "event", True),
+])
+def test_owner_failure_input_does_not_echo_to_im(monkeypatch, tmp_path, run_type, outcome, expect_echo):
+    """A foreground IM owner receives the full report, but its channel gets no prompt echo."""
+    from core.message_dispatcher import ConsolidatedMessageDispatcher
+    from tests.test_message_dispatcher_scheduled import _StubController
+
+    owner = _make_avibe_session(monkeypatch, tmp_path, platform="slack", scope_type="channel", scope_native_id="C123")
+    controller = _StubController()
+    controller.platform_settings_managers = {"slack": controller.get_settings_manager_for_context(None)}
+    dispatcher = ConsolidatedMessageDispatcher(controller)
+    inputs = []
+
+    async def submit(session_id, context, text, **kwargs):
+        inputs.append((session_id, text))
+        await dispatcher.emit_harness_prompt(context, text)
+        return "started"
+
+    controller.session_turn_gate = SimpleNamespace(submit_scheduled=submit, in_flight={})
+    requests = TaskExecutionStore()
+    service = ScheduledTaskService(controller=controller, store=ScheduledTaskStore(), request_store=requests)
+    prompt = "Inspect this job.\nPrivate command output."
+    if run_type == "agent_run":
+        run = requests.enqueue_agent_run(session_id=owner, message=prompt, source_kind="harness_failure_report")
+    else:
+        run = requests.enqueue_hook_send(
+            session_key="", session_id=owner, session_policy="existing", run_type=run_type, prompt=prompt,
+            metadata={"harness_display_prompt": "Inspect this job.", "watch_hook_outcome": outcome},
+        )
+    claimed = requests.claim(run.id)
+    assert claimed is not None
+    asyncio.run(service._execute_claimed_request(claimed))
+
+    assert inputs == [(owner, prompt)]
+    if expect_echo:
+        assert len(controller.im_client.sent) == 1
+        assert "Inspect this job." in controller.im_client.sent[0][2]
+        assert "Private command output." not in controller.im_client.sent[0][2]
+    else:
+        assert controller.im_client.sent == []
 
 
 def test_claimed_request_hands_its_metadata_to_the_execution(monkeypatch, tmp_path: Path) -> None:
@@ -18198,12 +18247,9 @@ def _escalation_command_task(
     prompt: str = "",
     agent_name: Optional[str] = None,
     on_failure: str = "agent",
+    creator_id: Optional[str] = None,
 ) -> ScheduledTask:
-    """A command definition configured with a failure policy and a binding.
-
-    The CLI guarantees such a definition has a session policy and a binding, because
-    the escalation is a real Agent turn that has to land in a real conversation.
-    """
+    """A command definition with an optional explicit target and creator."""
 
     return store.add_task(
         session_key="",
@@ -18218,8 +18264,45 @@ def _escalation_command_task(
         cwd=str(tmp_path),
         deliver_key="slack::channel::C123",
         shell_command=shell_command,
-        metadata={"origin": "cli", "on_failure": on_failure},
+        metadata={"origin": "cli", "on_failure": on_failure, **(
+            {"created_by": {"caller": {"session_id": creator_id}}} if creator_id else {}
+        )},
     )
+
+
+@pytest.mark.parametrize("policy,schedule,explicit,creator,report", [
+    ("none", "cron", False, True, "silent"),
+    ("none", "at", True, True, "silent"),
+    ("auto", "at", False, True, "creator"),
+    ("auto", "at", False, False, "fallback"),
+    ("agent", "cron", False, True, "creator"),
+    ("agent", "cron", True, True, "explicit"),
+    ("agent", "cron", False, False, "fallback"),
+])
+def test_command_failure_report_uses_only_its_existing_owner(
+    tmp_path, monkeypatch, policy, schedule, explicit, creator, report,
+):
+    _command_task_env(tmp_path, monkeypatch)
+    store = ScheduledTaskStore()
+    creator_id = _bare_session_row(workdir=tmp_path, anchor="creator") if creator else None
+    target_id = _bare_session_row(workdir=tmp_path, anchor="target") if explicit else None
+    task = _escalation_command_task(
+        store, tmp_path, shell_command="echo broken >&2; exit 7", on_failure=policy,
+        session_id=target_id, creator_id=creator_id, schedule_type=schedule,
+    )
+    service = _scheduled_service_with_ledger(tmp_path, store, [])
+    for _ in range(2 if schedule == "cron" else 1):
+        run = _fire_command_task(service, store.get_task(task.id))
+        assert run["status"] == "failed" and run["exit_code"] == 7 and "broken" in run["stderr"]
+        assert bool(store.sqlite_backend.owed_failure_notice(run["id"])) == (report == "fallback")
+        turns = [r for r in _escalation_runs(store) if r["parent_run_id"] == run["id"]]
+        if report in {"explicit", "creator"}:
+            turn, = turns
+            assert turn["id"] == run["metadata"]["escalation_run_id"]
+            assert turn["session_id"] == (target_id if report == "explicit" else creator_id)
+            assert turn["session_policy"] == "existing" and not turn["deliver_key"] and not turn["post_to"]
+        else:
+            assert not turns and not run["metadata"].get("escalation_run_id")
 
 
 def test_repeat_failure_reports_second_match_once_then_rearms(tmp_path, monkeypatch):
@@ -19314,25 +19397,14 @@ def test_claiming_the_escalation_of_a_stopped_fire_is_refused_at_the_door(
     assert stored is not None and stored.last_exit_code == 7
 
 
+@pytest.mark.parametrize("creator_only", [False, True])
 def test_teardown_between_the_stamp_and_the_settle_cancels_the_fire_itself(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, creator_only,
 ) -> None:
-    """SCT-027 -- why the settle needs no second check on the escalation it names.
+    """SCT-027: only a parent *bound* to the archived Session is canceled.
 
-    SCT-005 and SCT-009 both let the parent settle FIRST, so
-    ``rearm_notices_for_escalations_canceled_with_session`` finds a ``failed`` row and
-    can hand it a notice. The window in between looks like it breaks that: teardown
-    lands after the atomic stamp+enqueue and before ``complete``, so the re-arm sees a
-    parent that is still ``running`` and owes nothing yet, and ``complete`` then writes
-    ``escalation_run_id`` -- apparently suppressing a notice in favour of a turn that
-    was cancelled a moment earlier, leaving the failure reported by nothing.
-
-    IT DOES NOT, and this test is the reason a status check inside the settle would be
-    dead code. The teardown that cancels the escalation cannot cancel only the
-    escalation: ``archive_session`` flags EVERY non-terminal run of that session, and
-    this fire is one of them. So the settle normalizes the parent to ``canceled``, and
-    ``canceled`` owes no notice by design -- the run is recorded as stopped, not as a
-    failure whose report went missing. Nothing is suppressed because nothing was owed.
+    A creator-only parent survives; its failed settlement must restore the
+    notice when archiving the creator killed its only escalation.
     """
 
     from storage.workbench_sessions_service import archive_session
@@ -19344,7 +19416,8 @@ def test_teardown_between_the_stamp_and_the_settle_cancels_the_fire_itself(
         store,
         tmp_path,
         shell_command="exit 7",
-        session_id=session_id,
+        session_id=None if creator_only else session_id,
+        creator_id=session_id,
     )
     service = _scheduled_service_with_ledger(tmp_path, store, [])
 
@@ -19364,17 +19437,9 @@ def test_teardown_between_the_stamp_and_the_settle_cancels_the_fire_itself(
 
     run = _fire_command_task(service, task)
 
-    assert run["status"] == "canceled", (
-        "the teardown that cancelled the escalation left this fire settling as a "
-        f"failure, so the settle really can suppress a notice for a dead turn: {run['status']!r}"
-    )
-    assert _escalation_runs(store) == [], (
-        "the premise: teardown cancelled the escalation this fire queued"
-    )
-    assert store._sqlite.owed_failure_notice(run["id"]) is None, (
-        "a cancelled fire stamped a failure notice, which is the noise "
-        "``_owed_failure_notice_for_transition`` exists to refuse"
-    )
+    assert run["status"] == ("failed" if creator_only else "canceled")
+    assert _escalation_runs(store) == []
+    assert bool(store._sqlite.owed_failure_notice(run["id"])) == creator_only
 
 
 def test_the_escalation_prompt_prepends_the_stored_message_and_names_the_run(
@@ -20611,17 +20676,19 @@ def test_both_run_stores_settle_a_fire_with_the_command_it_ran(
         claimed = store.claim(queued.id)
         assert claimed is not None, f"{label}: could not claim the fire"
         # The executor's re-stamp: the definition was edited between enqueue and claim.
-        assert store.record_command_snapshot(
-            claimed.id, {"shell": "echo edited", "argv": []}
-        ), f"{label}: the executed snapshot did not land on the in-flight row"
+        executed = ScheduledTask.from_dict({**task.to_dict(), "shell_command": "echo edited",
+                                            "metadata": {**task.metadata, "on_failure": "none"}})
+        assert store.record_task_execution_snapshot(claimed, executed), f"{label}: failed to record execution"
 
         assert (
-            store.complete(claimed, ok=True, exit_code=0, stdout="edited\n")
-            == "succeeded"
+            store.complete(claimed, ok=False, exit_code=7, stderr="edited\n")
+            == "failed"
         ), f"{label}: the fire did not settle"
 
         settled = store.get_run(queued.id)
         assert settled is not None, f"{label}: the settled run is unreadable"
+        assert settled["metadata"]["on_failure"] == "none"
+        assert "owed_failure_notice" not in settled["metadata"]
         assert settled["metadata"].get(COMMAND_SNAPSHOT_METADATA_KEY) == {
             "shell": "echo edited",
             "argv": [],

@@ -17,12 +17,33 @@ from vibe import remote_access, ui_server
 ORIGIN = "https://alex.avibe.bot"
 
 
+def mock_device_access(monkeypatch, grants):
+    """Fixture issuer: serve only explicit subjects, independently of the browser's cached claims."""
+    other_request = remote_access._device_json_request
+    calls = []
+
+    def request(config, method, suffix, payload=None, **kwargs):
+        if suffix != 'authorization-context':
+            return other_request(config, method, suffix, payload, **kwargs)
+        assert method == 'POST'
+        calls.append(payload.copy())
+        grant = grants.get(payload['sub'])
+        if grant is None:
+            raise remote_access.BackendRequestError(403, {'error': 'access_denied'})
+        role, source = grant
+        return {**_session_claims(config, role=role), **payload, 'instance_kind': config.remote_access.vibe_cloud.instance_kind or 'personal',
+                'vibe_instance_access_source': source}
+
+    monkeypatch.setattr(remote_access, '_device_json_request', request)
+    return calls
+
+
 @pytest.fixture
 def install(monkeypatch):
     config = _config()
     from vibe import permissions
     from types import SimpleNamespace
-    monkeypatch.setattr(permissions,'get_current_permissions',lambda *_: SimpleNamespace(source='live',
+    monkeypatch.setattr(permissions,'_get_current_permissions',lambda *_: SimpleNamespace(source='live',
         projection={'instance':{'id':config.remote_access.vibe_cloud.instance_id},'access':{'owner':{'email':'owner@test.invalid'}}}))
     # Ingress and route handlers must see the same persisted installation.
     config.save()
@@ -432,7 +453,7 @@ def test_declared_proxy_is_an_owner_disclosure_not_a_device_or_device_viewer(ins
     monkeypatch.setenv(ui_server.TRUSTED_PROXY_IPS_ENV, '192.0.2.0/28')
     monkeypatch.delenv(ui_server.TRUSTED_PUBLIC_ORIGINS_ENV, raising=False)
     monkeypatch.setattr(ui_server, '_desktop_computer_use_supported', lambda: False)
-    monkeypatch.setattr(remote_access, '_refresh_authorization_context', lambda *a, **kw: pytest.fail('unexpected authorization refresh'))
+    checks = mock_device_access(monkeypatch, {'owner': ('owner', 'owner'), 'member': ('member', 'email')})
     field = 'unauthenticated_proxy_access'
     facts = {'origins': ['https://desk.example.test:8443'], 'peer_scope': 'range'}
     local = ui_server.app.test_client()
@@ -447,6 +468,7 @@ def test_declared_proxy_is_an_owner_disclosure_not_a_device_or_device_viewer(ins
 
     # A normal visit through the operator's declared ingress has Workbench
     # access, but does not create an account session or a device-list principal.
+    before_visit = list(checks)
     visit = dict(base_url=loop, environ_base={'REMOTE_ADDR': '192.0.2.10'},
                  headers={'X-Forwarded-Host': 'desk.example.test:8443', 'X-Forwarded-Proto': 'https'})
     assert local.get('/api/session', **visit).status_code == 200
@@ -454,10 +476,12 @@ def test_declared_proxy_is_an_owner_disclosure_not_a_device_or_device_viewer(ins
     assert denied.status_code == 403 and denied.get_json() == {'error': 'device_access_forbidden'}
     direct_only = local.get('/api/desktop/local-instance', **visit)
     assert direct_only.status_code == 403 and direct_only.get_json()['error'] == 'direct_loopback_required'
+    assert checks == before_visit  # The declared proxy was never a signed-in device-list principal.
     after = listing(owner)
     assert rows(after) == rows(before)
     assert not any(field in row for group in ('mine', 'others', 'unattributed') for row in after[group])
     assert '192.0.2.' not in json.dumps(after)
+    assert {check['sub'] for check in checks} == {'owner', 'member'}
 
 
 def test_demotion_is_not_overridden_by_registry_login_role(install):

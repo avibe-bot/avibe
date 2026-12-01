@@ -7,7 +7,7 @@ Show content below are synthetic server data; no filesystem or shell API runs.
 import mimetypes
 import os
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 
 def response(method, destination):
@@ -27,7 +27,7 @@ def response(method, destination):
         return 200, "text/html", '<label>Show draft<textarea id="show-draft"></textarea></label>'
     if path == "/status":
         return 200, "application/json", {"state": "running"}
-    if path in ("/api/config/auth", "/api/session", "/api/csrf-token") or path.startswith(("/api/desktop/", "/api/mobile/")):
+    if path in ("/api/config/auth", "/api/session", "/api/csrf-token") or path.startswith(("/api/desktop/", "/api/mobile/", "/api/two-factor/", "/api/auth/")):
         return None
     if not path.startswith("/api/"):
         return None
@@ -76,6 +76,12 @@ def response(method, destination):
         value = {"dock": {"order": ["files", "terminal", "editor", "library"], "pins": []}}
     elif path == "/api/show-pages":
         value = {"pages": [{"session_id": "fixture-session", "title": "Fixture Show", "visibility": "private", "offline": False}]}
+    elif path.startswith("/api/show-pages/"):
+        # FastAPI decodes the path parameter before serving Show metadata.
+        session = unquote(path.split("/")[3])
+        value = ({"can_use": True, "can_manage": True, "instance_id": None}
+                 if path.endswith("/access") else
+                 {"session_id": session, "title": "Fixture Show", "visibility": "private", "offline": False})
     elif path == "/api/files/list":
         directory = query.get("path", ["/fixture/work"])[0]
         value = {"ok": True, "path": directory, "parent": "/fixture", "entries": [

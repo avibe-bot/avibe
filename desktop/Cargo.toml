@@ -19,3 +19,11 @@ thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt", "time"] }
 url = "2"
 zip = { version = "9.0.4", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+# wry 0.57.0 plus upstream's own fix for a panic on macOS: a web view that
+# has no URL yet (WKWebView.URL is nil) gives an error where 0.57.0 unwraps.
+# The rev is the wry-v0.57.0 tag plus exactly that one commit, cherry-picked
+# from tauri-apps/wry e776bbb6 (#1857, released in wry 0.57.2). Drop this
+# patch when the locked wry is 0.57.2 or later.
+[patch.crates-io]
+wry = { git = "https://github.com/avibe-bot/wry", rev = "19edeb7faae47081952206bf4edb623d387b3659" }

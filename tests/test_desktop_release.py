@@ -210,6 +210,7 @@ def test_resolver_cli_enforces_backstop_sha_before_writing_outputs(tmp_path, tag
         assert result.returncode == 0, result.stderr
         fields = dict(line.split("=", 1) for line in output.read_text().splitlines())
         assert fields["source_sha"] == source and fields["tag"] == tag
+        assert (fields.get("deferred_announcement") == "true") == tag.startswith("v")
         assert json.loads(fields["targets"]) == list(release.release_targets(tag))
         assert fields["enabled"] == "true" and fields["updater_enabled"] == "false"
     else:
@@ -934,6 +935,30 @@ def test_macos_desktop_builds_pin_xcode_and_check_link_metadata():
     assert "Contents/Helpers/cua-driver=13.0" in package_check["run"]
 
 
+@pytest.mark.parametrize("tag", [TAG, "v3.1.2", ""])
+def test_desktop_workflow_builds_with_the_matching_release_manifest(tmp_path, tag):
+    # RC, stable, and unsigned warm-up all enter the same reusable package job.
+    prepare = step("Prepare Show Runtime manifest")
+    assert prepare["env"]["RELEASE_TAG"] == "${{ inputs.release_tag }}"
+    runtime = step("Build verified private Runtime")
+    # Run the actual workflow commands, intercepting just the two external programs.
+    programs = ["scripts/prepare_local_show_runtime_manifest.py", "desktop/scripts/build-runtime-bundle.py"]
+    for i, program in enumerate(programs):
+        path = tmp_path / program
+        path.parent.mkdir(parents=True)
+        path.write_text(f"import json, sys\nfrom pathlib import Path\nPath('args{i}').write_text(json.dumps(sys.argv[1:]))")
+    # Exercise both steps without assuming the developer's Python is named 'python'.
+    env = {**os.environ, "RELEASE_TAG": tag, "RUNNER_TEMP": str(tmp_path / "runner temp"), "TEST_PYTHON": sys.executable}
+    for command in (prepare["run"], runtime["run"].replace("${{ matrix.target }}", "aarch64-apple-darwin")):
+        subprocess.run(["bash", "-ec", 'python() { "$TEST_PYTHON" "$@"; }; ' + command], cwd=tmp_path, env=env, check=True)
+    source = json.loads((tmp_path / "args0").read_text())
+    package = json.loads((tmp_path / "args1").read_text())
+    manifest = runtime["env"]["AVIBE_DESKTOP_SHOW_MANIFEST"].replace("${{ runner.temp }}", env["RUNNER_TEMP"])
+    assert source == (["--release-tag", tag] if tag else []) + ["--output", manifest]
+    # Historical tags replay with their own builder; keep its CLI unchanged.
+    assert package == ["--target", "aarch64-apple-darwin"]
+
+
 def test_workflow_signs_every_macos_layer_before_recording():
     package = workflow("desktop-package.yml")
     triggers = package.get("on", package.get(True))
@@ -1222,7 +1247,7 @@ def test_signpath_test_signing_is_a_dispatch_only_isolated_lane():
     submit, upload = sign["steps"]
     assert all("run" not in item for item in sign["steps"])
     assert submit["uses"] == (
-        "signpath/github-action-submit-signing-request@4a84eb4ad763290f059275786f2deed97c2c672b"
+        "signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b"
     )
     assert submit["with"] == {
         "api-token": "${{ secrets.SIGNPATH_TEST_API_TOKEN }}",
@@ -1260,7 +1285,8 @@ def test_signpath_test_signing_is_a_dispatch_only_isolated_lane():
 @pytest.mark.parametrize("state", ["draft-partial", "published-identical", "published-legacy",
                                   "changed-desktop", "upload-corrupt", "missing-local"])
 def test_real_publication_shell_checks_assets_before_finalize(tmp_path, state):
-    directory = assemble_assets(tmp_path)
+    tag = "v3.1.2" if state == "upload-corrupt" else TAG
+    directory = assemble_assets(tmp_path, tag=tag)
     dist = tmp_path / "dist"
     dist.mkdir()
     for name in ("vibe-show-runtime-node-darwin-arm64.tgz", "show-runtime-manifest.json",
@@ -1339,7 +1365,8 @@ elif args[1] == 'upload':
         assert not (remote / path.name).exists()
         shutil.copyfile(path, remote / path.name)
         if (root / 'corrupt').exists() and path.suffix == '.dmg':
-            (remote / path.name).write_bytes(b'corrupt uploaded file')
+            data = (remote / path.name).read_bytes()
+            (remote / path.name).write_bytes(bytes([data[0] ^ 1]) + data[1:])  # same name and size, wrong digest
 else:
     raise AssertionError(args)
 if state:
@@ -1348,7 +1375,7 @@ if state:
     gh.chmod(0o755)
     if state != "new":
         (tmp_path / "state.json").write_text(json.dumps({
-            "tag_name": TAG, "draft": not state.startswith("published"), "prerelease": True,
+            "tag_name": tag, "draft": not state.startswith("published") and tag == TAG, "prerelease": tag == TAG,
             "body": "prior notes", "html_url": "https://example.invalid/release",
         }))
     if state == "upload-corrupt":
@@ -1358,7 +1385,7 @@ if state:
     command = command.replace("${{ needs.resolve-desktop-release.outputs.source_sha }}", SOURCE)
     result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", command], cwd=tmp_path,
                             env={**os.environ, "PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}",
-                                 "SOURCE_SHA": SOURCE, "RELEASE_TAG": TAG,
+                                 "SOURCE_SHA": SOURCE, "RELEASE_TAG": tag,
                                  "GITHUB_REPOSITORY": "avibe-bot/avibe",
                                  "UPDATER_ENABLED": "false"},
                             capture_output=True, text=True, timeout=30)
@@ -1373,6 +1400,7 @@ if state:
         if state == "published-identical":
             assert not any(args[:2] == ["release", "upload"] for args in events)
     elif state == "upload-corrupt":
+        assert "Uploaded desktop asset differs" in result.stderr
         assert any(args[:2] == ["release", "upload"] for args in events)
     else:
         assert not any(args[:2] == ["release", "upload"] for args in events)

@@ -220,6 +220,13 @@ def test_avault_sign_is_bounded_and_only_a_signature_counts(tmp_path, body, outc
 # ----- uncommissioned --------------------------------------------------------
 
 
+@pytest.fixture
+def empty_roots(tmp_path, monkeypatch):
+    path = tmp_path / "empty-roots.json"
+    path.write_text(json.dumps({"schema_version": 1, "sequence_floor": 0, "roots": []}))
+    monkeypatch.setattr(producer, "TRUST_ROOTS_PATH", path)
+
+
 def _recording_avault(tmp_path) -> Path:
     script = tmp_path / "avault"
     script.write_text(f"#!/bin/sh\necho \"$*\" >> {tmp_path / 'calls'}\nexit 70\n")
@@ -243,7 +250,7 @@ def _recording_avault(tmp_path) -> Path:
     ],
 )
 def test_while_avibe_ships_no_key_every_producer_step_stops_before_it_does_anything(
-    tmp_path, monkeypatch, capsys, arguments
+    tmp_path, monkeypatch, capsys, arguments, empty_roots
 ) -> None:
     """MH-ENGINE-CHANNEL-009: an uncommissioned channel signs and publishes nothing."""
 
@@ -278,7 +285,7 @@ def _commissioned(tmp_path, monkeypatch, signer: Signer) -> None:
 
 
 def test_an_uncommissioned_channel_lists_no_release_for_the_guard_without_any_request(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, empty_roots
 ) -> None:
     def forbidden(*_args, **_kwargs):
         raise AssertionError("an uncommissioned channel has no index to read")
@@ -292,25 +299,26 @@ def test_an_uncommissioned_channel_lists_no_release_for_the_guard_without_any_re
     assert list((tmp_path / "listed").iterdir()) == []
 
 
-def test_the_guard_is_given_every_listed_release_withdrawn_ones_and_rollback_targets_included(
+def test_guard_lists_live_rollback_target_but_not_its_withdrawn_predecessor(
     tmp_path, monkeypatch, capsys
 ) -> None:
-    """MH-ENGINE-CHANNEL-011: withdrawn releases and rollback targets stay under the guard."""
+    """MH-ENGINE-CHANNEL-011: build 2 only records the historical 3→2 fallback."""
 
     signer = Signer()
     _commissioned(tmp_path, monkeypatch, signer)
     monkeypatch.setattr(producer, "avault_verifier", lambda _path: LocalVerifier())
-    index = envelope_bytes(signer, _current(revoked=[tombstone(V2, V1)]).raw)
+    releases = [release_entry(manifest_bytes(build=i)) for i in (1, 2, 4)]
+    index = envelope_bytes(signer, _current(releases=releases, revoked=[tombstone(V3, V2), tombstone(V2, V1)]).raw)
     monkeypatch.setattr(producer, "fetch_public_index", lambda: index)
 
     assert producer.main(["commissioned"]) == 0
     assert capsys.readouterr().out.strip() == "true"
     assert producer.main(["listed", "--avault", "avault", "--output-dir", str(tmp_path / "listed")]) == 0
 
-    assert json.loads(capsys.readouterr().out)["releases"] == [V1, V2]
+    live = "model-hub-engine-v8.0.63-4"
+    assert json.loads(capsys.readouterr().out)["releases"] == [V1, live]
     assert {path.name: path.read_bytes() for path in (tmp_path / "listed").iterdir()} == {
-        f"{V1}.json": manifest_bytes(build=1),
-        f"{V2}.json": manifest_bytes(build=2),
+        f"{V1}.json": manifest_bytes(build=1), f"{live}.json": manifest_bytes(build=4),
     }
 
 
@@ -1225,7 +1233,7 @@ def test_a_change_survives_a_failed_publication_and_a_rolled_back_mirror_end_to_
 
 
 def test_baselines_come_from_the_authenticated_published_index_and_what_released_avibe_bundles(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, empty_roots
 ) -> None:
     bundled = tmp_path / "bundled.json"
     bundled.write_bytes(manifest_bytes(build=3))

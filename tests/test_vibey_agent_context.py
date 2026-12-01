@@ -116,8 +116,10 @@ async def test_an_8k_route_compacts_instead_of_exhausting(engine, session, tmp_p
     scripts = [[Done(assistant(reply))] for reply in replies]
     harness = _Harness(engine, tmp_path, "avibe", scripts)
     harness.controller.hub_limits = {"context_window": 8_000, "max_output_tokens": None}
-    for _ in range(3):
-        await _turn(harness, tokens(950))
+    # The first Turn must fit alongside the checkpoint instructions and reserved output;
+    # the later Turns supply the pressure. Equal large Turns exercise the drop fallback instead.
+    for size in (650, 1_000, 1_000):
+        await _turn(harness, tokens(size))
     compactions = [row for row in await harness.context_rows() if row.kind == "compaction"]
     assert [row.payload["mode"] for row in compactions] == ["rolling"]
     assert _texts(harness, "result") == ["one", "two", "three"] and not harness.rows("notify")
@@ -294,7 +296,7 @@ async def test_model_hub_hears_only_of_failures_the_served_source_produced(engin
     if case == "provider server error":
         scripts = [[ProviderError("server", "upstream failed", False)]]
     elif case == "provider refused":
-        scripts = [[Done(assistant("", stop_reason="refusal"))]]
+        scripts = [[Done(assistant("", stop_reason="refusal"))], [Done(assistant("", stop_reason="refusal"))]]
     elif case == "tool call cut by the output limit past the retries":
         scripts = [_CUT_CALL] * 10
     elif case == "tool calls under a stop":

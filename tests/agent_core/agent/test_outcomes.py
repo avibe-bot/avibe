@@ -165,7 +165,13 @@ async def test_primary_outcome_cross_cleanup_keeps_reason_rows_and_event_order(
     if has_tools:
         expected_rows.extend(["tool_result", "response"])
     assert [row.kind for row in rows] == expected_rows
-    expected_closes = [["input", "response"], expected_rows] if has_tools else [expected_rows]
+    expected_closes = (
+        [["input", "response"], expected_rows]
+        if has_tools
+        else [["input"], expected_rows]
+        if primary == "refusal"
+        else [expected_rows]
+    )
     assert closed_rows == expected_closes  # Received terminal is committed BEFORE aclose.
     committed = [event for event in events if isinstance(event, MessageCommitted)]
     responses = [row for row in rows if row.kind == "response"]
@@ -174,7 +180,7 @@ async def test_primary_outcome_cross_cleanup_keeps_reason_rows_and_event_order(
         [False, True] if has_tools else [primary not in {"partial", "empty_response"}] if responses else []
     )
     assert len(tool.calls) == (1 if has_tools else 0)
-    assert provider.calls == (2 if has_tools else 1)
+    assert provider.calls == (2 if (has_tools or primary == "refusal") else 1)
     if primary.startswith("tool_"):
         result = next(row.message for row in rows if row.kind == "tool_result")
         assert result.is_error

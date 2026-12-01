@@ -280,6 +280,34 @@ export const chosenCandidate = (candidate: ModelCandidate): ChosenCandidate => (
 });
 
 /**
+ * The Vibey new-model hint rows, joined strictly to `candidates.providers`.
+ *
+ * `new_model_ids` arrives in `providers` order; an id that no longer joins to a
+ * row in `providers` is dropped rather than manufactured, so every hint carries
+ * the server's real display name, efforts, and `suppliers` projection.
+ */
+export const hintedCandidates = (
+  candidates: BackendModelCandidates,
+): ModelCandidate[] => {
+  const ids = candidates.new_model_ids;
+  if (!ids || ids.length === 0) return [];
+  const byId = new Map<string, ModelCandidate>();
+  for (const candidate of candidates.providers) {
+    if (candidate.id && !byId.has(candidate.id)) byId.set(candidate.id, candidate);
+  }
+  const seen = new Set<string>();
+  const rows: ModelCandidate[] = [];
+  for (const id of ids) {
+    if (!id || seen.has(id)) continue;
+    const match = byId.get(id);
+    if (!match) continue;
+    seen.add(id);
+    rows.push(match);
+  }
+  return rows;
+};
+
+/**
  * Every id this read OFFERS, and the candidate it offers for it.
  *
  * Withdrawal has one definition (C1) and this is its only evidence: an id is
@@ -299,7 +327,7 @@ export const offeredCandidates = (
   candidates: BackendModelCandidates,
 ): Map<string, ModelCandidate> => {
   const offered = new Map<string, ModelCandidate>();
-  for (const candidate of [...candidates.builtin, ...candidates.providers]) {
+  for (const candidate of [...hintedCandidates(candidates), ...candidates.builtin, ...candidates.providers]) {
     if (!candidate.id || offered.has(candidate.id)) continue;
     offered.set(candidate.id, candidate);
   }
@@ -307,16 +335,18 @@ export const offeredCandidates = (
 };
 
 export type PickerGroups = {
+  /** Vibey-only newly listed provider models offered first until added, dismissed, or seen 3 times. */
+  fresh: ModelCandidate[];
   builtin: ModelCandidate[];
   providers: ModelCandidate[];
   /** Search-only, and never pickable. */
   listed: ModelCandidate[];
 };
 
-export const EMPTY_PICKER_GROUPS: PickerGroups = { builtin: [], providers: [], listed: [] };
+export const EMPTY_PICKER_GROUPS: PickerGroups = { fresh: [], builtin: [], providers: [], listed: [] };
 
 /**
- * The three groups the picker renders, reconciled against the draft the catalog
+ * The groups the picker renders, reconciled against the draft the catalog
  * dialog holds.
  *
  * The read projects the SAVED menu, and the list behind that dialog is a draft,
@@ -345,9 +375,9 @@ export const pickerGroups = (
   candidates: BackendModelCandidates,
   listedIds: ReadonlySet<string>,
 ): PickerGroups => {
-  const groups: PickerGroups = { builtin: [], providers: [], listed: [] };
+  const groups: PickerGroups = { fresh: [], builtin: [], providers: [], listed: [] };
   const filed = new Set<string>();
-  const file = (candidate: ModelCandidate, group: 'builtin' | 'providers' | null) => {
+  const file = (candidate: ModelCandidate, group: 'fresh' | 'builtin' | 'providers' | null) => {
     if (!candidate.id || filed.has(candidate.id)) return;
     filed.add(candidate.id);
     if (listedIds.has(candidate.id)) {
@@ -358,6 +388,7 @@ export const pickerGroups = (
     if (target) groups[target].push(candidate);
   };
   for (const candidate of candidates.in_list) file(candidate, null);
+  for (const candidate of hintedCandidates(candidates)) file(candidate, 'fresh');
   for (const candidate of candidates.builtin) file(candidate, 'builtin');
   for (const candidate of candidates.providers) file(candidate, 'providers');
   return groups;

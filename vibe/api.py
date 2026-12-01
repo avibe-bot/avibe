@@ -56,6 +56,7 @@ from config.v2_settings import (
 from config.v2_sessions import SessionsStore
 from config.platform_registry import get_platform_descriptor
 from core import latest_version_cache
+from core.live_database_files import require_non_database_file
 from core.backend_restart import NativeCredentialLease, NativeMigrationBlockedError, finish_native_operation
 from core.install_integrity import verify_python_environment
 from core.services import scope_settings
@@ -66,6 +67,7 @@ from vibe.opencode_config import (
 )
 from vibe.build_identity import get_build_identity
 from vibe.desktop_backends import (
+    CURL_INSTALL_RETRY_FLAGS,
     DESKTOP_BACKEND_INSTALL_TIMEOUT_SECONDS,
     DESKTOP_BACKEND_LOCK_TIMEOUT_SECONDS,
     DESKTOP_BACKEND_PROBE_TIMEOUT_SECONDS,
@@ -102,7 +104,9 @@ from vibe.upgrade import (
     activation_block_reason,
     activate_upgrade_candidate,
     atomic_upgrade_lock,
-    get_install_status,
+    install_snapshot,
+    upgrade_result,
+    record_install_blocked_locked,
     record_install_locked,
     build_upgrade_plan,
     defer_upgrade_activation,
@@ -164,8 +168,6 @@ from core.dependency_network import DependencyNetworkError, dependency_error_mes
 
 
 logger = logging.getLogger(__name__)
-
-_CURL_INSTALL_RETRY_FLAGS = "--retry 2 --retry-delay 1 --connect-timeout 10 --max-time 120"
 
 # Cache per cwd: { cwd: { "data": ..., "updated_at": ... } }
 _OPENCODE_OPTIONS_CACHE: dict[str, dict] = {}
@@ -249,6 +251,7 @@ def _native_auth_write(
 
 def _parse_agent_import_file(path: Path, *, backend: str):
     try:
+        require_non_database_file(path)
         return parse_agent_file(path, backend=backend)
     except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError) as exc:
         raise ValueError(f"Unable to read or parse agent import file: {exc}") from exc
@@ -262,6 +265,7 @@ def _validate_direct_agent_import_path(path: Path) -> Path:
     if resolved.suffix.lower() != ".md":
         raise ValueError("Agent import file must be a Markdown (.md) file")
     try:
+        require_non_database_file(resolved)
         raw = resolved.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
         raise ValueError(f"Unable to read or parse agent import file: {exc}") from exc
@@ -297,7 +301,7 @@ def _enabled_agent_backends_from_config(config: Optional[V2Config] = None) -> li
 
 def _ensure_builtin_default_agents(config: Optional[V2Config] = None) -> None:
     backends = _enabled_agent_backends_from_config(config)
-    store = VibeAgentStore()
+    store = VibeAgentStore(track_changes=False)
     try:
         store.ensure_builtin_default_agents(backends)
     finally:
@@ -1191,7 +1195,7 @@ def save_config(
     # Generic settings pages round-trip GET /api/config, so treat this section
     # as a read-only projection here rather than accepting a potentially stale
     # client snapshot.
-    payload = {key: value for key, value in payload.items() if key != "model_hub"}
+    payload = {key: value for key, value in payload.items() if key not in {"model_hub", "model_hub_manual_test_proofs"}}
     payload = _strip_agent_auth_fields(payload)
     payload = _strip_preserved_config_secrets(payload)
     payload = _mark_explicit_audio_asr_enabled(payload)
@@ -1386,6 +1390,9 @@ def save_config(
             pass
         persisted = load_config()
         _ensure_builtin_default_agents(persisted)
+    if isinstance(pairing_fields, dict):
+        from vibe.account_signout_worker import notify_committed
+        notify_committed()
     return persisted
 
 
@@ -1561,7 +1568,7 @@ def config_to_payload(
             # resets ``agents.avault.cli_path`` to the dataclass default.
             "avault": config.agents.avault.__dict__,
         },
-        "model_hub": config.model_hub.to_payload(),
+        **config.model_hub.document_fields(private=include_internal),
         "gateway": _project_secret_fields(
             config.gateway.__dict__ if config.gateway else None,
             _GATEWAY_SECRET_FIELDS,
@@ -2109,9 +2116,13 @@ def upload_show_page_icon(
 
 def get_dock(*, user_context: Any = None) -> dict:
     """The workbench Dock document — resident-tile order + pinned Show Pages."""
-    from core.dock_store import load_dock
+    from core.dock_store import load_dock, visible_builtin_ids
 
-    return {"ok": True, "dock": load_dock(user_context=user_context)}
+    return {
+        "ok": True,
+        "dock": load_dock(user_context=user_context),
+        "builtins": list(visible_builtin_ids(user_context=user_context)),
+    }
 
 
 def pin_dock_show_page(session_id: str, *, user_context: Any = None) -> dict:
@@ -2120,16 +2131,24 @@ def pin_dock_show_page(session_id: str, *, user_context: Any = None) -> dict:
     Raises ``ShowPageError`` (malformed id → 400) or ``DockError`` (no Show Page
     → 404), which the route layer maps to a 4xx response.
     """
-    from core.dock_store import pin_show_page
+    from core.dock_store import pin_show_page, visible_builtin_ids
 
-    return {"ok": True, "dock": pin_show_page(session_id, user_context=user_context)}
+    return {
+        "ok": True,
+        "dock": pin_show_page(session_id, user_context=user_context),
+        "builtins": list(visible_builtin_ids(user_context=user_context)),
+    }
 
 
 def unpin_dock_show_page(session_id: str, *, user_context: Any = None) -> dict:
     """Unpin a Show Page from the Dock (idempotent; leaves the page untouched)."""
-    from core.dock_store import unpin_show_page
+    from core.dock_store import unpin_show_page, visible_builtin_ids
 
-    return {"ok": True, "dock": unpin_show_page(session_id, user_context=user_context)}
+    return {
+        "ok": True,
+        "dock": unpin_show_page(session_id, user_context=user_context),
+        "builtins": list(visible_builtin_ids(user_context=user_context)),
+    }
 
 
 def set_dock_order(
@@ -2142,9 +2161,13 @@ def set_dock_order(
     client's optimistic-concurrency baseline id set; when it no longer matches the
     server's, the write is rejected as stale so a stale tab can't silently undock a
     newer pin. Raises ``DockError`` for an invalid/stale order, mapped to a 400."""
-    from core.dock_store import set_dock_order as _set_dock_order
+    from core.dock_store import set_dock_order as _set_dock_order, visible_builtin_ids
 
-    return {"ok": True, "dock": _set_dock_order(order, known=known, user_context=user_context)}
+    return {
+        "ok": True,
+        "dock": _set_dock_order(order, known=known, user_context=user_context),
+        "builtins": list(visible_builtin_ids(user_context=user_context)),
+    }
 
 
 def get_workbench_prefs() -> dict:
@@ -2222,7 +2245,7 @@ def get_vibe_agents(
 ) -> dict:
     _ensure_builtin_default_agents()
     user_context = resolve_resource_access_context(user_context)
-    store = VibeAgentStore()
+    store = VibeAgentStore(track_changes=False)
     try:
         normalized_backend = validate_agent_backend(backend) if backend else None
         agents = store.list_agents(
@@ -2858,14 +2881,14 @@ def _vault_create_field_specs(
 
 
 def _vault_engine():
-    from storage.db import create_sqlite_engine
+    from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
 
     # Resolve the platform from config like the other CLI/data paths — if the Vaults
     # route is the first to initialize SQLite on an upgraded install with legacy
     # sessions, ``ensure_sqlite_state`` requires a platform and would otherwise raise.
     ensure_sqlite_state(primary_platform=resolve_primary_platform_from_config(paths.get_state_dir()))
-    return create_sqlite_engine(paths.get_sqlite_state_path())
+    return get_cached_sqlite_engine(paths.get_sqlite_state_path())
 
 
 @lru_cache(maxsize=16)
@@ -7017,6 +7040,8 @@ def _cli_detection_target(binary: str, backend: str | None) -> tuple[str | None,
         backend = binary
     if backend is not None and not is_native_cli_backend(backend):
         raise ValueError("Unknown native CLI backend")
+    if backend is not None and not binary:
+        binary = default_cli_for_backend(backend) or backend
     # An explicit existing file that lacks execute permission is broken, not
     # missing. Do not let discovery silently test a different installation.
     expanded = Path(binary).expanduser() if binary else None
@@ -7061,43 +7086,10 @@ _DETECT_CLI_INFLIGHT: dict[tuple[Any, ...], _InflightDictEntry] = {}
 _ANTIGRAVITY_AUTH_INFLIGHT: dict[tuple[Any, ...], _InflightDictEntry] = {}
 
 
-def _antigravity_auth_generation_path() -> Path:
-    return paths.get_state_dir() / "antigravity-auth-generation"
-
-
-def _read_antigravity_auth_generation() -> str:
-    try:
-        return _antigravity_auth_generation_path().read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
-
-
-def bump_antigravity_auth_epoch() -> None:
-    """Invalidate in-flight Antigravity passive auth probes after auth cutovers."""
-    generation = uuid.uuid4().hex
-    path = _antigravity_auth_generation_path()
-    tmp_path: Optional[str] = None
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            "w",
-            dir=path.parent,
-            encoding="utf-8",
-            delete=False,
-            prefix=".antigravity-auth-generation-",
-        ) as tmp_file:
-            tmp_path = tmp_file.name
-            tmp_file.write(f"{generation}\n")
-            tmp_file.flush()
-        os.replace(tmp_path, path)
-        tmp_path = None
-    except OSError as exc:
-        logger.warning("Failed to persist Antigravity auth generation marker: %s", exc)
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+from modules.agents.antigravity.auth import (
+    bump_antigravity_auth_epoch as bump_antigravity_auth_epoch,
+    read_antigravity_auth_generation as _read_antigravity_auth_generation,
+)
 
 
 async def _coalesce_inflight_dict(
@@ -8027,9 +8019,9 @@ def get_version_info(*, explicit: bool = False) -> dict:
 
     A standalone Runtime also reports ``install``: null when idle, otherwise
     the phase, target version (if known), and UTC start of the install.
-    A desktop-managed Runtime reports the desktop app's last completed check
-    (``vibe/desktop_update_status.py``), with its phase, version, channel and
-    time, and never queries PyPI.
+    A desktop-managed Runtime relays its app's host-started ``install`` and
+    last completed check (``vibe/desktop_update_status.py``), never PyPI's.
+    Browser-requested installs retain their separate native request receipts.
     """
     from vibe import __version__
 
@@ -8052,7 +8044,9 @@ def get_version_info(*, explicit: bool = False) -> dict:
     if managed_by:
         result["managed_by"] = managed_by
     else:
-        result["install"] = get_install_status()
+        result["install"], outcome = install_snapshot(__version__)
+        if outcome:
+            result["upgrade_result"] = outcome
         result["prereleases"] = prerelease_updates_enabled()
         try:
             auto_update = bool(V2Config.load().update.auto_update)
@@ -8086,6 +8080,9 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
             "restarting": bool,
         }
     """
+    from vibe import __version__
+
+    failed_result = upgrade_result("install_failed", None, __version__)
     if is_desktop_managed_runtime():
         return {
             "ok": False,
@@ -8115,8 +8112,6 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
             }
         target_version = version_info["latest"]
     if target_version is not None and not source_build:
-        from vibe import __version__
-
         if not has_newer_version(target_version, __version__):
             return {
                 "ok": False,
@@ -8158,6 +8153,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
     except ValueError as exc:
         return {
             "ok": False,
+            "upgrade_result": failed_result,
             "message": "Upgrade failed.",
             "output": str(exc),
             "activation_notice": None,
@@ -8166,12 +8162,15 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
     if plan.preflight_error:
         return {
             "ok": False,
+            "upgrade_result": failed_result,
             "message": "Upgrade cannot be activated safely",
             "output": plan.preflight_error,
             "activation_notice": None,
             "restarting": False,
         }
     runtime_was_running = _runtime_process_was_running()
+    pending_result = upgrade_result("installed_restart_pending", version_info.get("latest"),
+                                    __version__ if runtime_was_running else None)
 
     # Use a stable directory as cwd to avoid "Current directory does not exist"
     # errors.  The vibe service process cwd may be inside the uv tool venv
@@ -8249,6 +8248,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                         discard_atomic_uv_install_generation(plan.activation.candidate_launcher)
                         return {
                             "ok": False,
+                            "upgrade_result": failed_result,
                             "message": "Upgrade candidate failed integrity verification",
                             "output": str(exc),
                             "activation_notice": None,
@@ -8266,6 +8266,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                 if not integrity.ok:
                     return {
                         "ok": False,
+                        "upgrade_result": failed_result,
                         "message": "Upgrade installed an incomplete Python environment",
                         "output": integrity.detail,
                         "activation_notice": None,
@@ -8283,12 +8284,14 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                     restarting = True
                 except Exception as exc:
                     restart_failed = True
+                    record_install_blocked_locked()
                     runtime_output = f"Restart scheduling failed; run `vibe restart` to use the new version.\n{exc}"
         if result.returncode == 0:
             if deferred_activation_log_error is not None:
                 return {
                     "ok": True,
                     "message": "Upgrade successful. Activation will complete after this process exits.",
+                    "upgrade_result": pending_result,
                     "output": _append_upgrade_output(result.stdout, deferred_activation_log_error),
                     "activation_notice": None,
                     "restarting": auto_restart and runtime_was_running,
@@ -8304,6 +8307,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                     return {
                         "ok": True,
                         "message": "Upgrade successful. Activation will complete after this process exits.",
+                        "upgrade_result": pending_result,
                         "output": _append_upgrade_output(result.stdout, str(exc)),
                         "activation_notice": None,
                         "restarting": auto_restart and runtime_was_running,
@@ -8311,6 +8315,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                 return {
                     "ok": True,
                     "message": "Upgrade successful. Activation will complete after this process exits.",
+                    "upgrade_result": pending_result,
                     "output": _append_upgrade_output(
                         result.stdout,
                         activation_notice,
@@ -8351,12 +8356,14 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                 "ok": True,
                 "message": message,
                 "output": output,
+                "upgrade_result": {**pending_result, "state": "installed_restart_blocked"} if restart_failed else pending_result,
                 "activation_notice": activation_notice,
                 "restarting": restarting,
             }
         else:
             return {
                 "ok": False,
+                "upgrade_result": failed_result,
                 "message": "Upgrade failed",
                 "output": _append_upgrade_output(
                     result.stderr or result.stdout,
@@ -8372,6 +8379,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
             discard_atomic_uv_install_generation(plan.activation.candidate_launcher)
         return {
             "ok": False,
+            "upgrade_result": failed_result,
             "message": "Upgrade timed out",
             "output": upgrade_download_help(plan.method, _configured_backend_language()),
             "activation_notice": None,
@@ -8385,6 +8393,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
         if activation_committed:
             return {
                 "ok": True,
+                "upgrade_result": pending_result,
                 "message": "Upgrade successful.",
                 "output": str(e),
                 "activation_notice": None,
@@ -8392,6 +8401,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
             }
         return {
             "ok": False,
+            "upgrade_result": failed_result,
             "message": str(e),
             "output": upgrade_download_help(plan.method, _configured_backend_language()),
             "activation_notice": None,
@@ -8601,7 +8611,9 @@ def parse_claude_agent_file(agent_path: str) -> Optional[dict]:
         or None on parse failure
     """
     try:
-        content = Path(agent_path).read_text(encoding="utf-8")
+        selected = Path(agent_path)
+        require_non_database_file(selected)
+        content = selected.read_text(encoding="utf-8")
 
         # Check for YAML frontmatter
         if not content.startswith("---"):
@@ -9382,7 +9394,7 @@ def _agent_runtime_fingerprint(name: str, detection: dict | None = None) -> tupl
         config = V2Config.load()
         if config.load_warnings:
             return None
-        configured_path = getattr(config.agents, name).cli_path or name
+        configured_path = getattr(config.agents, name).cli_path or (default_cli_for_backend(name) or name)
         if detection is None:
             detection = detect_cli(configured_path, name)
         if detection.get("status") != "ok" or not detection.get("version") or not detection.get("path"):
@@ -9681,12 +9693,30 @@ def _run_desktop_backend_install(name: str, truncate_output, *, version: str | N
         version_kw = {"version": version} if version is not None else {}
         result = install_desktop_backend(name, activate=_activate, **version_kw)
     except DesktopBackendError as exc:
-        return {
+        raw_output = exc.output or str(exc) or None
+        logger.warning(
+            "Desktop backend install failed for %s (code=%s, exit_code=%s): %s",
+            name,
+            exc.code,
+            exc.exit_code,
+            raw_output,
+        )
+        hint_code, hint_params = _recognize_install_failure(
+            raw_output,
+            timed_out=(exc.code == "install_timeout"),
+        )
+        language = _configured_backend_language()
+        payload: dict[str, Any] = {
             "ok": False,
             "code": exc.code,
             "message": _desktop_backend_install_message(name, exc.code),
-            "output": truncate_output(exc.output) if exc.output else None,
+            "hint": _install_failure_hint(hint_code, hint_params, language),
+            "hint_params": hint_params,
+            "output": truncate_output(raw_output) if raw_output else None,
         }
+        if exc.exit_code is not None:
+            payload["exit_code"] = exc.exit_code
+        return payload
     health = detect_cli(result.path, name)
     if health["status"] != "ok":
         # Publication/activation already committed. Report failed verification,
@@ -9788,7 +9818,7 @@ def _repair_broken_cli(name: str, selected: str, truncate_output, *, version: st
         # Check before network activity, then in the actual non-login bootstrap
         # shell. No startup hook/imported function can restore the old PATH.
         consumer = [bash, "--noprofile", "--norc", "-s", "--", "--no-modify-path"]
-        download = shlex.join([curl, "-fsSL", *shlex.split(_CURL_INSTALL_RETRY_FLAGS), "https://opencode.ai/install"])
+        download = shlex.join([curl, "-fsSL", *shlex.split(CURL_INSTALL_RETRY_FLAGS), "https://opencode.ai/install"])
         # Prefix the guard to the streamed script rather than sourcing a pipe
         # through /dev/stdin (macOS bash may see an empty source before data arrives).
         script = "set -euo pipefail; " + guard + "{ printf '%s\\n' " + shlex.quote(guard) + "; " + download + "; } | " + shlex.join(consumer)
@@ -9804,7 +9834,7 @@ def _repair_broken_cli(name: str, selected: str, truncate_output, *, version: st
             bash, curl = resolve_cli_path("bash"), resolve_cli_path("curl")
             if not bash or not curl:
                 return _cli_repair_refusal(name)
-            cmd = [bash, "--noprofile", "--norc", "-c", "set -euo pipefail; " + shlex.join([curl, "-fsSL", *shlex.split(_CURL_INSTALL_RETRY_FLAGS), "https://claude.ai/install.sh"]) + " | " + shlex.join([bash, "--noprofile", "--norc"])]
+            cmd = [bash, "--noprofile", "--norc", "-c", "set -euo pipefail; " + shlex.join([curl, "-fsSL", *shlex.split(CURL_INSTALL_RETRY_FLAGS), "https://claude.ai/install.sh"]) + " | " + shlex.join([bash, "--noprofile", "--norc"])]
     elif name == "antigravity":
         if version is not None:
             return _antigravity_pinned_version_unsupported()
@@ -9818,7 +9848,7 @@ def _repair_broken_cli(name: str, selected: str, truncate_output, *, version: st
             bash, curl = resolve_cli_path("bash"), resolve_cli_path("curl")
             if not bash or not curl:
                 return _cli_repair_refusal(name)
-            cmd = [bash, "--noprofile", "--norc", "-c", "set -euo pipefail; " + shlex.join([curl, "-fsSL", *shlex.split(_CURL_INSTALL_RETRY_FLAGS), "https://antigravity.google/cli/install.sh"]) + " | " + shlex.join([bash, "--noprofile", "--norc"])]
+            cmd = [bash, "--noprofile", "--norc", "-c", "set -euo pipefail; " + shlex.join([curl, "-fsSL", *shlex.split(CURL_INSTALL_RETRY_FLAGS), "https://antigravity.google/cli/install.sh"]) + " | " + shlex.join([bash, "--noprofile", "--norc"])]
     else:
         return _cli_repair_refusal(name)
     return _run_install_command(name, cmd, truncate_output, mode="repair", env=command_env, expected_path=source.destination)
@@ -10071,7 +10101,7 @@ def _curl_installer_command(url: str, consumer: str) -> list[str]:
     return [
         "bash",
         "-c",
-        f"set -euo pipefail; curl -fsSL {_CURL_INSTALL_RETRY_FLAGS} {url} | {consumer}",
+        f"set -euo pipefail; curl -fsSL {CURL_INSTALL_RETRY_FLAGS} {url} | {consumer}",
     ]
 
 
@@ -10096,6 +10126,9 @@ _NPM_REQUEST_URL_RE = re.compile(r"request to (?P<url>\S+) failed")
 _CURL_UNREACHABLE_RE = re.compile(
     r"^curl: \((?:6\) Could not resolve host: (?P<dns_host>\S+)|(?:7|28)\) Failed to connect to (?P<connect_host>\S+) port)",
     re.MULTILINE,
+)
+_ANTIGRAVITY_SCRIPT_UNREACHABLE_RE = re.compile(
+    r"Fatal: Failed to download (?:release package|release manifest|binary) from (?P<url>https?://\S+)"
 )
 _GITHUB_API_FORBIDDEN_RE = re.compile(r"\b403\b.*\bapi\.github\.com\b|\bapi\.github\.com\b.*\b403\b")
 _GITHUB_RATE_LIMIT_URL = "https://api.github.com/rate_limit"
@@ -10162,6 +10195,11 @@ def _recognize_install_failure(output: str | None, *, timed_out: bool = False) -
     curl = _CURL_UNREACHABLE_RE.search(text)
     if curl:
         return "network_unreachable", {"host": curl.group("dns_host") or curl.group("connect_host")}
+    script_net = _ANTIGRAVITY_SCRIPT_UNREACHABLE_RE.search(text)
+    if script_net:
+        host = urllib.parse.urlsplit(script_net.group("url").rstrip(".,;:")).hostname
+        if host:
+            return "network_unreachable", {"host": host}
     return "install_failed", {}
 
 
@@ -12225,7 +12263,7 @@ def _model_hub_engine_dependency_status() -> dict:
     from core.handlers.model_hub import ModelHubError
     from vibe.model_hub_client import engine_control_sync
     from vibe.model_hub_runtime.controls import auto_update_enabled, project
-    from vibe.model_hub_runtime.engine_channel import shipped_trust_roots
+    from vibe.model_hub_runtime.engine_channel import EngineChannel
 
     row = _model_hub_engine_files_status()
     cached = row.get("engine_lifecycle") or {}
@@ -12240,8 +12278,7 @@ def _model_hub_engine_dependency_status() -> dict:
         live = None
     if live is None:
         bundled = manager.bundled_manifest()
-        participation = ("opted_out" if manager.manifest_path is not None or manager.manifest_url else
-                         None if shipped_trust_roots().commissioned else "uncommissioned")
+        participation = EngineChannel(manager).dependency_participation()
         fields = project(cached, default=bundled.payload.get("asset_release_tag") if bundled else None,
                          automatic=auto_update_enabled(), participation=participation, live=False)
     else:
@@ -13332,7 +13369,7 @@ async def get_backend_connection(name: str) -> dict:
                 "oauth-personal": "subscription",
                 "oauth-business": "subscription",
                 "gemini-api-key": "api_key",
-                "agent-platform": "external",
+                "agent-platform": "agent_platform",
                 "none": "none",
             }.get(auth.get("active_auth_mode"), "unknown")
         else:
@@ -13354,7 +13391,7 @@ async def get_backend_connection(name: str) -> dict:
         return result
     # ``external`` is launch capability with Claude-owned authentication; it
     # asserts no login. Every other gate above still applies to it.
-    credential_ready = enabled and result["auth"] in {"subscription", "api_key", "external"} and not result.get("permission_required")
+    credential_ready = enabled and result["auth"] in {"subscription", "api_key", "agent_platform", "external"} and not result.get("permission_required")
     result["ready"] = credential_ready and result["application"] == "applied"
     result["entry_eligible"] = credential_ready and result["application"] in {"applied", "stopped"}
     return result
@@ -16454,8 +16491,8 @@ async def _lark_tenant_token_async(
 
     ``proxy_url`` is honored when set: SOCKS schemes route through
     ``aiohttp_socks``, HTTP schemes use ``urllib.ProxyHandler``. The runtime
-    Feishu/Lark adapter still bypasses this because ``lark-oapi`` has no
-    proxy hook — that gap is surfaced by the adapter, not here.
+    Feishu/Lark adapter connects directly and bypasses it — that gap is
+    surfaced by the adapter, not here.
     """
     import urllib.request
 
@@ -16527,9 +16564,9 @@ async def lark_auth_test_async(
 ) -> dict:
     """Test Lark/Feishu app credentials. Only returns ok/error, never exposes token.
 
-    ``proxy_url`` is honored for the auth call itself; the runtime SDK
-    (``lark-oapi``) has no proxy hook and bypasses it — that limitation is
-    surfaced by ``modules/im/feishu.py`` once at adapter init.
+    ``proxy_url`` is honored for the auth call itself; the runtime adapter
+    connects directly and bypasses it — that limitation is surfaced by
+    ``modules/im/feishu.py`` once at adapter start.
     """
     app_id = app_id or _stored_platform_field("lark", "app_id")
     app_secret = app_secret or _stored_platform_secret("lark", "app_secret")
@@ -16855,18 +16892,14 @@ def auto_bind_wechat_user(user_id: str) -> dict:
 # active WebSocket connection exists.  During the setup wizard we start a
 # temporary WS client so the user can configure event subscriptions.
 
-class _TempWsEvents:
+def _temp_ws_refuses(payload: bytes) -> None:
     """The temporary connection handles nothing.
 
     Feishu gives each event to one of an app's connections. Refusing an event
     that lands here makes Feishu send it again, so a running adapter still gets
     it; acknowledging it would swallow it.
     """
-
-    def _do_without_validation(self, payload: bytes) -> None:
-        raise RuntimeError("the temporary Feishu connection does not handle events")
-
-    do_without_validation = _do_without_validation
+    raise RuntimeError("the temporary Feishu connection does not handle events")
 
 
 _temp_ws_lock = __import__("threading").Lock()
@@ -16886,16 +16919,15 @@ def lark_temp_ws_start(app_id: str, app_secret: str, domain: str = "feishu") -> 
             return {"ok": False, "code": _TEMP_WS_STILL_CLOSING}
 
         try:
-            from modules.im.feishu_sdk_ws import SdkLongConnection
+            from modules.im.feishu_ws import FeishuLongConnection
 
-            connection = SdkLongConnection(
+            connection = FeishuLongConnection(
+                base_url=_lark_api_base(domain),
                 app_id=app_id,
                 app_secret=app_secret,
-                domain=_lark_api_base(domain),
-                event_handler=_TempWsEvents(),
-                thread_name="lark-temp-ws",
+                handle_event=_temp_ws_refuses,
             )
-            connection.start()
+            connection.start("lark-temp-ws")
             _temp_ws_connection = connection
 
             return {"ok": True, "message": "Temporary WebSocket connection started"}

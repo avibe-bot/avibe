@@ -15,7 +15,7 @@
       "then": {
         "required": ["source_id", "search"],
         "properties": {"protocol": {"const": "search"}, "search": {
-          "type": "object", "required": ["mcp", "default_enabled", "default_in_chain"],
+          "type": "object", "required": ["default_enabled", "default_in_chain"],
           "properties": {"auth": {"const": "none"}, "limits": {
             "type": "object", "required": ["attempt_seconds", "max_concurrent"]
           }}
@@ -63,6 +63,16 @@
           "service_id": {"type": "string", "minLength": 1},
           "endpoint": {"type": "string", "format": "uri", "pattern": "^https://"},
           "auth": {"enum": ["bearer", "x-api-key", "none"]},
+          "headers": {"type": "object", "additionalProperties": {"type": "string"}},
+          "privacy": {
+            "type": "object",
+            "required": ["provider", "url"],
+            "additionalProperties": false,
+            "properties": {
+              "provider": {"type": "string", "minLength": 1},
+              "url": {"type": "string", "format": "uri", "pattern": "^https://"}
+            }
+          },
           "request": {"type": "object"},
           "result": {
             "type": "object",

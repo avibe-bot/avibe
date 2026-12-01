@@ -19,7 +19,7 @@ import { awayOnClaim, returnRefusal } from './claimFlow';
 import { DevicesPageView } from './DevicesPageView';
 import { deviceName } from './format';
 import { AVIBE_DOWNLOAD_URL, CONNECTION_PATH, CONNECTION_REBIND_HASH, DEVICES_ACTIVITY_PATH, DEVICES_PATH, NAME_WITH_ORIGINAL_ACCOUNT, instanceUrl } from './paths';
-import { functionOffNeedsConfirm, signOutNeedsConfirm, turnOffNeedsConfirm } from './rules';
+import { functionOffNeedsConfirm, turnOffNeedsConfirm } from './rules';
 import type {
   AddKind, ClaimProblem, Device, DeviceActivity, DevicesConfirm, FunctionKind, Reach,
 } from './types';
@@ -405,9 +405,23 @@ export function DevicesPage() {
   const confirmed = () => {
     if (confirm === 'turn-off') return void switchRemoteAccess(false);
     if (confirm === 'this-computer-only') return void restrictToThisComputer(true);
-    if (confirm === 'remove' && opened) return void signOut(opened);
     if (confirm === 'health-off' && opened) {
       return void act(async () => { await api.revokeHealth(opened.id); });
+    }
+    if (confirm === 'health-clear') {
+      return void act(async () => {
+        await api.clearHealth();
+        setSnapshot((current) => ({
+          ...current,
+          healthHistory: false,
+          unlinkedHealth: [],
+          devices: current.devices.map((each) => ({
+            ...each,
+            functions: each.functions.filter((fn) => fn.kind !== 'health'),
+          })),
+        }));
+        showToast(t('devices.health.clearedToast'), 'success');
+      });
     }
     if (confirm === 'remove-others' || confirm === 'remove-all-remote') {
       return void act(async () => {
@@ -466,6 +480,7 @@ export function DevicesPage() {
       viewerAccount={selfAccount}
       bulk={snapshot.bulk}
       unlinkedHealth={snapshot.unlinkedHealth}
+      healthHistory={snapshot.healthHistory}
       unrecognizedChange={unrecognizedChange}
       // 「解除绑定」 as the instance reports it: running, or done, with the name it had and its day
       // (30 days where the instance gives none).
@@ -478,6 +493,7 @@ export function DevicesPage() {
           }
           : undefined}
       proxyAccess={snapshot.proxyAccess}
+      deviceChannelWait={snapshot.deviceChannelWait}
       rebindOffered={rebindOffered}
       problem={problem}
       detail={detail}
@@ -516,11 +532,11 @@ export function DevicesPage() {
         const device = devices.find((each) => each.id === id);
         if (!device) return;
         setDetail(id);
-        if (!device.pushOnly && signOutNeedsConfirm(device)) setConfirm('remove');
-        else void signOut(device);
+        void signOut(device);
       }}
       onSignOutOthers={() => setConfirm(snapshot.bulk === 'all_remote' ? 'remove-all-remote' : 'remove-others')}
       onDisconnectHealth={(id) => setConfirm({ unlinkedHealth: id })}
+      onClearHealth={() => setConfirm('health-clear')}
       onConfirm={confirmed}
       onCancelConfirm={() => setConfirm(undefined)}
       onDismissNotice={() => { setProblem(undefined); }}

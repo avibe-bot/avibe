@@ -54,6 +54,10 @@ unverified or pre-protocol predecessor keep conservative upgrade snapshots.
   since the snapshot.** Prefer forward repair. Already-released binaries cannot
   be retrofitted: users must not invoke their raw SQLite APIs to bypass startup.
 
+## Vault provision request cleanup
+
+Provision requests have a seven-day deadline and expire when their Session is archived. At upgrade, the importer silently expires pending provision requests with no deadline or an already-archived owner. Expiry and the `migrations.vault_provision_expiry.v1` receipt commit together. A missing receipt disqualifies the read-only readiness shortcut and no-copy path. No schema or epoch changes: older binaries can read the existing `expired` / `skipped` states and still write their original row shape. Downgrade does not reopen retired requests.
+
 ## Pre-mutation capacity admission
 
 A pending copy-backed upgrade first uses read-only SQLite admission, before
@@ -316,6 +320,11 @@ problem and retry the same copy rather than losing newer writes. With no older
 eligible copy, corruption/missing-source errors ask for manual recovery while
 retaining the live database and backup evidence.
 Stop all writers before restoring; choosing an older point discards newer writes.
+The restore helper accepts only `state/vibe.sqlite` under the selected Avibe home.
+To restore a different home, select it with `AVIBE_HOME` in the recovery process.
+Restore refuses if that home's service or Web UI is running or cannot be ruled
+out, and excludes both from starting until the swap is durable. This does not
+close other SQLite clients: close those separately before restoring.
 As before, a restore attempt revokes prior expiry authority even when it fails;
 a successful physical check cannot revive an old readiness/expiry clock.
 

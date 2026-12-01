@@ -195,18 +195,50 @@
         }
       }
     },
-    "health.explanation" : {
+    "health.data_amount_hint" : {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Avibe reads only the data you allow, syncs it to this personal instance, and keeps the last 30 days for your daily and weekly status. It never writes to Apple Health."
+            "value": "Next, iOS asks how much to share. Choose All Recorded Data to include your history."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Avibe 只读取你允许的数据，同步到这个个人实例并保留最近 30 天，用来了解你每天和每周的状态。Avibe 不会向 Apple 健康写入数据。"
+            "value": "接下来 iOS 会问共享多少数据，选“所有已记录的数据及后续数据”才包含以往的记录。"
+          }
+        }
+      }
+    },
+    "health.explanation" : {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avibe reads only the data you allow and syncs it to this instance, so you can follow your status over time. Synced data stays on the instance, and you can clear it at any time. It never writes to Apple Health."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avibe 只读取你允许的数据，同步到这个实例，用来长期了解你的状态。已同步的数据留在实例上，可随时清空。Avibe 不会向 Apple 健康写入数据。"
+          }
+        }
+      }
+    },
+    "health.explanation.history" : {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avibe reads only the data you allow, including your earlier records, and syncs it to this instance, so you can follow your status over time. Synced data stays on the instance, and you can clear it at any time. It never writes to Apple Health."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avibe 只读取你允许的数据（包括以往的记录），同步到这个实例，用来长期了解你的状态。已同步的数据留在实例上，可随时清空。Avibe 不会向 Apple 健康写入数据。"
           }
         }
       }
@@ -216,13 +248,30 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "All Agents on this instance can read synced data. Your data may be sent to the AI model services used by those Agents and saved in conversation history."
+            "value": "The Agents on your instance can read this data. If you let other people use your instance, they may reach it through those Agents too. Your Agents may send this data to the AI model services they use, and it stays in the conversations that used it."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "此实例内的所有 Agent 都可读取同步数据。数据可能发送给这些 Agent 使用的 AI 模型服务，并保存在会话记录中。"
+            "value": "你实例上的 Agent 可以读取这些数据。如果你让其他人使用你的实例，他们也可能通过 Agent 读到。你的 Agent 可能把数据发给它使用的 AI 模型服务，数据也会留在用到它的会话里。"
+          }
+        }
+      }
+    },
+    "health.ai_services" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Your Agents may send this data to the AI model services they use, and it stays in the conversations that used it."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你的 Agent 可能把数据发给它使用的 AI 模型服务，数据也会留在用到它的会话里。"
           }
         }
       }
@@ -232,13 +281,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "To stop, ask an Agent to disconnect Health and delete the data on this instance, or turn off access in iOS Health settings."
+            "value": "To stop syncing, turn off Health for this iPhone on the instance's Devices page. To clear the data, ask an Agent to disconnect Health and clear it."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "要停止，可以在会话里让 Agent 断开健康连接并删除实例上的数据，也可以在 iOS 健康设置里关闭读取权限。"
+            "value": "要停止同步，可以在实例的设备页关闭这台 iPhone 的健康。要清空数据，可以在会话里让 Agent 断开健康连接并清空。"
           }
         }
       }
@@ -312,29 +361,46 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sync this data to %@, keeping the last 30 days."
+            "value": "Sync this data to %@."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "将这些数据同步到 %@，保留最近 30 天。"
+            "value": "将这些数据同步到 %@。"
+          }
+        }
+      }
+    },
+    "health.replaces" : {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This replaces %@ as the Health source for this Avibe."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将替换「%@」，成为这个 Avibe 的健康数据来源。"
           }
         }
       }
     },
     "health.access_summary" : {
+      "extractionState" : "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "All Agents on this instance can read this data. You can disconnect and delete synced Health data at any time."
+            "value": "The Agents on your instance can read this data. If you let other people use your instance, they may reach it through those Agents too. You can disconnect and clear it at any time."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "此实例的所有 Agent 都能读取这些数据。可随时断开连接，删除已同步的健康数据。"
+            "value": "你实例上的 Agent 可以读取这些数据。如果你让其他人使用你的实例，他们也可能通过 Agent 读到。可随时断开并清空。"
           }
         }
       }
@@ -415,6 +481,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "未能完成 Apple 健康连接，请从会话中重试。"
+          }
+        }
+      }
+    },
+    "health.connection_failed_will_ask_again" : {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't finish connecting. Avibe will ask again shortly."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没能完成连接，稍后会再问你。"
           }
         }
       }

@@ -5,6 +5,7 @@ import { useInstanceAuthorization } from '../../context/InstanceAuthorizationCon
 import { useRequiredShowPageAnnotationHost } from '../workbench/ShowPageAnnotationHostContext';
 import { ShowPageAnnotateControl } from '../workbench/ShowPageAnnotateControl';
 import { ShowPageShareControl } from '../workbench/ShowPageShareControl';
+import { showPagePrivatePath } from '../../apps/showPageAvatar';
 
 /** What the shell's title-bar share button dispatches into the native Show window's document. */
 export const NATIVE_SHOW_SHARE_OPEN_EVENT = 'avibe:show-share-open';
@@ -90,6 +91,7 @@ function Entry({ sessionId, routerPath }: { sessionId: string; routerPath: strin
             compact
             anchorOnly
             sessionId={sessionId}
+            showRoute={showPagePrivatePath(sessionId)}
             canManageInstance={capabilities.can_manage_instance}
             canPinToDock={capabilities.can_chat}
             onOpenChange={setOpen}

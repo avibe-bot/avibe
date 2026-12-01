@@ -86,6 +86,7 @@ from core.agent_core.ai.provider import (
     ThinkingDelta,
 )
 from core.agent_core.cancel import CancelToken
+from core.agent_core.harness.cache_detail import BASELINE_FIELDS
 from core.agent_core.harness.cache_metrics import CacheTracker
 from core.agent_core.harness.context import (
     CLEAR_SOFT_RATIO,
@@ -431,6 +432,9 @@ class Agent:
         self._typed_failure: Optional[Exception] = None
         # The run's attempt ledger (C-9): every model attempt, in order.
         self._attempts: list[_Attempt] = []
+        # Only until the normal transcript/audit owner records this attempt. A Stop may close
+        # an unfinished continuation or fork after an earlier physical POST already completed.
+        self._unsettled_wire_facts: dict[int, dict[str, Any]] = {}
         self._refusals = _Refusals()
         # The images the run's committed tool results generated, which its final delivers: a reply even without text
         # (``has_reply``). Read from the committed rows, so a result another writer settled counts as it committed.
@@ -791,6 +795,7 @@ class Agent:
         )
         if attempt is not None:
             attempt.committed = True
+            self._unsettled_wire_facts.pop(id(attempt.cache), None)
         self._rows.append(row)
         return row
 
@@ -937,6 +942,15 @@ class Agent:
         async with self._lock:
             self._open = False
         await self._scope.close()
+        # No new run operation after Stop: the joined cleanup owns any completed POST that
+        # never acquired a transcript row. Never keep the incomplete POST or copy usage here.
+        dangling, self._unsettled_wire_facts = self._unsettled_wire_facts, {}
+        for facts in dangling.values():
+            if facts['successful_wires']:
+                await self._cleanup(lambda facts=facts: self.store.append_audit(
+                    self.session_id, 'attempt', {'version': 1, 'error': None, 'cache': {**facts, 'receipt_only': True},
+                                                 'cache_state': list(self._cache_tracker.latest.values())},
+                ))
         await self._flush_diagnostics(emit)
         try:
             if loaded:
@@ -1062,6 +1076,10 @@ class Agent:
             # and whether the next request goes portable. Search-history trials keep the same hop.
             refused: Optional[ModelEndpoint] = None
             portable = False
+            # A provider that refuses a conversation request is asked once more, unchanged, when the refusal would
+            # otherwise end the Turn with nothing shown: refusals are rarely deterministic, and the attempt is never
+            # context (invariant 4). A second refusal is the Turn's answer.
+            refusal_retried = False
             while True:
                 self._scope.check()
                 if retry_error is not None and time.monotonic() - started >= self.retry.max_elapsed_s:
@@ -1089,7 +1107,11 @@ class Agent:
                         self._cache_tracker.begin, request, self._rows, now=self.context.clock(),
                         causes=self.cache_causes, fork=self._cache_fork,
                     ))
-                    cache.update(prompt_pending=self.prompt_pending, prompt_notice=self.prompt_notice)
+                    cache.update(prompt_pending=self.prompt_pending, prompt_notice=self.prompt_notice, successful_wires=[])
+                    request = replace(request, successful_wires=cache['successful_wires'])
+                    self._unsettled_wire_facts[id(cache)] = {
+                        key: cache[key] for key in ('version', 'started_at', 'provider', 'model', 'protocol', 'successful_wires')
+                    }
                 if request.endpoint.protocol == "anthropic":
                     observation = ThreadObservation(
                         self.session_id if purpose == "conversation" else None,
@@ -1110,18 +1132,21 @@ class Agent:
                             if usage is not None:
                                 payload["usage"] = usage
                             if cache is not None:
-                                facts = {k: v for k, v in cache.items() if k not in ("prefix", "thread_attempts")}
+                                facts = {k: v for k, v in cache.items() if k not in BASELINE_FIELDS and k != "thread_attempts"}
                                 facts.update(
+                                    successful_wires=[],
                                     thread_attempts=[wire_attempt],
                                     writes_by_ttl=wire_attempt.get("writes_by_ttl", {}),
                                     cache_write_basis=wire_attempt.get("cache_write_basis", "unknown"),
                                 )
                                 payload["cache"] = facts
+                                payload["cache_state"] = list(self._cache_tracker.latest.values())
                             await self._audit("attempt", payload)
 
                         observation.settle_discard = settle_discard
                 stream = self.models.provider_for(request.endpoint.protocol).stream(request, self._ctx.cancel)
                 streamed = False
+                streamed_text = False
                 terminal = None
                 relieve = False
                 model_stream_opened()
@@ -1136,6 +1161,8 @@ class Agent:
                             break
                         streamed = True
                         if isinstance(event, TextDelta):
+                            if event.delta and event.delta.strip():
+                                streamed_text = True
                             await emit(AssistantTextDelta, delta=event.delta)
                         elif isinstance(event, ThinkingDelta):
                             await emit(AssistantThinkingDelta, delta=event.delta)
@@ -1183,6 +1210,19 @@ class Agent:
                         )
                         else None
                     )
+                    # Only a refusal that would end the Turn as a failure: no text shown and no pending input that
+                    # keeps the Turn going past it. Thinking deltas are private (Vibey displays committed rows), and
+                    # tool calls are never run before admission, so nothing of this request has reached the user.
+                    refusal_retry = (
+                        purpose == "conversation"
+                        and not refusal_retried
+                        and isinstance(terminal, Done)
+                        and terminal.message.stop_reason == "refusal"
+                        and not streamed_text
+                        and not has_reply(terminal.message, generated_images=bool(self._generated_images))
+                        and not self._steers
+                        and not self._follow_ups
+                    )
                     # Search-history repair owns one changed-request trial even after deltas. No client tool from
                     # this attempt has run: _loop executes only a committed, successful tool-use response. Failed
                     # deltas stay speculative (Vibey displays committed rows); audit usage rather than publishing a
@@ -1196,7 +1236,16 @@ class Agent:
                         if thinking_retried:
                             delay = None
                         thinking_retried = True
-                    if delay is None and not relieve and rerender is None:
+                    if delay is None and not relieve and rerender is None and not refusal_retry:
+                        if refusal_retried:
+                            outcome = (
+                                "failed"
+                                if not isinstance(terminal, Done)
+                                else "refused again"
+                                if terminal.message.stop_reason == "refusal"
+                                else "answered"
+                            )
+                            logger.info("Model refusal retry %s: session=%s", outcome, self.session_id)
                         # Admitted here; the caller commits it inside the scope,
                         # BEFORE aclose. Never retry an accepted terminal.
                         admitted = terminal.message if isinstance(terminal, Done) else terminal.partial
@@ -1219,6 +1268,16 @@ class Agent:
                 # the audit. A retried request goes out again unchanged; one refused as overflow is rebuilt after a
                 # ladder step (section 8).
                 await self._settle_attempts(first)
+                if refusal_retry:
+                    refusal_retried = True
+                    retries, started, retry_error = 0, time.monotonic(), None
+                    logger.warning(
+                        "Model refused a request; sending it once more: session=%s detail=%s",
+                        self.session_id,
+                        terminal.message.error_message or "-",
+                    )
+                    selected = route
+                    continue
                 terminal = replace(terminal, partial=None)
                 if rerender is not None:
                     await self._save_refusals()
@@ -1280,14 +1339,23 @@ class Agent:
                 continue
             attempt.audited = True
             cause = attempt.error
+            if cause is not None:
+                audit_error: Optional[str] = f"{cause.kind}: {cause.message}"
+            elif error:
+                audit_error = str(error)
+            elif message is not None and message.stop_reason == "refusal":
+                audit_error = f"refusal: {message.error_message}" if message.error_message else "refusal"
+            else:
+                audit_error = None
             payload: dict[str, Any] = {
                 "version": 1,
                 **({"usage": usage_to_dict(usage)} if usage is not None else {}),
                 **({"cache": attempt.cache, "cache_state": list(self._cache_tracker.latest.values())}
                    if attempt.cache is not None else {}),
-                "error": f"{cause.kind}: {cause.message}" if cause is not None else str(error) if error else None,
+                "error": audit_error,
             }
             await self._audit("attempt", payload)
+            self._unsettled_wire_facts.pop(id(attempt.cache), None)
 
     async def _commit_model_message(
         self,
@@ -2624,6 +2692,8 @@ class Agent:
         finally:
             if not aborted:
                 await self._audit("fork_turn", self._side_record(turn, point, rounds, produced, start, finished))
+                for attempt in self._attempts[start:]:
+                    self._unsettled_wire_facts.pop(id(attempt.cache), None)
 
     def _side_request(
         self,

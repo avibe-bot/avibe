@@ -116,6 +116,25 @@ describe('Settings › Notifications', () => {
     expect(screen.queryByRole('switch', { name: 'settings.notifications.desktopTitle' })).toBeNull();
   });
 
+  it('falls back without error or switch when the first native read is refused (remote window)', async () => {
+    authorization.capabilities.can_read_instance = true;
+    Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+    Object.defineProperty(window, '__AVIBE_DESKTOP_NOTIFICATIONS__', { configurable: true, value: true });
+    const invoke = vi.fn(async () => {
+      throw new Error('This command is only available to the Avibe Workbench.');
+    });
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: { invoke } });
+    mount({ enabled: true, bots: true, sessions: true }, false);
+
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('desktop_notifications_state'));
+    expect(screen.queryByTestId('web-push-control')).toBeNull();
+    expect(screen.getByText('settings.notifications.desktopHintMenuBar')).toBeTruthy();
+    expect(screen.queryByRole('switch', { name: 'settings.notifications.desktopTitle' })).toBeNull();
+    expect(screen.queryByText('settings.notifications.desktopSaveFailed')).toBeNull();
+    expect(screen.queryByText('settings.notifications.desktopDenied')).toBeNull();
+    expect(invoke).not.toHaveBeenCalledWith('desktop_notifications_set_enabled', expect.anything());
+  });
+
   it('loads and saves the native desktop switch when the shell exposes its commands', async () => {
     authorization.capabilities.can_read_instance = true;
     Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });

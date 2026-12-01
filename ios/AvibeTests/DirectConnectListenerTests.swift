@@ -2876,6 +2876,34 @@ final class DirectConnectListenerTests: XCTestCase {
         )
     }
 
+    /// WebKit sends a route's proxy the parent domain of a routed host too
+    /// (measured). The head's rule stays exact: a parent is accepted only
+    /// when the controller allowed that very host, never for being a parent.
+    func testAParentDomainIsRefusedUnlessThatHostItselfIsAllowed() {
+        func parse(_ target: String, allowed: Set<String>) -> DirectConnectRequest {
+            DirectConnectRequest.parse(
+                Data("CONNECT \(target) HTTP/1.1\r\nHost: \(target)\r\n\r\n".utf8),
+                allowedHosts: allowed, limit: 4096
+            )
+        }
+        XCTAssertEqual(parse("avibe.bot:443", allowed: ["alex-app.avibe.bot"]), .refused(403))
+        XCTAssertEqual(
+            parse("avibe.bot:443", allowed: ["alex-app.avibe.bot", "avibe.bot"]),
+            .accepted(DirectAuthority(host: "avibe.bot")!, earlyData: Data())
+        )
+        XCTAssertEqual(parse("avibe.bot:8443", allowed: ["alex-app.avibe.bot", "avibe.bot"]), .refused(403))
+
+        // Exactly the parent: a host without its first label.
+        let routed: Set<String> = ["alex-app.avibe.bot", "desk.team.example.com"]
+        XCTAssertTrue(DirectAuthority.isParentDomain("avibe.bot", ofAny: routed))
+        XCTAssertTrue(DirectAuthority.isParentDomain("team.example.com", ofAny: routed))
+        for other in ["example.com", "bot", "com", "other.avibe.bot", "x.alex-app.avibe.bot",
+                      "notavibe.bot", "alex-app.avibe.bot"] {
+            XCTAssertFalse(DirectAuthority.isParentDomain(other, ofAny: routed), other)
+        }
+        XCTAssertFalse(DirectAuthority.isParentDomain("avibe.bot", ofAny: ["avibe.bot"]))
+    }
+
     func testTheInstanceAnswerIsReadAsAStatusOnly() {
         func parse(_ text: String) -> DirectConnectAnswer {
             DirectConnectAnswer.parse(Data(text.utf8), limit: 4096)
@@ -3273,6 +3301,7 @@ struct DirectTestTimeout: Error {}
 /// asked for it, then throws.
 func eventually(
     timeout: Duration = .seconds(30),
+    diagnostic: (@MainActor @Sendable () -> String)? = nil,
     file: StaticString = #filePath,
     line: UInt = #line,
     _ condition: @escaping () async throws -> Bool
@@ -3285,8 +3314,14 @@ func eventually(
         }
         try await Task.sleep(for: .milliseconds(20))
     }
+    let detail: String
+    if let diagnostic {
+        detail = " (\(await diagnostic()))"
+    } else {
+        detail = ""
+    }
     XCTFail(
-        "The condition did not become true within \(timeout).",
+        "The condition did not become true within \(timeout).\(detail)",
         file: file,
         line: line
     )
@@ -4094,64 +4129,5 @@ extension DirectListenerLifecycle {
     @discardableResult
     func failUnconfirmed() -> Bool {
         failUnconfirmed(DirectListenerFailureCause(.deadline))
-    }
-}
-
-extension DirectConnectListenerTests {
-    // MARK: The port probe
-
-    /// One connection attempt to a loopback port: accepted by whatever
-    /// listens there, refused when nothing does, and neither when the bound
-    /// runs out first.
-    func testAPortProbeSaysWhetherAnythingAcceptsOnThePort() async throws {
-        let holder = try ControlListener(family: AF_INET, address: "127.0.0.1")
-        defer { holder.close() }
-        let port = holder.socket.port
-        let accepted = await DirectConnectListener.probe(port: port, within: 5)
-        XCTAssertEqual(accepted, .accepted)
-
-        // The port is let go: refused, well within the bound.
-        holder.close()
-        let began = ContinuousClock.now
-        try await eventually {
-            await DirectConnectListener.probe(port: port, within: 5) == .refused
-        }
-        let refused = await DirectConnectListener.probe(port: port, within: 5)
-        XCTAssertEqual(refused, .refused)
-        XCTAssertLessThan(began.duration(to: .now), .seconds(5))
-
-        // No time to ask, or no port to ask: neither.
-        let rushed = await DirectConnectListener.probe(port: port, within: 0)
-        XCTAssertEqual(rushed, .undecided)
-        let nowhere = await DirectConnectListener.probe(port: 0, within: 1)
-        XCTAssertEqual(nowhere, .undecided)
-    }
-
-    /// A listener says whether it holds a listening socket: none before a
-    /// bind, one while bound, and none again after a close, when nothing
-    /// accepts on the port any more.
-    func testAListenerSaysWhetherItHoldsAListeningSocket() async throws {
-        let listener = DirectConnectListener(
-            limits: .patient,
-            planner: { _ in nil },
-            onListenerFailure: {}
-        )
-        addTeardownBlock {
-            await listener.stop()
-        }
-        let unbound = await listener.holdsNoListeningSocket()
-        XCTAssertTrue(unbound)
-        let binding = try await listener.bind(port: nil)
-        let bound = await listener.holdsNoListeningSocket()
-        XCTAssertFalse(bound)
-        let close = Task {
-            await listener.closeListeningSocket()
-        }
-        while !(await listener.holdsNoListeningSocket()) {
-            await Task.yield()
-        }
-        let answer = await DirectConnectListener.probe(port: binding.port, within: 5)
-        XCTAssertEqual(answer, .refused)
-        await close.value
     }
 }

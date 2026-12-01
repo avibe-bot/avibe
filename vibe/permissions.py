@@ -241,7 +241,7 @@ def _require_nonnegative_integer(value: Any) -> None:
         _invalid_response()
 
 
-def _is_backend_unavailable_status(status: int) -> bool:
+def is_backend_unavailable_status(status: int) -> bool:
     return status >= 500 or status in _CACHE_FALLBACK_HTTP_STATUSES
 
 
@@ -1088,11 +1088,11 @@ def _backend_request(
     try:
         parsed = response.json()
     except ValueError as exc:
-        if _is_backend_unavailable_status(response.status_code):
+        if is_backend_unavailable_status(response.status_code):
             raise PermissionsUnavailableError("permissions_backend_unavailable") from exc
         raise PermissionsInvalidResponseError("permissions_backend_invalid_response") from exc
     if not isinstance(parsed, dict):
-        if _is_backend_unavailable_status(response.status_code):
+        if is_backend_unavailable_status(response.status_code):
             raise PermissionsUnavailableError("permissions_backend_unavailable")
         raise PermissionsInvalidResponseError("permissions_backend_invalid_response")
     if not response.ok:
@@ -1101,6 +1101,30 @@ def _backend_request(
 
 
 def get_current_permissions(config: V2Config | None = None) -> PermissionsProjectionResult:
+    """The operation always receives its own outcome; a local read hint is optional."""
+    try:
+        result = _get_current_permissions(config)
+    except PermissionsError as exc:
+        if not (isinstance(exc, PermissionsUnavailableError) or
+                isinstance(exc, PermissionsBackendError) and is_backend_unavailable_status(exc.status)):
+            _observe_health_owner(None)
+        raise
+    if result.source == 'live':
+        record = result.projection['access'].get('owner')
+        _observe_health_owner(record.get('user_id') if isinstance(record, dict) else None)
+    return result
+
+
+def _observe_health_owner(subject):
+    # Never pre-fence a GET or let optional proof I/O change permissions availability.
+    try:
+        from storage.mobile_read_proof import observe
+        observe(subject)
+    except Exception:
+        logger.debug('Optional local owner-proof invalidation unavailable')
+
+
+def _get_current_permissions(config: V2Config | None = None) -> PermissionsProjectionResult:
     config, load_current_config = _request_config(config)
     credentials = _runtime_credentials(config)
     _, instance_id, _ = credentials
@@ -1129,7 +1153,7 @@ def get_current_permissions(config: V2Config | None = None) -> PermissionsProjec
             return cached
         raise
     except PermissionsBackendError as exc:
-        if _is_backend_unavailable_status(exc.status):
+        if is_backend_unavailable_status(exc.status):
             cached = _read_pairing_bound_cache(instance_id, pairing_guard)
             if cached is not None:
                 return cached
@@ -1278,7 +1302,7 @@ def _clean_show_page_identifier(value: Any, *, limit: int = 200) -> str | None:
 
 def _configured_show_page_instance() -> tuple[str, str] | None | object:
     try:
-        cloud = V2Config.load().remote_access.vibe_cloud
+        cloud = V2Config.read_network().remote_access.vibe_cloud
         credentials = cloud.runtime_credentials()
         if credentials is None:
             return None

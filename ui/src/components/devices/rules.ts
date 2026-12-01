@@ -16,13 +16,8 @@ export { DOMAIN_SUFFIX };
 /** The name part of a domain this Avibe can claim, or the host as it is. */
 export const prefixOf = (host: string) => (host.endsWith(DOMAIN_SUFFIX) ? host.slice(0, -DOMAIN_SUFFIX.length) : host);
 
-/** Signing a device out loses something only when it synced health data (whether or not Health
- *  is still on): then it asks first. */
-export const signOutNeedsConfirm = (device: Device) =>
-  device.functions.some((each) => each.kind === 'health' && (each.on || Boolean(each.syncedAt)));
-
-/** Turning a device's Health off deletes what it synced (`mobile_store.revoke` purges it), and only
- *  the iPhone can connect it again: it always asks first. */
+/** Turning a device's Health off ends its sync (what it synced stays), and only the iPhone can
+ *  connect it again: it always asks first. Signing a device out loses nothing and never asks. */
 export const functionOffNeedsConfirm = (fn: DeviceFunction) => fn.kind === 'health';
 
 /** Signing out every other device always asks first. */

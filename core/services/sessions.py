@@ -63,6 +63,11 @@ from storage.workbench_sessions_service import (
     touch_session_agent_activity,
     update_session,
 )
+from storage.source_filter_sessions import (
+    list_source_filter_sessions,
+    source_filter_session_entries,
+    source_filter_session_eligible,
+)
 from vibe.i18n import t as i18n_t
 
 __all__ = [
@@ -84,6 +89,9 @@ __all__ = [
     "latest_session_turn_id",
     "list_sessions",
     "list_sessions_page",
+    "list_source_filter_sessions",
+    "source_filter_session_entries",
+    "source_filter_session_eligible",
     "require_session_chat_access",
     "require_session_placement_authority",
     "require_session_turn_authority",

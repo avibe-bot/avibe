@@ -740,7 +740,7 @@
       "notifications": "Notifications",
       "backends": "Backends",
       "models": "Models",
-      "replies": "Replies",
+      "messages": "Messages",
       "platforms": "Platforms",
       "platformConnections": "Platform Connections",
       "remoteAccess": "Devices",
@@ -816,6 +816,10 @@
       "voiceInput": {
         "title": "Chat voice input",
         "description": "Start dictation in the chat composer, then finish it with the same shortcut."
+      },
+      "switchModel": {
+        "title": "Switch conversation model",
+        "description": "Open the model picker in a conversation to choose a model and reasoning effort."
       },
       "showPageAnnotation": {
         "title": "Show Page annotation mode",
@@ -1133,7 +1137,7 @@
       "antigravityOauthBusinessSignedIn": "Antigravity is signed in with Gemini Enterprise.",
       "antigravitySignInEnterprise": "Sign in with Gemini Enterprise",
       "antigravityEnterpriseTerminalTitle": "Terminal sign-in",
-      "antigravityEnterpriseTerminalHint": "If browser or paste-code sign-in is unavailable in this environment, run this command in a terminal to sign in with Gemini Enterprise, then refresh status here.",
+      "antigravityEnterpriseTerminalHint": "Browser or paste-code sign-in is unavailable for Gemini Enterprise here. You can run this command in a terminal, but Avibe cannot verify the terminal account type and has not changed your saved connection method.",
       "antigravityOauthSignedIn": "Antigravity is signed in.",
       "antigravitySignInButton": "Sign in to Antigravity",
       "antigravityCallbackCodeLabel": "Authorization code",
@@ -1413,9 +1417,9 @@
       "testFailureSessionCreate": "OpenCode rejected the test session — check the server logs for a deeper error.",
       "testFailureMissingProvider": "Provider id is missing — reload the page and try again."
     },
-    "messagingTitle": "Messaging",
+    "messagingTitle": "Messages",
     "messagingSubtitle": "Tune global reply behavior, acknowledgements, and message visibility defaults.",
-    "messagingCardDescription": "Fine-tune how Avibe acknowledges work, retries failures, and formats user-facing replies.",
+    "messagingCardDescription": "Fine-tune how Avibe acknowledges work and formats user-facing replies.",
     "messagingAutosaved": "Autosaved",
     "messagingStatusIdle": "No recent changes",
     "messagingStatusJustNow": "Saved just now",
@@ -1425,7 +1429,7 @@
     "messagingAgentContextTitle": "Agent context",
     "messagingAgentContextDescription": "Metadata prepended to each user turn sent to an agent.",
     "messagingWorkFeedbackTitle": "Work feedback",
-    "messagingWorkFeedbackDescription": "How Avibe acknowledges, retries, and reports running work.",
+    "messagingWorkFeedbackDescription": "How Avibe acknowledges and reports running work.",
     "messagingReplyExperienceTitle": "Reply experience",
     "messagingReplyExperienceDescription": "Controls for messages Avibe sends back into chat.",
     "messagingDisplayTitle": "Chat display",
@@ -1654,6 +1658,7 @@
           "chooseDescription": "Pick the model to use.",
           "use": "Use this model",
           "search": "Search models or providers",
+          "groupNew": "New models",
           "groupBuiltin": "{{backend}} built-in",
           "groupProviders": "From your providers",
           "groupListed": "Already in the list",
@@ -1988,6 +1993,8 @@
           "model": "{{model}} weekly limit",
           "modelSession": "{{model}} 5-hour limit",
           "monthly": "Monthly limit",
+          "primary": "Primary limit",
+          "secondary": "Secondary limit",
           "span": {
             "hours": "{{hours}}-hour",
             "days": "{{days}}-day"
@@ -2725,7 +2732,7 @@
         "empty": "No configuration found to migrate.",
         "sharedFiles": "These backends share authentication saved in files and must migrate together: {{backends}}. Changing one selection updates the others.",
         "scanFailed": "Couldn't scan native configs, please retry",
-        "applyFailed": "Migration failed, please retry",
+        "applyFailed": "Migration failed. Please retry. If a sign-in no longer works, sign in again from the provider in Model Hub.",
         "blocked": {
           "config": "The config file is malformed.",
           "environment": "Keys in environment variables can't be migrated. Add them manually.",
@@ -2749,7 +2756,7 @@
           "recoveryPending": "Migration is unfinished. Retry to continue.",
           "itemConflict": "The selected configuration could not be migrated safely. Reopen the migration dialog to scan the latest configuration. If it still fails, check the file format and access permissions.",
           "configurationBlocked": "Adjust the native configuration, then scan again.",
-          "credentialsInvalid": "Authentication has expired. Sign in again in Model Hub.",
+          "credentialsInvalid": "This sign-in is no longer valid. Sign in again from the provider in Model Hub.",
           "reauthorizationRequired": "This backend was already migrated, and the changed native login cannot be verified as a new authorization. The original files are unchanged. Sign in again for the existing provider in Model Hub instead of importing this login."
         },
         "applied_one": "Migration complete",
@@ -2775,6 +2782,7 @@
         "testNow": "Test now",
         "title": "Test {{source}}",
         "hint": "Sends one short request, which can incur a small charge.",
+        "subscriptionHint": "Sends one short request, which uses a small amount of your subscription quota.",
         "cooldownHint": "A successful test makes this provider available again right away.",
         "stillUnavailable": "The provider is still marked unavailable.",
         "model": "Test model",
@@ -2784,7 +2792,18 @@
         "success": "{{model}} responded successfully · {{ms}} ms",
         "failure": "{{model}} did not pass this test: {{reason}}",
         "unknown": "The model request failed.",
-        "requestFailed": "The test result could not be confirmed. Your provider is still saved."
+        "requestFailed": "The test result could not be confirmed. Your provider is still saved.",
+        "providerResponse": "Provider response",
+        "expand": "Expand",
+        "collapse": "Collapse",
+        "truncated": "Truncated",
+        "unreached": {
+          "network": "Could not reach the provider",
+          "timeout": "Request timed out before a provider response arrived",
+          "credential": "No usable credential; request was not sent to the provider",
+          "engine": "Model Hub unavailable",
+          "generic": "No response received from the provider"
+        }
       },
       "sourceDetail": {
         "advanced": "Advanced settings",
@@ -3221,11 +3240,13 @@
         "keylessCustody": "Added-service keys stay in Model Hub; free built-in services need no key, and no key is given to the model or Agent.",
         "queryDestination": "Queries are sent to the service that runs the search.",
         "queryVendor": "Search queries are sent to {{vendor}}.",
+        "privacyNote": "Your searches are sent to {{provider}} and handled under its data policy.",
+        "privacyPolicy": "Data & privacy",
         "placement": "A new search service joins before the model executors, including in a saved order. Change the order in Tools → Web search.",
         "noModels": "Search service · does not provide models",
         "modelsAndSearch": "One provider for models and web search",
         "createModelSource": "Creates an ordinary {{vendor}} provider on its official endpoint. The same key provides models and web search.",
-        "dialogDescription": "Tavily and Exa provide search, not models. DeepSeek uses an ordinary model provider, sharing its key and health with search.",
+        "dialogDescription": "Search services provide web search only, not models.",
         "added": "Added",
         "inOrder": "Already in search order",
         "addedUnused": "Added · not used for search",
@@ -3259,13 +3280,16 @@
         "monthReported": "vendor-reported {{usd}}",
         "openUsage": "View usage",
         "vendorName": {
-          "exa-mcp": "Exa (free)"
+          "exa-mcp": "Exa (free)",
+          "keenable-public": "Keenable (free)"
         },
         "vendor": {
           "deepseek": "Search through the official DeepSeek provider. Only searches with results are billed; empty results, failures and timeouts are not.",
           "tavily": "Basic web search with query-relevant snippets, designed for AI agents.",
           "exa": "Semantic web search with query-relevant highlights included in the search price.",
-          "exa-mcp": "Keyless Exa search. Free and IP rate-limited; no key or setup is required."
+          "keenable": "Web search with query-relevant snippets, built for AI agents.",
+          "exa-mcp": "Keyless Exa search. Free and IP rate-limited; no key or setup is required.",
+          "keenable-public": "Keyless Keenable search. Free and IP rate-limited; no key or setup is required."
         },
         "noKey": "No key needed",
         "priceFootnote": "Prices are API list prices. Model executors also use model tokens; your bill is final.",
@@ -3328,17 +3352,75 @@
     },
     "experimental": {
       "subtitle": "These features are on trial and may change between versions.",
-      "loadFailed": "Could not load the source filter. Try again.",
+      "loadFailed": "Could not load the information cocoon. Try again.",
       "sourceFilter": {
-        "title": "Source filter",
-        "summary": "Run your own scripts on Vibey's web search and web fetch.",
-        "use": "Use source filter",
+        "title": "Information cocoon",
+        "summary": "Run your scripts on Vibey's web search, web fetch, file reads and command results.",
+        "use": "Use information cocoon",
+        "usageNote": "When on, the Vibey sessions it applies to use Avibe's search tools, and web_search, web_fetch, read and bash pass through your scripts first. Scripts may call a model and slow those sessions down, so turn it on only where you need it.",
         "guide": "How to write scripts",
         "scripts": "Scripts",
         "scriptsHint": "Put them in this folder; any that are missing are skipped.",
         "copyFolder": "Copy the folder path",
         "lastFailed": "Last run failed",
-        "failure": "{{time}} · that call was blocked"
+        "failure": "{{time}} · that call was blocked",
+        "badgeAll": "On · All sessions",
+        "badgeEmpty": "On · No sessions",
+        "badgeZeroActive": "On · 0 active",
+        "badgeSelected_one": "On · {{count}} session",
+        "badgeSelected_other": "On · {{count}} sessions",
+        "saveFailed": "Couldn't save information cocoon settings. Try again.",
+        "rememberedSelected_one": "{{count}} selected session is remembered for when you turn this back on. No sessions are affected while off.",
+        "rememberedSelected_other": "{{count}} selected sessions are remembered for when you turn this back on. No sessions are affected while off.",
+        "rememberedSelectedWithActive_one": "{{count}} selected session ({{active}} active) is remembered for when you turn this back on. No sessions are affected while off.",
+        "rememberedSelectedWithActive_other": "{{count}} selected sessions ({{active}} active) are remembered for when you turn this back on. No sessions are affected while off.",
+        "scope": {
+          "title": "Scope",
+          "description": "Choose which Vibey sessions run the scripts below. Changes apply on each session’s next turn.",
+          "ariaLabel": "Information cocoon scope",
+          "selected": "Selected sessions",
+          "all": "All sessions",
+          "selectedCount_one": "{{count}} session selected",
+          "selectedCount_other": "{{count}} sessions selected",
+          "selectedWithActiveCount": "{{total}} selected ({{active}} active)",
+          "chooseSessions": "Choose sessions",
+          "emptyTitle": "No sessions selected yet, so nothing changes",
+          "selectedFootnote": "Only these Vibey sessions use the information cocoon starting on their next turn. Other sessions stay normal; new or forked sessions are not added automatically.",
+          "allWarning": "All Vibey sessions (including new ones) will run the scripts below starting on their next turn, which may slow everyday chats. Switch to “Selected sessions” to limit the scope.",
+          "removeSession": "Remove {{title}}",
+          "botSessionContext": "Bot session",
+          "badgeBot": "Bot",
+          "badgeBackground": "Background",
+          "badgeArchived": "Archived",
+          "badgeUnavailable": "Unavailable",
+          "badgeBackendInactive": "{{backend}} · inactive",
+          "badgeVibeyOnly": "{{backend}} · Vibey only",
+          "metaPair": "{{origin}} · {{time}}"
+        },
+        "picker": {
+          "title": "Choose sessions for information cocoon",
+          "description": "Search by session title or session ID and check target sessions. Vibey sessions only; changes take effect on the next turn.",
+          "searchPlaceholder": "Search session title or paste session ID…",
+          "searchLabel": "Search sessions",
+          "clearSearch": "Clear search",
+          "selectedGroup": "Selected ({{count}})",
+          "clearAll": "Clear all",
+          "recentGroup": "Recent Vibey sessions",
+          "matchingGroup": "Matching Vibey sessions ({{count}})",
+          "unsupportedGroup": "Can't be selected ({{count}})",
+          "includeBackground": "Include background sessions",
+          "emptyRecent": "No Vibey sessions available to select.",
+          "noResultsTitle": "No sessions match “{{query}}”",
+          "noResultsHint": "Try another keyword, paste a session ID, or turn on “Include background sessions” below. Already selected sessions stay checked.",
+          "loadFailed": "Could not load sessions. Try again.",
+          "saveFailed": "Couldn't save. Try again.",
+          "selectionStale": "One of the checked sessions can no longer be selected. Search again and try saving.",
+          "retry": "Retry",
+          "loadMore": "Load more",
+          "countZero": "0 selected",
+          "countSelected": "{{count}} selected",
+          "countSelectedWithActive": "{{total}} selected ({{active}} active)"
+        }
       }
     }
   },
@@ -3437,6 +3519,7 @@
     },
     "probe": {
       "native_cli_unavailable": "Can't use the CLI's sign-in",
+      "request_refused": "Request refused",
       "no_candidate": {
         "waiting": "Every provider is cooling down",
         "interrupted": "No provider can serve this model right now"
@@ -3744,6 +3827,9 @@
       "missingTitle": "This app isn't available",
       "missingBody": "The Show Page for this session is missing or was archived. It may come back if the session does.",
       "unpin": "Unpin from Dock"
+    },
+    "modelHub": {
+      "label": "Model Hub"
     },
     "fileBrowser": {
       "label": "Files",
@@ -4130,6 +4216,7 @@
     "sessionsEmpty": "No sessions in this project.",
     "sessionsLoadMore": "Load more",
     "untitledSession": "Untitled session",
+    "sessionMentionName": "#{{title}}",
     "sessionStatus": {
       "idle": "Idle",
       "running": "Running",
@@ -4490,7 +4577,7 @@
     "appSecret": "App Secret",
     "appSecretPlaceholder": "Enter your App Secret",
     "appSecretHint": "Click to reveal and copy from the Open Platform",
-    "proxyUrlLarkLimitation": "Heads-up: lark-oapi has no proxy hook today, so the SDK message path bypasses this proxy. Auth and direct REST calls honor it.",
+    "proxyUrlLarkLimitation": "Heads-up: only the credential check uses this proxy. Feishu messages and events connect directly.",
     "validateCredentials": "Validate Credentials",
     "credentialsValidated": "Credentials validated",
     "authFailed": "Validation failed",
@@ -4640,6 +4727,7 @@
     "setupPermission": "Allow tool calls in opencode.json",
     "permissionGateHint": "Allow OpenCode tool calls above before you continue.",
     "installHint": "Agent not found. Click to install automatically.",
+    "antigravityCliNote": "Avibe uses the Antigravity CLI (agy command), not the Antigravity desktop app, so the CLI must be installed separately.",
     "installAgent": "Install",
     "installing": "Installing...",
     "showOutput": "Show details",
@@ -4874,10 +4962,6 @@
     "audioTranscriptionRequiresRemoteAccessTooltip": "Turn on remote access in Devices to enable audio transcription.",
     "audioTranscriptEcho": "Echo Transcript",
     "audioTranscriptEchoHint": "Send recognized text back to the chat when transcription succeeds",
-    "errorRetryLimit": "Error Retry Limit",
-    "errorRetryLimitHint": "Auto-retry with 'continue' when LLM stream errors occur (0 = no retry)",
-    "opencodeActiveTurnTimeout": "OpenCode Turn Limit",
-    "opencodeActiveTurnTimeoutHint": "Abort and fail an accepted OpenCode turn that produces no result within this many minutes. 0 disables the limit; errors still settle the turn as failed",
     "showDuration": "Show Duration",
     "showDurationHint": "Display task elapsed time in result messages",
     "includeTimeInfo": "Include Current Time",
@@ -5691,9 +5775,10 @@
       "ownerSessionUnavailable": "The Session that managed this Task is no longer available. Create a replacement Task from an available Agent Session."
     },
     "onFailure": {
-      "none": "Notice only (no Agent)",
-      "agent": "Escalate to an Agent",
-      "auto": "Report the second matching failure once"
+      "none": "Record only",
+      "agent": "Report every failure",
+      "auto": "Report the second matching failure once",
+      "autoOneShot": "Report immediately"
     },
     "sessionPolicy": {
       "createPerRun": "New session each run",
@@ -5889,6 +5974,8 @@
       "pinToDock": "Pin to Dock",
       "pinToDockCaption": "Opens as an app from the Dock",
       "pinnedConfirm": "Pinned — “{{title}}” is in your Dock",
+      "addToHomeBodyInApp": "On the page that opens, tap Share, then choose “Add to Home Screen”.",
+      "homeScreenOpenFailed": "Could not open the page. Try opening it in your browser or copying the link.",
       "addToHomeTitle": "Add to Home Screen",
       "addToHomeBodySafari": "Open this Show Page, then use Share → “Add to Home Screen”.",
       "addToDockTitle": "Add to Dock",
@@ -5899,6 +5986,14 @@
       "systemEntryUnavailableTitle": "Can’t add to Home Screen or Dock",
       "systemEntryUnavailableBody": "There is no share link here to open in Safari. Ask the instance owner to connect Avibe Cloud in Remote Access.",
       "openInBrowser": "Open in browser",
+      "macAppBody": "Open this Show from Finder or the macOS Dock.",
+      "macAppInstall": "Install as App",
+      "macAppInstalling": "Installing…",
+      "macAppInstalled": "Installed",
+      "macAppReveal": "Show in Finder",
+      "macAppInstallFailed": "The app entry could not be installed. Reopen this Show in Avibe and try again.",
+      "macAppOpenFailedTitle": "This Show could not be opened",
+      "macAppOpenFailedBody": "Check that its instance is available and you still have access. Open the Show in Avibe to sign in or install its app entry again.",
       "openInBrowserBody": "Open this Show Page in your default browser. If it is not Safari, copy the link into Safari."
     },
     "titlePlaceholder": "Session title",
@@ -5911,6 +6006,16 @@
     "missingSessionId": "Missing session id in the URL.",
     "transcriptEmpty": "Type a message below to start the conversation",
     "loadingOlder": "Loading earlier messages",
+    "find": {
+      "menuAction": "Find in chat",
+      "placeholder": "Find in chat",
+      "previous": "Previous match",
+      "next": "Next match",
+      "close": "Close find",
+      "noMatches": "No matches",
+      "count": "{{current}} / {{total}}",
+      "loadingOlder": "Loading earlier messages…"
+    },
     "noEarlierMessages": "No earlier messages",
     "olderLoadFailed": "Couldn't load earlier messages — tap to retry",
     "offline": {
@@ -6015,9 +6120,23 @@
       "fastUnconfirmedNote": "The provider didn't confirm the last request ran fast (a relay may not support it). Avibe keeps asking, and the bolt fills in once a reply confirms it.",
       "newAgent": "New agent",
       "addModel": "Add model",
+      "newModel": "New model",
+      "newModelAdd": "Add",
+      "newModelsDismiss": "Don't show again",
+      "newModelsAvailable_one": "{{count}} new model you can add",
+      "newModelsAvailable_other": "{{count}} new models you can add",
       "noModels": "No models found",
       "searchModels": "Search models",
+      "clearFilter": "Clear model filter",
       "noModelMatch": "No matching models",
+      "switchShortcutHint": "Switch model ({{shortcut}})",
+      "switchShortcutHintWithModel": "{{model}} · Switch model ({{shortcut}})",
+      "keyboardHintWithEffort": "↑↓ Model · ←→ Effort · Enter Apply · Esc Cancel",
+      "keyboardHint": "↑↓ Model · Enter Apply · Esc Cancel",
+      "srSelection": "{{model}}, {{effort}}",
+      "srFilterCount_one": "Filter {{query}}, {{count}} model",
+      "srFilterCount_other": "Filter {{query}}, {{count}} models",
+      "srFilterWithSelection": "{{filter}}, {{selection}}",
       "effortOptions": {
         "none": "Off",
         "minimal": "Minimal",
@@ -6107,6 +6226,7 @@
     },
     "agentActivity": {
       "hosted": {
+        "keylessKeenable": "Keenable (free)",
         "keylessParallel": "Parallel (free)",
         "keylessExa": "Exa (free)",
         "rateLimitSwitch": "Rate-limited: {{sources}}; switched to {{provider}}. Retry after the cooldown, or use Retry now in Models › Tools.",
@@ -6192,8 +6312,8 @@
           "fetch_refused": "The page request was refused.",
           "fetch_unavailable": "The page is unavailable.",
           "fetch_sources_blocked": "All page-reading sources are blocked or disabled.",
-          "source_filter_blocked": "The source filter blocked this call.",
-          "source_filter_failed": "A source filter script failed, so this call was blocked."
+          "source_filter_blocked": "The information cocoon blocked this call.",
+          "source_filter_failed": "An information cocoon script failed, so this call was blocked."
         },
         "mode": {
           "native": "Native · {{provider}}",
@@ -6393,6 +6513,7 @@
         "recovery": "Recovering",
         "manual": "Switched manually",
         "credential_expired": "Credential expired",
+        "request_refused": "Request refused",
         "credential_revoked": "Credential invalid or lacks permission",
         "balance_exhausted": "Balance exhausted",
         "account_banned": "Account suspended",
@@ -7234,16 +7355,16 @@
     "welcome": {
       "getStarted": "Get started",
       "title": "Different capabilities. One team.",
-      "subtitle": "Vibey coordinates Claude Code, Codex, and OpenCode",
+      "subtitle": "Vibey coordinates your AI assistants to finish the work together.",
       "detecting": "Checking…",
       "detectionFailed": "Could not check your assistants. Try again."
     },
     "details": "View details",
     "story": {
       "label": "Assistants working together",
-      "description": "Vibey plans the work and hands its parts to other agents through the Harness: Claude Code builds it, Codex reviews it, OpenCode tests it, and Vibey summarizes the result",
-      "caption": "Plan · Build · Review · Test · Deliver",
-      "returnCaption": "Tests passed · back to Vibey",
+      "description": "Vibey plans the work and hands its parts to your AI assistants through the Harness: Claude Code builds it, Codex reviews it, Antigravity verifies it, and Vibey summarizes the result",
+      "caption": "Plan · Build · Review · Verify · Deliver",
+      "returnCaption": "Verified · back to Vibey",
       "summary": "Summarizing the delivery",
       "vibey": {
         "role": "Coordinator",
@@ -7251,25 +7372,30 @@
         "complete": "{{count}} tasks handed off"
       },
       "claude": {
-        "role": "Developer",
+        "role": "Build",
         "working": "Writing code",
-        "complete": "Implementation ready"
+        "complete": "Implementation ready",
+        "waiting": "Ready to build"
       },
       "codex": {
-        "role": "Reviewer",
+        "role": "Review",
         "working": "Reviewing the change",
-        "complete": "Review passed"
+        "complete": "Review passed",
+        "waiting": "Ready to review"
       },
       "opencode": {
         "role": "Tester",
         "working": "Running tests",
-        "complete": "All tests passed"
+        "complete": "All tests passed",
+        "waiting": "Ready to test"
       },
       "antigravity": {
-        "role": "Assistant",
-        "working": "Working on the task",
-        "complete": "Task complete"
-      }
+        "role": "Verify",
+        "waiting": "Ready to verify",
+        "working": "Running verification",
+        "complete": "Verification passed"
+      },
+      "overflowHint": "Enable anytime in the next step"
     },
     "access": {
       "label": "Work from anywhere",
@@ -7283,7 +7409,7 @@
     },
     "setup": {
       "title": "Choose your AI assistants",
-      "subtitle": "Enable an assistant, confirm its default model, and start working",
+      "subtitle": "Confirm your default model and enable any assistants you want",
       "install": "Install",
       "notInstalled": "Not installed",
       "installFailed": "Installation failed",
@@ -7293,25 +7419,24 @@
       "api_key": "API Key",
       "subscriptionConnected": "Subscription connected",
       "api_keyConnected": "API Key connected",
+      "agent_platformConnected": "Agent Platform connected",
       "externalConnected": "Ready to start",
       "externalConnectedHint": "Claude Code manages authentication when you run it. This is not a sign-in check.",
       "claudeGuide": "Sign in with Claude or enter an API key",
       "codexGuide": "Sign in with ChatGPT or use an OpenAI API key",
       "opencodeGuide": "Choose either way to connect",
-      "antigravityGuide": "Sign in with Google, enter a Gemini API key, or use Agent Platform",
+      "antigravityGuide": "Google sign-in, Gemini API key, or Agent Platform",
       "installFirstNamed": "Install {{name}} first",
       "subscriptionConnectedHint": "Subscription saved. Enter the workspace to use it.",
       "api_keyConnectedHint": "API Key saved. Enter the workspace to use it.",
-      "forNamed": "For {{name}}",
+      "agent_platformConnectedHint": "Agent Platform connection verified. Enter the workspace to use it.",
       "configureRoute": "Choose a model",
       "defaultModel": "Default model",
       "defaultModelNamed": "Default model for {{name}}, choose another",
       "noteEnabled": "Uses a Model Hub route",
       "notEnabled": "Not enabled",
       "installAndEnable": "Install and enable",
-      "installedNotEnabled": "Installed, not enabled",
       "moreAssistants": "More assistants",
-      "moreAssistantsNote": "Claude Code, Codex and OpenCode can work in Avibe too. Turn them on now or any time later.",
       "moreAssistantsShow": "Show more assistants",
       "moreAssistantsAttention": "Needs attention",
       "noteNotEnabled": "Enable to use your models",
@@ -7335,7 +7460,13 @@
       "modelsUnreadable": "Could not read the models.",
       "noModelsToPick": "No provider supplies a model yet.",
       "suppliersChanged": "This model's providers changed. Pick it again.",
-      "modelPickFailed": "Could not save the model. Try again."
+      "modelPickFailed": "Could not save the model. Try again.",
+      "otherAssistantsHeading": "Other assistants (change anytime in Settings)",
+      "moreAssistantsHide": "Hide more assistants",
+      "moreAssistantsExpand": "Show",
+      "moreAssistantsCollapse": "Hide",
+      "backupsShort_one": "· 1 backup",
+      "backupsShort_other": "· {{count}} backups"
     },
     "connection": {
       "method": "Connection method",
@@ -7442,7 +7573,7 @@
       "subtitle": "Add a subscription or API Key. Model Hub handles routing.",
       "stageLabel": "Providers connect to Model Hub, which routes to assistants",
       "gatewayName": "Model Hub",
-      "gatewayTagline": "Connect once, share with every assistant",
+      "gatewayTagline": "Connect once, share across assistants",
       "gatewayInstalling": "Installing Model Hub…",
       "gatewayStarting": "Starting Model Hub…",
       "gatewayNotReady": "Model Hub is not ready. Try again.",
@@ -8066,11 +8197,14 @@
       "expired": "This request has expired. Ask for a new one in the conversation.",
       "canceled": "This request was canceled.",
       "needsUpdate": "This iPhone’s Avibe does not support health data. Update Avibe first.",
-      "needsUpdateExpansion": "Update Avibe on this iPhone to add these. Your current sync keeps running."
+      "needsUpdateExpansion": "Update Avibe on this iPhone to add these. Your current sync keeps running.",
+      "retired": "This request is no longer active. If you still need the data, ask again here."
     },
     "landing": {
       "authorize": "Read this iPhone’s {{metrics}}, and sync them to this instance. Next, choose access in Avibe and iOS.",
-      "openConversations": "Open conversations"
+      "openConversations": "Open conversations",
+      "retiredTitle": "Health data request no longer active",
+      "retiredBody": "If you still need the data, ask again in a conversation."
     },
     "metric": {
       "steps": "Steps",
@@ -8087,6 +8221,7 @@
   "devices": {
     "title": "Devices",
     "subtitle": "Which devices can open this Avibe, and what each can do.",
+    "deviceChannelWait": "Device features are waiting for another program to end before the update can finish: {{label}} (PID {{pid}}).",
     "listSeparator": ", ",
     "partSeparator": " · ",
     "dot": "·",
@@ -8195,7 +8330,8 @@
       "computerUseReady": "Ready",
       "computerUseNeedsPermission": "Needs permission",
       "computerUseUnavailable": "Unavailable right now",
-      "healthOff": "Not connected. To use it, connect Health in the Avibe App on the iPhone."
+      "healthOff": "Not connected. To use it, connect Health in the Avibe App on the iPhone.",
+      "healthUpdateRequired": "Update Avibe on this iPhone and open it once to keep syncing."
     },
     "health": {
       "steps": "steps",
@@ -8204,7 +8340,9 @@
       "sleep": "sleep",
       "heartRate": "heart rate",
       "restingHeartRate": "resting heart rate",
-      "hrv": "heart rate variability"
+      "hrv": "heart rate variability",
+      "clearAction": "Clear Health data",
+      "clearedToast": "Cleared Health data"
     },
     "detail": {
       "connection": "Connection",
@@ -8248,9 +8386,6 @@
       "computerSignInPlain": "Sign in with your Avibe account and choose this Avibe under Instances."
     },
     "confirm": {
-      "removeTitle": "Sign out {{name}}?",
-      "removeBody": "The health data this device synced to this Avibe will be deleted. After signing in again, authorize it on the device once more.",
-      "removeAction": "Sign out and delete health data",
       "turnOffTitle": "Turn off remote access?",
       "turnOffFrom": "You are using it remotely from {{device}}.",
       "turnOffLocked_one": "Once off, this device and {{count}} other cannot open it; turn it back on at {{host}}.",
@@ -8264,22 +8399,19 @@
       "turnOffBodyPlain": "{{locked}} {{kept}}",
       "turnOffAction": "Turn off remote access",
       "healthOffTitle": "Turn off Health?",
-      "healthOffBody": "Synced Health data is deleted. To use it again, connect Health on the iPhone.",
+      "healthOffBody": "Sync stops; Health data already synced stays. To sync again, connect Health on the iPhone.",
       "healthOffAction": "Turn off Health",
+      "healthClearTitle": "Clear Health data?",
+      "healthClearBody": "All Health data on this Avibe is deleted and Health is disconnected on every phone. This cannot be undone.",
+      "healthClearAction": "Clear",
       "removeOthersTitle": "Sign out all other devices?",
       "removeOthersBody": "Every device but this one, {{count}} in all, is signed out of {{account}}.",
-      "removeOthersBodyHealth": "Every device but this one, {{count}} in all, is signed out of {{account}}. Health data synced from them is deleted.",
       "removeOthersAction": "Sign out all",
       "removeOthersBodyPlain_one": "Every device but this one, {{count}} in all, is signed out.",
       "removeOthersBodyPlain_other": "Every device but this one, {{count}} in all, is signed out.",
-      "removeOthersBodyHealthPlain_one": "Every device but this one, {{count}} in all, is signed out. Health data synced from them is deleted.",
-      "removeOthersBodyHealthPlain_other": "Every device but this one, {{count}} in all, is signed out. Health data synced from them is deleted.",
       "removeAllRemoteTitle": "Sign out all remote devices?",
       "removeAllRemoteBody": "Every device signed in from elsewhere is signed out, other people's included. Pages on this computer are not affected.",
-      "removeAllRemoteBodyHealth": "Every device signed in from elsewhere is signed out, other people's included. The health data they synced here is deleted once this Avibe's owner is confirmed; if that cannot be confirmed it is kept. Pages on this computer are not affected.",
       "turnOffLockedAll": "Once off, no remote device can open it, this one included; turn it back on at the computer running Avibe.",
-      "removeBodyAtHost": "The health data this device synced here is deleted once this Avibe's owner is confirmed; if that cannot be confirmed it is kept, and Health can be disconnected here on its own afterwards.",
-      "removeActionAtHost": "Sign out",
       "turnOffKeptMember": "The domain is kept."
     },
     "activity": {
@@ -8396,7 +8528,7 @@
       "validUntil": "valid until {{date}}",
       "noCertificate": "no valid certificate",
       "directOnly": "Direct and relay only",
-      "directOnlyHint": "Uses the Cloudflare tunnel once to connect, then only direct and relay.",
+      "directOnlyHint": "Each open first goes through the Cloudflare tunnel to find this computer, then uses only direct and relay; without the tunnel it cannot open.",
       "choiceHintDesktop": "This choice is for this device only. If Direct and relay only then cannot connect, Avibe Desktop goes back to Automatic by itself.",
       "choiceHintDesktopPlain": "This choice is for this device only.",
       "choiceRevertedDirectUndated": "Direct and relay only could not connect, so the App went back to Automatic by itself.",
@@ -8434,7 +8566,7 @@
       "after": "After renaming",
       "signedOut": "Every device is signed out and signs in again at the new address.",
       "links": "Show Page and file links already sent stop working.",
-      "health": "Synced Health data is deleted; connect Health again on the iPhone.",
+      "health": "Health stops syncing and data already synced stays; connect Health again on the iPhone.",
       "confirmTitle": "Change to {{host}}?",
       "confirmBody": "This cannot be undone. {{host}} stops working at once and every device is signed out, this one included. Until {{date}} only your account can take it back.",
       "confirm": "Change the domain",
@@ -8455,7 +8587,7 @@
       "howSelf": "This one: it clears itself and moves to the new address when you rename.",
       "howHost": "The computer running Avibe: nothing to do.",
       "howIphone": "In the Avibe App, open Instances, tap your account, then choose Sign out on this device.",
-      "howDesktop": "In Avibe Desktop, open Instances, choose your account under Account, then Sign out on this device.",
+      "howDesktop": "In Avibe Desktop, click the instance name at the bottom left to open Instances, then choose Sign out on this device under Account.",
       "howHomeScreen": "Open Avibe from the home screen and choose Sign out under More.",
       "howBrowser": "In that browser, open {{host}}, click your avatar and choose Sign out (on a phone, under More).",
       "howPushOnly": "Notifications only, not signed in: nothing to do.",

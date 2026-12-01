@@ -229,9 +229,6 @@ def create_app(
             computer_script_sessions,
         )
         controller.computer_script_interactions = computer_script_interactions
-    computer_script_sessions.add_invalidation_listener(
-        computer_script_interactions.invalidate_token,
-    )
     from core.computer_js_kernels import MAX_CODE_BYTES, ComputerJsKernelManager
 
     computer_js_kernels = getattr(controller, "computer_js_kernels", None)
@@ -835,6 +832,11 @@ def create_app(
         armed = watchdog.arm_warm_census(controller)
         return {"armed": armed, "controller_pid": os.getpid()}
 
+    @app.post('/internal/device-owner-proof/refresh')
+    async def _refresh_device_owner_proof():
+        from storage.mobile_read_proof import refresh_service_proof
+        return {'ready': await asyncio.to_thread(refresh_service_proof)}
+
     @app.get("/internal/health")
     async def _health() -> dict[str, Any]:
         from vibe.desktop_runtime import desktop_runtime_id
@@ -1128,10 +1130,8 @@ def create_app(
             "result": result,
         }
 
-    async def _computer_script_interaction(
-        request: Request,
-        operation: str,
-    ) -> Any:
+    @app.post("/internal/computer-script/notify")
+    async def _computer_script_notify(request: Request) -> Any:
         try:
             payload = await _bounded_json_object(
                 request,
@@ -1180,27 +1180,13 @@ def create_app(
                 },
             )
         try:
-            if operation == "notify":
-                result = await computer_script_interactions.notify(
-                    connection_token,
-                    message,
-                )
-            else:
-                result = await computer_script_interactions.confirm(
-                    connection_token,
-                    message,
-                )
+            result = await computer_script_interactions.notify(
+                connection_token,
+                message,
+            )
         except (ComputerScriptSessionError, ComputerScriptInteractionError) as exc:
             return _computer_script_interaction_error(exc)
         return {"ok": True, "result": result}
-
-    @app.post("/internal/computer-script/notify")
-    async def _computer_script_notify(request: Request) -> Any:
-        return await _computer_script_interaction(request, "notify")
-
-    @app.post("/internal/computer-script/confirm")
-    async def _computer_script_confirm(request: Request) -> Any:
-        return await _computer_script_interaction(request, "confirm")
 
     @app.post("/internal/computer-script/close")
     async def _computer_script_close(request: Request) -> Any:

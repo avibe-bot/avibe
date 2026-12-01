@@ -143,6 +143,24 @@ private final class SheetFixtureRootViewController: UIViewController,
         super.viewDidAppear(animated)
         guard !hasStarted else { return }
         hasStarted = true
+        if let raw = ProcessInfo.processInfo.environment["AVIBE_FIXTURE_SHOW_HOME_URL"],
+           let url = URL(string: raw), url.scheme == "https", url.host == "127.0.0.1",
+           let origin = WebOrigin(url: url) {
+            let configuration = NativeBridgeConfiguration.make(
+                instanceOrigin: origin, websiteDataStore: .nonPersistent(),
+                setOuterScrollLocked: { _, _ in true },
+                openShowInSafari: { [weak self] _, target in
+                    guard let self else { return false }
+                    return InAppSafariPresenter.present(target, from: self)
+                }
+            )
+            let webView = WKWebView(frame: view.bounds, configuration: configuration)
+            webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            view.addSubview(webView)
+            runtimeWebView = webView
+            webView.load(URLRequest(url: url))
+            return
+        }
         if ProcessInfo.processInfo.environment["AVIBE_FIXTURE_HOLD"] == "1" {
             // The hold-to-talk touch smoke (FixtureHoldPage.swift): no sheet, no account.
             let hold = FixtureHoldViewController()

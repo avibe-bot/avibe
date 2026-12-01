@@ -1,5 +1,6 @@
 """Signed fixture origin, independently of the hosted qualification evidence."""
 import json
+import sys
 
 import pytest
 
@@ -8,6 +9,29 @@ from tests.engine_channel_support import LocalVerifier, Signer, envelope_bytes, 
 
 channel = publish.channel
 A, B = ('model-hub-engine-v8.0.63-1', 'model-hub-engine-v8.0.63-2')
+
+
+@pytest.mark.parametrize('role', ['prepare', 'sign', 'upload'])
+def test_root_without_committed_manifest_never_authorizes_publication(tmp_path, monkeypatch, role):
+    path = tmp_path / 'vibe/model_hub_runtime/engine_channel_roots.json'
+    path.parent.mkdir(parents=True)
+    path.write_bytes(publish.producer.TRUST_ROOTS_PATH.read_bytes())
+    assert channel.parse_trust_roots(path.read_bytes()).commissioned
+    publish.git(tmp_path, 'init', '-q')
+    publish.git(tmp_path, 'add', '.')
+    publish.git(tmp_path, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'root only')
+    monkeypatch.setenv('GITHUB_REF', 'refs/heads/master')
+    monkeypatch.setenv('GITHUB_REPOSITORY', publish.producer.REPOSITORY)
+    output = tmp_path / 'job-output'
+    monkeypatch.setenv('GITHUB_OUTPUT', str(output))
+    monkeypatch.setattr(publish.rehearsal, 'api', lambda *_: pytest.fail('no remote request expected'))
+    monkeypatch.setattr(sys, 'argv', ['publish', role, '--repo', str(tmp_path)])
+    if role == 'prepare':
+        publish.main()
+    else:
+        with pytest.raises(publish.Error, match='no commissioned manifest'):
+            publish.main()
+    assert not output.exists()
 
 
 @pytest.fixture

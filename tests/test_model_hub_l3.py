@@ -3423,8 +3423,9 @@ def test_gateway_exhaustion_uses_no_time_copy_when_an_earlier_hop_recovers(
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("refusal", [False, True], ids=["timeout", "request_refused"])
 def test_gateway_streamed_fallback_settles_source_before_rendering_next_current(
-    tmp_path: Path,
+    tmp_path: Path, refusal: bool,
 ) -> None:
     async def exercise() -> None:
         first = _source("src_primary01", "Primary")
@@ -3434,8 +3435,8 @@ def test_gateway_streamed_fallback_settles_source_before_rendering_next_current(
             sources=[first, second],
             outcomes=[
                 _outcome(
-                    RawOutcomeKind.TIMEOUT,
-                    status=200,
+                    RawOutcomeKind.HTTP_ERROR if refusal else RawOutcomeKind.TIMEOUT,
+                    status=403 if refusal else 200,
                     source_id=first.id,
                     stream_started=True,
                 ),
@@ -3466,12 +3467,13 @@ def test_gateway_streamed_fallback_settles_source_before_rendering_next_current(
                     json={"model": "shared-model", "input": "ping", "stream": False},
                     headers={"Authorization": f"Bearer {token}"},
                 )
-                assert response.status == 502
+                assert response.status == (400 if refusal else 502)
                 payload = await response.json()
                 assert payload["error"] == {
                     "type": "stream_interrupted",
                     "code": "stream_interrupted",
-                    "message": i18n_t("modelHub.errors.stream_interrupted", "en"),
+                    "message": (i18n_t("modelHub.launch.request_refused", "en", source="Primary") if refusal
+                                else i18n_t("modelHub.errors.stream_interrupted", "en")),
                 }
         finally:
             await gateway.close()
@@ -3501,7 +3503,7 @@ def test_gateway_streamed_fallback_settles_source_before_rendering_next_current(
             "channel": "hub",
             "reason": "stream_interrupted",
             "stream_started": True,
-            "http_status": 200,
+            "http_status": 403 if refusal else 200,
             "upstream_error_code": None,
         }
         _assert_valid("turn-provenance.schema.json", record)

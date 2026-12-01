@@ -20,8 +20,11 @@ from datetime import datetime, timedelta, timezone
 import json
 import logging
 from pathlib import Path
+import re
 from typing import Any, TypedDict
 from uuid import UUID
+
+import psutil
 
 from core.computer_use import desktop_computer_use_dir
 
@@ -46,6 +49,7 @@ class DesktopUpdateStatus(TypedDict):
     has_update: bool
     auto_update: bool | None
     remote_install_allowed: bool
+    install: dict[str, str] | None
     remote_request: "RemoteDesktopUpdateStatus | None"
     host_actions: list[str]
     control_request: dict[str, Any] | None
@@ -79,6 +83,51 @@ REMOTE_UPDATE_PHASES = frozenset(
         "expired",
     }
 )
+
+
+_TARGET_VERSION = re.compile(
+    r"^[0-9]+(?:\.[0-9]+){2}"
+    r"(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z-]+)*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+
+
+def valid_target_version(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) > 96 or not _TARGET_VERSION.fullmatch(value):
+        return None
+    return value
+
+
+def _local_install(payload: object) -> dict[str, str] | None:
+    """Only a live installer, or the short handoff to the relaunched shell."""
+    if not isinstance(payload, dict):
+        return None
+    target = valid_target_version(payload.get("target"))
+    start = _parse_timestamp(payload.get("started_at"))
+    pid = payload.get("shell_pid")
+    if not target or not start or type(pid) is not int or not 0 < pid <= 2**31 - 1:
+        return None
+    started = datetime.fromisoformat(start.replace("Z", "+00:00"))
+    now = datetime.now(timezone.utc)
+    if started > now:
+        return None
+    if payload.get("restarting_at") is not None:
+        handoff = _parse_timestamp(payload["restarting_at"])
+        if not handoff:
+            return None
+        handed = datetime.fromisoformat(handoff.replace("Z", "+00:00"))
+        if not started <= handed <= now or now - handed > timedelta(minutes=5):
+            return None
+        phase = "restarting"
+    else:
+        try:
+            process = psutil.Process(pid)
+            if process.create_time() > started.timestamp() or process.status() == psutil.STATUS_ZOMBIE:
+                return None
+        except (psutil.Error, OSError, OverflowError, ValueError):
+            return None
+        phase = "installing"
+    return {"phase": phase, "target": target, "started_at": start}
 
 
 def desktop_update_status_path(**kwargs: Any) -> Path:
@@ -129,6 +178,7 @@ def parse_desktop_update_status(payload: object) -> DesktopUpdateStatus | None:
         "has_update": has_update,
         "auto_update": auto_update,
         "remote_install_allowed": remote_install_allowed,
+        "install": _local_install(payload.get("install")),
         "remote_request": _parse_remote_request(payload.get("remote_request")),
         "host_actions": _parse_host_actions(payload.get("host_actions")),
         "control_request": _parse_control_receipt(payload.get("control_request")),
@@ -279,6 +329,7 @@ def desktop_update_snapshot(runtime_version: str, path: Path | None = None) -> d
         "checked_at": status["checked_at"] if status else None,
         "auto_update": status["auto_update"] if status else None,
         "remote_install_allowed": status["remote_install_allowed"] if status else False,
+        "install": status.get("install") if status else None,
         "remote_request": status["remote_request"] if status else None,
         "host_actions": status["host_actions"] if status else [],
         "control_request": control,

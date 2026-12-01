@@ -491,48 +491,6 @@ final class DirectPathAppTests: XCTestCase {
         }
     }
 
-    /// The Action Button's hidden WebView asks the gate through the model
-    /// (`VoiceCaptureLoadGate.provider`), by its take's own host. A take
-    /// kept for an instance that is no longer the one shown still loads
-    /// through the listener that host is routed to, so its gate follows
-    /// that listener: held while the background has it closed, as the
-    /// page's own gate for that instance is. A host that was never opened
-    /// has no route, and a take on another store has none of ours: open.
-    @MainActor
-    func testTheVoiceGateSpeaksForATakesHostWhateverInstanceIsShown() async throws {
-        let transport = StandInDirectTransport()
-        let app = try await makeApp(directTransport: transport)
-        let first = try await select("instance-1", in: app)
-        let routed = try XCTUnwrap(WebOrigin(url: first.instance.url))
-        let neverOpened = try XCTUnwrap(
-            WebOrigin(url: try XCTUnwrap(URL(string: "https://never-opened.example")))
-        )
-        let store = app.websiteDataStore.identifier
-        let gate = try XCTUnwrap(VoiceCaptureLoadGate.provider)
-        XCTAssertEqual(gate(routed, store), .open)
-
-        // Another instance is the one shown now.
-        let second = try await select("instance-2", in: app)
-        let shown = try XCTUnwrap(WebOrigin(url: second.instance.url))
-        XCTAssertEqual(app.route, .browser(second))
-        XCTAssertEqual(gate(routed, store), .open, "its listener serves")
-
-        enterBackground()
-        XCTAssertEqual(
-            gate(routed, store), .held,
-            "not the instance shown, but still routed to the closed listener"
-        )
-        XCTAssertEqual(gate(routed, store), app.directLoadGate(for: first), "as the page's gate for it")
-        XCTAssertEqual(gate(shown, store), app.directLoadGate(for: second))
-        XCTAssertEqual(gate(neverOpened, store), .open, "no route: WebKit's normal path")
-        XCTAssertEqual(gate(routed, UUID()), .open, "another store has no route of ours")
-
-        // The return settles: the listener serves again, or failed.
-        enterForeground()
-        try await eventually { gate(routed, store) != .held }
-        XCTAssertEqual(gate(routed, store), app.directLoadGate(for: first))
-    }
-
     /// A held open belongs to the runtime identity it was made under: an
     /// open that replaces it, or a sign-out, ends it, and the return then
     /// creates nothing for it.
@@ -668,6 +626,297 @@ final class DirectPathAppTests: XCTestCase {
             .detachedRetained
         )
         XCTAssertEqual(platform.cancelCalls, 0)
+    }
+
+    // MARK: Schedules claimed over the device channel (#4510)
+
+    /// The instance's side of the device channel for these checks: it
+    /// confirms the stored link's manifest, hands queued claims to the held
+    /// poll and takes receipts.
+    private final class ClaimingInstance: @unchecked Sendable {
+        private let lock = NSLock()
+        private var queue: [[String: Any]] = []
+        private var epochValue = 3
+        private var retired = false
+        /// The row is over: the instance no longer knows this link, so the
+        /// App's held poll drops it and ends.
+        func retire() { lock.withLock { retired = true } }
+        var epoch: Int {
+            get { lock.withLock { epochValue } }
+            set { lock.withLock { epochValue = newValue } }
+        }
+        func enqueue(_ claim: [String: Any]) { lock.withLock { queue.append(claim) } }
+        func answer(_ request: FakeDeviceChannel.Request) -> DeviceChannelResponse {
+            if lock.withLock({ retired }) {
+                return DeviceChannelResponse(status: 401, body: ["ok": false, "code": "unknown_credential"], retryAfter: nil)
+            }
+            switch request.path {
+            case .manifest:
+                return DeviceChannelResponse(status: 200, body: [
+                    "device_channel": 1, "device_id": "dev_1", "link_epoch": testEpoch(epoch),
+                    "accepted_at": "2026-11-29T10:00:00Z",
+                ], retryAfter: nil)
+            case .claim:
+                let next = lock.withLock { queue.isEmpty ? nil : queue.removeFirst() }
+                return DeviceChannelResponse(status: 200, body: ["requests": next.map { [$0] } ?? []], retryAfter: nil)
+            case .result:
+                return DeviceChannelResponse(status: 200, body: ["state": "done"], retryAfter: nil)
+            default:
+                return DeviceChannelResponse(status: 200, body: [:], retryAfter: nil)
+            }
+        }
+    }
+
+    /// An App with a stored link to instance-1, the switch on, and that
+    /// instance open in front: its own poll confirms the link and claims.
+    @MainActor
+    private func claimedScheduleApp(
+        now: Date, platform: RuntimeSystemSchedulePlatform, channelEnabled: Bool = true,
+        session: SessionAnswerOverride? = nil
+    ) async throws -> (app: AppModel, instance: ClaimingInstance, store: MemoryDeviceLinkStore, channel: FakeDeviceChannel,
+                       page: RuntimePage) {
+        let store = MemoryDeviceLinkStore()
+        store.records = [Self.linkRecord(bearer: "bearer-one-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", epoch: 3)]
+        let instance = ClaimingInstance()
+        let channel = FakeDeviceChannel()
+        // Unlike a real held poll an empty claim answers at once: the
+        // latency keeps the loop from spinning.
+        channel.latency = .milliseconds(100)
+        channel.respond = { instance.answer($0) }
+        let app = try await makeApp(
+            directTransport: nil,
+            sessionResponse: session.map { session -> @Sendable () -> LocalHTTPResponse? in { session.response } },
+            systemSchedulePlatform: platform, systemScheduleNow: { now },
+            deviceChannel: (store, channel, DeviceResultMemoryStore()), deviceChannelEnabled: channelEnabled
+        )
+        let runtime = try await select("instance-1", in: app)
+        let page = try await showRuntimePage(app, runtime)
+        // The held poll ends with the row, without holding the App (whose
+        // data store the fixture checks is released).
+        addTeardownBlock { @MainActor [weak app] in
+            app?.showInstancePicker()
+            instance.retire()
+        }
+        return (app, instance, store, channel, page)
+    }
+
+    private static func linkRecord(bearer: String, epoch: Int) -> DeviceLinkRecord {
+        DeviceLinkRecord(
+            accountID: "account-1", instanceID: "instance-1", origin: "https://instance-one.example",
+            installationID: "installation",
+            current: DeviceLinkCredential(bearer: bearer, deviceID: "dev_1", linkEpoch: testEpoch(epoch), shellVersion: "2.0 (100)"),
+            candidate: nil
+        )
+    }
+
+    /// A claim as the instance hands it over its link.
+    private func scheduleClaim(
+        _ operation: String, id: String, item: String, epoch: Int = 3, now: Date, deadline: TimeInterval = 600
+    ) -> [String: Any] {
+        let formatter = ISO8601DateFormatter()
+        var args: [String: Any] = ["purpose": "user"]
+        if operation.hasSuffix(".create") {
+            args = ["title": "Take medicine", "fire_at": formatter.string(from: now.addingTimeInterval(3_600)),
+                    "time_zone": "Asia/Shanghai"]
+        }
+        return [
+            "id": id, "operation": operation, "item_id": item, "instance_id": "instance-1",
+            "device_id": "dev_1", "link_epoch": testEpoch(epoch), "session_id": "session-1",
+            "generation": 1, "lease_token": "lease-\(id)",
+            "deadline_at": formatter.string(from: now.addingTimeInterval(deadline)),
+            // The lease ends long before the deadline: that alone ends nothing.
+            "lease_expires_at": formatter.string(from: now.addingTimeInterval(-60)),
+            "args": args,
+        ]
+    }
+
+    /// The receipts the instance has taken for `id`, newest last.
+    private func receipts(_ channel: FakeDeviceChannel, for id: String) -> [[String: Any]] {
+        channel.requests.filter { $0.path == .result && $0.body?["id"] as? String == id }
+            .compactMap { $0.body?["receipt"] as? [String: Any] }
+    }
+
+    @MainActor
+    func testAClaimedAlarmIsConfirmedNativelyAndSettledOverItsLink() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let platform = RuntimeSystemSchedulePlatform()
+        let (app, instance, _, channel, page) = try await claimedScheduleApp(now: now, platform: platform)
+        defer { page.close() }
+        let id = "dreq_00000000000000000000000000000001"
+        instance.enqueue(scheduleClaim("alarm.create", id: id, item: id, now: now))
+        try await eventually { app.systemScheduleConfirmation?.request.operationID == id }
+        let confirmation = try XCTUnwrap(app.systemScheduleConfirmation)
+        XCTAssertEqual(confirmation.request.title, "Take medicine")
+        XCTAssertEqual(confirmation.instanceName, "One")
+        // Presented: the instance hears it is waiting for the person.
+        try await eventually { channel.requests.contains { $0.path == .progress } }
+        app.confirmSystemSchedule(id: confirmation.id)
+        try await eventually { self.receipts(channel, for: id).last?["state"] as? String == "scheduled" }
+        XCTAssertEqual(platform.systemCreationCalls, 1)
+        XCTAssertEqual(channel.requests.last { $0.path == .result }?.bearer, "bearer-one-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    }
+
+    /// The ledger's owner is the account's, not the link's: an alarm set over
+    /// one link of this iPhone stays cancellable over its next link.
+    @MainActor
+    func testAnAlarmSetOverOneLinkIsCancelledOverTheNext() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let platform = RuntimeSystemSchedulePlatform()
+        let (app, instance, store, channel, page) = try await claimedScheduleApp(now: now, platform: platform)
+        defer { page.close() }
+        let create = "dreq_00000000000000000000000000000002"
+        instance.enqueue(scheduleClaim("alarm.create", id: create, item: create, now: now))
+        try await eventually(
+            diagnostic: {
+                let paths = channel.requests.map(\.path.rawValue)
+                let shown = paths.count <= 10 ? "\(paths)" : "\(Array(paths.prefix(5)))...\(Array(paths.suffix(5)))"
+                return "applicationState=\(UIApplication.shared.applicationState.rawValue), route=\(app.route), webContentTerminated=\(page.webContentProcessTerminated), channelRequests=\(paths.count) \(shown)"
+            }
+        ) { app.systemScheduleConfirmation != nil }
+        app.confirmSystemSchedule(id: try XCTUnwrap(app.systemScheduleConfirmation).id)
+        try await eventually { self.receipts(channel, for: create).last?["state"] as? String == "scheduled" }
+        page.close()
+
+        // Linked anew on the same account: a new bearer and epoch, confirmed
+        // by the instance when the instance is opened again.
+        store.records = [Self.linkRecord(bearer: "bearer-two-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", epoch: 4)]
+        instance.epoch = 4
+        _ = try await select("instance-2", in: app)
+        let reopened = try await showRuntimePage(app, try await select("instance-1", in: app))
+        defer { reopened.close() }
+        let cancel = "dreq_00000000000000000000000000000003"
+        instance.enqueue(scheduleClaim("alarm.cancel", id: cancel, item: create, epoch: 4, now: now))
+        try await eventually { self.receipts(channel, for: cancel).last?["state"] as? String == "cancelled" }
+        XCTAssertEqual(platform.cancelCalls, 1)
+        XCTAssertEqual(channel.requests.last { $0.path == .result }?.bearer, "bearer-two-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    }
+
+    /// A lapse while the confirmation is up creates and settles nothing, and
+    /// the request is left to its lease. Signed in again, the same claim
+    /// delivered again is asked again and completes.
+    @MainActor
+    func testALapseDuringAClaimedConfirmationSettlesNothing() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let platform = RuntimeSystemSchedulePlatform()
+        let session = SessionAnswerOverride()
+        let (app, instance, _, channel, page) = try await claimedScheduleApp(now: now, platform: platform, session: session)
+        defer { page.close() }
+        let id = "dreq_00000000000000000000000000000004"
+        let claim = scheduleClaim("alarm.create", id: id, item: id, now: now)
+        instance.enqueue(claim)
+        try await eventually { app.systemScheduleConfirmation != nil }
+        let first = try XCTUnwrap(app.systemScheduleConfirmation)
+        // The account now owes a second factor: link use is suspended.
+        session.replace(with: LocalHTTPResponse(status: 403, headers: [("Content-Type", "application/json")], body: Data("""
+            {"error":"two_factor_required","email":"max@example.com","gate":"challenge","methods":["totp"]}
+            """.utf8)))
+        _ = try? await app.mobileSessionCoordinator.refresh()
+        app.confirmSystemSchedule(id: first.id)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(platform.systemCreationCalls, 0)
+        XCTAssertTrue(receipts(channel, for: id).isEmpty)
+
+        // Signed in again; the lease ran out and the instance hands it over again.
+        session.clear()
+        _ = try await app.mobileSessionCoordinator.refresh()
+        let page2 = try await showRuntimePage(app, try await select("instance-1", in: app))
+        defer { page2.close() }
+        // Delivered again under a new lease.
+        var again = claim
+        again["lease_token"] = "lease-again"
+        instance.enqueue(again)
+        try await eventually(timeout: .seconds(10)) { app.systemScheduleConfirmation != nil }
+        app.confirmSystemSchedule(id: try XCTUnwrap(app.systemScheduleConfirmation).id)
+        try await eventually { self.receipts(channel, for: id).last?["state"] as? String == "scheduled" }
+        XCTAssertEqual(platform.systemCreationCalls, 1)
+    }
+
+    /// A late claimed cancel leaves a create the person is still being asked
+    /// about alone (it is admitted only once durable, which it never is).
+    @MainActor
+    func testALateClaimedCancelLeavesAPendingConfirmationUp() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let platform = RuntimeSystemSchedulePlatform()
+        let (app, instance, _, channel, page) = try await claimedScheduleApp(now: now, platform: platform)
+        defer { page.close() }
+        let create = "dreq_00000000000000000000000000000031"
+        instance.enqueue(scheduleClaim("alarm.create", id: create, item: create, now: now))
+        try await eventually { app.systemScheduleConfirmation != nil }
+        let late = "dreq_00000000000000000000000000000032"
+        instance.enqueue(scheduleClaim("alarm.cancel", id: late, item: create, now: now, deadline: -1))
+        try await eventually { self.receipts(channel, for: late).last?["state"] as? String == "expired" }
+        let confirmation = try XCTUnwrap(app.systemScheduleConfirmation, "still asked")
+        app.confirmSystemSchedule(id: confirmation.id)
+        try await eventually { self.receipts(channel, for: create).last?["state"] as? String == "scheduled" }
+        XCTAssertEqual(platform.systemCreationCalls, 1)
+        XCTAssertEqual(platform.cancelCalls, 0)
+    }
+
+    /// Leaving for the instance list is no account change: a pending claimed
+    /// confirmation stays.
+    @MainActor
+    func testTheInstanceListKeepsAPendingClaimedConfirmation() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let platform = RuntimeSystemSchedulePlatform()
+        let (app, instance, _, channel, page) = try await claimedScheduleApp(now: now, platform: platform)
+        defer { page.close() }
+        let id = "dreq_00000000000000000000000000000016"
+        instance.enqueue(scheduleClaim("alarm.create", id: id, item: id, now: now))
+        try await eventually { app.systemScheduleConfirmation != nil }
+        app.showInstancePicker()
+        let confirmation = try XCTUnwrap(app.systemScheduleConfirmation, "still asked")
+        app.confirmSystemSchedule(id: confirmation.id)
+        try await eventually { self.receipts(channel, for: id).last?["state"] as? String == "scheduled" }
+        XCTAssertEqual(platform.systemCreationCalls, 1)
+    }
+
+    /// With the switch off the App claims nothing over a link an earlier
+    /// build left; with it on, the same App claims.
+    @MainActor
+    func testWithTheChannelOffNothingIsClaimed() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        for enabled in [true, false] {
+            let (_, _, _, channel, page) = try await claimedScheduleApp(
+                now: now, platform: RuntimeSystemSchedulePlatform(), channelEnabled: enabled
+            )
+            defer { page.close() }
+            if enabled {
+                try await eventually { channel.requests.contains { $0.path == .claim } }
+            } else {
+                try await Task.sleep(for: .milliseconds(300))
+                XCTAssertFalse(channel.requests.contains { $0.path == .claim })
+            }
+        }
+    }
+
+    // MARK: The old bridge once the App announces the channel (#4510 D1)
+
+    /// With the switch on, the old bridge refuses a marked binding, and an
+    /// unclassified one whose document was never verified (a page loaded
+    /// without the instance's own answer): the gate's rules are in
+    /// `SystemScheduleClaimsTests`, its version read in `NavigationPolicyTests`.
+    @MainActor
+    func testWithTheChannelOnTheOldBridgeNeedsAVerifiedLegacyDocument() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        for marked in [true, false] {
+            let platform = RuntimeSystemSchedulePlatform()
+            let app = try await makeApp(
+                directTransport: nil, systemSchedulePlatform: platform, systemScheduleNow: { now },
+                deviceChannelEnabled: true
+            )
+            if marked {
+                DeviceChannelV1Marks(defaults: try XCTUnwrap(appDefaults)).insert(accountID: "account-1", instanceID: "instance-1")
+            }
+            let runtime = try await select("instance-1", in: app)
+            let page = try await showRuntimePage(app, runtime)
+            defer { page.close() }
+            do {
+                _ = try await page.systemScheduleRequest(scheduleParams(requestID: "request-1", operationID: "operation-1", now: now))
+                XCTFail("marked: \(marked): refused")
+            } catch {}
+            XCTAssertNil(app.systemScheduleConfirmation)
+            XCTAssertEqual(platform.scheduleCalls, 0)
+        }
     }
 
     @MainActor
@@ -5595,7 +5844,7 @@ final class DirectPathAppTests: XCTestCase {
         )
         XCTAssertEqual(try ProxyConfigurationWrites.count(), routeWrites + 2)
         // A late report for the first instance changes nothing.
-        transport.report(.lost, for: target)
+        transport.report(.lost(.idle), for: target)
         XCTAssertEqual(directStatus(app, instance)?.sequence, 2)
 
         // Signing out rotates the store; the new one starts with no route
@@ -5842,6 +6091,114 @@ final class DirectPathAppTests: XCTestCase {
         XCTAssertEqual(store.preference(accountID: "account-1", origin: two.serialized).mode, .tunnel)
     }
 
+    /// Never locked out by a connection choice (Product, 2026-11-28).
+    /// 「仅直连和中继」 whose open fails goes back to automatic, says so, and
+    /// opens again. 重试 on the failure screen tries one more way each
+    /// press: the first through the listener again, the second and later by
+    /// WebKit's own path for the host (its route is taken off), as Safari's
+    /// pages go.
+    @MainActor
+    func testAFailedOpenNeverLocksTheUserOutAndRetryTriesEveryWayIn() async throws {
+        let transport = StandInDirectTransport()
+        let app = try await makeApp(directTransport: transport, networkPath: StandInNetworkPath())
+        let store = DirectPathPreferenceStore(defaults: try XCTUnwrap(appDefaults))
+        let firstStore = app.runtimeWebsiteDataStore
+
+        // B: a strict open that fails goes back to automatic and opens again.
+        store.set(DirectPathPreference(mode: .direct), accountID: "account-1", origin: instance.serialized)
+        let strict = try await select("instance-1", in: app)
+        let failedStrict = try XCTUnwrap(app.runtimeOpenAttempt)
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .failed, destination: .instance),
+            attemptID: failedStrict.id,
+            runtime: strict
+        )
+        let reverted = store.preference(accountID: "account-1", origin: instance.serialized)
+        XCTAssertEqual(reverted.mode, .automatic)
+        XCTAssertEqual(reverted.reverted?.reason, .unreachable)
+        XCTAssertEqual(reverted.reverted?.from, .direct)
+        try await eventually { (app.runtimeOpenAttempt?.id ?? 0) > failedStrict.id }
+        let runtime = try await waitForBrowser("instance-1", in: app)
+        XCTAssertEqual(firstStore.proxyConfigurations.flatMap(\.matchDomains), ["instance-one.example"])
+
+        // An automatic open that fails while the listener carried nothing
+        // that failed (nothing reached it at all): the failure screen.
+        let failed = try XCTUnwrap(app.runtimeOpenAttempt)
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .failed, destination: .instance),
+            attemptID: failed.id,
+            runtime: runtime
+        )
+        XCTAssertEqual(app.runtimeOpenAttempt?.id, failed.id)
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .failed)
+
+        // 重试, first press: the listener again, the route kept.
+        XCTAssertTrue(app.retryRuntimeOpen(attemptID: failed.id))
+        _ = try await waitForBrowser("instance-1", in: app)
+        XCTAssertEqual(firstStore.proxyConfigurations.flatMap(\.matchDomains), ["instance-one.example"])
+        let again = try XCTUnwrap(app.runtimeOpenAttempt)
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(stage: .failed, destination: .instance),
+            attemptID: again.id,
+            runtime: runtime
+        )
+
+        // Second press: WebKit's own path for the host; no route left, and
+        // counted once for the report (`route_fallbacks`).
+        let retriesBefore = DirectRouteFallbacks.shared.pending.first { $0.reason == .retry }?.count ?? 0
+        XCTAssertTrue(app.retryRuntimeOpen(attemptID: again.id))
+        _ = try await waitForBrowser("instance-1", in: app)
+        XCTAssertTrue(firstStore.proxyConfigurations.flatMap(\.matchDomains).isEmpty)
+        XCTAssertEqual(DirectRouteFallbacks.shared.pending.first { $0.reason == .retry }?.count, retriesBefore + 1)
+        XCTAssertEqual(store.preference(accountID: "account-1", origin: instance.serialized), reverted)
+    }
+
+    /// 「仅直连和中继」 and the open runs out of time before its first load
+    /// while the device has a network: back to automatic, dated
+    /// (`reverted.from` direct), and opened again, automatic (never locked
+    /// out, #4460's rule B, for a timeout; the failed load is
+    /// `testAFailedOpenNeverLocksTheUserOutAndRetryTriesEveryWayIn`). Without
+    /// a network nothing is changed and the open ends at the list (state
+    /// table row 12): no rule fires without a way to the instance.
+    /// Protects the timeout's own wiring in `expireRuntimeOpenAttemptIfNeeded`
+    /// (`fallBackFromListener`, network-gated): the rules and clock tests
+    /// below the model, and the failure path, do not reach it.
+    @MainActor
+    func testDirectOnlyGoesBackToAutomaticWhenItsOpenRunsOutOfTime() async throws {
+        let network = StandInNetworkPath()
+        let timing = RuntimeOpenManualTiming()
+        let transport = StandInDirectTransport()
+        let app = try await makeApp(
+            directTransport: transport,
+            runtimeOpenTiming: timing,
+            networkPath: network
+        )
+        let store = DirectPathPreferenceStore(defaults: try XCTUnwrap(appDefaults))
+        store.set(DirectPathPreference(mode: .direct), accountID: "account-1", origin: instance.serialized)
+
+        // Out of time, without a network: unchanged, and to the list.
+        network.isSatisfied = false
+        _ = try await select("instance-1", in: app)
+        timing.advance(by: .seconds(60))
+        XCTAssertEqual(app.lastRuntimeOpenTermination?.reason, .timedOut)
+        XCTAssertEqual(app.route, .onboarding(.instances))
+        XCTAssertEqual(store.preference(accountID: "account-1", origin: instance.serialized).mode, .direct)
+
+        // Out of time, with a network: automatic, dated, opened again.
+        network.isSatisfied = true
+        _ = try await select("instance-1", in: app)
+        let timedOut = try XCTUnwrap(app.runtimeOpenAttempt).id
+        timing.advance(by: .seconds(60))
+        let reverted = store.preference(accountID: "account-1", origin: instance.serialized)
+        XCTAssertEqual(reverted.mode, .automatic)
+        XCTAssertEqual(reverted.reverted?.reason, .unreachable)
+        XCTAssertEqual(reverted.reverted?.from, .direct)
+        XCTAssertEqual(app.lastRuntimeOpenTermination?.reason, .replaced)
+        XCTAssertGreaterThan(try XCTUnwrap(app.runtimeOpenAttempt).id, timedOut)
+        _ = try await waitForBrowser("instance-1", in: app)
+        XCTAssertEqual(try XCTUnwrap(app.directPreferenceProvider).read(instance), reverted)
+    }
+
     /// 「仅直连和中继」 with the path controller that enforces it: the page may
     /// choose it, the answer says it takes effect now (`pendingRelaunch`
     /// false), the choice is kept, and the instance opens again where the
@@ -5934,7 +6291,7 @@ final class DirectPathAppTests: XCTestCase {
         let opened = try XCTUnwrap(app.runtimeOpenAttempt).id
         let selections = transport.selections.count
 
-        transport.report(.lost, for: target)
+        transport.report(.lost(.idle), for: target)
         // The controller's own wait for the link to come back, then the drop.
         try await eventually(timeout: .seconds(30)) { (app.runtimeOpenAttempt?.id ?? 0) > opened }
         _ = try await waitForBrowser("instance-1", in: app)
@@ -5947,42 +6304,38 @@ final class DirectPathAppTests: XCTestCase {
         XCTAssertEqual(app.runtimeOpenAttempt?.id, reopened)
     }
 
-    /// An Action Button take made before the instance was opened in this
-    /// process goes out with no route: 「仅直连和中继」 then waits for the
-    /// next launch. The stored choice is kept, never set back: the page
-    /// reads it as chosen and pending, and the revert rules do not run.
+    /// The model wires the App's own requests to the direct path: in the
+    /// background the current store's route has no fail-over, a request of
+    /// another store changes nothing, and one of this store gets it back.
     @MainActor
-    func testAVoiceTakeBeforeTheOpenLeavesDirectOnlyPendingNeverReverted() async throws {
+    func testAnAppRequestInTheBackgroundReopensFailoverForTheCurrentStoreOnly() async throws {
         let transport = StandInDirectTransport()
         let app = try await makeApp(directTransport: transport)
-        let store = DirectPathPreferenceStore(defaults: try XCTUnwrap(appDefaults))
-        store.set(DirectPathPreference(mode: .direct), accountID: "account-1", origin: instance.serialized)
-
-        // The hidden view's load, on the App's current store.
-        let note = try XCTUnwrap(VoiceCaptureInstanceLoads.note)
-        note(instance, app.websiteDataStore.identifier)
-
         _ = try await select("instance-1", in: app)
-        let read = try XCTUnwrap(try XCTUnwrap(app.directPreferenceProvider).read(instance))
-        XCTAssertEqual(read.mode, .direct)
-        XCTAssertTrue(read.pendingRelaunch)
-        XCTAssertNil(read.reverted)
-        XCTAssertEqual(
-            store.preference(accountID: "account-1", origin: instance.serialized),
-            DirectPathPreference(mode: .direct)
-        )
-
-        // What would set an enforced choice back changes nothing here.
-        try await eventually(timeout: WebKitReadiness.launchedTransportOperation) {
-            !transport.selections.isEmpty
+        func failover() -> [Bool] {
+            app.runtimeWebsiteDataStore.proxyConfigurations.map(\.allowFailover)
         }
-        let target = try XCTUnwrap(transport.selections.last)
-        transport.report(.answeredWithoutLink, for: target)
-        transport.report(.answeredWithoutLink, for: target)
-        XCTAssertEqual(
-            store.preference(accountID: "account-1", origin: instance.serialized),
-            DirectPathPreference(mode: .direct)
-        )
+        try await eventually(timeout: WebKitReadiness.launchedTransportOperation) { failover() == [true] }
+        let begin = try XCTUnwrap(DirectAppRequests.begin)
+        func willSend(_ store: UUID?) {
+            begin(store)?()
+        }
+
+        enterBackground()
+        XCTAssertEqual(failover(), [false])
+        XCTAssertNil(begin(UUID()))
+        XCTAssertEqual(failover(), [false])
+        willSend(app.websiteDataStore.identifier)
+        XCTAssertEqual(failover(), [true])
+
+        enterForeground()
+        XCTAssertEqual(failover(), [true])
+        enterBackground()
+        XCTAssertEqual(failover(), [false])
+        // A request that does not know its store is the current store's.
+        willSend(nil)
+        XCTAssertEqual(failover(), [true])
+        enterForeground()
     }
 
     /// A sign-in page in front is never replaced. A revert made while it
@@ -6042,7 +6395,7 @@ final class DirectPathAppTests: XCTestCase {
             runtime: runtime
         )
 
-        transport.report(.lost, for: target)
+        transport.report(.lost(.idle), for: target)
         // Past the controller's own 10 s for the link to come back: the
         // drop is counted, and nothing is opened over the sign-in page.
         try await Task.sleep(for: .seconds(13))
@@ -6300,6 +6653,145 @@ final class DirectPathAppTests: XCTestCase {
             contentWorld: .page
         )
         XCTAssertEqual(plainResult as? String, #"{"preference":1,"measure":null,"code":"unsupported"}"#)
+    }
+
+    /// `pageDiagnostics` v1 accepts only the closed sets of reload reasons and
+    /// stream-reconnect reasons from this instance's main frame, and is absent
+    /// and unsupported without a provider.
+    @MainActor
+    func testThePageDiagnosticsBridgeValidatesReasonsAndRejectsUnknownWords() async throws {
+        var reloads: [DirectPathUse.PageReloadReason] = []
+        var reconnects: [DirectPathUse.StreamReconnectReason] = []
+        let webView = WKWebView(
+            frame: .zero,
+            configuration: NativeBridgeConfiguration.make(
+                instanceOrigin: instance,
+                websiteDataStore: .nonPersistent(),
+                setOuterScrollLocked: { _, _ in false },
+                directPageDiagnostics: DirectPageDiagnosticsProvider(
+                    pageReloadReason: { _, reason in reloads.append(reason) },
+                    streamReconnect: { _, reason in reconnects.append(reason) }
+                )
+            )
+        )
+        let loader = PageLoader()
+        webView.navigationDelegate = loader
+        try await loader.loadHTML("<!doctype html>", baseURL: instance.url, in: webView)
+        let result = try await webView.callAsyncJavaScript(
+            """
+            const outcome = async (method, params) => {
+              try {
+                const answer = await window.avibeNative.call(method, params);
+                return answer && answer.ok === true ? "ok" : "bad";
+              } catch (error) {
+                return error.code;
+              }
+            };
+            return JSON.stringify({
+              cap: window.avibeNative.capabilities.pageDiagnostics ?? null,
+              upgrade: await outcome("page.reloadReason", {reason: "upgrade_reload"}),
+              login: await outcome("page.reloadReason", {reason: "login_redirect"}),
+              errorReload: await outcome("page.reloadReason", {reason: "error_reload"}),
+              badReload: await outcome("page.reloadReason", {reason: "unknown"}),
+              extraReload: await outcome("page.reloadReason", {reason: "upgrade_reload", url: "https://x"}),
+              linkEnded: await outcome("page.streamReconnect", {reason: "link_ended"}),
+              streamErr: await outcome("page.streamReconnect", {reason: "error"}),
+              liveness: await outcome("page.streamReconnect", {reason: "liveness"}),
+              streamOther: await outcome("page.streamReconnect", {reason: "other"}),
+              badStream: await outcome("page.streamReconnect", {reason: "bogus"})
+            });
+            """,
+            arguments: [:],
+            in: nil,
+            contentWorld: .page
+        )
+        XCTAssertEqual(
+            result as? String,
+            #"{"cap":1,"upgrade":"ok","login":"ok","errorReload":"ok","badReload":"invalid_argument","extraReload":"invalid_argument","linkEnded":"ok","streamErr":"ok","liveness":"ok","streamOther":"ok","badStream":"invalid_argument"}"#
+        )
+        XCTAssertEqual(reloads, [.upgradeReload, .loginRedirect, .errorReload])
+        XCTAssertEqual(reconnects, [.linkEnded, .error, .liveness, .other])
+
+        let bare = WKWebView(
+            frame: .zero,
+            configuration: NativeBridgeConfiguration.make(
+                instanceOrigin: instance,
+                websiteDataStore: .nonPersistent(),
+                setOuterScrollLocked: { _, _ in false }
+            )
+        )
+        let bareLoader = PageLoader()
+        bare.navigationDelegate = bareLoader
+        try await bareLoader.loadHTML("<!doctype html>", baseURL: instance.url, in: bare)
+        let bareResult = try await bare.callAsyncJavaScript(
+            """
+            const code = async (method, params) => {
+              try { await window.avibeNative.call(method, params); return "ok"; }
+              catch (error) { return error.code; }
+            };
+            return JSON.stringify({
+              cap: window.avibeNative.capabilities.pageDiagnostics ?? null,
+              reload: await code("page.reloadReason", {reason: "upgrade_reload"}),
+              stream: await code("page.streamReconnect", {reason: "error"})
+            });
+            """,
+            arguments: [:],
+            in: nil,
+            contentWorld: .page
+        )
+        XCTAssertEqual(
+            bareResult as? String,
+            #"{"cap":null,"reload":"unsupported","stream":"unsupported"}"#
+        )
+    }
+
+    /// Every full load of the instance's page in the primary WebView is
+    /// reported once with its closed-set reason and foreground state.
+    @MainActor
+    func testWebViewControllerReportsInstancePageLoadsByReasonAndForegroundState() async throws {
+        var inForeground = true
+        var recorded: [(DirectPathUse.PageLoadReason, Bool)] = []
+        let controller = WebViewController(
+            instanceOrigin: instance,
+            websiteDataStore: .nonPersistent(),
+            initialLoadReason: { .first },
+            isForeground: { inForeground },
+            onInstancePageLoad: { reason, fg in recorded.append((reason, fg)) },
+            didStartLoading: {},
+            didFinishLoading: {},
+            didFailLoading: {}
+        )
+        defer { _ = controller.invalidateForAccountTransition() }
+
+        controller.loadViewIfNeeded()
+        try await eventually { recorded.count >= 1 }
+        XCTAssertEqual(recorded.first?.0, .first)
+        XCTAssertEqual(recorded.first?.1, true)
+
+        let webView = try XCTUnwrap(controller.livePrimaryWebView)
+        inForeground = false
+        let afterFirst = recorded.count
+        controller.webViewWebContentProcessDidTerminate(webView)
+        try await eventually { recorded.count > afterFirst }
+        XCTAssertEqual(recorded.last?.0, .processEnded)
+        XCTAssertEqual(recorded.last?.1, false)
+
+        // An untagged load of the instance page (e.g. a page-initiated load)
+        // is reported as `other`; then `reloadInstancePage()` is `cut_while_loading`.
+        inForeground = true
+        let beforeOther = recorded.count
+        webView.loadHTMLString("<!doctype html>", baseURL: instance.url)
+        try await eventually {
+            recorded.count > beforeOther && controller.instancePageURL != nil
+        }
+        XCTAssertEqual(recorded[beforeOther].0, .other)
+        XCTAssertEqual(recorded[beforeOther].1, true)
+
+        let beforeCut = recorded.count
+        controller.reloadInstancePage()
+        try await eventually { recorded.count > beforeCut }
+        XCTAssertEqual(recorded.last?.0, .cutWhileLoading)
+        XCTAssertEqual(recorded.last?.1, true)
     }
 
     /// The stored choices: per account and instance; a mode this build
@@ -6569,7 +7061,7 @@ final class DirectPathAppTests: XCTestCase {
         }
         // Another document of the store has the host loaded, or the App
         // cannot tell: skipped.
-        for document in [DirectOtherDocument.unloaded, .unknown, .voice, .child, .runtime] {
+        for document in [DirectOtherDocument.unloaded, .unknown, .child, .runtime] {
             let shared = await handover(app, instance, other: document)
             XCTAssertEqual(shared, .skipped(.otherDocuments), document.rawValue)
         }
@@ -6582,7 +7074,7 @@ final class DirectPathAppTests: XCTestCase {
         XCTAssertEqual(other, .skipped(.notUsable))
 
         // Lost: not usable any more.
-        transport.report(.lost, for: target)
+        transport.report(.lost(.idle), for: target)
         try await eventually { self.directStatus(app, self.instance)?.preferred == .tunnel }
         let lost = await handover(app, instance, other: .sole)
         XCTAssertEqual(lost, .skipped(.notUsable))
@@ -6620,15 +7112,15 @@ final class DirectPathAppTests: XCTestCase {
         XCTAssertEqual(registry.otherDocument(than: other, host: "instance-one.example"), .runtime)
 
         // One that has the host loaded is named before one with no address
-        // yet, and a voice take before a window.
+        // yet, and a window before a runtime's page.
         let third = WKWebViewConfiguration()
         third.websiteDataStore = store
-        let take = WKWebView(frame: .zero, configuration: third)
-        registry.register(take, as: .voice)
+        let earlier = WKWebView(frame: .zero, configuration: third)
+        registry.register(earlier, as: .runtime)
         XCTAssertEqual(registry.otherDocument(than: page, host: "instance-one.example"), .child)
-        take.loadHTMLString("<p>v</p>", baseURL: URL(string: "https://instance-one.example/"))
-        try await eventually { take.url != nil }
-        XCTAssertEqual(registry.otherDocument(than: page, host: "instance-one.example"), .voice)
+        earlier.loadHTMLString("<p>v</p>", baseURL: URL(string: "https://instance-one.example/"))
+        try await eventually { earlier.url != nil }
+        XCTAssertEqual(registry.otherDocument(than: page, host: "instance-one.example"), .child)
 
         // A WebView of another store does not count.
         let elsewhere = WKWebViewConfiguration()
@@ -6638,7 +7130,7 @@ final class DirectPathAppTests: XCTestCase {
         foreign.loadHTMLString("<p>y</p>", baseURL: URL(string: "https://instance-two.example/"))
         try await eventually { foreign.url != nil }
         XCTAssertEqual(registry.otherDocument(than: page, host: "instance-two.example"), .sole)
-        withExtendedLifetime((page, other, take, foreign)) {}
+        withExtendedLifetime((page, other, earlier, foreign)) {}
     }
 
     @MainActor
@@ -7822,6 +8314,8 @@ final class DirectPathAppTests: XCTestCase {
         launchesWithInstanceOneSelected: Bool = false,
         reusingDefaults: UserDefaults? = nil,
         notifications: NotificationsOn? = nil,
+        deviceChannel: (store: DeviceLinkStoring, client: DeviceChannelRequesting, results: DeviceResultStoring)? = nil,
+        deviceChannelEnabled: Bool = false,
         // Before `beforeTheAppExists`: an unlabeled trailing closure at a
         // call site keeps meaning that last parameter.
         whenTheAppExists: (AppModel) -> Void = { _ in },
@@ -7954,7 +8448,11 @@ final class DirectPathAppTests: XCTestCase {
                     runtimeOpenTiming: timing,
                     runtimeOpenNotificationCenter: runtimeOpenNotificationCenter,
                     badgeCenter: SilentBadgeCenter(),
-                    networkPath: networkPath
+                    networkPath: networkPath,
+                    deviceLinkStore: deviceChannel?.store,
+                    deviceChannelClient: deviceChannel?.client,
+                    deviceResultStore: deviceChannel?.results,
+                    deviceChannelEnabled: deviceChannelEnabled
                 )
             }
             return AppModel(
@@ -7973,7 +8471,11 @@ final class DirectPathAppTests: XCTestCase {
                 runtimeOpenTiming: timing,
                 runtimeOpenNotificationCenter: runtimeOpenNotificationCenter,
                 badgeCenter: SilentBadgeCenter(),
-                networkPath: networkPath
+                networkPath: networkPath,
+                deviceLinkStore: deviceChannel?.store,
+                deviceChannelClient: deviceChannel?.client,
+                deviceResultStore: deviceChannel?.results,
+                deviceChannelEnabled: deviceChannelEnabled
             )
         }
         // What every App of this fixture is given before it is waited for.
@@ -8264,14 +8766,17 @@ final class DirectPathAppTests: XCTestCase {
             systemScheduleCapabilities: { [weak app] origin in
                 app?.systemScheduleCapabilities(origin: origin)
             },
+            // As the root view wires them: the old bridge's own entry points.
             systemScheduleRequest: { [weak app] request, admission in
                 onScheduleDelivery?(admission)
-                return await app?.requestSystemSchedule(request, admission: admission)
+                return await app?.requestPageSystemSchedule(request, admission: admission)
             },
             systemScheduleCancel: { [weak app] request, admission in
                 onScheduleDelivery?(admission)
-                return await app?.cancelSystemSchedule(request, admission: admission)
+                return await app?.cancelPageSystemSchedule(request, admission: admission)
             },
+            deviceLinkAdmission: { [weak app] origin in app?.captureDeviceLinkAdmission(origin: origin) },
+            deviceLinkEnabled: app.deviceChannelEnabled,
             didStartLoading: {},
             didFinishLoading: {},
             didFailLoading: {}
@@ -9262,6 +9767,13 @@ private final class SessionAnswerOverride: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         storedResponse = response
+    }
+
+    /// The fixture's own signed-in answer again.
+    func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        storedResponse = nil
     }
 
     func holdSignedOut(started: FixtureEvent, release: DispatchSemaphore) {

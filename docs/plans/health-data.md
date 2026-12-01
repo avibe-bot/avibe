@@ -81,9 +81,12 @@ foreground can present system health authorization; the Mac cannot do it.
 
 - Ask Vibey to run `vibe mobile health revoke`: stops sync and deletes health
   data on the instance.
-- Disable access in iOS Settings › Health › Data Access › Avibe: stops new reads;
-  existing instance data expires according to retention.
-- Sign out of the app: clears local sync state and device credentials.
+- Turn Health off for the iPhone on the Devices page: ends the link; history stays.
+- Disable access in iOS Settings › Health › Data Access › Avibe: stops new reads
+  but not the link; days synced before stay (an empty day never replaces one with
+  data) and new days arrive empty.
+- Sign out of the app: clears local sync state and device credentials; the
+  instance keeps the synced history.
 
 ## 3. Permissions (four layers)
 
@@ -153,10 +156,10 @@ instance health data. `read` returns:
 | Trigger | Behavior |
 | --- | --- |
 | First connection | Backfill the last 30 days |
-| App in foreground | Immediately sync the last eight days (whole-day replacement automatically corrects deletions and additions) |
+| App in foreground | Immediately sync the last eight days (whole-day replacement corrects additions and partial deletions; a day whose samples are all deleted stays, see A2) |
 | Background | HealthKit wakes the app when new data arrives; steps at most hourly; data unavailable while locked is caught up after unlock |
 | Agent refresh request | Send notification; completes within seconds if app is foreground, otherwise waits for opening |
-| Instance retention | Rolling 30 days; revoke deletes immediately, with complete cleanup within 24 hours |
+| Instance retention | No age limit (previously rolling 30 days; days already removed do not return); revoke deletes immediately, with complete cleanup within 24 hours |
 
 **Not guaranteed:**
 
@@ -169,7 +172,7 @@ instance health data. `read` returns:
 | H0 (November 16 / November 18) | v2 |
 | --- | --- |
 | In-app health summary page; phone-only by default | No separate entry point; use a conversation notification / card |
-| Confirm every share, each covering 1 / 7 / 30 days | Authorize once (system + Avibe native confirmation), then automatic one-way sync; rolling 30-day instance retention |
+| Confirm every share, each covering 1 / 7 / 30 days | Authorize once (system + Avibe native confirmation), then automatic one-way sync; instance keeps synced days with no age limit |
 | No background sync in the initial release | Background sync included from the start |
 | Agent reads only manually shared snapshots | Agent reads automatically synced data and can request best-effort refresh |
 | Health-purpose AI services only | Allow the model currently used by the instance agent; resolve review issues before external release |
@@ -319,7 +322,7 @@ Authentication:
 | `PUT /health/days` | See A2 → `{accepted_seq, received_at}` | Replace whole days |
 | `POST /requests/claim` | `{wait_seconds:0..25, max:1..10}` → `{requests:[…]}` | Foreground long polling; use 0 on background wake |
 | `POST /requests/{id}/result` | `{claim_token, outcome:"succeeded"\|"failed", result?, error?}` → `{state}` | Idempotent for the same `(id, claim_token)` |
-| `DELETE /health` | → `{purged:true}` | Called when stopping from the phone |
+| `DELETE /health` | → `{purged:false}` | Called when stopping from the phone; ends this device's link, history stays |
 | `DELETE /` | → `{}` | Unregister on sign-out |
 
 **Error codes:**
@@ -367,6 +370,11 @@ Authentication:
   `device_seq`.
 - Metrics in `failures` have no items in this upload; the instance preserves
   existing data and records `last_failure`.
+- An entirely empty day (`availability: "empty"`) never replaces a stored day
+  with data, and reads prefer a day with data over an empty one from another
+  phone: denied HealthKit reads look empty and must not blank history. A day
+  with partial data replaces as before. Known limit: samples deleted in Apple
+  Health for a whole day stay on the instance until `revoke`.
 - Window rules:
   - Default: today plus the previous seven days.
   - Initial connection backfills 30 days; at most 31 days per upload.
@@ -497,8 +505,8 @@ vibe mobile requests await <request-id> [--timeout S]
   local commit does not revoke the connection or imply successful sync. The
   existing three-claim lease contract and bounded network attempts stay intact.
 - `last_contact_at` is historical contact, not real-time device availability.
-  App sign-out revokes local access immediately and attempts remote deletion;
-  it does not promise that offline remote history has already been deleted.
+  App sign-out revokes local access immediately and attempts to end the
+  device's link on the instance; synced history stays there.
 - **Returns no health data.**
 - All other `health.*` operations return `unsupported`.
 
@@ -508,14 +516,26 @@ vibe mobile requests await <request-id> [--timeout S]
   schema version and migrations.
 - **Not exposed:** no registration in `vibe data query`, Show, memory, or exports.
 - **Retention:**
-  - Health data: rolling 30 days.
+  - Health data: no age limit. History belongs to the owner, not one phone:
+    reads merge every device of the same owner. A day with data beats an
+    empty one; then the connected phone's day wins, else the latest received.
   - Completed requests: seven days.
   - Access records: 90 days.
-- **Cleanup triggers:**
-  - `revoke`.
-  - Phone `DELETE /health` or `DELETE /`.
-  - Instance becomes shared.
-  - Credential unused for 60 days.
+- **Ending a device's link keeps its history:** phone `DELETE /health` or
+  `DELETE /`, Devices page sign-out or Health off, replacement pairing,
+  instance address change, and a credential unused for 60 days.
+- **History is deleted only by:**
+  - `vibe mobile health revoke` (disconnect and clear): every device, all history.
+  - An owner change: a different owner (subject, or email for legacy
+    records) loses all history of the previous owner's devices, linked or
+    ended. The store records the one owner its history belongs to
+    (`history_owner`), so an unchanged owner costs one row read. Under a
+    subject, an ended legacy device keeps its days only if a sign-out proved it
+    or exact registry proof still exists. A new instance id for the same person
+    ends links but is not an owner change; reads stay per instance.
+  - Binding reset (unbind / bind as a new computer), which runs the full revoke.
+    Its previews report Health as affected while any history is kept, even
+    with no phone linked.
 - **Logs:** IDs, operation, state, error codes only; no values.
 - **Known exposure:** after an agent reads, values enter its conversation
   record and model context.
@@ -663,7 +683,8 @@ answer, or a mismatched instance ID returns HTTP 503
 `instance_eligibility_unavailable` with `Retry-After: 30`; the phone pauses and
 no data is purged. Only a live, confirmed owner change (HTTP 403
 `instance_not_eligible`), an explicit unpair or a user revoke revokes the
-device and purges its data. Instance kind and sharing are not checked.
+device; only the owner change and the full revoke purge its data (see
+appendix C). Instance kind and sharing are not checked.
 The pairing target comes only from the trusted instance currently selected in
 the iOS app; the webpage cannot supply a target.
 
@@ -717,12 +738,129 @@ registry link, upload sequence, outbox, old data and outstanding refresh request
 
 The App persists approved intent before HTTP. A restart retries/reconciles a lost
 manifest reply without presenting a permission sheet. Only added metrics receive
-a 30-day backfill; existing metrics keep their routine eight-day window. This is
-necessary because replacement pairing destroys stored days that HealthKit may
-no longer return after deletion or revocation of read access. Completion still
+a 30-day backfill; existing metrics keep their routine eight-day window. (Since
+2026-11-29 replacement pairing keeps the owner's history too.) Completion still
 requires upload ACK and an accepted status-only result matching the claim.
 
 `read` adds `confirmation_required` per metric; `status` includes
 `confirmed_metrics`. These describe Avibe confirmation, never HealthKit read
 permission. Refusal cannot be inferred from empty results. No new reads, prompts
 or uploads happen solely because an App upgrade adds supported types.
+
+## Amendment: recent first, then all readable history (#4510 §4)
+
+This replaces the 30-day initial/expansion backfill and 30-day read limit above.
+It changes neither metric consent nor who may read. Dates are inclusive phone
+calendar dates, not 24-hour intervals.
+
+**Negotiate on the existing authenticated `PUT /manifest`.** Its request does
+not change. The reply adds `health_history: {version:1, from:null,
+complete:false, accepted_seq:0}` (initial example). `accepted_seq` here belongs
+only to history. A new App requires this advertisement from the current instance
+and credential before using or replaying extended envelopes; no version guessing.
+Without it, send exactly the shipped initial/expansion 30-day and routine 8-day
+uploads, without extra keys. Old Apps ignore the reply addition; unmarked A2
+uploads, their ACKs, sequence and request results are unchanged.
+
+**Recent lane.** After approval query through today for the confirmed set. The
+App starts with today and the previous seven days; it may shorten this first
+window if device measurements require it (the wire accepts 1–8 days). Send A2
+plus `stream:"recent"` on the foreground connection, then submit the existing
+claimed connect result immediately on ACK. No wait for oldest-sample discovery,
+a second query, background transfer or history. The existing failure/result
+rules still apply. The first successful full-scope recent upload seeds
+`from = window.from`; later recent uploads never move
+it. An already paired phone starts the same way after negotiation. Expansion
+invalidates the old cursor, not stored days: seed and walk the expanded scope.
+Ordinary refresh/observer uploads use A2's existing `device_seq` space and
+whole-day replacement. Refresh uses only its recent window; its query, outbox
+and result must not wait for a history query, transfer or retry.
+
+**History lane.** From the acknowledged frontier the phone sends one earlier
+slice at a time (normally 30 days, smaller to fit the 256 KiB ceiling or the
+last partial slice). Same `PUT /health/days`, A2 plus `stream:"history"` and
+`complete:<bool>`. Here `device_seq` is a separate increasing positive integer;
+start at 1. Require the whole current confirmed set, 1–30 days and `window.to`
+exactly the day before `from`. A denied read, missing type or absent wearable
+returns `empty`, not failure. Only attempt history while unlocked. After retrying
+one metric in this same window on three separate unlocked wakes, the App may
+send its A2 failure and no items for it. Never count locked wakes or send
+`protected_data_unavailable` in a history slice. The instance records these
+unreadable gaps and advances; the phone does not revisit them. Set `complete:true`
+on the slice starting on or before the oldest sample HealthKit returned across
+confirmed types at that time. Later imports older than this are not walked.
+If nothing predates `from` at seeding, send only `{stream:"history",
+device_seq, metrics:[…confirmed set…], complete:true}` (no invented empty day).
+
+In one transaction check device/scope and frontier, insert missing
+(device, metric, day) rows and advance the cursor/sequence. History may also
+replace an entirely `empty` stored day with an `ok` day; otherwise it never
+replaces an existing row. Recent data still corrects a populated day, but no
+stream may blank a populated day with an empty one.
+History never changes `devices.device_seq`, recent metric freshness/failure or
+request completion evidence. ACK: `{accepted_seq, received_at, history:{from,
+complete}}`. A non-increasing history sequence gets `409 stale_seq`; missing
+seed, gap or already-complete frontier gets `409 history_conflict`. No partial
+commit. Persist pending work on the phone; on lost ACK or conflict re-manifest
+and resume from server progress, not a guessed next window. A scope mismatch
+is `unsupported_metric`; reconcile manifest before retry. Progress is specific
+to the live credential and confirmed set, never inherited from a previous phone.
+
+**Agent reads.** Status and successful reads add `history:{from,complete}` only
+once the active phone has seeded a frontier. Omit `history` entirely for an
+older App, a not-yet-seeded phone or disconnected status. `from` is the oldest
+continuously covered date of this backfill, not
+the minimum retained date. Preserve the owner's merged days from ended phones
+in Appendix C: a day with data takes precedence over an empty day, then the
+connected phone wins, then the latest receipt. Use the same winner for daily
+reads and grouped statistics. Only a *missing* confirmed metric/day before a
+known, incomplete frontier adds `reason:"history_pending"` to `not_synced`.
+A missing day skipped after repeated unlocked failures has `reason:"history_unreadable"`.
+Completion describes the discovery made at the time, not zeroes, future imports
+or proof of HealthKit permission. Never synthesize `empty` for unqueried dates.
+
+`MobileStore.read(names,start,end,*,caller,session_id=None,max_age=None,by=None)`:
+`by` accepts `day`, `week`, `month`. Omitted: daily through 30 days, weekly
+through 90, monthly thereafter. Explicit daily supports 366 days per call;
+weekly/monthly support 3,660 (page longer ranges by date). Bad range/grouping:
+`invalid_period`. An ungrouped read with omitted `by` retains the shipped daily
+shape. Explicit `by` or auto-grouping returns the chosen top-level `by`.
+Daily `metrics[name].items` and freshness stay unchanged. Grouped responses
+return `metrics[name].buckets` instead of
+`items`, preserving freshness and `confirmation_required`. Buckets ascend by
+ISO week (Monday–Sunday) or calendar month, clipped to the requested endpoints:
+`{from,to,days_with_data,empty_days,not_synced_days,history_pending_days,history_unreadable_days,fields}`.
+Counts partition calendar days (pending and unreadable are subsets of not synced).
+Choose the normal owner/day winner *before* aggregating. Each numeric field has
+`{days_with_data,mean,min,max}` and, only for additive fields, `sum`. Use actual
+zeroes; exclude missing components, empty and not-synced days from denominators;
+no contributing days means null statistics, not zeros.
+
+| Metric | Fields and daily inputs |
+| --- | --- |
+| steps | `count`, additive |
+| activity | `exercise_minutes`, `active_energy_kcal`, each additive |
+| sleep | `asleep_minutes`, `in_bed_minutes`, each additive where present; no timestamps/stages |
+| workouts | `count` and `duration_minutes` (daily count and total duration), additive; no individual workouts or optional energy/distance |
+| heart_rate | `bpm`: minimum daily `min_bpm`, unweighted mean of daily `average_bpm`, maximum daily `max_bpm`; no sum or inferred sample weighting |
+| resting_heart_rate | `bpm`: daily estimate; no sum |
+| hrv | `sdnn_ms`: daily SDNN; no sum |
+
+**Storage, access and rollback.** Days retain #4509's permanent owner/instance
+ownership and purge rules. Keep a value-free cursor and unreadable day markers
+beside the existing private tables, initialized lazily; retire cursor and markers
+on link end or scope change. Do
+not change the file's schema version, positional inserts or the old day format.
+The #4509 binary must open the upgraded file, ignore the extension, read and
+write legacy uploads and clear data normally; cursor retirement must also work
+when that binary ends a link. Re-upgrade resumes only a still-valid cursor.
+Summary buckets are computed on demand, not stored. Each read shape takes the
+same owner check and records one access per read (caller/session, device, metric
+names, inclusive dates, operation and grouping; 90 days), never counts, values,
+sample times or bucket payloads. The shipped short daily read and its audit
+stay atomic. A long or grouped read releases its database lock before reduction;
+if another private-store writer commits before its audit, discard that attempt
+and retry from a fresh snapshot of the same enrollment. Only if all three
+attempts are overtaken does it return `health_read_changed` with no values or
+successful access. Link end returns `not_connected` immediately. No web route
+for reading days or aggregates.

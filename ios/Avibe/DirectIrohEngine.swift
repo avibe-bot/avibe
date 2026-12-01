@@ -92,8 +92,13 @@ protocol DirectIrohConnection: AnyObject, Sendable {
 
     func openStream() async throws -> DirectIrohStreamHalves
 
-    /// Returns once the connection has closed, for any reason.
-    func closed() async
+    /// Returns once the connection has closed, with the cause as the
+    /// binding words it (`DirectLossCause.init(closeText:)`).
+    func closed() async -> String
+
+    /// The same cause, if the connection has closed already; nil while it
+    /// is open.
+    var closeReason: String? { get }
 
     /// Closes the connection and every stream on it, at once.
     func close()
@@ -557,6 +562,16 @@ struct DirectIrohTiming: Sendable {
     var retryLadder: [TimeInterval] = [0.25, 1, 5, 15, 60, 300]
     /// A path that stays usable this long clears the failure count.
     var stableSeconds: TimeInterval = 30
+    /// Dials in a row that connected and whose probe then got no `200`,
+    /// after which the next dial waits, and how long: the first wait, then
+    /// every later one. Unlike the ladder above, nothing but a dial that
+    /// passes or another network clears this count (a new selection of the
+    /// same instance, a return to the foreground and an update of the same
+    /// network do not): a link that connects and carries nothing was being
+    /// dialled again every three seconds (field, 2026-11-29, a relay behind
+    /// a VPN where one round trip took over a second).
+    var probeHoldAfter = 3
+    var probeHoldSeconds: [TimeInterval] = [60, 300]
     /// The share of an answer's lifetime after which it is asked again, so
     /// the admission is extended before it ends.
     var refreshFraction = 0.8
@@ -630,11 +645,47 @@ protocol DirectIrohNetworkMonitoring: AnyObject {
     /// How many updates of the system's path, since this monitor was made,
     /// changed nothing the transport depends on and were not reported.
     @MainActor var ignoredUpdates: Int { get }
+    /// Which network this is, read now: a digest of the interfaces that are
+    /// up and their addresses (`DirectIrohNetworkIdentity`). Two readings
+    /// that differ are another network: another interface, or other
+    /// addresses. Nil when it cannot be read.
+    @MainActor func identity() -> Data?
 }
 
 extension DirectIrohNetworkMonitoring {
     @MainActor var ignoredUpdates: Int {
         0
+    }
+}
+
+/// Which network the device is on, as far as a dial is concerned: the
+/// interfaces that are up and have a routable address, with those
+/// addresses, hashed. It changes when Wi-Fi is joined or left, when the
+/// cellular interface comes or goes or is given another address, and when
+/// a VPN is turned on or off. It does not change with what the system only
+/// reports about the same interfaces (their order of preference, DNS, a
+/// gateway, whether the path is expensive), nor with link-local addresses,
+/// which the system's own interfaces gain and lose by themselves.
+///
+/// Only the digest is kept, and only in memory.
+enum DirectIrohNetworkIdentity {
+    static func digest(of addresses: [DirectIrohInterfaceAddress]) -> Data {
+        let records = Set(addresses.filter { !$0.isLinkLocal && !$0.isLoopback })
+            .map { address -> [UInt8] in
+                var record = Array(address.interface.utf8)
+                record.append(0)
+                record.append(address.family.rawValue)
+                record.append(contentsOf: address.bytes)
+                return record
+            }
+            .sorted { $0.lexicographicallyPrecedes($1) }
+        var hasher = SHA256()
+        for record in records {
+            // Length first, so no two lists of records hash alike.
+            withUnsafeBytes(of: UInt32(record.count).bigEndian) { hasher.update(bufferPointer: $0) }
+            hasher.update(data: record)
+        }
+        return Data(hasher.finalize())
     }
 }
 
@@ -653,6 +704,16 @@ struct DirectIrohInterfaceAddress: Hashable, Sendable {
     /// An interface a VPN or another tunnel runs on.
     static func isTunnel(_ interface: String) -> Bool {
         ["utun", "ipsec", "ppp", "tun", "tap"].contains { interface.hasPrefix($0) }
+    }
+
+    /// IPv4 127/8 or IPv6 ::1.
+    var isLoopback: Bool {
+        switch family {
+        case .ipv4:
+            return bytes.count == 4 && bytes[0] == 127
+        case .ipv6:
+            return bytes.count == 16 && bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
+        }
     }
 
     /// IPv4 169.254/16 or IPv6 fe80::/10. The system keeps tunnel
@@ -924,5 +985,12 @@ final class DirectIrohPathMonitor: DirectIrohNetworkMonitoring {
         monitor = nil
         filter.reset()
         onChange = nil
+    }
+
+    /// Read from the system each time it is asked, so it is right also
+    /// when no update has arrived yet (a return to the foreground).
+    func identity() -> Data? {
+        let addresses = readAddresses()
+        return addresses.isEmpty ? nil : DirectIrohNetworkIdentity.digest(of: addresses)
     }
 }

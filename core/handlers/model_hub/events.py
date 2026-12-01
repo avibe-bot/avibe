@@ -14,6 +14,7 @@ from typing import Literal, Optional, TypeAlias, get_args
 from core.message_output import plain_untrusted_text
 from vibe.i18n import t as i18n_t
 
+from .adapter import RenewalProviderCode
 from .state_file import write_state_document
 
 from modules.agents.catalog import AgentBackend
@@ -37,6 +38,7 @@ ReasonClass = Literal[
     "self_healing",
     "non_self_healing",
     "structural",
+    "request_scoped",
     "transition",
 ]
 
@@ -52,6 +54,7 @@ EVENT_REASON_AUTHORITY: dict[str, ReasonClass] = {
     "upstream_tiers": "transition",
     "catalog_tiers": "transition",
     "credential_expired": "non_self_healing",
+    "request_refused": "request_scoped",
     "credential_revoked": "non_self_healing",
     "balance_exhausted": "non_self_healing",
     "account_banned": "non_self_healing",
@@ -186,9 +189,11 @@ class ResolutionEvent:
     to_source: Optional[str] = None
     billing_note: Optional[BillingNote] = None
     severity: Optional[EventSeverity] = None
+    provider_code: Optional[RenewalProviderCode] = None
 
     def to_payload(self) -> dict:
         return {
+            **({"provider_code": self.provider_code} if self.provider_code is not None else {}),
             "id": self.id,
             "ts": self.ts,
             "agent": self.agent,
@@ -216,8 +221,13 @@ def build_resolution_event(
     to_label: Optional[str] = None,
     billing_note: Optional[BillingNote] = None,
     severity: Optional[EventSeverity] = None,
+    provider_code: Optional[RenewalProviderCode] = None,
     now: Optional[datetime] = None,
 ) -> ResolutionEvent:
+    if provider_code is not None and (
+        provider_code not in get_args(RenewalProviderCode) or kind != "needs_action" or reason != "credential_expired"
+    ):
+        raise ValueError("Invalid renewal provider code")
     if agent not in get_args(EventAgent):
         raise ValueError("Invalid resolution event agent")
     if kind not in get_args(EventKind):
@@ -263,6 +273,8 @@ def build_resolution_event(
         or from_source != to_source
     ):
         raise ValueError("Invalid channel_switch event")
+    if reason_class == "request_scoped" and kind != "switch":
+        raise ValueError("Request refusals can only explain a switch")
     if kind == "switch" and (
         model_id is None or from_source is None or to_source is None
     ):
@@ -320,6 +332,7 @@ def build_resolution_event(
     event = ResolutionEvent(
         id=f"evt_{uuid.uuid4().hex}",
         ts=(now or datetime.now(timezone.utc)).isoformat(),
+        provider_code=provider_code,
         agent=agent,
         kind=kind,
         model_id=model_id,

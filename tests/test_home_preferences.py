@@ -78,6 +78,42 @@ def test_preferences_are_per_account(isolated_state):
     assert get_home_preferences("local")["tips_enabled"] is True
 
 
+def test_vibey_hint_views_follow_account_not_candidate_reads(isolated_state, monkeypatch):
+    """MH-VIBEY-012: only a visible menu counts; closing is per id and per account."""
+    from vibe import ui_server
+    from vibe.authorization import AuthorizationContext
+
+    class Candidates:
+        def agent_model_candidates(self, backend):
+            return {"providers": [{"id": mid} for mid in ("one", "two")], "new_model_ids": ["one", "two"]}
+
+    monkeypatch.setattr(ui_server, "_model_hub_service", Candidates)
+    client = app.test_client()
+    headers = csrf_headers(client, _BASE)
+
+    def get():
+        return client.get("/api/models/agents/vibey/models/candidates", base_url=_BASE).get_json()["candidates"]
+
+    def put(action, ids):
+        return client.put("/api/home/preferences", json={f"vibey_hint_{action}": ids}, headers=headers, base_url=_BASE)
+
+    for _ in range(4):
+        assert get()["new_model_ids"] == ["one", "two"]
+    assert put("viewed", {"one": 3}).status_code == 400
+    assert put("viewed", ["one", "one", "two"]).status_code == 200
+    assert put("dismissed", ["two"]).status_code == 200
+    owner = AuthorizationContext(instance_role="owner", instance_access_source="owner", is_remote=True, subject="owner-1")
+    monkeypatch.setattr(ui_server, "_request_authorization_context", lambda: owner)
+    assert get()["new_model_ids"] == ["one"]
+    for _ in range(2):
+        assert get()["new_model_ids"] == ["one"]
+        assert put("viewed", ["one"]).status_code == 200
+    assert get() == {"providers": [{"id": "one"}, {"id": "two"}], "new_model_ids": []}
+    member = AuthorizationContext(instance_role="member", is_remote=True, subject="member-2")
+    monkeypatch.setattr(ui_server, "_request_authorization_context", lambda: member)
+    assert get()["new_model_ids"] == ["one", "two"]
+
+
 def test_preferences_api_round_trip_and_csrf(isolated_state):
     client = app.test_client()
 

@@ -208,11 +208,13 @@ private struct SystemScheduleConfirmationOverlay: View {
                                 label: "system_schedule.confirm.instance",
                                 value: confirmation.instanceName
                             )
-                            SystemScheduleDetailRow(
-                                label: "system_schedule.confirm.session",
-                                value: confirmation.request.sessionID,
-                                monospaced: true
-                            )
+                            if confirmation.request.hasSession {
+                                SystemScheduleDetailRow(
+                                    label: "system_schedule.confirm.session",
+                                    value: confirmation.request.sessionID,
+                                    monospaced: true
+                                )
+                            }
                         }
 
                         Text(LocalizedStringKey(disclosureKey))
@@ -397,6 +399,9 @@ private struct BrowserScreen: View {
                         directStatus: appModel.directStatusProvider,
                         directHandover: appModel.directHandoverProvider,
                         directPreference: appModel.directPreferenceProvider,
+                        directPageDiagnostics: appModel.directPageDiagnosticsProvider,
+                        initialLoadReason: { appModel.takeRuntimeInitialLoadReason(for: runtime) },
+                        onInstancePageLoad: appModel.directPageLoadRecorder(for: runtime),
                         liveActivity: appModel.handleLiveActivity,
                         healthConnect: appModel.connectHealth,
                         directLoadGate: appModel.directLoadGateProvider(for: runtime),
@@ -406,8 +411,10 @@ private struct BrowserScreen: View {
                         reconcileNotifications: appModel.reconcileNotifications,
                         systemScheduleAdmission: appModel.captureSystemScheduleAdmission,
                         systemScheduleCapabilities: appModel.systemScheduleCapabilities,
-                        systemScheduleRequest: appModel.requestSystemSchedule,
-                        systemScheduleCancel: appModel.cancelSystemSchedule,
+                        systemScheduleRequest: appModel.requestPageSystemSchedule,
+                        systemScheduleCancel: appModel.cancelPageSystemSchedule,
+                        deviceLinkAdmission: appModel.captureDeviceLinkAdmission,
+                        deviceLinkEnabled: appModel.deviceChannelEnabled,
                         accountFallbackVisibilityChanged: {
                             showsAccountFallback = $0
                         },

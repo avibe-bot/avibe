@@ -718,8 +718,18 @@ def test_ios_shell_builds_the_mobile_bundle_before_every_app_build() -> None:
         if step.get("name") == "Run sheet gesture XCUITest fixture"
     )
     assert fixture_step["if"] == (
-        "${{ always() && !cancelled() && steps.sheet-fixture-build.outcome == 'success' }}"
+        "${{ always() && !cancelled() && steps.sheet-fixture-build.outcome == 'success'"
+        " && steps.fixture-microphone.outcome == 'success' }}"
     )
+    # The simulator is booted again before the grant, and a missing grant
+    # stops the fixture run instead of every hold test meeting the alert.
+    boot_index = next(i for i, step in enumerate(steps) if step.get("name") == "Boot the simulator for the fixture")
+    grant_index, grant = next(
+        (i, step) for i, step in enumerate(steps) if step.get("id") == "fixture-microphone"
+    )
+    assert fixture_build_index < boot_index < grant_index < fixture_index
+    assert 'bootstatus "$SIMULATOR_ID" -b' in steps[boot_index]["run"]
+    assert "grant microphone bot.avibe.ios.sheet-fixture" in grant["run"] and "exit 1" in grant["run"]
     assert not workflow["jobs"]["simulator"].get("continue-on-error")
     assert not any(step.get("continue-on-error") for step in [test_step, fixture_build, fixture_step])
     assert fixture_index == app_builds[-1]
@@ -981,7 +991,8 @@ _BROWSER_COMMANDS = (
     "run test:project-order",
     "run test:inbox-return",
     "run test:workbench-general -- sidebar-floating.spec.ts desktop-window-chrome.spec.ts "
-    "show-controls-cleanup.spec.ts composer-route-trigger.spec.ts skills-dialog.spec.ts bots.spec.ts project-expansion-return.spec.ts",
+    "show-controls-cleanup.spec.ts composer-route-trigger.spec.ts skills-dialog.spec.ts bots.spec.ts "
+    "project-expansion-return.spec.ts cocoon-script-editor.spec.ts",
     "run test:chat-interactions",
     "run test:pdf-preview",
     "run test:motion",

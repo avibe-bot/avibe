@@ -23,6 +23,8 @@ def queue(conn, *, binding, epoch, subject, device, email, now):
         stmt = insert(checks).values(mobile_id=mid, **values)
         conn.execute(stmt.on_conflict_do_update(index_elements=['mobile_id'], set_=values))
         conn.execute(links.update().where(links.c.mobile_id == mid).values(ticket_hash=None))
+        from storage.device_health_registry import record_disconnect_intent
+        record_disconnect_intent(conn, mid)
 
 
 def run_once(load_config):

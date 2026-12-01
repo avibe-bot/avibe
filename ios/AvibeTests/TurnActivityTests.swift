@@ -495,49 +495,40 @@ final class TurnActivityTests: XCTestCase {
         await owner.endAll(reason: "logout")
     }
 
-    /// A voice take's hidden WebView holds off the instance page's direct
-    /// hand-over for as long as it lives; the card's does not.
-    func testOnlyAVoiceTakesHiddenWebViewHoldsOffAHandover() async throws {
-        for (holdsOff, sole) in [(true, false), (false, true)] {
-            let store = UUID()
-            let configuration = WKWebViewConfiguration()
-            configuration.websiteDataStore = WKWebsiteDataStore(forIdentifier: store)
-            var page: WKWebView? = WKWebView(frame: .zero, configuration: configuration)
-            DirectWebViewRegistry.shared.register(try XCTUnwrap(page), as: .runtime)
-            var client: VoiceCaptureInstanceClient? = VoiceCaptureInstanceClient(
-                target: VoiceCaptureTarget(
-                    accountID: "account-a", instanceID: "",
-                    origin: try XCTUnwrap(WebOrigin.parseConfigured("https://one.invalid")),
-                    storeIdentifier: store
-                ),
-                gate: { .open }, isActive: { true }, sleep: { _ in },
-                holdsOffHandover: holdsOff
+    /// The App's hidden client has a store of its own, so it is no other
+    /// document of the page's store: neither a voice take's nor the card's
+    /// holds off the instance page's direct hand-over.
+    func testAHiddenClientIsNoOtherDocumentOfThePagesStore() async throws {
+        let store = UUID()
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = WKWebsiteDataStore(forIdentifier: store)
+        var page: WKWebView? = WKWebView(frame: .zero, configuration: configuration)
+        DirectWebViewRegistry.shared.register(try XCTUnwrap(page), as: .runtime)
+        var client: VoiceCaptureInstanceClient? = VoiceCaptureInstanceClient(
+            target: VoiceCaptureTarget(
+                accountID: "account-a", instanceID: "",
+                origin: try XCTUnwrap(WebOrigin.parseConfigured("https://one.invalid")),
+                storeIdentifier: store
             )
-            // Nothing answers at that name: the load fails, and the client
-            // keeps its WebView until it is closed.
-            _ = try? await client?.request("GET", "/api/web-push/live-activities/turn")
-            XCTAssertNotNil(client?.releaseBarrier, "the client holds a WebView")
-            let answer = DirectWebViewRegistry.shared.otherDocument(than: try XCTUnwrap(page), host: "one.invalid")
-            // Counted, it is another document of the host, or one with no
-            // address left after its failed load: refused either way.
-            XCTAssertEqual(answer == .sole, sole, "holds off: \(holdsOff), answered \(answer.rawValue)")
-            // A take is named as one once it has an address; one left with
-            // none after its failed load is `unloaded`.
-            XCTAssertTrue(sole || answer == .voice || answer == .unloaded, answer.rawValue)
+        )
+        // Nothing answers at that name: the load fails, and the client
+        // keeps its WebView until it is closed.
+        _ = try? await client?.request("GET", "/api/web-push/live-activities/turn")
+        XCTAssertNotNil(client?.releaseBarrier, "the client holds a WebView")
+        let answer = DirectWebViewRegistry.shared.otherDocument(than: try XCTUnwrap(page), host: "one.invalid")
+        XCTAssertEqual(answer, .sole, answer.rawValue)
 
-            // Both WebViews of the named store this case made are let go,
-            // and the store is removed (or left to WebKit, which alone may
-            // still hold it).
-            client?.close()
-            let owners: [@MainActor () -> Bool] = [
-                { [weak page] in page != nil },
-                { [weak client] in client != nil },
-            ]
-            page = nil
-            client = nil
-            let failure = await FixtureStoreRemoval.remove(store) { owners.contains { $0() } }
-            XCTAssertNil(failure, String(describing: failure))
-        }
+        // Both WebViews this case made are let go, and the named store is
+        // removed (or left to WebKit, which alone may still hold it).
+        client?.close()
+        let owners: [@MainActor () -> Bool] = [
+            { [weak page] in page != nil },
+            { [weak client] in client != nil },
+        ]
+        page = nil
+        client = nil
+        let failure = await FixtureStoreRemoval.remove(store) { owners.contains { $0() } }
+        XCTAssertNil(failure, String(describing: failure))
     }
 
     func testUnregisteredExpiresAfterEightHoursWithoutAdvancingStaleDate() async throws {
@@ -666,8 +657,10 @@ final class TurnActivityTests: XCTestCase {
     }
 
 
+    /// Switched off again (11-28): the shell announces neither capability, so
+    /// no page shows the setting; the methods stay recognized.
     func testLockScreenProgressCapabilityReplacesLegacyCapability() {
-        XCTAssertEqual(NativeShellMetadata.capabilities["lockScreenProgress"], 1)
+        XCTAssertNil(NativeShellMetadata.capabilities["lockScreenProgress"])
         XCTAssertNil(NativeShellMetadata.capabilities["liveActivities"])
         for method in ["setting", "setSetting", "observe", "openSettings", "status", "start", "stop"] {
             guard case .success(let request) = NativeBridgeRequest.parse(["method": "liveActivity." + method, "params": [:]]) else {
@@ -732,12 +725,27 @@ final class TurnActivityTests: XCTestCase {
     }
 
 
-    /// The shipped coordinator is the feature: a setting stored on stays on,
-    /// and leaving the App while an observed Turn runs starts its card.
-    func testTheShippedCoordinatorStartsACard() async {
-        XCTAssertTrue(TurnActivityCoordinator.shipsLockScreenProgress)
+    /// The shipped coordinator is switched off (11-28): a setting an earlier
+    /// build stored on reads off (and is kept as stored), and nothing starts.
+    func testTheShippedCoordinatorRefusesEveryStart() async {
+        XCTAssertFalse(TurnActivityCoordinator.shipsLockScreenProgress)
         defaults.set(true, forKey: "avibe.liveActivities.enabled")
         let owner = shippedCoordinator()
+        XCTAssertFalse(owner.deviceEnabled)
+        XCTAssertEqual(owner.setting()["enabled"] as? Bool, false)
+        await owner.setSetting(true)
+        await observe(owner)
+        XCTAssertNil(owner.willDeactivate(registrationID: "registration-1"))
+        XCTAssertTrue(cards.isEmpty)
+        XCTAssertTrue(calls.isEmpty)
+    }
+
+    /// Switched on (`available: true`), the feature the switch restores: a
+    /// setting stored on stays on, and leaving the App while an observed Turn
+    /// runs starts its card.
+    func testSwitchedOnTheCoordinatorStartsACard() async {
+        defaults.set(true, forKey: "avibe.liveActivities.enabled")
+        let owner = shippedCoordinator(available: true)
         XCTAssertTrue(owner.deviceEnabled)
         XCTAssertTrue(defaults.bool(forKey: "avibe.liveActivities.enabled"))
         XCTAssertEqual(owner.setting()["enabled"] as? Bool, true)
@@ -749,22 +757,40 @@ final class TurnActivityTests: XCTestCase {
     }
 
     /// Switched off (`available: false`): a setting an earlier build stored on
-    /// reads off and is stored off; turning it on, an observation and a
-    /// departure start nothing and send nothing.
+    /// reads off; turning it on, an observation and a departure start nothing
+    /// and send nothing.
     func testSwitchedOffTheCoordinatorRefusesEveryStart() async {
         defaults.set(true, forKey: "avibe.liveActivities.enabled")
         let owner = shippedCoordinator(available: false)
         XCTAssertFalse(owner.deviceEnabled)
-        XCTAssertFalse(defaults.bool(forKey: "avibe.liveActivities.enabled"))
         await owner.setSetting(true)
         XCTAssertEqual(owner.setting()["enabled"] as? Bool, false)
-        XCTAssertFalse(defaults.bool(forKey: "avibe.liveActivities.enabled"))
         await observe(owner)
         XCTAssertNil(owner.willDeactivate(registrationID: "registration-1"))
         await owner.foreground(target: target)
         await owner.reconcile(target: target)
         XCTAssertTrue(cards.isEmpty)
         XCTAssertTrue(calls.isEmpty)
+    }
+
+    /// A user who switched the setting on, then ran a switched-off build, then
+    /// a switched-on one, finds it on again: the switched-off build stores no
+    /// forced value (55.1 and 56.1 did).
+    func testASwitchedOffBuildKeepsTheUsersSettingForTheNextSwitchedOnBuild() async {
+        let before = shippedCoordinator(available: true)
+        await before.setSetting(true)
+        XCTAssertTrue(before.deviceEnabled)
+
+        let off = shippedCoordinator(available: false)
+        XCTAssertFalse(off.deviceEnabled)
+        XCTAssertEqual(off.setting()["enabled"] as? Bool, false)
+        await off.setSetting(true)
+        await off.foreground(target: target)
+        await off.endAllLocally()
+
+        let on = shippedCoordinator(available: true)
+        XCTAssertTrue(on.deviceEnabled)
+        XCTAssertEqual(on.setting()["enabled"] as? Bool, true)
     }
 
     /// Switched off: a card an earlier build started ends at launch (what the

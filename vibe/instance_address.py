@@ -1089,6 +1089,12 @@ def _device_rows(binding: Binding) -> list[dict[str, Any]]:
     ]
 
 
+def _health_held() -> bool:
+    from storage.mobile_store import health_held
+
+    return health_held()
+
+
 def _health_connected() -> bool:
     try:
         from storage.mobile_store import MobileStore
@@ -1276,7 +1282,7 @@ def describe() -> dict[str, Any]:
     if binding is None:
         return {"ok": True, "hostname": None, "public_url": None, "eligible": False, "ineligible_reason": reason,
                 "hold_days": None, "release_at_if_changed_now": None, "operation": None, "state_error": None,
-                "unrecognized_change": None, "cleanup": [], "health": {"connected": False, "cleanup": "none"}}
+                "unrecognized_change": None, "cleanup": [], "health": {"connected": False, "held": False, "cleanup": "none"}}
     state = _load_state(binding.instance_id)
     read_at = state.get("state_read_at")
     # One way to read per opening of the page, never two.
@@ -1353,7 +1359,8 @@ def describe() -> dict[str, Any]:
         "state_error": _standing_refusal_for(binding),
         "unrecognized_change": state.get("unrecognized_change"),
         "cleanup": cleanup,
-        "health": {"connected": _health_connected(), "cleanup": "pending" if health_pending else "none"},
+        # connected: an address change ends a link; held: unbind (a full revoke) clears something.
+        "health": {"connected": _health_connected(), "held": _health_held(), "cleanup": "pending" if health_pending else "none"},
     }
 
 
@@ -2001,7 +2008,7 @@ def _health_store() -> Any:
 
 
 def _revoke_health(cutoff: Any) -> None:
-    """End the Health pairings made before ``cutoff`` with the existing revoke; delete their synced days."""
+    """End the Health pairings made before ``cutoff`` with the existing revoke; their synced history stays."""
 
     before = datetime.fromisoformat(cutoff) if isinstance(cutoff, str) and cutoff else None
     store = _health_store()

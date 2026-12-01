@@ -116,6 +116,8 @@ export type RemoteRequestView = {
   error: string | null;
   timedOut: boolean;
   disconnected: boolean;
+  /** Following a host-reported `install` timed out after its bounded reconnect or follow window. */
+  installTimedOut?: boolean;
 };
 
 const REQUEST_ERRORS: Record<string, UpdateFailure> = {
@@ -189,10 +191,21 @@ export function modelFromDesktopRelay(
           ? control.error_code === 'desktop_shell_unavailable' ? { kind: 'check-failed', reason: 'unreachable' } : { kind: 'check-failed' }
           : { kind: 'update-failed', reason: control.error_code === 'desktop_shell_unavailable' ? 'unreachable' : 'setting' }
       : null;
+  // A host-started install (`install`) beats an old offer, terminal receipt, control error, or prior remote timeout.
+  const liveInstall = info.install ?? null;
+  const installTarget = liveInstall?.target ? normalizeVersion(liveInstall.target) : null;
+  const installStatus: UpdatePanelStatus | null = liveInstall
+    ? view.installTimedOut
+      ? { kind: 'update-failed', reason: 'timeout' }
+      : liveInstall.phase === 'restarting' || view.disconnected
+        ? { kind: 'restarting' }
+        : { kind: 'installing' }
+    : null;
   // The newer of an install request and a check or setting request speaks first.
   const controlFirst = Boolean(controlStatus && control
     && (!request || Date.parse(control.updated_at) >= Date.parse(request.updated_at)));
-  const status: UpdatePanelStatus = (controlFirst ? controlStatus : null)
+  const status: UpdatePanelStatus = installStatus
+    ?? (controlFirst ? controlStatus : null)
     ?? (superseded && !view.requesting && !view.error ? null : remoteStatus(info, view))
     ?? controlStatus
     ?? (hasUpdate && latest ? { kind: 'available', version: latest }
@@ -212,7 +225,9 @@ export function modelFromDesktopRelay(
   const legacyHost = Boolean(info.phase)
     && !(['check', 'prereleases', 'auto_update'] as const).every((action) => info.host_actions?.includes(action));
   // The offered version, while it is still ahead: an installed update is named by its status.
-  const shown = ['current', 'unknown', 'check-failed', 'disabled', 'updated'].includes(status.kind) ? null : latest;
+  const shown = liveInstall
+    ? installTarget ?? latest
+    : ['current', 'unknown', 'check-failed', 'disabled', 'updated'].includes(status.kind) ? null : latest;
   return {
     subject,
     current: normalizeVersion(current),

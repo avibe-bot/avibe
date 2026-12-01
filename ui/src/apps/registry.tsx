@@ -1,6 +1,6 @@
 import type { TranslationKey } from '@/i18n/types';
 import { Suspense, lazy } from 'react';
-import { CodeXml, Eye, Folder, LayoutGrid, MonitorPlay, SquareTerminal } from 'lucide-react';
+import { CodeXml, Cpu, Eye, Folder, LayoutGrid, MonitorPlay, SquareTerminal } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 
 import { AppBodyLoading } from './AppBodyLoading';
@@ -12,7 +12,7 @@ import { sessionChatPath, showPagePrivatePath } from './showPageAvatar';
 // so opening the workbench doesn't pull file-browser / xterm code into the main
 // bundle — each loads only when its window first opens.
 
-export type AppId = 'files' | 'terminal' | 'editor' | 'preview' | 'showpage' | 'library';
+export type AppId = 'files' | 'terminal' | 'editor' | 'preview' | 'showpage' | 'library' | 'models';
 
 export interface AppDefinition {
   id: AppId;
@@ -30,6 +30,14 @@ export interface AppDefinition {
    * this and follows the workbench theme.
    */
   lockTheme?: 'dark';
+  /**
+   * Whether this built-in app is pinned to the Dock by default on a fresh instance.
+   * Defaults to true for entries in APP_LIST; set to false for optional built-ins
+   * that live in the App Library until the user chooses to pin them to the Dock.
+   */
+  defaultDocked?: boolean;
+  /** Whether this built-in app requires Instance Owner management capability (`can_manage_instance`). */
+  ownerOnly?: boolean;
   /**
    * When set, the window title bar shows an "open in new tab" button that opens this URL — the app
    * has a standalone browser surface (a Show Page's own `/show/<id>/`). Returns undefined when the
@@ -60,6 +68,7 @@ const PreviewBody = lazy(() =>
 );
 const ShowPageBody = lazy(() => import('./ShowPageApp').then((m) => ({ default: m.ShowPageApp })));
 const LibraryBody = lazy(() => import('./LibraryApp').then((m) => ({ default: m.LibraryApp })));
+const ModelHubBody = lazy(() => import('./ModelHubApp').then((m) => ({ default: m.ModelHubApp })));
 
 export const APP_REGISTRY: Record<AppId, AppDefinition> = {
   files: {
@@ -160,8 +169,41 @@ export const APP_REGISTRY: Record<AppId, AppDefinition> = {
       </Suspense>
     ),
   },
+  // Model Hub — standalone built-in app in the App Library, NOT pinned to the
+  // Dock by default. Owner-only and gated on backend Model Hub capability; users
+  // can optionally pin/unpin it from the App Library.
+  models: {
+    id: 'models',
+    titleKey: 'apps.modelHub.label',
+    icon: Cpu,
+    accent: '--mint',
+    defaultSize: { width: 1040, height: 720 },
+    defaultDocked: false,
+    ownerOnly: true,
+    Component: ({ windowId }) => (
+      <Suspense fallback={<AppBodyLoading />}>
+        <ModelHubBody windowed windowId={windowId} />
+      </Suspense>
+    ),
+  },
 };
 
-// Dock launcher tiles — the resident apps. `preview` and `showpage` are intentionally excluded
-// (opened on demand / while pinned).
-export const APP_LIST: AppDefinition[] = [APP_REGISTRY.files, APP_REGISTRY.terminal, APP_REGISTRY.editor, APP_REGISTRY.library];
+// All built-in apps listed in the App Library (and dockable). `preview` and
+// `showpage` are intentionally excluded (opened on demand / while pinned).
+export const APP_LIST: AppDefinition[] = [
+  APP_REGISTRY.files,
+  APP_REGISTRY.terminal,
+  APP_REGISTRY.editor,
+  APP_REGISTRY.library,
+  APP_REGISTRY.models,
+];
+
+// Built-in apps pinned to the Dock by default on a fresh instance.
+// Kept as an explicit array literal (not a CallExpression) so Fast Refresh sees
+// this module as pure data rather than a component/HOC module.
+export const DEFAULT_DOCK_APP_LIST: AppDefinition[] = [
+  APP_REGISTRY.files,
+  APP_REGISTRY.terminal,
+  APP_REGISTRY.editor,
+  APP_REGISTRY.library,
+];

@@ -306,7 +306,10 @@ def test_lifecycle_release_clears_only_a_pairing_suspension():
     assert len(woke) == 1
 
 
-def test_worker_finishes_authorized_reset_including_private_health_store(reset_host, monkeypatch):
+@pytest.mark.parametrize('channel', [False,True], ids=['released','channel'])
+def test_worker_finishes_authorized_reset_including_private_health_store(reset_host, monkeypatch, channel):
+    from core import device_channel_release
+    monkeypatch.setattr(device_channel_release,'SHIPS_V1',channel)
     from storage import mobile_store
     _, workspace, calls = reset_host
     # Prove the separate mobile database is in the fixture home before writing any values.
@@ -536,3 +539,20 @@ def test_stale_reset_cannot_clear_other_generation(reset_host):
         reset.resume()
     assert gate.reset_in_progress() and workspace.read_text() == 'keep'
     assert V2Config.load().remote_access.vibe_cloud.instance_secret == 'fixture-new'
+
+
+def test_health_phase_never_takes_an_unreadable_store_path_for_absent(reset_host, monkeypatch):
+    import os
+    from storage import mobile_store
+    real_lstat = os.lstat
+    target = str(mobile_store.mobile_store_path())
+
+    def denied(path, *args, **kwargs):
+        if str(path) == target:
+            raise PermissionError(13, 'denied')
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(reset, '_verify_stage', lambda *_: None)
+    monkeypatch.setattr(reset.os, 'lstat', denied)
+    with pytest.raises(ClaimError, match='reset_repair_required'):
+        reset._advance({'phase': 'health', 'schema': 1})

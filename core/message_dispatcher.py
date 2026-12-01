@@ -28,7 +28,9 @@ from modules.im.formatters.base_formatter import to_status_label
 from core.delivery_evidence import STAGE_PERSIST, STAGE_SEND, STAGE_STREAM, DeliveryEvidence
 from core.delivery_target import routed_delivery_context
 from core.citations import CitationBundle, materialize_citations
+from core.mention_resolution import render_im_mentions
 from core import failure_notices
+from core.backend_failure import harness_failure_origin_run_id
 from core.message_context import TERMINAL_COMMIT_KEY, resolve_turn_sink_key
 from core.message_mirror import (
     agent_message_exists,
@@ -1697,7 +1699,54 @@ class ConsolidatedMessageDispatcher:
             "failure_id": f"turn:{turn_id}",
             "delivered": False,
         }
+        if origin := harness_failure_origin_run_id(context):
+            metadata["turn_failure_notification"]["harness_failure_origin_run_id"] = origin
         return replace(output_semantics, metadata=metadata)
+
+    @staticmethod
+    def _output_with_delivered_visible_error(
+        context: MessageContext,
+        output_semantics: MessageOutput,
+        *,
+        is_error: bool,
+        canonical_type: str,
+        persisted_output: Any = None,
+        primary_message_id: str | None = None,
+    ) -> MessageOutput:
+        """Mark an already-delivered visible error result as shown to the conversation.
+
+        When a failed Turn's visible error reply (such as a Vibey refused final row)
+        has been persisted or delivered to an outward conversation, its linked Harness
+        Runs must not post a second failure notice for the same Turn. Only called on
+        the outward path after delivery/persistence succeeded, so suppressed background
+        sessions and failed sends still owe their Harness fallback notice.
+        """
+        if not is_error or canonical_type != "result" or not output_semantics.settles_run:
+            return output_semantics
+        from core.backend_failure import _acknowledges_target, terminal_backend_failure_output
+
+        persisted_row: dict[str, Any] | None = None
+        if isinstance(persisted_output, dict):
+            row_metadata = persisted_output.get("metadata")
+            if not (isinstance(row_metadata, Mapping) and row_metadata.get("delivery_suppressed") is True):
+                persisted_row = persisted_output
+        elif persisted_output:
+            persisted_row = {"id": str(primary_message_id or "accepted")}
+        delivered_id = (
+            str(persisted_row.get("id") or "").strip() if persisted_row is not None else ""
+        ) or (str(primary_message_id or "").strip() or None)
+        evidence = DeliveryEvidence(
+            delivered_id=delivered_id,
+            persisted_row=persisted_row,
+            send_returned=bool(persisted_row is not None or delivered_id),
+        )
+        if not _acknowledges_target(context, evidence.ack_evidence):
+            return output_semantics
+        return terminal_backend_failure_output(
+            context,
+            output=output_semantics,
+            delivery=evidence,
+        )
 
     def _run_has_blocking_activity(self, run_id: str) -> bool:
         service = getattr(self.controller, "agent_service", None)
@@ -2315,6 +2364,28 @@ class ConsolidatedMessageDispatcher:
         )
         return presentation, narration
 
+    async def _resolve_im_mentions(
+        self, context: MessageContext, text: Optional[str]
+    ) -> Optional[str]:
+        """Resolve Session and Bot mentions for outbound IM delivery only.
+
+        Workbench (``avibe``) rows keep their canonical markers so the Web /
+        Desktop / iOS renderer draws clickable chips with live titles.
+        """
+        if not text:
+            return text
+        platform = self._get_platform(context)
+        if platform == "avibe":
+            return text
+        if "#" not in text and "@<bot:" not in text and "@<agent:" not in text:
+            return text
+        return await asyncio.to_thread(
+            render_im_mentions,
+            text,
+            platform=platform,
+            config=getattr(self.controller, "config", None),
+        )
+
     @staticmethod
     def _writes_on_delivery(canonical_type: str, output_semantics: MessageOutput) -> bool:
         """Whether this output's derived writes wait for its delivery evidence.
@@ -2771,7 +2842,9 @@ class ConsolidatedMessageDispatcher:
         spec = context.platform_specific or {}
         if context.platform == "avibe":
             return None
-        if spec.get("suppress_delivery"):
+        if spec.get("suppress_delivery") or spec.get("source_kind") == "harness_failure_report":
+            # The owner Agent decides whether the user needs to hear about a failure.
+            # Neither the diagnostic nor the stored instruction is an IM prompt.
             return None
         trigger_kind = str(spec.get("task_trigger_kind") or "").strip()
         if trigger_kind not in HARNESS_PROMPT_ECHO_TRIGGER_KINDS:
@@ -3023,6 +3096,14 @@ class ConsolidatedMessageDispatcher:
             and not output_semantics.detached
             and current_runtime_turn
         )
+
+        # A native backend can finish with a visible error result (e.g. Vibey's
+        # refused final row) rather than a separate backend_failure notice. It
+        # has the same owner: preserve the diagnosis and settle, but do not send
+        # or acknowledge it on the Task/Watch's normal output destination.
+        if mutates_turn_lifecycle and is_error and level != "silent" and harness_failure_origin_run_id(context):
+            terminal_error = terminal_error or text
+            level, text, result_footer = "silent", "", None
 
         # Terminal status-bubble reason word for the done/orphan footer:
         # a clean turn is "done" (✅); a failure is "stopped" (⏹) when it was an
@@ -3357,13 +3438,24 @@ class ConsolidatedMessageDispatcher:
                         materialize_citations(persist_text, citations),
                         result_footer if mutates_turn_lifecycle else None,
                     )
+                    duplicate_output_semantics = (
+                        self._output_with_delivered_visible_error(
+                            context,
+                            accepted_output_semantics,
+                            is_error=accepted_is_error,
+                            canonical_type=canonical_type,
+                            persisted_output=accepted_message,
+                        )
+                        if not suppresses_outward_delivery
+                        else accepted_output_semantics
+                    )
                     await self._record_agent_run_terminal_result(
                         context,
                         duplicate_result_text,
                         None,
                         is_error=accepted_is_error,
                         terminal_error=(terminal_error if accepted_is_error else None),
-                        output_semantics=accepted_output_semantics,
+                        output_semantics=duplicate_output_semantics,
                     )
 
                 def settle_accepted_output() -> None:
@@ -3577,9 +3669,10 @@ class ConsolidatedMessageDispatcher:
             # below keeps its tokens so ``persist_agent_message`` can bind the
             # sidecar to the body it finalizes.
             notify_text = materialize_citations(text, citations)
+            im_notify_text = await self._resolve_im_mentions(target_context, notify_text)
             try:
                 message_id = await im_client.send_message(
-                    target_context, notify_text, parse_mode=parse_mode
+                    target_context, im_notify_text, parse_mode=parse_mode
                 )
             except Exception as err:
                 logger.error("Failed to send notify message: %s", err, exc_info=True)
@@ -3659,6 +3752,7 @@ class ConsolidatedMessageDispatcher:
                 # written in once, before any of them can truncate or reflow the
                 # body. ``persist_text`` below still holds its tokens.
                 display_text = materialize_citations(display_text, citations)
+                display_text = await self._resolve_im_mentions(target_context, display_text)
                 delivery_buttons = _written_buttons(
                     enhanced.buttons if enhanced else [], citations
                 )
@@ -3858,13 +3952,20 @@ class ConsolidatedMessageDispatcher:
 
                 writes_on_delivery = self._writes_on_delivery(canonical_type, output_semantics)
                 if not settlement_waits_for_persistence and not writes_on_delivery:
+                    im_output_semantics = self._output_with_delivered_visible_error(
+                        context,
+                        output_semantics,
+                        is_error=is_error,
+                        canonical_type=canonical_type,
+                        primary_message_id=primary_message_id,
+                    )
                     await self._record_agent_run_terminal_result(
                         context,
                         written_result_text,
                         primary_message_id,
                         is_error=is_error,
                         terminal_error=terminal_error,
-                        output_semantics=output_semantics,
+                        output_semantics=im_output_semantics,
                     )
 
                 # Persist the delivered result (cleaned text == what was shown).
@@ -3985,6 +4086,22 @@ class ConsolidatedMessageDispatcher:
                         )
                     if workbench_run_waits_for_persistence and not durable_output_exists:
                         raise RuntimeError("Workbench run output was not durably persisted")
+                    # For non-avibe (IM) targets, only a successful send (primary_message_id)
+                    # or a row written by this outward delivery counts as delivery proof; an
+                    # earlier local-only suppressed row must never silence the Harness fallback.
+                    delivered_row = (
+                        persisted_output
+                        if target_context.platform != "avibe"
+                        else (persisted_output or accepted_message)
+                    )
+                    settlement_output_semantics = self._output_with_delivered_visible_error(
+                        context,
+                        settlement_output_semantics,
+                        is_error=is_error,
+                        canonical_type=canonical_type,
+                        persisted_output=delivered_row,
+                        primary_message_id=primary_message_id,
+                    )
                     try:
                         await self._record_agent_run_terminal_result(
                             context,
@@ -4170,6 +4287,7 @@ class ConsolidatedMessageDispatcher:
         # status line or consolidated log - so write the citations into ``text``
         # once here rather than at each of them.
         text = materialize_citations(text, citations)
+        text = await self._resolve_im_mentions(target_context, text)
 
         if decision.im is ImDelivery.NONE:
             if decision.reason == "tools_unsupported":
@@ -4522,6 +4640,7 @@ class ConsolidatedMessageDispatcher:
         """Upload local files referenced by ``file://`` links."""
         import os
         from pathlib import Path
+        from core.live_database_files import DatabaseReadDenied, require_non_database_file
 
         if not hasattr(im_client, "upload_file_from_path"):
             logger.debug("IM client does not support upload_file_from_path; skipping file uploads")
@@ -4536,6 +4655,7 @@ class ConsolidatedMessageDispatcher:
 
             try:
                 resolved = Path(fl.path).resolve(strict=True)
+                await asyncio.to_thread(require_non_database_file, resolved)
             except (OSError, ValueError):
                 logger.warning("Cannot resolve file path, skipping: %s", fl.path)
                 continue
@@ -4564,6 +4684,8 @@ class ConsolidatedMessageDispatcher:
                         )
                         if notify_wechat_failure and not upload_result:
                             raise RuntimeError("image upload returned no message id")
+                    except DatabaseReadDenied:
+                        continue  # Never retry a protected attachment as another type.
                     except Exception as image_err:
                         logger.warning(
                             "Image upload failed for %s, fallback to file upload: %r",
@@ -4588,6 +4710,8 @@ class ConsolidatedMessageDispatcher:
                         file_path=str(resolved),
                         file_name=upload_title,
                     )
+            except DatabaseReadDenied:
+                continue  # Registration/notification is not an alternative to admission.
             except NotImplementedError:
                 logger.debug("IM client does not implement file uploads; skipping")
                 return
@@ -4609,6 +4733,8 @@ class ConsolidatedMessageDispatcher:
         file_name: str,
     ) -> Optional[str]:
         """Register a local file under the existing media proxy and return a public URL."""
+        from core.live_database_files import DatabaseReadDenied
+
         try:
             from core.avibe_cloud import base_public_url
             from core.message_mirror import DEFAULT_SCOPE_TYPE
@@ -4646,6 +4772,8 @@ class ConsolidatedMessageDispatcher:
                     local_path=file_path,
                     file_name=file_name,
                 )
+        except DatabaseReadDenied:
+            raise
         except Exception:
             logger.warning("Failed to register fallback download link for %s", file_path, exc_info=True)
             return None
@@ -4661,11 +4789,14 @@ class ConsolidatedMessageDispatcher:
         file_name: str,
     ) -> None:
         """Tell WeChat users when native file upload failed instead of leaving only a filename."""
-        public_url = self._register_public_file_download_url(
-            context,
-            file_path=file_path,
-            file_name=file_name,
-        )
+        from core.live_database_files import DatabaseReadDenied
+
+        try:
+            public_url = await asyncio.to_thread(
+                self._register_public_file_download_url, context, file_path=file_path, file_name=file_name,
+            )
+        except DatabaseReadDenied:
+            return
         key = "error.fileAttachmentUploadFailedWithLink" if public_url else "error.fileAttachmentUploadFailedNoLink"
         message = self._t(key, filename=file_name, url=public_url or "")
         try:

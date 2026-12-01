@@ -116,7 +116,10 @@ and Web resizing cannot both run.
 - Each phone account uses one persistent named `WKWebsiteDataStore`. The hidden
   account transport and runtime WebViews use that store at different lifecycle
   phases, so WebKit remains the only cookie owner and sessions survive app
-  launches without native cookie snapshots. Account transitions release the
+  launches without native cookie snapshots. (The App's hidden instance
+  client has a store of its own, in memory, and is given the instance's
+  session cookie from this store; nothing is kept or written back:
+  `InstanceSessionCopy`, under Talk to Main Bot.) Account transitions release the
   runtime primary and child WebViews plus the hidden transport before rotating.
   Every created identifier enters a persisted ownership ledger before WebKit
   creates the store. Launch and post-rotation sweeps remove only non-current
@@ -279,6 +282,7 @@ The native bridge method surface is fixed:
 | `accountPresentation: 2` | `app.setAccountActionAvailable({available})` | `null`; primary Workbench display hint used to suppress or restore the old-Web native fallback |
 | `app: 1` | `app.info()` | `{contract, platform, shellVersion, capabilities}` |
 | `app: 1` | `app.openExternal({url})` | `{opened}` for `http`/`https` URLs with a host and `mailto`/`tel` URLs with a target |
+| `showHomeScreen: 1` | `app.openShowInSafari({sessionId, url})` | `{opened}`; opens the server-authorized, credential-free HTTPS Show address in an in-app Safari view after isolated access reads |
 | `appLock: 1` | `appLock.status()`, `appLock.setPolicy({policy})` | The contract in `ui/src/lib/appLockContract.ts`: `{policy, available, biometry, biometryState}`, and for a change `{ok, reason?, status}`. A change is saved only after one `.deviceOwnerAuthentication`; see App Lock below |
 | `device: 1` | `device.describe()` | `{kind: "iphone_app", display_name, installation_id?, aliases, app_version, system_version}` for the selected instance's main frame only, else `forbidden`; the page sends it to that instance's `POST /api/devices/self` once per load. `display_name` is the model ("iPhone 16 Pro"; "iPhone" for one the App doesn't know yet); `installation_id` is HMAC-SHA256(push installation secret, `avibe-device:v1:` + instance id), 16 bytes hex, so it is new after a reinstall and can't be linked across instances; `aliases` are `{source: "health", id}` (only to the instance Health is paired with) and `{source: "schedule", id}`. Display and grouping only. `device.describe({health_binding: true})`, used by the page's report alone, also asks the paired instance for a one-use Health binding ticket (`POST /api/mobile/device/v1/binding-ticket`, at most 3 seconds, one every 30 seconds, only for a description with an installation id; after a 404, a 405 or an older tunnel's code-less 401 that instance is not asked again in this process) and adds it as `health_binding_ticket` only in front, on the current account, while Health is paired with this instance; otherwise, and on any failure, the property is left out. The ticket is kept nowhere, and no answer to that request changes the Health connection |
 | `haptics: 1` | `haptics.impact({style})` | `null`; styles are `light`, `medium`, `heavy`, `soft`, or `rigid` |
@@ -390,8 +394,7 @@ the main Bot acts on the user's computer.
   and 30 s, then every minute, and when Avibe comes to the front; each send
   asks again first), its island saying 还没发出去，连上你的 Avibe 后会自动发送。
   with Retry and Discard (in front, where no island is drawn, a banner says
-  the line). A take that could not be turned into text, or one this process
-  cannot send until Avibe is opened again (`direct_fault`), waits for Retry
+  the line). A take that could not be turned into text waits for Retry
   instead.
 - Takes that are not sent yet are kept in order (`VoiceCaptureOutbox`): in
   `Application Support/VoiceOutbox`, excluded from backup, each a record
@@ -550,31 +553,45 @@ the main Bot acts on the user's computer.
   not in Settings and not discoverable: in a TestFlight or development build,
   opening `avibe-diagnostics://voice/end-after-background?on=1` (or `on=0`)
   sets it; an App Store build ignores the URL.
-- The hidden document loads through the App's local listener for the
-  instance, as the page does, so before its load it asks the same gate
-  (`DirectPathController.loadGate`, through `VoiceCaptureLoadGate`): in
-  front a held gate (the listener closed or being bound again, right after
-  Avibe comes forward) is waited for, up to 5 s, and a load that failed in
-  that window is made once more; a fault fails as `direct_fault`. The gate
-  is asked for the take's own store and host
-  (`DirectPathController.loadGate(forInstanceURL:)`), whatever instance is
-  shown, or none: a kept take of an instance that is no longer selected
-  still loads through the listener its host is routed to. In the background the gate stays
-  held for as long as Avibe is there, so nothing waits: a background take's
-  load rests on WebKit's own failover past the closed listener
-  (`allowFailover`), a safety net rather than a guarantee, so a failure
-  there stays retryable and is never `direct_fault`. Each request that does not reach the instance is kept as
-  which request, where it gave up (`loadp <domain> <code>`, `load …`,
-  `webcontent`, `nodoc`, `js …`, `fetch0 <error> <ms>/<deadline>`,
-  `http <status>`, `direct_fault`, `gate … after <ms>`) and when, for
-  `capture_earlier`. A take's transcription keeps one `dictation_id`
-  however often it is sent.
 - `VoiceCaptureInstanceClient` makes these requests as the signed-in user
-  without the runtime WebView: a hidden `WKWebView` on the account's own
-  named store (the selection and store identifier the account coordinator
-  persisted, read and never written) loads `/api/csrf-token` on the instance
-  origin and runs same-origin `fetch` there. WebKit stays the only owner of
-  the session cookie, `Origin`, and the CSRF pair, as for the Workbench.
+  without the runtime WebView: a hidden `WKWebView` loads `/api/csrf-token`
+  on the instance origin and runs same-origin `fetch` there, so `Origin` and
+  the CSRF pair are WebKit's. The selection and the store identifier the
+  account coordinator persisted are read and never written.
+- That hidden view is on a store of the client's own, in memory only
+  (`WKWebsiteDataStore.nonPersistent()`), not on the account's (2026-11-30).
+  On the account's store it shared WebKit's connection pool with the page:
+  a request made with the App's port closed left a connection there that
+  took the page at the return (the direct path's section below). Once its
+  document has loaded (`/api/csrf-token` needs no session) and before any
+  request, the store is given the instance's session cookie from the
+  account's named store (`InstanceSessionCopy`): that one
+  cookie (`__Host-vibe_remote_session`, for exactly that host, `Secure`,
+  `HttpOnly`, path `/`), through WebKit's cookie store. It is the only
+  native code handed that cookie; the cookie is not logged, kept in a
+  property or written to disk, and nothing is copied back (the instance
+  renews by sliding, and sign-out revokes the session by its id). The order
+  is deliberate: a process that has made no WebView yet (launched in the
+  background for a take) is answered "no cookies" at once by WebKit,
+  whatever the store holds, until something has been loaded. If the
+  instance answers a request 401 `remote_access_login_required`, the
+  session is copied again and that request made once more (a kept take
+  keeps its client, and the account may have signed in since). A cookie store that does not answer within
+  3 s at the load fails the request as unreachable (`session no_answer`),
+  never as signed out; at the second copy the instance's 401 stands (it
+  refused the request before doing anything with it, so a message POST is
+  not one that "may have arrived"). The store ends with the view; an account change waits for
+  the view as before.
+- The client's store has no route of the App, so its requests never pass
+  the App's local listener: they go by WebKit's ordinary path (the tunnel),
+  in front and in the background, under 「仅直连和中继」 too. Nothing waits
+  for the listener and nothing asks its port (the load gate, the
+  background's port check and `direct_fault` are gone with the route). Each
+  request that does not reach the instance is kept as which request, where
+  it gave up (`loadp <domain> <code>`, `load …`, `webcontent`, `nodoc`,
+  `js …`, `fetch0 <error> <ms>/<deadline>`, `http <status>`,
+  `session no_answer`) and when, for `capture_earlier`. A take's
+  transcription keeps one `dictation_id` however often it is sent.
 - The `AvibeLiveActivity` widget extension (`bot.avibe.ios.live-activity`)
   only draws. It has no entitlements, no App Group, and no network; the views
   and their `VoiceCapture.xcstrings` table are also compiled into the App,
@@ -654,6 +671,13 @@ With a transport:
   the background counts its closure before it tells the transport to stop
   (which closes its streams), and a relay whose stream had already failed is
   not counted by a later event.
+  A path is used only once the probation rule has adopted its link
+  (`DirectProbation.swift`, docs/plans/remote-direct-probation.md): after a
+  path died soon after it was taken into use, the next link waits 30 s,
+  then 600 s, before plans, the preference and `direct.status` speak of it,
+  and is probed once a minute meanwhile. The level is kept per account and
+  instance across launches and reported as `path_guard`; with
+  「仅直连和中继」 in effect a link is used at once.
   The background also closes the listening socket;
   the return re-binds the same port, publishes the closure, and only then
   answers a held `direct.status()`, and only for the runtime and store it was
@@ -711,9 +735,7 @@ With a transport:
   may hold the port (a bind found it in use), so WebKit would send the
   host there. It is not terminal: the attempts go on, and
   it ends when one serves or finds the port merely closed; it holds in the
-  background and across a return too. Nobody waits it out: a caller with
-  its own bound (the voice capture's client) refuses on fault, where it
-  would go on after a held gate. An open that meets a held or fault gate
+  background and across a return too. An open that meets a held or fault gate
   stays on the loading route in one slot owned by its runtime identity;
   Retry reloads only while open; the WebView's own automatic loads (its
   first load and the reload after its web content process ended) pass the
@@ -770,9 +792,6 @@ With a transport:
   - Each failure is on record (step, error number, seconds in the
     background before that stay) in `direct.status()` and on the next
     rendezvous request, so the instance's log has it.
-  - A take the voice capture keeps under the fault gate is not sent again
-    by itself (`untilReopened`, from when the fault was terminal); that is
-    the voice capture's to revisit.
 - `DirectRouteOwner` is the only writer of `proxyConfigurations` on an
   account data store, which the runtime WebViews and the hidden account
   transport share. A store's route lists exact instance hosts (at most 16 per
@@ -801,8 +820,53 @@ conforms to. Without a conforming controller the App offers neither:
   (`directOnlyNeedsRelaunch`, answered as `pendingRelaunch`). Opens under
   `direct` use the direct path as automatic does. Each load of the
   instance the view starts calls `noteInstanceLoad` first.
-- **The link.** Its first arrival in a bootstrap reloads the view once, so
-  the page's connections move to it.
+- **The link.** A loaded page is not reloaded when it arrives. The
+  controller's cut-over waits, up to five seconds, until the host's tunnel
+  connections have carried nothing for a second, closes what is left, and
+  tells the page as a closure. The page opens its stream again and catches
+  up, on the link. Until 2026-11-28 the view was reloaded instead, at every
+  open and every return to the foreground. One reload remains: when the
+  cut-over closes a connection while the page's document is still loading
+  (a navigation of the view started and not finished, the first or a
+  later one, or its cached page still covered), the cut script, stylesheet
+  or first read would not be made again, so the view loads the page again,
+  on the link, and no closure is reported. Whether it was loading is asked
+  before the close.
+- **The control plane's host.** WebKit sends a route's proxy the parent
+  domain of a routed host too (`avibe.bot` for an instance under it;
+  measured 2026-11-28, and `excludedDomains` cannot keep it off without
+  taking the instance's host off the route). The listener refused it, which
+  only fail-over hid: under 「仅直连和中继」 the page's requests to avibe.bot
+  (voice) failed. Now the listener carries one host that has no route of
+  its own: the control plane's host, only while it is exactly the parent
+  domain of a routed host. It goes to that host itself, on port 443,
+  through the public opener and its address policy, under every choice,
+  never over the direct path, in no count of the instance's connections,
+  and fenced by the selection and account like any other plan. Once the
+  last host under it has left its route (the fallback above), it is refused
+  again. The parent of an instance on any other domain is refused as before.
+- **No fail-over while the App is in the background** (automatic hosts,
+  2026-11-29). At the background the App cuts the connections its direct
+  path carries, and WebKit sends a GET that was in flight on one of them
+  again by itself; with fail-over it went on a connection of WebKit's own,
+  which the returned page then rode and no hand-over could close. So the
+  route is written without fail-over first (`closeFailoverForTheBackground`,
+  then a 50 ms wait in place, a guess until a device shows it), and with it
+  again at the return, whatever becomes of the listener. A request the
+  account's own WebView makes to avibe.bot in the background tells the
+  direct path first (`DirectAppRequests.begin` → `beginAppRequest`), and
+  the routes get fail-over back for the rest of that stay; one that began
+  in front and is still under way when the App leaves keeps fail-over for
+  that stay. A return after such a request behaves as before this rule: the
+  connection that request left takes the page. The App's requests to an
+  instance (a voice take, the Lock Screen card's registration) are not of
+  this kind since 2026-11-30: their WebView has a store of its own, so they
+  ask for nothing here and leave nothing in the page's pool.
+- **The App's own requests to the instance under it.** A voice take and the
+  Lock Screen card's registration go by WebKit's ordinary path (the tunnel)
+  from their own store, in front and in the background: the choice is for
+  the page's traffic (Product, 2026-11-28). They no longer open the host's
+  route to fail-over, and no longer put the choice off to the next launch.
 - **Going back to automatic** (`DirectOnlyRevertRules`; `reverted.from` is
   `direct`) happens only on evidence that this phone reached the instance,
   counted per bootstrap (an open, a return to the foreground, a drop):
@@ -816,7 +880,20 @@ conforms to. Without a conforming controller the App offers neither:
   (`reverted` stays null: the page shows automatic and no line); a1, a2
   and c record when and from what. Not while the choice waits for the
   next launch. The App then sets the host back with `setDirectOnly(false)`
-  and opens the instance again.
+  and opens the instance again. Since 2026-11-28 also whenever a strict open
+  fails or runs out of time before its first load (B in "Never locked out").
+- **Never locked out** (Product, 2026-11-28). An open that fails or runs out
+  of time before its first load:
+  - under 「仅直连和中继」 goes back to automatic, with the dated line, and
+    opens again (B);
+  - for an automatic host whose every connection the listener gave up, with
+    none carried, takes the host off the store's route for the rest of the
+    process and opens again by WebKit's own path, as Safari does (C). The
+    next launch tries the listener again.
+  - 重试 on the failure screen tries one more way each press: the first goes
+    back to automatic for a strict instance, or through the listener again;
+    the second and later take the host off the route (C) and open by
+    WebKit's own path.
 - **A drop** (the controller counts one when a lost link has not come back
   in 10 s) is news, not a fallback: the App opens the instance again once
   through the route (stop, prepare, open), which is the one pass through
@@ -825,16 +902,6 @@ conforms to. Without a conforming controller the App offers neither:
   while the view is away from the instance; a drop's reopen waits until
   the view is back on the instance (or its way back fails); a revert is
   made without the reopen.
-- **The Action Button's hidden view** tells the controller of each load it
-  makes (`noteVoiceLoad`). A voice message must arrive, and the choice is
-  for the page's traffic. A load made where the host has no route (the App
-  was not opened in this process) goes out on the public path. One made on
-  the host's own route while the listener cannot serve (the background,
-  where it is closed) opens that route to failover in the same step that
-  marks the host. Either way 「仅直连和中继」 then waits for the next launch
-  (`pendingRelaunch`): the stored choice is kept, never set back, and the
-  route stays open for the rest of the process. The page's view never
-  loads on a held gate, so it never does this.
 - **Measuring.** `DirectMeasureRunner` runs one measurement at a time and
   bounds it at 35 s, just above the controller's own 30 s.
 
@@ -1752,9 +1819,8 @@ The approved intent is persisted before the shared convergence owner sends its
 manifest. A network failure or native reply timeout retains the committed device,
 upload sequence, outbox, and instance history; existing foreground retry or a
 later system wake/resume reconciles the intent. App launch never prompts for
-permission. Only newly confirmed types receive a 30-day backfill. Replacing the
-pairing would destroy retained instance rows that HealthKit can no longer return,
-so expansion preserves the existing pairing.
+permission. Only newly confirmed types receive a 30-day backfill. Expansion preserves the
+existing pairing; the instance keeps the owner's history across pairings either way.
 
 The protected, backup-excluded outbox uses monotonic persisted sequence numbers
 and one background URLSession upload at a time. Payload and execution dependencies
@@ -1814,6 +1880,15 @@ Settings › General › App Lock (Off by default, Immediately, After 1 minute, 
   Face ID device, passcode fallback, and Touch ID iPhone remain device checks.
 
 ## Sharing a Show from the iPhone App
+
+**Add to Home Screen** opens the current Show in an in-app Safari view. On that
+page, tap Share, choose Add to Home Screen (scroll the actions if needed), then
+tap Add. Safari may ask you to sign in separately; Avibe does not copy its login
+into Safari. Owners open `/show/<session-id>/`; recipients keep the authorized
+`/p/<share-id>/` link. This creates no public access and changes no sharing
+permission. Without an available HTTPS address, the panel keeps the remote-access
+guidance. Older shells retain Open in browser and Copy link. The bridge contract
+and validation boundaries are in `docs/plans/ios-show-home-screen.md`.
 
 Open the Show, then its share control. **Share link** passes the existing private,
 restricted, or public address to the iOS system share sheet; sharing never changes
@@ -1904,13 +1979,17 @@ production instance is used.
 
 ## Turn Live Activities
 
-`TurnActivityCoordinator.shipsLockScreenProgress` is the switch (on since
-11-27, after the black-card fix; it was off from 11-26). Off, the stored
-setting is forced off, nothing starts a card, and a card an earlier build left
-ends at launch and when the App comes to the front. Switching off also means removing
-`lockScreenProgress` from `NativeShellMetadata.capabilities` by hand.
+`TurnActivityCoordinator.shipsLockScreenProgress` is the switch. **It is off
+again (11-28)** for the public build until the owner approves the card on his
+phone (off 11-26, on 11-27). Off, the shell does not announce
+`lockScreenProgress`, so no page shows the setting; the setting reads off (the
+user's stored choice is kept for a later switched-on build), nothing starts a card, and a card an earlier build left ends at launch and
+when the App comes to the front. Switching on again also means adding
+`lockScreenProgress: 1` to `NativeShellMetadata.capabilities`. The DEBUG Turn
+card fixture (`TurnActivityFixtureLaunch`) starts its card directly, so the
+layout UI test runs either way.
 
-The shell announces `lockScreenProgress: 1`: `liveActivity.setting`,
+When shipped, the shell announces `lockScreenProgress: 1`: `liveActivity.setting`,
 `setSetting`, `observe`, and `openSettings`. Version-1 `status`, `start`, and
 `stop` calls return `unsupported`. The shell never announces `liveActivities`,
 so older Web bundles do not activate the retired entry's bridge observers. The

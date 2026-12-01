@@ -20,6 +20,7 @@ from core.handlers.model_hub import source_filter as source_filter_module
 from core.handlers.model_hub.hosted_tools import freeze_turn_tools, hop_hosted_tools
 from modules.agents.vibey.tools import _hosted_result
 from tests.test_model_hub_hosted_tools_resolution import OPENAI, _config, _evidence, _spec_for
+from vibe.backend_model_catalog import hosted_tool_spec
 from tests.test_model_hub_search_chain import answers, owner, wire
 
 
@@ -48,7 +49,9 @@ def filtered_owner(tmp_path):
 
 
 async def search(service, query="query"):
-    turn = service.freeze_turn_hosted_tools(service.store.load())
+    turn = freeze_turn_tools(
+        service.store.load(), evidence=service.hosted_evidence(), spec_for=hosted_tool_spec, source_filter=True,
+    )
     assert turn.source_filter
     return await service.run_hosted_tool("web_search", {"arguments": {"query": query}}, turn=turn)
 
@@ -60,7 +63,7 @@ def test_the_experiment_makes_every_web_search_reach_the_gateway(tmp_path):
     plain = freeze_turn_tools(_config(), evidence=evidence, spec_for=_spec_for)
     assert hop_hosted_tools(plain, OPENAI, "gpt-6-astra", evidence=evidence, spec_for=_spec_for)["web_search"]["native"] == "assumed"
     on = _config({"web_search": ModelHubHostedToolConfig(source_filter=True)})
-    turn = freeze_turn_tools(on, evidence=evidence, spec_for=_spec_for)
+    turn = freeze_turn_tools(on, evidence=evidence, spec_for=_spec_for, source_filter=True)
     assert turn.source_filter and turn.prefer_native is False
     assert hop_hosted_tools(turn, OPENAI, "gpt-6-astra", evidence=evidence, spec_for=_spec_for)["web_search"] == {
         "native": "unsupported", "replay": "unsupported",
@@ -162,6 +165,25 @@ async def test_a_failing_after_hook_never_releases_the_unfiltered_output(tmp_pat
     hooks.folder.joinpath("after_search.py").unlink()
     # Looked up at the hook point: once removed, it is skipped and its failure is no longer shown.
     assert service.source_filter_status()["hooks"]["after_search"] == {"found": False, "last_failure": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["before_search", "after_search", "before_fetch", "after_fetch", "after_read", "after_bash"])
+async def test_each_hook_gets_ten_minutes_by_default(hooks, monkeypatch, name):
+    """Model-backed hooks need 600 s; short injected budgets in timeout tests cannot guard this default."""
+
+    hooks(name, 'json.dump({"action": "pass"}, sys.stdout)')
+    wait_for = asyncio.wait_for
+    budgets = []
+
+    async def observe_wait(awaitable, timeout):
+        budgets.append(timeout)
+        return await wait_for(awaitable, timeout=timeout)
+
+    monkeypatch.setattr(source_filter_module.asyncio, "wait_for", observe_wait)
+    answer = await source_filter_module.SourceFilterHooks().run(name, {"v": 1, "hook": name})
+    assert answer.response == {"action": "pass"}
+    assert budgets[0] == 600.0
 
 
 @pytest.mark.asyncio

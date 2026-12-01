@@ -691,3 +691,19 @@ jobs:
             --tag "${{ needs.resolve-tag.outputs.tag }}" \
             --prerelease "${{ needs.resolve-tag.outputs.prerelease }}" \
             --latest "$LATEST_MODE"
+
+  dispatch-stable-desktop:
+    needs: [resolve-tag, finalize-github-release]
+    if: needs.resolve-tag.outputs.prerelease == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch desktop Stage 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
+          SOURCE_SHA: ${{ needs.resolve-tag.outputs.source_sha }}
+        run: |
+          gh workflow run desktop-release.yml --repo "$GITHUB_REPOSITORY" --ref master \
+            -f tag="$RELEASE_TAG" -f source_sha="$SOURCE_SHA"

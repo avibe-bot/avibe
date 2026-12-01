@@ -2366,9 +2366,11 @@ def archive_session(
         # nothing. This hands it back to the notice ladder, which does not need the
         # session being torn down.
         from storage.background import (
+            fail_unadmitted_reports_for_session_teardown,
             rearm_notices_for_escalations_canceled_with_session,
         )
 
+        fail_unadmitted_reports_for_session_teardown(conn, session_id, now=now)
         rearm_notices_for_escalations_canceled_with_session(conn, session_id, now=now)
         conn.execute(
             update(agent_runs)

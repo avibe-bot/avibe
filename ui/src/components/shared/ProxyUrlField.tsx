@@ -16,8 +16,8 @@ interface ProxyUrlFieldProps {
   /**
    * i18n key for the long hint shown below the input when expanded. Defaults
    * to `common.proxyUrlHint`. Telegram passes `telegramConfig.proxyUrlHint`
-   * and Lark passes `larkConfig.proxyUrlLarkLimitation` so the SDK warning
-   * stays where users see it.
+   * and Lark passes `larkConfig.proxyUrlLarkLimitation` so the note that
+   * Feishu traffic bypasses the proxy stays where users see it.
    */
   hintKey?: TranslationKey;
 }

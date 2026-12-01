@@ -104,12 +104,14 @@ final class TurnActivityCoordinator {
     private let beginBackgroundTask: BackgroundTask
     private let isActive: @MainActor () -> Bool
     private static let settingKey = "avibe.liveActivities.enabled"
-    /// Lock Screen and Dynamic Island progress ships (back on 11-27, after the
-    /// black-card fix). Off, the setting reads and stays off, nothing starts a
+    /// Lock Screen and Dynamic Island progress is switched off again (11-28)
+    /// for the public build, until the owner approves the card on his phone
+    /// (it was off 11-26, on 11-27). Off, the setting reads off (the user's
+    /// stored choice is kept for a later switched-on build), nothing starts a
     /// card, and a card an earlier build left ends at launch and whenever the
-    /// App comes to the front. Switching off also means removing the
-    /// `lockScreenProgress` line from NativeShellMetadata.capabilities by hand.
-    static let shipsLockScreenProgress = true
+    /// App comes to the front. Switching on again also means
+    /// adding `lockScreenProgress: 1` to NativeShellMetadata.capabilities.
+    static let shipsLockScreenProgress = false
     private let available: Bool
     var deviceEnabled: Bool { available && defaults.bool(forKey: Self.settingKey) }
 
@@ -159,8 +161,9 @@ final class TurnActivityCoordinator {
         self.beginBackgroundTask = beginBackgroundTask
         self.defaults = defaults
         self.available = available
-        // Switched off: a setting an earlier build stored on is forced off.
-        if !available { defaults.set(false, forKey: Self.settingKey) }
+        // Switched off, the stored setting is left as the user set it:
+        // `deviceEnabled` reads off meanwhile, and a later switched-on build
+        // finds the user's own choice.
         self.mayRequest = mayRequest
         self.now = now
         self.enabled = enabled
@@ -193,7 +196,8 @@ final class TurnActivityCoordinator {
     }
 
     func setSetting(_ value: Bool) async {
-        let value = value && available
+        // Switched off: no page shows the row; store nothing, start nothing.
+        guard available else { await endAll(reason: "disabled"); return }
         defaults.set(value, forKey: Self.settingKey)
         if !value { await endAll(reason: "disabled") }
     }
@@ -448,14 +452,14 @@ final class TurnActivityCoordinator {
     static let lostConnectionWithin: TimeInterval = 5
 
     private func request(_ target: Target, _ method: String, _ path: String, _ body: [String: Any]?) async throws -> VoiceCaptureInstanceClient.Response {
-        // The card's hidden WebView does not hold off the instance page's
-        // direct hand-over (`holdsOffHandover` below): with Lock Screen
-        // progress on it would refuse one through every running Turn. So a
-        // hand-over may close the connection a request was about to use.
-        // Such a request fails at once, with no answer, and is made once
-        // more; every request here is safe to repeat (two reads, a replace,
-        // a removal). One that waited out its deadline is not: the
-        // instance is not answering, and a second wait helps nobody.
+        // Each request has a hidden WebView and a store of its own
+        // (`VoiceCaptureInstanceClient`), so nothing the instance page does
+        // can close its connection. One that still fails at once, with no
+        // answer, lost its connection some other way (the network changed
+        // under it) and is made once more; every request here is safe to
+        // repeat (two reads, a replace, a removal). One that waited out its
+        // deadline is not: the instance is not answering, and a second wait
+        // helps nobody.
         let started = now()
         do {
             let response = try await requestOnce(target, method, path, body)
@@ -478,7 +482,7 @@ final class TurnActivityCoordinator {
         guard let url = URL(string: target.instanceOrigin), let origin = WebOrigin(url: url) else { throw NativePushError.unavailable }
         let id = UUID()
         let client = VoiceCaptureInstanceClient(target: VoiceCaptureTarget(accountID: target.accountID,
-            instanceID: "", origin: origin, storeIdentifier: target.storeID), holdsOffHandover: false)
+            instanceID: "", origin: origin, storeIdentifier: target.storeID))
         clients[id] = client
         defer { client.close(); clients.removeValue(forKey: id) }
         return try await client.request(method, path, json: body)

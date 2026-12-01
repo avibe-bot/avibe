@@ -2749,9 +2749,11 @@ def _delete_agent_session_rows(
         from storage.background import (
             TEARDOWN_CONDEMNED_RUN_STATUSES,
             _defer_run_ids_updated_from_connection,
+            fail_unadmitted_reports_for_session_teardown,
             rearm_notices_for_escalations_canceled_with_session,
         )
 
+        fail_unadmitted_reports_for_session_teardown(conn, session_id, now=now)
         rearm_notices_for_escalations_canceled_with_session(conn, session_id, now=now)
         condemned_run_ids = list(
             conn.execute(

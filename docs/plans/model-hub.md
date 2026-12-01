@@ -754,7 +754,10 @@ backoff, or Source event. This includes opaque 402/408 as well as 400/404/422 an
 applies whether the attempted model is listed or manually forwarded. HTML, plain
 text, empty bodies and unknown JSON codes do not justify disabling the entire relay.
 Recognized machine-code decisions keep their existing precedence, including the
-408 plus recognized request-family timeout rule. 401/403 credential handling,
+408 plus recognized request-family timeout rule. An otherwise unclassified provider 403
+refuses only this request: fall back to the next Source before output, with neither
+cooldown nor a credential verdict. Closed machine revocation codes, not message text,
+can still establish revocation. 401 credential handling,
 429 limits, 5xx and actual transport errors are unchanged, except an unlisted
 target's `server_error` 5xx (2026-11-17 amendment below). `unclassified_error`
 remains the residual Source-level classification outside these request/status rules;
@@ -836,6 +839,7 @@ credential-failure branch.
 | `credential.refresh_rejected` | retry after refresh is still `401` | exposes a refresh operation | no second refresh; `credential_expired` | `needs_action` + `models.source.needs_action.oauth_expired`; `POST /sources/<id>/reauth` | before output, continue to the next runnable hop |
 | `credential.static_unauthorized` | first `401` | no refresh operation, including a static API key | no retry; `credential_revoked` | `needs_action` + `models.source.needs_action.credential_revoked`; `PUT /sources/<id>/credential` | before output, continue to the next runnable hop |
 | `credential.account_classified` | classified `402/403` account result | any | no credential refresh; retain the adapter's existing source-global credential classification | `needs_action`; choose the remedy from both classification and credential capability: refresh-capable auth re-authorizes, a static key is replaced, balance is topped up, and a banned account goes to the vendor | before output, continue to the next runnable hop |
+| `credential.request_refused` | provider `403` with no closed classification | any | no refresh or same-Source retry | no health change | try the next Source before output only |
 | `credential.request_nonfallback` | a non-fallback request-level failure | any | no credential refresh and no Source-global credential classification | no Source-health mutation; surface the request failure | terminal without fallback |
 
 **Network-failure totality matrix (authoritative and exhaustive; owner ruling
@@ -1457,6 +1461,8 @@ switch, remedy, or message branch absent from it.
 | --- | --- | --- | --- | --- |
 | `turn.served` | `served` | any, including a transparent fallback | the turn completed; any switch is only a pull-surface record | silent: no Error, warning, info notice, or appended action tail |
 | `turn.exhausted` | `exhausted` | final model `supply_state` from the §4.5 taxonomy | fallback walked to the end; no attempt completed | `waiting` renders `models.launch.waiting`; `interrupted` renders `models.launch.interrupted` with the classified blockers |
+| `turn.refused` | `exhausted` | every attempted Source refused this request (unclassified 403), before output | no Source changed state | name the refusing Sources in attempt order; retry or choose another model |
+| `turn.streamed_refusal` | `failed_terminal` | a Source refused the request after output | no replay or Source change | name the refusing Source |
 | `turn.request_nonfallback` | `failed_terminal` | any non-fallback request-level failure, plus optional `upstream_detail`: the upstream error envelope's `message`, credential-redacted, whitespace-collapsed, and bounded to 400 characters by L1 | the attempted Source remains runnable and no switch occurred | without `upstream_detail`: `models.launch.request_incompatible`: this request is incompatible; switching Sources will not help. With it: `models.launch.request_incompatible_detail`, the same claim followed by the upstream text verbatim so the user can act on the real cause (for example a client-version floor) |
 | `turn.engine_down` | `failed_terminal` | local `engine_down` at any request phase, including after an upstream attempt or streamed output | no Source is blamed or mutated; no replay or next-hop walk occurs | `models.errors.engine_down`; after output began it also states that this turn's output may be incomplete |
 | `turn.streamed_fallback` | `failed_terminal` | streamed fallback-class Source failure, plus `source_transition_persisted: boolean` recording whether its cooldown or `needs_action` transition was committed | replay is forbidden. When `source_transition_persisted=true`, render `models.launch.retry` only when live inspection of the same effective chain makes a different hop current for the next turn; otherwise no switch exists. When `false`, attempt history remains committed, no switch/current change is claimed, and the existing config-recovery warning owns remediation | persisted with a different current hop: “The next turn has switched Sources; retry.” Persisted with no runnable hop: use the same `waiting`/`interrupted` rendering selected for `exhausted`. Not persisted: `modelHub.errors.stream_interrupted`, with no route-change or new-remedy claim |

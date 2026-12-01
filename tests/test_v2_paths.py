@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from config import paths
@@ -23,6 +25,22 @@ def test_ensure_data_dirs(tmp_path, monkeypatch):
     assert (tmp_path / ".avibe" / "attachments").exists()
     # The shared preferences file is retired: Avibe no longer creates it.
     assert not (tmp_path / ".avibe" / "state" / "user_preferences.md").exists()
+
+
+def test_valid_request_reads_do_not_bootstrap_but_writes_initialize_each_home(tmp_path, monkeypatch):
+    from config.v2_config import V2Config
+    from core.services.settings import load_config
+
+    for home in (tmp_path / 'one', tmp_path / 'two'):
+        monkeypatch.setenv('AVIBE_HOME', str(home))
+        path = paths.get_config_path()
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(V2Config.default()._persisted_payload()), encoding='utf-8')
+        assert not load_config().load_warnings
+        assert set(home.iterdir()) == {path.parent}
+        assert set(path.parent.iterdir()) == {path}
+        V2Config.default().save()
+        assert paths.get_state_backups_dir().is_dir()
 
 
 def test_avibe_home_env_sets_custom_home(tmp_path, monkeypatch):

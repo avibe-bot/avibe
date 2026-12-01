@@ -1,0 +1,112 @@
+"""Agent discovery uses registry facts only; it never opens the private request store."""
+from __future__ import annotations
+
+import json
+import socket
+import time
+
+from sqlalchemy import select, literal
+
+from config.v2_config import config_file_lock
+from core.handlers import devices, device_schedule as service
+from core.mobile_health_contract import MobileError
+from storage import device_channel_registry as links
+from storage.db import get_cached_sqlite_engine
+from storage.device_push_registry import exact_native_target
+from storage.models import device_schedule_links as legacy, state_meta
+from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
+
+
+def _host():
+    from core.computer_use import desktop_computer_use_shell_is_live, effective_computer_use_status
+    from vibe.internal_client import health_identity_sync
+
+    caps = {}
+    if desktop_computer_use_shell_is_live() and effective_computer_use_status().status == 'ready' and health_identity_sync() is not None:
+        caps['computer-use'] = 'ready'
+    return {'id': 'host', 'kind': 'host', 'host': True, 'name': socket.gethostname(), 'reach': 'live', 'capabilities': caps}
+
+
+def _signed(db, binding, now, subject):
+    # Historical login role alone cannot identify today's owner.
+    if not subject:
+        return {}
+    s = links.sessions
+    stmt = select(s.c.subject, s.c.device_id, s.c.display_name).where(s.c.binding == binding,
+        s.c.kind == 'iphone_app', s.c.identity_source == 'installation', s.c.login_role == 'owner',
+        s.c.cookie_exp > now, s.c.expires_at > now, ~select(state_meta.c.key).where(
+            state_meta.c.key == literal(REVOKED_BROWSER_SESSION_KEY_PREFIX) + s.c.session_id).exists())
+    rows = db.execute(stmt.where(s.c.subject == subject).order_by(s.c.last_active_at.desc())).all()
+    phones = {}
+    for r in rows:
+        if r.device_id in phones:
+            continue
+        item = {'id': r.device_id, 'kind': 'iphone', 'name': r.display_name or 'iPhone', 'linked': False,
+                'reach': 'none', 'capabilities': {}}
+        if db.scalar(select(legacy.c.operation_id).where(legacy.c.registry_binding == binding,
+                legacy.c.registry_subject == r.subject, legacy.c.registry_device == r.device_id).limit(1)) is not None:
+            item['update_required'] = True
+        phones[r.device_id] = item
+    return phones
+
+
+def onboarding_subject(caller, owner):
+    # The shared pool consists of links, not other accounts' sign-in records.
+    if not caller.is_remote:
+        return owner.subject
+    return caller.subject if caller.is_instance_owner and caller.subject == owner.subject else None
+
+
+def refuse_unlinked(db, binding, subject, device):
+    phone = _signed(db, binding, int(time.time()), subject).get(device)
+    if phone:
+        raise MobileError('app_update_required' if phone.get('update_required') else 'device_not_linked', 409)
+
+
+def list_devices(ctx):
+    auth = service._caller(ctx)
+    with config_file_lock(), get_cached_sqlite_engine().begin() as db:
+        db.exec_driver_sql('BEGIN')
+        service._session(db, ctx.session_id, auth, edit=True)
+        config = devices.V2Config.load()
+        cloud = config.remote_access.vibe_cloud
+        if not cloud.instance_id or not cloud.runtime_credentials():
+            if auth.is_remote:
+                raise MobileError('instance_access_forbidden', 403)
+            phones = {}
+            active = False
+        else:
+            instance, binding, pairing = devices._scope(config)
+            if links.device_registry.binding_retired(db, binding) or (auth.is_remote and auth.instance_id != instance):
+                raise MobileError('instance_access_forbidden', 403)
+            now = int(time.time())
+            active = bool(service._local_links(db, instance, binding, pairing, now))
+            phones = _signed(db, binding, now, auth.subject) if not active and auth.is_remote and auth.is_instance_owner else {}
+    if active:
+        with service._release(ctx=ctx, registry_only=True) as (db, _, owner, now, _):
+            from storage import device_health_source as sources
+            # The pool remains useful for scheduling when the Health source is
+            # uncertain. Do not publish a positive source bit on such a snapshot.
+            try:
+                src = sources.current(db,owner,now)
+            except MobileError:
+                src = None
+            phones = _signed(db, owner.binding, now, onboarding_subject(auth, owner))
+            for row in service._rows(db, owner, now):
+                if not service._usable(row, now):
+                    phones.pop(row['device_id'], None)  # Unknown is not an unlinked installation.
+                    continue
+                service._used(row)  # Every emitted linked card contributes facts to this snapshot.
+                manifest = json.loads(row['manifest']) if row['manifest'] else {}
+                enabled = service._on(db, row)
+                caps = {cap: ('off' if not enabled else 'needs_permission' if perm in ('denied', 'restricted') else 'ready')
+                        for cap, perm in manifest.get('capabilities', {}).items() if cap in ('alarm', 'reminder')}
+                source = bool(src and src.grant and (src.grant.account,src.grant.device,src.grant.epoch) ==
+                              (row['subject'],row['device_id'],row['epoch']))
+                if manifest.get('capabilities', {}).get('health') == 'available':
+                    caps['health'] = 'ready' if source else 'not_connected'
+                live = service.present(row, 'alarm.create', time.time())
+                reach = 'live' if live else 'push' if exact_native_target(db, owner.binding, row['subject'], row['device_id']) else 'none'
+                phones[row['device_id']] = {'id': row['device_id'], 'kind': 'iphone', 'name': row['display_name'] or 'iPhone',
+                                            'linked': True, 'reach': reach, 'capabilities': caps, 'health_source':source}
+    return {'devices': [_host(), *(phones[key] for key in sorted(phones))]}

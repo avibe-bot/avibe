@@ -6,6 +6,7 @@ import { I18nextProvider } from 'react-i18next';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import en from '@/i18n/en.json';
 import { RouteSurfaceActiveContext } from '@/lib/routeSurfaceActivity';
+import { ensureDeviceChannelVersion, forgetDeviceLinkAttempts } from '@/lib/deviceLink';
 import { connectHealthRequest, observeHealthTerminal, type HealthRequest } from '@/lib/healthRequests';
 import HealthLandingPage, { HealthRequestCard } from './HealthRequest';
 
@@ -17,19 +18,23 @@ const request: HealthRequest = {
 const i18n = createInstance();
 await i18n.init({ lng: 'en', resources: { en: { translation: en } }, interpolation: { escapeValue: false } });
 const mount = (node: React.ReactNode) => render(<I18nextProvider i18n={i18n}><MemoryRouter initialEntries={[`/mobile/health/${request.id}`]}>{node}</MemoryRouter></I18nextProvider>);
-const installBridge = (capabilities: Record<string, number> = { health: 1 }) => {
+const primeLegacy = () => ensureDeviceChannelVersion(async () => Response.json({ current: '3.2.10' }));
+const installBridge = async (capabilities: Record<string, number> = { health: 1 }) => {
   const call = vi.fn().mockResolvedValue({ state: 'connected' });
   Object.defineProperty(window, 'avibeNative', { configurable: true, value: { contract: 1, platform: 'ios', shellVersion: '1', capabilities, call, on: vi.fn() } });
+  await primeLegacy();
   return call;
 };
 let requestNumber = 0;
 let current = request;
 let fetchMock: ReturnType<typeof vi.fn>;
-beforeEach(() => {
+beforeEach(async () => {
   // Each case represents a distinct server request in this document.
   request.id = `mreq_${(++requestNumber).toString(16).padStart(32, '0')}`;
   current = { ...request };
   document.cookie = 'vibe_csrf_token=synthetic-csrf; path=/';
+  forgetDeviceLinkAttempts();
+  await primeLegacy();
   fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
     if (url === `/api/mobile/requests/${request.id}`) return Response.json(current);
     if (url === '/api/mobile/pairings') return Response.json({ pairing_code: 'synthetic-one-time-code', expires_at: '2026-11-18T05:05:00Z' });
@@ -37,7 +42,7 @@ beforeEach(() => {
   });
   vi.stubGlobal('fetch', fetchMock);
 });
-afterEach(() => { cleanup(); Reflect.deleteProperty(window, 'avibeNative'); vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); });
+afterEach(() => { cleanup(); forgetDeviceLinkAttempts(); Reflect.deleteProperty(window, 'avibeNative'); vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
 const tick = (ms = 0) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 const landing = <Routes><Route path="/mobile/health/:requestId" element={<HealthLandingPage />} /></Routes>;
@@ -49,7 +54,7 @@ const stalled = (signal?: AbortSignal | null) => new Promise<never>((_, reject) 
 describe('Health request live ownership and bounded network waits', () => {
   it('requires a successful live read before a creation-time card can pair', async () => {
     vi.useFakeTimers();
-    const call = installBridge();
+    const call = await installBridge();
     let resolveRead!: (value: Response) => void;
     fetchMock.mockImplementation(() => new Promise<Response>(resolve => { resolveRead = resolve; }));
     mount(<HealthRequestCard request={request} />);
@@ -64,7 +69,7 @@ describe('Health request live ownership and bounded network waits', () => {
   });
 
   it('gives poll and post-authorization reads one owner and preserves a confirmed terminal result', async () => {
-    vi.useFakeTimers(); installBridge();
+    vi.useFakeTimers(); await installBridge();
     let gets = 0;
     let resolveOld!: (value: Response) => void;
     fetchMock.mockImplementation(async (url: string) => {
@@ -88,7 +93,7 @@ describe('Health request live ownership and bounded network waits', () => {
   });
 
   it('serializes the reviewer’s delayed authorization refresh and eventually observes completion', async () => {
-    vi.useFakeTimers(); installBridge();
+    vi.useFakeTimers(); await installBridge();
     let gets = 0;
     let resolveOld!: (value: Response) => void;
     fetchMock.mockImplementation(async (url: string) => {
@@ -130,7 +135,7 @@ describe('Health request live ownership and bounded network waits', () => {
   });
 
   it.each(['fetch', 'body'])('bounds pairing %s without replaying the mutation or calling Native', async (phase) => {
-    vi.useFakeTimers(); const call = installBridge();
+    vi.useFakeTimers(); const call = await installBridge();
     let pairingSignal: AbortSignal | null | undefined;
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       if (url !== '/api/mobile/pairings') return Response.json(request);
@@ -159,7 +164,7 @@ describe('Health request live ownership and bounded network waits', () => {
   });
 
   it('isolates request identity changes from a late read and immediately closes authorization', async () => {
-    vi.useFakeTimers(); installBridge();
+    vi.useFakeTimers(); await installBridge();
     const second = { ...request, id: `mreq_f${request.id.slice(6)}` };
     let resolveOld!: (value: Response) => void;
     let resolveNew!: (value: Response) => void;
@@ -178,7 +183,7 @@ describe('Health request live ownership and bounded network waits', () => {
   });
 
   it('aborts pairing when its route identity leaves and never forwards its late code', async () => {
-    vi.useFakeTimers(); const call = installBridge();
+    vi.useFakeTimers(); const call = await installBridge();
     let resolvePairing!: (value: Response) => void;
     let pairingSignal: AbortSignal | null | undefined;
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
@@ -197,7 +202,7 @@ describe('Health request live ownership and bounded network waits', () => {
 
 describe('Route and completion consumers from the independent review', () => {
   it.each(['succeeded', 'failed', 'expired', 'canceled'] as const)('keeps %s final while an older Native completion returns', async (state) => {
-    vi.useFakeTimers(); const call = installBridge();
+    vi.useFakeTimers(); const call = await installBridge();
     let resolveNative!: (value: { state: string }) => void;
     call.mockImplementation(() => new Promise(resolve => { resolveNative = resolve; }));
     let gets = 0;
@@ -220,7 +225,7 @@ describe('Route and completion consumers from the independent review', () => {
   });
 
   it('does not apply an old Native receipt to the replacement request', async () => {
-    vi.useFakeTimers(); const call = installBridge();
+    vi.useFakeTimers(); const call = await installBridge();
     let resolveNative!: (value: { state: string }) => void;
     call.mockImplementation(() => new Promise(resolve => { resolveNative = resolve; }));
     const second = { ...request, id: `mreq_f${request.id.slice(6)}` };
@@ -244,7 +249,7 @@ describe('Route and completion consumers from the independent review', () => {
   });
 
   it('retires an inactive pairing and allows one fresh action after reactivation', async () => {
-    vi.useFakeTimers(); const call = installBridge();
+    vi.useFakeTimers(); const call = await installBridge();
     let resolveOld!: (value: Response) => void;
     let pairs = 0;
     fetchMock.mockImplementation(async (url: string) => {
@@ -286,7 +291,7 @@ describe('Route and completion consumers from the independent review', () => {
 
 describe('Retained-surface Native ownership regression from the independent review', () => {
   it('keeps the existing Native action exclusive while the same retained request is hidden and restored', async () => {
-    vi.useFakeTimers(); const call = installBridge();
+    vi.useFakeTimers(); const call = await installBridge();
     // Native consent/authorization completed, but setup has not returned yet.
     // S3 does not accept another connect while its connecting token is live.
     let resolveNative!: (value: { state: string }) => void;
@@ -319,7 +324,7 @@ const activeCard = (active: boolean, value = request) => <I18nextProvider i18n={
 // These exercise shipped components with synthetic HTTP and Native peers, not a real iPhone.
 describe('Document-owned connection attempts across consumers', () => {
   it('retains a completion received while hidden and resumes status polling only on reopen', async () => {
-    vi.useFakeTimers(); const call = installBridge();
+    vi.useFakeTimers(); const call = await installBridge();
     let resolveNative!: (value: { state: string }) => void;
     call.mockImplementation(() => new Promise(resolve => { resolveNative = resolve; }));
     const view = render(activeCard(true)); await tick();
@@ -336,7 +341,7 @@ describe('Document-owned connection attempts across consumers', () => {
   });
 
   it.each(['before', 'after'])('reattaches after actual unmount when Native settles %s remount', async (completion) => {
-    vi.useFakeTimers(); const call = installBridge();
+    vi.useFakeTimers(); const call = await installBridge();
     let resolveNative!: (value: { state: string }) => void;
     call.mockImplementation(() => new Promise(resolve => { resolveNative = resolve; }));
     const view = mount(<HealthRequestCard request={request} />); await tick();
@@ -356,7 +361,7 @@ describe('Document-owned connection attempts across consumers', () => {
   });
 
   it('reserves before pairing for two consumers and delivers one receipt to both', async () => {
-    vi.useFakeTimers(); const call = installBridge();
+    vi.useFakeTimers(); const call = await installBridge();
     let resolvePairing!: (value: Response) => void;
     let resolveNative!: (value: { state: string }) => void;
     call.mockImplementation(() => new Promise(resolve => { resolveNative = resolve; }));
@@ -375,7 +380,7 @@ describe('Document-owned connection attempts across consumers', () => {
   });
 
   it('does not let an abandoned pairing body dispatch Native or clear its replacement lock', async () => {
-    vi.useFakeTimers(); const call = installBridge();
+    vi.useFakeTimers(); const call = await installBridge();
     let resolveBody!: (value: unknown) => void;
     let resolveNative!: (value: { state: string }) => void;
     let pairs = 0;
@@ -403,7 +408,7 @@ describe('Document-owned connection attempts across consumers', () => {
   });
 
   it.each(['succeeded', 'failed', 'expired', 'canceled'] as const)('keeps Native exclusive after %s and preserves terminal across hide/reopen', async (state) => {
-    vi.useFakeTimers(); const call = installBridge();
+    vi.useFakeTimers(); const call = await installBridge();
     let resolveNative!: (value: { state: string }) => void;
     call.mockImplementationOnce(() => new Promise(resolve => { resolveNative = resolve; }));
     const second = { ...request, id: `mreq_f${request.id.slice(6)}` };
@@ -436,7 +441,7 @@ describe('Document-owned connection attempts across consumers', () => {
 describe('Recoverable native Health setup', () => {
   it('permits explicit retry after Native settles failed and the server still offers authorization', async () => {
     vi.useFakeTimers();
-    const call = installBridge();
+    const call = await installBridge();
     call.mockResolvedValueOnce({ state: 'failed' }).mockResolvedValueOnce({ state: 'connected' });
     mount(<HealthRequestCard request={request} />);
     await tick();
@@ -453,7 +458,7 @@ describe('Recoverable native Health setup', () => {
 
   it('explains an unresponsive older shell without unlocking its live Native owner', async () => {
     vi.useFakeTimers();
-    const call = installBridge();
+    const call = await installBridge();
     let resolveNative!: (value: { state: string }) => void;
     call.mockImplementationOnce(() => new Promise(resolve => { resolveNative = resolve; }));
     const view = mount(<HealthRequestCard request={request} />);
@@ -479,7 +484,7 @@ describe('Recoverable native Health setup', () => {
   it.each(['claimed', 'failed', 'expired', 'canceled', 'succeeded'] as const)(
     'never retries a local failed receipt over fresh server %s state', async (state) => {
       vi.useFakeTimers();
-      const call = installBridge();
+      const call = await installBridge();
       call.mockImplementationOnce(async () => {
         current = { ...request, state };
         return { state: 'failed' };
@@ -499,7 +504,7 @@ describe('Recoverable native Health setup', () => {
 // Original reviewer scenarios with the desired invariant replacing defect assertions.
 describe('Reviewer receipt-retention counterexamples', () => {
   it.each(['connected', 'declined'] as const)('retains completed A %s after B fails with both cards retained', async (outcome) => {
-    vi.useFakeTimers(); const call = installBridge();
+    vi.useFakeTimers(); const call = await installBridge();
     const a = { ...request };
     const b = { ...request, id: `mreq_f${request.id.slice(6)}` };
     call.mockResolvedValueOnce({ state: outcome }).mockResolvedValueOnce({ state: 'failed' });
@@ -516,7 +521,7 @@ describe('Reviewer receipt-retention counterexamples', () => {
   });
 
   it('retains completed A after B pairing is canceled and A is truly remounted', async () => {
-    vi.useFakeTimers(); const call = installBridge();
+    vi.useFakeTimers(); const call = await installBridge();
     const a = { ...request };
     const b = { ...request, id: `mreq_f${request.id.slice(6)}` };
     let pairs = 0;
@@ -539,7 +544,7 @@ describe('Reviewer receipt-retention counterexamples', () => {
   });
 
   it('shares confirmed terminal knowledge despite an older same-request queued GET', async () => {
-    vi.useFakeTimers(); const call = installBridge();
+    vi.useFakeTimers(); const call = await installBridge();
     const a = { ...request };
     let gets = 0;
     let resolveStale!: (value: Response) => void;
@@ -570,7 +575,7 @@ describe('Per-request knowledge independently of the single active attempt', () 
   for (const outcome of ['connected', 'declined', 'failed'] as const) {
     for (const next of ['failed', 'canceled', 'pending'] as const) {
       it.each(['retained', 'remounted'] as const)(`preserves A ${outcome} when B is ${next}, with A %s`, async (surface) => {
-        vi.useFakeTimers(); const call = installBridge();
+        vi.useFakeTimers(); const call = await installBridge();
         const a = { ...request }; const b = relatedRequest('b'); const c = relatedRequest('c');
         let resolveNative!: (value: { state: string }) => void;
         let resolvePairing!: (value: Response) => void;
@@ -618,7 +623,7 @@ describe('Per-request knowledge independently of the single active attempt', () 
   }
 
   it('reserves exactly one POST when different request consumers act in the same tick', async () => {
-    vi.useFakeTimers(); const call = installBridge();
+    vi.useFakeTimers(); const call = await installBridge();
     const a = { ...request }; const b = relatedRequest('b');
     let resolvePairing!: (value: Response) => void;
     fetchMock.mockImplementation(async (url: string) => url === '/api/mobile/pairings'
@@ -637,7 +642,7 @@ describe('Per-request knowledge independently of the single active attempt', () 
   for (const target of ['a', 'b'] as const) {
     for (const timing of ['before', 'after'] as const) {
       it.each(['succeeded', 'failed', 'expired', 'canceled'] as const)(`retains only ${target}'s terminal %s ${timing} B Native completion`, async (state) => {
-        vi.useFakeTimers(); const call = installBridge();
+        vi.useFakeTimers(); const call = await installBridge();
         const a = { ...request }; const b = relatedRequest('b'); const c = relatedRequest('c');
         let serverA = a; let serverB = b;
         let resolveNative!: (value: { state: string }) => void;
@@ -676,7 +681,7 @@ describe('Per-request knowledge independently of the single active attempt', () 
 
   for (const late of ['queued', 'unknown', 'error'] as const) {
     it.each(['succeeded', 'failed', 'expired', 'canceled'] as const)(`shares terminal %s against a peer's late ${late}, then survives remount`, async (state) => {
-      vi.useFakeTimers(); const call = installBridge();
+      vi.useFakeTimers(); const call = await installBridge();
       const a = { ...request };
       let gets = 0;
       let resolveOld!: (value: Response) => void;
@@ -701,7 +706,7 @@ describe('Per-request knowledge independently of the single active attempt', () 
   }
 
   it.each(['connected', 'declined', 'failed'] as const)('keeps a remounted %s receipt through unknown live status until the server terminal arrives', async (outcome) => {
-    vi.useFakeTimers(); const call = installBridge(); call.mockResolvedValue({ state: outcome });
+    vi.useFakeTimers(); const call = await installBridge(); call.mockResolvedValue({ state: outcome });
     const a = { ...request };
     const first = mount(<HealthRequestCard request={a} />); await tick(); authorizeIn(first); await tick(); first.unmount();
     let resolveLive!: (value: Response) => void;
@@ -717,7 +722,7 @@ describe('Per-request knowledge independently of the single active attempt', () 
   });
 
   it('terminalizes a pairing without losing A or allowing its late body to clear C Native', async () => {
-    vi.useFakeTimers(); const call = installBridge();
+    vi.useFakeTimers(); const call = await installBridge();
     const a = { ...request }; const b = relatedRequest('b'); const c = relatedRequest('c');
     let serverB = b;
     let resolveBody!: (value: unknown) => void;
@@ -746,7 +751,7 @@ describe('Per-request knowledge independently of the single active attempt', () 
 describe('Peer terminal adoption after this consumer failed a read', () => {
   for (const late of ['queued', 'error'] as const) {
     it.each(['succeeded', 'failed', 'expired', 'canceled'] as const)(`shows only the peer's %s terminal and ignores this consumer's late ${late} read`, async (state) => {
-      vi.useFakeTimers(); const call = installBridge();
+      vi.useFakeTimers(); const call = await installBridge();
       const a = { ...request };
       let gets = 0;
       let resolveOld!: (value: Response) => void;
@@ -786,7 +791,7 @@ describe('Visible state across own read, peer knowledge and route activity', () 
     }
   }
   it.each(cells)('own %s, peer %s, active %s', async (own, peer, active) => {
-    vi.useFakeTimers(); const call = installBridge();
+    vi.useFakeTimers(); const call = await installBridge();
     const a = { ...request };
     fetchMock.mockImplementation((url: string, init?: RequestInit) => {
       if (url === '/api/mobile/pairings') return Promise.resolve(Response.json({ pairing_code: 'synthetic-code' }));

@@ -17,7 +17,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Optional
 
-from sqlalchemy import and_, bindparam, case, delete, func, literal, or_, select, update
+from sqlalchemy import and_, bindparam, case, delete, func, literal, or_, select, text, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DatabaseError
 
@@ -403,16 +403,21 @@ def _attach_transcript_identity(
 ) -> list[dict[str, Any]]:
     """Everything a transcript row needs read-side but does not store.
 
-    One entry point for both enrichments so a new transcript window inherits
-    them together instead of picking up whichever one its neighbour happened to
-    call.
+    One entry point for enrichments so every transcript window inherits them
+    together instead of picking up whichever one its neighbour happened to call.
     """
-    return attach_sender_labels(
+    enriched = attach_sender_labels(
         conn,
         _attach_harness_provenance(
             conn, payloads, authorization_context=authorization_context
         ),
     )
+    from core.mention_resolution import enrich_message_rows_in_conn
+
+    enrich_message_rows_in_conn(
+        conn, enriched, authorization_context=authorization_context
+    )
+    return enriched
 
 
 def transcript_order_value(table: Any = messages) -> Any:
@@ -636,6 +641,236 @@ def search_messages(
     sessions = list(grouped.values())
     return {"sessions": sessions, "total": total, "session_count": len(sessions)}
 
+
+_FIND_BATCH_SIZE = 256
+_FIND_PROXY_IMG_RE = re.compile(r"!\[[^\[\]\n]*\]\(/api/media/[^()\s]+\)")
+_FIND_MD_IMG_RE = re.compile(r"!\[([^\[\]\n]*)\]\([^()\n]+\)")
+_FIND_MD_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\([^()\n]+\)")
+_FIND_MD_REF_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\[[^\[\]\n]*\]")
+_FIND_MD_REF_DEF_RE = re.compile(r"(?m)^ {0,3}\[[^\[\]\n]+\]:[ \t]+\S[^\n]*$")
+_FIND_MD_FENCE_RE = re.compile(r"(?m)^ {0,3}(?:`{3,}|~{3,})[^\n]*$")
+_FIND_MD_PREFIX_RE = re.compile(r"(?m)^ {0,3}(?:> ?|#{1,6}[ \t]+)")
+_FIND_MD_MARKUP_RE = re.compile(r"\*\*|__|~~|`+|\*")
+_FIND_SECRET_REQ_RE = re.compile(r"\$<[A-Za-z_][A-Za-z0-9_]*>")
+_FIND_MENTION_RE = re.compile(r"([@#])<([^<>\n]+)>")
+
+
+def _parse_json_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _strip_find_result_footer(text: str, content: Mapping[str, Any]) -> str:
+    footer = content.get("result_footer")
+    if isinstance(footer, str) and footer:
+        for sep in ("\n\n", "\n"):
+            suffix = f"{sep}{footer}"
+            if text.endswith(suffix):
+                return text[: -len(suffix)]
+        if text == footer:
+            return ""
+    return text
+
+
+def _replace_find_mentions(text: str, references: list[Mapping[str, Any]]) -> str:
+    if not references or ("@<" not in text and "#<" not in text):
+        return text
+    bot_names: dict[str, str] = {}
+    agent_names: dict[str, str] = {}
+    session_titles: dict[str, str] = {}
+    for ref in references:
+        kind = ref.get("kind")
+        if (
+            kind == "bot"
+            and isinstance(ref.get("handle"), str)
+            and isinstance(ref.get("display_name"), str)
+            and ref["display_name"]
+        ):
+            bot_names[ref["handle"]] = ref["display_name"]
+        elif kind == "agent" and isinstance(ref.get("name"), str):
+            name = ref["name"]
+            agent_names[name] = name
+            agent_names[name.lower()] = name
+        elif (
+            kind == "session"
+            and isinstance(ref.get("session_id"), str)
+            and ref.get("openable") is True
+        ):
+            sid = ref["session_id"]
+            session_titles[sid] = str(ref.get("title") or sid)
+
+    def _sub(match: re.Match[str]) -> str:
+        trigger, raw_inner = match.group(1), match.group(2).strip()
+        if trigger == "#":
+            title = session_titles.get(raw_inner)
+            return f"#{title}" if title else match.group(0)
+        if raw_inner.startswith("bot:"):
+            handle = raw_inner[4:].strip()
+            name = bot_names.get(handle)
+            return f"@{name}" if name else match.group(0)
+        if raw_inner.startswith("agent:"):
+            raw_agent = raw_inner[6:].strip()
+            name = agent_names.get(raw_agent) or agent_names.get(raw_agent.lower())
+            return f"@{name}" if name else match.group(0)
+        name = agent_names.get(raw_inner) or agent_names.get(raw_inner.lower())
+        return f"@{name}" if name else match.group(0)
+
+    return _FIND_MENTION_RE.sub(_sub, text)
+
+
+def _normalize_find_text(text: str, content: Mapping[str, Any]) -> str:
+    """Lightly normalize stored transcript text: strip result footer, drop Markdown
+    markup characters and link URLs, and replace mention tokens with resolved names."""
+    out = _strip_find_result_footer(text, content)
+    raw_refs = content.get("references")
+    refs = [r for r in raw_refs if isinstance(r, Mapping)] if isinstance(raw_refs, list) else []
+    out = _replace_find_mentions(out, refs)
+    out = _FIND_SECRET_REQ_RE.sub("", out)
+    out = _FIND_PROXY_IMG_RE.sub("", out)
+    out = _FIND_MD_IMG_RE.sub(r"\1", out)
+    out = _FIND_MD_LINK_RE.sub(r"\1", out)
+    out = _FIND_MD_REF_LINK_RE.sub(r"\1", out)
+    out = _FIND_MD_REF_DEF_RE.sub("", out)
+    out = _FIND_MD_FENCE_RE.sub("", out)
+    out = _FIND_MD_PREFIX_RE.sub("", out)
+    out = _FIND_MD_MARKUP_RE.sub("", out)
+    return out
+
+
+def _is_searchable_transcript_row(
+    row: Mapping[str, Any],
+    metadata: Mapping[str, Any],
+    *,
+    include_harness: bool,
+) -> bool:
+    msg_type = str(row.get("type") or "")
+    if not include_harness and msg_type in (HARNESS_TYPE, VAULT_TYPE):
+        return False
+    if (
+        msg_type == NOTIFY_TYPE
+        and row.get("author") == HARNESS_TYPE
+        and isinstance(metadata.get("mobile_request"), Mapping)
+    ):
+        return False
+    return True
+
+
+def find_in_session(
+    conn: Connection,
+    *,
+    session_id: str,
+    query: str,
+    types: Optional[Iterable[str]] = None,
+    include_harness: bool = True,
+    authorization_context: AuthorizationContext | None = None,
+) -> dict[str, Any]:
+    """Find case-insensitive substring occurrences within one session's rendered transcript.
+
+    Streams fixed-size batches of ``session_id`` via ``ix_messages_session_transcript_id`` over
+    :data:`TRANSCRIPT_TYPES` (excluding hidden ``assistant`` / ``tool_call`` /
+    ``agent_initiated`` rows), ordered chronologically by
+    ``(coalesce(delivered_at, created_at), id)`` to match :func:`list_session_messages`.
+    """
+    raw_query = query or ""
+    if not raw_query.strip():
+        return {"matches": [], "total": 0}
+
+    type_list = list(types if types is not None else TRANSCRIPT_TYPES)
+    if not type_list:
+        return {"matches": [], "total": 0}
+
+    order_value = transcript_order_value()
+    stmt = (
+        select(
+            messages.c.id,
+            messages.c.author,
+            messages.c.source,
+            messages.c.type,
+            messages.c.content_text,
+            messages.c.content_json,
+            messages.c.metadata_json,
+        )
+        .where(messages.c.session_id == session_id)
+        .where(messages.c.type.in_(type_list))
+        .order_by(order_value.asc(), messages.c.id.asc())
+    )
+
+    needle = raw_query.lower()
+    matched: list[dict[str, Any]] = []
+    total = 0
+
+    result = conn.execute(stmt).mappings()
+    try:
+        while True:
+            batch = result.fetchmany(_FIND_BATCH_SIZE)
+            if not batch:
+                break
+
+            candidates: list[dict[str, Any]] = []
+            mention_candidates: list[dict[str, Any]] = []
+            for row in batch:
+                metadata = _parse_json_dict(row.get("metadata_json"))
+                if not _is_searchable_transcript_row(row, metadata, include_harness=include_harness):
+                    continue
+                content = _parse_json_dict(row.get("content_json"))
+                fallback = content.get("text") if isinstance(content.get("text"), str) else ""
+                text = row.get("content_text") or fallback or ""
+                if not text:
+                    continue
+                # Never trust persisted mention display names or openable flags before live
+                # caller-scoped enrichment: agent/harness rows resolve solely from live DB
+                # state, and user rows strip stored titles/bot display names until re-verified.
+                author = str(row.get("author") or "").strip()
+                had_stored_refs = isinstance(content.get("references"), list)
+                if author in {"agent", "harness"}:
+                    content.pop("references", None)
+                elif had_stored_refs:
+                    content["references"] = [
+                        {k: v for k, v in ref.items() if k not in ("openable", "display_name")}
+                        if isinstance(ref, dict)
+                        else ref
+                        for ref in content["references"]
+                    ]
+                entry = {
+                    "id": row["id"],
+                    "author": row.get("author"),
+                    "source": row.get("source"),
+                    "type": row.get("type"),
+                    "text": text,
+                    "content": content,
+                    "metadata": metadata,
+                }
+                candidates.append(entry)
+                if "@<" in text or "#<" in text or had_stored_refs:
+                    mention_candidates.append(entry)
+
+            if mention_candidates:
+                from core.mention_resolution import enrich_message_rows_in_conn
+
+                enrich_message_rows_in_conn(
+                    conn,
+                    mention_candidates,
+                    authorization_context=authorization_context,
+                )
+
+            for entry in candidates:
+                normalized = _normalize_find_text(entry["text"], entry["content"])
+                count = normalized.lower().count(needle)
+                if count <= 0:
+                    continue
+                matched.append({"message_id": entry["id"], "count": count})
+                total += count
+    finally:
+        result.close()
+
+    return {"matches": matched, "total": total}
 
 def _message_write_metadata(
     metadata: dict[str, Any] | None,
@@ -1255,6 +1490,15 @@ _DETACHED_COMPLETION_TYPES = types_with("detachedCompletion")
 _UNREAD_TYPES = types_with("unread")
 
 
+def _unread_catalog_predicates() -> tuple[Any, ...]:
+    # Each probe pins every key before session_id to a single value, so SQLite
+    # can group in index order even when the catalog gains another unread type.
+    return tuple(
+        and_(messages.c.author == "agent", messages.c.read_at.is_(None), messages.c.type == kind)
+        for kind in _UNREAD_TYPES
+    )
+
+
 def unread_message_predicates() -> tuple[Any, ...]:
     """Disjoint branches of the shared unread predicate, for indexed probes.
 
@@ -1262,19 +1506,46 @@ def unread_message_predicates() -> tuple[Any, ...]:
     Each branch pins type/author/read_at; the notice branch additionally pins the
     reserved Session before inspecting metadata. Consumers sum the branch counts.
     """
-    pending_agent = (messages.c.author == "agent", messages.c.read_at.is_(None))
-    catalog = and_(*pending_agent, messages.c.type.in_(_UNREAD_TYPES))
+    catalog = _unread_catalog_predicates()
     if NOTIFY_TYPE in _UNREAD_TYPES:
-        return (catalog,)
+        return catalog
     workspace = and_(
-        *pending_agent,
+        messages.c.author == "agent", messages.c.read_at.is_(None),
         messages.c.type == NOTIFY_TYPE,
         messages.c.session_id == WORKSPACE_NOTICE_SESSION_ID,
         func.json_extract(
             messages.c.metadata_json, f"$.{WORKSPACE_NOTICE_UNREAD_METADATA_KEY}"
         ) == 1,
     )
-    return catalog, workspace
+    return (*catalog, workspace)
+
+
+def _unread_platform_filter(platform: str | None):
+    if platform is not None:
+        return messages.c.platform == platform
+    # The unread index begins with platform. Discover its actual keys (including
+    # legacy platforms) by seeking the next one, not by reading every message
+    # for SELECT DISTINCT. Keep discovery and counting in the same statement.
+    return messages.c.platform.in_(text("""
+        WITH RECURSIVE platforms(p) AS (
+            SELECT min(platform) FROM messages
+            UNION ALL
+            SELECT (SELECT min(platform) FROM messages WHERE platform > p)
+            FROM platforms WHERE p IS NOT NULL
+        ) SELECT p FROM platforms WHERE p IS NOT NULL
+    """))
+
+
+def _session_not_excluded():
+    # Keep unplaced and legacy orphan messages. Probe the Session of an unread
+    # row by primary key rather than rebuilding every excluded Session id.
+    return ~select(agent_sessions.c.id).where(
+        agent_sessions.c.id == messages.c.session_id,
+        or_(
+            agent_sessions.c.status == "archived",
+            agent_sessions.c.visibility.not_in(INBOX_SESSION_VISIBILITIES),
+        ),
+    ).exists()
 
 
 def _hidden_ids(session_ids: Optional[Iterable[str]]) -> list[str]:
@@ -1300,40 +1571,21 @@ def unread_counts(
         return {}
 
     query = (
-        select(messages.c.scope_id, func.count(messages.c.id))
-        .where(messages.c.scope_id.is_not(None))
-        # Don't let an archived session's unread results inflate its scope badge
-        # (keep null-session rows, which aren't attributable to any session).
-        .where(
-            or_(
-                messages.c.session_id.is_(None),
-                messages.c.session_id.not_in(
-                    select(agent_sessions.c.id).where(
-                        or_(
-                            agent_sessions.c.status == "archived",
-                            # NEGATIVE form, so it has to name every visibility the
-                            # inbox admits or the badge would disagree with the feed
-                            # it is supposed to count. Spelling it as "not one of the
-                            # admitted values" also keeps a future fourth visibility
-                            # hidden by default rather than silently badged.
-                            agent_sessions.c.visibility.notin_(INBOX_SESSION_VISIBILITIES),
-                        )
-                    )
-                ),
-            )
-        )
+        select(messages.c.scope_id, func.count())
+        .where(messages.c.scope_id.is_not(None), _session_not_excluded(), _unread_platform_filter(platform))
         .group_by(messages.c.scope_id)
     )
-    if platform is not None:
-        query = query.where(messages.c.platform == platform)
     if allowed_scope_ids is not None:
         query = query.where(messages.c.scope_id.in_(allowed_scope_ids))
     hidden = _hidden_ids(hidden_session_ids)
     if hidden:
         query = query.where(or_(messages.c.session_id.is_(None), messages.c.session_id.not_in(hidden)))
     # Workspace notices have no scope, so their branch cannot contribute here.
-    query = query.where(unread_message_predicates()[0])
-    return {scope: int(count) for scope, count in conn.execute(query).all()}
+    counts: dict[str, int] = {}
+    for predicate in _unread_catalog_predicates():
+        for scope, count in conn.execute(query.where(predicate)).all():
+            counts[scope] = counts.get(scope, 0) + int(count)
+    return counts
 
 
 def unread_counts_by_session(
@@ -1342,6 +1594,7 @@ def unread_counts_by_session(
     platform: Optional[str] = None,
     scope_ids: Optional[Iterable[str]] = None,
     hidden_session_ids: Optional[Iterable[str]] = None,
+    only_session: str | None = None,
 ) -> dict[str, int]:
     """Return ``{session_id: count}`` for unread agent communication.
 
@@ -1355,33 +1608,17 @@ def unread_counts_by_session(
         return {}
 
     query = (
-        select(messages.c.session_id, func.count(messages.c.id))
-        .where(messages.c.session_id.is_not(None))
-        # Archived sessions are inert — their unread results must not light the
-        # sidebar / global badge.
-        .where(
-            messages.c.session_id.not_in(
-                select(agent_sessions.c.id).where(
-                    or_(
-                        agent_sessions.c.status == "archived",
-                        # See ``unread_counts``: negative form, so it names the
-                        # admitted set rather than one value.
-                        agent_sessions.c.visibility.notin_(INBOX_SESSION_VISIBILITIES),
-                    )
-                )
-            )
-        )
-        .group_by(messages.c.session_id)
+        select(messages.c.session_id, func.count())
+        .where(messages.c.session_id.is_not(None), _session_not_excluded(), _unread_platform_filter(platform))
+        .group_by(messages.c.platform, messages.c.session_id)
     )
-    if platform is not None:
-        query = query.where(messages.c.platform == platform)
+    if only_session:
+        query = query.where(messages.c.session_id == only_session)
     if allowed_scope_ids is not None:
         query = query.where(
-            messages.c.session_id.in_(
-                select(agent_sessions.c.id).where(
-                    agent_sessions.c.scope_id.in_(allowed_scope_ids)
-                )
-            )
+            messages.c.session_id.in_(select(agent_sessions.c.id).where(
+                agent_sessions.c.scope_id.in_(allowed_scope_ids),
+            ))
         )
     hidden = _hidden_ids(hidden_session_ids)
     if hidden:
@@ -1451,6 +1688,9 @@ def list_inbox_sessions(
     scope_ids: Optional[Iterable[str]] = None,
     hidden_session_ids: Optional[Iterable[str]] = None,
     category: Optional[str] = None,
+    authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
+    resolve_mentions: bool = False,
+    unread_by_session: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     """Per-session ("Slack-like") inbox feed.
 
@@ -1542,28 +1782,10 @@ def list_inbox_sessions(
         .scalar_subquery()
     )
 
-    # Keep the catalog's grouped query and add one reserved-Session-only probe.
-    # Combining the branches with OR can make SQLite walk message history.
-    unread_subs = []
-    for predicate in unread_message_predicates():
-        unread_q = (
-            select(messages.c.session_id.label("session_id"), func.count().label("unread_count"))
-            .where(messages.c.session_id.is_not(None))
-            .where(predicate)
-            .group_by(messages.c.session_id)
-        )
-        if platform is not None:
-            unread_q = unread_q.where(messages.c.platform == platform)
-        if only_session:
-            unread_q = unread_q.where(messages.c.session_id == only_session)
-        unread_subs.append(unread_q.subquery())
-
-    unread_count_col = sum(
-        func.coalesce(sub.c.unread_count, 0) for sub in unread_subs
-    ).label("unread_count")
-    inbox_from = agent_sessions.join(scopes, scopes.c.id == agent_sessions.c.scope_id, isouter=True)
-    for sub in unread_subs:
-        inbox_from = inbox_from.join(sub, sub.c.session_id == agent_sessions.c.id, isouter=True)
+    hidden = _hidden_ids(hidden_session_ids)
+    if unread_by_session is not None and unread_only and not unread_by_session:
+        return {"sessions": [], "next_cursor": None}
+    inbox_from = agent_sessions.outerjoin(scopes, scopes.c.id == agent_sessions.c.scope_id)
     session_rows = (
         select(
             agent_sessions.c.id.label("session_id"),
@@ -1574,7 +1796,6 @@ def list_inbox_sessions(
             scopes.c.native_id.label("project_id"),
             scopes.c.display_name.label("project_name"),
             category_expression(agent_sessions.c.id).label("category"),
-            unread_count_col,
             preview_id.label("preview_id"),
             last_input_id.label("last_input_id"),
             last_input_turn_state.label("last_input_turn_state"),
@@ -1601,14 +1822,28 @@ def list_inbox_sessions(
     elif normalized_category == CATEGORY_SESSION:
         session_rows = session_rows.where(~bot_session_predicate)
 
-    hidden = _hidden_ids(hidden_session_ids)
     if hidden:
         session_rows = session_rows.where(agent_sessions.c.id.not_in(hidden))
 
+    if unread_by_session is None:
+        # A post-commit card publisher may be on an autocommit connection. Its
+        # preview and count must come from one statement, not two snapshots.
+        probes = []
+        for predicate in unread_message_predicates():
+            probe = select(func.count()).where(messages.c.session_id == agent_sessions.c.id, predicate)
+            if platform is not None:
+                probe = probe.where(messages.c.platform == platform)
+            probes.append(probe.correlate(agent_sessions).scalar_subquery())
+        session_rows = session_rows.add_columns(sum(probes, literal(0)).label("unread_count"))
     session_rows_sub = session_rows.subquery()
     query = select(session_rows_sub).where(session_rows_sub.c.preview_id.is_not(None))
-    if unread_only:
+    if unread_only and unread_by_session is None:
         query = query.where(session_rows_sub.c.unread_count > 0)
+    elif unread_only:
+        # One binding even when there are more unread Sessions than SQLite's
+        # variable limit. Filter before LIMIT so the cursor remains exact.
+        ids = func.json_each(json.dumps(list(unread_by_session))).table_valued("value")
+        query = query.where(session_rows_sub.c.session_id.in_(select(ids.c.value)))
     if before:
         cursor_at, _, cursor_session = before.partition("|")
         if cursor_at and cursor_session:
@@ -1683,7 +1918,7 @@ def list_inbox_sessions(
                 preview = (json.loads(row["preview_json"]) or {}).get("text") or ""
             except json.JSONDecodeError:
                 preview = ""
-        unread = int(row["unread_count"] or 0)
+        unread = unread_by_session.get(row["session_id"], 0) if unread_by_session is not None else row["unread_count"]
         # Awaiting the agent: the latest human or harness input is newer than the
         # agent's latest reply. Persistent across a reload and stays set for the whole
         # agent turn, unlike a literal "last author" check. The timestamp values
@@ -1729,6 +1964,13 @@ def list_inbox_sessions(
                 "unread": unread > 0,
                 "category": row["category"],
             }
+        )
+
+    if resolve_mentions or authorization_context is not None:
+        from core.mention_resolution import enrich_inbox_previews_in_conn
+
+        enrich_inbox_previews_in_conn(
+            conn, sessions, authorization_context=authorization_context
         )
 
     next_cursor = None

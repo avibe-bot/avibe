@@ -60,7 +60,9 @@ enum DirectConnectRequest: Equatable {
     /// Accepts `CONNECT <host>:443 HTTP/1.1` for exactly one of
     /// `allowedHosts` and refuses everything else. `matchDomains` is a
     /// suffix match, so WebKit also sends this listener a CONNECT for any
-    /// subdomain of a routed host.
+    /// subdomain of a routed host; and it sends the parent domain of one
+    /// too (`DirectAuthority.isParentDomain`). Which of those the listener
+    /// may be asked for is the controller's decision (`allowHost`).
     static func parse(
         _ received: Data,
         allowedHosts: Set<String>,
@@ -675,20 +677,6 @@ actor DirectConnectListener {
         lifecycle.closeCompleted()
     }
 
-    /// Whether this listener holds no listening socket: none bound, and a
-    /// close that was under way has finished (it is waited for here, as
-    /// `bind(port:)` waits for it). A socket that is bound, being bound, or
-    /// due to be closed by a close that has not begun yet, is still held.
-    func holdsNoListeningSocket() async -> Bool {
-        while let waited = closing {
-            await waited.value
-            if closing == waited {
-                break
-            }
-        }
-        return listener == nil
-    }
-
     private static func cancelAndWait(_ listener: NWListener) async {
         let closed = DirectOnceAnswer<Void>()
         listener.stateUpdateHandler = { state in
@@ -744,7 +732,9 @@ actor DirectConnectListener {
     /// Drains granted tunnels for this host. A CONNECT whose opener is still
     /// racing keeps its client socket: retire only the race so it replans under
     /// the new policy rather than silently closing on WebKit's old route.
-    func drainHost(_ host: String) async {
+    /// The answer is how many granted tunnels it closed.
+    @discardableResult
+    func drainHost(_ host: String) async -> Int {
         // An identified request without an admitted plan has started no opener.
         // Leave it for the rewrite hold; a plan sampled across this snapshot
         // cannot be admitted with its pre-drain stamp.
@@ -761,6 +751,7 @@ actor DirectConnectListener {
             }
         }
         for task in closing { await task.value }
+        return closing.count
     }
 
     private func identify(_ id: UUID, host: String) -> Bool {
@@ -835,6 +826,29 @@ actor DirectConnectListener {
                     drain(id)
                 }
                 return (closed, busy)
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    /// Returns once every committed `backend` relay for `host` has carried
+    /// no bytes either way for `quietSeconds`, or after `waitSeconds`,
+    /// whichever comes first. Nothing is closed: a change of the host's
+    /// policy waits here so that it does not cut what the page is loading,
+    /// and then drains (`drainHost`).
+    func waitUntilQuiet(
+        host: String,
+        backend: DirectRelayBackend,
+        quietSeconds: TimeInterval,
+        waitSeconds: TimeInterval,
+        clock: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) async {
+        let deadline = clock() + waitSeconds
+        while true {
+            let now = clock()
+            let busy = handoverCandidates(host: host, backend: backend, quietSeconds: quietSeconds, now: now).busy
+            if busy == 0 || now >= deadline || Task.isCancelled {
+                return
             }
             try? await Task.sleep(for: .milliseconds(100))
         }
@@ -1990,67 +2004,6 @@ actor DirectConnectListener {
             return false
         }
     }
-
-    /// Whether anything accepts a connection on the loopback `port` now.
-    /// One attempt, nothing sent, closed at once. For a port this App does
-    /// not hold at the moment (`DirectPathController.backgroundLoadCheck`):
-    /// asked while this listener holds it, the answer is this listener.
-    static func probe(port: UInt16, within seconds: TimeInterval) async -> DirectPortProbe {
-        guard seconds > 0, let endpointPort = NWEndpoint.Port(rawValue: port) else {
-            return .undecided
-        }
-        // The loopback address itself, whatever proxy the system has.
-        let parameters = NWParameters.tcp
-        parameters.preferNoProxies = true
-        let connection = NWConnection(host: "127.0.0.1", port: endpointPort, using: parameters)
-        let answer = DirectOnceAnswer<DirectPortProbe>()
-        connection.stateUpdateHandler = { state in
-            switch state {
-            case .ready:
-                answer.resolve(with: .success(.accepted))
-            case .waiting(let error):
-                // A refused connection waits to be tried again: nothing
-                // listens there. Any other wait may still end either way.
-                if case .posix(.ECONNREFUSED) = error {
-                    answer.resolve(with: .success(.refused))
-                }
-            case .failed(let error):
-                if case .posix(.ECONNREFUSED) = error {
-                    answer.resolve(with: .success(.refused))
-                } else {
-                    answer.resolve(with: .success(.undecided))
-                }
-            case .cancelled:
-                answer.resolve(with: .success(.undecided))
-            default:
-                break
-            }
-        }
-        connection.start(queue: .global(qos: .userInitiated))
-        defer {
-            connection.cancel()
-        }
-        let found = try? await directDeadline(seconds) {
-            try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { continuation in
-                    answer.wait(with: continuation)
-                }
-            } onCancel: {
-                answer.resolve(with: .failure(CancellationError()))
-            }
-        }
-        return found ?? .undecided
-    }
-}
-
-/// What a loopback port answered to one connection attempt.
-enum DirectPortProbe: Equatable, Sendable {
-    /// Something accepted the connection.
-    case accepted
-    /// The connection was refused: nothing listens there.
-    case refused
-    /// Neither within the bound, or the attempt failed some other way.
-    case undecided
 }
 
 /// A sticky direct attempt passed its bound without an answer.

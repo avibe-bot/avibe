@@ -6,6 +6,7 @@ type Piece = { node: HTMLElement; bounds: DOMRect };
  *  with the screen, which is what keeps the shrinking card readable mid-flight. */
 type FadingPiece = Piece & { duration: number; lift: number };
 type CardSnapshot = {
+  backend: string | null;
   bounds: DOMRect; surface: string; border: string; radius: string;
   /** The halo the source card wore, faded out over the flight exactly as the
    *  reference does — the arriving card carries none. */
@@ -53,7 +54,7 @@ export function captureSetupCards(root: HTMLElement, screen: SetupScreenId): Set
       const element = card.querySelector<HTMLElement>(selector);
       return element ? [{ ...capturePiece(element), duration, lift }] : [];
     });
-    return [{ bounds: card.getBoundingClientRect(), surface: style.backgroundColor, border: style.borderColor,
+    return [{ backend: card.dataset.backend ?? null, bounds: card.getBoundingClientRect(), surface: style.backgroundColor, border: style.borderColor,
       radius: style.borderRadius, shadow: style.boxShadow, icon: capturePiece(icon), name: capturePiece(name), fading }];
   });
   const stage = screen === 'providers' ? root.querySelector<HTMLElement>('.setup-provider-stage') : null;
@@ -86,6 +87,11 @@ export function playSetupHandoff(
   to: SetupScreenId, onComplete: () => void,
 ): () => void {
   const targets = Array.from(incoming.querySelectorAll<HTMLElement>(hooks(to).card));
+  const targetByBackend = new Map<string, HTMLElement>();
+  for (const target of targets) {
+    if (target.dataset.backend) targetByBackend.set(target.dataset.backend, target);
+  }
+  const hiddenTargets: HTMLElement[] = [];
   const origin = host.getBoundingClientRect();
   const layer = document.createElement('div');
   layer.className = 'onboarding-handoff-layer';
@@ -105,10 +111,31 @@ export function playSetupHandoff(
     animate(snapshot.retiring.node, [{ opacity: 1 }, { opacity: 0, transform: 'translateY(-36px)' }], { ...timing, duration: 300 });
   }
   snapshot.cards.forEach((source, index) => {
-    const target = targets[index];
-    if (!target) return;
+    const target = source.backend ? targetByBackend.get(source.backend) : targets[index];
+    if (!target) {
+      if (!source.bounds.width || !source.bounds.height) return;
+      const card = document.createElement('div');
+      card.className = 'onboarding-handoff-card';
+      Object.assign(card.style, { left: `${source.bounds.x - origin.x}px`, top: `${source.bounds.y - origin.y}px`,
+        width: `${source.bounds.width}px`, height: `${source.bounds.height}px` });
+      const surface = document.createElement('div');
+      surface.className = 'onboarding-handoff-surface';
+      Object.assign(surface.style, { background: source.surface, borderColor: source.border, borderRadius: source.radius });
+      card.append(surface);
+      for (const piece of [source.icon, source.name]) {
+        if (!piece.bounds.width || !piece.bounds.height) continue;
+        Object.assign(piece.node.style, { position: 'absolute', left: `${piece.bounds.x - source.bounds.x}px`, top: `${piece.bounds.y - source.bounds.y}px`,
+          width: `${piece.bounds.width}px`, height: `${piece.bounds.height}px`, margin: '0' });
+        card.append(piece.node);
+      }
+      layer.append(card);
+      animate(card, [{ opacity: 1, transform: 'translateY(0)' }, { opacity: 0, transform: 'translateY(-8px)' }], { duration: 220, easing: 'ease-out', fill: 'both' });
+      return;
+    }
     const bounds = target.getBoundingClientRect();
     if (!bounds.width || !bounds.height || !source.bounds.width || !source.bounds.height) return;
+    target.dataset.handoffTarget = 'true';
+    hiddenTargets.push(target);
     const style = getComputedStyle(target);
     const card = document.createElement('div');
     card.className = 'onboarding-handoff-card';
@@ -160,6 +187,7 @@ export function playSetupHandoff(
   const cleanup = () => {
     window.clearTimeout(timer);
     animations.forEach((animation) => animation.cancel());
+    hiddenTargets.forEach((target) => { delete target.dataset.handoffTarget; });
     layer.remove();
     window.removeEventListener('resize', finish);
     document.removeEventListener('visibilitychange', visibility);

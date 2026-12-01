@@ -45,9 +45,14 @@ def test_policy_endpoint_changes_only_engine_setting_and_survives_legacy_read(tm
         notify_admins: bool = True
         prereleases: bool = False
 
+    # The older reader runs in a different process and cannot publish an old
+    # parsed shape into the upgraded reader's process-local cache.
+    class ReleasedReader(V2Config):
+        pass
+
     with monkeypatch.context() as old:
         old.setattr("config.v2_config.UpdateConfig", ReleasedUpdateConfig)
-        assert not hasattr(V2Config.load().update, "model_hub_engine_auto_update")
+        assert not hasattr(ReleasedReader.load().update, "model_hub_engine_auto_update")
     assert not auto_update_enabled()
     del after["update"]["model_hub_engine_auto_update"]  # existing pre-feature config, nothing to migrate
     assert V2Config.from_payload(after).update.model_hub_engine_auto_update is True
@@ -108,6 +113,71 @@ async def test_pollable_check_never_adopts_or_claims_active_and_update_intent_is
     after = await adapter.engine_status()
     assert after["active_release"] is None and after["available_release"] is None
     assert after["last_result"] == "applied"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('first', ['404', '503', 'offline', 'rejected'])
+async def test_first_accepted_index_exposes_dependency_controls_not_a_routine_probe(tmp_path, monkeypatch, caplog, first):
+    import logging
+    from urllib.error import HTTPError
+
+    from tests.engine_channel_support import LocalVerifier, Signer, signed
+    from vibe import api
+    from vibe.model_hub_runtime import engine_channel
+
+    owner, supervisor, _ = owner_fixture(tmp_path, monkeypatch)
+    supervisor.installer = owner.manager
+    supervisor.status = lambda: {"status": {"health": "not_started"}}
+    signer = Signer()
+    monkeypatch.setattr(engine_channel, 'shipped_trust_roots', signer.roots)
+    owner.channel = engine_channel.EngineChannel(owner.manager, verifier=LocalVerifier())
+    owner.manager.offline = first == 'offline'
+    if first == 'rejected':
+        owner.channel._fetch = lambda: signed(Signer())
+    def missing(request, *, timeout):
+        assert first in {'404', '503'}
+        raise HTTPError(request.full_url, int(first), 'not available', {}, None)
+    monkeypatch.setattr(engine_channel, '_open_index', missing)
+    # Preserve retries, without waiting for a backoff in this test.
+    monkeypatch.setattr('core.dependency_network._retry_delay', lambda *_: 0)
+    adapter = CLIProxyEngineAdapter(supervisor=supervisor, state_store=object(), routine_adoption=lambda: False)
+    monkeypatch.setattr('vibe.model_hub_runtime.installer.EngineRuntimeManager', lambda **_: owner.manager)
+    monkeypatch.setattr('vibe.model_hub_client.engine_control_sync', lambda _: None)
+    with caplog.at_level(logging.WARNING):
+        await adapter._reconcile_engine(explicit=False)
+        live = await adapter.engine_status()
+        assert live['update_state'] == api._model_hub_engine_dependency_status()['update_state'] == 'uncommissioned'
+        assert live['channel']['state'] == {'404': 'unavailable', '503': 'unavailable', 'offline': 'offline', 'rejected': 'rejected'}[first]
+        assert live['available_release'] is None and owner.channel.store.load() is None
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    owner.manager.offline = False
+    owner.channel._fetch = lambda: signed(signer)
+    await adapter._reconcile_engine(explicit=False)
+    assert owner.channel.store.load() is not None
+    assert (await adapter.engine_status())['update_state'] not in {'uncommissioned', 'opted_out'}
+    assert api._model_hub_engine_dependency_status()['update_state'] == 'waiting_for_controller'
+    owner.manager.offline = True
+    await adapter._reconcile_engine(explicit=False)
+    assert (await adapter.engine_status())['update_state'] == 'offline'
+
+
+@pytest.mark.asyncio
+async def test_damaged_accepted_index_does_not_hide_a_journal_block(tmp_path, monkeypatch):
+    from vibe import api
+    from vibe.model_hub_runtime import engine_channel
+
+    owner, supervisor, _ = owner_fixture(tmp_path, monkeypatch)
+    _, signer, _, _ = signed_candidate(owner, tmp_path)
+    assert owner.channel.store.load() is not None
+    owner.journal.save({**owner.journal.load(), "blocked": "engine_withdrawn"})
+    adapter = CLIProxyEngineAdapter(supervisor=supervisor, state_store=object(), routine_adoption=lambda: False)
+    monkeypatch.setattr(engine_channel, "shipped_trust_roots", signer.roots)
+    monkeypatch.setattr("vibe.model_hub_runtime.installer.EngineRuntimeManager", lambda **_: owner.manager)
+    monkeypatch.setattr("vibe.model_hub_client.engine_control_sync", lambda _: None)
+    owner.channel.store.state_path.write_bytes(b"{")
+    for row in (await adapter.engine_status(), api._model_hub_engine_dependency_status()):
+        assert (row["update_state"], row["update_reason"]) == ("blocked", "engine_withdrawn")
 
 
 @pytest.mark.parametrize(("cached", "expected_live"), [

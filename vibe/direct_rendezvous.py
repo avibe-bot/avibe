@@ -155,6 +155,22 @@ _PATH_USE_COUNTS = (
     # Hand-overs, and links withdrawn.
     "handover_asked", "handover_done", "handover_refused", "retired",
 )
+# Optional page-load and live-stream reconnect counts (iOS diagnostics).
+# Kept optional so desktop and older iOS builds pass unchanged, and quiet
+# minutes omit zero fields. Unknown fields still drop the batch.
+_PATH_USE_PAGE_COUNTS = (
+    "page_loads", "load_fg", "load_bg",
+    "load_first_fg", "load_first_bg",
+    "load_process_ended_fg", "load_process_ended_bg",
+    "load_cut_while_loading_fg", "load_cut_while_loading_bg",
+    "load_stale_replacement_fg", "load_stale_replacement_bg",
+    "load_return_fg", "load_return_bg",
+    "load_user_fg", "load_user_bg",
+    "load_other_fg", "load_other_bg",
+    "page_upgrade_reload", "page_login_redirect", "page_error_reload",
+    "stream_reconnects",
+    "stream_link_ended", "stream_error", "stream_liveness", "stream_other",
+)
 # The winner's median time to ready, in milliseconds. A loser is cancelled
 # when the other wins, so its own time, and a margin, are not known.
 _PATH_USE_MILLISECONDS = ("direct_ms", "tunnel_ms")
@@ -168,6 +184,7 @@ _APP_BUILD = re.compile(r"[\x20-\x7e]{1,32}")
 _PATH_USE_KEYS = frozenset(
     ("client", "age_min", "path", "handover_rule", "retired_rule") + _PATH_USE_COUNTS + _PATH_USE_MILLISECONDS
 )
+_PATH_USE_OPTIONAL_KEYS = frozenset(("app",) + _PATH_USE_PAGE_COUNTS)
 
 
 def log_path_use(entries: Any) -> None:
@@ -179,17 +196,18 @@ def log_path_use(entries: Any) -> None:
     ``path``; the counts and milliseconds named above; ``handover_rule`` (the
     rule that refused most hand-overs, or none) and ``retired_rule`` (why most
     links were withdrawn, or none). Optional ``app`` is a self-reported build,
-    1–32 printable ASCII bytes. A malformed, empty or over-ten batch is
-    ignored in full. It changes neither the answer nor the admission, and
-    nothing of it is kept. The unit is a connection the page opened through
-    the client's own listener, not a request: what never reached that
-    listener is not in it (see ``direct_path_use`` for the instance's own
-    count of requests).
+    1–32 printable ASCII bytes; optional ``_PATH_USE_PAGE_COUNTS`` carry
+    bounded integer page-load and live-stream reconnect counts. A malformed,
+    empty or over-ten batch is ignored in full. It changes neither the answer
+    nor the admission, and nothing of it is kept. The unit is a connection the
+    page opened through the client's own listener, not a request: what never
+    reached that listener is not in it (see ``direct_path_use`` for the
+    instance's own count of requests).
     """
     if not isinstance(entries, list) or not 0 < len(entries) <= 10:
         return
     for entry in entries:
-        if not isinstance(entry, dict) or entry.keys() - {"app"} != _PATH_USE_KEYS:
+        if not isinstance(entry, dict) or entry.keys() - _PATH_USE_OPTIONAL_KEYS != _PATH_USE_KEYS:
             return
         if "app" in entry and (not isinstance(entry["app"], str) or not _APP_BUILD.fullmatch(entry["app"])):
             return
@@ -204,13 +222,17 @@ def log_path_use(entries: Any) -> None:
         for key in _PATH_USE_COUNTS + _PATH_USE_MILLISECONDS:
             if type(entry[key]) is not int or not 0 <= entry[key] < 2**31:
                 return
+        for key in _PATH_USE_PAGE_COUNTS:
+            if key in entry and (type(entry[key]) is not int or not 0 <= entry[key] < 2**31):
+                return
     for entry in entries:
+        page_suffix = "".join(f" {key}={entry[key]}" for key in _PATH_USE_PAGE_COUNTS if key in entry)
         logger.info(
             "direct rendezvous path_use client=%s age_min=%d path=%s"
             " direct=%d tunnel=%d raced=%d direct_won=%d tunnel_won=%d direct_ms=%d tunnel_ms=%d"
             " no_direct=%d sticky=%d strict=%d tunnel_only=%d direct_failed=%d direct_timed_out=%d"
             " handover_asked=%d handover_done=%d handover_refused=%d handover_rule=%s"
-            " retired=%d retired_rule=%s%s",
+            " retired=%d retired_rule=%s%s%s",
             entry["client"], entry["age_min"], entry["path"],
             entry["direct"], entry["tunnel"], entry["raced"], entry["direct_won"], entry["tunnel_won"],
             entry["direct_ms"], entry["tunnel_ms"],
@@ -219,7 +241,40 @@ def log_path_use(entries: Any) -> None:
             entry["handover_asked"], entry["handover_done"], entry["handover_refused"], entry["handover_rule"],
             entry["retired"], entry["retired_rule"],
             " app=" + quote(entry["app"], safe="+") if "app" in entry else "",
+            page_suffix,
         )
+
+
+_PUBLIC_FAULT_CAUSES = (
+    "address_benchmark", "address_private", "address_other", "dns_failed",
+    "connect_timeout", "connect_refused", "connect_other",
+)
+_ROUTE_FALLBACK_REASONS = ("open_failed", "open_timed_out", "retry")
+
+
+def _log_counts(entries: Any, name: str, key: str, allowed: tuple[str, ...], *, unique: bool) -> None:
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 5:
+        return
+    seen: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.keys() != {key, "count"}:
+            return
+        word, count = entry[key], entry["count"]
+        if not isinstance(word, str) or word not in allowed or type(count) is not int or not 1 <= count < 2**31:
+            return
+        if unique and word in seen:
+            return
+        seen.add(word)
+    for entry in entries:
+        logger.info("direct rendezvous %s %s=%s count=%d", name, key, entry[key], entry["count"])
+
+
+def log_public_faults(entries: Any) -> None:
+    _log_counts(entries, "public_fault", "cause", _PUBLIC_FAULT_CAUSES, unique=True)
+
+
+def log_route_fallbacks(entries: Any) -> None:
+    _log_counts(entries, "route_fallback", "reason", _ROUTE_FALLBACK_REASONS, unique=False)
 
 
 def log_path_guard(entries: Any) -> None:

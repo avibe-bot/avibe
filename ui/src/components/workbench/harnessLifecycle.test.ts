@@ -22,11 +22,13 @@ import {
   isWallClockTimestamp,
   LIFECYCLE_DETAILS,
   lifecycleLabel,
+  TASK_ON_FAILURE_LABEL_KEYS,
   TASK_ON_FAILURE_VALUES,
   COMMAND_TASK_DEFAULT_TIMEOUT_SECONDS,
   taskCommandPreview,
   taskIsCommand,
   taskOnFailure,
+  taskOnFailureLabelKey,
   taskTimeout,
 } from './harnessLifecycle';
 
@@ -590,6 +592,15 @@ describe('taskOnFailure', () => {
     expect(taskOnFailure({ metadata: { on_failure: 'agent' } })).toBe('agent');
     expect(taskOnFailure({ metadata: { on_failure: 'none' } })).toBe('none');
     expect(taskOnFailure({ metadata: { on_failure: ' AGENT ' } })).toBe('agent');
+    expect(taskOnFailure({ schedule_type: 'cron', metadata: { on_failure: 'auto' } })).toBe('auto');
+    expect(taskOnFailure({ schedule_type: 'at', metadata: { on_failure: 'auto' } })).toBe('auto');
+  });
+
+  it('distinguishes one-shot and recurring auto labels', () => {
+    expect(taskOnFailureLabelKey({ schedule_type: 'cron', metadata: { on_failure: 'auto' } })).toBe('auto');
+    expect(taskOnFailureLabelKey({ schedule_type: 'at', metadata: { on_failure: 'auto' } })).toBe('autoOneShot');
+    expect(taskOnFailureLabelKey({ schedule_type: 'at', metadata: { on_failure: 'none' } })).toBe('none');
+    expect(taskOnFailureLabelKey({ schedule_type: 'at', metadata: { on_failure: 'agent' } })).toBe('agent');
   });
 
   it('treats absence as the quiet default', () => {
@@ -608,6 +619,7 @@ describe('taskOnFailure', () => {
 
   it('has real copy behind every policy it can name, in both languages', () => {
     expectCopy('harness.onFailure', TASK_ON_FAILURE_VALUES);
+    expectCopy('harness.onFailure', TASK_ON_FAILURE_LABEL_KEYS);
     expectCopy('harness.taskKind', ['command']);
     expectCopy('harness.detail', ['command', 'onFailure', 'timeout', 'timeoutSeconds', 'timeoutNone', 'lastExitCode']);
   });

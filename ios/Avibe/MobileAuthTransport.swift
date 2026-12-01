@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import WebKit
 
 enum MobileAuthTransportOperation: CaseIterable, Equatable {
@@ -65,9 +66,16 @@ final class MobileAuthTransport: NSObject, MobileAuthTransporting {
         case failed
     }
 
+    /// Log-only markers for the hidden auth document and its JS calls. A line
+    /// carries fixed text, the operation case name, milliseconds, and an error
+    /// domain/code only: never a URL, header, cookie, token, argument, result,
+    /// or `localizedDescription`.
+    private static let logger = Logger(subsystem: "bot.avibe.ios", category: "auth-transport")
+
     private let controlPlaneURL: URL
     private let deadlines: MobileAuthTransportDeadlines
     private var webView: WKWebView?
+    private var loadStartedAt: ContinuousClock.Instant?
     private var loadState: LoadState = .idle
     private var loadContinuations: [CheckedContinuation<Void, Error>] = []
     private var loadDeadlineTask: Task<Void, Never>?
@@ -469,6 +477,10 @@ final class MobileAuthTransport: NSObject, MobileAuthTransporting {
                 return
             }
             let configURL = controlPlaneURL.appending(path: "api/config/auth")
+            loadStartedAt = ContinuousClock.now
+            Self.logger.info(
+                "auth document load started, budget \(self.deadlines.readinessMilliseconds, privacy: .public) ms"
+            )
             webView.load(
                 URLRequest(
                     url: configURL,
@@ -484,6 +496,12 @@ final class MobileAuthTransport: NSObject, MobileAuthTransporting {
         operation: MobileAuthTransportOperation,
         arguments: [String: Any]
     ) async throws -> [String: Any] {
+        // The App's own request, on the account's store: in the background
+        // its routes have no fail-over until it says so, and it says when
+        // it has ended (`DirectAppRequests`; avibe.bot is sent to an
+        // instance's route when it is that instance's parent domain).
+        let ended = DirectAppRequests.begin?(webView?.configuration.websiteDataStore.identifier)
+        defer { ended?() }
         do {
             try await ensureReady()
             guard
@@ -497,11 +515,28 @@ final class MobileAuthTransport: NSObject, MobileAuthTransporting {
             boundedArguments["deadlineMilliseconds"] = deadlineMilliseconds(
                 for: operation
             )
-            let result = try await webView.callAsyncJavaScript(
-                body,
-                arguments: boundedArguments,
-                in: nil,
-                contentWorld: .defaultClient
+            let callName = String(describing: operation)
+            let callStartedAt = ContinuousClock.now
+            Self.logger.info("auth call started: \(callName, privacy: .public)")
+            let result: Any?
+            do {
+                result = try await webView.callAsyncJavaScript(
+                    body,
+                    arguments: boundedArguments,
+                    in: nil,
+                    contentWorld: .defaultClient
+                )
+            } catch {
+                let elapsed = Self.elapsedMilliseconds(since: callStartedAt)
+                let failure = Self.errorSummary(error)
+                Self.logger.info(
+                    "auth call ended: \(callName, privacy: .public) error \(failure, privacy: .public) after \(elapsed, privacy: .public) ms"
+                )
+                throw error
+            }
+            let elapsed = Self.elapsedMilliseconds(since: callStartedAt)
+            Self.logger.info(
+                "auth call ended: \(callName, privacy: .public) ok after \(elapsed, privacy: .public) ms"
             )
             guard
                 let string = result as? String,
@@ -549,9 +584,21 @@ final class MobileAuthTransport: NSObject, MobileAuthTransporting {
             guard !Task.isCancelled, let self, self.loadState == .loading else {
                 return
             }
+            Self.logger.info("auth document readiness deadline fired")
             self.webView?.stopLoading()
             self.finishLoading(with: .failure(MobileAccountError.network))
         }
+    }
+
+    private static func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int {
+        let components = start.duration(to: .now).components
+        return Int(components.seconds) * 1_000 + Int(components.attoseconds / 1_000_000_000_000_000)
+    }
+
+    /// An error's domain and code, the only parts of it that are logged.
+    private static func errorSummary(_ error: Error) -> String {
+        let nsError = error as NSError
+        return "\(nsError.domain)/\(nsError.code)"
     }
 
     private func decodeDiscovery(
@@ -857,12 +904,19 @@ extension MobileAuthTransport: WKNavigationDelegate {
         }
         loadDeadlineTask?.cancel()
         loadDeadlineTask = nil
+        let elapsed = loadStartedAt.map(Self.elapsedMilliseconds(since:)) ?? 0
+        loadStartedAt = nil
         switch result {
         case .success:
             loadState = .ready
+            Self.logger.info("auth document ready after \(elapsed, privacy: .public) ms")
             loadContinuations.forEach { $0.resume() }
         case .failure(let error):
             loadState = .failed
+            let failure = Self.errorSummary(error)
+            Self.logger.info(
+                "auth document failed: \(failure, privacy: .public) after \(elapsed, privacy: .public) ms"
+            )
             loadContinuations.forEach { $0.resume(throwing: error) }
         }
         loadContinuations.removeAll()

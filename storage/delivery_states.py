@@ -50,6 +50,9 @@ DELIVERY_STATE_MATRIX: Mapping[str, DeliveryStatePolicy] = MappingProxyType(
     }
 )
 
+# The submit receipt reports these as enqueued until the input reaches a Turn.
+ENQUEUED_SUBMISSION_STATES = frozenset({"queued", "pending_steer", "steering", "reconciling_steer", "interrupt_waiting"})
+
 DELIVERY_STATES = tuple(DELIVERY_STATE_MATRIX)
 CLAIMABLE_QUEUE_STATES = tuple(
     state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.ordering == "claimable"

@@ -1,16 +1,24 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
-import { Check, ChevronDown, ChevronLeft, ChevronRight, Loader2, Plus, Search, Sparkles, TriangleAlert } from 'lucide-react';
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Loader2, Plus, Search, Sparkles, TriangleAlert, X } from 'lucide-react';
 import clsx from 'clsx';
 
 import { useApi } from '../../context/ApiContext';
 import type { SessionSpeed, VibeAgentBrief } from '../../context/ApiContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
+import { ToastContext } from '../../context/ToastContext';
 import { isSelectableAgent, liveBotAgentNames } from '../../lib/bots';
-import type { EffortMenu } from '../settings/models/types';
-import { loadBackendModelsWithRefresh, modelOptionLabel, supersedesHubAnswer } from '../../lib/backendModels';
+import {
+  actionShortcutMatches,
+  isPlainEscape,
+  useActionShortcutLabel,
+  useActionShortcuts,
+} from '../../lib/actionShortcuts';
+import { isComposingKey } from '../../lib/imeComposition';
+import type { EffortMenu, ModelCandidate } from '../settings/models/types';
+import { hubCatalogModels, loadBackendModelsWithRefresh, modelOptionLabel, supersedesHubAnswer } from '../../lib/backendModels';
 import { useAddModelDialog } from '../../lib/useAddModelDialog';
 import { isEffortSupported, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
 import { useSourceNames } from '../../lib/useSourceNames';
@@ -20,13 +28,15 @@ import {
   useRememberedFastModel,
   useRememberedModelLabel,
 } from '../../lib/modelLabelMemory';
-import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
+import { useRouteSurfaceActive, useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { ResponsiveMenu } from '../ui/responsive-menu';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
 import { BackendAvatar } from '../visual';
 import { getBackendUiMeta } from '@/lib/agentBackends';
+import { isConversationShortcutBlocked } from './chatShortcuts';
+import { NewModelsLine, NewModelsOpened } from './VibeyNewModelsHint';
 
 // The route fields the picker reads. A subset of WorkbenchSession (chat) and of
 // WorkbenchSessionCreate (the create flow), so both can pass their object directly.
@@ -93,11 +103,25 @@ interface AgentRoutePickerProps {
    *  model and effort alone, and the menu has no Agent level at all, so only the
    *  model, effort, and speed move. */
   agentLocked?: boolean;
+  /** Enable the conversation-level switch-model keyboard shortcut and display
+   *  its active key label in the trigger tooltip (compact conversation composers). */
+  shortcutEnabled?: boolean;
+  /** Return keyboard focus to the chat composer after committing (Enter) or
+   *  cancelling (Escape) the compact picker via keyboard. */
+  onReturnFocus?: () => void;
 }
 
 type ReasoningOption = { value: string; label: string };
 
 const EMPTY_REASONING_OPTIONS: Record<string, ReasoningOption[]> = {};
+
+/** Printable characters accepted by direct type-to-filter in the compact model picker. */
+const isDirectFilterChar = (event: React.KeyboardEvent, hasQuery: boolean): boolean => {
+  if (event.ctrlKey || event.metaKey || event.altKey) return false;
+  if (event.key.length !== 1) return false;
+  if (event.key === ' ') return hasQuery;
+  return /^[\p{L}\p{N}._/:+-]$/u.test(event.key);
+};
 
 // ui/design: settings/direct-messages/expanded — one cyan-ringed trigger showing `[backend] agent · model ·
 // effort` that opens a three-column cascading menu (Agent → Model → Effort).
@@ -124,15 +148,29 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   speed = null,
   onSpeedChange,
   agentLocked = false,
+  shortcutEnabled = false,
+  onReturnFocus,
 }) => {
   const { t } = useTranslation();
+  const { switchModel: switchModelShortcut } = useActionShortcuts();
+  const switchModelShortcutLabel = useActionShortcutLabel(switchModelShortcut);
   const api = useApi();
   const authorization = useInstanceAuthorization();
+  const toast = useContext(ToastContext);
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
   const compact = presentation === 'compact';
+  const showSwitchModelShortcutHint = compact && shortcutEnabled && !disabled;
   // The compact menu's Agent list is a second page, not a column.
   const [agentPage, setAgentPage] = useState(false);
+  // Compact keyboard navigation stages model + effort until Enter commits or
+  // Escape discards without writing.
+  const [draftModel, setDraftModel] = useState<string | undefined>(undefined);
+  const [draftEffort, setDraftEffort] = useState<string | null | undefined>(undefined);
+  const [keyboardNavActive, setKeyboardNavActive] = useState(false);
+  const pickerSurfaceRef = useRef<HTMLDivElement | null>(null);
+  const modelItemRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const returnFocusToComposerRef = useRef(false);
   const [modelsByBackend, setModelsByBackend] = useState<Record<string, string[]>>({});
   const [modelLabelsByBackend, setModelLabelsByBackend] = useState<Record<string, Record<string, string>>>({});
   const [reasoningByBackend, setReasoningByBackend] = useState<
@@ -152,6 +190,18 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   const [loadingModels, setLoadingModels] = useState(false);
   // Free-text filter for the model column — long backends (OpenCode) list dozens.
   const [modelQuery, setModelQuery] = useState('');
+  // Vibey-only quiet hint for newly listed first-party provider models (ui/design: models/new-models-hint/one).
+  const [hintCandidates, setHintCandidates] = useState<ModelCandidate[]>([]);
+  const [hintExpanded, setHintExpanded] = useState(false);
+  const [addingHintId, setAddingHintId] = useState<string | null>(null);
+  const hintViewedForOpenRef = useRef(false);
+  const hintEpochRef = useRef(0);
+  const routePickSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   const hasExplicitRoute = Boolean(value.agent_name || value.agent_backend);
   const routeIsDefault = isDefaultRoute ?? !hasExplicitRoute;
@@ -167,6 +217,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   // only delay the highlight — and lock out the very next click.
   const applyPatch = useCallback(
     (changes: AgentRoutePatch) => {
+      routePickSeqRef.current += 1;
       // Picking a model/effort on an INHERITED route must persist the whole
       // displayed route, not just the changed field: otherwise the owner stores
       // a bare model against no Agent at all.
@@ -340,6 +391,9 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
   // Start each open (and every backend switch) from the full, unfiltered list.
   useEffect(() => {
     setModelQuery('');
+    setDraftModel(undefined);
+    setDraftEffort(undefined);
+    if (!open) setKeyboardNavActive(false);
   }, [backend, open]);
 
   const models = modelsByBackend[backend] ?? [];
@@ -356,20 +410,49 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
           modelOptionLabel(m, modelLabels).toLowerCase().includes(trimmedQuery),
       )
     : models;
+  const resolvedHighlightedModel = useMemo(() => {
+    if (!open || !compact || filteredModels.length === 0) return null;
+    if (draftModel !== undefined && filteredModels.includes(draftModel)) return draftModel;
+    if (currentModel && filteredModels.includes(currentModel)) return currentModel;
+    if (effectiveModel && filteredModels.includes(effectiveModel)) return effectiveModel;
+    return filteredModels[0] ?? null;
+  }, [compact, currentModel, draftModel, effectiveModel, filteredModels, open]);
+  // In compact keyboard navigation, effort options and hints follow the
+  // highlighted model (or hide cleanly when a filter matches zero models).
+  const previewModel = compact && open && !agentPage && keyboardNavActive
+    ? resolvedHighlightedModel
+    : currentModel;
   // Efforts are a catalog answer too. Until this backend's read has answered
   // (first open, or the read after a Settings visit dropped the last one), the
   // fallback ladder could offer an effort the current model rejects, so the
   // column waits with the model column instead.
   const catalogAnswered = Object.prototype.hasOwnProperty.call(reasoningByBackend, backend);
   const effortOptions = useMemo(
-    () => (catalogAnswered ? resolveEffortOptions(backend, currentModel, backendReasoning) : []),
-    [catalogAnswered, backend, currentModel, backendReasoning],
+    () => (
+      catalogAnswered && !(compact && open && !agentPage && keyboardNavActive && resolvedHighlightedModel === null)
+        ? resolveEffortOptions(backend, previewModel, backendReasoning)
+        : []
+    ),
+    [agentPage, backend, backendReasoning, catalogAnswered, compact, keyboardNavActive, open, previewModel, resolvedHighlightedModel],
   );
   const effortMenus = effortMenusByBackend[backend];
-  const effortNotOn = (currentModel && effortMenus?.[currentModel]?.not_on) || null;
+  const effortNotOn = (previewModel && effortMenus?.[previewModel]?.not_on) || null;
   // Routing now refuses the saved effort on every hop: it is out of the menu, but
   // the route still sends it, so it shows as itself and says so.
-  const refusedEffort = catalogAnswered ? refusedSavedEffort(currentEffort, currentModel, effortMenus) : null;
+  const refusedEffort = catalogAnswered && previewModel === currentModel && draftEffort === undefined
+    ? refusedSavedEffort(currentEffort, currentModel, effortMenus)
+    : null;
+  const rawPreviewEffort = draftEffort !== undefined ? draftEffort : (currentEffort ?? null);
+  const previewEffort = useMemo(() => {
+    if (!compact || !open || agentPage || !keyboardNavActive) return currentEffort ?? null;
+    if (resolvedHighlightedModel === null) return null;
+    if (rawPreviewEffort === null) return null;
+    if (refusedEffort !== null && rawPreviewEffort === refusedEffort) return rawPreviewEffort;
+    if (!catalogAnswered) return rawPreviewEffort;
+    return isEffortSupported(backend, resolvedHighlightedModel, rawPreviewEffort, backendReasoning)
+      ? rawPreviewEffort
+      : null;
+  }, [agentPage, backend, backendReasoning, catalogAnswered, compact, currentEffort, keyboardNavActive, open, rawPreviewEffort, refusedEffort, resolvedHighlightedModel]);
   // The layout and the column read one answer, so a refused-only column keeps its place.
   const showEffortColumn = effortOptions.length > 0 || refusedEffort !== null;
   // Names only when an effort needs one; a role that cannot read Sources gets the
@@ -448,6 +531,151 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
         addModel.open?.();
       }
     : null;
+
+  const openRef = useRef(open);
+  const backendRef = useRef(backend);
+  const routeOriginRef = useRef({ agent: currentAgent ?? null, backend, model: currentModel ?? null });
+  const backendReasoningRef = useRef(backendReasoning);
+  const pickModelRef = useRef(pickModel);
+  const visibleHintIdsRef = useRef<string[]>([]);
+
+  // Reset the per-opening view guard only when the menu actually closes, so
+  // browsing other Agents and returning to Vibey within one opening counts once.
+  useEffect(() => {
+    if (!open) hintViewedForOpenRef.current = false;
+  }, [open]);
+
+  const canHintVibey = open && surfaceActive && backend === 'vibey' && authorization.capabilities.can_manage_instance;
+  useEffect(() => {
+    if (!canHintVibey) return;
+    let cancelled = false;
+    const epoch = ++hintEpochRef.current;
+    void import('../settings/models/vibeyModelHint')
+      .then(({ loadVibeyNewModelHints }) => loadVibeyNewModelHints())
+      .then((rows) => {
+        if (cancelled || epoch !== hintEpochRef.current) return;
+        setHintCandidates(rows);
+        if (rows.length < 2) setHintExpanded(false);
+      })
+      .catch(() => {
+        if (!cancelled && epoch === hintEpochRef.current) setHintCandidates([]);
+      });
+    return () => {
+      cancelled = true;
+      hintEpochRef.current += 1;
+      setHintCandidates([]);
+      setHintExpanded(false);
+    };
+  }, [canHintVibey]);
+
+  const visibleHintCandidates = useMemo(
+    () => hintCandidates.filter((candidate) => !models.includes(candidate.id)),
+    [hintCandidates, models],
+  );
+  useEffect(() => {
+    openRef.current = open;
+    backendRef.current = backend;
+    routeOriginRef.current = { agent: currentAgent ?? null, backend, model: currentModel ?? null };
+    backendReasoningRef.current = backendReasoning;
+    pickModelRef.current = pickModel;
+    visibleHintIdsRef.current = visibleHintCandidates.map((candidate) => candidate.id);
+  });
+  const showNewModelsHint =
+    backend === 'vibey' &&
+    Boolean(openAddModelExit) &&
+    !loadingModels &&
+    trimmedQuery === '' &&
+    visibleHintCandidates.length > 0;
+  // Record one view per actual visible menu opening; the third opening stays
+  // visible until closed, and the next read suppresses it on the server.
+  const hintVisibleInMenu = open && surfaceActive && (!compact || !agentPage) && showNewModelsHint;
+  useEffect(() => {
+    if (!hintVisibleInMenu || hintViewedForOpenRef.current) return;
+    hintViewedForOpenRef.current = true;
+    const ids = visibleHintCandidates.map((candidate) => candidate.id);
+    void api.updateHomePreferences?.({ vibey_hint_viewed: ids })?.catch(() => undefined);
+  }, [api, hintVisibleInMenu, visibleHintCandidates]);
+
+  const dismissNewModelsHint = () => {
+    if (addingHintId !== null) return;
+    const ids = visibleHintCandidates.map((candidate) => candidate.id);
+    hintEpochRef.current += 1;
+    setHintCandidates([]);
+    setHintExpanded(false);
+    if (ids.length > 0) {
+      void api.updateHomePreferences?.({ vibey_hint_dismissed: ids })?.catch(() => undefined);
+    }
+  };
+
+  const addHintedModel = (candidate: ModelCandidate) => {
+    if (addingHintId !== null) return;
+    const startSeq = routePickSeqRef.current;
+    const startOrigin = { agent: currentAgent ?? null, backend, model: currentModel ?? null };
+    const startEpoch = hintEpochRef.current;
+    setAddingHintId(candidate.id);
+    void (async () => {
+      try {
+        const { addVibeyHintedModel, refreshVibeyHintCandidates, SUPPLIERS_CHANGED_REASON } = await import(
+          '../settings/models/vibeyModelHint'
+        );
+        const result = await addVibeyHintedModel(candidate);
+        if (!mountedRef.current) return;
+        if (!result.ok) {
+          toast?.showToast(t(result.reason) as string, 'error');
+          if (
+            result.reason === SUPPLIERS_CHANGED_REASON &&
+            openRef.current &&
+            backendRef.current === 'vibey' &&
+            hintEpochRef.current === startEpoch
+          ) {
+            const refreshed = await refreshVibeyHintCandidates(visibleHintIdsRef.current).catch(() => null);
+            if (
+              refreshed &&
+              mountedRef.current &&
+              openRef.current &&
+              backendRef.current === 'vibey' &&
+              hintEpochRef.current === startEpoch
+            ) {
+              setHintCandidates(refreshed);
+              if (refreshed.length < 2) setHintExpanded(false);
+            }
+          }
+          return;
+        }
+        const catalog = hubCatalogModels(result.agent, 'vibey');
+        loadedModelBackendsRef.current.delete('vibey');
+        if (catalog) {
+          setModelsByBackend((prev) => ({ ...prev, vibey: catalog.models }));
+          setModelLabelsByBackend((prev) => ({ ...prev, vibey: catalog.modelLabels ?? {} }));
+          setReasoningByBackend((prev) => ({ ...prev, vibey: catalog.reasoningOptions ?? {} }));
+          setEffortMenusByBackend((prev) => ({ ...prev, vibey: catalog.effortMenus ?? {} }));
+          rememberModelLabels('vibey', catalog.modelLabels ?? {});
+          rememberFastModels('vibey', {
+            offered: catalog.fastModels ?? [],
+            unconfirmed: catalog.fastUnconfirmed ?? [],
+          });
+        }
+        setHintCandidates((prev) => {
+          const next = prev.filter((item) => item.id !== candidate.id);
+          if (next.length < 2) setHintExpanded(false);
+          return next;
+        });
+        // Only auto-select the newly added model if the user (or parent) has not
+        // already moved to a newer route selection while the save was in flight.
+        const currentOrigin = routeOriginRef.current;
+        const routeUnchanged =
+          routePickSeqRef.current === startSeq &&
+          currentOrigin.backend === 'vibey' &&
+          currentOrigin.agent === startOrigin.agent &&
+          currentOrigin.model === startOrigin.model;
+        if (routeUnchanged) {
+          pickModelRef.current(candidate.id, catalog?.reasoningOptions ?? backendReasoningRef.current);
+        }
+      } finally {
+        if (mountedRef.current) setAddingHintId(null);
+      }
+    })();
+  };
   const effortLabel = (effort: string) => t(`chat.picker.effortOptions.${effort}`, { defaultValue: effort });
   // No effort on the route is not "nothing": dispatch falls back to the Agent's own
   // effort, and only without one to the model's. The Default option says which, and
@@ -458,11 +686,169 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
     : t('chat.picker.effortDefault');
   const defaultEffortHint = t(inheritedEffort ? 'chat.picker.effortDefaultAgentHint' : 'chat.picker.effortDefaultHint');
 
+  const closeCompactAndReturnFocus = useCallback(() => {
+    returnFocusToComposerRef.current = true;
+    setOpen(false);
+    setAgentPage(false);
+    setDraftModel(undefined);
+    setDraftEffort(undefined);
+    setKeyboardNavActive(false);
+  }, []);
+
+  // Conversation-level shortcut: open & focus the compact picker from anywhere
+  // in the conversation, ignoring IME composition, active shortcut capture, and
+  // modal overlays. Pressing it again while open cancels and returns focus.
+  useRouteSurfaceWindowEvent('keydown', (event) => {
+    if (!compact || !shortcutEnabled || disabled) return;
+    if (event.defaultPrevented || event.repeat || isComposingKey(event)) return;
+    if (!actionShortcutMatches(event, switchModelShortcut)) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (openRef.current) {
+      if (isConversationShortcutBlocked(target, '[data-route-picker-content]')) return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeCompactAndReturnFocus();
+      return;
+    }
+    if (
+      isConversationShortcutBlocked(target)
+      || Boolean(document.querySelector('[data-mention-picker]'))
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    returnFocusToComposerRef.current = false;
+    setAgentPage(false);
+    setDraftModel(undefined);
+    setDraftEffort(undefined);
+    setKeyboardNavActive(true);
+    setOpen(true);
+  }, compact && Boolean(shortcutEnabled) && !disabled, true);
+
+  useEffect(() => {
+    if (!open || !compact || !keyboardNavActive || !resolvedHighlightedModel) return;
+    modelItemRefs.current.get(resolvedHighlightedModel)?.scrollIntoView?.({ block: 'nearest' });
+  }, [compact, keyboardNavActive, open, resolvedHighlightedModel]);
+
+  const commitKeyboardSelection = () => {
+    if (loadingModels || !resolvedHighlightedModel) return;
+    const nextModel = resolvedHighlightedModel;
+    const nextEffort = previewEffort;
+    const modelChanged = currentModel ? nextModel !== currentModel : nextModel !== effectiveModel;
+    const effortChanged = nextEffort !== (currentEffort ?? null);
+    if (modelChanged || effortChanged) {
+      const patch: AgentRoutePatch = {};
+      if (modelChanged) {
+        patch.model = nextModel;
+        const validEffort =
+          nextEffort !== null && isEffortSupported(backend, nextModel, nextEffort, backendReasoning)
+            ? nextEffort
+            : null;
+        if (validEffort !== (currentEffort ?? null)) {
+          patch.reasoning_effort = validEffort;
+        }
+      } else {
+        patch.reasoning_effort = nextEffort;
+      }
+      applyPatch(patch);
+    }
+    closeCompactAndReturnFocus();
+  };
+
+  const handleCompactKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (isComposingKey(event)) return;
+    if (isPlainEscape(event)) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeCompactAndReturnFocus();
+      return;
+    }
+    if (agentPage) return;
+
+    const target = event.target instanceof HTMLElement ? event.target : null;
+    const isTextInput = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
+    const isButton = Boolean(target?.closest('button'));
+    const ensureSurfaceFocus = () => {
+      if (!isTextInput && target !== pickerSurfaceRef.current) {
+        pickerSurfaceRef.current?.focus({ preventScroll: true });
+      }
+    };
+
+    if (!event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        ensureSurfaceFocus();
+        if (filteredModels.length === 0) return;
+        const currentIndex = resolvedHighlightedModel ? filteredModels.indexOf(resolvedHighlightedModel) : -1;
+        const delta = event.key === 'ArrowDown' ? 1 : -1;
+        const nextIndex = currentIndex < 0
+          ? (delta > 0 ? 0 : filteredModels.length - 1)
+          : (currentIndex + delta + filteredModels.length) % filteredModels.length;
+        const nextModel = filteredModels[nextIndex];
+        setKeyboardNavActive(true);
+        setDraftModel(nextModel);
+        if (
+          rawPreviewEffort !== null
+          && catalogAnswered
+          && !isEffortSupported(backend, nextModel, rawPreviewEffort, backendReasoning)
+        ) {
+          setDraftEffort(null);
+        }
+        return;
+      }
+
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        // Always control reasoning effort smoothly without trapping Left/Right
+        // inside a text filter cursor.
+        event.preventDefault();
+        ensureSurfaceFocus();
+        if (loadingModels || effortOptions.length === 0) return;
+        const choices: Array<string | null> = [null, ...effortOptions];
+        const delta = event.key === 'ArrowRight' ? 1 : -1;
+        const currentIndex = choices.indexOf(previewEffort);
+        const nextIndex = currentIndex < 0
+          ? (delta > 0 ? 0 : choices.length - 1)
+          : (currentIndex + delta + choices.length) % choices.length;
+        setKeyboardNavActive(true);
+        if (resolvedHighlightedModel) setDraftModel(resolvedHighlightedModel);
+        setDraftEffort(choices[nextIndex]);
+        return;
+      }
+
+      if (event.key === 'Enter' && !event.shiftKey) {
+        // Preserve native Enter activation for any Tab-focused button, and only
+        // commit staged selection when keyboard navigation is visibly active.
+        if (isButton || !keyboardNavActive) return;
+        event.preventDefault();
+        event.stopPropagation();
+        commitKeyboardSelection();
+        return;
+      }
+
+      if (!isTextInput && event.key === 'Backspace') {
+        if (modelQuery.length === 0) return;
+        event.preventDefault();
+        ensureSurfaceFocus();
+        setKeyboardNavActive(true);
+        setModelQuery((prev) => prev.slice(0, -1));
+        return;
+      }
+
+      if (!isTextInput && !(isButton && event.key === ' ') && isDirectFilterChar(event, modelQuery.length > 0)) {
+        event.preventDefault();
+        ensureSurfaceFocus();
+        setKeyboardNavActive(true);
+        setModelQuery((prev) => prev + event.key);
+      }
+    }
+  };
+
   // The model list body — search, loading/empty states, rows — is shared; only
   // how a row presents its name differs.
   const modelListBody = (renderRow: (model: string) => React.ReactNode) => (
     <>
-      {showModelSearch && (
+      {showModelSearch ? (
         <div className="sticky top-0 z-10 -mx-1.5 mb-1 bg-panel px-1.5 pb-1 pt-0.5">
           <div className="flex items-center gap-1.5 rounded-md border border-edge bg-surface-2 px-2 focus-within:border-cyan/50 shadow-elevation-0">
             <Search className="size-3 shrink-0 text-muted" />
@@ -474,9 +860,45 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
               aria-label={t('chat.picker.searchModels')}
               className="h-7 flex-1 text-[11px]"
             />
+            {modelQuery.length > 0 && (
+              <button
+                type="button"
+                tabIndex={-1}
+                aria-label={t('chat.picker.clearFilter')}
+                onClick={() => {
+                  setModelQuery('');
+                  if (compact) pickerSurfaceRef.current?.focus({ preventScroll: true });
+                }}
+                className="inline-flex size-4 shrink-0 items-center justify-center rounded text-muted hover:bg-wash hover:text-foreground"
+              >
+                <X className="size-3" />
+              </button>
+            )}
           </div>
         </div>
-      )}
+      ) : compact && modelQuery.length > 0 ? (
+        <div className="sticky top-0 z-10 -mx-1.5 mb-1 bg-panel px-1.5 pb-1 pt-0.5">
+          <div
+            data-model-filter=""
+            className="flex h-7 items-center gap-1.5 rounded-md border border-cyan/50 bg-surface-2 px-2 shadow-elevation-0"
+          >
+            <Search className="size-3 shrink-0 text-cyan-ink" />
+            <span className="min-w-0 flex-1 truncate text-[11px] text-foreground">{modelQuery}</span>
+            <button
+              type="button"
+              tabIndex={-1}
+              aria-label={t('chat.picker.clearFilter')}
+              onClick={() => {
+                setModelQuery('');
+                pickerSurfaceRef.current?.focus({ preventScroll: true });
+              }}
+              className="inline-flex size-4 shrink-0 items-center justify-center rounded text-muted hover:bg-wash hover:text-foreground"
+            >
+              <X className="size-3" />
+            </button>
+          </div>
+        </div>
+      ) : null}
       {loadingModels && models.length === 0 ? (
         <div className="flex items-center gap-1.5 px-2 py-3 text-[11px] text-muted">
           <Loader2 className="size-3 animate-spin" />
@@ -489,21 +911,54 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
       ) : (
         filteredModels.map(renderRow)
       )}
+      {showNewModelsHint && (
+        <NewModelsOpened
+          models={visibleHintCandidates}
+          open={hintExpanded}
+          addingId={addingHintId}
+          onToggle={() => setHintExpanded((prev) => !prev)}
+          onAdd={addHintedModel}
+          onDismiss={dismissNewModelsHint}
+          renderModelName={(label) => <ModelName label={label} />}
+        />
+      )}
       {/* Pinned like the search above it: a long model list must not scroll
           the way to add one out of sight. */}
       {openAddModelExit && (
         <div className="sticky -bottom-1.5 z-10 -mx-1.5 -mb-1.5 border-t border-border bg-panel px-1.5 pb-1.5">
+          {showNewModelsHint && (
+            <NewModelsLine
+              models={visibleHintCandidates}
+              open={hintExpanded}
+              addingId={addingHintId}
+              onToggle={() => setHintExpanded((prev) => !prev)}
+              onAdd={addHintedModel}
+              onDismiss={dismissNewModelsHint}
+            />
+          )}
           <PickerExitButton label={t('chat.picker.addModel')} onClick={openAddModelExit} />
         </div>
       )}
     </>
   );
 
+  const compactRawModelId = agentLocked
+    ? (lockedModel && lockedModelLabel !== lockedModel ? lockedModel : null)
+    : (currentModel && currentModelLabel !== currentModel ? currentModel : null);
+  const triggerTitle = showSwitchModelShortcutHint
+    ? (
+        compactRawModelId
+          ? t('chat.picker.switchShortcutHintWithModel', { model: compactRawModelId, shortcut: switchModelShortcutLabel })
+          : t('chat.picker.switchShortcutHint', { shortcut: switchModelShortcutLabel })
+      )
+    : undefined;
+
   const triggerButton = (
         <Button
           type="button"
           variant="outline"
           disabled={disabled}
+          title={triggerTitle}
           className={clsx(
             compact
               ? 'inline-flex h-9 min-w-0 items-center justify-start gap-1.5 rounded-lg border-transparent bg-transparent px-2 text-[12px] font-normal shadow-none hover:bg-wash'
@@ -536,7 +991,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
               {agentLocked ? (
                 <span
                   className="h-5 min-w-0 max-w-40 truncate font-semibold leading-5 text-foreground"
-                  title={lockedModel && lockedModelLabel !== lockedModel ? lockedModel : undefined}
+                  title={showSwitchModelShortcutHint ? undefined : (lockedModel && lockedModelLabel !== lockedModel ? lockedModel : undefined)}
                 >
                   {lockedModelLabel || t('chat.picker.model')}
                 </span>
@@ -547,7 +1002,7 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
                 <span
                   data-route-detail="model"
                   className="h-5 shrink-0 whitespace-nowrap font-mono text-[10px] leading-5 text-muted before:mr-1.5 before:font-sans before:content-['·']"
-                  title={currentModelLabel !== currentModel ? currentModel : undefined}
+                  title={showSwitchModelShortcutHint ? undefined : (currentModelLabel !== currentModel ? currentModel : undefined)}
                 >
                   {currentModelLabel}
                 </span>
@@ -677,8 +1132,51 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
         </span>
       </>
     );
+    const pickCompactModel = (model: string) => {
+      setDraftModel(undefined);
+      setDraftEffort(undefined);
+      setKeyboardNavActive(false);
+      pickModel(model);
+    };
+    const pickCompactEffort = (effort: string | null) => {
+      const patch: AgentRoutePatch = { reasoning_effort: effort };
+      if (keyboardNavActive && resolvedHighlightedModel && resolvedHighlightedModel !== currentModel) {
+        patch.model = resolvedHighlightedModel;
+      }
+      setDraftModel(undefined);
+      setDraftEffort(undefined);
+      setKeyboardNavActive(false);
+      applyPatch(patch);
+    };
+    const displayedEffort = keyboardNavActive ? previewEffort : (currentEffort ?? null);
+    const srModelLabel = resolvedHighlightedModel ? modelOptionLabel(resolvedHighlightedModel, modelLabels) : null;
+    const srEffortLabel = effortOptions.length > 0
+      ? (previewEffort ? effortLabel(previewEffort) : defaultEffortLabel)
+      : null;
+    const srSelection = srModelLabel
+      ? (srEffortLabel ? t('chat.picker.srSelection', { model: srModelLabel, effort: srEffortLabel }) : srModelLabel)
+      : '';
+    const srFilter = modelQuery.length > 0
+      ? t('chat.picker.srFilterCount', { query: modelQuery, count: filteredModels.length })
+      : '';
+    const srAnnouncement = !keyboardNavActive
+      ? ''
+      : srFilter && srSelection
+        ? t('chat.picker.srFilterWithSelection', { filter: srFilter, selection: srSelection })
+        : srFilter || srSelection;
     const routeMenu = (
-      <div className="flex flex-col">
+      <div
+        ref={pickerSurfaceRef}
+        tabIndex={-1}
+        role="region"
+        aria-label={t('chat.picker.model')}
+        data-model-picker-surface=""
+        onKeyDown={handleCompactKeyDown}
+        className="flex flex-col outline-none"
+      >
+        <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+          {srAnnouncement}
+        </div>
         {!agentLocked && (
           <button
             type="button"
@@ -692,8 +1190,22 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
           {modelListBody((model) => {
             const label = modelOptionLabel(model, modelLabels);
             const active = model === currentModel;
+            const highlighted = keyboardNavActive && model === resolvedHighlightedModel;
             return (
-              <RouteItem key={model} active={active} disabled={loadingModels} onClick={() => pickModel(model)}>
+              <RouteItem
+                key={model}
+                active={active}
+                highlighted={highlighted}
+                disabled={loadingModels}
+                aria-current={highlighted ? 'true' : undefined}
+                data-model={model}
+                data-highlighted={highlighted ? 'true' : undefined}
+                buttonRef={(node) => {
+                  if (node) modelItemRefs.current.set(model, node);
+                  else modelItemRefs.current.delete(model);
+                }}
+                onClick={() => pickCompactModel(model)}
+              >
                 <span className="flex min-w-0 flex-1 flex-col">
                   <span className="whitespace-normal break-words font-semibold leading-snug">
                     <ModelName label={label} />
@@ -734,22 +1246,27 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
               className="flex flex-wrap gap-0.5 rounded-md border border-edge bg-field p-0.5"
             >
               {refusedEffort && (
-                <EffortChip active refused label={effortLabel(refusedEffort)} onClick={() => setOpen(false)} />
+                <EffortChip
+                  active={displayedEffort === refusedEffort}
+                  refused
+                  label={effortLabel(refusedEffort)}
+                  onClick={() => setOpen(false)}
+                />
               )}
               <EffortChip
-                active={!currentEffort}
+                active={!displayedEffort}
                 disabled={loadingModels}
                 label={defaultEffortLabel}
-                onClick={() => applyPatch({ reasoning_effort: null })}
+                onClick={() => pickCompactEffort(null)}
               />
               {effortOptions.map((opt) => (
                 <EffortChip
                   key={opt}
-                  active={opt === currentEffort}
+                  active={opt === displayedEffort}
                   disabled={loadingModels}
                   label={effortLabel(opt)}
                   hint={notOnLabel(opt)}
-                  onClick={() => applyPatch({ reasoning_effort: opt })}
+                  onClick={() => pickCompactEffort(opt)}
                 />
               ))}
             </div>
@@ -784,6 +1301,11 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
             )}
           </div>
         )}
+        {keyboardNavActive && (
+          <div className="hidden border-t border-border px-3 py-1.5 text-[10px] text-muted md:block">
+            {effortOptions.length > 0 ? t('chat.picker.keyboardHintWithEffort') : t('chat.picker.keyboardHint')}
+          </div>
+        )}
       </div>
     );
     return (
@@ -792,8 +1314,34 @@ export const AgentRoutePicker: React.FC<AgentRoutePickerProps> = ({
           open={open}
           onOpenChange={(next) => {
             setOpen(next);
-            if (!next) setAgentPage(false);
+            if (!next) {
+              setAgentPage(false);
+              setDraftModel(undefined);
+              setDraftEffort(undefined);
+              setKeyboardNavActive(false);
+            }
           }}
+          onOpenAutoFocus={(event) => {
+            if (!pickerSurfaceRef.current) return;
+            event.preventDefault();
+            pickerSurfaceRef.current.focus({ preventScroll: true });
+          }}
+          onEscapeKeyDown={() => {
+            returnFocusToComposerRef.current = true;
+            setAgentPage(false);
+            setDraftModel(undefined);
+            setDraftEffort(undefined);
+            setKeyboardNavActive(false);
+          }}
+          onCloseAutoFocus={(event) => {
+            if (!returnFocusToComposerRef.current) return;
+            returnFocusToComposerRef.current = false;
+            if (onReturnFocus) {
+              event.preventDefault();
+              onReturnFocus();
+            }
+          }}
+          contentDataAttribute="data-route-picker-content"
           trigger={triggerButton}
           sheetTitle={t('chat.picker.sheetTitle')}
           sheetCloseLabel={t('common.done')}
@@ -1001,20 +1549,35 @@ export const PickerExitButton: React.FC<{ label: string; onClick: () => void }> 
 // A picker row on the shared Button primitive (variant + className overrides)
 // so it inherits the design system's focus/disabled behavior.
 export const RouteItem: React.FC<{
+  id?: string;
   active: boolean;
+  highlighted?: boolean;
   disabled?: boolean;
+  buttonRef?: React.Ref<HTMLButtonElement>;
+  'aria-current'?: 'true';
+  'data-model'?: string;
+  'data-highlighted'?: string;
   onClick: () => void;
   children: React.ReactNode;
-}> = ({ active, disabled, onClick, children }) => (
+}> = ({ id, active, highlighted = false, disabled, buttonRef, 'aria-current': ariaCurrent, 'data-model': dataModel, 'data-highlighted': dataHighlighted, onClick, children }) => (
   <Button
+    ref={buttonRef}
+    id={id}
     type="button"
     variant="ghost"
     size="sm"
     disabled={disabled}
+    aria-current={ariaCurrent}
+    data-model={dataModel}
+    data-highlighted={dataHighlighted}
     onClick={onClick}
     className={clsx(
       'h-auto w-full justify-start gap-2 rounded px-2 py-1.5 text-left text-[12px] font-normal',
-      active ? 'bg-cyan/[0.10] text-cyan-ink hover:bg-cyan/[0.10] hover:text-cyan-ink' : 'text-foreground hover:bg-wash',
+      highlighted
+        ? 'bg-cyan/[0.14] text-cyan-ink ring-1 ring-inset ring-cyan/45 hover:bg-cyan/[0.14] hover:text-cyan-ink'
+        : active
+          ? 'bg-cyan/[0.10] text-cyan-ink hover:bg-cyan/[0.10] hover:text-cyan-ink'
+          : 'text-foreground hover:bg-wash',
     )}
   >
     {children}

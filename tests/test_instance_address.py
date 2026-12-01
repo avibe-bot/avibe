@@ -2429,3 +2429,16 @@ def test_an_accepted_rename_says_applying_at_once_and_is_asked_again_within_seco
     sent = [call[2]["operation_id"] for call in plane.calls if call[1] == "hostname-renames"]
     assert sent == [journal["operation_id"]] * 2
     assert binding().active_host == NEW and instance_address._journal(binding()) is None
+
+
+def test_c4_kept_health_history_is_held_for_unbind_but_not_connected_for_a_rename(address):
+    phone = health_pairing()
+    assert instance_address.describe()["health"] == {"connected": True, "held": True, "cleanup": "none"}
+    with MobileStore().transaction() as conn:
+        conn.execute("INSERT INTO health_days VALUES(?,?,?,?,?)",
+                     (phone, "steps", "2026-11-18", '{"timezone":"UTC"}', "2026-11-18T00:00:00+00:00"))
+    rename_to("new")
+    run()
+    # The address change ended the link; the history stays, so only unbind still affects Health.
+    assert active_health_devices() == []
+    assert instance_address.describe()["health"] == {"connected": False, "held": True, "cleanup": "none"}
