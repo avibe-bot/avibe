@@ -5,6 +5,7 @@ import pytest
 from core.agent_core.tools import windows_files
 from core.agent_core.tools.edit import EditTool
 from core.agent_core.tools.read import ImageUnreadable, ReadTool, read_image
+from core.agent_core.tools.write import WriteTool
 from tests.agent_core.tools.conftest import result_text
 
 
@@ -18,7 +19,7 @@ from tests.agent_core.tools.conftest import result_text
 ])
 @pytest.mark.parametrize('suffix', ['', '-journal', '-wal', '-shm'])
 @pytest.mark.asyncio
-async def test_database_read_edit_and_reference_refusals(tmp_path, monkeypatch, make_ctx, db_name, suffix, read_line, edit_line):
+async def test_database_file_tools_and_reference_refusals(tmp_path, monkeypatch, make_ctx, db_name, suffix, read_line, edit_line):
     home = tmp_path / 'instance'
     monkeypatch.setenv('AVIBE_HOME', str(home))
     db = home / 'state' / (db_name + suffix)
@@ -30,7 +31,8 @@ async def test_database_read_edit_and_reference_refusals(tmp_path, monkeypatch, 
     original = os.open
 
     def checked(path, *args, **kwargs):
-        assert not os.path.samefile(path, db), 'raw open of protected identity'
+        if os.path.exists(path):
+            assert not os.path.samefile(path, db), 'raw open of protected identity'
         return original(path, *args, **kwargs)
 
     monkeypatch.setattr(os, 'open', checked)
@@ -42,10 +44,12 @@ async def test_database_read_edit_and_reference_refusals(tmp_path, monkeypatch, 
     monkeypatch.setattr(windows_files, 'may_write', unexpected_native_open)
     for tool, args, expected in [
         (ReadTool(), {'path': 'picture'}, read_line),
+        (WriteTool(), {'path': 'picture', 'content': 'replacement'}, edit_line),
         (EditTool(), {'path': 'picture', 'edits': [{'oldText': 'not', 'newText': 'is'}]}, edit_line),
     ]:
         result = await tool.execute(args, make_ctx())
         assert result.is_error and result_text(result) == expected
+    assert alias.samefile(db) and db.read_bytes() == b'not an image'
     with pytest.raises(ImageUnreadable) as refused:
         read_image('picture', str(tmp_path))
     assert refused.value.reason == read_line

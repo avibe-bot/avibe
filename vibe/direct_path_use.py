@@ -28,6 +28,7 @@ open as a request, but not individual frames or page reports from its handshake.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -39,6 +40,33 @@ logger = logging.getLogger(__name__)
 
 _MAX_SESSIONS = 256
 _MAX_SESSIONS_PER_MINUTE = 64
+
+_CLIENTS = frozenset({"ios", "desktop", "web"})
+# Matches the existing native shell User-Agent markers (`vibe/device_metadata.py`).
+_NATIVE_UA_RE = re.compile(r"\bAvibe(iOS|Desktop)/[0-9][0-9A-Za-z.+-]{0,63}")
+_SESSION_KIND_CLIENTS = {
+    "iphone_app": "ios",
+    "desktop_app": "desktop",
+    "browser": "web",
+    "home_screen_app": "web",
+}
+
+
+def client_from_user_agent(user_agent: str | None) -> str | None:
+    """Coarse client label from an existing native User-Agent marker, or None."""
+    if not user_agent:
+        return None
+    match = _NATIVE_UA_RE.search(user_agent[:1024])
+    if match is None:
+        return None
+    return "ios" if match.group(1) == "iOS" else "desktop"
+
+
+def client_from_session_kind(kind: str | None) -> str | None:
+    """Coarse client label from a registered device_registry session kind."""
+    if not kind:
+        return None
+    return _SESSION_KIND_CLIENTS.get(kind)
 
 _PAGE_WORDS = frozenset({
     "no_path", "on_path", "not_ready", "verdict", "spacing", "cap", "quiet_request",
@@ -87,6 +115,7 @@ class _Session:
     majority_direct: bool | None = None
     last_request: float | None = None
     crossed_gap: bool = False
+    client: str | None = None
 
 
 @dataclass(slots=True)
@@ -120,6 +149,7 @@ class _Hour:
 @dataclass(slots=True)
 class _Minute:
     role: str
+    client: str
     session: _Session | None
     first: float
     last: float
@@ -141,8 +171,37 @@ class IngressCounts:
         # At most 60 * _MAX_SESSIONS_PER_MINUTE rows in an active hour.
         self._hours: dict[int, dict[int, _Hour]] = {}
 
-    def note(self, session: Any, *, direct: bool, owner: bool, page: tuple[str, int | None] | None = None) -> None:
+    def has_client(self, session: Any) -> bool:
+        """Whether this session already has a resolved client label cached."""
+        with self._lock:
+            history = self._numbers.get(session)
+            return history is not None and history.client is not None
+
+    def note_client(self, session: Any, client: str | None) -> None:
+        """Update a known session's client label (e.g. after /api/devices/self)."""
+        if client not in _CLIENTS:
+            return
+        with self._lock:
+            history = self._numbers.get(session)
+            if history is None:
+                return
+            history.client = client
+            for sessions in self._minutes.values():
+                counts = sessions.get(history.number)
+                if counts is not None:
+                    counts.client = client
+
+    def note(
+        self,
+        session: Any,
+        *,
+        direct: bool,
+        owner: bool,
+        page: tuple[str, int | None] | None = None,
+        client: str | None = None,
+    ) -> None:
         """Count one request of an accepted remote session, and log the minutes that are over."""
+        resolved_client = client if client in _CLIENTS else None
         with self._lock:
             # The clock is read under the lock: a minute that a drain found
             # over cannot then be counted in again and logged a second time.
@@ -158,6 +217,8 @@ class IngressCounts:
                     self._numbers.popitem(last=False)
             else:
                 self._numbers.move_to_end(session)
+            if resolved_client is not None:
+                history.client = resolved_client
             sessions = self._minutes.setdefault(minute, {})
             # Past the bound, the rest of the minute's sessions share one line.
             number = history.number
@@ -170,7 +231,10 @@ class IngressCounts:
             counts = sessions.get(number)
             if counts is None:
                 role = ("owner" if owner else "member") if number else "several"
-                counts = sessions[number] = _Minute(role, history if number else None, now, now)
+                label = (history.client or "web") if number else "several"
+                counts = sessions[number] = _Minute(role, label, history if number else None, now, now)
+            elif number and resolved_client is not None:
+                counts.client = resolved_client
             counts.last = now
             if direct:
                 counts.direct += 1
@@ -208,8 +272,9 @@ class IngressCounts:
 def _log(lines: list[tuple[int, int, _Minute]], hours: list[tuple[int, int, _Hour]]) -> None:
     for number, minutes_ago, counts in lines:
         logger.info(
-            "direct path_use ingress session=%d role=%s minutes_ago=%d direct=%d other=%d%s",
-            number, counts.role, minutes_ago, counts.direct, counts.other, counts.page.suffix() if counts.page else "",
+            "direct path_use ingress session=%d role=%s client=%s minutes_ago=%d direct=%d other=%d%s",
+            number, counts.role, counts.client, minutes_ago, counts.direct, counts.other,
+            counts.page.suffix() if counts.page else "",
         )
 
     for number, hours_ago, changes in hours:

@@ -93,6 +93,8 @@ def resolve(tag: str, source_sha: str | None = None) -> dict[str, str]:
     if SHA.fullmatch(actual) is None or (source_sha is not None and actual != source_sha):
         raise ValueError("desktop release tag does not match the exact source SHA")
     return {"tag": tag, "source_sha": actual, "version": version,
+            # Older tagged tooling doesn't emit this: never flip a legacy silent body on recovery.
+            **({"deferred_announcement": "true"} if STABLE_TAG.fullmatch(tag) else {}),
             "package_version": package_version_from_release_tag(tag),
             "targets": json.dumps(release_targets(tag), separators=(",", ":"))}
 
@@ -545,16 +547,25 @@ def record(*, version: str, target: str, tag: str, source_sha: str,
     )
 
 
-def verify(directory: Path, tag: str, source_sha: str, *, updater_enabled: bool = False) -> list[Path]:
+def expected_asset_names(tag: str, *, updater_enabled: bool) -> set[str]:
     version = desktop_version_from_tag(tag)
-    if SHA.fullmatch(source_sha) is None:
-        raise ValueError("Invalid source SHA")
     targets = release_targets(tag)
     expected = {name for target in targets for name in asset_names(version, target)}
     if updater_enabled:
         updater = run_path(str(Path(__file__).with_name("desktop_updater.py")))
         for target in targets:
             expected.update(updater["names"](version, target))
+    return expected
+
+
+def verify(directory: Path, tag: str, source_sha: str, *, updater_enabled: bool = False) -> list[Path]:
+    version = desktop_version_from_tag(tag)
+    if SHA.fullmatch(source_sha) is None:
+        raise ValueError("Invalid source SHA")
+    targets = release_targets(tag)
+    expected = expected_asset_names(tag, updater_enabled=updater_enabled)
+    if updater_enabled:
+        updater = run_path(str(Path(__file__).with_name("desktop_updater.py")))
         public = os.environ.get("AVIBE_DESKTOP_UPDATER_PUBLIC_KEY", "")
         if not public.strip():
             raise ValueError("Missing updater verification public key")

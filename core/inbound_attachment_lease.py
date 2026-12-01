@@ -9,6 +9,8 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from core.live_database_files import require_non_database_file
+
 
 _LEASE_ID = re.compile(r"[0-9a-f]{32}")
 
@@ -161,6 +163,7 @@ def open_leased_attachment_record(
     if not filename or Path(filename).name != filename:
         raise ValueError("invalid leased attachment record")
     try:
+        require_non_database_file(filename, dir_fd=directory_fd)
         descriptor = os.open(filename, _file_read_flags(), dir_fd=directory_fd)
     except OSError as error:
         raise ValueError("leased attachment is unavailable") from error

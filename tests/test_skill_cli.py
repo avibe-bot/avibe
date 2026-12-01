@@ -47,6 +47,71 @@ def test_skill_list_prints_the_json_envelope(monkeypatch, tmp_path, capsys):
     assert payload["pagination"] == {"page": 1, "returned": 1, "has_more": False, "next_page": None}
 
 
+def test_skill_list_treats_disable_model_invocation_identically_and_hides_unavailable_builtins(
+    monkeypatch, tmp_path, capsys
+):
+    cwd = _isolate_catalog(monkeypatch, tmp_path)
+    builtin_root = tmp_path / "builtin"
+    unavailable = _write_skill(builtin_root, "unavailable-builtin", "Needs capability.", "Body\n")
+    unavailable.write_text(
+        unavailable.read_text(encoding="utf-8").replace(
+            "description: Needs capability.\n",
+            "description: Needs capability.\nrequires: not-a-known-capability\n",
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(managed_skills.BUILTIN_SKILLS_ROOT_ENV, str(builtin_root))
+
+    for index in range(25):
+        _write_skill(cwd / ".agents" / "skills", f"ordinary-{index:02}", "Ordinary", "Body\n")
+    flagged = _write_skill(cwd / ".agents" / "skills", "flagged", "Flagged", "Body\n")
+    flagged.write_text(
+        flagged.read_text(encoding="utf-8").replace(
+            "description: Flagged\n", "description: Flagged\ndisable-model-invocation: true\n"
+        ),
+        encoding="utf-8",
+    )
+
+    assert cmd_skill(build_parser().parse_args(["skill", "list"])) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["skills"][0] == {"name": "flagged", "description": "Flagged"}
+    assert all(entry["name"] != "unavailable-builtin" for entry in first["skills"])
+    assert first["pagination"] == {
+        "page": 1,
+        "returned": 25,
+        "has_more": True,
+        "next_page": 2,
+        "next_command": "vibe skill list --page 2",
+    }
+
+    assert cmd_skill(build_parser().parse_args(["skill", "list", "--page", "2"])) == 0
+    second = json.loads(capsys.readouterr().out)
+    assert second["skills"] == [{"name": "ordinary-24", "description": "Ordinary"}]
+
+
+def test_skill_load_ignores_disable_model_invocation_frontmatter(monkeypatch, tmp_path, capsys):
+    cwd = _isolate_catalog(monkeypatch, tmp_path)
+    ordinary = _write_skill(cwd / ".agents" / "skills", "ordinary", "Ordinary", "Read me.\n")
+    flagged = _write_skill(cwd / ".agents" / "skills", "flagged", "Flagged", "Read me.\n")
+    flagged.write_text(
+        flagged.read_text(encoding="utf-8").replace(
+            "description: Flagged\n", "description: Flagged\ndisable-model-invocation: true\n"
+        ),
+        encoding="utf-8",
+    )
+
+    assert cmd_skill(build_parser().parse_args(["skill", "load", "--", "ordinary"])) == 0
+    ordinary_out = capsys.readouterr()
+    assert ordinary_out.out == _skill_content(ordinary, "Read me.\n")
+    assert ordinary_out.err == ""
+
+    assert cmd_skill(build_parser().parse_args(["skill", "load", "--", "flagged"])) == 0
+    flagged_out = capsys.readouterr()
+    assert flagged_out.out == _skill_content(flagged, "Read me.\n")
+    assert flagged_out.err == ""
+    assert "disable-model-invocation" not in flagged_out.out
+
+
 def test_skill_load_prints_each_named_skill_in_order_and_fails_on_unknown_names(monkeypatch, tmp_path, capsys):
     cwd = _isolate_catalog(monkeypatch, tmp_path)
     docs = _write_skill(cwd / ".agents" / "skills", "docs", "Read project docs.", "Use references/guide.md\n")

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from config import paths
+from core.live_database_files import require_non_database_file
 from core.agent_input import AgentInputMetadata
 from core.agent_output import (
     Narration,
@@ -1320,6 +1321,10 @@ class AntigravityAgent(BaseAgent):
                 if isinstance(attachment.content, (bytes, bytearray)) and attachment.content:
                     raw_bytes = bytes(attachment.content)
                 elif attachment.local_path:
+                    try:
+                        require_non_database_file(attachment.local_path)
+                    except OSError:
+                        continue  # Do not forward a refused attachment as a textual path either.
                     try:
                         raw_bytes = Path(attachment.local_path).read_bytes()
                     except OSError as exc:

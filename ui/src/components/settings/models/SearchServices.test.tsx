@@ -73,7 +73,10 @@ const newVendors = (): HostedWebSearchToolStatus => ({
   service_vendors: ACTIVE_SEARCH.service_vendors!.map((vendor) => ({ ...vendor, source_ids: [] })),
 });
 
-afterEach(() => { cleanup(); vi.restoreAllMocks(); localStorage.clear(); });
+// Local noon keeps the displayed cooldown on December 1 in every time zone.
+const COOLDOWN_UNTIL = new Date(2026, 11, 1, 12).toISOString();
+
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); localStorage.clear(); });
 
 describe('search service activation and mixed order', () => {
   it.each(['en', 'zh'])('exposes service order, native preference and add entry points on the active read in %s', async (lng) => {
@@ -258,8 +261,9 @@ describe('search service activation and mixed order', () => {
   });
 
   it('shows keyless cooldown and retries through the built-in route without credential wording', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 10, 28, 12) });
     const candidate = KEYLESS_ACTIVE_SEARCH.executor_candidates.find((row) => row.source_id === 'src_exakeyless')!;
-    const tool = { ...KEYLESS_ACTIVE_SEARCH, executor_candidates: KEYLESS_ACTIVE_SEARCH.executor_candidates.map((row) => row.source_id === candidate.source_id ? { ...row, cooldown_until: '2026-12-01T10:00:00Z' } : row) };
+    const tool = { ...KEYLESS_ACTIVE_SEARCH, executor_candidates: KEYLESS_ACTIVE_SEARCH.executor_candidates.map((row) => row.source_id === candidate.source_id ? { ...row, cooldown_until: COOLDOWN_UNTIL } : row) };
     const view = tab(tool);
     const row = document.querySelector('[data-executor="src_exakeyless"]') as HTMLElement;
     expect(row.textContent).toContain('Rate-limited · retry later');
@@ -352,7 +356,8 @@ describe('search Source detail', () => {
     expect(onOpenUsage).toHaveBeenCalledOnce();
   });
 
-  it.each([null, '2026-12-01T10:00:00Z'])('offers retry exactly when cooldown_until=%s on both row and detail', async (cooldown_until) => {
+  it.each([null, COOLDOWN_UNTIL])('offers retry exactly when cooldown_until=%s on both row and detail', async (cooldown_until) => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 10, 28, 12) });
     const candidate: HostedServiceExecutorCandidate = { ...(ACTIVE_SEARCH.executor_candidates[1] as HostedServiceExecutorCandidate), cooldown_until };
     const tool = { ...ACTIVE_SEARCH, executor_candidates: [candidate] };
     const view = tab(tool);
@@ -366,6 +371,7 @@ describe('search Source detail', () => {
     const panel = detail(SEARCH_SOURCES[1], tool);
     if (cooldown_until === null) expect(screen.queryByRole('button', { name: 'Retry now' })).toBeNull();
     else {
+      expect(screen.getByText(/Paused until 12-01/)).toBeTruthy();
       await userEvent.click(screen.getByRole('button', { name: 'Retry now' }));
       expect(panel.onRetryService).toHaveBeenCalledWith('src_exa000001');
     }

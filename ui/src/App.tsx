@@ -84,6 +84,7 @@ import {
     type RemoteAuthorizationState,
     shouldDeferRemoteAuthRedirect,
 } from './lib/remoteAuth';
+import { reportNativePageReloadReason } from './lib/native';
 import { useIsDesktop } from './lib/useIsDesktop';
 import { onPageReactivated } from './lib/pageActivity';
 
@@ -157,9 +158,18 @@ const RemoteLoginGate = ({ target }: { target: string }) => {
     const { t } = useTranslation();
     const requireUserAction = shouldDeferRemoteAuthRedirect();
     const loginPath = remoteLoginPath(target);
+    const redirectedRef = useRef(false);
+
+    const navigateToLogin = () => {
+        if (!redirectedRef.current) {
+            redirectedRef.current = true;
+            reportNativePageReloadReason('login_redirect');
+        }
+        window.location.assign(loginPath);
+    };
 
     useEffect(() => {
-        if (!requireUserAction) window.location.assign(loginPath);
+        if (!requireUserAction) navigateToLogin();
     }, [loginPath, requireUserAction]);
 
     if (requireUserAction) {
@@ -171,7 +181,7 @@ const RemoteLoginGate = ({ target }: { target: string }) => {
                         <CardDescription>{t('remoteLogin.body')}</CardDescription>
                     </CardHeader>
                     <CardContent>
-                        <Button onClick={() => window.location.assign(loginPath)}>{t('remoteLogin.action')}</Button>
+                        <Button onClick={navigateToLogin}>{t('remoteLogin.action')}</Button>
                     </CardContent>
                 </Card>
             </main>

@@ -1,6 +1,7 @@
 """User-selected browser reads must leave this instance's SQLite file descriptors alone."""
 from contextlib import closing, suppress
 import errno
+from io import BytesIO
 import os
 from pathlib import Path
 import sqlite3
@@ -18,6 +19,65 @@ def database(tmp_path, monkeypatch):
     monkeypatch.setenv('AVIBE_HOME', str(home))
     (home / 'state').mkdir(parents=True)
     return home / 'state' / 'vibe.sqlite'
+
+
+@pytest.mark.parametrize('mutate', [
+    pytest.param(lambda p, src: fs.rename_path(str(p), 'renamed'), id='rename'),
+    pytest.param(lambda p, src: fs.rename_path(str(src), p.name), id='rename-onto'),
+    pytest.param(lambda p, src: fs.move_path(str(p), str(src), overwrite=True), id='move-from'),
+    pytest.param(lambda p, src: fs.move_path(str(src), str(p), overwrite=True), id='move-onto'),
+    pytest.param(lambda p, src: fs.delete_path(str(p)), id='delete'),
+    pytest.param(lambda p, src: fs.write_file(str(p), 'changed'), id='save'),
+    pytest.param(lambda p, src: fs.write_file(str(p), 'changed', create_only=True), id='create-over'),
+    pytest.param(lambda p, src: fs.make_directory(str(p)), id='mkdir-over'),
+    pytest.param(lambda p, src: fs.upload_file(str(p.parent), BytesIO(b'changed'), name=p.name, overwrite=True), id='upload'),
+    pytest.param(lambda p, src: fs.copy_path(str(src), str(p), overwrite=True), id='copy-onto'),
+])
+def test_mutation_refuses_live_entry_without_changing_either_file(database, mutate):
+    target = database.with_suffix('.sqlite-wal')
+    target.write_bytes(b'original')
+    source = database.parent / 'sibling'
+    source.write_bytes(b'sibling')
+    with pytest.raises(fs.FileBrowserError) as error:
+        mutate(target, source)
+    assert (error.value.status_code, error.value.code, str(error.value)) == (403, 'permission_denied', 'Permission denied')
+    assert target.read_bytes() == b'original' and source.read_bytes() == b'sibling'
+
+
+def test_mutation_aliases_and_independent_copies(database, tmp_path):
+    database.write_bytes(b'original')
+    sym, hard = tmp_path / 'symbolic', tmp_path / 'hard'
+    sym.symlink_to(database)
+    os.link(database, hard)
+    aliases = [sym, hard, database.parent / '..' / database.parent.name / database.name]
+    variant = database.with_name(database.name.swapcase())
+    if variant.exists():
+        aliases.append(variant)
+    for alias in aliases:
+        with pytest.raises(fs.FileBrowserError) as error:
+            fs.delete_path(str(alias))
+        assert error.value.code == 'permission_denied' and alias.samefile(database)
+    assert database.read_bytes() == b'original'
+    for independent in (database.parent / 'notes', tmp_path / database.name):
+        independent.write_bytes(b'original')
+        fs.write_file(str(independent), 'changed')
+        assert independent.read_bytes() == b'changed'
+
+
+def test_upload_rechecks_destination_after_streaming(database, tmp_path):
+    database.write_bytes(b'original')
+    dest = tmp_path / 'upload'
+
+    class Stream(BytesIO):
+        def read(self, n):
+            if not dest.exists():
+                os.link(database, dest)
+            return super().read(n)
+
+    with pytest.raises(fs.FileBrowserError) as error:
+        fs.upload_file(str(tmp_path), Stream(b'changed'), name=dest.name, overwrite=True)
+    assert error.value.code == 'permission_denied'
+    assert dest.samefile(database) and database.read_bytes() == b'original'
 
 
 def forbid_open(monkeypatch, protected):
@@ -109,7 +169,11 @@ def test_absent_side_names_follow_the_directory_case_rules(database):
         with pytest.raises(fs.FileBrowserError) as error:
             fs.file_content(str(variant))
         assert error.value.code == ('permission_denied' if insensitive else 'not_found')
-        if not insensitive:
+        if insensitive:
+            with pytest.raises(fs.FileBrowserError) as error:
+                fs.write_file(str(variant), 'changed', create_only=True)
+            assert error.value.code == 'permission_denied' and not variant.exists()
+        else:
             variant.write_bytes(b'distinct')
             assert fs.file_content(str(variant)).data == b'distinct'
 

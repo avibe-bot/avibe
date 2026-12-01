@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+from runpy import run_path
 import shutil
 import subprocess
 import tarfile
@@ -34,8 +35,15 @@ TARGETS = {
 
 def provision_nsis(root: Path) -> Path:
     """Use a hash-pinned portable compiler, never an assumed runner install."""
-    with urllib.request.urlopen(NSIS_URL, timeout=60) as response:
-        payload = response.read(8 * 1024 * 1024 + 1)
+    fetch_url_bytes = run_path(
+        str(Path(__file__).resolve().parents[4] / "scripts/release_asset_download.py")
+    )["fetch_url_bytes"]
+    payload = fetch_url_bytes(
+        NSIS_URL,
+        timeout=60,
+        read_limit=8 * 1024 * 1024 + 1,
+        opener=urllib.request.urlopen,
+    )
     if len(payload) > 8 * 1024 * 1024 or hashlib.sha256(payload).hexdigest() != NSIS_SHA256:
         raise RuntimeError("Fixture NSIS archive digest mismatch")
     destination = root / "tools"

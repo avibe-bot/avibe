@@ -20,6 +20,8 @@ bundled-runtime = []
 computer-use-test-overrides = []
 # Hermetic App Lock peer used by desktop-client tests; forbidden in release builds.
 app-lock-e2e = []
+# Hermetic macOS Show-window launch probe for CI; forbidden in release builds.
+show-window-probe = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -224,3 +226,8 @@ objc2-security = { version = "0.3.2", default-features = false, features = ["std
 name = "app-lock-peer"
 path = "examples/app-lock-peer.rs"
 required-features = ["app-lock-e2e"]
+
+[[example]]
+name = "show_window_probe"
+path = "examples/show_window_probe.rs"
+required-features = ["show-window-probe"]

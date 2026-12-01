@@ -38,6 +38,8 @@ vi.mock('react-i18next', () => ({
 import {
   WORKBENCH_EVENT_HEARTBEAT_FALLBACK_MS,
   WORKBENCH_EVENT_RETRY_INITIAL_MS,
+  WORKBENCH_EVENT_WAKE_PROOF_MS,
+  WORKBENCH_EVENT_WAKE_PROOF_RETRY_MS,
   workbenchEventStaleAfterMs,
 } from '../lib/workbenchEventConnection';
 import { liveStreamVia, setLiveStreamVia } from '../lib/liveStreamVia';
@@ -1838,5 +1840,93 @@ describe('ApiProvider workbench stream liveness', () => {
 
     setVisibility('visible');
     expect(FakeEventSource.instances).toHaveLength(2);
+  });
+
+  it('reports each live stream reconnect cycle with its reason when pageDiagnostics is available', async () => {
+    const shell = installDirectShell({ direct: 2, pageDiagnostics: 1 });
+    await mountDirectPage();
+    await shell.answer(0, 0);
+    emitHandshake(1);
+    emitControllerLeg(true);
+    emitHeartbeat();
+
+    const reconnectCalls = () =>
+      shell.call.mock.calls
+        .filter(([method]) => method === 'page.streamReconnect')
+        .map(([, params]) => params);
+
+    // Initial connect is not a reconnect.
+    expect(reconnectCalls()).toEqual([]);
+
+    // 1) Error -> reconnecting -> connected
+    FakeEventSource.latest().onerror?.(new Event('error'));
+    await vi.advanceTimersByTimeAsync(WORKBENCH_EVENT_RETRY_INITIAL_MS);
+    emitHandshake(2);
+    emitControllerLeg(true);
+    emitHeartbeat();
+    expect(reconnectCalls()).toEqual([{ reason: 'error' }]);
+
+    // 2) Heartbeat liveness timeout -> reconnecting -> connected
+    await vi.advanceTimersByTimeAsync(STALE_AFTER_MS);
+    await vi.advanceTimersByTimeAsync(WORKBENCH_EVENT_RETRY_INITIAL_MS);
+    emitHandshake(3);
+    emitControllerLeg(true);
+    emitHeartbeat();
+    expect(reconnectCalls()).toEqual([{ reason: 'error' }, { reason: 'liveness' }]);
+
+    // 3) Native shell closure (link_ended) -> reconnecting -> connected
+    shell.emit({ preferred: 'tunnel', sequence: 1, closure: 1 });
+    emitHandshake(4);
+    emitControllerLeg(true);
+    emitHeartbeat();
+    expect(reconnectCalls()).toEqual([
+      { reason: 'error' },
+      { reason: 'liveness' },
+      { reason: 'link_ended' },
+    ]);
+
+    // 4) Controller leg drop/recovery -> other
+    emitControllerLeg(false);
+    emitControllerLeg(true);
+    expect(reconnectCalls()).toEqual([
+      { reason: 'error' },
+      { reason: 'liveness' },
+      { reason: 'link_ended' },
+      { reason: 'other' },
+    ]);
+  });
+
+  it('reports wake-proof liveness recycles with reason "liveness"', async () => {
+    const shell = installDirectShell({ direct: 2, pageDiagnostics: 1 });
+    await mountDirectPage();
+    await shell.answer(0, 0);
+    const first = FakeEventSource.latest();
+    Object.assign(first, { ping: () => true });
+    first.emit('connected', {
+      sub_id: 1,
+      interval_ms: WORKBENCH_EVENT_HEARTBEAT_FALLBACK_MS,
+      ping: true,
+    });
+    emitControllerLeg(true);
+    emitHeartbeat();
+
+    const reconnectCalls = () =>
+      shell.call.mock.calls
+        .filter(([method]) => method === 'page.streamReconnect')
+        .map(([, params]) => params);
+
+    setVisibility('hidden');
+    vi.advanceTimersByTime(5_000);
+    setVisibility('visible');
+
+    vi.advanceTimersByTime(WORKBENCH_EVENT_WAKE_PROOF_MS);
+    vi.advanceTimersByTime(WORKBENCH_EVENT_WAKE_PROOF_RETRY_MS);
+    vi.advanceTimersToNextTimer();
+    expect(first.closed).toBe(true);
+    expect(FakeEventSource.instances).toHaveLength(2);
+
+    emitHandshake(2);
+    emitControllerLeg(true);
+    expect(reconnectCalls()).toEqual([{ reason: 'liveness' }]);
   });
 });

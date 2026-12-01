@@ -4,6 +4,7 @@ import { AlertTriangle, Loader2, RotateCcw, RotateCw } from 'lucide-react';
 import clsx from 'clsx';
 
 import { isChunkLoadError } from '../../lib/chunkLoadError';
+import { reportNativePageReloadReason } from '../../lib/native';
 import { Button } from './button';
 
 // Kept dependency-light on purpose: this renders precisely when something else just threw, so it must
@@ -16,7 +17,9 @@ export const ErrorFallback: React.FC<{ error: unknown; reset: () => void; varian
   const chunkLoadFailed = isChunkLoadError(error);
   const detail = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
   const reload = () => {
+    if (reloading) return;
     setReloading(true);
+    reportNativePageReloadReason('error_reload');
     window.location.reload();
   };
   return (

@@ -5974,6 +5974,8 @@
       "pinToDock": "固定到应用栏",
       "pinToDockCaption": "作为应用从应用栏打开",
       "pinnedConfirm": "已固定 —「{{title}}」已在你的应用栏中",
+      "addToHomeBodyInApp": "在打开的页面中点分享，选择“添加到主屏幕”。",
+      "homeScreenOpenFailed": "未能打开页面。请尝试在浏览器中打开或复制链接。",
       "addToHomeTitle": "添加到主屏幕",
       "addToHomeBodySafari": "打开此 Show Page，然后通过「分享」→「添加到主屏幕」。",
       "addToDockTitle": "添加到程序坞",
@@ -8195,11 +8197,14 @@
       "expired": "这个请求已过期。请在会话里重新发起。",
       "canceled": "这个请求已取消。",
       "needsUpdate": "这台 iPhone 上的 Avibe 版本不支持健康数据，请先更新 Avibe。",
-      "needsUpdateExpansion": "更新这台 iPhone 上的 Avibe 后才能添加这些数据，现有同步不受影响。"
+      "needsUpdateExpansion": "更新这台 iPhone 上的 Avibe 后才能添加这些数据，现有同步不受影响。",
+      "retired": "这条请求已失效。如果还需要这些数据，可以在这里再问一次。"
     },
     "landing": {
       "authorize": "读取这台 iPhone 的{{metrics}}，并同步到当前实例。接下来在 Avibe 和 iOS 中选择授权。",
-      "openConversations": "打开会话列表"
+      "openConversations": "打开会话列表",
+      "retiredTitle": "健康数据请求已失效",
+      "retiredBody": "如果还需要这些数据，可以在会话里再问一次。"
     },
     "metric": {
       "steps": "步数",
@@ -8216,6 +8221,7 @@
   "devices": {
     "title": "设备",
     "subtitle": "哪些设备能打开这个 Avibe，它们各自能做什么。",
+    "deviceChannelWait": "设备功能在等另一个程序结束后才能完成更新：{{label}}（进程 {{pid}}）。",
     "listSeparator": "、",
     "partSeparator": " · ",
     "dot": "·",
