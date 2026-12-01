@@ -9919,6 +9919,27 @@ def _device_owner_scope(viewer):
     return instance,None
 
 
+def _beside(function, *args):
+    """Start one issuer round trip beside another. Returns the call that joins it.
+
+    The answer belongs to the request that started it and is never kept past it; a request that
+    ends first leaves the lookup to finish unread.
+    """
+    import contextvars
+    from concurrent.futures import Future
+
+    future = Future()
+
+    def run():
+        try:
+            future.set_result(function(*args))
+        except BaseException as exc:  # handed to the joiner, as the inline call would have raised it
+            future.set_exception(exc)
+
+    threading.Thread(target=contextvars.copy_context().run, args=(run,), name='devices-issuer', daemon=True).start()
+    return future.result
+
+
 @contextmanager
 def _device_health_access(viewer, *, clearing=False):
     """Prove direct human instance access before private I/O; fence logout and re-pair."""
@@ -9970,6 +9991,11 @@ def _device_health_access(viewer, *, clearing=False):
         raise denied
     with engine.connect() as conn:
         live_caller(conn, viewer, int(time.time()))
+    # Both answers come from the issuer on this request. The owner projection is asked beside the
+    # caller's own proof instead of after it, for a caller who came in as the owner; it is read
+    # below only once that proof has admitted an owner.
+    owner_lookup = (_beside(live_owner, config)
+                    if not clearing and viewer[2] and context.instance_access_source == 'owner' else None)
     answer = remote_access.resolve_current_authorization(config, browser, require_live=True)
     if answer.state == 'revoked':
         raise DeviceError('remote_access_revoked', 403)
@@ -9984,10 +10010,9 @@ def _device_health_access(viewer, *, clearing=False):
     # Only the catalog's existing detailed Health rows need a separately verified owner.
     # An unavailable owner projection cannot veto the history bit or full erasure.
     identity = {}
-    if (not clearing and viewer[2] and live.is_instance_owner
-            and context.instance_access_source == live.instance_access_source == 'owner'):
+    if owner_lookup is not None and live.is_instance_owner and live.instance_access_source == 'owner':
         try:
-            candidate = live_owner(config)
+            candidate = owner_lookup()
             if candidate.get('owner_subject') and context_is_owner(live, candidate):
                 identity = candidate
         except MobileError:
@@ -10276,18 +10301,25 @@ async def device_list():
         from vibe.binding_admission import reset_in_progress
 
         ensure_sqlite_state()
-        scope = (None, None) if not caller and reset_in_progress() else _device_owner_scope(viewer)
+        # At this computer the owner's scope is an issuer read of its own: it runs beside the
+        # Health identity's, and the list joins it where it is first needed.
+        if caller or reset_in_progress():
+            known = _device_owner_scope(viewer) if caller else (None, None)
+            scope = lambda: known  # noqa: E731
+        else:
+            scope = _beside(_device_owner_scope, viewer)
 
         list_viewer = viewer
 
         def snapshot(conn, health_identity, **storage):
             now = int(time.time())
-            snap = device_catalog.snapshot(conn, list_viewer, *scope, now, paths=paths, health_identity=health_identity,
+            snap = device_catalog.snapshot(conn, list_viewer, *scope(), now, paths=paths, health_identity=health_identity,
                                            **storage)
             sign_outs = recent(conn, _device_issuer_scope(list_viewer) or binding, subject, list_viewer[2], now)
             return *snap, sign_outs, list_viewer[2]
 
         def ordinary(health_identity):
+            scope()  # joined before the read transaction opens, never inside it
             with get_cached_sqlite_engine().connect() as conn:
                 conn.exec_driver_sql('BEGIN')
                 return snapshot(conn, health_identity)
@@ -10315,7 +10347,7 @@ async def device_list():
                     if conn is not None:
                         return paired_catalog(conn, identity)
                     from core.handlers.mobile_health import live_owner
-                    identity = live_owner(_load_remote_access_config()) if list_viewer[2] and scope[0] else {}
+                    identity = live_owner(_load_remote_access_config()) if list_viewer[2] and scope()[0] else {}
                     with get_cached_sqlite_engine().connect() as reg:
                         reg.exec_driver_sql('BEGIN')
                         return paired_catalog(reg, identity)

@@ -172,6 +172,38 @@ def test_loopback_remains_usable_offline(install, monkeypatch):
     assert counts(store) == (0, 0, 0, 0, 0, 1)
 
 
+@pytest.mark.parametrize('origin', ['remote', 'this-computer'])
+def test_owner_list_waits_for_one_issuer_round_trip_not_two(install, monkeypatch, origin):
+    """An owner's list asks the issuer twice (remote: the caller's proof and the owner projection;
+    at this computer: the owner scope and the Health identity). Asked one after the other, every
+    Devices read cost two round trips; they are asked side by side, and both still on this request.
+    """
+    import threading
+    from vibe import permissions
+
+    _, cookie, _ = seed(install)
+    out, peak, met, guard = [0], [0], threading.Event(), threading.Lock()
+
+    def round_trip(call):
+        def asked(*args, **kwargs):
+            with guard:
+                out[0] += 1
+                peak[0] = max(peak[0], out[0])
+                if out[0] == 2:
+                    met.set()
+            met.wait(1)  # an issuer that takes a while: long enough for the other question to leave
+            with guard:
+                out[0] -= 1
+            return call(*args, **kwargs)
+        return asked
+
+    monkeypatch.setattr(remote_access, '_device_json_request', round_trip(remote_access._device_json_request))
+    monkeypatch.setattr(permissions, '_get_current_permissions', round_trip(permissions._get_current_permissions))
+    data = listing(client(cookie)) if origin == 'remote' else listing(ui_server.app.test_client(), LOCAL_ORIGIN)
+    assert peak[0] == 2
+    assert any(f['kind'] == 'health' for r in data['mine'] for f in r['functions'])  # both answers were used
+
+
 @pytest.mark.parametrize('kind,role', [('personal', 'owner'), ('personal', 'member'), ('organization', 'viewer')])
 def test_every_remote_action_requires_this_requests_answer_despite_current_cache(install, monkeypatch, kind, role):
     from storage.remote_access_authorization_service import reconcile_instance_binding
