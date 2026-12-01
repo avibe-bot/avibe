@@ -82,6 +82,15 @@
   min-height: 42px;
   max-width: 32ch;
   color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.desktop-bootstrap__mail {
+  color: inherit;
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  cursor: pointer;
 }
 
 .desktop-bootstrap__hint {

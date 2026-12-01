@@ -1287,6 +1287,13 @@ def _non_negative_float(value: str) -> float:
     return parsed
 
 
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return parsed
+
+
 def _task_examples_text() -> str:
     return dedent(
         """\
@@ -15938,8 +15945,10 @@ def cmd_start(
     open_browser: bool | None = None,
     hand_over: bool = False,
     desktop_receipt: bool = False,
+    desktop_receipt_version: int = 1,
     desktop_ready_timeout: float | None = None,
 ):
+    from core import device_channel_release
     from vibe import runtime
 
     # A service failure recorded from here on belongs to this start.
@@ -15958,15 +15967,34 @@ def cmd_start(
         receipt_bind_host = runtime.effective_ui_bind_host(config)
         receipt_origin = desktop_origin(receipt_bind_host, config.ui.setup_port)
 
-    def emit_receipt(outcome: str, reason: str | None = None) -> None:
+    def emit_receipt(
+        outcome: str,
+        reason: str | None = None,
+        *,
+        schema_version: int = 1,
+        pid: int | None = None,
+        label: str | None = None,
+        path: str | None = None,
+    ) -> None:
         if receipt_origin is None:
             return
         from vibe.desktop_startup import emit_desktop_start_receipt
 
+        if schema_version == 1:
+            emit_desktop_start_receipt(
+                origin=receipt_origin,
+                outcome=outcome,  # type: ignore[arg-type]
+                reason=reason,
+            )
+            return
         emit_desktop_start_receipt(
             origin=receipt_origin,
             outcome=outcome,  # type: ignore[arg-type]
             reason=reason,
+            schema_version=schema_version,  # type: ignore[arg-type]
+            pid=pid,
+            label=label,
+            path=path,
         )
 
     handover_status = _handover_superseded_desktop_runtime(allowed=hand_over)
@@ -15998,6 +16026,7 @@ def cmd_start(
 
     service_start = runtime.ProcessStartInfo()
     ui_start = runtime.ProcessStartInfo()
+    started_service_pid: int | None = None
     startup_committed = False
     # Everything from here to the end of the start is one region under one
     # invariant: nothing THIS invocation created may survive a start that did not
@@ -16035,6 +16064,7 @@ def cmd_start(
                 if desktop_ready_timeout is None else desktop_ready_timeout
             )
         service_pid = runtime.start_service(**service_kwargs)
+        started_service_pid = service_start.pid or service_pid
         service_reused = service_start.reused
         if not service_reused:
             from vibe.restart_supervisor import OUTSIDE_DESKTOP_SESSION_WARNING, outside_desktop_session
@@ -16184,19 +16214,48 @@ def cmd_start(
         # leaves evidence; either way the start has failed. Under a desktop
         # Runtime id only the processes this start created are stopped, so one
         # another Runtime started meanwhile is left running.
+        handoff_refusal = None
+        refused_service_pid = service_start.pid or started_service_pid
+        if (
+            device_channel_release.SHIPS_V1
+            and not startup_committed
+            and isinstance(exc, RuntimeError)
+            and not isinstance(exc, (runtime.DesktopRuntimeClaimRefused, runtime.ServiceAlreadyRunningError))
+        ):
+            from vibe.device_start_messages import refused_start_result, resolve_service_start_token
+
+            handoff_refusal = refused_start_result(
+                refused_service_pid,
+                resolve_service_start_token(refused_service_pid),
+                since=invoked_at,
+            )
         if not startup_committed:
             runtime.roll_back_start(service_start, ui_start)
+        failure = (
+            runtime.service_start_failure(since=invoked_at)
+            if not startup_committed and (desktop_receipt or handoff_refusal is not None)
+            else None
+        )
         if desktop_receipt and not startup_committed:
-            failure = runtime.service_start_failure(since=invoked_at)
-            reason = (
-                "runtime_claim_refused" if isinstance(exc, runtime.DesktopRuntimeClaimRefused)
-                # The Desktop window shows the same sentence the CLI prints.
-                else failure["receipt_reason"] if failure is not None
-                else "runtime_not_ready" if isinstance(exc, RuntimeError)
-                else "startup_failed"
-            )
             try:
-                emit_receipt("failed", reason)
+                if isinstance(exc, runtime.DesktopRuntimeClaimRefused):
+                    emit_receipt("failed", "runtime_claim_refused")
+                elif failure is not None:
+                    # The Desktop window shows the same sentence the CLI prints.
+                    emit_receipt("failed", failure["receipt_reason"])
+                elif handoff_refusal is not None and desktop_receipt_version >= 2:
+                    emit_receipt(
+                        "failed",
+                        handoff_refusal.reason,
+                        schema_version=2,
+                        pid=handoff_refusal.pid,
+                        label=handoff_refusal.label,
+                        path=handoff_refusal.path,
+                    )
+                elif isinstance(exc, RuntimeError):
+                    emit_receipt("failed", "runtime_not_ready")
+                else:
+                    emit_receipt("failed", "startup_failed")
             except Exception:
                 logger.warning("Could not write the desktop startup failure receipt", exc_info=True)
         if isinstance(exc, runtime.DesktopRuntimeClaimRefused):
@@ -16209,6 +16268,10 @@ def cmd_start(
                 else str(exc),
                 file=sys.stderr,
             )
+            return 1
+        if handoff_refusal is not None and failure is None:
+            runtime.write_status("error", handoff_refusal.message, refused_service_pid, ui_start.pid)
+            print(handoff_refusal.message, file=sys.stderr)
             return 1
         raise
     if service_ready and not desktop_receipt:
@@ -16519,8 +16582,11 @@ def cmd_status():
         payload["upgrade_result"] = blocked
     if device_channel_release.SHIPS_V1:
         from vibe.device_cutover_handoff import local_status
+        from vibe.device_start_messages import format_handoff_message
 
         if (handoff := local_status()) is not None:
+            if (message := format_handoff_message(handoff)) is not None:
+                handoff = {**handoff, "message": message}
             payload['device_upgrade'] = handoff
     _print_cli_payload("service_status", **payload)
     return 0
@@ -19438,6 +19504,12 @@ def build_parser():
     )
     start_parser.add_argument("--hand-over", action="store_true", help=argparse.SUPPRESS)
     start_parser.add_argument("--desktop-receipt", action="store_true", help=argparse.SUPPRESS)
+    start_parser.add_argument(
+        "--desktop-receipt-version",
+        type=_positive_int,
+        default=1,
+        help=argparse.SUPPRESS,
+    )
     start_parser.add_argument("--desktop-ready-timeout", type=_non_negative_float, help=argparse.SUPPRESS)
     # The desktop shell's own entry points: runnable, but never listed.
     desktop_parser = subparsers.add_parser("desktop")
@@ -22351,6 +22423,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         start_kwargs = {"open_browser": args.open_browser, "hand_over": args.hand_over}
         if args.desktop_receipt:
             start_kwargs["desktop_receipt"] = True
+            if args.desktop_receipt_version != 1:
+                start_kwargs["desktop_receipt_version"] = args.desktop_receipt_version
             if args.desktop_ready_timeout is not None:
                 start_kwargs["desktop_ready_timeout"] = args.desktop_ready_timeout
         sys.exit(cmd_start(**start_kwargs))

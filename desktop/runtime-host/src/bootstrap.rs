@@ -754,7 +754,7 @@ impl RuntimeHost {
                         BootstrapStatus::failed(
                             &origin,
                             attempt,
-                            BootstrapNotice::new(receipt_failure_notice(receipt.reason)),
+                            receipt_failure_notice_from_receipt(&receipt),
                             true,
                         ),
                     );
@@ -1133,7 +1133,44 @@ pub(crate) fn receipt_failure_notice(reason: Option<StartupReceiptReason>) -> Bo
         Some(StartupReceiptReason::RuntimeNotReady) => BootstrapNoticeCode::RuntimeDiscoveryFailed,
         Some(StartupReceiptReason::DatabaseDiskFull) => BootstrapNoticeCode::DatabaseDiskFull,
         Some(StartupReceiptReason::DatabaseDiskFullUnconfirmed) => BootstrapNoticeCode::DatabaseDiskFullUnconfirmed,
+        Some(StartupReceiptReason::RegistryLinkTargetMissing) => BootstrapNoticeCode::RegistryLinkTargetMissing,
+        Some(StartupReceiptReason::RegistryUnreadable) => BootstrapNoticeCode::RegistryUnreadable,
+        Some(StartupReceiptReason::RegistryRecoveryFilesPresent) => BootstrapNoticeCode::RegistryRecoveryFilesPresent,
+        Some(StartupReceiptReason::RegistryPhaseUnknown) => BootstrapNoticeCode::RegistryPhaseUnknown,
+        Some(StartupReceiptReason::RegistryBusy) => BootstrapNoticeCode::RegistryBusy,
+        Some(StartupReceiptReason::PartialCutWaitingForRecovery) => BootstrapNoticeCode::PartialCutWaitingForRecovery,
+        Some(StartupReceiptReason::PartialCutWaitingForProcess) => BootstrapNoticeCode::PartialCutWaitingForProcess,
+        Some(StartupReceiptReason::PartialCutRecordConflict) => BootstrapNoticeCode::PartialCutRecordConflict,
         Some(StartupReceiptReason::StartupFailed) | None => BootstrapNoticeCode::RuntimeSpawnFailed,
+    }
+}
+
+pub(crate) fn receipt_failure_notice_from_receipt(receipt: &crate::receipt::StartupReceipt) -> BootstrapNotice {
+    match &receipt.reason {
+        Some(StartupReceiptReason::PartialCutWaitingForProcess) => match (receipt.pid, receipt.label.as_deref()) {
+            (Some(pid), Some(label)) if pid > 0 && crate::receipt::is_valid_blocker_label(label) => {
+                BootstrapNotice::with_process(
+                    BootstrapNoticeCode::PartialCutWaitingForProcess,
+                    pid,
+                    label.to_owned(),
+                )
+            }
+            _ => BootstrapNotice::new(BootstrapNoticeCode::PartialCutWaitingForRecovery),
+        },
+        Some(
+            reason @ (StartupReceiptReason::RegistryLinkTargetMissing
+            | StartupReceiptReason::RegistryUnreadable
+            | StartupReceiptReason::RegistryRecoveryFilesPresent),
+        ) => {
+            let code = receipt_failure_notice(Some(reason.clone()));
+            match receipt.path.as_deref() {
+                Some(path) if crate::receipt::is_valid_receipt_path(path) => {
+                    BootstrapNotice::with_path(code, path.to_owned())
+                }
+                _ => BootstrapNotice::new(code),
+            }
+        }
+        other => BootstrapNotice::new(receipt_failure_notice(other.clone())),
     }
 }
 
@@ -1334,6 +1371,9 @@ mod tests {
             outcome: StartupReceiptOutcome::Ready,
             origin: origin.to_owned(),
             reason: None,
+            pid: None,
+            label: None,
+            path: None,
         })
     }
 

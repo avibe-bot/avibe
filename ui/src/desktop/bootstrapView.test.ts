@@ -3,8 +3,10 @@ import { describe, expect, it } from 'vitest';
 
 import en from '../i18n/en.json';
 import zh from '../i18n/zh.json';
+import { SUPPORT_EMAIL } from '../lib/support';
 import { applyBootstrapCardView, mountBootstrapCard } from './bootstrapDom';
 import {
+  DEFAULT_SUPPORT_EMAIL,
   localizeNotice,
   projectBootstrapCard,
   selectLocale,
@@ -132,6 +134,7 @@ describe('projectBootstrapCard', () => {
     expect(unavailable).toEqual({
       phase: 'failed',
       message: zhCatalog.shellUnavailable,
+      messageParts: [{ kind: 'text', text: zhCatalog.shellUnavailable }],
       showHint: false,
       showTrack: false,
       origin: null,
@@ -196,5 +199,57 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
     );
     expect(card.originRowEl.hidden).toBe(true);
     expect(card.originEl.textContent).toBe('');
+  });
+
+  it('renders device start refusals with validated placeholders, fallbacks, and mailto links without HTML injection', () => {
+    expect(DEFAULT_SUPPORT_EMAIL).toBe(SUPPORT_EMAIL);
+
+    // A1 with invalid/unreadable label falls back to A1 without process.
+    expect(
+      localizeNotice(
+        { code: 'partial_cut_waiting_for_process', pid: 4821, label: 'process command unreadable' },
+        enCatalog,
+      ),
+    ).toBe(enCatalog.notices.partial_cut_waiting_for_recovery);
+    expect(
+      localizeNotice({ code: 'partial_cut_waiting_for_process', pid: 0, label: 'python main.py' }, zhCatalog),
+    ).toBe(zhCatalog.notices.partial_cut_waiting_for_recovery);
+
+    // A1 with valid pid and closed-vocabulary label formats both.
+    const a1Process = localizeNotice(
+      { code: 'partial_cut_waiting_for_process', pid: 4821, label: 'python main.py' },
+      enCatalog,
+    );
+    expect(a1Process).toContain('python main.py (PID 4821)');
+
+    // A2/A3/A4 with missing or control-char path fall back to genericFailure.
+    for (const code of ['registry_link_target_missing', 'registry_unreadable', 'registry_recovery_files_present']) {
+      expect(localizeNotice({ code }, enCatalog)).toBe(enCatalog.genericFailure);
+      expect(localizeNotice({ code, path: '/tmp/bad\npath' }, enCatalog)).toBe(enCatalog.genericFailure);
+    }
+
+    // A4 renders a single mailto link for support and treats hostile path text as literal text.
+    const host = document.createElement('div');
+    const card = mountBootstrapCard(host, '/logo.png');
+    const hostilePath = '/Users/<mail>{{support}}</mail>/$&$1/state.db';
+    applyBootstrapCardView(
+      card,
+      projectBootstrapCard(
+        status({
+          phase: 'failed',
+          origin: LOOPBACK_ORIGIN,
+          notice: { code: 'registry_recovery_files_present', path: hostilePath },
+          retryable: true,
+        }),
+        enCatalog,
+        { supportEmail: SUPPORT_EMAIL },
+      ),
+      enCatalog,
+    );
+    const links = card.messageEl.querySelectorAll('a');
+    expect(links).toHaveLength(1);
+    expect(links[0]?.getAttribute('href')).toBe(`mailto:${SUPPORT_EMAIL}`);
+    expect(links[0]?.textContent).toBe(SUPPORT_EMAIL);
+    expect(card.messageEl.textContent).toContain(hostilePath);
   });
 });

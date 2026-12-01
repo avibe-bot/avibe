@@ -9,6 +9,7 @@ import {
   type BootstrapCatalog,
   type BootstrapStatus,
 } from '@/desktop/bootstrapView'
+import { SUPPORT_EMAIL } from '@/lib/support'
 
 import { connect } from './connection'
 import './styles.css'
@@ -33,7 +34,7 @@ let unavailable = false
 let lastStatus: BootstrapStatus | null = null
 
 root.lang = locale
-applyView(projectBootstrapCard(null, catalog, { slow: false, unavailable: false }))
+applyView(projectBootstrapCard(null, catalog, { slow: false, unavailable: false, supportEmail: SUPPORT_EMAIL }))
 let slowTimer = 0
 startSlowClock()
 
@@ -59,12 +60,12 @@ function render(status: BootstrapStatus): void {
     startSlowClock()
   }
   retryEl.disabled = false
-  applyView(projectBootstrapCard(status, catalog, { slow, unavailable: false }))
+  applyView(projectBootstrapCard(status, catalog, { slow, unavailable: false, supportEmail: SUPPORT_EMAIL }))
 }
 
 /** The second line appears only while the app is still starting, and only once the wait is long. */
 function showSlowHint(): void {
-  hintEl.hidden = !projectBootstrapCard(lastStatus, catalog, { slow, unavailable }).showHint
+  hintEl.hidden = !projectBootstrapCard(lastStatus, catalog, { slow, unavailable, supportEmail: SUPPORT_EMAIL }).showHint
 }
 
 /** The page's state before the first status arrives: the app is starting. */
@@ -72,7 +73,7 @@ function renderStarting(): void {
   unavailable = false
   lastStatus = null
   retryEl.disabled = false
-  applyView(projectBootstrapCard(null, catalog, { slow, unavailable: false }))
+  applyView(projectBootstrapCard(null, catalog, { slow, unavailable: false, supportEmail: SUPPORT_EMAIL }))
 }
 
 retryEl.addEventListener('click', () => {
@@ -140,7 +141,7 @@ function start(): Promise<void> {
 function reportUnavailable(error: unknown): void {
   console.error('bootstrap command failed', error)
   unavailable = true
-  applyView(projectBootstrapCard(lastStatus, catalog, { slow, unavailable: true }))
+  applyView(projectBootstrapCard(lastStatus, catalog, { slow, unavailable: true, supportEmail: SUPPORT_EMAIL }))
 }
 
 void start()
