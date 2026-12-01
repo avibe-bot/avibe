@@ -30,7 +30,10 @@ import { useRebindOffered } from './useRebindOffered';
 import { claimProblem, tunnelFromStatus, type DevicesSnapshot } from './wire';
 
 const REFRESH_MS = 30_000;
-const FOLLOW_MS = 2_000;
+/** A follow reads again this long after the read before it answered: soon at first, then less often. */
+const FOLLOW_STEPS_MS = [2_000, 4_000, 8_000, 15_000];
+/** How long one thing is followed. After that the ordinary refresh is what reads. */
+const FOLLOW_FOR_MS = 120_000;
 const EMPTY: DevicesSnapshot = { devices: [], unlinkedHealth: [], signedOut: [], bulk: null };
 
 const hostOf = (status: RemoteAccessStatus | null): string | null => {
@@ -218,11 +221,28 @@ export function DevicesPage() {
   const connecting = startingStill || (Boolean(status?.running) && tunnelFromStatus(status, now, justStarted).state === 'connecting');
   // An unbinding the instance carries on with is followed too, until it settles.
   const unbinding = snapshot.unbind?.state === 'unbinding';
+  const following = recovering || connecting || unbinding;
   useEffect(() => {
-    if (!recovering && !connecting && !unbinding) return undefined;
-    const timer = window.setInterval(() => { void load(); }, FOLLOW_MS);
-    return () => window.clearInterval(timer);
-  }, [connecting, load, recovering, unbinding]);
+    if (!following) return undefined;
+    // One read at a time, the next timed from the answer. On a fixed 2 s interval a list that
+    // takes longer than that was read again before it answered: each read replaced the one before
+    // (`readCount`), none was applied, so what was followed never ended and the page read without end.
+    const until = Date.now() + FOLLOW_FOR_MS;
+    let step = 0;
+    let timer: number | undefined;
+    let stopped = false;
+    const again = () => {
+      if (stopped || Date.now() >= until) return;
+      timer = window.setTimeout(() => { void load().catch(() => undefined).then(again); },
+        FOLLOW_STEPS_MS[Math.min(step, FOLLOW_STEPS_MS.length - 1)]);
+      step += 1;
+    };
+    again();
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [following, load]);
 
   const activity = feed.items;
   const nextCursor = feed.cursor;

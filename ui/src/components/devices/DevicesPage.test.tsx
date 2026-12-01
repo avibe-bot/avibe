@@ -641,6 +641,48 @@ describe('DevicesPage · devices', () => {
     expect(status.mock.calls.length - reads).toBeLessThanOrEqual(1);
   });
 
+  describe('following an evaluation', () => {
+    const quality = (state: 'evaluating' | 'idle') => ({ ...paired, tunnel_quality: {
+      schema_version: 2, state: 'healthy', grade: 'good', sampled_at: new Date().toISOString(), protocol: 'quic',
+      connector_count: 1, ha_connections: 4, rtt_ms: { min: 180, median: 202, max: 240 },
+      recovery: { state, last_attempt_at: null, next_attempt_at: null },
+    } });
+    const pass = async (seconds: number) => {
+      for (let second = 0; second < seconds; second += 1) await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    };
+
+    it('reads again only after the read before it answered, so a slow list still ends the follow', async () => {
+      vi.useFakeTimers();
+      const began = Date.now();
+      // The list takes longer than the first follow step, as it did on a real instance (2.2–3.2 s).
+      const devices = vi.spyOn(devicesApi, 'devices').mockImplementation(() => new Promise((resolve) => {
+        setTimeout(() => resolve(snapshot([macbook])), 2500);
+      }));
+      vi.spyOn(devicesApi, 'status').mockImplementation(async () => quality(Date.now() - began < 20_000 ? 'evaluating' : 'idle') as never);
+      mount();
+      await pass(30);
+      const reads = devices.mock.calls.length;
+      // The evaluation ended 10 s ago and a read saw it: only the ordinary 30 s refresh is left.
+      await pass(60);
+      expect(devices.mock.calls.length - reads).toBeLessThanOrEqual(3);
+    });
+
+    it('follows less and less often, and for two minutes at most', async () => {
+      vi.useFakeTimers();
+      const devices = vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([macbook]));
+      vi.spyOn(devicesApi, 'status').mockImplementation(async () => quality('evaluating') as never);
+      mount();
+      await pass(60);
+      // 2, 4, 8, then every 15 s, beside the first read and the 30 s refresh (an interval read every 2 s: 30).
+      expect(devices.mock.calls.length).toBeLessThanOrEqual(9);
+      expect(devices.mock.calls.length).toBeGreaterThanOrEqual(5);
+      await pass(75);
+      const reads = devices.mock.calls.length;
+      await pass(60);
+      expect(devices.mock.calls.length - reads).toBeLessThanOrEqual(2);
+    });
+  });
+
   it('says turning remote access off from afar as what it is: no answer comes back when it worked', async () => {
     vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([{ ...macbook, self: undefined }, { ...chrome, self: true }]));
     const status = vi.spyOn(devicesApi, 'status').mockResolvedValue(paired as never);
