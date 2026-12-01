@@ -131,7 +131,9 @@ describe('sessionChatPath', () => {
 describe('showPageLinkPath', () => {
   it('keeps only canonical paths belonging to this Show', () => {
     for (const path of ['/show/one/sub?q=2#faces', '/show/one/']) expect(showPageLinkPath('one', path)).toBe(path);
-    expect(showPageLinkPath('legacy:one', '/show/legacy%3Aone/sub')).toBe('/show/legacy%3Aone/sub');
+    for (const path of ['/show/legacy%3Aone/sub', '/show/legacy%3aone/sub', '/show/%6cegacy%3aone/sub']) {
+      expect(showPageLinkPath('legacy:one', path)).toBe(path);
+    }
     for (const path of ['https://evil.test/show/one/', '//evil.test/show/one/', '/show/two/', '/show/one/../../settings', '/show/one/%2e%2e/two/', '/show/one\\evil/']) expect(showPageLinkPath('one', path)).toBeNull();
   });
 });

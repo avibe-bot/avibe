@@ -15,7 +15,10 @@ pub(crate) fn route(url: &Url) -> Option<Route> {
     }
     let mut segments = url.path().strip_prefix('/')?.split('/');
     let kind = segments.next()?;
-    let id = segments.next()?.replace("%3A", ":");
+    let id = percent_encoding::percent_decode_str(segments.next()?)
+        .decode_utf8()
+        .ok()?
+        .into_owned();
     // A slash after the identifier distinguishes a Show surface from a prefix.
     segments.next()?;
     if id.is_empty()
@@ -196,6 +199,27 @@ mod tests {
                 .append_pair("url", raw)
                 .append_pair("id", "click-1");
             assert!(parse_request(&envelope).is_none());
+        }
+    }
+
+    #[test]
+    fn encoded_identifiers_keep_the_same_route_and_character_boundary() {
+        // Equivalent percent-escaped bytes have the same identity, regardless
+        // of hex case. Decode exactly once before applying the ID boundary.
+        for byte in 0_u8..=127 {
+            for escaped in [format!("%{byte:02X}"), format!("%{byte:02x}")] {
+                let url = Url::parse(&format!("https://local.example/show/a{escaped}z/sub?q=2#faces")).unwrap();
+                let allowed = byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-');
+                let expected = allowed.then(|| Route::Private(format!("a{}z", char::from(byte))));
+                assert_eq!(route(&url), expected, "{url}");
+                let shared = Url::parse(&format!("https://local.example/p/a{escaped}z/sub")).unwrap();
+                let allowed = byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+                let expected = allowed.then(|| Route::Shared(format!("a{}z", char::from(byte))));
+                assert_eq!(route(&shared), expected, "{shared}");
+            }
+        }
+        for id in ["bad%", "bad%GG", "bad%FF", "bad%253a", "bad%C3%A9"] {
+            assert!(route(&Url::parse(&format!("https://local.example/show/{id}/")).unwrap()).is_none());
         }
     }
 }

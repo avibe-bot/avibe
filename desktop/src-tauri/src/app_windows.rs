@@ -1727,10 +1727,15 @@ mod tests {
     }
     #[test]
     fn show_landing_metadata_is_canonical_and_bound_to_its_session() {
-        let path = "/show/legacy%3Asession.1/wake-routing?q=two#faces";
-        let input = request("showpage", json!({"path":path}));
-        assert!(input.target(true).is_ok());
-        assert_eq!(input.params.unwrap().path.as_deref(), Some(path));
+        for path in [
+            "/show/legacy%3Asession.1/wake-routing?q=two#faces",
+            "/show/legacy%3asession.1/wake-routing?q=two#faces",
+            "/show/%6cegacy%3asession%2e1/wake-routing?q=two#faces",
+        ] {
+            let input = request("showpage", json!({"path":path}));
+            assert!(input.target(true).is_ok());
+            assert_eq!(input.params.unwrap().path.as_deref(), Some(path));
+        }
         for path in [
             "/show/other/",
             "/show/legacy%3Asession.1/../other/",
