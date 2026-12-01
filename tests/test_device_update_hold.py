@@ -333,12 +333,23 @@ def test_im_update_now_buttons_reply_with_hold_sentence_and_skip_install(monkeyp
     reply_text = im_client.edit_message.await_args.kwargs["text"]
     assert "python main.py (PID 4242)" in reply_text
     assert "再点一次“立即更新”" in reply_text
+    keyboard = im_client.edit_message.await_args.kwargs["keyboard"]
+    assert keyboard.buttons[0][0].callback_data == "vibe_update_now:3.2.11"
 
-    asyncio.run(slack_handle_update_button_click(controller, {"channel": {"id": "c1"}, "message": {"ts": "m1"}}))
+    asyncio.run(
+        slack_handle_update_button_click(
+            controller,
+            {"channel": {"id": "c1"}, "message": {"ts": "m1"}, "actions": [{"value": "3.2.11"}]},
+        )
+    )
     im_client.web_client.chat_update.assert_awaited_once()
     slack_text = im_client.web_client.chat_update.await_args.kwargs["text"]
     assert "python main.py (PID 4242)" in slack_text
     assert "再点一次“立即更新”" in slack_text
+    slack_blocks = im_client.web_client.chat_update.await_args.kwargs["blocks"]
+    assert slack_blocks[1]["type"] == "actions"
+    assert slack_blocks[1]["elements"][0]["action_id"] == "vibe_update_now"
+    assert slack_blocks[1]["elements"][0]["value"] == "3.2.11"
 
 
 def test_ui_server_endpoints_idle_desktop_request_and_upgrade(monkeypatch: pytest.MonkeyPatch) -> None:

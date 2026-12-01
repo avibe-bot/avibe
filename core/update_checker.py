@@ -1074,7 +1074,8 @@ class UpdateChecker:
         return platform not in {"wechat", "unknown"}
 
     def _build_update_keyboard(self, latest: str) -> InlineKeyboard:
-        return InlineKeyboard(buttons=[[InlineButton(text=self._t("update.actionUpdateNow"), callback_data=f"vibe_update_now:{latest}")]])
+        callback_data = f"vibe_update_now:{latest}" if latest else UPDATE_BUTTON_ACTION_ID
+        return InlineKeyboard(buttons=[[InlineButton(text=self._t("update.actionUpdateNow"), callback_data=callback_data)]])
 
     def _format_update_notification_text(self, current: str, latest: str, platform: str) -> str:
         latest_link = _format_release_version_link(
@@ -1197,6 +1198,7 @@ class UpdateChecker:
                 context,
                 message_id,
                 text=format_panel_hold_message(hold, self._lang()),
+                keyboard=self._build_update_keyboard(target_version or ""),
             )
             return
 
@@ -1229,6 +1231,7 @@ class UpdateChecker:
                     context,
                     message_id,
                     text=format_panel_hold_message(result["update_hold"], self._lang()),
+                    keyboard=self._build_update_keyboard(target_version or ""),
                 )
                 return
             # A button for a release that is already installed, or one that cannot be looked up.
@@ -1545,6 +1548,27 @@ class UpdateChecker:
             return False
 
 
+def _slack_hold_blocks(hold_text: str, lang: str, target_version: Optional[str] = None) -> list[dict[str, Any]]:
+    button: dict[str, Any] = {
+        "type": "button",
+        "text": {"type": "plain_text", "text": i18n_t("update.actionUpdateNow", lang), "emoji": True},
+        "style": "primary",
+        "action_id": UPDATE_BUTTON_ACTION_ID,
+    }
+    if target_version:
+        button["value"] = target_version
+    return [
+        {
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": hold_text},
+        },
+        {
+            "type": "actions",
+            "elements": [button],
+        },
+    ]
+
+
 async def handle_update_button_click(controller: "Controller", payload: Dict[str, Any]) -> None:
     """Handle the 'Update Now' button click from Slack.
 
@@ -1582,17 +1606,14 @@ async def handle_update_button_click(controller: "Controller", payload: Dict[str
 
     if (hold := await update_hold_async()) is not None:
         hold_text = format_panel_hold_message(hold, lang)
+        actions = payload.get("actions") or []
+        target_version = actions[0].get("value") if actions and isinstance(actions[0], dict) else None
         try:
             await im_client.web_client.chat_update(
                 channel=channel_id,
                 ts=message_id,
                 text=hold_text,
-                blocks=[
-                    {
-                        "type": "section",
-                        "text": {"type": "mrkdwn", "text": hold_text},
-                    }
-                ],
+                blocks=_slack_hold_blocks(hold_text, lang, target_version),
             )
         except Exception as e:
             logger.error(f"Failed to update message: {e}")
@@ -1656,12 +1677,7 @@ async def _do_update_from_button(controller: "Controller", channel_id: str, mess
                         channel=channel_id,
                         ts=message_id,
                         text=hold_text,
-                        blocks=[
-                            {
-                                "type": "section",
-                                "text": {"type": "mrkdwn", "text": hold_text},
-                            }
-                        ],
+                        blocks=_slack_hold_blocks(hold_text, lang, version_info.get("latest")),
                     )
                     return
                 # Update failed, show error
