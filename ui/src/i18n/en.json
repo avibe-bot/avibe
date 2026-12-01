@@ -59,7 +59,39 @@
       "ready_timeout": "The Avibe Runtime did not become ready within {{seconds}} seconds.",
       "workbench_navigation_failed": "Avibe could not open the Workbench in this window.",
       "database_disk_full": "Avibe couldn't update its database because the disk is full. Nothing was changed. Free some space on the disk that holds your Avibe data, then choose Try again.",
-      "database_disk_full_unconfirmed": "Avibe couldn't update its database because the disk is full. Free some space on the disk that holds your Avibe data, then choose Try again."
+      "database_disk_full_unconfirmed": "Avibe couldn't update its database because the disk is full. Free some space on the disk that holds your Avibe data, then choose Try again.",
+      "partial_cut_waiting_for_recovery": {
+        "do": "Restart this computer, then open Avibe again.",
+        "why": "The last update didn't finish, and an older Avibe may still be running."
+      },
+      "partial_cut_waiting_for_process": {
+        "do": "Quit the program below and choose Try again, or restart this computer and open Avibe again.",
+        "why": "The last update didn't finish, and Avibe is waiting for that program to exit."
+      },
+      "registry_link_target_missing": {
+        "do": "Put the database file back (for example reconnect the drive it is on), then choose Try again.",
+        "why": "Avibe's database is a link to a file that can't be found. Nothing was changed. To start fresh instead, remove the link."
+      },
+      "registry_unreadable": {
+        "do": "Check that the drive holding the database is connected and the file can be read, then choose Try again.",
+        "why": "Avibe couldn't read its database. Nothing was changed."
+      },
+      "registry_recovery_files_present": {
+        "do": "Put the database file back (for example from a backup), leave the files beside it as they are, then choose Try again.",
+        "why": "Avibe's database is missing or empty. Nothing was changed. If you have no backup, send the output of vibe status and the newest log file to <mail>{{support}}</mail>."
+      },
+      "registry_busy": {
+        "do": "Wait a moment and choose Try again; if it still doesn't start, restart this computer.",
+        "why": "Another program is using Avibe's database."
+      },
+      "registry_phase_unknown": {
+        "do": "Restart this computer, then open Avibe again.",
+        "why": "Avibe couldn't tell what state its database is in, so it didn't start and changed nothing; that alone doesn't mean data is lost. If it still happens after the restart, don't delete, move or replace any Avibe files, and send the output of vibe status and the newest log file to <mail>{{support}}</mail>."
+      },
+      "partial_cut_record_conflict": {
+        "do": "Restart this computer, then open Avibe again.",
+        "why": "The last update didn't finish, and Avibe's record of its earlier processes doesn't match what is running. If it still happens after the restart, don't delete, move or replace any Avibe files, and send the output of vibe status and the newest log file to <mail>{{support}}</mail>."
+      }
     },
     "tray": {
       "open": "Open Avibe",
@@ -8116,6 +8148,12 @@
       "restarting": "Restarting Avibe…",
       "restartingHost": "The computer running Avibe is restarting it. Reconnecting automatically…",
       "restartBlocked": "The new version is installed, but Avibe couldn't restart by itself. Restart Avibe to finish the update.",
+      "cutoverHoldNamedTitle": "Quit the program below, or restart the computer running Avibe, then update again.",
+      "cutoverHoldNamedDetail": "The update was not installed: the last update hasn't finished, and Avibe is waiting for that program to exit. Automatic updates try again by themselves.",
+      "cutoverHoldMono": "{{label}} (PID {{pid}})",
+      "cutoverHoldTitle": "Restart Avibe; if it is still the same, restart the computer running it, then update again.",
+      "cutoverHoldDetail": "The update was not installed: the last update hasn't finished. Automatic updates try again by themselves.",
+      "cutoverHoldRestartComputerTitle": "Restart the computer running Avibe, then update again.",
       "verifying": "Confirming the new version…",
       "updated": "Update installed",
       "updatedTo": "Updated to {{version}}",

@@ -100,7 +100,7 @@ function StandaloneShowBody({ windowId, params }: { windowId: string; params: Re
   useEffect(() => {
     if (native && title) document.title = title;
   }, [native, title]);
-  return <ShowPageAnnotationHost src={showPageWindowSource(sessionId, status, archived)}>
+  return <ShowPageAnnotationHost src={showPageWindowSource(sessionId, status, archived, params.path)}>
     {native ? <div className="relative h-full w-full">
       <Body windowId={windowId} params={params} />
       <NativeShowShareEntry sessionId={sessionId} />

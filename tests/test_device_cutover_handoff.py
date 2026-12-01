@@ -623,6 +623,7 @@ def test_local_wait_status_expires_with_its_writer_and_never_enters_shared_statu
         handoff._status('waiting_for_previous_ui', handoff.processes.Generation(child.pid, birth, 'ui', 'python page server'))
         assert 'device_upgrade' not in json.loads(runtime.render_status())
         assert cli.cmd_status() == 0
+        assert shown[-1]['device_upgrade']['start'] == birth
         assert shown[-1]['device_upgrade']['start_result'] == {
             'reason': 'waiting_for_previous_ui', 'pid': child.pid, 'label': 'python page server',
         }

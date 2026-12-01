@@ -161,10 +161,10 @@ def _terminal_storage_check(reason, *, busy_reason='registry_busy'):
         raise
 
 
-def cut_state() -> str:
+def cut_state(*, budget_seconds: float = 5.0) -> str:
     # Share the ordinary sqlite3.connect read budget (5 seconds), not one
     # budget per retry. LOCKED can return before SQLite's busy handler waits.
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + max(0.0, budget_seconds)
     while True:
         try:
             return _read_cut_state(timeout=max(0, deadline - time.monotonic()))

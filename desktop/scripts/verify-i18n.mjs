@@ -7,10 +7,18 @@ const expectedNoticeCodes = [
   'database_disk_full_unconfirmed',
   'invalid_origin',
   'launcher_exited',
+  'partial_cut_record_conflict',
+  'partial_cut_waiting_for_process',
+  'partial_cut_waiting_for_recovery',
   'preparing',
   'probing',
   'ready',
   'ready_timeout',
+  'registry_busy',
+  'registry_link_target_missing',
+  'registry_phase_unknown',
+  'registry_recovery_files_present',
+  'registry_unreadable',
   'runtime_discovery_failed',
   'runtime_install_failed',
   'runtime_not_found',
@@ -91,11 +99,29 @@ for (const key of notificationKeys) {
 }
 
 for (const code of expectedNoticeCodes) {
-  assert.deepEqual(
-    placeholders(zh.notices[code]),
-    placeholders(en.notices[code]),
-    `placeholder mismatch for ${code}`,
-  )
+  const enEntry = en.notices[code]
+  const zhEntry = zh.notices[code]
+  if (typeof enEntry === 'string' && typeof zhEntry === 'string') {
+    assert.ok(enEntry.length > 0 && zhEntry.length > 0, `empty notice for ${code}`)
+    assert.deepEqual(
+      placeholders(zhEntry),
+      placeholders(enEntry),
+      `placeholder mismatch for ${code}`,
+    )
+  } else if (enEntry && typeof enEntry === 'object' && zhEntry && typeof zhEntry === 'object') {
+    for (const part of ['do', 'why']) {
+      assert.equal(typeof enEntry[part], 'string', `notices.${code}.${part} must be a string in en`)
+      assert.equal(typeof zhEntry[part], 'string', `notices.${code}.${part} must be a string in zh`)
+      assert.ok(enEntry[part].length > 0 && zhEntry[part].length > 0, `empty notices.${code}.${part}`)
+      assert.deepEqual(
+        placeholders(zhEntry[part]),
+        placeholders(enEntry[part]),
+        `placeholder mismatch for ${code}.${part}`,
+      )
+    }
+  } else {
+    assert.fail(`mismatched notice entry shape for ${code}`)
+  }
 }
 
 for (const key of leafShape(en.updater)) {

@@ -6608,6 +6608,27 @@ async def test_startup_recovery_leaves_settled_job_pruning_until_after_readiness
 
 
 
+async def test_recovery_with_only_an_open_read_does_not_search_for_a_shell_job(engine, session, tmp_path, published):
+    def not_a_job(_call):
+        pytest.fail("file reads do not launch a shell job")
+
+    real = local_tool_suite(str(tmp_path / "jobs"))
+    suite = ToolSuite(real.jobs, real.create_tools, real.render_recovered, not_a_job)
+    harness = _Harness(engine, tmp_path, "avibe", [], suite=suite)
+    request = harness.request("read it")
+    harness.controller._native_start(request.context)
+    await harness.agent.store.consume_input(
+        SESSION, request.context.platform_specific["delivery_id"], UserMessage((text("read it"),))
+    )
+    call = ToolCallBlock(id="call_read", name="read", arguments={"path": "missing.txt"})
+    await harness.agent.store.append_response(SESSION, assistant("", calls=(call,)), final=False)
+
+    await harness.agent.recover_runtime_state()
+
+    [result] = [row for row in await harness.context_rows() if row.kind == "tool_result"]
+    assert result.message.tool_call_id == call.id and result.message.is_error
+
+
 async def test_a_running_service_prunes_settled_jobs_after_its_runs(engine, session, tmp_path, published) -> None:
     suite = local_tool_suite(str(tmp_path / "jobs"))
     harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("done"))]], suite=suite)

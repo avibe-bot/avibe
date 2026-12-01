@@ -773,9 +773,10 @@ def adapt_app_windows(source):
     # The strict system-entry consumer also captures a Source after rustfmt.
     # Instrument only the existing protocol consumer which owns request `id`.
     end = text.index("pub(crate) async fn open_system_entry(")
-    consumer, after = text[:end], text[end:]
+    begin = text.index("pub(crate) fn navigation(")
+    before_consumer, consumer, after = text[:begin], text[begin:end], text[end:]
     assert consumer.count(needle) == 1
-    text = consumer.replace(needle, needle + '        println!("{}",serde_json::json!({"event":"app_source_rejected","label":view.label(),"requestId":id}));\n') + after
+    text = before_consumer + consumer.replace(needle, needle + '        println!("{}",serde_json::json!({"event":"app_source_rejected","label":view.label(),"requestId":id}));\n') + after
     needle = "    let source_for_callback = source.clone();"
     assert text.count(needle) == 1
     text = text.replace(needle, '    println!("{}",serde_json::json!({"event":"app_source_captured","label":view.label(),"requestId":id}));\n' + needle)
