@@ -16379,6 +16379,22 @@ def _publish_visible_input_message(
     return row
 
 
+def _load_workbench_send_target(engine, session_id: str, *, continuing: bool = False):
+    """Resolve the Session and Agent access for a user-facing message action."""
+    from core.services import sessions as workbench_sessions_service
+    from core.vibe_agents import ensure_session_agent_access
+
+    with engine.connect() as conn:
+        session = workbench_sessions_service.get_session(
+            conn, session_id, authorization_context=getattr(g, "authorization_context", None),
+        )
+        _, _, user_context = _remote_resource_access_context()
+        # A continue-on-backend action checks its replacement Agent instead.
+        if not continuing:
+            ensure_session_agent_access(conn, session, user_context=user_context)
+    return session, user_context
+
+
 @app.route("/api/sessions/<session_id>/messages", methods=["POST"])
 async def sessions_messages_create(session_id: str):
     """Persist a user message and fire-and-forget the agent turn.
@@ -16399,6 +16415,7 @@ async def sessions_messages_create(session_id: str):
 
     from core.agent_input import is_voice_input
     from core.services import sessions as workbench_sessions_service
+    from core.vibe_agents import ensure_session_agent_access
     from core.web_push_notifications import (
         WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA,
         web_push_authorization_context_record,
@@ -16441,8 +16458,6 @@ async def sessions_messages_create(session_id: str):
     message_kind = workbench_message_kind(payload, quick_reply_for)
     if retry_for:
         message_kind = "quick_reply"
-    from core.vibe_agents import ensure_session_agent_access
-
     def request_identity():
         return _web_push_user_key(), _workbench_author_id(), _projects_engine()
 
@@ -16452,22 +16467,10 @@ async def sessions_messages_create(session_id: str):
         getattr(g, "authorization_context", None),
     )
 
-    def load_session():
-        with engine.connect() as conn:
-            session = workbench_sessions_service.get_session(
-                conn,
-                session_id,
-                authorization_context=getattr(g, "authorization_context", None),
-            )
-            _config, _session_payload, user_context = _remote_resource_access_context()
-            # Continuing on another Agent never runs the session's current one,
-            # which may be deleted; the target Agent's access is checked below.
-            if continue_on_backend is None:
-                ensure_session_agent_access(conn, session, user_context=user_context)
-        return session, user_context
-
     try:
-        session, user_context = await asyncio.to_thread(load_session)
+        session, user_context = await asyncio.to_thread(
+            _load_workbench_send_target, engine, session_id, continuing=continue_on_backend is not None,
+        )
     except LookupError as err:
         if native_answer:
             return jsonify({"answer": answer.receipt("not_found")}), 404
@@ -16942,6 +16945,38 @@ async def sessions_messages_create(session_id: str):
             "detail": body,
         }
     ), 502
+
+
+@app.route("/api/sessions/<session_id>/reset", methods=["POST"])
+async def sessions_reset(session_id: str):
+    """A Workbench user action, not a registered Agent or CLI operation."""
+    from vibe import internal_client
+
+    authority = getattr(g, "authorization_context", None)
+    if authority is None:
+        return jsonify({"ok": False, "code": "remote_access_login_required"}), 401
+    if not authority.can_chat:
+        return jsonify({"ok": False, "code": "forbidden"}), 403
+    if request.json not in (None, {}):
+        return jsonify({"ok": False, "code": "invalid_request"}), 400
+    try:
+        session, _ = await asyncio.to_thread(_load_workbench_send_target, _projects_engine(), session_id)
+    except LookupError:
+        return jsonify({"ok": False, "code": "not_found"}), 404
+    except PermissionError as err:
+        return _coded_error_response("agent_access_forbidden", str(err), 403)
+    if session.get("status") == "archived":
+        return _session_archived_response()
+    try:
+        result = await internal_client.reset_bot_conversation(session_id, language=_request_ui_language())
+    except internal_client.InternalServerUnavailable:
+        result = {"status_code": 503, "body": {"ok": False, "code": "session_reset_unavailable"}}
+    status = result["status_code"]
+    body = result["body"]
+    if body.get("code") in {"session_reset_not_bot", "session_reset_unsupported_backend", "session_reset_busy",
+                           "session_reset_stop_failed", "session_reset_unavailable"}:
+        body["message"] = t(f"errors.conversationReset.{body['code']}", _request_ui_language())
+    return jsonify(body), status
 
 
 @app.route("/api/sessions/<session_id>/cancel", methods=["POST"])
