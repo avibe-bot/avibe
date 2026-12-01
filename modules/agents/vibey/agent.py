@@ -881,7 +881,7 @@ class VibeyAgent(BaseAgent):
         try:
             suite = self._tools()
             if suite.prune is not None:
-                removed = await asyncio.to_thread(suite.prune, self._job_call_settled)
+                removed = await suite.prune(self._job_call_settled)
                 if removed:
                     logger.info("Vibey pruned %d settled job(s)", len(removed))
         except Exception:
