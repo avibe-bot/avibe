@@ -555,11 +555,8 @@ impl RuntimeHost {
         // A launcher may report its non-zero exit after an earlier bootstrap
         // timed out. Re-check the retained watch before deciding this run is
         // already waiting on a viable launch, reading its last verdict first.
-        if let Some(code) = self.retained_exit_failure(&origin).await {
-            return publish(
-                sink,
-                BootstrapStatus::failed(&origin, attempt, BootstrapNotice::new(code), true),
-            );
+        if let Some(notice) = self.retained_exit_failure(&origin).await {
+            return publish(sink, BootstrapStatus::failed(&origin, attempt, notice, true));
         }
         // A development override points at another local Runtime and is treated
         // as externally managed. The shell must not start a differently
@@ -751,12 +748,7 @@ impl RuntimeHost {
                 if receipt.outcome == StartupReceiptOutcome::Failed {
                     let status = publish(
                         sink,
-                        BootstrapStatus::failed(
-                            &origin,
-                            attempt,
-                            BootstrapNotice::new(receipt_failure_notice(receipt.reason)),
-                            true,
-                        ),
+                        BootstrapStatus::failed(&origin, attempt, receipt_failure_notice_from_receipt(&receipt), true),
                     );
                     // Keep the live helper's retry slot, but do not display the
                     // same terminal failure again when its exit is reaped.
@@ -823,11 +815,8 @@ impl RuntimeHost {
                     _ => publish(sink, receipt_invalid(&origin, attempt)),
                 };
             }
-            if let Some(code) = self.retained_exit_failure(&origin).await {
-                return publish(
-                    sink,
-                    BootstrapStatus::failed(&origin, attempt, BootstrapNotice::new(code), true),
-                );
+            if let Some(notice) = self.retained_exit_failure(&origin).await {
+                return publish(sink, BootstrapStatus::failed(&origin, attempt, notice, true));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             let _ = tokio::time::timeout(remaining, watch.receipt_changed(remaining)).await;
@@ -1048,7 +1037,7 @@ impl RuntimeHost {
     /// wait for it, bounded, then present a failure verdict it carries (such as
     /// `database_disk_full`) ahead of the generic exit code. A verdict already
     /// presented is not shown again; the exit then only releases the retry slot.
-    async fn retained_exit_failure(&self, origin: &LoopbackOrigin) -> Option<BootstrapNoticeCode> {
+    async fn retained_exit_failure(&self, origin: &LoopbackOrigin) -> Option<BootstrapNotice> {
         let watch = self
             .launched_runtime()
             .attempt
@@ -1073,11 +1062,11 @@ impl RuntimeHost {
                 {
                     watch.acknowledge_receipt_failure();
                     let _ = self.clear_failed_launch();
-                    return Some(receipt_failure_notice(receipt.reason));
+                    return Some(receipt_failure_notice_from_receipt(&receipt));
                 }
             }
         }
-        self.clear_failed_launch()
+        self.clear_failed_launch().map(BootstrapNotice::new)
     }
 
     /// Readiness timeout releases only a completed helper, never the liveness
@@ -1133,7 +1122,40 @@ pub(crate) fn receipt_failure_notice(reason: Option<StartupReceiptReason>) -> Bo
         Some(StartupReceiptReason::RuntimeNotReady) => BootstrapNoticeCode::RuntimeDiscoveryFailed,
         Some(StartupReceiptReason::DatabaseDiskFull) => BootstrapNoticeCode::DatabaseDiskFull,
         Some(StartupReceiptReason::DatabaseDiskFullUnconfirmed) => BootstrapNoticeCode::DatabaseDiskFullUnconfirmed,
+        Some(StartupReceiptReason::RegistryLinkTargetMissing) => BootstrapNoticeCode::RegistryLinkTargetMissing,
+        Some(StartupReceiptReason::RegistryUnreadable) => BootstrapNoticeCode::RegistryUnreadable,
+        Some(StartupReceiptReason::RegistryRecoveryFilesPresent) => BootstrapNoticeCode::RegistryRecoveryFilesPresent,
+        Some(StartupReceiptReason::RegistryPhaseUnknown) => BootstrapNoticeCode::RegistryPhaseUnknown,
+        Some(StartupReceiptReason::RegistryBusy) => BootstrapNoticeCode::RegistryBusy,
+        Some(StartupReceiptReason::PartialCutWaitingForRecovery) => BootstrapNoticeCode::PartialCutWaitingForRecovery,
+        Some(StartupReceiptReason::PartialCutWaitingForProcess) => BootstrapNoticeCode::PartialCutWaitingForProcess,
+        Some(StartupReceiptReason::PartialCutRecordConflict) => BootstrapNoticeCode::PartialCutRecordConflict,
         Some(StartupReceiptReason::StartupFailed) | None => BootstrapNoticeCode::RuntimeSpawnFailed,
+    }
+}
+
+pub(crate) fn receipt_failure_notice_from_receipt(receipt: &crate::receipt::StartupReceipt) -> BootstrapNotice {
+    match &receipt.reason {
+        Some(StartupReceiptReason::PartialCutWaitingForProcess) => match (receipt.pid, receipt.label.as_deref()) {
+            (Some(pid), Some(label)) if pid > 0 && crate::receipt::is_valid_blocker_label(label) => {
+                BootstrapNotice::with_process(BootstrapNoticeCode::PartialCutWaitingForProcess, pid, label.to_owned())
+            }
+            _ => BootstrapNotice::new(BootstrapNoticeCode::PartialCutWaitingForRecovery),
+        },
+        Some(
+            reason @ (StartupReceiptReason::RegistryLinkTargetMissing
+            | StartupReceiptReason::RegistryUnreadable
+            | StartupReceiptReason::RegistryRecoveryFilesPresent),
+        ) => {
+            let code = receipt_failure_notice(Some(reason.clone()));
+            match receipt.path.as_deref() {
+                Some(path) if crate::receipt::is_valid_receipt_path(path) => {
+                    BootstrapNotice::with_path(code, path.to_owned())
+                }
+                _ => BootstrapNotice::new(code),
+            }
+        }
+        other => BootstrapNotice::new(receipt_failure_notice(other.clone())),
     }
 }
 
@@ -1334,6 +1356,9 @@ mod tests {
             outcome: StartupReceiptOutcome::Ready,
             origin: origin.to_owned(),
             reason: None,
+            pid: None,
+            label: None,
+            path: None,
         })
     }
 

@@ -180,6 +180,21 @@ def render_backend_handoff(
     )
 
 
+def recent_session_transcript(session_id: str, *, before_id: str | None = None) -> str:
+    """Bounded same-session handoff for a new native with no resume/load. Blocking."""
+    from storage.db import get_cached_sqlite_engine
+    from storage.messages_service import list_session_messages
+
+    with get_cached_sqlite_engine(read_only=True).connect() as conn:
+        page = list_session_messages(
+            conn, session_id=session_id, types=tuple(_TRANSCRIPT_LABELS), limit=_TRANSCRIPT_FETCH_LIMIT,
+            before_id=before_id, tail=not before_id,
+        )
+    heading = "Recent conversation, oldest first:"
+    lines = _transcript_lines(page["messages"], HANDOFF_BUDGET_CHARS - len(heading) - 2)
+    return "\n".join([heading, *lines]) if lines else ""
+
+
 def _row_message_text(row: Mapping[str, Any]) -> str:
     text = row.get("content_text")
     if text:

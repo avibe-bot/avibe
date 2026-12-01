@@ -1,4 +1,4 @@
-import { showPageEmbeddedPath, showPagePrivatePath } from '../../apps/showPageAvatar';
+import { showPageEmbeddedPath, showPagePrivatePath, showPageLinkPath } from '../../apps/showPageAvatar';
 
 export type ShowPageWindowStatus = 'loading' | 'ready' | 'missing';
 
@@ -20,9 +20,10 @@ export function showPageWindowSource(
   sessionId: string,
   status: ShowPageWindowStatus,
   archived: boolean,
+  path?: unknown,
 ): string | null {
   if (!sessionId || status === 'missing' || archived) return null;
-  return showPageEmbeddedPath(showPagePrivatePath(sessionId));
+  return showPageEmbeddedPath(showPageLinkPath(sessionId, path) ?? showPagePrivatePath(sessionId));
 }
 
 /**

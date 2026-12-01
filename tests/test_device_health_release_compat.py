@@ -76,6 +76,24 @@ def test_released_phone_continues_on_the_same_pairing(tmp_path, control, release
     assert outputs[0] == outputs[1]
 
 
+def test_original_v328_phone_off_matches_master_on_two_copies(tmp_path):
+    """Private schema v1 predates binding tickets; exercise the calls it supported."""
+    from tests.test_device_cutover_released import args
+    old, master, original = (tmp_path/name for name in ('v328','master','original'))
+    for path in (old,master,original):
+        path.mkdir(mode=0o700)
+    source('v3.2.8',old)
+    source('d0192ae0236bb5599174ebccb1a24f11c057de15',master)
+    subprocess.run(args(old,original,'v1-producer'),cwd=original,env=phone_env(original),check=True,timeout=90)
+    outputs = []
+    for tree,name in ((master,'control'),(ROOT,'candidate')):
+        home = tmp_path/name
+        shutil.copytree(original,home)
+        subprocess.run(args(tree,home,'v1-off-read'),cwd=home,env=phone_env(home),check=True,timeout=90)
+        outputs.append(json.loads((home/'observed.json').read_text()))
+    assert outputs[0] == outputs[1]
+
+
 def test_service_start_does_not_replace_a_released_ui_listener(tmp_path, monkeypatch):
     """S3 needs listener identity/readiness, not just acquisition of the service lock."""
     from vibe import runtime

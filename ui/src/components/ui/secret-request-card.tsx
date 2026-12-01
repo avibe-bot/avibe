@@ -1,7 +1,8 @@
-import { Suspense, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { CheckCircle2, KeyRound, Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { badgeVariants } from './badge-variants';
+import { LazyDialog } from './lazy-dialog';
 import { LazyVaultSecretDialog } from './vault-secret-dialog-lazy';
 import { useApi, type VaultRequest } from '@/context/ApiContext';
 import { cn } from '@/lib/utils';
@@ -58,7 +59,7 @@ const LiveSecretRequest: React.FC<{ name: string; requestId?: string }> = ({ nam
   const [open, setOpen] = useState(false);
   const [fulfilled, setFulfilled] = useState(false);
   // Fetch the dialog's code once the badge is up, so opening it is not a wait.
-  useEffect(() => { void LazyVaultSecretDialog.preload(); }, []);
+  useEffect(() => { void LazyVaultSecretDialog.preload().catch(() => undefined); }, []);
   const [resolvedRequest, setResolvedRequest] = useState<VaultRequest | null>(null);
   const [requestLoaded, setRequestLoaded] = useState(false);
   const [requestAmbiguous, setRequestAmbiguous] = useState(false);
@@ -103,14 +104,17 @@ const LiveSecretRequest: React.FC<{ name: string; requestId?: string }> = ({ nam
     <>
       <button
         type="button"
-        onClick={() => setOpen(true)}
+        onClick={() => {
+          LazyVaultSecretDialog.reset();
+          setOpen(true);
+        }}
         className={cn(badgeVariants({ variant: 'warning' }), 'cursor-pointer align-baseline font-medium')}
       >
         <KeyRound className="mr-1 inline size-3" />
         {name} — {t('vaults.request.provide')}
       </button>
       {open ? (
-      <Suspense fallback={null}>
+      <LazyDialog onFailed={() => setOpen(false)}>
       <LazyVaultSecretDialog
         open={open}
         onOpenChange={setOpen}
@@ -133,7 +137,7 @@ const LiveSecretRequest: React.FC<{ name: string; requestId?: string }> = ({ nam
           setOpen(false);
         }}
       />
-      </Suspense>
+      </LazyDialog>
       ) : null}
     </>
   );

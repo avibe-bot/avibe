@@ -11,6 +11,7 @@ import { useTranslation } from 'react-i18next';
 import logoImg from '@/assets/logo.png';
 import enJson from '@/i18n/en.json';
 import zhJson from '@/i18n/zh.json';
+import { SUPPORT_EMAIL } from '@/lib/support';
 
 import './bootstrap.css';
 import { applyBootstrapCardView, mountBootstrapCard, type BootstrapCardElements } from './bootstrapDom';
@@ -55,7 +56,11 @@ export function BootstrapCardView({
   useLayoutEffect(() => {
     const card = cardRef.current;
     if (!card) return;
-    applyBootstrapCardView(card, projectBootstrapCard(status, catalog, { slow, unavailable }), catalog);
+    applyBootstrapCardView(
+      card,
+      projectBootstrapCard(status, catalog, { slow, unavailable, supportEmail: SUPPORT_EMAIL }),
+      catalog,
+    );
   }, [catalog, slow, status, unavailable]);
 
   return <div ref={hostRef} className="size-full" />;

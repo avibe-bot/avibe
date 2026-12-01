@@ -9,7 +9,7 @@ import type { DesktopUpdateState } from '@/lib/desktopShell';
 
 import { frames, type FrameSpec } from '../../frame';
 import { IPHONE_17_PRO } from '../../shell/fixtures';
-import { Phone, Surfaces, TrustedView, type SurfaceState } from './surfaces';
+import { Phone, RestartBlockedFrame, Surfaces, TrustedView, type SurfaceState } from './surfaces';
 
 // The design clock reads 2026-11-01 08:00Z, so this check was eight minutes ago.
 const CHECKED_AT = '2026-11-01T07:52:00Z';
@@ -105,6 +105,39 @@ const states: State[] = [
     desktop: native({ phase: 'idle', checkedAt: null }),
     web: relay({ phase: null, desktop_version: null, prereleases: null, auto_update: null, checked_at: null, host_actions: undefined }),
   },
+  {
+    name: 'cutover-hold-named', title: '等待上一次更新完成（已识别程序）',
+    desktop: native({
+      phase: 'available', latest: OFFERED,
+      updateHold: { reason: 'waiting_for_previous_service', pid: 4242, label: 'python main.py' },
+    }),
+    web: relay({
+      phase: 'available', latest: OFFERED, has_update: true,
+      update_hold: { reason: 'waiting_for_previous_service', pid: 4242, label: 'python main.py' },
+    }),
+  },
+  {
+    name: 'cutover-hold-no-process', title: '等待上一次更新完成（无具体程序）',
+    desktop: native({
+      phase: 'available', latest: OFFERED,
+      updateHold: { reason: 'coverage_unknown' },
+    }),
+    web: relay({
+      phase: 'available', latest: OFFERED, has_update: true,
+      update_hold: { reason: 'coverage_unknown' },
+    }),
+  },
+  {
+    name: 'cutover-hold-record-conflict', title: '等待上一次更新完成（需重启电脑）',
+    desktop: native({
+      phase: 'available', latest: OFFERED,
+      updateHold: { reason: 'record_conflict' },
+    }),
+    web: relay({
+      phase: 'available', latest: OFFERED, has_update: true,
+      update_hold: { reason: 'record_conflict' },
+    }),
+  },
 ];
 
 const designFrames = frames([...states.flatMap((state): FrameSpec[] => [
@@ -131,6 +164,36 @@ const designFrames = frames([...states.flatMap((state): FrameSpec[] => [
   height: 720,
   status: 'approved',
   render: () => <TrustedView desktop={native({ phase: 'available', latest: OFFERED })} />,
-}]);
+}, ...([
+  { name: 'restart-blocked-desktop-manager', title: '更新面板 · 已安装但没能自动重启 · 桌面（带重启按钮）', width: 384, height: 480, manager: true, phone: false },
+  { name: 'restart-blocked-desktop-non-manager', title: '更新面板 · 已安装但没能自动重启 · 桌面（仅说明）', width: 384, height: 340, manager: false, phone: false },
+  { name: 'restart-blocked-phone-manager', title: '更新面板 · 已安装但没能自动重启 · 手机（带重启按钮）', width: IPHONE_17_PRO.width, height: 800, manager: true, phone: true },
+  { name: 'restart-blocked-phone-non-manager', title: '更新面板 · 已安装但没能自动重启 · 手机（仅说明）', width: IPHONE_17_PRO.width, height: 800, manager: false, phone: true },
+] as const).map((variant): FrameSpec => ({
+  name: variant.name,
+  title: variant.title,
+  width: variant.width,
+  height: variant.height,
+  status: 'approved',
+  render: () => (
+    <RestartBlockedFrame
+      checkedAt={CHECKED_AT}
+      manager={variant.manager}
+      phone={variant.phone}
+      info={{
+        current: '3.2.10',
+        latest: '3.2.11',
+        has_update: true,
+        error: null,
+        install: null,
+        upgrade_result: {
+          state: 'installed_restart_blocked',
+          installed_version: '3.2.11',
+          running_version: '3.2.10',
+        },
+      }}
+    />
+  ),
+}))]);
 
 export default designFrames;

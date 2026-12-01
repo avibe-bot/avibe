@@ -50,6 +50,14 @@ pub enum BootstrapNoticeCode {
     WorkbenchNavigationFailed,
     DatabaseDiskFull,
     DatabaseDiskFullUnconfirmed,
+    RegistryLinkTargetMissing,
+    RegistryUnreadable,
+    RegistryRecoveryFilesPresent,
+    RegistryPhaseUnknown,
+    RegistryBusy,
+    PartialCutWaitingForRecovery,
+    PartialCutWaitingForProcess,
+    PartialCutRecordConflict,
 }
 
 /// Typed, bounded arguments for one localized bootstrap notice.
@@ -59,17 +67,52 @@ pub struct BootstrapNotice {
     pub code: BootstrapNoticeCode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 impl BootstrapNotice {
     pub const fn new(code: BootstrapNoticeCode) -> Self {
-        Self { code, seconds: None }
+        Self {
+            code,
+            seconds: None,
+            pid: None,
+            label: None,
+            path: None,
+        }
     }
 
     pub const fn timeout(seconds: u64) -> Self {
         Self {
             code: BootstrapNoticeCode::ReadyTimeout,
             seconds: Some(seconds),
+            pid: None,
+            label: None,
+            path: None,
+        }
+    }
+
+    pub fn with_process(code: BootstrapNoticeCode, pid: u32, label: String) -> Self {
+        Self {
+            code,
+            seconds: None,
+            pid: Some(pid),
+            label: Some(label),
+            path: None,
+        }
+    }
+
+    pub fn with_path(code: BootstrapNoticeCode, path: String) -> Self {
+        Self {
+            code,
+            seconds: None,
+            pid: None,
+            label: None,
+            path: Some(path),
         }
     }
 }
@@ -77,7 +120,10 @@ impl BootstrapNotice {
 /// One observation of the bootstrap state machine.
 ///
 /// `notice` contains no display prose, command string, environment variable,
-/// path, or Runtime process output.
+/// or raw Runtime process output. For v2 startup refusals, it may carry the
+/// typed, validated `pid` and closed-vocabulary `label` of a blocking process
+/// or the validated `path` of the database, strictly for text-only display in
+/// the bootstrap window — never for logs, diagnostics, or other sinks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapStatus {
     pub phase: BootstrapPhase,
@@ -255,6 +301,29 @@ mod tests {
             (
                 BootstrapNoticeCode::DatabaseDiskFullUnconfirmed,
                 "database_disk_full_unconfirmed",
+            ),
+            (
+                BootstrapNoticeCode::RegistryLinkTargetMissing,
+                "registry_link_target_missing",
+            ),
+            (BootstrapNoticeCode::RegistryUnreadable, "registry_unreadable"),
+            (
+                BootstrapNoticeCode::RegistryRecoveryFilesPresent,
+                "registry_recovery_files_present",
+            ),
+            (BootstrapNoticeCode::RegistryPhaseUnknown, "registry_phase_unknown"),
+            (BootstrapNoticeCode::RegistryBusy, "registry_busy"),
+            (
+                BootstrapNoticeCode::PartialCutWaitingForRecovery,
+                "partial_cut_waiting_for_recovery",
+            ),
+            (
+                BootstrapNoticeCode::PartialCutWaitingForProcess,
+                "partial_cut_waiting_for_process",
+            ),
+            (
+                BootstrapNoticeCode::PartialCutRecordConflict,
+                "partial_cut_record_conflict",
             ),
         ];
         for (code, expected) in cases {

@@ -1,0 +1,16 @@
+# Configured ACP runtime adapter
+
+`modules.agents.acp.agent.ConfiguredAcpAgent(controller, *, backend_id, argv)` is one long-lived adapter per registered backend. `name` is the immutable backend ID. Pass the validated argument vector as a tuple; no shell splitting, installation or authentication takes place here.
+
+## Controller contract
+
+- Admit ordinary `AgentRequest`s through the existing per-runtime-key Turn gate. There is no steering method: subsequent messages remain in the normal queue. `handle_message` renders attachments/metadata at send and settles through the shared output API. `handle_stop` applies to the current prompt; the controller owns prewrite cancellation and queue release.
+- `await renew_runtime(argv, config_save=True)` adopts a changed command for subsequent turns; saving identical argv does not disturb any process. Without `config_save`, explicitly renew the generation even for unchanged argv. This does not interrupt running work.
+- Sweep with `await evict_idle_transports(idle_timeout_seconds)`; `await reap_runtime_generations()` sweeps only stale generations. Both use the same durable ownership snapshots, activity check, retirement reservation and final recheck as Antigravity.
+- `await shutdown_runtime(settle_reason="backend_refresh")` disables this adapter, drains its processes and settles interrupted turns as teardown. Do not reuse it on re-enable. `end_session(base_session_id)`, `clear_sessions(session_key)`, `release_native_runtime(request)` and `prepare_resume_binding(...)` release the appropriate live bindings. Killing a transport never calls `session/close` to delete the peer's conversation.
+- Reconnect by public-session binding using `session/resume`, or `session/load` with no live output listener installed. Failure of an advertised method fails the turn; it is not permission to send the prompt to a new native. Only a peer lacking both methods gets a bounded transcript on a fresh native. First prompts on new native conversations also carry the ordinary Avibe instructions, not vendor rule files.
+- Session-stable caller authority participates in process reuse. Per-turn Run, author and input IDs are not inherited. The public Session ID is authoritative; an ACP process cannot know a newly allocated native ID at spawn.
+
+## Registration contract
+
+`modules.agents.acp.models.parse_model_catalog(session_payload)` returns ordered `{id, label, reasoning_efforts?}` rows. IDs are wire values. Only the current model gets observed effort choices; omission means not observed. An empty list means no model menu. Runtime validates the requested model and effort against the actual peer and, for modern options, its returned selection; the registration receipt is not a promise about a later launch. With no advertised model and no requested model Avibe does not send a model RPC. Native fork/import, Bots, vendor installation and sign-in remain outside this adapter.

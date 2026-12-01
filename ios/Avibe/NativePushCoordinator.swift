@@ -147,6 +147,7 @@ final class NativePushCoordinator {
     typealias RemoteRegistration = @MainActor () -> Void
     typealias TapHandler = @MainActor (PushNotificationTap) -> Void
     typealias TapRecoveryHandler = @MainActor () -> Void
+    typealias DeviceRequestTapHandler = @MainActor (DeviceRequestNotice) -> Void
     typealias RequestNotificationAuthorization = @MainActor () async throws -> Bool
     typealias NotificationAuthorizationStatus = @MainActor () async
         -> UNAuthorizationStatus
@@ -174,6 +175,8 @@ final class NativePushCoordinator {
     private let notificationAuthorizationStatus: NotificationAuthorizationStatus
     private let onTap: TapHandler
     private let onTapRecovery: TapRecoveryHandler
+    private let onDeviceRequestTap: DeviceRequestTapHandler?
+    private let deviceRequestsEnabled: Bool
     private let installationMarker: PushInstallationMarkerStoring
     private let notificationCenter: PushNotificationCentering
     private let tokenWaitSeconds: Double
@@ -223,7 +226,9 @@ final class NativePushCoordinator {
         tokenWaitSeconds: Double = 15,
         now: @escaping () -> Date = Date.init,
         onTap: @escaping TapHandler = { _ in },
-        onTapRecovery: @escaping TapRecoveryHandler = {}
+        onTapRecovery: @escaping TapRecoveryHandler = {},
+        onDeviceRequestTap: DeviceRequestTapHandler? = nil,
+        deviceRequestsEnabled: Bool = DeviceChannelRelease.shipsV1
     ) {
         self.keychain = keychain
         self.generationStore = generationStore
@@ -239,6 +244,8 @@ final class NativePushCoordinator {
         self.now = now
         self.onTap = onTap
         self.onTapRecovery = onTapRecovery
+        self.onDeviceRequestTap = onDeviceRequestTap
+        self.deviceRequestsEnabled = deviceRequestsEnabled
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(didReceiveDeviceToken(_:)),
@@ -804,6 +811,17 @@ final class NativePushCoordinator {
     }
 
     func handleNotificationTap(userInfo: [AnyHashable: Any]) {
+        // A request notification is not an instance push and carries no URL:
+        // the tap leads back to that one pending request (a claim of exactly
+        // its ID), never to an action of its own.
+        if deviceRequestsEnabled, userInfo["kind"] as? String == DeviceRequestPush.kind {
+            guard let notice = DeviceRequestNotice.parse(userInfo: userInfo), let onDeviceRequestTap else {
+                onTapRecovery()
+                return
+            }
+            onDeviceRequestTap(notice)
+            return
+        }
         guard
             let accountID = userInfo["account_id"] as? String,
             let instanceOrigin = userInfo["instance_origin"] as? String,

@@ -122,6 +122,22 @@ def _prepare_lock_directory(lock_path: Path, *, existing_only: bool) -> os.stat_
         raise MobileError('private_storage_unavailable', 503) from None
 
 
+def rename_exclusive(staged: Path, path: Path) -> None:
+    """Publish without replacement or a two-link interval, even on process death."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    src, dst = os.fsencode(staged.absolute()), os.fsencode(path.absolute())
+    if sys.platform == 'darwin':
+        result = libc.renamex_np(src, dst, 0x4)  # RENAME_EXCL
+    elif sys.platform.startswith('linux') and hasattr(libc, 'renameat2'):
+        result = libc.renameat2(-1, src, -1, dst, 1)  # absolute names; RENAME_NOREPLACE
+    else:
+        raise OSError('Exclusive publication unavailable')
+    if result != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+
 def _create(path: Path) -> None:
     # A scheduling hint can open the final name without the constructor lock.
     # On Linux, creating a regular node is exclusive and returns no fd at all.
@@ -136,20 +152,7 @@ def _create(path: Path) -> None:
     fd, staged = tempfile.mkstemp(dir=path.parent)
     try:
         os.close(fd)
-        # An exclusive rename (unlike link + unlink) cannot strand a
-        # two-link database that the next constructor must refuse.
-        import ctypes
-        libc = ctypes.CDLL(None, use_errno=True)
-        src, dst = os.fsencode(staged), os.fsencode(path.absolute())
-        if sys.platform == 'darwin':
-            result = libc.renamex_np(src, dst, 0x4)  # RENAME_EXCL
-        elif sys.platform.startswith('linux') and hasattr(libc, 'renameat2'):
-            result = libc.renameat2(-1, src, -1, dst, 1)  # absolute names; RENAME_NOREPLACE
-        else:
-            raise OSError('Exclusive publication unavailable')
-        if result != 0:
-            err = ctypes.get_errno()
-            raise OSError(err, os.strerror(err))
+        rename_exclusive(Path(staged), path)
     finally:
         Path(staged).unlink(missing_ok=True)
 

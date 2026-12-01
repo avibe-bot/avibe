@@ -1,0 +1,36 @@
+"""Install a breaking revision in a disposable Alembic graph, never the product graph."""
+from contextlib import contextmanager
+from pathlib import Path
+import shutil
+from unittest.mock import patch
+
+from alembic.script import ScriptDirectory
+
+
+@contextmanager
+def cut_graph(root: Path):
+    from core import device_channel_release
+    from storage import migrations
+
+    ordinary_config = migrations.alembic_config
+    graph = root / 'alembic'
+    shutil.copytree(migrations.alembic_dir(), graph, ignore=shutil.ignore_patterns('__pycache__'))
+    parent = ScriptDirectory.from_config(ordinary_config()).get_current_head()
+    revision = 'handoff_local_cut'
+    (graph / 'versions' / 'handoff_local_cut.py').write_text(
+        "from alembic import op\nfrom storage.device_cutover import seal_schedule\n"
+        "from vibe.device_cutover_handoff import current_guard\n"
+        f"revision = {revision!r}\ndown_revision = {parent!r}\nbranch_labels = None\ndepends_on = None\n"
+        "MIGRATION_COMPATIBILITY = 'breaking'\nCOMPATIBILITY_EPOCH = 4\n"
+        "def upgrade():\n    seal_schedule(op.get_bind(), guard=current_guard())\n"
+        "def downgrade():\n    raise RuntimeError('forward only')\n", encoding='utf-8',
+    )
+    def fixture_config(db_path=None):
+        cfg = ordinary_config(db_path)
+        if db_path is not None:
+            # Like historical graph tests: the fixture is not this release's
+            # installed HEAD. Keep its per-step epoch/stamp/commit validation.
+            migrations.set_literal_main_option(cfg, 'script_location', str(graph))
+        return cfg
+    with patch.object(device_channel_release, 'SHIPS_V1', True), patch.object(migrations, 'alembic_config', fixture_config):
+        yield revision

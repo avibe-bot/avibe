@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 440 900" preserveAspectRatio="xMidYMin meet" font-family="PingFang SC, Helvetica, Arial, sans-serif">
+<rect width="440" height="900" fill="#f6f8fa"/>
+<text x="24" y="44" font-size="22" font-weight="700" fill="#1f2328">周报看板</text>
+<text x="24" y="68" font-size="13" fill="#59636e">11月23日 – 11月29日 · 由你的 Agent 生成</text>
+<g font-size="12" fill="#59636e">
+  <rect x="24" y="92" width="190" height="96" rx="14" fill="#ffffff" stroke="#d1d9e0"/>
+  <text x="40" y="118">注册</text>
+  <text x="40" y="154" font-size="28" font-weight="700" fill="#1f2328">2,418</text>
+  <text x="40" y="176" fill="#1a7f37">较上周 +12.4%</text>
+  <rect x="226" y="92" width="190" height="96" rx="14" fill="#ffffff" stroke="#d1d9e0"/>
+  <text x="242" y="118">付费</text>
+  <text x="242" y="154" font-size="28" font-weight="700" fill="#1f2328">1,284</text>
+  <text x="242" y="176" fill="#1a7f37">较上周 +3.8%</text>
+</g>
+<rect x="24" y="204" width="392" height="300" rx="14" fill="#ffffff" stroke="#d1d9e0"/>
+<text x="40" y="232" font-size="14" font-weight="600" fill="#1f2328">日活跃用户</text>
+<g fill="#0969da">
+  <rect x="48" y="380" width="34" height="100" rx="6"/>
+  <rect x="100" y="350" width="34" height="130" rx="6"/>
+  <rect x="152" y="330" width="34" height="150" rx="6"/>
+  <rect x="204" y="300" width="34" height="180" rx="6"/>
+  <rect x="256" y="318" width="34" height="162" rx="6"/>
+  <rect x="308" y="276" width="34" height="204" rx="6"/>
+  <rect x="360" y="262" width="34" height="218" rx="6" fill="#1f883d"/>
+</g>
+<g font-size="11" fill="#59636e" text-anchor="middle">
+  <text x="65" y="496">周一</text><text x="117" y="496">周二</text><text x="169" y="496">周三</text><text x="221" y="496">周四</text><text x="273" y="496">周五</text><text x="325" y="496">周六</text><text x="377" y="496">周日</text>
+</g>
+<rect x="24" y="520" width="392" height="220" rx="14" fill="#ffffff" stroke="#d1d9e0"/>
+<text x="40" y="548" font-size="14" font-weight="600" fill="#1f2328">转化漏斗</text>
+<g font-size="12" fill="#1f2328">
+  <rect x="40" y="566" width="360" height="30" rx="6" fill="#ddf4ff"/><text x="52" y="586">访问 · 18,920</text>
+  <rect x="40" y="606" width="270" height="30" rx="6" fill="#b6e3ff"/><text x="52" y="626">开始 · 9,410</text>
+  <rect x="40" y="646" width="170" height="30" rx="6" fill="#80ccff"/><text x="52" y="666">注册 · 2,418</text>
+  <rect x="40" y="686" width="110" height="30" rx="6" fill="#54aeff"/><text x="52" y="706">付费 · 1,284</text>
+</g>
+</svg>
