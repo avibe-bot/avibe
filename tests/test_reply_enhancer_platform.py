@@ -137,7 +137,6 @@ def _resolved_core_skills(*, manual_only: bool = False) -> list[SimpleNamespace]
             description=f"{name} workflow",
             directory=Path("/tmp") / name,
             disable_model_invocation=manual_only,
-            availability_disabled=False,
         )
         for name in ("use-show-pages", "use-avibe-vault", "use-avibe-harness")
     ]

@@ -682,7 +682,7 @@ def cmd_skill(args) -> int:
         observation_error = "internal_error"
         try:
             resolved = resolve_skills()
-            entries, next_page = catalog_page(resolved, args.page, include_manual=True)
+            entries, next_page = catalog_page(resolved, args.page)
             pagination = {
                 "page": args.page,
                 "returned": len(entries),
