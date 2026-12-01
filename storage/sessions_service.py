@@ -327,9 +327,17 @@ class SQLiteSessionsService:
     def __init__(self, db_path: Path):
         self.db_path = db_path
         self.engine = create_sqlite_engine(db_path)
+        # Alembic owns stamped registries. In particular the sealed schedule
+        # tables are intentionally absent under their released names. The
+        # snapshot/DDL decision must share a physical transaction: a cached
+        # engine preflight does not establish which schema this caller opened.
         with self.engine.begin() as conn:
             with loop_writers.track_autocommit_write(conn):
-                metadata.create_all(conn)
+                conn.exec_driver_sql('BEGIN')
+                if not conn.exec_driver_sql(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='alembic_version'"
+                ).first():
+                    metadata.create_all(conn)
         try:
             self._probe = SqliteInvalidationProbe(self.engine)
             self._session_lookup_probe = SqliteInvalidationProbe(self.engine)

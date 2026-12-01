@@ -8,6 +8,8 @@ from __future__ import annotations
 from contextlib import closing, contextmanager, ExitStack
 from dataclasses import dataclass
 import json
+import math
+from time import time as wall_time
 import os
 from pathlib import Path
 import sqlite3
@@ -26,6 +28,7 @@ from storage.compatibility import CompatibilityEpochError, read_compatibility_ep
 from storage.lock import MigrationLockTimeout
 from vibe import device_cutover_processes as processes
 from vibe import runtime
+from vibe.device_start_result import REFUSALS, REGISTRY_REFUSALS as _REGISTRY_REFUSALS, start_result
 
 _CUT_EPOCH = 4
 _PHASE_KEY = 'device.storage.cut.v1'
@@ -98,6 +101,8 @@ class RegistryUnknown:
     reason: str = 'registry_phase_unknown'
 
     def before_preparation(self):
+        if self.reason == 'registry_recovery_files_present':
+            raise InvalidCutoverState('Cannot initialize the registry with unattributed SQLite recovery files present')
         if self.reason == 'registry_link_target_missing':
             raise InvalidCutoverState('Registry link target is missing')
         raise InvalidCutoverState('Cannot establish the device storage registry phase')
@@ -108,6 +113,10 @@ class InvalidCutoverState(RuntimeError):
 
 
 class _MissingRegistryTarget(InvalidCutoverState):
+    pass
+
+
+class _RegistryRecoveryFiles(InvalidCutoverState):
     pass
 
 
@@ -149,12 +158,20 @@ def _read_cut_state(*, timeout) -> str:
     either seal. The read-only registry transaction observes committed WAL too;
     an immutable view of a live main database could miss its last commit.
     """
+    from storage.db import inspect_registry_path, RegistryPathError
+
     path = paths.get_sqlite_state_path()
+    try:
+        inspect_registry_path(path, require_link_target=True)
+    except RegistryPathError as exc:
+        if exc.reason == 'registry_link_target_missing':
+            raise _MissingRegistryTarget(str(exc)) from exc
+        raise _RegistryRecoveryFiles(str(exc)) from exc
     try:
         entry = path.lstat()
     except FileNotFoundError:
         if any(os.path.lexists(str(path) + suffix) for suffix in ('-wal', '-shm', '-journal')):
-            raise InvalidCutoverState('Main registry missing with SQLite recovery files present') from None
+            raise _RegistryRecoveryFiles('Main registry missing with SQLite recovery files present') from None
         return 'initial'
     try:
         info = path.stat()  # Ordinary startup follows a registry alias; a cut guard never does.
@@ -196,7 +213,7 @@ def _read_cut_state(*, timeout) -> str:
             raise InvalidCutoverState('Device storage cut receipt names a different registry')
         phase = record['phase']
         if phase == 'paired':
-            cut.open_paired_source(db)  # No private SQLite open.
+            cut.require_completed_main(db)  # A completed cut does not depend on today's Health store.
         else:
             _require_cut_revision(db, path, cut)
         return phase
@@ -226,17 +243,33 @@ def _require_cut_revision(db, path, cut):
 def _startup_phase():
     try:
         return cut_state()
+    except _RegistryRecoveryFiles:
+        return 'registry_recovery_files_present'
     except _MissingRegistryTarget:
         return 'registry_link_target_missing'
     except (sqlite3.DatabaseError, OSError, CompatibilityEpochError, InvalidCutoverState, admission.CutoverNotReady) as exc:
         if _sqlite_contention(exc):
+            if runtime.current_process_owns_service_instance():
+                _status('registry_busy')
             raise
-        return 'unknown'
+        return 'registry_unreadable' if isinstance(exc, (sqlite3.DatabaseError, OSError)) else 'unknown'
 
 
 def _unguarded(phase, reason, generation=None, blocker=None):
     require_service_owner()
     if phase == 'paired':
+        from storage.device_cutover import completed_start_private_available
+
+        path = paths.get_sqlite_state_path()
+        try:
+            with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True)) as db:
+                db.execute('BEGIN')
+                available = completed_start_private_available(db)
+        except (OSError, sqlite3.DatabaseError, admission.CutoverNotReady):
+            _status('registry_phase_unknown')
+            return RegistryUnknown()
+        if not available:
+            _status('private_store_unavailable')  # Diagnostic, not proof of loss or authorization to replace.
         return Paired()
     if phase == 'predecessor':
         # Negative cut evidence alone doesn't make a foreign/corrupt stamp a
@@ -257,13 +290,13 @@ def _unguarded(phase, reason, generation=None, blocker=None):
     if phase in ('main', 'sealed'):
         _status('partial_cut_waiting_for_recovery', blocker=blocker)
         return PartialCutDeferred(reason, blocker)
-    refusal = 'registry_link_target_missing' if phase == 'registry_link_target_missing' else 'registry_phase_unknown'
+    refusal = phase if phase in _REGISTRY_REFUSALS else 'registry_phase_unknown'
     _status(refusal)
     return RegistryUnknown(refusal)
 
 
 def _ordinary_start(phase):
-    if phase in ('paired', 'unknown', 'registry_link_target_missing', 'uninitialized'):
+    if phase in _REGISTRY_REFUSALS or phase in ('paired', 'unknown', 'uninitialized'):
         return _unguarded(phase, 'registry_uninitialized')
     if phase == 'predecessor':
         info = paths.get_sqlite_state_path().lstat()
@@ -280,7 +313,7 @@ def _status_path() -> Path:
 
 
 def _status(reason: str, generation: processes.Generation | None = None, *, blocker: processes.Blocker | None = None) -> None:
-    payload = {'reason': reason, 'code': DeviceNotReady.code,
+    payload = {'reason': reason, 'code': DeviceNotReady.code, 'recorded_at': wall_time(),
                'writer_pid': os.getpid(), 'writer_start': runtime.process_start_token(os.getpid())}
     if generation is not None:
         blocker = generation.blocker('awaiting_exit')
@@ -291,11 +324,32 @@ def _status(reason: str, generation: processes.Generation | None = None, *, bloc
 
 
 def local_status() -> dict | None:
-    entry = runtime.read_json(_status_path())
-    if not isinstance(entry, dict) or not isinstance(entry.get('reason'), str) or entry['reason'] not in {
+    return _read_local_status()
+
+
+def refused_start_result(*, pid: int, since: float) -> dict | None:
+    """Read the named child's refusal after exit; never return waits or an earlier attempt."""
+    if type(pid) is not int or not 0 < pid <= 2**31-1 or type(since) not in (float, int) or not 0 <= since <= wall_time():
+        return None
+    status = _read_local_status(child_pid=pid, since=since)
+    if status is not None and status['start_result']['reason'] in REFUSALS:
+        return status['start_result']
+    return None
+
+
+def _read_local_status(*, child_pid=None, since=None):
+    try:
+        with _status_path().open('rb') as stream:
+            data = stream.read(4097)
+        if len(data) > 4096:
+            return None
+        entry = json.loads(data)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(entry, dict) or not isinstance(entry.get('reason'), str) or entry['reason'] not in _REGISTRY_REFUSALS | {
         'waiting_for_previous_ui', 'waiting_for_previous_service', 'waiting_for_new_listener',
         'coverage_unknown', 'waiting_for_admission', 'sealing', 'registry_uninitialized',
-        'partial_cut_waiting_for_recovery', 'registry_phase_unknown', 'registry_link_target_missing', 'installer_busy',
+        'partial_cut_waiting_for_recovery', 'installer_busy', 'private_store_unavailable',
     }:
         return None
     # A dead startup/supervisor cannot still be waiting or sealing. Keep an
@@ -303,7 +357,12 @@ def local_status() -> dict | None:
     pid, start = entry.get('writer_pid'), entry.get('writer_start')
     if type(pid) is not int or not 0 < pid <= 2**31-1 or not processes.valid_birth(start):
         return None
-    refusals = ('coverage_unknown', 'partial_cut_waiting_for_recovery', 'registry_phase_unknown', 'registry_link_target_missing')
+    if child_pid is not None:
+        stamp = entry.get('recorded_at')
+        if (pid != child_pid or type(stamp) not in (float, int) or not since <= stamp <= wall_time()
+                or not math.isfinite(stamp)):
+            return None
+    refusals = _REGISTRY_REFUSALS | {'coverage_unknown', 'partial_cut_waiting_for_recovery'}
     if entry['reason'] not in refusals and runtime.process_start_token(pid) != start:
         return None
     result = dict(reason=entry['reason'], code=DeviceNotReady.code, writer_pid=pid, writer_start=start)
@@ -312,6 +371,10 @@ def local_status() -> dict | None:
         result['last_observed_blocker'] = blocker.fields()
         if entry['reason'] in ('waiting_for_previous_ui', 'waiting_for_previous_service'):
             result.update(pid=blocker.pid, start=blocker.start)
+    # Keep the handoff reason for old local diagnostics. The start result is
+    # more specific: a conflicting PID record is not a confirmed predecessor.
+    # Neither spelling is ever consumed as authority to stop a process.
+    result['start_result'] = start_result(entry['reason'], blocker)
     return result
 
 

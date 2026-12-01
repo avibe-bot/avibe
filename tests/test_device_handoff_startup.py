@@ -68,7 +68,8 @@ def test_dangling_registry_refusal_preserves_evidence_and_off_creates_only_the_t
         try:
             with pytest.raises(handoff.InvalidCutoverState, match='link target is missing'), main._shipping_preparation():
                 pytest.fail('dangling registry admitted preparation')
-            assert handoff.local_status()['reason'] == 'registry_link_target_missing'
+            status = handoff.local_status()
+            assert status['start_result'] == {'reason': 'registry_link_target_missing', 'path': str(path)}
         finally:
             runtime.release_service_instance_lock(verify_owner=True)
         assert path.readlink() == target and path.lstat().st_ino == link_before.st_ino
@@ -101,6 +102,28 @@ def test_dangling_registry_refusal_preserves_evidence_and_off_creates_only_the_t
     assert path.readlink() == target and path.lstat().st_ino == link_before.st_ino
     with closing(sqlite3.connect(target.as_uri()+'?mode=ro', uri=True)) as db:
         assert db.execute('SELECT version_num FROM alembic_version').fetchone()[0]
+
+
+@pytest.mark.parametrize('empty_main,suffix', [(False, '-journal'), (False, '-wal'), (True, '-shm')])
+def test_recovery_files_refuse_before_config_or_census(tmp_path, monkeypatch, empty_main, suffix):
+    import main
+
+    path = paths.get_sqlite_state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if empty_main:
+        path.touch()
+    companion = path.with_name(path.name + suffix)
+    companion.write_bytes(b'recovery evidence')
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    monkeypatch.setattr(handoff.processes, 'discover', lambda **_: pytest.fail('unattributed sidecars reached census'))
+    try:
+        with pytest.raises(handoff.InvalidCutoverState, match='recovery files'), main._shipping_preparation():
+            pytest.fail('unattributed recovery evidence reached config')
+        status = handoff.local_status()
+        assert status['start_result'] == {'reason': 'registry_recovery_files_present'}
+    finally:
+        runtime.release_service_instance_lock(verify_owner=True)
+    assert path.exists() == empty_main and companion.read_bytes() == b'recovery evidence'
 
 
 @pytest.mark.parametrize('release_during_read', [True, False], ids=['400ms-holder', 'ordinary-timeout'])
@@ -145,11 +168,41 @@ def test_exclusive_registry_holder_is_contention_not_a_phase(tmp_path, monkeypat
                 with pytest.raises(sqlite3.OperationalError, match='database is locked'), main._shipping_preparation():
                     pytest.fail('locked registry admitted preparation')
                 assert time.monotonic() - start >= 4.8
-                assert handoff.local_status() is None
+                assert handoff.local_status()['start_result'] == {'reason': 'registry_busy'}
         finally:
             done.set()
             runtime.release_service_instance_lock(verify_owner=True)
         pending.result(timeout=5)
+
+
+def test_starter_can_read_only_its_exited_childs_refusal(tmp_path, monkeypatch):
+    import time
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'instance'))
+    path = paths.get_sqlite_state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(tmp_path / 'absent')
+    code = '''
+from core import device_channel_release
+from vibe import runtime, device_cutover_handoff as h
+import main
+device_channel_release.SHIPS_V1 = True  # inherited handoff test only, not release proof
+try:
+    with main._shipping_preparation():
+        raise AssertionError('entered startup')
+except h.InvalidCutoverState:
+    raise SystemExit(23)
+finally:
+    runtime.release_service_instance_lock()
+'''
+    started = time.time()
+    with subprocess.Popen([sys.executable, '-c', code], cwd=Path(__file__).resolve().parents[1]) as child:
+        assert child.wait(timeout=20) == 23
+    expected = {'reason': 'registry_link_target_missing', 'path': str(path)}
+    assert handoff.local_status()['start_result'] == expected
+    assert handoff.refused_start_result(pid=child.pid, since=started) == expected
+    assert handoff.refused_start_result(pid=os.getpid(), since=started) is None
+    assert handoff.refused_start_result(pid=child.pid, since=time.time()) is None
 
 
 def test_locked_read_retries_only_within_one_budget(monkeypatch):
@@ -309,7 +362,9 @@ def test_deferred_preparation_rejects_registered_cut_before_repair(monkeypatch, 
     monkeypatch.setattr(handoff.processes, 'discover', unavailable)
     monkeypatch.setattr(main, 'prepare_sqlite_state', lambda *_: pytest.fail('entered ordinary repair at cut head'))
     try:
-        with cut_graph(tmp_path), main._shipping_preparation() as prepare:
+        # Exercise a graph whose bare target really is the break. The normal
+        # fixture now declares its boundary and correctly stops at the parent.
+        with cut_graph(tmp_path, declares_device_boundary=False), main._shipping_preparation() as prepare:
             with pytest.raises(handoff.InvalidCutoverState, match='pre-cut migration fence'):
                 prepare(SimpleNamespace(platform='avibe'))
         assert not paths.get_sqlite_state_path().exists()

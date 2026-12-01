@@ -178,7 +178,7 @@ def _probe_current_sqlite_state(db_path: Path | None, *, previously_ensured: boo
         target_db = resolve_sqlite_path(db_path)
         with closing(sqlite3.connect(f"{target_db.as_uri()}?mode=ro", uri=True, timeout=0)) as conn:
             conn.execute("PRAGMA query_only = ON")
-            rows = conn.execute(
+            query = (
                 "SELECT version_num, "
                 "(SELECT value_json FROM state_meta WHERE key = ?), "
                 "(SELECT value_json FROM state_meta WHERE key = ?), "
@@ -189,10 +189,11 @@ def _probe_current_sqlite_state(db_path: Path | None, *, previously_ensured: boo
                 "EXISTS(SELECT 1 FROM state_meta WHERE key='device.storage.cut.v1'), "
                 "EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN "
                 "('device_sealed_system_schedule_operations','device_sealed_system_schedule_attempts')) "
-                "FROM alembic_version LIMIT 2",
-                (JSON_IMPORT_MARKER, BACKGROUND_IMPORT_MARKER, LEGACY_DEFERRED_CONTEXT_MIGRATION_KEY,
-                 PROVISION_EXPIRY_MARKER, COMPATIBILITY_EPOCH_KEY, "storage.epoch3_backup_skipped"),
-            ).fetchall()
+                "FROM alembic_version LIMIT 2"
+            )
+            parameters = (JSON_IMPORT_MARKER, BACKGROUND_IMPORT_MARKER, LEGACY_DEFERRED_CONTEXT_MIGRATION_KEY,
+                          PROVISION_EXPIRY_MARKER, COMPATIBILITY_EPOCH_KEY, 'storage.epoch3_backup_skipped')
+            rows = conn.execute(query, parameters).fetchall()
             if len(rows) != 1:
                 return False
             from storage.device_migration_target import device_boundary
@@ -214,11 +215,14 @@ def _probe_current_sqlite_state(db_path: Path | None, *, previously_ensured: boo
             elif epoch == 4:
                 # Validate receipt and file evidence in one physical snapshot;
                 # this transaction makes no migrating/creating store open.
-                from storage.device_cutover import open_paired_source
+                from storage.device_cutover import require_completed_main
                 conn.execute('BEGIN')
-                if conn.execute('SELECT version_num FROM alembic_version').fetchall() != [(stamp,)]:
+                # The ordinary predecessor keeps its single, autocommit SELECT.
+                # Only paired-main evidence needs multiple reads; bind every
+                # receipt used by this fast path to that same physical snapshot.
+                if conn.execute(query, parameters).fetchall() != rows:
                     return False
-                open_paired_source(conn)
+                require_completed_main(conn)
             if stamp == '20261114_0089':
                 _epoch3_omission_recorded(rows[0][6])
             # Import repair already completed in this process on this inode.

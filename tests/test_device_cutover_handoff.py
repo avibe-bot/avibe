@@ -635,6 +635,27 @@ def test_local_wait_status_expires_with_its_writer_and_never_enters_shared_statu
     assert 'device_upgrade' not in shown[-1]
 
 
+@pytest.mark.parametrize(('reason', 'evidence', 'start_reason'), [
+    ('coverage_unknown', None, 'coverage_unknown'),
+    ('coverage_unknown', 'origin_unresolved', 'coverage_unknown_process'),
+    ('coverage_unknown', 'record_conflict', 'record_conflict'),
+    ('partial_cut_waiting_for_recovery', None, 'partial_cut_waiting_for_recovery'),
+    ('partial_cut_waiting_for_recovery', 'awaiting_exit', 'partial_cut_waiting_for_process'),
+    ('partial_cut_waiting_for_recovery', 'record_conflict', 'partial_cut_record_conflict'),
+])
+def test_local_start_reason_distinguishes_conflict_from_a_previous_process(reason, evidence, start_reason):
+    paths.get_runtime_dir().mkdir(parents=True, exist_ok=True)
+    blocker = handoff.processes.Blocker(71, '1024.25', 'process command unreadable', evidence) if evidence else None
+    handoff._status(reason, blocker=blocker)
+    shown = handoff.local_status()
+    expected = {'reason': start_reason}
+    if blocker:
+        expected.update(pid=blocker.pid, label=blocker.label)
+    assert shown['start_result'] == expected
+    assert shown.get('last_observed_blocker') == (blocker.fields() if blocker else None)
+    assert shown['reason'] == reason
+
+
 def test_repeated_owed_restart_requests_join_one_job_but_not_a_different_target(monkeypatch, tmp_path):
     from core import device_channel_release
     from vibe import restart_supervisor as supervisor

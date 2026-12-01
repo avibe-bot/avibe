@@ -64,6 +64,49 @@ def test_postseal_baseline_and_channel_writer(sealed_source):
         verified()
 
 
+@pytest.mark.parametrize('private_state', ['missing', 'foreign'])
+def test_completed_main_does_not_read_or_recreate_unavailable_private(sealed_source, private_state):
+    from storage import migrations
+    from vibe.device_cutover_handoff import cut_state
+
+    source = sealed_source
+    old = source.private
+    old.rename(old.with_suffix('.original'))  # Keep the original inode allocated.
+    if private_state == 'foreign':
+        with closing(sqlite3.connect(old)) as foreign:
+            foreign.execute('CREATE TABLE unrelated(value)')
+        old.chmod(0o600)
+    sidecar = old.with_name(old.name + '-wal')
+    sidecar.write_bytes(b'foreign sidecar, not for recovery')
+    before = old.read_bytes() if old.exists() else None
+    with closing(sqlite3.connect(source.main)) as db:
+        db.execute('BEGIN')
+        assert cut.require_completed_main(db) is None
+        with pytest.raises(cut.CutoverNotReady):
+            cut.open_paired_source(db)
+    assert cut_state() == 'paired'
+    decision = migrations.preflight_database(source.main, read_only=True)
+    assert decision.compatibility_epoch == 4 and decision.backup_revisions is None
+    assert (old.read_bytes() if old.exists() else None) == before
+    assert sidecar.read_bytes() == b'foreign sidecar, not for recovery'
+
+
+@pytest.mark.parametrize('damage', ['wrong-stamp', 'view-not-table', 'bad-manifest'])
+def test_no_completed_main_on_damaged_registry_or_baseline(sealed_source, damage):
+    with closing(sqlite3.connect(sealed_source.main)) as db:
+        db.execute('BEGIN')
+        if damage == 'wrong-stamp':
+            db.execute("UPDATE alembic_version SET version_num='not-installed'")
+        elif damage == 'view-not-table':
+            name = cut.PREFIX + cut.MAIN_TABLES[0]
+            db.execute(f'ALTER TABLE {name} RENAME TO retained')
+            db.execute(f'CREATE VIEW {name} AS SELECT * FROM retained')
+        else:
+            (sealed_source.baseline / 'manifest').write_bytes(b'{}')
+        with pytest.raises(cut.CutoverNotReady):
+            cut.require_completed_main(db)
+
+
 def test_no_service_or_busy_before_seals(service):
     old = MobileStore()
     with old.transaction(), pytest.raises(cut.CutoverNotReady, match='busy; retry'):

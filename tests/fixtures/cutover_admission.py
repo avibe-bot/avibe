@@ -58,4 +58,9 @@ def seal_main(guard, *, stamp=True):
     with registry(guard) as conn:
         seal_schedule(conn, guard=guard)
         if stamp:
-            conn.exec_driver_sql("UPDATE alembic_version SET version_num='fixture_cut'")
+            # Storage-unit fixture only. It seals explicitly, outside Alembic;
+            # it cannot demonstrate that a shipping service reaches this stamp.
+            from storage.device_migration_target import device_boundary
+            from storage.migrations import _script_directory, alembic_config
+            boundary = device_boundary(_script_directory(alembic_config(paths.get_sqlite_state_path())))
+            conn.exec_driver_sql('UPDATE alembic_version SET version_num=?', (boundary.revision,))

@@ -66,7 +66,7 @@ def target(script, requested, registry_path, *, db=None, epoch=None, tables=(), 
     if cut is None:
         return requested
     descendants = _descendants(script, cut)
-    from storage.device_cutover import MAIN_TABLES, PHASE_KEY, PREFIX, open_paired_source
+    from storage.device_cutover import MAIN_TABLES, PHASE_KEY, PREFIX, open_paired_source, require_completed_main
 
     after = epoch is not None and epoch >= 4
     sealed_names = {PREFIX + name for name in MAIN_TABLES}
@@ -77,7 +77,6 @@ def target(script, requested, registry_path, *, db=None, epoch=None, tables=(), 
     # actually being admitted can borrow the service's handoff.
     from storage.db import sqlite_url
 
-    guard = live_guard(sqlite_url(registry_path))
     requested_revs = {item.revision for item in script.get_revisions(requested)}
     if after:
         if epoch != 4 or not receipt or not sealed_names.issubset(tables) or set(MAIN_TABLES).intersection(tables):
@@ -88,15 +87,27 @@ def target(script, requested, registry_path, *, db=None, epoch=None, tables=(), 
         from storage.device_cutover_admission import CutoverNotReady
 
         try:
-            if guard is not None and stamps == {cut.revision} and _phase(db)['phase'] in ('main', 'sealed'):
-                # Importer/engine opens inside the guard's preparation see B, not a future B+.
-                return cut.revision
-            open_paired_source(db)
+            if stamps == {cut.revision} and _phase(db)['phase'] in ('main', 'sealed'):
+                # Only unfinished work can borrow the live issuer. A completed
+                # main must stand on its own, including on a request thread
+                # that inherited a now-unusable handoff context.
+                if live_guard(sqlite_url(registry_path)) is not None:
+                    return cut.revision
+            require_completed_main(db)
+            if stamps != requested_revs:
+                # A successor can need both stores. Main-only admission permits
+                # opening this revision, never advancing it on a lost store.
+                try:
+                    open_paired_source(db)
+                except CutoverNotReady:
+                    if requested != 'head' or len(stamps) != 1:
+                        raise
+                    return next(iter(stamps))
         except (CutoverNotReady, OSError, ValueError) as error:
-            raise CompatibilityEpochError('Device storage requires a verified pair or fresh recovery admission') from error
+            raise CompatibilityEpochError('Device storage requires a verified completed main or fresh recovery admission') from error
         return requested
     if receipt or sealed_names.intersection(tables) or descendants.intersection(stamps):
         raise CompatibilityEpochError('Pre-cut registry contains device cut evidence')
     if descendants.intersection(requested_revs):
-        return cut.revision if guard is not None else cut.down_revision
+        return cut.revision if live_guard(sqlite_url(registry_path)) is not None else cut.down_revision
     return requested

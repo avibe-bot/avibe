@@ -36,29 +36,56 @@ def escape_sql_like(value: str) -> str:
     return str(value).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def resolve_sqlite_path(db_path: Path | None = None) -> Path:
+class RegistryPathError(RuntimeError):
+    """Typed diagnostic, never permission to remove or repair a file."""
+
+    def __init__(self, reason: str, path: Path, detail: str):
+        super().__init__(detail)
+        self.reason = reason
+        self.path = path
+
+
+def inspect_registry_path(path: Path, *, require_link_target: bool) -> Path:
     """Preserve evidence of an interrupted registry before resolving aliases."""
-    path = (db_path or paths.get_sqlite_state_path()).expanduser()
+    path = path.expanduser()
+    missing = False
     try:
         empty = path.stat().st_size == 0
     except FileNotFoundError:
-        empty = True
-        from core import device_channel_release
-
-        # Released OFF startup follows a clean link to create its target. The
-        # switched build needs positive registry identity before doing that.
-        if device_channel_release.SHIPS_V1 and any(
+        missing = empty = True
+        # Released OFF startup follows a clean link to create its target.
+        if require_link_target and any(
             part.is_symlink() and not part.exists() for part in (path, *path.parents)
         ):
-            from storage.migrations import IncompatibleDatabaseRevisionError
-
-            raise IncompatibleDatabaseRevisionError("Registry link target is missing") from None
+            raise RegistryPathError('registry_link_target_missing', path, 'Registry link target is missing') from None
     resolved = path.resolve()
-    if empty and any(os.path.lexists(str(p) + suffix) for p in {path, resolved} for suffix in ("-wal", "-shm", "-journal")):
-        from storage.migrations import IncompatibleDatabaseRevisionError
-
-        raise IncompatibleDatabaseRevisionError("Cannot initialize empty registry with SQLite recovery files present")
+    if empty:
+        # A crash in the first transaction can leave the original empty main
+        # and its rollback journal. SQLite owns recovery of that pair. With no
+        # main, no journal can be attributed; WAL/SHM also do not identify an
+        # empty main as their original database. Do not open or unlink them.
+        suffixes = ("-wal", "-shm", "-journal") if missing else ("-wal", "-shm")
+        recovery = sorted({p.name + s for p in (path, resolved) for s in suffixes if os.path.lexists(str(p) + s)})
+        if recovery:
+            raise RegistryPathError(
+                'registry_recovery_files_present', path,
+                f"Cannot initialize {path.name}: SQLite recovery files present ({', '.join(recovery)}). "
+                "Stop all Avibe processes and preserve the state directory. Recover the matching database and its "
+                "files together, or set the directory aside and select a new empty home for an intentional reset."
+            )
     return resolved
+
+
+def resolve_sqlite_path(db_path: Path | None = None) -> Path:
+    from core import device_channel_release
+    from storage.migrations import IncompatibleDatabaseRevisionError
+
+    try:
+        return inspect_registry_path(db_path or paths.get_sqlite_state_path(),
+                                     require_link_target=device_channel_release.SHIPS_V1)
+    except RegistryPathError as exc:
+        # Keep ordinary store callers' public compatibility exception.
+        raise IncompatibleDatabaseRevisionError(str(exc)) from exc
 
 
 def sqlite_url(db_path: Path | None = None) -> str:

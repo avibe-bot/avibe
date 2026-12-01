@@ -473,6 +473,85 @@ def _verify_pair(path, cut, present):
     return digest
 
 
+def _registry_transaction(registry):
+    if isinstance(registry, Connection):
+        # Asking for .connection on an invalidated idle handle can reconnect.
+        _require(not registry.closed and not registry.invalidated and registry.in_transaction())
+        registry = registry.connection.driver_connection
+    _require(isinstance(registry, sqlite3.Connection) and registry.in_transaction)
+    return registry
+
+
+def _completed_main(db):
+    """Only the final receipt on the supported, sealed, physical registry counts."""
+    from storage.device_migration_target import device_boundary, _descendants
+    from storage.migrations import alembic_config, _script_directory
+
+    main = paths.get_sqlite_state_path()
+    _require(Path(db.execute('PRAGMA database_list').fetchone()[2]).samefile(main))
+    record = _phase(db)
+    _require(record['phase'] == 'paired' and read_compatibility_epoch(db) == 4
+             and _check_file(main) == record['main_file'])
+    graph = _script_directory(alembic_config(main))
+    boundary = device_boundary(graph)
+    stamps = db.execute('SELECT version_num FROM alembic_version LIMIT 2').fetchall()
+    _require(boundary is not None and len(stamps) == 1 and stamps[0][0] in _descendants(graph, boundary))
+    _main_names(db)
+    for name in MAIN_TABLES:
+        _require(db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (PREFIX + name,)).fetchone())
+    directory = _legacy_path().parent
+    _private_dir(directory)
+    baseline = directory / ('baseline-' + record['cut'])
+    info = baseline.lstat()
+    _require(_identity(record.get('stage_id')) and record['stage_id'] == [info.st_dev, info.st_ino])
+    _, digest = _manifest(baseline, record['cut'], record['file'] is not None)
+    _require(record.get('manifest') == digest)
+    return record
+
+
+def require_completed_main(registry: sqlite3.Connection | Connection) -> None:
+    """Format evidence only. No private store, baseline handle or authority escapes."""
+    with _not_ready():
+        _completed_main(_registry_transaction(registry))
+
+
+def _check_live_private(db, record):
+    old = _legacy_path()
+    cut, file = record['cut'], record['file']
+    if file is not None:
+        _require(_check_file(old, private=True) == file)
+    else:
+        witness = _absent(old, cut, install=False)
+        new = old.with_name('device-v1.sqlite3')
+        if witness is None:
+            _require(not os.path.lexists(new) and not _registered(db)
+                     and not any(os.path.lexists(p) for p in _sidecars(new)))
+        else:
+            _require(_check_file(new, private=True) == witness)
+
+
+def completed_start_private_available(registry: sqlite3.Connection) -> bool:
+    """Start diagnostic, never a private handle or permission to erase or serve.
+
+    The exceptional main-only start needs an intact baseline. Check its bytes
+    without opening SQLite on it or on the missing/foreign live generation.
+    No baseline scan on ordinary paired opens or on request/worker connections.
+    """
+    with _not_ready():
+        db = _registry_transaction(registry)
+        record = _completed_main(db)  # failures here must never become degraded success
+        try:
+            with _not_ready():
+                _check_live_private(db, record)
+        except CutoverNotReady:
+            baseline = _legacy_path().parent / ('baseline-' + record['cut'])
+            hashes, digest = _manifest(baseline, record['cut'], record['file'] is not None)
+            _require(record['manifest'] == digest and {p.name for p in baseline.iterdir()} == hashes.keys() | {'manifest'})
+            _require(all(_digest(baseline / name) == checksum for name, checksum in hashes.items()))
+            return False
+        return True
+
+
 def open_paired_source(registry: sqlite3.Connection | Connection) -> SealedSource:
     """Resolve on the caller's admitted live transaction, without acquiring one.
 
@@ -482,34 +561,12 @@ def open_paired_source(registry: sqlite3.Connection | Connection) -> SealedSourc
     even mode=ro can create sidecars, and immutable would ignore live WAL.
     """
     with _not_ready():
-        if isinstance(registry, Connection):
-            # Accessing .connection on an invalidated, idle SQLAlchemy handle
-            # can reconnect it. Refuse before touching the pool proxy.
-            _require(not registry.closed and not registry.invalidated and registry.in_transaction())
-            db = registry.connection.driver_connection
-        else:
-            db = registry
-        _require(isinstance(db, sqlite3.Connection) and db.in_transaction)
+        db = _registry_transaction(registry)
+        record = _completed_main(db)
         main, old = paths.get_sqlite_state_path(), _legacy_path()
-        _require(Path(db.execute('PRAGMA database_list').fetchone()[2]).samefile(main))
-        record = _phase(db)
-        _require(record['phase'] == 'paired' and read_compatibility_epoch(db) == 4
-                 and _check_file(main) == record['main_file'])
-        _private_dir(old.parent)
         cut, file = record['cut'], record['file']
         baseline = old.parent / ('baseline-' + cut)
-        _, digest = _manifest(baseline, cut, file is not None)
-        _require(record.get('manifest') == digest)
-        if file is not None:
-            _require(_check_file(old, private=True) == file)
-        else:
-            witness = _absent(old, cut, install=False)
-            new = old.with_name('device-v1.sqlite3')
-            if witness is None:
-                _require(not os.path.lexists(new) and not _registered(db)
-                         and not any(os.path.lexists(p) for p in _sidecars(new)))
-            else:
-                _require(_check_file(new, private=True) == witness)
+        _check_live_private(db, record)
         return SealedSource(cut, main, old if file is not None else None, baseline, tuple(file) if file else None)
 
 

@@ -57,6 +57,83 @@ def test_unguarded_successor_request_stops_at_declared_parent(tmp_path, monkeypa
     assert not (db.parent / 'backups').exists()
 
 
+def test_first_transaction_crash_leaves_a_recoverable_registry(tmp_path):
+    import subprocess
+    import sys
+
+    db = tmp_path / 'vibe.sqlite'
+    child = subprocess.run([sys.executable, '-c', (
+        'import os, sqlite3, sys\n'
+        'db = sqlite3.connect(sys.argv[1])\n'
+        'db.execute("PRAGMA journal_mode=DELETE")\n'
+        'db.execute("BEGIN IMMEDIATE")\n'
+        'db.execute("CREATE TABLE not_committed(x)")\n'
+        'os._exit(42)\n'
+    ), str(db)])
+    assert child.returncode == 42
+    assert db.stat().st_size == 0 and db.with_name('vibe.sqlite-journal').exists()
+    migrations.run_migrations(db)
+    graph = ScriptDirectory.from_config(migrations.alembic_config(db))
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(device_boundary(graph).down_revision,)]
+        assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='not_committed'").fetchone()
+    assert not db.with_name('vibe.sqlite-journal').exists()
+
+
+@pytest.mark.parametrize('empty_main,suffix', [(False, '-journal'), (False, '-wal'), (False, '-shm'),
+                                                (True, '-wal'), (True, '-shm')])
+def test_unattributable_registry_sidecar_is_preserved(tmp_path, empty_main, suffix):
+    db = tmp_path / 'vibe.sqlite'
+    if empty_main:
+        db.touch()
+    sidecar = db.with_name(db.name + suffix)
+    sidecar.write_bytes(b'orphan recovery evidence')
+    with pytest.raises(migrations.IncompatibleDatabaseRevisionError, match='recovery files present') as caught:
+        migrations.run_migrations(db)
+    assert sidecar.name in str(caught.value)
+    assert sidecar.read_bytes() == b'orphan recovery evidence'
+    assert db.exists() == empty_main
+    if empty_main:
+        assert db.stat().st_size == 0
+
+
+def test_session_open_and_lookup_do_not_attempt_to_install_schedule_tables(tmp_path):
+    """An actual stamped pre-schedule DB exercises the DDL boundary without simulating a cut."""
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    from storage.device_cutover import MAIN_TABLES
+    from storage.sessions_service import RESERVATION_ABSENT, SQLiteSessionsService
+
+    db = tmp_path / 'vibe.sqlite'
+    migrations.run_migrations(db, revision='20261114_0089')
+    attempts = []
+    observed = []
+
+    def observe(connection, _record):
+        def authorize(action, name, *_):
+            if action == sqlite3.SQLITE_CREATE_TABLE and name in MAIN_TABLES:
+                attempts.append(name)  # Survives caught exceptions and rollbacks.
+            return sqlite3.SQLITE_OK
+        connection.set_authorizer(authorize)
+        observed.append(True)
+
+    def check_absent():
+        with closing(sqlite3.connect(db)) as conn:
+            assert set(MAIN_TABLES).isdisjoint(row[0] for row in conn.execute('SELECT name FROM sqlite_schema'))
+
+    check_absent()
+    event.listen(Engine, 'connect', observe)
+    try:
+        with closing(SQLiteSessionsService(db)) as sessions:
+            check_absent()
+            assert sessions.classify_reserved_agent_session('absent') == RESERVATION_ABSENT
+            check_absent()
+    finally:
+        event.remove(Engine, 'connect', observe)
+    assert observed and not attempts
+
+
 @pytest.mark.parametrize('read_only', [False, True])
 def test_new_connection_on_cached_engine_rechecks_in_place_partial_evidence(tmp_path, read_only):
     from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine

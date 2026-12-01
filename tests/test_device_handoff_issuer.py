@@ -72,6 +72,69 @@ def test_service_issues_on_real_exclusion_through_alembic_commit_and_pair(monkey
             runtime.release_service_instance_lock()
 
 
+@pytest.mark.parametrize('loss', ['absent', 'substituted'])
+def test_completed_cut_restarts_without_using_unavailable_private_store(tmp_path, monkeypatch, loss):
+    """Inherited handoff graph only: exercise ordinary preparation, not release admission."""
+    import main as service
+    from types import SimpleNamespace
+    from storage.db import dispose_cached_sqlite_engines
+    from storage.importer import reset_ensured_sqlite_state
+    from storage.sessions_service import SQLiteSessionsService
+
+    main = paths.get_sqlite_state_path()
+    ensure_sqlite_state()
+    private = MobileStore().path
+    monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
+    with cut_graph(tmp_path) as revision:
+        try:
+            with handoff.storage_start():
+                migrations.run_migrations(main, revision=revision)
+        finally:
+            runtime.release_service_instance_lock()
+        private.rename(private.with_suffix('.original'))
+        if loss == 'substituted':
+            with closing(sqlite3.connect(private)) as unrelated:
+                unrelated.execute('CREATE TABLE foreign_store(id)')
+            private.chmod(0o600)
+        sidecar = private.with_name(private.name + '-wal')
+        sidecar.write_bytes(b'unrelated bytes')
+        before = private.read_bytes() if private.exists() else None
+        def forbidden(*_, **__):
+            pytest.fail('ordinary restart attempted census, reseal, or private recovery')
+        monkeypatch.setattr(handoff.processes, 'discover', forbidden)
+        monkeypatch.setattr(cut, 'verify_sealed_source', forbidden)
+        monkeypatch.setattr(cut, '_private_input', forbidden)
+        for _ in range(2):
+            dispose_cached_sqlite_engines()
+            reset_ensured_sqlite_state()
+            try:
+                with service._shipping_preparation() as prepare:
+                    assert handoff.local_status()['start_result'] == {'reason': 'private_store_unavailable'}
+                    prepare(SimpleNamespace(platform='avibe'))
+                with closing(SQLiteSessionsService(main)) as sessions:
+                    sessions.classify_reserved_agent_session('missing')
+                with closing(sqlite3.connect(main)) as db:
+                    db.execute('BEGIN')
+                    assert cut.require_completed_main(db) is None
+                    with pytest.raises(cut.CutoverNotReady):
+                        cut.open_paired_source(db)
+                    assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(revision,)]
+                assert (private.read_bytes() if private.exists() else None) == before
+                assert sidecar.read_bytes() == b'unrelated bytes'
+            finally:
+                runtime.release_service_instance_lock()
+        # A lost store is not permission to start on damaged baseline bytes,
+        # even when its unchanged manifest and file names look legitimate.
+        [baseline] = private.parent.glob('baseline-*')
+        (baseline / 'main.sqlite3').write_bytes(b'damaged baseline')
+        try:
+            with pytest.raises(handoff.InvalidCutoverState), service._shipping_preparation():
+                pytest.fail('damaged baseline reached config')
+            assert handoff.local_status()['start_result'] == {'reason': 'registry_phase_unknown'}
+        finally:
+            runtime.release_service_instance_lock()
+
+
 @pytest.mark.parametrize('fault', ['before-proof', 'during-bootstrap', 'after-main', 'after-private'])
 def test_dead_holder_never_leaves_admission_for_the_next_start(monkeypatch, tmp_path, fault):
     # No listeners, signals, or machine-wide process inventory on a developer
@@ -197,7 +260,9 @@ raise AssertionError('did not die at the selected boundary')
                     else:
                         assert handoff.cut_state() == 'paired'  # recovery before ordinary store construction
                 done.result(timeout=6)
-            assert handoff.cut_state() == 'paired'
+                assert handoff.cut_state() == 'paired'
+            # The installed graph must not accept this fixture-only revision.
+            assert handoff._startup_phase() == 'unknown'
         finally:
             runtime.release_service_instance_lock()
             if not p.stdin.closed:

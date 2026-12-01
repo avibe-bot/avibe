@@ -8,7 +8,8 @@ from alembic.script import ScriptDirectory
 
 
 @contextmanager
-def cut_graph(root: Path):
+def cut_graph(root: Path, *, declares_device_boundary: bool = True):
+    """The negative deferral control omits the role so bare head remains breaking."""
     from core import device_channel_release
     from storage import migrations
 
@@ -27,7 +28,7 @@ def cut_graph(root: Path):
         "from alembic import op\nfrom storage.device_cutover import seal_schedule\n"
         "from vibe.device_cutover_handoff import current_guard\n"
         f"revision = {revision!r}\ndown_revision = {parent!r}\nbranch_labels = None\ndepends_on = None\n"
-        "MIGRATION_COMPATIBILITY = 'breaking'\nCOMPATIBILITY_EPOCH = 4\n"
+        f"DEVICE_STORAGE_CUT = {declares_device_boundary!r}\nMIGRATION_COMPATIBILITY = 'breaking'\nCOMPATIBILITY_EPOCH = 4\n"
         "def upgrade():\n    seal_schedule(op.get_bind(), guard=current_guard())\n"
         "def downgrade():\n    raise RuntimeError('forward only')\n", encoding='utf-8',
     )
