@@ -22789,8 +22789,15 @@ def run_ui_server(host: str, port: int) -> None:
             except OSError as e:
                 for bound_socket in bound_sockets:
                     bound_socket.close()
-                address_in_use = e.errno == errno.EADDRINUSE or getattr(e, "winerror", None) == 10048
-                if address_in_use and (bind_result is not None or e.errno in (48, 98)) and attempt < 9:
+                address_in_use = e.errno in (48, 98)  # Existing macOS/Linux bind retries.
+                if bind_result is not None:
+                    address_in_use |= e.errno == errno.EADDRINUSE
+                    if sys.platform == "win32":
+                        # An exclusive wildcard socket can make a specific
+                        # bind fail with WSAEACCES rather than WSAEADDRINUSE.
+                        winerror = getattr(e, "winerror", None) or e.errno
+                        address_in_use |= winerror in (10013, 10048)
+                if address_in_use and attempt < 9:
                     print(f"Port {port} in use, retrying in 1s... (attempt {attempt + 1})")
                     time.sleep(1)
                 else:

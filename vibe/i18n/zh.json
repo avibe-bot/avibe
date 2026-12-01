@@ -1322,9 +1322,6 @@
       "serviceRestartWatches": "⚠️ 本轮执行被中断——Avibe 服务在它运行期间重启。正在运行的命令已作为 Watch {watches} 继续执行，结果会发到这里。"
     }
   },
-  "startup": {
-    "uiPortInUse": "Avibe 没有启动：端口 {port} 已被其他程序或另一个 Avibe 实例占用。请打开 {path}，把 ui.setup_port 改成一个空闲端口，再启动。"
-  },
   "runtime": {
     "prepare": {
       "prepared": "Show Runtime 已准备完成。",

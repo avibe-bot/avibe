@@ -1322,9 +1322,6 @@
       "serviceRestartWatches": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. Its running commands continue as Watches {watches}, and their results will follow here."
     }
   },
-  "startup": {
-    "uiPortInUse": "Avibe didn't start: port {port} is already used by another program or another Avibe instance. Open {path}, set ui.setup_port to a free port, then start again."
-  },
   "runtime": {
     "prepare": {
       "prepared": "Show Runtime prepared.",

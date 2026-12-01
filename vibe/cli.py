@@ -16275,7 +16275,8 @@ def cmd_start(
             return 1
         if isinstance(exc, runtime.UIPortInUseError):
             print(
-                i18n_t("startup.uiPortInUse", port=exc.port, path=str(paths.get_config_path())),
+                f"Avibe didn't start: port {exc.port} is already used by another program or another Avibe instance. "
+                f"Open {paths.get_config_path()}, set ui.setup_port to a free port, then start again.",
                 file=sys.stderr,
             )
             return 1
