@@ -43,7 +43,7 @@ def test_allowed_blocker_labels_match_handoff_vocabulary_excluding_unreadable():
     assert "process command unreadable" not in device_start_messages.ALLOWED_BLOCKER_LABELS
 
 
-def test_all_19_reasons_render_exact_messages_without_internal_terms():
+def test_all_21_reasons_render_exact_messages_without_internal_terms():
     db_path = "/Users/alex/.avibe/state/vibe.sqlite"
     cases = [
         (
@@ -80,6 +80,18 @@ def test_all_19_reasons_render_exact_messages_without_internal_terms():
             "Avibe's record of its earlier processes doesn't match what is running.",
         ),
         (
+            {"reason": "device_recovery_failed", "pid": 999, "label": "python main.py", "path": db_path},
+            "Restart this computer, then run `vibe start` again.\n"
+            "Avibe couldn't finish its update, so it didn't start. "
+            "If it still happens after the restart, don't delete, move or replace any Avibe files, "
+            f"and send the output of vibe status and the newest log file to {device_start_messages.SUPPORT_EMAIL}.",
+        ),
+        (
+            {"reason": "device_recovery_busy", "pid": 999, "label": "python main.py", "path": db_path},
+            "Wait a moment and run `vibe start` again; if it still doesn't start, restart this computer.\n"
+            "Avibe's data is in use right now, so the update couldn't finish.",
+        ),
+        (
             {"reason": "coverage_unknown_process", "pid": 4821, "label": "python main.py"},
             "python main.py (PID 4821).",
         ),
@@ -113,8 +125,13 @@ def test_all_19_reasons_render_exact_messages_without_internal_terms():
         assert message is not None, f"missing message for {payload}"
         assert expected_substring in message, f"{payload}: {message}"
         assert forbidden.search(message) is None, f"internal term leaked in {payload}: {message}"
-        if payload["reason"] in ("record_conflict", "partial_cut_record_conflict"):
-            assert "PID" not in message and "999" not in message and "888" not in message
+        if payload["reason"] in (
+            "record_conflict",
+            "partial_cut_record_conflict",
+            "device_recovery_failed",
+            "device_recovery_busy",
+        ):
+            assert "PID" not in message and "999" not in message and "888" not in message and db_path not in message
         if payload["reason"] in device_start_messages.REFUSAL_REASONS:
             lines = message.splitlines()
             expected_lines = (
@@ -225,6 +242,31 @@ def test_desktop_startup_receipt_v1_rejects_v2_and_v2_validates_fields():
             schema_version=2,
             path="/tmp/state.db",
         )
+
+    # v2 reason-only device recovery refusals reject v1 and strip any detail fields in v2.
+    for recovery_reason in ("device_recovery_failed", "device_recovery_busy"):
+        with pytest.raises(ValueError):
+            desktop_startup.desktop_start_receipt_line(
+                origin="http://127.0.0.1:5123",
+                outcome="failed",
+                reason=recovery_reason,
+                schema_version=1,
+            )
+        recovery_frame = desktop_startup.desktop_start_receipt_line(
+            origin="http://127.0.0.1:5123",
+            outcome="failed",
+            reason=recovery_reason,
+            schema_version=2,
+            pid=4821,
+            label="python main.py",
+            path="/Users/alex/.avibe/state/vibe.sqlite",
+        )
+        assert json.loads(recovery_frame.removeprefix(desktop_startup.DESKTOP_START_RECEIPT_PREFIX)) == {
+            "schema_version": 2,
+            "outcome": "failed",
+            "origin": "http://127.0.0.1:5123",
+            "reason": recovery_reason,
+        }
 
     # v2 downgrades unreadable/invalid process label to partial_cut_waiting_for_recovery.
     downgraded = desktop_startup.desktop_start_receipt_line(

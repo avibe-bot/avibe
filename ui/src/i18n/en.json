@@ -91,6 +91,14 @@
       "partial_cut_record_conflict": {
         "do": "Restart this computer, then open Avibe again.",
         "why": "The last update didn't finish, and Avibe's record of its earlier processes doesn't match what is running. If it still happens after the restart, don't delete, move or replace any Avibe files, and send the output of vibe status and the newest log file to <mail>{{support}}</mail>."
+      },
+      "device_recovery_failed": {
+        "do": "Restart this computer, then open Avibe again.",
+        "why": "Avibe couldn't finish its update, so it didn't start. If it still happens after the restart, don't delete, move or replace any Avibe files, and send the output of vibe status and the newest log file to <mail>{{support}}</mail>."
+      },
+      "device_recovery_busy": {
+        "do": "Wait a moment and choose Try again; if it still doesn't start, restart this computer.",
+        "why": "Avibe's data is in use right now, so the update couldn't finish."
       }
     },
     "tray": {

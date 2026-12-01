@@ -1130,6 +1130,8 @@ pub(crate) fn receipt_failure_notice(reason: Option<StartupReceiptReason>) -> Bo
         Some(StartupReceiptReason::PartialCutWaitingForRecovery) => BootstrapNoticeCode::PartialCutWaitingForRecovery,
         Some(StartupReceiptReason::PartialCutWaitingForProcess) => BootstrapNoticeCode::PartialCutWaitingForProcess,
         Some(StartupReceiptReason::PartialCutRecordConflict) => BootstrapNoticeCode::PartialCutRecordConflict,
+        Some(StartupReceiptReason::DeviceRecoveryFailed) => BootstrapNoticeCode::DeviceRecoveryFailed,
+        Some(StartupReceiptReason::DeviceRecoveryBusy) => BootstrapNoticeCode::DeviceRecoveryBusy,
         Some(StartupReceiptReason::StartupFailed) | None => BootstrapNoticeCode::RuntimeSpawnFailed,
     }
 }
