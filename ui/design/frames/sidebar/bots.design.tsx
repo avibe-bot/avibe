@@ -100,7 +100,7 @@ const designFrames = frames([
   },
   {
     name: 'at-limit',
-    title: '伙伴 · 刚好 5 位伙伴：没有「添加」，头像横向滑动',
+    title: '伙伴 · 刚好 8 位伙伴：没有「添加」，头像横向滑动',
     width: 248,
     height: 360,
     status: 'shipped',

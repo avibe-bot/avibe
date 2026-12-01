@@ -52,8 +52,8 @@ const member = inShell({
 const designFrames = frames([
   { name: 'alone', title: '工作台 · 只有歪比', width: 390, height: 844, status: 'shipped', fixtures: alone, route: '/projects', render: page },
   { name: 'team', title: '工作台 · 4 个伙伴：未读、产品经理运行中；每个项目行 ⋯ 右边是 ＋ 新会话', width: 390, height: 844, status: 'shipped', fixtures: team, route: '/projects', render: page },
-  { name: 'at-limit', title: '工作台 · 刚好 5 位伙伴：没有「添加」', width: 390, height: 844, status: 'shipped', fixtures: full, route: '/projects', render: page },
-  { name: 'many', title: '工作台 · 限额前留下的 7 位伙伴：都保留、横向滑动，没有「添加」', width: 390, height: 844, status: 'shipped', fixtures: many, route: '/projects', render: page },
+  { name: 'at-limit', title: '工作台 · 刚好 8 位伙伴：没有「添加」', width: 390, height: 844, status: 'shipped', fixtures: full, route: '/projects', render: page },
+  { name: 'many', title: '工作台 · 限额前留下的 10 位伙伴：都保留、横向滑动，没有「添加」', width: 390, height: 844, status: 'shipped', fixtures: many, route: '/projects', render: page },
   { name: 'team-small', title: '工作台 · 小屏 375×667', width: 375, height: 667, status: 'shipped', fixtures: team, route: '/projects', render: page },
   { name: 'member', title: '工作台 · 没有伙伴的成员：没有伙伴条，底栏中间仍是新会话', width: 390, height: 844, status: 'shipped', fixtures: member, route: '/projects', render: page },
   holdFrame('hold-recording', '按住伙伴说话 · 录音中：卡片在伙伴条下面，取消在手指正上方', held(recording)),
