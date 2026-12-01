@@ -36,6 +36,10 @@ def _validate_fixture_membership(project: str) -> None:
     ))
     builds = _pbx_objects(project, "PBXBuildFile")
     files = _pbx_objects(project, "PBXFileReference")
+    # A localized file (the notification extension's strings) is a variant
+    # group of one file per language: built as its group.
+    if "/* Begin PBXVariantGroup section */" in project:
+        files.update(_pbx_objects(project, "PBXVariantGroup"))
     sources = _pbx_objects(project, "PBXSourcesBuildPhase")
     resources = _pbx_objects(project, "PBXResourcesBuildPhase")
     groups = _pbx_objects(project, "PBXGroup")
