@@ -19,6 +19,7 @@ import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 
 import { frames, type FrameSpec } from '../../frame';
 import {
+  ProposedCustomBackendHeadingStyle,
   ProposedSettingsBackendsPage,
   ProposedSetupAssistantsWithAddRow,
   type AddAssistantDialogState,
@@ -45,7 +46,7 @@ const ALL_OK = {
 } as const;
 
 const WITH_GAPS = {
-  canChat: true,
+  canChat: false,
   canResume: false,
   canChooseModel: false,
   signedIn: false,
@@ -91,7 +92,7 @@ const agentsWithGemini = [
     model: 'gemini-4-neon',
     description: 'Default Agent for the Antigravity backend.',
   }),
-  agentBrief('Gemini CLI', 'gemini-cli', {
+  agentBrief('Gemini CLI', 'Gemini CLI', {
     source: 'builtin',
     model: 'gemini-2.5-pro',
     description: 'Local ACP assistant (gemini --acp).',
@@ -103,7 +104,8 @@ const pickerApi: Record<string, unknown> = {
   ...pickerBaseApi,
   '/api/agents': { ok: true, agents: agentsWithGemini, default_agent_name: 'vibey' },
   '/api/models/agents/antigravity/models': { ok: true, agent: { backend: 'antigravity', mode: 'direct' } },
-  '/api/models/agents/gemini-cli/models': { ok: true, agent: { backend: 'gemini-cli', mode: 'direct' } },
+  '/api/models/agents/Gemini CLI/models': { ok: true, agent: { backend: 'Gemini CLI', mode: 'direct' } },
+  '/api/models/agents/Gemini%20CLI/models': { ok: true, agent: { backend: 'Gemini CLI', mode: 'direct' } },
   '/api/models/agents/vibey/models/candidates': { ok: true, candidates: { builtin: [], providers: [], in_list: [] } },
   '/api/models/candidates?backend=vibey': { ok: true, candidates: { builtin: [], providers: [], in_list: [] } },
   ...homeFactsApi({ model: true, push: true, computerUse: true, chatApps: true, paired: true }),
@@ -250,7 +252,13 @@ const designFrames = frames([
     route: '/',
     fixtures: desktopPickerFixtures,
     click: openAgentPickerList,
-    render: phoneShell('/', <Workbench />),
+    render: phoneShell(
+      '/',
+      <>
+        <ProposedCustomBackendHeadingStyle />
+        <Workbench />
+      </>,
+    ),
   },
   {
     name: '11-new-session-picker-phone',
@@ -264,6 +272,7 @@ const designFrames = frames([
     render: phoneShell(
       '/inbox',
       <>
+        <ProposedCustomBackendHeadingStyle />
         <InboxPage onOpenSearch={() => {}} />
         <NewSessionSheet open onClose={() => {}} onOpen={() => {}} />
       </>,

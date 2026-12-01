@@ -214,6 +214,46 @@ const CapabilityCard: React.FC<{
 }> = ({ pending = false, capabilities }) => {
   const d = useDraft();
 
+  const chatVerified = Boolean(capabilities?.canChat && capabilities?.signedIn);
+
+  const authRow: CapabilityRowItem = {
+    key: 'auth',
+    ok: Boolean(capabilities?.signedIn),
+    tone: 'action',
+    label: capabilities?.signedIn
+      ? d('已登录', 'Signed in')
+      : d('请先在终端里运行它并登录', 'Run it in your terminal to sign in first'),
+  };
+
+  const chatRow: CapabilityRowItem = {
+    key: 'chat',
+    ok: chatVerified,
+    tone: 'neutral',
+    label: chatVerified
+      ? d('能对话', 'Can chat')
+      : d('登录后确认能否对话', 'Check chat after signing in'),
+  };
+
+  const resumeRow: CapabilityRowItem = {
+    key: 'resume',
+    ok: Boolean(capabilities?.canResume),
+    tone: 'neutral',
+    label: capabilities?.canResume
+      ? d('能接着上次聊', 'Can continue past chats')
+      : d('空闲或重启后，从摘要继续', 'Continues from a summary after idle or restart'),
+  };
+
+  const modelRow: CapabilityRowItem = {
+    key: 'model',
+    ok: Boolean(capabilities?.canChooseModel),
+    tone: 'neutral',
+    label: capabilities?.canChooseModel
+      ? d('能选模型', 'Can choose model')
+      : d('模型由它自己决定', 'Model is chosen by the assistant'),
+  };
+
+  // When not signed in, no real message can go through: put the sign-in line first
+  // and leave "Can chat" unticked until signed in.
   const rows: CapabilityRowItem[] = pending || !capabilities
     ? [
         { key: 'chat', ok: false, label: d('能对话', 'Can chat') },
@@ -221,37 +261,9 @@ const CapabilityCard: React.FC<{
         { key: 'model', ok: false, label: d('能选模型', 'Can choose model') },
         { key: 'auth', ok: false, label: d('已登录', 'Signed in') },
       ]
-    : [
-        {
-          key: 'chat',
-          ok: capabilities.canChat,
-          label: d('能对话', 'Can chat'),
-        },
-        {
-          key: 'resume',
-          ok: capabilities.canResume,
-          tone: 'neutral',
-          label: capabilities.canResume
-            ? d('能接着上次聊', 'Can continue past chats')
-            : d('空闲或重启后，从摘要继续', 'Continues from a summary after idle or restart'),
-        },
-        {
-          key: 'model',
-          ok: capabilities.canChooseModel,
-          tone: 'neutral',
-          label: capabilities.canChooseModel
-            ? d('能选模型', 'Can choose model')
-            : d('模型由它自己决定', 'Model is chosen by the assistant'),
-        },
-        {
-          key: 'auth',
-          ok: capabilities.signedIn,
-          tone: 'action',
-          label: capabilities.signedIn
-            ? d('已登录', 'Signed in')
-            : d('请先在终端里运行它并登录', 'Run it in your terminal to sign in first'),
-        },
-      ];
+    : capabilities.signedIn
+      ? [chatRow, resumeRow, modelRow, authRow]
+      : [authRow, chatRow, resumeRow, modelRow];
 
   return (
     <div
@@ -431,29 +443,14 @@ export const ProposedAddAssistantDialog: React.FC<{
                           {preset.command}
                         </span>
                       </span>
-                      {selected ? (
+                      {selected && (
                         <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-mint-soft text-mint-ink">
                           <Check className="size-3.5 stroke-[2.5]" />
                         </span>
-                      ) : (
-                        <ChevronRight className="size-4 shrink-0 text-muted" />
                       )}
                     </button>
                   );
                 })}
-              </div>
-
-              {/* Prefilled command confirmation */}
-              <div className="flex shrink-0 items-center gap-2.5 rounded-xl border border-edge bg-surface-2/60 px-3.5 py-2">
-                <span className="shrink-0 text-[11px] font-medium text-muted">
-                  {d('启动命令', 'Command')}
-                </span>
-                <Input
-                  readOnly
-                  value={selectedPreset.command}
-                  className="h-7 flex-1 font-mono text-[12px]"
-                  aria-label={d('启动命令', 'Start command')}
-                />
               </div>
 
               <div className="mt-auto shrink-0">
@@ -702,7 +699,7 @@ export const ProposedAddAssistantDialog: React.FC<{
           ) : state.stage === 'result-ok' ? (
             <>
               <Button type="button" variant="secondary" size="sm" onClick={noop}>
-                {d('返回修改', 'Back')}
+                {t('common.cancel')}
               </Button>
               <Button type="button" variant="brand" size="sm" onClick={noop}>
                 {d('保存', 'Save')}
@@ -711,7 +708,7 @@ export const ProposedAddAssistantDialog: React.FC<{
           ) : state.stage === 'result-gaps' ? (
             <>
               <Button type="button" variant="secondary" size="sm" onClick={noop}>
-                {d('修改命令', 'Edit command')}
+                {t('common.cancel')}
               </Button>
               <Button type="button" variant="brand" size="sm" onClick={noop}>
                 {d('重新试连', 'Try again')}
@@ -995,3 +992,21 @@ export const ProposedSetupAssistantsWithAddRow: React.FC = () => {
     </div>
   );
 };
+
+/**
+ * Proposal-only style override for the real shipped `AgentRoutePicker` so the user-added
+ * assistant's section heading renders as the saved name ("Gemini CLI") instead of an
+ * uppercased backend id ("GEMINI-CLI"). Moves into `AgentRoutePicker.tsx` when implemented.
+ */
+export const ProposedCustomBackendHeadingStyle: React.FC = () => (
+  <style>{`
+    [data-route-picker-content] div.pb-1:nth-last-child(2) > div:first-child {
+      text-transform: none;
+      font-family: inherit;
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+    }
+  `}</style>
+);
+
