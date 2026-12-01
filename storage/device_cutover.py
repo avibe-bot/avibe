@@ -182,12 +182,23 @@ def _private_input(path, registry, *, guard, expected=None, cut=None, sealed=Fal
         yield identity, db
 
 
+def _sealing_epochs(main):
+    from storage.device_migration_target import cut_epoch, device_boundary
+    from storage.migrations import _script_directory, alembic_config, declared_compatibility_epoch
+
+    graph = _script_directory(alembic_config(main))
+    boundary = device_boundary(graph)
+    _require(boundary is not None)
+    return declared_compatibility_epoch(graph, {boundary.down_revision}), cut_epoch(boundary)
+
+
 @_retry_on_contention()
 def seal_schedule(conn: Connection, *, guard: CutoverAdmissionGuard) -> None:
     """S3 revision body; Alembic alone owns backup, explicit BEGIN, stamp and COMMIT."""
     CutoverAdmissionGuard.require_live(guard)
     db = guard.require_registry(conn)
-    _require(db.in_transaction and read_compatibility_epoch(db) == 3)
+    parent_epoch, sealed_epoch = _sealing_epochs(paths.get_sqlite_state_path())
+    _require(db.in_transaction and read_compatibility_epoch(db) == parent_epoch)
     _require(Path(db.execute('PRAGMA database_list').fetchone()[2]).samefile(paths.get_sqlite_state_path()))
     path = _legacy_path()
     with _constructor(path), _private_input(path, db, guard=guard) as (identity, _):
@@ -196,7 +207,7 @@ def seal_schedule(conn: Connection, *, guard: CutoverAdmissionGuard) -> None:
             db.execute(f'ALTER TABLE {table} RENAME TO {PREFIX}{table}')
         _record(db, {'cut': secrets.token_hex(16), 'phase': 'main', 'file': identity,
                      'main_file': _check_file(paths.get_sqlite_state_path())})
-        advance_compatibility_epoch(conn, 4)
+        advance_compatibility_epoch(conn, sealed_epoch)
         guard.require_live()  # issuer retains the scope across Alembic's outer commit
 
 
@@ -460,13 +471,13 @@ def _manifest(path, cut, present):
     return hashes, hashlib.sha256(raw).hexdigest()
 
 
-def _verify_pair(path, cut, present):
+def _verify_pair(path, cut, present, sealed_epoch):
     hashes, digest = _manifest(path, cut, present)
     _require({p.name for p in path.iterdir()} == hashes.keys() | {'manifest'})
     _require(all(_digest(path / name) == checksum for name, checksum in hashes.items()))
     with closing(_connect(path / 'main.sqlite3', 'ro')) as db:
         _main_names(db)
-        _require(_phase(db)['cut'] == cut and read_compatibility_epoch(db) == 4)
+        _require(_phase(db)['cut'] == cut and read_compatibility_epoch(db) == sealed_epoch)
     if present:
         with closing(_connect(path / 'private.sqlite3', 'ro')) as db:
             _check_private(db, cut)
@@ -617,7 +628,8 @@ def verify_sealed_source(*, guard: CutoverAdmissionGuard) -> SealedSource:
         guard.require_live()
         db.execute('BEGIN IMMEDIATE')
         _main_names(db)
-        _require(read_compatibility_epoch(db) == 4)
+        _, sealed_epoch = _sealing_epochs(main)
+        _require(read_compatibility_epoch(db) == sealed_epoch)
         record = _phase(db)
         _require(record['main_file'] == _check_file(main))
         cut = record['cut']
@@ -674,7 +686,7 @@ def verify_sealed_source(*, guard: CutoverAdmissionGuard) -> SealedSource:
             private_path = path if present else None
             if record['phase'] == 'sealed':
                 _publish_pair(main, private_path, pair, record, db, guard)
-            digest = _verify_pair(pair, cut, present)
+            digest = _verify_pair(pair, cut, present, sealed_epoch)
             db.execute('BEGIN IMMEDIATE')
             _require(_phase(db) == record)
             if record['phase'] == 'paired':
