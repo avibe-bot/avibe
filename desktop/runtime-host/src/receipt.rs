@@ -128,11 +128,19 @@ fn is_absolute_receipt_path(path: &str) -> bool {
     false
 }
 
+fn is_forbidden_path_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
 pub(crate) fn is_valid_receipt_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= MAX_RECEIPT_PATH_BYTES
         && is_absolute_receipt_path(path)
-        && !path.chars().any(char::is_control)
+        && !path.chars().any(is_forbidden_path_char)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -676,9 +684,11 @@ mod tests {
 
         let long_path = format!("/{}", "a".repeat(MAX_RECEIPT_PATH_BYTES + 1));
         for invalid_path in [
-            "relative/state.db",
+            "relative/vibe.sqlite",
             "/tmp/bad\npath",
             "/tmp/bad\0path",
+            "/Users/a\u{202E}b/vibe.sqlite",
+            "/Users/a\u{2066}b/vibe.sqlite",
             long_path.as_str(),
         ] {
             let payload = serde_json::json!({

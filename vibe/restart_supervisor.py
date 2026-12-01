@@ -517,10 +517,14 @@ def _run_restart_job(
                     restart_ui = True
                     payload['scope'] = 'all'
             except Exception as exc:
-                from vibe.device_start_messages import format_cut_state_exception
-
                 technical = f'device storage startup check failed: {exc}'
-                sentence = format_cut_state_exception(exc)
+                try:
+                    from vibe.device_start_messages import format_cut_state_exception
+
+                    sentence = format_cut_state_exception(exc)
+                except Exception as fmt_exc:
+                    write(f'device startup message formatting failed: {fmt_exc}')
+                    sentence = None
                 if sentence is not None:
                     write(technical)
                 return fail(sentence or technical, 3, started_at=restart_started_at)
@@ -543,9 +547,13 @@ def _run_restart_job(
         except Exception as exc:
             technical = f"stop runtime failed: {exc}"
             if handoff is not None:
-                from vibe.device_start_messages import matched_handoff_message
+                try:
+                    from vibe.device_start_messages import matched_handoff_message
 
-                sentence = matched_handoff_message(os.getpid(), payload.get("supervisor_start_token"))
+                    sentence = matched_handoff_message(os.getpid(), payload.get("supervisor_start_token"))
+                except Exception as fmt_exc:
+                    write(f"device startup refusal lookup failed: {fmt_exc}")
+                    sentence = None
                 if sentence is not None:
                     write(technical)
                     return fail(sentence, 2, started_at=restart_started_at)
@@ -580,10 +588,14 @@ def _run_restart_job(
             try:
                 handoff.wait_for_stopped(stopped_generations)
             except Exception as exc:
-                from vibe.device_start_messages import matched_handoff_message
-
                 technical = f'previous device process exit not established: {exc}'
-                sentence = matched_handoff_message(os.getpid(), payload.get("supervisor_start_token"))
+                try:
+                    from vibe.device_start_messages import matched_handoff_message
+
+                    sentence = matched_handoff_message(os.getpid(), payload.get("supervisor_start_token"))
+                except Exception as fmt_exc:
+                    write(f'device startup refusal lookup failed: {fmt_exc}')
+                    sentence = None
                 if sentence is not None:
                     write(technical)
                 return fail(sentence or technical, 2, started_at=restart_started_at)
@@ -598,7 +610,6 @@ def _run_restart_job(
             outcome["running_version"] = None
         write("starting service")
         start_runtime_started_at = time.monotonic()
-        start_invoked_at = time.time()
         service_start = runtime.ProcessStartInfo()
         ui_start = runtime.ProcessStartInfo()
 
@@ -612,9 +623,13 @@ def _run_restart_job(
         def matched_start_refusal(pid: int | None):
             if not device_channel_release.SHIPS_V1 or not pid:
                 return None
-            from vibe.device_start_messages import refused_start_result, resolve_service_start_token
+            try:
+                from vibe.device_start_messages import refused_start_result, resolve_service_start_token
 
-            return refused_start_result(pid, resolve_service_start_token(pid), since=start_invoked_at)
+                return refused_start_result(pid, resolve_service_start_token(pid))
+            except Exception as fmt_exc:
+                write(f"device startup refusal lookup failed: {fmt_exc}")
+                return None
 
         try:
             start_options = {'defer_ui_until_service_ready': True} if handoff is not None else {}

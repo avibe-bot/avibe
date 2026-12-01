@@ -555,11 +555,8 @@ impl RuntimeHost {
         // A launcher may report its non-zero exit after an earlier bootstrap
         // timed out. Re-check the retained watch before deciding this run is
         // already waiting on a viable launch, reading its last verdict first.
-        if let Some(code) = self.retained_exit_failure(&origin).await {
-            return publish(
-                sink,
-                BootstrapStatus::failed(&origin, attempt, BootstrapNotice::new(code), true),
-            );
+        if let Some(notice) = self.retained_exit_failure(&origin).await {
+            return publish(sink, BootstrapStatus::failed(&origin, attempt, notice, true));
         }
         // A development override points at another local Runtime and is treated
         // as externally managed. The shell must not start a differently
@@ -818,11 +815,8 @@ impl RuntimeHost {
                     _ => publish(sink, receipt_invalid(&origin, attempt)),
                 };
             }
-            if let Some(code) = self.retained_exit_failure(&origin).await {
-                return publish(
-                    sink,
-                    BootstrapStatus::failed(&origin, attempt, BootstrapNotice::new(code), true),
-                );
+            if let Some(notice) = self.retained_exit_failure(&origin).await {
+                return publish(sink, BootstrapStatus::failed(&origin, attempt, notice, true));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             let _ = tokio::time::timeout(remaining, watch.receipt_changed(remaining)).await;
@@ -1043,7 +1037,7 @@ impl RuntimeHost {
     /// wait for it, bounded, then present a failure verdict it carries (such as
     /// `database_disk_full`) ahead of the generic exit code. A verdict already
     /// presented is not shown again; the exit then only releases the retry slot.
-    async fn retained_exit_failure(&self, origin: &LoopbackOrigin) -> Option<BootstrapNoticeCode> {
+    async fn retained_exit_failure(&self, origin: &LoopbackOrigin) -> Option<BootstrapNotice> {
         let watch = self
             .launched_runtime()
             .attempt
@@ -1068,11 +1062,11 @@ impl RuntimeHost {
                 {
                     watch.acknowledge_receipt_failure();
                     let _ = self.clear_failed_launch();
-                    return Some(receipt_failure_notice(receipt.reason));
+                    return Some(receipt_failure_notice_from_receipt(&receipt));
                 }
             }
         }
-        self.clear_failed_launch()
+        self.clear_failed_launch().map(BootstrapNotice::new)
     }
 
     /// Readiness timeout releases only a completed helper, never the liveness

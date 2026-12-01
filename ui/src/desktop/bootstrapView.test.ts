@@ -135,6 +135,8 @@ describe('projectBootstrapCard', () => {
       phase: 'failed',
       message: zhCatalog.shellUnavailable,
       messageParts: [{ kind: 'text', text: zhCatalog.shellUnavailable }],
+      hint: null,
+      hintParts: [],
       showHint: false,
       showTrack: false,
       origin: null,
@@ -201,37 +203,70 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
     expect(card.originEl.textContent).toBe('');
   });
 
-  it('renders device start refusals with validated placeholders, fallbacks, and mailto links without HTML injection', () => {
+  it('renders device start refusals in three parts (do, why, mono detail) with fallbacks and safe mailto links', () => {
     expect(DEFAULT_SUPPORT_EMAIL).toBe(SUPPORT_EMAIL);
 
-    // A1 with invalid/unreadable label falls back to A1 without process.
-    expect(
-      localizeNotice(
-        { code: 'partial_cut_waiting_for_process', pid: 4821, label: 'process command unreadable' },
-        enCatalog,
-      ),
-    ).toBe(enCatalog.notices.partial_cut_waiting_for_recovery);
-    expect(
-      localizeNotice({ code: 'partial_cut_waiting_for_process', pid: 0, label: 'python main.py' }, zhCatalog),
-    ).toBe(zhCatalog.notices.partial_cut_waiting_for_recovery);
-
-    // A1 with valid pid and closed-vocabulary label formats both.
-    const a1Process = localizeNotice(
-      { code: 'partial_cut_waiting_for_process', pid: 4821, label: 'python main.py' },
-      enCatalog,
-    );
-    expect(a1Process).toContain('python main.py (PID 4821)');
-
-    // A2/A3/A4 with missing or control-char path fall back to genericFailure.
-    for (const code of ['registry_link_target_missing', 'registry_unreadable', 'registry_recovery_files_present']) {
-      expect(localizeNotice({ code }, enCatalog)).toBe(enCatalog.genericFailure);
-      expect(localizeNotice({ code, path: '/tmp/bad\npath' }, enCatalog)).toBe(enCatalog.genericFailure);
+    const a1NoProcEn = enCatalog.notices.partial_cut_waiting_for_recovery;
+    const a1NoProcZh = zhCatalog.notices.partial_cut_waiting_for_recovery;
+    if (typeof a1NoProcEn === 'string' || typeof a1NoProcZh === 'string') {
+      throw new Error('expected structured do/why notice for partial_cut_waiting_for_recovery');
     }
 
-    // A4 renders a single mailto link for support and treats hostile path text as literal text.
+    // A1 with invalid/unreadable label falls back to A1 without process (keeps loopback origin).
+    const unreadable = projectBootstrapCard(
+      status({
+        phase: 'failed',
+        origin: LOOPBACK_ORIGIN,
+        notice: { code: 'partial_cut_waiting_for_process', pid: 4821, label: 'process command unreadable' },
+        retryable: true,
+      }),
+      enCatalog,
+    );
+    expect(unreadable.message).toBe(a1NoProcEn.do);
+    expect(unreadable.hint).toBe(a1NoProcEn.why);
+    expect(unreadable.showHint).toBe(true);
+    expect(unreadable.origin).toBe(LOOPBACK_ORIGIN);
+
+    expect(
+      localizeNotice({ code: 'partial_cut_waiting_for_process', pid: 0, label: 'python main.py' }, zhCatalog),
+    ).toBe(a1NoProcZh.do);
+
+    // A1 with valid pid and closed-vocabulary label renders do/why + "{label} (PID {pid})" on the mono line.
+    const a1Process = projectBootstrapCard(
+      status({
+        phase: 'failed',
+        origin: LOOPBACK_ORIGIN,
+        notice: { code: 'partial_cut_waiting_for_process', pid: 4821, label: 'python main.py' },
+        retryable: true,
+      }),
+      enCatalog,
+    );
+    expect(a1Process.message).toBe(
+      'Quit the program below and choose Try again, or restart this computer and open Avibe again.',
+    );
+    expect(a1Process.hint).toBe("The last update didn't finish, and Avibe is waiting for that program to exit.");
+    expect(a1Process.showHint).toBe(true);
+    expect(a1Process.origin).toBe('python main.py (PID 4821)');
+
+    // A2/A3/A4 with missing or control-char path fall back to genericFailure (no hint, loopback origin).
+    for (const code of ['registry_link_target_missing', 'registry_unreadable', 'registry_recovery_files_present']) {
+      const missing = projectBootstrapCard(
+        status({ phase: 'failed', origin: LOOPBACK_ORIGIN, notice: { code }, retryable: true }),
+        enCatalog,
+      );
+      expect(missing.message).toBe(enCatalog.genericFailure);
+      expect(missing.showHint).toBe(false);
+      expect(missing.origin).toBe(LOOPBACK_ORIGIN);
+
+      expect(localizeNotice({ code, path: '/tmp/bad\npath' }, enCatalog)).toBe(enCatalog.genericFailure);
+      expect(localizeNotice({ code, path: '/Users/a\u202eb/vibe.sqlite' }, enCatalog)).toBe(enCatalog.genericFailure);
+      expect(localizeNotice({ code, path: '/Users/a\u2066b/vibe.sqlite' }, enCatalog)).toBe(enCatalog.genericFailure);
+    }
+
+    // A4 renders do in #message, why with a single mailto link in #hint, and hostile path verbatim on #origin.
     const host = document.createElement('div');
     const card = mountBootstrapCard(host, '/logo.png');
-    const hostilePath = '/Users/<mail>{{support}}</mail>/$&$1/state.db';
+    const hostilePath = '/Users/<mail>{{support}}</mail>/$&$1/vibe.sqlite';
     applyBootstrapCardView(
       card,
       projectBootstrapCard(
@@ -246,10 +281,14 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
       ),
       enCatalog,
     );
-    const links = card.messageEl.querySelectorAll('a');
+    expect(card.messageEl.querySelectorAll('a')).toHaveLength(0);
+    expect(card.hintEl.hidden).toBe(false);
+    const links = card.hintEl.querySelectorAll('a');
     expect(links).toHaveLength(1);
     expect(links[0]?.getAttribute('href')).toBe(`mailto:${SUPPORT_EMAIL}`);
     expect(links[0]?.textContent).toBe(SUPPORT_EMAIL);
-    expect(card.messageEl.textContent).toContain(hostilePath);
+    expect(card.originRowEl.hidden).toBe(false);
+    expect(card.originEl.textContent).toBe(hostilePath);
+    expect(card.originEl.querySelectorAll('a')).toHaveLength(0);
   });
 });

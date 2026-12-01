@@ -8,7 +8,7 @@ import type { BootstrapStatus } from '@/desktop/bootstrapView';
 import { frames, type FrameSpec } from '../../frame';
 
 const LOOPBACK_ORIGIN = 'http://127.0.0.1:5123';
-const SAMPLE_DB_PATH = '/Users/alex/.avibe/state/state.db';
+const SAMPLE_DB_PATH = '/Users/alex/.avibe/state/vibe.sqlite';
 
 const frame = (
   name: string,

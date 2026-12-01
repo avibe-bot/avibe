@@ -98,6 +98,7 @@
   max-width: 32ch;
   font-size: 13px;
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
 .desktop-bootstrap__hint[hidden] {
@@ -111,6 +112,8 @@
 .desktop-bootstrap__origin {
   margin: 0;
   min-height: 18px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .desktop-bootstrap__origin[hidden] {

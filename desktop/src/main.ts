@@ -65,7 +65,7 @@ function render(status: BootstrapStatus): void {
 
 /** The second line appears only while the app is still starting, and only once the wait is long. */
 function showSlowHint(): void {
-  hintEl.hidden = !projectBootstrapCard(lastStatus, catalog, { slow, unavailable, supportEmail: SUPPORT_EMAIL }).showHint
+  applyView(projectBootstrapCard(lastStatus, catalog, { slow, unavailable, supportEmail: SUPPORT_EMAIL }))
 }
 
 /** The page's state before the first status arrives: the app is starting. */
@@ -104,7 +104,7 @@ helpEl.addEventListener('click', () => {
   })
 })
 
-messageEl.addEventListener('click', (event) => {
+function handleSupportMailClick(event: Event): void {
   if (!(event.target instanceof Element) || !event.target.closest('a.desktop-bootstrap__mail')) {
     return
   }
@@ -112,7 +112,10 @@ messageEl.addEventListener('click', (event) => {
   void invoke('open_support_mail').catch((error: unknown) => {
     console.error('support mail could not be opened', error)
   })
-})
+}
+
+messageEl.addEventListener('click', handleSupportMailClick)
+hintEl.addEventListener('click', handleSupportMailClick)
 
 function start(): Promise<void> {
   return connect({

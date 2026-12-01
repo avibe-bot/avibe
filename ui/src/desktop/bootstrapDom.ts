@@ -80,26 +80,30 @@ export function mountBootstrapCard(container: HTMLElement, markSrc: string): Boo
   return bindBootstrapCard(stage, stage);
 }
 
+function renderPartsInto(target: HTMLElement, parts: readonly BootstrapCardView['messageParts'][number][]): void {
+  const doc = target.ownerDocument;
+  target.replaceChildren();
+  for (const part of parts) {
+    if (part.kind === 'mail') {
+      const link = doc.createElement('a');
+      link.className = 'desktop-bootstrap__mail';
+      link.href = `mailto:${part.email}`;
+      link.textContent = part.email;
+      target.appendChild(link);
+    } else if (part.text.length > 0) {
+      target.appendChild(doc.createTextNode(part.text));
+    }
+  }
+}
+
 export function applyBootstrapCardView(
   elements: BootstrapCardElements,
   view: BootstrapCardView,
   catalog: BootstrapCatalog,
 ): void {
   elements.phaseTarget.dataset.phase = view.phase;
-  const doc = elements.messageEl.ownerDocument;
-  elements.messageEl.replaceChildren();
-  for (const part of view.messageParts) {
-    if (part.kind === 'mail') {
-      const link = doc.createElement('a');
-      link.className = 'desktop-bootstrap__mail';
-      link.href = `mailto:${part.email}`;
-      link.textContent = part.email;
-      elements.messageEl.appendChild(link);
-    } else if (part.text.length > 0) {
-      elements.messageEl.appendChild(doc.createTextNode(part.text));
-    }
-  }
-  elements.hintEl.textContent = catalog.slowStart;
+  renderPartsInto(elements.messageEl, view.messageParts);
+  renderPartsInto(elements.hintEl, view.hintParts);
   elements.hintEl.hidden = !view.showHint;
   elements.trackEl.hidden = !view.showTrack;
   elements.originEl.textContent = view.origin ?? '';

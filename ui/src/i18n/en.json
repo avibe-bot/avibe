@@ -60,14 +60,38 @@
       "workbench_navigation_failed": "Avibe could not open the Workbench in this window.",
       "database_disk_full": "Avibe couldn't update its database because the disk is full. Nothing was changed. Free some space on the disk that holds your Avibe data, then choose Try again.",
       "database_disk_full_unconfirmed": "Avibe couldn't update its database because the disk is full. Free some space on the disk that holds your Avibe data, then choose Try again.",
-      "partial_cut_waiting_for_recovery": "An Avibe update was interrupted half-way and an older Avibe process may still be running, so Avibe did not start; restart this computer, then open Avibe again.",
-      "partial_cut_waiting_for_process": "An Avibe update was interrupted half-way and is waiting for {{label}} (PID {{pid}}) to exit, so Avibe did not start; quit that program if you do not need it, or restart this computer, then open Avibe again.",
-      "registry_link_target_missing": "Avibe's database at {{path}} is a link to a file that is missing, so Avibe did not start and changed nothing; put the file it points to back (for example reconnect the drive it is on), or, to start fresh, remove the link, then open Avibe again.",
-      "registry_unreadable": "Avibe could not read its database at {{path}}, so it did not start and changed nothing; check that the disk holding it is connected and the file can be read, then open Avibe again.",
-      "registry_recovery_files_present": "Avibe's database at {{path}} is missing or empty while the files that go with it are still beside it, so Avibe did not start and changed nothing; put the database back (for example from a backup) and leave the files beside it as they are, then open Avibe again, or contact <mail>{{support}}</mail> if you have no copy of it.",
-      "registry_busy": "Avibe's database is in use by another program right now, so Avibe did not start; choose Try again in a moment, and if this stays, restart this computer.",
-      "registry_phase_unknown": "Avibe could not tell whether its database was left half-way through a change, so it did not start and changed nothing (this alone does not mean data is lost); restart this computer, then open Avibe again, and if this stays, do not delete, move or replace any Avibe files, and contact <mail>{{support}}</mail>.",
-      "partial_cut_record_conflict": "An Avibe update was interrupted half-way and Avibe's record of the processes it ran before does not match what is running on this computer, so Avibe did not start; restart this computer, then open Avibe again, and if this stays, do not delete, move or replace any Avibe files, and contact <mail>{{support}}</mail>."
+      "partial_cut_waiting_for_recovery": {
+        "do": "Restart this computer, then open Avibe again.",
+        "why": "The last update didn't finish, and an older Avibe may still be running."
+      },
+      "partial_cut_waiting_for_process": {
+        "do": "Quit the program below and choose Try again, or restart this computer and open Avibe again.",
+        "why": "The last update didn't finish, and Avibe is waiting for that program to exit."
+      },
+      "registry_link_target_missing": {
+        "do": "Put the database file back (for example reconnect the drive it is on), then choose Try again.",
+        "why": "Avibe's database is a link to a file that can't be found. Nothing was changed. To start fresh instead, remove the link."
+      },
+      "registry_unreadable": {
+        "do": "Check that the drive holding the database is connected and the file can be read, then choose Try again.",
+        "why": "Avibe couldn't read its database. Nothing was changed."
+      },
+      "registry_recovery_files_present": {
+        "do": "Put the database file back (for example from a backup), leave the files beside it as they are, then choose Try again.",
+        "why": "Avibe's database is missing or empty. Nothing was changed. If you have no backup, send the output of vibe status and the newest log file to <mail>{{support}}</mail>."
+      },
+      "registry_busy": {
+        "do": "Wait a moment and choose Try again; if it still doesn't start, restart this computer.",
+        "why": "Another program is using Avibe's database."
+      },
+      "registry_phase_unknown": {
+        "do": "Restart this computer, then open Avibe again.",
+        "why": "Avibe couldn't tell what state its database is in, so it didn't start and changed nothing; that alone doesn't mean data is lost. If it still happens after the restart, don't delete, move or replace any Avibe files, and send the output of vibe status and the newest log file to <mail>{{support}}</mail>."
+      },
+      "partial_cut_record_conflict": {
+        "do": "Restart this computer, then open Avibe again.",
+        "why": "The last update didn't finish, and Avibe's record of its earlier processes doesn't match what is running. If it still happens after the restart, don't delete, move or replace any Avibe files, and send the output of vibe status and the newest log file to <mail>{{support}}</mail>."
+      }
     },
     "tray": {
       "open": "Open Avibe",

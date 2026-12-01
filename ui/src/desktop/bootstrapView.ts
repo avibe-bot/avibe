@@ -8,7 +8,7 @@
 
 export type BootstrapPhase = 'probing' | 'starting' | 'ready' | 'failed';
 
-export type NoticeCode =
+export type PlainNoticeCode =
   | 'preparing'
   | 'probing'
   | 'adopted'
@@ -26,7 +26,9 @@ export type NoticeCode =
   | 'ready_timeout'
   | 'workbench_navigation_failed'
   | 'database_disk_full'
-  | 'database_disk_full_unconfirmed'
+  | 'database_disk_full_unconfirmed';
+
+export type StructuredNoticeCode =
   | 'registry_link_target_missing'
   | 'registry_unreadable'
   | 'registry_recovery_files_present'
@@ -35,6 +37,8 @@ export type NoticeCode =
   | 'partial_cut_waiting_for_recovery'
   | 'partial_cut_waiting_for_process'
   | 'partial_cut_record_conflict';
+
+export type NoticeCode = PlainNoticeCode | StructuredNoticeCode;
 
 export interface BootstrapNotice {
   code: string;
@@ -52,6 +56,13 @@ export interface BootstrapStatus {
   retryable: boolean;
 }
 
+export interface StructuredNoticeEntry {
+  do: string;
+  why: string;
+}
+
+export type NoticeEntry = string | StructuredNoticeEntry;
+
 export interface BootstrapCatalog {
   retry: string;
   installationHelp: string;
@@ -59,7 +70,7 @@ export interface BootstrapCatalog {
   shellUnavailable: string;
   slowStart: string;
   genericFailure: string;
-  notices: Record<NoticeCode, string>;
+  notices: Record<PlainNoticeCode, string> & Record<StructuredNoticeCode, StructuredNoticeEntry>;
 }
 
 export interface BootstrapViewOptions {
@@ -76,9 +87,12 @@ export interface BootstrapCardView {
   phase: BootstrapPhase;
   message: string;
   messageParts: readonly BootstrapMessagePart[];
+  /** Secondary text under the body: slow-start hint while starting, or refusal reason ("why"). */
+  hint: string | null;
+  hintParts: readonly BootstrapMessagePart[];
   showHint: boolean;
   showTrack: boolean;
-  /** Validated local loopback origin, shown only on failure states that have one. */
+  /** Mono line: refusal process (`label (PID pid)`) or database path, otherwise validated loopback origin on failures. */
   origin: string | null;
   showRetry: boolean;
   showHelp: boolean;
@@ -139,13 +153,24 @@ const PATH_NOTICE_CODES: ReadonlySet<NoticeCode> = new Set([
   'registry_recovery_files_present',
 ]);
 
+function isForbiddenPathCodeUnit(code: number): boolean {
+  return (
+    code < 0x20
+    || (code >= 0x7f && code <= 0x9f)
+    || code === 0x061c
+    || code === 0x200e
+    || code === 0x200f
+    || (code >= 0x202a && code <= 0x202e)
+    || (code >= 0x2066 && code <= 0x2069)
+  );
+}
+
 function isValidPathValue(path: unknown): path is string {
   if (typeof path !== 'string' || path.length === 0) {
     return false;
   }
   for (let index = 0; index < path.length; index += 1) {
-    const code = path.charCodeAt(index);
-    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
+    if (isForbiddenPathCodeUnit(path.charCodeAt(index))) {
       return false;
     }
   }
@@ -198,45 +223,72 @@ export function selectLocale(languages: readonly string[]): 'en' | 'zh' {
   return 'en';
 }
 
-export function localizeNoticeParts(
+interface ResolvedNotice {
+  messageParts: readonly BootstrapMessagePart[];
+  hintParts: readonly BootstrapMessagePart[];
+  /** Optional mono-line detail (process or path) that replaces the loopback address on refused starts. */
+  detail: string | null;
+}
+
+function renderNoticeEntry(
+  entry: NoticeEntry,
+  values: Record<string, string>,
+  supportEmail: string,
+  detail: string | null = null,
+): ResolvedNotice {
+  if (typeof entry === 'string') {
+    return {
+      messageParts: renderTemplateParts(entry, values, supportEmail),
+      hintParts: [],
+      detail,
+    };
+  }
+  return {
+    messageParts: renderTemplateParts(entry.do, values, supportEmail),
+    hintParts: renderTemplateParts(entry.why, values, supportEmail),
+    detail,
+  };
+}
+
+function resolveNotice(
   notice: BootstrapNotice,
   catalog: BootstrapCatalog,
   supportEmail = DEFAULT_SUPPORT_EMAIL,
-): readonly BootstrapMessagePart[] {
+): ResolvedNotice {
   if (!NOTICE_CODES.has(notice.code)) {
-    return plainParts(catalog.genericFailure);
+    return { messageParts: plainParts(catalog.genericFailure), hintParts: [], detail: null };
   }
   const code = notice.code as NoticeCode;
-  const template = catalog.notices[code];
+  const entry = catalog.notices[code];
   if (code === 'ready_timeout') {
     if (!Number.isSafeInteger(notice.seconds) || (notice.seconds ?? -1) < 0) {
-      return plainParts(catalog.genericFailure);
+      return { messageParts: plainParts(catalog.genericFailure), hintParts: [], detail: null };
     }
-    return renderTemplateParts(template, { seconds: String(notice.seconds) }, supportEmail);
+    return renderNoticeEntry(entry, { seconds: String(notice.seconds) }, supportEmail);
   }
   if (code === 'partial_cut_waiting_for_process') {
     const validPid = Number.isSafeInteger(notice.pid) && (notice.pid ?? 0) > 0;
     const validLabel = typeof notice.label === 'string' && VALID_BLOCKER_LABELS.has(notice.label);
     if (!validPid || !validLabel) {
-      return renderTemplateParts(
-        catalog.notices.partial_cut_waiting_for_recovery,
-        { support: supportEmail },
-        supportEmail,
-      );
+      return renderNoticeEntry(catalog.notices.partial_cut_waiting_for_recovery, {}, supportEmail);
     }
-    return renderTemplateParts(
-      template,
-      { pid: String(notice.pid), label: notice.label as string, support: supportEmail },
-      supportEmail,
-    );
+    return renderNoticeEntry(entry, {}, supportEmail, `${notice.label as string} (PID ${notice.pid})`);
   }
   if (PATH_NOTICE_CODES.has(code)) {
     if (!isValidPathValue(notice.path)) {
-      return plainParts(catalog.genericFailure);
+      return { messageParts: plainParts(catalog.genericFailure), hintParts: [], detail: null };
     }
-    return renderTemplateParts(template, { path: notice.path, support: supportEmail }, supportEmail);
+    return renderNoticeEntry(entry, {}, supportEmail, notice.path);
   }
-  return renderTemplateParts(template, { support: supportEmail }, supportEmail);
+  return renderNoticeEntry(entry, {}, supportEmail);
+}
+
+export function localizeNoticeParts(
+  notice: BootstrapNotice,
+  catalog: BootstrapCatalog,
+  supportEmail = DEFAULT_SUPPORT_EMAIL,
+): readonly BootstrapMessagePart[] {
+  return resolveNotice(notice, catalog, supportEmail).messageParts;
 }
 
 export function localizeNotice(
@@ -262,6 +314,9 @@ export function showInstallHelp(notice: BootstrapNotice): boolean {
  * to the Workbench — a user does not need to read `127.0.0.1:port` on startup.
  * It is shown only in failure states that carry a validated origin, where it
  * supports diagnosis and anchors copy such as `runtime_ownership_lost`.
+ * Structured device-start refusals render action ("do") in the body, cause
+ * ("why") in the secondary line, and any validated process or database path on
+ * the mono line in place of the loopback address.
  */
 export function projectBootstrapCard(
   status: BootstrapStatus | null,
@@ -276,6 +331,8 @@ export function projectBootstrapCard(
       phase: 'failed',
       message: catalog.shellUnavailable,
       messageParts,
+      hint: null,
+      hintParts: [],
       showHint: false,
       showTrack: false,
       origin: null,
@@ -286,11 +343,17 @@ export function projectBootstrapCard(
     };
   }
   if (!status) {
-    const messageParts = plainParts(catalog.notices.preparing);
+    const preparing = typeof catalog.notices.preparing === 'string'
+      ? catalog.notices.preparing
+      : catalog.notices.preparing.do;
+    const messageParts = plainParts(preparing);
+    const hintParts = slow ? plainParts(catalog.slowStart) : [];
     return {
       phase: 'probing',
-      message: catalog.notices.preparing,
+      message: preparing,
       messageParts,
+      hint: slow ? catalog.slowStart : null,
+      hintParts,
       showHint: slow,
       showTrack: true,
       origin: null,
@@ -303,16 +366,26 @@ export function projectBootstrapCard(
 
   const isFailed = status.phase === 'failed';
   const trimmedOrigin = status.origin.trim();
-  const origin = isFailed && trimmedOrigin.length > 0 ? trimmedOrigin : null;
+  const fallbackOrigin = isFailed && trimmedOrigin.length > 0 ? trimmedOrigin : null;
   const showRetry = isFailed && status.retryable;
   const showHelp = isFailed && showInstallHelp(status.notice);
-  const messageParts = localizeNoticeParts(status.notice, catalog, supportEmail);
+  const resolved = resolveNotice(status.notice, catalog, supportEmail);
+  const showSlow = slow && status.phase !== 'failed' && status.phase !== 'ready';
+  const hintParts = resolved.hintParts.length > 0
+    ? resolved.hintParts
+    : showSlow
+      ? plainParts(catalog.slowStart)
+      : [];
+  const hint = hintParts.length > 0 ? joinParts(hintParts) : null;
+  const origin = isFailed ? (resolved.detail ?? fallbackOrigin) : null;
 
   return {
     phase: status.phase,
-    message: joinParts(messageParts),
-    messageParts,
-    showHint: slow && status.phase !== 'failed' && status.phase !== 'ready',
+    message: joinParts(resolved.messageParts),
+    messageParts: resolved.messageParts,
+    hint,
+    hintParts,
+    showHint: hintParts.length > 0,
     // The Runtime is either coming up or it is not; a determinate bar would be a
     // lie, and a bar after failure would suggest work is still happening.
     showTrack: !isFailed,

@@ -43,40 +43,47 @@ def test_allowed_blocker_labels_match_handoff_vocabulary_excluding_unreadable():
     assert "process command unreadable" not in device_start_messages.ALLOWED_BLOCKER_LABELS
 
 
-def test_all_19_reasons_render_exact_single_sentences_without_internal_terms():
-    db_path = "/Users/alex/.avibe/state/state.db"
+def test_all_19_reasons_render_exact_messages_without_internal_terms():
+    db_path = "/Users/alex/.avibe/state/vibe.sqlite"
     cases = [
-        ({"reason": "partial_cut_waiting_for_recovery"}, "run `vibe stop`, then `vibe start` again"),
+        (
+            {"reason": "partial_cut_waiting_for_recovery"},
+            "Run `vibe stop`, then `vibe start`; if that doesn't help, restart this computer.\n",
+        ),
         (
             {"reason": "partial_cut_waiting_for_process", "pid": 4821, "label": "python main.py"},
-            "waiting for python main.py (PID 4821) to exit",
+            "\npython main.py (PID 4821)",
         ),
         (
             {"reason": "registry_link_target_missing", "path": db_path},
-            f"Avibe's database at {db_path} is a link to a file that is missing",
+            f"Put the database file back (for example reconnect the drive it is on), then run `vibe start` again.\n"
+            f"Avibe's database is a link to a file that can't be found. Nothing was changed. "
+            f"To start fresh instead, remove the link.\n{db_path}",
         ),
         (
             {"reason": "registry_unreadable", "path": db_path},
-            f"Avibe could not read its database at {db_path}",
+            f"Check that the drive holding the database is connected and the file can be read, then run `vibe start` again.\n"
+            f"Avibe couldn't read its database. Nothing was changed.\n{db_path}",
         ),
         (
             {"reason": "registry_recovery_files_present", "path": db_path},
-            f"contact {device_start_messages.SUPPORT_EMAIL} if you have no copy of it.",
+            f"send the output of vibe status and the newest log file to {device_start_messages.SUPPORT_EMAIL}.\n{db_path}",
         ),
-        ({"reason": "registry_busy"}, "in use by another program right now"),
+        ({"reason": "registry_busy"}, "Another program is using Avibe's database."),
         (
             {"reason": "registry_phase_unknown"},
-            f"do not delete, move or replace any Avibe files, and contact {device_start_messages.SUPPORT_EMAIL}.",
+            f"If it still happens after the restart, don't delete, move or replace any Avibe files, "
+            f"and send the output of vibe status and the newest log file to {device_start_messages.SUPPORT_EMAIL}.",
         ),
         (
             {"reason": "partial_cut_record_conflict", "pid": 999, "label": "python main.py"},
-            f"record of the processes it ran before does not match what is running on this computer",
+            "Avibe's record of its earlier processes doesn't match what is running.",
         ),
         (
             {"reason": "coverage_unknown_process", "pid": 4821, "label": "python main.py"},
             "python main.py (PID 4821).",
         ),
-        ({"reason": "coverage_unknown"}, "run `vibe restart`, and if this stays, restart this computer."),
+        ({"reason": "coverage_unknown"}, "Device features are not ready: Avibe could not confirm"),
         (
             {"reason": "waiting_for_previous_service", "pid": 777, "label": "python main.py"},
             "previous Avibe (PID 777) to exit",
@@ -92,7 +99,10 @@ def test_all_19_reasons_render_exact_single_sentences_without_internal_terms():
         ({"reason": "private_store_unavailable"}, "Clear Health data in Settings › Devices"),
         (
             {"reason": "record_conflict", "pid": 888, "label": "python main.py"},
-            f"contact {device_start_messages.SUPPORT_EMAIL}.",
+            f"Device features are not ready: Avibe's record of its earlier processes does not match "
+            f"what is running on this computer; restart this computer, and if this stays, do not "
+            f"delete, move or replace any Avibe files, and send the output of vibe status and the "
+            f"newest log file to {device_start_messages.SUPPORT_EMAIL}.",
         ),
         ({"reason": "registry_uninitialized"}, "will restart once by itself"),
     ]
@@ -105,6 +115,15 @@ def test_all_19_reasons_render_exact_single_sentences_without_internal_terms():
         assert forbidden.search(message) is None, f"internal term leaked in {payload}: {message}"
         if payload["reason"] in ("record_conflict", "partial_cut_record_conflict"):
             assert "PID" not in message and "999" not in message and "888" not in message
+        if payload["reason"] in device_start_messages.REFUSAL_REASONS:
+            lines = message.splitlines()
+            expected_lines = (
+                3
+                if payload["reason"] in device_start_messages.PATH_REASONS
+                or payload["reason"] == "partial_cut_waiting_for_process"
+                else 2
+            )
+            assert len(lines) == expected_lines, f"{payload} expected {expected_lines} lines, got {lines}"
 
 
 def test_process_display_rule_drops_unreadable_invalid_or_reused_pid(monkeypatch):
@@ -224,15 +243,23 @@ def test_desktop_startup_receipt_v1_rejects_v2_and_v2_validates_fields():
         "reason": "partial_cut_waiting_for_recovery",
     }
 
-    # v2 drops invalid paths and bounds valid non-ASCII paths well under 4096 bytes.
-    bad_path = desktop_startup.desktop_start_receipt_line(
-        origin="http://127.0.0.1:5123",
-        outcome="failed",
-        reason="registry_unreadable",
-        schema_version=2,
-        path="relative/state.db",
-    )
-    assert "path" not in json.loads(bad_path.removeprefix(desktop_startup.DESKTOP_START_RECEIPT_PREFIX))
+    # v2 drops invalid paths (relative, control chars, bidi format chars) and bounds valid non-ASCII paths.
+    for invalid_path in (
+        "relative/vibe.sqlite",
+        "/tmp/bad\npath",
+        "/Users/a\u202eb/vibe.sqlite",
+        "/Users/a\u2066b/vibe.sqlite",
+        "/Users/a\u200fb/vibe.sqlite",
+    ):
+        assert device_start_messages.valid_path(invalid_path) is None
+        bad_path = desktop_startup.desktop_start_receipt_line(
+            origin="http://127.0.0.1:5123",
+            outcome="failed",
+            reason="registry_unreadable",
+            schema_version=2,
+            path=invalid_path,
+        )
+        assert "path" not in json.loads(bad_path.removeprefix(desktop_startup.DESKTOP_START_RECEIPT_PREFIX))
 
     # Worst-case 2-byte UTF-8 characters up to MAX_RECEIPT_PATH_BYTES still fit under 4096 bytes.
     max_non_ascii_path = "/" + ("é" * ((device_start_messages.MAX_RECEIPT_PATH_BYTES - 1) // 2))
@@ -343,6 +370,25 @@ def test_cmd_start_prints_single_sentence_and_negotiates_receipt_version(monkeyp
         "path": str(db_path),
     }
 
+    # If the refusal lookup itself raises, rollback and the v1 Desktop receipt still run.
+    rollback_calls: list[tuple] = []
+    monkeypatch.setattr(runtime, "roll_back_start", lambda *args: rollback_calls.append(args))
+    monkeypatch.setattr(
+        device_start_messages,
+        "refused_start_result",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("handoff read boom")),
+    )
+    with pytest.raises(RuntimeError, match="Vibe service process pid=1234 exited"):
+        cli.cmd_start(open_browser=False, desktop_receipt=True, desktop_receipt_version=2)
+    assert len(rollback_calls) == 1
+    fallback_out = capsys.readouterr().out.strip()
+    assert json.loads(fallback_out.removeprefix(desktop_startup.DESKTOP_START_RECEIPT_PREFIX)) == {
+        "schema_version": 1,
+        "outcome": "failed",
+        "origin": "http://127.0.0.1:5123",
+        "reason": "runtime_not_ready",
+    }
+
 
 def test_cmd_status_adds_message_only_when_switch_on(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_render_status", lambda: json.dumps({"state": "running"}))
@@ -405,7 +451,7 @@ def test_restart_supervisor_maps_cut_state_exceptions_and_logs_technical_cause(m
 
     busy_exc = sqlite3.OperationalError("database is locked")
     msg_busy = device_start_messages.format_cut_state_exception(busy_exc)
-    assert msg_busy is not None and "in use by another program" in msg_busy
+    assert msg_busy is not None and "Another program is using Avibe's database." in msg_busy
 
     msg_unreadable = device_start_messages.format_cut_state_exception(OSError("permission denied"))
     assert msg_unreadable is not None and str(db_path) in msg_unreadable
@@ -441,3 +487,18 @@ def test_restart_supervisor_maps_cut_state_exceptions_and_logs_technical_cause(m
     log_text = (tmp_path / "job-cut-err.log").read_text(encoding="utf-8")
     assert "device storage startup check failed: dangling symlink" in log_text
     assert not (tmp_path / "device-handoff.json").exists()
+
+    # If message formatting raises, the supervisor still records the technical failure.
+    monkeypatch.setattr(
+        device_start_messages,
+        "format_cut_state_exception",
+        lambda _exc: (_ for _ in ()).throw(RuntimeError("formatter boom")),
+    )
+    rc_fallback = restart_supervisor._run_restart_job(
+        job_id="job-cut-fmt-err",
+        delay_seconds=0.0,
+        vibe_path=None,
+        trigger="cli",
+    )
+    assert rc_fallback == 3
+    assert recorded_statuses[-1]["error"] == "device storage startup check failed: dangling symlink"

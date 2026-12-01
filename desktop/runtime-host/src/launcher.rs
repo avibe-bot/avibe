@@ -1658,6 +1658,8 @@ mod tests {
             DiskFullThenExit,
             /// Exits first; its final frame follows inside the exit drain.
             ExitThenFinalFrame,
+            /// Exits first; a v2 path refusal follows inside the exit drain and must keep its path.
+            ExitThenLinkTargetMissing,
         }
         let disk_full = |ready: bool| {
             ReceiptEvent::Receipt(StartupReceipt {
@@ -1674,11 +1676,24 @@ mod tests {
                 path: None,
             })
         };
+        let missing_link_path = "/Users/alex/.avibe/state/vibe.sqlite";
+        let missing_link = || {
+            ReceiptEvent::Receipt(StartupReceipt {
+                schema_version: 2,
+                outcome: StartupReceiptOutcome::Failed,
+                origin: "http://127.0.0.1:5123".to_owned(),
+                reason: Some(StartupReceiptReason::RegistryLinkTargetMissing),
+                pid: None,
+                label: None,
+                path: Some(missing_link_path.to_owned()),
+            })
+        };
         for end in [
             End::Ready,
             End::DiskFullRunning,
             End::DiskFullThenExit,
             End::ExitThenFinalFrame,
+            End::ExitThenLinkTargetMissing,
         ] {
             let stream = StartupReceiptStream::from_events([]);
             let watch = LaunchWatch::with_receipt(stream.clone());
@@ -1721,10 +1736,27 @@ mod tests {
                     watch.record(LaunchExit::Failed);
                     stream.deliver(disk_full(false));
                 }
+                End::ExitThenLinkTargetMissing => {
+                    watch.record(LaunchExit::Failed);
+                    stream.deliver(missing_link());
+                }
             }
             let after = host.bootstrap(&DiscardStatus, BootstrapTrigger::Retry).await;
             match end {
                 End::Ready => assert_eq!(after.phase, BootstrapPhase::Ready),
+                End::ExitThenLinkTargetMissing => {
+                    assert_eq!(after.phase, BootstrapPhase::Failed, "{end:?}");
+                    assert_eq!(
+                        after.notice.code,
+                        BootstrapNoticeCode::RegistryLinkTargetMissing,
+                        "{end:?}: retained exit must keep the v2 refusal code"
+                    );
+                    assert_eq!(
+                        after.notice.path.as_deref(),
+                        Some(missing_link_path),
+                        "{end:?}: retained exit must keep the v2 refusal path"
+                    );
+                }
                 _ => assert_eq!(
                     (after.phase, after.notice.code),
                     (BootstrapPhase::Failed, BootstrapNoticeCode::DatabaseDiskFull),

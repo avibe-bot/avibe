@@ -96,45 +96,48 @@ PROCESS_REASONS: frozenset[str] = frozenset(
 _GENERIC_REFUSAL_MESSAGE = "Avibe could not start; run `vibe status` for details."
 
 _A1_NO_PROCESS = (
-    "An Avibe update was interrupted half-way and an older Avibe process may still be running, "
-    "so Avibe did not start; run `vibe stop`, then `vibe start` again, and if this stays, "
-    "restart this computer."
+    "Run `vibe stop`, then `vibe start`; if that doesn't help, restart this computer.\n"
+    "The last update didn't finish, and an older Avibe may still be running."
 )
 _A1_WITH_PROCESS = (
-    "An Avibe update was interrupted half-way and is waiting for {label} (PID {pid}) to exit, "
-    "so Avibe did not start; quit that program if you do not need it, or restart this computer, "
-    "then run `vibe start` again."
+    "Quit the program below, or restart this computer, then run `vibe start` again.\n"
+    "The last update didn't finish, and Avibe is waiting for that program to exit.\n"
+    "{label} (PID {pid})"
 )
 _A2_LINK_TARGET_MISSING = (
-    "Avibe's database at {path} is a link to a file that is missing, so Avibe did not start "
-    "and changed nothing; put the file it points to back (for example reconnect the drive it "
-    "is on), or, to start fresh, remove the link, then run `vibe start` again."
+    "Put the database file back (for example reconnect the drive it is on), then run `vibe start` again.\n"
+    "Avibe's database is a link to a file that can't be found. Nothing was changed. "
+    "To start fresh instead, remove the link.\n"
+    "{path}"
 )
 _A3_UNREADABLE = (
-    "Avibe could not read its database at {path}, so it did not start and changed nothing; "
-    "check that the disk holding it is connected and the file can be read, then run `vibe start` again."
+    "Check that the drive holding the database is connected and the file can be read, then run `vibe start` again.\n"
+    "Avibe couldn't read its database. Nothing was changed.\n"
+    "{path}"
 )
 _A4_RECOVERY_FILES_PRESENT = (
-    "Avibe's database at {path} is missing or empty while the files that go with it are still "
-    "beside it, so Avibe did not start and changed nothing; put the database back (for example "
-    "from a backup) and leave the files beside it as they are, then run `vibe start` again, "
-    "or contact {support} if you have no copy of it."
+    "Put the database file back (for example from a backup), leave the files beside it as they are, "
+    "then run `vibe start` again.\n"
+    "Avibe's database is missing or empty. Nothing was changed. If you have no backup, "
+    "send the output of vibe status and the newest log file to {support}.\n"
+    "{path}"
 )
 _A5_REGISTRY_BUSY = (
-    "Avibe's database is in use by another program right now, so Avibe did not start; "
-    "run `vibe start` again in a moment, and if this stays, restart this computer."
+    "Wait a moment and run `vibe start` again; if it still doesn't start, restart this computer.\n"
+    "Another program is using Avibe's database."
 )
 _A6_REGISTRY_PHASE_UNKNOWN = (
-    "Avibe could not tell whether its database was left half-way through a change, so it did "
-    "not start and changed nothing (this alone does not mean data is lost); restart this "
-    "computer, then run `vibe start` again, and if this stays, do not delete, move or replace "
-    "any Avibe files, and contact {support}."
+    "Restart this computer, then run `vibe start` again.\n"
+    "Avibe couldn't tell what state its database is in, so it didn't start and changed nothing; "
+    "that alone doesn't mean data is lost. If it still happens after the restart, "
+    "don't delete, move or replace any Avibe files, and send the output of vibe status "
+    "and the newest log file to {support}."
 )
 _A7_PARTIAL_CUT_RECORD_CONFLICT = (
-    "An Avibe update was interrupted half-way and Avibe's record of the processes it ran before "
-    "does not match what is running on this computer, so Avibe did not start; restart this "
-    "computer, then run `vibe start` again, and if this stays, do not delete, move or replace "
-    "any Avibe files, and contact {support}."
+    "Restart this computer, then run `vibe start` again.\n"
+    "The last update didn't finish, and Avibe's record of its earlier processes doesn't match "
+    "what is running. If it still happens after the restart, don't delete, move or replace any "
+    "Avibe files, and send the output of vibe status and the newest log file to {support}."
 )
 _B1_COVERAGE_PROCESS = (
     "Device features are waiting for another program to end before the update can finish: "
@@ -165,9 +168,10 @@ _B6_PRIVATE_STORE_UNAVAILABLE = (
     "recovered by Avibe."
 )
 _B7_RECORD_CONFLICT = (
-    "Device features are not ready: Avibe's record of the processes it ran before does not "
-    "match what is running on this computer; restart this computer, and if this stays, do not "
-    "delete, move or replace any Avibe files, and contact {support}."
+    "Device features are not ready: Avibe's record of its earlier processes does not match "
+    "what is running on this computer; restart this computer, and if this stays, do not "
+    "delete, move or replace any Avibe files, and send the output of vibe status and the "
+    "newest log file to {support}."
 )
 _B8_REGISTRY_UNINITIALIZED = (
     "Avibe is getting its database ready and will restart once by itself; device features "
@@ -322,12 +326,22 @@ def _is_absolute_path(value: str) -> bool:
     return False
 
 
+def _is_forbidden_path_char(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        unicodedata.category(ch) == "Cc"
+        or code in (0x061C, 0x200E, 0x200F)
+        or 0x202A <= code <= 0x202E
+        or 0x2066 <= code <= 0x2069
+    )
+
+
 def valid_path(value: object) -> str | None:
     if not isinstance(value, str) or not value:
         return None
     if not _is_absolute_path(value):
         return None
-    if any(unicodedata.category(ch) == "Cc" for ch in value):
+    if any(_is_forbidden_path_char(ch) for ch in value):
         return None
     try:
         encoded = value.encode("utf-8")
@@ -532,26 +546,10 @@ def _matched_local_status(pid: int | None, start_token: str | None) -> dict[str,
 def refused_start_result(
     pid: int | None,
     start_token: str | None,
-    *,
-    since: float | None = None,
 ) -> StartRefusal | None:
-    """Read a startup refusal belonging to this exact service start.
-
-    Uses ``device_cutover_handoff.refused_start_result`` once #4700 provides it,
-    and otherwise matches master's ``local_status()`` by both ``writer_pid`` and
-    ``writer_start``.
+    """Read a startup refusal belonging to this exact service start by matching
+    master's ``local_status()`` on both ``writer_pid`` and ``writer_start``.
     """
-    if not device_channel_release.SHIPS_V1:
-        return None
-    if type(pid) is not int or pid <= 0:
-        return None
-    from vibe import device_cutover_handoff
-
-    direct = getattr(device_cutover_handoff, "refused_start_result", None)
-    if callable(direct) and since is not None:
-        raw = direct(pid=pid, since=since)
-        return _start_refusal_from_result(raw)
-
     record = _matched_local_status(pid, start_token)
     if record is None:
         return None

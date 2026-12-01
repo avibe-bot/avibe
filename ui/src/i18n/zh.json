@@ -60,14 +60,38 @@
       "workbench_navigation_failed": "Avibe 无法在当前窗口中打开工作台。",
       "database_disk_full": "磁盘已满，Avibe 无法更新数据库。数据没有任何改动。请在存放 Avibe 数据的磁盘上腾出一些空间，然后点击“重试”。",
       "database_disk_full_unconfirmed": "磁盘已满，Avibe 无法更新数据库。请在存放 Avibe 数据的磁盘上腾出一些空间，然后点击“重试”。",
-      "partial_cut_waiting_for_recovery": "Avibe 的更新进行到一半被中断，旧的 Avibe 进程可能还在运行，所以没有启动；请重启电脑，然后重新打开 Avibe。",
-      "partial_cut_waiting_for_process": "Avibe 的更新进行到一半被中断，正在等 {{label}}（进程 {{pid}}）退出，所以没有启动；如果你不需要它，请退出这个程序，或重启电脑，然后重新打开 Avibe。",
-      "registry_link_target_missing": "Avibe 的数据库 {{path}} 是一个链接，但它指向的文件不见了，所以 Avibe 没有启动，也没有改动任何东西；请把它指向的文件放回去（例如重新连接存放它的磁盘），或者，想从头开始的话，删除这个链接，然后重新打开 Avibe。",
-      "registry_unreadable": "Avibe 读不了它的数据库 {{path}}，所以没有启动，也没有改动任何东西；请确认存放它的磁盘已连接、文件可以读取，然后重新打开 Avibe。",
-      "registry_recovery_files_present": "Avibe 的数据库 {{path}} 不见了或是空的，但跟它配套的文件还在旁边，所以 Avibe 没有启动，也没有改动任何东西；请把数据库放回去（例如从备份恢复），旁边的文件保持原样，然后重新打开 Avibe；如果没有它的副本，请联系 <mail>{{support}}</mail>。",
-      "registry_busy": "Avibe 的数据库正被另一个程序占用，所以 Avibe 没有启动；请稍后点击“重试”，如果仍然这样，请重启电脑。",
-      "registry_phase_unknown": "Avibe 无法确定它的数据库是否停在一次改动的中途，所以没有启动，也没有改动任何东西（仅凭这一点不能说明数据已经丢失）；请重启电脑，然后重新打开 Avibe，如果仍然这样，请不要删除、移动或替换 Avibe 的任何文件，并联系 <mail>{{support}}</mail>。",
-      "partial_cut_record_conflict": "Avibe 的更新进行到一半被中断，而且 Avibe 记着的之前运行过的进程，和这台电脑上现在运行的对不上，所以没有启动；请重启电脑，然后重新打开 Avibe，如果仍然这样，请不要删除、移动或替换 Avibe 的任何文件，并联系 <mail>{{support}}</mail>。"
+      "partial_cut_waiting_for_recovery": {
+        "do": "请重启电脑，然后重新打开 Avibe。",
+        "why": "上一次更新没有完成，旧的 Avibe 可能还在运行。"
+      },
+      "partial_cut_waiting_for_process": {
+        "do": "请退出下面这个程序，然后点「重试」；或者重启电脑，然后重新打开 Avibe。",
+        "why": "上一次更新没有完成，Avibe 在等它退出。"
+      },
+      "registry_link_target_missing": {
+        "do": "请把数据库文件放回原处（比如重新连接存放它的磁盘），然后点「重试」。",
+        "why": "Avibe 的数据库是一个链接，它指向的文件找不到了。没有改动任何东西。想从头开始的话，可以删除这个链接。"
+      },
+      "registry_unreadable": {
+        "do": "请确认存放数据库的磁盘已连接、文件可以读取，然后点「重试」。",
+        "why": "Avibe 读不了它的数据库。没有改动任何东西。"
+      },
+      "registry_recovery_files_present": {
+        "do": "请把数据库文件放回去（比如从备份恢复），旁边的文件不要动，然后点「重试」。",
+        "why": "Avibe 的数据库不见了，或者是空的。没有改动任何东西。没有备份的话，请把 vibe status 的输出和最新的日志文件发给 <mail>{{support}}</mail>。"
+      },
+      "registry_busy": {
+        "do": "请稍等一下再点「重试」；还是不行，就重启电脑。",
+        "why": "Avibe 的数据库正被另一个程序占用。"
+      },
+      "registry_phase_unknown": {
+        "do": "请重启电脑，然后重新打开 Avibe。",
+        "why": "Avibe 无法确定数据库的状态，所以没有启动，也没有改动任何东西；这不代表数据丢了。重启后还是这样的话，请不要删除、移动或替换 Avibe 的任何文件，把 vibe status 的输出和最新的日志文件发给 <mail>{{support}}</mail>。"
+      },
+      "partial_cut_record_conflict": {
+        "do": "请重启电脑，然后重新打开 Avibe。",
+        "why": "上一次更新没有完成，而且 Avibe 记录的旧进程和现在运行的对不上。重启后还是这样的话，请不要删除、移动或替换 Avibe 的任何文件，把 vibe status 的输出和最新的日志文件发给 <mail>{{support}}</mail>。"
+      }
     },
     "tray": {
       "open": "打开应用",
