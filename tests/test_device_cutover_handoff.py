@@ -160,12 +160,18 @@ def test_promoted_stop_rediscovers_when_record_changes_and_rejects_pid_reuse(mon
     # publication requires another inventory even if the old target is live.
     p = handoff.processes.Generation(71, 'p-generation', 'ui')
     q = handoff.processes.Generation(72, 'q-generation', 'ui')
-    records = iter((71, 72, 72, 72))
-    monkeypatch.setattr(handoff, '_role_pids', lambda: {'ui': next(records), 'service': None})
+    path = paths.get_runtime_ui_pid_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('71')
     monkeypatch.setattr(handoff, 'previous_service', set)
     monkeypatch.setattr(handoff.processes, 'recorded_pids', set)
     seen = iter(({p}, {p, q}))
-    monkeypatch.setattr(handoff.processes, 'discover', lambda **_: next(seen))
+    def census(**_):
+        result = next(seen)
+        if result == {p}:
+            path.write_text('72')
+        return result
+    monkeypatch.setattr(handoff.processes, 'discover', census)
     class Live:
         def status(self):
             return 'running'
@@ -182,8 +188,18 @@ def test_promoted_stop_rediscovers_when_record_changes_and_rejects_pid_reuse(mon
 def test_supervisor_refusal_only_attributes_a_stable_published_birth(monkeypatch, churn):
     # One synthetic tokenless command, no real process selection or signals.
     pid = 72
-    published = iter((pid, None) * 3)
-    monkeypatch.setattr(handoff, '_role_pids', lambda: {'service': next(published) if churn else pid, 'ui': None})
+    path = paths.get_runtime_pid_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(str(pid))
+    if churn:
+        census = handoff.processes.discover
+        def republish(**kw):
+            result = census(**kw)
+            successor = path.with_name('publication.next')
+            successor.write_text(str(pid))
+            successor.replace(path)  # even the same number is a new publication
+            return result
+        monkeypatch.setattr(handoff.processes, 'discover', republish)
     monkeypatch.setattr(handoff, 'previous_service', set)
     monkeypatch.setattr(handoff.processes, 'recorded_pids', lambda: {pid})
     paths.get_vibe_remote_dir().mkdir(parents=True, exist_ok=True)
@@ -276,8 +292,8 @@ def test_active_job_waits_for_known_retiree_not_a_respawning_source(monkeypatch,
         runtime.release_service_instance_lock()
 
 
-@pytest.mark.parametrize('paired,ready', [(False, True), (False, False), (True, True)])
-def test_service_only_restart_promotes_only_when_owed_and_never_races_ui(monkeypatch, paired, ready):
+@pytest.mark.parametrize('shipping,paired,ready', [(True, False, True), (True, False, False), (True, True, True), (False, False, True)])
+def test_service_only_restart_promotes_only_when_owed_and_never_races_ui(monkeypatch, shipping, paired, ready):
     from core import device_channel_release
     from core.services import settings
     from vibe import desktop_backends, install_generations, restart_supervisor as supervisor
@@ -285,8 +301,11 @@ def test_service_only_restart_promotes_only_when_owed_and_never_races_ui(monkeyp
     # Drive one real restart job, substituting only the OS start/stop and
     # readiness observations. No port, live UI, installed runtime or host scan.
     events = []
-    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
-    monkeypatch.setattr(handoff, 'cut_state', lambda: 'paired' if paired else 'main')
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', shipping)
+    def phase():
+        assert shipping, 'OFF must not probe'
+        return 'paired' if paired else 'main'
+    monkeypatch.setattr(handoff, 'cut_state', phase)
     g = handoff.processes.Generation(71, 'released', 'ui')
     monkeypatch.setattr(handoff, 'stopped_generations', lambda: events.append('select') or {g})
     def exited(target):
@@ -320,13 +339,209 @@ def test_service_only_restart_promotes_only_when_owed_and_never_races_ui(monkeyp
     rc = supervisor._run_restart_job(job_id='device-test', delay_seconds=0, vibe_path=None,
                                      trigger='test', scope='service')
     job = runtime.read_json(runtime.get_restart_status_path())
-    assert job['scope'] == ('service' if paired else 'all')
+    ordinary = paired or not shipping
+    assert job['scope'] == ('service' if ordinary else 'all')
     assert (rc == 0) is ready
-    if paired:
+    if ordinary:
         assert events == ['service-stop', 'service-start', 'ready-check']
     else:
         assert events == ['select', 'full-stop', 'exit-check', 'exit-check', 'service-start', 'ready-check',
                           *(['ui-start', 'ready-check'] if ready else [])]
+
+
+@pytest.mark.parametrize('mode', ['rewritten', 'fresh', 'missing', 'companion'])
+def test_ordinary_supervisor_retires_only_published_generations(tmp_path, monkeypatch, mode):
+    """The incumbent writers publish themselves. Stop real inert children; never start a runtime."""
+    from contextlib import ExitStack
+    import socket
+
+    from tests.fixtures.device_handoff_entry import released_publishers
+    from vibe import desktop_backends, restart_supervisor as supervisor
+
+    tree = tmp_path/'released'
+    pkg = released_publishers(tree)
+    home = tmp_path/'instance'
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    repo = Path(__file__).resolve().parents[1]
+    env = {k: os.environ[k] for k in ('HOME', 'PATH', 'SYSTEMROOT', 'TMPDIR') if k in os.environ}
+    env.update(AVIBE_HOME=str(home), PYTHONPATH=os.pathsep.join(map(str, (tree, repo))), PYTHONDONTWRITEBYTECODE='1')
+    # Age only a distinct retiring generation's installation. Never wait between
+    # installing the published targets and launching them or after rewriting them.
+    survivor_tree = tmp_path/'retiring'
+    if mode == 'rewritten':
+        prior = prior_install(survivor_tree)
+        (prior/'__init__.py').write_text('')
+        (prior/'ui_server.py').write_text('import sys\ndef run_ui_server():\n print("retiring",flush=True)\n sys.stdin.readline()\n')
+        settle_launch_files()
+    service_entry = tree/'main.py' if mode != 'fresh' else pkg/'service_main.py'
+    service_entry.write_text('from vibe import runtime\nimport sys\nruntime.acquire_service_instance_lock()\n'
+                             'print("held", flush=True)\nsys.stdin.readline()\n')
+    ui_entry = pkg/'ui_server.py'
+    ui_entry.write_text('from vibe import runtime\nimport socket,sys\n'
+                        'def run_ui_server(host, port):\n    runtime.register_ui_start()\n'
+                        '    with socket.socket() as s:\n        s.bind((host,port))\n        s.listen()\n'
+                        '        print("listening",flush=True)\n        sys.stdin.readline()\n')
+    with socket.socket() as reservation:
+        reservation.bind(('127.0.0.1', 0))
+        port = reservation.getsockname()[1]
+    with ExitStack() as stack:
+        def spawn(argv, expected, cwd=tree):
+            child = stack.enter_context(subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
+                                                        stdout=subprocess.PIPE, text=True))
+            stack.callback(child.stdin.close)
+            assert child.stdout.readline().strip() == expected
+            return child
+        survivor = (spawn([sys.executable, '-c', 'from vibe.ui_server import run_ui_server; run_ui_server()'],
+                          'retiring', survivor_tree) if mode == 'rewritten' else None)
+        service = spawn([sys.executable, str(service_entry)], 'held')
+        ui = spawn(runtime.ui_server_argv(sys.executable, '127.0.0.1', port), 'listening')
+        if mode == 'fresh':
+            # A supervisor need not be the page server's parent. No elevated
+            # helper, health request or global socket inventory can stand in.
+            subprocess.run([sys.executable, '-c',
+                            'import psutil,sys; from vibe.device_cutover_processes import owns_released_ui_endpoint; '
+                            'p=psutil.Process(int(sys.argv[1])); assert owns_released_ui_endpoint(p,p.cmdline())', str(ui.pid)],
+                           cwd=repo, env={**env, 'PYTHONPATH': str(repo)}, check=True, timeout=10)
+        roles = handoff._publications()
+        assert (roles['service'].pid, roles['ui'].pid) == (service.pid, ui.pid)
+        assert all(r.start_token is None and not r.path.with_suffix('.pid.json').exists() for r in roles.values())
+        births = {r.pid: runtime.process_start_token(r.pid) for r in roles.values()}
+        assert handoff.previous_service() == {handoff.processes.Generation(service.pid, births[service.pid], 'service')}
+        if mode == 'rewritten':
+            for entry in (service_entry, ui_entry):
+                replacement = entry.with_suffix('.next')
+                replacement.write_text('# replaced while serving\n' + entry.read_text())
+                replacement.replace(entry)
+        elif mode == 'missing':
+            service_entry.unlink()
+        elif mode == 'companion':
+            for r in roles.values():
+                runtime._write_runtime_pid(r.path, r.pid)
+            monkeypatch.setattr(handoff, '_held_service_publication', lambda *_: pytest.fail('not a T1 selection'))
+            monkeypatch.setattr(handoff.processes, 'owns_released_ui_endpoint', lambda *_: pytest.fail('not a T3 selection'))
+        children = [service.pid, ui.pid] + ([survivor.pid] if survivor else [])
+        monkeypatch.setattr(handoff.psutil, 'pids', lambda: [os.getpid(), *children])
+        monkeypatch.setattr(runtime, 'extra_service_process_pids', lambda **_: [])
+        with pytest.raises(handoff.processes.CoverageUnknown):
+            handoff.processes.discover(recorded=set(children), retained=set())  # no stop fallback for admission
+        real_stop = runtime.stop_pid
+        stopped = set()
+        def own_stop(pid, *args, process=None, **kw):
+            assert pid in births and process is not None and process.pid == pid
+            assert runtime.process_start_token(pid) == births[pid]
+            stopped.add(pid)
+            return real_stop(pid, *args, process=process, **kw)
+        monkeypatch.setattr(runtime, 'stop_pid', own_stop)
+        monkeypatch.setattr(supervisor, '_carry_desktop_identity', lambda: 'test')
+        monkeypatch.setattr(supervisor, 'desktop_caller_provenance', frozenset)
+        monkeypatch.setattr(desktop_backends, 'reap_abandoned_desktop_backend_installs', lambda *_: True)
+        class Restarted(BaseException): pass
+        def candidate(**_):
+            assert set(births) == stopped and all(c.wait(timeout=2) is not None for c in (service, ui))
+            if survivor:
+                # This same, unrecorded generation was present in stop selection.
+                assert survivor.poll() is None
+                another, reason = survivor, 'waiting_for_previous_ui'
+                monkeypatch.setattr(handoff, '_DRAIN_SECONDS', 0.5)
+            else:
+                another = spawn([sys.executable, '-c', 'from vibe.ui_server import run_ui_server; '
+                                 'import sys; print("pending", flush=True); sys.stdin.readline(); sys.exit(); run_ui_server()'], 'pending')
+                children.append(another.pid)
+                reason = 'coverage_unknown'
+            try:
+                with handoff.storage_start() as result:
+                    assert isinstance(result, handoff.PreCutDeferred) and result.reason == reason
+                    assert result.last_observed_blocker.pid == another.pid
+                    assert not paths.get_sqlite_state_path().exists()
+            finally:
+                runtime.release_service_instance_lock()
+            raise Restarted
+        monkeypatch.setattr(supervisor, '_start_runtime_processes', candidate)
+        paths.get_logs_dir().mkdir(parents=True, exist_ok=True)
+        with pytest.raises(Restarted):
+            supervisor._run_restart_job(job_id='published-stop', delay_seconds=0, vibe_path=None, trigger='test')
+
+
+@pytest.mark.parametrize('kind', ['stale-editor', 'listening-editor', 'service-child', 'other-unknown', 'birth-mismatch'])
+def test_stop_refuses_unwitnessed_or_conflicting_publication(tmp_path, monkeypatch, kind):
+    """A decimal PID is not a role, even if the editor listens or a service launched it."""
+    from contextlib import ExitStack
+    from tests.fixtures.device_handoff_entry import released_publishers
+
+    tree = tmp_path/'released'
+    pkg = released_publishers(tree)
+    home = tmp_path/'instance'
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    repo = Path(__file__).resolve().parents[1]
+    env = {k: os.environ[k] for k in ('HOME', 'PATH', 'SYSTEMROOT', 'TMPDIR') if k in os.environ}
+    env.update(AVIBE_HOME=str(home), PYTHONPATH=os.pathsep.join(map(str, (tree, repo))), PYTHONDONTWRITEBYTECODE='1')
+    editor = tree/'editor.py'
+    editor.write_text('import os,socket,sys\ns=socket.socket()\n'
+                      + ('' if kind == 'stale-editor' else 's.bind(("127.0.0.1",0)); s.listen()\n')
+                      + 'print(os.getpid(),flush=True); sys.stdin.readline()\n')
+    entry = tree/'main.py'
+    entry.write_text('from vibe import runtime\nimport sys,subprocess\nruntime.acquire_service_instance_lock()\n'
+                     + ('with subprocess.Popen([sys.executable,"editor.py"],stdin=subprocess.PIPE) as c:\n'
+                        ' sys.stdin.readline(); c.stdin.close()\n' if kind == 'service-child' else
+                        'print("held",flush=True); sys.stdin.readline()\n'))
+    if kind == 'birth-mismatch':
+        settle_launch_files()  # Even a fresh ordinary role must not override a mismatched writer birth.
+    with ExitStack() as stack:
+        def spawn(argv):
+            child = stack.enter_context(subprocess.Popen(argv, cwd=tree, env=env, stdin=subprocess.PIPE,
+                                                        stdout=subprocess.PIPE, text=True))
+            stack.callback(child.stdin.close)
+            return child
+        service = spawn([sys.executable, str(entry)])
+        message = service.stdout.readline().strip()
+        if kind == 'service-child':
+            pid = int(message)
+            assert handoff.psutil.Process(pid).ppid() == service.pid
+        else:
+            assert message == 'held'
+            if kind == 'birth-mismatch':
+                pid = service.pid
+            else:
+                args = ([sys.executable, '-c', 'from vibe.ui_server import run_ui_server; run_ui_server()']
+                        if kind == 'other-unknown' else [sys.executable, str(editor)])
+                if kind == 'other-unknown':
+                    (pkg/'ui_server.py').write_text('import os,sys\ndef run_ui_server():\n print(os.getpid(),flush=True); sys.stdin.readline()\n')
+                other = spawn(args)
+                pid = int(other.stdout.readline().strip())
+                assert pid == other.pid
+        live = runtime.process_start_token(pid)
+        if kind == 'birth-mismatch':
+            path = paths.get_runtime_pid_path()
+            with monkeypatch.context() as publishing:
+                publishing.setattr(runtime, 'process_start_token', lambda _: '1.234')
+                runtime._write_runtime_pid(path, pid)
+            assert runtime._RuntimePidRecord.read(path).start_token == '1.234'
+        elif kind != 'other-unknown':
+            paths.get_runtime_ui_pid_path().write_text(str(pid))
+        monkeypatch.setattr(handoff.psutil, 'pids', lambda: [os.getpid(), service.pid, pid])
+        monkeypatch.setattr(runtime, 'stop_pid', lambda *a, **kw: pytest.fail('selection must refuse'))
+        with pytest.raises(handoff.processes.CoverageUnknown) as refused:
+            handoff.stopped_generations()
+        assert refused.value.blocker.pid == pid and refused.value.blocker.start == live
+        if kind != 'other-unknown':
+            assert refused.value.blocker.reason == 'record_conflict'
+        assert handoff.psutil.Process(pid).is_running() and service.poll() is None
+
+
+@pytest.mark.parametrize('state', ['free', 'io-error', 'wrong-holder', 'wrong-birth', 'contended'])
+def test_service_stop_witness_requires_positive_contention_and_matching_holder(monkeypatch, state):
+    path = runtime.get_service_lock_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pid, birth = 701, '1234.5'
+    path.write_text(json.dumps({'pid': pid + (state == 'wrong-holder'), 'start_token': '999' if state == 'wrong-birth' else birth}))
+    with path.open('r+') as holder:
+        if state != 'free':
+            assert runtime._take_lock_file(holder)
+        if state == 'io-error':
+            def denied(_):
+                raise OSError('lock inspection failed')
+            monkeypatch.setattr(runtime, '_take_lock_file', denied)
+        assert handoff._held_service_publication(pid, birth) is (state == 'contended')
 
 
 def test_local_wait_status_expires_with_its_writer_and_never_enters_shared_status(monkeypatch):

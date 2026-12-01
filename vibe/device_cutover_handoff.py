@@ -357,21 +357,108 @@ def _stop_refusal(records: dict[str, int | None], generations: set[processes.Gen
     return None
 
 
+def _publications():
+    return {role: runtime._RuntimePidRecord.read(path) for role, path in (
+        ('service', paths.get_runtime_pid_path()), ('ui', paths.get_runtime_ui_pid_path()))}
+
+
+def _held_service_publication(pid, start):
+    """A record read through the same physical handle on which contention was observed."""
+    path = runtime.get_service_lock_path()
+    try:
+        with path.open('r+', encoding='utf-8') as lock:
+            if runtime._take_lock_file(lock):  # Unlike _try_lock_file, errors are not contention.
+                runtime._unlock_file(lock)
+                return False
+            obj = os.fstat(lock.fileno())
+            lock.seek(0)
+            record = json.load(lock)
+            return (stat.S_ISREG(obj.st_mode) and os.path.samestat(obj, path.stat())
+                    and isinstance(record, dict) and record.get('pid') == pid and record.get('start_token') == start)
+    except (OSError, UnicodeError, ValueError):
+        return False
+
+
+class _StopSelection:
+    """Private to a supervisor census. No issuer or storage guard consumes these witnesses."""
+    def __init__(self, publications):
+        self.publications = publications
+        self.witnessed = {}
+
+    def witness(self, role, proc, start, argv):
+        record = self.publications[role]
+        other = self.publications['ui' if role == 'service' else 'service']
+        if (not record or record.pid != proc.pid or not processes.valid_birth(start)
+                or (other and other.pid == proc.pid)):
+            return False
+        if record.start_token is not None:
+            ok = record.start_token == start
+        elif role == 'service':
+            ok = _held_service_publication(proc.pid, start)
+        else:
+            # A publisher which couldn't read the birth is not the released
+            # numeric-only writer. Ambiguous/partially upgraded state can wait.
+            try:
+                record.path.with_suffix('.pid.json').lstat()
+            except FileNotFoundError:
+                ok = processes.owns_released_ui_endpoint(proc, argv)
+            else:
+                ok = False
+        if ok:
+            self.witnessed[proc.pid] = (role, start)
+        return ok
+
+    def companion_conflict(self):
+        # A different publisher birth vetoes even an otherwise fresh role.
+        # Never blame a different role's (possibly perfectly valid) PID.
+        for record in self.publications.values():
+            if not record or record.start_token is None:
+                continue
+            try:
+                if psutil.Process(record.pid).status() == psutil.STATUS_ZOMBIE:
+                    continue
+                live = runtime.process_start_token(record.pid)
+                if not processes.valid_birth(live):
+                    return processes.CoverageUnknown()
+                if record.start_token != live:
+                    blocker = (processes.Blocker(record.pid, live, 'process command unreadable', 'record_conflict')
+                               if runtime.process_start_token(record.pid) == live else None)
+                    return processes.CoverageUnknown(blocker)
+            except psutil.NoSuchProcess:
+                continue
+        return None
+
+
 def stopped_generations() -> set[processes.Generation]:
     """Precondition for promoting the existing stop, not admission to storage."""
     retained = previous_service()
     for _ in range(3):
-        records = _role_pids()
         try:
-            # A retained record requires an exit wait; it cannot, by itself,
-            # classify its occupant as a stop target. Re-observe that role.
-            recorded = processes.recorded_pids() | {g.pid for g in retained}
-            observed = processes.discover(retained=set(), recorded=recorded)
-            retained = {g for g in retained if not g.exited()} | observed
-        except processes.CoverageUnknown as exc:
-            _status('coverage_unknown', blocker=exc.blocker)
-            raise
-        refusal = _stop_refusal(records, observed)
+            publications = _publications()
+            records = {role: rec.pid if rec else None for role, rec in publications.items()}
+            selection = _StopSelection(publications)
+            try:
+                conflict = selection.companion_conflict()
+                if conflict:
+                    raise conflict
+                # Retention is wait evidence, never evidence to stop its current occupant.
+                recorded = processes.recorded_pids() | {g.pid for g in retained}
+                observed = processes.discover(retained=set(), recorded=recorded, stop_witness=selection.witness)
+                retained = {g for g in retained if not g.exited()} | observed
+                if selection.witnessed:
+                    home = paths.get_vibe_remote_dir().stat()
+                    user = os.path.normcase(psutil.Process().username()) if os.name != 'posix' else ''
+                    for pid, (role, birth) in tuple(selection.witnessed.items()):
+                        selected = processes._observe(pid, recorded, home, user, stop_witness=selection.witness)
+                        if selected != processes.Generation(pid, birth, role):
+                            raise processes.CoverageUnknown()
+                refusal = _stop_refusal(records, observed)
+            except processes.CoverageUnknown as exc:
+                refusal = exc
+            if _publications() != publications:
+                refusal = processes.CoverageUnknown()  # Unattributable publication churn.
+        except (psutil.Error, OSError, KeyError, ValueError, RuntimeError):
+            refusal = processes.CoverageUnknown()
         if refusal is None:
             return {g for g in retained if g.role == 'service' or g.pid == records['ui']}
     _status('coverage_unknown', blocker=refusal.blocker)

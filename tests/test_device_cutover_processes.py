@@ -17,6 +17,37 @@ from vibe import device_cutover_processes as inventory
 from vibe import runtime
 
 
+@pytest.mark.parametrize('case,accepted', [('builder', True), ('docker', True), ('dual', True), ('missing-companion-listener', False),
+                                          ('wrong-address', False), ('wrong-port', False), ('not-listening', False),
+                                          ('extra-statement', False), ('trailing-arg', False), ('wrapper', False), ('unreadable', False)])
+def test_numeric_ui_witness_requires_the_complete_launch_and_its_endpoints(case, accepted):
+    import socket
+
+    host = '127.0.0.2' if case in ('dual', 'missing-companion-listener') else '127.0.0.1'
+    port = 40123
+    argv = runtime.ui_server_argv(sys.executable, host, port)
+    if case == 'docker':
+        host = '0.0.0.0'
+        argv = [sys.executable, '-c', f"\nfrom vibe.ui_server import run_ui_server\nrun_ui_server('0.0.0.0', {port})\n"]
+    if case == 'extra-statement':
+        argv[2] += '; pass'
+    elif case == 'trailing-arg':
+        argv.append('app-argument')
+    elif case == 'wrapper':
+        argv.insert(1, 'editor.py')
+    def endpoint(host, port):
+        return SimpleNamespace(family=socket.AF_INET, type=socket.SOCK_STREAM, laddr=SimpleNamespace(ip=host, port=port),
+                               status=psutil.CONN_ESTABLISHED if case == 'not-listening' else psutil.CONN_LISTEN)
+    def connections(*, kind):
+        assert kind == 'tcp'
+        if case == 'unreadable':
+            raise psutil.AccessDenied()
+        return [endpoint('127.0.0.3' if case == 'wrong-address' else host, port + (case == 'wrong-port')),
+                *([endpoint('127.0.0.1', port)] if case == 'dual' else [])]
+    proc = SimpleNamespace(pid=os.getpid(), net_connections=connections)
+    assert inventory.owns_released_ui_endpoint(proc, argv) is accepted
+
+
 def test_unrecorded_process_of_aliased_home_remains_until_os_exit(tmp_path, monkeypatch):
     # Only inert Python children of this test, never a service, listener or host census.
     home = paths.get_vibe_remote_dir()

@@ -7,11 +7,13 @@ The caller freezes UI admission and service entry before relying on the result.
 from __future__ import annotations
 
 import ast
+import ipaddress
 import math
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import re
+import socket
 import stat
 import sys
 from typing import Literal
@@ -277,7 +279,7 @@ def _python_entry(args):
     return None, '', ambiguous, switches
 
 
-def _product_entry(file: Path, leaf: str) -> bool:
+def _product_entry(file: Path, leaf: str, *, missing=False) -> bool:
     """A physical entry in this build or in an independently recognizable older tree."""
     current = runtime.get_project_root()
     roots = [current, file.parent, file.parent.parent]
@@ -285,6 +287,10 @@ def _product_entry(file: Path, leaf: str) -> bool:
         if not (root / 'vibe/runtime.py').is_file() or not (root / 'core/controller.py').is_file():
             continue
         candidate = root / leaf
+        if missing:
+            if file == candidate:
+                return True
+            continue
         try:
             if file.samefile(candidate):
                 return True
@@ -293,15 +299,51 @@ def _product_entry(file: Path, leaf: str) -> bool:
     return False
 
 
+class _RecentFile(CoverageUnknown):
+    def __init__(self, file):
+        super().__init__()
+        self.file = file
+
+
+class _EntryHistoryUnknown(CoverageUnknown):
+    def __init__(self, role):
+        super().__init__()
+        self.role = role
+
+
 def _entry_file(proc, path):
     # A newly published file or retargeted link is not evidence of what a
     # still-live interpreter ran. Timestamps can veto a match, never prove one.
     born = proc.create_time()
     file = _observed_path(path, born)
     info = file.stat()
-    if not stat.S_ISREG(info.st_mode) or not _predates_birth(info, born):
+    if not stat.S_ISREG(info.st_mode):
         raise CoverageUnknown
+    if not _predates_birth(info, born):
+        raise _RecentFile(file)
     return file
+
+
+def _matches_entry(proc, path, leaves, role):
+    """Only a recognizable entry with inconclusive file history can use a stop witness."""
+    try:
+        file = _entry_file(proc, path)
+    except _RecentFile as recent:
+        if any(_product_entry(recent.file, leaf) for leaf in leaves):
+            raise _EntryHistoryUnknown(role) from None
+        raise CoverageUnknown from None
+    except FileNotFoundError:
+        # A missing leaf in a known layout, not an unreadable parent, a
+        # dangling link, a foreign root, or some other missing import origin.
+        parent = _observed_path(path.parent, proc.create_time())
+        file = parent / path.name
+        try:
+            file.lstat()
+        except FileNotFoundError:
+            if any(_product_entry(file, leaf, missing=True) for leaf in leaves):
+                raise _EntryHistoryUnknown(role) from None
+        raise CoverageUnknown from None
+    return any(_product_entry(file, leaf) for leaf in leaves)
 
 
 def _native_image(proc):
@@ -357,8 +399,7 @@ def _import_role(proc, argv, switches, leaf, role, image):
         path = location/leaf
         if len(parts) == 1 and not path.exists():
             continue
-        file = _entry_file(proc, path)
-        return role if _product_entry(file, leaf) else 'unknown'
+        return role if _matches_entry(proc, path, (leaf,), role) else 'unknown'
     return 'unknown'
 
 
@@ -425,8 +466,7 @@ def _role(proc: psutil.Process, argv: list[str], tokens=None, *, image=None) -> 
         return _import_role(proc, argv, switches, _MODULES[entry], 'service', image)
     actual = entry if not uncertain and kind == 'script' and os.path.normcase(os.path.basename(entry)) in _SCRIPTS else None
     if actual:
-        file = _entry_file(proc, _target_path(proc, actual))
-        if any(_product_entry(file, leaf) for leaf in _MODULES.values()):
+        if _matches_entry(proc, _target_path(proc, actual), _MODULES.values(), 'service'):
             return 'service'
     if (all(label in _SCRIPTS for label, _ in tokens)
             and all(_nonproduct_script(proc, value, actual) for _, value in tokens)):
@@ -434,7 +474,7 @@ def _role(proc: psutil.Process, argv: list[str], tokens=None, *, image=None) -> 
     return 'unknown'
 
 
-def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, retry: bool = True) -> Generation | None:
+def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, retry: bool = True, stop_witness=None) -> Generation | None:
     label, start = 'process command unreadable', None
     def unknown(reason):
         return CoverageUnknown(Blocker(pid, start if valid_birth(start) else None, label, reason) if pid > 0 else None)
@@ -461,8 +501,11 @@ def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, r
         if not start or _read(proc.cmdline) != argv:
             raise unknown('identity_unverified')
         image = _native_image(proc)
+        history_role = None
         try:
             role = _role(proc, argv, tokens, image=image)
+        except _EntryHistoryUnknown as exc:
+            history_role, role = exc.role, 'unknown'
         except (CoverageUnknown, psutil.AccessDenied, OSError):
             role = 'unknown'
         try:
@@ -471,10 +514,13 @@ def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, r
             matches = None
         # A native image is affirmative evidence only for a matching entry and home;
         # its absence cannot veto a grammar or structural exclusion.
+        if (history_role and stop_witness is not None and matches and _interpreter_image(image)
+                and stop_witness(history_role, proc, start, argv)):
+            role = history_role
         launch = role in ('service', 'ui') and matches and _interpreter_image(image)
         if runtime.process_start_token(pid) != start:
             if retry:
-                return _observe(pid, recorded, home, user, retry=False)
+                return _observe(pid, recorded, home, user, retry=False, stop_witness=stop_witness)
             raise unknown('identity_unverified')
         if role == 'different_script' or matches is False:
             if pid in recorded:
@@ -494,6 +540,40 @@ def _observe(pid: int, recorded: set[int], home: os.stat_result, user: str, *, r
         return None
     except (psutil.Error, OSError):
         raise unknown('identity_unverified') from None
+
+
+def owns_released_ui_endpoint(proc, argv) -> bool:
+    """Numeric-only publisher: exact shipped command AND that process's own bound socket."""
+    from vibe.desktop_runtime import normalize_desktop_port, ui_listener_hosts
+
+    if len(argv) == 5 and argv == runtime.ui_server_argv(argv[0], argv[3], argv[4]):
+        host, port = argv[3:]
+    elif len(argv) == 3 and argv[1] == '-c':
+        docker = re.fullmatch(r"\nfrom vibe\.ui_server import run_ui_server\nrun_ui_server\('0\.0\.0\.0', ([0-9]{1,5})\)\n", argv[2])
+        if not docker:
+            return False
+        host, port = '0.0.0.0', docker[1]
+    else:
+        return False
+    try:
+        port = normalize_desktop_port(port)
+        if sys.platform.startswith('linux') and not (Path('/proc')/str(proc.pid)/'ns/net').samefile('/proc/self/ns/net'):
+            return False
+        endpoints = set()
+        for name in ui_listener_hosts(host):
+            family = socket.AF_INET6 if ':' in name else socket.AF_INET
+            addrs = socket.getaddrinfo(name, port, family, socket.SOCK_STREAM)
+            ips = {ipaddress.ip_address(a[4][0]) for a in addrs}
+            if len(ips) != 1 or any(a[4][3] for a in addrs if family == socket.AF_INET6):
+                # The socket observation doesn't identify a DNS alternative or an IPv6 zone.
+                return False
+            endpoints.add((family, ips.pop(), port))
+        owned = {(c.family, ipaddress.ip_address(c.laddr.ip), c.laddr.port)
+                 for c in proc.net_connections(kind='tcp') if c.status == psutil.CONN_LISTEN
+                 and c.type == socket.SOCK_STREAM and c.laddr}
+        return bool(endpoints) and endpoints <= owned
+    except (psutil.AccessDenied, OSError, ValueError, NotImplementedError):
+        return False
 
 
 def has_listener(generation: Generation) -> bool:
@@ -538,7 +618,7 @@ def recorded_pids() -> set[int]:
     return {pid for pid in values if type(pid) is int and pid > 0 and pid != os.getpid()}
 
 
-def discover(*, retained: set[Generation], recorded: set[int]) -> set[Generation]:
+def discover(*, retained: set[Generation], recorded: set[int], stop_witness=None) -> set[Generation]:
     """A missing record or scan entry never releases a retained generation."""
     try:
         home = paths.get_vibe_remote_dir().stat()
@@ -551,7 +631,7 @@ def discover(*, retained: set[Generation], recorded: set[int]) -> set[Generation
         # Stop selection intentionally does a separate *fresh* observation.
         witnessed = {g.pid for g in live}
         for pid in (pids | recorded | {g.pid for g in retained}) - witnessed - {os.getpid()}:
-            generation = _observe(pid, recorded, home, user)
+            generation = _observe(pid, recorded, home, user, stop_witness=stop_witness)
             if generation is not None:
                 live.add(generation)
         return live

@@ -28,3 +28,25 @@ def prior_install(root: Path) -> Path:
     for name in ('core/controller.py', 'vibe/runtime.py'):
         (root / name).symlink_to(source / name)
     return pkg
+
+
+def released_publishers(root: Path):
+    """Use tagged role writers when present; shallow PR checkouts use the same wire format."""
+    import subprocess
+
+    pkg = prior_install(root)
+    (pkg/'__init__.py').write_text('from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n')
+    # Do not write through prior_install's link into the checkout.
+    target = pkg/'runtime.py'
+    source = target.resolve(strict=True)
+    target.unlink()
+    released = subprocess.run(['git', 'show', 'v3.2.9:vibe/runtime.py'], cwd=source.parents[1], capture_output=True)
+    if released.returncode == 0:
+        target.write_bytes(released.stdout)
+    else:
+        # The service lock writer is unchanged. Only the two role publications
+        # differ on a shallow clone: the released writer has no birth companion.
+        shallow = subprocess.check_output(['git', 'rev-parse', '--is-shallow-repository'], cwd=source.parents[1], text=True).strip()
+        assert shallow == 'true', 'acceptance needs the actual release on a full-history checkout'
+        target.write_bytes(source.read_bytes() + b'\n\ndef _write_runtime_pid(path, pid):\n    write_atomic(path, str(pid))\n')
+    return pkg
