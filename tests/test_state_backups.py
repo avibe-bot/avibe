@@ -1384,8 +1384,10 @@ def test_no_rename_a_swap_performs_can_cost_the_live_generation(
         # The database the machine is running on is still there, still complete,
         # and still with the write-ahead log that holds the rest of it.
         assert db_path.exists()
-        assert ("second attempt",) in _db_contents(db_path)[1][1]
+        # Check before reopening SQLite: some SQLite builds discard the synthetic
+        # (non-WAL-formatted) sentinel when the connection reads the database.
         assert db_path.with_name(db_path.name + "-wal").read_bytes() == b"live write-ahead log"
+        assert ("second attempt",) in _db_contents(db_path)[1][1]
         # And whatever the rollback point holds under the displaced name is a
         # whole generation: the previous displacement until the new one is
         # complete on disk, the new one after that. Which of the two depends on
