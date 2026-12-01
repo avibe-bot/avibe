@@ -860,6 +860,33 @@ def test_restore_real_epoch_three_parent_over_unusable_live_main(restore_state_d
             assert conn.execute("SELECT value_json FROM state_meta WHERE key='compatibility_epoch'").fetchall() == [('3',)]
 
 
+@pytest.mark.parametrize('sealed_evidence', [False, True])
+def test_unstamped_rollback_point_requires_no_cut_evidence(restore_state_dir, sealed_evidence):
+    from contextlib import closing
+    from storage.device_cutover import MAIN_TABLES, PREFIX
+    from storage.migrations import IncompatibleDatabaseRevisionError
+
+    db = restore_state_dir / 'vibe.sqlite'
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute('CREATE TABLE payload(value TEXT)')
+        conn.execute("INSERT INTO payload VALUES ('before')")
+        if sealed_evidence:
+            conn.execute(f'CREATE TABLE {PREFIX}{next(iter(MAIN_TABLES))}(id TEXT)')
+    point = create_sqlite_migration_backup(db)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE payload SET value='after'")
+    if sealed_evidence:
+        with pytest.raises(IncompatibleDatabaseRevisionError, match='This backup cannot be restored'):
+            backups.restore_sqlite_backup(point, db)
+        expected = 'after'
+    else:
+        assert backups.restore_sqlite_backup(point, db) is not None
+        expected = 'before'
+    with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as conn:
+        assert conn.execute('SELECT value FROM payload').fetchall() == [(expected,)]
+        assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name IN ('alembic_version','state_meta')").fetchall()
+
+
 def test_restoring_a_rollback_point_destroys_neither_side(restore_state_dir: Path) -> None:
     # A restore is a swap, and the property is that both sides survive it. The
     # database being rolled back FROM is the only copy of whatever the failing

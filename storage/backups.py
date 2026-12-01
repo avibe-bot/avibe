@@ -1353,7 +1353,11 @@ def _check_restore_boundaries(staged: Path, registry: Path) -> None:
         decision = preflight_database(staged, cfg=cfg, read_only=True)
     except IncompatibleDatabaseRevisionError as exc:
         raise IncompatibleDatabaseRevisionError(staged_refusal) from exc
-    if (decision.compatible_open or len(decision.stored_revisions) != 1 or '' in decision.stored_revisions
+    # The first backup of a pre-Alembic home can predate both protocols.
+    # Preflight already rejected sealed names or a cut receipt on that snapshot.
+    unstamped = not decision.stored_revisions and decision.compatibility_epoch is None
+    single_stamp = len(decision.stored_revisions) == 1 and '' not in decision.stored_revisions
+    if (decision.compatible_open or not (unstamped or single_stamp)
             or (epoch is not None and (decision.compatibility_epoch or 0) >= epoch)):
         raise IncompatibleDatabaseRevisionError(staged_refusal)
     if epoch is None:
