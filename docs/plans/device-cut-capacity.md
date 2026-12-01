@@ -1,27 +1,30 @@
 # Device cut: capacity inputs and calibration
 
-The standalone planner is not on any startup, migration, update or serving path. It has no default capacity profile. Do not pass a guessed coefficient to activate it. It takes no rollback action. A whole-image quick check is no longer a by-product of evidence publication; the live private input recognizer and physical seal checks keep their own contracts.
+The planner has no default profile, release selector, startup or update caller. It takes no rollback action. Its inputs are observations of recognized pre-cut sources on dedicated read transactions, not evidence or authorization. It measures the widths of eligible evidence, stage/debt and missing private index keys, not all messages or Health days. Budget exhaustion or unknown input is not a numerical shortfall. `plan` needs calibrated coefficients, fresh journal sizes, usable capacity after quotas and affirmed pool identities. Group APFS volumes sharing a container; distinct device numbers do not establish independent space. `reserve` acquires real blocks per role before yielding and releases only the requested role. Subsequent SQLite allocation can still lose a race.
 
-`observe` takes dedicated read transactions on recognized pre-cut inputs (or a positively witnessed absent private input). It measures the widths of eligible evidence, stage/debt input and missing private index keys, not all messages, Runs or Health days. A deadline, VM instruction budget or oversized query key stops the plan; an incomplete plan has no shortfall amount. Observations do not replace post-seal extraction. `plan` needs a measured profile, fresh journal sizes, pool identities and usable capacity after quotas: group roles sharing space (including different APFS volumes sharing a container). Unknown quotas/topology are not independent pools. Main, mobile and SQLite temp have different costs; no backup role. `reserve` acquires all files before yielding. A failure frees earlier allocations; unlinked files die with their owner. The issuer releases the relevant blocks immediately before use. There is still a race with quotas and unrelated writers. Only a verified pre-cut positive deficit has a numerical meaning; this library does not decide what to serve or install.
+## Isolated runner: one cell
 
-## Isolated-runner measurement request
-
-Use disposable APFS and non-cloning Linux filesystems, not a developer home. Set `TMPDIR`, `DEVICE_MOBILE_POOL`, and `DEVICE_TEMP_POOL` to provisioned scratch roots, first on a shared capacity pool and then on separate pools. Supply the repository's normal test dependencies. This explicit test is not part of ordinary pytest discovery:
+Use disposable APFS and non-cloning ext4 pools, first shared then independent. Never run this on a developer home. Set `TMPDIR`, `DEVICE_MOBILE_POOL`, `DEVICE_TEMP_POOL` to existing dedicated scratch roots. Set each cell's parameters below; the two last axes vary eligible key/receipt width and source page size, not unrelated transcript data. For example:
 
 ```sh
-export DEVICE_CAPACITY_RUNNER=isolated
-for DEVICE_JOURNAL in WAL DELETE; do
-  for DEVICE_SHAPE in empty v1 v2 current; do
-    for DEVICE_ROWS in 0 1000 100000; do
-      for DEVICE_UNRELATED_MIB in 0 1024; do
-        export DEVICE_JOURNAL DEVICE_SHAPE DEVICE_ROWS DEVICE_UNRELATED_MIB
-        base=$(mktemp -d "$TMPDIR/device-measure.XXXXXXXX") || exit 1
-        python -m pytest -q -s --basetemp="$base" tests/fixtures/measure_device_cut.py || exit 1
-        rm -r "$base"
-      done
-    done
-  done
-done
+export DEVICE_CAPACITY_RUNNER=isolated DEVICE_JOURNAL=WAL
+export DEVICE_SHAPE=v1 DEVICE_ROWS=1000 DEVICE_MAIN_ROWS=1000
+export DEVICE_UNRELATED_MIB=0 DEVICE_KEY_WIDTH=96 DEVICE_PAGE_SIZE=16384
+base=$(mktemp -d "$TMPDIR/device-measure.XXXXXXXX") || exit 1
+python -m pytest -q -s --basetemp="$base" tests/fixtures/measure_device_cut.py || exit 1
+rm -r "$base"
 ```
 
-Record head, OS/filesystem, actual pool and quota identities, SQLite/Python versions, data and journal modes, page sizes, observed per-pool high water, and final image sizes. The sampled deltas are lower bounds on peak consumption, **not** calibration coefficients. Also exercise the tagged schedule/Health/notice fixtures with long eligible keys/receipts, pre-existing WAL, distinct page sizes, callback conflicts and staged debt. Capture high water with independent allocation tracing or dedicated quota sweeps: transient sort files can disappear between samples. Following exact-edge integration, repeat with the actual migration and exercise kill/real ENOSPC around each irreversible commit, staging, anchor, rename and final promotion. Confirm forward-only recovery, matching evidence and no duplicate committed effects. Compare per-pool demand with actual peaks in regression before accepting a profile; measurements from one small current-shape home do not establish an upper bound.
+Run each row in both WAL (an actual prewritten, held WAL) and DELETE, on each filesystem and topology. `DEVICE_ROWS` is per private family. Main counts seed operations/attempts, links, installation and destination Sessions; when private data overlaps, seed associations, opt-out and callback-bearing requests, single and conflicting Run matches, and archived Sessions. Measurement includes stage, reconciliation and replay.
+
+| Shape | Private rows | Main rows | Unrelated MiB | Key width | Page bytes |
+|---|---:|---:|---:|---:|---:|
+| empty | 0 | 0 | 0 | 8 | 4096 |
+| current | 1000 | 0 | 0 and 1024 | 8 | 4096 |
+| current | 1000 | 1000 | 0 and 1024 | 8 | 4096 |
+| current | 1000 | 1000 | 0 | 96 | 4096 and 16384 |
+| v1 and v2 | 1000 | 1000 | 0 | 96 | 4096 and 16384 |
+| v1, v2 and current | 100000 | 0 | 0 | 8 | 4096 |
+| current | 1000 | 10000 | 0 | 96 | 16384 |
+
+Record the head, OS/filesystem, container and quota IDs, SQLite/Python versions and cell dimensions. The sampler records one second of idle variation before the cut and a peak per device-number group. Never attribute a shared group's peak to any individual role. If different devices share backing capacity, the samples are **not independent**; do not sum them. Noise and missed transient allocations make samples unsuitable as upper bounds. Confirm with independent allocation tracing or dedicated quota sweeps. Calibrate only after the true edges, missing indexes, greatest admissible widths and debt are covered. Separately test actual integrated migration, kill/ENOSPC at irreversible boundaries and forward recovery. A slice integrity check certifies no unrelated pages and no single measured cell establishes a general MB guarantee.

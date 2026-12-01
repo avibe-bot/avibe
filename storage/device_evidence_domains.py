@@ -34,20 +34,39 @@ PRIVATE = (
             'SELECT id,state,callback_run,callback_session,callback_state FROM device_private_requests'),
 )
 
-# All six columns the old SELECT * materialized but never used. Preserve its
-# decoding failure without exporting bearer/ticket values into the witness.
-UNUSED = ('ticket_hash', 'ticket_binding', 'issued_at', 'expires_at', 'issuer_sid', 'code_expires_at')
-READABLE = ' AND '.join(f"(typeof(h.{c})!='text' OR device_utf8(CAST(h.{c} AS BLOB)))" for c in UNUSED)
+# Include a row-local veto for every visible SELECT-* field not exported.
+# The marker denotes that rule in the versioned domain; its SQL is specialized
+# once from cursor.description on the actual source snapshot.
+READABLE = '/* whole-row readability */ 1'
+LINK_FIELDS = {'operation_id','registry_binding','registry_subject','registry_device','registry_activity_id','schedule_probe_binding'}
+HEALTH_FIELDS = {'mobile_id','binding','subject','device_id','linked_at','cleanup_pending','code_hash'}
+
+
+def readability(spec, db):
+    if READABLE not in spec.query:
+        return '1'
+    table,alias,fields = (('device_schedule_links','l',LINK_FIELDS) if spec.name=='schedule' else
+                          ('device_health_links','h',HEALTH_FIELDS))
+    columns = db.execute(f'SELECT * FROM {table} LIMIT 0').description
+    checks = []
+    for col,*_ in columns:
+        if col not in fields:
+            ident = alias+'."'+col.replace('"','""')+'"'
+            checks.append(f"(CASE typeof({ident}) WHEN 'text' THEN device_utf8(CAST({ident} AS BLOB)) ELSE 1 END)")
+    # Balanced expression depth, including on wide compatible tables.
+    while len(checks)>1:
+        checks = ['('+ ' AND '.join(checks[i:i+2])+')' for i in range(0,len(checks),2)]
+    return checks[0] if checks else '1'
 RUN_FIELDS = 'id,run_type,source_kind,source_actor,session_id'
 RUN_LOOKUP = f"SELECT {RUN_FIELDS} FROM agent_runs WHERE id=? OR (source_kind='callback' AND source_actor=?)"
 
 MAIN = (
     Section('schedule', 'op,alias,installed,operation_id,registry_binding,registry_subject,registry_device,'
-            'registry_activity_id,schedule_probe_binding', 'op', f'''
+            'registry_activity_id,schedule_probe_binding,readable', 'op', f'''
         SELECT o.operation_id,o.bound_device_id,EXISTS(SELECT 1 FROM remote_device_sessions s WHERE {INSTALL}
             AND s.binding=l.registry_binding AND s.subject=l.registry_subject AND s.device_id=l.registry_device
             AND s.schedule_alias=o.bound_device_id),l.operation_id,l.registry_binding,l.registry_subject,
-            l.registry_device,l.registry_activity_id,l.schedule_probe_binding
+            l.registry_device,l.registry_activity_id,l.schedule_probe_binding,{READABLE}
         FROM {OPS} o LEFT JOIN device_schedule_links l ON l.operation_id=o.operation_id'''),
     Section('schedule_notice', 'request_id,operation_id,session_id,kind,destination,status', 'request_id', f'''
         SELECT a.request_id,o.operation_id,o.session_id,o.kind,s.id,s.status FROM {ATTEMPTS} a

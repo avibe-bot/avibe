@@ -106,6 +106,8 @@ def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):
     store = source.mobile_store()
     assert notices.stage(source)
     with engine.begin() as reg:
+        reg.execute(agent_sessions.insert().values(id='dest-deleted',agent_backend='fixture',agent_variant='fixture',
+                    session_anchor='later',native_session_id='later',status='active',metadata_json='{}',created_at=now,updated_at=now))
         reg.execute(agent_sessions.update().where(agent_sessions.c.id=='dest-archived').values(status='active'))
         # Even a Run collected since the cut proves the committed callback.
         reg.execute(agent_runs.delete().where(agent_runs.c.session_id.in_(['dest-committed','dest-conflict'])))

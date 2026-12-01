@@ -39,6 +39,10 @@ def test_staged_decisions_survive_replay_on_witnessed_empty_input(tmp_path,monke
     args = ['--'+scenario] if scenario!='wrong-alias' else []
     released_home(tmp_path,'v3.2.9',monkeypatch,'released_schedule_items.py',*args)
     engine = get_cached_sqlite_engine()
+    if scenario=='mixed':
+        with engine.begin() as db:
+            db.exec_driver_sql('ALTER TABLE device_schedule_links ADD COLUMN "extra?link" TEXT')
+            db.exec_driver_sql("UPDATE device_schedule_links SET \"extra?link\"=CAST(x'ff' AS TEXT) WHERE operation_id='a'")
     if scenario=='wrong-alias':
         with engine.begin() as db:
             db.exec_driver_sql("UPDATE remote_device_sessions SET schedule_alias='different'")
@@ -51,7 +55,8 @@ def test_staged_decisions_survive_replay_on_witnessed_empty_input(tmp_path,monke
         else:
             with source.mobile_store().transaction(read_only=True) as db:
                 rows = dict(db.execute('SELECT id,outcome FROM channel_legacy_items'))
-                assert rows['a'] == rows['b'] == ('staged' if scenario=='mixed' else 'quarantine')
+                assert rows['a']=='quarantine'
+                assert rows['b']==('staged' if scenario=='mixed' else 'quarantine')
                 if scenario=='mixed':
                     assert all(rows[key]=='quarantine' for key in ('a-bad-title','a-bad-receipt','a-bad-id','bad-seal'))
 

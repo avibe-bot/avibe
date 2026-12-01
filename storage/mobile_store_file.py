@@ -138,6 +138,29 @@ def rename_exclusive(staged: Path, path: Path) -> None:
         raise OSError(err, os.strerror(err))
 
 
+# Windows rename is no-replace. The released Windows store constructor uses
+# its own O_CREAT path; POSIX file publication keeps the same primitive.
+if sys.platform == 'win32':
+    rename_exclusive = os.rename
+
+
+def require_directory_publication(parent: Path) -> None:
+    """Exercise the actual filesystem before the issuer commits either seal."""
+    with tempfile.TemporaryDirectory(dir=parent, prefix='.publication-check-') as tmp:
+        src, dst = Path(tmp) / 'src', Path(tmp) / 'dst'
+        src.mkdir()
+        rename_exclusive(src, dst)
+        existing = dst.stat()
+        src.mkdir()
+        try:
+            rename_exclusive(src, dst)
+        except OSError as exc:
+            if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not os.path.samestat(existing, dst.stat()):
+                raise
+        else:
+            raise OSError('Directory publication does not preserve existing destinations')
+
+
 def _create(path: Path) -> None:
     # A scheduling hint can open the final name without the constructor lock.
     # On Linux, creating a regular node is exclusive and returns no fd at all.

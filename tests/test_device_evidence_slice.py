@@ -56,10 +56,11 @@ def test_domain_answers_against_released_queries(sources):
     main.create_function('device_utf8', 1, utf8)
     def section(spec):
         keys = private.execute(spec.keys) if spec.keys else [()]
-        return [tuple(row) for key in keys for row in main.execute(spec.query, tuple(key))]
+        sql = spec.query.replace(fmt.READABLE,fmt.readability(spec,main))
+        return [tuple(row) for key in keys for row in main.execute(sql, tuple(key))]
     schedule, notice, health, destinations, runs = map(section, fmt.MAIN)
     link, installed = full.schedule(main, {'operation_id': 'op', 'bound_device_id': 'alias'})
-    assert schedule == [('op', 'alias', installed, *link.values())] and not installed
+    assert schedule == [('op', 'alias', installed, *link.values(),1)] and not installed
     assert notice == [('attempt','op','schedule-session','alarm','schedule-session',*full.destination(main,'schedule-session'))]
     assert ('two','id-only','health-session','health-session',*full.destination(main,'health-session')) in destinations
     assert ('no-callback',None,None,None,None) in destinations

@@ -60,7 +60,8 @@ def test_postseal_baseline_and_channel_writer(sealed_source):
     with dest.transaction() as db:
         assert db.execute('SELECT device_seq FROM devices').fetchone()[0] == 11
     assert verified() == s
-    (s.baseline / 'manifest').write_text('{}')
+    manifest = s.baseline/'manifest'
+    manifest.write_bytes(manifest.read_bytes()+b' ')  # valid format, different anchored bytes
     with pytest.raises(cut.CutoverNotReady):
         verified()
 
@@ -152,6 +153,17 @@ def test_anchored_replay_validates_stage_or_publication_without_recapture(servic
             verified()
         assert cut._phase(db)==record
         file.write_bytes(data)
+        if stop=='after-rename':
+            sync = cut._fsync_directory
+            def fail_parent(p):
+                if p==root:
+                    raise OSError('fixture: parent fsync failed')
+                sync(p)
+            with monkeypatch.context() as m:
+                m.setattr(cut,'_fsync_directory',fail_parent)
+                with pytest.raises(OSError,match='parent fsync'):
+                    verified()
+            assert cut._phase(db)==record
         assert verified().cut==record['cut']
         assert cut._phase(db)=={**record,'phase':'paired'}
 
@@ -190,6 +202,77 @@ def test_manifest_refuses_incomplete_or_wrong_domain_before_admission(sealed_sou
     file.write_text(json.dumps(manifest))
     with pytest.raises(cut.CutoverNotReady):
         cut._verify_pair(s.baseline,s.cut,True)  # independent of mismatch to the outer anchor
+
+
+def test_registration_and_durability_precede_publication(service,monkeypatch):
+    from storage import mobile_store_file
+    MobileStore()
+    main_seal()
+    events=[]
+    connect, fsync, dirsync, rename = cut._connect,cut._fsync_file,cut._fsync_directory,mobile_store_file.rename_exclusive
+    root = mobile_store_path().parent
+    def phase():
+        with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
+            return cut._phase(db)
+    def open_db(path,mode):
+        if path.parent.name.startswith('.pair-') and mode=='rw':
+            r=phase()
+            assert (r['stage'],r['stage_id'])==(path.parent.name,[path.parent.stat().st_dev,path.parent.stat().st_ino])
+            assert events[0]=='parent' and 'manifest' not in r
+            events.append('write:'+path.name)
+        return connect(path,mode)
+    def file_sync(p):
+        fsync(p)
+        events.append('sync:'+p.name)
+    def dir_sync(p):
+        dirsync(p)
+        events.append('parent' if p==root else 'stage')
+    def publish(stage,path):
+        assert phase()['manifest']==cut._digest(stage/'manifest')
+        events.append('rename')
+        rename(stage,path)
+    monkeypatch.setattr(cut,'_connect',open_db)
+    monkeypatch.setattr(cut,'_fsync_file',file_sync)
+    monkeypatch.setattr(cut,'_fsync_directory',dir_sync)
+    monkeypatch.setattr(mobile_store_file,'rename_exclusive',publish)
+    verified()
+    assert events==['parent','write:private.sqlite3','sync:private.sqlite3','write:main.sqlite3','sync:main.sqlite3',
+                    'sync:manifest','stage','rename','parent']
+
+
+def test_exclusive_directory_primitive_keeps_existing_empty_destination(tmp_path,monkeypatch):
+    import os
+    import runpy
+    import sys
+    from storage import mobile_store_file
+    # Native first publication + negative against an empty (replaceable by a
+    # plain POSIX rename) destination. Existing inode and losing source survive.
+    first,next_one,dst=(tmp_path/n for n in ('first','second','dst'))
+    first.mkdir()
+    next_one.mkdir()
+    mobile_store_file.rename_exclusive(first,dst)
+    before=dst.stat()
+    with pytest.raises(OSError):
+        mobile_store_file.rename_exclusive(next_one,dst)
+    assert os.path.samestat(before,dst.stat()) and next_one.is_dir()
+    # Also exercise platform selection on POSIX CI: Windows must select the
+    # native no-replace API, not ctypes' Darwin/Linux-only implementation.
+    with monkeypatch.context() as patch:
+        patch.setattr(sys,'platform','win32')
+        assert runpy.run_path(mobile_store_file.__file__)['rename_exclusive'] is os.rename
+
+
+def test_publication_primitive_refuses_before_main_seal(service,monkeypatch):
+    from storage import mobile_store_file
+    import errno
+    def unsupported(*_):
+        raise OSError(errno.ENOTSUP,'fixture: no directory rename')
+    monkeypatch.setattr(mobile_store_file,'rename_exclusive',unsupported)
+    with pytest.raises(OSError,match='no directory rename'):
+        main_seal()
+    with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
+        assert db.execute('SELECT count(*) FROM system_schedule_operations').fetchone()==(0,)
+        assert not db.execute('SELECT 1 FROM state_meta WHERE key=?',(cut.PHASE_KEY,)).fetchone()
 
 
 def test_no_service_or_busy_before_seals(service):

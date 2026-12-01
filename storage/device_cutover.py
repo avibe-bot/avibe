@@ -191,7 +191,9 @@ def seal_schedule(conn: Connection, *, guard: CutoverAdmissionGuard) -> None:
     _require(Path(db.execute('PRAGMA database_list').fetchone()[2]).samefile(paths.get_sqlite_state_path()))
     path = _legacy_path()
     with _constructor(path), _private_input(path, db, guard=guard) as (identity, _):
+        from storage.mobile_store_file import require_directory_publication
         guard.require_live()
+        require_directory_publication(path.parent)
         for table in MAIN_TABLES:
             db.execute(f'ALTER TABLE {table} RENAME TO {PREFIX}{table}')
         _record(db, {'cut': secrets.token_hex(16), 'phase': 'main', 'file': identity,
@@ -445,6 +447,7 @@ def _publish_pair(main, private, path, record, db, guard):
 
     if published:
         _require(not os.path.lexists(stage) and 'manifest' in record)
+        _fsync_directory(path.parent)  # previous process may have died immediately after rename
         return  # Final promotion compares the anchor even in sealed phase.
     if 'manifest' in record:
         _require(_verify_pair(stage, cut, private is not None) == record['manifest'])

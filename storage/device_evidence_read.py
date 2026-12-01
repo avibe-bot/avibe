@@ -20,11 +20,14 @@ def _covered(row):
 
 def schedule(db, op):
     row = _covered(next(values.raw_rows(db, 'SELECT operation_id,registry_binding,registry_subject,registry_device,'
-                        'registry_activity_id,schedule_probe_binding,installed FROM schedule WHERE op=? AND alias IS ?',
+                        'registry_activity_id,schedule_probe_binding,installed,readable FROM schedule WHERE op=? AND alias IS ?',
                         (op['operation_id'],op['bound_device_id'])), None))
     if row['operation_id'] is None:
         return None, False
+    if not row['readable']:
+        raise ValueError('unreadable historical schedule link')  # existing item-level quarantine
     proof = values.decoded(row)
+    del proof['readable']
     installed = proof.pop('installed')
     return proof, bool(installed)
 

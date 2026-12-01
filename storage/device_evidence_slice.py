@@ -51,8 +51,10 @@ def _bind(query, params):
 def _source_rows(spec, role, main, private):
     db = main if role == 'main' else private
     keys = ([()] if not spec.keys else () if private is None else private.execute(spec.keys))
+    check_fields = fmt.readability(spec, db)
     for key in keys:
-        yield from db.execute(_bind(spec.query, key), tuple(key))
+        sql = _bind(spec.query,key).replace(fmt.READABLE,check_fields)
+        yield from db.execute(sql, tuple(key))
 
 
 class Stream:

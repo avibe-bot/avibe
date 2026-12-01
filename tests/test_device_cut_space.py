@@ -39,6 +39,36 @@ def test_preseal_query_budget_and_index_inputs(sources):
             sizing.observe(main,private,**budgets)
 
 
+def test_real_reservation_releases_only_its_role(tmp_path,monkeypatch):
+    import os
+    from types import SimpleNamespace
+    if not hasattr(tmp_path.stat(),'st_blocks'):
+        pytest.skip('allocated-block accounting unavailable')
+    # Three small real files, not a disk-capacity measurement.
+    f = sizing.Footprint(0,0,0,0,0,0,1,0,4096,4096)
+    p = space.Profile(1,1,1,1,1,4096,4096)
+    loc = space.Location(tmp_path,'fixture',1<<20)
+    plan = space.plan(f,p,main=loc,mobile=loc,temp=loc,main_journals=0,private_journals=0)
+    files = []
+    create = space.tempfile.TemporaryFile
+    def tracked(**kwargs):
+        files.append(create(**kwargs))
+        return files[-1]
+    monkeypatch.setattr(space.tempfile,'TemporaryFile',tracked)
+    with space.reserve(plan) as release:
+        for file,(_,_,size) in zip(files,plan.reservations,strict=True):
+            assert os.fstat(file.fileno()).st_blocks*512>=size
+        release('mobile')
+        assert [file.closed for file in files]==[False,True,False]
+    assert all(file.closed for file in files) and not list(tmp_path.iterdir())
+    # Simulate a filesystem reporting logical length but no allocated blocks;
+    # omitting the physical block check must fail this negative control.
+    stat = os.fstat
+    monkeypatch.setattr(space.os,'fstat',lambda fd: SimpleNamespace(st_size=stat(fd).st_size,st_blocks=0))
+    with pytest.raises(sizing.UnknownPlan,match='backed by blocks'), space.reserve(plan):
+        pytest.fail('accepted a sparse reservation')
+
+
 def test_pool_deficits_and_owned_cleanup(tmp_path,monkeypatch):
     # Dimensionless fixture numbers, never a shipped calibration.
     f = sizing.Footprint(16,0,10,1,5,1,30,1,16,16)
