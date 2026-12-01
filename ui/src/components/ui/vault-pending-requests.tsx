@@ -136,9 +136,11 @@ const PendingRequestsBody: React.FC<PendingRequestsProps & { open: OpenDialogs }
 
   const openRequest = useCallback((request: VaultRequest, startProtected = false) => {
     if (vaultRequestReviewType(request) === 'provision') {
+      LazyVaultSecretDialog.reset();
       setProvisioning(request);
       setProvisionStartsProtected(startProtected);
     } else {
+      LazyVaultApprovalDialog.reset();
       setReviewing(request);
     }
   }, [setProvisioning, setProvisionStartsProtected, setReviewing]);
@@ -155,6 +157,7 @@ const PendingRequestsBody: React.FC<PendingRequestsProps & { open: OpenDialogs }
         try {
           await (isProvision ? LazyVaultSecretDialog.preload() : LazyVaultApprovalDialog.preload());
         } catch (err) {
+          (isProvision ? LazyVaultSecretDialog : LazyVaultApprovalDialog).reset();
           if (controller.signal.aborted) return;
           // Keep the hand-off unconsumed so a reload tries again.
           showToast(t(isChunkLoadError(err) ? 'errorBoundary.chunkLoadBody' : 'errorBoundary.body'), 'error');

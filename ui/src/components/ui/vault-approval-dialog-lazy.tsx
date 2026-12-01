@@ -109,6 +109,7 @@ export const VaultApprovalDialogHost: React.FC<{
   }, [request]);
 
   const handleErrorClose = useCallback(() => {
+    LazyVaultApprovalDialog.reset();
     setHasOpened(false);
     setAttempt((n) => n + 1);
     onClose();

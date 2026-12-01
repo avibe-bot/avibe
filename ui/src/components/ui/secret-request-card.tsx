@@ -104,7 +104,10 @@ const LiveSecretRequest: React.FC<{ name: string; requestId?: string }> = ({ nam
     <>
       <button
         type="button"
-        onClick={() => setOpen(true)}
+        onClick={() => {
+          LazyVaultSecretDialog.reset();
+          setOpen(true);
+        }}
         className={cn(badgeVariants({ variant: 'warning' }), 'cursor-pointer align-baseline font-medium')}
       >
         <KeyRound className="mr-1 inline size-3" />

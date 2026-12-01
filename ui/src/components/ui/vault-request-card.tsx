@@ -173,8 +173,14 @@ export const VaultRequestCard: React.FC<{ request: VaultRequest; onResolved: () 
           className="shrink-0"
           onClick={() => {
             if (reviewInBrowser) openVaultsInBrowser({ kind: 'request', requestId: request.id });
-            else if (externallyOwnedProvision) provisionDialog.open(request);
-            else setOpen(true);
+            else if (externallyOwnedProvision) {
+              LazyVaultSecretDialog.reset();
+              provisionDialog.open(request);
+            } else {
+              if (type === 'provision') LazyVaultSecretDialog.reset();
+              else LazyVaultApprovalDialog.reset();
+              setOpen(true);
+            }
           }}
         >
           {reviewInBrowser ? t('vaults.requests.reviewInBrowser') : meta.action}
