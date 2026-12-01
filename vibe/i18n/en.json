@@ -656,7 +656,7 @@
     "availableMarkdown": "🚀 Avibe Update Available\n\nUpdate from {current} → {latestLink}",
     "availableText": "🚀 Avibe Update Available\n\nUpdate from {current} → {latestLink}",
     "actionUpdateNow": "Update Now",
-    "cutoverHoldNamed": "On the computer running Avibe, quit the program below, or restart that computer, then choose Update Now again. The update was not installed: the last update hasn't finished, and Avibe is waiting for that program to exit.\n{label} (PID {pid})",
+    "cutoverHoldNamed": "Quit the program below, or restart the computer running Avibe, then choose Update Now again. The update was not installed: the last update hasn't finished, and Avibe is waiting for that program to exit.\n{label} (PID {pid})",
     "cutoverHold": "Restart Avibe; if it is still the same, restart the computer running it, then choose Update Now again. The update was not installed: the last update hasn't finished.",
     "cutoverHoldRestartComputer": "Restart the computer running Avibe, then choose Update Now again. The update was not installed: the last update hasn't finished."
   },

@@ -1269,8 +1269,14 @@ fn check_with_presentation(app: AppHandle, interactive: bool, presentation: Chec
     let channel = updater.state.lock().expect("updater state").channel;
     updater.state.lock().expect("updater state").availability_interactive = interactive;
     set_state(&app, Phase::Checking, None);
+    let hold_app = app.clone();
     tauri::async_runtime::spawn(async move {
-        set_update_hold(&app, activity::update_hold(&app).await);
+        let hold = activity::update_hold(&hold_app).await;
+        if set_update_hold(&hold_app, hold) {
+            emit_state(&hold_app);
+        }
+    });
+    tauri::async_runtime::spawn(async move {
         match find_update(&app, channel, Discovery::of(interactive)).await {
             Ok(Some(manifest)) => settle_discovered_update(&app, manifest),
             Ok(None) => {
@@ -1310,14 +1316,17 @@ fn check_with_presentation(app: AppHandle, interactive: bool, presentation: Chec
 #[tauri::command]
 pub fn desktop_update_state(window: Webview, app: AppHandle) -> Result<DesktopUpdateState, String> {
     ensure_workbench(&window)?;
-    let refresh_app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let hold = activity::update_hold(&refresh_app).await;
-        if set_update_hold(&refresh_app, hold) {
-            emit_state(&refresh_app);
-        }
-    });
-    Ok(state_snapshot(&app))
+    let snapshot = state_snapshot(&app);
+    if snapshot.update_hold.is_some() {
+        let refresh_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let hold = activity::update_hold(&refresh_app).await;
+            if set_update_hold(&refresh_app, hold) {
+                emit_state(&refresh_app);
+            }
+        });
+    }
+    Ok(snapshot)
 }
 
 #[tauri::command]

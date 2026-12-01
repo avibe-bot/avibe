@@ -656,7 +656,7 @@
     "availableMarkdown": "🚀 Avibe 有可用更新\n\n从 {current} 更新到 {latestLink}",
     "availableText": "🚀 Avibe 有可用更新\n\n从 {current} 更新到 {latestLink}",
     "actionUpdateNow": "立即更新",
-    "cutoverHoldNamed": "请在运行 Avibe 的电脑上退出下面这个程序，或者重启那台电脑，然后再点一次“立即更新”。更新没有安装：上一次更新还没有完成，Avibe 在等这个程序退出。\n{label} (PID {pid})",
+    "cutoverHoldNamed": "请退出下面这个程序，或者重启运行 Avibe 的电脑，然后再点一次“立即更新”。更新没有安装：上一次更新还没有完成，Avibe 在等这个程序退出。\n{label} (PID {pid})",
     "cutoverHold": "请重启 Avibe；还是这样的话，重启运行它的电脑，然后再点一次“立即更新”。更新没有安装：上一次更新还没有完成。",
     "cutoverHoldRestartComputer": "请重启运行 Avibe 的电脑，然后再点一次“立即更新”。更新没有安装：上一次更新还没有完成。"
   },

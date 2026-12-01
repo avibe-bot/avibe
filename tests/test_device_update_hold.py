@@ -17,7 +17,7 @@ from vibe import api, cli, device_cutover_handoff, device_update_hold, runtime, 
 def _enable_switch(monkeypatch: pytest.MonkeyPatch, status: dict | None, *, cut_state: str = "pre_cut", token: str | None = "1700000000.0") -> None:
     monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
     monkeypatch.setattr(device_cutover_handoff, "local_status", lambda: status)
-    monkeypatch.setattr(device_cutover_handoff, "cut_state", lambda: cut_state)
+    monkeypatch.setattr(device_cutover_handoff, "cut_state", lambda **_kw: cut_state)
     monkeypatch.setattr(runtime, "process_start_token", lambda _pid: token)
 
 
@@ -117,9 +117,83 @@ def test_update_hold_preserved_when_cut_state_raises(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(
         device_cutover_handoff,
         "cut_state",
-        lambda: (_ for _ in ()).throw(device_cutover_handoff.InvalidCutoverState("unreadable")),
+        lambda **_kw: (_ for _ in ()).throw(device_cutover_handoff.InvalidCutoverState("unreadable")),
     )
     assert device_update_hold.update_hold() == {"reason": "registry_phase_unknown"}
+
+
+def test_update_hold_async_fails_closed_on_timeout_or_exception_when_switch_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    # Switch on + timeout -> fail closed without naming a process
+    monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
+    monkeypatch.setattr(device_update_hold, "update_hold", lambda: time.sleep(0.2))
+    assert asyncio.run(device_update_hold.update_hold_async(timeout=0.02)) == {"reason": "waiting_for_admission"}
+
+    # Switch on + exception -> fail closed without naming a process
+    monkeypatch.setattr(
+        device_update_hold,
+        "update_hold",
+        lambda: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    assert asyncio.run(device_update_hold.update_hold_async(timeout=0.5)) == {"reason": "waiting_for_admission"}
+
+    # Switch off -> returns None without invoking update_hold
+    monkeypatch.setattr(device_channel_release, "SHIPS_V1", False)
+    assert asyncio.run(device_update_hold.update_hold_async(timeout=0.02)) is None
+
+
+def test_python_install_edges_reread_hold_inside_upgrade_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(upgrade, "is_desktop_managed_runtime", lambda *_a, **_kw: False)
+    monkeypatch.setattr(api, "is_desktop_managed_runtime", lambda *_a, **_kw: False)
+    monkeypatch.setattr(api.V2Config, "load", classmethod(lambda cls: SimpleNamespace(language="en")))
+    monkeypatch.setattr(cli, "get_latest_version", lambda: {"error": None, "has_update": True, "latest": "9.9.9"})
+    monkeypatch.setattr(cli, "cache_running_vibe_path", lambda: "/usr/local/bin/vibe")
+    monkeypatch.setattr(cli, "_runtime_process_was_running", lambda: False)
+    monkeypatch.setattr(api, "get_running_vibe_path", lambda: "/usr/local/bin/vibe")
+    monkeypatch.setattr(api, "_runtime_process_was_running", lambda: False)
+    monkeypatch.setattr(api, "get_build_identity", lambda: SimpleNamespace(kind="source"))
+    monkeypatch.setattr(api, "get_version_info", lambda: {"latest": "9.9.9", "has_update": True, "error": None})
+
+    plan = upgrade.UpgradePlan(command=["true"], env={}, method="pip", preflight_error=None)
+    monkeypatch.setattr(upgrade, "build_upgrade_plan", lambda **_kw: plan)
+    monkeypatch.setattr(api, "build_upgrade_plan", lambda **_kw: plan)
+    monkeypatch.setattr(upgrade, "atomic_upgrade_lock", lambda *_a, **_kw: nullcontext())
+    monkeypatch.setattr(api, "atomic_upgrade_lock", lambda *_a, **_kw: nullcontext())
+    monkeypatch.setattr(upgrade, "restart_is_pending", lambda: False)
+    monkeypatch.setattr(api, "restart_is_pending", lambda: False)
+    monkeypatch.setattr(upgrade, "record_install_locked", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not record")))
+    monkeypatch.setattr(api, "record_install_locked", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not record")))
+    monkeypatch.setattr(upgrade, "execute_upgrade_plan", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not execute")))
+    monkeypatch.setattr(api, "execute_upgrade_plan", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not execute")))
+
+    # cmd_upgrade: None on initial check, hold appears before lock edge
+    calls = iter([None, {"reason": "waiting_for_previous_service"}])
+    monkeypatch.setattr(device_update_hold, "update_hold", lambda: next(calls))
+    assert cli.cmd_upgrade() == 2
+
+    # do_upgrade: None on initial check, hold appears before lock edge
+    calls = iter([None, {"reason": "waiting_for_previous_service"}])
+    monkeypatch.setattr(device_update_hold, "update_hold", lambda: next(calls))
+    res = api.do_upgrade(target_version="9.9.9")
+    assert res["ok"] is False
+    assert res["code"] == "update_held_by_cutover"
+
+
+def test_desktop_check_does_not_await_hold_before_find_update() -> None:
+    from pathlib import Path
+
+    updater_rs = (Path(__file__).resolve().parents[1] / "desktop" / "src-tauri" / "src" / "updater.rs").read_text(
+        encoding="utf-8"
+    )
+    fn_start = updater_rs.index("fn check_with_presentation(")
+    fn_end = updater_rs.index("pub fn desktop_update_state(", fn_start)
+    body = updater_rs[fn_start:fn_end]
+    # Hold refresh is spawned in its own task, not awaited in the task that runs find_update.
+    find_task = body[body.index("match find_update(") - 80 : body.index("match find_update(")]
+    assert "activity::update_hold" not in find_task
 
 
 def test_cmd_upgrade_declines_before_lookup_or_plan(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

@@ -18544,6 +18544,9 @@ def cmd_upgrade():
             if plan.activation is not None and activation_block_reason(plan.activation) == "superseded":
                 print("\033[31mUpdate was superseded by another activation; retry the update.\033[0m")
                 return 1
+            if (hold := update_hold()) is not None:
+                _emit_upgrade_advisory(format_cli_hold_message(hold))
+                return 2
             record_install_locked(info.get("latest"))
             result = execute_upgrade_plan(
                 plan,

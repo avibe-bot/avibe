@@ -331,6 +331,7 @@ const CODES: &[&str] = &[
     "requires_host",
     "target_mismatch",
     "update_check_failed",
+    "update_held_by_cutover",
     "update_in_progress",
 ];
 pub(crate) fn error_code(value: Option<&str>) -> String {
@@ -481,16 +482,17 @@ fn install(v: &Value) -> Result<Value, ClientError> {
         "started_at": field(v, "started_at", date)?,
     }))
 }
-fn update_hold(v: &Value) -> Result<Value, ClientError> {
-    if v.is_null() {
-        return Ok(Value::Null);
-    }
-    let object = v.as_object().ok_or_else(invalid)?;
-    let reason = object
+fn update_hold(v: &Value) -> Value {
+    let Some(object) = v.as_object() else {
+        return Value::Null;
+    };
+    let Some(reason) = object
         .get("reason")
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty() && value.len() <= 128)
-        .ok_or_else(invalid)?;
+    else {
+        return Value::Null;
+    };
     let mut out = Map::new();
     out.insert("reason".into(), json!(reason));
     if let (Some(pid), Some(label)) = (
@@ -506,7 +508,7 @@ fn update_hold(v: &Value) -> Result<Value, ClientError> {
         out.insert("pid".into(), json!(pid));
         out.insert("label".into(), json!(label));
     }
-    Ok(Value::Object(out))
+    Value::Object(out)
 }
 
 /// Only the kind: a revision or a dirty tree is the instance's business.
@@ -553,7 +555,7 @@ pub fn snapshot(v: &Value) -> Result<Value, ClientError> {
             "remote_request" => remote_request(value)?,
             "control_request" => control_request(value)?,
             "install" => install(value)?,
-            "update_hold" => update_hold(value)?,
+            "update_hold" => update_hold(value),
             "build" => build(value)?,
             _ => continue,
         };
@@ -680,6 +682,23 @@ mod tests {
             "3.2.8rc4x",
         ] {
             assert!(!is_version(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn malformed_update_hold_drops_only_that_field_and_hold_code_is_preserved() {
+        assert_eq!(error_code(Some("update_held_by_cutover")), "update_held_by_cutover");
+        for bad in [json!(123), json!({"reason": ""}), json!({"reason": "   "})] {
+            let parsed = snapshot(&json!({
+                "current": "3.2.10",
+                "latest": "3.2.11",
+                "has_update": true,
+                "error": null,
+                "update_hold": bad,
+            }))
+            .expect("malformed update_hold must not fail the whole snapshot");
+            assert_eq!(parsed["current"], "3.2.10");
+            assert_eq!(parsed["update_hold"], Value::Null);
         }
     }
 }

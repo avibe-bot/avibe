@@ -8672,7 +8672,7 @@ async def desktop_update_request():
         return jsonify({"ok": False, "error": "not_desktop_managed"}), 409
 
     from vibe import __version__
-    from vibe.device_update_hold import hold_upgrade_result, update_hold_async
+    from vibe.device_update_hold import hold_upgrade_result, skip_version_hold_read, update_hold_async
 
     if (hold := await update_hold_async()) is not None:
         return (
@@ -8687,7 +8687,11 @@ async def desktop_update_request():
             409,
         )
 
-    version = api.get_version_info()
+    def _read_version_without_duplicate_hold() -> dict:
+        with skip_version_hold_read():
+            return api.get_version_info()
+
+    version = await asyncio.to_thread(_read_version_without_duplicate_hold)
     if (
         version.get("managed_by") != "desktop"
         or version.get("has_update") is not True

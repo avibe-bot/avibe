@@ -7,10 +7,33 @@ On an ordinary build (`core.device_channel_release.SHIPS_V1` is False),
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+import contextvars
 from typing import Any
 
 RECORD_CONFLICT_REASONS = frozenset({"record_conflict", "partial_cut_record_conflict"})
+HOLD_READ_TIMEOUT_SECONDS = 3.0
+CUT_STATE_BUDGET_SECONDS = 1.5
+FALLBACK_HOLD_REASON = "waiting_for_admission"
+_SKIP_VERSION_HOLD_READ: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_skip_version_hold_read",
+    default=False,
+)
+
+
+@contextmanager
+def skip_version_hold_read() -> Iterator[None]:
+    """Skip redundant `update_hold()` inside `get_version_info()` when the caller just checked."""
+    token = _SKIP_VERSION_HOLD_READ.set(True)
+    try:
+        yield
+    finally:
+        _SKIP_VERSION_HOLD_READ.reset(token)
+
+
+def should_skip_version_hold_read() -> bool:
+    return _SKIP_VERSION_HOLD_READ.get()
 
 
 def _readable_label(value: object) -> str | None:
@@ -31,11 +54,14 @@ def update_hold() -> dict[str, Any] | None:
 
     from vibe import device_cutover_handoff, runtime
 
-    status = device_cutover_handoff.local_status()
+    try:
+        status = device_cutover_handoff.local_status()
+    except Exception:
+        return {"reason": FALLBACK_HOLD_REASON}
     if status is None:
         return None
     try:
-        if device_cutover_handoff.cut_state() == "paired":
+        if device_cutover_handoff.cut_state(budget_seconds=CUT_STATE_BUDGET_SECONDS) == "paired":
             return None
     except Exception:
         # Unreadable registry phase (e.g. registry_phase_unknown or
@@ -71,13 +97,21 @@ def update_hold() -> dict[str, Any] | None:
     return hold
 
 
-async def update_hold_async() -> dict[str, Any] | None:
-    """Async wrapper for event-loop callers; single constant read when off."""
+async def update_hold_async(*, timeout: float = HOLD_READ_TIMEOUT_SECONDS) -> dict[str, Any] | None:
+    """Async wrapper for event-loop callers; single constant read when off.
+
+    When `SHIPS_V1` is True, bounds the hold check so callers never hang against
+    Desktop's 5 s probe timeout and fails closed (without naming a process) on
+    timeout or unexpected error.
+    """
     from core import device_channel_release
 
     if not device_channel_release.SHIPS_V1:
         return None
-    return await asyncio.to_thread(update_hold)
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(update_hold), timeout=timeout)
+    except Exception:
+        return {"reason": FALLBACK_HOLD_REASON}
 
 
 def hold_upgrade_result(hold: Mapping[str, Any], running_version: str | None) -> dict[str, Any]:
