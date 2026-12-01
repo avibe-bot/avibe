@@ -301,7 +301,10 @@ class LocalJobHost:
             raise KeyError(job_id) from None
         if len(text) > _META_CHARS:
             raise ValueError(f"meta.json of job {job_id} is over {_META_CHARS} characters")
-        return json.loads(text)
+        meta = json.loads(text)
+        if not isinstance(meta, dict):
+            raise ValueError(f"meta.json of job {job_id} is not an object")
+        return meta
 
     def _write_meta(self, job_id: str, meta: Mapping[str, Any]) -> None:
         _write_atomic(self._path(job_id, "meta.json"), _meta_text(meta))

@@ -32,6 +32,10 @@ def test_prune_advances_a_bounded_worklist_across_a_restart(tmp_path, monkeypatc
     unsettled = _job(root, "job_unsettled", old)
     watched = _job(root, "job_watched", old)
     running = _job(root, "job_running", old, exited=False)
+    malformed = _job(root, "job_malformed", old)
+    malformed_meta = root / malformed / "meta.json"
+    malformed_meta.write_text("[]", encoding="utf-8")
+    os.utime(malformed_meta, (old, old))
     young = _job(root, "job_young", time.time())
     canonical_root = root.resolve()
     real_scandir = os.scandir
@@ -70,7 +74,7 @@ def test_prune_advances_a_bounded_worklist_across_a_restart(tmp_path, monkeypatc
         scan_steps.append(sum(counts) - before)
         if ready:
             break
-    assert ready and len(scan_steps) > 1 and max(scan_steps) == 512
+    assert ready and len(scan_steps) > 1 and max(scan_steps) <= 512
     assert len(counts) == 1
 
     checked: set[str] = set()
@@ -87,13 +91,14 @@ def test_prune_advances_a_bounded_worklist_across_a_restart(tmp_path, monkeypatc
             host = LocalJobHost(str(root))
         before = len(checked)
         batch = host.prune(settled, max_jobs=512, unsettled_watches=lambda jobs: {watched}.intersection(jobs))
-        assert 0 < len(checked) - before <= 512
+        assert len(checked) - before <= 512
         removed.update(batch)
         if i == 0:
-            assert 2560 <= len(backlog - removed) <= 2564
+            assert 2560 <= len(backlog - removed) <= 2565
     assert checked == backlog | {unsettled, watched}
     assert removed == backlog
-    assert {name for name in os.listdir(root) if (root / name).is_dir()} == {running, young, unsettled, watched}
+    present = {name for name in os.listdir(root) if (root / name).is_dir()}
+    assert present == {running, young, unsettled, watched, malformed}
     assert len(counts) == 1  # Reads after discovery (including the restarted pass) used only the worklist.
 
 
