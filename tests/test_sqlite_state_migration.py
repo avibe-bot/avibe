@@ -631,7 +631,7 @@ def test_accepted_steer_receipt_migration_preserves_upgrade_and_downgrade_invari
             receipt={"reason": "receipt_persistence_lost"},
         ) is not None
 
-    command.upgrade(migrations.alembic_config(db_path), "head")
+    command.upgrade(migrations.alembic_config(db_path), HEAD_REVISION)
     with engine.connect() as conn:
         assert conn.exec_driver_sql(
             "select state, current_receipt_outcome, current_receipt_json "
@@ -694,7 +694,7 @@ def test_callback_terminal_turn_identity_migration_preserves_rows_and_scope(
 ) -> None:
     db_path = tmp_path / "vibe.sqlite"
     run_migrations(db_path, revision="20260811_0050")
-    command.upgrade(migrations.alembic_config(db_path), "head")
+    command.upgrade(migrations.alembic_config(db_path), HEAD_REVISION)
     now = "2026-08-11T00:00:00Z"
 
     def insert_callback(
@@ -839,10 +839,15 @@ class _Pre335Connection(sqlite3.Connection):
 
 
 def test_alembic_script_directory_has_exactly_one_head() -> None:
-    heads = ScriptDirectory.from_config(migrations.alembic_config()).get_heads()
+    from storage.device_migration_target import device_boundary
 
+    graph = ScriptDirectory.from_config(migrations.alembic_config())
+    heads = graph.get_heads()
+    cut = device_boundary(graph)
+    assert cut is not None
     assert len(heads) == 1
-    assert heads[0] == HEAD_REVISION
+    assert cut.revision in {rev.revision for rev in graph.walk_revisions(base=cut.revision, head=heads[0])}
+    assert cut.down_revision == HEAD_REVISION
 
 
 # v3.0.11 added a branch under 20260724_0034 plus the 20260804_0047 merge, and
@@ -890,9 +895,9 @@ def reference_schema(tmp_path_factory):
 
 
 def test_schema_reference_is_immutable_and_built_once(reference_schema):
-    reference = reference_schema("head")
+    reference = reference_schema(HEAD_REVISION)
     assert isinstance(reference, frozenset)
-    assert reference_schema("head") is reference
+    assert reference_schema(HEAD_REVISION) is reference
     assert reference
     with pytest.raises(AttributeError):
         reference.clear()
@@ -924,7 +929,7 @@ def test_repair_completes_a_replay_interrupted_between_two_branch_revisions(
     # stamped below the repair. Skipping the replay on a table-presence check would
     # stamp the repair over the short table, and a stamped revision never runs again:
     # the columns would then be missing for the life of the database.
-    expected = {obj for obj in reference_schema("head") if obj[1] == _INTERRUPTED_TABLE}
+    expected = {obj for obj in reference_schema(HEAD_REVISION) if obj[1] == _INTERRUPTED_TABLE}
     assert expected, "the interrupted table must exist at head"
 
     # Take the interrupted shape from the revision that creates it instead of writing
@@ -949,7 +954,7 @@ def test_repair_completes_a_replay_interrupted_between_two_branch_revisions(
         conn.commit()
     assert not expected <= _schema_of(db_path), "the seeded database must really be short of head"
 
-    command.upgrade(migrations.alembic_config(db_path), "head")
+    command.upgrade(migrations.alembic_config(db_path), HEAD_REVISION)
 
     missing = expected - _schema_of(db_path)
     assert not missing, f"the repair left an interrupted table short of head: {sorted(missing)}"
@@ -969,7 +974,7 @@ def test_repair_restores_branch_indexes_whose_tables_survived(tmp_path: Path, re
     # never runs again. Derive the objects from the two sides of the merge rather
     # than naming them, so an index added to the branch later is covered here
     # without editing the test.
-    reference = reference_schema("head")
+    reference = reference_schema(HEAD_REVISION)
     without_branch = reference_schema("20260804_0046")
     with_branch = reference_schema(_SPLICED_MERGE_REVISION)
     branch_names = {name for _, name, _ in with_branch} - {name for _, name, _ in without_branch}
@@ -989,7 +994,7 @@ def test_repair_restores_branch_indexes_whose_tables_survived(tmp_path: Path, re
         "recreate the index and the test would pass without proving anything"
     )
 
-    command.upgrade(migrations.alembic_config(db_path), "head")
+    command.upgrade(migrations.alembic_config(db_path), HEAD_REVISION)
 
     missing = expected - _schema_of(db_path)
     assert not missing, f"the repair left branch objects short of a fresh install: {sorted(missing)}"
@@ -1048,7 +1053,7 @@ def test_repair_refuses_to_stamp_a_schema_it_could_not_restore(tmp_path: Path) -
         conn.commit()
 
     with pytest.raises(RuntimeError, match="left these tables missing: media_object_references"):
-        command.upgrade(migrations.alembic_config(db_path), "head")
+        command.upgrade(migrations.alembic_config(db_path), HEAD_REVISION)
 
     with sqlite3.connect(db_path) as conn:
         # Still below head, so the next upgrade retries the repair instead of
@@ -1064,7 +1069,7 @@ def test_spliced_branch_schema_is_restored_from_every_released_revision(tmp_path
     # has. Deriving that set from the two sides of the merge, instead of sharing a
     # hand-written list with the migration, means a table added to the branch later
     # cannot fall out of both at once.
-    reference = reference_schema("head")
+    reference = reference_schema(HEAD_REVISION)
     without_branch = reference_schema("20260804_0046")
     with_branch = reference_schema(_SPLICED_MERGE_REVISION)
 
@@ -1104,7 +1109,7 @@ def test_spliced_branch_schema_is_restored_from_every_released_revision(tmp_path
             )
             conn.commit()
 
-        command.upgrade(migrations.alembic_config(db_path), "head")
+        command.upgrade(migrations.alembic_config(db_path), HEAD_REVISION)
 
         missing = expected - _schema_of(db_path)
         assert not missing, f"repair left {seeded} short of a fresh install: {sorted(missing)}"
@@ -1538,7 +1543,7 @@ def test_scoped_native_message_identity_upgrade_and_safe_downgrade(
             native_message_id="1",
         )
 
-    command.upgrade(migrations.alembic_config(db_path), "head")
+    command.upgrade(migrations.alembic_config(db_path), HEAD_REVISION)
 
     with engine.begin() as conn:
         now = messages_service._utc_now_iso()
@@ -1658,7 +1663,7 @@ def test_scoped_native_message_identity_upgrade_preserves_accepted_delivery(
             evidence={"kind": "test"},
         )
 
-    command.upgrade(migrations.alembic_config(db_path), "head")
+    command.upgrade(migrations.alembic_config(db_path), HEAD_REVISION)
 
     with engine.connect() as conn:
         accepted = conn.exec_driver_sql(
@@ -7262,7 +7267,7 @@ def test_system_schedule_operations_migration_is_additive_and_reversible(
             "select name from sqlite_master where type = 'table' and name = 'system_schedule_attempts'"
         ).fetchone() is None
 
-    command.upgrade(migrations.alembic_config(db_path), "head")
+    command.upgrade(migrations.alembic_config(db_path), HEAD_REVISION)
     with sqlite3.connect(db_path) as conn:
         operation_columns = {
             row[1]: (row[2], row[3])

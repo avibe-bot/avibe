@@ -71,7 +71,21 @@ class MigrationImportReport:
 
 
 _ensured_lock = threading.Lock()
-_ensured_targets: dict[tuple[Path, Path], MigrationImportReport] = {}
+_ensured_targets: dict[tuple[Path, Path], tuple[tuple[int, int], MigrationImportReport]] = {}
+
+
+def _registry_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _remember_ensure(key, report):
+    identity = _registry_identity(key[0])
+    if identity is not None:
+        _ensured_targets[key] = (identity, report)
 
 
 def validated_sqlite_backup_attempt(db_path: Path) -> str | None:
@@ -80,7 +94,7 @@ def validated_sqlite_backup_attempt(db_path: Path) -> str | None:
     with _ensured_lock:
         attempts = {
             report.backup_attempt_id
-            for (database, _state_dir), report in _ensured_targets.items()
+            for (database, _state_dir), (_identity, report) in _ensured_targets.items()
             if database == target and report.backup_attempt_id is not None
         }
     return attempts.pop() if len(attempts) == 1 else None
@@ -148,6 +162,10 @@ def completed_sqlite_imports(conn: sqlite3.Connection) -> bool:
 
 
 def probe_current_sqlite_state(db_path: Path | None = None) -> bool:
+    return _probe_current_sqlite_state(db_path, previously_ensured=False)
+
+
+def _probe_current_sqlite_state(db_path: Path | None, *, previously_ensured: bool) -> bool:
     """Check existing completion receipts without a lock, engine, or repair.
 
     One bounded SELECT observes the revision and all receipts in the same SQLite
@@ -203,7 +221,16 @@ def probe_current_sqlite_state(db_path: Path | None = None) -> bool:
                 open_paired_source(conn)
             if stamp == '20261114_0089':
                 _epoch3_omission_recorded(rows[0][6])
-            return _valid_import_receipts(rows[0][1:5])
+            # Import repair already completed in this process on this inode.
+            # A fresh home need not have a terminal deferred-context receipt.
+            # Its memo substitutes only for import receipts, never cut admission.
+            return previously_ensured or _valid_import_receipts(rows[0][1:5])
+    except sqlite3.OperationalError as exc:
+        from storage.db import _is_sqlite_busy
+
+        if previously_ensured and (_is_sqlite_busy(exc) or 'locked' in str(exc).lower()):
+            raise  # Do not turn a busy observation into an unbounded repair lock wait.
+        return False
     except (OSError, sqlite3.Error, TypeError, ValueError):
         return False
 
@@ -224,14 +251,16 @@ def ensure_sqlite_state(
     target_state_dir = (state_dir or paths.get_state_dir()).expanduser().resolve()
     ensured_key = (target_db, target_state_dir)
     with _ensured_lock:
-        ensured = _ensured_targets.get(ensured_key)
+        memo = _ensured_targets.get(ensured_key)
+    ensured = memo[1] if memo is not None and memo[0] == _registry_identity(target_db) else None
     guard_source_checkout_default_state_migration(target_db)
-    if probe_current_sqlite_state(target_db):
+    if (_probe_current_sqlite_state(target_db, previously_ensured=True) if ensured is not None
+            else probe_current_sqlite_state(target_db)):
         if ensured is not None:
             return ensured
         report = MigrationImportReport(db_path=target_db, imported=False)
         with _ensured_lock:
-            _ensured_targets[ensured_key] = report
+            _remember_ensure(ensured_key, report)
         return report
     return repair_sqlite_state(db_path=db_path, state_dir=state_dir, primary_platform=primary_platform)
 
@@ -279,7 +308,7 @@ def repair_sqlite_state(
             # Pending importer work below must still run exactly as before.
             report = MigrationImportReport(db_path=target_db, imported=False)
             with _ensured_lock:
-                _ensured_targets[ensured_key] = report
+                _remember_ensure(ensured_key, report)
             return report
         backup_attempt = None
         if not decision.backup_omitted:
@@ -363,7 +392,7 @@ def repair_sqlite_state(
                 report = replace(report, backup_attempt_id=backup_attempt)
             prune_state_backups(target_state_dir / "backups")
         with _ensured_lock:
-            _ensured_targets[ensured_key] = report
+            _remember_ensure(ensured_key, report)
         return report
 
 
