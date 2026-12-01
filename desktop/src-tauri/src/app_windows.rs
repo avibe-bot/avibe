@@ -26,7 +26,7 @@ const CLOSE_GUARD_QUERY: &str = "(()=>{try{const g=window.__AVIBE_APP_WINDOW_CLO
 /// A page that does not answer in time closes as it did before it could ask.
 const CLOSE_GUARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const CLOSE_GUARD_TEXT: usize = 512;
-pub(crate) const PROTOCOL_SCRIPT: &str = "if(window.self===window.top){Object.defineProperty(window,'__AVIBE_APP_LAUNCH_PROTOCOL__',{value:1});Object.defineProperty(window,'__AVIBE_APP_DOCUMENT__',{value:crypto.randomUUID()});}";
+pub const PROTOCOL_SCRIPT: &str = "if(window.self===window.top){Object.defineProperty(window,'__AVIBE_APP_LAUNCH_PROTOCOL__',{value:1});Object.defineProperty(window,'__AVIBE_APP_DOCUMENT__',{value:crypto.randomUUID()});}";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -242,7 +242,7 @@ pub(crate) fn target_url(origin: &Url, target: &AppWindowTarget) -> Url {
     url.set_fragment(None);
     url
 }
-pub(crate) fn is_app_window(label: &str) -> bool {
+pub fn is_app_window(label: &str) -> bool {
     label.starts_with(WINDOW_PREFIX)
 }
 fn same_origin(origin: &Url, url: &Url) -> bool {
@@ -299,7 +299,7 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 
 /// Resource-table identity fences native handles even if Tauri reuses a label.
 #[derive(Default)]
-pub(crate) struct Document {
+pub struct Document {
     resource: OnceLock<tauri::ResourceId>,
     generation: AtomicU64,
     outcomes: Mutex<BTreeMap<(u64, String), Status>>,
@@ -403,7 +403,7 @@ fn registry(app: &AppHandle) -> tauri::State<'_, Windows> {
     app.manage(Windows::default());
     app.state::<Windows>()
 }
-pub(crate) fn document(app: &AppHandle, label: &str) -> Arc<Document> {
+pub fn document(app: &AppHandle, label: &str) -> Arc<Document> {
     let doc = Arc::new(Document::default());
     let reg = registry(app);
     let mut reg = reg.0.lock().expect("app windows");
@@ -413,7 +413,7 @@ pub(crate) fn document(app: &AppHandle, label: &str) -> Arc<Document> {
     reg.documents.insert(label.into(), doc.clone());
     doc
 }
-pub(crate) fn document_load(view: &Webview, doc: &Arc<Document>, started: bool) {
+pub fn document_load(view: &Webview, doc: &Arc<Document>, started: bool) {
     doc.bind(view);
     if started {
         doc.generation.fetch_add(1, Ordering::SeqCst);
@@ -634,7 +634,7 @@ fn parse_navigation(url: &Url) -> Option<Request> {
 }
 /// Both per-WebView and plugin paths call this; the first consumes the scheme.
 /// Native WebView identity, not a page marker, admits the request.
-pub(crate) fn navigation(view: &Webview, url: &Url) -> Option<bool> {
+pub fn navigation(view: &Webview, url: &Url) -> Option<bool> {
     if url.scheme() != "avibe-app" {
         return None;
     }
@@ -705,7 +705,7 @@ fn request_close(view: &Webview) {
         let _ = view.window().close();
     }
 }
-pub(crate) fn navigation_for(app: &AppHandle, label: &str, doc: &Arc<Document>, url: &Url) -> bool {
+pub fn navigation_for(app: &AppHandle, label: &str, doc: &Arc<Document>, url: &Url) -> bool {
     if url.scheme() != "avibe-app" {
         return true;
     }
@@ -714,7 +714,7 @@ pub(crate) fn navigation_for(app: &AppHandle, label: &str, doc: &Arc<Document>, 
     }
     false
 }
-pub(crate) fn child_navigation(view: &Webview, url: &Url) -> bool {
+pub fn child_navigation(view: &Webview, url: &Url) -> bool {
     let entry = registry(view.app_handle())
         .0
         .lock()
@@ -1449,7 +1449,7 @@ where
     }
     true
 }
-pub(crate) fn close_all(app: &AppHandle) {
+pub fn close_all(app: &AppHandle) {
     let entries = {
         let reg = registry(app);
         let mut reg = reg.0.lock().expect("app windows");
@@ -1476,7 +1476,7 @@ pub(crate) fn close_all(app: &AppHandle) {
 }
 /// Join exactly the resources invalidation already retired. Never enumerate and
 /// close the currently live windows to manufacture a completion signal.
-pub(crate) async fn settle_retired(app: &AppHandle) -> Result<(), String> {
+pub async fn settle_retired(app: &AppHandle) -> Result<(), String> {
     let work = {
         let reg = registry(app);
         let registry = reg.0.lock().expect("app windows");

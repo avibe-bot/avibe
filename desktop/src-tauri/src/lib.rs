@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub mod app_lock;
-mod app_windows;
+pub mod app_windows;
 mod device_description;
 pub mod direct;
 pub mod instance_client;
