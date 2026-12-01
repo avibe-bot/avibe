@@ -25,7 +25,12 @@ import { account, bilingual, longEmail } from '../mobile-app/fixtures';
  *
  * What it does NOT change: the hidden `autocomplete="one-time-code"` input stays, so the system
  * keyboard's own suggestion bar, iOS's code autofill and ⌘V keep working exactly as they do; the
- * validation, the 6-digit limit, the Verify action and every error stay as they are.
+ * validation, the 6-digit limit, the Verify action and every error stay as they are. Pasting runs
+ * the field's own `onChange`, so where the caller already verifies a completed code by itself
+ * (`useSignInFlow`: the email code and the authenticator code, unless an operation holds the step),
+ * a paste goes straight to verifying — that is today's behaviour, not something this adds. Where
+ * the caller waits for the button (a binding's verification, authenticator setup, the website), it
+ * keeps waiting. Nothing here proposes new auto-submission.
  *
  * Sample codes are `123456`, the digits the shipped frames already use. No frame shows real
  * clipboard contents.
@@ -117,15 +122,26 @@ const designFrames = frames([
   ...desk('paste-desktop-ready', '邮箱验证码 · 桌面 · 已填满六位', () => codeStep({ code: CODE })),
 
   // ── Two-step verification: the same field, the same action ──────────────────
-  // 替换：两步验证验证码格子下方同样新增按钮；`mobileApp.twoFactor.totpHint` 由格子下方移到格子上方，
-  //       让「粘贴」在两个验证码页面都紧贴格子，位置一致。
+  // 替换：两步验证验证码格子下方同样新增按钮，放在原有 `totpHint` 之后；该提示保持现位置不动
+  //       （它说的是验证码从哪来，不是字段标签的重复）。恢复码是自由文本、不是六位数字，不加按钮。
   ...phone('paste-2fa-phone', '两步验证 · 验证器验证码 + 粘贴', totpStep()),
   ...desk('paste-2fa-desktop', '两步验证 · 桌面 · 验证器验证码 + 粘贴', () => totpStep({ code: CODE })),
 
   // ── Turning an authenticator on (desktop account window) ────────────────────
-  // 替换：`AccountSecondFactorView` 里的普通单行输入框改为与登录一致的六格 + 粘贴按钮；
-  //       提交按钮的可用条件由「非空」改为「正好六位」，与其他验证码页一致。
-  ...desk('paste-enroll-desktop', '启用验证器 · 单框改为六格 + 粘贴', () => <EnrollCodeDraft code={CODE} busy={false} />),
+  // 替换：`AccountSecondFactorView` 的单行输入框下方新增同一个按钮。字段、校验、提交条件都不动。
+  ...desk('paste-enroll-desktop', '启用验证器 · 单框保持不变，只加粘贴按钮', () => <EnrollCodeDraft code={CODE} busy={false} />),
+
+  // ── Clipboard refused ───────────────────────────────────────────────────────
+  // 替换：无——这是按下按钮后环境不给读剪贴板时的新增一行提示，说出这台设备上还能用的手势。
+  //       已输入的内容保留，不清空、不报错。
+  ...phone('paste-phone-refused', '邮箱验证码 · 读不到剪贴板（手机提示长按粘贴）', codeStep({ refused: true })),
+  ...desk('paste-desktop-refused', '邮箱验证码 · 读不到剪贴板（桌面提示 ⌘V）', () => codeStep({ refused: true })),
+
+  // ── Optional, not part of the proposal ──────────────────────────────────────
+  // 可选项（超出本轮请求，等 Max 挑选）：把启用验证器的单框也换成与登录一致的六格。
+  ...desk('option-enroll-cells-desktop', '可选项 · 启用验证器改用六格（本轮不默认包含）', () => (
+    <EnrollCodeDraft code={CODE} busy={false} cells />
+  )),
 
   // ── Comparisons that pick the form ──────────────────────────────────────────
   // 对照：按钮放在格子同一行。六个 aspect-square 格子被挤窄，小屏上数字几乎贴边——不采用。

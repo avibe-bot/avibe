@@ -6,9 +6,11 @@ import { useTranslation } from 'react-i18next';
 import logo from '@/assets/logo.png';
 import mailMascot from '@/assets/pet/vibey-message.png';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import type { TranslationKey } from '@/i18n/types';
 import { PageMark, Primary, SignInFrame } from '@/sign-in/chrome';
-import { SignInChrome, type SignInChromeValue, type SignInFrameProps } from '@/sign-in/chromeContext';
+import { SignInChrome, type SignInChromeValue, type SignInFrameProps, useSignInPlatform } from '@/sign-in/chromeContext';
 import type { SignInErrorKey } from '@/sign-in/errors';
 import { OtpCells } from '@/sign-in/screens';
 import { cn } from '@/lib/utils';
@@ -48,6 +50,24 @@ export function PasteCode({ disabled, compact = false }: { disabled: boolean; co
   );
 }
 
+/**
+ * What the step says when the environment will not hand over the clipboard: a browser that refuses
+ * the read, a WebView without the permission, or a person who dismissed the system's own Paste
+ * confirmation. It names the gesture that still works on this device, and the field keeps whatever
+ * was already typed.
+ */
+export function PasteRefused() {
+  const draft = useDraft();
+  const desktop = useSignInPlatform() === 'desktop';
+  return (
+    <p role="status" className="mt-3 text-center text-xs leading-6 text-muted">
+      {desktop
+        ? draft('读不到剪贴板。点一下输入框，按 ⌘V 粘贴。', 'Can’t read the clipboard. Click the field and press ⌘V.')
+        : draft('读不到剪贴板。长按输入框，选择「粘贴」。', 'Can’t read the clipboard. Press and hold the field, then choose Paste.')}
+    </p>
+  );
+}
+
 /** The cells with the paste action in the placement a frame is comparing. */
 export function OtpWithPaste({
   code,
@@ -56,6 +76,7 @@ export function OtpWithPaste({
   busy,
   form,
   focused = false,
+  refused = false,
 }: {
   code: string;
   label: string;
@@ -64,6 +85,8 @@ export function OtpWithPaste({
   form: PasteForm;
   /** For the `focus` comparison: whether the field currently holds focus. */
   focused?: boolean;
+  /** The last press could not read the clipboard. */
+  refused?: boolean;
 }) {
   const noop = () => {};
   const cells = (
@@ -85,6 +108,7 @@ export function OtpWithPaste({
           <PasteCode disabled={busy} />
         </div>
       ) : null}
+      {refused ? <PasteRefused /> : null}
     </>
   );
 }
@@ -103,6 +127,7 @@ export function CodeEntryDraft({
   resent = false,
   form,
   focused,
+  refused,
 }: {
   email: string;
   code: string;
@@ -113,6 +138,7 @@ export function CodeEntryDraft({
   resent?: boolean;
   form: PasteForm;
   focused?: boolean;
+  refused?: boolean;
 }) {
   const { t } = useTranslation();
   const draft = useDraft();
@@ -144,6 +170,7 @@ export function CodeEntryDraft({
           busy={locked}
           form={form}
           focused={focused}
+          refused={refused}
         />
         {/* Deleted: `mobileApp.code.hint`, word for word the field's own label above it. */}
         <div className="mt-3 min-h-6 text-center text-xs leading-6">
@@ -216,16 +243,22 @@ export function TotpDraft({
         <p className="break-all text-sm font-medium leading-6">{email}</p>
       </div>
       <div>
-        {/* Moved: the hint now sits above the cells, so the paste action keeps its place
-            directly under them on both code steps. */}
-        <p className="mb-5 text-center text-sm leading-6 text-muted">{t('mobileApp.twoFactor.totpHint')}</p>
-        <OtpWithPaste
+        <OtpCells
           code={code}
           label={t('mobileApp.twoFactor.totpLabel')}
           invalid={errorKey === 'mobileApp.twoFactor.codeInvalid'}
           busy={locked}
-          form={form}
+          onChange={() => undefined}
+          onFocus={() => undefined}
         />
+        {/* Kept where it ships: this hint says where the code comes from, and it is not the
+            field's own label repeated. The action follows it. */}
+        <p className="mt-5 text-center text-sm leading-6 text-muted">{t('mobileApp.twoFactor.totpHint')}</p>
+        {form === 'below' ? (
+          <div className="mt-4 flex justify-center">
+            <PasteCode disabled={locked} />
+          </div>
+        ) : null}
         <div className="mt-3 min-h-6 text-center text-xs leading-6">
           {errorKey ? (
             <p role="alert" className="text-destructive-ink">{t(errorKey as TranslationKey)}</p>
@@ -250,11 +283,12 @@ export function TotpDraft({
 }
 
 /**
- * Turning an authenticator on, inside the account window. The shipped step uses a plain single-line
- * field (`src/desktop/AccountSecondFactorView.tsx`) while every other 6-digit code in the App uses
- * the cells; this draws it with the cells and the same paste action.
+ * Turning an authenticator on, inside the account window (`src/desktop/AccountSecondFactorView.tsx`).
+ * The field stays the shipped single-line input; only the paste action is added under it. `cells`
+ * draws the optional variant that would make this field the same six cells as every other 6-digit
+ * code in the App — an extra the owner has not asked for, kept out of the proposal itself.
  */
-export function EnrollCodeDraft({ code, busy }: { code: string; busy: boolean }) {
+export function EnrollCodeDraft({ code, busy, cells = false }: { code: string; busy: boolean; cells?: boolean }) {
   const { t } = useTranslation();
   return (
     <div className="mx-auto my-auto w-full max-w-md shrink-0 py-6">
@@ -269,15 +303,35 @@ export function EnrollCodeDraft({ code, busy }: { code: string; busy: boolean })
             <p className="mt-2 break-all font-mono text-sm select-text">JBSWY3DPEHPK3PXP</p>
           </div>
         </div>
-        <p className="mb-3 text-sm leading-6 text-muted">{t('desktopAccount.authenticatorCode')}</p>
-        <OtpWithPaste
-          code={code}
-          label={t('desktopAccount.authenticatorCode')}
-          invalid={false}
-          busy={busy}
-          form="below"
-        />
-        <Button variant="brand" className="mt-6 w-full rounded-full" disabled={busy || code.length !== 6}>
+        <Label htmlFor="factor-code">{t('desktopAccount.authenticatorCode')}</Label>
+        {cells ? (
+          <div className="mt-2">
+            <OtpWithPaste
+              code={code}
+              label={t('desktopAccount.authenticatorCode')}
+              invalid={false}
+              busy={busy}
+              form="below"
+            />
+          </div>
+        ) : (
+          <>
+            {/* The shipped field, unchanged: one line, any length, `required` on submit. */}
+            <Input
+              id="factor-code"
+              className="mt-2 h-12"
+              value={code}
+              readOnly
+              autoComplete="one-time-code"
+              inputMode="numeric"
+              disabled={busy}
+            />
+            <div className="mt-3 flex justify-center">
+              <PasteCode disabled={busy} />
+            </div>
+          </>
+        )}
+        <Button variant="brand" className="mt-6 w-full rounded-full" disabled={busy || !code.trim()}>
           {t('desktopAccount.finishFactor')}
         </Button>
       </div>
