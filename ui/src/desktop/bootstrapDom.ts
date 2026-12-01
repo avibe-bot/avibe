@@ -90,6 +90,11 @@ function renderPartsInto(target: HTMLElement, parts: readonly BootstrapCardView[
       link.href = `mailto:${part.email}`;
       link.textContent = part.email;
       target.appendChild(link);
+    } else if (part.kind === 'command') {
+      const command = doc.createElement('span');
+      command.className = 'desktop-bootstrap__command';
+      command.textContent = part.text;
+      target.appendChild(command);
     } else if (part.text.length > 0) {
       target.appendChild(doc.createTextNode(part.text));
     }

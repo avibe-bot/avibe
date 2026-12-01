@@ -81,7 +81,8 @@ export interface BootstrapViewOptions {
 
 export type BootstrapMessagePart =
   | { kind: 'text'; text: string }
-  | { kind: 'mail'; email: string };
+  | { kind: 'mail'; email: string }
+  | { kind: 'command'; text: string };
 
 export interface BootstrapCardView {
   phase: BootstrapPhase;
@@ -103,6 +104,7 @@ export interface BootstrapCardView {
 export const DEFAULT_SUPPORT_EMAIL = 'support@avibe.bot';
 
 const MAIL_SUPPORT_TOKEN = '<mail>{{support}}</mail>';
+const INLINE_COMMAND_PATTERN = /\bvibe (?:status|start|stop|restart|upgrade)\b/g;
 
 /** Closed vocabulary of namable blocker process labels (excluding `* command unreadable`). */
 export const VALID_BLOCKER_LABELS: ReadonlySet<string> = new Set([
@@ -183,6 +185,21 @@ function interpolateSegment(segment: string, values: Record<string, string>): st
   );
 }
 
+function pushTextWithCommands(parts: BootstrapMessagePart[], text: string): void {
+  let cursor = 0;
+  for (const match of text.matchAll(INLINE_COMMAND_PATTERN)) {
+    const start = match.index ?? 0;
+    if (start > cursor) {
+      parts.push({ kind: 'text', text: text.slice(cursor, start) });
+    }
+    parts.push({ kind: 'command', text: match[0] });
+    cursor = start + match[0].length;
+  }
+  if (cursor < text.length) {
+    parts.push({ kind: 'text', text: text.slice(cursor) });
+  }
+}
+
 function renderTemplateParts(
   template: string,
   values: Record<string, string>,
@@ -196,7 +213,7 @@ function renderTemplateParts(
     }
     const text = interpolateSegment(piece, values);
     if (text.length > 0) {
-      parts.push({ kind: 'text', text });
+      pushTextWithCommands(parts, text);
     }
   });
   return parts;

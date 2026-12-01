@@ -93,6 +93,11 @@
   cursor: pointer;
 }
 
+.desktop-bootstrap__command {
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+
 .desktop-bootstrap__hint {
   margin: -8px 0 0;
   max-width: 32ch;

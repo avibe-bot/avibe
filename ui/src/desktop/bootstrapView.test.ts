@@ -303,5 +303,30 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
     expect(card.originRowEl.hidden).toBe(false);
     expect(card.originEl.textContent).toBe(hostilePath);
     expect(card.originEl.querySelectorAll('a')).toHaveLength(0);
+
+    // Inline commands (`vibe status` in A4, A6, A7) sit inside a nowrap element with an ordinary ASCII space.
+    for (const catalog of [zhCatalog, enCatalog]) {
+      for (const notice of [
+        { code: 'registry_recovery_files_present', path: '/Users/alex/.avibe/state/vibe.sqlite' },
+        { code: 'registry_phase_unknown' },
+        { code: 'partial_cut_record_conflict' },
+      ]) {
+        applyBootstrapCardView(
+          card,
+          projectBootstrapCard(
+            status({ phase: 'failed', origin: LOOPBACK_ORIGIN, notice, retryable: true }),
+            catalog,
+            { supportEmail: SUPPORT_EMAIL },
+          ),
+          catalog,
+        );
+        const commands = card.hintEl.querySelectorAll('span.desktop-bootstrap__command');
+        expect(commands).toHaveLength(1);
+        expect(commands[0]?.textContent).toBe('vibe status');
+        expect(commands[0]?.textContent?.includes(' ')).toBe(true);
+        expect(commands[0]?.textContent?.includes('\u00a0')).toBe(false);
+        expect(card.hintEl.textContent?.includes('\u00a0')).toBe(false);
+      }
+    }
   });
 });
