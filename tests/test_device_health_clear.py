@@ -13,7 +13,7 @@ from storage import device_catalog, device_health_registry as registry, mobile_s
 from storage.db import get_cached_sqlite_engine
 from storage.mobile_store import MobileStore, mobile_store_path
 from storage.models import remote_access_authorizations, remote_device_sessions
-from tests.test_device_health_cleanup import code_for, pair_health_install, phone
+from tests.test_device_health_cleanup import code_for, pair_health_install, phone, swept
 from tests.test_instance_device_registry import ORIGIN, client, install, listing, login, mock_device_access, sign_out  # noqa: F401
 from tests.test_mobile_health import upload_payload
 from tests.ui_server_test_helpers import csrf_headers
@@ -40,6 +40,45 @@ def seed(install):
     store.cancel_request(setup)
     store.create_request('health.refresh', identity, names=['steps'])
     return store, cookie, target
+
+
+def remember_owner(install, *, seconds_ago=0):
+    """An issuer answer from before, as every instance that was ever read live has on disk."""
+    import json
+    from tests.test_permissions import _projection
+    from vibe import permissions
+    instance = install.remote_access.vibe_cloud.instance_id
+    projection = _projection(instance)
+    projection['access']['owner'] = {'email': 'owner@test.invalid', 'role': 'owner', 'user_id': 'owner'}
+    permissions._cache_projection(instance, projection)
+    if seconds_ago:
+        path = permissions._cache_path()
+        envelope = json.loads(path.read_text(encoding='utf-8'))
+        envelope['cached_at'] -= seconds_ago
+        path.write_text(json.dumps(envelope), encoding='utf-8')
+
+
+def issuer_calls(monkeypatch):
+    """Every way a Devices request reaches the issuer, recorded and still answered."""
+    from core.handlers import mobile_health
+    from vibe import permissions
+    asked = []
+
+    def recorded(name, call):
+        def run(*args, **kwargs):
+            asked.append(name)
+            return call(*args, **kwargs)
+        return run
+
+    monkeypatch.setattr(remote_access, '_device_json_request', recorded('authorization-context', remote_access._device_json_request))
+    monkeypatch.setattr(permissions, '_get_current_permissions', recorded('permissions', permissions._get_current_permissions))
+    monkeypatch.setattr(mobile_health, 'live_owner', recorded('owner', mobile_health.live_owner))
+    return asked
+
+
+def grant_rows():
+    with get_cached_sqlite_engine().connect() as conn:
+        return [tuple(row) for row in conn.execute(remote_access_authorizations.select().order_by(remote_access_authorizations.c.id))]
 
 
 def counts(store):
@@ -71,9 +110,10 @@ def test_current_instance_user_can_erase_but_gains_no_other_device_rights(instal
     browser = client(owner_cookie if owner else login(install, subject, role))
     published = []
     monkeypatch.setattr(mobile_store, 'publish_mobile_schedule_changed', lambda: published.append(True))
-    if not owner:
-        monkeypatch.setattr(mobile_health, 'live_owner', forbidden)
+    swept(store)
+    monkeypatch.setattr(mobile_health, 'live_owner', forbidden)  # The list never asks who owns the instance.
     data = listing(browser)
+    assert calls == []  # nor asks the issuer about the caller
     assert data['health_history'] is True
     rows = data['mine'] + data['others'] + data['unattributed']
     assert any(f['kind'] == 'health' for r in rows for f in r['functions']) is owner
@@ -82,59 +122,11 @@ def test_current_instance_user_can_erase_but_gains_no_other_device_rights(instal
         assert all(r['account']['subject'] == subject for r in rows) and rows
         assert not data['others'] and not data['unattributed'] and 'unbind' not in data
         assert sign_out(browser, target + '/health/revoke').status_code == 403
-    monkeypatch.setattr(mobile_health, 'live_owner', forbidden)  # Even the owner's POST does not ask who owns it.
-    response = clear(browser)
+    response = clear(browser)  # Even the owner's POST does not ask who owns it.
     assert response.status_code == 200 and response.get_json() == {'ok': True, 'purged': True}
     assert response.headers['Cache-Control'] == 'no-store' and published == [True]
     assert counts(store) == (0, 0, 0, 0, 0, 1)
-    assert calls == [{'sub': subject, 'email': subject + '@test.invalid'}] * 2
-
-
-def test_fresh_role_downgrade_cannot_project_host_or_other_accounts(install, monkeypatch):
-    _, cookie, _ = seed(install)
-    login(install, 'other', 'member')
-    mock_device_access(monkeypatch, {'owner': ('viewer', 'email')})
-    data = listing(client(cookie))
-    assert data['health_history'] is True
-    assert data['mine'] and all(r['kind'] != 'host' for r in data['mine'])
-    assert data['others'] == [] and data['unattributed'] == [] and data['unlinked_health'] == []
-    assert all(f['kind'] != 'health' for r in data['mine'] for f in r['functions'])
-
-
-def test_registry_failure_after_live_downgrade_cannot_restore_ingress_owner(install, monkeypatch):
-    from sqlalchemy import event
-    from sqlalchemy.exc import OperationalError
-
-    _, cookie, _ = seed(install)
-    login(install, 'other', 'member')
-    browser = client(cookie)
-    mock_device_access(monkeypatch, {'owner': ('viewer', 'email')})
-    engine = get_cached_sqlite_engine()
-    resolve = remote_access.resolve_current_authorization
-    proof = []
-    failures = []
-
-    def observe_answer(cfg, identity, **kwargs):
-        answer = resolve(cfg, identity, **kwargs)
-        if kwargs.get('require_live'):
-            assert answer.current and answer.payload['vibe_instance_role'] == 'viewer'
-            proof.append(True)
-        return answer
-
-    def unavailable(conn, cursor, statement, parameters, context, executemany):
-        if proof and statement == 'BEGIN IMMEDIATE':
-            failures.append(True)
-            raise OperationalError(statement, parameters, sqlite3.OperationalError('database is locked'))
-
-    monkeypatch.setattr(remote_access, 'resolve_current_authorization', observe_answer)
-    monkeypatch.setattr(mobile_store, 'existing_mobile_store_path', forbidden)
-    event.listen(engine, 'before_cursor_execute', unavailable)
-    try:
-        response = browser.get('/api/devices', base_url=ORIGIN)
-    finally:
-        event.remove(engine, 'before_cursor_execute', unavailable)
-    assert proof == failures == [True]
-    assert response.status_code == 403 and response.get_json() == {'error': 'device_access_forbidden'}
+    assert calls == [{'sub': subject, 'email': subject + '@test.invalid'}]  # the clear's own proof
 
 
 def test_targeted_revoke_keeps_history_and_old_owner_is_not_an_erasure_fence(install, monkeypatch):
@@ -172,36 +164,108 @@ def test_loopback_remains_usable_offline(install, monkeypatch):
     assert counts(store) == (0, 0, 0, 0, 0, 1)
 
 
-@pytest.mark.parametrize('origin', ['remote', 'this-computer'])
-def test_owner_list_waits_for_one_issuer_round_trip_not_two(install, monkeypatch, origin):
-    """An owner's list asks the issuer twice (remote: the caller's proof and the owner projection;
-    at this computer: the owner scope and the Health identity). Asked one after the other, every
-    Devices read cost two round trips; they are asked side by side, and both still on this request.
-    """
-    import threading
+@pytest.mark.parametrize('read', ['/api/devices', '/api/devices/activity'])
+@pytest.mark.parametrize('who', ['owner', 'member', 'this-computer'])
+def test_a_devices_read_asks_the_issuer_nothing_and_writes_no_grant(install, monkeypatch, who, read):
+    """The device list and its activity are reads like any other: the admitted session decides.
+
+    In 3.2.10 every list read by a signed-in user asked the issuer again and re-stamped the
+    account's grant row, which ended that account's other streams and took 2-3 s."""
+    store, cookie, _ = seed(install)
+    swept(store)
+    remember_owner(install)
+    browser = {'owner': lambda: client(cookie), 'member': lambda: client(login(install, 'member', 'member')),
+               'this-computer': ui_server.app.test_client}[who]()
+    origin = LOCAL_ORIGIN if who == 'this-computer' else ORIGIN
+    grants, asked = grant_rows(), issuer_calls(monkeypatch)
+
+    response = browser.get(read, base_url=origin)
+    assert response.status_code == 200, response.get_json()
+    assert asked == [] and grant_rows() == grants
+    if read == '/api/devices':
+        data = response.get_json()
+        rows = data['mine'] + data['others'] + data['unattributed']
+        assert data['health_history'] is True
+        # The owner still sees the Health link on the phone it belongs to; nobody else does.
+        assert any(f['kind'] == 'health' for r in rows for f in r['functions']) is (who != 'member')
+
+
+@pytest.mark.parametrize('told', ['a moment ago', 'ten minutes ago', 'never'])
+def test_what_health_was_read_for_is_listed_only_on_a_recent_issuer_answer(install, monkeypatch, told):
+    """The activity read asks nothing, so the entries that say what the owner's Health data was
+    read for ride on the issuer's own last word about the owner: listed while that is recent
+    (the service renews it every minute while a phone is linked), left out when it is not."""
+    store, cookie, _ = seed(install)
+    swept(store)
+    store.read(['steps'], '2026-11-18', '2026-11-18', caller='synthetic-agent')
+    if told != 'never':
+        remember_owner(install, seconds_ago=0 if told == 'a moment ago' else 600)
+    asked = issuer_calls(monkeypatch)
+    kinds = [item['kind'] for item in client(cookie).get('/api/devices/activity', base_url=ORIGIN).get_json()['items']]
+    assert asked == []
+    assert ('healthRead' in kinds) is (told == 'a moment ago')
+    assert 'signedIn' in kinds  # the ordinary activity is listed either way
+
+
+def test_this_computer_asks_once_when_it_has_never_been_told_the_owner(install, monkeypatch):
+    seed(install)
+    asked = issuer_calls(monkeypatch)
+    listing(ui_server.app.test_client(), LOCAL_ORIGIN)
+    # One question, about the owner and not about a caller. A real answer is then remembered (the fixture issuer keeps nothing).
+    assert asked == ['owner', 'permissions']
+
+
+@pytest.mark.parametrize('lapse', ['revoked', 'offline', 'another-owner'])
+@pytest.mark.parametrize('route', ['clear', 'health', 'health-reads', 'health-revoke'])
+def test_health_data_and_its_removal_still_ask_the_issuer_on_the_request(install, monkeypatch, route, lapse):
+    """The session still says owner; the issuer no longer does. What reads or removes Health data
+    asks on the request and is refused. The list above is not such a route.
+
+    The clear asks about the caller (`authorization-context`). The three Health routes ask who
+    owns the instance (the owner projection), so for them every lapse is the issuer no longer
+    naming this account the owner."""
     from vibe import permissions
 
-    _, cookie, _ = seed(install)
-    out, peak, met, guard = [0], [0], threading.Event(), threading.Lock()
+    store, cookie, target = seed(install)
+    swept(store)
+    store.read(['steps'], '2026-11-18', '2026-11-18', caller='synthetic-agent')  # there is a Health read to leak
+    remember_owner(install)
+    browser, before, asked = client(cookie), counts(store), []
 
-    def round_trip(call):
-        def asked(*args, **kwargs):
-            with guard:
-                out[0] += 1
-                peak[0] = max(peak[0], out[0])
-                if out[0] == 2:
-                    met.set()
-            met.wait(1)  # an issuer that takes a while: long enough for the other question to leave
-            with guard:
-                out[0] -= 1
-            return call(*args, **kwargs)
-        return asked
+    def lapsed_proof(cfg, method, suffix, payload=None, **kwargs):
+        asked.append(suffix)
+        if lapse == 'offline':
+            raise OSError('offline')
+        raise remote_access.BackendRequestError(403, {'error': 'access_denied'})
 
-    monkeypatch.setattr(remote_access, '_device_json_request', round_trip(remote_access._device_json_request))
-    monkeypatch.setattr(permissions, '_get_current_permissions', round_trip(permissions._get_current_permissions))
-    data = listing(client(cookie)) if origin == 'remote' else listing(ui_server.app.test_client(), LOCAL_ORIGIN)
-    assert peak[0] == 2
-    assert any(f['kind'] == 'health' for r in data['mine'] for f in r['functions'])  # both answers were used
+    def lapsed_projection(cfg):
+        asked.append('permissions')
+        if lapse == 'offline':
+            raise permissions.PermissionsUnavailableError('offline')
+        from types import SimpleNamespace
+        return SimpleNamespace(source='live', projection={
+            'instance': {'id': cfg.remote_access.vibe_cloud.instance_id},
+            'access': {'owner': {'user_id': 'another', 'email': 'another@test.invalid'}}})
+
+    monkeypatch.setattr(remote_access, '_device_json_request', lapsed_proof)
+    monkeypatch.setattr(permissions, '_get_current_permissions', lapsed_projection)
+    response = {
+        'clear': lambda: clear(browser),
+        'health': lambda: browser.get(f'/api/devices/{target}/health', base_url=ORIGIN),
+        'health-reads': lambda: browser.get(f'/api/devices/{target}/health/reads', base_url=ORIGIN),
+        'health-revoke': lambda: sign_out(browser, target + '/health/revoke'),
+    }[route]()
+    # Asked on this request, and what comes back holds no Health data and changed nothing.
+    assert asked == ['authorization-context' if route == 'clear' else 'permissions']
+    body = response.get_json()
+    assert (response.status_code, body.get('error')) in {
+        'clear': {(403, 'remote_access_revoked'), (403, 'device_access_forbidden')},
+        'health': {(404, 'device_not_found')},
+        'health-reads': {(200, None)},  # a list with nothing on it
+        'health-revoke': {(409, 'device_enrollment_required')},
+    }[route], body
+    assert 'function' not in body and not body.get('items')
+    assert counts(store) == before
 
 
 @pytest.mark.parametrize('kind,role', [('personal', 'owner'), ('personal', 'member'), ('organization', 'viewer')])
@@ -212,9 +276,12 @@ def test_every_remote_action_requires_this_requests_answer_despite_current_cache
     install.remote_access.vibe_cloud.instance_kind = kind
     install.save()
     assert reconcile_instance_binding(instance_id=install.remote_access.vibe_cloud.instance_id, instance_kind=kind)['ready']
-    browser = client(login(install, 'person', role))
+    cookie = login(install, 'person', role)
+    browser = client(cookie)
     mock_device_access(monkeypatch, {'person': (role, 'email')})
-    assert listing(browser)['health_history'] is True  # Populate recent success, not just login claims.
+    identity = remote_access.parse_session_identity(install, cookie)
+    # Populate a recent success, not just login claims.
+    assert remote_access.resolve_current_authorization(install, identity, require_live=True).current
     before = counts(store)
     calls = []
     def offline(cfg, method, suffix, payload, **kwargs):
@@ -223,9 +290,8 @@ def test_every_remote_action_requires_this_requests_answer_despite_current_cache
         raise OSError('fixture offline')
     monkeypatch.setattr(remote_access, '_device_json_request', offline)
     monkeypatch.setattr(mobile_store, 'existing_mobile_store_path', forbidden)
-    assert 'health_history' not in listing(browser)
     assert clear(browser).status_code == 403
-    assert calls == ['person', 'person'] and counts(store) == before
+    assert calls == ['person'] and counts(store) == before
 
 
 @pytest.mark.parametrize('proof', ['offline', 'wrong-subject', 'wrong-email', 'wrong-instance', 'revoked'])
@@ -248,16 +314,13 @@ def test_unproven_remote_refusal_is_independent_of_private_database(install, mon
             store, _, _ = seed(install)
             before = counts(store)
         # Separate subjects keep the issuer's first denial distinct from already-persisted revocation.
-        bros = [client(login(install, f'user-{seeded}-{method}', 'member')) for method in ('get', 'post')]
+        browser = client(login(install, f'user-{seeded}', 'member'))
         with monkeypatch.context() as m:
             m.setattr(remote_access, '_device_json_request', cloud)
             m.setattr(mobile_health_authority, 'require_health_authority', forbidden)
             m.setattr(mobile_store, 'existing_mobile_store_path', forbidden)
             m.setattr(device_catalog, 'mobile_store_path', forbidden)
-            response = bros[0].get('/api/devices', base_url=ORIGIN)
-            assert 'health_history' not in response.get_json()
-            assert response.status_code == (403 if proof == 'revoked' else 200)
-            denied = clear(bros[1])
+            denied = clear(browser)
             assert denied.status_code == 403
             refusals.append(denied.content)
         if seeded:
@@ -340,8 +403,7 @@ def test_changed_session_or_binding_between_cloud_proof_and_clear(install, monke
     assert counts(store) == before
 
 
-@pytest.mark.parametrize('method', ['GET', 'POST'])
-def test_newly_synced_revision_invalidates_live_proof_before_private_io(install, monkeypatch, method):
+def test_newly_synced_revision_invalidates_live_proof_before_private_io(install, monkeypatch):
     from storage import remote_access_authorization_service as grants
 
     store, cookie, _ = seed(install)
@@ -371,14 +433,13 @@ def test_newly_synced_revision_invalidates_live_proof_before_private_io(install,
     monkeypatch.setattr(remote_access, '_device_json_request', issuer)
     monkeypatch.setattr(remote_access, 'resolve_current_authorization', resolve_then_sync)
     monkeypatch.setattr(mobile_store, 'existing_mobile_store_path', forbidden)
-    response = browser.get('/api/devices', base_url=ORIGIN) if method == 'GET' else clear(browser)
+    response = clear(browser)
     assert response.status_code == 403 and response.get_json() == {'error': 'remote_access_authorization_changed'}
     assert counts(store) == before
     assert observations == [('POST', 'authorization-context'), ('GET', 'authorization-revision')]
 
 
-@pytest.mark.parametrize('method', ['GET', 'POST'])
-def test_device_health_does_not_use_cached_revision_if_another_process_updates_disk(install, monkeypatch, tmp_path, method):
+def test_device_health_does_not_use_cached_revision_if_another_process_updates_disk(install, monkeypatch, tmp_path):
     import subprocess
     import sys
 
@@ -416,7 +477,7 @@ def test_device_health_does_not_use_cached_revision_if_another_process_updates_d
 
     monkeypatch.setattr(remote_access, 'resolve_current_authorization', resolve_then_publish)
     monkeypatch.setattr(mobile_store, 'existing_mobile_store_path', forbidden)
-    response = browser.get('/api/devices', base_url=ORIGIN) if method == 'GET' else clear(browser)
+    response = clear(browser)
     assert failed_reads == [path]
     assert response.status_code == 403 and response.get_json() == {'error': 'remote_access_authorization_changed'}
     assert 'health_history' not in response.get_json() and counts(store) == before
