@@ -42,14 +42,20 @@ def seed(install):
     return store, cookie, target
 
 
-def remember_owner(install):
+def remember_owner(install, *, seconds_ago=0):
     """An issuer answer from before, as every instance that was ever read live has on disk."""
+    import json
     from tests.test_permissions import _projection
     from vibe import permissions
     instance = install.remote_access.vibe_cloud.instance_id
     projection = _projection(instance)
     projection['access']['owner'] = {'email': 'owner@test.invalid', 'role': 'owner', 'user_id': 'owner'}
     permissions._cache_projection(instance, projection)
+    if seconds_ago:
+        path = permissions._cache_path()
+        envelope = json.loads(path.read_text(encoding='utf-8'))
+        envelope['cached_at'] -= seconds_ago
+        path.write_text(json.dumps(envelope), encoding='utf-8')
 
 
 def issuer_calls(monkeypatch):
@@ -182,6 +188,23 @@ def test_a_devices_read_asks_the_issuer_nothing_and_writes_no_grant(install, mon
         assert data['health_history'] is True
         # The owner still sees the Health link on the phone it belongs to; nobody else does.
         assert any(f['kind'] == 'health' for r in rows for f in r['functions']) is (who != 'member')
+
+
+@pytest.mark.parametrize('told', ['a moment ago', 'ten minutes ago', 'never'])
+def test_what_health_was_read_for_is_listed_only_on_a_recent_issuer_answer(install, monkeypatch, told):
+    """The activity read asks nothing, so the entries that say what the owner's Health data was
+    read for ride on the issuer's own last word about the owner: listed while that is recent
+    (the service renews it every minute while a phone is linked), left out when it is not."""
+    store, cookie, _ = seed(install)
+    swept(store)
+    store.read(['steps'], '2026-11-18', '2026-11-18', caller='synthetic-agent')
+    if told != 'never':
+        remember_owner(install, seconds_ago=0 if told == 'a moment ago' else 600)
+    asked = issuer_calls(monkeypatch)
+    kinds = [item['kind'] for item in client(cookie).get('/api/devices/activity', base_url=ORIGIN).get_json()['items']]
+    assert asked == []
+    assert ('healthRead' in kinds) is (told == 'a moment ago')
+    assert 'signedIn' in kinds  # the ordinary activity is listed either way
 
 
 def test_this_computer_asks_once_when_it_has_never_been_told_the_owner(install, monkeypatch):

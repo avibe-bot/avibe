@@ -9919,41 +9919,48 @@ def _device_owner_scope(viewer):
     return instance,None
 
 
-def _device_read_owner(config, instance, session):
-    """The instance's owner for a read: the one the issuer last named, without asking it again.
+# What the owner's Health data was read for is shown on an issuer answer no older than this.
+_DEVICE_READ_OWNER_RECENT_SECONDS = 180
 
-    A signed-in reader gets it only when it is that owner. With nothing remembered yet, the
-    owner's own session (owner by ownership, not by a granted role) names itself; at this
-    computer, where nobody is signed in, the issuer is asked that once and the answer kept.
+
+def _device_read_owner(config, instance, session):
+    """The instance's owner for a read, and whether the issuer named it recently. No call for a caller.
+
+    The owner is the one the issuer last named. A signed-in reader gets it only when it is that
+    owner. With nothing remembered yet, the owner's own session (owner by ownership, not by a
+    granted role) names itself; at this computer, where nobody is signed in, the issuer is asked
+    that once and the answer kept.
     """
     from core.handlers.mobile_health import context_is_owner, live_owner, remembered_owner
     from core.mobile_health_contract import MobileError
 
     try:
-        owner = remembered_owner(config)
+        owner, age = remembered_owner(config)
     except MobileError:
-        owner = None
+        owner, age = None, float('inf')
     if session is None:
         if owner is None:
             try:
-                owner = live_owner(config)
+                owner, age = live_owner(config), 0
             except MobileError:
-                return {}
-        return owner
+                return {}, False
+        return owner, age <= _DEVICE_READ_OWNER_RECENT_SECONDS
     if owner is not None:
-        return owner if context_is_owner(session, owner) else {}
+        return (owner, age <= _DEVICE_READ_OWNER_RECENT_SECONDS) if context_is_owner(session, owner) else ({}, False)
     if session.instance_access_source == 'owner' and session.subject and session.instance_id == instance:
-        return {'id': instance, 'name': instance, 'owner': (session.email or '').casefold(), 'owner_subject': session.subject}
-    return {}
+        return {'id': instance, 'name': instance, 'owner': (session.email or '').casefold(), 'owner_subject': session.subject}, False
+    return {}, False
 
 
 def _device_read_scope(viewer):
-    """What a Devices read works from: the owner scope, the Health link's owner, the history bit.
+    """What a Devices read works from: the owner scope, the Health link's owner, the history bit,
+    and the owner under whom Health reads may be listed.
 
     All of it comes from the session that was admitted and from what this instance remembers. A
     read asks the issuer nothing about the caller and writes nothing; a grant withdrawn a moment
     ago is caught by the session's ordinary check, as it is for conversations and files. Changes
     and Health data keep their own proof (`_device_health_access`, `_device_health_identity`).
+    What the owner's Health data was read for is listed only on a recent issuer answer.
     """
     from core.mobile_health_authority import require_health_authority
     from core.mobile_health_contract import MobileError
@@ -9963,11 +9970,12 @@ def _device_read_scope(viewer):
 
     remote = bool(viewer[3])
     if not remote and reset_in_progress():
-        return (None, None), {}, {}
+        return (None, None), {}, {}, {}
     context = _request_authorization_context()
     config = _load_remote_access_config()
     instance = config.remote_access.vibe_cloud.instance_id if config and viewer[0] else None
-    owner = _device_read_owner(config, instance, context if remote else None) if instance and viewer[2] else {}
+    owner, recent = (_device_read_owner(config, instance, context if remote else None)
+                     if instance and viewer[2] else ({}, False))
     if remote:
         email = context.email.casefold() if viewer[2] and context.email and context.instance_id == instance else None
     else:
@@ -9983,7 +9991,7 @@ def _device_read_scope(viewer):
             pass
     # Without Health admission, or without a Health store, the list names no Health link.
     identity = owner if fields and owner and mobile_store_path().exists() else {}
-    return ((instance, email) if instance else (None, None)), identity, fields
+    return ((instance, email) if instance else (None, None)), identity, fields, identity if recent else {}
 
 
 def _beside(function, *args):
@@ -10363,7 +10371,7 @@ async def device_list():
         from storage.importer import ensure_sqlite_state
 
         ensure_sqlite_state()
-        scope, identity, fields = _device_read_scope(viewer)
+        scope, identity, fields, _ = _device_read_scope(viewer)
 
         def snapshot(conn, health_identity, **storage):
             now = int(time.time())
@@ -10557,8 +10565,9 @@ def device_activity_list(device_id=None):
         return jsonify({'error':'invalid_activity_limit'}),400
     if not device_channel_release.SHIPS_V1:
         if device_id is None:
-            # The activity list is a read like the device list: no issuer call.
-            scope, health_identity, _ = _device_read_scope(viewer)
+            # The activity list is a read like the device list: no issuer call. What Health data
+            # was read for is on it only while the issuer's naming of the owner is recent.
+            scope, _, _, health_identity = _device_read_scope(viewer)
         else:
             # A device's Health reads are Health data: the owner is asked of the issuer, as before.
             scope, health_identity = _device_owner_scope(viewer), _device_health_identity(viewer)

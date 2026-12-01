@@ -48,7 +48,11 @@ def live_owner(config=None):
 
 
 def remembered_owner(config):
-    """The owner the issuer last named for this pairing. No issuer call: for reads, never for a change."""
+    """The owner the issuer last named for this pairing, and how many seconds ago it did.
+
+    No issuer call: for reads, never for a change. While a phone is linked the service asks
+    every minute (`maintenance_pass`), so the answer is seldom older than that.
+    """
     from vibe import permissions
     from vibe.binding_admission import reset_in_progress
     from storage.mobile_store import owner_unavailable
@@ -57,7 +61,8 @@ def remembered_owner(config):
     result = None if reset_in_progress() else permissions.remembered_permissions(config)
     if result is None:
         raise owner_unavailable("cloud_unavailable")
-    return _owner_identity(cloud, result.projection)
+    age = time.time() - (result.cached_at or 0)
+    return _owner_identity(cloud, result.projection), (age if age >= 0 else float('inf'))
 
 
 def _owner_identity(cloud, projection):
