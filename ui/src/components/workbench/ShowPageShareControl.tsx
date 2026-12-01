@@ -545,8 +545,6 @@ export const ShowPageShareControl: React.FC<{
             key={sessionId}
             payload={payload}
             access={access}
-            onOpenBrowser={openInBrowser}
-            onCopyLink={copyLink}
           /> : <ShowPageSystemEntryGuide
             mode={systemEntryMode}
             link={link}

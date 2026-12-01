@@ -6029,7 +6029,7 @@
       "pinToDock": "固定到应用栏",
       "pinToDockCaption": "作为应用从应用栏打开",
       "pinnedConfirm": "已固定 —「{{title}}」已在你的应用栏中",
-      "addToHomeBodyInApp": "在打开的页面中点分享，选择“添加到主屏幕”。",
+      "addToHomeBodyInApp": "在 Safari 打开的页面里点「分享」→「添加到主屏幕」。",
       "homeScreenOpenFailed": "未能打开页面。请尝试在浏览器中打开或复制链接。",
       "addToHomeTitle": "添加到主屏幕",
       "addToHomeBodySafari": "在 Safari 打开这个页面，点「分享」→「添加到主屏幕」即可添加。",
