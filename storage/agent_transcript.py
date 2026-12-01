@@ -99,7 +99,7 @@ from core.agent_core.messages import (
     message_to_dict,
     require_json_value,
 )
-from storage import agent_events_service, media_service, messages_service, session_cache
+from storage import agent_events_service, media_service, message_deliveries as delivery_store, messages_service, session_cache
 from storage.agent_session_rows import reserve_write_lock
 from storage.db import retry_sqlite_write
 from storage.message_deliveries import TURN_OWNER_STATES
@@ -564,7 +564,9 @@ class SQLiteTranscriptStore:
 
         return await self._write(session_id, work)
 
-    async def reset_conversation(self, session_id: str, *, notice: str) -> dict[str, Any]:
+    async def reset_conversation(
+        self, session_id: str, *, notice: str, stopped_turn_id: str | None = None,
+    ) -> dict[str, Any]:
         """Commit a silent C-9 drop and its display-only divider in one write."""
         from core.agent_core.harness.context import compaction_payload, messages_tokens
         from core.agent_core.harness.projection import context_view
@@ -590,6 +592,9 @@ class SQLiteTranscriptStore:
                 return {"ok": False, "code": "session_reset_unsupported_backend"}
             seq = _next_context_seq(conn, session_id)
             if has_open_calls or view.context_seq != seq - 1:
+                return {"ok": False, "code": "session_reset_busy"}
+            reset_seq = view.reset.context_seq if view.reset is not None else 0
+            if stopped_turn_id and not _queue_reset_steers(conn, session_id, stopped_turn_id, after=reset_seq):
                 return {"ok": False, "code": "session_reset_busy"}
             payload = compaction_payload(
                 view, len(view.units), mode="dropped", reason="overflow", checkpoint="", state=(),
@@ -967,6 +972,72 @@ def _settled_result(conn: Connection, session_id: str, tool_call_id: str) -> Opt
         if row is not None and (first is None or row["context_seq"] < first["context_seq"]):
             first = row
     return _event_entry(first["session_id"], first) if first is not None else None
+
+
+def _queue_reset_steers(conn: Connection, session_id: str, turn_id: str, *, after: int) -> bool:
+    """Carry human steers not yet handled by the Turn the reset cut.
+
+    A committed reply or a usable response with tool calls means the request
+    may already have acted on the input. Never automatically restart those effects.
+    The original Message remains above the divider. A hidden input lets the
+    ordinary queue own the replay without moving a canonical row or showing a second bubble.
+    """
+    turn = delivery_store.get_turn(conn, turn_id)
+    if (turn is None or turn["session_id"] != session_id or turn["state"] != "terminal"
+            or delivery_store.turn_has_unresolved_steer(conn, turn_id)):
+        return False
+    # An interrupted stream can record tool blocks without admitting them. If
+    # execution did start (e.g. a valid sibling in malformed-call recovery),
+    # retain the conservative no-replay boundary using its recorded start.
+    from core.tool_activity import PROJECTION_KEY
+
+    handled_seq = conn.execute(
+        text(
+            "SELECT max(context_seq) FROM messages INDEXED BY ix_messages_turn_id "
+            f"WHERE session_id = :session_id AND ({MESSAGE_TURN_ID_SQL}) = :turn_id "
+            "AND context_seq > :after AND type IN :response_types AND (("
+            "json_extract(content_json, '$.model.message.stop_reason') NOT IN ('error', 'aborted') "
+            "AND (type = 'result' OR EXISTS ("
+            "SELECT 1 FROM json_each(json_extract(content_json, '$.model.message.content')) AS block "
+            "WHERE json_extract(block.value, '$.type') IN ('tool_call', 'hosted_tool')))) OR EXISTS ("
+            f"SELECT 1 FROM json_each(json_extract(metadata_json, '$.{PROJECTION_KEY}.calls')) AS call "
+            "WHERE json_extract(call.value, '$.started_at') IS NOT NULL))"
+        ).bindparams(bindparam("response_types", expanding=True)),
+        {"session_id": session_id, "turn_id": turn_id, "after": after, "response_types": RESPONSE_TYPES},
+    ).scalar() or after
+    rows = conn.execute(
+        select(message_deliveries.c.submitted_at, message_deliveries.c.delivery_history_json, messages)
+        .join(messages, messages.c.id == message_deliveries.c.message_id)
+        .where(
+            message_deliveries.c.turn_id == turn_id, message_deliveries.c.turn_role == "steer",
+            message_deliveries.c.state == "accepted", messages.c.id == message_deliveries.c.id,
+            messages.c.author == "user", messages.c.source == "user", messages.c.type == "user",
+            or_(messages.c.context_seq.is_(None), messages.c.context_seq > handled_seq),
+        )
+        .order_by(message_deliveries.c.turn_position)
+    ).mappings().all()
+    if any(row["context_seq"] is None for row in rows):
+        return False  # Late acceptance after T3; do not create a second context input.
+    for row in rows:
+        original_id = row[messages.c.id]
+        admission = delivery_store.delivery_admission_context(dict(row))
+        content = _json_object(row["content_json"], original_id)
+        content.pop("model", None)
+        metadata = _json_object(row["metadata_json"], original_id)
+        for key in ("turn_id", "merged_delivery_ids", "merged_native_message_ids"):
+            metadata.pop(key, None)
+        metadata["reset_replay_of"] = original_id
+        snapshot = delivery_store.message_snapshot(
+            scope_id=row["scope_id"], session_id=session_id, platform=row["platform"],
+            author="user", source="user", message_type="agent_initiated", text=row["content_text"],
+            content=content, metadata=metadata, author_id=row["author_id"], author_name=row["author_name"],
+        )
+        delivery_store.insert_delivery(
+            conn, delivery_id=f"{original_id}~reset", session_id=session_id, priority="p3", state="queued",
+            snapshot=snapshot, dispatch_text=str(row["content_text"] or ""), now=row["submitted_at"],
+            history_event={"kind": "admission", "context": admission} if admission else None,
+        )
+    return True
 
 
 def call_instance_result(
