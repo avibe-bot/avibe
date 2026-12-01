@@ -221,11 +221,20 @@ def test_source_fixture_proves_trace_only_reader_refusal_is_not_a_capability_pas
 def test_newer_graph_distinguishes_head_refusal_from_epoch3_writer_proof(tmp_path, monkeypatch, case):
     # An actual breaking migration in a test-only candidate graph.
     # Only the prospective later RC predecessor cases admit epoch 4.
+    from alembic.script import ScriptDirectory
     from storage import compatibility, importer, migrations
+    from storage.device_migration_target import device_boundary
 
-    parent = latest_migration_revision()
+    installed = ScriptDirectory.from_config(migrations.alembic_config())
+    cut = device_boundary(installed)
+    assert cut is not None
+    parent = cut.down_revision
     graph = tmp_path / "candidate-graph"
     shutil.copytree(migrations.alembic_dir(), graph, ignore=shutil.ignore_patterns("__pycache__"))
+    # This harness unit owns one marker-only hypothetical break, not a service
+    # cut. Remove the real cut and its descendants from this private copy only.
+    for rev in installed.iterate_revisions('heads', parent):
+        (graph / 'versions' / Path(rev.path).name).unlink()
     (graph / "versions" / "fixture_cut.py").write_text(
         'from alembic import op\nfrom storage.compatibility import advance_compatibility_epoch\n'
         f'revision = "20991130_9001"\ndown_revision = "{parent}"\n'
@@ -234,7 +243,10 @@ def test_newer_graph_distinguishes_head_refusal_from_epoch3_writer_proof(tmp_pat
     )
     real_probe = contract.run_probe
     monkeypatch.setattr(migrations, "alembic_dir", lambda: graph)
-    monkeypatch.setattr(compatibility, "SUPPORTED_COMPATIBILITY_EPOCHS", frozenset({1, 2, 3, 4}))
+    fixture_epochs = frozenset({1, 2, 3, 4})
+    monkeypatch.setattr(compatibility, "SUPPORTED_COMPATIBILITY_EPOCHS", fixture_epochs)
+    monkeypatch.setattr(compatibility, "supported_reader_epochs", lambda: fixture_epochs)
+    assert ScriptDirectory.from_config(migrations.alembic_config()).get_heads() == ['20991130_9001']
 
     admitted_head = case.startswith("admitted-head-")
 
