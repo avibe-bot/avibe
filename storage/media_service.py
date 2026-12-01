@@ -21,6 +21,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
 import core.media_types  # noqa: F401 — registers audio/video types before guess_type
+from core.live_database_files import require_non_database_file
 from core.mobile_storage_boundary import is_mobile_private_path
 from storage.models import media_object_references, media_objects
 
@@ -116,6 +117,7 @@ def register(
     """
     if is_mobile_private_path(local_path):
         raise ValueError("Private mobile storage is unavailable to media")
+    require_non_database_file(local_path)
     path = Path(local_path)
     name = file_name or path.name
     ext = (path.suffix.lower().lstrip(".") or None)

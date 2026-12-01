@@ -2988,9 +2988,8 @@ def register_ui_start() -> None:
 class OfflineMaintenanceUnavailable(RuntimeError):
     def __init__(self, reason: str):
         super().__init__(
-            f"Offline compaction refused: {reason}. --compact requires both the Avibe service and Web UI "
-            "to be stopped. Run 'vibe stop' explicitly from a separate terminal, then retry; "
-            "omit --compact to run retention online. No retention was performed."
+            f"Offline maintenance refused: {reason}. The Avibe service and Web UI must be stopped. "
+            "Run 'vibe stop' from a separate terminal, then retry."
         )
 
 

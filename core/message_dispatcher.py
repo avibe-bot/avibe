@@ -4640,6 +4640,7 @@ class ConsolidatedMessageDispatcher:
         """Upload local files referenced by ``file://`` links."""
         import os
         from pathlib import Path
+        from core.live_database_files import DatabaseReadDenied, require_non_database_file
 
         if not hasattr(im_client, "upload_file_from_path"):
             logger.debug("IM client does not support upload_file_from_path; skipping file uploads")
@@ -4654,6 +4655,7 @@ class ConsolidatedMessageDispatcher:
 
             try:
                 resolved = Path(fl.path).resolve(strict=True)
+                await asyncio.to_thread(require_non_database_file, resolved)
             except (OSError, ValueError):
                 logger.warning("Cannot resolve file path, skipping: %s", fl.path)
                 continue
@@ -4682,6 +4684,8 @@ class ConsolidatedMessageDispatcher:
                         )
                         if notify_wechat_failure and not upload_result:
                             raise RuntimeError("image upload returned no message id")
+                    except DatabaseReadDenied:
+                        continue  # Never retry a protected attachment as another type.
                     except Exception as image_err:
                         logger.warning(
                             "Image upload failed for %s, fallback to file upload: %r",
@@ -4706,6 +4710,8 @@ class ConsolidatedMessageDispatcher:
                         file_path=str(resolved),
                         file_name=upload_title,
                     )
+            except DatabaseReadDenied:
+                continue  # Registration/notification is not an alternative to admission.
             except NotImplementedError:
                 logger.debug("IM client does not implement file uploads; skipping")
                 return
@@ -4727,6 +4733,8 @@ class ConsolidatedMessageDispatcher:
         file_name: str,
     ) -> Optional[str]:
         """Register a local file under the existing media proxy and return a public URL."""
+        from core.live_database_files import DatabaseReadDenied
+
         try:
             from core.avibe_cloud import base_public_url
             from core.message_mirror import DEFAULT_SCOPE_TYPE
@@ -4764,6 +4772,8 @@ class ConsolidatedMessageDispatcher:
                     local_path=file_path,
                     file_name=file_name,
                 )
+        except DatabaseReadDenied:
+            raise
         except Exception:
             logger.warning("Failed to register fallback download link for %s", file_path, exc_info=True)
             return None
@@ -4779,11 +4789,14 @@ class ConsolidatedMessageDispatcher:
         file_name: str,
     ) -> None:
         """Tell WeChat users when native file upload failed instead of leaving only a filename."""
-        public_url = self._register_public_file_download_url(
-            context,
-            file_path=file_path,
-            file_name=file_name,
-        )
+        from core.live_database_files import DatabaseReadDenied
+
+        try:
+            public_url = await asyncio.to_thread(
+                self._register_public_file_download_url, context, file_path=file_path, file_name=file_name,
+            )
+        except DatabaseReadDenied:
+            return
         key = "error.fileAttachmentUploadFailedWithLink" if public_url else "error.fileAttachmentUploadFailedNoLink"
         message = self._t(key, filename=file_name, url=public_url or "")
         try:
