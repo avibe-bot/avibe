@@ -29,6 +29,24 @@ def test_ext4_envelope_and_frozen_predictions():
     assert MARGIN_BYTES == 4 * 1024 ** 2
 
 
+def test_margin_covers_apfs_holdout_without_refitting():
+    # Artifact 15536890902, net sampled bytes (idle was zero on every pool).
+    apfs = {'P6': (12_476_416, 40_501_248, 0), 'P8': (3_112_960, 64_352_256, 0)}
+    with Path(__file__).with_name('fixtures').joinpath('device_cut_ext4.csv').open() as fp:
+        frozen = {row['cell']: row for row in csv.DictReader(fp)}
+    misses = {}
+    for cell, peaks in apfs.items():
+        row = frozen[cell]
+        # Compare to the frozen predictions used by the holdout job, before
+        # margin or sort allowance; these APFS observations are not fit inputs.
+        predicted = (int(row['main_prediction']), int(row['mobile_prediction']), 0)
+        for role, actual, expected in zip(('main', 'mobile', 'temp'), peaks, predicted, strict=True):
+            if actual > expected:
+                misses[cell, role] = actual - expected
+    assert misses == {('P8', 'mobile'): 1_044_480}
+    assert MARGIN_BYTES > 4 * max(misses.values())
+
+
 def test_unknown_layout_is_not_an_amount():
     f = Footprint(0, 0, 0, 0, 0, 0, 0, 0, 4096, 0)
     for sample, main, mobile in ((f, 'OFF', None), (f, 'WAL', 'WAL'),

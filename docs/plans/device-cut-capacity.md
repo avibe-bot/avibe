@@ -8,6 +8,12 @@ The planner has no default profile, release selector, startup or update caller. 
 
 Main uses a conservative WAL allowance, **not a tight fit**: at least 1,000 frames at the main page size plus 24 bytes per frame, allowing more for a larger transaction. The full main estimate was at most 82.9 times the observed peak on these cells. Reserving several extra megabytes is preferable to estimating exactly which main pages a small cut dirties. The threshold is not a universal SQLite WAL ceiling: a pinned reader or a larger transaction can prevent a reset. The cut must establish the planned journal conditions before using the estimate. The test compares measured main-pool growth to the allowance; it does not claim a WAL-only trace. Temp showed no sampled growth, which does not prove no spill; keep a separate sort allowance. The additional margin floor is 4 MiB per distinct consuming pool. Existing journals and the margin are separate from the frozen peak predictions. No whole-database size or anticipated cleanup enters the fit.
 
+## Cross-filesystem check: APFS
+
+Hosted run `46736320795` (job `142961059053`) exercised P6 and P8 on three separate APFS containers. Both cuts finished. P6 stayed within the frozen ext4 predictions on main, mobile and temp. P8 stayed within prediction on main and temp; mobile used **64,352,256 bytes** against **63,307,776 bytes** predicted before margin. The comparison failed by **1,044,480 bytes (1.65%)**. This is a holdout result, not an input to the fit.
+
+The 4 MiB floor per consuming pool allows for filesystem allocation differences of this size. It was more than four times the largest observed miss and left 3,149,824 bytes of headroom on P8 mobile. Neither the coefficients nor the frozen Linux ledger changed. Two APFS observations do not establish a bound for every filesystem.
+
 ## Isolated runner: one cell
 
 Use disposable APFS and non-cloning ext4 pools, first shared then independent. Never run this on a developer home. Set `TMPDIR`, `DEVICE_MOBILE_POOL`, `DEVICE_TEMP_POOL` to existing dedicated scratch roots. Set each cell's parameters below; the two last axes vary eligible key/receipt width and source page size, not unrelated transcript data. For example:

@@ -28,7 +28,10 @@ class CutCost:
     temp: int
 
 
-# Reserve a margin per actual capacity pool, not once for each role on it.
+# One floor per consuming capacity pool. It covers allocation differences
+# between the fitted ext4 filesystem and other filesystems; on the APFS
+# holdout it exceeded four times the largest observed pre-margin miss.
+# This allowance is not a bound on every filesystem or an extra payload term.
 MARGIN_BYTES = 4 * 1024 * 1024
 
 
