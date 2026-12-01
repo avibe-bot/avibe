@@ -2270,6 +2270,9 @@ final class MobileOnboardingTests: XCTestCase {
                 "liveActivity.stop",
                 "navigation.historyChanged",
                 "notifications.reconcile",
+                // Observation-only page diagnostics methods (#4638).
+                "page.reloadReason",
+                "page.streamReconnect",
                 "push.status",
                 "push.subscribe",
                 "push.unsubscribe",
