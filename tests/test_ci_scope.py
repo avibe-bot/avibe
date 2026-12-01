@@ -462,7 +462,7 @@ IDENTITY_PRODUCERS = {'ui-browser-checks', 'windows-control-ipc'}
     'storage/device_health_owner_checks.py',
     'vibe/ui_compat.py', 'vibe/declared_proxy.py', 'vibe/direct_ingress.py', 'vibe/network_position.py', 'vibe/instance_address.py',
     'storage/lock.py', 'storage/db.py', 'storage/models.py',
-    'vibe/runtime.py', 'config/atomic_io.py', 'core/agent_core/tools/windows_files.py',
+    'vibe/runtime.py', 'config/atomic_io.py',
 ])
 def test_interactive_admission_path_alone_requires_both_identity_producers(path):
     from scripts.ci_fast_pr import LINUX, selected
@@ -588,6 +588,33 @@ def test_named_files_and_manual_request_select_real_proofs():
     assert selected(scope('config/v2_config.py')) == ({'identity', 'windows-config'}, LINUX | IDENTITY_PRODUCERS | {'windows-model-hub'})
     assert selected(scope('core/live_database_files.py')) == ({'windows-file-kinds'}, LINUX | {'windows-agent'})
     assert selected(scope('tests/test_config_snapshots.py')) == ({'windows-config'}, LINUX | {'windows-model-hub'})
+
+
+def test_file_tools_and_browser_paths_select_windows_agent_additively():
+    from scripts.ci_fast_pr import EXTRA, LINUX, PROOFS, WINDOWS_AGENT_PATHS, selected
+
+    assert 'windows-agent' in workflow()['jobs']['sensitive-proof']['needs']
+    for path in WINDOWS_AGENT_PATHS:
+        assert (ROOT / path).is_file(), path
+        groups, jobs = selected(scope(path))
+        assert 'windows-file-kinds' in groups and 'windows-agent' in jobs, path
+    # #4663 touched file tools, file browser, live DB guard, and their tests.
+    pr_4663_paths = (
+        'core/agent_core/tools/write.py',
+        'core/file_browser_service.py',
+        'core/live_database_files.py',
+        'tests/agent_core/tools/test_database_file_reads.py',
+        'tests/test_file_browser_backend.py',
+        'tests/test_file_browser_database_reads.py',
+    )
+    assert selected(scope(*pr_4663_paths)) == ({'windows-file-kinds'}, LINUX | {'windows-agent'})
+    assert selected(scope('core/agent_core/tools/windows_files.py')) == (
+        {'identity', 'windows-file-kinds'}, LINUX | IDENTITY_PRODUCERS | {'windows-agent'},
+    )
+    marker = '.github/request-sensitive-checks.md'
+    assert selected(scope(marker, 'core/agent_core/tools/write.py')) == (
+        set(PROOFS) | {'windows-file-kinds'}, set(LINUX | EXTRA | {'windows-agent'}),
+    )
 
 
 def test_sensitive_request_markers_match_legacy_and_single_level_directory_additively():
