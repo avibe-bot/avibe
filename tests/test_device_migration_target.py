@@ -313,6 +313,62 @@ def test_session_lookup_on_historical_precut_db_preserves_metadata_bootstrap(tmp
         assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(migrations.INITIAL_REVISION,)]
 
 
+@pytest.mark.parametrize('entry', ['lookup', 'reconnect', 'optional-writer'])
+def test_cached_writers_keep_selected_alias(tmp_path, monkeypatch, entry):
+    from config import paths
+    from core import device_channel_release
+    from storage import db as factory
+
+    registry = tmp_path / 'registry.sqlite'
+    migrations.run_migrations(registry)
+    alias = tmp_path / 'selected.sqlite'
+    alias.symlink_to(registry)
+    foreign = tmp_path / 'other.sqlite'
+    foreign.write_bytes(b'not the selected database')
+    monkeypatch.setattr(paths, 'get_sqlite_state_path', lambda: alias)
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    engine = factory.get_cached_sqlite_engine()
+    try:
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql('SELECT 1').scalar_one() == 1
+        with factory.try_admitted_sqlite_writer() as conn:
+            assert conn.exec_driver_sql('PRAGMA busy_timeout').scalar_one() == 0
+        engine.dispose()
+
+        def redirect():
+            alias.unlink()
+            alias.symlink_to(foreign)
+
+        if entry == 'optional-writer':
+            # Change the spelling after the cache check, before physical open.
+            create = factory.create_engine
+            def redirect_after_check(*args, **kwargs):
+                redirect()
+                return create(*args, **kwargs)
+            monkeypatch.setattr(factory, 'create_engine', redirect_after_check)
+        else:
+            redirect()
+        with pytest.raises(migrations.IncompatibleDatabaseRevisionError, match='changed since selection'):
+            if entry == 'lookup':
+                factory.get_cached_sqlite_engine()
+            elif entry == 'reconnect':
+                with engine.connect():
+                    pytest.fail('reopened after alias changed')
+            else:
+                with factory.try_admitted_sqlite_writer():
+                    pytest.fail('optional writer opened after alias changed')
+        assert foreign.read_bytes() == b'not the selected database'
+    finally:
+        factory.dispose_cached_sqlite_engines(registry)
+    alias.unlink()
+    alias.symlink_to(registry)
+    try:
+        with pytest.raises(RuntimeError, match='not yet admitted'), factory.try_admitted_sqlite_writer():
+            pytest.fail('offline disposal left an alias admitted')
+    finally:
+        factory.dispose_cached_sqlite_engines(alias)
+
+
 @pytest.mark.parametrize('read_only', [False, True])
 def test_new_connection_on_cached_engine_rechecks_in_place_partial_evidence(tmp_path, read_only):
     from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
