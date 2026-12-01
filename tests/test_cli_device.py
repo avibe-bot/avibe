@@ -255,6 +255,49 @@ def test_commands_on_an_existing_request_do_not_promise_this_session_a_callback(
     assert "This Session is called back" in body["request"]["next"]
 
 
+def test_observer_text_says_what_to_do_and_the_cleanup_it_made_is_called_back_here(monkeypatch, capsys):
+    pending = request(capability="alarm", operation="alarm.create", state="waiting_for_device", notified=False)
+    _code, body, _ = run(monkeypatch, capsys, "vibe device request show dreq_1", FakeService(show_request=pending))
+    tail = "nothing will call this one back: check later with `vibe device request show " + "dreq_" + "0" * 32 + "`."
+    assert body["request"]["next"].endswith(tail)
+    # A text with no callback promise gets no tail.
+    done = request(capability="alarm", operation="alarm.create", state="declined", notified=False)
+    _code, body, _ = run(monkeypatch, capsys, "vibe device request show dreq_1", FakeService(show_request=done))
+    assert "call this one back" not in body["request"]["next"]
+    # The removal that `request cancel` creates is made by this Session, so its callback does come here.
+    canceled = {"request": {**pending["request"], "state": "canceled", "reason": "withdrawn"},
+                "cleanup_request": {**pending["request"], "id": "dreq_" + "1" * 32, "operation": "alarm.cancel",
+                                    "state": "waiting_for_device"}}
+    _code, body, _ = run(monkeypatch, capsys, "vibe device request cancel dreq_1", FakeService(cancel_request=canceled))
+    assert "This Session is called back" in body["cleanup_request"]["next"]
+    assert "call this one back" not in body["cleanup_request"]["next"]
+
+
+def test_request_wait_help_says_it_waits_only_in_the_session_that_made_it(capsys):
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["device", "request", "--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert "in the Session that made it; from another Session it returns the current state at once" in text
+
+
+def test_read_failure_after_an_accepted_refresh_uses_the_exact_texts(monkeypatch, capsys):
+    refresh = request(capability="health", operation="health.refresh", state="waiting_for_device", notified=False)
+    _code, body, _ = run(monkeypatch, capsys, "vibe device health read --metric steps --refresh --wait 0",
+                         FakeService(create_request=refresh, health_read=CodedError("private_storage_unavailable")))
+    assert body["read_error"]["next"] == cli_device.READ_AFTER_REFRESH_FAILED_NEXT == (
+        "The refresh above was accepted and is not undone, so do not send another. The stored data could not be "
+        "read, so none is shown: read again with `vibe device health read` (no --refresh), and tell the user if "
+        "that fails too.")
+    assert body["refresh"]["next"] == "My iPhone was asked to sync; This Session is called back when it ends."
+    for code in ("invalid_period", "summary_overflow", "health_read_changed"):
+        _code, body, _ = run(monkeypatch, capsys, "vibe device health read --metric steps --refresh --wait 0",
+                             FakeService(create_request=refresh, health_read=CodedError(code)))
+        assert body["read_error"]["next"] == (
+            "The refresh above was accepted and is not undone, so do not send another. "
+            + cli_device.ERROR_NEXT[code])
+        assert "did nothing" not in body["read_error"]["next"]
+
+
 def test_only_health_connect_chooses_a_phone(monkeypatch, capsys):
     """One Health source at a time: connect asks on a chosen phone; status, read and disconnect take no --device."""
 

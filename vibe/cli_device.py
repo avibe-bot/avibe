@@ -522,7 +522,9 @@ def _run_health(service, ctx, args):
             if not request or not isinstance(code, str):
                 raise
             # The refresh was accepted before the read ran: show it, and the read failure beside it.
-            return {"refresh": request, "read_error": {"code": code, "next": READ_AFTER_REFRESH_FAILED_NEXT}}
+            fixable = REFRESH_ACCEPTED_NEXT + next_for_error(HEALTH, code, dict(getattr(error, "details", None) or {}))
+            return {"refresh": request, "read_error": {
+                "code": code, "next": fixable if code in READ_FIX_CODES else READ_AFTER_REFRESH_FAILED_NEXT}}
         return {**body, "refresh": request} if request and request.get("state") != "done" else body
 
     if not args.refresh:
@@ -807,11 +809,13 @@ ERROR_NEXT = {
 READ_REFRESH_NEXT = "{device} has not sent newer data yet. Use the data returned and say how old it is (queried_at)."
 
 #: `read --refresh` accepted the refresh, then the stored data could not be read. The refresh is not undone.
+REFRESH_ACCEPTED_NEXT = "The refresh above was accepted and is not undone, so do not send another. "
 READ_AFTER_REFRESH_FAILED_NEXT = (
-    "The refresh above was accepted, but the stored data could not be read, so none is shown. The refresh "
-    "still runs and its callback is owed; do not send another. Tell the user, and read again later with "
-    "`vibe device health read` (no --refresh)."
+    REFRESH_ACCEPTED_NEXT + "The stored data could not be read, so none is shown: read again with "
+    "`vibe device health read` (no --refresh), and tell the user if that fails too."
 )
+#: Read errors whose own text says how to fix the call; repeating the same read gives the same error.
+READ_FIX_CODES = {"invalid_period", "summary_overflow", "health_read_changed"}
 
 MORE_ITEMS_NEXT = "More items follow: run `{command}`. Do not tell the user nothing is set until you have read them all."
 
@@ -848,6 +852,12 @@ NO_PHONE_NEXT = (
 OBSERVER_CALLER = "The Session that made this request (not necessarily this one)"
 
 
+#: Added in observer mode after a text that promised a callback: nothing calls an observing Session back.
+OBSERVER_TAIL = (
+    " If it was not this Session, nothing will call this one back: check later with `vibe device request show {id}`."
+)
+
+
 def next_for_request(capability: Capability | None, request: dict, observer: bool = False) -> str | None:
     """The ``next`` line for one request, or None when its state needs none."""
 
@@ -876,7 +886,9 @@ def next_for_request(capability: Capability | None, request: dict, observer: boo
     )
     if template is None:
         return None
-    return template.format_map(_Fields({**request, **({"caller": OBSERVER_CALLER} if observer else {})}))
+    if observer and "{caller}" in template:
+        return (template + OBSERVER_TAIL).format_map(_Fields({**request, "caller": OBSERVER_CALLER}))
+    return template.format_map(_Fields(request))
 
 
 #: For a code this module has no text for; tests/test_cli_device.py fails if a known code lands here.
@@ -938,7 +950,7 @@ def error_payload(code: str, next_text: str, **facts) -> dict:
 
 class _Fields(dict):
     #: Words for a fact the service left out; any other missing name shows as <name>, which tests reject.
-    DEFAULTS = {"caller": "This Session", "device": "the device", "request_id": "ID", "candidates": "see `vibe device list`"}
+    DEFAULTS = {"caller": "This Session", "id": "ID", "device": "the device", "request_id": "ID", "candidates": "see `vibe device list`"}
 
     def __missing__(self, key):
         return self.DEFAULTS.get(key, f"<{key}>")
@@ -1029,7 +1041,9 @@ def add_device_parser(subparsers) -> None:
     verbs.required = True
     _add_request_id(verbs.add_parser("show", help="Show its current state",
                                      error_help_command="vibe device request show --help"))
-    wait = verbs.add_parser("wait", help="Wait for it to end", error_help_command="vibe device request wait --help")
+    wait = verbs.add_parser("wait", help="Wait for it to end, in the Session that made it; from another Session it returns the current state at "
+        "once",
+        error_help_command="vibe device request wait --help")
     _add_request_id(wait)
     wait.add_argument("--wait", type=float, default=30.0, metavar="S", help="Seconds to wait (default 30)")
     _add_request_id(
@@ -1151,7 +1165,8 @@ _CLEANUP_NEXT = (
 def present(kind: str, body: dict, observer: bool = False) -> dict:
     if kind == "device_request":
         shown = {
-            key: present_request(value, observer) if key in {"request", "cleanup_request"} else value
+            key: present_request(value, observer and key == "request")
+            if key in {"request", "cleanup_request"} else value
             for key, value in body.items()
         }
         if shown.get("already_connected"):
@@ -1197,7 +1212,10 @@ def present_health(body: dict) -> dict:
     shown = dict(body)
     if "refresh" in shown:
         refresh = present_request(shown["refresh"])
-        if refresh.get("state") not in FINAL_STATES and "read_error" not in shown:
+        if refresh.get("state") not in FINAL_STATES and "read_error" in shown:
+            refresh["next"] = "{device} was asked to sync; {caller} is called back when it ends.".format_map(
+                _Fields({**refresh, "caller": "This Session"}))
+        elif refresh.get("state") not in FINAL_STATES:
             # Inside `read --refresh` the stored data is in this same output.
             refresh["next"] = READ_REFRESH_NEXT.format_map(_Fields(refresh))
         shown["refresh"] = refresh
