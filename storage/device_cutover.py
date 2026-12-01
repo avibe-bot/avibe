@@ -24,6 +24,7 @@ from config import paths
 from config.atomic_io import write_atomic
 from core.private_fs import ensure_private_directory, is_private
 from storage import device_private_namespace as ns
+from storage.backup_maintenance import request_backup_pass
 from storage.backups import _fsync_directory, _fsync_file
 from storage.compatibility import advance_compatibility_epoch, read_compatibility_epoch
 from storage.device_cutover_admission import CutoverAdmissionGuard, CutoverBusy, CutoverNotReady, sqlite_contention
@@ -750,5 +751,7 @@ def verify_sealed_source(*, guard: CutoverAdmissionGuard) -> SealedSource:
                 _record(db, {**record, 'phase': 'paired'})
             guard.require_live()
             db.commit()
+            if record['phase'] != 'paired':
+                request_backup_pass()
             file = record['file']
             return SealedSource(cut, main, private_path, pair, tuple(file) if file else None, digest)

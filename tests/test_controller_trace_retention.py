@@ -244,12 +244,15 @@ def test_retention_loop_checks_before_first_sleep(monkeypatch, index_status, int
     monkeypatch.setattr("storage.message_search_index.run_pass", lambda *args, **kwargs: index_status)
     monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda: object())
 
-    async def _sleep_once_then_cancel(seconds: float) -> None:
+    async def _sleep_once_then_cancel(seconds):
         assert seconds == interval
-        # First sleep (after the first pass) stops the loop immediately.
         raise asyncio.CancelledError
 
-    monkeypatch.setattr(asyncio, "sleep", _sleep_once_then_cancel)
+    monkeypatch.setattr('core.device_channel_release.SHIPS_V1', False)
+    monkeypatch.setattr('storage.backup_maintenance.listen_for_backup_pass',
+                        lambda *_: pytest.fail('OFF registered wake listener'))
+    monkeypatch.setattr(asyncio, 'wait_for', lambda *_a, **_kw: pytest.fail('OFF polled wake'))
+    monkeypatch.setattr(asyncio, 'sleep', _sleep_once_then_cancel)
 
     async def _run() -> None:
         try:
@@ -259,6 +262,38 @@ def test_retention_loop_checks_before_first_sleep(monkeypatch, index_status, int
 
     asyncio.run(_run())
     assert calls == ["pass"]  # ran before any sleep
+
+
+def test_pair_wakes_same_worker_without_overlapping_passes(monkeypatch):
+    from storage.backup_maintenance import request_backup_pass
+
+    monkeypatch.setattr('core.device_channel_release.SHIPS_V1', True)
+    controller = Controller.__new__(Controller)
+    signals = []
+    second = threading.Event()
+
+    def run(self, cancel):
+        signals.append((threading.get_ident(), getattr(self, '_sqlite_backup_start_checked', False)))
+        self._sqlite_backup_start_checked = True
+        if len(signals) == 1:
+            request_backup_pass()
+            request_backup_pass()
+        else:
+            second.set()
+        return {'status': 'not_due'}
+
+    monkeypatch.setattr(Controller, '_run_background_storage_pass', run)
+
+    async def exercise():
+        task = asyncio.create_task(controller._agent_events_retention_loop())
+        try:
+            assert await asyncio.to_thread(second.wait, 3)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    asyncio.run(exercise())
+    assert len(signals) == 2 and signals[0] == signals[1] and not signals[0][1]
 
 
 def test_index_maintenance_failure_log_omits_message_and_sql_parameters(monkeypatch, caplog) -> None:

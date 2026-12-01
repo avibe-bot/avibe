@@ -2578,6 +2578,18 @@ class Controller:
         short-lived sessions still get their first pass on startup. Work runs
         on a single-worker executor so shutdown can join it.
         """
+        from core.device_channel_release import SHIPS_V1
+
+        if not SHIPS_V1:
+            await self._storage_maintenance_worker(None)
+            return
+        from storage.backup_maintenance import listen_for_backup_pass
+
+        wake = asyncio.Event()
+        with listen_for_backup_pass(asyncio.get_running_loop(), wake):
+            await self._storage_maintenance_worker(wake)
+
+    async def _storage_maintenance_worker(self, wake) -> None:
         import concurrent.futures
 
         executor = concurrent.futures.ThreadPoolExecutor(
@@ -2593,6 +2605,10 @@ class Controller:
         loop = asyncio.get_running_loop()
         try:
             while True:
+                if wake is not None and wake.is_set():
+                    wake.clear()
+                    self._sqlite_backup_start_checked = False
+                    self._next_sqlite_backup_check = 0
                 try:
                     future = loop.run_in_executor(
                         executor,
@@ -2620,7 +2636,14 @@ class Controller:
                 except Exception:
                     logger.error("Agent trace-event retention failed", exc_info=True)
                 search_delay = 1 if getattr(self, "_message_search_pending", False) else 60
-                await asyncio.sleep(min(search_delay, getattr(self, "_sqlite_backup_retry_delay", 60)))
+                delay = min(search_delay, getattr(self, "_sqlite_backup_retry_delay", 60))
+                if wake is None:
+                    await asyncio.sleep(delay)
+                    continue
+                try:
+                    await asyncio.wait_for(wake.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
         finally:
             cancel_event.set()
             await self._join_trace_retention_future()

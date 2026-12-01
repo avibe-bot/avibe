@@ -2061,7 +2061,7 @@ def create_app(
         from vibe.i18n import t
 
         result = await manager.reset_bot_conversation(
-            session_id, notice=t("errors.conversationReset.divider", language),
+            session_id, notice=t("error.conversationReset.divider", language),
         )
         if result["ok"]:
             return result

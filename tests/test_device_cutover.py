@@ -45,6 +45,21 @@ def sealed_source(service):
     return verified()
 
 
+def test_pair_requests_maintenance_only_after_durable_transition(service, monkeypatch):
+    observed = []
+
+    def request():
+        with closing(sqlite3.connect(paths.get_sqlite_state_path().as_uri() + '?mode=ro', uri=True)) as db:
+            observed.append(cut._phase(db)['phase'])
+
+    monkeypatch.setattr(cut, 'request_backup_pass', request)
+    main_seal()
+    assert observed == []
+    first = verified()
+    assert observed == ['paired']
+    assert verified() == first and observed == ['paired']
+
+
 def test_postseal_baseline_and_channel_writer(sealed_source):
     from storage import device_request_store as queue
     from tests.test_mobile_health import pair_device, upload_payload, device_for
@@ -401,6 +416,41 @@ def test_interrupted_publication_probe_cleans_only_its_empty_shape(service):
     (keep/'src'/'neighbor').write_text('untouched')
     main_seal()
     assert not stale.exists() and (keep/'src'/'neighbor').read_text()=='untouched' and (keep/'dst').is_dir()
+
+
+@pytest.mark.parametrize('fresh_probe_fails', [False, True])
+def test_unremovable_stale_probe_does_not_decide_publication(tmp_path, monkeypatch, fresh_probe_fails):
+    import errno
+    from pathlib import Path
+    from storage import mobile_store_file as store
+
+    probe_parent = tmp_path / 'probe-parent'
+    probe_parent.mkdir()
+    stale = probe_parent / '.publication-check-abcdefgh'
+    stale.mkdir()
+    (stale / 'src').mkdir()
+    rmdir = Path.rmdir
+    def deny_stale(path):
+        if path == stale / 'src':
+            raise PermissionError(errno.EACCES, 'stale directory is busy')
+        return rmdir(path)
+    monkeypatch.setattr(Path, 'rmdir', deny_stale)
+
+    rename = store.rename_exclusive
+    calls = []
+    def fresh(src, dst):
+        calls.append((src, dst))
+        if fresh_probe_fails:
+            raise OSError(errno.ENOTSUP, 'fresh probe refused')
+        return rename(src, dst)
+    monkeypatch.setattr(store, 'rename_exclusive', fresh)
+    if fresh_probe_fails:
+        with pytest.raises(OSError, match='fresh probe refused'):
+            store.require_directory_publication(probe_parent)
+    else:
+        store.require_directory_publication(probe_parent)
+    assert len(calls) == (1 if fresh_probe_fails else 2)
+    assert list(probe_parent.iterdir()) == [stale] and (stale / 'src').is_dir()
 
 
 def test_publication_primitive_refuses_before_main_seal(service,monkeypatch):

@@ -627,6 +627,45 @@ def _sqlite_prune_remnant(path: Path) -> tuple[str, tuple[int, int] | None] | No
     return None
 
 
+def _retention_proof_tools():
+    # The release switch owns the graph-aware Amendment 15 verifier and the
+    # guarded existing-only opener. Never substitute epoch/phase alone on master.
+    from core.device_channel_release import SHIPS_V1
+
+    if not SHIPS_V1:
+        return None
+    from storage.db import RegistryBinding
+    from storage.device_cutover import require_completed_main
+
+    return RegistryBinding, require_completed_main
+
+
+def _startup_sqlite_limit(target: Path) -> int:
+    """Called under the target's migration/restore lock, once per count batch."""
+    from config import paths
+
+    try:
+        tools = _retention_proof_tools()
+        if tools is None or target != paths.get_sqlite_state_path():
+            return SQLITE_BACKUP_RETENTION
+        bind, verify = tools
+        binding = bind(target)
+        # Resolve only the selected home. Links below it are not aliases for
+        # the registered state/main and may not authorize zero retention.
+        expected = paths.physical_home(paths.get_vibe_remote_dir()) / 'state' / 'vibe.sqlite'
+        if binding.identity is None or expected != binding.path:
+            return SQLITE_BACKUP_RETENTION
+        with closing(binding.open_writer(sqlite3.connect, allow_create=False, timeout=0)) as db:
+            db.execute('PRAGMA query_only=ON')
+            db.execute('BEGIN')
+            verify(db)  # raises unless the supported, sealed live main proves paired
+            binding.check()
+            return 0
+    except (ImportError, OSError, sqlite3.Error, RuntimeError, ValueError):
+        # Missing integrated verifier or indeterminate main: ordinary window.
+        return SQLITE_BACKUP_RETENTION
+
+
 def prune_sqlite_startup_backups(db_path: Path, *, cancel_event=None) -> str:
     """Bounded cleanup on the ready service's maintenance worker, not the start path."""
     target = db_path.expanduser()
@@ -650,8 +689,9 @@ def prune_sqlite_startup_backups(db_path: Path, *, cancel_event=None) -> str:
                 _unlink_regular(staged.with_name(staged.name + suffix))
             if not _plain_directory(root):
                 return "not_due"
+            limit = _startup_sqlite_limit(target)
             candidates = _managed_candidates(root, sqlite_only=True)
-            evictions = _count_evictions(candidates, limit=SQLITE_BACKUP_RETENTION)
+            evictions = _count_evictions(candidates, limit=limit)
             budget = _SQLITE_PRUNE_BATCH
             for candidate in evictions:
                 if cancel_event is not None and cancel_event.is_set():
