@@ -763,9 +763,16 @@ final class DirectPathAppTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let platform = RuntimeSystemSchedulePlatform()
         let (app, instance, store, channel, page) = try await claimedScheduleApp(now: now, platform: platform)
+        defer { page.close() }
         let create = "dreq_00000000000000000000000000000002"
         instance.enqueue(scheduleClaim("alarm.create", id: create, item: create, now: now))
-        try await eventually { app.systemScheduleConfirmation != nil }
+        try await eventually(
+            diagnostic: {
+                let paths = channel.requests.map(\.path.rawValue)
+                let shown = paths.count <= 10 ? "\(paths)" : "\(Array(paths.prefix(5)))...\(Array(paths.suffix(5)))"
+                return "applicationState=\(UIApplication.shared.applicationState.rawValue), route=\(app.route), webContentTerminated=\(page.webContentProcessTerminated), channelRequests=\(paths.count) \(shown)"
+            }
+        ) { app.systemScheduleConfirmation != nil }
         app.confirmSystemSchedule(id: try XCTUnwrap(app.systemScheduleConfirmation).id)
         try await eventually { self.receipts(channel, for: create).last?["state"] as? String == "scheduled" }
         page.close()
