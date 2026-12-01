@@ -1835,8 +1835,11 @@ def compaction_payload(
     mind_shown: Optional[str] = None,
     memo: Sequence[MemoItem] = (),
     skills: Sequence[CarriedSkill] = (),
+    reset_seq: Optional[int] = None,
 ) -> dict[str, Any]:
     """The ``Compaction`` row for a cut before ``view.units[cut]``; ``tokens_after_estimate`` is the caller's.
+
+    ``reset_seq`` makes the dropped checkpoint itself the cut: no old input or derived state is carried.
 
     ``window`` is that of the route the conversation's next request goes to, which reads the summary.
     ``checkpoint_omitted``: a drop left out the previous checkpoint's text, too large for that route (section 8 c).
@@ -1849,15 +1852,18 @@ def compaction_payload(
     previous = previous_row.payload if previous_row is not None else {}
     if cut < view.pinned:
         raise ValueError(f"a cut at {cut} falls inside the {view.pinned} inputs the latest checkpoint kept")
+    reset = reset_seq is not None
+    if reset and (mode != "dropped" or cut != len(view.units) or state or checkpoint or turn_inputs):
+        raise ValueError("a conversation reset must drop the whole context without carry")
     head = view.units[:cut]
-    files = _files(previous, head)
+    files = _files({}, ()) if reset else _files(previous, head)
     kept = [unit.seq for unit in head if unit.lead.kind == "input" and unit.seq in turn_inputs]
     shown_mind = mind if mind_shown is None else mind_shown
     payload: dict[str, Any] = {
         "version": 1,
         "mode": mode,
         "reason": reason,
-        "summary": render_summary(
+        "summary": "" if reset else render_summary(
             checkpoint=checkpoint,
             mind=shown_mind,
             memo=memo,
@@ -1873,8 +1879,8 @@ def compaction_payload(
         ),
         "checkpoint": checkpoint,
         "state": list(state),
-        "first_kept_seq": view.units[cut].seq,
-        "summarized_to_seq": summarized_to_seq(view, cut),
+        "first_kept_seq": reset_seq if reset else view.units[cut].seq,
+        "summarized_to_seq": reset_seq - 1 if reset_seq is not None else summarized_to_seq(view, cut),
         "previous_compaction_id": previous_row.row_id if previous_row is not None else None,
         "kept_inputs": kept,
         "files_read": files.read,

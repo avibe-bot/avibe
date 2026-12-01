@@ -20,6 +20,7 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager, suppress
 from copy import copy, deepcopy
+from datetime import datetime, timezone
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Literal, Mapping, Optional, Sequence, TypeVar
 
@@ -175,6 +176,7 @@ from core.agent_core.messages import (
     usage_to_dict,
 )
 from core.agent_core.tools.base import CallInstance, JobHost, Tool, ToolContext, ToolResult
+from core.agent_input import format_harness_time
 from core.loop_watchdog import model_stream_closed, model_stream_opened
 from core.agent_core.tools.paths import read_in_worker, to_thread_joined
 
@@ -448,7 +450,6 @@ class Agent:
         self._cache_tracker = CacheTracker()
         self._cache_fork = False
         self._seq = 0
-
     @property
     def tools(self) -> tuple[Tool, ...]:
         """The configured tools, before a run takes its own fixed set."""
@@ -1878,6 +1879,23 @@ class Agent:
         view, history, anchor = await self._scope.call(lambda: read_in_worker(
             conversation_history, tuple(self._rows), self.context is not None,
         ))
+        reset = view.reset
+        if (history and isinstance(history[0], UserMessage) and reset is not None
+                and reset.session_id == self.session_id and not view.reset_answered):
+            instant = datetime.fromtimestamp(reset.created_at or 0, timezone.utc).astimezone()
+            line = (
+                f"[Harness: conversation reset by the user at {format_harness_time(instant)}. "
+                "Nothing said before this point is in your context. Your memory directory and the stored "
+                f"record of this Session (messages table, session_id = '{self.session_id}') still hold it: "
+                "read what you need for the message below, and no more than that.]"
+            )
+            first = history[0]
+            if first.content and isinstance(first.content[0], TextBlock):
+                head, *tail = first.content
+                rendered = replace(first, content=(replace(head, text=f"{line}\n{head.text}"), *tail))
+            else:
+                rendered = replace(first, content=(text(line), *first.content))
+            history = (rendered, *history[1:])
         request, tools = await self._request(
             system, selected, owned_messages=(*deepcopy(self._rehydrated()), *history),
         )

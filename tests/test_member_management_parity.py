@@ -236,7 +236,9 @@ def test_complete_registered_api_management_inventory():
     # + 1 Viewer session transcript find method (GET /api/sessions/{session_id}/messages/find).
     # + 1 clear-Health-data method (Viewer; the handler also requires live human instance access).
     # + 1 assistant trial method (same authority as backend Settings writes).
-    assert len(endpoints) == 403
+    # + 1 Bot conversation reset (Editor floor, with the same Session ACL as message send).
+    assert len(endpoints) == 404
+    assert ("POST", "/api/sessions/{session_id}/reset") in endpoints
     trial = ("POST", "/api/settings/assistants/trial")
     assert trial in endpoints
     assert http_authorization_policy(*trial).minimum_role == "member"
@@ -334,6 +336,7 @@ def test_complete_registered_api_management_inventory():
         "PUT /api/web-push/live-activities/example": "viewer",
         "DELETE /api/web-push/live-activities/example": "viewer",
         "GET /api/sessions/example/messages/find": "viewer",
+        "POST /api/sessions/example/reset": "editor",
     })
     actual_read_roles = {}
     owners = {

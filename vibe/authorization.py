@@ -718,7 +718,7 @@ _EDITOR_HTTP_RULES = tuple(
         ("POST", r"^/api/sessions/[^/]+/fork$"),
         ("PATCH", r"^/api/sessions/[^/]+$"),
         ("DELETE", r"^/api/sessions/[^/]+$"),
-        ("POST", r"^/api/sessions/[^/]+/(?:messages|attachments|cancel)$"),
+        ("POST", r"^/api/sessions/[^/]+/(?:messages|attachments|cancel|reset)$"),
         ("DELETE", r"^/api/sessions/[^/]+/queue/[^/]+$"),
         ("POST", r"^/api/sessions/[^/]+/queue/[^/]+/send-now$"),
         ("PUT", r"^/api/sessions/[^/]+/draft$"),

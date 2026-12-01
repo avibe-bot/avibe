@@ -409,6 +409,14 @@
         "hint": "Choose an enabled Agent override that uses the same backend."
       }
     },
+    "conversationReset": {
+      "divider": "Conversation reset",
+      "session_reset_not_bot": "Only a Bot’s conversation can be reset.",
+      "session_reset_unsupported_backend": "This Bot’s backend cannot reset its conversation.",
+      "session_reset_busy": "A reset is already in progress. Try again shortly.",
+      "session_reset_stop_failed": "The current turn did not stop. The conversation was not reset.",
+      "session_reset_unavailable": "The conversation cannot be reset right now. Try again shortly."
+    },
     "sessionArchived": "This session is archived and can no longer be changed.",
     "sessionArchiveUnavailable": "This session cannot be archived while the Avibe controller is unavailable. Please try again shortly.",
     "projectAccessDenied": "You do not have permission to create a session in this project.",

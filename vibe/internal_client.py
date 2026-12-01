@@ -1005,6 +1005,25 @@ def notify_vault_request_created_sync(
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
 
 
+async def reset_bot_conversation(
+    session_id: str, *, language: str, socket_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Call the live Session owner after the Workbench authorization checks."""
+    endpoint = await _resolve_endpoint_async(socket_path)
+    try:
+        async with httpx.AsyncClient(
+            transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
+            timeout=httpx.Timeout(30.0, connect=1.0),
+        ) as client:
+            response = await client.post(
+                f"/internal/bots/reset-conversation/{session_id}", params={"language": language},
+            )
+            _validate_response(response, endpoint)
+    except _SOCKET_ERRORS as exc:
+        raise InternalServerUnavailable(str(exc)) from exc
+    return {"status_code": response.status_code, "body": response.json()}
+
+
 async def cancel_dispatch(
     session_id: str,
     *,

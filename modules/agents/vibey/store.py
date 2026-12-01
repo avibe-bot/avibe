@@ -215,6 +215,12 @@ class AdapterTranscriptStore:
             self._env_state.pop(session_id, None)  # the summarized inputs' environment is no longer seen
         return committed
 
+    async def reset_conversation(self, session_id: str, *, notice: str) -> dict[str, Any]:
+        result = await self._store.reset_conversation(session_id, notice=notice)
+        if result.get("ok"):
+            self._env_state.pop(session_id, None)
+        return result
+
     async def append_audit(
         self, session_id: str, kind: Literal["attempt", "fork_turn"], payload: Mapping[str, Any]
     ) -> str:

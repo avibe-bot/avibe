@@ -564,6 +564,51 @@ class SQLiteTranscriptStore:
 
         return await self._write(session_id, work)
 
+    async def reset_conversation(self, session_id: str, *, notice: str) -> dict[str, Any]:
+        """Commit a silent C-9 drop and its display-only divider in one write."""
+        from core.agent_core.harness.context import compaction_payload, messages_tokens
+        from core.agent_core.harness.projection import context_view
+        from storage.agent_session_rows import is_bot_session
+
+        runtime = await self.load_for_preview(session_id)
+
+        def prepare():
+            view = context_view(runtime.entries)
+            return view, messages_tokens(view.messages), bool(open_tool_calls(runtime.entries))
+
+        view, tokens_before, has_open_calls = await asyncio.to_thread(prepare)
+
+        def work(conn: Connection) -> dict[str, Any]:
+            session = conn.execute(
+                select(agent_sessions.c.agent_backend, agent_sessions.c.agent_name).where(
+                    agent_sessions.c.id == session_id, agent_sessions.c.status == "active",
+                )
+            ).one_or_none()
+            if session is None or not is_bot_session(conn, session_id):
+                return {"ok": False, "code": "session_reset_not_bot"}
+            if session.agent_backend != CONTEXT_WRITER:
+                return {"ok": False, "code": "session_reset_unsupported_backend"}
+            seq = _next_context_seq(conn, session_id)
+            if has_open_calls or view.context_seq != seq - 1:
+                return {"ok": False, "code": "session_reset_busy"}
+            payload = compaction_payload(
+                view, len(view.units), mode="dropped", reason="overflow", checkpoint="", state=(),
+                earlier_record=None, tokens_before=tokens_before, threshold=0, window=0,
+                summarizer=None, usage=None, reset_seq=seq,
+            )
+            message = messages_service.append(
+                conn, scope_id=None, session_id=session_id, platform="avibe", author="system",
+                message_type="notify", text=notice, metadata={"event": "conversation_reset"},
+            )
+            self._append_event(
+                conn, session_id, "compaction", _payload("compaction", payload), None,
+                created_at=message["created_at"],
+                origin=_TurnOrigin("avibe", None, None, session.agent_name, CONTEXT_WRITER),
+            )
+            return {"ok": True, "message": message}
+
+        return await self._write(session_id, work)
+
     async def append_audit(
         self, session_id: str, kind: AuditKind, payload: Mapping[str, Any], *, agent_name: Optional[str] = None,
         turn_id: Optional[str] = None,
@@ -621,8 +666,11 @@ class SQLiteTranscriptStore:
         message: Optional[ToolResultMessage],
         agent_name: Optional[str] = None,
         turn_id: Optional[str] = None,
+        *,
+        created_at: str | None = None,
+        origin: _TurnOrigin | None = None,
     ) -> ContextEntry:
-        origin = _turn_origin(conn, session_id, agent_name, turn_id)
+        origin = origin or _turn_origin(conn, session_id, agent_name, turn_id)
         seq = _next_context_seq(conn, session_id)
         hosted_media = _register_images(conn, origin.scope_id, session_id, message) if message is not None else {}
         row = agent_events_service.append(
@@ -640,6 +688,7 @@ class SQLiteTranscriptStore:
             visibility=CONTEXT_VISIBILITY,
             source="agent",
             context_seq=seq,
+            created_at=created_at,
         )
         if kind == "compaction":
             _record_digest(conn, session_id, row["id"], row["created_at"], payload)
