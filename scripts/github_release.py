@@ -18,7 +18,6 @@ from urllib.parse import quote
 
 
 SILENT_HEADER = "<!-- avibe:update-notification=none -->\n<!-- vibe-remote:update-notification=none -->\n"
-ANNOUNCE_FLAG = "<!-- avibe:announce-after-desktop -->"
 NOTES_READY_MARKER_PREFIX = "<!-- avibe:release-notes=ready source="
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
 _version_helpers = run_path(
@@ -229,7 +228,7 @@ def update_notes(
 
 
 def announce(repo: str, tag: str, source_sha: str) -> None:
-    """Commit the opt-in announcement after Stage 2's byte-for-byte desktop readback."""
+    """Announce a stable after Stage 2's byte-for-byte desktop readback, unless its tag says none."""
     stable = official_stable_version_key(tag)
     if stable is None or stable[-1] != -1:
         raise ReleaseError(f"Not a desktop stable: {tag}")
@@ -238,15 +237,12 @@ def announce(repo: str, tag: str, source_sha: str) -> None:
     if state.draft or state.prerelease:
         raise ReleaseError(f"Not a published stable: {tag}")
     ref = json.loads(_run_gh(["api", f"repos/{repo}/git/ref/tags/{tag}"]).stdout)["object"]
-    if ref["type"] != "tag":
-        return  # A lightweight tag cannot opt in.
-    annotated = json.loads(_run_gh(["api", f"repos/{repo}/git/tags/{ref['sha']}"]).stdout)
-    message = annotated["message"]
-    if ANNOUNCE_FLAG not in message.splitlines() or re.search(
-        r"(?:avibe|vibe-remote):update-notification\s*=\s*none", message
-    ):
-        return
-    if annotated["object"]["sha"] != source_sha or not _ready_run_id(state.body, source_sha):
+    if ref["type"] == "tag":
+        annotated = json.loads(_run_gh(["api", f"repos/{repo}/git/tags/{ref['sha']}"]).stdout)
+        if re.search(r"(?:avibe|vibe-remote):update-notification\s*=\s*none", annotated["message"]):
+            return
+        ref = annotated["object"]
+    if ref["type"] != "commit" or ref["sha"] != source_sha or not _ready_run_id(state.body, source_sha):
         raise ReleaseError(f"Tag or notes do not match verified source {source_sha}")
 
     desktop = run_path(str(Path(__file__).with_name("desktop_release.py")))

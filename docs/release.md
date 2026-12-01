@@ -104,11 +104,11 @@ remain mandatory.
 ## Tags and notifications
 
 - Tags advance the latest version number, for example `v1.0.1` to `v1.0.2`.
-- A stable `vX.Y.Z` publishes **silent**. To announce it after all three
-  Desktop targets are ready, put `<!-- avibe:announce-after-desktop -->` on
-  its own line in the annotated tag. An unflagged or lightweight tag stays
-  silent. `<!-- avibe:update-notification=none -->` always wins, even if both
-  appear. A silent release is not offered or installed automatically.
+- Every stable `vX.Y.Z` publishes **silent**. By default (including a
+  lightweight tag), Stage 2 announces it only after all three signed Desktop
+  sets are attached and verified. No opt-in flag is needed. To keep it silent
+  permanently, put `<!-- avibe:update-notification=none -->` in the annotated
+  tag. A silent release is not offered or installed automatically.
 - A GitHub-only RC (`gh-vX.Y.ZrcN`) is **silent by default**. It announces
   itself only when its annotated tag carries the explicit flag
   `<!-- avibe:update-notification=default -->` on a line by itself; the release
@@ -116,10 +116,8 @@ remain mandatory.
   every RC it cuts for testers. Without the flag (including a lightweight tag),
   the RC still builds and publishes, but its notes get the silent marker, so no
   automatic updater offers it. A silent marker in the annotation wins over the
-  flag. Tags pushed on older commits run those commits' notification rules;
-  put
-  `<!-- avibe:update-notification=none -->` in its annotation when it must be
-  silent.
+  flag. Tags pushed on older commits follow those commits' notification rules;
+  put `<!-- avibe:update-notification=none -->` in the annotation to keep one silent.
 - On the Runtime, the periodic check neither notifies about nor automatically
   installs a silent release. It skips releases the mirror index marks silent
   and still finds the newest announced release below them. A release the index
@@ -161,9 +159,11 @@ Session reports it complete only after all of these hold:
   at once, never left for later. Failure or cancellation before the announcement
   leaves the stable silent. After reading back the signed Desktop bytes and
   checking the complete asset list (currently 33), Stage 2 removes only the
-  two leading silent marker lines from an opted-in release. A Stage 2 replay
-  does not edit already-announced notes; Stage 1 never rewrites published
-  stable notes, so rerunning it cannot re-silence the release.
+  two leading silent marker lines unless the tag says `none`. With stable
+  Desktop builds disabled the release stays silent. Recover by rerunning
+  Stage 2, not by hand-editing the notes. After the flip do **not** rerun
+  `Release (AI Notes)`: published stable notes are preserved, and rerunning
+  it cannot fix Desktop. Replaying Stage 2 does not re-announce a release.
 - The mirror index lists the release with all its assets, and the `latest/`
   installer links point at it.
 - **The iPhone App ships in the same step.** The iOS coordinator moves the
@@ -409,9 +409,10 @@ that guard: the mirror holds the pinned release, verified against the manifest.
 `Release (AI Notes)` via `workflow_run`. `Desktop Release (Stage 2)` explicitly
 dispatches the mirror on `master` with `dry_run=false` after successfully
 attaching its verified assets; this does not depend on a downstream event from
-the token-dispatched desktop workflow. If dispatch fails, Stage 2 logs a
-warning: the notes edit has already committed the announcement, and is not
-rolled back. The hourly mirror (minute 41) reconciles missed dispatches, or
+the token-dispatched desktop workflow. Verified assets are mirrored even if
+announcement failed and the stable is still silent. If mirror dispatch fails,
+Stage 2 logs a warning and does not roll back an announcement. The hourly
+mirror (minute 41) reconciles missed dispatches, or
 run `gh workflow run release-mirror.yml --ref master -f dry_run=false` to
 reconcile sooner without rebuilding installers. Dispatch acceptance
 is not mirror completion: require the mirror run to succeed and verify the

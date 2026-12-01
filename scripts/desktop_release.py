@@ -93,6 +93,8 @@ def resolve(tag: str, source_sha: str | None = None) -> dict[str, str]:
     if SHA.fullmatch(actual) is None or (source_sha is not None and actual != source_sha):
         raise ValueError("desktop release tag does not match the exact source SHA")
     return {"tag": tag, "source_sha": actual, "version": version,
+            # Older tagged tooling doesn't emit this: never flip a legacy silent body on recovery.
+            **({"deferred_announcement": "true"} if STABLE_TAG.fullmatch(tag) else {}),
             "package_version": package_version_from_release_tag(tag),
             "targets": json.dumps(release_targets(tag), separators=(",", ":"))}
 

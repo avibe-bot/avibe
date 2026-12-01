@@ -56,6 +56,7 @@ jobs:
     outputs:
       enabled: ${{ steps.resolve.outputs.enabled }}
       updater_enabled: ${{ steps.resolve.outputs.updater_enabled }}
+      deferred_announcement: ${{ steps.resolve.outputs.deferred_announcement }}
       source_sha: ${{ steps.resolve.outputs.source_sha }}
       version: ${{ steps.resolve.outputs.version }}
       tag: ${{ steps.resolve.outputs.tag }}
@@ -342,27 +343,31 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             ${args[@]+"${args[@]}"}
 
-      # A dispatch can rebuild an older tag. Use this workflow's announcement
-      # policy even when the tagged desktop builder predates it.
+  announce-stable:
+    needs: [resolve-desktop-release, stage-desktop]
+    # Older tags' resolvers do not emit this output. Never reinterpret their notes.
+    if: needs.resolve-desktop-release.outputs.deferred_announcement == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        if: startsWith(inputs.tag, 'v')
         with:
-          ref: ${{ github.sha }}
-          path: announcement
+          ref: ${{ needs.resolve-desktop-release.outputs.source_sha }}
           sparse-checkout: scripts
           persist-credentials: false
 
-      - name: Announce opted-in stable after desktop readback
-        if: startsWith(inputs.tag, 'v')
+      - name: Announce stable after desktop readback
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
           SOURCE_SHA: ${{ needs.resolve-desktop-release.outputs.source_sha }}
-        run: python announcement/scripts/github_release.py announce --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --source-sha "$SOURCE_SHA"
+        run: python3 scripts/github_release.py announce --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --source-sha "$SOURCE_SHA"
 
   # Dispatch needs Actions write, not the release writer's Contents permission.
   dispatch-mirror:
-    needs: stage-desktop
+    needs: [stage-desktop, announce-stable]
+    if: ${{ !cancelled() && needs.stage-desktop.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       actions: write

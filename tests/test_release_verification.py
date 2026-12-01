@@ -743,7 +743,7 @@ def test_release_workflows_split_core_publication_from_desktop_stage():
     assert dispatch["env"]["SOURCE_SHA"] == "${{ needs.resolve-tag.outputs.source_sha }}"
     assert set(stage2) == {
         "release-backstop", "resolve-desktop-release", "desktop-packages",
-        "certum-windows-sign", "windows-updater-finalize", "stage-desktop", "dispatch-mirror",
+        "certum-windows-sign", "windows-updater-finalize", "stage-desktop", "announce-stable", "dispatch-mirror",
     }
     assert stage2["stage-desktop"]["needs"] == [
         "release-backstop", "resolve-desktop-release", "desktop-packages",
@@ -763,17 +763,18 @@ def test_desktop_attachment_dispatches_live_mirror_last(tmp_path, dispatch_exit)
     dispatch = _job("desktop-release.yml", "dispatch-mirror")
     step = _step(dispatch, "Dispatch release mirror")
     attach = _step(job, "Attach verified desktop assets to the same release")
-    announce = job["steps"][-1]
-    assert "github_release.py announce" in announce["run"]
-    assert job["steps"].index(attach) < job["steps"].index(announce)
-    # Without an overriding status function, a failed attach/readback skips the edit.
-    assert announce["if"] == "startsWith(inputs.tag, 'v')"
+    announce = _job("desktop-release.yml", "announce-stable")
+    assert "github_release.py announce" in announce["steps"][-1]["run"]
+    assert announce["needs"] == ["resolve-desktop-release", "stage-desktop"]
+    # No status override: a failed attach or byte readback skips the entire announcement job.
+    assert announce["if"] == "needs.resolve-desktop-release.outputs.deferred_announcement == 'true'"
     assert not attach.get("continue-on-error", False)
     for failed in [{"desktop_result": "failure"}, {"certum_result": "failure"}, {"cancelled": True}]:
         assert not _evaluate_release_ai_if(job["if"], tag="v3.2.11", **failed)
-    assert dispatch["needs"] == "stage-desktop"
-    assert dispatch.get("if", "success()") == "success()"
-    assert job["permissions"] == {"contents": "write"}
+    assert dispatch["needs"] == ["stage-desktop", "announce-stable"]
+    # Even a failed announcement must dispatch the verified (still silent) asset set.
+    assert dispatch["if"] == "${{ !cancelled() && needs.stage-desktop.result == 'success' }}"
+    assert announce["permissions"] == job["permissions"] == {"contents": "write"}
     assert dispatch["permissions"] == {"actions": "write"}
     assert step["env"]["GH_TOKEN"] == "${{ github.token }}"
     assert step["shell"] == "bash"

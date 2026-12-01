@@ -243,9 +243,9 @@ def test_update_notes_never_changes_publication_flags(
     assert "--prerelease=false" not in edit
 
 
-@pytest.mark.parametrize("case", ["complete", "missing-intel", "missing-core", "none", "unflagged", "lightweight",
-                                  "draft", "prerelease", "rc", "moved", "quoted-silent"])
-def test_announce_only_complete_opted_in_published_stable(monkeypatch, tmp_path, case):
+@pytest.mark.parametrize("case", ["complete", "missing-intel", "missing-core", "none", "legacy-none", "lightweight",
+                                  "draft", "prerelease", "rc", "moved", "quoted-silent", "starter", "empty"])
+def test_announce_only_complete_published_stable(monkeypatch, tmp_path, case):
     tag = "gh-v3.0.14rc1" if case == "rc" else TAG
     suffix = f"\n# Changes 发布\r\n\r\nDetails  \r\n<!-- avibe:release-notes=ready source={SOURCE_SHA} run=42 -->\n"
     if case == "quoted-silent":
@@ -266,18 +266,20 @@ def test_announce_only_complete_opted_in_published_stable(monkeypatch, tmp_path,
         names.add("unrelated")  # The same count is not proof of completeness.
     release = {**json.loads(_release_payload(draft=case == "draft", prerelease=case == "prerelease", body=silent)),
                "tag_name": tag, "id": 123, "assets": [{"name": n, "size": 1, "state": "uploaded"} for n in names]}
-    message = "<!-- avibe:announce-after-desktop -->" if case != "unflagged" else ""
-    if case == "none":
-        message += "\nvibe-remote:update-notification = none"
+    if case == "starter":
+        release["assets"][0]["state"] = "starter"
+    elif case == "empty":
+        release["assets"][0]["size"] = 0
+    message = {"none": "<!-- avibe:update-notification=none -->", "legacy-none": "vibe-remote:update-notification = none"}.get(case, "Release")
     patches = []
 
     def gh(args, **kwargs):
         if args == ["api", f"repos/{REPO}/releases/tags/{tag}"]:
             result = release
         elif args == ["api", f"repos/{REPO}/git/ref/tags/{tag}"]:
-            result = {"object": {"type": "commit" if case == "lightweight" else "tag", "sha": "a1"}}
+            result = {"object": {"type": "commit", "sha": SOURCE_SHA} if case == "lightweight" else {"type": "tag", "sha": "a1"}}
         elif args == ["api", f"repos/{REPO}/git/tags/a1"]:
-            result = {"message": message, "object": {"sha": "b" * 40 if case == "moved" else SOURCE_SHA}}
+            result = {"message": message, "object": {"type": "commit", "sha": "b" * 40 if case == "moved" else SOURCE_SHA}}
         else:
             assert args[:-1] == ["api", "--method", "PATCH", f"repos/{REPO}/releases/123", "--input"]
             assert json.loads(Path(args[-1]).read_bytes()) == {"body": suffix}
@@ -288,15 +290,16 @@ def test_announce_only_complete_opted_in_published_stable(monkeypatch, tmp_path,
 
     monkeypatch.setattr(github_release, "_run_gh", gh)
     args = ["announce", "--repo", REPO, "--tag", tag, "--source-sha", SOURCE_SHA]
-    rejected = {"missing-intel", "missing-core", "draft", "prerelease", "rc", "moved", "quoted-silent"}
+    rejected = {"missing-intel", "missing-core", "draft", "prerelease", "rc", "moved", "quoted-silent", "empty", "starter"}
     assert github_release.main(args) == int(case in rejected)
-    if case == "complete":
+    announced = case in {"complete", "lightweight"}
+    if announced:
         assert github_release.main(args) == 0  # Stage 2 replay.
         notes = tmp_path / "release.md"
         notes.write_text(silent)
         github_release.update_notes(repo=REPO, tag=tag, title=tag, notes_file=notes)  # Stage 1 replay.
-    assert len(patches) == int(case == "complete")
-    assert release["body"] == (suffix if case == "complete" else silent)
+    assert len(patches) == int(announced)
+    assert release["body"] == (suffix if announced else silent)
 
 
 def test_wait_for_notes_requires_exact_source_success_and_ready_body(
