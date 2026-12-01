@@ -17,15 +17,18 @@ class LegacyStream extends EventTarget {
 }
 
 class Socket {
+  static readonly OPEN = 1;
   static instances: Socket[] = [];
   readyState = 0;
   closed = false;
+  sent: string[] = [];
   onopen: (() => void) | null = null;
   onclose: (() => void) | null = null;
   onerror: (() => void) | null = null;
   onmessage: ((event: MessageEvent) => void) | null = null;
   constructor(readonly url: URL) { Socket.instances.push(this); }
   open() { this.readyState = 1; this.onopen?.(); }
+  send(data: string) { this.sent.push(data); }
   sendFrame(data: string) { this.onmessage?.(new MessageEvent('message', { data })); }
   close() { this.closed = true; this.readyState = 3; this.onclose?.(); }
 }
@@ -138,5 +141,28 @@ describe('workbench transport negotiation', () => {
     Socket.instances[1].sendFrame('event: message.new\ndata: current\n\n');
     expect(stale).not.toHaveBeenCalled();
     expect(received).toHaveBeenCalledOnce();
+  });
+
+  it('sends literal ping only on an open WebSocket and declines SSE or closed sockets', async () => {
+    const wsStream = source();
+    await vi.waitFor(() => expect(Socket.instances).toHaveLength(1));
+    const socket = Socket.instances[0];
+    expect(wsStream.ping()).toBe(false);
+    expect(socket.sent).toEqual([]);
+
+    socket.open();
+    expect(wsStream.ping()).toBe(true);
+    expect(socket.sent).toEqual(['ping']);
+
+    wsStream.close();
+    expect(wsStream.ping()).toBe(false);
+    expect(socket.sent).toEqual(['ping']);
+
+    fetchSession.mockResolvedValue(session({ remote: false }));
+    const sseStream = source();
+    await vi.waitFor(() => expect(LegacyStream.instances).toHaveLength(1));
+    LegacyStream.instances[0].readyState = 1;
+    LegacyStream.instances[0].dispatchEvent(new MessageEvent('connected', { data: '{"sub_id":1}' }));
+    expect(sseStream.ping()).toBe(false);
   });
 });

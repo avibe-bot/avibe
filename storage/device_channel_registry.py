@@ -403,6 +403,8 @@ def _install_link(conn, owner, code, candidate_digest, now):
     conn.execute(digests.update().where(digests.c.digest == candidate_digest).values(state='installed'))
     if active:
         conn.execute(digests.update().where(digests.c.digest == old['credential_hash']).values(state='retired'))
+    from storage.device_legacy_attach import bind_first_link
+    bind_first_link(conn, owner, installation, epoch, now)
     _consume(conn, code)
     return {'device_id': installation['device_id'], 'instance_id': owner.instance, 'link_epoch': epoch, 'device_channel': 1}
 

@@ -636,3 +636,258 @@ def test_selected_conservatively_rejects_ambiguous_or_independent_errors(
     failed, reason = stalled_failures(lines, 3, selected=True)
     assert failed == []
     assert reason == expected_reason
+
+
+AUTH_DOC_STALL_METHOD = "testTenConsecutiveSwitchesOpenWithNotificationsOnWithATransport"
+AUTH_DOC_FAILED_SLOW = (
+    "2026-11-30 22:24:44.986351+0000 Avibe[24319:71753] "
+    "[auth-transport] auth document failed: Avibe.MobileAccountError/1 after 120026 ms"
+)
+AUTH_DOC_FAILED_FAST = (
+    "2026-11-30 22:24:44.986351+0000 Avibe[24319:71753] "
+    "[auth-transport] auth document failed: Avibe.MobileAccountError/1 after 99999 ms"
+)
+AUTH_DOC_ONBOARDING_ERROR = (
+    'XCTAssertEqual failed: ("onboarding(Avibe.MobileOnboardingStartScreen.instances)") '
+    'is not equal to ("browser(Avibe.MobileRuntimeContext(account: '
+    'Avibe.MobileAccount(id: "account-1", email: "max@example.com"), '
+    'instance: Avibe.MobileInstance(id: "instance-2", name: "Two", '
+    'host: "instance-two.example", url: https://instance-two.example, '
+    'relationship: "owner", ownerEmail: Optional("max@example.com"), available: true), '
+    'generation: 0, websiteDataStoreIdentifier: 42AE5AA9-5CC5-49C9-830A-F13266A3FBB4))") '
+    "- switch 8: the WebView registered while the provider update was in flight"
+)
+
+
+@pytest.mark.parametrize(
+    ("fixture_name", "selected", "expected_ms", "expected_launch"),
+    [
+        pytest.param(
+            "ios_xctest_auth_document_stall_master.txt",
+            False,
+            "120026",
+            "WebContent process took 52.0 s to launch",
+            id="master-full-run",
+        ),
+        pytest.param(
+            "ios_xctest_auth_document_stall_selected.txt",
+            True,
+            "120025",
+            "WebContent process took 28.9 s to launch",
+            id="pr-selected-shard",
+        ),
+    ],
+)
+def test_auth_document_stall_fixtures_retry_with_matched_signature(
+    fixture_name: str, selected: bool, expected_ms: str, expected_launch: str
+) -> None:
+    lines = (ROOT / "tests" / "fixtures" / fixture_name).read_text(encoding="utf-8").splitlines()
+
+    failed, reason = stalled_failures(lines, 3, selected=selected)
+
+    assert reason is None
+    assert [case.only_testing for case in failed] == [
+        f"-only-testing:AvibeTests/DirectPathAppTests/{AUTH_DOC_STALL_METHOD}"
+    ]
+    assert failed[0].stalls == [
+        "WebKit's WebContent process became unresponsive",
+        expected_launch,
+        f"auth document failed after {expected_ms} ms",
+        "onboarding assertion after auth document stall",
+    ]
+    assert any(f"auth document failed: Avibe.MobileAccountError/1 after {expected_ms} ms" in line for line in failed[0].evidence)
+
+
+def test_auth_document_stall_master_fixture_reruns_once_and_logs_signature(tmp_path: Path) -> None:
+    lines = (
+        ROOT / "tests" / "fixtures" / "ios_xctest_auth_document_stall_master.txt"
+    ).read_text(encoding="utf-8").splitlines()
+
+    result, calls = run_step(tmp_path, lines)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(calls) == 2
+    assert calls[0].endswith(" test")
+    rerun = calls[1].split()
+    assert rerun[-1] == "test-without-building"
+    assert {arg for arg in rerun if arg.startswith("-only-testing:")} == {
+        f"-only-testing:AvibeTests/DirectPathAppTests/{AUTH_DOC_STALL_METHOD}"
+    }
+    assert "auth document failed after 120026 ms" in result.stdout
+    assert "onboarding assertion after auth document stall" in result.stdout
+    evidence = (tmp_path / "temp/ios-simulator-stall.txt").read_text(encoding="utf-8")
+    assert "auth document failed after 120026 ms" in evidence
+    assert "onboarding assertion after auth document stall" in evidence
+    assert AUTH_DOC_FAILED_SLOW in evidence
+    summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
+    assert "auth document failed after 120026 ms" in summary
+    assert "onboarding assertion after auth document stall" in summary
+
+
+def test_auth_document_stall_rerun_failure_still_fails_step(tmp_path: Path) -> None:
+    lines = (
+        ROOT / "tests" / "fixtures" / "ios_xctest_auth_document_stall_master.txt"
+    ).read_text(encoding="utf-8").splitlines()
+
+    result, calls = run_step(tmp_path, lines, rerun_exit=65)
+
+    assert result.returncode != 0
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("lines", "selected", "expected_reason"),
+    [
+        pytest.param(
+            [
+                *failure(
+                    AUTH_DOC_STALL_METHOD,
+                    SLOW_LAUNCH,
+                    AUTH_DOC_FAILED_SLOW,
+                    message='XCTAssertEqual failed: ("instance-2") is not equal to ("instance-1") - switch 8',
+                ),
+                *ENDED,
+            ],
+            False,
+            f"the first failure is not a wait that ran out in DirectPathAppTests.{AUTH_DOC_STALL_METHOD}",
+            id="same-test-different-assertion-message",
+        ),
+        pytest.param(
+            [
+                *failure(
+                    AUTH_DOC_STALL_METHOD,
+                    SLOW_LAUNCH,
+                    AUTH_DOC_FAILED_SLOW,
+                    message=AUTH_DOC_ONBOARDING_ERROR,
+                ),
+                *failure("testAnotherFailure", message=ASSERTION),
+                *ENDED,
+            ],
+            False,
+            "the first failure is not a wait that ran out in DirectPathAppTests.testAnotherFailure",
+            id="stall-signature-plus-another-failing-test-master",
+        ),
+        pytest.param(
+            [
+                *failure(
+                    AUTH_DOC_STALL_METHOD,
+                    SLOW_LAUNCH,
+                    AUTH_DOC_FAILED_SLOW,
+                    message=AUTH_DOC_ONBOARDING_ERROR,
+                ),
+                *failure("testAnotherFailure", message=ASSERTION),
+                *SELECTED_END,
+            ],
+            True,
+            "the first failure is not a wait that ran out in DirectPathAppTests.testAnotherFailure",
+            id="stall-signature-plus-another-failing-test-selected",
+        ),
+        pytest.param(
+            [
+                *failure(
+                    AUTH_DOC_STALL_METHOD,
+                    SLOW_LAUNCH,
+                    AUTH_DOC_FAILED_FAST,
+                    message=AUTH_DOC_ONBOARDING_ERROR,
+                ),
+                *ENDED,
+            ],
+            False,
+            f"the first failure is not a wait that ran out in DirectPathAppTests.{AUTH_DOC_STALL_METHOD}",
+            id="auth-document-failed-below-100000ms",
+        ),
+        pytest.param(
+            [
+                *failure(
+                    AUTH_DOC_STALL_METHOD,
+                    HEALTHY_LAUNCH,
+                    AUTH_DOC_FAILED_SLOW,
+                    message=AUTH_DOC_ONBOARDING_ERROR,
+                ),
+                *ENDED,
+            ],
+            False,
+            f"the first failure is not a wait that ran out in DirectPathAppTests.{AUTH_DOC_STALL_METHOD}",
+            id="missing-webcontent-stall",
+        ),
+        pytest.param(
+            [
+                *failure(
+                    AUTH_DOC_STALL_METHOD,
+                    GPU_UNRESPONSIVE,
+                    AUTH_DOC_FAILED_SLOW,
+                    message=AUTH_DOC_ONBOARDING_ERROR,
+                ),
+                *ENDED,
+            ],
+            False,
+            f"the first failure is not a wait that ran out in DirectPathAppTests.{AUTH_DOC_STALL_METHOD}",
+            id="gpu-unresponsive-is-not-webcontent-stall",
+        ),
+        pytest.param(
+            [
+                *failure(
+                    "testDifferentTest",
+                    SLOW_LAUNCH,
+                    AUTH_DOC_FAILED_SLOW,
+                    message=AUTH_DOC_ONBOARDING_ERROR,
+                ),
+                *ENDED,
+            ],
+            False,
+            "the first failure is not a wait that ran out in DirectPathAppTests.testDifferentTest",
+            id="different-test-with-same-signature",
+        ),
+        pytest.param(
+            [
+                *failure(
+                    AUTH_DOC_STALL_METHOD,
+                    SLOW_LAUNCH,
+                    message=AUTH_DOC_ONBOARDING_ERROR,
+                    after=(AUTH_DOC_FAILED_SLOW,),
+                ),
+                *ENDED,
+            ],
+            False,
+            f"the first failure is not a wait that ran out in DirectPathAppTests.{AUTH_DOC_STALL_METHOD}",
+            id="auth-document-failed-after-first-error",
+        ),
+    ],
+)
+def test_auth_document_stall_rejects_non_matching_failures(
+    lines: list[str], selected: bool, expected_reason: str
+) -> None:
+    failed, reason = stalled_failures(lines, 3, selected=selected)
+    assert failed == []
+    assert reason == expected_reason
+
+
+@pytest.mark.parametrize(
+    ("webcontent_line", "expected_stall"),
+    [
+        pytest.param(SLOW_LAUNCH, "WebContent process took 30.3 s to launch", id="slow-launch-only"),
+        pytest.param(UNRESPONSIVE, "WebKit's WebContent process became unresponsive", id="unresponsive-only"),
+    ],
+)
+def test_auth_document_stall_accepts_either_webcontent_stall_signal(
+    webcontent_line: str, expected_stall: str
+) -> None:
+    lines = [
+        *failure(
+            AUTH_DOC_STALL_METHOD,
+            webcontent_line,
+            AUTH_DOC_FAILED_SLOW,
+            message=AUTH_DOC_ONBOARDING_ERROR,
+        ),
+        *ENDED,
+    ]
+    failed, reason = stalled_failures(lines, 3)
+    assert reason is None
+    assert [case.only_testing for case in failed] == [
+        f"-only-testing:AvibeTests/DirectPathAppTests/{AUTH_DOC_STALL_METHOD}"
+    ]
+    assert failed[0].stalls == [
+        expected_stall,
+        "auth document failed after 120026 ms",
+        "onboarding assertion after auth document stall",
+    ]

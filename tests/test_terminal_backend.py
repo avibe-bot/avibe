@@ -270,10 +270,10 @@ async def _terminal_websocket_cancels_siblings_on_pump_failure(monkeypatch, tmp_
 
     input_cancelled = asyncio.Event()
 
-    async def exploding_output(_websocket, _connection):
+    async def exploding_output(_websocket, _connection, check_access):
         raise OSError(errno.EBADF, "Bad file descriptor")
 
-    async def blocking_input(_websocket, _connection):
+    async def blocking_input(_websocket, _connection, check_access):
         try:
             await asyncio.Event().wait()  # only a cancel ends this
         except asyncio.CancelledError:
@@ -1577,60 +1577,46 @@ def test_terminal_websocket_unsupported_accepts_before_policy_close(monkeypatch)
     assert websocket.calls == [("accept", None), ("close", 1008)]
 
 
-def test_remote_terminal_websocket_closes_when_authorization_becomes_unavailable(monkeypatch):
+def test_remote_terminal_idle_rechecks_without_full_resolve(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from tests.test_remote_authorization_revision import _paired_config, _organization_cookie
     from vibe import remote_access
 
-    class BlockingTerminalService:
-        def start_reaper(self) -> None:
+    config = _paired_config(tmp_path)
+    assert remote_access.binding_is_ready(config)
+    cookie = _organization_cookie(config)
+    identity = remote_access.parse_session_identity(config, cookie)
+    resolves = Mock(wraps=remote_access.resolve_current_authorization)
+    monkeypatch.setattr(remote_access, "resolve_current_authorization", resolves)
+    monkeypatch.setattr(ui_server, "_AUTHORIZATION_REVISION_RECHECK_SECONDS", 0.01)
+    stopped = []
+
+    class Terminal:
+        def start_reaper(self):
             pass
 
-        async def handle_websocket(self, websocket, session_id, *, initial_cwd=None):
-            await asyncio.Event().wait()
+        async def handle_websocket(self, websocket, session_id, **kwargs):
+            try:
+                await asyncio.sleep(0.08)
+                assert remote_access.revoke_browser_session(identity)
+                await asyncio.Event().wait()
+            finally:
+                stopped.append(True)
 
     monkeypatch.setenv("VIBE_UI_ENABLE_TERMINAL", "1")
     monkeypatch.setattr(ui_server, "TERMINAL_SUPPORTED", True)
-    monkeypatch.setattr(ui_server, "_terminal_origin_allowed", lambda websocket: True)
-    monkeypatch.setattr(ui_server, "_load_remote_access_config", V2Config.default)
-    monkeypatch.setattr(ui_server, "_websocket_is_local_request", lambda *args: False)
-
-    async def authorize(*args, **kwargs):
-        payload = {
-            "email": "owner@example.com",
-            "sub": "remote-owner",
-            "instance_id": "inst-1",
-            "iat": 1,
-            "exp": 4_102_444_800,
-            "vibe_instance_id": "inst-1",
-            "vibe_instance_role": "owner",
-            "vibe_instance_access_source": "owner",
-        }
-        return payload, remote_access.AuthorizationResolution("current", payload=payload)
-
-    async def authorization_loss(*args, **kwargs):
-        return "unavailable"
-
-    monkeypatch.setattr(
-        ui_server,
-        "_remote_access_websocket_authorization",
-        authorize,
-    )
-    monkeypatch.setattr(
-        ui_server,
-        "_wait_for_remote_session_authorization_loss",
-        authorization_loss,
-    )
-    monkeypatch.setattr(ui_server, "get_terminal_service", lambda: BlockingTerminalService())
+    monkeypatch.setattr(ui_server, "get_terminal_service", Terminal)
     websocket = _RecordingWebSocket()
     websocket.client = None
-    websocket.headers = {"host": "alex.avibe.bot"}
+    websocket.url = SimpleNamespace(scheme="wss")
+    websocket.headers = {"host": "alex.avibe.bot", "origin": "https://alex.avibe.bot"}
+    websocket.cookies = {remote_access.SESSION_COOKIE_NAME: cookie}
     websocket.query_params = {}
-
-    asyncio.run(ui_server.terminal_websocket(websocket, "test"))
-
-    assert websocket.calls == [
-        ("accept", None),
-        ("close", ui_server._AUTHORIZATION_UNAVAILABLE_WEBSOCKET_CLOSE_CODE),
-    ]
+    asyncio.run(asyncio.wait_for(ui_server.terminal_websocket(websocket, "test"), 2))
+    assert websocket.calls == [("accept", None), ("close", 4401)]
+    assert stopped == [True]
+    assert resolves.call_count == 1
 
 
 def test_terminal_websocket_rejects_forwarded_request(monkeypatch, tmp_path):

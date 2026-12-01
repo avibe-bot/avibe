@@ -10,6 +10,7 @@ import { useToast } from './ToastContext';
 import type { PickerAgentCatalog } from '../components/settings/models/types';
 import type { AgentBackendId, NativeCliBackend, WebOAuthBackend } from '../lib/agentBackends';
 import { apiFetch, recoverRemoteAuthFromSessionProbe, withApiDeadline } from '../lib/apiFetch';
+import { reprobeDeviceChannelOnStreamReconnect } from '../lib/deviceLink';
 import { invalidateInFlightGets } from '../lib/inFlightGets';
 import { accessDigestChanged, isAccessDigestChange, recordAccessDigest } from '../lib/accessDigest';
 import { isAuthorizationSensitiveReadPath } from '../lib/authorizationCache';
@@ -45,8 +46,10 @@ import {
   nativeDirectPreference,
   onNativeDirectClosure,
   onNativeDirectPreference,
+  reportNativeStreamReconnect,
   subscribeNativeDirectBaseline,
   type NativeDirectPathKind,
+  type NativeStreamReconnectReason,
 } from '../lib/native';
 import { holdPageRequests, installPageFetchCounting, pageConnectionsHeldBy, pageConnectionsQuiet } from '../lib/pageConnections';
 import { setPageWhyReader, type PageWhy } from '../lib/pageReport';
@@ -69,11 +72,16 @@ import {
 import {
   WorkbenchEventReconnectLoop,
   WORKBENCH_EVENT_HEARTBEAT_FALLBACK_MS,
+  WORKBENCH_EVENT_WAKE_PROOF_MS,
+  WORKBENCH_EVENT_WAKE_PROOF_RETRY_MS,
   declaredWorkbenchHeartbeatInterval,
   isWorkbenchHeartbeatFresh,
   parseWorkbenchHeartbeatInterval,
+  pingWorkbenchEventSource,
   streamCoveredGap,
+  workbenchEventPingCooldownRemainingMs,
   workbenchEventStaleAfterMs,
+  workbenchEventWakeProofDelayMs,
   type WorkbenchControllerLegState,
   type WorkbenchEventConnectionState,
 } from '../lib/workbenchEventConnection';
@@ -3044,6 +3052,8 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // until the next return, which may never come while the tab stays open.
   const eventHeartbeatWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const eventConnectionStateRef = useRef<WorkbenchEventConnectionState>('reconnecting');
+  const eventStreamHasConnectedRef = useRef(false);
+  const eventStreamReconnectReasonRef = useRef<NativeStreamReconnectReason | null>(null);
   const eventReconnectLoopRef = useRef<WorkbenchEventReconnectLoop | null>(null);
   const resumeWorkbenchEventsRef = useRef<PageReactivationListener>(() => {});
   const rebuildWorkbenchEventsRef = useRef<() => void>(() => {});
@@ -3094,6 +3104,21 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     announcedAt: -Infinity,
     timer: null,
   });
+  // Whether the active browser stream advertised opt-in WS `"ping"` support in
+  // its `connected` frame, the single in-flight wake-proof state (if any), and
+  // per-stream arrival/ping tracking (to stay outside the server's 1 s
+  // per-socket rate limit and reject stale pre-wake arrivals).
+  const eventPingSupportedRef = useRef(false);
+  const eventWakeProofRef = useRef<{
+    timer: ReturnType<typeof setTimeout> | null;
+    mode: 'ping' | 'fallback';
+    baselineHeartbeatSeq: number;
+    baselineFrameSeq: number;
+  } | null>(null);
+  const eventLastPingAtRef = useRef<number | null>(null);
+  const eventLastFrameAtRef = useRef<number | null>(null);
+  const eventHeartbeatSeqRef = useRef(0);
+  const eventFrameSeqRef = useRef(0);
   const sessionArchivedHandlersRef = useRef(new Set<(sessionId: string) => void>());
   const sessionDraftPersistence = useMemo(() => new SessionDraftPersistence(), []);
 
@@ -3387,6 +3412,8 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (remoteReaderRef.current) void readAuthSession({ quiet: true }).catch(() => undefined);
     // A voice answer changed while the stream was away (``voice.consent.updated``) is read again.
     void refreshVoiceConsent();
+    // An in-place instance update reconnects the stream: re-probe any unpinned device-channel state.
+    void reprobeDeviceChannelOnStreamReconnect(apiFetch);
     dispatchToWorkbenchHandlers((handlers) => handlers.onConnected?.());
   };
 
@@ -3415,16 +3442,47 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const setWorkbenchEventConnectionState = (state: WorkbenchEventConnectionState) => {
     if (eventConnectionStateRef.current === state) return;
+    const previous = eventConnectionStateRef.current;
     eventConnectionStateRef.current = state;
+    if (state === 'connected') {
+      if (eventStreamHasConnectedRef.current && previous === 'reconnecting') {
+        reportNativeStreamReconnect(eventStreamReconnectReasonRef.current ?? 'other');
+        eventStreamReconnectReasonRef.current = null;
+      }
+      eventStreamHasConnectedRef.current = true;
+    }
     // Every path that loses the stream (an error, a failed heartbeat, a stop, a
     // controller leg going down) passes here; the local store must know at once.
     noteLocalStoreStreamState(state === 'connected');
     dispatchToWorkbenchHandlers((handlers) => handlers.onConnectionState?.(state));
   };
 
+  const clearWorkbenchWakeProof = () => {
+    const proof = eventWakeProofRef.current;
+    if (!proof) return;
+    if (proof.timer !== null) clearTimeout(proof.timer);
+    eventWakeProofRef.current = null;
+  };
+
+  const noteWorkbenchStreamFrame = (kind: 'heartbeat' | 'other') => {
+    eventLastFrameAtRef.current = Date.now();
+    eventFrameSeqRef.current += 1;
+    if (kind === 'heartbeat') eventHeartbeatSeqRef.current += 1;
+    const proof = eventWakeProofRef.current;
+    if (!proof) return;
+    // A ping proof is satisfied ONLY by a heartbeat frame arriving after the
+    // ping (a pre-suspension buffered event must not mask a dead socket). The
+    // no-ping fallback (older server / SSE) accepts any stream frame.
+    if (kind === 'heartbeat' || proof.mode === 'fallback') {
+      clearWorkbenchWakeProof();
+    }
+  };
+
   const parseWorkbenchEnvelope = <T,>(raw: string): WorkbenchEventEnvelope<T> | null => {
     try {
-      return JSON.parse(raw) as WorkbenchEventEnvelope<T>;
+      const parsed = JSON.parse(raw) as WorkbenchEventEnvelope<T>;
+      noteWorkbenchStreamFrame('other');
+      return parsed;
     } catch (err) {
       console.error('[workbench-events] parse failed', err, raw);
       return null;
@@ -3449,6 +3507,10 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // must earn its own, including the right to be watched on a timer.
     eventHeartbeatAtRef.current = null;
     eventHeartbeatClockAtRef.current = null;
+    eventPingSupportedRef.current = false;
+    eventLastPingAtRef.current = null;
+    eventLastFrameAtRef.current = null;
+    clearWorkbenchWakeProof();
     clearWorkbenchHeartbeatWatchdog();
     invalidateInFlightGets();
   };
@@ -3509,7 +3571,15 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
    * consumers recover through the reconnect's `connected`, so a path that
    * skipped any of these steps would strand them.
    */
-  const failWorkbenchEventStream = () => {
+  const noteStreamReconnectReason = (reason: NativeStreamReconnectReason, { overwrite = false } = {}) => {
+    if (!eventStreamHasConnectedRef.current) return;
+    if (overwrite || eventStreamReconnectReasonRef.current === null) {
+      eventStreamReconnectReasonRef.current = reason;
+    }
+  };
+
+  const failWorkbenchEventStream = (reason: NativeStreamReconnectReason = 'other') => {
+    noteStreamReconnectReason(reason, { overwrite: reason === 'link_ended' });
     closeActiveWorkbenchEventSource();
     setWorkbenchEventConnectionState('reconnecting');
     dispatchToWorkbenchHandlers((handlers) => handlers.onEventBridgeStatus?.({ connected: false }));
@@ -3544,7 +3614,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         armWorkbenchHeartbeatWatchdog();
         return;
       }
-      failWorkbenchEventStream();
+      failWorkbenchEventStream('liveness');
     }, Math.max(0, staleAt - Date.now()));
   };
 
@@ -3579,7 +3649,176 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     eventHeartbeatAtRef.current = now;
     eventHeartbeatClockAtRef.current = now;
     if (intervalMs !== undefined) eventHeartbeatIntervalRef.current = intervalMs;
+    noteWorkbenchStreamFrame('heartbeat');
     armWorkbenchHeartbeatWatchdog();
+  };
+
+  /**
+   * Make a kept stream prove itself after a foreground return so a zombie
+   * socket does not sit quiet for up to the 45 s watchdog.
+   *
+   * - On ping-enabled WS: sends one `"ping"`, retries ONCE at 3 s if no
+   *   heartbeat arrived yet (handling slow mobile radio wakes or a dropped
+   *   ping), and recycles at 5 s (yielding one macrotask first so already-queued
+   *   message tasks run before deciding). Only a heartbeat arriving after the
+   *   ping clears a ping proof.
+   * - On older servers / SSE: never sends `"ping"`; tightens recycle to one
+   *   missed heartbeat + 3 s grace, cleared by any incoming frame.
+   */
+  const armWorkbenchWakeProof = (source: EventSource, survivedTheGap: boolean) => {
+    if (
+      eventSourceRef.current !== source
+      || source.readyState !== EventSource.OPEN
+      || eventWakeProofRef.current !== null
+    ) return;
+    const now = Date.now();
+    const lastHeartbeatAt = eventHeartbeatAtRef.current;
+    const canPing = eventPingSupportedRef.current;
+    // If a heartbeat literally just landed (within 3 s) and covered the gap,
+    // the socket already proved itself right now; otherwise probe on WS, or on
+    // an older server / SSE tighten to one missed heartbeat + grace when the
+    // gap was not already covered by a heartbeat.
+    if (survivedTheGap && (!canPing || (lastHeartbeatAt !== null && now - lastHeartbeatAt < WORKBENCH_EVENT_WAKE_PROOF_MS))) {
+      return;
+    }
+
+    const hasProofArrival = (mode: 'ping' | 'fallback', baselineHeartbeatSeq: number, baselineFrameSeq: number) => (
+      mode === 'ping'
+        ? eventHeartbeatSeqRef.current > baselineHeartbeatSeq && eventHeartbeatAtRef.current !== null
+        : eventFrameSeqRef.current > baselineFrameSeq && eventLastFrameAtRef.current !== null
+    );
+
+    const scheduleFinalRecycle = (
+      mode: 'ping' | 'fallback',
+      baselineHeartbeatSeq: number,
+      baselineFrameSeq: number,
+      delayMs: number,
+    ) => {
+      const proof = {
+        timer: null as ReturnType<typeof setTimeout> | null,
+        mode,
+        baselineHeartbeatSeq,
+        baselineFrameSeq,
+      };
+      eventWakeProofRef.current = proof;
+      proof.timer = setTimeout(() => {
+        if (eventWakeProofRef.current !== proof) return;
+        // Yield one macrotask so any already-queued WebSocket/EventSource
+        // message task runs and stamps arrival before we recycle the socket.
+        proof.timer = setTimeout(() => {
+          if (eventWakeProofRef.current !== proof) return;
+          eventWakeProofRef.current = null;
+          if (
+            eventSourceRef.current !== source
+            || document.visibilityState !== 'visible'
+            || hasProofArrival(mode, baselineHeartbeatSeq, baselineFrameSeq)
+          ) return;
+          failWorkbenchEventStream('liveness');
+          getWorkbenchEventReconnectLoop().wake();
+        }, 0);
+      }, delayMs);
+    };
+
+    const scheduleFallback = (atNow: number) => {
+      const clockAt = eventHeartbeatAtRef.current ?? eventHeartbeatClockAtRef.current;
+      if (survivedTheGap || clockAt === null) return;
+      scheduleFinalRecycle(
+        'fallback',
+        eventHeartbeatSeqRef.current,
+        eventFrameSeqRef.current,
+        workbenchEventWakeProofDelayMs({
+          pingSent: false,
+          lastClockAt: clockAt,
+          intervalMs: eventHeartbeatIntervalRef.current,
+          now: atNow,
+        }),
+      );
+    };
+
+    const startPingProof = (atNow: number) => {
+      const baselineHeartbeatSeq = eventHeartbeatSeqRef.current;
+      const baselineFrameSeq = eventFrameSeqRef.current;
+      const pingSent = pingWorkbenchEventSource(source);
+      if (!pingSent) {
+        scheduleFallback(atNow);
+        return;
+      }
+      eventLastPingAtRef.current = atNow;
+      const proof = {
+        timer: null as ReturnType<typeof setTimeout> | null,
+        mode: 'ping' as const,
+        baselineHeartbeatSeq,
+        baselineFrameSeq,
+      };
+      eventWakeProofRef.current = proof;
+      // Retry ONCE at 3 s if no heartbeat arrived yet, then recycle at 5 s.
+      proof.timer = setTimeout(() => {
+        if (eventWakeProofRef.current !== proof) return;
+        if (
+          eventSourceRef.current !== source
+          || source.readyState !== EventSource.OPEN
+          || document.visibilityState !== 'visible'
+          || hasProofArrival('ping', baselineHeartbeatSeq, baselineFrameSeq)
+        ) {
+          eventWakeProofRef.current = null;
+          return;
+        }
+        const retryNow = Date.now();
+        if (
+          workbenchEventPingCooldownRemainingMs({
+            lastPingAt: eventLastPingAtRef.current,
+            lastHeartbeatAt: eventHeartbeatAtRef.current,
+            now: retryNow,
+          }) === 0
+        ) {
+          if (pingWorkbenchEventSource(source)) {
+            eventLastPingAtRef.current = retryNow;
+          }
+        }
+        scheduleFinalRecycle(
+          'ping',
+          baselineHeartbeatSeq,
+          baselineFrameSeq,
+          WORKBENCH_EVENT_WAKE_PROOF_RETRY_MS,
+        );
+      }, WORKBENCH_EVENT_WAKE_PROOF_MS);
+    };
+
+    if (canPing) {
+      const cooldownMs = workbenchEventPingCooldownRemainingMs({
+        lastPingAt: eventLastPingAtRef.current,
+        lastHeartbeatAt,
+        now,
+      });
+      if (cooldownMs > 0) {
+        // Stay outside the server's 1 s per-socket ping rate limit when a
+        // second wake (e.g. delayed `online`) arrives right after a ping reply.
+        // A heartbeat arriving during the cooldown cancels this timer cleanly.
+        const proof = {
+          timer: null as ReturnType<typeof setTimeout> | null,
+          mode: 'ping' as const,
+          baselineHeartbeatSeq: eventHeartbeatSeqRef.current,
+          baselineFrameSeq: eventFrameSeqRef.current,
+        };
+        eventWakeProofRef.current = proof;
+        proof.timer = setTimeout(() => {
+          if (eventWakeProofRef.current !== proof) return;
+          eventWakeProofRef.current = null;
+          if (
+            eventSourceRef.current !== source
+            || source.readyState !== EventSource.OPEN
+            || document.visibilityState !== 'visible'
+            || hasProofArrival('ping', proof.baselineHeartbeatSeq, proof.baselineFrameSeq)
+          ) return;
+          startPingProof(Date.now());
+        }, cooldownMs);
+        return;
+      }
+      startPingProof(now);
+      return;
+    }
+
+    scheduleFallback(now);
   };
 
   function reconnectWorkbenchEventSource(): void {
@@ -3619,6 +3858,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       source = createWorkbenchEventSource('/api/events');
     } catch (err) {
+      noteStreamReconnectReason('error');
       setWorkbenchEventConnectionState('reconnecting');
       getWorkbenchEventReconnectLoop().failed();
       const event = err instanceof Event ? err : new Event('error');
@@ -3632,6 +3872,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     getWorkbenchEventReconnectLoop().attemptStarted();
     source.addEventListener('connected', (e: MessageEvent) => {
       if (eventSourceRef.current !== source) return;
+      noteWorkbenchStreamFrame('other');
       // Deliberately no stamp here. This frame proves the stream is alive now,
       // which is not the question: the question is whether it will still be
       // proving that in a minute, and only a heartbeat answers it. Seeding from
@@ -3649,12 +3890,16 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           sub_id?: number;
           interval_ms?: unknown;
           via?: unknown;
+          ping?: unknown;
           address_receipt?: unknown;
           type?: string;
           data?: unknown;
         };
         const sourceKind = typeof parsed.sub_id === 'number' ? 'browser' : 'controller';
-        if (sourceKind === 'browser') rememberAddressReceipt(parsed.address_receipt);
+        if (sourceKind === 'browser') {
+          eventPingSupportedRef.current = parsed.ping === true;
+          rememberAddressReceipt(parsed.address_receipt);
+        }
         // How this very stream reached the instance (ui/design: mobile-app/direct-tag).
         if (sourceKind === 'browser') {
           setLiveStreamVia(parsed.via === 'direct' || parsed.via === 'other' ? parsed.via : null);
@@ -3755,6 +4000,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
     // This account's voice answer changed in another tab or on another device (lib/voiceConsent).
     source.addEventListener('voice.consent.updated', () => {
+      if (eventSourceRef.current === source) noteWorkbenchStreamFrame('other');
       void refreshVoiceConsent();
     });
     // The stream's own last frame when this address stops being this Avibe's:
@@ -3763,6 +4009,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       handleAddressRetiredFrame(e.data);
     });
     source.addEventListener('remote.authorization', (e: MessageEvent) => {
+      if (eventSourceRef.current === source) noteWorkbenchStreamFrame('other');
       try {
         const payload = JSON.parse(e.data) as { state?: RemoteAuthorizationState };
         if (payload.state) reportRemoteAuthorizationState(payload.state);
@@ -3950,7 +4197,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
     source.onerror = (err) => {
       if (eventSourceRef.current !== source) return;
-      failWorkbenchEventStream();
+      failWorkbenchEventStream('error');
       // EventSource does not expose a failed response's status or JSON body.
       // Probe through apiFetch, then inspect the successful /api/session form;
       // both 401s and a 200 `authenticated: false` enter the shared login recovery.
@@ -3978,6 +4225,8 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     closeActiveWorkbenchEventSource();
     eventReconnectLoopRef.current?.stop();
     eventReconnectLoopRef.current = null;
+    eventStreamHasConnectedRef.current = false;
+    eventStreamReconnectReasonRef.current = null;
     setWorkbenchEventConnectionState('reconnecting');
   };
   stopWorkbenchEventsRef.current = stopWorkbenchEventSource;
@@ -3999,6 +4248,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
    */
   const wakeWorkbenchEvents: PageReactivationListener = (awaySince) => {
     if (eventHandlersRef.current.size === 0 || document.visibilityState !== 'visible') return;
+    const sourceBeforeWake = eventSourceRef.current;
     // Read before waking, because waking is what changes the answer.
     //
     // Two questions, asked separately because they have different subjects. The
@@ -4018,6 +4268,9 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // The indicator belongs to whoever opens a stream: openWorkbenchEventSource
     // marks it reconnecting on every attempt. Announcing it here instead made a
     // wake that keeps a live stream flash "reconnecting" over a healthy one.
+    if (!isWorkbenchBrowserLegLive()) {
+      noteStreamReconnectReason('liveness');
+    }
     getWorkbenchEventReconnectLoop().wake();
     // Timers are not trustworthy across a hidden period -- throttled, frozen,
     // or fired while hidden and declined -- so re-establish the watch on a
@@ -4025,6 +4278,9 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // Idempotent: it re-arms off the surviving clock, and declines for a stream
     // that was recycled or never declared a cadence.
     armWorkbenchHeartbeatWatchdog();
+    if (sourceBeforeWake && eventSourceRef.current === sourceBeforeWake) {
+      armWorkbenchWakeProof(sourceBeforeWake, survivedTheGap);
+    }
     // This edge owns its own catch-up. Deferring it to the replacement stream's
     // handshake would make recovery depend on the thing being recovered: a
     // server that is down, an offline network, or a backoff wait leaves the
@@ -4073,12 +4329,12 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
    * fails by itself and is never sent again. A change of the preferred path
    * alone does not come here.
    */
-  const rebuildWorkbenchEventsAfterClosure = () => {
+  const rebuildWorkbenchEventsAfterClosure = (reason: NativeStreamReconnectReason = 'link_ended') => {
     if (eventHandlersRef.current.size === 0) return;
-    failWorkbenchEventStream();
+    failWorkbenchEventStream(reason);
     getWorkbenchEventReconnectLoop().wake();
   };
-  rebuildWorkbenchEventsRef.current = rebuildWorkbenchEventsAfterClosure;
+  rebuildWorkbenchEventsRef.current = () => rebuildWorkbenchEventsAfterClosure('link_ended');
 
   /**
    * The App's direct path became usable while this page's live stream still
@@ -4192,6 +4448,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       state.awaitingVerdict = true;
       state.closedNothing = false;
       state.asking = true;
+      noteStreamReconnectReason('other');
       closeActiveWorkbenchEventSource();
       setWorkbenchEventConnectionState('reconnecting');
       // No new request may reuse a public connection while the shell decides
@@ -4207,7 +4464,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       state.closedNothing = result !== null && result.skipped === undefined && result.closed === 0 && result.kept === 0;
       // Opened again at once, and its handshake announces the gap, as after a
       // closure.
-      rebuildWorkbenchEventsAfterClosure();
+      rebuildWorkbenchEventsAfterClosure('other');
       // The shell could not move everything (it skipped, kept a busy
       // connection, or did not answer): the stream may have landed on a public
       // connection again. Armed for the next resume or change, still no sooner
@@ -4313,7 +4570,15 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // and an undated one: nothing here watched the connection drop, so no
     // heartbeat can be placed inside it.
     const wakeFromNetwork = () => wakeIfVisible(null);
+    const clearWakeProofOnHide = () => {
+      if (document.visibilityState !== 'hidden') return;
+      const proof = eventWakeProofRef.current;
+      if (!proof) return;
+      if (proof.timer !== null) clearTimeout(proof.timer);
+      eventWakeProofRef.current = null;
+    };
     const stopReactivation = onPageReactivated(wakeIfVisible);
+    document.addEventListener('visibilitychange', clearWakeProofOnHide);
     window.addEventListener('online', wakeFromNetwork);
     window.addEventListener('offline', resetWakeCoalesce);
     const stopDirectClosures = onNativeDirectClosure(() => rebuildWorkbenchEventsRef.current());
@@ -4375,6 +4640,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (handover.retryTimer !== null) window.clearTimeout(handover.retryTimer);
       handover.retryTimer = null;
       handover.disposed = true;
+      document.removeEventListener('visibilitychange', clearWakeProofOnHide);
       window.removeEventListener('online', wakeFromNetwork);
       window.removeEventListener('offline', resetWakeCoalesce);
       if (burst.timer !== null) {

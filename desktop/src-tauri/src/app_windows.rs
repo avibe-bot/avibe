@@ -1586,6 +1586,12 @@ fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[cfg(all(target_os = "macos", feature = "show-window-probe"))]
+#[path = "app_windows_probe.rs"]
+mod probe;
+#[cfg(all(target_os = "macos", feature = "show-window-probe"))]
+pub(crate) use probe::run as run_probe;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -8,6 +8,7 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -16,6 +17,7 @@ from typing import Any, Sequence
 from urllib.parse import quote
 
 
+SILENT_HEADER = "<!-- avibe:update-notification=none -->\n<!-- vibe-remote:update-notification=none -->\n"
 NOTES_READY_MARKER_PREFIX = "<!-- avibe:release-notes=ready source="
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
 _version_helpers = run_path(
@@ -189,13 +191,23 @@ def update_notes(
     title: str,
     notes_file: Path,
 ) -> ReleaseState:
-    ensure_draft(
+    stable = official_stable_version_key(tag)
+    desktop_stable = stable is not None and stable[-1] == -1
+    if desktop_stable:
+        body = notes_file.read_bytes()
+        if not body.startswith(SILENT_HEADER.encode()):
+            notes_file.write_bytes(SILENT_HEADER.encode() + b"\n" + body)
+    existing = ensure_draft(
         repo=repo,
         tag=tag,
         title=title,
         notes=None,
         notes_file=notes_file,
     )
+    # Once public, only Stage 2 owns a stable's notes. A Stage 1 replay must
+    # neither remove a pending header nor put it back after announcement.
+    if desktop_stable and not existing.draft:
+        return existing
     _run_gh(
         [
             "release",
@@ -213,6 +225,48 @@ def update_notes(
     if state is None:
         raise ReleaseError(f"GitHub Release {tag} disappeared after updating notes")
     return state
+
+
+def announce(repo: str, tag: str, source_sha: str) -> None:
+    """Announce a stable after Stage 2's byte-for-byte desktop readback, unless its tag says none."""
+    stable = official_stable_version_key(tag)
+    if stable is None or stable[-1] != -1:
+        raise ReleaseError(f"Not a desktop stable: {tag}")
+    release = json.loads(_run_gh(["api", _release_path(repo, tag)]).stdout)
+    state = _release_state(release, tag=tag)
+    if state.draft or state.prerelease:
+        raise ReleaseError(f"Not a published stable: {tag}")
+    ref = json.loads(_run_gh(["api", f"repos/{repo}/git/ref/tags/{tag}"]).stdout)["object"]
+    if ref["type"] == "tag":
+        annotated = json.loads(_run_gh(["api", f"repos/{repo}/git/tags/{ref['sha']}"]).stdout)
+        if re.search(r"(?:avibe|vibe-remote):update-notification\s*=\s*none", annotated["message"]):
+            return
+        ref = annotated["object"]
+    if ref["type"] != "commit" or ref["sha"] != source_sha or not _ready_run_id(state.body, source_sha):
+        raise ReleaseError(f"Tag or notes do not match verified source {source_sha}")
+
+    desktop = run_path(str(Path(__file__).with_name("desktop_release.py")))
+    runtime = run_path(str(Path(__file__).with_name("show_runtime_manifest_asset.py")))
+    version = tag[1:]
+    required = desktop["expected_asset_names"](tag, updater_enabled=True) | {
+        f"avibe_os-{version}-py3-none-any.whl", f"avibe_os-{version}.tar.gz",
+        "dependency-constraints.txt", runtime["MANIFEST_ASSET_NAME"],
+        *(f"vibe-show-runtime-node-{platform}.tgz" for platform in runtime["EXPECTED_PLATFORMS"]),
+    }
+    uploaded = {a["name"] for a in release["assets"] if a["state"] == "uploaded" and a["size"] > 0}
+    if missing := required - uploaded:
+        raise ReleaseError(f"Missing release assets: {sorted(missing)}")
+    header = SILENT_HEADER if state.body.startswith(SILENT_HEADER) else SILENT_HEADER.replace("\n", "\r\n")
+    body = state.body.removeprefix(header)
+    silent = run_path(str(Path(__file__).with_name("release_mirror.py")))["silent_release_notes"]
+    if silent(body):
+        raise ReleaseError("Removing the leading marker pair would not announce these notes")
+    if body != state.body:
+        # PATCH only the body, not flags, title, or the repository-wide latest pointer.
+        with tempfile.TemporaryDirectory() as directory:
+            payload = Path(directory) / "notes.json"
+            payload.write_text(json.dumps({"body": body}), encoding="utf-8")
+            _run_gh(["api", "--method", "PATCH", f"repos/{repo}/releases/{release['id']}", "--input", str(payload)])
 
 
 def _ready_run_id(body: str, source_sha: str) -> int | None:
@@ -384,6 +438,11 @@ def _parser() -> argparse.ArgumentParser:
     update.add_argument("--title", required=True)
     update.add_argument("--notes-file", required=True, type=Path)
 
+    announcement = subparsers.add_parser("announce")
+    announcement.add_argument("--repo", required=True)
+    announcement.add_argument("--tag", required=True)
+    announcement.add_argument("--source-sha", required=True)
+
     wait = subparsers.add_parser("wait-notes")
     wait.add_argument("--repo", required=True)
     wait.add_argument("--tag", required=True)
@@ -406,6 +465,9 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = _parser().parse_args(argv)
     try:
+        if arguments.command == "announce":
+            announce(arguments.repo, arguments.tag, arguments.source_sha)
+            return 0
         if arguments.command == "ensure-draft":
             state = ensure_draft(
                 repo=arguments.repo,

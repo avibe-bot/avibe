@@ -1088,6 +1088,35 @@ final class DirectPathController {
         }
     }
 
+    /// Records one full WebView load of `origin`'s page in the same minute
+    /// bucket that carries `path_use`. Counts only; no URL or host is sent.
+    func recordPageLoad(
+        _ reason: DirectPathUse.PageLoadReason,
+        foreground: Bool,
+        for origin: WebOrigin
+    ) {
+        let host = origin.host
+        pathUse.pageLoad(reason, foreground: foreground, scope: useScope(host), path: pathInUse(for: host))
+    }
+
+    /// Records a page-initiated reload reason reported over the native bridge.
+    func recordPageReloadReason(
+        _ reason: DirectPathUse.PageReloadReason,
+        for origin: WebOrigin
+    ) {
+        let host = origin.host
+        pathUse.pageReload(reason, scope: useScope(host), path: pathInUse(for: host))
+    }
+
+    /// Records a live `/api/events` stream reconnect reported over the bridge.
+    func recordStreamReconnect(
+        _ reason: DirectPathUse.StreamReconnectReason,
+        for origin: WebOrigin
+    ) {
+        let host = origin.host
+        pathUse.streamReconnect(reason, scope: useScope(host), path: pathInUse(for: host))
+    }
+
     /// Answers `direct.status()` for `origin`. While the App returns from the
     /// background the answer is held until the listener is ready again and
     /// the pending closure is published, or until the return's first

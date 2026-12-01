@@ -1210,3 +1210,114 @@ describe('DevicesPageView · health update required line', () => {
     off.unmount();
   });
 });
+
+describe('DevicesPageView · device_channel_wait line', () => {
+  it.each([
+    [
+      'zh',
+      '我的设备',
+      '设备功能在等另一个程序结束后才能完成更新：python main.py（进程 41827）。',
+    ],
+    [
+      'en',
+      'My devices',
+      'Device features are waiting for another program to end before the update can finish: python main.py (PID 41827).',
+    ],
+  ] as const)('shows one secondary text line with no badge, button, or icon when device_channel_wait is present, for both owner and member (%s)', async (
+    language, heading, expectedLine,
+  ) => {
+    await i18n.changeLanguage(language);
+    const parsed = devicesFromWire({
+      mine: [
+        { id: 'host', group: 'mine', kind: 'host', display_name: 'MacBook Pro', current: true, functions: [] },
+        { id: 'iphone', group: 'mine', kind: 'iphone_app', display_name: 'iPhone 15 Pro', functions: [] },
+      ],
+      device_channel_wait: { pid: 41827, label: 'python main.py', since: '2026-12-01T03:00:00Z' },
+    });
+
+    for (const viewer of ['owner', 'member'] as const) {
+      const view = render(
+        <DevicesPageView
+          reach={on}
+          devices={parsed.devices}
+          viewer={viewer}
+          deviceChannelWait={parsed.deviceChannelWait}
+        />,
+      );
+      const section = screen.getByRole('heading', { name: heading }).closest('section')!;
+      const headingEl = within(section).getByRole('heading', { name: heading });
+      const titleRow = headingEl.parentElement!;
+      const addLabel = language === 'zh' ? '添加设备' : 'Add a device';
+      const addButton = within(section).getByRole('button', { name: addLabel });
+      const textNode = within(section).getByText(expectedLine);
+      expect(textNode.className).toContain('[overflow-wrap:anywhere]');
+      const line = textNode.closest('p')!;
+      expect(line.className).toContain('text-muted');
+      expect(line.querySelector('button, a, svg, [data-badge]')).toBeNull();
+      // Title and "Add device" share one row; wait line sits directly below at full panel width.
+      expect(titleRow.contains(addButton)).toBe(true);
+      expect(line.parentElement).toBe(titleRow.parentElement);
+      expect(line.parentElement!.className).toBe('flex flex-col gap-1 border-b border-border px-5 py-4');
+      view.unmount();
+    }
+
+    // Absent field: header renders master's exact markup and class list (no full-width column wrapper, no <p>).
+    const withoutWait = render(<DevicesPageView reach={on} devices={parsed.devices} />);
+    const absentHeading = screen.getByRole('heading', { name: heading });
+    const titleColumn = absentHeading.parentElement!;
+    const absentHeader = titleColumn.parentElement!;
+    expect(titleColumn.className).toBe('flex min-w-0 flex-col gap-1');
+    expect(absentHeader.className).toBe('flex justify-between items-start gap-4 border-b border-border px-5 py-4');
+    expect(absentHeader.querySelector('p')).toBeNull();
+    expect(withoutWait.container.textContent).not.toContain('python main.py');
+    withoutWait.unmount();
+  });
+
+  it('shows the longest legal vocabulary label with overflow-wrap anywhere', async () => {
+    await i18n.changeLanguage('en');
+    const longestLegal = 'process module vibe.service_main';
+    const parsed = devicesFromWire({
+      mine: [{ id: 'host', group: 'mine', kind: 'host', display_name: 'MacBook Pro', current: true, functions: [] }],
+      device_channel_wait: { pid: 41827, label: longestLegal, since: '2026-12-01T03:00:00Z' },
+    });
+    const view = render(
+      <DevicesPageView reach={on} devices={parsed.devices} deviceChannelWait={parsed.deviceChannelWait} />,
+    );
+    const expected = `Device features are waiting for another program to end before the update can finish: ${longestLegal} (PID 41827).`;
+    const node = screen.getByText(expected);
+    expect(node.className).toContain('[overflow-wrap:anywhere]');
+    view.unmount();
+  });
+
+  it.each([
+    ['path-like label', '/Users/example/.local/share/uv/tools/avibe-os/bin/python3.15'],
+    ['markup', '<img src=x onerror=alert(1)>'],
+    ['unknown word', 'celery worker'],
+  ])('normalizes an out-of-vocabulary %s to the generic "process" label', async (_kind, rawLabel) => {
+    await i18n.changeLanguage('en');
+    const parsed = devicesFromWire({
+      mine: [{ id: 'host', group: 'mine', kind: 'host', display_name: 'MacBook Pro', current: true, functions: [] }],
+      device_channel_wait: { pid: 99, label: rawLabel, since: '2026-12-01T03:00:00Z' },
+    });
+    const view = render(
+      <DevicesPageView reach={on} devices={parsed.devices} deviceChannelWait={parsed.deviceChannelWait} />,
+    );
+    const expected = 'Device features are waiting for another program to end before the update can finish: process (PID 99).';
+    expect(screen.getByText(expected)).toBeTruthy();
+    expect(view.container.textContent).not.toContain(rawLabel);
+    expect(view.container.querySelector('img')).toBeNull();
+    view.unmount();
+
+    // Direct view props outside the vocabulary also sanitize to "process".
+    const direct = render(
+      <DevicesPageView
+        reach={on}
+        devices={parsed.devices}
+        deviceChannelWait={{ pid: 99, label: rawLabel, since: '2026-12-01T03:00:00.000Z' }}
+      />,
+    );
+    expect(screen.getByText(expected)).toBeTruthy();
+    expect(direct.container.textContent).not.toContain(rawLabel);
+    direct.unmount();
+  });
+});

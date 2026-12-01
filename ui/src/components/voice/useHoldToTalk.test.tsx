@@ -247,6 +247,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   delete (window as { __AVIBE_DESKTOP_SHELL__?: true }).__AVIBE_DESKTOP_SHELL__;
+  Reflect.deleteProperty(window, '__AVIBE_DESKTOP_MIC__');
   // A Desktop take keeps the Mac's answer for later pages: none of it reaches the next test.
   window.localStorage.removeItem('avibe.voice.desktopMicOpened');
   cleanup();
@@ -835,6 +836,136 @@ describe('useHoldToTalk', () => {
       await flush();
       pipeline.startError = null;
       expect(window.localStorage.getItem(key)).toBe('1');
+    });
+
+    describe('Desktop macOS microphone authorization marker', () => {
+      const setMicMarker = (value: 'authorized' | 'denied' | 'restricted' | 'notDetermined' | undefined) => {
+        if (value === undefined) {
+          Reflect.deleteProperty(window, '__AVIBE_DESKTOP_MIC__');
+        } else {
+          Object.defineProperty(window, '__AVIBE_DESKTOP_MIC__', {
+            configurable: true,
+            writable: false,
+            value,
+          });
+        }
+      };
+
+      const mountFreshMouse = async () => {
+        vi.resetModules();
+        const {
+          MOUSE_HOLD_GESTURE: freshMouseGesture,
+          useHoldToTalk: useFreshHoldToTalk,
+        } = await import('./useHoldToTalk');
+        function FreshHarness() {
+          const value = useFreshHoldToTalk({
+            send,
+            onTap,
+            gesture: (pointerType) => (pointerType === 'mouse' ? freshMouseGesture : {}),
+          });
+          useLayoutEffect(() => {
+            probe.current = value;
+          });
+          const { attachSurface, bind } = value;
+          return <button type="button" data-testid="held" ref={attachSurface} {...bind} />;
+        }
+        render(<FreshHarness />);
+        await act(async () => undefined); // the ASR status read
+        return screen.getByTestId('held');
+      };
+
+      it('opens the microphone early on a fresh Desktop page when the marker is authorized', async () => {
+        Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+        setMicMarker('authorized');
+        openStream();
+        expect(window.localStorage.getItem('avibe.voice.desktopMicOpened')).toBeNull();
+
+        const el = await mountFreshMouse();
+        down(el, 500, 'mouse');
+        await elapse(50);
+        await flush();
+        expect(opened()).toBe(1);
+        await elapse(300);
+        await flush();
+        expect(pipeline.takes.at(-1)!.input.stream).toBeDefined();
+        expect(opened()).toBe(1);
+        fireEvent.keyDown(window, { key: 'Escape' });
+        await flush();
+      });
+
+      it.each([
+        ['notDetermined', 'notDetermined'],
+        ['denied', 'denied'],
+        ['restricted', 'restricted'],
+        ['absent', undefined],
+      ] as const)('keeps today\'s behavior on a fresh Desktop page when the marker is %s', async (_label, marker) => {
+        Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+        setMicMarker(marker);
+        openStream();
+        expect(window.localStorage.getItem('avibe.voice.desktopMicOpened')).toBeNull();
+
+        const el = await mountFreshMouse();
+        down(el, 500, 'mouse');
+        await elapse(349);
+        await flush();
+        expect(opened()).toBe(0);
+        await elapse(1);
+        await flush();
+        await elapse(0);
+        await flush();
+        expect(pipeline.takes.at(-1)!.input.stream).toBeUndefined();
+        fireEvent.keyDown(window, { key: 'Escape' });
+        await flush();
+      });
+
+      it('ignores the authorized marker for the rest of the page after a not-allowed refusal', async () => {
+        Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+        setMicMarker('authorized');
+        openStream();
+
+        const el = await mountFreshMouse();
+        // A non-denial failure (missing device) does not invalidate macOS authorization.
+        vi.mocked(navigator.mediaDevices.getUserMedia).mockRejectedValueOnce(new DOMException('Missing', 'NotFoundError'));
+        down(el, 500, 'mouse');
+        await elapse(50);
+        await flush();
+        expect(opened()).toBe(1);
+        up(el);
+        await flush();
+
+        // Next press still uses the authorized marker; now macOS refuses (withdrawn grant).
+        vi.mocked(navigator.mediaDevices.getUserMedia).mockRejectedValueOnce(new DOMException('Blocked', 'NotAllowedError'));
+        down(el, 500, 'mouse');
+        await elapse(50);
+        await flush();
+        expect(opened()).toBe(2);
+        up(el);
+        await flush();
+        expect(window.localStorage.getItem('avibe.voice.desktopMicOpened')).toBeNull();
+
+        // Subsequent presses ignore the stale snapshot for the rest of this page's life.
+        expect(window.__AVIBE_DESKTOP_MIC__).toBe('authorized');
+        down(el, 500, 'mouse');
+        await elapse(349);
+        await flush();
+        expect(opened()).toBe(2);
+        up(el);
+        await flush();
+      });
+
+      it('does not affect non-Desktop pages even if the marker property is present', async () => {
+        setMicMarker('authorized');
+        openStream();
+        vi.mocked(navigator.permissions.query).mockRejectedValueOnce(new TypeError('unsupported'));
+
+        const el = await mountFreshMouse();
+        down(el, 500, 'mouse');
+        await elapse(349);
+        await flush();
+        expect(opened()).toBe(0);
+        up(el);
+        await flush();
+      });
     });
 
     it('in a browser, keeps no earlier page\'s answer', async () => {
