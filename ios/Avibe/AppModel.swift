@@ -372,7 +372,6 @@ final class AppModel: ObservableObject {
     /// path controller: no `direct` capability, no listener, no route write,
     /// no event, and runtimes open exactly as they did before.
     private let directTransport: DirectTransporting?
-    private let directPathTiming: DirectPathTiming
     /// How long a recovery of the listener goes on silently, with the thin
     /// line, before the message with Retry.
     private let listenerRecoveryPatience: Duration
@@ -705,7 +704,6 @@ final class AppModel: ObservableObject {
                 isCurrentRuntime: { [weak self] runtime in
                     self?.sessionCoordinator.isCurrentRuntime(runtime) ?? false
                 },
-                timing: directPathTiming,
                 probationStore: DirectProbationDefaultsStore(defaults: defaults),
                 controlPlaneHost: controlPlane.baseURL.host,
                 onStatusChanged: { [weak self] in
@@ -854,7 +852,6 @@ final class AppModel: ObservableObject {
         controlPlane: MobileControlPlaneConfiguration =
             MobileControlPlaneConfiguration(),
         directTransport: DirectTransporting? = nil,
-        directPathTiming: DirectPathTiming = .standard,
         listenerRecoveryPatience: Duration = .seconds(10),
         pushKeychain: PushKeychainStoring = PushKeychainStore(),
         pushGenerationStore: PushGenerationStoring =
@@ -894,7 +891,6 @@ final class AppModel: ObservableObject {
         self.healthCredentials = healthCredentials
         self.controlPlane = controlPlane
         self.directTransport = directTransport
-        self.directPathTiming = directPathTiming
         self.listenerRecoveryPatience = listenerRecoveryPatience
         // No failure of the listener ends direct for a launch any more, so
         // no launch runs without it: an earlier version's note of a fault

@@ -8265,11 +8265,16 @@ final class DirectPathAppTests: XCTestCase {
     private func directListenerPort(
         of app: AppModel,
         since baseline: Set<ListeningSocket>,
+        allowingLateFirstBind: Bool = false,
         file: StaticString = #filePath,
         line: UInt = #line
     ) throws -> NWEndpoint.Port {
+        let routed = allowingLateFirstBind
+            ? !app.runtimeWebsiteDataStore.proxyConfigurations.isEmpty
+                && !theSimulatorRefusedABind(of: app)
+            : hostWasRoutedAtItsFirstLoad(by: app)
         XCTAssertTrue(
-            hostWasRoutedAtItsFirstLoad(by: app),
+            routed,
             whyNoHostIsRouted(by: app),
             file: file,
             line: line
@@ -8291,15 +8296,6 @@ final class DirectPathAppTests: XCTestCase {
         timing.probeSeconds = 120
         return timing
     }()
-
-    /// Bounds no committed-relay test should reach on a loaded runner, so that
-    /// a slow first bind is waited for instead of sending the first load on
-    /// the public path.
-    private static let patientDirectPathTiming = DirectPathTiming(
-        listenerWaitSeconds: 30,
-        rebindSeconds: 10,
-        foregroundSeconds: 35
-    )
 
     /// An App whose transport is the iroh transport over a stand-in for the
     /// binding, with its path to instance-1 up through the runtime's
@@ -8329,10 +8325,7 @@ final class DirectPathAppTests: XCTestCase {
             isInBackground: false
         )
         var listening: Set<ListeningSocket> = []
-        let app = try await makeApp(
-            directTransport: transport,
-            directPathTiming: Self.patientDirectPathTiming
-        ) {
+        let app = try await makeApp(directTransport: transport) {
             listening = try listeningSockets()
         }
         source.appModel = app
@@ -8346,6 +8339,25 @@ final class DirectPathAppTests: XCTestCase {
         let endpoint = engine.prepare()
 
         let runtime = try await select("instance-1", in: app)
+        // If the listener's first bind took longer than the standard 2 s wait
+        // on a loaded runner, `addLateRoute()` still installs the host's route
+        // as soon as the bind is confirmed. Wait for that route before loading
+        // the page so the runtime's first load still goes through the listener.
+        do {
+            try await eventually(timeout: .seconds(30)) {
+                !app.runtimeWebsiteDataStore.proxyConfigurations.isEmpty
+                    || self.theSimulatorRefusedABind(of: app)
+            }
+        } catch {
+            XCTFail(whyNoHostIsRouted(by: app))
+            throw error
+        }
+        guard !app.runtimeWebsiteDataStore.proxyConfigurations.isEmpty,
+              !theSimulatorRefusedABind(of: app)
+        else {
+            XCTFail(whyNoHostIsRouted(by: app))
+            throw DirectTestTimeout()
+        }
         let controller = try makeRuntimeController(app, runtime)
         app.registerRuntimeController(controller, for: runtime)
         let page = try RuntimePage(controller: controller)
@@ -8359,12 +8371,6 @@ final class DirectPathAppTests: XCTestCase {
         // up first, `504` here, and four streams). So the dial is held until
         // the App has recorded that CONNECT's end; WebKit sends it once its
         // processes are running.
-        guard hostWasRoutedAtItsFirstLoad(by: app) else {
-            // Nothing of the runtime's first load goes through the listener
-            // then.
-            XCTFail(whyNoHostIsRouted(by: app))
-            throw DirectTestTimeout()
-        }
         do {
             try await eventually(timeout: WebKitReadiness.webContentLaunch) {
                 self.directStatus(app, self.instance)?.races.isEmpty == false
@@ -8380,7 +8386,7 @@ final class DirectPathAppTests: XCTestCase {
             return self.directStatus(app, self.instance)?.preferred == .direct
         }
 
-        let port = try directListenerPort(of: app, since: listening)
+        let port = try directListenerPort(of: app, since: listening, allowingLateFirstBind: true)
         let client = LoopbackClient(port: port)
         try await client.send(
             "CONNECT instance-one.example:443 HTTP/1.1\r\nHost: instance-one.example:443\r\n\r\n"
@@ -8430,7 +8436,6 @@ final class DirectPathAppTests: XCTestCase {
     @MainActor
     private func makeApp(
         directTransport: DirectTransporting?,
-        directPathTiming: DirectPathTiming = .standard,
         listenerRecoveryPatience: Duration = .seconds(10),
         pushHolds: [PushHold] = [],
         sessionResponse: (@Sendable () -> LocalHTTPResponse?)? = nil,
@@ -8567,7 +8572,6 @@ final class DirectPathAppTests: XCTestCase {
                     defaults: defaults,
                     controlPlane: controlPlane,
                     directTransport: directTransport,
-                    directPathTiming: directPathTiming,
                     listenerRecoveryPatience: listenerRecoveryPatience,
                     pushKeychain: notifications?.keychain
                         ?? pushKeychain ?? InMemoryPushKeychainStore(),
