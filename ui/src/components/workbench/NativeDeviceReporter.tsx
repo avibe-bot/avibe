@@ -11,14 +11,13 @@ import {
   hasNativeDeviceLinkV1,
 } from '@/lib/native';
 import { onPageReactivated } from '@/lib/pageActivity';
-import { useDeviceChannelVersion } from '@/lib/useDeviceChannelVersion';
 
-/** Desktop & browser reporter: handles Desktop's ticketless description with no version probe. */
-const DesktopNativeDeviceReporter: FC = () => {
+/** Released reporter: byte-identical behaviour whenever the shell does not advertise deviceLink v1. */
+const ReleasedNativeDeviceReporter: FC = () => {
   useEffect(() => {
     const report = () => {
-      if (desktopDeviceDescription() === undefined) return;
-      void reportNativeDevice(apiFetch, { healthBinding: false });
+      if (!hasNativeCapability('device') && desktopDeviceDescription() === undefined) return;
+      void reportNativeDevice(apiFetch);
     };
     report();
     // The Desktop app describes the computer once this page is its committed view of the
@@ -32,30 +31,6 @@ const DesktopNativeDeviceReporter: FC = () => {
       stop();
     };
   }, []);
-  return null;
-};
-
-/**
- * Legacy iOS shell reporter (has `device` capability without `deviceLink` v1):
- * solicits a legacy Health binding ticket ONLY on a positive `legacy` version probe.
- * On `v1`, sends only the ordinary ticketless installation description.
- * On `pending` / `indeterminate`, stays inert until the probe settles.
- */
-const LegacyIosNativeDeviceReporter: FC = () => {
-  const channelVersion = useDeviceChannelVersion(true);
-
-  useEffect(() => {
-    if (channelVersion !== 'legacy' && channelVersion !== 'v1') return undefined;
-    const healthBinding = channelVersion === 'legacy';
-    const report = () => {
-      if (!hasNativeCapability('device')) return;
-      void reportNativeDevice(apiFetch, { healthBinding });
-    };
-    report();
-    const stop = onPageReactivated(report);
-    return stop;
-  }, [channelVersion]);
-
   return null;
 };
 
@@ -79,8 +54,6 @@ const V1NativeDeviceReporter: FC = () => {
 };
 
 /** In the iOS App or the Desktop app, tells this instance's device list who this iPhone or computer is. */
-export const NativeDeviceReporter: FC = () => {
-  if (hasNativeDeviceLinkV1()) return <V1NativeDeviceReporter />;
-  if (hasNativeCapability('device')) return <LegacyIosNativeDeviceReporter />;
-  return <DesktopNativeDeviceReporter />;
-};
+export const NativeDeviceReporter: FC = () => (
+  hasNativeDeviceLinkV1() ? <V1NativeDeviceReporter /> : <ReleasedNativeDeviceReporter />
+);

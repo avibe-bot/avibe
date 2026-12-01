@@ -246,20 +246,6 @@ describe('the device report', () => {
     await expect(nativeDeviceLabel()).resolves.toBe('iPhone App');
   });
 
-  it('sends only the ordinary ticketless description when healthBinding is false', async () => {
-    const call = installShell({ ...described, health_binding_ticket: 'a'.repeat(43) });
-
-    await reportNativeDevice(apiFetch, { healthBinding: false });
-    await reportNativeDevice(apiFetch, { healthBinding: false });
-
-    expect(call).toHaveBeenCalledTimes(1);
-    expect(call).toHaveBeenCalledWith('device.describe', {});
-    expect(call).not.toHaveBeenCalledWith('device.describe', { health_binding: true });
-    expect(apiFetch).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(apiFetch.mock.calls[0][1].body as string)).toEqual(described);
-    expect(JSON.parse(apiFetch.mock.calls[0][1].body as string)).not.toHaveProperty('health_binding_ticket');
-  });
-
   describe('reportNativeDeviceV1', () => {
     it('describes without health_binding, strips any ticket, and confirms 200 {ok:true}', async () => {
       const ticket = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-';

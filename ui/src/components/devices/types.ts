@@ -148,10 +148,6 @@ export type DevicesConfirm = 'health-off' | 'health-clear' | 'turn-off' | 'remov
  *  trusted proxy is declared as more than one address. */
 export type ProxyAccess = { origins: string[]; peerScope: 'single_address' | 'range' };
 
-/** Optional notice (`device_channel_wait` of `GET /api/devices`): present only while device
- *  features have waited more than a minute on another program before finishing an update. */
-export type DeviceChannelWait = { pid: number; label: string; since: string };
-
 /** The instance's direct state (`GET /api/devices/connection`). */
 export type DirectState = 'ready' | 'off' | 'awaiting-permission' | 'denied' | 'awaiting-certificate' | 'not-running' | 'unknown';
 

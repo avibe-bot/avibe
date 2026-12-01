@@ -10,7 +10,6 @@ import { useToast } from './ToastContext';
 import type { PickerAgentCatalog } from '../components/settings/models/types';
 import type { AgentBackendId, NativeCliBackend, WebOAuthBackend } from '../lib/agentBackends';
 import { apiFetch, recoverRemoteAuthFromSessionProbe, withApiDeadline } from '../lib/apiFetch';
-import { reprobeDeviceChannelOnStreamReconnect } from '../lib/deviceLink';
 import { invalidateInFlightGets } from '../lib/inFlightGets';
 import { accessDigestChanged, isAccessDigestChange, recordAccessDigest } from '../lib/accessDigest';
 import { isAuthorizationSensitiveReadPath } from '../lib/authorizationCache';
@@ -3440,8 +3439,6 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (remoteReaderRef.current) void readAuthSession({ quiet: true }).catch(() => undefined);
     // A voice answer changed while the stream was away (``voice.consent.updated``) is read again.
     void refreshVoiceConsent();
-    // An in-place instance update reconnects the stream: re-probe any unpinned device-channel state.
-    void reprobeDeviceChannelOnStreamReconnect(apiFetch);
     dispatchToWorkbenchHandlers((handlers) => handlers.onConnected?.());
   };
 

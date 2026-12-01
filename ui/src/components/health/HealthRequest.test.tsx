@@ -6,7 +6,6 @@ import { I18nextProvider } from 'react-i18next';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
-import { ensureDeviceChannelVersion, forgetDeviceLinkAttempts } from '@/lib/deviceLink';
 import { healthRequestView, type HealthRequest } from '@/lib/healthRequests';
 import HealthLandingPage, { HealthRequestCard } from './HealthRequest';
 
@@ -18,22 +17,18 @@ const request: HealthRequest = {
 const i18n = createInstance();
 await i18n.init({ lng: 'en', resources: { en: { translation: en } }, interpolation: { escapeValue: false } });
 const mount = (node: React.ReactNode) => render(<I18nextProvider i18n={i18n}><MemoryRouter initialEntries={[`/mobile/health/${request.id}`]}>{node}</MemoryRouter></I18nextProvider>);
-const primeLegacy = () => ensureDeviceChannelVersion(async () => Response.json({ current: '3.2.10' }));
-const installBridge = async (capabilities: Record<string, number> = { health: 1 }) => {
+const installBridge = (capabilities: Record<string, number> = { health: 1 }) => {
   const call = vi.fn().mockResolvedValue({ state: 'connected' });
   Object.defineProperty(window, 'avibeNative', { configurable: true, value: { contract: 1, platform: 'ios', shellVersion: '1', capabilities, call, on: vi.fn() } });
-  await primeLegacy();
   return call;
 };
 let requestNumber = 0;
 let current = request;
 let fetchMock: ReturnType<typeof vi.fn>;
-beforeEach(async () => {
+beforeEach(() => {
   request.id = `mreq_${(++requestNumber).toString(16).padStart(32, '0')}`;
   current = { ...request };
   document.cookie = 'vibe_csrf_token=synthetic-csrf; path=/';
-  forgetDeviceLinkAttempts();
-  await primeLegacy();
   fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
     if (url === `/api/mobile/requests/${request.id}`) return Response.json(current);
     if (url === '/api/mobile/pairings') return Response.json({ pairing_code: 'synthetic-one-time-code', expires_at: '2026-11-18T05:05:00Z' });
@@ -41,7 +36,7 @@ beforeEach(async () => {
   });
   vi.stubGlobal('fetch', fetchMock);
 });
-afterEach(() => { cleanup(); forgetDeviceLinkAttempts(); Reflect.deleteProperty(window, 'avibeNative'); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); Reflect.deleteProperty(window, 'avibeNative'); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe('Health request production consumers (synthetic server and native peer)', () => {
   it.each([
@@ -52,7 +47,7 @@ describe('Health request production consumers (synthetic server and native peer)
   ] as const)('shows the initial scope supported by the %s health:%s shell on the %s', async (lng, version, surface) => {
     const localized = createInstance();
     await localized.init({ lng, resources: { en: { translation: en }, zh: { translation: zh } } });
-    await installBridge({ health: version });
+    installBridge({ health: version });
     const legacy = ['steps', 'activity', 'workouts', 'sleep'];
     const heart = ['heart_rate', 'resting_heart_rate', 'hrv'];
     current = { ...request, metrics: [...legacy, ...heart], minimum_health_version: 1 };
@@ -78,7 +73,7 @@ describe('Health request production consumers (synthetic server and native peer)
   ] as const)('localizes heart metrics on the %s request card and landing page', async (lng, labels) => {
     const localized = createInstance();
     await localized.init({ lng, resources: { en: { translation: en }, zh: { translation: zh } } });
-    await installBridge({ health: 2 });
+    installBridge({ health: 2 });
     current = { ...request, metrics: ['heart_rate', 'resting_heart_rate', 'hrv'], minimum_health_version: 2 };
     const result = render(<I18nextProvider i18n={localized}><MemoryRouter initialEntries={[`/mobile/health/${request.id}`]}>
       <HealthRequestCard request={current} />
@@ -95,7 +90,7 @@ describe('Health request production consumers (synthetic server and native peer)
   ] as const)('explains expansion updates without implying existing sync is broken (%s)', async (lng, message) => {
     const localized = createInstance();
     await localized.init({ lng, resources: { en: { translation: en }, zh: { translation: zh } } });
-    await installBridge({ health: 1 });
+    installBridge({ health: 1 });
     current = { ...request, metrics: ['heart_rate', 'resting_heart_rate', 'hrv'], minimum_health_version: 2 };
     render(<I18nextProvider i18n={localized}><MemoryRouter initialEntries={[`/mobile/health/${request.id}`]}>
       <HealthRequestCard request={current} />
@@ -111,23 +106,23 @@ describe('Health request production consumers (synthetic server and native peer)
   });
 
   it('uses sentence-case metric names and the locale conjunction on the English landing', async () => {
-    await installBridge({ health: 2 });
+    installBridge({ health: 2 });
     current = { ...request, metrics: ['heart_rate', 'resting_heart_rate', 'hrv'], minimum_health_version: 2 };
     mount(<Routes><Route path="/mobile/health/:requestId" element={<HealthLandingPage />} /></Routes>);
     await screen.findByText('Read this iPhone’s heart rate, resting heart rate, and heart rate variability, and sync them to this instance. Next, choose access in Avibe and iOS.');
   });
 
-  it('requires the new native capability before expanding an existing connection', async () => {
-    await installBridge({ health: 1 });
+  it('requires the new native capability before expanding an existing connection', () => {
+    installBridge({ health: 1 });
     const expansion = { ...request, minimum_health_version: 2, metrics: ['hrv'] };
     expect(healthRequestView(expansion)).toBe('needsUpdate');
     expect(healthRequestView(request)).toBe('authorize');
-    await installBridge({ health: 2 });
+    installBridge({ health: 2 });
     expect(healthRequestView(expansion)).toBe('authorize');
   });
 
   it('forwards the negotiated types only to a shell supporting expansion', async () => {
-    const call = await installBridge({ health: 2 });
+    const call = installBridge({ health: 2 });
     current = { ...request, minimum_health_version: 2, metrics: ['hrv'] };
     fetchMock.mockImplementation(async (url: string) => {
       if (url === `/api/mobile/requests/${request.id}`) return Response.json(current);
@@ -143,7 +138,7 @@ describe('Health request production consumers (synthetic server and native peer)
   });
 
   it('binds pairing to the request with CSRF and keeps connected distinct from sync completion', async () => {
-    const call = await installBridge();
+    const call = installBridge();
     mount(<Routes><Route path="/mobile/health/:requestId" element={<HealthLandingPage />} /></Routes>);
     fireEvent.click(await screen.findByRole('button', { name: 'Authorize on iPhone' }));
     await screen.findByRole('heading', { name: 'Connected' });
@@ -160,7 +155,7 @@ describe('Health request production consumers (synthetic server and native peer)
   });
 
   it('renders live card state from GET rather than the stale message and never pairs refresh requests', async () => {
-    const call = await installBridge();
+    const call = installBridge();
     current = { ...request, operation: 'health.refresh', requires_user: false, state: 'claimed' };
     mount(<HealthRequestCard request={{ ...current, state: 'queued' }} />);
     await screen.findByText('In progress. Return to the conversation for the result.');
@@ -169,18 +164,18 @@ describe('Health request production consumers (synthetic server and native peer)
     expect(fetchMock.mock.calls.every(([url]) => url.includes('/requests/'))).toBe(true);
   });
 
-  it('requires an iOS health capability, connect operation and explicit user requirement for authorization', async () => {
+  it('requires an iOS health capability, connect operation and explicit user requirement for authorization', () => {
     expect(healthRequestView(request)).toBe('waiting');
-    await installBridge({ app: 1 });
+    installBridge({ app: 1 });
     expect(healthRequestView(request)).toBe('needsUpdate');
-    await installBridge();
+    installBridge();
     expect(healthRequestView(request)).toBe('authorize');
     expect(healthRequestView({ ...request, operation: 'health.refresh' })).toBe('waiting');
     expect(healthRequestView({ ...request, requires_user: false })).toBe('waiting');
   });
 
   it('keeps server failures and cancellation factual and disables pairing when metadata cannot be refreshed', async () => {
-    await installBridge();
+    installBridge();
     fetchMock.mockResolvedValue(Response.json({ code: 'instance_eligibility_unavailable' }, { status: 503 }));
     mount(<HealthRequestCard request={request} />);
     await screen.findByText(en.health.loadError);
@@ -190,7 +185,7 @@ describe('Health request production consumers (synthetic server and native peer)
   });
 
   it('does not call the bridge when pairing fails', async () => {
-    const call = await installBridge();
+    const call = installBridge();
     fetchMock.mockImplementation(async (url: string) => url.includes('/pairings') ? Response.json({ code: 'request_expired' }, { status: 409 }) : Response.json(request));
     mount(<HealthRequestCard request={request} />);
     await waitFor(() => expect((screen.getByRole('button', { name: 'Authorize on iPhone' }) as HTMLButtonElement).disabled).toBe(false));

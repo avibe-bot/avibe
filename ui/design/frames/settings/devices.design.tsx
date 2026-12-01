@@ -282,39 +282,6 @@ const designFrames = frames([
   // the page from a signed-in device, and not at the computer itself, which has no sign-in.
   frame('on', '已开启 · 在运行 Avibe 的电脑上看（这里没有登录账号，所以域名下面不显示账号）：主机、iPhone（打洞直连）、另一台电脑（Cloudflare 隧道）、两个浏览器', TALL,
     { reach: on, devices: all('host'), activity, bulk: 'all_remote' }, { themes: ['light', 'dark'] }),
-  ...(['zh', 'en'] as const).flatMap((lang) => {
-    const copy = lang === 'en' ? { copy: copyFor(en) } : {};
-    const wait = { pid: 41827, label: 'python main.py', since: ago(3) };
-    const longWait = {
-      pid: 41827,
-      label: 'process module vibe.service_main',
-      since: ago(3),
-    };
-    const extra = { themes: ['light', 'dark'] as ('light' | 'dark')[], fixtures: fixtures(copy) };
-    return [
-      frame(
-        `device-channel-wait-${lang}`,
-        `设备功能等待另一个程序结束 · 仅次要文字一行，无徽章/图标/按钮 · ${lang}`,
-        TALL,
-        { reach: on, devices: all('host'), activity, bulk: 'all_remote', deviceChannelWait: wait },
-        extra,
-      ),
-      frame(
-        `device-channel-wait-phone-${lang}`,
-        `设备功能等待另一个程序结束 · 390 宽 · ${lang}`,
-        PHONE_390,
-        { reach: on, devices: all('host'), activity, bulk: 'all_remote', deviceChannelWait: wait },
-        extra,
-      ),
-      frame(
-        `device-channel-wait-long-phone-${lang}`,
-        `设备功能等待另一个程序结束 · 最长合法标签 · 390 宽 · ${lang}`,
-        PHONE_390,
-        { reach: on, devices: all('host'), activity, bulk: 'all_remote', deviceChannelWait: longWait },
-        { themes: ['light'], fixtures: fixtures(copy) },
-      ),
-    ];
-  }),
   frame('on-proxy-declared', '已开启 · 这台电脑声明了自有反向代理：经它进来的浏览器不登录、不在名单里，「我的设备」最后一行平实地说明', TALL,
     { reach: on, devices: all('host'), activity, bulk: 'all_remote', proxyAccess: { origins: ['https://avibe.example.com'], peerScope: 'single_address' } }),
   frame('on-proxy-declared-range', '同上 · 受信任的代理写的是一段地址：多一句，只有这一句用警告色', TALL,

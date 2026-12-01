@@ -8,8 +8,6 @@ import { Select } from '../ui/select';
 type SettingsPanelProps = {
   title?: React.ReactNode;
   description?: React.ReactNode;
-  /** When true on the `panel` variant, `title` and `actions` share one row and `description` spans the full panel width directly below them. */
-  descriptionFullWidth?: boolean;
   actions?: React.ReactNode;
   children?: React.ReactNode;
   className?: string;
@@ -28,47 +26,32 @@ type SettingsPanelProps = {
 export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   title,
   description,
-  descriptionFullWidth = false,
   actions,
   children,
   className,
   variant = 'panel',
 }) => {
   const header = (title || description || actions) && (
-    variant === 'panel' && descriptionFullWidth ? (
-      <div className="flex flex-col gap-1 border-b border-border px-5 py-4">
-        {(title || actions) && (
-          <div className="flex items-center justify-between gap-4">
-            {title && <h2 className="min-w-0 text-[14px] font-semibold text-foreground">{title}</h2>}
-            {actions && <div className="shrink-0">{actions}</div>}
-          </div>
-        )}
+    <div
+      className={clsx(
+        'flex justify-between',
+        variant === 'preference'
+          // The source has no narrow frame, so this is an implementation
+          // decision: on a phone a 190-wide control beside the description
+          // leaves the text a column barely wider than one word, so the control
+          // drops under the label instead of squeezing it.
+          ? 'flex-col items-start gap-3 sm:flex-row sm:items-center sm:gap-[18px]'
+          : 'items-start gap-4 border-b border-border px-5 py-4'
+      )}
+    >
+      <div className="flex min-w-0 flex-col gap-1">
+        {title && <h2 className="text-[14px] font-semibold text-foreground">{title}</h2>}
         {description && (
-          <p className="text-[12px] leading-relaxed text-muted">{description}</p>
+          <p className="max-w-2xl text-[12px] leading-relaxed text-muted">{description}</p>
         )}
       </div>
-    ) : (
-      <div
-        className={clsx(
-          'flex justify-between',
-          variant === 'preference'
-            // The source has no narrow frame, so this is an implementation
-            // decision: on a phone a 190-wide control beside the description
-            // leaves the text a column barely wider than one word, so the control
-            // drops under the label instead of squeezing it.
-            ? 'flex-col items-start gap-3 sm:flex-row sm:items-center sm:gap-[18px]'
-            : 'items-start gap-4 border-b border-border px-5 py-4'
-        )}
-      >
-        <div className="flex min-w-0 flex-col gap-1">
-          {title && <h2 className="text-[14px] font-semibold text-foreground">{title}</h2>}
-          {description && (
-            <p className="max-w-2xl text-[12px] leading-relaxed text-muted">{description}</p>
-          )}
-        </div>
-        {actions && <div className="shrink-0">{actions}</div>}
-      </div>
-    )
+      {actions && <div className="shrink-0">{actions}</div>}
+    </div>
   );
 
   // radius 12 (`rounded-lg` here), not the 16 the `panel` variant renders:

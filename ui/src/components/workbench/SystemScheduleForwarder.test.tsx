@@ -5,7 +5,6 @@ import { resolve } from 'node:path';
 import { act, cleanup, render, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { ensureDeviceChannelVersion, forgetDeviceLinkAttempts } from '@/lib/deviceLink';
 import { SystemScheduleForwarder } from './SystemScheduleForwarder';
 
 const { apiFetch, native, activity, events } = vi.hoisted(() => ({
@@ -29,7 +28,7 @@ const { apiFetch, native, activity, events } = vi.hoisted(() => ({
   activity: { onPageReactivated: vi.fn() },
 }));
 
-const state = vi.hoisted(() => ({ canChat: true, provisional: false }));
+const state = vi.hoisted(() => ({ canChat: true }));
 
 vi.mock('@/context/ApiContext', () => {
   // As in the App, the API context's functions keep their identity.
@@ -44,7 +43,6 @@ vi.mock('@/context/ApiContext', () => {
 vi.mock('@/context/InstanceAuthorizationContext', () => ({
   useInstanceAuthorization: () => ({
     capabilities: { can_chat: state.canChat },
-    provisional: state.provisional,
   }),
 }));
 vi.mock('@/lib/apiFetch', async (importOriginal) => ({
@@ -97,12 +95,8 @@ function callsFor(path: string) {
   return apiFetch.mock.calls.filter(([calledPath]) => calledPath === path);
 }
 
-beforeEach(async () => {
+beforeEach(() => {
   state.canChat = true;
-  state.provisional = false;
-  forgetDeviceLinkAttempts();
-  // Prime the shared version probe with a positive legacy response for legacy behavior tests.
-  await ensureDeviceChannelVersion(async () => Response.json({ current: '3.2.10' }));
   native.hasNativeCapability.mockReturnValue(true);
   native.nativeAppInfo.mockResolvedValue({
     contract: 1,
@@ -121,8 +115,6 @@ beforeEach(async () => {
 afterEach(() => {
   cleanup();
   events.handlers.clear();
-  forgetDeviceLinkAttempts();
-  delete (window as { avibeNative?: unknown }).avibeNative;
   vi.useRealTimers();
   vi.clearAllMocks();
 });
@@ -239,11 +231,7 @@ describe('SystemScheduleForwarder', () => {
       reactivate = callback;
       return () => undefined;
     });
-    apiFetch.mockImplementation(async (path: string) => (
-      path === '/api/version'
-        ? Response.json({ current: '3.2.10' })
-        : Response.json({ ok: true, claim: null })
-    ));
+    apiFetch.mockImplementation(async () => Response.json({ ok: true, claim: null }));
 
     render(<SystemScheduleForwarder />);
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
@@ -333,11 +321,7 @@ describe('SystemScheduleForwarder', () => {
 
   it('catches up when the event stream reconnects, since it replays no missed turn end', async () => {
     vi.useFakeTimers();
-    apiFetch.mockImplementation(async (path: string) => (
-      path === '/api/version'
-        ? Response.json({ current: '3.2.10' })
-        : Response.json({ ok: true, claim: null })
-    ));
+    apiFetch.mockImplementation(async () => Response.json({ ok: true, claim: null }));
 
     render(<SystemScheduleForwarder />);
     await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
@@ -499,7 +483,6 @@ describe('SystemScheduleForwarder', () => {
       : new Promise((_, reject) => { rejectNative = reject; }));
     let accepted = false;
     apiFetch.mockImplementation(async (path: string, init: RequestInit) => {
-      if (path === '/api/version') return Response.json({ current: '3.2.10' });
       if (path === '/api/system-schedule/claim') {
         const body = JSON.parse(init.body as string);
         return Response.json({
@@ -583,7 +566,6 @@ describe('SystemScheduleForwarder', () => {
     let offered = false;
     let accepted = false;
     apiFetch.mockImplementation(async (path: string, init: RequestInit) => {
-      if (path === '/api/version') return Response.json({ current: '3.2.10' });
       if (path === '/api/system-schedule/claim') {
         const body = JSON.parse(init.body as string);
         if (accepted || offered || body.exclude_lease_tokens.includes(claim.leaseToken)) {
@@ -675,7 +657,6 @@ describe('SystemScheduleForwarder', () => {
     let receiptAttempts = 0;
     let receiptAccepted = false;
     apiFetch.mockImplementation(async (path: string, init: RequestInit) => {
-      if (path === '/api/version') return Response.json({ current: '3.2.10' });
       if (path === '/api/system-schedule/claim') {
         if (receiptAccepted) return Response.json({ ok: true, claim: null });
         const body = JSON.parse(init.body as string);
@@ -723,7 +704,6 @@ describe('SystemScheduleForwarder', () => {
     let cancelClaimed = false;
     let resolveHungReceipt: ((response: Response) => void) | undefined;
     apiFetch.mockImplementation(async (path: string, init: RequestInit) => {
-      if (path === '/api/version') return Response.json({ current: '3.2.10' });
       const body = JSON.parse(init.body as string);
       if (path === '/api/system-schedule/receipt') {
         if (body.lease_token === createClaim.leaseToken) {
@@ -802,7 +782,6 @@ describe('SystemScheduleForwarder', () => {
     let cancelReceiptAccepted = false;
     const receiptAttempts: string[] = [];
     apiFetch.mockImplementation(async (path: string, init: RequestInit) => {
-      if (path === '/api/version') return Response.json({ current: '3.2.10' });
       if (path === '/api/system-schedule/receipt') {
         const body = JSON.parse(init.body as string);
         receiptAttempts.push(body.lease_token);
@@ -936,7 +915,6 @@ describe('SystemScheduleForwarder', () => {
     let receiptAttempts = 0;
     let discarded = false;
     apiFetch.mockImplementation(async (path: string, init: RequestInit) => {
-      if (path === '/api/version') return Response.json({ current: '3.2.10' });
       if (path === '/api/system-schedule/claim') {
         if (discarded) return Response.json({ ok: true, claim: null });
         const body = JSON.parse(init.body as string);
@@ -971,7 +949,6 @@ describe('SystemScheduleForwarder', () => {
     let receiptAttempts = 0;
     let receiptAccepted = false;
     apiFetch.mockImplementation(async (path: string, init: RequestInit) => {
-      if (path === '/api/version') return Response.json({ current: '3.2.10' });
       if (path === '/api/system-schedule/claim') {
         if (receiptAccepted) return Response.json({ ok: true, claim: null });
         const body = JSON.parse(init.body as string);
@@ -1021,259 +998,3 @@ it.each(contractVectors.claimFilters.filter((vector: { kinds: unknown }) => vect
     expect(JSON.parse(callsFor('/api/system-schedule/claim')[0][1].body).kinds).toEqual(vector.kinds);
   },
 );
-
-describe('SystemScheduleForwarder · device channel flip gate', () => {
-  const installFreshBridge = () => {
-    forgetDeviceLinkAttempts();
-    Object.defineProperty(window, 'avibeNative', {
-      value: { contract: 1, platform: 'ios', shellVersion: '3.2.11', capabilities: { systemSchedule: 1 } },
-      configurable: true,
-      writable: true,
-    });
-  };
-
-  it('stays completely inert on v1 (device_channel: 1): no claim, no receipt, no native call, no event subscription', async () => {
-    installFreshBridge();
-    apiFetch.mockImplementation(async (path: string) => {
-      if (path === '/api/version') return Response.json({ current: '3.2.11', device_channel: 1 });
-      throw new Error(`unexpected legacy route: ${path}`);
-    });
-
-    render(<SystemScheduleForwarder />);
-    await waitFor(() => expect(callsFor('/api/version')).toHaveLength(1));
-    await Promise.resolve();
-
-    expect(callsFor('/api/system-schedule/claim')).toHaveLength(0);
-    expect(callsFor('/api/system-schedule/receipt')).toHaveLength(0);
-    expect(native.nativeAppInfo).not.toHaveBeenCalled();
-    expect(native.nativeSystemScheduleKinds).not.toHaveBeenCalled();
-    expect(native.nativeSystemScheduleRequest).not.toHaveBeenCalled();
-    expect(native.nativeSystemScheduleCancel).not.toHaveBeenCalled();
-    expect(events.handlers.size).toBe(0);
-  });
-
-  it.each([
-    ['switched not ready (device_channel: 0)', () => Response.json({ current: '3.2.11', device_channel: 0 })],
-    ['503 indeterminate', () => Response.json({ ok: false }, { status: 503 })],
-    ['missing current', () => Response.json({ latest: '3.2.10' })],
-  ])('stays inert for schedule claims/native calls on %s', async (_label, makeVersion) => {
-    installFreshBridge();
-    apiFetch.mockImplementation(async (path: string) => {
-      if (path === '/api/version') return makeVersion();
-      throw new Error(`unexpected legacy route: ${path}`);
-    });
-
-    render(<SystemScheduleForwarder />);
-    await waitFor(() => expect(callsFor('/api/version')).toHaveLength(1));
-    await Promise.resolve();
-
-    expect(callsFor('/api/system-schedule/claim')).toHaveLength(0);
-    expect(callsFor('/api/system-schedule/receipt')).toHaveLength(0);
-    expect(native.nativeAppInfo).not.toHaveBeenCalled();
-    expect(native.nativeSystemScheduleKinds).not.toHaveBeenCalled();
-    expect(native.nativeSystemScheduleRequest).not.toHaveBeenCalled();
-    expect(native.nativeSystemScheduleCancel).not.toHaveBeenCalled();
-  });
-
-  it('recovers from an initial 503 version probe to legacy via bounded backoff without reactivation', async () => {
-    vi.useFakeTimers();
-    installFreshBridge();
-    let versionCalls = 0;
-    apiFetch.mockImplementation(async (path: string) => {
-      if (path === '/api/version') {
-        versionCalls += 1;
-        return versionCalls === 1
-          ? Response.json({ ok: false }, { status: 503 })
-          : Response.json({ current: '3.2.10' });
-      }
-      if (path === '/api/system-schedule/claim') {
-        return Response.json({ ok: true, claim: callsFor('/api/system-schedule/claim').length === 1 ? createClaim : null });
-      }
-      if (path === '/api/system-schedule/receipt') return Response.json({ ok: true });
-      throw new Error(`unexpected ${path}`);
-    });
-
-    render(<SystemScheduleForwarder />);
-    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-    expect(versionCalls).toBe(1);
-    expect(callsFor('/api/system-schedule/claim')).toHaveLength(0);
-
-    // After the 2 s bounded backoff, recovers to legacy and claims without any reactivation.
-    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
-    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-    expect(versionCalls).toBe(2);
-    expect(callsFor('/api/system-schedule/claim').length).toBeGreaterThanOrEqual(1);
-    expect(native.nativeSystemScheduleRequest).toHaveBeenCalledOnce();
-  });
-
-  it('re-probes indeterminate on turn-end once retryNotBefore passes and claims on legacy', async () => {
-    vi.useFakeTimers();
-    installFreshBridge();
-    let versionCalls = 0;
-    let healthy = false;
-    apiFetch.mockImplementation(async (path: string) => {
-      if (path === '/api/version') {
-        versionCalls += 1;
-        return healthy
-          ? Response.json({ current: '3.2.10' })
-          : Response.json({ ok: false }, { status: 503 });
-      }
-      if (path === '/api/system-schedule/claim') return Response.json({ ok: true, claim: null });
-      throw new Error(`unexpected ${path}`);
-    });
-
-    render(<SystemScheduleForwarder />);
-    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-    // Exhaust all 3 bounded auto-retries (2 s, 5 s, 15 s) while server is still 503.
-    await act(async () => { await vi.advanceTimersByTimeAsync(2_000 + 5_000 + 15_000); });
-    expect(versionCalls).toBe(4);
-    expect(callsFor('/api/system-schedule/claim')).toHaveLength(0);
-
-    // Server recovers; once retryNotBefore has elapsed, a turn-end event re-probes and claims.
-    healthy = true;
-    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
-    await act(async () => {
-      events.turnEnd();
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(versionCalls).toBe(5);
-    expect(callsFor('/api/system-schedule/claim')).toHaveLength(1);
-  });
-
-  it('goes inert after an in-place switch to device_channel: 1 on stream reconnect, with no further claim', async () => {
-    vi.useFakeTimers();
-    installFreshBridge();
-    let switched = false;
-    apiFetch.mockImplementation(async (path: string) => {
-      if (path === '/api/version') {
-        return switched
-          ? Response.json({ current: '3.2.11', device_channel: 1 })
-          : Response.json({ current: '3.2.10' });
-      }
-      if (path === '/api/system-schedule/claim') return Response.json({ ok: true, claim: null });
-      throw new Error(`unexpected ${path}`);
-    });
-
-    render(<SystemScheduleForwarder />);
-    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-    const claimsBeforeSwitch = callsFor('/api/system-schedule/claim').length;
-    expect(claimsBeforeSwitch).toBeGreaterThanOrEqual(1);
-
-    // Instance restarts in place as switched v1; stream reconnect triggers re-probe.
-    switched = true;
-    await act(async () => {
-      events.connected();
-      await vi.advanceTimersByTimeAsync(0);
-    });
-
-    expect(callsFor('/api/system-schedule/claim')).toHaveLength(claimsBeforeSwitch);
-    expect(events.handlers.size).toBe(0);
-    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
-    expect(callsFor('/api/system-schedule/claim')).toHaveLength(claimsBeforeSwitch);
-  });
-
-  it('keeps legacy forwarder claiming on 503 reactivation/reconnect, and goes inert on device_channel: 0', async () => {
-    vi.useFakeTimers();
-    installFreshBridge();
-    const reactivators: Array<() => void> = [];
-    activity.onPageReactivated.mockImplementation((callback: () => void) => {
-      reactivators.push(callback);
-      return () => undefined;
-    });
-    let versionMode: 'legacy' | '503' | 'switched0' = 'legacy';
-    apiFetch.mockImplementation(async (path: string) => {
-      if (path === '/api/version') {
-        if (versionMode === '503') return Response.json({ ok: false }, { status: 503 });
-        if (versionMode === 'switched0') return Response.json({ current: '3.2.11', device_channel: 0 });
-        return Response.json({ current: '3.2.10' });
-      }
-      if (path === '/api/system-schedule/claim') return Response.json({ ok: true, claim: null });
-      throw new Error(`unexpected ${path}`);
-    });
-
-    render(<SystemScheduleForwarder />);
-    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-    expect(callsFor('/api/system-schedule/claim')).toHaveLength(1);
-
-    // 503 on reactivation keeps legacy and still runs the reactivation claim.
-    versionMode = '503';
-    await act(async () => {
-      for (const fn of reactivators) fn();
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(callsFor('/api/system-schedule/claim')).toHaveLength(2);
-
-    // 503 on stream reconnect also keeps legacy and still runs the reconnect claim.
-    await act(async () => {
-      events.connected();
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(callsFor('/api/system-schedule/claim')).toHaveLength(3);
-
-    // Fresh device_channel: 0 on reconnect transitions to indeterminate and stops claiming.
-    versionMode = 'switched0';
-    await act(async () => {
-      events.connected();
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(callsFor('/api/system-schedule/claim')).toHaveLength(3);
-  });
-
-  it('fences an in-flight legacy claim that resolves after cutover to v1, dispatching no native call or next claim', async () => {
-    vi.useFakeTimers();
-    installFreshBridge();
-    let switched = false;
-    let resolvePendingClaim!: (res: Response) => void;
-    apiFetch.mockImplementation(async (path: string) => {
-      if (path === '/api/version') {
-        return switched
-          ? Response.json({ current: '3.2.11', device_channel: 1 })
-          : Response.json({ current: '3.2.10' });
-      }
-      if (path === '/api/system-schedule/claim') {
-        return new Promise<Response>((resolve) => { resolvePendingClaim = resolve; });
-      }
-      throw new Error(`unexpected ${path}`);
-    });
-
-    render(<SystemScheduleForwarder />);
-    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-    expect(callsFor('/api/system-schedule/claim')).toHaveLength(1);
-    expect(resolvePendingClaim).toBeTypeOf('function');
-
-    // Cutover arrives while the legacy claim request is still in flight.
-    switched = true;
-    await act(async () => {
-      events.connected();
-      await vi.advanceTimersByTimeAsync(0);
-    });
-
-    // Even if the in-flight claim resolves afterward, it is fenced: no native dispatch and no second claim.
-    await act(async () => {
-      resolvePendingClaim(Response.json({ ok: true, claim: createClaim }));
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(native.nativeSystemScheduleRequest).not.toHaveBeenCalled();
-    expect(callsFor('/api/system-schedule/claim')).toHaveLength(1);
-  });
-
-  it('waits while provisional is true and runs only after positive legacy probe', async () => {
-    installFreshBridge();
-    state.provisional = true;
-    apiFetch.mockImplementation(async (path: string) => {
-      if (path === '/api/version') return Response.json({ current: '3.2.10' });
-      if (path === '/api/system-schedule/claim') return Response.json({ ok: true, claim: null });
-      throw new Error(`unexpected ${path}`);
-    });
-
-    const view = render(<SystemScheduleForwarder />);
-    await Promise.resolve();
-    expect(apiFetch).not.toHaveBeenCalled();
-    expect(native.nativeAppInfo).not.toHaveBeenCalled();
-
-    state.provisional = false;
-    view.rerender(<SystemScheduleForwarder />);
-    await waitFor(() => expect(callsFor('/api/system-schedule/claim')).toHaveLength(1));
-    expect(callsFor('/api/version')).toHaveLength(1);
-  });
-});

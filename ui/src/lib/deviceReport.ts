@@ -95,19 +95,13 @@ const BINDING_TICKET = /^[A-Za-z0-9_-]{43}$/;
  * and never sent anywhere else. An App that can't attach one answers without
  * it; an older App that refuses the question is described as before.
  */
-async function describeForReport(
-  state: PageState,
-  healthBinding: boolean,
-): Promise<{
+async function describeForReport(state: PageState): Promise<{
   body: NativeDeviceDescription | null;
   ticket?: string;
 }> {
   // The Desktop app describes itself up front, and binds no Health.
   const desktop = parseNativeDeviceDescription(desktopDeviceDescription());
   if (desktop) return { body: desktop };
-  if (!healthBinding) {
-    return { body: await nativeDeviceDescription() };
-  }
   const answer = await nativeDeviceDescribe({ health_binding: true }).catch(() => null);
   const body = parseNativeDeviceDescription(answer);
   if (!body) return { body: await nativeDeviceDescription() };
@@ -130,20 +124,16 @@ async function refusedTicket(response: Response): Promise<boolean> {
  * Tells the instance who this device is, once per page load. An instance
  * without a device list answers 404; nothing here may block or surface.
  * `post` is the API client, passed in so push code reading the label does not
- * load it. When `healthBinding` is true (positive legacy instance probe only),
- * requests a one-use Health binding ticket and on refusal sends the same
- * description once more without it; a refused ticket is never sent again.
- * When `healthBinding` is false, sends only the ordinary ticketless description.
+ * load it. With a Health binding ticket, a refusal of the ticket sends the
+ * same description once more without it; a refused ticket is never sent again.
  */
 export function reportNativeDevice(
   post: (input: string, init: RequestInit) => Promise<Response>,
-  options?: { healthBinding?: boolean },
 ): Promise<void> {
-  const healthBinding = options?.healthBinding ?? true;
   const state = pageState();
   if (state.reported) return state.reported;
   const pending: Promise<void> = (async () => {
-    const { body, ticket } = await describeForReport(state, healthBinding);
+    const { body, ticket } = await describeForReport(state);
     // The instance groups a device by its installation id and takes no
     // report without one; the App has it once push has set up after sign-in.
     if (!body?.installation_id) return false;
