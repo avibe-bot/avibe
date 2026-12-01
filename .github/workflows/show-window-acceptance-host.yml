@@ -1,0 +1,19 @@
+name: Show window acceptance host
+on:
+  push:
+    branches: [acceptance/4683-released-tao]
+permissions: {}
+jobs:
+  native:
+    runs-on: macos-26
+    timeout-minutes: 3
+    steps:
+      - name: Check native host before any build
+        run: |
+          set -eu
+          sw_vers
+          df -k "$RUNNER_TEMP"
+          free_kib=$(df -k "$RUNNER_TEMP" | awk 'NR==2 {print $4}')
+          test "$free_kib" -ge 20971520 || { echo 'STOP: less than 20 GiB available before build'; exit 1; }
+          stat -f 'Console account: %Su' /dev/console
+          test "$(stat -f '%Su' /dev/console)" = "$(id -un)"
