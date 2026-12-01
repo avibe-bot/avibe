@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import en from '../../i18n/en.json';
 import { showDockId } from '../../context/dockDoc';
-import { openNativeExternal } from '../../lib/native';
+import { openNativeExternal, openNativeShowInSafari } from '../../lib/native';
 import type { ShowPageAccess } from '../../lib/showPageAccess';
 import { ShowPageShareControl } from './ShowPageShareControl';
 import { ShowPageAnnotationHost } from './ShowPageAnnotationHost';
@@ -19,7 +19,7 @@ const permissionsApi = vi.hoisted(() => ({
   getResourceAccess: vi.fn(),
   updateResourceAccess: vi.fn(),
 }));
-const native = vi.hoisted(() => ({ shell: false }));
+const native = vi.hoisted(() => ({ shell: false, homeScreen: false }));
 const platform = vi.hoisted(() => ({
   ios: false,
   safari: false,
@@ -29,6 +29,8 @@ const platform = vi.hoisted(() => ({
 vi.mock('../../lib/native', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../lib/native')>()),
   isNativeShell: () => native.shell,
+  hasNativeShowHomeScreen: () => native.homeScreen,
+  openNativeShowInSafari: vi.fn(async () => true),
   openNativeExternal: vi.fn(async () => true),
 }));
 vi.mock('../../lib/platform', async (importOriginal) => ({
@@ -101,6 +103,8 @@ beforeEach(() => {
   dock.isDocked.mockReturnValue(false);
   dock.isPinned.mockReturnValue(false);
   native.shell = false;
+  native.homeScreen = false;
+  vi.mocked(openNativeShowInSafari).mockResolvedValue(true);
   platform.ios = false;
   platform.safari = false;
   platform.standalone = false;
@@ -1394,5 +1398,51 @@ describe('the native Show window share entry', () => {
     pressTitleBarButton();
     expect(await screen.findByDisplayValue(/\/show\/ses-1\//)).toBeTruthy();
     expect(api.getShowPage).toHaveBeenCalledWith('ses-1');
+  });
+});
+
+
+describe('iOS native Home Screen entry', () => {
+  const page = { session_id: 'ses-1', visibility: 'private', active_url: 'https://instance.example/show/ses-1/',
+    public_url: 'https://instance.example/show/ses-1/', share_id: null, url_available: true, offline: false };
+  async function openControl(payload = page, access = showPageAccess()) {
+    native.shell = true;
+    native.homeScreen = true;
+    api.getShowPage.mockResolvedValue(payload);
+    api.getShowPageAccess.mockResolvedValue(access);
+    render(<I18nextProvider i18n={i18n}><ShowPageShareControl sessionId="ses-1" initialAccess={access} /></I18nextProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    await screen.findByDisplayValue(/instance.example/);
+  }
+  it('opens the current Show in embedded Safari without external-browser handoff', async () => {
+    await openControl();
+    fireEvent.click(await screen.findByRole('button', { name: 'Add to Home Screen' }));
+    await waitFor(() => expect(openNativeShowInSafari).toHaveBeenCalledWith('ses-1', page.active_url));
+    expect(openNativeExternal).not.toHaveBeenCalled();
+    expect(screen.queryByText('Add to Home Screen or Dock')).toBeNull();
+  });
+  it('uses the authorized recipient route, while a manager keeps the author route', async () => {
+    const shared = { ...page, visibility: 'limited', share_id: 'shared-show', public_url: 'https://instance.example/p/shared-show/', active_url: 'https://instance.example/p/shared-show/' };
+    await openControl(shared as typeof page);
+    fireEvent.click(await screen.findByRole('button', { name: 'Add to Home Screen' }));
+    await waitFor(() => expect(openNativeShowInSafari).toHaveBeenLastCalledWith('ses-1', shared.public_url));
+    cleanup();
+    await openControl(shared as typeof page, showPageAccess({ can_manage: true }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Add to Home Screen' }));
+    await waitFor(() => expect(openNativeShowInSafari).toHaveBeenLastCalledWith('ses-1', page.active_url));
+  });
+  it.each(['http://instance.example/show/ses-1/', 'https://token@instance.example/show/ses-1/',
+    'https://instance.example/show/ses-1/?token=secret', 'https://instance.example/show/ses-1/#secret'])('does not offer installation for unusable address %s', async (url) => {
+    await openControl({ ...page, public_url: url, active_url: url });
+    expect(screen.queryByRole('button', { name: 'Add to Home Screen' })).toBeNull();
+    expect(screen.getByText(en.chat.showPage.systemEntryUnavailableBody)).toBeTruthy();
+    expect(openNativeShowInSafari).not.toHaveBeenCalled();
+  });
+  it('reports presentation failure and restores existing actionable fallback', async () => {
+    vi.mocked(openNativeShowInSafari).mockResolvedValue(false);
+    await openControl();
+    fireEvent.click(await screen.findByRole('button', { name: 'Add to Home Screen' }));
+    expect(await screen.findByRole('button', { name: 'Open in browser' })).toBeTruthy();
+    expect(toast).toHaveBeenCalledWith(en.chat.showPage.homeScreenOpenFailed, 'error');
   });
 });

@@ -1,6 +1,46 @@
 import Foundation
+import SafariServices
 import UIKit
 import WebKit
+
+/// The same public Safari presentation path is used by external navigation and Show installation.
+@MainActor
+enum InAppSafariPresenter {
+    @discardableResult
+    static func present(_ url: URL, from host: UIViewController) -> Bool {
+        guard host.viewIfLoaded?.window != nil, !host.isBeingDismissed,
+              host.presentedViewController == nil else { return false }
+        host.present(SFSafariViewController(url: url), animated: true)
+        return true
+    }
+}
+
+/// The browser entry names a Show and a server-derived address, never credentials.
+struct ShowHomeScreenRequest {
+    let sessionID: String
+    let url: URL
+
+    static func parse(_ params: [String: Any]) -> ShowHomeScreenRequest? {
+        guard Set(params.keys) == ["sessionId", "url"],
+              let session = params["sessionId"] as? String,
+              !session.isEmpty, session.utf8.count <= 200,
+              session.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
+              !session.contains("/"), !session.contains("\\"),
+              let raw = params["url"] as? String, raw.utf8.count <= 32768,
+              let parts = URLComponents(string: raw), parts.scheme == "https",
+              parts.host?.isEmpty == false, parts.user == nil, parts.password == nil,
+              parts.query == nil, parts.fragment == nil,
+              let url = parts.url, url.absoluteString == raw,
+              WebOrigin(url: url) != nil else { return nil }
+        let path = parts.percentEncodedPath.split(separator: "/", omittingEmptySubsequences: false)
+        guard path.count == 4, path[0].isEmpty, ["show", "p"].contains(path[1]),
+              !path[2].isEmpty, path[3].isEmpty,
+              let identifier = String(path[2]).removingPercentEncoding,
+              ![".", ".."].contains(identifier), !identifier.contains("/"), !identifier.contains("\\"),
+              identifier.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { return nil }
+        return ShowHomeScreenRequest(sessionID: session, url: url)
+    }
+}
 
 /// C1 v1 outbound requests name a Show, never an arbitrary URL or local file.
 struct ShowShareRequest: Equatable {
@@ -395,6 +435,19 @@ final class ShowShareCoordinator {
     const page = await read(path);
     if (location.href !== sourceURL || page.session_id !== sessionID || page.offline === true
         || !['private','limited','public'].includes(page.visibility)) return {allowed:false};
+    if (kind === 'homeScreen') {
+      if (page.url_available === false) return {allowed:false};
+      const author = access.can_manage === true || page.visibility === 'private';
+      const href = author ? page.public_url || page.active_url || origin : page.public_url;
+      if (!href || (!author && !page.share_id)) return {allowed:false};
+      const target = new URL(href, origin);
+      if (target.protocol !== 'https:' || target.username || target.password || target.search || target.hash) return {allowed:false};
+      const route = author ? '/show/' + encodeURIComponent(sessionID) + '/'
+        : '/p/' + encodeURIComponent(page.share_id) + '/';
+      if (!author && target.pathname !== route) return {allowed:false};
+      target.pathname = route;
+      return {allowed:true, url:target.href};
+    }
     if (kind === 'link') {
       const href = page.visibility === 'limited' ? page.public_url
         : page.active_url || (page.visibility === 'private' ? '/show/' + encodeURIComponent(sessionID) + '/'

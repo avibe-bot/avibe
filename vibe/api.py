@@ -104,7 +104,9 @@ from vibe.upgrade import (
     activation_block_reason,
     activate_upgrade_candidate,
     atomic_upgrade_lock,
-    get_install_status,
+    install_snapshot,
+    upgrade_result,
+    record_install_blocked_locked,
     record_install_locked,
     build_upgrade_plan,
     defer_upgrade_activation,
@@ -8042,7 +8044,9 @@ def get_version_info(*, explicit: bool = False) -> dict:
     if managed_by:
         result["managed_by"] = managed_by
     else:
-        result["install"] = get_install_status()
+        result["install"], outcome = install_snapshot(__version__)
+        if outcome:
+            result["upgrade_result"] = outcome
         result["prereleases"] = prerelease_updates_enabled()
         try:
             auto_update = bool(V2Config.load().update.auto_update)
@@ -8076,6 +8080,9 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
             "restarting": bool,
         }
     """
+    from vibe import __version__
+
+    failed_result = upgrade_result("install_failed", None, __version__)
     if is_desktop_managed_runtime():
         return {
             "ok": False,
@@ -8105,8 +8112,6 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
             }
         target_version = version_info["latest"]
     if target_version is not None and not source_build:
-        from vibe import __version__
-
         if not has_newer_version(target_version, __version__):
             return {
                 "ok": False,
@@ -8148,6 +8153,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
     except ValueError as exc:
         return {
             "ok": False,
+            "upgrade_result": failed_result,
             "message": "Upgrade failed.",
             "output": str(exc),
             "activation_notice": None,
@@ -8156,12 +8162,15 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
     if plan.preflight_error:
         return {
             "ok": False,
+            "upgrade_result": failed_result,
             "message": "Upgrade cannot be activated safely",
             "output": plan.preflight_error,
             "activation_notice": None,
             "restarting": False,
         }
     runtime_was_running = _runtime_process_was_running()
+    pending_result = upgrade_result("installed_restart_pending", version_info.get("latest"),
+                                    __version__ if runtime_was_running else None)
 
     # Use a stable directory as cwd to avoid "Current directory does not exist"
     # errors.  The vibe service process cwd may be inside the uv tool venv
@@ -8239,6 +8248,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                         discard_atomic_uv_install_generation(plan.activation.candidate_launcher)
                         return {
                             "ok": False,
+                            "upgrade_result": failed_result,
                             "message": "Upgrade candidate failed integrity verification",
                             "output": str(exc),
                             "activation_notice": None,
@@ -8256,6 +8266,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                 if not integrity.ok:
                     return {
                         "ok": False,
+                        "upgrade_result": failed_result,
                         "message": "Upgrade installed an incomplete Python environment",
                         "output": integrity.detail,
                         "activation_notice": None,
@@ -8273,12 +8284,14 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                     restarting = True
                 except Exception as exc:
                     restart_failed = True
+                    record_install_blocked_locked()
                     runtime_output = f"Restart scheduling failed; run `vibe restart` to use the new version.\n{exc}"
         if result.returncode == 0:
             if deferred_activation_log_error is not None:
                 return {
                     "ok": True,
                     "message": "Upgrade successful. Activation will complete after this process exits.",
+                    "upgrade_result": pending_result,
                     "output": _append_upgrade_output(result.stdout, deferred_activation_log_error),
                     "activation_notice": None,
                     "restarting": auto_restart and runtime_was_running,
@@ -8294,6 +8307,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                     return {
                         "ok": True,
                         "message": "Upgrade successful. Activation will complete after this process exits.",
+                        "upgrade_result": pending_result,
                         "output": _append_upgrade_output(result.stdout, str(exc)),
                         "activation_notice": None,
                         "restarting": auto_restart and runtime_was_running,
@@ -8301,6 +8315,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                 return {
                     "ok": True,
                     "message": "Upgrade successful. Activation will complete after this process exits.",
+                    "upgrade_result": pending_result,
                     "output": _append_upgrade_output(
                         result.stdout,
                         activation_notice,
@@ -8341,12 +8356,14 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                 "ok": True,
                 "message": message,
                 "output": output,
+                "upgrade_result": {**pending_result, "state": "installed_restart_blocked"} if restart_failed else pending_result,
                 "activation_notice": activation_notice,
                 "restarting": restarting,
             }
         else:
             return {
                 "ok": False,
+                "upgrade_result": failed_result,
                 "message": "Upgrade failed",
                 "output": _append_upgrade_output(
                     result.stderr or result.stdout,
@@ -8362,6 +8379,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
             discard_atomic_uv_install_generation(plan.activation.candidate_launcher)
         return {
             "ok": False,
+            "upgrade_result": failed_result,
             "message": "Upgrade timed out",
             "output": upgrade_download_help(plan.method, _configured_backend_language()),
             "activation_notice": None,
@@ -8375,6 +8393,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
         if activation_committed:
             return {
                 "ok": True,
+                "upgrade_result": pending_result,
                 "message": "Upgrade successful.",
                 "output": str(e),
                 "activation_notice": None,
@@ -8382,6 +8401,7 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
             }
         return {
             "ok": False,
+            "upgrade_result": failed_result,
             "message": str(e),
             "output": upgrade_download_help(plan.method, _configured_backend_language()),
             "activation_notice": None,

@@ -204,11 +204,19 @@ def download(url: str, target: Path) -> None:
         url,
         headers={"User-Agent": "avibe-desktop-cua-driver-builder/1"},
     )
-    with urllib.request.urlopen(request, timeout=120) as response:
+
+    def write_stream(response) -> None:
         if response.status != 200:
             raise ValueError(f"download failed with HTTP {response.status}: {url}")
-        with target.open("wb") as output:
-            shutil.copyfileobj(response, output)
+        try:
+            with target.open("wb") as output:
+                shutil.copyfileobj(response, output)
+        except Exception:
+            target.unlink(missing_ok=True)
+            raise
+
+    retry_urlopen = run_path(str(ROOT.parent / "scripts" / "release_asset_download.py"))["retry_urlopen"]
+    retry_urlopen(request, write_stream, timeout=120)
 
 
 def extract_driver_source(manifest: dict, archive_path: Path, destination: Path) -> Path:

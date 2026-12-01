@@ -60,6 +60,7 @@ struct NativeShellMetadata: Equatable {
     static let capabilities = [
         "accountPresentation": 2,
         "app": 1,
+        "showHomeScreen": 1,
         "appLock": 1,
         "badge": 1,
         "c1.share_draft": 1,
@@ -304,6 +305,7 @@ enum NativeBridgeMethod: String, CaseIterable {
     case appLockStatus = "appLock.status"
     case appLockSetPolicy = "appLock.setPolicy"
     case appOpenExternal = "app.openExternal"
+    case appOpenShowInSafari = "app.openShowInSafari"
     case appSetAccountActionAvailable = "app.setAccountActionAvailable"
     case appShowAccount = "app.showAccount"
     case appShowInstances = "app.showInstances"
@@ -504,6 +506,7 @@ enum NativeBridgeConfiguration {
         directPageDiagnostics: DirectPageDiagnosticsProvider? = nil,
         liveActivity: @escaping LiveActivityAction = { _, _ in throw NativeBridgeError.unsupported },
         healthConnect: @escaping HealthConnectAction = { _, _, _, _ in "failed" },
+        openShowInSafari: @escaping (WKWebView, URL) -> Bool = { _, _ in false },
         showShare: ShowShareCoordinator? = nil,
         appLock: AppLockBridging? = nil,
         voiceCapture: NativeHoldCapture? = nil,
@@ -602,6 +605,7 @@ enum NativeBridgeConfiguration {
             directPageDiagnostics: directPageDiagnostics,
             liveActivity: liveActivity,
             healthConnect: healthConnect,
+            openShowInSafari: openShowInSafari,
             showShare: showShare,
             appLock: appLock,
             voiceCapture: voiceCapture,
@@ -884,6 +888,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
     private let directStatus: DirectStatusProvider?
     private let directHandover: DirectHandoverProvider?
     private let directPreference: DirectPreferenceProvider?
+    private let openShowInSafari: (WKWebView, URL) -> Bool
     private let directPageDiagnostics: DirectPageDiagnosticsProvider?
     private let showShare: ShowShareCoordinator?
     private let appLock: AppLockBridging?
@@ -950,6 +955,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
         directPageDiagnostics: DirectPageDiagnosticsProvider? = nil,
         liveActivity: @escaping LiveActivityAction = { _, _ in throw NativeBridgeError.unsupported },
         healthConnect: @escaping HealthConnectAction,
+        openShowInSafari: @escaping (WKWebView, URL) -> Bool,
         showShare: ShowShareCoordinator?,
         appLock: AppLockBridging?,
         voiceCapture: NativeHoldCapture? = nil,
@@ -1015,6 +1021,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
         self.directPageDiagnostics = directPageDiagnostics
         self.liveActivity = liveActivity
         self.healthConnect = healthConnect
+        self.openShowInSafari = openShowInSafari
         self.showShare = showShare
         self.appLock = appLock
         self.voiceCapture = voiceCapture
@@ -1575,6 +1582,34 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                 }
                 if let ticket { fresh["health_binding_ticket"] = ticket }
                 self.reply(replyHandler, result: fresh)
+            }
+        case .appOpenShowInSafari:
+            guard let request = ShowHomeScreenRequest.parse(request.params), let sourceWebView else {
+                reply(replyHandler, error: .invalidArgument("A credential-free HTTPS Show URL and sessionId are required."))
+                return
+            }
+            let sourceURL = sourceWebView.url
+            Task { @MainActor [weak self, weak sourceWebView] in
+                guard let self, let sourceWebView else { replyHandler(nil, nil); return }
+                do {
+                    let raw = try await sourceWebView.callAsyncJavaScript(
+                        ShowShareCoordinator.inspectScript,
+                        arguments: ["sessionID": request.sessionID, "kind": "homeScreen",
+                                    "origin": self.policy.instanceOrigin.serialized, "operationID": ""],
+                        in: nil, contentWorld: .defaultClient
+                    )
+                    guard let state = raw as? [String: Any], state["allowed"] as? Bool == true,
+                          state["url"] as? String == request.url.absoluteString,
+                          sourceWebView.url == sourceURL,
+                          sourceURL.flatMap({ WebOrigin(url: $0, requiresHTTPS: false) }) == self.policy.instanceOrigin,
+                          sourceWebView.window != nil else {
+                        self.reply(replyHandler, error: .forbidden)
+                        return
+                    }
+                    self.reply(replyHandler, result: ["opened": self.openShowInSafari(sourceWebView, request.url)])
+                } catch {
+                    self.reply(replyHandler, error: .forbidden)
+                }
             }
         case .appOpenExternal:
             guard
