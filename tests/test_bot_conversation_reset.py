@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from dataclasses import replace
 from datetime import datetime
 from unittest.mock import AsyncMock
 
@@ -18,10 +19,11 @@ from core.agent_core.harness.projection import context_view
 from core.agent_core.messages import ToolCallBlock, UserMessage, text
 from core.agent_core.tools.base import JobStatus, ToolResult
 from core.agent_input import AgentInputMetadata, format_harness_time
+from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
 from core.control_requests import OPERATIONS
 from core.session_turns import DeliveryRequest, SessionTurnManager, Turn
 from modules.agents.vibey.tools import ToolSuite
-from storage import message_deliveries
+from storage import message_deliveries, messages_service
 from storage.background import SQLiteBackgroundTaskStore
 from storage.models import agent_sessions
 from tests.agent_core.fakes import SELECTION, FakeJobHost, FakeModelRouter, ScriptedProvider, assistant
@@ -278,6 +280,109 @@ async def test_reset_joins_stop_and_defers_fifo_while_preserving_definitions(eng
         allow_cleanup.set()
         await asyncio.gather(holder, reset, return_exceptions=True)
         definitions.close()
+
+
+async def test_reset_replays_unanswered_steers_after_the_divider(engine, session, tmp_path):
+    bot_id = "ses_main"
+    with engine.begin() as conn:
+        _insert_session(conn, bot_id, _SCOPES["avibe"])
+    held = asyncio.Event()
+
+    async def unfinished(_request, _cancel):
+        held.set()
+        await asyncio.Future()  # The Reset must interrupt this request.
+        yield Done(assistant("not committed"))
+
+    bot = _Harness(engine, tmp_path, "avibe", [unfinished, [Done(assistant("answer after reset"))]], session_id=bot_id)
+    old = bot.request("discard old work")
+    old_turn_id = old.context.platform_specific["turn_token"]
+    controller = TurnController()
+    controller.agent_service.agents["vibey"] = bot.agent
+    manager = SessionTurnManager(controller, build_context=_context)
+    manager._engine = engine
+
+    async def stop(_context):
+        return await bot.agent.handle_stop(replace(old, message="stop"))
+
+    controller.command_handler.handle_stop = AsyncMock(side_effect=stop)
+
+    async def old_turn():
+        await bot.agent.handle_message(old)
+        assert await manager.terminalize_turn(old_turn_id, outcome="canceled")
+        manager.in_flight.pop(bot_id)
+
+    async def start(_session_id, context, message, **kwargs):
+        await bot.agent.handle_message(replace(old, context=context, message=message, user_message=message))
+
+    manager._run = start
+    running = asyncio.create_task(old_turn())
+    manager.in_flight[bot_id] = Turn(task=running, context=old.context, logical_turn_id=old_turn_id)
+    try:
+        await asyncio.wait_for(held.wait(), 3)
+        native, = bot.controller.started
+        manager._active_identity = lambda backend, session_id, turn_id: (turn_id, native)
+        steers = ("steer first", "steer second")
+        for body in steers:
+            delivery_id, attempt_id = bot.open_steer(body, old_turn_id, native)
+            receipt = await bot.agent.steer_active_turn(
+                SteerRequest(bot_id, old_turn_id, native, body, attempt_id=attempt_id),
+                ActiveSteerTarget("runtime", old_turn_id, old.context, old, bot.agent),
+            )
+            assert receipt.outcome is SteerOutcome.ACCEPTED
+            bot.accept_steer(delivery_id, attempt_id, old_turn_id)
+        assert (await asyncio.wait_for(manager.reset_bot_conversation(bot_id, notice="Conversation reset"), 4))["ok"]
+        old_wire, new_wire = map(_wire_bytes, bot.provider.requests)
+        assert b"discard old work" not in new_wire
+        assert new_wire.count(b"conversation reset by the user") == 1
+        first, second = (body.encode() for body in steers)
+        assert first not in old_wire and second not in old_wire
+        assert new_wire.count(first) == new_wire.count(second) == 1
+        assert new_wire.index(b"conversation reset by the user") < new_wire.index(first) < new_wire.index(second)
+        with engine.connect() as conn:
+            rows = messages_service.list_session_messages(conn, session_id=bot_id, types=messages_service.TRANSCRIPT_TYPES)
+        assert [row["text"] for row in rows["messages"]] == [
+            "discard old work", *steers, "Conversation reset", "answer after reset",
+        ]
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
+@pytest.mark.parametrize("handled", ["reply", "tool"])
+async def test_idle_reset_retains_only_unhandled_steers_and_queues_them_once(engine, session, tmp_path, handled):
+    bot_id = "ses_main"
+    with engine.begin() as conn:
+        _insert_session(conn, bot_id, _SCOPES["avibe"])
+    bot = _Harness(engine, tmp_path, "avibe", [], session_id=bot_id)
+    old = bot.request("old input")
+    turn_id = old.context.platform_specific["turn_token"]
+    bot.controller._native_start(old.context)
+    native, = bot.controller.started
+    store = bot.agent.store
+    await store.consume_input(bot_id, old.context.platform_specific["delivery_id"], UserMessage((text("old input"),)))
+    first_id, attempt = bot.open_steer("already handled", turn_id, native)
+    bot.accept_steer(first_id, attempt, turn_id)
+    await store.consume_input(bot_id, first_id, UserMessage((text("already handled"),)))
+    calls = (ToolCallBlock(id="old_call", name="read", arguments={}),) if handled == "tool" else ()
+    await store.append_response(bot_id, assistant("handled", calls=calls), final=not calls)
+    second_id, attempt = bot.open_steer("unhandled steer", turn_id, native)
+    bot.accept_steer(second_id, attempt, turn_id)  # Late receipt; T3 has not added it to context yet.
+    _owner_settled(engine, old)
+
+    controller = TurnController()
+    controller.agent_service.agents["vibey"] = bot.agent
+    manager = SessionTurnManager(controller, build_context=_context)
+    manager._engine = engine
+    # Keep the queued copy unclaimed so a second reset can race it while idle.
+    manager._resume_post_terminal = AsyncMock()
+    for _ in range(2):
+        assert (await manager.reset_bot_conversation(bot_id, notice="Conversation reset"))["ok"]
+    with engine.connect() as conn:
+        queued, = message_deliveries.list_queued(conn, bot_id)
+        assert queued["text"] == "unhandled steer"
+    rows = await bot.context_rows()
+    assert any(row.row_id == second_id and row.kind == "input" for row in rows)
+    assert context_view(rows).messages == ()
 
 
 @pytest.mark.parametrize(("language", "expected"), [("en", "Conversation reset"), ("zh", "已重置对话")])

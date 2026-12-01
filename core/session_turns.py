@@ -9796,6 +9796,7 @@ class SessionTurnManager:
         from core.bots import BOT_BACKEND
         from modules.agents.vibey.agent import VibeyAgent
         from storage.agent_session_rows import is_bot_session
+        from storage.models import session_turns
 
         def failure(code: str) -> dict[str, Any]:
             return {"ok": False, "session_id": session_id, "code": code}
@@ -9811,6 +9812,14 @@ class SessionTurnManager:
         def active() -> dict[str, Any] | None:
             with self._sqlite_engine().connect() as conn:
                 return delivery_store.active_turn(conn, session_id)
+
+        def last_turn_id() -> str | None:
+            # Reset can first return busy after already stopping the Turn, or race
+            # its natural end. The next attempt still owns its unanswered tail.
+            with self._sqlite_engine().connect() as conn:
+                return conn.execute(select(session_turns.c.id).where(
+                    session_turns.c.session_id == session_id,
+                ).order_by(session_turns.c.created_at.desc(), session_turns.c.id.desc()).limit(1)).scalar_one_or_none()
 
         if session_id in self._resetting_conversations:
             return failure("session_reset_busy")
@@ -9849,7 +9858,8 @@ class SessionTurnManager:
                         return failure("session_reset_stop_failed")
             except TimeoutError:
                 return failure("session_reset_stop_failed")
-            result = await adapter.reset_conversation(session_id, notice=notice)
+            stopped_turn_id = predecessor or await self._run_off_loop(last_turn_id)
+            result = await adapter.reset_conversation(session_id, notice=notice, stopped_turn_id=stopped_turn_id)
             if not result.get("ok"):
                 return failure(result["code"])
             from core.inbox_events import bus
