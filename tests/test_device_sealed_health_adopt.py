@@ -40,7 +40,7 @@ def private_digest(store):
 @pytest.mark.parametrize('variant', ['pair','pair-signed-null'])
 def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,variant,request):
     legacy = pytest.importorskip('storage.device_legacy_attach', reason='composed upgrade case requires S1b')
-    from storage import device_legacy_health as index, device_legacy_notice as notice
+    from storage import device_legacy_notice as notice
     producer, home = tmp_path/'producer', tmp_path/'released'
     producer.mkdir(); home.mkdir(mode=0o700)
     run_phone(released_source('v3.2.9', producer),home,variant)
@@ -70,9 +70,10 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
         legacy.prepare(verified,engine,0)
         if notice.stage(verified):
             notice.reconcile(verified,engine)
-        with index.prepared_health_index(verified) as index_pair, devices._live_transaction() as (reg,owner,_,_):
+        with engine.connect() as reg:
             assert schedule._incarnation(reg) is None
-            assert index_pair(reg,owner)
+        new,challenge = candidate()
+        owner_code = devices.issue_paired_link(viewer,who.instance_id,{'challenge':challenge})['code']
         # This is a real signed GET of a visible row with both reconcile aliases fatal.
         from tests.test_instance_device_registry import client, listing, ORIGIN
         browser = client(signed)
@@ -105,9 +106,7 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
         with pytest.raises(MobileError, match='device_unauthorized'):
             devices.redeem_link({'code':code,'credential':other},old['credential'])
         assert private_digest(store)==baseline
-        new,challenge=candidate()
-        code=devices.issue_link(viewer,who.instance_id,{'challenge':challenge})['code']
-        assert devices.redeem_link({'code':code,'credential':new},old['credential'])['device_id']==did
+        assert devices.redeem_link({'code':owner_code,'credential':new},old['credential'])['device_id']==did
         # Before manifest/upload: the first signed link itself published the grant.
         # No separate consent code or Health connect request was issued.
         with engine.connect() as reg:

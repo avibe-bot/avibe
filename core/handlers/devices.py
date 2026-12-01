@@ -1,7 +1,7 @@
 """Instance-side device operations. Callers pass signed request facts, not body-supplied identity."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import json
 import time
@@ -177,7 +177,12 @@ def cancel_item(ctx, capability, item_id, *, device=None, wait=0):
     return device_schedule.cancel_item(ctx, capability, item_id, device=device, wait=wait)
 
 
-def issue_link(viewer, instance, data):
+def issue_paired_link(viewer, instance, data):
+    from storage.device_cutover import open_paired_source
+    return issue_link(viewer, instance, data, open_source=open_paired_source)
+
+
+def issue_link(viewer, instance, data, *, open_source=None):
     _enabled()
     object_fields(data, {'challenge'}, {'mode'})
     if ('mode' in data and data['mode'] != 'rotate') or not isinstance(data['challenge'], str) or not registry.TOKEN.fullmatch(data['challenge']):
@@ -188,12 +193,24 @@ def issue_link(viewer, instance, data):
     expected = _scope(V2Config.load())
     if (instance, binding) != expected[:2]:
         raise MobileError('instance_not_eligible', 403)
-    with _preflight_read() as db:
-        registry.issuer(db, binding, subject, sid, int(time.time()))
-    with _live_transaction() as (db, owner, now, _):
-        if expected != (owner.instance, owner.binding, owner.pairing_epoch):
-            raise MobileError('instance_not_eligible', 403)
-        return registry.issue(db, owner, subject, sid, now, challenge=data['challenge'], rotate='mode' in data)
+    from storage.device_legacy_health import prepared_health_index
+    from storage.device_legacy_provider import serving_errors
+    with serving_errors():
+        with _preflight_read() as db:
+            registry.issuer(db, binding, subject, sid, int(time.time()))
+            selected = open_source(db) if open_source is not None else None
+        # Hash/borrow evidence before the writer. Only index on a live owner
+        # observation and an admitted code issuance in the same transaction.
+        indexing = prepared_health_index(selected) if open_source is not None else nullcontext()
+        with indexing as index, _live_transaction() as (db, owner, now, _):
+            if expected != (owner.instance, owner.binding, owner.pairing_epoch):
+                raise MobileError('instance_not_eligible', 403)
+            if open_source is not None and open_source(db) != selected:
+                raise MobileError('private_storage_unavailable', 503)
+            issued = registry.issue(db, owner, subject, sid, now, challenge=data['challenge'], rotate='mode' in data)
+            if index is not None and subject == owner.subject:
+                index(db, owner)
+            return issued
 
 
 def redeem_link(data, prior):

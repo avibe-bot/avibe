@@ -156,7 +156,7 @@ def register_device_channel_routes(app):
                     if path == SIGNED_APPROVAL_PATH:
                         result = await asyncio.to_thread(devices.issue_health_approval, context, viewer, data)
                     else:
-                        result = await asyncio.to_thread(devices.issue_link, viewer, context.instance_id, data)
+                        result = await asyncio.to_thread(devices.issue_paired_link, viewer, context.instance_id, data)
                 elif path == REDEEM_PATH:
                     prior = credential(request) if 'authorization' in request.headers else None
                     data = await body(request, limit=4096)

@@ -12,6 +12,7 @@ from core.mobile_health_contract import MobileError
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.models import remote_device_sessions
+from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
 from vibe import ui_server
 from vibe import ui_device_channel_routes as routes
 
@@ -41,7 +42,7 @@ def enrollment(monkeypatch):
     return ('binding','person',True,'signed')
 
 
-def test_signed_issue_native_redeem_manifest_and_retire(enrollment, monkeypatch):
+def test_signed_issue_native_redeem_manifest_and_retire(enrollment, monkeypatch, seal_home):
     token, challenge = candidate()
     client = ui_server.app.test_client()
     # The signed endpoint never inherits the native origin/CSRF exemption.
@@ -54,6 +55,14 @@ def test_signed_issue_native_redeem_manifest_and_retire(enrollment, monkeypatch)
     context = SimpleNamespace(instance_id='instance')
     original = ui_server._request_authorization_context
     monkeypatch.setattr(ui_server, '_request_authorization_context',lambda *a,**kw: original(*a,**kw) if a or kw else context)
+    # The earlier additive fixture stops before the cut. A signed request
+    # cannot issue against that main; the same caller can issue after pairing.
+    refused = client.post(routes.SIGNED_LINK_PATH, json={'challenge':challenge},headers=headers)
+    assert (refused.status_code, refused.json()) == (503, {'ok':False,'code':'private_storage_unavailable'})
+    from core.handlers.devices import registry
+    with get_cached_sqlite_engine().connect() as reg:
+        assert reg.execute(registry.codes.select()).first() is None
+    seal_home()  # Storage/ingress fixture, not a release-graph cutover proof.
     issue = client.post(routes.SIGNED_LINK_PATH, json={'challenge':challenge},headers=headers)
     assert issue.status_code == 200, issue.text
     redeem = client.post(routes.REDEEM_PATH,json={'code':issue.json()['code'],'credential':token})
