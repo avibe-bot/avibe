@@ -17,6 +17,7 @@ from storage import device_channel_registry as registry, device_link_read_proof 
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.mobile_store import mobile_store_path
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
 from tests.test_mobile_health_read_proof import clock, mobile_http, store  # noqa: F401
 from tests.test_mobile_health_owner_subject import SUBJECT, new_pair, subject_identity
 from vibe import permissions, runtime
@@ -234,6 +235,7 @@ def test_failed_refresh_preserves_only_original_deadline(channel, monkeypatch):
     assert validated(cfg) is None and len(calls) == 1
 
 
+@pytest.mark.parametrize('channel', ['started'], indirect=True)
 def test_link_only_sweep_installed_only_while_needed(channel, tmp_path, monkeypatch):
     import asyncio
     from core import inbox_events
@@ -244,12 +246,23 @@ def test_link_only_sweep_installed_only_while_needed(channel, tmp_path, monkeypa
     service = ScheduledTaskService(controller=SimpleNamespace(platform_settings_managers={}),
                                    store=ScheduledTaskStore(tmp_path / 'tasks.json'))
     service.scheduler = _StubScheduler()
+    def assert_witnessed_empty():
+        # On a started empty home the released basename is a directory, not a database.
+        sentinel = mobile_store_path()
+        assert sentinel.is_dir()
+        marker, = sentinel.iterdir()
+        assert marker.read_bytes() == b''
+        assert not list(sentinel.parent.glob('device-v1.sqlite3*'))
+
     async def exercise():
+        assert_witnessed_empty()
         service.start()
         try:
             await service._mobile_probe
+            assert_witnessed_empty()
             assert service.scheduler.get_job('device-link-owner-check') is None and not calls
             raw, _ = await asyncio.to_thread(enroll, channel)
+            assert_witnessed_empty()
             service._request_mobile_probe()
             await service._mobile_probe
             job = service.scheduler.get_job('device-link-owner-check')
@@ -257,15 +270,15 @@ def test_link_only_sweep_installed_only_while_needed(channel, tmp_path, monkeypa
             service.reconcile_jobs()
             assert service.scheduler.get_job('device-link-owner-check') is job
             calls.clear()
-            await service._link_owner_sweep()
+            await job.func(*job.args)
             assert validated(cfg) and len(calls) == 1
             with get_cached_sqlite_engine().begin() as db:
                 registry.close_admission(db, raw, int(time.time()))
-            await service._link_owner_sweep()  # An already scheduled tick after unlink does no GET.
+            await job.func(*job.args)  # An already scheduled tick after unlink does no GET.
             service._request_mobile_probe()
             await service._mobile_probe
             assert service.scheduler.get_job('device-link-owner-check') is None and len(calls) == 1
-            assert not mobile_store_path().exists()
+            assert_witnessed_empty()
         finally:
             await service.stop()
     asyncio.run(exercise())
