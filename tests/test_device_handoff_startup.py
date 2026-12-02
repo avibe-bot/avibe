@@ -332,12 +332,14 @@ def test_locked_read_retries_only_within_one_budget(monkeypatch):
 
 
 @pytest.mark.parametrize('phase', ['hot-journal', 'initial'])
-def test_drained_registry_refusal_survives_child_exit(tmp_path, monkeypatch, phase):
+def test_drained_registry_refusal_survives_child_exit(tmp_path, monkeypatch, phase, released_device_data):
     import time
     from tests.test_migration_space import _crashed_database, protected_bytes
 
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'instance'))
     path = _crashed_database(tmp_path, wal=False) if phase == 'hot-journal' else paths.get_sqlite_state_path()
+    if phase == 'initial':
+        released_device_data(path)
     path.parent.mkdir(exist_ok=True, parents=True)
     before = protected_bytes(path)
     code = '''
@@ -401,7 +403,7 @@ def test_hot_registry_with_incomplete_coverage_is_not_pre_cut_or_partial(tmp_pat
         runtime.release_service_instance_lock()
 
 
-def test_deferred_first_create_death_resumes_real_preparation_in_place(tmp_path, monkeypatch):
+def test_deferred_first_create_death_resumes_real_preparation_in_place(tmp_path, monkeypatch, released_device_data):
     import main
     from tests.test_device_health_release_compat import phone_env
 
@@ -409,6 +411,7 @@ def test_deferred_first_create_death_resumes_real_preparation_in_place(tmp_path,
     home.mkdir()
     env = phone_env(home)
     monkeypatch.setenv('AVIBE_HOME', env['AVIBE_HOME'])
+    released_device_data()
     code = '''
 from types import SimpleNamespace
 import os, main
@@ -446,9 +449,10 @@ with main._shipping_preparation() as prepare:
 
 
 @pytest.mark.parametrize('when', ['in-census', 'before-repair', 'after-repair'])
-def test_lost_physical_service_lock_refuses_start_and_preserves_successor(monkeypatch, when):
+def test_lost_physical_service_lock_refuses_start_and_preserves_successor(monkeypatch, when, released_device_data):
     import main
 
+    released_device_data()
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     lock = runtime.get_service_lock_path()
     pid = paths.get_runtime_pid_path()
@@ -477,11 +481,12 @@ def test_lost_physical_service_lock_refuses_start_and_preserves_successor(monkey
     assert not paths.get_sqlite_state_path().exists()
 
 
-def test_busy_installer_does_not_seed_or_hold_up_deferred_service(monkeypatch):
+def test_busy_installer_does_not_seed_or_hold_up_deferred_service(monkeypatch, released_device_data):
     from concurrent.futures import ThreadPoolExecutor
     import threading
     from vibe import restart_supervisor as supervisor, upgrade
 
+    released_device_data()
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     old = handoff.processes.Generation(700000, 'released', 'ui')
     monkeypatch.setattr(handoff.processes, 'discover', lambda **_: {old})
@@ -557,10 +562,11 @@ def test_deferred_prepare_on_unfamiliar_additive_revision(monkeypatch, cut_evide
     assert not ddl and _snapshot(registry) == before
 
 
-def test_deferred_preparation_rejects_registered_cut_before_repair(monkeypatch, tmp_path):
+def test_deferred_preparation_rejects_registered_cut_before_repair(monkeypatch, tmp_path, released_device_data):
     import main
     from tests.fixtures.device_handoff_graph import cut_graph
 
+    released_device_data()
     def unavailable(**_):
         raise handoff.processes.CoverageUnknown
     monkeypatch.setattr(handoff.processes, 'discover', unavailable)
@@ -577,12 +583,13 @@ def test_deferred_preparation_rejects_registered_cut_before_repair(monkeypatch, 
         runtime.release_service_instance_lock()
 
 
-def test_published_child_can_register_while_deferred_service_prepares_and_runs(monkeypatch, tmp_path):
+def test_published_child_can_register_while_deferred_service_prepares_and_runs(monkeypatch, tmp_path, released_device_data):
     import main
     from core.controller import Controller
     from tests.test_service_readiness import _install_runtime_ready_dependencies
     from vibe import restart_supervisor
 
+    released_device_data()
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     monkeypatch.setattr(restart_supervisor, 'schedule_restart', lambda **_: pytest.fail('recursively scheduled'))
     monkeypatch.setattr(handoff, '_active_supervisor', lambda: {'stage_durations': {'wait_service_lock_release_seconds': 0}})
@@ -590,7 +597,7 @@ def test_published_child_can_register_while_deferred_service_prepares_and_runs(m
     # This child uses the real registration lock, but never constructs a server.
     pkg = runtime_overlay(tmp_path)
     (pkg/'ui_server.py').write_text('from vibe.runtime import register_ui_start as run_ui_server\n')
-    env = {k: os.environ[k] for k in ('HOME', 'AVIBE_HOME', 'PATH')}
+    env = {k: os.environ[k] for k in ('HOME', 'AVIBE_HOME', 'PATH', 'TMPDIR') if k in os.environ}
     env['PYTHONPATH'] = str(Path(__file__).resolve().parents[1])
     code = ('from vibe.ui_server import run_ui_server; import sys; print("born",flush=True); sys.stdin.readline(); '
             'run_ui_server(); print("registered",flush=True); sys.stdin.readline()')
@@ -678,9 +685,10 @@ def test_candidate_restart_uses_exact_code_not_ambient_import_path(monkeypatch, 
 
 
 @pytest.mark.parametrize('serving', [False, True], ids=['retiree-deadline', 'unrecorded-serving'])
-def test_unpublished_ui_never_turns_timeout_into_permission(monkeypatch, serving):
+def test_unpublished_ui_never_turns_timeout_into_permission(monkeypatch, serving, released_device_data):
     from vibe import restart_supervisor as supervisor
 
+    released_device_data()
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     previous = handoff.processes.Generation(700000, 'old-generation', 'ui')
     clock, restarts = [0.0], []

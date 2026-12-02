@@ -198,9 +198,10 @@ def test_service_replays_notice_staging_after_pair_commit(tmp_path, monkeypatch)
             runtime.release_service_instance_lock()
 
 
-def test_sealed_connection_admits_its_stamp_without_planning_a_successor(tmp_path, monkeypatch):
+def test_sealed_connection_admits_its_stamp_without_planning_a_successor(tmp_path, monkeypatch, released_device_data):
     from storage.device_migration_target import check_connection_cut
 
+    released_device_data()
     main = paths.get_sqlite_state_path()
     ensure_sqlite_state()
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
@@ -223,13 +224,14 @@ def test_sealed_connection_admits_its_stamp_without_planning_a_successor(tmp_pat
 
 
 @pytest.mark.parametrize('fault', ['stamp-abort', 'wrong-url', 'configuration'])
-def test_guarded_service_preparation_reports_only_storage_failure_after_exit(tmp_path, monkeypatch, fault):
+def test_guarded_service_preparation_reports_only_storage_failure_after_exit(tmp_path, monkeypatch, fault, released_device_data):
     from tests.test_device_health_release_compat import phone_env
 
     home = tmp_path / 'home'
     home.mkdir(mode=0o700)
     env = {**phone_env(home), 'TMPDIR': os.environ.get('TMPDIR', str(tmp_path))}
     monkeypatch.setenv('AVIBE_HOME', env['AVIBE_HOME'])
+    released_device_data()
     ensure_sqlite_state()
     registry = paths.get_sqlite_state_path()
     with closing(sqlite3.connect(registry)) as db, db:
@@ -536,7 +538,7 @@ with cut_graph(Path(sys.argv[1])):
 
 
 @pytest.mark.parametrize('fault', ['before-proof', 'during-bootstrap', 'after-main', 'after-private'])
-def test_dead_holder_never_leaves_admission_for_the_next_start(monkeypatch, tmp_path, fault):
+def test_dead_holder_never_leaves_admission_for_the_next_start(monkeypatch, tmp_path, fault, released_device_data):
     # No listeners, signals, or machine-wide process inventory on a developer
     # host. A dying test process exercises real SQLite and both kernel locks.
     from tests.test_device_health_release_compat import phone_env
@@ -548,6 +550,8 @@ def test_dead_holder_never_leaves_admission_for_the_next_start(monkeypatch, tmp_
     if fault != 'during-bootstrap':
         ensure_sqlite_state()
         MobileStore()
+    else:
+        released_device_data()
     code = '''
 import os, sys
 from pathlib import Path

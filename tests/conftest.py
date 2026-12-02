@@ -76,6 +76,8 @@ import pytest
 from tests import network_guard, process_reaper
 from tests.fake_pid_helpers import PID_LIMIT
 
+pytest_plugins = ('tests.fixtures.guarded_device_home',)
+
 REAL_USER_HOME = Path.home()
 _SQLITE_DEFAULT_STATE_MODULES: dict[Path, bool] = {}
 

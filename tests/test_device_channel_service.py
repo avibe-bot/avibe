@@ -23,8 +23,10 @@ def candidate():
 
 
 @pytest.fixture
-def enrollment(monkeypatch):
+def enrollment(monkeypatch, request):
     from tests.device_channel_fixture import enable_channel
+    if getattr(request, 'param', None) == 'guarded':
+        request.getfixturevalue('released_device_data')()
     enable_channel(monkeypatch)
     ensure_sqlite_state()
     now = int(time.time())
@@ -42,6 +44,7 @@ def enrollment(monkeypatch):
     return ('binding','person',True,'signed')
 
 
+@pytest.mark.parametrize('enrollment', ['guarded'], indirect=True)
 def test_signed_issue_native_redeem_manifest_and_retire(enrollment, monkeypatch, seal_home):
     token, challenge = candidate()
     client = ui_server.app.test_client()

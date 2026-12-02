@@ -93,7 +93,7 @@ def test_unguarded_successor_request_stops_at_declared_parent(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize('ships,missing_main', [(False, False), (True, False), (False, True), (True, True)])
-def test_first_transaction_crash_leaves_a_recoverable_registry(tmp_path, monkeypatch, ships, missing_main):
+def test_first_transaction_crash_leaves_a_recoverable_registry(tmp_path, monkeypatch, ships, missing_main, released_device_data):
     import os
     import subprocess
     import sys
@@ -103,6 +103,7 @@ def test_first_transaction_crash_leaves_a_recoverable_registry(tmp_path, monkeyp
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', ships)
 
     db = tmp_path / 'vibe.sqlite'
+    released_device_data(db)
     child = subprocess.run([sys.executable, '-c', (
         'import os, sqlite3, sys\n'
         'db = sqlite3.connect(sys.argv[1])\n'
@@ -359,12 +360,13 @@ def test_owner_proof_reservation_refuses_orphan_before_dbapi(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize('entry', ['lookup', 'reconnect', 'optional-writer'])
-def test_cached_writers_keep_selected_alias(tmp_path, monkeypatch, entry):
+def test_cached_writers_keep_selected_alias(tmp_path, monkeypatch, entry, released_device_data):
     from config import paths
     from core import device_channel_release
     from storage import db as factory
 
     registry = tmp_path / 'registry.sqlite'
+    released_device_data(registry)
     migrations.run_migrations(registry)
     alias = tmp_path / 'selected.sqlite'
     alias.symlink_to(registry)

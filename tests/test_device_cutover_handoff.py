@@ -61,7 +61,8 @@ def test_startup_classifies_authoritative_registry_without_creating_a_private_st
     assert not (db_path.parent / 'mobile').exists()
 
 
-def test_cannot_enter_storage_behind_an_inaccessible_predecessor(monkeypatch):
+def test_cannot_enter_storage_behind_an_inaccessible_predecessor(monkeypatch, released_device_data):
+    released_device_data()
     blocker = handoff.processes.Blocker(71, '1234.5', 'process command unreadable', 'argv_unavailable')
     def unknown(**_):
         raise handoff.processes.CoverageUnknown(blocker)
@@ -85,10 +86,11 @@ def test_cannot_enter_storage_behind_an_inaccessible_predecessor(monkeypatch):
 
 
 @pytest.mark.parametrize('shape', ['script', 'relative', 'directory-alias', 'module', 'checkout'])
-def test_prior_service_worker_outlives_released_lock_and_missing_record(monkeypatch, tmp_path, shape):
+def test_prior_service_worker_outlives_released_lock_and_missing_record(monkeypatch, tmp_path, shape, released_device_data):
     # The worker owns no record when the new startup takes service.lock. Only
     # an inert test-owned process runs; no controller or listener is started.
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'instance'))
+    released_device_data()
     pkg = runtime_overlay(tmp_path / 'released')
     script = pkg.parent/'main.py' if shape == 'checkout' else pkg/'service_main.py'
     script.write_text('''from vibe import runtime
@@ -101,7 +103,7 @@ print('unlocked', flush=True)
 sys.stdin.readline()
 ''')
     root = Path(__file__).resolve().parents[1]
-    env = {key: os.environ[key] for key in ('PATH', 'HOME', 'SYSTEMROOT', 'AVIBE_HOME') if key in os.environ}
+    env = {key: os.environ[key] for key in ('PATH', 'HOME', 'SYSTEMROOT', 'AVIBE_HOME', 'TMPDIR') if key in os.environ}
     cwd = pkg.parent
     arg = str(script)
     if shape == 'relative':
@@ -258,7 +260,8 @@ def test_contended_start_rechecks_state_in_canonical_lock_order(monkeypatch):
     (True, True, True, True),     # independent container has republished after stop
 ])
 def test_active_job_waits_for_known_retiree_not_a_respawning_source(monkeypatch, published, container,
-                                                                    stop_finished, unknown):
+                                                                    stop_finished, unknown, released_device_data):
+    released_device_data()
     p = handoff.processes.Generation(71, 'P', 'ui')
     clock = [0]
     def tick(_):
@@ -348,7 +351,7 @@ def test_service_only_restart_promotes_only_when_owed_and_never_races_ui(monkeyp
 
 
 @pytest.mark.parametrize('mode', ['rewritten', 'fresh', 'missing', 'companion', 'released-republication'])
-def test_ordinary_supervisor_retires_only_published_generations(tmp_path, monkeypatch, mode):
+def test_ordinary_supervisor_retires_only_published_generations(tmp_path, monkeypatch, mode, released_device_data):
     """The incumbent writers publish themselves. Stop real inert children; never start a runtime."""
     from contextlib import ExitStack
     import socket
@@ -360,6 +363,7 @@ def test_ordinary_supervisor_retires_only_published_generations(tmp_path, monkey
     pkg = released_publishers(tree)
     home = tmp_path/'instance'
     monkeypatch.setenv('AVIBE_HOME', str(home))
+    released_device_data()
     repo = Path(__file__).resolve().parents[1]
     env = {k: os.environ[k] for k in ('HOME', 'PATH', 'SYSTEMROOT', 'TMPDIR') if k in os.environ}
     env.update(AVIBE_HOME=str(home), PYTHONPATH=os.pathsep.join(map(str, (tree, repo))), PYTHONDONTWRITEBYTECODE='1')
@@ -701,9 +705,10 @@ def test_repeated_owed_restart_requests_join_one_job_but_not_a_different_target(
 
 
 @pytest.mark.parametrize('conflict', [False, True], ids=['verified-selection', 'stable-record-conflict'])
-def test_direct_candidate_abandons_gate_before_request_and_never_uses_stop_receipt(monkeypatch, conflict):
+def test_direct_candidate_abandons_gate_before_request_and_never_uses_stop_receipt(monkeypatch, conflict, released_device_data):
     from vibe import restart_supervisor as supervisor
 
+    released_device_data()
     # No real process or signal: the stop boundary sees the original role/birth
     # selection, but can take the gate and cannot borrow a storage grant.
     ui = handoff.processes.Generation(71, 'old-ui', 'ui')

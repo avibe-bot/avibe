@@ -30,6 +30,8 @@ def channel(tmp_path, monkeypatch, request):
     from tests.test_mobile_health import _save_config
     if getattr(request, 'param', None) in {'started', 'paired'} or 'store' in request.fixturenames:
         request.getfixturevalue('fresh_paired_home')
+    elif getattr(request, 'param', None) == 'released':
+        request.getfixturevalue('released_device_data')(kind='alarm')
     cfg = _save_config(tmp_path)
     cloud = cfg.remote_access.vibe_cloud
     cloud.instance_kind, cloud.instance_secret = 'personal', 'fixture-secret'
@@ -144,6 +146,7 @@ def test_refresh_selects_usable_witness_without_substituting_on_validation(chann
     assert proof.prepare_schedule_proof() and validated(cfg).witness_device == 'second'
 
 
+@pytest.mark.parametrize('channel', ['released'], indirect=True)
 def test_link_only_refresh_and_rotation_never_open_health(channel, monkeypatch):
     cfg, _, calls = channel
     assert not mobile_store_path().exists()
@@ -208,6 +211,7 @@ def test_unpublished_grant_fields_cannot_endorse_legacy_enrollment(channel, stor
     assert proof.local_result(lambda *_: pytest.fail('link columns without published consent')) is None
 
 
+@pytest.mark.parametrize('channel', ['released'], indirect=True)
 def test_issued_proof_is_ignored_by_an_off_build(channel, monkeypatch):
     cfg, _, calls = channel
     enroll(channel)
@@ -286,6 +290,7 @@ def test_link_only_sweep_installed_only_while_needed(channel, tmp_path, monkeypa
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize('channel', ['released'], indirect=True)
 def test_index_rollback_preserves_live_links(channel):
     from alembic import command
     from config import paths

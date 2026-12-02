@@ -19,6 +19,8 @@ SITES = {
     # Bound DBAPI delegates. Unbound alternatives at the next three sites preserve OFF only.
     ('storage/db.py', 'open_bound', 'bound', 'dialect.connect'),
     ('storage/device_cutover_admission.py', '_open_registry', 'bound', 'sqlite3.connect'),
+    # Empty-move publication reopens the migration-bound, already existing main.
+    ('storage/device_empty_move.py', 'finish_empty', 'bound', 'sqlite3.connect'),
     ('storage/migrations.py', '_open_existing_for_write', 'bound', 'sqlite3.connect'),
     ('storage/migrations.py', '_open_existing_for_write', 'sqlite', 'path'),
     ('storage/backups.py', '_try_clone_sqlite_snapshot', 'bound', 'sqlite3.connect'),

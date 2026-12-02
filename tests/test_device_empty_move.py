@@ -81,6 +81,7 @@ def test_empty_move_or_guarded_start(tmp_path, monkeypatch, layout):
 
 @pytest.mark.no_sqlite_template
 def test_bare_migrator_moves_its_own_empty_registry(tmp_path, monkeypatch):
+    from storage import db as factory
     from storage.device_cutover import require_completed_main
     registry = tmp_path / 'standalone' / 'vibe.sqlite'
     registry.parent.mkdir()
@@ -91,3 +92,14 @@ def test_bare_migrator_moves_its_own_empty_registry(tmp_path, monkeypatch):
         db.execute('BEGIN')
         require_completed_main(db, path=registry)
     assert (registry.parent / 'mobile' / 'mobile.sqlite3').is_dir()
+    # A cold factory and then its optional writer must admit this exact moved file.
+    alias = registry.with_name('selected.sqlite')
+    alias.symlink_to(registry)
+    monkeypatch.setattr(paths, 'get_sqlite_state_path', lambda: alias)
+    try:
+        with factory.get_cached_sqlite_engine().connect() as conn:
+            assert conn.exec_driver_sql('SELECT version_num FROM alembic_version').scalar_one() == '20261201_0107'
+        with factory.try_admitted_sqlite_writer() as conn:
+            assert conn.exec_driver_sql('PRAGMA busy_timeout').scalar_one() == 0
+    finally:
+        factory.dispose_cached_sqlite_engines(alias)
