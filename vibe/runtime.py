@@ -11,6 +11,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -3185,11 +3186,40 @@ def ui_server_argv(python: str, host: str, port: int) -> list[str]:
     return [python, "-c", command, host, str(port)]
 
 
+_UI_BIND_RESULT_ENV = "AVIBE_UI_BIND_RESULT_PATH"
+
+
+class UIPortInUseError(RuntimeError):
+    def __init__(self, port: int):
+        super().__init__(f"UI listener port {port} is already in use")
+        self.port = port
+
+
+def _wait_for_ui_bind(pid: int, port: int, result_path: Path) -> None:
+    deadline = time.monotonic() + SERVICE_SLOW_START_TIMEOUT_SECONDS
+    while True:
+        # Observe exit before reading: the child's last action may have been
+        # to publish the port error, which takes precedence over a dead PID.
+        finished = time.monotonic() >= deadline or not pid_alive(pid)
+        try:
+            result = result_path.read_text(encoding="ascii")
+        except FileNotFoundError:
+            result = None
+        if result == "in_use":
+            raise UIPortInUseError(port)
+        if result == "listening":
+            return
+        if finished:
+            raise RuntimeError(f"Avibe Web UI did not confirm startup on port {port}")
+        time.sleep(0.05)
+
+
 def start_ui(
     host,
     port,
     *,
     wait_for_ready: bool = True,
+    require_bind: bool = False,
     start_info: ProcessStartInfo | None = None,
     launcher: ServiceLauncher | None = None,
 ):
@@ -3244,14 +3274,18 @@ def start_ui(
     # which undoes only what `start_info` names as created, never looked at.
     if start_info is not None:
         spawn_kwargs["start_info"] = start_info
-    pid = spawn_background(
-        ui_server_argv((launcher or current_service_launcher()).python, host, port),
-        pid_path,
-        "ui_stdout.log",
-        "ui_stderr.log",
-        env=runtime_environment(),
-        **spawn_kwargs,
-    )
+    argv = ui_server_argv((launcher or current_service_launcher()).python, host, port)
+    env = runtime_environment()
+    with ExitStack() as launch:
+        if require_bind:
+            # One private result per launch. HTTP replies only identify the
+            # product, not the child we just spawned or the home it serves.
+            result_dir = launch.enter_context(tempfile.TemporaryDirectory(prefix="avibe-ui-bind-"))
+            result_path = Path(result_dir) / "result"
+            env[_UI_BIND_RESULT_ENV] = str(result_path)
+        pid = spawn_background(argv, pid_path, "ui_stdout.log", "ui_stderr.log", env=env, **spawn_kwargs)
+        if require_bind:
+            _wait_for_ui_bind(pid, port, result_path)
     if wait_for_ready and not wait_for_ui_server(host, port):
         logger.warning(
             "Started UI pid=%s but required health checks did not pass for %s",

@@ -16077,6 +16077,8 @@ def cmd_start(
         ui_kwargs = {"start_info": ui_start}
         if desktop_receipt:
             ui_kwargs["wait_for_ready"] = False
+        else:
+            ui_kwargs["require_bind"] = True
         ui_pid = runtime.start_ui(bind_host, config.ui.setup_port, **ui_kwargs)
         if ui_pid is None:
             # No pid means start_ui found a stale UI it could not stop and refused
@@ -16268,6 +16270,13 @@ def cmd_start(
                 _CLI_MAINTENANCE_LOCK_HELD_MESSAGE
                 if runtime.offline_maintenance_holds_service_lock()
                 else str(exc),
+                file=sys.stderr,
+            )
+            return 1
+        if isinstance(exc, runtime.UIPortInUseError):
+            print(
+                f"Avibe didn't start: port {exc.port} is already used by another program or another Avibe instance. "
+                f"Open {paths.get_config_path()}, set ui.setup_port to a free port, then start again.",
                 file=sys.stderr,
             )
             return 1

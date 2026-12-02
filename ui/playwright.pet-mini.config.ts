@@ -3,6 +3,9 @@ import { defineConfig } from '@playwright/test';
 export default defineConfig({
   testDir: './e2e/pet-mini',
   outputDir: './e2e/.artifacts/pet-mini',
+  // Allow --shard to split the single spec file into bounded Vite dev-server
+  // runs while workers: 1 keeps execution strictly serial.
+  fullyParallel: true,
   workers: 1,
   retries: 0,
   use: {
