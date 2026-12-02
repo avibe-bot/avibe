@@ -226,6 +226,18 @@ vibe restart --allow-downgrade
 - On macOS, Avibe runs in the login session of whatever started it, and only your desktop session reaches the Keychain. A restart requested from outside that session, for example over SSH, is therefore carried out by the running Avibe when it is inside the desktop session: the command prints the job ID and says that the running Avibe performs the restart, and Avibe comes back in the desktop session with the environment it already had. The running Avibe restarts with its own launcher: the caller names no path, and its environment is not applied; to change either, restart from a terminal on the Mac's desktop.
 - When no Avibe inside the desktop session can do that (none is running, the running one is itself outside the desktop session, it predates this behavior, or the caller's `vibe` is not the install it restarts with, such as a virtualenv or a source checkout), the restart still runs from the caller, and a warning says that Avibe will run outside the desktop session: credentials kept in the Keychain (GitHub CLI, Vault) are unavailable until you run `vibe restart` from a terminal on the Mac's desktop. `vibe start` prints the same warning when it starts Avibe from outside the desktop session. A Runtime managed by the desktop app is not affected.
 
+#### Runtime temporary directory
+
+On macOS and Linux, `runtime.tmpdir` defaults to `""` (off). Only an Owner can set it. Send this partial settings payload to `POST /api/config`:
+
+```json
+{"runtime":{"tmpdir":"/absolute/path/on/mounted-volume/scratch"}}
+```
+
+Use an absolute path on a mounted filesystem separate from the startup filesystem. The parent must exist. No component may be a symlink. Ancestors must be owned by root or the service user and not writable by group or others, except for root-owned sticky directories. Avibe can create the final directory as `0700`; if it already exists, it must be a writable, real directory owned by the service user with mode `0700`. Avibe does not change an existing directory's permissions.
+
+Run a full `vibe restart` after saving so the service and Web UI (including new Terminal shells and cloudflared processes) pick up the change. Each start checks the directory again. If Avibe refuses it, it logs the reason and uses the macOS per-user system temp directory or a private fallback directory. If none is usable, Avibe logs the failure, clears `TMPDIR`, and still starts; children use platform defaults.
+
 ### `vibe status`
 
 Display current service status.
