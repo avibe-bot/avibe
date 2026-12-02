@@ -3278,6 +3278,8 @@ async def test_the_system_prompt_lists_every_tool_the_run_offers(engine, session
     assert "Use edit for precise changes" in system
     # Short text between tool calls may never reach the user's transcript (the shared interim threshold).
     assert "- Only your final reply is reliably shown to the user; put anything the user must see in it" in system
+    # Response verbosity follows user preference and context, not a hardcoded coding-CLI default.
+    assert "Be concise in your responses" not in system
 
 
 @pytest.mark.parametrize("model,gpt", (("gpt-5.5", True), ("test-model", False)))
