@@ -357,4 +357,266 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
       expect(card.hintEl.querySelectorAll('span.desktop-bootstrap__command')).toHaveLength(0);
     }
   });
+
+  it('renders insufficient_disk_space in three parts with rounded decimal GB, nothing_changed gating, and safe path display', () => {
+    const samplePath = '/Volumes/Data/Avibe/state';
+    const host = document.createElement('div');
+    const card = mountBootstrapCard(host, '/logo.png');
+
+    // Present with nothing_changed: true (verbatim EN and ZH)
+    const enUnchanged = projectBootstrapCard(
+      status({
+        phase: 'failed',
+        origin: LOOPBACK_ORIGIN,
+        notice: {
+          code: 'insufficient_disk_space',
+          need_bytes: 2_100_000_001,
+          path: samplePath,
+          nothing_changed: true,
+        },
+        retryable: true,
+      }),
+      enCatalog,
+    );
+    expect(enUnchanged).toMatchObject({
+      phase: 'failed',
+      message: 'Free at least 2.2 GB on the disk that holds the location below, then choose Try again.',
+      hint: "This update needs room for the database first, and there isn't enough. Avibe didn't start and nothing was changed.",
+      showHint: true,
+      showTrack: false,
+      origin: samplePath,
+      showRetry: true,
+      showHelp: false,
+      showActions: true,
+      documentTitle: enCatalog.notRunningTitle,
+    });
+    applyBootstrapCardView(card, enUnchanged, enCatalog);
+    expect(card.messageEl.textContent).toBe(enUnchanged.message);
+    expect(card.hintEl.hidden).toBe(false);
+    expect(card.hintEl.textContent).toBe(enUnchanged.hint);
+    expect(card.originRowEl.hidden).toBe(false);
+    expect(card.originEl.textContent).toBe(samplePath);
+    expect(card.retryEl.hidden).toBe(false);
+    expect(card.helpEl.hidden).toBe(true);
+
+    const zhUnchanged = projectBootstrapCard(
+      status({
+        phase: 'failed',
+        origin: LOOPBACK_ORIGIN,
+        notice: {
+          code: 'insufficient_disk_space',
+          need_bytes: 2_100_000_001,
+          path: samplePath,
+          nothing_changed: true,
+        },
+        retryable: true,
+      }),
+      zhCatalog,
+    );
+    expect(zhUnchanged).toMatchObject({
+      phase: 'failed',
+      message: '请在下面这个位置所在的磁盘上腾出至少 2.2 GB，然后点「重试」。',
+      hint: '这次更新需要先给数据库留出空间，现在不够。Avibe 没有启动，也没有改动任何东西。',
+      showHint: true,
+      origin: samplePath,
+      showRetry: true,
+      showHelp: false,
+    });
+
+    // Present with nothing_changed: false (or omitted): drop "nothing was changed" clause
+    for (const nothingChanged of [false, undefined] as const) {
+      const enAfterRecovery = projectBootstrapCard(
+        status({
+          phase: 'failed',
+          origin: LOOPBACK_ORIGIN,
+          notice: {
+            code: 'insufficient_disk_space',
+            need_bytes: 2_100_000_001,
+            path: samplePath,
+            ...(nothingChanged !== undefined ? { nothing_changed: nothingChanged } : {}),
+          },
+          retryable: true,
+        }),
+        enCatalog,
+      );
+      expect(enAfterRecovery.message).toBe(
+        'Free at least 2.2 GB on the disk that holds the location below, then choose Try again.',
+      );
+      expect(enAfterRecovery.hint).toBe(
+        "This update needs room for the database first, and there isn't enough. Avibe didn't start.",
+      );
+      expect(enAfterRecovery.origin).toBe(samplePath);
+
+      const zhAfterRecovery = projectBootstrapCard(
+        status({
+          phase: 'failed',
+          origin: LOOPBACK_ORIGIN,
+          notice: {
+            code: 'insufficient_disk_space',
+            need_bytes: 2_100_000_001,
+            path: samplePath,
+            ...(nothingChanged !== undefined ? { nothing_changed: nothingChanged } : {}),
+          },
+          retryable: true,
+        }),
+        zhCatalog,
+      );
+      expect(zhAfterRecovery.message).toBe('请在下面这个位置所在的磁盘上腾出至少 2.2 GB，然后点「重试」。');
+      expect(zhAfterRecovery.hint).toBe('这次更新需要先给数据库留出空间，现在不够。Avibe 没有启动。');
+      expect(zhAfterRecovery.origin).toBe(samplePath);
+    }
+
+    // Decimal GB rounded up to one decimal: ceil(need_bytes / 100_000_000) / 10
+    const roundingCases: ReadonlyArray<readonly [number, string]> = [
+      [2_100_000_001, '2.2 GB'],
+      [2_100_000_000, '2.1 GB'],
+      [1_000_000_000, '1.0 GB'],
+      [100_000_001, '0.2 GB'],
+      [100_000_000, '0.1 GB'],
+      [1, '0.1 GB'],
+    ];
+    for (const [needBytes, expectedGb] of roundingCases) {
+      const view = projectBootstrapCard(
+        status({
+          phase: 'failed',
+          origin: LOOPBACK_ORIGIN,
+          notice: {
+            code: 'insufficient_disk_space',
+            need_bytes: needBytes,
+            path: samplePath,
+            nothing_changed: true,
+          },
+          retryable: true,
+        }),
+        enCatalog,
+      );
+      expect(view.message).toBe(
+        `Free at least ${expectedGb} on the disk that holds the location below, then choose Try again.`,
+      );
+    }
+
+    // Invalid need_bytes or invalid/missing path falls back to genericFailure
+    const invalidNotices: BootstrapStatus['notice'][] = [
+      { code: 'insufficient_disk_space', path: samplePath, nothing_changed: true },
+      { code: 'insufficient_disk_space', need_bytes: 0, path: samplePath, nothing_changed: true },
+      { code: 'insufficient_disk_space', need_bytes: -100, path: samplePath, nothing_changed: true },
+      { code: 'insufficient_disk_space', need_bytes: 1.5, path: samplePath, nothing_changed: true },
+      { code: 'insufficient_disk_space', need_bytes: Number.NaN, path: samplePath, nothing_changed: true },
+      { code: 'insufficient_disk_space', need_bytes: 2_100_000_001, nothing_changed: true },
+      { code: 'insufficient_disk_space', need_bytes: 2_100_000_001, path: '', nothing_changed: true },
+      { code: 'insufficient_disk_space', need_bytes: 2_100_000_001, path: '/tmp/bad\npath', nothing_changed: true },
+      {
+        code: 'insufficient_disk_space',
+        need_bytes: 2_100_000_001,
+        path: '/Volumes/a\u202eb/state',
+        nothing_changed: true,
+      },
+    ];
+    for (const notice of invalidNotices) {
+      const invalid = projectBootstrapCard(
+        status({ phase: 'failed', origin: LOOPBACK_ORIGIN, notice, retryable: true }),
+        enCatalog,
+      );
+      expect(invalid.message).toBe(enCatalog.genericFailure);
+      expect(invalid.showHint).toBe(false);
+      expect(invalid.origin).toBe(LOOPBACK_ORIGIN);
+    }
+
+    // Hostile path renders verbatim as plain text on #origin
+    const hostilePath = '/Volumes/<mail>{{support}}</mail>/$&$1/state';
+    applyBootstrapCardView(
+      card,
+      projectBootstrapCard(
+        status({
+          phase: 'failed',
+          origin: LOOPBACK_ORIGIN,
+          notice: {
+            code: 'insufficient_disk_space',
+            need_bytes: 2_100_000_001,
+            path: hostilePath,
+            nothing_changed: true,
+          },
+          retryable: true,
+        }),
+        enCatalog,
+      ),
+      enCatalog,
+    );
+    expect(card.originEl.textContent).toBe(hostilePath);
+    expect(card.originEl.querySelectorAll('a')).toHaveLength(0);
+  });
+
+  it('keeps older host notices and absent insufficient_disk_space behavior unchanged', () => {
+    const legacyRuntimeNotReady = projectBootstrapCard(
+      status({
+        phase: 'failed',
+        origin: LOOPBACK_ORIGIN,
+        notice: { code: 'runtime_not_ready' },
+        retryable: true,
+      }),
+      enCatalog,
+    );
+    expect(legacyRuntimeNotReady).toEqual({
+      phase: 'failed',
+      message: enCatalog.genericFailure,
+      messageParts: [{ kind: 'text', text: enCatalog.genericFailure }],
+      hint: null,
+      hintParts: [],
+      showHint: false,
+      showTrack: false,
+      origin: LOOPBACK_ORIGIN,
+      showRetry: true,
+      showHelp: false,
+      showActions: true,
+      documentTitle: enCatalog.notRunningTitle,
+    });
+
+    const discoveryFailed = projectBootstrapCard(
+      status({
+        phase: 'failed',
+        origin: '',
+        notice: { code: 'runtime_discovery_failed' },
+        retryable: true,
+      }),
+      enCatalog,
+    );
+    expect(discoveryFailed).toEqual({
+      phase: 'failed',
+      message: enCatalog.notices.runtime_discovery_failed,
+      messageParts: [{ kind: 'text', text: enCatalog.notices.runtime_discovery_failed }],
+      hint: null,
+      hintParts: [],
+      showHint: false,
+      showTrack: false,
+      origin: null,
+      showRetry: true,
+      showHelp: true,
+      showActions: true,
+      documentTitle: enCatalog.notRunningTitle,
+    });
+
+    const diskFullLegacy = projectBootstrapCard(
+      status({
+        phase: 'failed',
+        origin: LOOPBACK_ORIGIN,
+        notice: { code: 'database_disk_full' },
+        retryable: true,
+      }),
+      zhCatalog,
+    );
+    expect(diskFullLegacy).toEqual({
+      phase: 'failed',
+      message: zhCatalog.notices.database_disk_full,
+      messageParts: [{ kind: 'text', text: zhCatalog.notices.database_disk_full }],
+      hint: null,
+      hintParts: [],
+      showHint: false,
+      showTrack: false,
+      origin: LOOPBACK_ORIGIN,
+      showRetry: true,
+      showHelp: false,
+      showActions: true,
+      documentTitle: zhCatalog.notRunningTitle,
+    });
+  });
 });

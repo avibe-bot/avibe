@@ -99,6 +99,11 @@
       "device_recovery_busy": {
         "do": "Wait a moment and choose Try again; if it still doesn't start, restart this computer.",
         "why": "Avibe's data is in use right now, so the update couldn't finish."
+      },
+      "insufficient_disk_space": {
+        "do": "Free at least {{need}} on the disk that holds the location below, then choose Try again.",
+        "why": "This update needs room for the database first, and there isn't enough. Avibe didn't start and nothing was changed.",
+        "whyUnconfirmed": "This update needs room for the database first, and there isn't enough. Avibe didn't start."
       }
     },
     "tray": {
