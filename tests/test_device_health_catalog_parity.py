@@ -150,3 +150,47 @@ def test_general_activity_keeps_main_events_and_types_unavailable_audits(install
         else:
             assert catalog['health_history'] is None
             assert opened == ([path] if layout == 'read-error' else [])
+
+
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('linked', [True, False], ids=['current-phone', 'expired-phone-session'])
+def test_real_start_preserves_displayed_health_details(install, tmp_path, monkeypatch, linked):
+    from storage.models import remote_device_sessions as sessions
+    from tests.fixtures.device_fresh_paired import started_pair
+    from tests.test_device_health_clear import seed, remember_owner, issuer_calls, grant_rows
+    from tests.test_device_health_cleanup import swept
+    from tests.test_instance_device_registry import listing, login
+    from vibe import remote_access
+
+    pair_health_install(install, monkeypatch)
+    store, cookie, device = seed(install)
+    swept(store)
+    remember_owner(install)
+    if not linked:
+        sid = remote_access.parse_session_identity(install, cookie)['browser_session_id']
+        with get_cached_sqlite_engine().begin() as reg:
+            reg.execute(sessions.update().where(sessions.c.session_id == sid).values(cookie_exp=int(time.time()) - 1))
+        cookie = login(install, 'owner', 'owner')
+    browser = client(cookie)
+
+    def details():
+        page = listing(browser)
+        assert page['health_history'] is True
+        if not linked:
+            row, = page['unlinked_health']
+            assert row['device_name'] == 'Fixture' and row['data'] == ['steps'] and row['pairing_id']
+            return row
+        assert page['unlinked_health'] == []
+        phone, = [r for r in page['mine'] if r['id'] == device]
+        health, = [f for f in phone['functions'] if f['kind'] == 'health']
+        assert health['data'] == ['steps'] and health['syncedAt']
+        return health
+
+    before = details()
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    with started_pair(monkeypatch, install, test_root=tmp_path) as source:
+        assert source.private == store.path
+        guard_released_calls(monkeypatch)
+        grants, asked = grant_rows(), issuer_calls(monkeypatch)
+        assert details() == before
+        assert asked == [] and grant_rows() == grants
