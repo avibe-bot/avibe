@@ -549,9 +549,10 @@ def test_dead_holder_never_leaves_admission_for_the_next_start(monkeypatch, tmp_
     monkeypatch.setenv('AVIBE_HOME', env['AVIBE_HOME'])
     if fault != 'during-bootstrap':
         ensure_sqlite_state()
-        MobileStore()
+    if fault in ('during-bootstrap', 'before-proof'):
+        released_device_data()  # A blocked predecessor is visible only on a home with actual rows.
     else:
-        released_device_data()
+        MobileStore()
     code = '''
 import os, sys
 from pathlib import Path

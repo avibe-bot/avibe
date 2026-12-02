@@ -161,9 +161,14 @@ def resume_empty(registry):
     binding = RegistryBinding(registry)
     with MigrationFileLock(migration_lock_path_for(binding.path), timeout_seconds=None):
         binding.check()
+        if binding.identity is None:
+            return False  # No main to finish under this lock; only guarded admission can proceed.
         boundary = device_boundary(_script_directory(alembic_config(registry, binding=binding)))
         with closing(sqlite3.connect(binding.path.as_uri() + '?mode=ro', uri=True)) as db:
             db.execute('BEGIN')
+            if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='state_meta' AND type='table'").fetchone() or not db.execute(
+                    'SELECT 1 FROM state_meta WHERE key=?', (cut.PHASE_KEY,)).fetchone():
+                return False  # A phase observation before the lock is not an empty-move receipt.
             record = cut._phase(db)
             if record['phase'] not in ('main', 'sealed') or record['file'] is not None:
                 return False

@@ -65,6 +65,11 @@ def test_signed_catalog_and_exact_cleanup_keep_neighbors(install, request, monke
     paired = registry.pair(store,payload,identity)
     mid = paired['device_id']
     store.upload(store.authenticate(paired['credential'],identity),upload_payload(names=('steps',)))
+    # This is the successful same-owner cleanup case. Let the released owner
+    # sweep establish the subject before the cut rather than fabricating it.
+    from tests.test_device_health_cleanup import swept
+    swept(store)
+    assert store.active_device()['owner_subject'] == viewer[1]
     with store.transaction() as db:
         add_neighbor(db,'other-instance','other',False)
         add_neighbor(db,'ended',identity['id'],True)
