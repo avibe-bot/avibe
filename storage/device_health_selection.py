@@ -32,10 +32,13 @@ def exact_device(db, instance, mobile):
                       (instance,mobile)).fetchone()
 
 
-def incumbent(db, instance, now):
+def incumbent(db, instance, now, *, subject):
     row = db.execute(f'SELECT {_COLUMNS} FROM devices WHERE instance_id=? AND revoked_at IS NULL '
                      'ORDER BY created_at DESC,id LIMIT 1', (instance,)).fetchone()
     if row is None:
+        return None
+    if not subject or db.execute('SELECT 1 FROM devices WHERE id=? AND owner_subject=?',
+                                 (row['id'], subject)).fetchone() is None:
         return None
     try:
         seen = datetime.fromisoformat(row['last_seen'])
@@ -59,7 +62,7 @@ def catalog_device(reg, db, source, instance, binding, subject, now):
     owner = registry.Owner(binding,instance,subject,scope[2])
     slot = sources.slot(reg,owner)
     if not slot or slot['kind'] == 'legacy':
-        return incumbent(db,instance,now)
+        return incumbent(db,instance,now,subject=subject)
     current = sources.current(reg,owner,now)
     if current.grant is None:
         return None
@@ -101,7 +104,7 @@ def local_source(reg, db, owner, src, now):
     """
     if src.stamp != 'initial':
         return src
-    row = incumbent(db, owner.instance, now)
+    row = incumbent(db, owner.instance, now, subject=owner.subject)
     if row is None:
         return src
     mid, digest = row['id'], row['credential_hash']
@@ -145,6 +148,7 @@ class Selection:
     grant: data.Grant | None = None
     digest: str | None = None
     queue_id: str | None = None
+    subject: str | None = None
 
     @classmethod
     def published(cls, source, reg, producer):
@@ -173,7 +177,7 @@ class Selection:
 
     def device(self, db):
         self.source.mobile_store()._check_transaction(db)
-        row = exact_device(db,self.instance,self.mobile) if self.grant is not None else incumbent(db,self.instance,time.time())
+        row = exact_device(db,self.instance,self.mobile) if self.grant is not None else incumbent(db,self.instance,time.time(),subject=self.subject)
         if self.queue_id is not None:
             queue.require_incarnation(db, self.queue_id)
         if row is None or row['id'] != self.mobile or (self.digest is not None and row['credential_hash'] != self.digest):

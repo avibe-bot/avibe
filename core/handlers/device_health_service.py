@@ -230,7 +230,7 @@ def _live_read(ctx, operation, expected, *, status, open_source):
             if source is not None:
                 from storage.device_health_selection import Selection, enrollment as sealed_enrollment
                 marker = schedule._incarnation(reg)
-                selection = Selection(source, owner.instance, src.prior_mobile, grant=src.grant,
+                selection = Selection(source, owner.instance, src.prior_mobile, grant=src.grant, subject=owner.subject,
                                       digest=src.legacy['digest'] if src.legacy else src.local_digest,
                                       queue_id=queue.marker_identity(marker) if marker is not None else None)
                 enrollment = sealed_enrollment(selection.device(db))
@@ -284,7 +284,7 @@ def _paired_status(ctx, expected, opener):
                     src = local_source(reg, db, owner, src, now)
                     if not src.local_digest:
                         return empty
-                selected = Selection(source, owner.instance, src.prior_mobile,
+                selected = Selection(source, owner.instance, src.prior_mobile, subject=owner.subject,
                                      digest=src.legacy['digest'] if src.legacy else src.local_digest)
             row = selected.device(db)
             result = store._status_snapshot(db, row)

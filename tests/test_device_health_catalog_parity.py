@@ -445,6 +445,57 @@ def test_real_start_preserves_displayed_health_details(install, tmp_path, monkey
 
 
 @pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('subject', ['owner', 'successor'])
+def test_first_observation_must_match_retained_health_enrollment(install, tmp_path, monkeypatch, subject):
+    from contextlib import closing
+    from types import SimpleNamespace
+    from core.handlers import devices
+    from core.mobile_health_contract import MobileError
+    from storage import device_health_retirement as retire, device_health_source as sources
+    from tests.fixtures.device_fresh_paired import started_pair
+    from tests.test_device_health_clear import seed
+    from tests.test_device_health_cleanup import swept
+    from tests.test_instance_device_registry import login, mock_device_access
+    from vibe import permissions
+
+    pair_health_install(install, monkeypatch)
+    store, _, _ = seed(install)
+    swept(store)
+    store.read(['steps'], '2026-11-18', '2026-11-18', caller='original-reader')
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    with started_pair(monkeypatch, install, test_root=tmp_path) as source:
+        scope = devices._scope(install)
+        def retained():
+            with closing(source.mobile_store().open_reader(5)) as db:
+                assert db.execute('SELECT owner_subject FROM devices WHERE revoked_at IS NULL').fetchone()[0] == 'owner'
+                assert db.execute("SELECT 1 FROM accesses WHERE caller='original-reader'").fetchone()
+                return [tuple(r) for r in db.execute('SELECT * FROM health_days ORDER BY rowid')]
+        before = retained()
+        assert before
+        with get_cached_sqlite_engine().connect() as reg:
+            assert retire.observed_owner(reg, scope) is None
+        mock_device_access(monkeypatch, {subject: ('owner', 'owner')})
+        monkeypatch.setattr(permissions, '_get_current_permissions', lambda cfg: SimpleNamespace(source='live', projection={
+            'instance': {'id': scope[0]}, 'access': {'owner': {'user_id': subject, 'email': subject+'@test.invalid'}}}))
+        assert devices._live_observation()[0].subject == subject
+        with get_cached_sqlite_engine().connect() as reg:
+            assert not sources.transfer_pending(reg)
+        ctx = devices.invocation()
+        status = devices.health_status(ctx)
+        catalog = client(login(install, subject, 'owner')).get('/api/devices', base_url=ORIGIN)
+        assert catalog.status_code == 200
+        if subject == 'owner':
+            assert status['connected'] and 'steps' in status['metrics'] and 'steps' in catalog.text
+            result = devices.health_read(ctx, ['steps'], start='2026-11-18', end='2026-11-18')
+            assert result['metrics']['steps']['items']
+        else:
+            assert not status.get('connected') and not status.get('metrics') and 'steps' not in catalog.text
+            with pytest.raises(MobileError):
+                devices.health_read(ctx, ['steps'], start='2026-11-18', end='2026-11-18')
+        assert retained() == before
+
+
+@pytest.mark.no_sqlite_template
 def test_recorded_transfer_hides_retained_health_on_every_read(install, tmp_path, monkeypatch):
     from contextlib import closing
     from types import SimpleNamespace
