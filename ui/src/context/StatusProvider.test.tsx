@@ -9,9 +9,14 @@ const apiFetch = vi.hoisted(() => vi.fn());
 vi.mock('../lib/apiFetch', () => ({ apiFetch }));
 
 const Consumer = ({ onControl }: { onControl?: (fn: ReturnType<typeof useStatus>['control']) => void }) => {
-  const { status, control } = useStatus();
+  const { status, control, controlPending } = useStatus();
   onControl?.(control);
-  return <pre data-testid="status-json">{JSON.stringify(status)}</pre>;
+  return (
+    <>
+      <pre data-testid="status-json">{JSON.stringify(status)}</pre>
+      <span data-testid="control-pending">{controlPending ?? 'idle'}</span>
+    </>
+  );
 };
 
 afterEach(() => {
@@ -53,8 +58,8 @@ describe('StatusProvider startup_refusal handling', () => {
       path: '/Volumes/Data/Avibe/state',
       nothing_changed: false,
     };
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(JSON.stringify({ state: 'stopped' }), { status: 200 }),
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () => new Response(JSON.stringify({ state: 'stopped' }), { status: 200 }),
     );
     vi.spyOn(console, 'error').mockImplementation(() => {});
     apiFetch.mockResolvedValue(
@@ -86,5 +91,36 @@ describe('StatusProvider startup_refusal handling', () => {
 
     const parsed = JSON.parse(screen.getByTestId('status-json').textContent || '{}') as RuntimeStatus;
     expect(parsed.startup_refusal).toEqual(refusal);
+    expect(screen.getByTestId('control-pending').textContent).toBe('idle');
+  });
+
+  it('tracks controlPending while a control action is in flight and clears it on settle', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () => new Response(JSON.stringify({ state: 'stopped' }), { status: 200 }),
+    );
+    let resolveControl: ((response: Response) => void) | null = null;
+    apiFetch.mockImplementation(
+      () => new Promise<Response>((resolve) => { resolveControl = resolve; }),
+    );
+
+    let controlFn: ReturnType<typeof useStatus>['control'] | undefined;
+    render(
+      <StatusProvider>
+        <Consumer onControl={(fn) => { controlFn = fn; }} />
+      </StatusProvider>,
+    );
+    await waitFor(() => expect(screen.getByTestId('control-pending').textContent).toBe('idle'));
+
+    let pendingPromise: Promise<unknown> | undefined;
+    act(() => {
+      pendingPromise = controlFn?.('start');
+    });
+    expect(screen.getByTestId('control-pending').textContent).toBe('start');
+
+    await act(async () => {
+      resolveControl?.(new Response(JSON.stringify({ ok: true, status: { state: 'running' } }), { status: 200 }));
+      await pendingPromise;
+    });
+    expect(screen.getByTestId('control-pending').textContent).toBe('idle');
   });
 });

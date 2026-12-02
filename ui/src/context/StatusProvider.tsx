@@ -25,6 +25,8 @@ const RESTARTING_FAST_WINDOW_MS = 45_000;
 export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [status, setStatus] = useState<RuntimeStatus>({});
   const [health, setHealth] = useState(false);
+  const [controlPending, setControlPending] = useState<string | null>(null);
+  const controlInFlightRef = useRef(false);
   // Set by the polling effect; lets out-of-effect callers (control actions)
   // poke the poll loop so it re-evaluates its cadence immediately instead of
   // waiting out the current idle interval. The boolean opens the fast restart
@@ -57,6 +59,11 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, []);
 
   const control = useCallback(async (action: string, payload: any = {}) => {
+    if (controlInFlightRef.current) {
+      return null;
+    }
+    controlInFlightRef.current = true;
+    setControlPending(action);
     try {
       const res = await apiFetch('/api/control', {
         method: 'POST',
@@ -82,7 +89,7 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         err.code = body?.code;
         throw err;
       }
-      const body = await res.json();
+      const body = await res.json().catch(() => null);
       if (body?.status && typeof body.status === 'object' && !Array.isArray(body.status)) {
         setStatus(body.status);
         setHealth(true);
@@ -97,6 +104,9 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     } catch (e) {
       console.error('Control action failed', e);
       throw e;
+    } finally {
+      controlInFlightRef.current = false;
+      setControlPending(null);
     }
   }, [refreshStatus]);
 
@@ -189,7 +199,7 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   // here would be a no-op, and reference-stabilizing status to make it meaningful
   // would freeze those labels. The re-render is load-bearing, not waste.
   return (
-    <StatusContext.Provider value={{ status, health, refreshStatus, control }}>
+    <StatusContext.Provider value={{ status, health, refreshStatus, control, controlPending }}>
       {children}
     </StatusContext.Provider>
   );

@@ -22,6 +22,7 @@ import { PendingVaultRequestsContext, usePendingVaultRequestsSource } from '../c
 import { useInstanceAuthorization } from '../context/InstanceAuthorizationContext';
 import { VersionBadge } from './VersionBadge';
 import { RunningStatus, SidebarStatusNotice, SidebarStatusRow } from './SidebarStatusRow';
+import { ServiceStartButton } from './ServiceStartButton';
 import { formatStartupRefusalMessage } from '../lib/startupRefusal';
 import { WorkbenchSidebar } from './workbench/WorkbenchSidebar';
 import { lazyPage } from '../lib/lazyPage';
@@ -630,7 +631,14 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
             <SidebarStatusRow
               status={<RunningStatus running={isRunning} />}
               version={capabilities.can_read_instance ? <VersionBadge openUpward /> : null}
-              notice={startupRefusalNotice ? <SidebarStatusNotice message={startupRefusalNotice} /> : undefined}
+              notice={
+                startupRefusalNotice ? (
+                  <SidebarStatusNotice
+                    message={startupRefusalNotice}
+                    action={capabilities.can_manage_instance ? <ServiceStartButton /> : undefined}
+                  />
+                ) : undefined
+              }
             />
           );
           return footer ? footer({ tools, defaultView }) : <AppShellFooter tools={tools} divided={hasDesktopClient()}>{defaultView}</AppShellFooter>;

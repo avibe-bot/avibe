@@ -109,7 +109,8 @@ const instanceAuth = vi.hoisted(() => ({
 }));
 
 vi.mock('../context/ApiContext', () => ({ useApi: () => api }));
-vi.mock('../context/StatusContext', () => ({ useStatus: () => ({ status }) }));
+const statusControl = vi.hoisted(() => vi.fn());
+vi.mock('../context/StatusContext', () => ({ useStatus: () => ({ status, control: statusControl }) }));
 vi.mock('../context/WorkbenchInboxContext', () => ({ useWorkbenchInbox: () => inbox }));
 vi.mock('../context/InstanceAuthorizationContext', () => ({
   useInstanceAuthorization: () => instanceAuth,
@@ -1601,7 +1602,11 @@ it('shows the startup disk-space refusal under Stopped in the Web sidebar and om
     await screen.findByTestId('version-badge');
     const notice = document.querySelector('[data-sidebar-footer] [data-startup-refusal]')!;
     expect(notice.getAttribute('role')).toBe('alert');
-    expect(notice.textContent).toBe('common.startupRefusal.insufficientDiskSpace');
+    expect(notice.querySelector('p')?.textContent).toBe('common.startupRefusal.insufficientDiskSpace');
+    const startButton = notice.querySelector('button')!;
+    expect(startButton.textContent).toContain('common.start');
+    await userEvent.click(startButton);
+    expect(statusControl).toHaveBeenCalledWith('start');
   } finally {
     status.state = 'ready';
     status.startup_refusal = undefined;

@@ -40,7 +40,13 @@ const diskSpaceRefusal = {
   path: '/Volumes/Data/Avibe/state',
   nothing_changed: true,
 };
-const fixturesFor = (lang: Lang, localUpdate = false, longVersion = false, status?: RuntimeStatus) => workbenchFixtures({
+const fixturesFor = (
+  lang: Lang,
+  localUpdate = false,
+  longVersion = false,
+  status?: RuntimeStatus,
+  statusControlPending?: string | null,
+) => workbenchFixtures({
   ...agentsApi(),
   ...homeFactsApi({ model: true, push: true, computerUse: true, chatApps: true, paired: true }),
   '/api/session': { remote: false },
@@ -49,7 +55,11 @@ const fixturesFor = (lang: Lang, localUpdate = false, longVersion = false, statu
     : localUpdate
       ? { current: '3.2.7', latest: '3.2.8', has_update: true, error: null }
       : { current: '3.2.7', latest: '3.2.7', has_update: false, error: null },
-}, { copy: copyFor(lang === 'en' ? en : zh), ...(status ? { status } : {}) });
+}, {
+  copy: copyFor(lang === 'en' ? en : zh),
+  ...(status ? { status } : {}),
+  ...(statusControlPending !== undefined ? { statusControlPending } : {}),
+});
 
 type Link = 'connected' | 'offline' | 'switching';
 const STUDIO = { kind: 'remote', name: REMOTE, instance_id: 'studio', canonical_origin: 'https://studio.avibe.bot' } as const;
@@ -90,13 +100,30 @@ const shell = (row?: ReactNode) => () => (
   </Routes>
 );
 
-const shots: { name: string; title: string; render: () => ReactNode; hover?: string; localUpdate?: boolean; longVersion?: boolean; width?: number; status?: RuntimeStatus }[] = [
+const shots: {
+  name: string;
+  title: string;
+  render: () => ReactNode;
+  hover?: string;
+  localUpdate?: boolean;
+  longVersion?: boolean;
+  width?: number;
+  status?: RuntimeStatus;
+  statusControlPending?: string | null;
+}[] = [
   { name: 'web', title: '侧边栏底部 · Web（运行状态在左，版本号在右）', render: shell() },
   {
     name: 'web-disk-space-refusal',
-    title: '侧边栏底部 · Web · 磁盘空间不足未启动',
+    title: '侧边栏底部 · Web · 磁盘空间不足未启动（含启动按钮）',
     render: shell(),
     status: { state: 'stopped', startup_refusal: diskSpaceRefusal },
+  },
+  {
+    name: 'web-disk-space-refusal-starting',
+    title: '侧边栏底部 · Web · 磁盘空间不足未启动 · 启动中',
+    render: shell(),
+    status: { state: 'stopped', startup_refusal: diskSpaceRefusal },
+    statusControlPending: 'start',
   },
   {
     name: 'web-disk-space-refusal-unconfirmed',
@@ -184,7 +211,7 @@ const designFrames = frames(shots.flatMap((shot) => (['zh', 'en'] as const).map(
   height: 800,
   status: 'shipped',
   route: '/',
-  fixtures: fixturesFor(lang, shot.localUpdate, shot.longVersion, shot.status),
+  fixtures: fixturesFor(lang, shot.localUpdate, shot.longVersion, shot.status, shot.statusControlPending),
   render: shot.render,
   ...(shot.hover ? { hover: shot.hover } : {}),
 }))));

@@ -45,6 +45,13 @@ const holding = () => (
   </PhoneScreen>
 );
 
+const diskSpaceRefusal = {
+  kind: 'insufficient_disk_space' as const,
+  need_bytes: 2_100_000_001,
+  path: '/Volumes/Data/Avibe/state',
+  nothing_changed: true,
+};
+
 const designFrames = frames([
   {
     name: 'open',
@@ -94,6 +101,33 @@ const designFrames = frames([
     status: 'shipped',
     route: '/inbox',
     fixtures: workbenchFixtures(showPagesApi()),
+    click: ['role=button[name="{t:nav.more}"]'],
+    render: drawer,
+  },
+  {
+    name: 'more-disk-space-refusal',
+    title: '手机 · 应用抽屉 · 更多 · 磁盘空间不足未启动（含启动按钮）',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route: '/inbox',
+    fixtures: workbenchFixtures(showPagesApi(), {
+      status: { state: 'stopped', startup_refusal: diskSpaceRefusal },
+    }),
+    click: ['role=button[name="{t:nav.more}"]'],
+    render: drawer,
+  },
+  {
+    name: 'more-disk-space-refusal-starting',
+    title: '手机 · 应用抽屉 · 更多 · 磁盘空间不足未启动 · 启动中',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route: '/inbox',
+    fixtures: workbenchFixtures(showPagesApi(), {
+      status: { state: 'stopped', startup_refusal: diskSpaceRefusal },
+      statusControlPending: 'start',
+    }),
     click: ['role=button[name="{t:nav.more}"]'],
     render: drawer,
   },

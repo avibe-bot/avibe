@@ -82,15 +82,22 @@ export function RunningStatus({ running }: { running: boolean }) {
   );
 }
 
-/** Reason the service refused to start, shown directly beneath "Stopped" in the sidebar. */
-export function SidebarStatusNotice({ message }: { message: string }) {
+/** Reason the service refused to start, shown directly beneath "Stopped" in the sidebar and phone drawer. */
+export function SidebarStatusNotice({
+  message,
+  action,
+}: {
+  message: string;
+  action?: ReactNode;
+}) {
   return (
-    <p
+    <div
       role="alert"
       data-startup-refusal
-      className="rounded-md border border-gold/40 bg-gold/[0.08] px-2.5 py-2 text-[11px] leading-relaxed text-foreground break-words [overflow-wrap:anywhere]"
+      className="flex flex-col items-start gap-2 rounded-md border border-gold/40 bg-gold/[0.08] px-2.5 py-2 text-[11px] leading-relaxed text-foreground"
     >
-      {message}
-    </p>
+      <p className="w-full break-words [overflow-wrap:anywhere]">{message}</p>
+      {action}
+    </div>
   );
 }

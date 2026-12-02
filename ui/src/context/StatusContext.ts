@@ -21,6 +21,8 @@ interface StatusContextType {
   health: boolean;
   refreshStatus: () => Promise<RuntimeStatus | null>;
   control: (action: string, payload?: any) => Promise<any>;
+  /** Active service control action in flight (e.g. 'start', 'stop', 'restart'), shared across Settings and sidebar controls. */
+  controlPending?: string | null;
 }
 
 export const StatusContext = createContext<StatusContextType | undefined>(undefined);

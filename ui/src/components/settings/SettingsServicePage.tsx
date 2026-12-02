@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { FileText, Globe2, Play, RotateCw, Server, Square, Tag } from 'lucide-react';
+import { FileText, Globe2, RotateCw, Server, Square, Tag } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 
@@ -10,18 +10,21 @@ import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext
 import { apiFetch } from '@/lib/apiFetch';
 import { SettingsPageShell } from './SettingsPageShell';
 import { CompactField, SettingsPanel, SettingsRow } from './SettingsPrimitives';
+import { ServiceStartButton } from '@/components/ServiceStartButton';
 import { Button } from '@/components/ui/button';
 import { setConfigField } from '@/lib/configMutations';
 import { consoleOriginAfterSave, formatListenAddress, isListenableHost } from '@/lib/consoleServerOrigin';
 import { applyAppTitle } from '@/lib/documentTitle';
 import { formatStartupRefusalMessage } from '@/lib/startupRefusal';
+import { useServiceControlAction } from '@/lib/useServiceControlAction';
 
 // ui/design: settings/service/default. Two cards:
 // run control: header [16, 20] + value rows [12, 20] with bottom borders;
 // log file: single row card with title + value pill (read-only mono).
 export const SettingsServicePage: React.FC = () => {
   const { t } = useTranslation();
-  const { status, control } = useStatus();
+  const { status } = useStatus();
+  const { runAction, isPending } = useServiceControlAction();
   const api = useApi();
   const navigate = useNavigate();
   // Back-compat: Remote Access moved to its own page. Old deep links to the
@@ -32,7 +35,6 @@ export const SettingsServicePage: React.FC = () => {
     }
   }, [navigate]);
   const [config, setConfig] = useState<any>(null);
-  const [loading, setLoading] = useState(false);
   const [uiSaving, setUiSaving] = useState(false);
   const [uiMessage, setUiMessage] = useState<string | null>(null);
   const [nameSaving, setNameSaving] = useState(false);
@@ -60,24 +62,22 @@ export const SettingsServicePage: React.FC = () => {
   // Bound to an account: only this computer opens Avibe without signing in, whatever the host.
   const bound = Boolean(config?.remote_access?.vibe_cloud?.instance_id);
 
-  const handleAction = async (action: string) => {
-    setLoading(true);
-    setControlMessage(null);
-    try {
-      await control(action);
-    } catch (e) {
-      console.error('Service control action failed', e);
-      // The server stopped and started nothing: the Avibe running here is not
-      // this desktop Runtime's, and the person needs to know the action did not happen.
-      const code = (e as { code?: unknown } | null)?.code;
-      if (code === 'restart_refused') {
-        setControlMessage(t('settings.restartRefused'));
-      } else if (code === 'start_refused') {
-        setControlMessage(t('settings.startRefused'));
-      }
-    } finally {
-      setLoading(false);
+  const handleControlError = (e: unknown) => {
+    // The server stopped and started nothing: the Avibe running here is not
+    // this desktop Runtime's, and the person needs to know the action did not happen.
+    const code = (e as { code?: unknown } | null)?.code;
+    if (code === 'restart_refused') {
+      setControlMessage(t('settings.restartRefused'));
+    } else if (code === 'start_refused') {
+      setControlMessage(t('settings.startRefused'));
     }
+  };
+
+  const handleAction = async (action: string) => {
+    await runAction(action, {
+      onBefore: () => setControlMessage(null),
+      onError: handleControlError,
+    });
   };
 
   const handleUiSaveRestart = async () => {
@@ -238,16 +238,10 @@ export const SettingsServicePage: React.FC = () => {
           control={
             <div className="flex flex-wrap gap-2">
               {!isRunning && (
-                <Button
-                  type="button"
-                  variant="brand"
-                  size="xs"
-                  onClick={() => void handleAction('start')}
-                  disabled={loading}
-                >
-                  <Play className="size-3.5" strokeWidth={2.5} />
-                  {t('common.start')}
-                </Button>
+                <ServiceStartButton
+                  onBeforeStart={() => setControlMessage(null)}
+                  onStartError={handleControlError}
+                />
               )}
               {isRunning && (
                 <Button
@@ -255,7 +249,7 @@ export const SettingsServicePage: React.FC = () => {
                   variant="secondary"
                   size="xs"
                   onClick={() => void handleAction('stop')}
-                  disabled={loading}
+                  disabled={isPending}
                 >
                   <Square className="size-3.5" strokeWidth={2.5} />
                   {t('common.stop')}
@@ -266,7 +260,7 @@ export const SettingsServicePage: React.FC = () => {
                 variant="secondary"
                 size="xs"
                 onClick={() => void handleAction('restart')}
-                disabled={loading}
+                disabled={isPending}
               >
                 <RotateCw className="size-3.5" strokeWidth={2.5} />
                 {t('common.restart')}
