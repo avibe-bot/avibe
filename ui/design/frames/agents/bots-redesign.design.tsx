@@ -196,7 +196,7 @@ const designFrames = frames([
   },
   {
     name: 'at-limit',
-    title: '伙伴与 Agents · 已满 5 位：「添加伙伴」和「设为伙伴」变灰，写明原因和数量',
+    title: '伙伴与 Agents · 已满 8 位：「添加伙伴」和「设为伙伴」变灰，写明原因和数量',
     width: 1440,
     height: 900,
     status: 'shipped',
@@ -268,9 +268,9 @@ const designFrames = frames([
   },
   {
     name: 'phone-at-limit',
-    title: '伙伴与 Agents · 手机 · 已满 5 位：「添加伙伴」变灰，写明原因和数量（加高到伙伴区结尾）',
+    title: '伙伴与 Agents · 手机 · 已满 8 位：「添加伙伴」变灰，写明原因和数量（加高到伙伴区结尾）',
     width: 390,
-    height: 1000,
+    height: 1240,
     status: 'shipped',
     route: '/agents',
     fixtures: atLimit,
@@ -278,7 +278,7 @@ const designFrames = frames([
   },
   {
     name: 'phone-agent-at-limit',
-    title: '伙伴与 Agents · 手机 · 已满 5 位：「设为伙伴」变灰，写明原因',
+    title: '伙伴与 Agents · 手机 · 已满 8 位：「设为伙伴」变灰，写明原因',
     width: 390,
     height: 844,
     status: 'shipped',

@@ -2229,6 +2229,7 @@ final class MobileOnboardingTests: XCTestCase {
         )
         XCTAssertEqual(historyRequest.method, .navigationHistoryChanged)
         XCTAssertNil(NativeShellMetadata.capabilities["navigation"])
+        XCTAssertNil(NativeShellMetadata.capabilities["appearance"])
         XCTAssertEqual(NativeShellMetadata.capabilities["systemSchedule"], 1)
         XCTAssertEqual(NativeShellMetadata.capabilities["device"], 1)
         // Announced only once the whole #4510 App half ships.
@@ -2237,57 +2238,172 @@ final class MobileOnboardingTests: XCTestCase {
         // Lock Screen progress is switched off again (11-28).
         XCTAssertNil(NativeShellMetadata.capabilities["lockScreenProgress"])
         XCTAssertNil(NativeShellMetadata.capabilities["liveActivities"])
+
+        // Single registration source: NativeBridgeRequest.parse resolves only
+        // NativeBridgeMethod(rawValue:), and NativeBridgeHandler.handle switches
+        // exhaustively on NativeBridgeMethod with no default branch, so the
+        // compiler enforces that every registered case is dispatched and no
+        // unregistered string can reach dispatch.
+        let registeredMethods = Set(NativeBridgeMethod.allCases.map(\.rawValue))
+        XCTAssertEqual(registeredMethods.count, NativeBridgeMethod.allCases.count)
+        for method in NativeBridgeMethod.allCases {
+            let parsed = try XCTUnwrap(
+                NativeBridgeRequest.parse(["method": method.rawValue]).success,
+                "Registered bridge method failed to parse: \(method.rawValue)"
+            )
+            XCTAssertEqual(parsed.method, method)
+        }
+        for unknown in ["navigation.back", "auth.getToken", "unknown.method"] {
+            switch NativeBridgeRequest.parse(["method": unknown]) {
+            case .failure(let error):
+                XCTAssertEqual(
+                    error,
+                    .unsupported,
+                    "Unexpected error for unregistered bridge method: \(unknown)"
+                )
+            case .success(let request):
+                XCTFail(
+                    "Unregistered bridge method should be rejected: \(unknown) (parsed as \(request.method.rawValue))"
+                )
+            }
+        }
+
+        // Internal shell-injected signals stay closed to their single hook and
+        // are never advertised in NativeShellMetadata.capabilities.
         XCTAssertEqual(
-            Set(NativeBridgeMethod.allCases.map(\.rawValue)),
-            [
-                "appearance.colorSchemeChanged",
-                "app.info",
-                "app.openExternal",
-                "app.setAccountActionAvailable",
-                "appLock.setPolicy",
-                "appLock.status",
-                "app.showAccount",
-                "app.showInstances",
-                "badge.set",
-                "device.describe",
-                "device.linkChallenge",
-                "device.linkRedeem",
-                "direct.handover",
-                "direct.measure",
-                "direct.preference",
-                "direct.setPreference",
-                "direct.status",
-                "haptics.impact",
-                "haptics.notify",
-                "haptics.selection",
-                "health.connect",
-                "liveActivity.openSettings",
-                "liveActivity.setting",
-                "liveActivity.setSetting",
-                "liveActivity.observe",
-                "liveActivity.start",
-                "liveActivity.status",
-                "liveActivity.stop",
-                "navigation.historyChanged",
-                "notifications.reconcile",
-                "push.status",
-                "push.subscribe",
-                "push.unsubscribe",
-                "push.openedAck",
-                "share.capabilities",
-                "share.present",
-                "systemSchedule.cancel",
-                "systemSchedule.capabilities",
-                "systemSchedule.request",
-                "viewport.setOuterScrollLocked",
-                "voice.permission",
-                "voice.capturePrepare",
-                "voice.captureStart",
-                "voice.captureStop",
-                "voice.holdAdopt",
-                "voice.holdReject",
-                "voice.holdSurfaces",
-            ]
+            NativeBridgeMethod.allCases
+                .map(\.rawValue)
+                .filter { $0.hasPrefix("navigation.") },
+            ["navigation.historyChanged"]
+        )
+        XCTAssertEqual(
+            NativeBridgeMethod.allCases
+                .map(\.rawValue)
+                .filter { $0.hasPrefix("appearance.") },
+            ["appearance.colorSchemeChanged"]
+        )
+
+        // Withdrawn Lock Screen / Live Activity methods stay recognized (so
+        // older pages receive a clean refusal) and closed while capabilities
+        // remain nil; live refusal is verified in
+        // TurnActivityTests.testBridgeRefusesV1AndDispatchesOnlyV2.
+        let withdrawnMethods: Set<String> = [
+            "liveActivity.setting",
+            "liveActivity.setSetting",
+            "liveActivity.observe",
+            "liveActivity.status",
+            "liveActivity.start",
+            "liveActivity.stop",
+            "liveActivity.openSettings",
+        ]
+        XCTAssertEqual(
+            Set(
+                NativeBridgeMethod.allCases
+                    .map(\.rawValue)
+                    .filter { $0.hasPrefix("liveActivity.") }
+            ),
+            withdrawnMethods
+        )
+
+        // Capability contract method names depended on by the Web UI and
+        // injected bridge script. Checked for presence (not closed equality)
+        // so renaming or dropping a contract method fails immediately while
+        // adding a new bridge method requires no edit here unless it matches
+        // the sensitive-name guard.
+        let requiredPageMethods = [
+            "app.info",
+            "app.openExternal",
+            "app.openShowInSafari",
+            "app.setAccountActionAvailable",
+            "app.showAccount",
+            "app.showInstances",
+            "appLock.setPolicy",
+            "appLock.status",
+            "badge.set",
+            "device.describe",
+            "device.linkChallenge",
+            "device.linkRedeem",
+            "direct.handover",
+            "direct.measure",
+            "direct.preference",
+            "direct.setPreference",
+            "direct.status",
+            "haptics.impact",
+            "haptics.notify",
+            "haptics.selection",
+            "health.connect",
+            "notifications.reconcile",
+            "page.reloadReason",
+            "page.streamReconnect",
+            "push.openedAck",
+            "push.status",
+            "push.subscribe",
+            "push.unsubscribe",
+            "share.capabilities",
+            "share.present",
+            "systemSchedule.cancel",
+            "systemSchedule.capabilities",
+            "systemSchedule.request",
+            "viewport.setOuterScrollLocked",
+            "voice.capturePrepare",
+            "voice.captureStart",
+            "voice.captureStop",
+            "voice.holdAdopt",
+            "voice.holdReject",
+            "voice.holdSurfaces",
+            "voice.permission",
+        ]
+        for method in requiredPageMethods {
+            XCTAssertNotNil(
+                NativeBridgeMethod(rawValue: method),
+                "Missing required page-facing bridge method: \(method)"
+            )
+        }
+
+        // Guard against unexpected credential-, secret-, or session-bearing
+        // bridge methods entering the page-callable surface without review.
+        // Any intentional method whose name matches a pattern below must be
+        // added to `allowedSensitiveMethods` with its security rationale.
+        // (Current credential-adjacent flows such as `push.subscribe` and
+        // `device.linkRedeem` stay narrow by design and do not expose raw
+        // token/session/keychain names.)
+        let sensitiveNamePatterns = [
+            "credential",
+            "token",
+            "secret",
+            "password",
+            "bearer",
+            "cookie",
+            "keychain",
+            "session",
+            "oauth",
+            "vault",
+        ]
+        let allowedSensitiveMethods: [String: String] = [:]
+        let matchesSensitivePattern: (String) -> Bool = { rawValue in
+            let lowered = rawValue.lowercased()
+            return sensitiveNamePatterns.contains { lowered.contains($0) }
+        }
+        XCTAssertTrue(matchesSensitivePattern("auth.readToken"))
+        XCTAssertTrue(matchesSensitivePattern("vault.keychainGet"))
+        XCTAssertFalse(matchesSensitivePattern("page.reloadReason"))
+
+        let unexpectedSensitiveMethods = NativeBridgeMethod.allCases
+            .map(\.rawValue)
+            .filter { matchesSensitivePattern($0) && allowedSensitiveMethods[$0] == nil }
+            .sorted()
+        XCTAssertEqual(
+            unexpectedSensitiveMethods,
+            [],
+            "Unexpected credential/session-bearing bridge method(s) require explicit review and allow-listing: \(unexpectedSensitiveMethods)"
+        )
+        let staleAllowListEntries = allowedSensitiveMethods.keys
+            .filter { registeredMethods.contains($0) && !matchesSensitivePattern($0) }
+            .sorted()
+        XCTAssertEqual(
+            staleAllowListEntries,
+            [],
+            "Remove allow-listed bridge methods that no longer match a sensitive pattern: \(staleAllowListEntries)"
         )
     }
 

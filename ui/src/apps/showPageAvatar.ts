@@ -82,3 +82,14 @@ export function sessionChatPath(sessionId: string, opts?: { showChat?: boolean }
   const path = `/chat/${encodeURIComponent(sessionId)}`;
   return opts?.showChat ? `${path}?view=chat` : path;
 }
+
+/** A launch may select a subpage of this Show, never another session or origin. */
+export function showPageLinkPath(sessionId: string, path: unknown): string | null {
+  if (typeof path !== 'string' || !path.startsWith('/show/')) return null;
+  try {
+    const url = new URL(path, 'https://show.invalid');
+    const parts = url.pathname.split('/');
+    return url.origin === 'https://show.invalid' && parts.length >= 4 && decodeURIComponent(parts[2]) === sessionId
+      && `${url.pathname}${url.search}${url.hash}` === path ? path : null;
+  } catch { return null; }
+}

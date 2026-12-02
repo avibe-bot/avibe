@@ -29,10 +29,9 @@
 //! about:blank, so a Runtime document has no URL from its creation until its
 //! first navigation starts, and the shell reads view URLs from worker threads
 //! at any time. wry 0.57.0 unwrapped the nil `WKWebView.URL` and ended the app
-//! on its main thread; with the fix the workspace pins (`desktop/Cargo.toml`,
-//! `[patch.crates-io]`) it is an error, which is what the shell is written
-//! for. A probe that gets past item 1 has shown both: the URL was nil, and
-//! asking for it did not end the process.
+//! on its main thread; from wry 0.57.2 it is an error, which is what the shell
+//! is written for. A probe that gets past item 1 has shown both: the URL was
+//! nil, and asking for it did not end the process.
 //!
 //! After the retirements, item 3 asks who holds the keyboard in a window that
 //! was built without focus and brought forward later, as the shell builds its

@@ -462,7 +462,7 @@ IDENTITY_PRODUCERS = {'ui-browser-checks', 'windows-control-ipc'}
     'storage/device_health_owner_checks.py',
     'vibe/ui_compat.py', 'vibe/declared_proxy.py', 'vibe/direct_ingress.py', 'vibe/network_position.py', 'vibe/instance_address.py',
     'storage/lock.py', 'storage/db.py', 'storage/models.py',
-    'vibe/runtime.py', 'config/atomic_io.py',
+    'config/atomic_io.py',
 ])
 def test_interactive_admission_path_alone_requires_both_identity_producers(path):
     from scripts.ci_fast_pr import LINUX, selected
@@ -608,6 +608,15 @@ def test_file_tools_and_browser_paths_select_windows_agent_additively():
         'tests/test_file_browser_database_reads.py',
     )
     assert selected(scope(*pr_4663_paths)) == ({'windows-file-kinds'}, LINUX | {'windows-agent'})
+    # Job retention and recovery can fail on Windows even when the POSIX suite passes.
+    for path in ('core/agent_core/tools/jobs.py', 'tests/agent_core/tools/test_jobs_retention.py'):
+        assert selected(scope(path)) == ({'windows-file-kinds'}, LINUX | {'windows-agent'})
+    host_steps = workflow()['jobs']['windows-agent']['steps']
+    assert any(
+        'tests/agent_core/tools/test_jobs_windows.py' in step.get('run', '')
+        and 'tests/agent_core/tools/test_jobs_retention.py' in step.get('run', '')
+        for step in host_steps
+    )
     assert selected(scope('core/agent_core/tools/windows_files.py')) == (
         {'identity', 'windows-file-kinds'}, LINUX | IDENTITY_PRODUCERS | {'windows-agent'},
     )
@@ -615,6 +624,29 @@ def test_file_tools_and_browser_paths_select_windows_agent_additively():
     assert selected(scope(marker, 'core/agent_core/tools/write.py')) == (
         set(PROOFS) | {'windows-file-kinds'}, set(LINUX | EXTRA | {'windows-agent'}),
     )
+
+
+def test_upgrade_and_restart_paths_select_install_and_windows_smoke_additively():
+    from scripts.ci_fast_pr import LINUX, selected
+    from scripts.ci_targeted_paths import BOUNDARIES
+
+    install_producers = {'install-upgrade-shards', 'windows-install-smoke-runners'}
+    for path in BOUNDARIES['upgrade-runtime']:
+        assert (ROOT / path).is_file(), path
+        groups, jobs = selected(scope(path))
+        assert 'install' in groups and install_producers <= jobs, path
+        plan = make_plan('PR', scope(path))['jobs']
+        assert all(plan[job] == 'run' for job in install_producers), path
+    assert selected(scope('vibe/runtime.py')) == (
+        {'identity', 'install'}, LINUX | IDENTITY_PRODUCERS | install_producers,
+    )
+    for path in ('vibe/restart_supervisor.py', 'vibe/restart_state.py', 'core/install_integrity.py',
+                 'scripts/python315_install_regression.py', 'scripts/windows_launcher_upgrade_regression.py',
+                 'tests/test_restart_supervisor.py', 'tests/test_python315_install_regression.py'):
+        assert selected(scope(path)) == ({'install'}, LINUX | install_producers), path
+    # Broad entrypoints stay off the heavy PR matrix; master's full run covers them.
+    for path in ('vibe/cli.py', 'vibe/api.py'):
+        assert selected(scope(path)) == (set(), LINUX), path
 
 
 def test_sensitive_request_markers_match_legacy_and_single_level_directory_additively():

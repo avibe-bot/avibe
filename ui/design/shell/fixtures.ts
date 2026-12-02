@@ -53,7 +53,7 @@ export interface WorkbenchFixtures {
   inboxStates?: Record<string, { inboxSessions: InboxSession[]; unreadBySession: Record<string, number> }>;
   /** The Owner's Bots, served as `GET /api/bots` to the real Bots provider. */
   bots?: Bot[];
-  /** The places for custom Bots served beside them; by default the custom Bots in `bots` of five (`botLimitOf`). */
+  /** The places for custom Bots served beside them; by default the custom Bots in `bots` of eight (`botLimitOf`). */
   botLimit?: BotLimit;
   /** Agent status of Bot Sessions, by Session id (the running dot). */
   botStatus?: Record<string, BotRuntimeStatus>;
@@ -126,9 +126,11 @@ export const IOS_APP_CAPABILITIES = { accountPresentation: 2, app: 1, haptics: 1
 /** The owner's phone as a frame draws it: iPhone 17 Pro, 402×874pt, the Dynamic Island's 62pt above
  *  and the home indicator's 34pt below, the page drawn edge to edge (the phone app, a Home Screen web app). */
 export const IPHONE_17_PRO = { width: 402, height: 874, safeArea: { top: 62, bottom: 34 } };
+/** The App Store's 6.9-inch screenshot size in points (1320×2868 at 3×). */
+export const IPHONE_17_PRO_MAX = { width: 440, height: 956, safeArea: { top: 62, bottom: 34 } };
 
-/** What the server reports for these Bots (docs/plans/bots.md D12): every Bot but the main one takes one of five places. */
-export const botLimitOf = (bots: readonly Bot[]): BotLimit => ({ count: bots.filter((each) => !each.builtin).length, max: 5 });
+/** What the server reports for these Bots (docs/plans/bots.md D12): every Bot but the main one takes one of eight places. */
+export const botLimitOf = (bots: readonly Bot[]): BotLimit => ({ count: bots.filter((each) => !each.builtin).length, max: 8 });
 
 const at = (minutesAgo: number) => new Date(DESIGN_NOW - minutesAgo * 60_000).toISOString();
 

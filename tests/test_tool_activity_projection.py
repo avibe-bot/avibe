@@ -290,7 +290,7 @@ async def test_real_adapter_links_compatibility_writes_and_publishes_canonical_s
     """
     from modules.im.formatters.avibe_formatter import AvibeFormatter
     from modules.im.formatters.telegram_formatter import TelegramFormatter
-    monkeypatch.setattr("storage.compatibility.VERIFIED_PREDECESSOR_EPOCH", proof)
+    monkeypatch.setattr("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", proof)
     call = ToolCallBlock("call", "echo", {"path": "src"})
     harness = _Harness(engine, tmp_path, platform, [[Done(assistant("", calls=(call,)))], [Done(assistant("done"))]], tools=[FakeTool("echo")])
     harness.controller.im_client.formatter = AvibeFormatter() if platform == "avibe" else TelegramFormatter()

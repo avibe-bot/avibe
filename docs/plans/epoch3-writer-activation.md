@@ -61,10 +61,15 @@ No owner live database is required or authorized for that exercise.
 - Vault interning preserves the complete captured snapshot and allocates IDs
   from a migration-initialized durable state_meta high-water key. Missing,
   malformed or exhausted allocation state fails the write; no Vault GC.
-- One proof-plus-epoch gate activates all three. The source proof is now 3
-  after the actual published 3.2.6 wheel passed the extended contract (below).
-  Epoch-3 tool projection suppression also requires that proof, without
-  disabling the epoch-2 representation supported by those same readers.
+- One proof-plus-epoch gate activates all three. For 3.2.11, the release
+  harness records two separate results. `VERIFIED_COMPACT_WRITER_EPOCH` is the
+  epoch-3 round trip below, including tool projection, on a database held at
+  the last epoch-3 revision. `VERIFIED_PREDECESSOR_EPOCH` is only the migration
+  snapshot proof at the candidate graph head. CI checks each enabled literal;
+  the publisher fills or clears both before packaging. Refusing a newer head
+  does not disable proven compact writes on a deferred epoch-3 home. This
+  grants no epoch-4 writer admission and preserves the prior epoch-2 projection
+  boundary.
 - A lead-owned exclusive Incus window is required on an isolated worktree
   target. Confirm the exact candidate head before starting and delete the
   temporary target after the exercise; do not overwrite the shared master.

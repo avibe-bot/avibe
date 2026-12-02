@@ -383,7 +383,10 @@ def test_offline_restore_excludes_concurrent_starts_through_final_fsync(rollback
             for command in (cli.cmd_start, cli.cmd_restart):
                 assert command() == 1
                 captured = capsys.readouterr()
-                assert (captured.out + captured.err).splitlines() == ["maintenance_lock_held"]
+                assert (captured.out + captured.err).splitlines() == [
+                    "Avibe can't start yet: a maintenance operation (restore or compaction) "
+                    "is using its data. It starts normally once that has finished."
+                ]
             probed.append(path)
 
     monkeypatch.setattr(backups, "_fsync_directory", check)

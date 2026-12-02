@@ -7,7 +7,7 @@ import type { VaultRequest } from '@/context/ApiContext';
 import { openVaultsInBrowser, useVaultPasskeyHandoff } from '@/lib/vaultBrowserHandoff';
 import { isVaultApprovalRequest, vaultApprovalNeedsPasskey } from '@/lib/vaultRequestPlacement';
 import { buttonVariants } from './button-variants';
-import { VaultApprovalDialog } from './vault-approval-dialog';
+import { LazyVaultApprovalDialog, VaultApprovalDialogHost } from './vault-approval-dialog-lazy';
 import { VaultRequestCard } from './vault-request-card';
 
 /**
@@ -102,6 +102,10 @@ export const VaultApprovalFloat: React.FC<{ offscreen: VaultRequest[]; pending: 
     if (reviewing && !pending.some((approval) => approval.id === reviewing.id)) setReviewing(null);
   }, [pending, reviewing]);
 
+  useEffect(() => {
+    if (offscreen.length > 0) void LazyVaultApprovalDialog.preload().catch(() => undefined);
+  }, [offscreen.length]);
+
   const oldestOffscreen = offscreen.length > 0 ? offscreen[offscreen.length - 1] : null;
   const handoff = useVaultPasskeyHandoff();
   const reviewInBrowser = oldestOffscreen != null && handoff !== null && vaultApprovalNeedsPasskey(oldestOffscreen);
@@ -111,7 +115,13 @@ export const VaultApprovalFloat: React.FC<{ offscreen: VaultRequest[]; pending: 
         <div className="mx-3 mb-1">
           <button
             type="button"
-            onClick={() => (reviewInBrowser ? openVaultsInBrowser({ kind: 'request', requestId: oldestOffscreen.id }) : setReviewing(oldestOffscreen))}
+            onClick={() => {
+              if (reviewInBrowser) openVaultsInBrowser({ kind: 'request', requestId: oldestOffscreen.id });
+              else {
+                LazyVaultApprovalDialog.reset();
+                setReviewing(oldestOffscreen);
+              }
+            }}
             className="flex w-full items-center gap-2.5 rounded-xl border border-gold/40 bg-gold/[0.08] px-3 py-2.5 text-left transition-colors hover:bg-gold/[0.12]"
           >
             <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-gold/15 text-gold-ink">
@@ -127,7 +137,7 @@ export const VaultApprovalFloat: React.FC<{ offscreen: VaultRequest[]; pending: 
           </button>
         </div>
       ) : null}
-      <VaultApprovalDialog
+      <VaultApprovalDialogHost
         request={reviewing}
         onResolved={() => {
           setReviewing(null);

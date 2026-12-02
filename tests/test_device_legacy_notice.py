@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 from sqlalchemy import select
 
 from config.v2_config import V2Config
@@ -63,6 +64,7 @@ def test_schedule_notice_facts_do_not_require_attachment(tmp_path, monkeypatch, 
         assert private.execute('SELECT outcome FROM channel_legacy_items WHERE id=?',('contradiction',)).fetchone()[0]=='quarantine'
 
 
+@pytest.mark.parametrize('seal_home', ['full','slice'], indirect=True)
 def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):
     from storage import mobile_store
     monkeypatch.setattr(mobile_store,'publish_mobile_schedule_changed',lambda:None)
@@ -70,14 +72,14 @@ def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):
     store = MobileStore()
     engine = get_cached_sqlite_engine()
     now = datetime.now(timezone.utc).isoformat()
-    cases = ['owed', 'committed', 'mismatch', 'archived', 'deleted', 'sent', 'consumed','optout','succeeded','collected']
+    cases = ['owed', 'committed', 'mismatch', 'conflict', 'archived', 'deleted', 'sent', 'consumed','optout','succeeded','collected']
     by_case = {}
     for case in cases:
         dest = 'dest-'+case
         with engine.begin() as reg:
             if case != 'deleted':
                 reg.execute(agent_sessions.insert().values(id=dest,agent_backend='fixture',agent_variant='fixture',session_anchor=dest,
-                        native_session_id=dest,status='active',metadata_json='{}',created_at=now,updated_at=now))
+                        native_session_id=dest,status='archived' if case=='archived' else 'active',metadata_json='{}',created_at=now,updated_at=now))
         req,_ = store.create_request('health.connect', dict(id='inst',owner='fixture',name='Fixture'),
                                      callback_session=dest if case!='optout' else None)
         rid = req['id']
@@ -88,22 +90,27 @@ def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):
             db.execute("UPDATE requests SET state=?,callback_state=?,ended_at=? WHERE id=?",(
                 'succeeded' if case=='succeeded' else 'failed',case if case in ('sent','consumed') else 'pending',
                 '2001-01-01T00:00:00+00:00' if case=='collected' else now,rid))
-        if case in ('committed','mismatch'):
+        if case in ('committed','mismatch','conflict'):
             with engine.begin() as reg:
                 reg.execute(agent_runs.insert().values(id=run,run_type='agent_run',source_kind='callback',source_actor='mobile:'+rid,
-                            session_id=dest if case=='committed' else 'other',callback_session_id=dest,status='failed',
+                            session_id=dest if case in ('committed','conflict') else 'other',callback_session_id=dest,status='failed',
                             created_at=now,updated_at=now,metadata_json='{}'))
+                if case == 'conflict':
+                    reg.execute(agent_runs.insert().values(id='other-run',run_type='agent_run',source_kind='callback',
+                                source_actor='mobile:'+rid,session_id=dest,created_at=now,updated_at=now,status='failed',metadata_json='{}'))
     store.cleanup()
     with store.transaction() as db:
-        db.execute("UPDATE requests SET state='claimed',ended_at=NULL WHERE id=?",(by_case['owed'],))
+        db.execute("UPDATE requests SET state='claimed',ended_at=NULL WHERE id IN (?,?)",(by_case['owed'],by_case['optout']))
         assert not db.execute('SELECT 1 FROM requests WHERE id=?',(by_case['collected'],)).fetchone()
     source = seal_home()
     store = source.mobile_store()
     assert notices.stage(source)
     with engine.begin() as reg:
-        reg.execute(agent_sessions.update().where(agent_sessions.c.id=='dest-archived').values(status='archived'))
+        reg.execute(agent_sessions.insert().values(id='dest-deleted',agent_backend='fixture',agent_variant='fixture',
+                    session_anchor='later',native_session_id='later',status='active',metadata_json='{}',created_at=now,updated_at=now))
+        reg.execute(agent_sessions.update().where(agent_sessions.c.id=='dest-archived').values(status='active'))
         # Even a Run collected since the cut proves the committed callback.
-        reg.execute(agent_runs.delete().where(agent_runs.c.session_id=='dest-committed'))
+        reg.execute(agent_runs.delete().where(agent_runs.c.session_id.in_(['dest-committed','dest-conflict'])))
     # An append before a failed receipt insert must roll back with it. Released
     # predecessors never wrote cut receipts, so a language-less append isn't legacy.
     digest = hashlib.sha256((source.cut+':'+by_case['owed']).encode()).hexdigest()
@@ -137,7 +144,8 @@ def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):
     preference.assert_called_once_with()
     with store.transaction() as db:
         assert db.execute('SELECT state FROM requests WHERE id=?',(by_case['owed'],)).fetchone()[0]=='expired'
-        assert [r[0] for r in db.execute('SELECT request FROM channel_legacy_notices WHERE settled=0')] == [by_case['mismatch']]
+        assert {r[0] for r in db.execute('SELECT request FROM channel_legacy_notices WHERE settled=0')} == {by_case['mismatch'],by_case['conflict']}
+        assert db.execute('SELECT state FROM requests WHERE id=?',(by_case['optout'],)).fetchone()[0]=='expired'
         db.execute('UPDATE channel_legacy_notices SET settled=0')  # crash before the private checkpoint
     preference.reset_mock()
     preference.return_value = SimpleNamespace(language='en')
@@ -147,7 +155,7 @@ def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):
     with engine.connect() as reg:
         assert original == reg.execute(select(messages.c.session_id,messages.c.type,messages.c.content_text,
                                               messages.c.content_json).order_by(messages.c.session_id)).all()
-        assert reg.execute(select(agent_runs.c.session_id)).all()==[('other',)]
+        assert list(reg.scalars(select(agent_runs.c.session_id))) == ['other']
     # Simulate a receipt decoder exceeding its depth limit, without building a
     # large input. Order the two real appended requests by the reconciler's cursor.
     first, sibling = sorted([by_case['owed'], by_case['succeeded']])
@@ -176,7 +184,7 @@ def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):
     notices.reconcile(source,engine)
     preference.assert_not_called()
     with store.transaction() as db:
-        assert [r[0] for r in db.execute('SELECT request FROM channel_legacy_notices WHERE settled=0')] == [by_case['mismatch']]
+        assert {r[0] for r in db.execute('SELECT request FROM channel_legacy_notices WHERE settled=0')} == {by_case['mismatch'],by_case['conflict']}
         db.execute('UPDATE channel_legacy_notices SET settled=0 WHERE request=?',(by_case['owed'],))
     # Inject impossible/corrupt markers. Even English (valid but wrong for this
     # exact committed row) cannot certify it, and no current preference repairs it.

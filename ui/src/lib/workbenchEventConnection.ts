@@ -3,6 +3,8 @@ export type WorkbenchEventConnectionState = 'connected' | 'reconnecting';
 export const WORKBENCH_EVENT_RETRY_INITIAL_MS = 1_000;
 export const WORKBENCH_EVENT_RETRY_MAX_MS = 15_000;
 export const WORKBENCH_EVENT_OPEN_TIMEOUT_MS = 20_000;
+/** A stream that stayed open this long has recovered: its next failure starts the backoff over. */
+export const WORKBENCH_EVENT_STABLE_MS = 30_000;
 /**
  * First wake-liveness ping window (send ONE retry ping at 3 s if no heartbeat
  * arrived yet) and grace past the next scheduled heartbeat on the no-ping
@@ -278,6 +280,7 @@ export class WorkbenchEventReconnectLoop {
   private retryTimer: TimerHandle | null = null;
   private openTimer: TimerHandle | null = null;
   private retryAttempt = 0;
+  private openedAt: number | null = null;
   private stopped = false;
 
   constructor(options: WorkbenchEventReconnectLoopOptions) {
@@ -288,6 +291,7 @@ export class WorkbenchEventReconnectLoop {
 
   attemptStarted(): void {
     if (this.stopped) return;
+    this.openedAt = null;
     this.clearOpenTimer();
     this.openTimer = setTimeout(() => {
       this.openTimer = null;
@@ -297,7 +301,10 @@ export class WorkbenchEventReconnectLoop {
 
   streamOpened(): void {
     if (this.stopped) return;
-    this.retryAttempt = 0;
+    // A handshake is not yet a recovery. A stream that completes it and is ended
+    // a moment later, every time, would otherwise reconnect at the first delay
+    // without end; the backoff is dropped once the stream has stayed up.
+    if (this.openedAt === null) this.openedAt = Date.now();
     this.clearRetryTimer();
     this.clearOpenTimer();
   }
@@ -305,6 +312,8 @@ export class WorkbenchEventReconnectLoop {
   failed(): void {
     if (this.stopped) return;
     this.clearOpenTimer();
+    if (this.openedAt !== null && Date.now() - this.openedAt >= WORKBENCH_EVENT_STABLE_MS) this.retryAttempt = 0;
+    this.openedAt = null;
     if (this.retryTimer !== null || !this.isVisible()) return;
     const delayMs = Math.min(
       WORKBENCH_EVENT_RETRY_INITIAL_MS * (2 ** this.retryAttempt),

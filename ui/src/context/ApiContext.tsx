@@ -109,6 +109,13 @@ import {
   configMutationsToPayload,
   type ConfigMutation,
 } from '../lib/configMutations';
+import type {
+  CustomAssistant,
+  TrialProgressEvent,
+  TrialResult,
+} from '../lib/customAssistants';
+
+export type { CustomAssistant, TrialProgressEvent, TrialResult };
 
 export type { InstanceCapabilities, SessionInfo };
 export type { ShowPageAccess };
@@ -1201,6 +1208,22 @@ export type ApiContextType = {
   updateVibeAgent: (name: string, payload: VibeAgentUpdatePayload) => Promise<{ ok: boolean; agent: VibeAgentFull }>;
   setDefaultVibeAgent: (name: string) => Promise<{ ok: boolean; default_agent_name: string; agent: VibeAgentBrief }>;
   removeVibeAgent: (name: string) => Promise<{ ok: boolean; code?: string; message?: string; references?: Record<string, number>; removed_agent?: string; archived_agent?: VibeAgentBrief; default_agent_name?: string | null }>;
+  listCustomAssistants: () => Promise<{ ok: boolean; assistants: CustomAssistant[] }>;
+  trialCustomAssistant: (
+    payload: { command: string; message: string },
+    options?: { onProgress?: (event: TrialProgressEvent) => void; signal?: AbortSignal },
+  ) => Promise<TrialResult>;
+  createCustomAssistant: (payload: {
+    name: string;
+    command: string;
+    trial_id: string;
+    enabled?: boolean;
+  }) => Promise<{ ok: boolean; assistant: CustomAssistant }>;
+  updateCustomAssistant: (
+    id: string,
+    payload: { name?: string; command?: string; trial_id?: string; enabled?: boolean },
+  ) => Promise<{ ok: boolean; assistant: CustomAssistant }>;
+  removeCustomAssistant: (id: string) => Promise<{ ok: boolean }>;
   listVaultSecrets: (opts?: { cache?: boolean }) => Promise<{ ok: boolean; secrets: VaultSecret[] }>;
   getVaultVmk: () => Promise<VaultVmkResult>;
   getVaultPubkey: () => Promise<{ ok: boolean; public_key: string; fingerprint: string }>;
@@ -1471,6 +1494,10 @@ export type VibeAgentBrief = {
   updated_at: string;
   /** The Bot this Agent is, if any (docs/plans/bots.md D1). Absent on older servers. */
   bot?: AgentBotSummary | null;
+  /** Saved display name for user-added ACP backends (preserves original casing). */
+  backend_display_name?: string | null;
+  /** Optional capability flags for user-added ACP backends. */
+  backend_capabilities?: { can_resume?: boolean; offers_models?: boolean } | null;
 };
 
 export type VibeAgentFull = VibeAgentBrief & {
@@ -2347,6 +2374,7 @@ export type DesktopRemoteUpdateErrorCode =
   | 'not_desktop_managed'
   | 'no_update_available'
   | 'update_in_progress'
+  | 'update_held_by_cutover'
   | 'desktop_shell_unavailable'
   | 'confirmation_required';
 
@@ -2357,6 +2385,8 @@ export type DesktopRemoteUpdateResult =
       ok: false;
       error: Exclude<DesktopRemoteUpdateErrorCode, 'confirmation_required'>;
       message?: string;
+      update_hold?: UpdateSnapshot['update_hold'];
+      upgrade_result?: UpdateSnapshot['upgrade_result'];
     };
 
 export type UpdateInterruptionCounts = {
@@ -2379,6 +2409,7 @@ export type UpgradeResult = UpdateConfirmationRequired | {
   output: string | null;
   activation_notice?: string | null;
   restarting: boolean;
+  upgrade_result?: UpdateSnapshot['upgrade_result'];
   code?: string;
   error?: never;
 };
@@ -5277,7 +5308,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         { handleError: false },
       );
       if (!res.ok && !['not_desktop_managed', 'no_update_available', 'update_in_progress',
-        'desktop_shell_unavailable', 'confirmation_required'].includes(payloadJson?.error)) {
+        'update_held_by_cutover', 'desktop_shell_unavailable', 'confirmation_required'].includes(payloadJson?.error)) {
         throw new ApiError('Desktop update request failed', res.status, payloadJson?.error ?? null);
       }
       return payloadJson as DesktopRemoteUpdateResult;
@@ -5733,6 +5764,53 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     },
     setDefaultVibeAgent: (name) => postJson('/api/agents/default', { name }),
     removeVibeAgent: (name) => deleteJson(`/api/agents/${encodeURIComponent(name)}`),
+    listCustomAssistants: async () => {
+      const res = await apiFetch('/api/settings/assistants');
+      if (
+        res.status === 404 ||
+        res.status === 405 ||
+        res.status === 501 ||
+        res.status === 401 ||
+        res.status === 403
+      ) {
+        return { ok: false, assistants: [] };
+      }
+      if (!res.ok) {
+        throw new ApiError(
+          `Request failed: /api/settings/assistants (${res.status})`,
+          res.status,
+          null,
+        );
+      }
+      const data = (await res.json()) as {
+        ok?: boolean;
+        assistants?: CustomAssistant[];
+      } | null;
+      const valid = data?.ok === true && Array.isArray(data.assistants);
+      return {
+        ok: valid,
+        assistants: valid ? data.assistants! : [],
+      };
+    },
+    trialCustomAssistant: async (payload, options) => {
+      const { streamAssistantTrial } = await import('../lib/customAssistants');
+      return streamAssistantTrial(payload, options);
+    },
+    createCustomAssistant: (payload) => postJson('/api/settings/assistants', payload),
+    updateCustomAssistant: async (id, payload) => {
+      const { payloadJson } = await requestJson(
+        `/api/settings/assistants/${encodeURIComponent(id)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        `PATCH /api/settings/assistants/${id}`,
+      );
+      return payloadJson as { ok: boolean; assistant: CustomAssistant };
+    },
+    removeCustomAssistant: (id) =>
+      deleteJson(`/api/settings/assistants/${encodeURIComponent(id)}`),
     getVaultVmk: () => getCachedJson('/api/vault/vmk', 1500, { handleError: false }),
     listVaultSecrets: (opts) => getCachedJson('/api/vault/secrets', 1500, opts),
     getVaultPubkey: () => getCachedJson('/api/vault/pubkey', 1500),

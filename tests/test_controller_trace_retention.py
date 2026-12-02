@@ -244,12 +244,15 @@ def test_retention_loop_checks_before_first_sleep(monkeypatch, index_status, int
     monkeypatch.setattr("storage.message_search_index.run_pass", lambda *args, **kwargs: index_status)
     monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda: object())
 
-    async def _sleep_once_then_cancel(seconds: float) -> None:
+    async def _sleep_once_then_cancel(seconds):
         assert seconds == interval
-        # First sleep (after the first pass) stops the loop immediately.
         raise asyncio.CancelledError
 
-    monkeypatch.setattr(asyncio, "sleep", _sleep_once_then_cancel)
+    monkeypatch.setattr('core.device_channel_release.SHIPS_V1', False)
+    monkeypatch.setattr('storage.backup_maintenance.listen_for_backup_pass',
+                        lambda *_: pytest.fail('OFF registered wake listener'))
+    monkeypatch.setattr(asyncio, 'wait_for', lambda *_a, **_kw: pytest.fail('OFF polled wake'))
+    monkeypatch.setattr(asyncio, 'sleep', _sleep_once_then_cancel)
 
     async def _run() -> None:
         try:
@@ -259,6 +262,38 @@ def test_retention_loop_checks_before_first_sleep(monkeypatch, index_status, int
 
     asyncio.run(_run())
     assert calls == ["pass"]  # ran before any sleep
+
+
+def test_pair_wakes_same_worker_without_overlapping_passes(monkeypatch):
+    from storage.backup_maintenance import request_backup_pass
+
+    monkeypatch.setattr('core.device_channel_release.SHIPS_V1', True)
+    controller = Controller.__new__(Controller)
+    signals = []
+    second = threading.Event()
+
+    def run(self, cancel):
+        signals.append((threading.get_ident(), getattr(self, '_sqlite_backup_start_checked', False)))
+        self._sqlite_backup_start_checked = True
+        if len(signals) == 1:
+            request_backup_pass()
+            request_backup_pass()
+        else:
+            second.set()
+        return {'status': 'not_due'}
+
+    monkeypatch.setattr(Controller, '_run_background_storage_pass', run)
+
+    async def exercise():
+        task = asyncio.create_task(controller._agent_events_retention_loop())
+        try:
+            assert await asyncio.to_thread(second.wait, 3)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    asyncio.run(exercise())
+    assert len(signals) == 2 and signals[0] == signals[1] and not signals[0][1]
 
 
 def test_index_maintenance_failure_log_omits_message_and_sql_parameters(monkeypatch, caplog) -> None:
@@ -377,21 +412,34 @@ def test_retention_loop_shutdown_joins_executor(monkeypatch) -> None:
     assert controller._trace_retention_executor is None
 
 
-def test_backup_expiry_is_independent_of_trace_retention_opt_out(monkeypatch) -> None:
+def test_ready_backup_maintenance_retries_without_waiting_for_trace_retention(monkeypatch) -> None:
     controller = Controller.__new__(Controller)
     calls = []
+    ready = False
     monkeypatch.setattr(Controller, "_agent_events_retention_config", lambda self: None)
     monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda: object())
-    monkeypatch.setattr(real_module, "run_skill_retention", lambda *args, **kwargs: {})
+    monkeypatch.setattr("storage.message_search_index.run_pass", lambda *args, **kwargs: "idle")
+    monkeypatch.setattr(real_module, "run_skill_retention", lambda *args, **kwargs: None)
     monkeypatch.setattr("vibe.runtime.current_process_owns_service_instance", lambda: True)
-    monkeypatch.setattr("vibe.runtime.service_instance_started", lambda pid: True)
+    monkeypatch.setattr("vibe.runtime.service_instance_started", lambda pid: ready)
+    results = iter(["busy", "more", "ok"])
+
+    def prune(path, **kwargs):
+        calls.append("count")
+        return next(results)
+
+    monkeypatch.setattr("storage.backups.prune_sqlite_startup_backups", prune)
     monkeypatch.setattr(
         "storage.backups.expire_sqlite_migration_backups",
-        lambda path, **kwargs: calls.append(path) or {"status": "not_due", "removed": []},
+        lambda path, **kwargs: calls.append("age") or {"status": "not_due", "removed": []},
     )
 
-    assert controller._run_agent_events_retention_pass() == {"status": "disabled"}
-    assert len(calls) == 1
+    assert controller._run_background_storage_pass() == {"status": "disabled"}
+    assert calls == []  # Neither scans nor deletions before readiness.
+    ready = True
+    for _ in range(4):
+        assert controller._run_background_storage_pass() == {"status": "not_due"}
+    assert calls == ["count", "count", "age", "count", "age"]
 
 
 def test_backup_expiry_failure_does_not_block_other_maintenance(monkeypatch) -> None:
@@ -400,6 +448,8 @@ def test_backup_expiry_failure_does_not_block_other_maintenance(monkeypatch) -> 
     monkeypatch.setattr(Controller, "_agent_events_retention_config", lambda self: None)
     monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda: object())
     monkeypatch.setattr(real_module, "run_skill_retention", lambda *args, **kwargs: calls.append("skill"))
+    monkeypatch.setattr("storage.message_search_index.run_pass", lambda *args, **kwargs: "idle")
+    monkeypatch.setattr("storage.backups.prune_sqlite_startup_backups", lambda *args, **kwargs: "ok")
     monkeypatch.setattr("vibe.runtime.current_process_owns_service_instance", lambda: True)
     monkeypatch.setattr("vibe.runtime.service_instance_started", lambda pid: True)
 
@@ -407,7 +457,7 @@ def test_backup_expiry_failure_does_not_block_other_maintenance(monkeypatch) -> 
         raise OSError("unreadable backup metadata")
 
     monkeypatch.setattr("storage.backups.expire_sqlite_migration_backups", fail_expiry)
-    assert controller._run_agent_events_retention_pass() == {"status": "disabled"}
+    assert controller._run_background_storage_pass() == {"status": "disabled"}
     assert calls == ["skill"]
 
 
@@ -421,4 +471,4 @@ def test_non_owner_or_unready_controller_does_not_expire_backups(monkeypatch, ow
         pytest.fail("An unready or non-owner controller must not reach expiry")
 
     monkeypatch.setattr("storage.backups.expire_sqlite_migration_backups", unexpected)
-    assert controller._run_sqlite_backup_expiry_pass()["status"] == "not_owner"
+    assert controller._run_sqlite_backup_expiry_pass()["status"] == ("not_ready" if owner else "not_owner")

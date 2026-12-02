@@ -11,7 +11,11 @@ from typing import Any
 
 from config import paths
 from modules.agents.acp import AcpClient, AcpRpcError
-from modules.agents.base import AgentRequest
+from modules.agents.acp.models import (
+    _clean_optional,
+    _extract_option_choices_ordered,
+    resolve_requested_model_and_effort as resolve_requested_model_and_effort,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,43 +53,6 @@ class AppliedModelConfig:
 
 _EFFORT_CATEGORIES = ("thought_level",)
 _EFFORT_IDS = ("thought_level", "reasoning_effort")
-
-
-def _clean_optional(value: Any) -> str | None:
-    if value is None:
-        return None
-    text = str(value).strip()
-    return text or None
-
-
-def resolve_requested_model_and_effort(
-    request: AgentRequest,
-) -> tuple[str | None, str | None]:
-    """Resolve the explicit Avibe-owned ``(model, effort)`` for one Antigravity Turn.
-
-    Never reads or falls back to any backend-native CLI default.
-    """
-    subagent_model = _clean_optional(request.subagent_model)
-    if subagent_model:
-        model: str | None = subagent_model
-    elif request.vibe_agent_model_explicit:
-        model = _clean_optional(request.vibe_agent_model)
-    else:
-        model = _clean_optional(request.vibe_agent_model) or _clean_optional(
-            request.vibe_agent_inherited_model
-        )
-
-    subagent_effort = _clean_optional(request.subagent_reasoning_effort)
-    if subagent_effort:
-        effort: str | None = subagent_effort
-    elif request.vibe_agent_reasoning_effort_explicit:
-        effort = _clean_optional(request.vibe_agent_reasoning_effort)
-    else:
-        effort = _clean_optional(request.vibe_agent_reasoning_effort) or _clean_optional(
-            request.vibe_agent_inherited_reasoning_effort
-        )
-
-    return model, effort
 
 
 def _find_config_option(
@@ -556,31 +523,6 @@ def account_cache_identity(config: Any) -> str | None:
     if _canonical_auth_mode(cfg) == "gemini-api-key" and _config_str(cfg, "api_key"):
         return auth_config_fingerprint(cfg)
     return None
-
-
-def _extract_option_choices_ordered(option: Mapping[str, Any]) -> list[tuple[str, str | None]]:
-    """Read the flat or grouped select choices defined by ACP config options."""
-    choices: list[tuple[str, str | None]] = []
-    seen: set[str] = set()
-    raw = option.get("options")
-    if not isinstance(raw, list):
-        return choices
-    for entry in raw:
-        if not isinstance(entry, Mapping):
-            continue
-        grouped = entry.get("options", [entry])
-        if not isinstance(grouped, list):
-            continue
-        for choice in grouped:
-            if not isinstance(choice, Mapping):
-                continue
-            value = choice.get("value")
-            if not isinstance(value, str) or not value or value in seen:
-                continue
-            seen.add(value)
-            name = choice.get("name")
-            choices.append((value, name.strip() if isinstance(name, str) and name.strip() else None))
-    return choices
 
 
 def extract_live_model_catalog_entries(

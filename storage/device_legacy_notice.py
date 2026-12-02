@@ -6,6 +6,7 @@ The caller may retry independently of link/command readiness. No callback produc
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -77,8 +78,10 @@ def _health(source, now):
     if source.private is None:
         return
     store = source.mobile_store()
-    with readonly(source.baseline/'private.sqlite3',immutable=True) as frozen:
-        for row in frozen.execute('SELECT id,state,callback_run,callback_session,callback_state FROM device_private_requests'):
+    from storage import device_evidence_read as history
+    from storage.device_legacy_cut import witness
+    with witness(source, 'private') as frozen:
+        for row in history.requests(frozen):
             rid = row['id']
             require(re.fullmatch(r'mreq_[0-9a-f]{32}',rid))
             ended = row['state'] in ('queued','claimed')
@@ -116,20 +119,18 @@ def _run_fact(rows, n):
     return 'delivered' if len(rows)==1 and tuple(rows[0]) == expected else 'uncertain'
 
 
-def _settle(reg, frozen, n, source, now):
+def _settle(reg, frozen, private_history, n, source, now):
+    from storage import device_evidence_read as history
     digest = hashlib.sha256((source.cut+':'+n.request).encode()).hexdigest()
     key, mid = 'device.legacy.notice.v1:'+digest, 'msg_'+digest
     if n.kind == 'health':
         if source.private is None or n.reason not in REASONS or not n.reason.startswith('health_'):
             return False
-        with readonly(source.baseline/'private.sqlite3', immutable=True) as witness:
-            old = witness.execute('SELECT callback_session,callback_run FROM device_private_requests WHERE id=?',
-                                  (n.request,)).fetchone()
+        old = history.prior_notice(private_history, n.kind, n.request)
         if not old or tuple(old) != (n.session,n.run):
             return False
     else:
-        old = frozen.execute(f'SELECT o.session_id,o.kind FROM {ATTEMPTS} a JOIN {OPS} o USING(operation_id) WHERE a.request_id=?',
-                             (n.request,)).fetchone()
+        old = history.prior_notice(frozen, n.kind, n.request)
         if not old or tuple(old) != (n.session,n.kind) or n.reason not in REASONS or not n.reason.startswith('schedule_'):
             return False
     old = reg.execute(select(messages).where(messages.c.id == mid)).mappings().first()
@@ -162,14 +163,14 @@ def _settle(reg, frozen, n, source, now):
             actor = 'mobile:'+n.request
             fields = 'id,run_type,source_kind,source_actor,session_id'
             query = f"SELECT {fields} FROM agent_runs WHERE id=? OR (source_kind='callback' AND source_actor=?) LIMIT 2"
-            before = _run_fact(frozen.execute(query,(n.run,actor)).fetchall(), n)
+            before = _run_fact(history.runs(frozen, n.request, n.run), n)
             current = _run_fact(reg.exec_driver_sql(query,(n.run,actor)).fetchall(), n)
             if 'delivered' in (before,current):
                 suppress = True
             elif 'uncertain' in (before,current):
                 return False
     destination = reg.execute(select(agent_sessions.c.status,agent_sessions.c.scope_id).where(agent_sessions.c.id==n.session)).first()
-    prior = frozen.execute('SELECT status FROM agent_sessions WHERE id=?',(n.session,)).fetchone()
+    prior = history.destination(frozen, n.kind, n.request, n.session)
     if not prior or not destination or 'archived' in (prior[0],destination.status):
         suppress = True
     elif prior[0] != 'active' or destination.status != 'active':
@@ -191,7 +192,8 @@ def reconcile(source: SealedSource, engine):
     """The caller only invokes this for staged debt; failure or uncertainty is retryable, not a readiness gate."""
     store = source.mobile_store()
     cursor = ''
-    with readonly(source.baseline/'main.sqlite3',immutable=True) as frozen:
+    from storage.device_legacy_cut import witness
+    with witness(source, 'main') as frozen, (witness(source, 'private') if source.private else nullcontext()) as private_history:
         while True:
             with store.transaction(read_only=True) as private:
                 rows = private.execute('SELECT request,kind,session,reason,run FROM channel_legacy_notices WHERE cut=? AND settled=0 '
@@ -203,7 +205,7 @@ def reconcile(source: SealedSource, engine):
                 try:
                     with engine.begin() as reg:
                         reg.exec_driver_sql('BEGIN IMMEDIATE')
-                        decided = _settle(reg,frozen,n,source,datetime.now(timezone.utc).isoformat())
+                        decided = _settle(reg,frozen,private_history,n,source,datetime.now(timezone.utc).isoformat())
                 except (ValueError, TypeError, RecursionError, sqlite3.Error, SQLAlchemyError, OSError, MobileError):
                     decided = False  # leave private debt, try the next recorded destination
                 if decided:

@@ -2,10 +2,13 @@ import i18n, { type BackendModule } from 'i18next';
 import { initReactI18next } from 'react-i18next';
 import LanguageDetector from 'i18next-browser-languagedetector';
 
-import copyParts, { SURFACES } from 'virtual:avibe-copy/loaders';
+import copyParts, { SURFACES, SURFACE_PARTS } from 'virtual:avibe-copy/loaders';
 
 import { forDevicePlatform } from './device';
 import { APP_LANGUAGES, I18N_OPTIONS, type AppLanguage } from './options';
+import { registerSurfaceParts } from './surfaceCopy';
+
+registerSurfaceParts(SURFACE_PARTS);
 
 // The Web UI's copy, one language at a time (docs/plans/web-ui-first-load.md):
 // each locale is its own chunk, and the first screen downloads only the one it
