@@ -1,7 +1,7 @@
 {
   "request": {
     "body": {
-      "code": "3aS6z2R5VtaYCWqUkwveg07lP5I3c3efAslc9jsZjAY",
+      "code": "dQrIU9IgujOsHrcvQoDMEBdWpdsUNkX3PwABNzgxOTM",
       "credential": "qzynV3u0pvV9XBuh9Tfx5-JLvP3ioahgEbrSQ8E08BI"
     },
     "method": "POST",
@@ -11,7 +11,7 @@
     "device_channel": 1,
     "device_id": "7df2a31cc48c244bc6e3914e103166ecfec5dff3f7fdc07b716a002a93564ccf",
     "instance_id": "inst_fixture_001",
-    "link_epoch": "cc6d80122e787933bee44665ffd65ac8"
+    "link_epoch": "e39659d9919d9e4fc87f5946104cbc90"
   },
   "status": 200
 }

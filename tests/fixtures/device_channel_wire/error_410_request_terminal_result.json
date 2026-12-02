@@ -2,9 +2,9 @@
   "request": {
     "body": {
       "generation": 1,
-      "id": "dreq_298dfbc5425f165c7dbbd1ed14d5ac18",
+      "id": "dreq_7baa974057247b39dfddd707832173d6",
       "item_id": null,
-      "lease_token": "B8FfM5qPGYb8iijdvoBXC3opOjHHS0ulSz3CTEXsTQU",
+      "lease_token": "HihZxIWP2_uZf6c_Ex-XRYPDcn5pQlHmcrzaaQ7z9mA",
       "operation": "health.refresh",
       "receipt": {
         "outcome": "succeeded",
@@ -20,6 +20,7 @@
   },
   "response": {
     "code": "request_terminal",
+    "device_channel": 1,
     "ok": false
   },
   "status": 410

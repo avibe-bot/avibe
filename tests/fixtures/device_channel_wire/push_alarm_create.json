@@ -8,16 +8,16 @@
       "fire_at": "2026-11-30T13:00:00.000Z",
       "instance_id": "inst_fixture_001",
       "kind": "alarm",
-      "link_epoch": "cc6d80122e787933bee44665ffd65ac8",
+      "link_epoch": "e39659d9919d9e4fc87f5946104cbc90",
       "session_id": "ses_fixture_001",
       "time_zone": "America/Los_Angeles",
       "title": "Take medicine"
     },
     "kind": "device.request",
-    "link_epoch": "cc6d80122e787933bee44665ffd65ac8",
+    "link_epoch": "e39659d9919d9e4fc87f5946104cbc90",
     "operation": "alarm.create",
-    "request_id": "dreq_a72396740f1077fc9b24c27f507c6ea3",
-    "tag": "device:dreq_a72396740f1077fc9b24c27f507c6ea3",
+    "request_id": "dreq_85a859813ef27556335f264683def8db",
+    "tag": "device:dreq_85a859813ef27556335f264683def8db",
     "title": "Avibe"
   }
 }

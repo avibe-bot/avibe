@@ -1,14 +1,15 @@
 {
   "request": {
     "body": {
-      "code": "JPJ5WHJ9ksoojLkXW9AjQrLOVuFGzd3zMrBw30EgfsY",
-      "credential": "dQrIU9IgujOsHrcvQoDMEBdWpdsUNkX3PwABNzgxOTM"
+      "code": "oY-sjGDWjHZvm8mNF_vjM1czXmpds8a1bhqZLnNgguA",
+      "credential": "z7VSIdJx1P0_DFcRHMLcn0RZFvtHW7fhtoTTqr9NAEY"
     },
     "method": "POST",
     "path": "/api/device/v1/redeem"
   },
   "response": {
     "code": "link_exists",
+    "device_channel": 1,
     "ok": false
   },
   "status": 409

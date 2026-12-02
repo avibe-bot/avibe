@@ -9,6 +9,7 @@
     "path": "/api/device/v1/requests/claim"
   },
   "response": {
+    "device_channel": 1,
     "requests": [
       {
         "args": {
@@ -26,14 +27,14 @@
         },
         "deadline_at": "2026-12-01T12:00:00.000Z",
         "device_id": "7df2a31cc48c244bc6e3914e103166ecfec5dff3f7fdc07b716a002a93564ccf",
-        "display_id": "c265dbda1d7aabcaf6e5c5c21a597bb0",
+        "display_id": "fe063f6617ef723679817a1fdf84e23b",
         "generation": 1,
-        "id": "dreq_ef5b2e9a44c22e08340c9ed3365f443e",
+        "id": "dreq_8d2c7b8d7e0a51fc34f424a01e77f60a",
         "instance_id": "inst_fixture_001",
         "item_id": null,
         "lease_expires_at": "2026-11-30T12:01:00.000Z",
-        "lease_token": "yZ4OiVOB-0_LP_mOXDNm1vtl9O5yR7x_9XQTo1sGMes",
-        "link_epoch": "cc6d80122e787933bee44665ffd65ac8",
+        "lease_token": "P7Ll8xDbHs4vpX6DD7T_P8BUd7Nml2dDoYfPPpjfH0w",
+        "link_epoch": "e39659d9919d9e4fc87f5946104cbc90",
         "operation": "health.connect",
         "session_id": "ses_fixture_001"
       }

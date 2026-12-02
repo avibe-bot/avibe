@@ -3,7 +3,7 @@
     "body": {
       "allow_create": true,
       "exclude": [
-        "yZ4OiVOB-0_LP_mOXDNm1vtl9O5yR7x_9XQTo1sGMes"
+        "P7Ll8xDbHs4vpX6DD7T_P8BUd7Nml2dDoYfPPpjfH0w"
       ],
       "wait_seconds": 0
     },
@@ -11,6 +11,7 @@
     "path": "/api/device/v1/requests/claim"
   },
   "response": {
+    "device_channel": 1,
     "requests": [
       {
         "args": {
@@ -21,12 +22,12 @@
         "deadline_at": "2026-11-30T12:15:00.000Z",
         "device_id": "7df2a31cc48c244bc6e3914e103166ecfec5dff3f7fdc07b716a002a93564ccf",
         "generation": 1,
-        "id": "dreq_298dfbc5425f165c7dbbd1ed14d5ac18",
+        "id": "dreq_7baa974057247b39dfddd707832173d6",
         "instance_id": "inst_fixture_001",
         "item_id": null,
         "lease_expires_at": "2026-11-30T12:01:00.000Z",
-        "lease_token": "B8FfM5qPGYb8iijdvoBXC3opOjHHS0ulSz3CTEXsTQU",
-        "link_epoch": "cc6d80122e787933bee44665ffd65ac8",
+        "lease_token": "HihZxIWP2_uZf6c_Ex-XRYPDcn5pQlHmcrzaaQ7z9mA",
+        "link_epoch": "e39659d9919d9e4fc87f5946104cbc90",
         "operation": "health.refresh",
         "session_id": "ses_fixture_001"
       }
