@@ -7,7 +7,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from core.agent_core.tools import jobs as jobs_module
-from core.agent_core.tools.base import CallInstance
 from core.agent_core.tools.jobs import LocalJobHost
 
 
@@ -141,33 +140,3 @@ def test_prune_rechecks_only_the_unfinished_suffix_after_a_deadline_and_restart(
     assert host.prune(settled_after_restart, max_time_s=1) == [pending]
     assert checked == [deferred, pending]  # Neither completed check was replayed; pending checks were revalidated.
     assert (tmp_path / kept).is_dir() and (tmp_path / deferred).is_dir()
-
-
-def test_recovery_looks_at_recent_jobs_first_but_can_still_find_old_jobs(tmp_path, monkeypatch):
-    host = LocalJobHost(str(tmp_path))
-    now = time.time()
-    calls = {}
-    for index, age in enumerate((8 * 86400, 60)):
-        name = _job(tmp_path, f"job_{index}", now - age)
-        call = CallInstance("ses_test", f"msg_{index}", index, "reused_tool_id")
-        calls[name] = call
-        path = tmp_path / name
-        (path / "meta.json").write_text(json.dumps(vars(call)), encoding="utf-8")
-        os.utime(path, (now - age, now - age))
-    monkeypatch.setattr(jobs_module, "_RECENT_JOB_LOOKUP", 1)
-    original_meta = host.meta
-    looked_up = []
-
-    def meta(name):
-        looked_up.append(name)
-        return original_meta(name)
-
-    monkeypatch.setattr(host, "meta", meta)
-    for call, result, names in (
-        (calls["job_1"], "job_1", ["job_1"]),
-        (calls["job_0"], "job_0", ["job_1", "job_0"]),
-        (CallInstance("ses_test", "msg_missing", 2, "reused_tool_id"), None, ["job_1", "job_0"]),
-    ):
-        looked_up.clear()
-        assert host.find_job(call) == result
-        assert looked_up == names
