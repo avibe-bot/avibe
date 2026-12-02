@@ -49,7 +49,8 @@ const READY_TIMEOUT_CEILING_SECONDS: u64 = 600;
 pub const MIGRATION_CEILING: Duration = Duration::from_secs(30 * 60);
 
 /// How often a start waiting on a startup receipt asks whether the service is
-/// updating its database. That wait does not poll `/ready` otherwise.
+/// updating its database. That wait does not poll `/ready` otherwise. Each
+/// question is bounded by the probe timeout.
 const MIGRATION_PROBE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// The readiness budget of one wait.
@@ -911,21 +912,24 @@ impl RuntimeHost {
     }
 
     /// Whether the origin says its service is updating its database, or `None`
-    /// when no answer came within the interval or the receipt changed first.
-    /// The answer is not recorded: it proves nothing about who owns the origin.
+    /// when the receipt changed first. An answer that does not come within the
+    /// probe timeout is "not updating": a service in that phase answers before
+    /// it reaches its Controller, and a hung Controller is what the ordinary
+    /// budget bounds. The answer is not recorded: it proves nothing about who
+    /// owns the origin.
     async fn probe_migrating(
         &self,
         origin: &LoopbackOrigin,
         launcher: &Arc<dyn ResolvedRuntimeLauncher>,
         watch: &crate::launcher::LaunchWatch,
     ) -> Option<bool> {
-        let probe = tokio::time::timeout(
-            MIGRATION_PROBE_INTERVAL,
-            self.probe.presence(origin, launcher.expected_runtime_id()),
-        );
+        let timeout = self.settings.probe_timeout;
+        let probe = tokio::time::timeout(timeout, self.probe.presence(origin, launcher.expected_runtime_id()));
         tokio::select! {
-            presence = probe => presence.ok().map(|presence| presence == Presence::Migrating),
-            () = watch.receipt_changed(MIGRATION_PROBE_INTERVAL) => None,
+            biased;
+            presence = probe => Some(presence.is_ok_and(|presence| presence == Presence::Migrating)),
+            // Outlasts the probe, so only a receipt event ends the probe early.
+            () = watch.receipt_changed(timeout + Duration::from_secs(1)) => None,
         }
     }
 
@@ -2188,9 +2192,27 @@ mod tests {
     /// ends as it does today.
     #[tokio::test(start_paused = true)]
     async fn a_lost_migration_signal_ends_the_wait_as_today() {
-        for (lost_at, ends_by) in [(secs(60), secs(185)), (secs(500), secs(625))] {
+        /// Says it is migrating until `lost_at`; after that answers nothing,
+        /// as a hung Controller behind `/ready` or a slow refused connect does.
+        struct Hangs(Arc<Timeline>);
+        #[async_trait::async_trait]
+        impl HealthProbe for Hangs {
+            async fn presence(&self, origin: &LoopbackOrigin, expected: Option<&str>) -> Presence {
+                let presence = self.0.presence(origin, expected).await;
+                if presence != Presence::Migrating {
+                    sleep(secs(10)).await;
+                }
+                presence
+            }
+        }
+        for (lost_at, ends_by, hangs) in [
+            (secs(60), secs(185), false),
+            (secs(500), secs(625), false),
+            (secs(60), secs(190), true),
+        ] {
             let (helper, _stream) = OneHelper::new();
-            let probe = Timeline::new([(lost_at, Presence::Migrating), (secs(1), Presence::Absent)]);
+            let timeline = Timeline::new([(lost_at, Presence::Migrating), (secs(1), Presence::Absent)]);
+            let probe: Arc<dyn HealthProbe> = if hangs { Arc::new(Hangs(timeline)) } else { timeline };
             let host = RuntimeHost::new(probe, Arc::new(helper), RuntimeHostSettings::default());
             let started = Instant::now();
 
@@ -2201,7 +2223,7 @@ mod tests {
             let waited = started.elapsed();
             assert!(
                 waited > lost_at + secs(110) && waited < ends_by,
-                "{lost_at:?}: {waited:?}"
+                "{lost_at:?} hangs={hangs}: {waited:?}"
             );
         }
     }
