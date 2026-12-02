@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta, timezone
+from heapq import nlargest
 import os
 import re
 import stat
@@ -104,10 +105,14 @@ def _matters(directory: Path) -> list[str]:
                 break
             inside = bool(re.match(r"^#{1,6}\s+(?:open matters\b|未结事项|在办事项|进行中的事项)", line, re.I))
         elif inside and (m := re.match(r"^[-*+]\s+(.+)", line)):
-            label = re.split(r"[:：](?=\s|`)", m[1], maxsplit=1)[0]
-            name = _cut(_single(normalize_transcript_text(label, {}, render_link_labels=True)), 80)
-            if name:
-                names.append(name)
+            # A compact index can put several label: `target` entries on one bullet.
+            # A semicolon in a description is not itself another matter.
+            entries = re.split(r"(?<=[`)])\s*[;；]\s*(?=\[[^\]]+\]\(|[^;；]+?[:：]\s*`)", m[1])
+            for entry in entries:
+                label = re.split(r"[:：](?=\s|`)", entry, maxsplit=1)[0]
+                name = _cut(_single(normalize_transcript_text(label, {}, render_link_labels=True)), 80)
+                if name:
+                    names.append(name)
     return names
 
 
@@ -331,7 +336,7 @@ class Roster:
             possibly_stale=len(after) >= 3 or elapsed >= timedelta(hours=2),
         )
 
-    def tasks(self, sid):
+    def tasks(self, sid, *, preview_slots):
         # A pure command/create-per-run Task need not have a target Session. Search
         # only armed Tasks and apply Harness's owner/legacy-fallback rule in SQL.
         from sqlalchemy import func, select
@@ -349,7 +354,19 @@ class Roster:
             )
             .limit(COUNT_WINDOW + 1)
         )
-        return [_single(name or did) for did, name in self.conn.execute(stmt)]
+        names = []
+        for did, name in self.conn.execute(stmt):
+            if not name and len(names) < preview_slots:
+                # Only fetch bodies for displayed message Tasks, never command payloads.
+                body = self.conn.exec_driver_sql(
+                    "SELECT coalesce(nullif(message,''),prompt) FROM run_definitions WHERE id=? "
+                    "AND coalesce(shell_command,'')='' AND coalesce(command_json,'[]')='[]'",
+                    (did,),
+                ).scalar()
+                if body:
+                    name = _cut(_single(normalize_transcript_text(body, {}, render_link_labels=True)), 72)
+            names.append(_single(name or did))
+        return names
 
     def children(self, sid, *, target=None):
         # If the normal sample overflowed, probe the caller specifically before
@@ -402,7 +419,7 @@ class Roster:
                 COUNT_WINDOW + 1,
             )
         ]
-        defs.extend(("Task", n) for n in self.tasks(sid))
+        defs.extend(("Task", n) for n in self.tasks(sid, preview_slots=2 - len(defs)))
         children, more_children = self.children(sid)
         waits = [f'{kind} "{_cut(name, 80)}"' for kind, name in defs[:2]]
         if len(defs) > 2:
@@ -434,7 +451,7 @@ class Roster:
             more_definitions_is_lower_bound=len(defs) > COUNT_WINDOW,
             more_sessions_is_lower_bound=more_children,
         )
-        if self.hidden(parent):
+        if sid in self.bots or self.hidden(parent):
             parent = from_label = None
         return dict(
             session_id=sid,
@@ -456,6 +473,26 @@ class Roster:
             last_active_at=row["last_active_at"] or row["created_at"],
         )
 
+    def dispatch_peers(self, sender, *, active_since=None):
+        # One accepted dispatch per distinct peer, not one row per historical Run.
+        sql = (
+            "SELECT s.id,s.last_active_at,s.created_at FROM session_delegations d "
+            "CROSS JOIN agent_sessions s WHERE d.sender_session_id=? "
+            "AND s.id=d.recipient_session_id AND s.status='active'"
+        )
+        if active_since is None:
+            return self.query(sql, sender)
+        # Old activity timestamps do not rule out a Turn still in progress. Probe
+        # the same Session-keyed live indexes as live_state, without hydrating rows.
+        return self.query(
+            sql + " AND (coalesce(s.last_active_at,s.created_at)>=? OR EXISTS (SELECT 1 FROM session_turns "
+            "WHERE session_id=s.id AND state in ('starting', 'active')) OR EXISTS (SELECT 1 FROM session_turns "
+            "WHERE session_id=s.id AND state='waiting') OR EXISTS (SELECT 1 FROM agent_runs WHERE session_id=s.id "
+            f"AND status in ('queued','pending','running','processing') AND {_TURN_RUN}))",
+            sender,
+            active_since,
+        )
+
     def bot(self, bot, *, detail, all_rows):
         row = self.session(bot.session_id)
         state, since = self.state(row) if row else ("idle", bot.agent.created_at)
@@ -472,6 +509,18 @@ class Roster:
         )
         if detail:
             ids, more_children = self.children(bot.session_id)
+            # Answering a dispatch ends its wait, not the Session's work. Keep
+            # current waits first, then show other active peers of this Bot.
+            if not more_children:
+                cutoff = _stamp(self.now - timedelta(hours=24 if all_rows else 6))
+                seen = set(ids)
+                peers = (
+                    (r["last_active_at"] or r["created_at"], r["id"])
+                    for r in self.dispatch_peers(bot.session_id, active_since=cutoff)
+                    if r["id"] not in seen and not self.hidden(r["id"])
+                )
+                ids.extend(sid for _, sid in nlargest(COUNT_WINDOW + 1 - len(ids), peers))
+                more_children = len(ids) > COUNT_WINDOW
             out.update(
                 matters=matters[: ALL_LIMIT if all_rows else 4],
                 open_count=min(len(ids), COUNT_WINDOW),
@@ -549,12 +598,7 @@ class Roster:
             # Lead with this caller's distinct peers, not a sample of the entire
             # machine or the time a receipt last touched the pair. Each peer costs
             # one Session PK lookup, irrespective of the number of dispatches.
-            for r in self.query(
-                "SELECT s.id,s.last_active_at,s.created_at FROM session_delegations d "
-                "CROSS JOIN agent_sessions s WHERE d.sender_session_id=? "
-                "AND s.id=d.recipient_session_id AND s.status='active'",
-                self.caller,
-            ):
+            for r in self.dispatch_peers(self.caller):
                 sid = r["id"]
                 activity[sid] = r["last_active_at"] or r["created_at"]
                 yours.add(sid)
