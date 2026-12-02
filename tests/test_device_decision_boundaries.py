@@ -10,9 +10,9 @@ from core import device_channel_release
 from core.handlers import device_schedule, mobile_health
 from core.mobile_health_contract import ChannelRegistryUnavailable, MobileError
 from storage import device_channel_registry as registry
-from storage.mobile_store import MobileStore
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
 from tests.test_device_channel_registry import engine as engine, issue, redeem, write
-from tests.test_device_channel_schedule_flow import create, flow as flow, retained_result
+from tests.test_device_channel_schedule_flow import create, paired_store, retained_result, started_flow as started_flow
 from tests.test_device_channel_service import enrollment as enrollment
 from tests.test_device_link_read_proof import channel as channel, clock as clock, enroll, store as store
 from tests.test_instance_device_registry import ORIGIN, client, install as install, sign_out
@@ -21,12 +21,13 @@ from tests.test_mobile_health_owner_subject import new_pair, subject_identity
 from vibe import ui_device_channel_routes as routes
 
 
-def test_equivalent_saved_fire_at_is_not_receipt_conflict(flow):
-    ctx, _, _, post = flow
+@pytest.mark.no_sqlite_template
+def test_equivalent_saved_fire_at_is_not_receipt_conflict(started_flow):
+    ctx, _, _, post = started_flow
     create(ctx)
     packet = retained_result(post)
     assert post(routes.RESULT_PATH, packet).json() == {'state':'done'}
-    with MobileStore(existing_only=True).transaction() as db:
+    with paired_store().transaction() as db:
         saved = json.loads(db.execute('SELECT receipt FROM channel_requests WHERE id=?', (packet['id'],)).fetchone()[0])
         saved['fireAt'] = saved['fireAt'].replace('Z','+00:00')
         db.execute('UPDATE channel_requests SET receipt=? WHERE id=?', (json.dumps(saved),packet['id']))
@@ -200,11 +201,13 @@ def test_poll_signal_does_not_need_a_spare_executor_worker(monkeypatch,cancel):
                     await asyncio.Future()
                 return {'type':'http.disconnect'}
         observed = []
-        def poll(*_,detached):
+        from storage.device_cutover import open_paired_source
+        def poll(*_, detached, open_source):
+            assert open_source is open_paired_source
             loop.call_soon_threadsafe(started.set)
             assert release.wait(4)
             observed.append(detached.is_set())
-        task = asyncio.create_task(routes._attached_claim(Request(),poll,None,{}))
+        task = asyncio.create_task(routes._attached_claim(Request(),poll,None,{},open_source=open_paired_source))
         await asyncio.wait_for(started.wait(),2)
         if cancel:
             task.cancel()
