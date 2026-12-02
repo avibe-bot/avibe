@@ -463,7 +463,12 @@ def refresh_service_proof(store=None, *, periodic=False) -> bool:
 
     if device_channel_release.SHIPS_V1:
         from storage.device_link_read_proof import coordinated_refresh
-        return coordinated_refresh(store, periodic=periodic)
+        # A Health sweep re-resolves in each registry snapshot. A link-only
+        # refresh (including the proof IPC) must never open private storage.
+        if store is not None:
+            from storage.device_cutover import open_paired_source
+            return coordinated_refresh(None, periodic=periodic, open_source=open_paired_source)
+        return coordinated_refresh(None, periodic=periodic)
     global _flight
     scheduled = store is not None
     if not scheduled and not current_process_owns_service_instance():
