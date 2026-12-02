@@ -392,8 +392,12 @@ def test_current_service_endorsement_and_live_fallback(phones,monkeypatch):
         with monkeypatch.context() as m:
             calls = offline(m)
             result = devices.health_status(ctx)
-            assert calls and result['read_allowed'] is False and result['sync_state'] == 'unknown'
-            assert not {'connected','device','metrics','history'} & result.keys()
+            assert not calls and result['read_allowed'] and result['device']['id'] == phone.device
+            # Status is not a data read: losing the endorsement still forces
+            # an actual read back to the issuer, where an outage fails closed.
+            with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
+                devices.health_read(ctx, ['steps'], period='today')
+            assert calls
         assert values(store) == before
     finally:
         runtime.release_service_instance_lock()
@@ -609,6 +613,12 @@ def test_first_channel_observation_after_same_owner_repair_keeps_history(phones,
     assert before
     install.remote_access.vibe_cloud.instance_id = 'inst_repaired'
     install.save()
+    # Reading status cannot establish the first observation or retire a phone.
+    assert devices.health_status(ctx) == {'read_allowed': False, 'sync_state':'unknown',
+                                         'diagnostic': {'code':'instance_eligibility_unavailable'}}
+    assert store.active_device() and values(store) == before
+    with pytest.raises(MobileError, match='not_connected'):
+        devices.health_read(ctx, ['steps'], period='today')
     assert devices.health_status(ctx) == {'read_allowed':True,'connected':False,'metrics':{}}
     assert not store.active_device() and values(store) == before
 
