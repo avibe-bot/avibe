@@ -133,13 +133,13 @@ def health_read(ctx, names, *, period=None, start=None, end=None, by=None, max_a
 def disconnect_health(ctx, *, device=None):
     _enabled()
     from core.handlers.device_health_service import disconnect
-    return disconnect(ctx,device=device)
+    return disconnect(ctx,device=device,open_source=ctx.open_source)
 
 
 def erase_health(ctx, *, device=None):
     _enabled()
     from core.handlers.device_health_service import erase
-    return erase(ctx,device=device)
+    return erase(ctx,device=device,open_source=ctx.open_source)
 
 
 def list_devices(ctx):

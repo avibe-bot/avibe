@@ -530,6 +530,8 @@ def _finish_denial(record):
 
 def resume(*, open_source=None):
     """Only replay a previously sealed intent. Absence is not authorization."""
+    from storage.device_legacy_provider import serving_resolver
+    open_source = serving_resolver(open_source)
     with gate.admitted('reset'):
         record = _read()
         if record['phase'] == 'cloud':

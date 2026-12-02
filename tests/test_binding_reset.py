@@ -309,7 +309,8 @@ def test_lifecycle_release_clears_only_a_pairing_suspension():
 @pytest.mark.parametrize('channel', [False,True], ids=['released','channel'])
 def test_worker_finishes_authorized_reset_including_private_health_store(reset_host, monkeypatch, channel):
     from core import device_channel_release
-    monkeypatch.setattr(device_channel_release,'SHIPS_V1',channel)
+    from tests.fixtures.device_fresh_paired import started_pair
+    from contextlib import nullcontext
     from storage import mobile_store
     _, workspace, calls = reset_host
     # Prove the separate mobile database is in the fixture home before writing any values.
@@ -323,13 +324,18 @@ def test_worker_finishes_authorized_reset_including_private_health_store(reset_h
                          (device, device, 'inst_A', 'owner', device, '1', '[]', '2026-11-01', '2026-11-02'))
             conn.execute('INSERT INTO health_days VALUES(?,?,?,?,?)', (device, 'fixture', '2026-11-01', '{}', 'now'))
         conn.execute('INSERT INTO pairings(code_hash,request_id,instance_id,owner,expires_at) VALUES(?,?,?,?,?)', ('code', 'request', 'inst_A', 'owner', 'later'))
-    assert remote._drive_pending_pairing() == (True, 1)
-    assert not gate.reset_in_progress() and local._installation_id() is None
-    assert not V2Config.load().remote_access.vibe_cloud.instance_id
-    with store.transaction() as conn:
-        assert conn.execute('SELECT count(*) FROM devices WHERE revoked_at IS NOT NULL').fetchone()[0] == 2
-        for table in ('health_days', 'pairings'):
-            assert conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == 0
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', channel)
+    start = started_pair(monkeypatch, V2Config.load(), test_root=workspace.parent) if channel else nullcontext(None)
+    with start as source:
+        if source is not None:
+            store = source.mobile_store()
+        assert remote._drive_pending_pairing() == (True, 1)
+        assert not gate.reset_in_progress() and local._installation_id() is None
+        assert not V2Config.load().remote_access.vibe_cloud.instance_id
+        with store.transaction() as conn:
+            assert conn.execute('SELECT count(*) FROM devices WHERE revoked_at IS NOT NULL').fetchone()[0] == 2
+            for table in ('health_days', 'pairings'):
+                assert conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == 0
     assert workspace.read_text() == 'keep' and len(calls) == 1
 
 
