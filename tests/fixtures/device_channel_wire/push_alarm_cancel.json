@@ -5,7 +5,7 @@
     "expires_at": "2026-12-01T12:00:00.000Z",
     "instance_id": "inst_fixture_001",
     "kind": "device.request",
-    "link_epoch": "750ac853d220ba33ac1eb72f4280cc10",
+    "link_epoch": "cc6d80122e787933bee44665ffd65ac8",
     "operation": "alarm.cancel",
     "request_id": "dreq_605c9971927ab492cd542f55919bc94a",
     "tag": "device:dreq_605c9971927ab492cd542f55919bc94a",

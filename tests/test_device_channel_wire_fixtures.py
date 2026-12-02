@@ -39,7 +39,6 @@ from core import device_channel_release, inbox_events, web_push
 from core.handlers import device_health_service, device_health_transaction, device_schedule, devices
 from storage import (
     device_push_registry as pushes,
-    device_request_store as queue,
     mobile_read_proof,
     mobile_store,
     project_access_service,
@@ -48,8 +47,8 @@ from storage import (
 )
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
-from storage.mobile_store import MobileStore
-from storage.models import agent_sessions, remote_device_sessions, state_meta
+from storage.models import agent_sessions, remote_device_sessions
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
 from storage.remote_access_authorization_service import reconcile_instance_binding
 from tests.device_channel_fixture import accept_instance_account, enable_channel
 from tests.ui_server_test_helpers import csrf_headers
@@ -225,7 +224,7 @@ def _health_upload_body(*, stream: str, seq: int, day: str, metrics: list[str], 
 
 def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
     """Drive the real handlers and native routes, returning filename -> JSON object."""
-    assert not device_channel_release.SHIPS_V1
+    assert device_channel_release.SHIPS_V1
     fixtures: dict[str, dict] = {}
 
     with monkeypatch.context() as patch:
@@ -280,16 +279,7 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
             accept_instance_account(INSTANCE_ID, "owner", "owner")
             accept_instance_account(INSTANCE_ID, "member", "viewer")
 
-            store = MobileStore()
-            incarnation = queue.install(store)
             with get_cached_sqlite_engine().begin() as db:
-                db.execute(
-                    state_meta.insert().values(
-                        key=device_schedule._QUEUE_KEY,
-                        value_json=json.dumps(incarnation),
-                        updated_at=FIXED_ISO,
-                    )
-                )
                 project_dir = tmp_path / "project"
                 project_dir.mkdir()
                 project = projects_service.create_project(db, str(project_dir))["id"]
@@ -307,12 +297,6 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
                         updated_at=FIXED_ISO,
                     )
                 )
-            store.retire_other_identities(
-                instance=INSTANCE_ID,
-                owner="owner@example.invalid",
-                owner_subject="owner",
-                expected_device=None,
-            )
 
             native = ui_server.app.test_client()
 
@@ -931,7 +915,8 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
     return fixtures
 
 
-def test_device_channel_wire_fixtures_match_real_handlers(monkeypatch, tmp_path):
+@pytest.mark.no_sqlite_template
+def test_device_channel_wire_fixtures_match_real_handlers(monkeypatch, tmp_path, fresh_paired_home):
     """Checked-in wire fixtures must match what the real handlers produce byte-for-byte."""
     generated = generate_wire_fixtures(monkeypatch, tmp_path)
 

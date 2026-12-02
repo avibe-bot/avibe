@@ -1,8 +1,8 @@
 {
   "request": {
     "body": {
-      "code": "meGYm3B3KnY7Xvnx6deeVfaSGNPYYuii4c8ZMnOqiRA",
-      "credential": "Idv_E3ykAQEewduzm3yf_TN1CvmdIEjKszctEMNuDbo"
+      "code": "kH3-oS0D8yUR3mNDCDgvNpnhmJtwdyp2O1758enXnlU",
+      "credential": "CUVqGqHJZdZ5U8Fqe0VXOyHb_xN8pAEBHsHbs5t8n_0"
     },
     "method": "POST",
     "path": "/api/device/v1/redeem"
