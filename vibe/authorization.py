@@ -532,6 +532,10 @@ _MEMBER_HTTP_RULES = tuple(
     (method, re.compile(pattern))
     for method, pattern in (
         # Same authority as non-preference backend settings writes.
+        ("GET", r"^/api/settings/assistants$"),
+        ("POST", r"^/api/settings/assistants$"),
+        ("PATCH", r"^/api/settings/assistants/assistant-[0-9a-f]{16}$"),
+        ("DELETE", r"^/api/settings/assistants/assistant-[0-9a-f]{16}$"),
         ("POST", r"^/api/settings/assistants/trial$"),
         # Agent CRUD and instance-wide default selection.
         ("POST", r"^/api/agents$"),

@@ -2261,9 +2261,13 @@ def get_vibe_agents(
                 default_agent = store.require_accessible(default_agent.name, user_context=user_context)
             except VibeAgentAccessError:
                 default_agent = None
+        from storage.configured_assistants import picker_metadata
+
+        with store.engine.connect() as conn:
+            configured = picker_metadata(conn, {agent.backend for agent in agents})
         return {
             "ok": True,
-            "agents": [_vibe_agent_payload(agent, brief=True) for agent in agents],
+            "agents": [{**_vibe_agent_payload(agent, brief=True), **configured.get(agent.backend, {})} for agent in agents],
             "default_agent_name": default_agent.name if default_agent else None,
         }
     finally:
@@ -9194,6 +9198,20 @@ def agent_model_options(
     """
 
     normalized_backend = (backend or "").strip().lower()
+    from storage.configured_assistants import configured_id
+
+    if configured_id(normalized_backend):
+        from storage.db import get_cached_sqlite_engine
+        from storage.models import configured_assistants
+
+        c = configured_assistants.c
+        with get_cached_sqlite_engine().connect() as conn:
+            raw = conn.execute(select(c.models_json).where(c.id == normalized_backend)).scalar_one_or_none()
+        if raw is None:
+            return {"ok": False, "backend": normalized_backend, "error": "assistant_not_found"}
+        return {"ok": True, "backend": normalized_backend, "source": "assistant_trial", "live": False,
+                "models": [{"value": row["id"], "label": row["label"], "reasoning_efforts": row.get("reasoning_efforts", [])}
+                           for row in json.loads(raw)]}
     if normalized_backend not in AGENT_BACKENDS:
         return {"ok": False, "error": f"unknown backend '{backend}'", "backend": normalized_backend}
 

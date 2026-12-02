@@ -237,7 +237,13 @@ def test_complete_registered_api_management_inventory():
     # + 1 clear-Health-data method (Viewer; the handler also requires live human instance access).
     # + 1 assistant trial method (same authority as backend Settings writes).
     # + 1 Bot conversation reset (Editor floor, with the same Session ACL as message send).
-    assert len(endpoints) == 404
+    # + 4 configured assistant settings operations; all require backend-settings write authority.
+    assert len(endpoints) == 408
+    for method in ("GET", "POST", "PATCH", "DELETE"):
+        collection = method in {"GET", "POST"}
+        route = "/api/settings/assistants" if collection else "/api/settings/assistants/{backend}"
+        assert (method, route) in endpoints
+        assert http_authorization_policy(method, route.replace("{backend}", "assistant-0123456789abcdef")).minimum_role == "member"
     assert ("POST", "/api/sessions/{session_id}/reset") in endpoints
     trial = ("POST", "/api/settings/assistants/trial")
     assert trial in endpoints
