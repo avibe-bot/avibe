@@ -398,13 +398,18 @@ def test_current_service_endorsement_and_live_fallback(phones,monkeypatch):
 @pytest.fixture
 def started_phones(fresh_paired_home, install, monkeypatch):
     """Signed installations; create the paired queue only through the first actual request."""
-    from types import SimpleNamespace
     from tests.test_device_health_cleanup import pair_health_install
+    pair_health_install(install, monkeypatch)
+    return signed_phones(install)
+
+
+def signed_phones(install):
+    """Sign in and enroll on an already bound instance without changing its credentials."""
+    from types import SimpleNamespace
     from tests.test_instance_device_registry import client, login
     from tests.test_device_health_consent import Phone
     from vibe import remote_access
     from vibe.authorization import AuthorizationContext
-    pair_health_install(install, monkeypatch)
     ctx = devices.invocation()
     manifest = dict(contract=1, app_version='1', os_version='1', timezone='UTC', capabilities={'health':'available'})
     def add(name):
