@@ -259,8 +259,8 @@ def test_main_settings_survive_private_loss_without_creating_health(install, tmp
 
 @pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('operation', ['clear', 'revoke', 'unlinked-revoke'])
-@pytest.mark.parametrize('authorized', [False, True], ids=['issuer-revoked', 'issuer-current'])
-def test_signed_removal_checks_live_caller_before_changing_paired_health(install, tmp_path, monkeypatch, operation, authorized):
+@pytest.mark.parametrize('actor', ['signed', 'loopback', 'revoked-signed'])
+def test_removal_checks_caller_before_changing_paired_health(install, tmp_path, monkeypatch, operation, actor):
     from storage import device_health_retirement as retire
     from storage.models import remote_device_sessions as sessions
     from tests.fixtures.device_fresh_paired import started_pair
@@ -292,15 +292,26 @@ def test_signed_removal_checks_live_caller_before_changing_paired_health(install
                 return enrollment, days
         before = health_state()
         assert before[0] == ((mid,None),) and before[1]
+        local = actor == 'loopback'
+        authorized = actor != 'revoked-signed'
         if not authorized:
             mock_device_access(monkeypatch, {})
+        origin = 'http://127.0.0.1:5123' if local else ORIGIN
+        browser = ui_server.app.test_client() if local else browser
         asked = issuer_calls(monkeypatch)
         if operation == 'clear':
-            reply = clear(browser)
+            reply = clear(browser, origin)
         else:
             route = did + '/health/revoke' if operation == 'revoke' else 'unlinked-health/' + mid + '/revoke'
-            reply = sign_out(browser, route)
-        assert 'authorization-context' in asked
+            reply = sign_out(browser, route, origin)
+        if authorized or operation == 'clear':
+            expected = [] if local else ['authorization-context']
+            if operation != 'clear':
+                expected += ['owner', 'permissions']
+            assert sorted(asked) == sorted(expected)
+        else:
+            # A denied caller does not join the concurrent owner lookup.
+            assert asked.count('authorization-context') == 1
         after = health_state()
         if authorized:
             assert reply.status_code == 200, reply.text
