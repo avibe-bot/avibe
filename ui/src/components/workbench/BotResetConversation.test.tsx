@@ -45,6 +45,7 @@ const mainBot: Bot = {
   session_id: 'ses_main',
   builtin: true,
   hide_details: true,
+  reply_while_working: false,
 };
 
 const botSession: WorkbenchSession = {
@@ -90,6 +91,7 @@ const botsContextValue: BotsContextValue = {
   role: (bot) => bot.role,
   openProfile: () => {},
   setHideDetails: async () => true,
+  setReplyWhileWorking: async () => true,
 };
 
 const authValue = {

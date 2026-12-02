@@ -17,8 +17,8 @@ import { SESSION_ROW_ACTION_BUTTON_CLASS } from './sessionRowLayout';
 
 export type SessionActionId =
   | 'find' | 'pin' | 'reference' | 'fork' | 'pet' | 'rename' | 'visibility' | 'archive'
-  // A Bot's conversation (docs/plans/bots.md D5): its profile, "Hide details" switch, and reset.
-  | 'profile' | 'details' | 'reset';
+  // A Bot's conversation (docs/plans/bots.md D5): its profile, "Hide details" and "Reply while working" switches, and reset.
+  | 'profile' | 'details' | 'replyWhileWorking' | 'reset';
 
 /** Menu grouping — rendered with a hairline divider between groups. */
 export type SessionActionGroup = 'find' | 'organize' | 'continue' | 'lifecycle';
@@ -240,7 +240,7 @@ export const SessionActionMenuContent: React.FC<{
     <PopoverContent
       align={align}
       data-settings-interaction-owner="true"
-      className={clsx('w-[176px] p-1', className)}
+      className={clsx('w-max min-w-[176px] max-w-[260px] p-1', className)}
       onCloseAutoFocus={(event) => {
         if (!transferredFocus.current) return;
         transferredFocus.current = false;

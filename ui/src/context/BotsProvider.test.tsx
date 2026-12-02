@@ -31,11 +31,11 @@ vi.mock('./ApiContext', async () => {
 
 const MAIN: Bot = {
   handle: 'main', display_name: '', avatar: { kind: 'mascot' }, role: 'First point of contact',
-  agent_name: 'main', session_id: 'ses_main', builtin: true, hide_details: true,
+  agent_name: 'main', session_id: 'ses_main', builtin: true, hide_details: true, reply_while_working: false,
 };
 const CSO: Bot = {
   handle: 'cso', display_name: 'Security Lead', avatar: null, role: 'Audits',
-  agent_name: 'cso', session_id: 'ses_cso', builtin: false, hide_details: true,
+  agent_name: 'cso', session_id: 'ses_cso', builtin: false, hide_details: true, reply_while_working: false,
 };
 
 function fakeApi() {
@@ -364,5 +364,51 @@ describe('holding the order of the Bots', () => {
     expect(shown()).toEqual(['main:', 'cso:Security Lead', 'pm:Product Lead', 'writer:Writer']);
     act(() => releaseStrip());
     expect(shown()).toEqual(['main:', 'pm:Product Lead', 'writer:Writer', 'cso:Security Lead']);
+  });
+});
+
+describe('toggling Reply while working', () => {
+  it('flips optimistically, patches PATCH /api/bots/<handle>, and reverts on failure', async () => {
+    const { api, stream } = fakeApi();
+    apiRef.current = api;
+    const latestRef: { current: ReturnType<typeof useBots> | null } = { current: null };
+    const Probe = ({ onState }: { onState: (state: ReturnType<typeof useBots>) => void }) => {
+      const state = useBots();
+      useEffect(() => onState(state));
+      return null;
+    };
+    render(
+      <InstanceAuthorizationContext.Provider
+        value={{
+          remote: false,
+          instanceKind: null,
+          instanceRole: null,
+          capabilities: { ...DENIED_INSTANCE_CAPABILITIES, is_instance_owner: true },
+        }}
+      >
+        <BotsProvider>
+          <Probe onState={(state) => { latestRef.current = state; }} />
+        </BotsProvider>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    await flush();
+    act(() => stream.handlers?.onConnectionState?.('connected'));
+    expect(latestRef.current?.botForHandle('cso')?.reply_while_working).toBe(false);
+
+    let saved = false;
+    await act(async () => {
+      saved = await latestRef.current!.setReplyWhileWorking('cso', true);
+    });
+    expect(saved).toBe(true);
+    expect(api.updateBot).toHaveBeenCalledWith('cso', { reply_while_working: true });
+    expect(latestRef.current?.botForHandle('cso')?.reply_while_working).toBe(true);
+
+    api.updateBot.mockRejectedValueOnce(new Error('network'));
+    let failedSave = true;
+    await act(async () => {
+      failedSave = await latestRef.current!.setReplyWhileWorking('cso', false);
+    });
+    expect(failedSave).toBe(false);
+    expect(latestRef.current?.botForHandle('cso')?.reply_while_working).toBe(true);
   });
 });

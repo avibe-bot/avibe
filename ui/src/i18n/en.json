@@ -5612,6 +5612,8 @@
       "cancelSend": "Don't send",
       "hideDetails": "Hide details",
       "hideDetailsFailed": "Couldn't save Hide details. Try again.",
+      "replyWhileWorking": "Reply while working",
+      "replyWhileWorkingFailed": "Couldn't save Reply while working. Try again.",
       "editProfile": "Edit profile",
       "reset": "Reset conversation",
       "resetConfirmBody": "A reset only clears {{name}}'s current context. Its long-term memory is kept and the chat history stays; it looks things up from there when it needs to.",
