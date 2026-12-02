@@ -442,6 +442,7 @@ class Agent:
         # The images the run's committed tool results generated, which its final delivers: a reply even without text
         # (``has_reply``). Read from the committed rows, so a result another writer settled counts as it committed.
         self._generated_images: list[HostedImage] = []
+        self._reply_sent_turn: Optional[str] = None
         # The C-9 cache clock deliberately keys the served provider/model boundary;
         # canonical rows also retain Source identity, but it is not a separate clock.
         self._last_model_at: dict[tuple[str, str], float] = {}
@@ -609,6 +610,7 @@ class Agent:
         *,
         turn_id: str,
         turn_inputs: Iterable[int] | None = None,
+        reply_sent: bool = False,
         pending_inputs: Iterable[AgentInput] = (),
     ) -> AsyncIterator[AgentEvent]:
         """Continue from the committed transcript without consuming another input row.
@@ -619,12 +621,14 @@ class Agent:
         pins only that Turn's inputs. Within the same Turn, newly admitted inputs
         extend the existing pins rather than replacing them. ``pending_inputs`` restores
         accepted but unconsumed steers behind the next response, not into its request.
+        ``reply_sent`` restores a confirmed tool reply of this exact Turn, even if
+        compaction has removed its tool result from the runtime context.
         """
         input = deepcopy(input)
         resume_turn_inputs = None if turn_inputs is None else set(turn_inputs)
         return self._pump(
             turn_id,
-            lambda emit: self._drive(emit, input, consume=False),
+            lambda emit: self._drive(emit, input, consume=False, reply_sent=reply_sent),
             preserve_turn_inputs=True,
             resume_turn_inputs=resume_turn_inputs,
             pending_inputs=deepcopy(tuple(pending_inputs)),
@@ -807,8 +811,11 @@ class Agent:
         input: AgentInput,
         *,
         consume: bool,
+        reply_sent: bool = False,
     ) -> None:
         """One run of ``input`` or one transcript-only continuation."""
+        if reply_sent:
+            self._reply_sent_turn = self._ctx.turn_id
         loaded = False
         try:
             try:
@@ -1486,7 +1493,9 @@ class Agent:
                         )
                     # A normal stop with only private/blank content is a retryable source failure for Vibey. Do not
                     # commit it as a final (or feed it back as assistant context); the adapter resumes this transcript.
-                    replied = has_reply(message, generated_images=bool(self._generated_images))
+                    replied = has_reply(
+                        message, generated_images=bool(self._generated_images), reply_sent=self._reply_sent_turn == self._ctx.turn_id
+                    )
                     retryable_empty = (
                         discard_silent_final
                         and message.stop_reason == "stop"
@@ -1785,6 +1794,9 @@ class Agent:
         )
         self._rows.append(row)
         # The committed result, which a settlement race may have taken from another writer, not this execution's.
+        if (isinstance(row.message, ToolResultMessage) and row.message.tool_name == "reply"
+                and not row.message.is_error and row.payload.get("details", {}).get("reply_sent") is True):
+            self._reply_sent_turn = self._ctx.turn_id
         committed = row.message.hosted if isinstance(row.message, ToolResultMessage) else None
         if (committed is not None and isinstance(committed.record, HostedRecord)
                 and committed.record.status == "completed" and call.name == "image_generate"):

@@ -141,6 +141,7 @@ from storage.agent_transcript import (
     final_outcome,
     render_text,
     text_parts,
+    turn_reply_sent,
 )
 from storage.db import get_cached_sqlite_engine
 from storage.models import agent_events, agent_runs, agent_sessions, agents, message_deliveries, messages, session_turns
@@ -465,6 +466,7 @@ class VibeyAgent(BaseAgent):
                     agent_input,
                     turn_id=turn.turn_id,
                     turn_inputs=resume_turn_inputs,
+                    reply_sent=await asyncio.to_thread(self._turn_reply_sent, session_id, turn.turn_id),
                     pending_inputs=await self._recovered_inputs(session_id),
                 )
                 if transcript_resume
@@ -551,6 +553,10 @@ class VibeyAgent(BaseAgent):
     def _service_stopping(self, run: _Run) -> bool:
         """Whether the service is stopping under a run nobody asked to stop."""
         return not run.stop_requested and getattr(self.controller, "shutdown_requested", False) is True
+
+    def _turn_reply_sent(self, session_id: str, turn_id: str) -> bool:
+        with self._engine.connect() as conn:
+            return turn_reply_sent(conn, session_id, turn_id)
 
     def _resume_turn_inputs(self, session_id: str, source_turn_id: Any) -> tuple[int, ...]:
         """Committed inputs of the failed task, including steers across its retry ancestry."""
@@ -2176,7 +2182,7 @@ class VibeyAgent(BaseAgent):
         the complete reply even if delivery never runs.
         """
         value = render_text(message)
-        # A final that replies without text replies with its Turn's images, so there is nothing to explain.
+        # A textless normal stop needs no explanation if the Turn already replied or has images to deliver.
         if final and not value.strip() and not replied:
             kind = message.stop_reason if message.stop_reason in _EXPLAINED_STOPS else "empty_response"
             return self._with_images(error_text(kind, self._language()), images)

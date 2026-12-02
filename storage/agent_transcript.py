@@ -1126,6 +1126,17 @@ def call_instance_result(
     return _event_entry(row["session_id"], row) if row is not None else None
 
 
+def turn_reply_sent(conn: Connection, session_id: str, turn_id: str) -> bool:
+    """Whether this Turn committed a successful reply-tool receipt, even before a checkpoint."""
+    return conn.execute(text(
+        "SELECT 1 FROM agent_events INDEXED BY ix_agent_events_turn_sequence_id "
+        "WHERE turn_id = :turn_id AND session_id = :session_id AND event_type = 'tool_result' "
+        "AND visibility = :visibility AND json_extract(content_json, '$.message.tool_name') = 'reply' "
+        "AND json_type(content_json, '$.message.is_error') = 'false' "
+        "AND json_type(content_json, '$.details.reply_sent') = 'true' LIMIT 1"
+    ), {"turn_id": turn_id, "session_id": session_id, "visibility": CONTEXT_VISIBILITY}).first() is not None
+
+
 def recovered_watch_ids(conn: Connection, session_id: str, turn_id: str) -> list[str]:
     """The Watches recovery handed a Turn's open calls to (``recovery.md`` T2), in context order.
 
