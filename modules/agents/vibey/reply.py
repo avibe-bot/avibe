@@ -22,7 +22,11 @@ def sent_result() -> ToolResult:
 
 class ReplyTool:
     spec = ToolSpec(
-        "reply", "Send the user a reply now and keep working. This does not end your Turn.",
+        "reply",
+        "Send the user a message in the middle of your work and keep working. Use it only when you have something "
+        "that helps them: the answer they asked for, or news that changes what they will do. Not to acknowledge, "
+        "not to describe what you are doing. It is not your final reply: end the Turn as you otherwise would, "
+        "leaving out what you already said here.",
         {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"], "additionalProperties": False},
     )
 
