@@ -21,8 +21,8 @@ from tests.helpers.fake_acp_server import fake_acp_server_command
 
 
 @pytest.mark.asyncio
-async def test_live_registry_owns_launch_edit_and_retirement(sqlite_schema_db_factory, tmp_path):
-    engine = get_cached_sqlite_engine(sqlite_schema_db_factory(paths.get_sqlite_state_path()))
+async def test_live_registry_owns_launch_edit_and_retirement(tmp_path):
+    engine = get_cached_sqlite_engine(paths.get_sqlite_state_path())
     ctl = FakeController(app_config(None))
     ctl.agent_service = AgentService(ctl)
     ctl.session_turns = SimpleNamespace(
