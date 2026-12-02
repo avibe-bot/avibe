@@ -97,6 +97,43 @@ def test_responses_prompt_cache_retention_is_wired_only_when_model_hub_confirms_
     assert payload.get("prompt_cache_options") == expected
 
 
+@pytest.mark.parametrize(
+    ("developer_instructions_wire", "system", "expected_instructions", "expected_first_role"),
+    [
+        (True, "reusable system prompt", None, "developer"),
+        (True, "", None, "user"),
+        (False, "reusable system prompt", "reusable system prompt", "user"),
+    ],
+)
+def test_responses_system_prompt_uses_leading_developer_message_only_when_wired(
+    developer_instructions_wire: bool,
+    system: str,
+    expected_instructions: str | None,
+    expected_first_role: str,
+) -> None:
+    request = _request("openai_responses", model_id="gpt-6.2-astra")
+    request = replace(
+        request,
+        system=system,
+        endpoint=replace(
+            request.endpoint,
+            developer_instructions_wire=developer_instructions_wire,
+        ),
+    )
+    payload = build_responses_payload(request, request.messages)
+    if expected_instructions is None:
+        assert "instructions" not in payload
+    else:
+        assert payload["instructions"] == expected_instructions
+    assert payload["input"][0]["role"] == expected_first_role
+    if developer_instructions_wire and system:
+        assert payload["input"][0] == {
+            "role": "developer",
+            "content": [{"type": "input_text", "text": system}],
+        }
+        assert payload["input"][1]["role"] == "user"
+
+
 def test_registry_has_an_adapter_for_every_protocol() -> None:
     assert set(ADAPTERS) == set(PROTOCOLS)
     with pytest.raises(ValueError, match="unsupported provider protocol: bedrock"):
