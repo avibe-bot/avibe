@@ -45,9 +45,15 @@ def _wire_bytes(request):
     return json.dumps(wire_request(request, request.messages, gateway=True).body, ensure_ascii=False).encode()
 
 
-@pytest.mark.parametrize("source", [None, "scheduled task reminders", "watch delivered"])
-async def test_reset_is_a_silent_drop_and_prefixes_only_the_first_model_request(engine, session, tmp_path, source):
+@pytest.mark.parametrize(("source", "has_example"), [
+    (None, True), ("scheduled task reminders", True), ("watch delivered", True), (None, False),
+])
+async def test_reset_is_a_silent_drop_and_prefixes_only_the_first_model_request(
+    engine, session, tmp_path, monkeypatch, source, has_example,
+):
     bot_id = "ses_main"
+    if not has_example:
+        monkeypatch.setattr("core.agent_core.agent.loop.example_query", lambda *_: None)
     with engine.begin() as conn:
         _insert_session(conn, bot_id, _SCOPES["avibe"])
     scripts = [[Done(assistant(content))] for content in ("old Bot reply", "fresh reply", "next reply")]
@@ -66,7 +72,8 @@ async def test_reset_is_a_silent_drop_and_prefixes_only_the_first_model_request(
     assert divider["context_seq"] is None
     assert divider["content_text"] == "Conversation reset"
     assert json.loads(divider["metadata_json"])["event"] == "conversation_reset"
-    assert context_view(await bot.context_rows()).messages == ()
+    reset_view = context_view(await bot.context_rows())
+    assert reset_view.messages == ()
 
     if source:
         # Render the same Harness sender head the Task and Watch delivery path supplies.
@@ -80,12 +87,18 @@ async def test_reset_is_a_silent_drop_and_prefixes_only_the_first_model_request(
     assert first.system == pre_reset.system
     assert len(first.messages) == 1 and isinstance(first.messages[0], UserMessage)
     reset_time = format_harness_time(datetime.fromisoformat(reset_at).astimezone())
+    example = (
+        ' For example:\nvibe data query --sql "SELECT context_seq, created_at, substr(content_text,1,300) FROM messages'
+        f" WHERE session_id='{bot_id}' AND type='user' AND context_seq <= {reset_view.reset.context_seq}"
+        ' ORDER BY context_seq LIMIT 50" --format text'
+    ) if has_example else ""
     notice = (
         f"[Harness: conversation reset by the user at {reset_time}. Nothing said before this point is in your "
-        f"context. Your memory directory and the stored record of this Session (messages table, session_id = "
-        f"'{bot_id}') still hold it: read what you need for the message below, and no more than that.]"
+        "context. Your memory directory still holds what you wrote down. The earlier messages of this conversation "
+        f"are stored in Avibe's messages table, session_id = '{bot_id}'; read them with `vibe data query`.{example}\n"
+        "Read what you need for the message below, and no more than that.]"
     )
-    assert first.messages[0].content[0].text.splitlines()[0] == notice
+    assert first.messages[0].content[0].text.startswith(f"{notice}\n")
     assert _wire_bytes(first).count(b"[Harness: conversation reset by the user") == 1
     assert b"conversation reset by the user" not in _wire_bytes(second)
     assert b"old user conversation" not in _wire_bytes(first) + _wire_bytes(second)
