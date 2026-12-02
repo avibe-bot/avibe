@@ -1,6 +1,7 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import https from 'node:https';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -229,4 +230,65 @@ export async function writeEvidenceArtifact(
     : path.join(REPO_ROOT, 'ui', 'e2e', '.artifacts', 'main-flow-smoke');
   await mkdir(outDir, { recursive: true });
   await writeFile(path.join(outDir, filename), JSON.stringify(payload, null, 2) + '\n', 'utf8');
+}
+
+export type LoopbackHttpsResponse = {
+  status: number;
+  body: string;
+  remoteAddress: string;
+};
+
+const LOOPBACK_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+
+/**
+ * Direct Node-side HTTPS GET strictly to loopback 127.0.0.1 with explicit
+ * TLS SNI and Host header for ``*.localhost`` hostnames. Never depends on OS
+ * DNS resolving ``*.localhost`` and asserts the connected peer is loopback.
+ */
+export function loopbackHttpsGet(options: {
+  host: string;
+  port: number;
+  pathname: string;
+  cookieHeader?: string;
+}): Promise<LoopbackHttpsResponse> {
+  const normalizedHost = options.host.trim().toLowerCase();
+  if (!LOOPBACK_HOSTS.has(normalizedHost)) {
+    return Promise.reject(new Error(`Refusing non-loopback host: ${normalizedHost}`));
+  }
+  return new Promise((resolve, reject) => {
+    const headers: Record<string, string> = {
+      Host: `${normalizedHost}:${options.port}`,
+    };
+    if (options.cookieHeader) headers.Cookie = options.cookieHeader;
+    const req = https.request(
+      {
+        host: '127.0.0.1',
+        port: options.port,
+        path: options.pathname,
+        method: 'GET',
+        servername: normalizedHost,
+        rejectUnauthorized: false,
+        headers,
+      },
+      (res) => {
+        const remoteAddress = res.socket.remoteAddress ?? '';
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          if (!LOOPBACK_IPS.has(remoteAddress)) {
+            reject(new Error(`Connected peer is not loopback: ${remoteAddress}`));
+            return;
+          }
+          resolve({
+            status: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString('utf8'),
+            remoteAddress,
+          });
+        });
+      },
+    );
+    req.setTimeout(15_000, () => req.destroy(new Error('loopbackHttpsGet timed out')));
+    req.on('error', reject);
+    req.end();
+  });
 }

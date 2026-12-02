@@ -1,5 +1,3 @@
-import { request as playwrightRequest } from '@playwright/test';
-
 import en from '../../src/i18n/en.json' with { type: 'json' };
 import { expect, stubVoiceWorklet, test, type Page } from '../support/browserTest';
 import {
@@ -7,6 +5,7 @@ import {
   assertZeroLoopbackViolations,
   expectedAgentReply,
   installBrowserLoopbackGuard,
+  loopbackHttpsGet,
   ManagedHarness,
   sha256Prefix8,
   writeEvidenceArtifact,
@@ -27,10 +26,12 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
   const harness = new ManagedHarness();
   const evidence: EvidenceRecord[] = [];
   let origin = '';
+  let tlsPort = 0;
 
   test.beforeAll(async () => {
     const info = await harness.start({ hostA: 'localhost' });
     origin = info.instances.a.origin;
+    tlsPort = info.instances.a.port;
     await harness.setIdpMode('normal', true);
     await harness.setAgentMode('a', 'reply');
   });
@@ -363,46 +364,48 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       await page.goto(`${origin}/`);
       await expect(page.locator('#approve-login')).toBeVisible({ timeout: 20_000 });
 
-      const replayClient = await playwrightRequest.newContext({
-        ignoreHTTPSErrors: true,
-        extraHTTPHeaders: { Cookie: `__Host-vibe_remote_session=${preLogoutCookieValue}` },
+      const replaySession = await loopbackHttpsGet({
+        host: 'localhost',
+        port: tlsPort,
+        pathname: '/api/session',
+        cookieHeader: `__Host-vibe_remote_session=${preLogoutCookieValue}`,
       });
-      try {
-        const replaySession = await replayClient.get(`${origin}/api/session`);
-        expect(replaySession.status()).toBe(200);
-        const replaySessionJson = await replaySession.json() as { authenticated: boolean };
-        expect(replaySessionJson.authenticated).toBe(false);
+      expect(replaySession.status).toBe(200);
+      const replaySessionJson = JSON.parse(replaySession.body) as { authenticated: boolean };
+      expect(replaySessionJson.authenticated).toBe(false);
 
-        const replayApi = await replayClient.get(`${origin}/api/sessions`, { failOnStatusCode: false });
-        expect(replayApi.status()).toBe(401);
+      const replayApi = await loopbackHttpsGet({
+        host: 'localhost',
+        port: tlsPort,
+        pathname: '/api/sessions',
+        cookieHeader: `__Host-vibe_remote_session=${preLogoutCookieValue}`,
+      });
+      expect(replayApi.status).toBe(401);
 
-        const egress = await assertZeroLoopbackViolations(harness, browserViolations);
-        expect(pageErrors).toEqual([]);
-        evidence.push({
-          id: 'BSMOKE-005',
-          kind: 'positive',
-          engine,
-          status: 'passed',
-          observed: {
-            logout_status: logoutResp.status(),
-            cookie_cleared_in_browser: true,
-            post_logout_root_intercepted: true,
-          },
-        });
-        evidence.push({
-          id: 'BSMOKE-005-NEG',
-          kind: 'negative',
-          engine,
-          status: 'passed',
-          observed: {
-            replayed_cookie_authenticated: replaySessionJson.authenticated,
-            replayed_cookie_api_sessions_status: replayApi.status(),
-            ...egress,
-          },
-        });
-      } finally {
-        await replayClient.dispose();
-      }
+      const egress = await assertZeroLoopbackViolations(harness, browserViolations);
+      expect(pageErrors).toEqual([]);
+      evidence.push({
+        id: 'BSMOKE-005',
+        kind: 'positive',
+        engine,
+        status: 'passed',
+        observed: {
+          logout_status: logoutResp.status(),
+          cookie_cleared_in_browser: true,
+          post_logout_root_intercepted: true,
+        },
+      });
+      evidence.push({
+        id: 'BSMOKE-005-NEG',
+        kind: 'negative',
+        engine,
+        status: 'passed',
+        observed: {
+          replayed_cookie_authenticated: replaySessionJson.authenticated,
+          replayed_cookie_api_sessions_status: replayApi.status,
+          ...egress,
+        },
+      });
     } finally {
       await harness.setAgentMode('a', 'reply');
       await context.close();
