@@ -42,11 +42,11 @@ async def acknowledgement(listener, challenge):
     return {LISTENER: listener, ACK: _proof(generation, listener, origin, challenge), 'Cache-Control': 'no-store'}
 
 
-async def ready(*, listener=None):
+async def ready(*, listener=None, service_generation=None):
     """No positive cache. UI callers require their own serving incarnation."""
     try:
         generation = await _generation()
-        if not _valid(generation):
+        if not _valid(generation) or (service_generation is not None and generation != service_generation):
             return False
         origin = await asyncio.to_thread(origin_service_for_pairing)
         url = urlsplit(origin)

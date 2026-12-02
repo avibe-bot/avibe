@@ -30,7 +30,14 @@ MANIFEST = dict(contract=1, app_version='1', os_version='1', timezone='UTC', cap
 
 
 @pytest.fixture
-def delivery(phones, monkeypatch, tmp_path):
+def delivery_controller(phones, install, monkeypatch):
+    from tests.fixtures.device_serving_origin import serving_paired_origin
+    with serving_paired_origin(monkeypatch, install) as (_, controller):
+        yield controller
+
+
+@pytest.fixture
+def delivery(phones, monkeypatch, tmp_path, delivery_controller):
     store, add = phones
     enable_channel(monkeypatch)
     monkeypatch.setattr(inbox_events, 'is_controller_process', lambda: True)  # never publish to a real service
@@ -63,7 +70,7 @@ def result(claim, receipt):
 
 
 @pytest.mark.parametrize('phones', ['paired'], indirect=True)
-def test_signed_partial_consent_first_manifest_and_exact_legacy_receipt(delivery, install, monkeypatch):
+def test_signed_partial_consent_first_manifest_and_exact_legacy_receipt(delivery, install, monkeypatch, delivery_controller):
     store, p, native = delivery
     # Model the switch preserving a released ID, not its provenance or a synthetic grant.
     new = queue._enqueue
@@ -113,17 +120,30 @@ def test_signed_partial_consent_first_manifest_and_exact_legacy_receipt(delivery
                              .where(agent_sessions.c.id == 'origin'))
         _restrict_project_to(db, scope_id.rsplit('::', 1)[-1], 'elsewhere@example.invalid')
     assert native.put(routes.MANIFEST_PATH, headers=auth, json=MANIFEST).json()['grant_id'] == gid
-    assert post(routes.CLAIM_PATH, {**POLL,'request_id':preserved}).json() == {'requests':[]}
-    assert post(routes.PROGRESS_PATH, {**scope, 'phase':'waiting_for_user'}).json() == {'state':'waiting_for_user'}
-    assert post(routes.RESULT_PATH, receipt).json() == {'state':'done'}
-    assert post(routes.RESULT_PATH, receipt).json() == {'state':'done'}
+    assert post(routes.CLAIM_PATH, {**POLL,'request_id':preserved}).json() == {'requests':[], 'device_channel':1}
+    assert post(routes.PROGRESS_PATH, {**scope, 'phase':'waiting_for_user'}).json() == {'state':'waiting_for_user', 'device_channel':1}
+    assert post(routes.RESULT_PATH, receipt).json() == {'state':'done', 'device_channel':1}
+    assert post(routes.RESULT_PATH, receipt).json() == {'state':'done', 'device_channel':1}
     out_of_scope = result(claim, {'outcome':'succeeded', 'result':{'metrics':{'sleep':'empty'}}})
     assert post(routes.RESULT_PATH, out_of_scope).json()['code'] == 'invalid_payload'
     conflict = result(claim, {'outcome':'failed', 'error':{'code':'internal'}})
     assert post(routes.RESULT_PATH, conflict).json()['code'] == 'receipt_conflict'
     import asyncio
-    scheduler = scheduled_tasks.ScheduledTaskService(None, request_store=scheduled_tasks.TaskExecutionStore())
-    scheduler._run_runtime_sync = asyncio.to_thread  # hermetic executor; use the production scheduler entry and stores
+    scheduler = scheduled_tasks.ScheduledTaskService(delivery_controller, request_store=scheduled_tasks.TaskExecutionStore())
+    # The callback is owed. Point ingress at a bound but non-listening socket: neither a
+    # stale wake nor periodic reconciliation may turn the obligation into a Run here.
+    import socket
+    with socket.socket() as unavailable, monkeypatch.context() as moved:
+        unavailable.bind(('127.0.0.1', 0))
+        moved.setenv('VIBE_UI_PORT', str(unavailable.getsockname()[1]))
+        moved.setattr(scheduler, '_request_mobile_probe', lambda **_: pytest.fail('unproved wake queued delivery'))
+        asyncio.run(scheduler._device_channel_wake())
+        asyncio.run(scheduler._reconcile_device_channel())
+        with get_cached_sqlite_engine().connect() as db:
+            assert db.execute(agent_runs.select().where(agent_runs.c.source_actor=='device:'+preserved)).first() is None
+        with store.transaction(read_only=True) as db:
+            pending = queue.lookup(db, p.epoch, preserved)
+            assert pending['callback_run'] == stable and pending['continuation'] not in {'sent', 'consumed'}
     for _ in range(2):
         asyncio.run(scheduler._reconcile_device_channel())
         with get_cached_sqlite_engine().connect() as db:

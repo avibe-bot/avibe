@@ -36,9 +36,16 @@ def _listening(app, sock):
 @pytest.fixture
 def serving_device_origin(monkeypatch, fresh_paired_home):
     """Serve the actual app on its configured origin, with health from installed startup."""
-    import main as service
     config = V2Config.default()
     config.save()
+    with serving_paired_origin(monkeypatch, config) as (origin, _):
+        yield origin
+
+
+@contextmanager
+def serving_paired_origin(monkeypatch, config):
+    """Restart the already paired test home without replacing its config or data."""
+    import main as service
     with ExitStack() as stack:
         def release():
             if runtime.current_process_owns_service_instance():
@@ -66,4 +73,4 @@ def serving_device_origin(monkeypatch, fresh_paired_home):
         monkeypatch.setenv('VIBE_UI_PORT', str(port))
         stack.enter_context(ui_server.serving_device_listener())
         stack.enter_context(_listening(ui_server.app, sock))
-        yield f'http://127.0.0.1:{port}'
+        yield f'http://127.0.0.1:{port}', controller

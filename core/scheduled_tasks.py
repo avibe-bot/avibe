@@ -5260,10 +5260,18 @@ class ScheduledTaskService:
         except Exception:
             logger.warning("mobile maintenance code=schedule_reconcile_failed", exc_info=True)
 
+    async def _device_dispatch_ready(self) -> bool:
+        from vibe.device_listener_readiness import ready
+
+        generation = getattr(self.controller, 'device_staged_generation', None)
+        return isinstance(generation, str) and await ready(service_generation=generation)
+
     async def _reconcile_device_channel(self) -> None:
         from core.handlers.device_schedule_recovery import recover_paired
 
         try:
+            if not await self._device_dispatch_ready():
+                return
             due, delivered = await self._run_runtime_sync(recover_paired, self.request_store)
         except Exception:
             # Do not break legacy Health reconciliation on a channel store/proof outage.
@@ -5293,7 +5301,8 @@ class ScheduledTaskService:
             logger.warning('device update notice reconciliation unavailable')
 
     async def _device_channel_wake(self) -> None:
-        self._request_mobile_probe(deliver=True)
+        if await self._device_dispatch_ready():
+            self._request_mobile_probe(deliver=True)
 
     async def _link_owner_sweep(self) -> None:
         from storage.mobile_read_proof import refresh_service_proof
