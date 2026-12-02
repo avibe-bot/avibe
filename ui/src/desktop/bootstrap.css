@@ -107,10 +107,13 @@
   overflow-wrap: anywhere;
 }
 
-/* The starting line can run to two rows (the database update): keep them even
- * rather than leave one word alone on the second. */
-[data-phase='starting'] .desktop-bootstrap__hint {
+/* A sentence that runs to more rows keeps them even rather than leave one word
+ * alone on the last, and Chinese breaks at its punctuation, not inside a word
+ * or a quoted button name. A clause too long for a row still wraps anywhere. */
+[data-phase='starting'] .desktop-bootstrap__hint,
+[data-phase='failed'] .desktop-bootstrap__message {
   text-wrap: balance;
+  word-break: keep-all;
 }
 
 .desktop-bootstrap__hint[hidden] {
