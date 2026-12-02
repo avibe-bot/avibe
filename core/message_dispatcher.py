@@ -3155,8 +3155,8 @@ class ConsolidatedMessageDispatcher:
                     quick_reply_target
                 ),
             )
-            if output_semantics.durable_call_reply and not enhanced.text.strip():
-                # No reply body remains after the final-reply parser removed controls.
+            if output_semantics.durable_call_reply and not (enhanced.text.strip() or enhanced.files):
+                # Neither a body nor an attachment remains after parsing controls.
                 return None
             text = enhanced.visible_text
         else:

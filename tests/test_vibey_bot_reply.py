@@ -185,6 +185,21 @@ async def test_mid_turn_reply_uses_the_normal_controls_and_media(bot_setup, engi
     assert re.fullmatch(r"Findings \[report\]\(/api/media/[^)]+\) and !\[chart\]\(/api/media/[^)]+\)", mid["content_text"])
 
 
+@pytest.mark.parametrize("image", [True, False], ids=["image-only", "file-only"])
+async def test_reply_can_send_just_an_attachment_without_a_label(bot_setup, engine, tmp_path, image):
+    attachment = tmp_path / ("chart.png" if image else "report.txt")
+    attachment.write_bytes(_png(b"\x00\x00\xff\x00") if image else b"Report")
+    prefix = "!" if image else ""
+    h, request = _run_setup(bot_setup, engine, tmp_path, [
+        [Done(assistant("", calls=(_reply(f"{prefix}[]({attachment.as_uri()})"),)))], [Done(assistant("Finished"))],
+    ])
+    await h.agent.handle_message(request)
+    [mid] = _results(h)
+    assert re.fullmatch(rf"{prefix}\[[^\]]*\]\(/api/media/[^)]+\)", mid["content_text"])
+    [result] = [row for row in await h.context_rows() if row.kind == "tool_result"]
+    _check_sent(result)
+
+
 @pytest.mark.parametrize("empty", ["   ", "<silent>internal</silent>", "<silent>internal</silent>\n\n---\n[Continue] | [Stop]"])
 async def test_control_only_call_does_not_send_or_claim_success(bot_setup, engine, tmp_path, published, empty):
     h, request = _run_setup(bot_setup, engine, tmp_path, [
