@@ -51,3 +51,81 @@ jobs:
           path: ui/e2e/.artifacts
           if-no-files-found: ignore
           retention-days: 14
+
+  pet-mini:
+    name: pet-mini (${{ matrix.project }} ${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Browsers and their OS libraries are baked in: no runtime apt/mirror
+    # dependency. Keep this version equal to ui/package-lock.json (tested).
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - project: chromium
+            shard: "1/2"
+            shard_id: "1-of-2"
+          - project: chromium
+            shard: "2/2"
+            shard_id: "2-of-2"
+          - project: webkit
+            shard: "1/2"
+            shard_id: "1-of-2"
+          - project: webkit
+            shard: "2/2"
+            shard_id: "2-of-2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+
+      - name: Verify preinstalled browsers
+        timeout-minutes: 10
+        working-directory: ui
+        run: |
+          # Launch both engines to fail early on missing binaries/libraries.
+          # Do not install here: the matching image already supplies them.
+          node --input-type=module <<'JS'
+          import { chromium, webkit } from 'playwright';
+          for (const engine of [chromium, webkit]) {
+            const browser = await engine.launch();
+            console.log(`${engine.name()}: ${browser.version()}`);
+            await browser.close();
+          }
+          JS
+
+      - name: Run pet-mini (${{ matrix.project }} ${{ matrix.shard }})
+        working-directory: ui
+        run: |
+          # Preserve ui/playwright.pet-mini.config.ts workers/retries and fail-fast exit status.
+          npm() {
+            local started=$SECONDS result=0
+            command npm "$@" || result=$?
+            echo "CI_BROWSER_SUITE seconds=$((SECONDS - started)) exit=$result command=npm $*"
+            return "$result"
+          }
+          npm run test:pet-mini -- --project=${{ matrix.project }} --shard=${{ matrix.shard }}
+
+      - name: Upload pet-mini failure artifacts
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: pet-mini-${{ matrix.project }}-${{ matrix.shard_id }}-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ui/e2e/.artifacts
+          if-no-files-found: ignore
+          retention-days: 14
+          include-hidden-files: true
