@@ -2,7 +2,38 @@
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
+
+
+@dataclass
+class _MissingSelection:
+    original: Path
+    target: Path
+    created: tuple[int, int] | None = None
+
+
+_missing_selection = ContextVar('_missing_selection', default=None)
+
+
+@contextmanager
+def ordinary_missing_registry(path):
+    """Let ordinary preparation initialize only this selected, still-absent target."""
+    original = path.expanduser().absolute()
+    selection = _MissingSelection(original, original.resolve())
+    try:
+        selection.target.stat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise IncompatibleDatabaseRevisionError('Registry appeared before ordinary preparation')
+    token = _missing_selection.set(selection)
+    try:
+        yield
+    finally:
+        _missing_selection.reset(token)
 
 
 class IncompatibleDatabaseRevisionError(RuntimeError):
@@ -24,13 +55,20 @@ def inspect_registry_path(path: Path, *, require_link_target: bool) -> Path:
 
 def _inspect_registry(path: Path, *, require_link_target: bool) -> tuple[Path, os.stat_result | None]:
     path = path.expanduser()
+    resolved = path.resolve()
+    ordinary = _missing_selection.get() if require_link_target else None
+    selected = (ordinary is not None and resolved == ordinary.target
+                and path.absolute() in (ordinary.original, ordinary.target))
     try:
         info = path.stat()
     except FileNotFoundError:
         info = None
-        if require_link_target and any(part.is_symlink() and not part.exists() for part in (path, *path.parents)):
+        if require_link_target and not selected and any(part.is_symlink() and not part.exists() for part in (path, *path.parents)):
             raise RegistryPathError('registry_link_target_missing', path, 'Registry link target is missing') from None
-    resolved = path.resolve()
+    if selected and (ordinary.created is None if info is None else ordinary.created == (info.st_dev, info.st_ino)):
+        # Only the absence observed at entry or the inode exclusively created
+        # from it; never relax the check for a pre-existing zero-byte database.
+        return resolved, info
     if require_link_target and (info is None or not info.st_size):
         # An existing empty DB may own a first-transaction rollback journal.
         suffixes = ('-wal', '-shm', '-journal') if info is None else ('-wal', '-shm')
@@ -79,6 +117,9 @@ class RegistryBinding:
                     try:
                         info = os.fstat(fd)
                         self.identity = info.st_dev, info.st_ino
+                        ordinary = _missing_selection.get()
+                        if ordinary is not None and ordinary.target == self.path and ordinary.created is None:
+                            ordinary.created = self.identity
                     finally:
                         os.close(fd)
         self.check()

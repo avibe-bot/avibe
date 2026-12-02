@@ -58,6 +58,11 @@ def test_dangling_registry_refusal_preserves_evidence_and_off_creates_only_the_t
     target.parent.mkdir()
     path.symlink_to(target)
     link_before = path.lstat()
+    # This test exercises the protected-home refusal. Without protected data
+    # the same spelling must follow the released preparation instead.
+    private = path.parent / 'mobile' / 'mobile.sqlite3'
+    private.parent.mkdir(mode=0o700)
+    private.write_bytes(b'unreadable released store')
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     monkeypatch.setattr(handoff.processes, 'discover', lambda **_: pytest.fail('dangling link reached census'))
     journal = target.with_name(target.name+'-journal')
@@ -104,7 +109,90 @@ def test_dangling_registry_refusal_preserves_evidence_and_off_creates_only_the_t
         assert db.execute('SELECT version_num FROM alembic_version').fetchone()[0]
 
 
-@pytest.mark.parametrize('empty_main,suffix', [(False, '-journal'), (False, '-wal'), (True, '-shm')])
+def test_zero_byte_registry_starts_without_census_or_hold(tmp_path, monkeypatch):
+    import main
+    from vibe.device_update_hold import update_hold
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'zero'))
+    path = paths.get_sqlite_state_path()
+    path.parent.mkdir(parents=True)
+    path.touch()
+    inode = path.stat().st_ino
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    monkeypatch.setattr(handoff.processes, 'discover', lambda **_: pytest.fail('unexpected census'))
+    try:
+        with main._shipping_preparation() as prepare:
+            assert prepare(SimpleNamespace(platform='avibe')).db_path == path
+        assert handoff.cut_state() == 'paired' and path.stat().st_ino == inode
+        assert not handoff._status_path().exists() and update_hold() is None
+    finally:
+        runtime.release_service_instance_lock(verify_owner=True)
+
+
+@pytest.mark.parametrize('suffix', ['-journal', '-wal', '-shm', 'dangling-link'])
+def test_missing_registry_and_unattributed_sidecar_start_as_off(monkeypatch, tmp_path, suffix):
+    import main
+    from vibe.device_update_hold import update_hold
+
+    outcomes = []
+    for shipping in (False, True):
+        monkeypatch.setenv('AVIBE_HOME', str(tmp_path / str(shipping)))
+        path = paths.get_sqlite_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        companion = path.with_name(path.name + suffix)
+        if suffix == 'dangling-link':
+            target = path.with_name('selected.sqlite')
+            path.symlink_to(target)
+        else:
+            target = path
+            companion.write_bytes(b'test-owned recovery evidence')
+        monkeypatch.setattr(device_channel_release, 'SHIPS_V1', shipping)
+        monkeypatch.setattr(handoff.processes, 'discover', lambda **_: pytest.fail('unexpected census'))
+        config = SimpleNamespace(platform='avibe')
+        if shipping:
+            try:
+                with main._shipping_preparation() as prepare:
+                    assert prepare(config).db_path == target
+            finally:
+                runtime.release_service_instance_lock(verify_owner=True)
+        else:
+            assert main.prepare_sqlite_state(config).db_path == target
+        assert not handoff._status_path().exists() and update_hold() is None
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0106',)]
+        outcomes.append(companion.read_bytes() if companion.exists() else None)
+    assert outcomes[1] == outcomes[0]
+
+
+def test_missing_main_with_released_health_rows_preserves_store_and_refuses(tmp_path, monkeypatch):
+    import main
+    from tests.test_device_legacy_cut import released_home
+    from vibe.device_update_hold import update_hold
+
+    released_home(tmp_path, 'v3.2.10', monkeypatch, 'released_health_phone.py', 'pair')
+    path = paths.get_sqlite_state_path()
+    private = path.parent / 'mobile' / 'mobile.sqlite3'
+    with closing(sqlite3.connect(private.as_uri() + '?mode=ro', uri=True)) as db:
+        assert db.execute('SELECT 1 FROM devices').fetchone()
+        assert db.execute('SELECT 1 FROM health_days').fetchone()
+    path.rename(tmp_path / 'saved-main.sqlite')
+    companion = path.with_name(path.name + '-journal')
+    companion.write_bytes(b'test-owned recovery evidence')
+    before = private.stat().st_ino, private.read_bytes()
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    monkeypatch.setattr(handoff.processes, 'discover', lambda **_: pytest.fail('unexpected census'))
+    try:
+        with pytest.raises(handoff.InvalidCutoverState, match='recovery files'), main._shipping_preparation():
+            pytest.fail('protected home reached ordinary preparation')
+        assert handoff.local_status()['start_result'] == {'reason': 'registry_recovery_files_present', 'path': str(path)}
+        assert update_hold()['reason'] == 'registry_recovery_files_present'
+    finally:
+        runtime.release_service_instance_lock(verify_owner=True)
+    assert not path.exists() and companion.read_bytes() == b'test-owned recovery evidence'
+    assert (private.stat().st_ino, private.read_bytes()) == before
+
+
+@pytest.mark.parametrize('empty_main,suffix', [(False, '-journal'), (False, '-wal'), (True, '-shm'), (True, '-journal'), (True, '-wal')])
 def test_recovery_files_refuse_before_config_or_census(tmp_path, monkeypatch, empty_main, suffix):
     import main
 
@@ -114,6 +202,12 @@ def test_recovery_files_refuse_before_config_or_census(tmp_path, monkeypatch, em
         path.touch()
     companion = path.with_name(path.name + suffix)
     companion.write_bytes(b'recovery evidence')
+    if not empty_main:
+        # The released private store cannot be read; the missing registry
+        # therefore retains its refusal. Zero-byte main is independently protected.
+        private = path.parent / 'mobile' / 'mobile.sqlite3'
+        private.parent.mkdir(mode=0o700)
+        private.write_bytes(b'unreadable Health store')
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     monkeypatch.setattr(handoff.processes, 'discover', lambda **_: pytest.fail('unattributed sidecars reached census'))
     try:
@@ -124,6 +218,33 @@ def test_recovery_files_refuse_before_config_or_census(tmp_path, monkeypatch, em
     finally:
         runtime.release_service_instance_lock(verify_owner=True)
     assert path.exists() == empty_main and companion.read_bytes() == b'recovery evidence'
+
+
+def test_unreadable_main_without_device_data_matches_off(tmp_path, monkeypatch):
+    import main
+    from vibe.device_update_hold import update_hold
+
+    failures = []
+    for shipping in (False, True):
+        monkeypatch.setenv('AVIBE_HOME', str(tmp_path / str(shipping)))
+        path = paths.get_sqlite_state_path()
+        path.parent.mkdir(parents=True)
+        data = b'not a SQLite registry' * 50
+        path.write_bytes(data)
+        monkeypatch.setattr(device_channel_release, 'SHIPS_V1', shipping)
+        monkeypatch.setattr(handoff.processes, 'discover', lambda **_: pytest.fail('unexpected census'))
+        with pytest.raises(Exception) as failure:
+            if shipping:
+                try:
+                    with main._shipping_preparation() as prepare:
+                        prepare(SimpleNamespace(platform='avibe'))
+                finally:
+                    runtime.release_service_instance_lock(verify_owner=True)
+            else:
+                main.prepare_sqlite_state(SimpleNamespace(platform='avibe'))
+        failures.append((type(failure.value), str(failure.value)))
+        assert path.read_bytes() == data and not handoff._status_path().exists() and update_hold() is None
+    assert failures[0] == failures[1]
 
 
 @pytest.mark.parametrize('release_during_read', [True, False], ids=['400ms-holder', 'ordinary-timeout'])
@@ -168,7 +289,8 @@ def test_exclusive_registry_holder_is_contention_not_a_phase(tmp_path, monkeypat
                 with pytest.raises(sqlite3.OperationalError, match='database is locked'), main._shipping_preparation():
                     pytest.fail('locked registry admitted preparation')
                 assert time.monotonic() - start >= 4.8
-                assert handoff.local_status()['start_result'] == {'reason': 'registry_busy'}
+                from vibe.device_update_hold import update_hold
+                assert not handoff._status_path().exists() and update_hold() is None
         finally:
             done.set()
             runtime.release_service_instance_lock(verify_owner=True)
@@ -250,6 +372,9 @@ def test_starter_can_read_only_its_exited_childs_refusal(tmp_path, monkeypatch):
     path = paths.get_sqlite_state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.symlink_to(tmp_path / 'absent')
+    private = path.parent / 'mobile' / 'mobile.sqlite3'
+    private.parent.mkdir(mode=0o700)
+    private.write_bytes(b'unreadable released store')
     code = '''
 from core import device_channel_release
 from vibe import runtime, device_cutover_handoff as h

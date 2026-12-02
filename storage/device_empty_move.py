@@ -27,6 +27,25 @@ def released_health_absent(registry: Path) -> bool:
     return True
 
 
+def released_health_protected(registry):
+    """Visibility only. No handles escape, and no result grants a writer."""
+    from contextlib import closing
+    for parent in {registry.parent, registry.resolve().parent}:
+        if released_health_absent(parent / registry.name):
+            continue
+        private = parent / 'mobile' / 'mobile.sqlite3'
+        try:
+            if not stat.S_ISDIR(private.parent.lstat().st_mode) or not stat.S_ISREG(private.lstat().st_mode):
+                return True
+            with closing(sqlite3.connect(private.absolute().as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+                db.execute('BEGIN')
+                if any(db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone() for table in ('devices', 'health_days')):
+                    return True
+        except (sqlite3.DatabaseError, OSError):
+            return True
+    return False
+
+
 def empty_at_parent(db: sqlite3.Connection, registry: Path) -> bool:
     """Called on the actual parent snapshot; missing or unreadable tables are not proof."""
     if not db.in_transaction:

@@ -32,7 +32,7 @@ def test_startup_classifies_authoritative_registry_without_creating_a_private_st
     assert not db_path.exists()
     db_path.parent.mkdir(exist_ok=True, parents=True)
     db_path.write_bytes(b'')
-    assert handoff.cut_state() == 'uninitialized'
+    assert handoff.cut_state() == 'initial'
     with closing(sqlite3.connect(db_path)) as db:
         db.execute('CREATE TABLE state_meta(key TEXT PRIMARY KEY, value_json TEXT)')
         db.execute("INSERT INTO state_meta VALUES('compatibility_epoch', '3')")

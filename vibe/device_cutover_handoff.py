@@ -60,6 +60,12 @@ class GuardHeld:
 
 
 @dataclass(frozen=True)
+class OrdinaryPreparation:
+    def before_preparation(self):
+        require_service_owner()
+
+
+@dataclass(frozen=True)
 class PreCutDeferred:
     reason: str
     last_observed_blocker: processes.Blocker | None = None
@@ -215,6 +221,13 @@ def _read_cut_state(*, timeout) -> str:
         raise
     if not stat.S_ISREG(info.st_mode):
         raise InvalidCutoverState('Cannot identify the device storage registry')
+    if info.st_size == 0:
+        # Even a first-transaction journal is recovery evidence, not an
+        # invitation to run the empty move over the database that owns it.
+        if any(os.path.lexists(str(p) + suffix) for p in {path, path.resolve()}
+               for suffix in ('-wal', '-shm', '-journal')):
+            raise _RegistryRecoveryFiles('Empty main registry with SQLite recovery files present')
+        return 'initial'
     with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True, timeout=timeout)) as db:
         db.execute('PRAGMA query_only=ON')
         db.execute('BEGIN')
@@ -291,7 +304,8 @@ def _startup_phase():
         return 'registry_link_target_missing'
     except (sqlite3.DatabaseError, OSError, CompatibilityEpochError, InvalidCutoverState, admission.CutoverNotReady) as exc:
         if _sqlite_contention(exc):
-            if runtime.current_process_owns_service_instance():
+            from storage.device_empty_move import released_health_protected
+            if runtime.current_process_owns_service_instance() and released_health_protected(paths.get_sqlite_state_path()):
                 _status('registry_busy')
             raise
         return 'registry_unreadable' if isinstance(exc, (sqlite3.DatabaseError, OSError)) else 'unknown'
@@ -861,6 +875,23 @@ def _admitted_start(previous: set[processes.Generation]):
             borrow = held.enter_context(runtime.borrow_service_instance_lock())
             require_service_owner()
             phase = _startup_phase()
+            if phase == 'registry_unreadable':
+                from storage.device_empty_move import released_health_protected
+                if not released_health_protected(paths.get_sqlite_state_path()):
+                    # Let ordinary preparation diagnose the main file. Do not
+                    # turn its own SQLite error into a device wait or hold.
+                    yield OrdinaryPreparation()
+                    return
+            if phase in ('registry_recovery_files_present', 'registry_link_target_missing'):
+                from storage.device_empty_move import released_health_protected
+                from storage.registry_binding import ordinary_missing_registry
+                main = paths.get_sqlite_state_path()
+                if not main.exists() and not released_health_protected(main):
+                    # No existing main and no protected private store. Keep the
+                    # released SQLite initialization behavior, not a cut refusal.
+                    with ordinary_missing_registry(main):
+                        yield PreCutDeferred('ordinary_initialization')
+                    return
             if phase in ('main', 'sealed'):
                 from storage.device_empty_move import resume_empty
                 if resume_empty(paths.get_sqlite_state_path()):
