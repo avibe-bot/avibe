@@ -24,7 +24,7 @@ from core.control_requests import OPERATIONS
 from core.session_turns import DeliveryRequest, SessionTurnManager, Turn
 from core.tool_activity import PROJECTION_KEY, PROJECTION_VERSION
 from modules.agents.vibey.tools import ToolSuite
-from storage import message_deliveries, messages_service, tool_activity_service
+from storage import agent_events_service, message_deliveries, messages_service, tool_activity_service
 from storage.background import SQLiteBackgroundTaskStore
 from storage.models import agent_sessions
 from tests.agent_core.fakes import SELECTION, FakeJobHost, FakeModelRouter, ScriptedProvider, assistant
@@ -205,7 +205,8 @@ async def test_storage_refuses_an_ordinary_session_and_non_vibey_bot(engine, ses
         assert await harness.agent.store.load(target) == []
 
 
-async def test_reset_joins_stop_and_defers_fifo_while_preserving_definitions(engine, session, tmp_path):
+@pytest.mark.parametrize("overlap", [False, True])
+async def test_reset_joins_stop_and_defers_fifo_while_preserving_definitions(engine, session, tmp_path, overlap):
     from pathlib import Path
 
     bot_id = "ses_main"
@@ -232,10 +233,15 @@ async def test_reset_joins_stop_and_defers_fifo_while_preserving_definitions(eng
     assert old.turn_id
     context = build_context(bot_id)
     context.platform_specific.update(turn_token=old.turn_id, agent_runtime_turn_token="runtime-id")
-    manager._active_identity = lambda backend, sid, logical_id: (logical_id, "native-id")
+    manager._active_identity = lambda backend, sid, logical_id: (logical_id, "native-id") if logical_id == old.turn_id else None
     manager.on_native_start(context, backend="vibey", runtime_key="runtime", runtime_turn_id="runtime-id")
-    queue = await manager.deliver(DeliveryRequest(session_id=bot_id, priority="p3", content="queued first"))
-    assert queue.state == "queued"
+
+    # Keep database reads deterministic so the overlapping call reaches its
+    # wait before the new submission and before we let the old Turn finish.
+    async def read_now(operation):
+        return operation()
+
+    manager._run_off_loop = read_now
 
     definitions = SQLiteBackgroundTaskStore(Path(engine.url.database))
     stamp = "2026-12-02T00:00:00Z"
@@ -262,24 +268,34 @@ async def test_reset_joins_stop_and_defers_fifo_while_preserving_definitions(eng
     holder = asyncio.create_task(old_writer())
     manager.in_flight[bot_id] = Turn(task=holder, context=context, logical_turn_id=old.turn_id)
     reset = asyncio.create_task(manager.reset_bot_conversation(bot_id, notice="Conversation reset"))
+    duplicate = None
     try:
         await asyncio.wait_for(stop_requested.wait(), 3)
+        if overlap:
+            duplicate = asyncio.create_task(manager.reset_bot_conversation(bot_id, notice="Conversation reset"))
+            await asyncio.sleep(0)
+            assert not duplicate.done()
+        queue = await manager.deliver(DeliveryRequest(session_id=bot_id, priority="p3", content="queued first"))
+        assert queue.state == "queued"
         assert not reset.done() and not harness.rows("notify")
         assert starts == [("running", False)]
         assert not await manager.drain_delivery_queue(bot_id)
         allow_cleanup.set()
         result = await asyncio.wait_for(reset, 3)
+        duplicate_result = await asyncio.wait_for(duplicate, 3) if duplicate is not None else None
+        with engine.connect() as conn:
+            assert message_deliveries.get_turn(conn, old.turn_id)["terminal_outcome"] == "canceled"
+            assert message_deliveries.get_delivery(conn, queue.delivery_id)["state"] == "claimed"
+        if duplicate is not None:
+            assert duplicate_result == result
         divider, = harness.rows("notify")
         assert result == {"ok": True, "session_id": bot_id, "message_id": divider["id"],
                           "reset_at": divider["created_at"]}
         assert starts == [("running", False), ("queued first", True)]
-        with engine.connect() as conn:
-            assert message_deliveries.get_turn(conn, old.turn_id)["terminal_outcome"] == "canceled"
-            assert message_deliveries.get_delivery(conn, queue.delivery_id)["state"] == "claimed"
         assert (definitions.get_scheduled_task("t-reset"), definitions.get_watch("w-reset")) == before
     finally:
         allow_cleanup.set()
-        await asyncio.gather(holder, reset, return_exceptions=True)
+        await asyncio.gather(*(task for task in (holder, reset, duplicate) if task is not None), return_exceptions=True)
         definitions.close()
 
 
@@ -466,6 +482,123 @@ async def test_busy_reset_retry_keeps_only_the_unhandled_steers_of_its_stop(engi
     assert context_view(rows).messages == ()
 
 
+@pytest.mark.parametrize("activity", ["none", "answered", "queued", "unanswered", "failed_turn", "agent_event"])
+async def test_reset_reuses_divider_only_without_new_activity(engine, session, tmp_path, activity):
+    bot_id = "ses_main"
+    with engine.begin() as conn:
+        _insert_session(conn, bot_id, _SCOPES["avibe"])
+    bot = _Harness(engine, tmp_path, "avibe", [[Done(assistant("reply"))]] * 2, session_id=bot_id)
+    controller = TurnController()
+    controller.agent_service.agents["vibey"] = bot.agent
+    manager = SessionTurnManager(controller, build_context=_context)
+    manager._engine = engine
+    manager._resume_post_terminal = AsyncMock()
+    first = await manager.reset_bot_conversation(bot_id, notice="Conversation reset")
+    assert first["ok"]
+    if activity == "answered":
+        request = bot.request("new question")
+        await bot.agent.handle_message(request)
+        _owner_settled(engine, request)
+    elif activity == "queued":
+        queued = await manager.deliver(DeliveryRequest(
+            session_id=bot_id, priority="p3", content="still waiting", admission_only=True,
+        ))
+        assert queued.state == "queued"
+    elif activity in {"unanswered", "failed_turn", "agent_event"}:
+        with engine.begin() as conn:
+            if activity == "unanswered":
+                row = messages_service.append(
+                    conn, scope_id=None, session_id=bot_id, platform="avibe", author="user", text="not admitted",
+                )
+                assert row["type"] == "user"
+            elif activity == "failed_turn":
+                delivery_id = message_deliveries.new_delivery_id()
+                message_deliveries.insert_delivery(
+                    conn, delivery_id=delivery_id, session_id=bot_id, priority="p3", state="retired", dispatch_text="failed",
+                    snapshot=message_deliveries.message_snapshot(
+                        session_id=bot_id, scope_id=None, platform="avibe", author="user", source="user",
+                        message_type="user", text="failed", content={}, metadata={},
+                    ),
+                )
+                turn_id = message_deliveries.new_turn_id()
+                message_deliveries.insert_turn(
+                    conn, turn_id=turn_id, session_id=bot_id, initial_delivery_id=delivery_id, state="active", backend="vibey",
+                )
+                assert message_deliveries.terminalize_turn(
+                    conn, turn_id, outcome="failed", settled_by="test", evidence_kind="test",
+                )["changed"]
+            else:
+                agent_events_service.append(
+                    conn, scope_id=None, session_id=bot_id, platform="avibe", event_type="model_attempt",
+                    content={}, source="agent",
+                )
+    second = await manager.reset_bot_conversation(bot_id, notice="Conversation reset")
+    assert second["ok"]
+    dividers = bot.rows("notify")
+    if activity == "none":
+        assert second == first
+        assert [row["id"] for row in dividers] == [first["message_id"]]
+        assert [row.kind for row in await bot.context_rows()] == ["compaction"]
+        assert not bot.provider.requests
+    else:
+        assert second["message_id"] != first["message_id"]
+        assert [row["id"] for row in dividers] == [first["message_id"], second["message_id"]]
+    if activity in {"none", "answered"}:
+        await bot.agent.handle_message(bot.request("after second reset"))
+        if activity == "none":
+            await bot.agent.handle_message(bot.request("following input"))
+            post_reset, following = map(_wire_bytes, bot.provider.requests)
+            assert following.count(b"conversation reset by the user") == 0
+        else:
+            post_reset = _wire_bytes(bot.provider.requests[-1])
+            assert b"new question" not in post_reset
+        assert post_reset.count(b"conversation reset by the user") == 1
+
+
+async def test_overlapping_resets_both_return_same_divider(engine, session, tmp_path, monkeypatch):
+    from core.inbox_events import bus
+
+    bot_id = "ses_main"
+    with engine.begin() as conn:
+        _insert_session(conn, bot_id, _SCOPES["avibe"])
+    bot = _Harness(engine, tmp_path, "avibe", [], session_id=bot_id)
+    controller = TurnController()
+    controller.agent_service.agents["vibey"] = bot.agent
+    manager = SessionTurnManager(controller, build_context=_context)
+    manager._engine = engine
+    events = []
+    monkeypatch.setattr(bus, "publish", lambda name, payload: events.append((name, payload)))
+    entered, release = asyncio.Event(), asyncio.Event()
+    real_cut = bot.agent.store.reset_conversation
+
+    async def hold_first_cut(*args, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+        return await real_cut(*args, **kwargs)
+
+    monkeypatch.setattr(bot.agent.store, "reset_conversation", hold_first_cut)
+
+    async def reset():
+        return await manager.reset_bot_conversation(bot_id, notice="Conversation reset")
+
+    first = asyncio.create_task(reset())
+    second = None
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        second = asyncio.create_task(reset())
+        await asyncio.sleep(0)  # The second request arrives while the first is inside the adapter writer.
+        release.set()
+        first_result, second_result = await asyncio.wait_for(asyncio.gather(first, second), 4)
+        assert first_result["ok"] and second_result == first_result
+        divider, = bot.rows("notify")
+        assert divider["id"] == first_result["message_id"]
+        assert [payload["id"] for name, payload in events if name == "message.new"] == [divider["id"]]
+    finally:
+        release.set()
+        await asyncio.gather(*(task for task in (first, second) if task is not None), return_exceptions=True)
+
+
 @pytest.mark.parametrize(("language", "expected"), [("en", "Conversation reset"), ("zh", "已重置对话")])
 async def test_internal_reset_writes_localized_divider(engine, session, tmp_path, monkeypatch, language, expected):
     from core import inbox_events, internal_server
@@ -484,7 +617,9 @@ async def test_internal_reset_writes_localized_divider(engine, session, tmp_path
     app = internal_server.create_app(controller)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
         response = await client.post(f"/internal/bots/reset-conversation/{bot_id}", params={"language": language})
-    assert response.status_code == 200, response.text
+        repeat = await client.post(f"/internal/bots/reset-conversation/{bot_id}", params={"language": language})
+    assert response.status_code == repeat.status_code == 200, (response.text, repeat.text)
+    assert response.json() == repeat.json()
     divider, = bot.rows("notify")
     assert divider["id"] == response.json()["message_id"]
     assert divider["content_text"] == t("error.conversationReset.divider", language) == expected

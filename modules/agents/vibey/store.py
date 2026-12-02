@@ -219,7 +219,7 @@ class AdapterTranscriptStore:
         self, session_id: str, *, notice: str, stopped_turn_id: str | None = None,
     ) -> dict[str, Any]:
         result = await self._store.reset_conversation(session_id, notice=notice, stopped_turn_id=stopped_turn_id)
-        if result.get("ok"):
+        if result.get("changed"):
             self._env_state.pop(session_id, None)
         return result
 
