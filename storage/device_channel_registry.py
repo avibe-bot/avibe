@@ -61,6 +61,13 @@ def observe(conn, owner, sequence, now):
             barrier = current['issued'] + 1
             conn.execute(observations.update().where(key).values(issued=barrier, applied=barrier))
         return False
+    # A first observation, a changed pairing epoch for the same account, and
+    # a replay are not an account transfer. Commit the read fence with main's
+    # accepted owner, before any private erasure can run.
+    if current['applied'] > 0 and current['subject'] and current['subject'] != owner.subject:
+        from storage.device_health_source import TRANSFER_ROOT, _set_meta
+        _set_meta(conn, TRANSFER_ROOT, [owner.instance, owner.binding, owner.pairing_epoch,
+                                       owner.subject, sequence], now)
     conn.execute(observations.update().where(key).values(applied=sequence, subject=owner.subject,
                                                          pairing_epoch=owner.pairing_epoch))
     return True

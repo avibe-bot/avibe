@@ -218,12 +218,35 @@ def _cancel_health(db, now, *, instance=None, session=None):
             queue._end(db, req, 'canceled', 'withdrawn', now, consume=bool(session and session == req['session_id']))
 
 
-def _purge(store, intent, registered_queue):
+def settle_fresh_transfer(reg, owner, ticket, opener):
+    """Only the live sweep which recorded this transfer may erase the original root."""
+    key = state_meta.c.key == sources.TRANSFER_ROOT
+    raw = reg.scalar(select(state_meta.c.value_json).where(key))
+    if raw != sources.data.encode([owner.instance, owner.binding, owner.pairing_epoch, owner.subject, ticket]):
+        return
+    if not links.observation_current(reg, owner, ticket):
+        return
+    source = paired(reg, opener)
+    store = source.existing_store()
+    registered = _queue_id(reg)
+    if store is None and registered is not None:
+        raise MobileError('private_storage_unavailable', 503)
+    if store is not None:
+        intent = dict(session=None, caller='owner-transfer', at=datetime.now(timezone.utc).isoformat())
+        _purge(store, intent, registered, transfer=True)
+    reg.execute(state_meta.delete().where(key, state_meta.c.value_json == raw))
+
+
+def _purge(store, intent, registered_queue, *, transfer=False):
     now = time.time()
     with store.transaction() as db:
         if registered_queue is not None:
             queue.require_incarnation(db, registered_queue)
             _cancel_health(db, now, session=intent['session'])
+        if transfer:
+            # The audit is private Health data too. Do not expose a former
+            # owner's read history to the successor after lifting the fence.
+            db.execute('DELETE FROM accesses')
         store.revoke_locked(db, caller=intent['caller'], session_id=intent['session'], erase_at=intent['at'])
         # The released full revoke did not zero sequence/frontier evidence on
         # already-ended devices. Explicit erase must include these too.

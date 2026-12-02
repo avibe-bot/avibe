@@ -10225,6 +10225,8 @@ def _paired_device_catalog(viewer, *, write=False, require_health=False):
                 owner_email = ((identity or {}).get('owner') if reg is None else context.email) if allowed else None
                 scope = instance, (owner_email or '').casefold() or None
                 health = identity if allowed and identity and identity.get('owner_subject') else {}
+                from storage.device_health_source import require_transfer_settled
+                require_transfer_settled(conn)
                 yield conn, scoped_viewer, health, open_paired_source(conn), scope
     except SQLAlchemyError:
         raise DeviceError('device_access_forbidden',403) from None

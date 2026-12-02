@@ -33,7 +33,9 @@ def serving_errors():
 @contextmanager
 def catalog_store(registry):
     from storage.device_cutover import open_paired_source
+    from storage.device_health_source import require_transfer_settled
     with serving_errors():
+        require_transfer_settled(registry)
         # None is positive evidence of an empty store, unlike a failed open or
         # a replaced file detected by the handle's transaction guard.
         yield open_paired_source(registry).existing_store()

@@ -76,10 +76,13 @@ def list_page(conn, viewer, context, instance, owner_email, *, limit, raw_cursor
             require_completed_main(conn)
         except CutoverNotReady:
             raise DeviceError('registry_unavailable', 503) from None
-        try:
-            source = open_paired_source(conn)
-        except CutoverNotReady:
-            unavailable = True
+        from storage.device_health_source import transfer_pending
+        unavailable = transfer_pending(conn)
+        if not unavailable:
+            try:
+                source = open_paired_source(conn)
+            except CutoverNotReady:
+                unavailable = True
 
     def add(at, source, k, **fields):
         key = (at, source, k)

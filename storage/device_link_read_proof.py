@@ -68,7 +68,7 @@ def producing_link(reg, scope, subject, mid):
     from storage.models import device_channel_observations
     owner = registry.Owner(scope[2], scope[0], subject, scope[1])
     execute = getattr(reg, 'exec_driver_sql', None) or reg.execute
-    if execute('SELECT 1 FROM state_meta WHERE key IN (?,?,?)', (sources.ERASE_ROOT, sources.WITHDRAW_ROOT, sources.erase_key(scope[0]))).fetchone():
+    if execute('SELECT 1 FROM state_meta WHERE key IN (?,?,?,?)', (sources.ERASE_ROOT, sources.WITHDRAW_ROOT, sources.TRANSFER_ROOT, sources.erase_key(scope[0]))).fetchone():
         return None
     table = device_channel_observations.name
     if not execute(f'SELECT 1 FROM {table} WHERE binding=? AND instance_id=? AND subject=? AND pairing_epoch=? AND applied>0',
@@ -239,7 +239,7 @@ def _stage(reservation, subject, store, observed, *, open_source=None):
 
 
 @_optional
-def publish_base(reservation, identity, *, already_observed=False):
+def publish_base(reservation, identity, *, already_observed=False, open_source=None):
     if not reservation:
         return False
     prior = reservation.slot
@@ -257,6 +257,10 @@ def publish_base(reservation, identity, *, already_observed=False):
                 accepted = registry.observe(reg, owner, reservation.ticket, int(time.time()))
             if not accepted:
                 return False
+            if open_source is not None and 0 <= proof.suspend_elapsed() - reservation.started < 180:
+                from storage.device_health_retirement import settle_fresh_transfer
+                with try_admitted_sqlite_writer() as reg:
+                    settle_fresh_transfer(reg, owner, reservation.ticket, open_source)
         if not prior or owner.subject != prior['subject']:
             return False
         with try_admitted_sqlite_writer() as reg:
@@ -365,7 +369,7 @@ def coordinated_refresh(store, *, periodic, open_source=None):
             if has_witness():
                 cfg = V2Config.load()
                 reservation = reserve(cfg, open_source=open_source)
-                if reservation and publish_base(reservation, live_owner(cfg)):
+                if reservation and publish_base(reservation, live_owner(cfg), open_source=open_source):
                     endorse(None, reservation, open_source=open_source)
                     result = True
         elif health:
