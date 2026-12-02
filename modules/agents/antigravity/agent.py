@@ -113,6 +113,7 @@ _CLI_ERROR_STEP_PHRASES = (
     "Your AI credits balance is too low to continue",  # agy binary + official changelog
     "prepaid balance is insufficient",  # agy binary + official changelog (Enterprise wallet)
     "User location is not supported",  # observed in native ERROR_MESSAGE steps
+    "This service has been disabled in this account",  # observed live (account disabled / ToS)
     "Agent execution terminated due to error.",  # agy generic fallback
 )
 
