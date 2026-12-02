@@ -365,13 +365,14 @@ def test_push_discloses_only_to_exact_attested_native_target(paired_flow, monkey
 
     ctx, proof, provider, _ = paired_flow
     from storage import device_channel_registry as registry
-    from storage.mobile_store import mobile_store_path
-
     def prepare():
-        # Inject a change only after the budget reservation has actually committed.
-        if not mobile_store_path().exists():
+        # A witnessed-empty home has a sentinel directory, not a queue. Inspect only
+        # the store selected by the serving registry, and never create it to probe.
+        with devices._preflight_read() as reg:
+            store = ctx.open_source(reg).existing_store()
+        if store is None:
             return True
-        with paired_store().transaction() as private:
+        with store.transaction() as private:
             if not private.execute("SELECT 1 FROM sqlite_master WHERE name='channel_pushes'").fetchone():
                 return True
             if not private.execute('SELECT 1 FROM channel_pushes').fetchone():
@@ -536,15 +537,30 @@ def test_archive_during_prepare_prevents_release(paired_flow):
     assert post(routes.CLAIM_PATH,body).status_code==503
 
 
+@pytest.fixture
+def existing_private_flow(tmp_path, monkeypatch, request):
+    from config.v2_config import V2Config
+    from core import device_channel_release
+    from storage.mobile_store import MobileStore
+    from tests.fixtures.device_fresh_paired import started_pair
+
+    # These cases move a real original file, not the witnessed-absence sentinel.
+    home = tmp_path / 'existing-private'
+    home.mkdir(mode=0o700)
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    original = MobileStore().path
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    with started_pair(monkeypatch, V2Config.default(), test_root=tmp_path) as source:
+        assert source.existing_store().path == original and original.is_file()
+    return _started_flow(monkeypatch, request), original
+
+
 @pytest.mark.parametrize('layout', ['original-empty', 'absent', 'foreign', 'generation-name', 'named-in-main'])
-def test_poll_only_reports_empty_for_verified_original(paired_flow, layout, monkeypatch):
+def test_poll_only_reports_empty_for_verified_original(existing_private_flow, layout, monkeypatch):
     import sqlite3
     from pathlib import Path
     from urllib.parse import unquote, urlsplit
-    from storage.mobile_store import mobile_store_path
-
-    _, _, _, post = paired_flow
-    path = mobile_store_path()
+    (_, _, _, post), path = existing_private_flow
     displaced = path.with_name('device-' + 'a'*32 + '.sqlite3')
     if layout in ('generation-name', 'named-in-main'):
         # Even the original bytes and inode at a generation-looking name are not authority.
