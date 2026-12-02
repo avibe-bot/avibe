@@ -319,8 +319,17 @@ def test_only_the_owning_family_expires_work_and_ready_health_is_not_skipped(del
 
 
 def test_parked_http_claim_rechecks_origin_before_leasing(delivery, monkeypatch):
+    import asyncio
     import socket
     _, phone, native = delivery
+    loops = []
+    ticket = ui_server.device_listener_ticket
+
+    async def observe_ticket():
+        loops.append(asyncio.get_running_loop())
+        return await ticket()
+
+    monkeypatch.setattr(ui_server, 'device_listener_ticket', observe_ticket)
     parked = threading.Event()
     original = device_poll_wake.wait
 
@@ -340,6 +349,7 @@ def test_parked_http_claim_rechecks_origin_before_leasing(delivery, monkeypatch)
             assert refusal.status_code == 503 and refusal.json() == {
                 'ok': False, 'code': 'device_channel_not_ready', 'device_channel': 0}
             assert int(refusal.headers['Retry-After']) > 0
+            assert len(loops) >= 2 and all(loop is loops[0] for loop in loops)
     claim, = native.post(routes.CLAIM_PATH, headers=bearer(phone), json={**POLL, 'request_id': rid}).json()['requests']
     assert claim['id'] == rid
 

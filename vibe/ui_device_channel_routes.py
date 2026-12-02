@@ -117,13 +117,15 @@ def guard_workbench_document(scope, send):
 
 
 async def _attached_claim(request, operation, token, data, *, open_source, ticket):
+    from functools import partial
+    from anyio import from_thread, to_thread
     from core.handlers.device_schedule import PollAttachment
     from vibe.ui_server import device_listener_ticket
     detached = PollAttachment()
 
     def recheck():
-        # Called from the poll worker after waking, with no database writer held.
-        if asyncio.run(device_listener_ticket()) != ticket:
+        # The poll worker holds neither writer. Run the async proof on its parent ASGI loop.
+        if from_thread.run(device_listener_ticket) != ticket:
             raise MobileError('device_channel_not_ready', 503)
 
     async def disconnect():
@@ -134,7 +136,8 @@ async def _attached_claim(request, operation, token, data, *, open_source, ticke
 
     listener = asyncio.create_task(disconnect())
     try:
-        return await asyncio.to_thread(operation, token, data, detached=detached, open_source=open_source, recheck=recheck)
+        return await to_thread.run_sync(partial(operation, token, data, detached=detached, open_source=open_source,
+                                                recheck=recheck))
     finally:
         detached.signal()
         await asyncio.to_thread(detached.set)
