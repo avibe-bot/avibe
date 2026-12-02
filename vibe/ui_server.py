@@ -4217,14 +4217,23 @@ def health():
     return jsonify({"status": "ok"})
 
 
+def _web_runtime_status() -> dict:
+    from vibe import runtime
+
+    payload = json.loads(runtime.render_status(detect_extra_processes=False))
+    if refusal := payload.get("startup_refusal"):
+        payload["detail"] = runtime.space_refusal_detail(refusal, _request_ui_language())
+    return payload
+
+
 @app.route("/status")
 def status():
     from vibe import runtime
 
-    payload = json.loads(runtime.render_status(detect_extra_processes=False))
+    payload = _web_runtime_status()
     if not payload.get("running") and runtime.read_status().get("state") == "running":
         runtime.write_status("stopped", "process not running", None, payload.get("ui_pid"))
-        payload = json.loads(runtime.render_status(detect_extra_processes=False))
+        payload = _web_runtime_status()
     return jsonify(payload)
 
 
@@ -8955,7 +8964,12 @@ def control():
     action = payload.get("action")
     status = runtime.read_status()
     status["last_action"] = action
+    if action == "status":
+        failure = runtime.service_start_failure()
+        if failure and "startup_refusal" in failure:
+            return jsonify({"ok": True, "action": action, "status": _web_runtime_status()})
     if action == "start":
+        invoked_at = time.time()
         runtime.ensure_config()
         try:
             service_pid = runtime.start_service()
@@ -8966,6 +8980,12 @@ def control():
                 jsonify({**_runtime_refusal_payload("start", refusal), "action": action, "status": runtime.read_status()}),
                 409,
             )
+        except RuntimeError:
+            failure = runtime.service_start_failure(since=invoked_at)
+            if not failure or "startup_refusal" not in failure:
+                raise
+            detail = runtime.space_refusal_detail(failure["startup_refusal"], _request_ui_language())
+            return jsonify({"ok": False, "action": action, "error": detail, "status": _web_runtime_status()}), 409
         runtime.write_status("running", "started", service_pid, status.get("ui_pid"))
     elif action == "stop":
         runtime.write_status("stopping", "stopping", status.get("service_pid"), status.get("ui_pid"))

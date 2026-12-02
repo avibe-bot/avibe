@@ -16025,6 +16025,7 @@ def cmd_start(
         pid: int | None = None,
         label: str | None = None,
         path: str | None = None,
+        startup_refusal: dict | None = None,
     ) -> None:
         if receipt_origin is None:
             return
@@ -16042,6 +16043,7 @@ def cmd_start(
             outcome=outcome,  # type: ignore[arg-type]
             reason=reason,
             schema_version=schema_version,  # type: ignore[arg-type]
+            **({"startup_refusal": startup_refusal} if startup_refusal else {}),
             pid=pid,
             label=label,
             path=path,
@@ -16290,12 +16292,21 @@ def cmd_start(
             if not startup_committed and (desktop_receipt or handoff_refusal is not None)
             else None
         )
+        if (
+            failure is None and not startup_committed and not desktop_receipt
+            and refused_service_pid and isinstance(exc, RuntimeError)
+        ):
+            # An ordinary terminal start also owns its child's explanation, not
+            # a traceback from the parent that merely saw the child exit.
+            failure = runtime.service_start_failure(pid=refused_service_pid, since=invoked_at)
         if desktop_receipt and not startup_committed:
             try:
                 if isinstance(exc, runtime.DesktopRuntimeClaimRefused):
                     emit_receipt("failed", "runtime_claim_refused")
+                elif failure and desktop_receipt_version >= 3 and (refusal := failure.get("startup_refusal")):
+                    emit_receipt("failed", refusal["kind"], schema_version=3, startup_refusal=refusal)
                 elif failure is not None:
-                    # The Desktop window shows the same sentence the CLI prints.
+                    # Older hosts get a reason they understand.
                     emit_receipt("failed", failure["receipt_reason"])
                 elif handoff_refusal is not None and desktop_receipt_version >= 2:
                     emit_receipt(
@@ -16329,6 +16340,9 @@ def cmd_start(
                 f"Open {paths.get_config_path()}, set ui.setup_port to a free port, then start again.",
                 file=sys.stderr,
             )
+            return 1
+        if not startup_committed and failure and failure.get("startup_refusal"):
+            print(failure["detail"], file=sys.stderr)
             return 1
         if handoff_refusal is not None and failure is None:
             runtime.write_status("error", handoff_refusal.message, refused_service_pid, ui_start.pid)
@@ -18580,6 +18594,23 @@ def cmd_check_update(args=None):
     return 0
 
 
+def _wait_for_upgrade_restart(job_id: str, timeout: float = 8.0) -> dict | None:
+    """The scheduler seeded this job before returning. Never wait on a replacement job."""
+    from vibe import runtime
+
+    deadline = time.monotonic() + timeout
+    while True:
+        job = runtime.read_json(runtime.get_restart_status_path())
+        if not isinstance(job, dict) or job.get("job_id") != job_id:
+            return None
+        if isinstance(job.get("ok"), bool):
+            return job
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(0.2, remaining))
+
+
 def cmd_upgrade():
     """Upgrade avibe-os to the latest version."""
     from core.install_integrity import verify_python_environment
@@ -18616,8 +18647,11 @@ def cmd_upgrade():
     if (hold := update_hold()) is not None:
         _emit_upgrade_advisory(format_cli_hold_message(hold))
         return 2
-    if blocked_upgrade_for_cli(__version__):
-        _emit_upgrade_advisory(_CLI_UPGRADE_RESTART_BLOCKED_MESSAGE)
+    if blocked := blocked_upgrade_for_cli(__version__):
+        if blocked.get("startup_refusal"):
+            _emit_upgrade_advisory(f"Update installed but not started. {blocked['detail']}")
+        else:
+            _emit_upgrade_advisory(_CLI_UPGRADE_RESTART_BLOCKED_MESSAGE)
         return 2
     print("Checking for updates...")
 
@@ -18739,7 +18773,7 @@ def cmd_upgrade():
         if result.returncode == 0:
             if not deferred_activation and restart is None and restart_error is None:
                 _prepare_show_runtime_after_install(current_vibe_path)
-            if restart_error is None:
+            if restart is None and restart_error is None and not deferred_activation:
                 print("\033[32mUpdate successful!\033[0m")
             if activation_postcommit_error:
                 _emit_upgrade_advisory(
@@ -18763,8 +18797,16 @@ def cmd_upgrade():
                 _emit_upgrade_advisory(_CLI_UPGRADE_RESTART_BLOCKED_MESSAGE)
                 return 2
             if restart is not None:
-                print("Restart scheduled to use the new version.")
+                print("Update installed. Restart scheduled to use the new version.")
                 _print_restart_job(restart)
+                # Outside the installation lock: the supervisor needs it to proceed.
+                completed = _wait_for_upgrade_restart(restart["job_id"])
+                if completed is not None:
+                    if completed["ok"]:
+                        print("Update successful! The service is running.")
+                        return 0
+                    print(f"Update installed but not started. {completed.get('error') or 'Restart failed.'}")
+                    return 2
                 print("Run `vibe status` to inspect the restart result and database migration progress.")
             else:
                 print("Avibe was not running; the new version will be used next time you start it.")

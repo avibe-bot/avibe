@@ -4,6 +4,10 @@
     "enableOnDevice": "能接收这条的手机都关着「闹钟与提醒」。先请用户在「设备」中打开，再发新的闹钟或提醒。"
   },
   "storage": {
+    "startup": {
+      "insufficientSpace": "磁盘空间不够，Avibe 没有启动。请在 {path} 所在的磁盘上腾出至少 {need}，然后重试。",
+      "insufficientSpaceUnchanged": "磁盘空间不够，Avibe 没有启动，数据没有改动。请在 {path} 所在的磁盘上腾出至少 {need}，然后重试。"
+    },
     "notice": {
       "epoch3BackupSkipped": "磁盘空间快满了，这次更新数据库时没有另存备份。你仍然可以装回 3.2.6；3.2.5 及更早的版本无法再打开这个数据库。建议腾出一些磁盘空间。"
     }

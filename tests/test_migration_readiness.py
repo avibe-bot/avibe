@@ -87,6 +87,7 @@ def test_readiness_budget_follows_verified_migration_phase(monkeypatch, caplog, 
     if case in {"ordinary-startup", "reused-pid", "different-pid"}:
         assert not progress
     else:
-        assert "migration in progress" in progress[0]
+        assert "preparation in progress" in progress[0]
     if case in {"slow-migration", "hung-controller-after-migration"}:
-        assert "migration finished" in progress[-1]
+        assert "preparation phase ended" in progress[-1]
+        assert "migration finished" not in progress[-1]
