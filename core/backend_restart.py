@@ -401,6 +401,7 @@ class BackendRestartCoordinator:
         self._settle_timeout = max(0.0, settle_timeout)
         self._poll_interval = max(0.001, poll_interval)
         self._tasks: dict[str, asyncio.Task[Any]] = {}
+        self.retiring_configured: set[Any] = set()
         self._request_locks: dict[str, asyncio.Lock] = {}
         self._outcomes: dict[str, dict[str, str]] = {}
         self._migration_backends: set[str] = set()
@@ -667,14 +668,19 @@ class BackendRestartCoordinator:
             # A deleted row is the desired absent state, not an unavailable
             # controller. Detach before awaiting any terminal/queue cleanup.
             service.agents.pop(backend, None)
+            if agent is not None:
+                self.retiring_configured.add(agent)
 
             async def retire() -> None:
                 try:
                     # Includes recovered session owners even without a process.
-                    await self.interrupt_backend(backend, reason=SETTLED_BY_BACKEND_DISABLED)
+                    await asyncio.wait_for(
+                        self.interrupt_backend(backend, reason=SETTLED_BY_BACKEND_DISABLED), configured.INTERRUPT_SECONDS
+                    )
                 finally:
                     if agent is not None:
                         await agent.shutdown_runtime(settle_reason=SETTLED_BY_BACKEND_DISABLED)
+                        self.retiring_configured.discard(agent)
 
             # Do not register a successor or acknowledge removal until this
             # generation's processes and stale session owners have both settled.

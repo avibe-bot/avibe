@@ -1,12 +1,32 @@
 """Controller-side access to configured ACP launch definitions. Never infer a command from an ID."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
 from storage.configured_assistants import configured_id, settings_rows
 from storage.db import get_cached_sqlite_engine
 from vibe.assistant_settings import command_arguments
+
+
+# Independently bound interrupt/settlement, concurrent adapter drains and IPC.
+INTERRUPT_SECONDS = 7.0
+CONTROLLER_SHUTDOWN_SECONDS = 17.0
+RECONCILE_SECONDS = 26.0
+
+
+async def shutdown_all(controller: Any) -> None:
+    # Snapshot on the controller loop, including adapters detached by a disable
+    # whose interrupt/reap is still running or waiting for an idle retry.
+    agents = getattr(getattr(controller, "agent_service", None), "agents", {})
+    coordinator = getattr(controller, "backend_restart_coordinator", None)
+    owned = {agent for key, agent in agents.items() if configured_id(key)}
+    owned.update(getattr(coordinator, "retiring_configured", ()))
+    results = await asyncio.gather(*(agent.shutdown_runtime() for agent in owned), return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
 
 
 def definitions(backend: str | None = None) -> list[dict[str, Any]]:

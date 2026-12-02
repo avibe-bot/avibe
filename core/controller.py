@@ -2751,18 +2751,21 @@ class Controller:
         cleanup_started_at = time.monotonic()
         logger.info("Shutdown phase=controller_cleanup_sync start")
 
-        def _stop_loop_coroutine(coro, label: str, *, timeout: float | None = 5) -> None:
+        def _stop_loop_coroutine(coro, label: str, *, timeout: float | None = 5) -> bool:
             try:
                 loop = self._loop
                 if not loop or loop.is_closed():
-                    return
+                    coro.close()
+                    return False
                 if loop.is_running():
                     future = asyncio.run_coroutine_threadsafe(coro, loop)
                     future.result(timeout=timeout)
-                    return
-                loop.run_until_complete(coro)
+                else:
+                    loop.run_until_complete(coro)
+                return True
             except Exception as e:
                 logger.debug(f"{label} cleanup skipped: {e}")
+                return False
 
         mcp_runtime = getattr(self, "mcp_runtime", None)
         if mcp_runtime is not None:
@@ -2932,17 +2935,13 @@ class Controller:
                 _stop_loop_coroutine(antigravity_agent.shutdown_runtime(), "Antigravity runtime")
         except Exception as e:
             logger.debug(f"Antigravity runtime cleanup skipped: {e}")
-        async def close_configured_agents():
-            # Snapshot registry on the controller loop, not the shutdown thread.
-            agents = getattr(getattr(self, "agent_service", None), "agents", {})
-            for backend, agent in list(agents.items()):
-                if configured_id(backend):
-                    try:
-                        await agent.shutdown_runtime()
-                    except Exception:
-                        logger.exception("Configured runtime shutdown failed for %s", backend)
+        from core import configured_backend_runtime as configured
 
-        _stop_loop_coroutine(close_configured_agents(), "Configured ACP runtimes")
+        if not _stop_loop_coroutine(
+            configured.shutdown_all(self), "Configured ACP runtimes", timeout=configured.CONTROLLER_SHUTDOWN_SECONDS
+        ):
+            logger.error("Configured ACP shutdown unconfirmed; service lock is not safe to release")
+            self._shutdown_tainted = True
         try:
             # A disabled backend whose stop failed has no other owner: its
             # agent is out of routing and the idle sweep that retries it is
