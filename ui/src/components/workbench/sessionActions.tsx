@@ -235,12 +235,13 @@ export const SessionActionMenuContent: React.FC<{
   onClose: () => void;
 }> = ({ actions, label, align = 'start', className, onClose }) => {
   const transferredFocus = useRef(false);
+  const hasReplyWhileWorking = actions.some((action) => action.id === 'replyWhileWorking');
 
   return (
     <PopoverContent
       align={align}
       data-settings-interaction-owner="true"
-      className={clsx('w-max min-w-[176px] max-w-[260px] p-1', className)}
+      className={clsx(hasReplyWhileWorking ? 'w-max min-w-[176px] max-w-[260px]' : 'w-[176px]', 'p-1', className)}
       onCloseAutoFocus={(event) => {
         if (!transferredFocus.current) return;
         transferredFocus.current = false;
