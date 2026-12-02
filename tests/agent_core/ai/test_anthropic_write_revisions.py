@@ -96,7 +96,7 @@ async def test_http_revision_reaches_usage_and_ttl_accounting(mode, total, expec
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         events = [event async for event in AnthropicAdapter(client).stream(req, CancelToken())]
-    assert seen == {"ordinary": ["full"], "create": ["create"], "fallback": ["create", "full"]}[mode]
+    assert seen == {"ordinary": ["full"], "create": ["create"], "fallback": ["create", "create"]}[mode]
     assert isinstance(events[-1], Done)
     message = events[-1].message
     tracker = CacheTracker()

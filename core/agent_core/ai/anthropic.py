@@ -241,7 +241,7 @@ class AnthropicAdapter(ProviderAdapter):
         if session:
             threads.remember(threads.claims, session, claim)
         route = threads.route_key(request.endpoint, self._gateway)
-        replay: str | None = None
+        plain_replay: str | None = None
         replacement = False
         attempt: threads.Attempt | None = None
         response_id: str | None = None
@@ -958,8 +958,11 @@ class AnthropicAdapter(ProviderAdapter):
                         parent=parent,
                         carry_projection=observation.carry_projection,
                         repair=observation.ordinary_retry or bool(prepared.hosted_render_omitted),
-                        ordinary=replay,
+                        ordinary=plain_replay,
+                        create_only=replacement,
                     )
+                    if replacement and attempt.mode == "create":
+                        attempt.record["reason"] = "recovery_create"
                     wire = attempt.wire
 
                 def binding(reason: str) -> None:
@@ -1006,7 +1009,7 @@ class AnthropicAdapter(ProviderAdapter):
                     bound_pin_handback=speculative,
                     on_send=record_send if attempt else None,
                     on_http_error=(lambda status, body: threads.record_http_error(attempt.record, status, body, hub=self._gateway)) if attempt else None,
-                    refused=_rejects_ttl if prefix_ttl is not None and not speculative else None,
+                    refused=_rejects_ttl if prefix_ttl is not None and (not speculative or replacement) else None,
                 )
                 rejected = continued = paused = message_started = message_stopped = False
                 unavailable: PinUnavailable | None = None
@@ -1015,8 +1018,11 @@ class AnthropicAdapter(ProviderAdapter):
                     async for event in driver:
                         if isinstance(event, PinUnavailable):
                             binding("pin_unavailable")
-                            if speculative:
+                            if speculative and not replacement:
                                 failed = "pin_unavailable"
+                                # A narrow hosted refusal still needs the ordinary handback path.
+                                if event.tool is not None:
+                                    plain_replay = failed
                                 break
                             unavailable = event
                             break
@@ -1032,6 +1038,7 @@ class AnthropicAdapter(ProviderAdapter):
                             binding("provider_error")
                             if (
                                 speculative
+                                and not replacement
                                 and not event.silence_exhausted
                                 and not cancel.cancelled
                                 and not (visible or assembler.streamed)
@@ -1052,6 +1059,12 @@ class AnthropicAdapter(ProviderAdapter):
                                     if event.status
                                     else event.kind
                                 )
+                                if prefix_ttl is not None and _rejects_ttl(event):
+                                    _remember_ttl_rejection(sending.endpoint, gateway=self._gateway)
+                                elif attempt.mode == "create" and event.status in (400, 404):
+                                    # A request-format refusal of a create gives no evidence that an identical
+                                    # create could work; recover with the ordinary request on this turn only.
+                                    plain_replay = failed
                                 break
                             if event.status == 400:
                                 _log_refused_request_shape(sending, wire.body, continuations)
@@ -1114,11 +1127,7 @@ class AnthropicAdapter(ProviderAdapter):
                 finally:
                     await driver.aclose()
                 if failed is not None:
-                    # Only a failed full-history create risks paying for a second full upload on every retry.
-                    # A refused delta consumes its single-use parent, not the route's other Sessions.
-                    if attempt.mode == "create":
-                        threads.remember(threads.failed_routes, route, time.monotonic() + threads.COOLDOWN_SECONDS)
-                    attempt.record["failure"] = replay = failed
+                    attempt.record["failure"] = failed
                     replacement = True
                     if (
                         observation.settle_discard
@@ -1192,9 +1201,8 @@ class AnthropicAdapter(ProviderAdapter):
                     sending = replace(sending, messages=(*request.messages, so_far))
                 elif rejected:
                     # The endpoint refused the lifetime before answering, so nothing reached the consumer: the same
-                    # send once more with the default lifetime, which this route keeps from now on.
-                    # Later ordinary TTL/paused sends have their own ordinary baseline.
-                    replacement = False
+                    # send once more with the default lifetime, which this route keeps from now on. If this was a
+                    # replacement, its TTL retry is still a full-history send and cannot replay the thread again.
                     _remember_ttl_rejection(sending.endpoint, gateway=self._gateway)
                     continue
                 else:
