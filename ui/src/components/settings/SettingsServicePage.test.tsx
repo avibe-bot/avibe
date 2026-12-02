@@ -27,14 +27,16 @@ vi.mock('./SettingsPageShell', () => ({
 }));
 
 import en from '../../i18n/en.json';
+import zh from '../../i18n/zh.json';
 import { SettingsServicePage } from './SettingsServicePage';
 
-const renderPage = () => {
+const renderPage = (lng: 'en' | 'zh' = 'en') => {
   const i18n = createInstance();
   void i18n.use(initReactI18next).init({
-    lng: 'en',
-    resources: { en: { translation: en } },
+    lng,
+    resources: { en: { translation: en }, zh: { translation: zh } },
     interpolation: { escapeValue: false },
+    initImmediate: false,
   });
   return render(
     <I18nextProvider i18n={i18n}>
@@ -163,5 +165,76 @@ describe('the console server address for someone who is not the owner', () => {
     // Run control and the instance name are as before.
     expect(screen.getByRole('button', { name: en.common.restart })).toBeTruthy();
     expect(screen.getByRole('button', { name: en.common.save })).toBeTruthy();
+  });
+});
+
+describe('startup disk-space refusal in Settings > Service', () => {
+  const baseRefusal = {
+    kind: 'insufficient_disk_space' as const,
+    need_bytes: 2_100_000_001,
+    path: '/Volumes/Data/Avibe/state',
+    nothing_changed: true,
+  };
+
+  it('keeps bare PID - when stopped with no startup_refusal', async () => {
+    api.getConfig.mockResolvedValue({ ui: {} });
+    statusContext.status = { state: 'stopped' } as typeof statusContext.status;
+    const { container } = renderPage('en');
+
+    expect(await screen.findByText('PID -')).toBeTruthy();
+    expect(container.querySelector('[data-startup-refusal]')).toBeNull();
+    expect(container.querySelector('.bg-gold\\/\\[0\\.06\\]')).toBeNull();
+  });
+
+  it('replaces bare PID - with the exact English refusal sentence and keeps Start as retry', async () => {
+    api.getConfig.mockResolvedValue({ ui: {} });
+    statusContext.status = {
+      state: 'stopped',
+      startup_refusal: baseRefusal,
+    } as typeof statusContext.status;
+    statusContext.control.mockResolvedValue({});
+    renderPage('en');
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toBe(
+      "Not enough free disk space, so Avibe didn't start; nothing was changed. Free at least 2.2 GB on the disk that holds /Volumes/Data/Avibe/state, then choose Start.",
+    );
+    expect(screen.queryByText('PID -')).toBeNull();
+
+    const start = screen.getByRole('button', { name: en.common.start });
+    await userEvent.click(start);
+    expect(statusContext.control).toHaveBeenCalledWith('start');
+  });
+
+  it('drops the nothing-was-changed clause when nothing_changed is false in English and Chinese', async () => {
+    api.getConfig.mockResolvedValue({ ui: {} });
+    statusContext.status = {
+      state: 'stopped',
+      startup_refusal: { ...baseRefusal, nothing_changed: false },
+    } as typeof statusContext.status;
+    renderPage('en');
+
+    expect((await screen.findByRole('alert')).textContent).toBe(
+      "Not enough free disk space, so Avibe didn't start. Free at least 2.2 GB on the disk that holds /Volumes/Data/Avibe/state, then choose Start.",
+    );
+    cleanup();
+
+    renderPage('zh');
+    expect((await screen.findByRole('alert')).textContent).toBe(
+      '磁盘空间不够，Avibe 没有启动。请在 /Volumes/Data/Avibe/state 所在的磁盘上腾出至少 2.2 GB，然后点「启动」。',
+    );
+  });
+
+  it('renders the exact Chinese refusal sentence when nothing_changed is true', async () => {
+    api.getConfig.mockResolvedValue({ ui: {} });
+    statusContext.status = {
+      state: 'stopped',
+      startup_refusal: baseRefusal,
+    } as typeof statusContext.status;
+    renderPage('zh');
+
+    expect((await screen.findByRole('alert')).textContent).toBe(
+      '磁盘空间不够，Avibe 没有启动，数据没有改动。请在 /Volumes/Data/Avibe/state 所在的磁盘上腾出至少 2.2 GB，然后点「启动」。',
+    );
   });
 });

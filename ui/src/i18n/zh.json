@@ -571,6 +571,10 @@
     "default": "默认",
     "running": "运行中",
     "stopped": "已停止",
+    "startupRefusal": {
+      "insufficientDiskSpace": "磁盘空间不够，Avibe 没有启动，数据没有改动。请在 {{path}} 所在的磁盘上腾出至少 {{need}}，然后点「启动」。",
+      "insufficientDiskSpaceUnconfirmed": "磁盘空间不够，Avibe 没有启动。请在 {{path}} 所在的磁盘上腾出至少 {{need}}，然后点「启动」。"
+    },
     "unknown": "未知",
     "online": "在线",
     "offline": "离线",
