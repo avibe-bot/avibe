@@ -454,8 +454,15 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       const cookiesAfterLogout = await context.cookies(origin);
       expect(cookiesAfterLogout.some((c) => c.name === '__Host-vibe_remote_session')).toBe(false);
 
-      await page.goto(`${origin}/`);
-      await expect(page.locator('#approve-login')).toBeVisible({ timeout: 20_000 });
+      // Open a fresh page in the same BrowserContext to verify post-logout AuthGuard
+      // interception cleanly without racing the old tab's live session-revoked redirect.
+      const postLogoutPage = await context.newPage();
+      try {
+        await postLogoutPage.goto(`${origin}/`);
+        await expect(postLogoutPage.locator('#approve-login')).toBeVisible({ timeout: 20_000 });
+      } finally {
+        await postLogoutPage.close();
+      }
 
       const replaySession = await loopbackHttpsGet({
         host: 'localhost',
