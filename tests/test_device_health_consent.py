@@ -43,20 +43,19 @@ class Phone:
     def admission(self, *, rotate=False):
         raw = secrets.token_urlsafe(32)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(raw.encode()).digest()).decode().rstrip('=')
+        options = {'open_source': devices.invocation().open_source} if self.paired else {}
         return raw, devices.issue_link(self.viewer, self.ctx.instance_id, {'challenge': challenge, **(
-            {'mode': 'rotate'} if rotate else {})})['code']
+            {'mode': 'rotate'} if rotate else {})}, **options)['code']
 
     def enroll(self):
         raw, code = self.admission(rotate=self.token is not None)
-        self.epoch = devices.redeem_link({'code':code, 'credential':raw}, self.token)['link_epoch']
+        options = {'open_source': devices.invocation().open_source} if self.paired else {}
+        self.epoch = devices.redeem_link({'code':code, 'credential':raw}, self.token, **options)['link_epoch']
         self.token = raw
         # C2 wires the pool's manifest admission; its persisted wire shape is already known.
         manifest = wire.manifest(dict(contract=1,app_version='1',os_version='1',timezone='UTC',
                                       capabilities={'health':'available'}))
-        with self.writer() as w:
-            row = registry.known_device(w.reg,raw,w.now)
-            w.reg.execute(registry.links.update().where(registry.links.c.epoch == row['epoch']).values(
-                manifest=json.dumps(manifest)))
+        devices.report_manifest(self.token, manifest, **options)
         return self
 
     def enqueue(self, op='health.connect', requested=None, *, session=None):
@@ -98,22 +97,19 @@ class Phone:
 
 
 @pytest.fixture
-def phones(install, monkeypatch, request):
+def phones(install, monkeypatch, tmp_path):
     pair_health_install(install,monkeypatch)
     mock_device_access(monkeypatch,{'owner':('owner','owner'),'member':('viewer','direct')})
-    monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
+    from tests.fixtures.device_fresh_paired import started_pair
+    from core.handlers.device_health_service import _prepare
     store = MobileStore()
-    paired = getattr(request, 'param', None) == 'paired'
     instance = install.remote_access.vibe_cloud.instance_id
     store.retire_other_identities(instance=instance,owner='owner@test.invalid',owner_subject='owner',expected_device=None)
-    if paired:
-        # Seal a released layout first. Installing the channel queue before the
-        # seal would produce a private schema that no released producer wrote.
-        store = request.getfixturevalue('seal_home')().mobile_store()
-    incarnation = queue.install(store)
-    with get_cached_sqlite_engine().begin() as db:
-        db.execute(state_meta.insert().values(key=device_schedule._QUEUE_KEY,value_json=json.dumps(incarnation),
-                   updated_at=datetime.now(timezone.utc).isoformat()))
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    with started_pair(monkeypatch, install, test_root=tmp_path):
+        with devices._live_transaction() as (reg, owner, _, _):
+            selected = devices.invocation().open_source(reg)
+            store = _prepare(reg, owner, create=True, source=selected)
 
     def add(subject, installation):
         role = 'owner' if subject == 'owner' else 'viewer'
@@ -122,7 +118,7 @@ def phones(install, monkeypatch, request):
         with get_cached_sqlite_engine().connect() as db:
             row = db.execute(select(registry.sessions).where(registry.sessions.c.session_id == sid)).mappings().one()
         ctx = AuthorizationContext(is_remote=True,subject=subject,instance_id=instance,instance_role=role,instance_kind='personal')
-        return Phone((row['binding'],subject,role=='owner',sid),row['device_id'],ctx,paired=paired)
+        return Phone((row['binding'],subject,role=='owner',sid),row['device_id'],ctx,paired=True)
     return store, add
 
 
@@ -145,7 +141,7 @@ def test_publication_reoffers_unapproved_same_phone_connect(phones, displayed):
     store, add = phones
     p = add('member','siblings').enroll()
     winner = p.claim(p.enqueue(session='first'))
-    with live_writer() as w:
+    with live_writer(open_source=devices.invocation().open_source) as w:
         before, created = w.enqueue(p.ctx.subject,p.device,p.epoch,'health.connect',None,'second',
                                     waiter=secrets.token_hex(16),waiter_until=w.now+60)
         assert created
@@ -189,7 +185,7 @@ def test_published_sibling_refuses_stale_sheet_after_another_observer_recovers(p
     other = p.claim(p.enqueue(session='second'))
     stale = second_page.approve(other,['sleep'])
     gid = p.consume(winner,['steps'],p.approve(winner,['steps']))
-    with live_writer() as w:
+    with live_writer(open_source=devices.invocation().open_source) as w:
         w.recover(p.token,gid)
     with pytest.raises(MobileError,match='source_changed'):
         second_page.approve(other,['sleep'])
@@ -214,14 +210,14 @@ def test_fully_covered_sibling_cancels_without_receipt_or_operation_change(phone
     store, add = phones
     p = add('member','covered').enroll()
     winner = p.claim(p.enqueue(session='first'))
-    with live_writer() as w:
+    with live_writer(open_source=devices.invocation().open_source) as w:
         before, _ = w.enqueue(p.ctx.subject,p.device,p.epoch,'health.connect',None,'second',
                               waiter=secrets.token_hex(16),waiter_until=w.now+60)
     old = p.claim(before['id'])
     names = list(METRICS)
     proof = p.approve(winner,names)
     gid = p.consume(winner,names,proof)
-    with live_writer() as w:
+    with live_writer(open_source=devices.invocation().open_source) as w:
         target = w.prepare_claim_target(p.token)
         assert not queue.claim(w.private,target,w.now,allow_create=True,exclude=[],request_id=old['id'],
                                allowed=lambda req: True)['requests']
@@ -273,16 +269,18 @@ def test_member_approval_replay_rotation_expansion_and_recent_evidence(phones):
     recovered = b.claim(claim['id'])
     assert recovered['lease_token'] == claim['lease_token']
     assert b.consume(recovered,['steps'],approval) == first
-    with live_writer() as w:
+    with live_writer(open_source=devices.invocation().open_source) as w:
         grant, _, dev = w.recover(b.token,first)
-        assert (grant.account,grant.owner,dev['owner_subject']) == ('member','owner','owner')
+        assert (grant.account, grant.owner, dev['id']) == ('member', 'owner', grant.mobile)
+        # The paired private transaction is not an owner identity authority.
+        assert 'owner_subject' not in dev.keys()
         assert json.loads(dev['metrics']) == ['steps']
     b.enroll()  # same management epoch; link bearer changes, not consent
     assert b.consume(claim,['steps'],approval) == first
     assert b.upload(first,10,['steps'])['accepted_seq'] == 10
     refresh = b.claim(b.enqueue('health.refresh',['steps']))
     assert not b.acked(refresh)  # ACK from before enqueue
-    with live_writer() as w:
+    with live_writer(open_source=devices.invocation().open_source) as w:
         w.upload(b.token,dict(grant_id=first,stream='history',device_seq=99,metrics=['steps'],complete=True))
     assert not b.acked(refresh)
     b.upload(first,11,['steps'],failures=['steps'])
@@ -323,7 +321,7 @@ def test_racing_sheets_require_new_display_and_keep_old_days_and_links(phones):
         a.upload(ga,22,['sleep'])
     with pytest.raises(MobileError):
         a.consume(ca,['sleep'],pa)
-    with live_writer() as w:
+    with live_writer(open_source=devices.invocation().open_source) as w:
         assert registry.known_device(w.reg,a.token,w.now)['epoch'] == a.epoch
         _, _, dev = w.recover(b.token,gb)
         assert json.loads(dev['metrics']) == ['steps']
@@ -379,13 +377,13 @@ def test_ungranted_revision_alone_cannot_reopen_a_connect(phones):
     p = add('member','withdrawn').enroll()
     _, _, gid = p.setup(['steps'])
     expansion = p.claim(p.enqueue(session='origin'))
-    with live_writer() as w:
+    with live_writer(open_source=devices.invocation().open_source) as w:
         _, link, _ = w.recover(p.token,gid)
         # A Health-off fence is not replacement consent, even on the same
         # still-usable link and with its old private enrollment retained.
         w.reg.execute(registry.links.update().where(sources._link_key(w.owner,link),registry.links.c.grant_id == gid)
                       .values(grant_id=None,grant_revision=link['grant_revision']+1))
-    with live_writer() as w:
+    with live_writer(open_source=devices.invocation().open_source) as w:
         target = w.prepare_claim_target(p.token)
         assert not queue.claim(w.private,target,w.now,allow_create=True,exclude=[],request_id=expansion['id'],
                                allowed=lambda req: True)['requests']
@@ -437,16 +435,16 @@ def test_approval_needs_exact_signed_installation_lease_scope_and_live_window(ph
     proof = b.approve(claim,['steps'])
     for phone, lease, names in [(other,claim['lease_token'],['steps']),(b,None,['steps']),
                                  (b,secrets.token_urlsafe(32),['steps']),(b,claim['lease_token'],['sleep'])]:
-        with pytest.raises(MobileError), live_writer() as w:
+        with pytest.raises(MobileError), live_writer(open_source=devices.invocation().open_source) as w:
             w.consume(phone.token,claim['id'],lease,names,proof)
-    with live_writer() as w:
+    with live_writer(open_source=devices.invocation().open_source) as w:
         assert sources.current(w.reg,w.owner,w.now).grant is None
         code = registry.known_code(w.reg,proof,w.now,kind='consent')
         w.reg.execute(registry.codes.update().where(registry.codes.c.digest == code['digest']).values(expires_at=int(w.now)))
     with pytest.raises(MobileError,match='device_unauthorized'):
         b.consume(claim,['steps'],proof)
     fresh = b.approve(claim,['steps'])
-    with live_writer() as w:
+    with live_writer(open_source=devices.invocation().open_source) as w:
         w.reg.execute(registry.sessions.update().where(registry.sessions.c.session_id == b.viewer[3]).values(cookie_exp=0))
     with pytest.raises(MobileError,match='instance_not_eligible'):
         b.consume(claim,['steps'],fresh)

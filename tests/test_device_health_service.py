@@ -15,7 +15,7 @@ from vibe.authorization import instance_owner_context
 
 
 def invocation():
-    return schedule.Invocation(None, instance_owner_context())
+    return devices.invocation()
 
 
 def values(store):
@@ -33,7 +33,7 @@ def connect(phone, ctx, names):
 
 
 @pytest.mark.parametrize('action',['targeted-disconnect','unbound-clear'])
-def test_existing_legacy_root_is_managed_offline_without_installing_a_queue(install,monkeypatch,action):
+def test_existing_legacy_root_is_managed_offline_without_installing_a_queue(install,monkeypatch,action,tmp_path):
     from core import device_channel_release
     from tests.test_device_health_cleanup import pair_health_install
     from tests.test_device_health_clear import seed
@@ -43,6 +43,9 @@ def test_existing_legacy_root_is_managed_offline_without_installing_a_queue(inst
     before = values(store)
     assert before
     monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
+    from tests.fixtures.device_fresh_paired import started_pair
+    with started_pair(monkeypatch, install, test_root=tmp_path) as source:
+        store = source.mobile_store()
     monkeypatch.setattr(permissions,'get_current_permissions',lambda *_: pytest.fail('network during local withdrawal'))
     if action == 'unbound-clear':
         install.remote_access.vibe_cloud.instance_id = None
@@ -75,7 +78,7 @@ def test_unavailable_registered_root_is_not_empty_and_cannot_be_replaced(phones,
         path.write_bytes(b'not a database')
     try:
         with pytest.raises(MobileError,match='private_storage_unavailable'):
-            retire.finish_erase(frozen)
+            retire.finish_erase(frozen, open_source=invocation().open_source)
         with get_cached_sqlite_engine().connect() as reg:
             assert retire.pending(reg) == frozen
         if loss == 'unreadable':
@@ -85,7 +88,7 @@ def test_unavailable_registered_root_is_not_empty_and_cannot_be_replaced(phones,
     finally:
         held.replace(path)
     assert values(store)
-    retire.finish_erase(frozen)
+    retire.finish_erase(frozen, open_source=invocation().open_source)
     assert not values(store)
 
 
@@ -105,13 +108,13 @@ def test_withdrawal_identifies_a_restored_file_before_opening_it_for_write(phone
             assert obligation
         path.touch()  # The registered path exists again, but this is not its queue.
         with pytest.raises(MobileError, match='private_storage_unavailable'):
-            retire.finish_withdrawal(obligation)
+            retire.finish_withdrawal(obligation, open_source=invocation().open_source)
         assert path.read_bytes() == b''
         with get_cached_sqlite_engine().connect() as reg:
             assert retire.pending_withdrawal(reg) == obligation
     finally:
         held.replace(path)
-    retire.finish_withdrawal(obligation)
+    retire.finish_withdrawal(obligation, open_source=invocation().open_source)
     assert not store.active_device() and values(store) == days
 
 
@@ -176,10 +179,10 @@ def test_a_displayed_offer_does_not_block_the_first_connect_after_health_off(pho
     if via == 'settings':
         with retire.writer() as reg:
             device_catalog.change(reg,phone.viewer,phone.ctx.instance_id,'owner@test.invalid',phone.device,
-                'health',False,int(time.time()),health_identity={'id':phone.ctx.instance_id,'owner':'owner@test.invalid','owner_subject':'owner'})
+                'health',False,int(time.time()),source=invocation().open_source(reg), health_identity={'id':phone.ctx.instance_id,'owner':'owner@test.invalid','owner_subject':'owner'})
             obligation = retire.pending_withdrawal(reg)
         assert obligation is not None
-        retire.finish_withdrawal(obligation)  # Settings acknowledges only after its registry writer committed
+        retire.finish_withdrawal(obligation, open_source=invocation().open_source)  # Settings acknowledges only after its registry writer committed
     else:
         devices.disconnect_health(ctx)
     assert values(store) == previous
@@ -292,10 +295,10 @@ def test_settings_can_withdraw_before_private_activation(phones):
     identity = dict(id=phone.ctx.instance_id, owner='owner@test.invalid', owner_subject='owner')
     with retire.writer() as reg:
         result = device_catalog.change(reg, phone.viewer, identity['id'], identity['owner'], phone.device,
-                                       'health', False, int(time.time()), health_identity=identity)
+                                       'health', False, int(time.time()), health_identity=identity, source=invocation().open_source(reg))
         obligation = retire.pending_withdrawal(reg)
     assert result['function']['on'] is False and obligation
-    retire.finish_withdrawal(obligation)
+    retire.finish_withdrawal(obligation, open_source=invocation().open_source)
     assert not store.active_device()
     assert devices.show_request(invocation(), shown['id'])['request']['state'] == 'canceled'
     with pytest.raises(MobileError, match='grant_retired'):
@@ -312,7 +315,7 @@ def test_withdrawal_commit_cut_preserves_days_and_recovers_prior_offers(phones, 
     assert days
     offer = p.claim(p.enqueue())
     frozen = []
-    def interrupted(intent):
+    def interrupted(intent, **options):
         frozen.append(intent)
         raise OSError('withdraw-cut')
     with monkeypatch.context() as m:
@@ -323,12 +326,12 @@ def test_withdrawal_commit_cut_preserves_days_and_recovers_prior_offers(phones, 
     with get_cached_sqlite_engine().connect() as reg:
         assert retire.pending_withdrawal(reg) == frozen[0] and frozen[0]
         assert reg.scalar(select(links.links.c.grant_id).where(links.links.c.epoch == p.epoch)) is None
-    recovery.recover(None)
+    recovery.recover_paired(None)
     assert devices.show_request(ctx,offer['id'])['request']['state'] == 'canceled'
     assert not store.active_device() and values(store) == days
     connect(p,ctx,['steps'])
     successor = store.active_device()['id']
-    retire.finish_withdrawal(frozen[0])
+    retire.finish_withdrawal(frozen[0], open_source=invocation().open_source)
     assert store.active_device()['id'] == successor and set(days) <= set(values(store))
 
 
@@ -341,7 +344,7 @@ def test_relative_read_and_audit_follow_reported_phone_zone(phones, monkeypatch,
     phone = add('owner', 'travelling').enroll()
     connect(phone, invocation(), ['steps'])
     devices.report_manifest(phone.token, dict(contract=1,app_version='1',os_version='1',timezone='America/Los_Angeles',
-                                             capabilities={'health':'available'}))
+                                             capabilities={'health':'available'}), open_source=invocation().open_source)
     # Use a sample from the enrollment's own day: 01:00 UTC is the previous civil date in LA.
     instant = datetime.now(timezone.utc).replace(hour=1,minute=0,second=0,microsecond=0)
     from datetime import timedelta
@@ -571,7 +574,7 @@ def test_enrollment_end_and_delayed_cleanup_preserve_daily_rows(phones,end):
     if end == 'idle':
         with retire.writer() as reg:
             reg.execute(links.links.update().where(links.links.c.epoch == p.epoch).values(last_seen=int(time.time())-links.IDLE-1))
-        recovery._maintain(None)
+        recovery._maintain(None, open_source=invocation().open_source)
     elif end == 'signout':
         device_registry.sign_out(p.viewer[0],'owner',owner=True,caller=None,device_id=p.device,now=int(time.time()),lifetime=3600)
     else:
@@ -581,7 +584,7 @@ def test_enrollment_end_and_delayed_cleanup_preserve_daily_rows(phones,end):
     if end != 'replacement':
         with get_cached_sqlite_engine().connect() as reg:
             assert retire.cleanup_due(reg)
-    retire.finish_cleanup()
+    retire.finish_cleanup(open_source=invocation().open_source)
     with store.transaction(read_only=True) as db:
         assert db.execute('SELECT revoked_at FROM devices WHERE id=?',(original[0][0],)).fetchone()[0]
     assert set(original) <= set(values(store))
@@ -612,7 +615,7 @@ def test_erase_fences_unspent_legacy_and_unactivated_channel_work(phones,prior):
         index(store)
         raw,code = p.admission()
         def retry():
-            with tx.live_writer() as w:
+            with tx.live_writer(open_source=invocation().open_source) as w:
                 w.adopt(code,raw,old['credential'])
     else:
         p.enroll()
@@ -625,7 +628,7 @@ def test_erase_fences_unspent_legacy_and_unactivated_channel_work(phones,prior):
         frozen = retire.begin_erase(reg,caller='local')
     with pytest.raises(MobileError):
         retry()
-    retire.finish_erase(frozen)
+    retire.finish_erase(frozen, open_source=invocation().open_source)
     with pytest.raises(MobileError):
         retry()
     assert not store.active_device()
@@ -727,7 +730,7 @@ def test_disposition_belongs_to_the_queue_collector(phones,action):
     connect(p, ctx, ['steps'])
     no_callback = devices.create_request(ctx,'health.refresh',{'metrics':['steps']})['request']['id']
     independent = p.enqueue(session='another-session')
-    with live_writer() as w:
+    with live_writer(open_source=invocation().open_source) as w:
         target = w.prepare_claim_target(p.token)
         from core import device_channel_contract as wire
         args = wire.schedule_args({'title':'Keep','at':datetime.fromtimestamp(w.now+3600,timezone.utc).isoformat()},'UTC')
@@ -776,13 +779,13 @@ def test_recovery_retries_one_erase_and_preserves_audits(phones, monkeypatch, cu
                 raise OSError('interrupted')
             m.setattr(obj, method, interrupted)
             with pytest.raises(OSError,match='interrupted'):
-                retire.finish_erase(intent)
+                retire.finish_erase(intent, open_source=invocation().open_source)
         assert values(store) == (days if cut == 'before_private_commit' else [])
         with get_cached_sqlite_engine().connect() as reg:
             assert retire.pending(reg) == intent
         with pytest.raises(MobileError):
             phone.upload(grant,2,['steps'])
-        retire.finish_erase(intent)
+        retire.finish_erase(intent, open_source=invocation().open_source)
         with store.transaction(read_only=True) as db:
             after = [tuple(r) for r in db.execute('SELECT * FROM accesses ORDER BY id')]
             assert after[:-1] == prior
@@ -810,13 +813,13 @@ def test_erase_old_worker_cannot_clear_reconnected_history(phones):
         assert retire.begin_erase(db,caller='another') == frozen
     with pytest.raises(MobileError):
         phone.upload(old,2,['steps'])
-    retire.finish_erase(frozen)
+    retire.finish_erase(frozen, open_source=invocation().open_source)
     assert not values(store)
     new = connect(phone,ctx,['steps'])
     assert new != old
     fresh = values(store)
     assert fresh
-    retire.finish_erase(frozen)
+    retire.finish_erase(frozen, open_source=invocation().open_source)
     assert values(store) == fresh and devices.health_status(ctx)['connected']
     with get_cached_sqlite_engine().connect() as db:
         assert db.scalar(select(links.links.c.grant_id)) == new
