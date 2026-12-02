@@ -687,7 +687,8 @@ def test_repair_service_sweep_without_a_person(phones, install, monkeypatch, evi
     assert values(store) == days and reads() == audits
 
 
-def test_repaired_instance_fresh_consent_does_not_reimport_former_days(phones, install):
+@pytest.mark.parametrize('changed_secret', [False, True], ids=['same-secret','rotated-secret'])
+def test_repaired_instance_fresh_consent_does_not_reimport_former_days(phones, install, changed_secret):
     """A released day stays on disk, but belongs to its original instance ID."""
     from datetime import timedelta
     from tests.test_mobile_health import upload_payload
@@ -707,6 +708,8 @@ def test_repaired_instance_fresh_consent_does_not_reimport_former_days(phones, i
     from storage.remote_access_authorization_service import reconcile_instance_binding
     previous = install.remote_access.vibe_cloud.instance_id
     install.remote_access.vibe_cloud.instance_id = 'inst_repaired'
+    if changed_secret:
+        install.remote_access.vibe_cloud.instance_secret = 'fixture-rotated-secret'
     install.save()
     assert reconcile_instance_binding(instance_id='inst_repaired', instance_kind='personal',
                                       previous_instance_id=previous)['ready']
@@ -716,6 +719,14 @@ def test_repaired_instance_fresh_consent_does_not_reimport_former_days(phones, i
     unseen = day()
     assert (unseen['day'], unseen['availability'], unseen['value']) == (yesterday, 'not_synced', None)
     assert set(prior) <= set(values(store))
+    if changed_secret:
+        with store.transaction(read_only=True) as db:
+            assert db.execute('SELECT 1 FROM devices WHERE instance_id=? AND revoked_at IS NULL', (previous,)).fetchone()
+            assert db.execute("SELECT 1 FROM accesses WHERE operation='health.read' AND from_day=?", (yesterday,)).fetchone()
+        assert devices.erase_health(ctx) == {'purged':True}
+        assert not values(store)
+        with store.transaction(read_only=True) as db:
+            assert not db.execute('SELECT 1 FROM devices WHERE revoked_at IS NULL').fetchone()
 
 
 @pytest.mark.parametrize('prior',['adoptable','unactivated'])
