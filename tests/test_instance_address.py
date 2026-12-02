@@ -590,7 +590,7 @@ def test_invalid_prefixes_are_refused_locally(address, prefix):
 # --- B1, C1, C2, C4, F1-F3: the switch ---------------------------------------------------
 
 
-def health_pairing(*, legacy_initial=False):
+def health_pairing(*, legacy_initial=False, viewer=None):
     store = MobileStore()
     identity = {"id": "inst_123", "owner": "owner@test.invalid", "name": "Fixture"}
     if legacy_initial:
@@ -598,12 +598,11 @@ def health_pairing(*, legacy_initial=False):
         request = legacy_initial_request(store, identity)
     else:
         request, _ = store.create_request("health.connect", identity, names=["steps"])
-    code = store.issue_pairing(request["id"], identity)["pairing_code"]
-    return store.pair(
-        {"pairing_code": code, "device_name": "Fixture", "platform": "ios", "app_version": "1",
-         "metrics": ["steps"], "installation_id": "fixture-" + request["id"]},
-        identity,
-    )["device_id"]
+    from storage import device_health_registry
+    code = device_health_registry.issue_pairing(store, request["id"], identity, viewer)["pairing_code"]
+    payload = {"pairing_code": code, "device_name": "Fixture", "platform": "ios", "app_version": "1",
+               "metrics": ["steps"], "installation_id": "fixture-" + request["id"]}
+    return (device_health_registry.pair(store, payload, identity) if viewer else store.pair(payload, identity))["device_id"]
 
 
 def active_health_devices():
@@ -2432,18 +2431,21 @@ def test_an_accepted_rename_says_applying_at_once_and_is_asked_again_within_seco
 
 
 @pytest.mark.no_sqlite_template
-@pytest.mark.parametrize('layout', ['empty', 'connected', 'missing', 'foreign'])
+@pytest.mark.parametrize('layout', ['empty', 'connected', 'missing', 'foreign', 'main-link-only'])
 def test_paired_address_warns_on_private_uncertainty_without_blocking_change(address, tmp_path, monkeypatch, layout):
     from config.v2_config import V2Config
     from core import device_channel_release
     from tests.fixtures.device_fresh_paired import started_pair
 
     plane, _ = address
-    if layout != 'empty':
+    if layout == 'main-link-only':
+        _, sid = sign_in()
+        health_pairing(viewer=(binding().registry_binding, 'owner', True, sid))
+    elif layout != 'empty':
         health_pairing()
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     with started_pair(monkeypatch, V2Config.load(), test_root=tmp_path) as source:
-        if layout in ('missing', 'foreign'):
+        if layout in ('missing', 'foreign', 'main-link-only'):
             path = source.private
             path.rename(path.with_suffix('.held'))
             if layout == 'foreign':
@@ -2452,7 +2454,7 @@ def test_paired_address_warns_on_private_uncertainty_without_blocking_change(add
         headers = csrf_headers(local, LOCAL)
         info = local.get('/api/instance-address', base_url=LOCAL)
         assert info.status_code == 200, info.text
-        connected = {'empty':False, 'connected':True}.get(layout)
+        connected = {'empty':False, 'connected':True, 'main-link-only':True}.get(layout)
         assert info.get_json()['health'] == {'connected':connected, 'held':layout != 'empty', 'cleanup':'none'}
         preview = local.post('/api/instance-address/preview', base_url=LOCAL, headers=headers, json={'prefix':'new'})
         assert preview.status_code == 200, preview.text
@@ -2463,10 +2465,29 @@ def test_paired_address_warns_on_private_uncertainty_without_blocking_change(add
                             json={'confirmation_id':body['confirmation_id']})
         assert change.status_code == 202, change.text
         assert not any(call[1] == 'hostname-renames' for call in plane.calls)
-        if layout == 'missing':
+        if layout in ('missing', 'main-link-only'):
             assert not path.exists()
         elif layout == 'foreign':
             assert path.read_bytes() == b'not this generation'
+
+
+@pytest.mark.no_sqlite_template
+def test_paired_address_does_not_report_private_uncertainty_when_main_refuses(address, tmp_path, monkeypatch):
+    from contextlib import closing
+    from config import paths
+    from config.v2_config import V2Config
+    from core import device_channel_release
+    from storage.device_cutover import CutoverNotReady, PHASE_KEY
+    from tests.fixtures.device_fresh_paired import started_pair
+
+    health_pairing()
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    with started_pair(monkeypatch, V2Config.load(), test_root=tmp_path):
+        assert instance_address._health_connected() is True
+        with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db, db:
+            assert db.execute('DELETE FROM state_meta WHERE key=?', (PHASE_KEY,)).rowcount == 1
+        with pytest.raises(CutoverNotReady):
+            instance_address.preview('new', ('loopback',))
 
 
 def test_c4_kept_health_history_is_held_for_unbind_but_not_connected_for_a_rename(address):
