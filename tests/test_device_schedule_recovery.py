@@ -15,6 +15,7 @@ from storage import device_channel_registry as registry, device_request_store as
 from storage.db import get_cached_sqlite_engine
 from storage.mobile_store import MobileStore
 from storage.models import agent_runs, agent_sessions
+from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
 from tests.test_device_channel_schedule_flow import create, flow as flow
 from tests.test_device_channel_service import enrollment as enrollment
 from vibe.authorization import AuthorizationContext
@@ -66,6 +67,13 @@ def runs():
         return {r.id: (r.session_id, r.source_actor, json.loads(r.metadata_json), r.status) for r in db.execute(agent_runs.select())}
 
 
+def fixture_store(ctx):
+    if ctx.open_source is None:
+        return MobileStore(existing_only=True)
+    with devices._preflight_read() as reg:
+        return ctx.open_source(reg).mobile_store()
+
+
 @pytest.fixture
 def pair(flow):
     ctx = flow[0]
@@ -76,7 +84,7 @@ def pair(flow):
     when = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
     ids = [devices.create_request(ctx, 'alarm.create', {'title':device, 'at':when}, device=device)['request']['id']
            for device in ('phone', 'second')]
-    with MobileStore(existing_only=True).transaction() as db:
+    with fixture_store(ctx).transaction() as db:
         db.execute('UPDATE channel_requests SET deadline=0')
     return ids
 
@@ -220,10 +228,11 @@ def test_unready_binding_then_ready_preserves_obligation(flow, monkeypatch, tmp_
 
 
 @pytest.mark.parametrize('stage', ['pending', 'owed', 'detached_item'])
+@pytest.mark.parametrize('flow', ['paired'], indirect=True)
 def test_other_phones_epoch_cannot_prove_retirement(flow, pair, stage):
     ctx, _, _, post = flow
     rid = pair[0]
-    store = MobileStore(existing_only=True)
+    store = fixture_store(ctx)
     with store.transaction() as db:
         db.execute('UPDATE channel_requests SET deadline=? WHERE id=?', (time.time()+3600, rid))
         epoch, stable = db.execute('SELECT epoch,callback_run FROM channel_requests WHERE id=?', (rid,)).fetchone()
@@ -242,7 +251,7 @@ def test_other_phones_epoch_cannot_prove_retirement(flow, pair, stage):
     # B has a perfectly well-formed different epoch: positive replacement for B,
     # never for the requests, callback or managed item owned by A.
     with pytest.raises(MobileError, match='private_storage_unavailable') as exc:
-        recovery._maintain(time.time())
+        recovery._maintain(time.time(), open_source=ctx.open_source)
     assert exc.value.status == 503
     with store.transaction() as db:
         assert db.execute('SELECT device FROM channel_epochs WHERE epoch=?', (epoch,)).fetchone()[0] == 'second'
@@ -254,7 +263,7 @@ def test_other_phones_epoch_cannot_prove_retirement(flow, pair, stage):
         claim, = post(routes.CLAIM_PATH, dict(request_id=rid, allow_create=True, wait_seconds=0, exclude=[])).json()['requests']
         assert claim['id'] == rid
     elif stage == 'owed':
-        assert recovery.recover(scheduled_tasks.TaskExecutionStore())[1]
+        assert recovery.recover_paired(scheduled_tasks.TaskExecutionStore())[1]
         assert runs()[stable][1] == 'device:' + rid
     else:
         assert devices.cancel_item(ctx, 'alarm', rid)['request']['operation'] == 'alarm.cancel'

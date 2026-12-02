@@ -25,7 +25,7 @@ from vibe.remote_access import device_binding
 
 
 @pytest.fixture
-def channel(tmp_path, monkeypatch):
+def channel(tmp_path, monkeypatch, request):
     from tests.test_mobile_health import _save_config
     cfg = _save_config(tmp_path)
     cloud = cfg.remote_access.vibe_cloud
@@ -47,6 +47,11 @@ def channel(tmp_path, monkeypatch):
         return SimpleNamespace(source='live', projection={'instance': {'id': cloud.instance_id},
                                'access': {'owner': {'user_id': SUBJECT, 'email': 'owner@example.invalid'}}})
     monkeypatch.setattr(permissions, '_get_current_permissions', owner)
+    if getattr(request, 'param', None) == 'paired':
+        # The seal fixture owns this test home's service handle until teardown.
+        request.getfixturevalue('seal_home')()
+        yield cfg, viewer, calls
+        return
     runtime.acquire_service_instance_lock()
     try:
         yield cfg, viewer, calls

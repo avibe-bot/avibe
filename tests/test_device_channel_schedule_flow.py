@@ -8,13 +8,24 @@ from core.handlers import devices, device_schedule
 from core.mobile_health_contract import MobileError
 from storage.db import get_cached_sqlite_engine
 from storage.models import agent_sessions
+from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
 from tests.test_device_link_read_proof import channel as channel, enroll
 from tests.test_device_channel_service import candidate, enrollment as enrollment
 from vibe import ui_server, ui_device_channel_routes as routes
 
 
 @pytest.fixture
-def flow(enrollment, monkeypatch):
+def flow(enrollment, monkeypatch, request):
+    seal = request.getfixturevalue('seal_home') if getattr(request, 'param', None) == 'paired' else None
+    return _flow(enrollment, monkeypatch, seal)
+
+
+@pytest.fixture
+def paired_flow(enrollment, monkeypatch, seal_home):
+    return _flow(enrollment, monkeypatch, seal_home)
+
+
+def _flow(enrollment, monkeypatch, seal):
     from core import inbox_events
     monkeypatch.setattr(inbox_events, 'is_controller_process', lambda: True)  # local bus only, no controller IPC
     from tests.device_channel_fixture import accept_instance_account
@@ -36,12 +47,24 @@ def flow(enrollment, monkeypatch):
         db.execute(agent_sessions.insert().values(id='source',agent_backend='fixture',agent_variant='default',session_anchor='source',
                    native_session_id='source',status='active',metadata_json='{}',created_at='2026-01-01T00:00:00Z',updated_at='2026-01-01T00:00:00Z'))
     monkeypatch.setenv('AVIBE_SESSION_ID', 'source')
-    ctx = devices.invocation()
+    if seal is not None:
+        from storage.mobile_store import MobileStore
+        MobileStore()  # seal a released file before installing the first queue
+        seal()
+        ctx = devices.invocation()
+    else:
+        ctx = device_schedule.invocation()  # additive command-unit fixture
     assert ctx.session_id == 'source'
     client = ui_server.app.test_client()
     def post(path,data):
         return client.post(path,json=data,headers={'Authorization':'Bearer '+token})
     return ctx,proof,provider,post
+
+
+def paired_store():
+    from storage.device_cutover import open_paired_source
+    with devices._preflight_read() as reg:
+        return open_paired_source(reg).mobile_store()
 
 
 def create(ctx):
@@ -52,9 +75,8 @@ def create(ctx):
     ('overdue', 'second'), ('sticky_overdue', 'first'), ('ready', 'first'),
     ('cancel_pending', 'cancel'), ('excluded', 'second'),
 ])
-def test_first_general_claim_preserves_schedule_order(flow, first_state, winner):
-    from storage.mobile_store import MobileStore
-    ctx, _, _, post = flow
+def test_first_general_claim_preserves_schedule_order(paired_flow, first_state, winner):
+    ctx, _, _, post = paired_flow
     poll = dict(wait_seconds=0, allow_create=True, exclude=[])
     first = create(ctx)['id']
     second = devices.create_request(ctx, 'alarm.create', {'title':'Second', 'at':(
@@ -67,7 +89,7 @@ def test_first_general_claim_preserves_schedule_order(flow, first_state, winner)
         if first_state == 'cancel_pending':
             ids['cancel'] = devices.cancel_item(ctx,'alarm',first)['request']['id']
     if first_state in {'overdue', 'sticky_overdue'}:
-        with MobileStore(existing_only=True).transaction() as db:
+        with paired_store().transaction() as db:
             db.execute('UPDATE channel_requests SET deadline=0 WHERE id=?',(first,))
     selected, = post(routes.CLAIM_PATH, poll).json()['requests']
     assert selected['id'] == ids[winner]
@@ -77,12 +99,12 @@ def test_first_general_claim_preserves_schedule_order(flow, first_state, winner)
 
 @pytest.mark.parametrize('witness,target', [('phone','second'), ('second','phone')])
 @pytest.mark.parametrize('boundary', ['witness','bearer','generation','bystander','candidates'])
+@pytest.mark.parametrize('channel', ['paired'], indirect=True)
 def test_release_uses_provider_witness_and_only_decision_targets(channel, monkeypatch, witness, target, boundary):
     import time
     from sqlalchemy import select
     from core import inbox_events
     from storage import device_channel_registry as registry, device_request_store as queue, mobile_read_proof as proof
-    from storage.mobile_store import MobileStore
     from tests.test_device_link_read_proof import validated
     cfg, viewer, calls = channel
     monkeypatch.setattr(inbox_events, 'is_controller_process', lambda: True)
@@ -136,12 +158,13 @@ def test_release_uses_provider_witness_and_only_decision_targets(channel, monkey
         return staged
     monkeypatch.setattr(queue, 'claim', cross_after_claim)
     with pytest.raises(MobileError) as denied:
-        device_schedule.claim_once(credentials[target], {'wait_seconds':0,'allow_create':True,'exclude':[]})
+        device_schedule.claim_once(credentials[target], {'wait_seconds':0,'allow_create':True,'exclude':[]}, open_source=ctx.open_source)
     assert denied.value.code == 'instance_eligibility_unavailable'
-    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+    with paired_store().transaction(read_only=True) as db:
         assert db.execute('SELECT lease_token FROM channel_requests WHERE id=?', (rid,)).fetchone()[0] is None
 
 
+@pytest.mark.parametrize('channel', ['paired'], indirect=True)
 def test_production_link_proof_serves_cli_and_native_receipt(channel, monkeypatch):
     from core import inbox_events
     from storage import mobile_read_proof
@@ -180,11 +203,11 @@ def test_production_link_proof_serves_cli_and_native_receipt(channel, monkeypatc
         devices.show_request(ctx, req['id'])
 
 
-def test_discovery_reads_registry_not_private_queue(flow, monkeypatch):
+def test_discovery_reads_registry_not_private_queue(paired_flow, monkeypatch):
     from core import computer_use
     from storage.device_channel_registry import links
 
-    ctx, _, provider, _ = flow
+    ctx, _, provider, _ = paired_flow
     monkeypatch.setattr(computer_use, 'desktop_computer_use_shell_is_live', lambda: False)
     monkeypatch.setattr(device_schedule, 'MobileStore', lambda **kw: pytest.fail('discovery opened private storage'))
     host, phone = devices.list_devices(ctx)['devices']
@@ -219,8 +242,8 @@ def test_wire_text_at_decode(field):
             asyncio.run(routes.body(Request()))
 
 
-def test_cli_schedule_through_native_receipt(flow):
-    ctx,proof,_,post = flow
+def test_cli_schedule_through_native_receipt(paired_flow):
+    ctx,proof,_,post = paired_flow
     req = create(ctx)
     response = post(routes.CLAIM_PATH,{'wait_seconds':0,'allow_create':True,'exclude':[],'request_id':req['id']})
     assert response.status_code==200, response.text
@@ -273,15 +296,14 @@ def retained_result(post):
 
 
 @pytest.mark.parametrize('claimed', [False, True], ids=['unclaimed', 'claimed'])
-def test_overdue_schedule_result_needs_committed_terminality(flow, claimed):
+def test_overdue_schedule_result_needs_committed_terminality(paired_flow, claimed):
     from core import scheduled_tasks
     from core.handlers import device_schedule_recovery as recovery
-    from storage.mobile_store import MobileStore
 
-    ctx, _, _, post = flow
+    ctx, _, _, post = paired_flow
     req = create(ctx)
     held = retained_result(post) if claimed else None
-    store = MobileStore(existing_only=True)
+    store = paired_store()
     def snapshot():
         with store.transaction(read_only=True) as db:
             return dict(db.execute('SELECT * FROM channel_requests WHERE id=?', (req['id'],)).fetchone())
@@ -297,7 +319,7 @@ def test_overdue_schedule_result_needs_committed_terminality(flow, claimed):
         response = post(routes.RESULT_PATH, wrong)
         assert (response.status_code, response.json()) == (409, {'ok': False, 'code': 'claim_mismatch'})
         assert snapshot() == before
-    recovery.recover(scheduled_tasks.TaskExecutionStore())
+    recovery.recover_paired(scheduled_tasks.TaskExecutionStore())
     response = post(routes.RESULT_PATH, wrong)
     if claimed:
         assert (response.status_code, response.json()) == (409, {'ok': False, 'code': 'claim_mismatch'})
@@ -307,9 +329,9 @@ def test_overdue_schedule_result_needs_committed_terminality(flow, claimed):
         assert (response.status_code, response.json()) == (410, {'ok': False, 'code': 'request_terminal'})
 
 
-def test_lost_disclosure_access_does_not_erase_or_block_held_receipt(flow):
+def test_lost_disclosure_access_does_not_erase_or_block_held_receipt(paired_flow):
     from storage.models import remote_access_authorizations as auth
-    ctx, _, _, post = flow
+    ctx, _, _, post = paired_flow
     req = create(ctx)
     held = retained_result(post)
     with get_cached_sqlite_engine().begin() as db:
@@ -321,36 +343,35 @@ def test_lost_disclosure_access_does_not_erase_or_block_held_receipt(flow):
     assert post(routes.RESULT_PATH, held).json() == {'state': 'done'}
 
 
-def test_result_does_not_infer_absence_from_missing_queue(flow):
-    from storage.mobile_store import MobileStore
-    ctx, _, _, post = flow
+def test_result_does_not_infer_absence_from_missing_queue(paired_flow):
+    ctx, _, _, post = paired_flow
     create(ctx)
     payload = retained_result(post)
-    with MobileStore(existing_only=True).transaction() as db:
+    with paired_store().transaction() as db:
         db.execute('ALTER TABLE channel_requests RENAME TO unavailable_requests')
     poll = post(routes.CLAIM_PATH, {'wait_seconds': 0, 'allow_create': True, 'exclude': []})
     assert poll.status_code == 503
     response = post(routes.RESULT_PATH, payload)
     assert response.status_code == 503
-    with MobileStore(existing_only=True).transaction() as db:
+    with paired_store().transaction() as db:
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='channel_requests'").fetchone()
 
 
 @pytest.mark.parametrize('fence', ['allow', 'age', 'veto', 'pairing', 'rotate', 'policy', 'archive', 'operation',
                                     'handoff_age','handoff_manifest','handoff_archive','handoff_kindless','cancel_only'])
-def test_push_discloses_only_to_exact_attested_native_target(flow, monkeypatch, fence):
+def test_push_discloses_only_to_exact_attested_native_target(paired_flow, monkeypatch, fence):
     from core import web_push
     from storage import device_push_registry as pushes, web_push_service
 
-    ctx, proof, provider, _ = flow
+    ctx, proof, provider, _ = paired_flow
     from storage import device_channel_registry as registry
-    from storage.mobile_store import MobileStore, mobile_store_path
+    from storage.mobile_store import mobile_store_path
 
     def prepare():
         # Inject a change only after the budget reservation has actually committed.
         if not mobile_store_path().exists():
             return True
-        with MobileStore(existing_only=True).transaction() as private:
+        with paired_store().transaction() as private:
             if not private.execute("SELECT 1 FROM sqlite_master WHERE name='channel_pushes'").fetchone():
                 return True
             if not private.execute('SELECT 1 FROM channel_pushes').fetchone():
@@ -405,7 +426,7 @@ def test_push_discloses_only_to_exact_attested_native_target(flow, monkeypatch, 
         assert not deliveries
         return
     if fence == 'cancel_only':
-        _, _, _, post = flow
+        _, _, _, post = paired_flow
         requests = []
         def during_poll(*_):
             response = devices.create_request(ctx,'alarm.create',{'title':'Wake up','at':(
@@ -429,24 +450,23 @@ def test_push_discloses_only_to_exact_attested_native_target(flow, monkeypatch, 
     assert devices.show_request(ctx, req['id'])['request']['notified']
 
 
-def test_restart_expires_unclaimed_request_and_drains_origin_once(flow, monkeypatch):
+def test_restart_expires_unclaimed_request_and_drains_origin_once(paired_flow, monkeypatch):
     import json
     from core import scheduled_tasks
     from core.handlers import device_schedule_recovery as recovery
-    from storage.mobile_store import MobileStore
 
-    ctx, _, _, _ = flow
+    ctx, _, _, _ = paired_flow
     req = create(ctx)
     from storage.models import agent_runs
     request_store = scheduled_tasks.TaskExecutionStore()
-    with MobileStore(existing_only=True).transaction() as private:
+    with paired_store().transaction() as private:
         row = private.execute('SELECT deadline, callback_run FROM channel_requests WHERE id=?', (req['id'],)).fetchone()
         deadline, run = row['deadline'], row['callback_run']
-    assert recovery.recover(request_store) == (deadline, False)
-    with MobileStore(existing_only=True).transaction() as private:
+    assert recovery.recover_paired(request_store) == (deadline, False)
+    with paired_store().transaction() as private:
         private.execute('UPDATE channel_requests SET deadline=0 WHERE id=?', (req['id'],))
-    recovery.recover(request_store)
-    recovery.recover(request_store)
+    recovery.recover_paired(request_store)
+    recovery.recover_paired(request_store)
     with get_cached_sqlite_engine().connect() as db:
         callback, = db.execute(agent_runs.select().where(agent_runs.c.source_actor == 'device:'+req['id'])).mappings()
     assert (callback['session_id'], callback['id']) == ('source', run)
@@ -454,29 +474,27 @@ def test_restart_expires_unclaimed_request_and_drains_origin_once(flow, monkeypa
                                                'reason': 'deadline_elapsed'}
 
 
-def test_offline_wait_leaves_origin_callback_owed(flow, monkeypatch):
-    from storage.mobile_store import MobileStore
+def test_offline_wait_leaves_origin_callback_owed(paired_flow, monkeypatch):
 
-    ctx, _, _, _ = flow
+    ctx, _, _, _ = paired_flow
     monkeypatch.setattr(device_schedule, '_wait_sleep', lambda _: pytest.fail('offline target waited'))
     req = devices.create_request(ctx, 'alarm.create', {
         'title': 'Offline', 'at': (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
     }, wait=20)['request']
     assert devices.wait_request(ctx, req['id'], 20) == {'request': req}
-    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+    with paired_store().transaction(read_only=True) as db:
         row = db.execute('SELECT waiter, continuation, callback_run FROM channel_requests WHERE id=?', (req['id'],)).fetchone()
         assert row['waiter'] is None and row['continuation'] == 'pending' and row['callback_run']
 
 
-def test_claim_of_migrated_attempt_preserves_both_ids(flow):
-    from storage.mobile_store import MobileStore
-    ctx, _, _, post = flow
+def test_claim_of_migrated_attempt_preserves_both_ids(paired_flow):
+    ctx, _, _, post = paired_flow
     req = create(ctx)
     # Seed the persisted post-copy shape, not a migration or a new producer.
     from storage.system_schedule_service import _new_lease_token
     retained = _new_lease_token()
     attempt, operation = 'ssr_' + '1' * 32, 'original-agent-operation'
-    with MobileStore(existing_only=True).transaction() as db:
+    with paired_store().transaction() as db:
         db.execute('UPDATE channel_items SET id=? WHERE id=?', (operation,req['id']))
         db.execute('UPDATE channel_requests SET id=?,item_id=?,lease_token=? WHERE id=?',
                    (attempt,operation,retained,req['id']))
@@ -488,8 +506,8 @@ def test_claim_of_migrated_attempt_preserves_both_ids(flow):
     assert [r['id'] for r in second.json()['requests']] == [other]
 
 
-def test_archive_during_prepare_prevents_release(flow):
-    ctx,proof,provider,post = flow
+def test_archive_during_prepare_prevents_release(paired_flow):
+    ctx,proof,provider,post = paired_flow
     req = create(ctx)
     def archive():
         with get_cached_sqlite_engine().begin() as db:
@@ -502,13 +520,46 @@ def test_archive_during_prepare_prevents_release(flow):
     assert post(routes.CLAIM_PATH,body).status_code==503
 
 
+@pytest.mark.parametrize('layout', ['original-empty', 'absent', 'foreign'])
+def test_poll_only_reports_empty_for_verified_original(paired_flow, layout, monkeypatch):
+    import sqlite3
+    from pathlib import Path
+    from urllib.parse import unquote, urlsplit
+    from storage.mobile_store import mobile_store_path
+
+    _, _, _, post = paired_flow
+    path = mobile_store_path()
+    if layout != 'original-empty':
+        path.rename(path.with_name('saved-original.sqlite3'))
+    if layout == 'foreign':
+        path.write_bytes(b'foreign data; do not open')
+    connect = sqlite3.connect
+    def checked_connect(database, *args, **kwargs):
+        name = str(database)
+        target = Path(unquote(urlsplit(name).path) if name.startswith('file:') else name)
+        if layout != 'original-empty' and target.parent == path.parent:
+            pytest.fail('private SQLite open without a verified original')
+        return connect(database, *args, **kwargs)
+    monkeypatch.setattr(sqlite3, 'connect', checked_connect)
+    response = post(routes.CLAIM_PATH, {'wait_seconds':0,'allow_create':True,'exclude':[]})
+    if layout == 'original-empty':
+        assert (response.status_code, response.json()) == (200, {'requests':[]})
+        with paired_store().transaction(read_only=True) as db:
+            assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='channel_requests'").fetchone()
+    else:
+        assert (response.status_code, response.json()) == (503, {'ok':False, 'code':'private_storage_unavailable'})
+        if layout == 'absent':
+            assert not path.exists()
+        else:
+            assert path.read_bytes() == b'foreign data; do not open'
+
+
 @pytest.mark.parametrize('wake,expected', [('allowed', 200), ('stale', 503), ('veto', 503), ('retired', 403)])
-def test_held_poll_releases_only_on_new_authority(flow, monkeypatch, wake, expected):
+def test_held_poll_releases_only_on_new_authority(paired_flow, monkeypatch, wake, expected):
     from sqlalchemy import select
     from storage.device_channel_registry import links
-    from storage.mobile_store import MobileStore
 
-    ctx, proof, provider, post = flow
+    ctx, proof, provider, post = paired_flow
     created = []
 
     def on_sleep(*_):
@@ -533,5 +584,5 @@ def test_held_poll_releases_only_on_new_authority(flow, monkeypatch, wake, expec
         assert [r['id'] for r in response.json()['requests']] == created
     else:
         assert 'Wake up' not in response.text
-        with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        with paired_store().transaction(read_only=True) as db:
             assert db.execute('SELECT lease_token FROM channel_requests WHERE id=?', created).fetchone()[0] is None

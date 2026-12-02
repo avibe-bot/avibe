@@ -1,6 +1,7 @@
 """Schedule commands and native receipts share one owner, registry and private-store fence."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 import json
@@ -10,7 +11,13 @@ import secrets
 import threading
 import time
 
+from typing import TYPE_CHECKING
+
 from sqlalchemy import select
+
+if TYPE_CHECKING:
+    from sqlalchemy.engine import Connection
+    from storage.device_cutover import SealedSource
 
 from config.v2_config import V2Config, config_file_lock
 from core import device_channel_contract as wire, device_poll_wake
@@ -33,12 +40,14 @@ from vibe.authorization import AuthorizationContext, current_invocation_authorit
 class Invocation:
     session_id: str | None
     authority: AuthorizationContext
+    # A resolver, not a cached selection. Re-run it inside each releasing transaction.
+    open_source: Callable[[Connection], SealedSource] | None = None
 
 
-def invocation():
+def invocation(*, open_source=None):
     authority = current_invocation_authority()
     return Invocation(os.environ.get('AVIBE_SESSION_ID') or None,
-                      instance_owner_context() if authority is None else authority)
+                      instance_owner_context() if authority is None else authority, open_source)
 
 
 def _caller(ctx):
@@ -98,6 +107,8 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
     from core.handlers.devices import _enabled, _scope
     _enabled()
     auth = _caller(ctx) if token is None else None
+    if ctx is not None and open_source is None:
+        open_source = ctx.open_source
     # A local refusal discloses signed registry facts. Pin Session ACL, link
     # absence and any signed-device projection to one physical read snapshot.
     with config_file_lock(), get_cached_sqlite_engine().begin() as db:
@@ -702,9 +713,15 @@ def _claim_scan(token, data, *, detached, poll, until, open_source=None):
                 raise
             fallback = True  # one fresh schedule-only pass; never spend the failed GET's hint
     admission = Admission()
-    with _release(token=token, attachment=detached, admission=admission, open_source=open_source) as (db, private, owner, now, row):
+    with _release(token=token, attachment=detached, admission=admission, open_source=open_source, allow_empty=True) as (db, private, owner, now, row):
         if _superseded(poll, row):
             return {'requests': []}, None  # superseded; even this empty reply needs admission
+        if private is None:
+            # The final writer proved the original pair and the absence of its queue.
+            # Polling may wait for first work, but may never materialize it.
+            if selected is not None:
+                raise MobileError('private_storage_unavailable', 503)
+            return _scan_reply(db, None, now, {'requests': []}, detached, poll, until)
         target = _target(row)
         claimed = queue.claim(private, target, now, schedule_only=True, **options, first_lease=admission.first_lease,
                               select_head=None if fallback else lambda rows: native.mixed_head(
@@ -724,7 +741,7 @@ def _scan_reply(db, private, now, claimed, detached, poll, until):
     remaining = until - time.monotonic()
     if claimed['requests'] or remaining <= 0 or poll is None:
         return claimed, None
-    deadline = queue.next_deadline(private, poll.epoch)
+    deadline = queue.next_deadline(private, poll.epoch) if private is not None else None
     if not poll.presenting:
         if not detached.attach(_poll_path(poll.id)):
             raise MobileError('poll_detached', 409)

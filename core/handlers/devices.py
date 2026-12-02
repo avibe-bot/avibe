@@ -108,7 +108,8 @@ def run_with_output(write, command, *args, **kwargs):
 def invocation():
     _enabled()
     from core.handlers import device_schedule
-    return device_schedule.invocation()
+    from storage.device_cutover import open_paired_source
+    return device_schedule.invocation(open_source=open_paired_source)
 
 
 def create_request(ctx, operation, args, *, device=None, wait=0):
