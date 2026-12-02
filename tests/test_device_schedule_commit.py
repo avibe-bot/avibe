@@ -105,8 +105,9 @@ def test_settlement_before_wait_reservation(started_flow, monkeypatch, entry, pr
             assert not db.execute(agent_runs.select().where(agent_runs.c.source_actor=='device:'+req['id'])).first()
 
 
-def test_exclusive_private_admission_cannot_outlive_clock(flow, monkeypatch):
-    ctx, proof, _, post = flow
+@pytest.mark.no_sqlite_template
+def test_exclusive_private_admission_cannot_outlive_clock(started_flow, monkeypatch):
+    ctx, proof, _, post = started_flow
     create(ctx)
     clock = [100.0]
     monkeypatch.setattr(service,'suspend_elapsed',lambda:clock[0])
@@ -122,7 +123,8 @@ def test_exclusive_private_admission_cannot_outlive_clock(flow, monkeypatch):
     monkeypatch.setattr(MobileStore,'transaction',transaction)
     # Acquire the rollback-journal read lock after MobileStore's schema opener,
     # exactly when the first-lease transaction is about to acquire its commit lock.
-    reader = sqlite3.connect(mobile_store_path())
+    store = paired_store()
+    reader = sqlite3.connect(store.path.as_uri() + '?mode=ro', uri=True, factory=store.connection_factory)
     @contextmanager
     def blocked(self, **kw):
         if kw.get('exclusive'):
@@ -144,8 +146,9 @@ def test_exclusive_private_admission_cannot_outlive_clock(flow, monkeypatch):
         finally:
             proceed.set()
             reader.close()
-        assert outcome.result(5).status_code == 503
-    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        denied = outcome.result(5)
+        assert (denied.status_code, denied.json()['code']) == (503, 'instance_eligibility_unavailable')
+    with paired_store().transaction(read_only=True) as db:
         assert db.execute('SELECT lease_token FROM channel_requests').fetchone()[0] is None
 
 
@@ -178,8 +181,9 @@ def test_detach_after_selection_aborts_lease(started_flow, monkeypatch):
 
 
 @pytest.mark.parametrize('boundary', ['work', 'deadline', 'interrupt'])
-def test_immediate_held_return_supersedes_sleeping_poll(flow,monkeypatch,boundary):
-    ctx, _, _, post = flow
+@pytest.mark.no_sqlite_template
+def test_immediate_held_return_supersedes_sleeping_poll(started_flow,monkeypatch,boundary):
+    ctx, _, _, post = started_flow
     next_id, tokens = [], []
     worker = service.claim_once
     def capture(token,data,**kw):
@@ -208,7 +212,7 @@ def test_immediate_held_return_supersedes_sleeping_poll(flow,monkeypatch,boundar
             child.setattr(service, '_release', after_replacement)
             if boundary == 'deadline':
                 stamp = time.time()
-                with MobileStore(existing_only=True).transaction() as db:
+                with paired_store().transaction() as db:
                     db.execute('UPDATE channel_requests SET deadline=? WHERE id=?', (stamp+1,first['id']))
                 wall = [stamp]
                 # Keep the advanced wall through the predecessor's final scan: this
@@ -223,9 +227,9 @@ def test_immediate_held_return_supersedes_sleeping_poll(flow,monkeypatch,boundar
                 child.setattr(queue,'claim',cross)
             if boundary == 'interrupt':
                 with pytest.raises(InterruptedError):
-                    worker(tokens[0],{**POLL,'wait_seconds':3})
+                    worker(tokens[0],{**POLL,'wait_seconds':3},open_source=ctx.open_source)
             else:
-                immediate = worker(tokens[0],{**POLL,'wait_seconds':3})
+                immediate = worker(tokens[0],{**POLL,'wait_seconds':3},open_source=ctx.open_source)
                 assert [r['id'] for r in immediate['requests']] == ([first['id']] if boundary == 'work' else [])
         next_id.append(devices.create_request(ctx,'alarm.create',{'title':'Other','at':first['fire_at']})['request']['id'])
     real_wait = service.device_poll_wake.wait
@@ -235,7 +239,7 @@ def test_immediate_held_return_supersedes_sleeping_poll(flow,monkeypatch,boundar
         real_wait(previous, attachment, timeout)
     monkeypatch.setattr(service.device_poll_wake, 'wait', replace_before_wait)
     assert post(routes.CLAIM_PATH,{**POLL,'wait_seconds':4}).json() == {'requests':[]}
-    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+    with paired_store().transaction(read_only=True) as db:
         assert db.execute('SELECT lease_token FROM channel_requests WHERE id=?',next_id).fetchone()[0] is None
 
 
