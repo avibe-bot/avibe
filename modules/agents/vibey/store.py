@@ -215,9 +215,11 @@ class AdapterTranscriptStore:
             self._env_state.pop(session_id, None)  # the summarized inputs' environment is no longer seen
         return committed
 
-    async def reset_conversation(self, session_id: str, *, notice: str) -> dict[str, Any]:
-        result = await self._store.reset_conversation(session_id, notice=notice)
-        if result.get("ok"):
+    async def reset_conversation(
+        self, session_id: str, *, notice: str, stopped_turn_id: str | None = None,
+    ) -> dict[str, Any]:
+        result = await self._store.reset_conversation(session_id, notice=notice, stopped_turn_id=stopped_turn_id)
+        if result.get("changed"):
             self._env_state.pop(session_id, None)
         return result
 

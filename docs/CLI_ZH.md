@@ -101,6 +101,31 @@ Task 归属于创建它的 Session（创建方未知或已不存在时归属于�
 Show Page 按 Session id 归属；Watch 和 Task 的归属与 Workbench 的“只看本会话”一致。
 `vibe harness status` 会保留控制器故障，以及涉及该 Session 的工作目录冲突。
 
+### 谁在做什么：`vibe who`
+
+`vibe who` 显示这台机器上此刻的情况：每个伙伴和它手上的事；每个正在运行或最近活跃的
+Session 在做什么、在等什么、是谁开的。Session 写成 `#<session-id>`，伙伴写成
+`@<bot:handle>`，在 Web 和 IM 上显示为可点开的标题和名字。
+
+```bash
+vibe who                      # 伙伴，然后是你的 Session，再是其他正在运行的（最多 12 行）
+vibe who --all                # 伙伴，以及其他所有正在运行或最近 24 小时活跃过的 Session
+vibe who --bot product        # 一个伙伴：它手上的事和它派出的 Session
+vibe who --session-id ses3eqbd6mtfe   # 一个 Session 的全部字段
+vibe who --json               # 同样的内容，数据格式
+vibe who set 'Waiting for review on PR 4539'   # 这个 Session 自己的一行
+vibe who set --clear
+```
+
+`doing` 是 Session 最近自己写的那一行；没写过，或者已经过时，就显示目标：开启或者最近改变
+这个 Session 方向的那条消息的第一行。自己写的一行在之后三个 Turn 内、或者两小时的活动内
+算有效；超出后改回显示目标，原来那行标为 `possibly stale`。`last` 是最近一条回复的第一句。
+`waits` 列出它挂着的 Watch、Task，以及它派出、还没结束的 Session。取自对话的文字按对话记录
+的方式脱敏，任何一行都不调用模型生成。
+
+`vibe who set` 只能写调用者自己那个 Session 的一行：这一行是 Session 对自己的说明。和其他
+伙伴命令一样，`vibe who` 只对实例的 Owner 开放。
+
 ### 由服务执行的变更
 
 `vibe agent run`、`vibe task add|update|pause|resume|run|remove`、

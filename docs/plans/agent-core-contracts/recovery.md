@@ -47,7 +47,12 @@ The only cross-lane shapes recovery adds:
   `PersistedProcessIdentity` (`core/process_isolation.py`), recorded before the command can run (J2). `session_id`,
   `response_id`, `response_seq`, and `tool_call_id` are the call instance that started the job. T2's job lookup,
   J5's settled check, and the hand-over's owning Turn all match on it, in context order; none compares a job's
-  `created_at` with a row's time.
+  `created_at` with a row's time. The committed response is the call's start boundary: for responses marked
+  `call_job_slot_v1`, the full call identity addresses its one possible job directory. The hash is an address,
+  not ownership evidence; recovery verifies the full identity in `meta.json`. Startup never enumerates jobs.
+  A lookup miss leaves T2 and T3 unsettled until readiness. After readiness, the recovery worker shares a
+  paged, off-loop scan for unmarked responses from releases with random job IDs; no result is committed from
+  a legacy miss until the worker reaches the end. The durable transcript is the retry source across restarts.
 - `tool_result` `details.recovered`: `true` on every result T2 commits, so T4 tells the Watches recovery created for
   the Turn's running commands from those the Turn handed over itself (`storage.agent_transcript.recovered_watch_ids`).
 - Watch `job` target: keyed by `job_id`, created by adopt-or-create (J6). The hand-over takes the Watch's Agent and

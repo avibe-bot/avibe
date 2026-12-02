@@ -4,8 +4,11 @@ import io
 import json
 import os
 import shutil
+import signal
+import socket
 import sys
 import threading
+import time
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -391,6 +394,91 @@ def test_restart_job_stops_and_starts_service(monkeypatch, tmp_path, scope, read
     assert "wait_service_lock_release_seconds" in status["stage_durations"]
     assert "start_runtime_seconds" in status["stage_durations"]
     assert "restart_total_seconds" in status["stage_durations"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX graceful stop and SIGKILL escalation")
+@pytest.mark.parametrize("trigger", ["cli", "upgrade"])
+@pytest.mark.parametrize("frozen_ui", [False, True], ids=["slow-stop-30s", "escalated-stop"])
+def test_restart_releases_recorded_ui_listener_before_replacement(monkeypatch, trigger, frozen_ui):
+    from contextlib import ExitStack
+
+    from core.services import settings
+    from vibe import install_generations
+
+    paths.ensure_data_dirs()
+    recorded_ui = paths.get_runtime_ui_pid_path()
+    old_ui_pid, new_ui_pid, new_service_pid = 111, 222, 333
+    recorded_ui.write_text(str(old_ui_pid), encoding="ascii")
+    signals = []
+    clock = 0.0
+
+    def advance(seconds):
+        nonlocal clock
+        clock += seconds
+
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(
+        monotonic=lambda: clock, sleep=advance, time=time.time, gmtime=time.gmtime, strftime=time.strftime,
+    ))
+    monkeypatch.setattr(runtime, "write_shutdown_intent", lambda *args, **kwargs: None)
+    monkeypatch.setattr(runtime, "get_process_command", lambda pid: "old Web UI")
+    monkeypatch.setattr(runtime, "stop_service", lambda **kwargs: True)
+    monkeypatch.setattr(runtime, "service_instance_lock_available", lambda **kwargs: (True, None))
+    monkeypatch.setattr(runtime, "wait_for_service_ready", lambda pid, **kwargs: pid)
+    monkeypatch.setattr(runtime, "service_pid_recorded", lambda pid: pid == new_service_pid)
+    monkeypatch.setattr(runtime, "claim_ready_service", lambda *args, **kwargs: None)
+    monkeypatch.setattr(install_generations, "collect_install_generations", lambda _: None)
+
+    def start_service(*, start_info, **kwargs):
+        return start_info.capture(new_service_pid, reused=False)
+
+    monkeypatch.setattr(runtime, "start_service", start_service)
+
+    with ExitStack() as sockets:
+        predecessor = sockets.enter_context(socket.socket())
+        predecessor.bind(("127.0.0.1", 0))
+        predecessor.listen()
+        port = predecessor.getsockname()[1]
+        config = SimpleNamespace(
+            ui=SimpleNamespace(setup_host="127.0.0.1", setup_port=port),
+            has_configured_platform_credentials=lambda: True,
+        )
+        monkeypatch.setattr(settings, "load_config", lambda **kwargs: config)
+        monkeypatch.setattr(runtime, "pid_alive", lambda pid: (
+            predecessor.fileno() != -1 if pid == old_ui_pid else pid in (new_service_pid, new_ui_pid)
+        ))
+
+        def send_signal(sig):
+            signals.append(sig)
+            if sig == signal.SIGTERM and frozen_ui:
+                return  # Keep the actual socket occupied until escalation.
+            if sig == signal.SIGTERM:
+                advance(30)  # Slow scheduling before the stop can observe the exit.
+            predecessor.close()
+
+        def stop_target(pid, role, record):
+            assert (pid, role, record.pid) == (old_ui_pid, "ui", old_ui_pid)
+            return SimpleNamespace(send_signal=send_signal)
+
+        def spawn_ui(argv, pid_path, *logs, start_info, **kwargs):
+            assert not recorded_ui.exists()  # Stop reported the old generation gone.
+            replacement = sockets.enter_context(socket.socket())
+            replacement.bind((argv[3], int(argv[4])))  # Real bind fails if the stop was not joined.
+            replacement.listen()
+            pid_path.write_text(str(new_ui_pid), encoding="ascii")
+            return start_info.capture(new_ui_pid, reused=False)
+
+        monkeypatch.setattr(runtime, "_runtime_stop_target", stop_target)
+        monkeypatch.setattr(runtime, "spawn_background", spawn_ui)
+
+        result = restart_supervisor._run_restart_job(
+            job_id="slow-ui", delay_seconds=0, vibe_path=None, trigger=trigger,
+        )
+        assert result == 0, runtime.read_json(runtime.get_restart_status_path())
+
+    assert signals == ([signal.SIGTERM, signal.SIGKILL] if frozen_ui else [signal.SIGTERM])
+    assert clock >= (5 if frozen_ui else 30)
+    assert runtime.read_json(runtime.get_restart_status_path())["state"] == "succeeded"
+    assert runtime.read_status()["ui_pid"] == new_ui_pid
 
 
 _DESKTOP_IDENTITY = (

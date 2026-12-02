@@ -4,9 +4,9 @@ import json
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from core.agent_core.tools import jobs as jobs_module
-from core.agent_core.tools.base import CallInstance
 from core.agent_core.tools.jobs import LocalJobHost
 
 
@@ -63,6 +63,8 @@ def test_prune_advances_a_bounded_worklist_across_a_restart(tmp_path, monkeypatc
 
     monkeypatch.setattr(os, "scandir", scandir)
     monkeypatch.setattr(jobs_module, "_PRUNE_SCAN_PAGE", 512)
+    # Exercise the count limit, not the time limit. The latter may defer part of a page.
+    monkeypatch.setattr(jobs_module, "time", SimpleNamespace(time=time.time, monotonic=lambda: 0.0))
     host = LocalJobHost(str(root))
     # Avoid starting a process: pin the otherwise real status/decision check's live-wrapper branch.
     real_alive = LocalJobHost._alive
@@ -102,31 +104,39 @@ def test_prune_advances_a_bounded_worklist_across_a_restart(tmp_path, monkeypatc
     assert len(counts) == 1  # Reads after discovery (including the restarted pass) used only the worklist.
 
 
-def test_recovery_looks_at_recent_jobs_first_but_can_still_find_old_jobs(tmp_path, monkeypatch):
+def test_prune_rechecks_only_the_unfinished_suffix_after_a_deadline_and_restart(tmp_path, monkeypatch):
+    old = time.time() - 8 * 86400
+    jobs = {_job(tmp_path, f"job_{i}", old) for i in range(4)}
+    now = 0.0
+    monkeypatch.setattr(jobs_module, "time", SimpleNamespace(time=time.time, monotonic=lambda: now))
     host = LocalJobHost(str(tmp_path))
-    now = time.time()
-    calls = {}
-    for index, age in enumerate((8 * 86400, 60)):
-        name = _job(tmp_path, f"job_{index}", now - age)
-        call = CallInstance("ses_test", f"msg_{index}", index, "reused_tool_id")
-        calls[name] = call
-        path = tmp_path / name
-        (path / "meta.json").write_text(json.dumps(vars(call)), encoding="utf-8")
-        os.utime(path, (now - age, now - age))
-    monkeypatch.setattr(jobs_module, "_RECENT_JOB_LOOKUP", 1)
-    original_meta = host.meta
-    looked_up = []
+    assert host.prepare_prune()
+    checked = []
 
-    def meta(name):
-        looked_up.append(name)
-        return original_meta(name)
+    def settled(meta):
+        checked.append(meta["job_id"])
+        return len(checked) > 1  # Leave a completed check on disk so a reset to offset zero is observable.
 
-    monkeypatch.setattr(host, "meta", meta)
-    for call, result, names in (
-        (calls["job_1"], "job_1", ["job_1"]),
-        (calls["job_0"], "job_0", ["job_1", "job_0"]),
-        (CallInstance("ses_test", "msg_missing", 2, "reused_tool_id"), None, ["job_1", "job_0"]),
-    ):
-        looked_up.clear()
-        assert host.find_job(call) == result
-        assert looked_up == names
+    def watch_lookup(names):
+        nonlocal now
+        assert names == checked[1:] and len(names) == 3
+        now = 2.0  # Budget expires after settlement checks, before completing the deletion page.
+        return set()
+
+    removed = host.prune(settled, max_time_s=1, unsettled_watches=watch_lookup)
+    assert set(checked) == jobs
+    kept, deleted, deferred, pending = checked
+    assert removed == [deleted]
+    assert {name for name in jobs if (tmp_path / name).is_dir()} == {kept, deferred, pending}
+
+    checked.clear()
+
+    def settled_after_restart(meta):
+        name = meta["job_id"]
+        checked.append(name)
+        return name != deferred
+
+    host = LocalJobHost(str(tmp_path))
+    assert host.prune(settled_after_restart, max_time_s=1) == [pending]
+    assert checked == [deferred, pending]  # Neither completed check was replayed; pending checks were revalidated.
+    assert (tmp_path / kept).is_dir() and (tmp_path / deferred).is_dir()

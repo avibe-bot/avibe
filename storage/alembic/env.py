@@ -83,9 +83,13 @@ def run_migrations_online() -> None:
     # Only migration DDL emits this notice. Keep the revision itself literal
     # so the additive migration classifier can prove the operation as usual.
     @event.listens_for(connectable, "before_execute")
-    def log_timeline_index_build(conn, clauseelement, multiparams, params, execution_options):
-        if isinstance(clauseelement, CreateIndex) and clauseelement.element.name == "ix_agent_runs_timeline_times":
-            logging.getLogger("storage.migrations").info("Building SQLite index ix_agent_runs_timeline_times")
+    def log_index_build(conn, clauseelement, multiparams, params, execution_options):
+        if isinstance(clauseelement, CreateIndex) and clauseelement.element.name in {
+            "ix_agent_runs_timeline_times", "ix_turns_session_started", "ix_who_messages_legacy",
+            "ix_who_runs_incoming", "ix_who_runs_outgoing", "ix_delegations_recipient_message",
+            "ix_definitions_armed_kind", "ix_agents_archived",
+        }:
+            logging.getLogger("storage.migrations").info("Building SQLite index %s", clauseelement.element.name)
 
     with connectable.connect() as connection:
         connection.exec_driver_sql("PRAGMA journal_mode = WAL")

@@ -383,6 +383,17 @@ def test_reconcile_agent_backends_round_trip(tmp_path, socket_path):
     }
 
 
+def test_configured_reconcile_lost_reply_is_not_absent_service(socket_path):
+    backend = "assistant-1234567890abcdef"
+
+    def lost_reply(_request):
+        raise httpx.ReadTimeout("receipt deadline")
+
+    with patch("vibe.internal_client.httpx.AsyncHTTPTransport", return_value=httpx.MockTransport(lost_reply)):
+        result = asyncio.run(internal_client.reconcile_agent_backends([backend], socket_path=socket_path))
+    assert result == {"status_code": 502, "body": {"ok": False, "error": "backend_reconcile_unacknowledged"}}
+
+
 def test_reconcile_agent_backends_missing_socket_raises_unavailable(tmp_path):
     sock = tmp_path / "missing.sock"
     with pytest.raises(internal_client.InternalServerUnavailable):

@@ -122,6 +122,37 @@ page with its id; Watches and Tasks match the Workbench's "this Session" filter.
 `vibe harness status` keeps controller faults and any working-directory conflict
 that involves the Session.
 
+### Who is doing what: `vibe who`
+
+`vibe who` shows what is happening on this machine right now: each Bot with its
+open matters, and each live or recently active Session with what it is doing,
+what it waits for, and who started it. Sessions and Bots are written as
+`#<session-id>` and `@<bot:handle>`, which the Web and IM show as linked titles
+and names.
+
+```bash
+vibe who                      # Bots, then your Sessions, then other live ones (12 rows at most)
+vibe who --all                # Bots, then every other Session that is live or was active in the last 24 hours
+vibe who --bot product        # one Bot: its matters and the Sessions it dispatched
+vibe who --session-id ses3eqbd6mtfe   # one Session with every field
+vibe who --json               # the same rows as data
+vibe who set 'Waiting for review on PR 4539'   # this Session's own line
+vibe who set --clear
+```
+
+A Session's `doing` is its own line when it has set one recently. Otherwise it
+is the goal: the first line of the message that started the Session or last
+redirected it. An own line is current until the Session has done three more Turns
+or two more hours of activity. After that the goal is shown again and the line is
+marked `possibly stale`. `last` is the first sentence of the latest reply.
+`waits` lists the Session's armed Watches and Tasks and the Sessions it
+dispatched that are still open. Text from conversations is redacted as in the
+transcript, and nothing in a row comes from a model call.
+
+`vibe who set` writes only the caller Session's own line; a line is what a Session
+says about itself. Like the other Bot commands, `vibe who` is available to the
+instance Owner.
+
 ### Changes run in the service
 
 `vibe agent run`, `vibe task add|update|pause|resume|run|remove`,

@@ -361,7 +361,9 @@
       "sentTo": "验证码已发送至",
       "changeEmail": "修改邮箱",
       "label": "输入邮件里的 6 位验证码",
-      "hint": "输入邮件里的 6 位验证码",
+      "paste": "粘贴验证码",
+      "pasteDesktopHint": "读不到剪贴板。点一下输入框，按 ⌘V 或 Ctrl+V 粘贴。",
+      "pastePhoneHint": "读不到剪贴板。长按输入框，选择「粘贴」。",
       "verify": "验证并登录",
       "verifying": "验证中…",
       "resendPrompt": "没收到验证码？",
@@ -5600,6 +5602,17 @@
       "hideDetails": "隐藏细节",
       "hideDetailsFailed": "「隐藏细节」没能保存，请再试一次。",
       "editProfile": "编辑资料",
+      "reset": "重置对话",
+      "resetConfirmBody": "重置只清空{{name}}这次对话的上下文。长期记忆不会丢，聊天记录也都在，需要时它会自己找回来。",
+      "resetConfirmAction": "重置",
+      "resetDivider": "已重置对话",
+      "resetError": {
+        "unauthorized": "请先登录后再重置对话。",
+        "forbidden": "你没有权限重置这个对话。",
+        "notFound": "找不到这个对话。",
+        "unsupported": "这个对话不支持重置。",
+        "failed": "对话没能重置，请再试一次。"
+      },
       "emptyTitle": "嗨，我是{{name}}",
       "emptyBody": "想做的事、想记住的事，直接告诉我就好。我一直在这儿，也会记得我们聊过的。"
     },

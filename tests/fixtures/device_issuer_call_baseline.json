@@ -1,6 +1,6 @@
 {
   "master": "4f880333eeadceb5c8fc7e8ee11e74d146703a00",
-  "scope": "issuer-call baseline, master fixture: not migration, release or pairing evidence",
+  "scope": "Issuer-call counts from the recorded master commit only; not migration, release or pairing evidence. The OFF migration stops at the parent declared by DEVICE_STORAGE_CUT, not the head of the measurement commit.",
   "call_order": ["authorization-context", "permissions"],
   "caller_order": ["signed owner", "loopback owner"],
   "status_note": "No cached producer endorsement. On the master fixture the status request made its live lookup, then reported contract_unsupported. These counts do not imply usable Health storage.",

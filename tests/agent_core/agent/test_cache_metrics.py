@@ -225,14 +225,16 @@ async def test_usage_less_retry_preserves_expiry_and_prompt_cause_until_a_billed
 
 async def test_discarded_thread_usage_is_durable_before_stop_during_full_replay():
     import asyncio
-    import json
     import httpx
     from core.agent_core.ai.anthropic import AnthropicAdapter
 
+    first_sent = False
     replay_started = asyncio.Event()
 
     async def reply(wire):
-        if "thread" in json.loads(wire.content):
+        nonlocal first_sent
+        if not first_sent:
+            first_sent = True
             return httpx.Response(
                 200,
                 text=(

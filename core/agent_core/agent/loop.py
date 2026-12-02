@@ -129,6 +129,7 @@ from core.agent_core.harness.context import (
     half_cut,
     borrowed_last_anchor,
     conversation_history,
+    example_query,
     memo_budget,
     memo_item,
     memo_problems,
@@ -1883,11 +1884,14 @@ class Agent:
         if (history and isinstance(history[0], UserMessage) and reset is not None
                 and reset.session_id == self.session_id and not view.reset_answered):
             instant = datetime.fromtimestamp(reset.created_at or 0, timezone.utc).astimezone()
+            example = example_query(self.session_id, reset.context_seq)
+            example_hint = f" For example:\n{example}" if example is not None else ""
             line = (
                 f"[Harness: conversation reset by the user at {format_harness_time(instant)}. "
-                "Nothing said before this point is in your context. Your memory directory and the stored "
-                f"record of this Session (messages table, session_id = '{self.session_id}') still hold it: "
-                "read what you need for the message below, and no more than that.]"
+                "Nothing said before this point is in your context. Your memory directory still holds what you wrote "
+                "down. The earlier messages of this conversation are stored in Avibe's messages table, "
+                f"session_id = '{self.session_id}'; read them with `vibe data query`.{example_hint}\n"
+                "Read what you need for the message below, and no more than that.]"
             )
             first = history[0]
             if first.content and isinstance(first.content[0], TextBlock):

@@ -71,6 +71,8 @@ class ToolSuite:
     wait_recovered: Optional[Callable[[Any, str, asyncio.Event], Awaitable[tuple[JobStatus, Optional[str]]]]] = None
     #: The shell commands run in, as the environment block names it (C-7 tools.md section 8).
     shell: str = field(default_factory=lambda: default_shell().describe())
+    #: Only the post-readiness recovery worker may enumerate the old job layout.
+    find_legacy_jobs: Optional[Callable[[set[CallInstance]], Awaitable[dict[CallInstance, str]]]] = None
 
 
 #: The hand-over route for a job (``hand_over_job``'s keywords), from its owning Turn.
@@ -141,6 +143,7 @@ def local_tool_suite(jobs_dir: Optional[str] = None, *, route: Optional[HandOver
         create_tools=create_tools,
         render_recovered=render,
         find_job=host.find_job,
+        find_legacy_jobs=host.find_legacy_jobs,
         prune=prune,
         shell=host.shell.describe(),
         wait_recovered=wait_recovered,

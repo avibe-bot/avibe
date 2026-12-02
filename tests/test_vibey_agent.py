@@ -6608,6 +6608,175 @@ async def test_startup_recovery_leaves_settled_job_pruning_until_after_readiness
 
 
 
+async def test_startup_lookup_is_bounded_and_legacy_misses_settle_after_readiness(
+    engine, session, tmp_path, published, monkeypatch, caplog,
+) -> None:
+    """A 300k-entry directory is never listed until ready, even with two unknowns."""
+    from dataclasses import replace
+
+    from core.agent_core.tools import jobs as jobs_module
+    from modules.agents.vibey import recovery as recovery_module
+
+    jobs_root = (tmp_path / "jobs").resolve()
+    suite = local_tool_suite(str(jobs_root))
+    missing, legacy = "ses_missing_job", "ses_legacy_job"
+    with engine.begin() as conn:
+        for session_id in (missing, legacy):
+            _insert_session(conn, session_id, _SCOPES["avibe"])
+    jobs = {}
+    for session_id in (SESSION, missing, legacy):
+        harness = _Harness(engine, tmp_path, "avibe", [], suite=suite, session_id=session_id)
+        request = harness.request("run it")
+        harness.controller._native_start(request.context)
+        await harness.agent.store.consume_input(
+            session_id, request.context.platform_specific["delivery_id"], UserMessage((text("run it"),)),
+        )
+        call = ToolCallBlock(id="call_bash", name="bash", arguments={"command": "printf done"})
+        response = await harness.agent.store.append_response(session_id, assistant("", calls=(call,)), final=False)
+        instance = _instance(response, call.id)
+        if session_id == SESSION:
+            jobs[session_id] = await _real_job(suite, "printf done", call=instance, cwd=tmp_path)
+        else:
+            with engine.begin() as conn:
+                # Released responses have no call-slot marker. Keep the owning Turn metadata.
+                metadata = json.loads(conn.execute(select(messages.c.metadata_json).where(messages.c.id == response.row_id)).scalar_one())
+                metadata.pop("call_job_slot_v1", None)
+                conn.execute(update(messages).where(messages.c.id == response.row_id).values(metadata_json=json.dumps(metadata)))
+            if session_id == legacy:
+                jobs[legacy] = "job_abc0123456789def"
+                job = jobs_root / jobs[legacy]
+                job.mkdir()
+                (job / "meta.json").write_text(json.dumps(vars(instance)), encoding="utf-8")
+                (job / "decision").write_text("go", encoding="utf-8")
+                (job / "exit").write_text("0", encoding="utf-8")
+                (job / "output.log").write_text("legacy output", encoding="utf-8")
+                old = time.time() - 8 * 86400
+                os.utime(job, (old, old))
+    await _until(lambda: suite.jobs.status(jobs[SESSION]).state == "exited", "the new job never exited")
+
+    real_scan, real_listdir, real_meta = os.scandir, os.listdir, suite.jobs.meta
+    entry_count = 0
+    enumerations = []
+    lookups = []
+    unrelated = SimpleNamespace(name="job_0000000000000000")
+
+    def directory_entries():
+        nonlocal entry_count
+        for i in range(300_000):
+            entry_count += 1
+            yield SimpleNamespace(name=jobs[legacy]) if i == 299_998 else unrelated
+
+    class Scan:
+        def __init__(self):
+            self.entries = directory_entries()
+
+        def __next__(self):
+            return next(self.entries)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            self.close()
+
+        def close(self):
+            self.entries.close()
+
+    def scandir(path):
+        if str(path) != str(jobs_root):
+            return real_scan(path)
+        enumerations.append("scan")
+        return Scan()
+
+    def listdir(path):
+        if str(path) == str(jobs_root):
+            pytest.fail("recovery must not materialize the jobs directory")
+        return real_listdir(path)
+
+    def meta(name):
+        if name == unrelated.name:
+            return {}  # No filesystem I/O for 299,999 synthetic entries.
+        lookups.append(name)
+        return real_meta(name)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    monkeypatch.setattr(os, "listdir", listdir)
+    monkeypatch.setattr(suite.jobs, "meta", meta)
+    monkeypatch.setattr(jobs_module, "_RECOVERY_SCAN_PAGE", 8192)  # Same cursor, fewer test sleeps.
+    monkeypatch.setattr(recovery_module, "RETRY_DELAYS_S", (0.05,))
+    monkeypatch.setattr(recovery_module, "RETRY_PERIOD_S", 0.05)
+    # Disable unrelated retention; its deletion contract is tested separately.
+    harness.suite = replace(suite, prune=None)
+    agent = harness.new_agent()
+    recovery = _controller_with(agent).vibey_recovery
+    try:
+        with caplog.at_level(logging.INFO, logger="modules.agents.vibey.agent"):
+            assert set(await recovery.start()) == {missing, legacy}
+            assert not await recovery.settle_session(legacy)  # T4's pre-readiness path also cannot scan.
+            assert entry_count == 0 and not enumerations and len(set(lookups)) == 3
+            assert not await _results(engine, missing) and not await _results(engine, legacy)
+            result = (await agent.store.load(SESSION))[-1]
+            assert result.kind == "tool_result" and "done" in result.message.content[0].text
+
+            agent.schedule_post_readiness_maintenance()
+            assert agent._legacy_job_task is not None
+            await asyncio.wait_for(asyncio.shield(agent._legacy_job_task), timeout=8)
+            await _until(lambda: not recovery.retrying, "deferred calls never settled")
+        assert enumerations == ["scan"] and entry_count == 300_000
+        old_result = (await agent.store.load(legacy))[-1]
+        missing_result = (await agent.store.load(missing))[-1]
+        assert old_result.kind == "tool_result" and "legacy output" in old_result.message.content[0].text
+        assert missing_result.kind == "tool_result" and missing_result.message.is_error
+        assert "tool call interrupted" in missing_result.message.content[0].text
+        assert (jobs_root / jobs[legacy]).is_dir()
+        assert "path=window outcome=hit seconds=" in caplog.text
+        assert "path=fallback outcome=hit seconds=" in caplog.text
+        assert "path=fallback outcome=miss seconds=" in caplog.text
+    finally:
+        await recovery.stop()
+
+
+@pytest.mark.parametrize("slot", ["missing", "corrupt", "foreign"])
+async def test_bad_call_job_slot_does_not_wedge_the_session(
+    engine, session, tmp_path, published, slot,
+) -> None:
+    """An absent or untrustworthy slot is not job evidence and cannot stall later Turns."""
+    from dataclasses import replace
+
+    suite = replace(local_tool_suite(str(tmp_path / "jobs")), prune=None)
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("Next turn finished"))]], suite=suite)
+    request = harness.request("run it")
+    harness.controller._native_start(request.context)
+    await harness.agent.store.consume_input(
+        SESSION, request.context.platform_specific["delivery_id"], UserMessage((text("run it"),)),
+    )
+    call = ToolCallBlock(id="call_bash", name="bash", arguments={"command": "printf old"})
+    response = await harness.agent.store.append_response(SESSION, assistant("", calls=(call,)), final=False)
+    if slot != "missing":
+        job_id = await _real_job(suite, "printf old", call=_instance(response, call.id), cwd=tmp_path)
+        await _until(lambda: suite.jobs.status(job_id).state == "exited", "the job never exited")
+        meta = Path(suite.jobs.job_dir(job_id)) / "meta.json"
+        if slot == "corrupt":
+            meta.write_text("{not json", encoding="utf-8")
+        else:
+            foreign = {**suite.jobs.meta(job_id), "session_id": "ses_foreign"}
+            meta.write_text(json.dumps(foreign), encoding="utf-8")
+
+    agent = harness.new_agent()
+    assert await agent.recover_runtime_state() == [SESSION]
+    assert not await _results(engine, SESSION)
+    agent.schedule_post_readiness_maintenance()
+    assert await agent.recover_runtime_state() == []
+    result = (await harness.context_rows())[-1]
+    assert result.kind == "tool_result" and result.message.is_error
+    assert "tool call interrupted" in result.message.content[0].text
+    assert agent._legacy_job_task is None  # A marked miss does not need the legacy scan.
+
+    await agent.handle_message(harness.request("continue"))
+    assert len(harness.provider.requests) == 1
+    assert "Next turn finished" in (await harness.context_rows())[-1].message.content[0].text
+
+
 async def test_recovery_with_only_an_open_read_does_not_search_for_a_shell_job(engine, session, tmp_path, published):
     def not_a_job(_call):
         pytest.fail("file reads do not launch a shell job")

@@ -46,6 +46,7 @@ from storage.models import (
     run_definitions,
     runtime_records,
     scopes,
+    session_who_lines,
     state_meta,
 )
 from storage.session_reclaim import (
@@ -2852,6 +2853,7 @@ def _delete_agent_session_rows(
         )
         if not removed:
             raise RuntimeError(f"claimed Session {session_id} disappeared during teardown")
+        conn.execute(session_who_lines.delete().where(session_who_lines.c.session_id == session_id))
         deleted += 1
     return deleted
 
