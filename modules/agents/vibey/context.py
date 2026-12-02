@@ -31,7 +31,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 from sqlalchemy import select
 from sqlalchemy.engine import Engine
 
-from core.agent_core.harness.context import COMMAND_TOOLS, StateRequest, display
+from core.agent_core.harness.context import COMMAND_TOOLS, StateRequest, display, example_query
 from core.agent_core.tools.base import Tool, ToolContext, ToolResult, ToolSpec
 from core.managed_skills import is_skill_name
 from modules.agents.vibey.prompt import EnvironmentValue, render_environment
@@ -39,8 +39,6 @@ from storage.models import messages
 
 #: The tags of the block ``vibe skill load`` writes for each skill it loads (``render_skill_content``).
 _SKILL_TAG = re.compile(r'<skill_content name="([^"]*)"[^>]*>|</skill_content>')
-#: An id the example query can quote as it is, in SQL and in the shell.
-_PLAIN_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def output_budget(capabilities: Any) -> int:
@@ -128,19 +126,6 @@ class VibeyContextHost:
                 content = render_skill_content(skill)
                 found[name] = (hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest(), content)
         return found
-
-
-def example_query(session_id: str, through_seq: int) -> Optional[str]:
-    """One runnable ``vibe data query`` line over the user's own earlier messages, in order; None for an id it could
-    not quote as it is."""
-    if _PLAIN_ID.fullmatch(session_id) is None:
-        return None
-    sql = (
-        "SELECT context_seq, created_at, substr(content_text,1,300) FROM messages"
-        f" WHERE session_id='{session_id}' AND type='user' AND context_seq <= {int(through_seq)}"
-        " ORDER BY context_seq LIMIT 50"
-    )
-    return f'vibe data query --sql "{sql}" --format text'
 
 
 def _environment(fields: Mapping[str, EnvironmentValue]) -> str:
