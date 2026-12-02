@@ -2524,8 +2524,8 @@ def wait_for_service_ready(
             deadline += now - previous_tick
         if migrating != was_migrating:
             detail = (
-                "Database migration in progress (backup, migration or validation); waiting for service readiness."
-                if migrating else "Database migration finished; waiting for service readiness."
+                "Database preparation in progress (space check, backup, migration or validation); waiting for service readiness."
+                if migrating else "Database preparation phase ended; waiting for service readiness."
             )
             logger.info(detail)
             if on_progress is not None:

@@ -16292,6 +16292,13 @@ def cmd_start(
             if not startup_committed and (desktop_receipt or handoff_refusal is not None)
             else None
         )
+        if (
+            failure is None and not startup_committed and not desktop_receipt
+            and refused_service_pid and isinstance(exc, RuntimeError)
+        ):
+            # An ordinary terminal start also owns its child's explanation, not
+            # a traceback from the parent that merely saw the child exit.
+            failure = runtime.service_start_failure(pid=refused_service_pid, since=invoked_at)
         if desktop_receipt and not startup_committed:
             try:
                 if isinstance(exc, runtime.DesktopRuntimeClaimRefused):

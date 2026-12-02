@@ -14,6 +14,21 @@ from vibe import cli, restart_supervisor as supervisor, runtime
 from vibe.ui_server import app
 
 
+@pytest.mark.parametrize('free,temp_free,path,deficit', [
+    (21_270_000_000, 9_010_000_000, '/var/tmp', 55_030_000_000),
+    (9_010_000_000, 21_270_000_000, '/home/data', 55_030_000_000),
+])
+def test_two_deficient_pools_pair_the_largest_shortfall_and_its_path(free, temp_free, path, deficit):
+    from storage.migration_space import InsufficientMigrationSpaceError
+
+    plan = SpacePlan(0, 0, 0, 0, 64_040_000_000, None, (
+        Capacity(('/home/data', '/home/data/backups'), free), Capacity(('/var/tmp',), temp_free)))
+    with pytest.raises(InsufficientMigrationSpaceError) as error:
+        plan.require()
+    assert error.value.startup_refusal == {'kind': 'insufficient_disk_space', 'path': path,
+                                          'need_bytes': deficit, 'nothing_changed': True}
+
+
 @pytest.mark.parametrize('recovered', [True, False])
 def test_refused_start_and_retry(monkeypatch, tmp_path, capsys, recovered):
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
@@ -90,7 +105,13 @@ def test_refused_start_and_retry(monkeypatch, tmp_path, capsys, recovered):
     monkeypatch.setattr(cli, '_ensure_config', lambda: config)
     monkeypatch.setattr(cli, '_handover_superseded_desktop_runtime', lambda **_: 0)
     monkeypatch.setattr(runtime, 'roll_back_start', lambda *_: None)
-    monkeypatch.setattr(runtime, 'start_service', lambda **_: refuse_again())
+    def start_and_refuse(*, start_info, **_):
+        start_info.capture(os.getpid(), reused=False)
+        refuse_again()
+
+    monkeypatch.setattr(runtime, 'start_service', start_and_refuse)
+    assert cli.cmd_start(open_browser=False) == 1
+    assert capsys.readouterr().err.strip() == text  # no receipt, generic exception or traceback
     for version in (2, 3):
         assert cli.cmd_start(open_browser=False, desktop_receipt=True, desktop_receipt_version=version) == 1
         frame = json.loads(capsys.readouterr().out.split('@avibe-desktop-start:')[1])
