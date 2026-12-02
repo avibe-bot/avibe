@@ -14,6 +14,8 @@ def _make_db(tmp_path):
     conn = sqlite3.connect(db)
     conn.execute("create table vault_secrets (id text, name text, ciphertext text)")
     conn.execute("insert into vault_secrets values ('1', 'OPENAI_API_KEY', 'ciphered')")
+    conn.execute("create table configured_assistants (id text, command text)")
+    conn.execute("insert into configured_assistants values ('fixture', 'local-test --private-arg')")
     conn.execute("create table vault_audit (id text, event text)")
     conn.execute("insert into vault_audit values ('a', 'created')")
     conn.execute("create table vault_audit_access_snapshots (id integer primary key, snapshot text)")
@@ -25,6 +27,7 @@ def _make_db(tmp_path):
 
 
 @pytest.mark.parametrize("query", [
+    "select id, command from configured_assistants",
     "select * from vault_secrets",
     "select * from vault_audit_access_snapshots",
     "select snapshot from vault_audit_access_snapshots where id = 1",
@@ -32,7 +35,7 @@ def _make_db(tmp_path):
     "select (select snapshot from vault_audit_access_snapshots limit 1)",
     "select * from audit_snapshot_view",
 ])
-def test_private_vault_table_reads_are_denied(tmp_path, query):
+def test_private_table_reads_are_denied(tmp_path, query):
     db = _make_db(tmp_path)
     with pytest.raises(ReadOnlyQueryError):
         run_read_only_query(query, page_request=None, db_path=db)
