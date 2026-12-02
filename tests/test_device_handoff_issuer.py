@@ -146,9 +146,12 @@ def test_service_replays_notice_staging_after_pair_commit(tmp_path, monkeypatch)
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
     config = SimpleNamespace(platform='avibe')
     with cut_graph(tmp_path):
+        preparations = []
         def start():
             try:
                 with service._shipping_preparation() as prepare:
+                    preparations.append(prepare)
+                    assert not hasattr(prepare, 'device_staged_generation')
                     prepare(config)
             finally:
                 runtime.release_service_instance_lock()
@@ -162,10 +165,14 @@ def test_service_replays_notice_staging_after_pair_commit(tmp_path, monkeypatch)
             first.setattr(notices, 'stage', interrupted)
             with pytest.raises(InterruptedError, match='after durable notice staging'):
                 start()
+        assert not hasattr(preparations[-1], 'device_staged_generation')
         monkeypatch.setattr(cut, 'verify_sealed_source', lambda **_: pytest.fail('replayed a seal'))
         with monkeypatch.context() as startup:
             startup.setattr(notices, 'reconcile', lambda *_: pytest.fail('notice delivery blocked startup'))
             start()
+            first_generation = preparations[-1].device_staged_generation
+            start()
+            assert len(first_generation) == 32 and preparations[-1].device_staged_generation != first_generation
         with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db:
             db.execute('BEGIN')
             source = cut.open_paired_source(db)

@@ -843,6 +843,9 @@ def create_app(
         from vibe.macos_session_diagnostics import current_macos_session_state
 
         payload = {"ok": True, "service": "vibe-remote-internal", "version": 1}
+        generation = getattr(controller, 'device_staged_generation', None)
+        if isinstance(generation, str) and len(generation) == 32:
+            payload['device_staged_generation'] = generation
         session_state = current_macos_session_state()
         if session_state is not None:
             payload["macos_login_session_state"] = session_state
