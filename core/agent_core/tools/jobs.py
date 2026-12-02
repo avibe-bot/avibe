@@ -66,7 +66,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from itertools import islice
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, Mapping, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Mapping, Optional
 
 import psutil
 
@@ -349,17 +349,15 @@ class LocalJobHost:
             return None
         return job_id
 
-    async def find_legacy_jobs(self, calls: set[CallInstance]) -> dict[CallInstance, str]:
-        """Compatibility lookup for random job ids. Only the post-readiness owner calls this.
+    async def find_legacy_jobs(self, calls: set[CallInstance]) -> AsyncIterator[tuple[CallInstance, Optional[str]]]:
+        """Yield hits after each worker slice, and misses only when the shared cursor is exhausted.
 
-        One cursor serves the entire batch. Each worker slice relinquishes the executor,
-        and cancellation joins the current slice before closing its iterator.
+        Only the post-readiness owner scans. Cancellation joins the current slice before closing its iterator.
         """
         pending = set(calls)
-        found: dict[CallInstance, str] = {}
         entries = None
 
-        def page() -> bool:
+        def page(hits: list[tuple[CallInstance, str]]) -> bool:
             nonlocal entries
             if entries is None:
                 try:
@@ -379,7 +377,7 @@ class LocalJobHost:
                         pass
                     else:
                         if call is not None and call in pending:
-                            found[call] = entry.name
+                            hits.append((call, entry.name))
                             pending.remove(call)
                             if not pending:
                                 return True
@@ -388,9 +386,16 @@ class LocalJobHost:
             return False
 
         try:
-            while pending and not await read_in_worker(page):
+            while pending:
+                hits: list[tuple[CallInstance, str]] = []
+                exhausted = await read_in_worker(page, hits)
+                for hit in hits:
+                    yield hit
+                if exhausted:
+                    break
                 await asyncio.sleep(0.01)
-            return found
+            for call in pending:
+                yield call, None
         finally:
             if entries is not None:
                 entries.close()
