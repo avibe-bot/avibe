@@ -761,7 +761,7 @@ def _scan_reply(db, private, now, claimed, detached, poll, until):
     return None, deadline if isinstance(deadline, (float, int)) and deadline > now else None
 
 
-def claim_once(token, data, *, detached=None, open_source=None):
+def claim_once(token, data, *, detached=None, open_source=None, recheck=None):
     object_fields(data, {'wait_seconds','allow_create','exclude'}, {'request_id'})
     wait = integer(data['wait_seconds'], 0, 25)
     exclude = data['exclude']
@@ -806,6 +806,8 @@ def claim_once(token, data, *, detached=None, open_source=None):
             if deadline is not None:
                 timeout = min(timeout, deadline - time.time())
             device_poll_wake.wait(generation, detached, timeout)
+            if recheck is not None:
+                recheck()  # Outside both writers; a parked HTTP poll cannot spend its pre-wait proof.
     except LeaseDeadline:
         # The failed lease admits nothing. Admit the empty response separately;
         # if proof or attachment was lost, do not substitute a successful poll.

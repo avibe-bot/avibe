@@ -8549,10 +8549,18 @@ def serving_device_listener():
         _DEVICE_LISTENER = None
 
 
-async def device_listener_ready():
-    from vibe.device_listener_readiness import ready as listener_ready
+async def device_listener_ticket():
+    from vibe.device_listener_readiness import ticket
     listener = _DEVICE_LISTENER
-    return listener is not None and await listener_ready(listener=listener) and listener == _DEVICE_LISTENER
+    if listener is not None:
+        proof = await ticket(listener=listener)
+        if listener == _DEVICE_LISTENER:
+            return proof
+    return None
+
+
+async def device_listener_ready():
+    return bool(await device_listener_ticket())
 
 
 @app.route("/api/version")

@@ -42,8 +42,8 @@ async def acknowledgement(listener, challenge):
     return {LISTENER: listener, ACK: _proof(generation, listener, origin, challenge), 'Cache-Control': 'no-store'}
 
 
-async def ready(*, listener=None, service_generation=None):
-    """No positive cache. UI callers require their own serving incarnation."""
+async def ticket(*, listener=None, service_generation=None):
+    """Return the freshly proved service, responder and origin; never persist or send this tuple."""
     try:
         generation = await _generation()
         if not _valid(generation) or (service_generation is not None and generation != service_generation):
@@ -61,6 +61,12 @@ async def ready(*, listener=None, service_generation=None):
                 expected = _proof(generation, responder, origin, challenge)
                 if expected != reply.headers.get(ACK):
                     return False
-        return generation == await _generation() and origin == await asyncio.to_thread(origin_service_for_pairing)
+        if generation == await _generation() and origin == await asyncio.to_thread(origin_service_for_pairing):
+            return generation, responder, origin
     except (httpx.HTTPError, ValueError, OSError):
-        return False
+        pass
+    return None
+
+
+async def ready(*, listener=None, service_generation=None):
+    return bool(await ticket(listener=listener, service_generation=service_generation))

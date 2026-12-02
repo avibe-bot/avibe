@@ -318,6 +318,32 @@ def test_only_the_owning_family_expires_work_and_ready_health_is_not_skipped(del
         assert queue.lookup(db,p.epoch,old)['state'] == 'expired'
 
 
+def test_parked_http_claim_rechecks_origin_before_leasing(delivery, monkeypatch):
+    import socket
+    _, phone, native = delivery
+    parked = threading.Event()
+    original = device_poll_wake.wait
+
+    def wait(*args):
+        parked.set()
+        return original(*args)
+
+    monkeypatch.setattr(device_poll_wake, 'wait', wait)
+    with ThreadPoolExecutor(1) as pool:
+        held = pool.submit(native.post, routes.CLAIM_PATH, headers=bearer(phone), json={**POLL, 'wait_seconds': 15})
+        assert parked.wait(5)
+        with socket.socket() as absent, monkeypatch.context() as moved:
+            absent.bind(('127.0.0.1', 0))
+            moved.setenv('VIBE_UI_PORT', str(absent.getsockname()[1]))
+            rid = phone.enqueue()
+            refusal = held.result(5)
+            assert refusal.status_code == 503 and refusal.json() == {
+                'ok': False, 'code': 'device_channel_not_ready', 'device_channel': 0}
+            assert int(refusal.headers['Retry-After']) > 0
+    claim, = native.post(routes.CLAIM_PATH, headers=bearer(phone), json={**POLL, 'request_id': rid}).json()['requests']
+    assert claim['id'] == rid
+
+
 def test_parked_poll_observes_only_committed_enqueue(delivery, monkeypatch):
     _, p, _ = delivery
     condition = device_poll_wake._condition
