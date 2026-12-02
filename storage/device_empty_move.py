@@ -127,12 +127,11 @@ def seal_empty(conn, cfg, revision, parent):
     before, after = cut._sealing_epochs(main)
     cut._require(read_compatibility_epoch(db) == before and
                  [r[0] for r in db.execute('SELECT version_num FROM alembic_version')] == [parent])
-    from storage.mobile_store_file import require_directory_publication
     import shutil
     directory = main.parent / 'mobile'
     try:
         cut.ensure_private_directory(directory)
-        require_directory_publication(directory)
+        publication = cut._publication_fields(directory)
         if min(shutil.disk_usage(p).free for p in (main.parent, directory)) < 256 * 1024 * 1024:
             raise EmptyPublicationUnavailable()
     except OSError as exc:
@@ -141,7 +140,7 @@ def seal_empty(conn, cfg, revision, parent):
         raise DeviceDataAppeared()
     for table in MAIN_TABLES:
         db.execute(f'ALTER TABLE {table} RENAME TO {cut.PREFIX}{table}')
-    record = dict(cut=secrets.token_hex(16), phase='main', empty_move=True, file=None, main_file=list(binding.identity))
+    record = dict(cut=secrets.token_hex(16), phase='main', empty_move=True, file=None, main_file=list(binding.identity), **publication)
     cut._record(db, record)
     advance_compatibility_epoch(conn, after)
     binding.check()
@@ -209,7 +208,7 @@ def finish_empty(binding, sealed):
         # absence observation authorizes a main-only slice, not this late file.
         if released_health_absent(main):
             try:
-                cut._require(cut._absent(old, record['cut']) is None)
+                cut._require(cut._absent(old, record['cut'], retained=cut._retained(record)) is None)
             except (OSError, cut.CutoverNotReady):
                 # It may have appeared after lstat, but before the exclusive
                 # rename (or before _absent's own lstat). Only tolerate the
@@ -222,6 +221,7 @@ def finish_empty(binding, sealed):
         cut._record(db, record)
         db.commit()
         cut._publish_pair(main, None, pair, record, db, binding.check)
+        pair = cut._baseline(old.parent, record)
         digest = cut._verify_pair(pair, record['cut'], False, expected_manifest=record['manifest'])
         db.execute('BEGIN IMMEDIATE')
         binding.check()

@@ -203,13 +203,12 @@ def seal_schedule(conn: Connection, *, guard: CutoverAdmissionGuard) -> None:
     _require(Path(db.execute('PRAGMA database_list').fetchone()[2]).samefile(paths.get_sqlite_state_path()))
     path = _legacy_path()
     with _constructor(path), _private_input(path, db, guard=guard) as (identity, _):
-        from storage.mobile_store_file import require_directory_publication
         guard.require_live()
-        require_directory_publication(path.parent)
+        publication = _publication_fields(path.parent)
         for table in MAIN_TABLES:
             db.execute(f'ALTER TABLE {table} RENAME TO {PREFIX}{table}')
         _record(db, {'cut': secrets.token_hex(16), 'phase': 'main', 'file': identity,
-                     'main_file': _check_file(paths.get_sqlite_state_path())})
+                     'main_file': _check_file(paths.get_sqlite_state_path()), **publication})
         advance_compatibility_epoch(conn, sealed_epoch)
         guard.require_live()  # issuer retains the scope across Alembic's outer commit
 
@@ -262,7 +261,22 @@ def _private_dir(path):
     _require(stat.S_ISDIR(mode) and is_private(path, mode))
 
 
-def _absent(path, cut, *, install=True):
+def _publication_fields(parent):
+    from storage.mobile_store_file import UnsupportedPublication, require_directory_publication
+
+    try:
+        require_directory_publication(parent)
+    except UnsupportedPublication:
+        return {'publication': 'retained-baseline'}
+    return {}
+
+
+def _retained(record):
+    _require('publication' not in record or record['publication'] == 'retained-baseline')
+    return 'publication' in record
+
+
+def _absent(path, cut, *, install=True, retained=False):
     if not os.path.lexists(path):
         _require(install)
         # Publish the directory and its identity together; a bare mkdir followed
@@ -274,8 +288,16 @@ def _absent(path, cut, *, install=True):
             marker.touch(mode=0o600, exist_ok=False)
             _fsync_file(marker)
             _fsync_directory(stage)
-            from storage.mobile_store_file import rename_exclusive
-            rename_exclusive(stage, path)
+            if retained:
+                try:
+                    stage.rename(path)  # Directory source: cannot overwrite a regular Health file.
+                except OSError:
+                    # A remote filesystem may have completed the rename despite the error.
+                    if os.path.lexists(stage) or _absent(path, cut, install=False) is not None:
+                        raise
+            else:
+                from storage.mobile_store_file import rename_exclusive
+                rename_exclusive(stage, path)
             _fsync_directory(path.parent)
     _private_dir(path)
     _require(not any(os.path.lexists(p) for p in _sidecars(path)))
@@ -451,6 +473,20 @@ class SealedMobileStore(MobileStore):
             yield db
 
 
+def _stage_prefix(record):
+    return ('baseline-' if _retained(record) else '.pair-') + record['cut'] + '-'
+
+
+def _bound_stage(parent, record):
+    name = record.get('stage')
+    _require(isinstance(name, str) and re.fullmatch(re.escape(_stage_prefix(record)) + '[a-zA-Z0-9_]+', name))
+    return parent / name
+
+
+def _baseline(parent, record):
+    return _bound_stage(parent, record) if _retained(record) else parent / ('baseline-' + record['cut'])
+
+
 def _publish_pair(main, private, path, record, db, check):
     check()
     # Register the private scratch directory's inode *before* putting owner
@@ -458,7 +494,7 @@ def _publish_pair(main, private, path, record, db, check):
     cut = record['cut']
     if 'stage' not in record:
         _require(not os.path.lexists(path))
-        stage = Path(tempfile.mkdtemp(dir=path.parent, prefix=f'.pair-{cut}-'))
+        stage = Path(tempfile.mkdtemp(dir=path.parent, prefix=_stage_prefix(record)))
         ensure_private_directory(stage)
         info = stage.stat()
         _fsync_directory(path.parent)
@@ -467,9 +503,8 @@ def _publish_pair(main, private, path, record, db, check):
         _record(db, record)
         check()
         db.commit()
-    _require(isinstance(record['stage'], str) and re.fullmatch(r'\.pair-' + cut + '-[a-zA-Z0-9_]+', record['stage']))
-    stage = path.parent / record['stage']
-    published = os.path.lexists(path)
+    stage = _bound_stage(path.parent, record)
+    published = not _retained(record) and os.path.lexists(path)
     target = path if published else stage
     _private_dir(target)
     info = target.stat()
@@ -480,11 +515,18 @@ def _publish_pair(main, private, path, record, db, check):
         _require(not os.path.lexists(stage) and 'manifest' in record)
         _fsync_directory(path.parent)  # previous process may have died immediately after rename
         return  # Final promotion compares the anchor even in sealed phase.
+    def publish():
+        check()
+        if _retained(record):
+            # Paired receipt publication is the visibility boundary for these bytes.
+            _fsync_directory(stage)
+        else:
+            rename_exclusive(stage, path)
+        _fsync_directory(path.parent)
+
     if 'manifest' in record:
         _verify_pair(stage, cut, private is not None, expected_manifest=record['manifest'])
-        check()
-        rename_exclusive(stage, path)
-        _fsync_directory(path.parent)
+        publish()
         return
     inputs = {'main.sqlite3': main}
     if private is not None:
@@ -514,9 +556,7 @@ def _publish_pair(main, private, path, record, db, check):
     check()
     db.commit()
     record.update(anchored)
-    check()
-    rename_exclusive(stage, path)
-    _fsync_directory(path.parent)
+    publish()
 
 
 def _manifest(path, cut, present):
@@ -655,7 +695,7 @@ def completed_start_private_available(registry: sqlite3.Connection) -> bool:
         if _missing_entry(old.parent):
             return False
         _private_dir(old.parent)
-        baseline = old.parent / ('baseline-' + record['cut'])
+        baseline = _baseline(old.parent, record)
         if _missing_entry(baseline):
             lazy = old.with_name('device-v1.sqlite3')
             _require(all(_missing_entry(p) for p in (*_sidecars(old), lazy, *_sidecars(lazy))))
@@ -686,7 +726,7 @@ def open_paired_source(registry: sqlite3.Connection | Connection) -> SealedSourc
         record = _completed_main(db)
         main, old = _paired_paths(db, record)
         cut, file = record['cut'], record['file']
-        baseline = old.parent / ('baseline-' + cut)
+        baseline = _baseline(old.parent, record)
         _private_dir(old.parent)
         _baseline_contents(record, baseline, check_bytes=False)
         if _check_live_private(record, old):
@@ -739,7 +779,7 @@ def verify_sealed_source(*, guard: CutoverAdmissionGuard) -> SealedSource:
                 _require(record['phase'] == 'main' or os.path.lexists(path))
                 _require(not any(os.path.lexists(p) for p in _sidecars(path)))
                 guard.require_live()
-                witness = _absent(path, cut)
+                witness = _absent(path, cut, retained=_retained(record))
                 new = path.with_name('device-v1.sqlite3')
                 if witness is not None:
                     _require(record['phase'] == 'paired')
@@ -762,6 +802,7 @@ def verify_sealed_source(*, guard: CutoverAdmissionGuard) -> SealedSource:
             private_path = path if present else None
             if record['phase'] == 'sealed':
                 _publish_pair(main, private_path, pair, record, db, guard.require_live)
+            pair = _baseline(path.parent, record)
             digest = _verify_pair(pair, cut, present, expected_manifest=record['manifest'])
             db.execute('BEGIN IMMEDIATE')
             _require(_phase(db) == record and record.get('manifest') == digest)

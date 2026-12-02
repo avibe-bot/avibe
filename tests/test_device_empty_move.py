@@ -81,7 +81,8 @@ def test_empty_move_or_guarded_start(tmp_path, monkeypatch, layout):
 
 @pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('edge', ['interrupted-main', 'interrupted-sealed', 'late-health'])
-def test_empty_move_after_writer_commit(tmp_path, monkeypatch, edge):
+@pytest.mark.parametrize('retained', [False, True], ids=['exclusive', 'retained'])
+def test_empty_move_after_writer_commit(tmp_path, monkeypatch, edge, retained):
     import main
     from storage import device_cutover as cut
     from storage.device_cutover_admission import CutoverNotReady
@@ -98,6 +99,11 @@ def test_empty_move_after_writer_commit(tmp_path, monkeypatch, edge):
     MobileStore(staged)
     before = staged.read_bytes(), staged.stat().st_ino
     old = registry.parent / 'mobile' / 'mobile.sqlite3'
+    if retained:
+        from storage import mobile_store_file
+        def unsupported(*_):
+            raise mobile_store_file.UnsupportedPublication('no no-replace rename')
+        monkeypatch.setattr(mobile_store_file, 'rename_exclusive', unsupported)
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     monkeypatch.setattr(handoff.processes, 'discover', lambda **_: pytest.fail('unexpected census'))
     def start():
@@ -108,14 +114,30 @@ def test_empty_move_after_writer_commit(tmp_path, monkeypatch, edge):
             if runtime.current_process_owns_service_instance():
                 runtime.release_service_instance_lock()
     if edge == 'late-health':
-        finish = device_empty_move.finish_empty
-        def late(binding, sealed):
-            assert handoff.cut_state() == 'main' and not old.exists()
+        from pathlib import Path
+        sidecars = {old.with_name(old.name + suffix): suffix.encode() for suffix in ('-wal', '-shm', '-journal')}
+        def appear():
             staged.rename(old)
-            return finish(binding, sealed)
-        monkeypatch.setattr(device_empty_move, 'finish_empty', late)
+            for path, data in sidecars.items():
+                path.write_bytes(data)
+        if retained:
+            rename = Path.rename
+            def racing(src, dest):
+                if dest == old and src.is_dir():
+                    assert src.name == 'empty' and not old.exists()
+                    appear()
+                return rename(src, dest)
+            monkeypatch.setattr(Path, 'rename', racing)
+        else:
+            finish = device_empty_move.finish_empty
+            def late(binding, sealed):
+                assert handoff.cut_state() == 'main' and not old.exists()
+                appear()
+                return finish(binding, sealed)
+            monkeypatch.setattr(device_empty_move, 'finish_empty', late)
         start()
         assert (old.read_bytes(), old.stat().st_ino) == before
+        assert {path: path.read_bytes() for path in sidecars} == sidecars
         with closing(sqlite3.connect(registry)) as db:
             db.execute('BEGIN')
             assert not cut.completed_start_private_available(db)
@@ -140,7 +162,124 @@ def test_empty_move_after_writer_commit(tmp_path, monkeypatch, edge):
 
 
 @pytest.mark.no_sqlite_template
-def test_unsupported_empty_publication_starts_at_parent_and_retries(tmp_path, monkeypatch):
+@pytest.mark.parametrize('boundary', ['sentinel-staged', 'sentinel-installed', 'before-registration', 'registered',
+                                      'image-written', 'manifest-written', 'anchored', 'before-paired', 'paired'])
+def test_retained_publication_survives_process_exit(tmp_path, monkeypatch, boundary):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    from storage import device_cutover as cut
+    from storage.importer import ensure_sqlite_state
+    from tests.test_device_health_release_compat import phone_env
+
+    # Each invocation owns a new home. os._exit prevents Python context managers
+    # from turning this into an orderly rollback/TemporaryDirectory cleanup.
+    home = tmp_path / 'process-home'
+    home.mkdir(mode=0o700)
+    env = phone_env(home)
+    monkeypatch.setenv('AVIBE_HOME', env['AVIBE_HOME'])
+    V2Config.default().save()
+    ensure_sqlite_state()
+    code = '''
+import os, sys
+from pathlib import Path
+import main
+from config.v2_config import V2Config
+from core import device_channel_release
+from storage import device_cutover as c, mobile_store_file as f
+from vibe import device_cutover_handoff as h, runtime
+edge = sys.argv[1]
+def point(name):
+    if edge == name: os._exit(73)
+def unsupported(*_): raise f.UnsupportedPublication('no exclusive rename')
+def unexpected(**_): raise AssertionError('empty recovery entered census')
+f.rename_exclusive = unsupported
+h.processes.discover = unexpected
+device_channel_release.SHIPS_V1 = True
+record, file_sync, directory_sync = c._record, c._fsync_file, c._fsync_directory
+rename, capture = Path.rename, c._capture
+def tracked_record(db, value):
+    if value['phase'] == 'paired': point('before-paired')
+    if value.get('stage') and 'manifest' not in value: point('before-registration')
+    return record(db, value)
+def tracked_file(path):
+    file_sync(path)
+    if path.parent.name.startswith('baseline-'):
+        point({'main.sqlite3':'image-written', 'manifest':'manifest-written'}[path.name])
+def tracked_dir(path):
+    directory_sync(path)
+    if path.name == 'empty' and path.parent.name.startswith('.device-seal-'): point('sentinel-staged')
+def tracked_rename(src, dst):
+    out = rename(src, dst)
+    if dst.name == 'mobile.sqlite3' and src.name == 'empty': point('sentinel-installed')
+    return out
+def tracked_capture(*args):
+    point('registered')
+    return capture(*args)
+c._record, c._fsync_file, c._fsync_directory = tracked_record, tracked_file, tracked_dir
+Path.rename, c._capture = tracked_rename, tracked_capture
+verify = c._verify_pair
+def tracked_verify(*args, **kw):
+    result = verify(*args, **kw)
+    if kw.get('expected_manifest') and args[0].name.startswith('baseline-'): point('anchored')
+    return result
+c._verify_pair = tracked_verify
+try:
+    with main._shipping_preparation() as prepare: prepare(V2Config.load())
+    point('paired')
+finally:
+    if runtime.current_process_owns_service_instance(): runtime.release_service_instance_lock()
+'''
+    root = Path(__file__).resolve().parents[1]
+    def run(edge):
+        return subprocess.run([sys.executable, '-B', '-c', code, edge], cwd=root, env=env,
+                              timeout=60, check=False).returncode
+    assert run(boundary) == 73
+    registry = paths.get_sqlite_state_path()
+    with closing(sqlite3.connect(registry)) as db:
+        before = cut._phase(db)
+        assert before['publication'] == 'retained-baseline'
+    assert run('restart') == 0
+    with closing(sqlite3.connect(registry)) as db:
+        db.execute('BEGIN')
+        after = cut._phase(db)
+        assert after['phase'] == 'paired' and after['cut'] == before['cut']
+        for key in ('stage', 'stage_id', 'manifest'):
+            if key in before:
+                assert after[key] == before[key]
+        marker = registry.parent / 'mobile' / 'mobile.sqlite3' / after['cut']
+        assert marker.is_file() and marker.read_bytes() == b''
+        baseline = marker.parent.parent / after['stage']
+        assert (baseline.stat().st_dev, baseline.stat().st_ino) == tuple(after['stage_id'])
+        assert not os.path.samefile(baseline, marker.parent)
+
+
+@pytest.mark.no_sqlite_template
+def test_ambiguous_empty_sentinel_rename_accepts_only_the_committed_marker(tmp_path, monkeypatch):
+    import errno
+    from pathlib import Path
+    from storage import device_cutover as cut
+
+    old = tmp_path / 'mobile.sqlite3'
+    token = '1' * 32
+    rename = Path.rename
+    seen = []
+    def ambiguous(stage, destination):
+        assert destination == old and (stage / token).is_file()
+        seen.append(stage.stat().st_ino)
+        rename(stage, destination)
+        raise OSError(errno.EIO, 'rename reply lost')
+    monkeypatch.setattr(Path, 'rename', ambiguous)
+    assert cut._absent(old, token, retained=True) is None
+    assert seen == [old.stat().st_ino] and (old / token).read_bytes() == b''
+    with pytest.raises((FileNotFoundError, cut.CutoverNotReady)):
+        cut._absent(old, '2' * 32, retained=True)
+
+
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('unavailable', [True, False], ids=['no-replace-unsupported', 'ordinary-io-error'])
+def test_empty_publication_capability_at_service_start(tmp_path, monkeypatch, unavailable):
     import main
     from storage import mobile_store_file
     from storage.compatibility import read_compatibility_epoch
@@ -156,30 +295,113 @@ def test_unsupported_empty_publication_starts_at_parent_and_retries(tmp_path, mo
     probes = []
     def unsupported(directory):
         probes.append(directory)
-        raise mobile_store_file.UnsupportedPublication('no exclusive publication')
-    with monkeypatch.context() as unavailable:
-        unavailable.setattr(mobile_store_file, 'require_directory_publication', unsupported)
+        if unavailable:
+            raise mobile_store_file.UnsupportedPublication('no exclusive publication')
+        raise PermissionError('directory probe denied')
+    with monkeypatch.context() as patched:
+        patched.setattr(mobile_store_file, 'rename_exclusive', lambda src, dst: unsupported(dst.parent))
         for attempt in (1, 2):
+            if unavailable and attempt == 2:
+                # Model a later installation, not a synthesized paired database: keep the
+                # installed cut and its actual receipt; append one real additive operation.
+                import shutil
+                graph = tmp_path / 'successor-graph'
+                shutil.copytree(migrations.alembic_dir(), graph, ignore=shutil.ignore_patterns('__pycache__'))
+                (graph / 'versions' / 'successor.py').write_text(
+                    "from alembic import op\nrevision = '20991231_9999'\ndown_revision = '20261201_0107'\n"
+                    "MIGRATION_COMPATIBILITY = 'additive'\ndef upgrade():\n"
+                    "    op.execute('CREATE TABLE fallback_successor(value INTEGER)')\n", encoding='utf-8')
+                patched.setattr(migrations, 'alembic_dir', lambda: graph)
             try:
                 with main._shipping_preparation() as prepare:
                     prepare(config)
                 ensure_sqlite_state()
-                assert len(probes) == attempt
+                assert len(probes) == (1 if unavailable else attempt)
                 with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
-                    assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0106',)]
-                    assert read_compatibility_epoch(db) == 3
-                    assert not db.execute("SELECT 1 FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()
+                    if unavailable:
+                        from storage import device_cutover as cut
+                        db.execute('BEGIN')
+                        source = cut.open_paired_source(db)
+                        record = cut._phase(db)
+                        assert record['publication'] == 'retained-baseline' and record['phase'] == 'paired'
+                        assert source.baseline.name == record['stage'] and source.existing_store() is None
+                        assert source.baseline.stat().st_ino == record['stage_id'][1]
+                        assert read_compatibility_epoch(db) == 4
+                        if attempt == 2:
+                            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20991231_9999',)]
+                            assert db.execute("SELECT name FROM sqlite_schema WHERE name='fallback_successor'").fetchone()
+                    else:
+                        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0106',)]
+                        assert read_compatibility_epoch(db) == 3
+                        assert not db.execute("SELECT 1 FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()
                 assert not handoff._status_path().exists() and device_update_hold.update_hold() is None
             finally:
                 if runtime.current_process_owns_service_instance():
                     runtime.release_service_instance_lock()
+    if unavailable:
+        return  # The additive successor was installed and verified under the unsupported primitive.
     try:
         with main._shipping_preparation() as prepare:
             prepare(config)
         assert handoff.cut_state() == 'paired'
+        with closing(sqlite3.connect(registry)) as db:
+            from storage import device_cutover as cut
+            db.execute('BEGIN')
+            record = cut._phase(db)
+            source = cut.open_paired_source(db)
+            assert 'publication' not in record and record['stage'].startswith('.pair-' + record['cut'] + '-')
+            assert source.baseline.name == 'baseline-' + record['cut']
+            assert not (source.baseline.parent / record['stage']).exists()
     finally:
         if runtime.current_process_owns_service_instance():
             runtime.release_service_instance_lock()
+
+
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('populated', [False, True], ids=['empty-released-store', 'alarm-and-days'])
+def test_guarded_move_retains_baseline_without_exclusive_rename(tmp_path, monkeypatch, populated):
+    from storage import backups, device_cutover as cut, mobile_store_file
+    from tests.fixtures.device_fresh_paired import started_pair
+
+    released_home(tmp_path, 'v3.2.10', monkeypatch, 'released_health_phone.py', 'pair' if populated else 'pending-connect')
+    main = paths.get_sqlite_state_path()
+    old = main.parent / 'mobile' / 'mobile.sqlite3'
+    inode = old.stat().st_ino
+    with closing(sqlite3.connect(old.as_uri() + '?mode=ro', uri=True)) as db:
+        days = db.execute('SELECT * FROM health_days').fetchall()
+    assert bool(days) == populated
+    if populated:
+        from storage.agent_session_rows import create_agent_session_row
+        from storage.db import get_cached_sqlite_engine
+        with get_cached_sqlite_engine().begin() as conn:
+            session = create_agent_session_row(conn, scope_id=None, session_anchor=None, agent_backend='fixture', workdir=str(tmp_path))
+        system_schedule_service.create_operation(session_id=session, instance_id='instance', operation_id='retained-alarm',
+            kind='alarm', title='One', time_zone='UTC', fire_at=(datetime.now(timezone.utc)+timedelta(days=1)).isoformat())
+    def unsupported(*_):
+        raise mobile_store_file.UnsupportedPublication('no exclusive publication')
+    monkeypatch.setattr(mobile_store_file, 'rename_exclusive', unsupported)
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    with started_pair(monkeypatch, V2Config.load(), test_root=tmp_path) as source:
+        assert source.private == old and source.file_identity[1] == inode
+        with source.mobile_store().transaction(read_only=True) as private:
+            assert [tuple(r) for r in private.execute('SELECT * FROM health_days')] == days
+        with closing(sqlite3.connect(main)) as db:
+            record = cut._phase(db)
+            assert 'empty_move' not in record and record['phase'] == 'paired'
+            assert record['publication'] == 'retained-baseline' and source.baseline.name == record['stage']
+            assert bool(db.execute(f'SELECT 1 FROM {cut.PREFIX}system_schedule_operations LIMIT 1').fetchone()) == populated
+        before = {p.name: (p.stat().st_ino, p.read_bytes()) for p in source.baseline.iterdir()}
+    # Exercise the real pruning and temporary-probe cleanup entry points after releasing the service lock.
+    stale = old.parent / '.publication-check-abcdefgh'
+    stale.mkdir()
+    (stale / 'src').mkdir()
+    with pytest.raises(mobile_store_file.UnsupportedPublication):
+        mobile_store_file.require_directory_publication(old.parent)
+    assert not stale.exists()
+    backups.prune_sqlite_startup_backups(main)
+    with started_pair(monkeypatch, V2Config.load(), test_root=tmp_path) as reopened:
+        assert reopened == source
+        assert {p.name: (p.stat().st_ino, p.read_bytes()) for p in reopened.baseline.iterdir()} == before
 
 
 @pytest.mark.no_sqlite_template
