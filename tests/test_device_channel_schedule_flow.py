@@ -450,23 +450,39 @@ def test_push_discloses_only_to_exact_attested_native_target(paired_flow, monkey
     assert devices.show_request(ctx, req['id'])['request']['notified']
 
 
-def test_restart_expires_unclaimed_request_and_drains_origin_once(paired_flow, monkeypatch):
+@pytest.mark.asyncio
+async def test_restart_expires_unclaimed_request_and_drains_origin_once(paired_flow, tmp_path, monkeypatch):
     import json
     from core import scheduled_tasks
-    from core.handlers import device_schedule_recovery as recovery
 
     ctx, _, _, _ = paired_flow
     req = create(ctx)
     from storage.models import agent_runs
-    request_store = scheduled_tasks.TaskExecutionStore()
-    with paired_store().transaction() as private:
+    service = scheduled_tasks.ScheduledTaskService(controller=SimpleNamespace(platform_settings_managers={}),
+                                                 store=scheduled_tasks.ScheduledTaskStore(tmp_path / 'tasks.json'))
+    # Register real APScheduler jobs, but advance only the device deadline in this test.
+    from functools import partial
+    monkeypatch.setattr(service.scheduler, 'start', partial(service.scheduler.start, paused=True))
+    with paired_store().transaction(read_only=True) as private:
         row = private.execute('SELECT deadline, callback_run FROM channel_requests WHERE id=?', (req['id'],)).fetchone()
         deadline, run = row['deadline'], row['callback_run']
-    assert recovery.recover_paired(request_store) == (deadline, False)
-    with paired_store().transaction() as private:
-        private.execute('UPDATE channel_requests SET deadline=0 WHERE id=?', (req['id'],))
-    recovery.recover_paired(request_store)
-    recovery.recover_paired(request_store)
+    service.start()
+    try:
+        await service._mobile_probe
+        job = service.scheduler.get_job('device-channel-deadline')
+        assert job is not None and job.trigger.run_date.timestamp() == pytest.approx(deadline, abs=1e-5, rel=0)
+        with get_cached_sqlite_engine().connect() as reg:
+            assert reg.execute(agent_runs.select().where(agent_runs.c.id == run)).first() is None
+        with paired_store().transaction() as private:
+            private.execute('UPDATE channel_requests SET deadline=0 WHERE id=?', (req['id'],))
+        for _ in range(2):  # A duplicate dequeued timer must not spend the obligation twice.
+            await job.func(*job.args)
+            await service._mobile_probe
+        with paired_store().transaction(read_only=True) as private:
+            assert tuple(private.execute('SELECT state,continuation,callback_run FROM channel_requests WHERE id=?',
+                                         (req['id'],)).fetchone()) == ('expired', 'sent', run)
+    finally:
+        await service.stop()
     with get_cached_sqlite_engine().connect() as db:
         callback, = db.execute(agent_runs.select().where(agent_runs.c.source_actor == 'device:'+req['id'])).mappings()
     assert (callback['session_id'], callback['id']) == ('source', run)
