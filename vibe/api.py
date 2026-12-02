@@ -1397,12 +1397,13 @@ def save_config(
 
 
 def _require_preserved_config_access(current: V2Config, candidate: V2Config) -> None:
-    """Generic manager saves cannot change admission or pairing, even via aliases."""
+    """Generic manager saves cannot change Owner-only settings."""
     from vibe.authorization import InstanceAuthorizationError
 
     def policy(config):
         return (
             config.remote_access,
+            config.runtime.tmpdir,
             config.ui.trusted_public_origins,
             tuple(
                 bool(getattr(getattr(config, p), "require_bind", False))

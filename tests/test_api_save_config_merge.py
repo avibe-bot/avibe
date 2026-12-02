@@ -1332,6 +1332,21 @@ def test_partial_save_preserves_skill_observability_policy(
     assert V2Config.load().runtime.skill_observability_enabled is enabled
 
 
+def test_only_owner_can_change_runtime_tmpdir(monkeypatch, tmp_path, sqlite_schema_db_factory):
+    from vibe.authorization import AuthorizationContext, InstanceAuthorizationError
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    sqlite_schema_db_factory(tmp_path / "state" / "vibe.sqlite")
+    api.save_config(_full_config_payload())
+    member = AuthorizationContext(instance_role="member", is_remote=True)
+    patch = {"runtime": {"tmpdir": str(tmp_path / "scratch")}}
+    with pytest.raises(InstanceAuthorizationError) as exc:
+        api.save_config(patch, user_context=member)
+    assert exc.value.minimum_role == "owner"
+    assert V2Config.load().runtime.tmpdir == ""
+    assert api.save_config(patch).runtime.tmpdir == str(tmp_path / "scratch")
+
+
 def test_full_config_serializers_cover_every_config_field(monkeypatch, tmp_path, sqlite_schema_db_factory):
     """Mechanism guard for the whole class: both full-config serializers
     (``V2Config.save`` on disk and ``config_to_payload``, the save merge base)

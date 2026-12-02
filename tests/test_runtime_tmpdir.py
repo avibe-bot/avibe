@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -25,6 +26,31 @@ def mounted_volume(monkeypatch, tmp_path):
 
     monkeypatch.setattr(runtime_tmpdir, "_check_volume", check_volume)
     return tmp_path.resolve()
+
+
+@pytest.fixture
+def system_scratch(monkeypatch, tmp_path):
+    if sys.platform == "darwin":
+        native = tmp_path / "native-system-temp"
+        native.mkdir(mode=0o700)
+        confstr = os.confstr
+        monkeypatch.setattr(os, "confstr", lambda key: str(native) if key == 65537 else confstr(key))
+        return native
+    return paths.get_vibe_remote_dir().resolve() / "tmp"
+
+
+def _as_other_owner(monkeypatch, path):
+    original = os.fstat
+    selected = path.stat()
+
+    def fstat(fd):
+        info = original(fd)
+        if os.path.samestat(info, selected):
+            return SimpleNamespace(st_uid=os.geteuid() + 1, st_mode=info.st_mode,
+                                   st_dev=info.st_dev, st_ino=info.st_ino)
+        return info
+
+    monkeypatch.setattr(os, "fstat", fstat)
 
 
 def test_default_single_home_leaves_environment_and_python_temp_unchanged(monkeypatch, tmp_path, caplog):
@@ -51,7 +77,7 @@ def test_default_single_home_leaves_environment_and_python_temp_unchanged(monkey
     ("wrong owner", "not owned by the service user"),
     ("unwritable", "directory is not writable"),
 ])
-def test_refuses_an_unsafe_directory_and_clears_stale_tmpdir(mounted_volume, monkeypatch, caplog, problem, reason):
+def test_refuses_an_unsafe_directory_and_uses_private_fallback(mounted_volume, system_scratch, monkeypatch, caplog, problem, reason):
     path = mounted_volume / "scratch"
     if problem == "missing":
         path = mounted_volume / "not-mounted" / "scratch"
@@ -62,29 +88,79 @@ def test_refuses_an_unsafe_directory_and_clears_stale_tmpdir(mounted_volume, mon
     else:
         path.mkdir(mode=0o755 if problem == "wrong mode" else 0o700)
         if problem == "wrong owner":
-            monkeypatch.setattr(os, "geteuid", lambda: path.stat().st_uid + 1)
+            _as_other_owner(monkeypatch, path)
         elif problem == "unwritable":
             original_open = os.open
 
+            unwritable = path.stat()
+
             def open_file(name, flags, *args, **kwargs):
-                if flags & os.O_CREAT:
+                if flags & os.O_CREAT and os.path.samestat(os.fstat(kwargs["dir_fd"]), unwritable):
                     raise PermissionError(13, "Permission denied")
                 return original_open(name, flags, *args, **kwargs)
 
             monkeypatch.setattr(os, "open", open_file)
     env = {"TMPDIR": str(path), "KEEP": "unchanged"}
     assert not runtime_tmpdir.apply_runtime_tmpdir(str(path), env, logging.getLogger(__name__))
-    assert env == {"KEEP": "unchanged"}
+    assert env == {"KEEP": "unchanged", "TMPDIR": str(system_scratch)}
+    assert stat.S_IMODE(system_scratch.stat().st_mode) == 0o700
     [record] = caplog.records
-    assert "TMPDIR unset" in record.message and reason in record.message
+    assert "using system scratch" in record.message and reason in record.message
     if problem == "wrong mode":
         assert stat.S_IMODE(path.stat().st_mode) == 0o755
     if problem == "missing":
         assert not path.parent.exists()
 
 
+@pytest.mark.parametrize("problem,reason", [
+    ("other owner", "not owned by root or the service user"),
+    ("group writable", "writable by group or others"),
+    ("world writable", "writable by group or others"),
+    ("symlink", "not a real directory"),
+])
 @pytest.mark.skipif(os.name != "posix", reason="POSIX temp permissions")
-def test_service_entry_rechecks_config_on_each_start_and_child_inherits_it(mounted_volume, monkeypatch, caplog):
+def test_rejects_unsafe_ancestors_even_with_a_private_leaf(mounted_volume, system_scratch, monkeypatch, caplog, problem, reason):
+    bad = mounted_volume / "ancestor"
+    if problem == "symlink":
+        actual = mounted_volume / "actual"
+        actual.mkdir()
+        bad.symlink_to(actual, target_is_directory=True)
+    else:
+        bad.mkdir()
+        if problem == "other owner":
+            _as_other_owner(monkeypatch, bad)
+        else:
+            bad.chmod(0o775 if problem == "group writable" else 0o777)
+    parent = bad / "parent"
+    parent.mkdir(mode=0o700)
+    leaf = parent / "scratch"
+    leaf.mkdir(mode=0o700)
+    env = {}
+    assert not runtime_tmpdir.apply_runtime_tmpdir(str(leaf), env, logging.getLogger(__name__))
+    assert env == {"TMPDIR": str(system_scratch)}
+    assert reason in caplog.text
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin extended ACLs")
+def test_darwin_ancestor_acl_denies_are_safe_but_grants_are_refused(mounted_volume, system_scratch, caplog):
+    parent = mounted_volume / "parent"
+    parent.mkdir(mode=0o700)
+    leaf = parent / "scratch"
+    leaf.mkdir(mode=0o700)
+    subprocess.run(["/bin/chmod", "+a", "everyone deny delete", str(parent)], check=True)
+    try:
+        assert runtime_tmpdir.apply_runtime_tmpdir(str(leaf), {})
+        subprocess.run(["/bin/chmod", "+a", "everyone allow delete_child", str(parent)], check=True)
+        env = {}
+        assert not runtime_tmpdir.apply_runtime_tmpdir(str(leaf), env, logging.getLogger(__name__))
+        assert env == {"TMPDIR": str(system_scratch)}
+        assert "ancestor has an extended ACL grant" in caplog.text
+    finally:
+        subprocess.run(["/bin/chmod", "-N", str(parent)], check=True)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX temp permissions")
+def test_service_entry_rechecks_config_on_each_start_and_child_inherits_it(mounted_volume, system_scratch, monkeypatch, caplog):
     # The first entry has a login-like environment; the second inherits an
     # Agent's stale override the way the restart supervisor would.
     home = mounted_volume / "home"
@@ -101,6 +177,7 @@ def test_service_entry_rechecks_config_on_each_start_and_child_inherits_it(mount
     scratch = mount_parent / "scratch"
     config = V2Config.default()
     config.runtime.tmpdir = str(scratch)
+    expected_system_path = system_scratch if sys.platform == "darwin" else home / ".avibe" / "tmp"
     config.save()
 
     class StopBeforeService(BaseException):
@@ -128,15 +205,24 @@ def test_service_entry_rechecks_config_on_each_start_and_child_inherits_it(mount
         mount_parent.rmdir()
         with pytest.raises(StopBeforeService):
             service_main.main()
-    assert inherited == [str(scratch), "None"]
-    first, second = [r.message for r in caplog.records if "runtime.tmpdir" in r.message]
+        config.runtime.tmpdir = ""
+        config.save()
+        # Restart from an Agent that still carries the last selected override.
+        monkeypatch.setenv("TMPDIR", str(scratch))
+        monkeypatch.setenv("AVIBE_MANAGED_TMPDIR", str(scratch))
+        with pytest.raises(StopBeforeService):
+            service_main.main()
+    assert inherited == [str(scratch), str(expected_system_path), str(expected_system_path)]
+    first, second, third = [r.message for r in caplog.records if "runtime.tmpdir" in r.message]
     assert "Using runtime.tmpdir" in first
-    assert "TMPDIR unset" in second
+    assert "using system scratch" in second
+    assert "runtime.tmpdir disabled" in third
+    assert "AVIBE_MANAGED_TMPDIR" not in os.environ
     assert not mount_parent.exists()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX volume check")
-def test_visible_stub_on_startup_filesystem_is_not_treated_as_mounted(tmp_path, monkeypatch, caplog):
+def test_visible_stub_on_startup_filesystem_is_not_treated_as_mounted(tmp_path, system_scratch, monkeypatch, caplog):
     # The stub is visible and writable; checking only exists()/mkdir would
     # create scratch on the startup filesystem when the disk is late.
     original_stat = os.stat

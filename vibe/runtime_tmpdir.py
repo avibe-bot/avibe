@@ -8,6 +8,8 @@ import stat
 import sys
 import tempfile
 from collections.abc import MutableMapping
+from contextlib import ExitStack
+from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
@@ -26,92 +28,162 @@ def _check_volume(path: Path, device: int) -> None:
 
         import psutil
 
-        # psutil exposes Darwin's MNT_IGNORE_OWNERSHIP mount flag. An apparent
-        # matching uid and 0700 are not enough on a noowners volume.
-        mount = max(
-            (part for part in psutil.disk_partitions(all=True) if path.is_relative_to(part.mountpoint)),
-            key=lambda part: len(part.mountpoint),
-        )
+        # st_uid is not authoritative anywhere on a noowners mount; check the
+        # target volume and any mounted ancestors of its path.
+        mounts = [part for part in psutil.disk_partitions(all=True) if path.is_relative_to(part.mountpoint)]
+        mount = max(mounts, key=lambda part: len(part.mountpoint))
         if os.stat(mount.mountpoint).st_dev != device:
             raise ValueError("the scratch volume changed during validation")
-        if "ignore-ownership" in mount.opts.split(","):
-            raise ValueError("the scratch volume ignores file ownership")
+        if any("ignore-ownership" in part.opts.split(",") for part in mounts):
+            raise ValueError("the scratch volume or an ancestor mount ignores file ownership")
 
 
-def _check_macos_acl(fd: int) -> None:
-    # Extended Darwin ACLs can grant access despite 0700. Refuse any ACL on
-    # this dedicated scratch directory, rather than changing a user's ACL.
+@lru_cache(maxsize=1)
+def _darwin_acl_lib():
     import ctypes
-    from errno import ENOENT
 
     libc = ctypes.CDLL(None, use_errno=True)
     libc.acl_get_fd_np.argtypes = (ctypes.c_int, ctypes.c_int)
     libc.acl_get_fd_np.restype = ctypes.c_void_p
+    libc.acl_get_entry.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
+    libc.acl_get_tag_type.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint))
     libc.acl_free.argtypes = (ctypes.c_void_p,)
+    return libc
+
+
+def _check_macos_acl(fd: int, *, ancestor: bool) -> None:
+    """Deny-only ancestor ACLs are safe; a leaf must have no extended ACL."""
+    import ctypes
+    from errno import EINVAL, ENOENT
+
+    libc = _darwin_acl_lib()
     acl = libc.acl_get_fd_np(fd, 0x100)  # ACL_TYPE_EXTENDED
-    if acl:
-        libc.acl_free(acl)
-        raise ValueError("the directory has an extended ACL")
-    error = ctypes.get_errno()
-    if error != ENOENT:  # No extended ACL.
+    if not acl:
+        error = ctypes.get_errno()
+        if error == ENOENT:  # No extended ACL.
+            return
         raise OSError(error, os.strerror(error))
+    try:
+        if not ancestor:
+            raise ValueError("the directory has an extended ACL")
+        entry = ctypes.c_void_p()
+        entry_id = 0  # ACL_FIRST_ENTRY
+        while libc.acl_get_entry(acl, entry_id, ctypes.byref(entry)) == 0:
+            tag = ctypes.c_uint()
+            if libc.acl_get_tag_type(entry, ctypes.byref(tag)) != 0:
+                error = ctypes.get_errno()
+                raise OSError(error, os.strerror(error))
+            if tag.value != 2:  # ACL_EXTENDED_DENY; refuse any grant conservatively.
+                raise ValueError("ancestor has an extended ACL grant")
+            entry_id = -1  # ACL_NEXT_ENTRY
+        error = ctypes.get_errno()
+        if error != EINVAL:  # Darwin's end-of-entries result.
+            raise OSError(error, os.strerror(error))
+    finally:
+        libc.acl_free(acl)
+
+
+def _check_ancestor(path: Path, fd: int, info: os.stat_result) -> None:
+    if info.st_uid not in (0, os.geteuid()):
+        raise ValueError(f"ancestor {str(path)!r} is not owned by root or the service user")
+    if info.st_mode & 0o022 and not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX):
+        raise ValueError(f"ancestor {str(path)!r} is writable by group or others")
+    if sys.platform == "darwin":
+        _check_macos_acl(fd, ancestor=True)
+
+
+def _open_dir(name: str, parent_fd: int | None = None) -> int:
+    try:
+        return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except OSError as exc:
+        from errno import ELOOP, ENOTDIR
+
+        if exc.errno in (ELOOP, ENOTDIR):
+            raise ValueError(f"{name!r} is not a real directory (symlinks are not accepted)") from exc
+        raise
+
+
+def _private_directory(path: Path, *, external: bool) -> Path:
+    # Walk from / through held descriptors. /Volumes is a real directory, not
+    # a symlink exception. No configured component is resolved through an alias.
+    with ExitStack() as held:
+        fd = _open_dir("/")
+        held.callback(os.close, fd)
+        component = Path("/")
+        chain = [(component, os.fstat(fd))]
+        for name in path.parts[1:-1]:
+            _check_ancestor(component, fd, chain[-1][1])
+            component /= name
+            try:
+                fd = _open_dir(name, fd)
+            except FileNotFoundError as exc:
+                raise ValueError("the scratch volume or parent directory is missing") from exc
+            held.callback(os.close, fd)
+            chain.append((component, os.fstat(fd)))
+        _check_ancestor(component, fd, chain[-1][1])
+
+        try:
+            leaf = _open_dir(path.name, fd)
+        except FileNotFoundError:
+            # Create only the leaf, never through an unavailable mount.
+            if external:
+                _check_volume(component, chain[-1][1].st_dev)
+            try:
+                os.mkdir(path.name, mode=0o700, dir_fd=fd)
+            except FileExistsError:
+                pass  # A concurrent startup won; treat it as pre-existing.
+            leaf = _open_dir(path.name, fd)
+        held.callback(os.close, leaf)
+        info = os.fstat(leaf)
+        if external:
+            _check_volume(path, info.st_dev)
+        if info.st_uid != os.geteuid():
+            raise ValueError("not owned by the service user")
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError("directory mode is not 0700")
+        if sys.platform == "darwin":
+            _check_macos_acl(leaf, ancestor=False)
+        probe = f".avibe-tmpdir-{uuid4().hex}"
+        try:
+            os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=leaf))
+            os.unlink(probe, dir_fd=leaf)
+        except OSError as exc:
+            raise ValueError(f"directory is not writable: {exc.strerror}") from exc
+        # The path exported to children must still name the tree we checked.
+        if any(not os.path.samestat(p.lstat(), s) for p, s in [*chain, (path, info)]):
+            raise ValueError("the directory or an ancestor changed during validation")
+    return path
 
 
 def _private_tmpdir(configured: object) -> Path:
-    if not isinstance(configured, str) or not configured:
-        raise ValueError("expected an absolute path")
-    path = Path(configured)
-    if not path.is_absolute() or not path.name or ".." in path.parts:
-        raise ValueError("expected an absolute path without '..'")
     if os.name != "posix":
         raise ValueError("private scratch volumes require POSIX directory permissions")
+    if not isinstance(configured, str):
+        raise ValueError("expected an absolute path")
+    path = Path(configured)
+    if path.anchor != "/" or not path.name or ".." in path.parts:
+        raise ValueError("expected an absolute path without '..'")
+    return _private_directory(path, external=True)
 
-    try:
-        parent = path.parent.resolve(strict=True)
-    except FileNotFoundError as exc:
-        raise ValueError("the scratch volume or parent directory is missing") from exc
-    path = parent / path.name
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    parent_fd = os.open(parent, flags)
-    try:
+
+def _fallback_tmpdir() -> str | None:
+    if sys.platform == "darwin":
+        # Python's confstr_names omits this Darwin extension; use the SDK's
+        # _CS_DARWIN_USER_TEMP_DIR constant. Children need it in the environment.
         try:
-            entry = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            # Never mkdir -p through an unavailable mount; the operator supplies
-            # an existing parent and Avibe may create only its scratch leaf.
-            _check_volume(parent, os.fstat(parent_fd).st_dev)
-            try:
-                os.mkdir(path.name, mode=0o700, dir_fd=parent_fd)
-            except FileExistsError:
-                pass  # A concurrent startup won; treat it as pre-existing.
-            entry = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
-        if not stat.S_ISDIR(entry.st_mode):
-            raise ValueError("not a real directory (symlinks are not accepted)")
-        fd = os.open(path.name, flags, dir_fd=parent_fd)
-        try:
-            opened = os.fstat(fd)
-            if not os.path.samestat(entry, opened):
-                raise ValueError("the directory changed during validation")
-            _check_volume(path, opened.st_dev)
-            if opened.st_uid != os.geteuid():
-                raise ValueError("not owned by the service user")
-            if stat.S_IMODE(opened.st_mode) != 0o700:
-                raise ValueError("directory mode is not 0700")
-            if sys.platform == "darwin":
-                _check_macos_acl(fd)
-            probe = f".avibe-tmpdir-{uuid4().hex}"
-            try:
-                os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd))
-                os.unlink(probe, dir_fd=fd)
-            except OSError as exc:
-                raise ValueError(f"directory is not writable: {exc.strerror}") from exc
-            if not os.path.samestat(path.lstat(), opened):
-                raise ValueError("the directory changed during validation")
-        finally:
-            os.close(fd)
-    finally:
-        os.close(parent_fd)
-    return path
+            path = os.confstr(65537)
+            if path and Path(path).is_absolute() and not os.path.samefile(path, "/tmp"):
+                return path
+        except OSError:
+            pass  # The instance-private fallback below is still available.
+    if os.name == "posix":
+        # On Linux an unset TMPDIR generally selects shared /tmp. Use private
+        # instance scratch on the state filesystem instead. Never chmod an
+        # existing directory that fails the private-directory checks.
+        from config.paths import get_vibe_remote_dir
+
+        return str(_private_directory(get_vibe_remote_dir().resolve(strict=True) / "tmp", external=False))
+    return None  # On non-POSIX the opted-in feature is not supported.
 
 
 def apply_runtime_tmpdir(
@@ -119,35 +191,37 @@ def apply_runtime_tmpdir(
 ) -> bool:
     """Apply at process startup; False means an opted-in directory was refused."""
     old_override = env.pop(_MANAGED_TMPDIR, None)
-    if old_override is not None and env.get("TMPDIR") == old_override:
-        env.pop("TMPDIR", None)
-    if configured == "":
+    if configured == "" and (old_override is None or env.get("TMPDIR") != old_override):
         return True
 
-    # An opted-in start never falls back to a caller's (possibly stale) TMPDIR.
-    env.pop("TMPDIR", None)
-    try:
-        path = str(_private_tmpdir(configured))
-    except (OSError, RuntimeError, ValueError) as exc:
-        if logger is not None:
-            logger.warning("Ignoring runtime.tmpdir %r; TMPDIR unset: %s", configured, exc)
-        return False
-    env["TMPDIR"] = env[_MANAGED_TMPDIR] = path
+    reason = None
+    if configured != "":
+        try:
+            path = str(_private_tmpdir(configured))
+        except (OSError, RuntimeError, ValueError) as exc:
+            reason = exc
+        else:
+            env["TMPDIR"] = env[_MANAGED_TMPDIR] = path
+            if logger is not None:
+                logger.info("Using runtime.tmpdir %r for TMPDIR", path)
+            return True
+
+    fallback = _fallback_tmpdir()
+    if fallback is None:
+        env.pop("TMPDIR", None)
+    else:
+        env["TMPDIR"] = fallback
     if logger is not None:
-        logger.info("Using runtime.tmpdir %r for TMPDIR", path)
-    return True
+        if reason is not None:
+            logger.warning("Ignoring runtime.tmpdir %r; using system scratch %r: %s", configured, fallback, reason)
+        else:
+            logger.info("runtime.tmpdir disabled; using system scratch %r", fallback)
+    return reason is None
 
 
 def configure_process_tmpdir(configured: object, logger: logging.Logger) -> None:
     """Set the process environment before any service children start."""
     previous = os.environ.get("TMPDIR")
-    valid = apply_runtime_tmpdir(configured, os.environ, logger)
-    if not valid and sys.platform == "darwin":
-        # CPython otherwise searches /tmp when TMPDIR is unset. Keep its own
-        # scratch on Darwin's per-user default without exporting a fallback.
-        try:
-            tempfile.tempdir = os.confstr(65537)  # _CS_DARWIN_USER_TEMP_DIR
-        except OSError:
-            tempfile.tempdir = None
-    elif configured != "" or previous != os.environ.get("TMPDIR"):
+    apply_runtime_tmpdir(configured, os.environ, logger)
+    if configured != "" or previous != os.environ.get("TMPDIR"):
         tempfile.tempdir = os.environ.get("TMPDIR")
