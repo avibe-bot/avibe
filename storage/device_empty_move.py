@@ -46,13 +46,17 @@ def released_health_protected(registry):
     return False
 
 
+def both_siblings_absent(registry):
+    return all(released_health_absent(p) for p in {registry, registry.resolve()})
+
+
 def empty_at_parent(db: sqlite3.Connection, registry: Path) -> bool:
     """Called on the actual parent snapshot; missing or unreadable tables are not proof."""
     if not db.in_transaction:
         raise RuntimeError('Device-empty admission needs a physical SQLite transaction')
     return (not _registered(db)
             and not any(db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone() for table in MAIN_TABLES)
-            and released_health_absent(registry))
+            and both_siblings_absent(registry))
 
 
 class EmptyPublicationUnavailable(Exception):
@@ -65,7 +69,7 @@ class DeviceDataAppeared(Exception):
 
 def candidate(db, registry):
     from core import device_channel_release
-    if not device_channel_release.SHIPS_V1 or not released_health_absent(registry):
+    if not device_channel_release.SHIPS_V1 or not both_siblings_absent(registry):
         return False
     if db is None:
         return True  # Newly created registry; the revision must check all tables again.
@@ -111,7 +115,7 @@ def seal_empty(conn, cfg, revision, parent):
             raise EmptyPublicationUnavailable()
     except OSError as exc:
         raise EmptyPublicationUnavailable() from exc
-    if not empty_at_parent(db, main):
+    if not empty_at_parent(db, binding.original):
         raise DeviceDataAppeared()
     for table in MAIN_TABLES:
         db.execute(f'ALTER TABLE {table} RENAME TO {cut.PREFIX}{table}')

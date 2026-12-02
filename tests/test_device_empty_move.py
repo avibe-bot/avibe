@@ -183,6 +183,46 @@ def test_unsupported_empty_publication_starts_at_parent_and_retries(tmp_path, mo
 
 
 @pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('layout', ['same-dir', 'cross-dir', 'selected-health', 'physical-health'])
+def test_service_empty_move_checks_registry_alias_and_both_health_siblings(tmp_path, monkeypatch, layout):
+    import main
+    from storage import device_cutover as cut
+    from storage.mobile_store import MobileStore
+
+    released_home(tmp_path, 'v3.2.10', monkeypatch, 'released_schedule_items.py', '--empty')
+    V2Config.default().save()
+    selected = paths.get_sqlite_state_path()
+    physical = ((selected.parent if layout == 'same-dir' else tmp_path / 'volume') / 'registry.sqlite')
+    physical.parent.mkdir(exist_ok=True)
+    selected.rename(physical)
+    selected.symlink_to(physical)
+    before = physical.stat().st_ino
+    protected = layout.endswith('-health')
+    if protected:
+        private = (selected if layout == 'selected-health' else physical).parent / 'mobile' / 'mobile.sqlite3'
+        MobileStore(private)
+        contents = private.read_bytes()
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    monkeypatch.setattr(handoff.processes, 'discover', lambda **_: pytest.fail('alias reached census'))
+    if protected:
+        migrations.run_migrations(selected, move_empty=True)
+        assert private.read_bytes() == contents and handoff.cut_state() == 'predecessor'
+    else:
+        try:
+            with main._shipping_preparation() as prepare:
+                prepare(V2Config.load())
+            assert handoff.cut_state() == 'paired'
+            assert not handoff._status_path().exists() and device_update_hold.update_hold() is None
+            with closing(sqlite3.connect(selected)) as db:
+                db.execute('BEGIN')
+                assert cut.open_paired_source(db).existing_store() is None
+        finally:
+            if runtime.current_process_owns_service_instance():
+                runtime.release_service_instance_lock()
+    assert selected.is_symlink() and selected.stat().st_ino == physical.stat().st_ino == before
+
+
+@pytest.mark.no_sqlite_template
 def test_lazy_ensure_stays_at_parent_until_service_moves_empty_home(tmp_path, monkeypatch):
     from storage import db as factory
     from storage.compatibility import read_compatibility_epoch

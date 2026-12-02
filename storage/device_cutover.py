@@ -566,7 +566,7 @@ def _completed_main(db, main=None):
     main = paths.get_sqlite_state_path() if main is None else main
     _require(Path(db.execute('PRAGMA database_list').fetchone()[2]).samefile(main))
     record = _phase(db)
-    _require(record['phase'] == 'paired' and _check_file(main) == record['main_file'])
+    _require(record['phase'] == 'paired' and _check_file(main.resolve(strict=True)) == record['main_file'])
     graph = _script_directory(alembic_config(main))
     boundary = device_boundary(graph)
     stamps = db.execute('SELECT version_num FROM alembic_version LIMIT 2').fetchall()
@@ -618,9 +618,14 @@ def completed_main_generation(registry):
         return record['cut'], record['file']
 
 
-def _check_live_private(record) -> bool:
+def _paired_paths(db, record):
+    main = Path(db.execute('PRAGMA database_list').fetchone()[2]).resolve(strict=True)
+    old = main.parent / 'mobile' / 'mobile.sqlite3' if record.get('empty_move') else _legacy_path()
+    return main, old
+
+
+def _check_live_private(record, old) -> bool:
     """Check only live file evidence. True is the witnessed-empty layout."""
-    old = _legacy_path()
     cut, file = record['cut'], record['file']
     if file is not None:
         _require(_check_file(old, private=True) == file)
@@ -646,7 +651,7 @@ def completed_start_private_available(registry: sqlite3.Connection) -> bool:
         record = _completed_main(db)  # failures here must never become degraded success
         # Reads of this main must succeed independently of private availability.
         registered = _registered(db) if record['file'] is None else None
-        old = _legacy_path()
+        _, old = _paired_paths(db, record)
         if _missing_entry(old.parent):
             return False
         _private_dir(old.parent)
@@ -661,7 +666,7 @@ def completed_start_private_available(registry: sqlite3.Connection) -> bool:
             return False
         _baseline_contents(record, baseline, check_bytes=True)
         try:
-            empty = _check_live_private(record)
+            empty = _check_live_private(record, old)
         except (FileNotFoundError, CutoverNotReady):
             return False
         _require(not empty or not registered)
@@ -679,12 +684,12 @@ def open_paired_source(registry: sqlite3.Connection | Connection) -> SealedSourc
     with _not_ready():
         db = _registry_transaction(registry)
         record = _completed_main(db)
-        main, old = paths.get_sqlite_state_path(), _legacy_path()
+        main, old = _paired_paths(db, record)
         cut, file = record['cut'], record['file']
         baseline = old.parent / ('baseline-' + cut)
         _private_dir(old.parent)
         _baseline_contents(record, baseline, check_bytes=False)
-        if _check_live_private(record):
+        if _check_live_private(record, old):
             _require(not _registered(db))
         return SealedSource(cut, main, old if file is not None else None, baseline, tuple(file) if file else None, record['manifest'])
 
