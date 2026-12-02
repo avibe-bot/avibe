@@ -1,6 +1,6 @@
 """Real service issuer and Alembic stamp; only enumerate test-owned processes."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 import os
 from pathlib import Path
 import sqlite3
@@ -25,74 +25,104 @@ pytestmark = pytest.mark.no_sqlite_template
 
 @pytest.mark.parametrize('fresh', [True, False], ids=['absent-registry', 'existing-registry'])
 def test_service_issues_on_real_exclusion_through_alembic_commit_and_pair(monkeypatch, tmp_path, fresh):
+    from config.v2_config import V2Config
+    from core import device_channel_release
+    from storage.device_migration_target import device_boundary
+    import main as service
+
     main = paths.get_sqlite_state_path()
-    if not fresh:
+    if fresh:
+        assert not os.path.lexists(main) and not os.path.lexists(main.parent / 'mobile' / 'mobile.sqlite3')
+        monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+        revision = device_boundary(migrations._script_directory(migrations.alembic_config(main))).revision
+        graph = nullcontext(revision)
+    else:
         ensure_sqlite_state()
         MobileStore()
+        graph = cut_graph(tmp_path)
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
-    with cut_graph(tmp_path) as revision:
-        try:
-            with handoff.storage_start():
-                guard = handoff.current_guard()
-                # Same file via another parent spelling still is not the path
-                # selected by this handoff. Neither guarded writer may open it.
-                alias = tmp_path / 'registry-dir-alias'
-                alias.symlink_to(main.parent, target_is_directory=True)
-                with monkeypatch.context() as changed:
-                    changed.setattr(paths, 'get_sqlite_state_path', lambda: alias / main.name)
-                    changed.setattr(sqlite3, 'connect', lambda *a, **kw: pytest.fail('unbound registry open'))
-                    with pytest.raises(cut.CutoverNotReady):
-                        guard.connect_registry()
-                    with pytest.raises(cut.CutoverNotReady):
-                        cut.verify_sealed_source(guard=guard)
-                with pytest.raises(RuntimeError, match='borrowed'):
-                    runtime.release_service_instance_lock()
-                ordinary = create_engine(migrations.sqlite_url(main), poolclass=NullPool)
-                try:
-                    with ordinary.begin() as conn:
-                        conn.exec_driver_sql('BEGIN')
-                        with pytest.raises(cut.CutoverNotReady):
-                            cut.seal_schedule(conn, guard=guard)
-                finally:
-                    ordinary.dispose()
-                migrations.run_migrations(main, revision=revision)
-                assert handoff.cut_state() == 'main'
-                guard.require_live()
-            assert runtime.current_process_owns_service_instance()
-            with pytest.raises(cut.CutoverNotReady):
-                guard.require_live()
-            assert handoff.cut_state() == 'paired'
-            with closing(sqlite3.connect(main)) as db:
-                db.execute('BEGIN')
-                assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(revision,)]
-                source = cut.open_paired_source(db)
-                assert (source.private is None) is fresh
-                assert (source.baseline / 'main.sqlite3').is_file()
-        finally:
-            runtime.release_service_instance_lock()
-        def unexpected(*_, **__):
-            pytest.fail('paired startup repeated discovery, a seal, or the private open')
-        monkeypatch.setattr(handoff.processes, 'discover', unexpected)
-        monkeypatch.setattr(cut, 'verify_sealed_source', unexpected)
-        monkeypatch.setattr(cut, '_private_input', unexpected)
-        handoff._status('registry_phase_unknown')
-        assert handoff.local_status()['start_result'] == {'reason': 'registry_phase_unknown'}
+    with graph as revision:
         if fresh:
-            # An unexpected directory is not a receipt and is not ours to remove.
-            entry = handoff._status_path()
-            entry.unlink()
-            entry.mkdir()
-            (entry / 'keep').write_bytes(b'unrelated')
-        try:
-            with handoff.storage_start() as outcome:
-                assert isinstance(outcome, handoff.Paired)
-                assert handoff.local_status() is None
-                if fresh:
-                    assert (entry / 'keep').read_bytes() == b'unrelated'
-                with pytest.raises(handoff.DeviceNotReady):
-                    handoff.current_guard()
-        finally:
-            runtime.release_service_instance_lock()
+            try:
+                with service._shipping_preparation() as prepare:
+                    with pytest.raises(handoff.DeviceNotReady):
+                        handoff.current_guard()
+                    prepare(V2Config.default())
+                assert handoff.cut_state() == 'paired'
+            finally:
+                if runtime.current_process_owns_service_instance():
+                    runtime.release_service_instance_lock()
+        else:
+            _check_guarded_issuer(monkeypatch, tmp_path, main, revision)
+        with closing(sqlite3.connect(main.as_uri() + '?mode=ro', uri=True)) as db:
+            db.execute('BEGIN')
+            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(revision,)]
+            source = cut.open_paired_source(db)
+            assert (source.private is None) is fresh
+            assert (source.baseline / 'main.sqlite3').is_file()
+        _check_paired_restart(monkeypatch, fresh)
+
+
+def _check_guarded_issuer(monkeypatch, tmp_path, main, revision):
+    try:
+        with handoff.storage_start():
+            guard = handoff.current_guard()
+            # Same file via another parent spelling still is not the path
+            # selected by this handoff. Neither guarded writer may open it.
+            alias = tmp_path / 'registry-dir-alias'
+            alias.symlink_to(main.parent, target_is_directory=True)
+            with monkeypatch.context() as changed:
+                changed.setattr(paths, 'get_sqlite_state_path', lambda: alias / main.name)
+                changed.setattr(sqlite3, 'connect', lambda *a, **kw: pytest.fail('unbound registry open'))
+                with pytest.raises(cut.CutoverNotReady):
+                    guard.connect_registry()
+                with pytest.raises(cut.CutoverNotReady):
+                    cut.verify_sealed_source(guard=guard)
+            with pytest.raises(RuntimeError, match='borrowed'):
+                runtime.release_service_instance_lock()
+            ordinary = create_engine(migrations.sqlite_url(main), poolclass=NullPool)
+            try:
+                with ordinary.begin() as conn:
+                    conn.exec_driver_sql('BEGIN')
+                    with pytest.raises(cut.CutoverNotReady):
+                        cut.seal_schedule(conn, guard=guard)
+            finally:
+                ordinary.dispose()
+            migrations.run_migrations(main, revision=revision)
+            assert handoff.cut_state() == 'main'
+            guard.require_live()
+        assert runtime.current_process_owns_service_instance()
+        with pytest.raises(cut.CutoverNotReady):
+            guard.require_live()
+        assert handoff.cut_state() == 'paired'
+    finally:
+        runtime.release_service_instance_lock()
+
+
+def _check_paired_restart(monkeypatch, fresh):
+    def unexpected(*_, **__):
+        pytest.fail('paired startup repeated discovery, a seal, or the private open')
+    monkeypatch.setattr(handoff.processes, 'discover', unexpected)
+    monkeypatch.setattr(cut, 'verify_sealed_source', unexpected)
+    monkeypatch.setattr(cut, '_private_input', unexpected)
+    handoff._status('registry_phase_unknown')
+    assert handoff.local_status()['start_result'] == {'reason': 'registry_phase_unknown'}
+    if fresh:
+        # An unexpected directory is not a receipt and is not ours to remove.
+        entry = handoff._status_path()
+        entry.unlink()
+        entry.mkdir()
+        (entry / 'keep').write_bytes(b'unrelated')
+    try:
+        with handoff.storage_start() as outcome:
+            assert isinstance(outcome, handoff.Paired)
+            assert handoff.local_status() is None
+            if fresh:
+                assert (entry / 'keep').read_bytes() == b'unrelated'
+            with pytest.raises(handoff.DeviceNotReady):
+                handoff.current_guard()
+    finally:
+        runtime.release_service_instance_lock()
 
 
 def test_service_replays_notice_staging_after_pair_commit(tmp_path, monkeypatch):
