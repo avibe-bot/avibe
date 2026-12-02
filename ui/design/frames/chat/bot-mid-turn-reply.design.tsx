@@ -1,7 +1,7 @@
-// Bot mid-Turn reply (desktop 1192px & phone 390px, zh & en, light):
-// (1) the ⋯ menu with "Reply while working" off (default) and on,
-// (2) a Bot conversation showing an ordinary green mid-Turn reply with the working indicator underneath,
-// (3) the same conversation after the Turn finishes normally.
+// Bot mid-Turn reply (desktop 1192px & phone 390px, zh & en):
+// (1) the ⋯ menu with "Reply while working" off (default) and on (light & dark, also showing destructive "Reset conversation"),
+// (2) a Bot conversation showing an ordinary green mid-Turn reply with the working indicator underneath (light),
+// (3) the same conversation after the Turn finishes normally (light).
 import { Route, Routes } from 'react-router-dom';
 
 import { ChatPage } from '@/components/workbench/ChatPage';
@@ -116,7 +116,7 @@ const designFrames = frames([
     title: '伙伴中途回复 · 菜单开关关闭（桌面）',
     width: 1192,
     height: 760,
-    themes: ['light'],
+    themes: ['light', 'dark'],
     status: 'shipped',
     route: '/chat/ses_main',
     fixtures: menuFixtures(false),
@@ -128,7 +128,7 @@ const designFrames = frames([
     title: '伙伴中途回复 · 菜单开关关闭（手机 390px）',
     width: 390,
     height: 844,
-    themes: ['light'],
+    themes: ['light', 'dark'],
     status: 'shipped',
     route: '/chat/ses_main',
     fixtures: menuFixtures(false),
@@ -140,7 +140,7 @@ const designFrames = frames([
     title: '伙伴中途回复 · 菜单开关开启（桌面）',
     width: 1192,
     height: 760,
-    themes: ['light'],
+    themes: ['light', 'dark'],
     status: 'shipped',
     route: '/chat/ses_main',
     fixtures: menuFixtures(true),
@@ -152,7 +152,7 @@ const designFrames = frames([
     title: '伙伴中途回复 · 菜单开关开启（手机 390px）',
     width: 390,
     height: 844,
-    themes: ['light'],
+    themes: ['light', 'dark'],
     status: 'shipped',
     route: '/chat/ses_main',
     fixtures: menuFixtures(true),

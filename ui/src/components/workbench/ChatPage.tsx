@@ -5126,6 +5126,7 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
                 group: 'lifecycle' as const,
                 icon: MessageSquarePlus,
                 label: t('bots.conversation.reset'),
+                danger: true,
                 onSelect: onResetConversation,
               },
             ]
