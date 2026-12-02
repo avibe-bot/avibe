@@ -640,31 +640,63 @@ def test_erase_fences_unspent_legacy_and_unactivated_channel_work(phones,prior):
     assert not devices.health_status(invocation())['connected']
 
 
-@pytest.mark.parametrize('superseded', [True,False], ids=['older-observation','confirmed-transfer'])
-def test_only_an_ordered_live_owner_change_can_purge_days(phones, monkeypatch, superseded):
+@pytest.mark.parametrize('case', ['older-observation', 'confirmed-transfer', 'link-only', 'cached', 'absent', 'substituted'])
+def test_only_an_ordered_live_owner_change_can_purge_days(phones, monkeypatch, case):
+    from pathlib import Path
+    from types import SimpleNamespace
     from vibe import permissions, runtime
-    from storage import mobile_read_proof as proof
+    from storage import device_health_source as sources, mobile_read_proof as proof
 
     store,add = phones
     phone = add('owner','owner-observation').enroll()
     connect(phone,invocation(),['steps'])
+    devices.health_read(invocation(), ['steps'])  # real former-owner read audit
     before = values(store)
-    assert before
+    baseline = {p.name: p.read_bytes() for p in store.source.baseline.iterdir() if p.is_file()}
+    assert before and baseline
+    def audits():
+        with store.transaction(read_only=True) as db:
+            return [tuple(r) for r in db.execute('SELECT operation,caller FROM accesses ORDER BY rowid')]
+    old_audits = audits()
+    assert any(op == 'health.read' for op, _ in old_audits)
     original = permissions._get_current_permissions
     def answer(config):
         with monkeypatch.context() as m:
             m.setattr(permissions,'_get_current_permissions',original)
-            if superseded:
+            if case == 'older-observation':
                 with devices._live_transaction():
                     pass  # a newer, affirmative observation of the original owner
             reply = original(config)
         reply.projection['access']['owner']['user_id'] = 'transferred-owner'
+        if case == 'cached':
+            return SimpleNamespace(source='cache', projection=reply.projection)
         return reply
     runtime.acquire_service_instance_lock()
     try:
         monkeypatch.setattr(permissions,'_get_current_permissions',answer)
-        assert not proof.refresh_service_proof(store)
-        assert values(store) == (before if superseded else [])
+        path = Path(store.path)
+        held = path.with_name(path.name + '.held')
+        if case in ('absent', 'substituted'):
+            path.rename(held)
+            if case == 'substituted':
+                path.write_bytes(b'preserve foreign file')
+        assert not proof.refresh_service_proof(None if case == 'link-only' else store, periodic=True)
+        if case in ('absent', 'substituted'):
+            if case == 'substituted':
+                assert path.read_bytes() == b'preserve foreign file'
+                path.unlink()
+            else:
+                assert not path.exists()
+            held.rename(path)
+        if case == 'confirmed-transfer':
+            assert values(store) == [] and not store.active_device()
+            assert audits() == [('health.revoke', 'owner-transfer')]
+        else:
+            assert values(store) == before and audits() == old_audits
+            assert store.active_device()
+        with get_cached_sqlite_engine().connect() as reg:
+            assert sources.transfer_pending(reg) == (case in ('link-only', 'absent', 'substituted'))
+        assert {p.name: p.read_bytes() for p in store.source.baseline.iterdir() if p.is_file()} == baseline
     finally:
         runtime.release_service_instance_lock()
 
