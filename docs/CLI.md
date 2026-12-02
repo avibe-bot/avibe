@@ -147,7 +147,14 @@ or two more hours of activity. After that the goal is shown again and the line i
 marked `possibly stale`. `last` is the first sentence of the latest reply.
 `waits` lists the Session's armed Watches and Tasks and the Sessions it
 dispatched that are still open. Text from conversations is redacted as in the
-transcript, and nothing in a row comes from a model call.
+transcript, and nothing in a row comes from a model call. An unnamed message
+Task shows a short preview instead of its ID. A permanent Bot Session has no
+`from`: a message to a Bot does not start its Session.
+
+`--bot` also lists dispatched Sessions that have answered but are still live or
+were active in the last 6 hours (24 with `--all`). Matters come from the Bot’s
+open-matters index in `AGENTS.md`; one bullet can list several `name: target`
+entries separated by semicolons.
 
 `vibe who set` writes only the caller Session's own line; a line is what a Session
 says about itself. Like the other Bot commands, `vibe who` is available to the
