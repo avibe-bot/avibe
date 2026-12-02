@@ -392,6 +392,10 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
     });
     applyBootstrapCardView(card, enUnchanged, enCatalog);
     expect(card.messageEl.textContent).toBe(enUnchanged.message);
+    const enAmounts = card.messageEl.querySelectorAll('span.desktop-bootstrap__nowrap');
+    expect(enAmounts).toHaveLength(1);
+    expect(enAmounts[0]?.textContent).toBe('2.2 GB');
+    expect(card.messageEl.textContent?.includes('\u00a0')).toBe(false);
     expect(card.hintEl.hidden).toBe(false);
     expect(card.hintEl.textContent).toBe(enUnchanged.hint);
     expect(card.originRowEl.hidden).toBe(false);
