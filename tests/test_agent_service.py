@@ -743,23 +743,31 @@ def test_agent_service_restart_barrier_preserves_same_runtime_fifo() -> None:
     asyncio.run(_run())
 
 
-def test_agent_service_restart_wait_releases_gate_when_backend_disappears() -> None:
+@pytest.mark.parametrize("replace", [False, True])
+def test_agent_service_restart_wait_releases_gate_when_backend_disappears(replace) -> None:
     async def _run():
         controller = _Controller()
         service = AgentService(controller=controller)
         controller.agent_service = service
-        service.register(_RuntimeAgent())
-        service.begin_backend_drain("claude")
+        agent = _RuntimeAgent()
+        backend = "assistant-1234567890abcdef" if replace else "claude"
+        agent.name = backend
+        service.register(agent)
+        service.begin_backend_drain(backend)
 
         request = _request("waiting")
-        task = asyncio.create_task(service.handle_message("claude", request))
+        task = asyncio.create_task(service.handle_message(backend, request))
         await asyncio.sleep(0.01)
         gate = service._turn_gates[request.composite_session_id]
         assert gate.lock.locked() is True
         assert gate.token == ""
 
-        service.agents.pop("claude")
-        service.end_backend_drain("claude")
+        del service.agents[backend]
+        if replace:
+            replacement = _RuntimeAgent()
+            replacement.name = backend
+            service.register(replacement)
+        service.end_backend_drain(backend)
         with pytest.raises(KeyError):
             await task
         assert gate.lock.locked() is False

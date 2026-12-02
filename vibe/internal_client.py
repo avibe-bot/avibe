@@ -862,7 +862,12 @@ async def reconcile_agent_backends(
     socket_path: Optional[Path] = None,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
-    """Ask the controller to hot-apply persisted Agent backend config."""
+    """Hot-apply saved definitions; configured states are restarted, disabled or absent.
+
+    A 200/absent receipt confirms retirement after deletion. An unreachable
+    controller is not an absent backend. A lost reply after connecting proves
+    neither success nor that it is safe to start another controller.
+    """
 
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
@@ -878,7 +883,13 @@ async def reconcile_agent_backends(
                 json={"backends": backends},
             )
             _validate_response(resp, endpoint)
-    except _SOCKET_ERRORS as exc:
+    except _SOCKET_CONNECT_ERRORS as exc:
+        raise InternalServerUnavailable(str(exc)) from exc
+    except httpx.TransportError as exc:
+        from storage.configured_assistants import configured_id
+
+        if any(configured_id(backend) for backend in backends):
+            return {"status_code": 502, "body": {"ok": False, "error": "backend_reconcile_unacknowledged"}}
         raise InternalServerUnavailable(str(exc)) from exc
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
 

@@ -11,6 +11,10 @@
 - Reconnect by public-session binding using `session/resume`, or `session/load` with no live output listener installed. Failure of an advertised method fails the turn; it is not permission to send the prompt to a new native. Only a peer lacking both methods gets a bounded transcript on a fresh native. First prompts on new native conversations also carry the ordinary Avibe instructions, not vendor rule files.
 - Session-stable caller authority participates in process reuse. Per-turn Run, author and input IDs are not inherited. The public Session ID is authoritative; an ACP process cannot know a newly allocated native ID at spawn.
 
+## Live reconciliation receipt
+
+After committing a Settings mutation, call `await vibe.internal_client.reconcile_agent_backends([id])` once. The body of a `200` reply is `{ok: true, backends: [id], states: {id: state}}`. For configured IDs `restarted` means an enabled definition is registered or renewed (not that a process was launched); `disabled` means the disabled definition was applied; `absent` confirms removal, including idempotent removal when the row was already gone. These states never substitute a built-in backend. `InternalServerUnavailable` means IPC is unavailable, not proof that the service is stopped. A lost reply after connection is `502/backend_reconcile_unacknowledged`; a reachable controller without its runtime is `503/backend_runtime_unavailable`. Neither is an applied change. Do not replay the mutation or launch a fallback.
+
 ## Registration contract
 
 `modules.agents.acp.models.parse_model_catalog(session_payload)` returns ordered `{id, label, reasoning_efforts?}` rows. IDs are wire values. Only the current model gets observed effort choices; omission means not observed. An empty list means no model menu. Runtime validates the requested model and effort against the actual peer and, for modern options, its returned selection; the registration receipt is not a promise about a later launch. With no advertised model and no requested model Avibe does not send a model RPC. Native fork/import, Bots, vendor installation and sign-in remain outside this adapter.

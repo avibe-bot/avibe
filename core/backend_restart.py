@@ -631,6 +631,57 @@ class BackendRestartCoordinator:
         """The lock every application of ``backend``'s config holds."""
         return self._request_locks.setdefault(backend, asyncio.Lock())
 
+    async def admit_configured(self, agent: Any) -> None:
+        """Recheck durable enablement after queue and checkpoint waits, before native launch."""
+        from core import configured_backend_runtime as configured
+
+        async with self.backend_lock(agent.name):
+            rows = await asyncio.to_thread(configured.definitions, agent.name)
+            if (not rows or not rows[0]["enabled"]
+                    or self.controller.agent_service.agents.get(agent.name) is not agent):
+                raise KeyError(agent.name)
+            # A committed edit may precede its IPC receipt. Adopt it on this turn,
+            # without bringing an absent adapter back into routing.
+            await agent.renew_runtime(configured.enabled_argv(rows[0]), config_save=True)
+
+    async def _reconcile_configured(self, backend: str, *, config_save: bool) -> str:
+        from core import configured_backend_runtime as configured
+        from core.run_settlement import SETTLED_BY_BACKEND_DISABLED
+
+        lock = self.backend_lock(backend)
+        async with lock:
+            service = self.controller.agent_service
+            teardown_key = f"disabled:{backend}"
+            if not await service.retry_pending_under_lock(teardown_key, lock):
+                raise RuntimeError("backend_teardown_pending")
+            rows = await asyncio.to_thread(configured.definitions, backend)
+            agent = service.agents.get(backend)
+            if rows and rows[0]["enabled"]:
+                argv = configured.enabled_argv(rows[0])
+                if agent is None:
+                    configured.register(self.controller, backend, argv)
+                else:
+                    await agent.renew_runtime(argv, config_save=config_save)
+                return "restarted"
+
+            # A deleted row is the desired absent state, not an unavailable
+            # controller. Detach before awaiting any terminal/queue cleanup.
+            service.agents.pop(backend, None)
+
+            async def retire() -> None:
+                try:
+                    # Includes recovered session owners even without a process.
+                    await self.interrupt_backend(backend, reason=SETTLED_BY_BACKEND_DISABLED)
+                finally:
+                    if agent is not None:
+                        await agent.shutdown_runtime(settle_reason=SETTLED_BY_BACKEND_DISABLED)
+
+            # Do not register a successor or acknowledge removal until this
+            # generation's processes and stale session owners have both settled.
+            if not await service.run_until_done(teardown_key, retire, retry_lock=lock):
+                raise RuntimeError("backend_teardown_pending")
+            return "disabled" if rows else "absent"
+
     async def request_restart(self, backend: str, *, config_save: bool = False) -> str:
         """Apply a backend's persisted runtime config; nothing waits or is interrupted.
 
@@ -641,6 +692,10 @@ class BackendRestartCoordinator:
         renewal when no launch input changed. Credential flows, manual
         restarts, and installs renew always.
         """
+        from storage.configured_assistants import configured_id
+
+        if configured_id(backend):
+            return await self._reconcile_configured(backend, config_save=config_save)
         self.assert_native_auth_available(backend)
         lock = self._request_locks.setdefault(backend, asyncio.Lock())
         async with lock:

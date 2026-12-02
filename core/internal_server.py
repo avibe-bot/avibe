@@ -1715,12 +1715,23 @@ def create_app(
                 status_code=400,
                 content={"ok": False, "error": "backends must be a list of strings"},
             )
+        from storage.configured_assistants import configured_id
+
+        if any(configured_id(backend) for backend in backends) and (
+            getattr(controller, "agent_service", None) is None
+            or getattr(controller, "backend_restart_coordinator", None) is None
+        ):
+            return JSONResponse(status_code=503, content={"ok": False, "error": "backend_runtime_unavailable"})
         try:
             result = await controller.reconcile_agent_backends(backends)
             return JSONResponse(status_code=200, content=result)
         except ValueError as exc:
             return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
         except Exception as exc:
+            # A registry exception may include SQL parameters or the launch command.
+            if any(configured_id(backend) for backend in backends):
+                logger.error("Configured backend reconciliation failed (%s)", type(exc).__name__)
+                return JSONResponse(status_code=500, content={"ok": False, "error": "backend_reconcile_failed"})
             logger.exception("internal Agent backend reconcile failed")
             return JSONResponse(status_code=500, content={"ok": False, "error": str(exc)})
 
