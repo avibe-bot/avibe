@@ -8,9 +8,9 @@ from core.handlers import device_schedule as service
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as registry
 from storage.db import get_cached_sqlite_engine
-from storage.mobile_store import MobileStore
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
 from tests.test_device_channel_registry import OWNER, engine as engine, issue, redeem, write
-from tests.test_device_channel_schedule_flow import create, flow as flow, retained_result
+from tests.test_device_channel_schedule_flow import create, paired_store, retained_result, started_flow as started_flow
 from tests.test_device_channel_service import enrollment as enrollment
 from vibe import ui_device_channel_routes as routes
 
@@ -62,13 +62,14 @@ def test_bad_poll_is_not_presence_or_loss_of_link(engine, poll, until):
         assert row['link_state'] == 'usable' and not service.present(row,'alarm.create',102)
 
 
+@pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('field,bad', [('epoch','bad'), ('receipt','{}'), ('lease_token','bad'), ('generation',0)])
-def test_retained_receipt_cannot_be_discarded_after_failed_read(flow, field, bad):
-    ctx, _, _, post = flow
+def test_retained_receipt_cannot_be_discarded_after_failed_read(started_flow, field, bad):
+    ctx, _, _, post = started_flow
     create(ctx)
     payload = retained_result(post)
     assert post(routes.RESULT_PATH, payload).json() == {'state':'done'}
-    with MobileStore(existing_only=True).transaction() as db:
+    with paired_store().transaction() as db:
         db.execute(f'UPDATE channel_requests SET {field}=? WHERE id=?', (bad,payload['id']))
     response = post(routes.RESULT_PATH, payload)
     assert (response.status_code, response.json()['code']) == (503,'private_storage_unavailable')
@@ -96,8 +97,9 @@ def test_explicit_revocation_fences_indeterminate_credential(engine):
         assert (exc.value.status, exc.value.code) == (403,'link_revoked')
 
 
-def test_native_activity_is_final_admitted_stamp(flow, monkeypatch):
-    ctx, proof, _, post = flow
+@pytest.mark.no_sqlite_template
+def test_native_activity_is_final_admitted_stamp(started_flow, monkeypatch):
+    ctx, _, _, post = started_flow
     create(ctx)
     now = int(time.time()) + 1
     monkeypatch.setattr(service, 'time', SimpleNamespace(time=lambda:now, monotonic=time.monotonic))
