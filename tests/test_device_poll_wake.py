@@ -11,11 +11,13 @@ import pytest
 
 from core.handlers import device_schedule as service
 from storage.db import get_cached_sqlite_engine
-from storage.mobile_store import MobileStore, mobile_store_path
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
 from tests.test_bot_events import _live_bridge
-from tests.test_device_channel_schedule_flow import create, flow as flow
+from tests.test_device_channel_schedule_flow import create, paired_store, started_flow as started_flow
 from tests.test_device_channel_service import enrollment as enrollment
 from vibe.ui_device_channel_routes import CLAIM_PATH
+
+pytestmark = pytest.mark.no_sqlite_template
 
 POLL = {'wait_seconds': 25, 'allow_create': True, 'exclude': []}
 
@@ -23,10 +25,11 @@ POLL = {'wait_seconds': 25, 'allow_create': True, 'exclude': []}
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == 'win32', reason='Unix-domain controller event bridge')
 @pytest.mark.parametrize('ordering', ['before_wait', 'parked'])
-async def test_command_in_another_process_wakes_an_empty_scan(flow, tmp_path, monkeypatch, ordering):
-    post = flow[3]
-    private = mobile_store_path().resolve()
+async def test_command_in_another_process_wakes_an_empty_scan(started_flow, tmp_path, monkeypatch, ordering):
+    post = started_flow[3]
     main = Path(get_cached_sqlite_engine().url.database).resolve()
+    private = main.parent / 'mobile' / 'device-v1.sqlite3'
+    assert not private.exists()
     assert private.is_relative_to(tmp_path.resolve()) and main.is_relative_to(tmp_path.resolve())
     received = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -77,22 +80,28 @@ async def test_command_in_another_process_wakes_an_empty_scan(flow, tmp_path, mo
             async with asyncio.timeout(service._POLL_FALLBACK_SECONDS):
                 await asyncio.to_thread(enqueue)
                 response = await poll
+    assert received.is_set()
+    assert response.status_code == 200, response.text
     lease, = response.json()['requests']
     assert [lease['id']] == enqueued and lease['lease_token']
+    with paired_store().transaction(read_only=True) as db:
+        assert db.execute('SELECT lease_token FROM channel_requests WHERE id=?', (lease['id'],)).fetchone()[0] == lease['lease_token']
 
 
 @pytest.mark.parametrize('reason', ['lost_hint', 'expiry'])
-def test_silent_poll_scans_only_at_its_deadlines(flow, monkeypatch, reason):
-    ctx, _, _, post = flow
+def test_silent_poll_scans_only_at_its_deadlines(started_flow, monkeypatch, reason):
+    ctx, _, _, post = started_flow
     start = time.time()
     elapsed = 0.0
     monkeypatch.setattr(service, 'time', SimpleNamespace(time=lambda: start + elapsed, monotonic=lambda: elapsed))
     scans, enqueued = [], []
-    original = service.queue.claim
+    # Count poll decisions, including a verified-empty first scan. No queue
+    # exists on that scan, so queue.claim correctly does not run yet.
+    original = service._claim_scan
     def count(*args, **kwargs):
         scans.append(elapsed)
         return original(*args, **kwargs)
-    monkeypatch.setattr(service.queue, 'claim', count)
+    monkeypatch.setattr(service, '_claim_scan', count)
 
     # No IPC receiver here. Only the wait's clock advances; the real claim,
     # expiry, admission, and HTTP response still use the isolated fixture DBs.
@@ -111,7 +120,7 @@ def test_silent_poll_scans_only_at_its_deadlines(flow, monkeypatch, reason):
         monkeypatch.setattr(service, '_POLL_FALLBACK_SECONDS', .25)
     else:
         rid = create(ctx)['id']
-        with MobileStore(existing_only=True).transaction() as db:
+        with paired_store().transaction() as db:
             db.execute('UPDATE channel_requests SET deadline=? WHERE id=?', (start + 6, rid))
     response = post(CLAIM_PATH, {**POLL, 'allow_create': reason == 'lost_hint', 'wait_seconds': 12})
     if reason == 'lost_hint':
@@ -120,6 +129,6 @@ def test_silent_poll_scans_only_at_its_deadlines(flow, monkeypatch, reason):
     else:
         assert response.json() == {'requests': []}
         assert scans == [0, 5, 6, 11, 12]
-        with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        with paired_store().transaction(read_only=True) as db:
             row = db.execute('SELECT state,continuation FROM channel_requests WHERE id=?', (rid,)).fetchone()
             assert tuple(row) == ('expired', 'pending')
