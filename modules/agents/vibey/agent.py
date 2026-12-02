@@ -913,19 +913,16 @@ class VibeyAgent(BaseAgent):
         while batch := {call: future for call, future in self._legacy_jobs.items() if not future.done()}:
             started = time.monotonic()
             try:
-                found = await scan(set(batch))
+                async for call, job_id in scan(set(batch)):
+                    logger.info(
+                        "Vibey job lookup session=%s response=%s call=%s path=fallback outcome=%s seconds=%.3f",
+                        call.session_id, call.response_id, call.tool_call_id,
+                        "hit" if job_id is not None else "miss", time.monotonic() - started,
+                    )
+                    batch[call].set_result(job_id)
             except Exception:
-                logger.exception("Vibey legacy job lookup failed; calls are still open")
+                logger.exception("Vibey legacy job lookup failed; remaining calls are still open")
                 await asyncio.sleep(5)
-                continue
-            for call, future in batch.items():
-                job_id = found.get(call)
-                logger.info(
-                    "Vibey job lookup session=%s response=%s call=%s path=fallback outcome=%s seconds=%.3f",
-                    call.session_id, call.response_id, call.tool_call_id,
-                    "hit" if job_id is not None else "miss", time.monotonic() - started,
-                )
-                future.set_result(job_id)
 
     def _prune_jobs_soon(self) -> None:
         """J5 while the service runs: runs create jobs, so a run's end prunes, at most hourly, off the Turn."""

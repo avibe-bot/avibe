@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import struct
+import threading
 import time
 import zlib
 from pathlib import Path
@@ -6627,10 +6628,11 @@ async def test_startup_recovery_leaves_settled_job_pruning_until_after_readiness
 
 
 
-async def test_startup_lookup_is_bounded_and_legacy_misses_settle_after_readiness(
-    engine, session, tmp_path, published, monkeypatch, caplog,
+@pytest.mark.parametrize("directory_size", [3, 300_000])
+async def test_legacy_hit_settles_once_before_shared_scan_ends_and_miss_waits_for_exhaustion(
+    engine, session, tmp_path, published, monkeypatch, caplog, directory_size,
 ) -> None:
-    """A 300k-entry directory is never listed until ready, even with two unknowns."""
+    """Startup never enumerates; one Session's missing job cannot delay another's hit."""
     from dataclasses import replace
 
     from core.agent_core.tools import jobs as jobs_module
@@ -6679,11 +6681,16 @@ async def test_startup_lookup_is_bounded_and_legacy_misses_settle_after_readines
     lookups = []
     unrelated = SimpleNamespace(name="job_0000000000000000")
 
+    at_tail, finish_scan = threading.Event(), threading.Event()
+
     def directory_entries():
         nonlocal entry_count
-        for i in range(300_000):
+        for i in range(directory_size):
+            if i == directory_size - 1:
+                at_tail.set()
+                assert finish_scan.wait(timeout=10), "test did not release the last entry"
             entry_count += 1
-            yield SimpleNamespace(name=jobs[legacy]) if i == 299_998 else unrelated
+            yield SimpleNamespace(name=jobs[legacy]) if i == 0 else unrelated
 
     class Scan:
         def __init__(self):
@@ -6714,14 +6721,14 @@ async def test_startup_lookup_is_bounded_and_legacy_misses_settle_after_readines
 
     def meta(name):
         if name == unrelated.name:
-            return {}  # No filesystem I/O for 299,999 synthetic entries.
+            return {}  # No filesystem I/O for unrelated entries.
         lookups.append(name)
         return real_meta(name)
 
     monkeypatch.setattr(os, "scandir", scandir)
     monkeypatch.setattr(os, "listdir", listdir)
     monkeypatch.setattr(suite.jobs, "meta", meta)
-    monkeypatch.setattr(jobs_module, "_RECOVERY_SCAN_PAGE", 8192)  # Same cursor, fewer test sleeps.
+    monkeypatch.setattr(jobs_module, "_RECOVERY_SCAN_PAGE", min(directory_size - 1, 8192))
     monkeypatch.setattr(recovery_module, "RETRY_DELAYS_S", (0.05,))
     monkeypatch.setattr(recovery_module, "RETRY_PERIOD_S", 0.05)
     # Disable unrelated retention; its deletion contract is tested separately.
@@ -6739,19 +6746,25 @@ async def test_startup_lookup_is_bounded_and_legacy_misses_settle_after_readines
 
             agent.schedule_post_readiness_maintenance()
             assert agent._legacy_job_task is not None
+            await _until(at_tail.is_set, "shared scan never reached its last entry")
+            assert await recovery.settle_session(legacy)
+            [early] = [row for row in await agent.store.load(legacy) if row.kind == "tool_result"]
+            assert "legacy output" in early.message.content[0].text
+            assert not await _results(engine, missing)
+            finish_scan.set()
             await asyncio.wait_for(asyncio.shield(agent._legacy_job_task), timeout=8)
             await _until(lambda: not recovery.retrying, "deferred calls never settled")
-        assert enumerations == ["scan"] and entry_count == 300_000
-        old_result = (await agent.store.load(legacy))[-1]
-        missing_result = (await agent.store.load(missing))[-1]
-        assert old_result.kind == "tool_result" and "legacy output" in old_result.message.content[0].text
-        assert missing_result.kind == "tool_result" and missing_result.message.is_error
+        assert enumerations == ["scan"] and entry_count == directory_size
+        assert [row.row_id for row in await agent.store.load(legacy) if row.kind == "tool_result"] == [early.row_id]
+        [missing_result] = [row for row in await agent.store.load(missing) if row.kind == "tool_result"]
+        assert missing_result.message.is_error
         assert "tool call interrupted" in missing_result.message.content[0].text
         assert (jobs_root / jobs[legacy]).is_dir()
         assert "path=window outcome=hit seconds=" in caplog.text
         assert "path=fallback outcome=hit seconds=" in caplog.text
         assert "path=fallback outcome=miss seconds=" in caplog.text
     finally:
+        finish_scan.set()
         await recovery.stop()
 
 
