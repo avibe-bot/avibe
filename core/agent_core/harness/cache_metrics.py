@@ -59,7 +59,11 @@ def compact_prefix(prefix: list[list[Any]]) -> list[list[Any]]:
 def _route(request: ModelRequest) -> list[Any]:
     # Read only the named v1 inputs, in their original order. The endpoint as a
     # whole is never serialized (it also owns non-diagnostic request material).
-    return [getattr(request if label == "reasoning_effort" else request.endpoint, label) for label in ROUTE_DIMENSIONS]
+    values = [getattr(request if label == "reasoning_effort" else request.endpoint, label) for label in ROUTE_DIMENSIONS]
+    if request.endpoint.via_hub:
+        # Transport to our local gateway, not the upstream endpoint. Keep v1 slot order.
+        values[ROUTE_DIMENSIONS.index("base_url")] = None
+    return values
 
 
 def _is_digest(value: Any) -> bool:
@@ -71,6 +75,19 @@ def _route_detail(before: Any, after: list[str]) -> dict:
         return {}
     changed = [label for label, a, b in zip(ROUTE_DIMENSIONS, before, after, strict=True) if a != b]
     return {"dimensions": changed} if changed else {}
+
+
+def _compare_routes(old: Mapping[str, Any], new: dict[str, Any]) -> tuple[bool | None, dict]:
+    """Same route? A legacy aggregate alone can't distinguish a Hub restart from a change."""
+    if old['route'] == new['route']:
+        return True, {}
+    detail = _route_detail(old.get('route_hashes'), new['route_hashes'])
+    if new['via_hub'] and 'via_hub' not in old:
+        if 'dimensions' not in detail:
+            return None, {}
+        changed = [dim for dim in detail['dimensions'] if dim != 'base_url']
+        return not changed, {'dimensions': changed} if changed else {}
+    return False, detail
 
 
 def _tool_map(raw: Any) -> dict[str, str] | None:
@@ -167,7 +184,7 @@ class CacheTracker:
         record = {
             "version": 1, "started_at": now, "provider": endpoint.provider,
             "protocol": endpoint.protocol, "model": endpoint.model_id, "source_id": endpoint.source_id,
-            "route": _digest(route), "route_hashes": [_digest(value) for value in route], "prefix": prefix,
+            "via_hub": endpoint.via_hub, "route": _digest(route), "route_hashes": [_digest(value) for value in route], "prefix": prefix,
             **({"tool_hashes": tools} if tools is not None else {}),
             "context_seq": max((row.context_seq for row in rows), default=0),
             "lifetime_s": cache_ttl_s(endpoint, request=request), "input_tokens": None,
@@ -185,8 +202,8 @@ class CacheTracker:
         record["causes"] = [cause for cause in record["causes"] if cause.get("kind") not in computed]
         previous = self.latest.get((record["provider"], record["model"]))
         if previous is not None:
-            if record["route"] != previous["route"]:
-                detail = _route_detail(previous.get("route_hashes"), record["route_hashes"])
+            same, detail = _compare_routes(previous, record)
+            if same is False:
                 record["causes"].append({"kind": "route_changed", **detail})
             if previous.get("prefix") and record["prefix"][0][0] != previous["prefix"][0][0]:
                 detail = _tool_detail(previous.get("tool_hashes"), record.get("tool_hashes"))
@@ -212,7 +229,11 @@ class CacheTracker:
         shared = 0
         shared_static = 0
         complete = False
-        if old["route"] == record["route"]:
+        same, _ = _compare_routes(old, record)
+        if same is None:
+            record["expected_read_basis"] = "unknown"
+            return
+        if same:
             current = {part[2]: part for part in record["prefix"]}
             for before in old["prefix"]:
                 after = current.get(before[2])
