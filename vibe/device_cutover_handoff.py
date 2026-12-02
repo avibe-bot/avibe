@@ -861,8 +861,12 @@ def _admitted_start(previous: set[processes.Generation]):
             borrow = held.enter_context(runtime.borrow_service_instance_lock())
             require_service_owner()
             phase = _startup_phase()
+            if phase in ('main', 'sealed'):
+                from storage.device_empty_move import resume_empty
+                if resume_empty(paths.get_sqlite_state_path()):
+                    phase = _startup_phase()
             if phase in ('initial', 'predecessor'):
-                from storage.device_empty_move import candidate
+                from storage.device_empty_move import EmptyPublicationUnavailable, candidate
                 from storage.migrations import run_migrations
                 main = paths.get_sqlite_state_path()
                 if phase == 'initial':
@@ -874,8 +878,12 @@ def _admitted_start(previous: set[processes.Generation]):
                 if empty:
                     # The ordinary migrator rechecks under its lock and in the cut's
                     # writer. If data appeared it leaves the cut unapplied: drain below.
-                    with runtime.service_database_preparation():
-                        run_migrations(main, move_empty=True)
+                    try:
+                        with runtime.service_database_preparation():
+                            run_migrations(main, move_empty=True)
+                    except EmptyPublicationUnavailable:
+                        yield PreCutDeferred('empty_publication_unavailable')
+                        return
                     phase = _startup_phase()
             ordinary = _ordinary_start(phase)
             if ordinary is not None:

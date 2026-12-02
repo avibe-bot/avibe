@@ -274,7 +274,8 @@ def _absent(path, cut, *, install=True):
             marker.touch(mode=0o600, exist_ok=False)
             _fsync_file(marker)
             _fsync_directory(stage)
-            stage.rename(path)
+            from storage.mobile_store_file import rename_exclusive
+            rename_exclusive(stage, path)
             _fsync_directory(path.parent)
     _private_dir(path)
     _require(not any(os.path.lexists(p) for p in _sidecars(path)))
@@ -316,6 +317,11 @@ def _capture(stage, main, private, record):
         if private is not None:
             store = snapshot(private, record['file'], private=True)
             _check_private(store, record['cut'])
+        elif record.get('empty_move') is True:
+            # The cut writer witnessed absence. A later released constructor
+            # cannot become input to this projection; never open its file.
+            _require(record['file'] is None and not _registered(reg) and not any(
+                reg.execute(f'SELECT 1 FROM {PREFIX}{name} LIMIT 1').fetchone() for name in MAIN_TABLES))
         else:
             _require(record['file'] is None and _absent(main.parent / 'mobile' / 'mobile.sqlite3', record['cut'], install=False) is None)
         images = {}

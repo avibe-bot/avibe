@@ -36,6 +36,10 @@ def empty_at_parent(db: sqlite3.Connection, registry: Path) -> bool:
             and released_health_absent(registry))
 
 
+class EmptyPublicationUnavailable(Exception):
+    """The parent remains usable; retry the empty move on the next service start."""
+
+
 class DeviceDataAppeared(Exception):
     """Rollback the optimistic cut and select ordinary guarded admission instead."""
 
@@ -78,15 +82,59 @@ def seal_empty(conn, cfg, revision, parent):
     before, after = cut._sealing_epochs(main)
     cut._require(read_compatibility_epoch(db) == before and
                  [r[0] for r in db.execute('SELECT version_num FROM alembic_version')] == [parent])
+    from storage.mobile_store_file import require_directory_publication
+    import shutil
+    directory = main.parent / 'mobile'
+    try:
+        cut.ensure_private_directory(directory)
+        require_directory_publication(directory)
+        if min(shutil.disk_usage(p).free for p in (main.parent, directory)) < 256 * 1024 * 1024:
+            raise EmptyPublicationUnavailable()
+    except OSError as exc:
+        raise EmptyPublicationUnavailable() from exc
     if not empty_at_parent(db, main):
         raise DeviceDataAppeared()
     for table in MAIN_TABLES:
         db.execute(f'ALTER TABLE {table} RENAME TO {cut.PREFIX}{table}')
-    record = dict(cut=secrets.token_hex(16), phase='main', file=None, main_file=list(binding.identity))
+    record = dict(cut=secrets.token_hex(16), phase='main', empty_move=True, file=None, main_file=list(binding.identity))
     cut._record(db, record)
     advance_compatibility_epoch(conn, after)
     binding.check()
     cfg.attributes['empty_move_record'] = (record, revision, after)
+
+
+def resume_empty(registry):
+    """Only finish a verified unfinished empty move under the ordinary migration lock."""
+    from contextlib import closing
+    from storage import device_cutover as cut
+    from storage.compatibility import read_compatibility_epoch
+    from storage.device_migration_target import cut_epoch, device_boundary
+    from storage.lock import MigrationFileLock, migration_lock_path_for
+    from storage.migrations import _script_directory, alembic_config
+    from storage.registry_binding import RegistryBinding
+
+    binding = RegistryBinding(registry)
+    with MigrationFileLock(migration_lock_path_for(binding.path), timeout_seconds=None):
+        binding.check()
+        boundary = device_boundary(_script_directory(alembic_config(registry, binding=binding)))
+        with closing(sqlite3.connect(binding.path.as_uri() + '?mode=ro', uri=True)) as db:
+            db.execute('BEGIN')
+            record = cut._phase(db)
+            if record['phase'] not in ('main', 'sealed') or record['file'] is not None:
+                return False
+            if cut._registered(db) or any(db.execute(f'SELECT 1 FROM {cut.PREFIX}{name} LIMIT 1').fetchone()
+                                          for name in MAIN_TABLES):
+                return False
+            old = binding.path.parent / 'mobile' / 'mobile.sqlite3'
+            if not released_health_absent(binding.path) and not record.get('empty_move'):
+                if not old.is_dir() or cut._absent(old, record['cut'], install=False) is not None:
+                    return False
+            cut._require(record['main_file'] == list(binding.identity) and boundary is not None
+                         and db.execute('SELECT version_num FROM alembic_version').fetchall() == [(boundary.revision,)]
+                         and read_compatibility_epoch(db) == cut_epoch(boundary))
+            cut._main_names(db)
+        finish_empty(binding, (record, boundary.revision, cut_epoch(boundary)))
+        return True
 
 
 def finish_empty(binding, sealed):
@@ -94,13 +142,9 @@ def finish_empty(binding, sealed):
     from contextlib import closing
     from storage import device_cutover as cut
     from storage.compatibility import read_compatibility_epoch
-    from storage.mobile_store_file import require_directory_publication
-
     record, revision, epoch = sealed
     main = binding.path
     old = main.parent / 'mobile' / 'mobile.sqlite3'
-    cut.ensure_private_directory(old.parent)
-    require_directory_publication(old.parent)
     pair = old.parent / ('baseline-' + record['cut'])
     with closing(binding.open_writer(sqlite3.connect, isolation_level=None)) as db:
         db.execute('BEGIN IMMEDIATE')
@@ -109,8 +153,22 @@ def finish_empty(binding, sealed):
         cut._require(cut._phase(db) == record and not cut._registered(db) and
                      read_compatibility_epoch(db) == epoch and
                      [r[0] for r in db.execute('SELECT version_num FROM alembic_version')] == [revision])
-        cut._require(released_health_absent(main) and cut._absent(old, record['cut']) is None)
-        record['phase'] = 'sealed'
+        cut._require(record['file'] is None and record['main_file'] == list(binding.identity) and not any(
+            db.execute(f'SELECT 1 FROM {cut.PREFIX}{name} LIMIT 1').fetchone() for name in MAIN_TABLES))
+        # Never open, move, or unlink a released file. The writer's committed
+        # absence observation authorizes a main-only slice, not this late file.
+        if released_health_absent(main):
+            try:
+                cut._require(cut._absent(old, record['cut']) is None)
+            except (OSError, cut.CutoverNotReady):
+                # It may have appeared after lstat, but before the exclusive
+                # rename (or before _absent's own lstat). Only tolerate the
+                # competing regular file, not a broken sentinel or link.
+                if not stat.S_ISREG(old.lstat().st_mode):
+                    raise
+        elif not (old.exists() and stat.S_ISREG(old.lstat().st_mode)):
+            cut._require(cut._absent(old, record['cut'], install=False) is None)
+        record.update(phase='sealed', empty_move=True)
         cut._record(db, record)
         db.commit()
         cut._publish_pair(main, None, pair, record, db, binding.check)

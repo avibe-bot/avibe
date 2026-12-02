@@ -80,6 +80,109 @@ def test_empty_move_or_guarded_start(tmp_path, monkeypatch, layout):
 
 
 @pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('edge', ['interrupted-main', 'interrupted-sealed', 'late-health'])
+def test_empty_move_after_writer_commit(tmp_path, monkeypatch, edge):
+    import main
+    from storage import device_cutover as cut
+    from storage.device_cutover_admission import CutoverNotReady
+    from storage.importer import ensure_sqlite_state
+    from storage.mobile_store import MobileStore
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'home'))
+    config = V2Config.default()
+    config.save()
+    registry = paths.get_sqlite_state_path()
+    ensure_sqlite_state()
+    # Arrange the late input with the released opener before enabling the switch.
+    staged = tmp_path / 'prior' / 'mobile.sqlite3'
+    MobileStore(staged)
+    before = staged.read_bytes(), staged.stat().st_ino
+    old = registry.parent / 'mobile' / 'mobile.sqlite3'
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    monkeypatch.setattr(handoff.processes, 'discover', lambda **_: pytest.fail('unexpected census'))
+    def start():
+        try:
+            with main._shipping_preparation() as prepare:
+                prepare(config)
+        finally:
+            if runtime.current_process_owns_service_instance():
+                runtime.release_service_instance_lock()
+    if edge == 'late-health':
+        finish = device_empty_move.finish_empty
+        def late(binding, sealed):
+            assert handoff.cut_state() == 'main' and not old.exists()
+            staged.rename(old)
+            return finish(binding, sealed)
+        monkeypatch.setattr(device_empty_move, 'finish_empty', late)
+        start()
+        assert (old.read_bytes(), old.stat().st_ino) == before
+        with closing(sqlite3.connect(registry)) as db:
+            db.execute('BEGIN')
+            assert not cut.completed_start_private_available(db)
+            with pytest.raises(CutoverNotReady):
+                cut.open_paired_source(db)
+    else:
+        class Interrupted(BaseException):
+            pass
+        def stop(*_):
+            raise Interrupted()
+        with monkeypatch.context() as stopped:
+            if edge == 'interrupted-main':
+                stopped.setattr(device_empty_move, 'finish_empty', stop)
+            else:
+                stopped.setattr(cut, '_publish_pair', stop)
+            with pytest.raises(Interrupted):
+                start()
+        assert handoff.cut_state() == edge.split('-')[1]
+        start()
+        assert not handoff._status_path().exists()
+    assert handoff.cut_state() == 'paired' and device_update_hold.update_hold() is None
+
+
+@pytest.mark.no_sqlite_template
+def test_unsupported_empty_publication_starts_at_parent_and_retries(tmp_path, monkeypatch):
+    import main
+    from storage import mobile_store_file
+    from storage.compatibility import read_compatibility_epoch
+    from storage.importer import ensure_sqlite_state
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'home'))
+    config = V2Config.default()
+    config.save()
+    registry = paths.get_sqlite_state_path()
+    ensure_sqlite_state()
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    monkeypatch.setattr(handoff.processes, 'discover', lambda **_: pytest.fail('unexpected census'))
+    probes = []
+    def unsupported(directory):
+        probes.append(directory)
+        raise mobile_store_file.UnsupportedPublication('no exclusive publication')
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(mobile_store_file, 'require_directory_publication', unsupported)
+        for attempt in (1, 2):
+            try:
+                with main._shipping_preparation() as prepare:
+                    prepare(config)
+                ensure_sqlite_state()
+                assert len(probes) == attempt
+                with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
+                    assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0106',)]
+                    assert read_compatibility_epoch(db) == 3
+                    assert not db.execute("SELECT 1 FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()
+                assert not handoff._status_path().exists() and device_update_hold.update_hold() is None
+            finally:
+                if runtime.current_process_owns_service_instance():
+                    runtime.release_service_instance_lock()
+    try:
+        with main._shipping_preparation() as prepare:
+            prepare(config)
+        assert handoff.cut_state() == 'paired'
+    finally:
+        if runtime.current_process_owns_service_instance():
+            runtime.release_service_instance_lock()
+
+
+@pytest.mark.no_sqlite_template
 def test_lazy_ensure_stays_at_parent_until_service_moves_empty_home(tmp_path, monkeypatch):
     from storage import db as factory
     from storage.compatibility import read_compatibility_epoch
