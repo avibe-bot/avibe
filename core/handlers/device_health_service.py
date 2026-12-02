@@ -203,16 +203,28 @@ def _read(ctx, operation, expected, *, status=False, open_source=None):
     cached = proof.local_result(cached_read, open_source=open_source) if open_source is not None else proof.local_result(cached_read)
     if cached is not None:
         return cached
+    result = _live_read(ctx, operation, expected, status=status, open_source=open_source)
+    if result is None:
+        # Commit the former enrollment's exact retirement before reporting the
+        # new instance's disconnected state. A refusal inside rolls main back.
+        raise MobileError('not_connected', 409)
+    return result
+
+
+def _live_read(ctx, operation, expected, *, status, open_source):
     with devices._live_transaction() as (reg,owner,now,started):
         _check_scope(expected, (owner.instance,owner.binding,owner.pairing_epoch))
         _session(reg,ctx)
         source = retire.paired(reg, open_source)
         store = _prepare(reg,owner,create=False,source=source)
+        if source is not None and not status:
+            from storage.device_health_instance_repair import retire_observed
+            retire_observed(reg, owner, started, source)
         src = _source(reg,owner,store,time.time(),source=source)
         if src.grant is None and src.legacy is None and not src.stamp.startswith('local:'):
             if status:
                 return {'read_allowed': True, 'connected': False, 'metrics': {}}
-            raise MobileError('not_connected', 409)
+            return None
         selection = None
         with store.transaction(read_only=True) as db:
             if source is not None:

@@ -620,19 +620,13 @@ def test_first_channel_observation_after_same_owner_repair_keeps_history(phones,
     with pytest.raises(MobileError, match='not_connected'):
         devices.health_read(ctx, ['steps'], period='today')
     assert devices.health_status(ctx) == {'read_allowed':True,'connected':False,'metrics':{}}
-    assert store.active_device() and values(store) == before  # even a live read is not retirement
-    from core.handlers.mobile_health import maintenance_pass
-    from vibe import runtime
-    runtime.acquire_service_instance_lock()
-    try:
-        maintenance_pass(None, check_eligibility=True, open_source=ctx.open_source)
-    finally:
-        runtime.release_service_instance_lock()
     assert not store.active_device() and values(store) == before
+    with get_cached_sqlite_engine().connect() as reg:
+        assert not reg.execute(select(links.links.c.grant_id).where(links.links.c.grant_id.is_not(None))).first()
 
 
 @pytest.mark.parametrize('evidence', ['same-owner', 'other-owner', 'cached', 'superseded', 'substituted', 'changed-secret', 'changed-issuer'])
-def test_repair_service_sweep_without_a_person(phones, install, monkeypatch, evidence):
+def test_explicit_health_maintenance_requires_former_issuer_continuity(phones, install, monkeypatch, evidence):
     from types import SimpleNamespace
     from core.handlers.mobile_health import maintenance_pass
     from vibe import permissions, runtime
@@ -741,6 +735,9 @@ def test_repaired_instance_fresh_consent_does_not_reimport_former_days(phones, i
         assert devices.health_status(ctx) == {'read_allowed':True,'connected':False,'metrics':{}}
         check_routes(False)
     connect(repaired, ctx, ['steps'])
+    with store.transaction(read_only=True) as db:
+        row = db.execute('SELECT revoked_at FROM devices WHERE instance_id=?', (previous,)).fetchone()
+        assert row is not None and (row[0] is None) == changed_secret
     if changed_secret:
         check_routes(True)
     assert devices.health_status(ctx)['device']['id'] == repaired.device

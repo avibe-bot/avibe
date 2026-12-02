@@ -1,58 +1,71 @@
-"""End a proved prior-instance channel enrollment without clearing the person's history."""
-from contextlib import closing
-import sqlite3
+"""End only the verified former instance's enrollment; preserve its days and read audits."""
 import time
 
 from sqlalchemy import select
 
-from core.mobile_health_contract import MobileError
+from config.v2_config import V2Config
 from storage import device_channel_registry as links, device_health_source as sources
 from storage import device_health_retirement as retirement, device_request_store as queue
+from vibe.account_session_revoke import pairing_epoch
+from vibe.connection_settings import suspend_elapsed
 
 
-def _candidate(reg, scope, opener):
-    # Only a published Health grant for another instance can trigger this pass.
-    # Never infer a repair from a missing private path or from a phone's account.
+def _candidate(reg, instance):
     c = links.links.c
-    rows = reg.execute(select(links.links).where(c.instance_id != scope[0], c.revoked_at.is_(None),
+    rows = reg.execute(select(links.links).where(c.instance_id != instance, c.revoked_at.is_(None),
                                                  c.grant_id.is_not(None)).limit(2)).mappings().all()
     if len(rows) != 1 or sources.transfer_pending(reg):
         return None
     row, = rows
     former = retirement.observed_owner(reg, (row['instance_id'], row['binding'], row['pairing_epoch']))
-    from config.v2_config import V2Config
-    from vibe.account_session_revoke import pairing_epoch
-    # Only substitute the old instance ID. Both the issuer endpoint and its
-    # secret must still match the old committed fingerprint; no new witness.
+    # Only substitute the old instance ID. Neither the issuer nor its secret
+    # can be inferred from a matching subject or from the private enrollment.
     if former is None or pairing_epoch(V2Config.load(), instance_id=former.instance) != former.pairing_epoch:
         return None
-    src = sources.current(reg, former, time.time())
-    grant = src.grant
+    grant = sources.current(reg, former, time.time()).grant
     if grant is None or (grant.id, grant.mobile) != (row['grant_id'], row['health_device_id']):
         return None
-    source = retirement.paired(reg, opener)
+    return former, grant
+
+
+def retire_observed(reg, owner, started, source, *, private=None):
+    """Called inside the current ordered observation's config lock and main writer."""
+    candidate = _candidate(reg, owner.instance)
+    if candidate is None or candidate[0].subject != owner.subject:
+        return False
+    former, grant = candidate
     store = source.existing_store()
     marker = retirement._queue_id(reg)
     if store is None or not marker:
-        return None
-    with closing(store.open_reader(0)) as db:
-        db.row_factory = sqlite3.Row
-        if not _matches(db, marker, grant):
-            return None
-    return source, marker, former, grant
+        return False
 
+    def apply(db):
+        queue.require_incarnation(db, marker)
+        proposal, _ = sources.data.checked_proposal(db, grant)
+        # Sealed channel rows deliberately store no owner_subject. Owner
+        # authority comes from the former main grant and the live observation;
+        # the applied receipt binds that grant to this exact private row.
+        if proposal['applied'] != 1 or not db.execute(
+                'SELECT 1 FROM devices WHERE id=? AND instance_id=? AND credential_hash=? '
+                'AND revoked_at IS NULL', (grant.mobile, grant.instance, 'channel:' + grant.id)).fetchone():
+            return False
+        if not 0 <= suspend_elapsed() - started < 180:
+            return False
+        store.revoke_locked(db, device_id=grant.mobile, caller='instance-policy')
+        c = links.links.c
+        reg.execute(links.links.update().where(c.binding == former.binding, c.instance_id == former.instance,
+                    c.epoch == grant.epoch, c.grant_id == grant.id, c.health_device_id == grant.mobile,
+                    c.grant_revision == grant.revision).values(grant_id=None, grant_revision=c.grant_revision + 1))
+        return True
 
-def _matches(db, marker, grant):
-    queue.require_incarnation(db, marker)
-    proposal, _ = sources.data.checked_proposal(db, grant)
-    return proposal['applied'] == 1 and db.execute(
-        'SELECT 1 FROM devices WHERE id=? AND instance_id=? AND credential_hash=? AND revoked_at IS NULL',
-        (grant.mobile, grant.instance, 'channel:' + grant.id)).fetchone() is not None
+    if private is not None:
+        return apply(private)
+    with store.transaction() as db:
+        return apply(db)
 
 
 def reconcile(opener):
-    """Service reconciliation only; a read (including a live data read) cannot retire a phone."""
-    from config.v2_config import V2Config
+    """Explicit Health maintenance only. Registered periodic and IPC checks are link-only."""
     from core.handlers import devices
     from storage import mobile_read_proof as proof
 
@@ -60,24 +73,10 @@ def reconcile(opener):
         return False
     scope = devices._scope(V2Config.load())
     with devices._preflight_read() as reg:
-        candidate = _candidate(reg, scope, opener)
+        candidate = _candidate(reg, scope[0])
     if candidate is None:
         return False
-    observation = devices._live_observation()
-    with devices._observed_transaction(observation) as (reg, owner, _, started):
-        if scope != (owner.instance, owner.binding, owner.pairing_epoch) or owner.subject != candidate[2].subject:
+    with devices._live_transaction() as (reg, owner, _, started):
+        if scope != (owner.instance, owner.binding, owner.pairing_epoch) or _candidate(reg, scope[0]) != candidate:
             return False
-        if _candidate(reg, scope, opener) != candidate:
-            return False
-        source, marker, former, grant = candidate
-        store = source.existing_store()
-        with store.transaction() as db:
-            if not _matches(db, marker, grant) or not 0 <= devices.suspend_elapsed() - started < 180:
-                return False
-            # Exact mobile only. No purge, no edits to former days or read audits.
-            store.revoke_locked(db, device_id=grant.mobile, caller='instance-policy')
-        c = links.links.c
-        reg.execute(links.links.update().where(c.binding == former.binding, c.instance_id == former.instance,
-                    c.epoch == grant.epoch, c.grant_id == grant.id, c.health_device_id == grant.mobile,
-                    c.grant_revision == grant.revision).values(grant_id=None, grant_revision=c.grant_revision + 1))
-    return True
+        return retire_observed(reg, owner, started, retirement.paired(reg, opener))

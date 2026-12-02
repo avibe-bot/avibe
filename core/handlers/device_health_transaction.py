@@ -31,6 +31,9 @@ def private_writer(reg, owner, *, started, attachment=None, token=None, receipt=
         w = _HealthWriter(reg, private, store, owner, now, source=source)
         try:
             yield w
+            if source is not None and w.consumed_consent:
+                from storage.device_health_instance_repair import retire_observed
+                retire_observed(reg, owner, started, source, private=private)
         finally:
             # Even a refusal that lets native discard a kept receipt must be
             # current. The exception still rolls back both writers; never stamp it.
