@@ -60,19 +60,20 @@ def test_wait_output_or_recovered_run_after_process_death(flow, tmp_path, entry,
 @pytest.mark.parametrize('entry', ['inline', 'standalone'])
 @pytest.mark.parametrize('prior', ['pending','claimed','other_waiter'])
 @pytest.mark.parametrize('budget', ['available','elapsed'])
-def test_settlement_before_wait_reservation(flow, monkeypatch, entry, prior, budget):
+@pytest.mark.no_sqlite_template
+def test_settlement_before_wait_reservation(started_flow, monkeypatch, entry, prior, budget):
     from core.scheduled_tasks import TaskExecutionStore
     from storage.models import agent_runs
-    ctx, _, _, post = flow
+    ctx, _, _, post = started_flow
     req = create(ctx)
     payload = retained_result(post)
     assert post(routes.RESULT_PATH, payload).json() == {'state':'done'}
     def ownership():
-        with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        with paired_store().transaction(read_only=True) as db:
             return tuple(db.execute('SELECT continuation,waiter FROM channel_requests WHERE id=?',
                                     (req['id'],)).fetchone())
     if prior != 'pending':
-        with MobileStore(existing_only=True).transaction() as db:
+        with paired_store().transaction() as db:
             db.execute('UPDATE channel_requests SET continuation=?,waiter=? WHERE id=?',
                        ('claimed' if prior == 'claimed' else 'pending',
                         'a' * 32 if prior == 'other_waiter' else None, req['id']))
@@ -99,7 +100,7 @@ def test_settlement_before_wait_reservation(flow, monkeypatch, entry, prior, bud
     assert [(r['id'],r['state']) for r in written] == [(req['id'],'done')]
     assert ownership() == (('consumed',None) if prior == 'pending' else before)
     if prior == 'pending':
-        recovery.recover(TaskExecutionStore())
+        recovery.recover_paired(TaskExecutionStore())
         with get_cached_sqlite_engine().connect() as db:
             assert not db.execute(agent_runs.select().where(agent_runs.c.source_actor=='device:'+req['id'])).first()
 
@@ -271,13 +272,14 @@ def test_real_push_wrapper_uses_only_admitted_encryption_keys(flow,monkeypatch,r
 
 
 @pytest.mark.parametrize('sticky', [False, True])
-def test_request_deadline_at_final_admission(flow, monkeypatch, sticky):
-    ctx, _, _, post = flow
+@pytest.mark.no_sqlite_template
+def test_request_deadline_at_final_admission(started_flow, monkeypatch, sticky):
+    ctx, _, _, post = started_flow
     req = create(ctx)
     first = post(routes.CLAIM_PATH, POLL).json()['requests'][0] if sticky else None
     base = int(time.time())
     clock = [base + .1]
-    with MobileStore(existing_only=True).transaction() as db:
+    with paired_store().transaction() as db:
         db.execute('UPDATE channel_requests SET deadline=? WHERE id=?', (base + .2,req['id']))
     monkeypatch.setattr(service,'time',SimpleNamespace(time=lambda:clock[0],monotonic=time.monotonic))
     original = queue.claim
@@ -292,7 +294,7 @@ def test_request_deadline_at_final_admission(flow, monkeypatch, sticky):
         assert [r['lease_token'] for r in released] == [first['lease_token']]
     else:
         assert released == []
-        with MobileStore(existing_only=True).transaction(read_only=True) as db:
+        with paired_store().transaction(read_only=True) as db:
             assert db.execute('SELECT lease_token FROM channel_requests WHERE id=?',(req['id'],)).fetchone()[0] is None
 
 
@@ -412,10 +414,11 @@ def test_deferred_push_checks_time_after_private_writer_acquisition(flow, monkey
     assert attempts == [True] and not sent and not req['notified']
 
 
-def test_cleanup_accepted_then_proof_lost_redacts_both_receipts(flow, monkeypatch):
+@pytest.mark.no_sqlite_template
+def test_cleanup_accepted_then_proof_lost_redacts_both_receipts(started_flow, monkeypatch):
     from core import web_push
     from storage import device_push_registry as pushes, web_push_service
-    ctx, _, provider, post = flow
+    ctx, _, provider, post = started_flow
     req = create(ctx)
     claim, = post(routes.CLAIM_PATH, POLL).json()['requests']
     with get_cached_sqlite_engine().begin() as db:
@@ -460,8 +463,9 @@ def test_cancel_item_withdraws_unleased_create_without_returning_intent(flow):
         assert (row['lease_token'], row['continuation']) == (None, 'consumed')
 
 
-def test_committed_withdrawal_returns_id_and_keeps_prior_item_state(flow,monkeypatch):
-    ctx, _, _, post = flow
+@pytest.mark.no_sqlite_template
+def test_committed_withdrawal_returns_id_and_keeps_prior_item_state(started_flow,monkeypatch):
+    ctx, _, _, post = started_flow
     request = create(ctx)
     assert post(routes.RESULT_PATH, retained_result(post)).json() == {'state': 'done'}
     removal = devices.cancel_item(ctx,'alarm',request['id'])['request']
@@ -471,8 +475,9 @@ def test_committed_withdrawal_returns_id_and_keeps_prior_item_state(flow,monkeyp
     assert devices.list_items(ctx,'alarm')['items'][0]['state'] == 'set'
 
 
-def test_only_successful_native_traffic_advances_activity(flow):
-    ctx, _, _, post = flow
+@pytest.mark.no_sqlite_template
+def test_only_successful_native_traffic_advances_activity(started_flow):
+    ctx, _, _, post = started_flow
     req = create(ctx)
     def age():
         prior = int(time.time()) - registry.IDLE + 20
