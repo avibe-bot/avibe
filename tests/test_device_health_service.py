@@ -620,6 +620,14 @@ def test_first_channel_observation_after_same_owner_repair_keeps_history(phones,
     with pytest.raises(MobileError, match='not_connected'):
         devices.health_read(ctx, ['steps'], period='today')
     assert devices.health_status(ctx) == {'read_allowed':True,'connected':False,'metrics':{}}
+    assert store.active_device() and values(store) == before  # even a live read is not retirement
+    from core.handlers.mobile_health import maintenance_pass
+    from vibe import runtime
+    runtime.acquire_service_instance_lock()
+    try:
+        maintenance_pass(None, check_eligibility=True, open_source=ctx.open_source)
+    finally:
+        runtime.release_service_instance_lock()
     assert not store.active_device() and values(store) == before
 
 

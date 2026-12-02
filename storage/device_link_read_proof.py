@@ -366,7 +366,9 @@ def coordinated_refresh(store, *, periodic, open_source=None):
         if open_source is not None:
             from core.handlers.mobile_health import live_owner
             result = False
-            if has_witness():
+            from storage.device_health_instance_repair import reconcile
+            repaired = periodic and reconcile(open_source)
+            if not repaired and has_witness():
                 cfg = V2Config.load()
                 reservation = reserve(cfg, open_source=open_source)
                 if reservation and publish_base(reservation, live_owner(cfg), open_source=open_source):
