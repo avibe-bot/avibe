@@ -916,6 +916,8 @@ _CLI_ERROR_MESSAGES = [
     "Individual quota reached. Please upgrade your subscription to increase your "
     "limits. Resets in 1h55m45s.",
     "User location is not supported for the API use.",
+    "This service has been disabled in this account for violation of Terms of Service. "
+    "Please submit an appeal to continue using this product.",
     "Agent execution terminated due to error.",
 ]
 # Known phrases seen only in the agy binary/changelog; covered frame-only.
@@ -987,10 +989,15 @@ async def test_cli_error_step_frame_fails_turn_with_verbatim_message(
         ["\u26a0 User location is not supported for the API use."],
         # Model prose quoting a notice mid-reply.
         [f"The CLI printed:{_cli_error_frame('Individual quota reached.')}so we wait."],
+        # Normal reply quoting the account-disabled phrase.
+        [
+            "If you see 'This service has been disabled in this account for violation of "
+            "Terms of Service', submit an appeal."
+        ],
         # Correctly framed, but no known Antigravity error phrase.
         [_cli_error_frame("Heads up: this file is large.")],
     ],
-    ids=["split", "followed", "unframed", "quoted", "unknown-phrase"],
+    ids=["split", "followed", "unframed", "quoted", "quoted-account-disabled", "unknown-phrase"],
 )
 async def test_cli_error_lookalikes_succeed_as_ordinary_reply(tmp_path: Path, chunks: list[str]) -> None:
     async with make_agent_harness(tmp_path, name="cli-error-negative") as h:
