@@ -520,7 +520,7 @@ def test_archive_during_prepare_prevents_release(paired_flow):
     assert post(routes.CLAIM_PATH,body).status_code==503
 
 
-@pytest.mark.parametrize('layout', ['original-empty', 'absent', 'foreign'])
+@pytest.mark.parametrize('layout', ['original-empty', 'absent', 'foreign', 'generation-name', 'named-in-main'])
 def test_poll_only_reports_empty_for_verified_original(paired_flow, layout, monkeypatch):
     import sqlite3
     from pathlib import Path
@@ -529,7 +529,16 @@ def test_poll_only_reports_empty_for_verified_original(paired_flow, layout, monk
 
     _, _, _, post = paired_flow
     path = mobile_store_path()
-    if layout != 'original-empty':
+    displaced = path.with_name('device-' + 'a'*32 + '.sqlite3')
+    if layout in ('generation-name', 'named-in-main'):
+        # Even the original bytes and inode at a generation-looking name are not authority.
+        path.rename(displaced)
+        if layout == 'named-in-main':
+            import json
+            with get_cached_sqlite_engine().begin() as db:
+                db.exec_driver_sql('INSERT INTO state_meta(key,value_json,updated_at) VALUES (?,?,?)',
+                                   ('fixture.untrusted.private_filename', json.dumps(displaced.name), '0'))
+    elif layout != 'original-empty':
         path.rename(path.with_name('saved-original.sqlite3'))
     if layout == 'foreign':
         path.write_bytes(b'foreign data; do not open')
@@ -548,10 +557,12 @@ def test_poll_only_reports_empty_for_verified_original(paired_flow, layout, monk
             assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='channel_requests'").fetchone()
     else:
         assert (response.status_code, response.json()) == (503, {'ok':False, 'code':'private_storage_unavailable'})
-        if layout == 'absent':
-            assert not path.exists()
-        else:
+        if layout == 'foreign':
             assert path.read_bytes() == b'foreign data; do not open'
+        else:
+            assert not path.exists()
+        if layout in ('generation-name', 'named-in-main'):
+            assert displaced.is_file() and not any(displaced.parent.glob(displaced.name + '-*'))
 
 
 @pytest.mark.parametrize('wake,expected', [('allowed', 200), ('stale', 503), ('veto', 503), ('retired', 403)])
