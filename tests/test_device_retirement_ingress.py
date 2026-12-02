@@ -86,13 +86,23 @@ def no_business_sql():
         event.remove(Engine, 'before_cursor_execute', forbid)
 
 
-def test_all_retired_routes_are_identity_independent(roles, monkeypatch, request):
+def test_all_retired_routes_are_identity_independent(address, monkeypatch, request, tmp_path):
+    from config.v2_config import V2Config
+    from tests.fixtures.device_fresh_paired import started_pair
+
+    # Produce the credential on the released path before starting the switched home.
     store = MobileStore()
     phone, existing = pair_device(store)
     bearer = phone['credential']
     assert store.lookup_credential(bearer)['id'] == phone['device_id']
     with store.transaction() as db:
         assert [r[0] for r in db.execute('SELECT id FROM requests WHERE id IN (?,?)', (existing['id'], MISSING))] == [existing['id']]
+    request.getfixturevalue('roles')
+    with started_pair(monkeypatch, V2Config.load(), test_root=tmp_path) as source:
+        # The bearer was valid before the move. Do not require the retired authenticator
+        # to accept it now; prove the request still exists on the actual paired source.
+        with source.mobile_store().transaction(read_only=True) as db:
+            assert db.execute('SELECT id FROM requests WHERE id=?', (existing['id'],)).fetchone()[0] == existing['id']
     request.getfixturevalue('no_business_sql')
     guard_device_work(monkeypatch)
     for host in (hosts.NEW, hosts.OLD):
