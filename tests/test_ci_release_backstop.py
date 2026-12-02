@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import json
 import re
+import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock, call
+from urllib.error import HTTPError, URLError
 
 import pytest
 import yaml
@@ -71,9 +76,10 @@ class FakeApi:
         if path.startswith("actions/runs/") and path.endswith("/jobs"):
             run_id = int(path.split("/")[2])
             assert query is not None
-            if query["page"] == 1:
-                return {"jobs": self.jobs.get(run_id, [])}
-            return {"jobs": []}
+            rows = self.jobs.get(run_id, [])
+            size = int(query["per_page"])
+            start = (int(query["page"]) - 1) * size
+            return {"total_count": len(rows), "jobs": rows[start:start + size]}
         raise AssertionError(f"unexpected GitHub API path: {path}")
 
 
@@ -280,9 +286,57 @@ def test_backstop_cli_requires_exactly_one_source(args) -> None:
     assert error.value.code == 2
 
 
+def test_large_job_list_proves_the_same_run_as_one_page(monkeypatch) -> None:
+    jobs = [_job(name=f"unit-{i}") for i in range(119)] + [_job()]
+    api = FakeApi(runs=[_run()], jobs={1: jobs})
+    proof = gate.prove_backstop(api, tag=TAG)
+    queries = [q for path, q in api.calls if path.endswith("/jobs")]
+    assert [(q["page"], q["per_page"]) for q in queries] == [(1, 50), (2, 50), (3, 50)]
+
+    assert gate._jobs(api, 1) == jobs
+    monkeypatch.setattr(gate, "PAGE_SIZE", 120)
+    assert gate.prove_backstop(api, tag=TAG) == proof
+
+
+@pytest.mark.parametrize("total,second_ids", [(120, []), (120, range(50, 69)), (70, range(20))],
+                         ids=["empty-middle", "short-middle", "repeated"])
+def test_incomplete_job_listing_rejects_even_a_green_prefix(total, second_ids) -> None:
+    api = Mock()
+    api.get.side_effect = [
+        {"total_count": total, "jobs": [dict(_job(), id=i) for i in range(50)]},
+        {"total_count": total, "jobs": [{"id": i} for i in second_ids]},
+    ]
+    with pytest.raises(gate.ReleaseBackstopError, match="GitHub returned an invalid list response"):
+        gate._jobs(api, 1)
+
+
+@pytest.mark.parametrize("failure", [HTTPError("url", 502, "secret", {}, None), URLError("secret")])
+def test_transient_get_retries_then_succeeds(monkeypatch, failure) -> None:
+    sleep = Mock()
+    monkeypatch.setattr(time, "sleep", sleep)
+    opener = Mock(side_effect=[failure, io.BytesIO(b'{"ok": true}')])
+    assert gate.GitHubApi("o/r", "secret", opener=opener).get("endpoint") == {"ok": True}
+    assert opener.call_count == 2
+    sleep.assert_called_once_with(1)
+
+
+@pytest.mark.parametrize("status,delays", [(502, [1, 2, 4]), (403, [])])
+def test_failed_second_page_never_returns_partial_jobs_or_secret(monkeypatch, status, delays) -> None:
+    sleep = Mock()
+    monkeypatch.setattr(time, "sleep", sleep)
+    first = {"total_count": 70, "jobs": [_job()] * 50}
+    error = HTTPError("url", status, "secret", {}, None)
+    opener = Mock(side_effect=[io.BytesIO(json.dumps(first).encode()), *([error] * 4)])
+    with pytest.raises(gate.ReleaseBackstopError) as caught:
+        gate._jobs(gate.GitHubApi("o/r", "secret", opener=opener), 1)
+    assert str(caught.value) == f"GitHub API request failed (HTTP {status})"
+    assert opener.call_count == 2 + len(delays)
+    assert sleep.call_args_list == [call(delay) for delay in delays]
+
+
 def test_workflow_run_pagination_is_followed() -> None:
     api = FakeApi(
-        runs=[_run(run_id=index, conclusion="failure") for index in range(1, 101)],
+        runs=[_run(run_id=index, conclusion="failure") for index in range(1, 51)],
         pages={2: [_run(run_id=101)]},
         jobs={101: [_job()]},
     )

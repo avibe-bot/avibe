@@ -57,7 +57,7 @@ def test_a_green_master_commit_is_proven_with_the_run_and_attempt_it_trusted():
     assert f"run {RUN} attempt 1 (event push)" in proof.line()
     assert "ios-shell / simulator job 2 succeeded" in proof.line()
     # The iOS job is read as last run.
-    assert (f"actions/runs/{RUN}/jobs", {"filter": "latest", "page": 1, "per_page": 100}) in api.calls
+    assert (f"actions/runs/{RUN}/jobs", {"filter": "latest", "page": 1, "per_page": 50}) in api.calls
 
 
 @pytest.mark.parametrize("value", ["", "c" * 39, "c" * 41, "c" * 7, "g" * 40, f" {'c' * 39} ", "HEAD", "master"])
