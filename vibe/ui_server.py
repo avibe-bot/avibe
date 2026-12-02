@@ -4213,8 +4213,12 @@ def handle_exception(e):
 
 
 @app.route("/health")
-def health():
-    return jsonify({"status": "ok"})
+async def health():
+    result = jsonify({"status": "ok"})
+    if _DEVICE_LISTENER is not None and _is_direct_loopback_connection():
+        from vibe.device_listener_readiness import CHALLENGE, acknowledgement
+        result.headers.update(await acknowledgement(_DEVICE_LISTENER, request.headers.get(CHALLENGE)))
+    return result
 
 
 @app.route("/status")
@@ -8536,16 +8540,19 @@ def slack_manifest():
 
 
 @app.route("/api/version")
-def version():
+async def version():
     from vibe import api
 
-    payload = api.get_version_info()
+    payload = await asyncio.to_thread(api.get_version_info)
     if not device_channel_release.SHIPS_V1:
         return jsonify(payload)
-    # A switched instance must never look legacy while its current responder is unproved.
-    response = jsonify({**payload, 'device_channel': 0})
+    from vibe.device_listener_readiness import ready as listener_ready
+    listener = _DEVICE_LISTENER
+    proved = listener is not None and await listener_ready(listener=listener) and listener == _DEVICE_LISTENER
+    response = jsonify({**payload, 'device_channel': int(proved)})
     response.headers['Cache-Control'] = 'no-store'
-    response.headers['Retry-After'] = '2'
+    if not proved:
+        response.headers['Retry-After'] = '2'
     return response
 
 
@@ -8904,7 +8911,7 @@ def _save_config_and_runtime_decisions(
             changed_agent_backends,
         )
 
-
+_DEVICE_LISTENER: str | None = None
 _UI_RUNTIME_ACTIVE = False
 
 
@@ -22756,7 +22763,7 @@ def _bind_ui_sockets(host: str, port: int, *, exclusive: bool = False) -> list[s
 def run_ui_server(host: str, port: int) -> None:
     """Start the FastAPI UI server."""
 
-    global _UI_RUNTIME_ACTIVE, _server
+    global _DEVICE_LISTENER, _UI_RUNTIME_ACTIVE, _server
     import time
     import uvicorn
     from vibe import runtime
@@ -22844,11 +22851,13 @@ def run_ui_server(host: str, port: int) -> None:
                 from storage.web_push_cutover import serving_listener
 
                 with serving_listener():
+                    _DEVICE_LISTENER = secrets.token_hex(16) if device_channel_release.SHIPS_V1 else None
                     _UI_RUNTIME_ACTIVE = True
                     try:
                         with service_claim_binding.serving(_on_claim_bound):
                             _server.run(sockets=bound_sockets)
                     finally:
+                        _DEVICE_LISTENER = None
                         _UI_RUNTIME_ACTIVE = False
                 break
             except OSError as e:
