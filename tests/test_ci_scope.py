@@ -295,6 +295,7 @@ def test_docs_fast_path_keeps_only_the_existing_dependency_free_guidance_check()
     (".github/PULL_REQUEST_TEMPLATE.md", True, "skip"),
     ("ui/src/App.tsx", False, "skip"),
     ("ios/Avibe/NavigationPolicy.swift", False, "run"),
+    ("tests/fixtures/device_channel_wire/redeem.json", False, "run"),
     ("scripts/ci_scope.py", False, "run"),
     ("unknown/input", False, "run"),
     ("storage/alembic/env.py", False, "skip"),

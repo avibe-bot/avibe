@@ -55,7 +55,7 @@ KNOWN_FILES = {"main.py", "AGENTS.md", "VISION.md", "VISION_ZH.md", "SECURITY.md
 # These can change dependency resolution, generated paths, or the runner itself.
 SHARED_INPUTS = (".github/", "scripts/", "npm/", "patches/")
 NATIVE_UI = ("ui/src/lib/native", "ui/src/lib/useNative", "ui/src/mobile/")
-IOS_CONTRACTS = ("ios/", *NATIVE_UI, "vibe/data/", "vibe/message_types.json",
+IOS_CONTRACTS = ("ios/", "tests/fixtures/device_channel_wire/", *NATIVE_UI, "vibe/data/", "vibe/message_types.json",
                  "assets/mascot/cloud-tuanzi-v2.png")
 # The page desktop-shell's composer caret probe loads, and the composer it guards.
 COMPOSER_CARET = (
