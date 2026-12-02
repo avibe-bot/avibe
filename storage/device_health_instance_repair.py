@@ -20,7 +20,11 @@ def _candidate(reg, scope, opener):
         return None
     row, = rows
     former = retirement.observed_owner(reg, (row['instance_id'], row['binding'], row['pairing_epoch']))
-    if former is None:
+    from config.v2_config import V2Config
+    from vibe.account_session_revoke import pairing_epoch
+    # Only substitute the old instance ID. Both the issuer endpoint and its
+    # secret must still match the old committed fingerprint; no new witness.
+    if former is None or pairing_epoch(V2Config.load(), instance_id=former.instance) != former.pairing_epoch:
         return None
     src = sources.current(reg, former, time.time())
     grant = src.grant

@@ -631,7 +631,7 @@ def test_first_channel_observation_after_same_owner_repair_keeps_history(phones,
     assert not store.active_device() and values(store) == before
 
 
-@pytest.mark.parametrize('evidence', ['same-owner', 'other-owner', 'cached', 'superseded', 'substituted'])
+@pytest.mark.parametrize('evidence', ['same-owner', 'other-owner', 'cached', 'superseded', 'substituted', 'changed-secret', 'changed-issuer'])
 def test_repair_service_sweep_without_a_person(phones, install, monkeypatch, evidence):
     from types import SimpleNamespace
     from core.handlers.mobile_health import maintenance_pass
@@ -648,6 +648,10 @@ def test_repair_service_sweep_without_a_person(phones, install, monkeypatch, evi
     days, audits = values(store), reads()
     assert days and audits
     install.remote_access.vibe_cloud.instance_id = 'inst_repaired'
+    if evidence == 'changed-secret':
+        install.remote_access.vibe_cloud.instance_secret = 'fixture-successor-secret'
+    if evidence == 'changed-issuer':
+        install.remote_access.vibe_cloud.backend_url = 'https://another-fixture.invalid'
     install.save()
     # No data/status request, login, new consent or new-instance observation before the sweep.
     original = permissions._get_current_permissions
