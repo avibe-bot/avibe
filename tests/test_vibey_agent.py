@@ -6798,6 +6798,101 @@ async def test_recovery_with_only_an_open_read_does_not_search_for_a_shell_job(e
     assert result.message.tool_call_id == call.id and result.message.is_error
 
 
+@pytest.mark.parametrize(
+    ("case", "stop", "examined", "removed"),
+    [
+        ("removed", "list_exhausted", 1, 1),
+        ("batch", "batch_done", 1, 1),
+        ("time", "time_cap", 2, 1),
+        ("discovery", "discovery_time_cap", 0, 0),
+        *((reason, "list_exhausted", 1, 0) for reason in (
+            "young", "unsettled", "watch_owned", "vanished", "invalid", "unexpected_shape",
+            "empty", "running", "io_error",
+        )),
+    ],
+)
+async def test_prune_pass_logs_its_outcome(
+    engine, session, tmp_path, monkeypatch, caplog, case, stop, examined, removed,
+):
+    from core.agent_core.tools import jobs as jobs_module
+    from modules.agents.vibey import tools as tools_module
+    from storage.background import SQLiteBackgroundTaskStore
+
+    root = tmp_path / "jobs"
+    root.mkdir()
+    name = "job_testprivate"
+    job = root / name
+    job.mkdir()
+    line = f"{name}\n"
+    suffix = "job_second\n" if case in {"batch", "time"} else ""
+    # Use a published list with an already-processed prefix, so the reported start is nonzero.
+    prefix = "job_previous\n"
+    worklist = prefix + line + suffix
+    (root / ".prune-list").write_bytes(worklist.encode())
+    (root / ".prune-offset").write_text(str(len(prefix)), encoding="utf-8")
+    old = time.time() - 8 * 86400
+    if case != "empty":
+        (job / "exit").write_text("0", encoding="utf-8")
+        (job / "meta.json").write_text("{" if case == "invalid" else "{}", encoding="utf-8")
+        if case != "young":
+            for entry in job.iterdir():
+                os.utime(entry, (old, old))
+    if case == "vanished":
+        job.rename(root / "job_other")
+    if case == "unexpected_shape":
+        (job / "nested").mkdir()
+    if case == "running":
+        monkeypatch.setattr(jobs_module.LocalJobHost, "_alive", lambda *args: True)
+    if case == "io_error":
+        def unreadable(*_):
+            raise PermissionError
+
+        monkeypatch.setattr(jobs_module.LocalJobHost, "meta", unreadable)
+
+    clock = [0.0]
+
+    def watch_owners(_store, names):
+        if case == "time":
+            assert len(names) == 2
+            clock[0] = 15.0
+        return set(names) if case == "watch_owned" else set()
+
+    monkeypatch.setattr(SQLiteBackgroundTaskStore, "unsettled_job_watches", watch_owners)
+    if case == "batch":
+        monkeypatch.setattr(tools_module, "_JOB_PRUNE_BATCH", 1)
+    if case == "time":
+        other = root / "job_second"
+        other.mkdir()
+        for file, text_value in (("exit", "0"), ("meta.json", "{}")):
+            path = other / file
+            path.write_text(text_value, encoding="utf-8")
+            os.utime(path, (old, old))
+        monkeypatch.setattr(jobs_module, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock[0]))
+    if case == "discovery":
+        monkeypatch.setattr(jobs_module.LocalJobHost, "prepare_prune", lambda _: False)
+        monkeypatch.setattr(tools_module, "_JOB_PRUNE_DISCOVERY_S", 0)
+
+    harness = _Harness(engine, tmp_path, "avibe", [], suite=local_tool_suite(str(root)))
+    monkeypatch.setattr(harness.agent, "_job_call_settled", lambda _: case != "unsettled")
+    with caplog.at_level(logging.INFO, logger="modules.agents.vibey.agent"):
+        await harness.agent._prune_settled_jobs()
+    [summary] = [r.message for r in caplog.records if r.message.startswith("Vibey pruned ")]
+    log_prefix = f"Vibey pruned {removed} settled job(s) "
+    assert summary.startswith(log_prefix)
+    assert name not in summary and str(root) not in summary
+    fields = dict(word.split("=", 1) for word in summary[len(log_prefix):].split())
+    assert fields["stop"] == stop
+    assert float(fields["elapsed_seconds"]) >= 0
+    assert (int(fields["examined"]), int(fields["removed"])) == (examined, removed)
+    expected_skips = {f"skipped_{reason}": str(int(case == reason)) for reason in (
+        "young", "unsettled", "watch_owned", "vanished", "invalid", "unexpected_shape", "empty", "running", "io_error",
+    )}
+    assert {k: v for k, v in fields.items() if k.startswith("skipped_")} == expected_skips
+    assert int(fields["deferred"]) == int(case == "time")
+    cursor = tuple(int(fields[k]) for k in ("cursor_start", "cursor_end", "list_size"))
+    assert cursor == ((0, 0, 0) if case == "discovery" else (len(prefix), len(prefix + line), len(worklist)))
+
+
 async def test_a_running_service_prunes_settled_jobs_after_its_runs(engine, session, tmp_path, published) -> None:
     suite = local_tool_suite(str(tmp_path / "jobs"))
     harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("done"))]], suite=suite)

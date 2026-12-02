@@ -61,7 +61,9 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from itertools import islice
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Mapping, Optional
@@ -255,6 +257,20 @@ def _call_job_id(call: CallInstance) -> str:
     # directly, rather than inferring recency from filesystem timestamps or listing order.
     key = json.dumps((call.session_id, call.response_id, call.response_seq, call.tool_call_id))
     return "job_" + hashlib.sha256(key.encode("ascii")).hexdigest()[:32]
+
+
+@dataclass
+class PrunePass:
+    """In-memory observations of one maintenance attempt; never used as deletion evidence."""
+
+    examined: int = 0
+    removed: int = 0
+    skipped: Counter[str] = field(default_factory=Counter)
+    deferred: int = 0
+    cursor_start: int = 0
+    cursor_end: int = 0
+    list_size: int = 0
+    stop: str = "error"
 
 
 class LocalJobHost:
@@ -827,14 +843,19 @@ class LocalJobHost:
         max_jobs: int = 4096,
         max_time_s: float = 15,
         unsettled_watches: Optional[Callable[[list[str]], set[str]]] = None,
+        report: Optional[PrunePass] = None,
     ) -> list[str]:
         """Prune one bounded page of the durable worklist; never use it as deletion evidence."""
+        if report is None:
+            report = PrunePass()
         if max_jobs <= 0 or max_time_s <= 0:
+            report.stop = "batch_done" if max_jobs <= 0 else "time_cap"
             return []
         with _PRUNE_LOCK:
             if not self._prepare_prune():
+                report.stop = "discovery_pending"
                 return []
-            return self._prune(settled, older_than_s, max_jobs, max_time_s, unsettled_watches)
+            return self._prune(settled, older_than_s, max_jobs, max_time_s, unsettled_watches, report)
 
     def _prune(
         self,
@@ -843,6 +864,7 @@ class LocalJobHost:
         max_jobs: int,
         max_time_s: float,
         unsettled_watches: Optional[Callable[[list[str]], set[str]]],
+        report: PrunePass,
     ) -> list[str]:
         removed: list[str] = []
         cutoff = time.time() - older_than_s
@@ -851,9 +873,10 @@ class LocalJobHost:
         try:
             stream = open(worklist, "rb")
         except FileNotFoundError:
+            report.stop = "list_exhausted"
             return removed
         with stream:
-            size = os.fstat(stream.fileno()).st_size
+            size = report.list_size = os.fstat(stream.fileno()).st_size
             try:
                 offset = int(_read_text(cursor) or "0")
                 if not 0 <= offset <= size:
@@ -861,44 +884,72 @@ class LocalJobHost:
             except ValueError:
                 offset = 0
             stream.seek(offset)
+            report.cursor_start = report.cursor_end = offset
+            stop = "batch_done"
             for examined in range(0, max_jobs, _PRUNE_SETTLE_PAGE):
-                if time.monotonic() >= deadline or stream.tell() == size:
+                if time.monotonic() >= deadline:
+                    stop = "time_cap"
+                    break
+                if stream.tell() == size:
                     break
                 candidates: list[tuple[int, str]] = []
                 for _ in range(min(max_jobs - examined, _PRUNE_SETTLE_PAGE)):
                     position = stream.tell()
-                    if time.monotonic() >= deadline or not (line := stream.readline(256)):
+                    if time.monotonic() >= deadline:
+                        stop = "time_cap"
                         break
+                    if not (line := stream.readline(256)):
+                        break
+                    report.examined += 1
                     if not re.fullmatch(rb"job_[a-z0-9]+\n", line):
+                        report.skipped["invalid"] += 1
                         continue
                     name = line[:-1].decode("ascii")
                     try:
-                        if self._prunable(name, cutoff) and settled(self.meta(name)):
-                            candidates.append((position, name))
-                    except (KeyError, ValueError, OSError):
-                        continue
+                        if self._prunable(name, cutoff, report):
+                            if settled(self.meta(name)):
+                                candidates.append((position, name))
+                            else:
+                                report.skipped["unsettled"] += 1
+                    except (KeyError, FileNotFoundError):
+                        report.skipped["vanished"] += 1
+                    except (ValueError, NotADirectoryError):
+                        report.skipped["invalid"] += 1
+                    except OSError:
+                        report.skipped["io_error"] += 1
                 # Check Watch ownership *after* durable results, as before, but share the query
                 # for this page instead of scanning Watch definitions separately for each job.
                 owned = unsettled_watches([name for _, name in candidates]) if candidates and unsettled_watches else set()
                 for index, (position, name) in enumerate(candidates):
                     if name in owned:
+                        report.skipped["watch_owned"] += 1
                         continue
                     if index and time.monotonic() >= deadline:
+                        report.deferred += len(candidates) - index
+                        stop = "time_cap"
                         stream.seek(position)  # Resume at the first candidate we didn't finish.
                         break
                     try:
-                        if self._prunable(name, cutoff):
+                        if self._prunable(name, cutoff, report):
                             shutil.rmtree(self.job_dir(name))
                             removed.append(name)
-                    except (KeyError, ValueError, OSError):
-                        continue
+                            report.removed += 1
+                    except (KeyError, FileNotFoundError):
+                        report.skipped["vanished"] += 1
+                    except (ValueError, NotADirectoryError):
+                        report.skipped["invalid"] += 1
+                    except OSError:
+                        report.skipped["io_error"] += 1
                 offset = stream.tell()
             _write_atomic(cursor, str(offset))
+            report.cursor_end = offset
         if offset == size:
             os.unlink(worklist)
+            stop = "list_exhausted"
+        report.stop = stop
         return removed
 
-    def _prunable(self, name: str, cutoff: float) -> bool:
+    def _prunable(self, name: str, cutoff: float, report: PrunePass) -> bool:
         job_dir = self.job_dir(name)
         with os.scandir(job_dir) as entries:
             # Runtime artifacts are a small flat set. Unexpected trees or oversized directories
@@ -907,12 +958,20 @@ class LocalJobHost:
             for index, entry in enumerate(entries):
                 found = True
                 info = entry.stat()
-                if index >= 64 or stat.S_ISDIR(info.st_mode) or info.st_mtime > cutoff:
+                if index >= 64 or stat.S_ISDIR(info.st_mode):
+                    report.skipped["unexpected_shape"] += 1
+                    return False
+                if info.st_mtime > cutoff:
+                    report.skipped["young"] += 1
                     return False
             if not found:
+                report.skipped["empty"] += 1
                 return False
         # An exited wrapper can still be draining children that hold its pipe.
-        return self.status(name).state != "running" and not self._alive(name)
+        prunable = self.status(name).state != "running" and not self._alive(name)
+        if not prunable:
+            report.skipped["running"] += 1
+        return prunable
 
     # --- internals --------------------------------------------------------
 
