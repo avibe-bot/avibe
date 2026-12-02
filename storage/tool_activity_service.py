@@ -140,7 +140,7 @@ def response_steps(conn, *, session_id: str, response_ids: Iterable[str]) -> lis
         # The reply's ordinary message is its only Activity presentation. The
         # canonical tool_calls query still includes the call for diagnostics.
         result.extend(step for step in project_response(row, results[row["id"]], turns.get(turn_id), formatters=formatters)
-                      if step["name"] != "reply")
+                      if step.get("name") != "reply")
     tokens = sorted({
         token for event in result if event.get("platform") == "avibe"
         for image in (event["content"].get("hosted") or {}).get("images", [])
