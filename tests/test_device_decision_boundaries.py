@@ -50,13 +50,17 @@ def test_rotation_classifies_saved_epoch_before_consumption(engine,saved,status)
     assert redeem(engine,code,new,old=old,now=104)['link_epoch'] == epoch
 
 
-@pytest.mark.parametrize('ships,stage', [(True,'reserve'),(True,'publish'),(False,'off')])
-def test_live_health_reconciles_independently_of_channel_reader(channel,store,monkeypatch,ships,stage):
+@pytest.mark.parametrize('ships,stage,channel', [(True,'reserve','started'),(True,'publish','started'),
+                                               (False,'off','released')], indirect=['channel'])
+def test_live_health_reconciles_independently_of_channel_reader(channel,request,monkeypatch,ships,stage):
+    from storage.mobile_store import MobileStore
     _, _, calls = channel
     enroll(channel)
-    new_pair(store, subject_identity())
     calls.clear()
     monkeypatch.setattr(device_channel_release,'SHIPS_V1',ships)
+    # An OFF reader belongs on its compatible registry, never on a cut pair.
+    store = request.getfixturevalue('store') if ships else MobileStore()
+    new_pair(store, subject_identity())
     reads, reconciled = [], []
     read = registry.read_links
     def reader(*a,**kw):

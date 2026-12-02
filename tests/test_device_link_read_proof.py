@@ -18,7 +18,7 @@ from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.mobile_store import mobile_store_path
 from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
-from tests.test_mobile_health_read_proof import clock, mobile_http, store  # noqa: F401
+from tests.test_mobile_health_read_proof import clock, mobile_http  # noqa: F401
 from tests.test_mobile_health_owner_subject import SUBJECT, new_pair, subject_identity
 from vibe import permissions, runtime
 from vibe.account_session_revoke import pairing_epoch
@@ -28,7 +28,7 @@ from vibe.remote_access import device_binding
 @pytest.fixture
 def channel(tmp_path, monkeypatch, request):
     from tests.test_mobile_health import _save_config
-    if getattr(request, 'param', None) == 'started':
+    if getattr(request, 'param', None) in {'started', 'paired'} or 'store' in request.fixturenames:
         request.getfixturevalue('fresh_paired_home')
     cfg = _save_config(tmp_path)
     cloud = cfg.remote_access.vibe_cloud
@@ -50,16 +50,18 @@ def channel(tmp_path, monkeypatch, request):
         return SimpleNamespace(source='live', projection={'instance': {'id': cloud.instance_id},
                                'access': {'owner': {'user_id': SUBJECT, 'email': 'owner@example.invalid'}}})
     monkeypatch.setattr(permissions, '_get_current_permissions', owner)
-    if getattr(request, 'param', None) == 'paired':
-        # The seal fixture owns this test home's service handle until teardown.
-        request.getfixturevalue('seal_home')()
-        yield cfg, viewer, calls
-        return
     runtime.acquire_service_instance_lock()
     try:
         yield cfg, viewer, calls
     finally:
         runtime.release_service_instance_lock()
+
+
+@pytest.fixture
+def store(channel, clock):
+    from storage.device_cutover import open_paired_source
+    with devices._preflight_read() as reg:
+        return open_paired_source(reg).mobile_store(create=True)
 
 
 def enroll(channel, old=None):
@@ -458,8 +460,14 @@ def test_health_first_shares_this_observation(channel, store, monkeypatch, fligh
     assert len(calls) == 1 and not store.active_device()
     assert validated(cfg) is None  # The ordered observation fenced the old pool even without the optional veto.
     from tests.test_mobile_health_read_proof import run
-    status = run('status')
-    assert len(calls) > 1 and status['read_allowed'] and not status['connected']
+    # The retired command cannot trigger another live check or disclose the old enrollment.
+    with pytest.raises(MobileError, match='contract_unsupported') as refused:
+        run('status')
+    assert refused.value.status == 426 and len(calls) == 1
+    # Independently prove that a fresh owner observation sees no connected phone.
+    from core.handlers.mobile_health import current_identity
+    assert current_identity(store)['owner_subject'] == 'other-owner'
+    assert len(calls) > 1 and not store.status()['connected']
 
 
 @pytest.mark.parametrize('link_ok', [False, True])
