@@ -15,7 +15,8 @@ from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as registry, device_request_store as queue
 from storage.db import get_cached_sqlite_engine
 from storage.mobile_store import MobileStore, mobile_store_path
-from tests.test_device_channel_schedule_flow import create, flow as flow, retained_result
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
+from tests.test_device_channel_schedule_flow import create, flow as flow, paired_store, retained_result, started_flow as started_flow
 from tests.test_device_channel_service import enrollment as enrollment
 from tests.test_device_schedule_admission import POLL
 from vibe import ui_device_channel_routes as routes
@@ -147,24 +148,32 @@ def test_exclusive_private_admission_cannot_outlive_clock(flow, monkeypatch):
         assert db.execute('SELECT lease_token FROM channel_requests').fetchone()[0] is None
 
 
-def test_detach_after_selection_aborts_lease(flow,monkeypatch):
-    ctx, _, _, post = flow
-    create(ctx)
+@pytest.mark.no_sqlite_template
+def test_detach_after_selection_aborts_lease(started_flow, monkeypatch):
+    ctx, _, _, post = started_flow
+    rid = create(ctx)['id']
+    def lease():
+        with paired_store().transaction(read_only=True) as db:
+            return tuple(db.execute('SELECT generation,lease_token,state FROM channel_requests WHERE id=?', (rid,)).fetchone())
+    before = lease()
+    assert before[1] is None
     original_worker, original_claim = service.claim_once, queue.claim
-    current = []
-    def worker(token,data,*,detached):
+    current, selected_ids = [], []
+    def worker(token, data, *, detached, open_source):
+        assert open_source is ctx.open_source
         current.append(detached)
-        return original_worker(token,data,detached=detached)
+        return original_worker(token, data, detached=detached, open_source=open_source)
     def selected(*a,**kw):
         response = original_claim(*a,**kw)
-        assert response['requests']
+        selected_ids.extend(r['id'] for r in response['requests'])
         current[0].set()
         return response
     monkeypatch.setattr(service,'claim_once',worker)
     monkeypatch.setattr(queue,'claim',selected)
-    assert post(routes.CLAIM_PATH,POLL).status_code == 409
-    with MobileStore(existing_only=True).transaction(read_only=True) as db:
-        assert db.execute('SELECT lease_token FROM channel_requests').fetchone()[0] is None
+    response = post(routes.CLAIM_PATH,POLL)
+    assert selected_ids == [rid]
+    assert (response.status_code, response.json()['code']) == (409, 'poll_detached')
+    assert lease() == before
 
 
 @pytest.mark.parametrize('boundary', ['work', 'deadline', 'interrupt'])
