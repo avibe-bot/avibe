@@ -1,0 +1,102 @@
+name: UI Browser Main-Flow Smoke
+
+# Standalone prerequisite check proving real hosted-mode browser main flow
+# (page load -> OIDC login -> open chat -> Turn 1 reply -> background disconnect
+# & foreground recovery -> Turn 2 distinct reply -> echo-only negative control ->
+# logout & revocation replay rejection) on both Chromium and WebKit, plus
+# distinct-hostname cross-instance isolation on Chromium, with zero external
+# network egress. Leaves lint.yml and release consumers untouched.
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ui-browser-main-flow-smoke-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  main-flow-smoke:
+    name: ui-browser-main-flow-smoke (${{ matrix.browser }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned uv
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-uv-0.13.7-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+
+      - name: Sync isolated Python runtime dependencies
+        run: uv sync --python 3.12 --frozen --no-install-project --group dev
+
+      - name: Install UI dependencies and build real ui/dist
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Verify preinstalled browser engine
+        timeout-minutes: 5
+        working-directory: ui
+        env:
+          TARGET_BROWSER: ${{ matrix.browser }}
+        run: |
+          node --input-type=module <<'JS'
+          import { chromium, webkit } from 'playwright';
+          const engine = process.env.TARGET_BROWSER === 'webkit' ? webkit : chromium;
+          const browser = await engine.launch();
+          console.log(`${engine.name()}: ${browser.version()}`);
+          await browser.close();
+          JS
+
+      - name: Run real hosted main-flow smoke (${{ matrix.browser }})
+        working-directory: ui
+        env:
+          AVIBE_SMOKE_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: |
+          started=$SECONDS
+          npm run test:main-flow-smoke -- --project=${{ matrix.browser }}
+          echo "CI_MAIN_FLOW_SMOKE engine=${{ matrix.browser }} seconds=$((SECONDS - started))"
+
+      - name: Upload sanitized main-flow smoke evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ui-browser-main-flow-smoke-${{ matrix.browser }}-evidence
+          # Upload only sanitized JSON case summaries (never cookies, tokens,
+          # private keys, or raw browser auth traces).
+          path: ui/e2e/.artifacts/main-flow-smoke/evidence-*.json
+          if-no-files-found: ignore
+          retention-days: 7

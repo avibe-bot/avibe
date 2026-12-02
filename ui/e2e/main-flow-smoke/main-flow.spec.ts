@@ -1,0 +1,411 @@
+import { request as playwrightRequest } from '@playwright/test';
+
+import en from '../../src/i18n/en.json' with { type: 'json' };
+import { expect, stubVoiceWorklet, test, type Page } from '../support/browserTest';
+import {
+  approveSyntheticIdpLogin,
+  assertZeroLoopbackViolations,
+  expectedAgentReply,
+  installBrowserLoopbackGuard,
+  ManagedHarness,
+  sha256Prefix8,
+  writeEvidenceArtifact,
+  type EvidenceRecord,
+} from './harnessClient';
+
+const escapeRegex = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const homeComposerInput = (page: Page) => page.getByPlaceholder(
+  new RegExp(`^(${escapeRegex(en.voice.composer.homePlaceholder)}|${escapeRegex(en.workbench.home.inputPlaceholder)})$`),
+);
+const chatComposerRoot = (page: Page) => page.locator('main [data-composer-root]');
+const chatComposerEditor = (page: Page) => chatComposerRoot(page).locator('[contenteditable="true"]');
+const sendButton = (page: Page) => page.getByRole('button', { name: en.chat.compose.send, exact: true });
+const assistantRows = (page: Page) => page.locator('[data-message-id]:not([data-transcript-side="end"])');
+const userRows = (page: Page) => page.locator('[data-message-id][data-transcript-side="end"]');
+
+test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
+  const harness = new ManagedHarness();
+  const evidence: EvidenceRecord[] = [];
+  let origin = '';
+
+  test.beforeAll(async () => {
+    const info = await harness.start({ hostA: 'localhost' });
+    origin = info.instances.a.origin;
+    await harness.setIdpMode('normal', true);
+    await harness.setAgentMode('a', 'reply');
+  });
+
+  test.afterAll(async ({ browserName }, testInfo) => {
+    try {
+      const egress = await harness.egressAudit();
+      await writeEvidenceArtifact(`evidence-main-flow-${testInfo.project.name}.json`, {
+        suite: 'main-flow-smoke',
+        browser: browserName,
+        engine: testInfo.project.name,
+        host: 'localhost',
+        backend_non_loopback_attempts: egress.count,
+        cases: evidence,
+      });
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  test('BSMOKE-001 & BSMOKE-001-NEG: unauthenticated AuthGuard interception and API 401', async ({ browser }, testInfo) => {
+    const engine = testInfo.project.name;
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, locale: 'en-US' });
+    await stubVoiceWorklet(context);
+    const browserViolations = await installBrowserLoopbackGuard(context);
+    const page = await context.newPage();
+    try {
+      // Unauthenticated visit to / must be intercepted by AuthGuard and redirected to IdP.
+      await page.goto(`${origin}/`);
+      await expect(page.locator('#approve-login')).toBeVisible({ timeout: 20_000 });
+      await expect(page.locator('[data-composer-root]')).toHaveCount(0);
+
+      // Unauthenticated deep link to /chat/:id must also be intercepted.
+      await page.goto(`${origin}/chat/ses_unauthenticated_probe`);
+      await expect(page.locator('#approve-login')).toBeVisible({ timeout: 20_000 });
+      await expect(page.locator('[data-composer-root]')).toHaveCount(0);
+
+      // Unauthenticated API read must return exact HTTP 401.
+      const apiResp = await context.request.get(`${origin}/api/sessions`, { failOnStatusCode: false });
+      expect(apiResp.status()).toBe(401);
+
+      const cookies = await context.cookies(origin);
+      const hasSessionCookie = cookies.some((c) => c.name === '__Host-vibe_remote_session');
+      expect(hasSessionCookie).toBe(false);
+
+      const egress = await assertZeroLoopbackViolations(harness, browserViolations);
+      evidence.push({
+        id: 'BSMOKE-001-NEG',
+        kind: 'negative',
+        engine,
+        status: 'passed',
+        observed: {
+          root_intercepted_to_idp: true,
+          deep_link_intercepted_to_idp: true,
+          unauthenticated_api_sessions_status: apiResp.status(),
+          session_cookie_present: hasSessionCookie,
+          ...egress,
+        },
+      });
+    } finally {
+      await context.close();
+    }
+  });
+
+  test('BSMOKE-002-NEG: OAuth tampered state, wrong nonce, wrong instance, and token rejection', async ({ browser }, testInfo) => {
+    const engine = testInfo.project.name;
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, locale: 'en-US' });
+    await stubVoiceWorklet(context);
+    const browserViolations = await installBrowserLoopbackGuard(context);
+    const page = await context.newPage();
+    const observedSubcases: Record<string, unknown> = {};
+
+    try {
+      // (a) Tampered OAuth state on /auth/callback must be rejected with zero session cookie.
+      const tamperResp = await page.goto(`${origin}/auth/callback?code=fake-code&state=tampered-invalid-state`);
+      const tamperStatus = tamperResp?.status() ?? 0;
+      expect([400, 403]).toContain(tamperStatus);
+      const tamperCookies = await context.cookies(origin);
+      expect(tamperCookies.some((c) => c.name === '__Host-vibe_remote_session')).toBe(false);
+      const afterTamperApi = await context.request.get(`${origin}/api/sessions`, { failOnStatusCode: false });
+      expect(afterTamperApi.status()).toBe(401);
+      observedSubcases.tampered_state = { callback_status: tamperStatus, api_sessions_status: afterTamperApi.status() };
+
+      // (b) Wrong nonce, wrong vibe_instance_id, and token endpoint rejection.
+      for (const negMode of ['wrong_nonce', 'wrong_instance', 'reject_token'] as const) {
+        await harness.setIdpMode(negMode, true);
+        await page.goto(`${origin}/auth/login?next=%2F`);
+        await expect(page.locator('#approve-login')).toBeVisible({ timeout: 20_000 });
+        const [cbResp] = await Promise.all([
+          page.waitForResponse((resp) => new URL(resp.url()).pathname === '/auth/callback', { timeout: 20_000 }),
+          page.locator('#approve-login').click(),
+        ]);
+        const cbStatus = cbResp.status();
+        expect([400, 403, 502]).toContain(cbStatus);
+        const cookies = await context.cookies(origin);
+        expect(cookies.some((c) => c.name === '__Host-vibe_remote_session')).toBe(false);
+        const apiResp = await context.request.get(`${origin}/api/sessions`, { failOnStatusCode: false });
+        expect(apiResp.status()).toBe(401);
+        observedSubcases[negMode] = { callback_status: cbStatus, api_sessions_status: apiResp.status() };
+      }
+
+      await harness.setIdpMode('normal', true);
+      const egress = await assertZeroLoopbackViolations(harness, browserViolations);
+      evidence.push({
+        id: 'BSMOKE-002-NEG',
+        kind: 'negative',
+        engine,
+        status: 'passed',
+        observed: { ...observedSubcases, ...egress },
+      });
+    } finally {
+      await harness.setIdpMode('normal', true);
+      await context.close();
+    }
+  });
+
+  test('BSMOKE-002..005 & S3: real login, Turn 1 reply, background drop + recovery, Turn 2 distinct reply, echo-only negative, logout & revocation replay', async ({ browser }, testInfo) => {
+    const engine = testInfo.project.name;
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, locale: 'en-US' });
+    await stubVoiceWorklet(context);
+    const browserViolations = await installBrowserLoopbackGuard(context);
+    const page = await context.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    try {
+      await harness.setIdpMode('normal', true);
+      await harness.setAgentMode('a', 'reply');
+
+      // BSMOKE-002 + open-redirect sanitization: next=//evil.example must stay on origin.
+      await page.goto(`${origin}/auth/login?next=%2F%2Fevil.example`);
+      await approveSyntheticIdpLogin(page, origin);
+      expect(new URL(page.url()).origin).toBe(origin);
+      expect(new URL(page.url()).pathname).toBe('/');
+
+      const cookiesAfterLogin = await context.cookies(origin);
+      const sessionCookie = cookiesAfterLogin.find((c) => c.name === '__Host-vibe_remote_session');
+      expect(sessionCookie).toBeDefined();
+      expect(sessionCookie!.httpOnly).toBe(true);
+      expect(sessionCookie!.secure).toBe(true);
+      expect(sessionCookie!.path).toBe('/');
+      // Keep raw value in memory for replay check only; never print or serialize it.
+      const preLogoutCookieValue = sessionCookie!.value;
+
+      const sessionStateResp = await context.request.get(`${origin}/api/session`);
+      expect(sessionStateResp.status()).toBe(200);
+      const sessionState = await sessionStateResp.json() as {
+        remote: boolean; authenticated: boolean; authorization_state: string;
+      };
+      expect(sessionState.remote).toBe(true);
+      expect(sessionState.authenticated).toBe(true);
+      expect(sessionState.authorization_state).toBe('current');
+
+      evidence.push({
+        id: 'BSMOKE-002',
+        kind: 'positive',
+        engine,
+        status: 'passed',
+        observed: {
+          open_redirect_sanitized_pathname: new URL(page.url()).pathname,
+          session_cookie_http_only: sessionCookie!.httpOnly,
+          session_cookie_secure: sessionCookie!.secure,
+          authorization_state: sessionState.authorization_state,
+        },
+      });
+
+      // BSMOKE-003-NEG: missing CSRF token on authenticated POST /api/sessions must return 403.
+      const csrfNegResp = await context.request.post(`${origin}/api/sessions`, {
+        headers: { Origin: origin, 'Content-Type': 'application/json' },
+        data: { title: 'must-reject-missing-csrf' },
+        failOnStatusCode: false,
+      });
+      expect(csrfNegResp.status()).toBe(403);
+      evidence.push({
+        id: 'BSMOKE-003-NEG',
+        kind: 'negative',
+        engine,
+        status: 'passed',
+        observed: { missing_csrf_post_sessions_status: csrfNegResp.status() },
+      });
+
+      // BSMOKE-003 & BSMOKE-004 (Turn 1): create conversation from Home and receive independent reply #1.
+      const probe1 = `SMOKE_PROBE_1_${engine}_${Date.now()}`;
+      const reply1 = expectedAgentReply(1, probe1);
+      expect(reply1).not.toBe(probe1);
+
+      const homeInput = homeComposerInput(page);
+      await expect(homeInput).toBeVisible({ timeout: 25_000 });
+      await homeInput.fill(probe1);
+      await expect(sendButton(page)).toBeEnabled({ timeout: 10_000 });
+      await Promise.all([
+        page.waitForURL((url) => url.origin === origin && /^\/chat\/[^/]+$/.test(url.pathname), { timeout: 25_000 }),
+        sendButton(page).click(),
+      ]);
+      const sessionId = new URL(page.url()).pathname.replace('/chat/', '');
+      expect(sessionId.length).toBeGreaterThan(0);
+
+      // Assert independent assistant reply row renders (distinct from user echo).
+      await expect(userRows(page).filter({ hasText: probe1 })).toHaveCount(1, { timeout: 20_000 });
+      await expect(assistantRows(page).filter({ hasText: reply1 })).toHaveCount(1, { timeout: 30_000 });
+
+      evidence.push({
+        id: 'BSMOKE-003',
+        kind: 'positive',
+        engine,
+        status: 'passed',
+        observed: { opened_chat_route: true, turn_1_user_row_visible: true },
+      });
+
+      // S3: Verify live /api/events transport, simulate background disconnect, recover on foreground return.
+      await expect.poll(async () => (await harness.eventStreamStats('a')).active, { timeout: 15_000 }).toBeGreaterThanOrEqual(1);
+      const statsBeforeDrop = await harness.eventStreamStats('a');
+
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      const droppedStreams = await harness.dropEventStreams('a');
+      expect(droppedStreams).toBeGreaterThanOrEqual(1);
+
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+        document.dispatchEvent(new Event('visibilitychange'));
+        window.dispatchEvent(new Event('focus'));
+        window.dispatchEvent(new Event('online'));
+      });
+      await expect.poll(
+        async () => {
+          const stats = await harness.eventStreamStats('a');
+          return stats.active >= 1 && stats.total_opened > statsBeforeDrop.total_opened;
+        },
+        { timeout: 20_000 },
+      ).toBe(true);
+      const statsAfterRecover = await harness.eventStreamStats('a');
+
+      // S3 Turn 2: send second message after foreground recovery and verify DIFFERENT real reply #2.
+      const probe2 = `SMOKE_PROBE_2_${engine}_${Date.now()}`;
+      const reply2 = expectedAgentReply(2, probe2);
+      expect(reply2).not.toBe(reply1);
+      expect(reply2).not.toBe(probe2);
+
+      await expect(chatComposerEditor(page)).toBeVisible({ timeout: 15_000 });
+      await chatComposerEditor(page).click();
+      await page.keyboard.type(probe2);
+      await expect(sendButton(page)).toBeEnabled({ timeout: 10_000 });
+      await sendButton(page).click();
+
+      await expect(userRows(page).filter({ hasText: probe2 })).toHaveCount(1, { timeout: 20_000 });
+      await expect(assistantRows(page).filter({ hasText: reply2 })).toHaveCount(1, { timeout: 30_000 });
+
+      // Reload persistence: both independent replies must survive reload from real SQLite.
+      await page.reload();
+      await expect(assistantRows(page).filter({ hasText: reply1 })).toHaveCount(1, { timeout: 25_000 });
+      await expect(assistantRows(page).filter({ hasText: reply2 })).toHaveCount(1, { timeout: 25_000 });
+
+      evidence.push({
+        id: 'BSMOKE-004',
+        kind: 'positive',
+        engine,
+        status: 'passed',
+        observed: {
+          turn_1_reply_distinct_from_echo: true,
+          dropped_event_streams: droppedStreams,
+          event_streams_reconnected: statsAfterRecover.total_opened > statsBeforeDrop.total_opened,
+          turn_2_reply_distinct_from_turn_1: reply2 !== reply1,
+          reload_persisted_both_replies: true,
+        },
+      });
+
+      // BSMOKE-004-NEG (S4): controlled agent error renders user echo but zero independent agent reply.
+      await harness.setAgentMode('a', 'error');
+      const probe3 = `SMOKE_PROBE_3_NEG_${engine}_${Date.now()}`;
+      const probe3Digest = sha256Prefix8(probe3);
+
+      await chatComposerEditor(page).click();
+      await page.keyboard.type(probe3);
+      await expect(sendButton(page)).toBeEnabled({ timeout: 10_000 });
+      await sendButton(page).click();
+
+      await expect(userRows(page).filter({ hasText: probe3 })).toHaveCount(1, { timeout: 20_000 });
+      await expect.poll(
+        async () => {
+          const tsResp = await context.request.get(`${origin}/api/sessions/${sessionId}/turn-state`);
+          if (tsResp.status() !== 200) return false;
+          const ts = await tsResp.json() as { in_flight?: boolean };
+          return ts.in_flight === false;
+        },
+        { timeout: 25_000 },
+      ).toBe(true);
+
+      const matchingAssistantCount = await assistantRows(page).filter({ hasText: probe3Digest }).count();
+      expect(matchingAssistantCount).toBe(0);
+      const msgsResp = await context.request.get(`${origin}/api/sessions/${sessionId}/messages`);
+      expect(msgsResp.status()).toBe(200);
+      const msgsPayload = await msgsResp.json() as { messages: Array<{ author?: string; text?: string }> };
+      const hasUserEcho = msgsPayload.messages.some((m) => m.author === 'user' && (m.text ?? '').includes(probe3));
+      const hasAgentReplyForProbe3 = msgsPayload.messages.some(
+        (m) => m.author === 'agent' && (m.text ?? '').includes(probe3Digest),
+      );
+      expect(hasUserEcho).toBe(true);
+      expect(hasAgentReplyForProbe3).toBe(false);
+      await harness.setAgentMode('a', 'reply');
+
+      evidence.push({
+        id: 'BSMOKE-004-NEG',
+        kind: 'negative',
+        engine,
+        status: 'passed',
+        observed: {
+          user_echo_rendered: hasUserEcho,
+          independent_agent_reply_count: matchingAssistantCount,
+          echo_rejected_as_reply: hasUserEcho && !hasAgentReplyForProbe3,
+        },
+      });
+
+      // BSMOKE-005 & BSMOKE-005-NEG: real logout revokes cookie; replaying pre-logout cookie fails 401.
+      const csrfResp = await context.request.get(`${origin}/api/csrf-token`);
+      expect(csrfResp.status()).toBe(200);
+      const { csrf_token: csrfToken } = await csrfResp.json() as { csrf_token: string };
+      const logoutResp = await context.request.post(`${origin}/auth/logout`, {
+        headers: { Origin: origin, 'X-Vibe-CSRF-Token': csrfToken, 'Content-Type': 'application/json' },
+        data: {},
+      });
+      expect(logoutResp.status()).toBe(200);
+      expect((await logoutResp.json() as { ok: boolean }).ok).toBe(true);
+
+      const cookiesAfterLogout = await context.cookies(origin);
+      expect(cookiesAfterLogout.some((c) => c.name === '__Host-vibe_remote_session')).toBe(false);
+
+      await page.goto(`${origin}/`);
+      await expect(page.locator('#approve-login')).toBeVisible({ timeout: 20_000 });
+
+      const replayClient = await playwrightRequest.newContext({
+        ignoreHTTPSErrors: true,
+        extraHTTPHeaders: { Cookie: `__Host-vibe_remote_session=${preLogoutCookieValue}` },
+      });
+      try {
+        const replaySession = await replayClient.get(`${origin}/api/session`);
+        expect(replaySession.status()).toBe(200);
+        const replaySessionJson = await replaySession.json() as { authenticated: boolean };
+        expect(replaySessionJson.authenticated).toBe(false);
+
+        const replayApi = await replayClient.get(`${origin}/api/sessions`, { failOnStatusCode: false });
+        expect(replayApi.status()).toBe(401);
+
+        const egress = await assertZeroLoopbackViolations(harness, browserViolations);
+        expect(pageErrors).toEqual([]);
+        evidence.push({
+          id: 'BSMOKE-005',
+          kind: 'positive',
+          engine,
+          status: 'passed',
+          observed: {
+            logout_status: logoutResp.status(),
+            cookie_cleared_in_browser: true,
+            post_logout_root_intercepted: true,
+          },
+        });
+        evidence.push({
+          id: 'BSMOKE-005-NEG',
+          kind: 'negative',
+          engine,
+          status: 'passed',
+          observed: {
+            replayed_cookie_authenticated: replaySessionJson.authenticated,
+            replayed_cookie_api_sessions_status: replayApi.status(),
+            ...egress,
+          },
+        });
+      } finally {
+        await replayClient.dispose();
+      }
+    } finally {
+      await harness.setAgentMode('a', 'reply');
+      await context.close();
+    }
+  });
+});
