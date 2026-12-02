@@ -11,6 +11,18 @@ import {
   writeEvidenceArtifact,
   type EvidenceRecord,
 } from './harnessClient';
+import {
+  classifyPageErrorCategory,
+  classifyReferencedRoute,
+  classifyRequestFailure,
+  LogoutSubresourceDiagnostics,
+  sanitizeRouteTemplate,
+  type DiagPhase,
+  type PageErrorCategory,
+  type ReferencedRouteTemplate,
+  type RequestFailureCategory,
+  type SanitizedRouteTemplate,
+} from './logoutDiagnostics';
 
 const chatComposerRoot = (page: Page) => page.locator('main [data-composer-root]');
 const chatComposerEditor = (page: Page) => chatComposerRoot(page).locator('[contenteditable="true"]');
@@ -18,102 +30,7 @@ const sendButton = (page: Page) => chatComposerRoot(page).getByRole('button', { 
 const assistantRows = (page: Page) => page.locator('[data-message-id]:not([data-transcript-side="end"])');
 const userRows = (page: Page) => page.locator('[data-message-id][data-transcript-side="end"]');
 
-type DiagPhase =
-  | 'login'
-  | 'turn_1'
-  | 's3_drop'
-  | 'turn_2'
-  | 'reload'
-  | 'turn_3_neg'
-  | 'logout'
-  | 'post_logout_replay';
-
 type AssertionOutcome = 'passed' | 'failed' | 'unreached';
-
-type SanitizedRouteTemplate =
-  | '/'
-  | '/chat/:id'
-  | '/auth/login'
-  | '/auth/callback'
-  | '/oauth/authorize'
-  | '/api/sessions'
-  | '/api/sessions/:id'
-  | '/api/sessions/:id/subresource'
-  | 'other'
-  | 'unknown';
-
-type RequestFailureCategory =
-  | 'access_control_checks'
-  | 'aborted_or_cancelled'
-  | 'network_or_connection'
-  | 'timeout'
-  | 'unknown';
-
-type PageErrorCategory =
-  | 'webkit_fetch_access_control'
-  | 'fetch_or_network_error'
-  | 'type_error'
-  | 'reference_error'
-  | 'syntax_error'
-  | 'dom_exception'
-  | 'unknown';
-
-type ReferencedRouteTemplate =
-  | '/api/sessions/:id'
-  | '/api/sessions/:id/subresource'
-  | '/api/events'
-  | '/api/session'
-  | 'unknown';
-
-function sanitizeRouteTemplate(rawUrl: string): SanitizedRouteTemplate {
-  let pathname: string;
-  try {
-    pathname = new URL(rawUrl).pathname;
-  } catch {
-    return 'unknown';
-  }
-  if (pathname === '/') return '/';
-  if (/^\/chat\/[^/]+$/.test(pathname)) return '/chat/:id';
-  if (pathname === '/auth/login') return '/auth/login';
-  if (pathname === '/auth/callback') return '/auth/callback';
-  if (pathname === '/oauth/authorize') return '/oauth/authorize';
-  if (pathname === '/api/sessions') return '/api/sessions';
-  if (/^\/api\/sessions\/[^/]+$/.test(pathname)) return '/api/sessions/:id';
-  if (/^\/api\/sessions\/[^/]+\/.+$/.test(pathname)) return '/api/sessions/:id/subresource';
-  return 'other';
-}
-
-function classifyRequestFailure(errorText: string | undefined): RequestFailureCategory {
-  if (!errorText) return 'unknown';
-  if (/access control/i.test(errorText)) return 'access_control_checks';
-  if (/abort|cancel/i.test(errorText)) return 'aborted_or_cancelled';
-  if (/timeout|timed out/i.test(errorText)) return 'timeout';
-  if (/network|connection|reset|closed|socket|tls|ssl|load failed/i.test(errorText)) {
-    return 'network_or_connection';
-  }
-  return 'unknown';
-}
-
-function classifyPageErrorCategory(name: string, message: string): PageErrorCategory {
-  const combined = `${name} ${message}`;
-  if (name === 'Fetch API cannot load https' || /due to access control checks/i.test(combined)) {
-    return 'webkit_fetch_access_control';
-  }
-  if (/fetch|network|load failed/i.test(combined)) return 'fetch_or_network_error';
-  if (name === 'TypeError') return 'type_error';
-  if (name === 'ReferenceError') return 'reference_error';
-  if (name === 'SyntaxError') return 'syntax_error';
-  if (name === 'DOMException') return 'dom_exception';
-  return 'unknown';
-}
-
-function classifyReferencedRoute(message: string): ReferencedRouteTemplate {
-  if (/\/api\/sessions\/[^/\s?]+\//.test(message)) return '/api/sessions/:id/subresource';
-  if (/\/api\/sessions\/[^/\s?]+(?:\s|$|\.)/.test(message)) return '/api/sessions/:id';
-  if (/\/api\/events(?:\b|$)/.test(message)) return '/api/events';
-  if (/\/api\/session(?:\s|$|\.)/.test(message)) return '/api/session';
-  return 'unknown';
-}
 
 type Turn2SessionGetOutcome = {
   count: number;
@@ -691,6 +608,56 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
     const sessionGetTimeline: SessionGetRecord[] = [];
     const sessionGetByRequest = new WeakMap<Request, SessionGetRecord>();
     const navTimeline: NavTimelineEntry[] = [];
+    const logoutDiag = new LogoutSubresourceDiagnostics({
+      instanceOrigin: origin,
+      idpOrigin: harness.info.idp_origin,
+    });
+
+    // Passively observe real main-document commits (before DOMContentLoaded, unaffected by
+    // same-document history.pushState) and old-document pagehide without altering fetch/Promises.
+    await page.exposeFunction(
+      '__avibeDiagMainDocEvent',
+      (payload: { kind?: unknown; docKey?: unknown; pathname?: unknown; origin?: unknown; persisted?: unknown }) => {
+        const docKey = typeof payload?.docKey === 'string' ? payload.docKey : '';
+        const pathname = typeof payload?.pathname === 'string' ? payload.pathname : '';
+        const docOrigin = typeof payload?.origin === 'string' ? payload.origin : '';
+        if (payload?.kind === 'main_document_commit' && docKey) {
+          logoutDiag.recordMainDocumentCommit({ docKey, pathname, origin: docOrigin, phase: diagPhase });
+        } else if (payload?.kind === 'pagehide') {
+          logoutDiag.recordMainDocumentPagehide({
+            docKey,
+            pathname,
+            origin: docOrigin,
+            persisted: Boolean(payload.persisted),
+            phase: diagPhase,
+          });
+        }
+      },
+    );
+    await page.addInitScript(() => {
+      if (window !== window.top) return;
+      const docKey = `${Math.random().toString(36).slice(2)}_${performance.now()}`;
+      const emit = (payload: { kind: 'main_document_commit' | 'pagehide'; persisted?: boolean }) => {
+        try {
+          const fn = (window as unknown as { __avibeDiagMainDocEvent?: (p: Record<string, unknown>) => unknown })
+            .__avibeDiagMainDocEvent;
+          if (typeof fn === 'function') {
+            void fn({
+              ...payload,
+              docKey,
+              pathname: window.location.pathname,
+              origin: window.location.origin,
+            });
+          }
+        } catch {
+          // Diagnostic RPC only; never alter application control flow.
+        }
+      };
+      emit({ kind: 'main_document_commit' });
+      window.addEventListener('pagehide', (ev) => {
+        emit({ kind: 'pagehide', persisted: Boolean(ev.persisted) });
+      });
+    });
 
     page.on('domcontentloaded', () => {
       docSeq += 1;
@@ -714,6 +681,21 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
     });
 
     page.on('request', (req) => {
+      let isMainFrame: boolean;
+      try {
+        isMainFrame = req.frame() === page.mainFrame();
+      } catch {
+        isMainFrame = false;
+      }
+      if (isMainFrame) {
+        logoutDiag.recordRequestStart({
+          requestKey: req,
+          method: req.method(),
+          rawUrl: req.url(),
+          phase: diagPhase,
+          redirectedFromKey: req.redirectedFrom(),
+        });
+      }
       if (req.method() !== 'GET') return;
       let parsed: URL;
       try {
@@ -743,6 +725,12 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       sessionGetByRequest.set(req, rec);
     });
     page.on('response', (resp) => {
+      logoutDiag.recordResponseHeaders({
+        requestKey: resp.request(),
+        status: resp.status(),
+        rawUrl: resp.request().url(),
+        rawLocationHeader: resp.headers()['location'],
+      });
       const rec = sessionGetByRequest.get(resp.request());
       if (!rec) return;
       rec.outcome = 'http_response';
@@ -752,6 +740,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       rec.http_status = resp.status();
     });
     page.on('requestfinished', (req) => {
+      logoutDiag.recordRequestFinished(req);
       const rec = sessionGetByRequest.get(req);
       if (!rec) return;
       rec.finished_phase = diagPhase;
@@ -759,6 +748,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       rec.finished_rel_ms = relMs();
     });
     page.on('requestfailed', (req) => {
+      logoutDiag.recordRequestFailed(req, req.failure()?.errorText);
       const rec = sessionGetByRequest.get(req);
       if (!rec) return;
       rec.outcome = 'request_failed';
@@ -769,6 +759,13 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
     });
 
     page.on('pageerror', (err) => {
+      logoutDiag.recordPageError({
+        phase: diagPhase,
+        rawPageUrl: page.url(),
+        errorName: err.name,
+        errorMessage: err.message,
+        errorStack: err.stack,
+      });
       const nowRel = relMs();
       const referencedRoute = classifyReferencedRoute(err.message);
       let correlatedReqId: number | 'unknown' = 'unknown';
@@ -1141,6 +1138,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       const { csrf_token: csrfToken } = await csrfResp.json() as { csrf_token: string };
       diagPhase = 'logout';
       wsPhase = 'after_logout';
+      logoutDiag.markLogoutStarted();
       const logoutResp = await context.request.post(`${origin}/auth/logout`, {
         headers: { Origin: origin, 'X-Vibe-CSRF-Token': csrfToken, 'Content-Type': 'application/json' },
         data: {},
@@ -1301,6 +1299,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
           page_errors: pageErrors,
           session_get_timeline: sessionGetTimeline,
           nav_timeline: navTimeline,
+          logout_subresource_diag: logoutDiag.buildSnapshot(),
         },
       });
       evidence.push({
@@ -1332,6 +1331,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
             page_errors: pageErrors,
             session_get_timeline: sessionGetTimeline,
             nav_timeline: navTimeline,
+            logout_subresource_diag: logoutDiag.buildSnapshot(),
           },
         });
       }
