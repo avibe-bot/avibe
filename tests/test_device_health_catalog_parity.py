@@ -153,6 +153,45 @@ def test_general_activity_keeps_main_events_and_types_unavailable_audits(install
 
 
 @pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('missing', [False, True], ids=['intact', 'private-generation-absent'])
+def test_main_settings_survive_private_loss_without_creating_health(install, tmp_path, monkeypatch, missing):
+    from tests.fixtures.device_fresh_paired import started_pair
+    from tests.test_device_health_clear import seed
+    from storage import device_catalog
+    from storage.models import device_function_settings as prefs
+    from sqlalchemy import select
+    pair_health_install(install, monkeypatch)
+    store, cookie, did = seed(install)
+    browser = client(cookie)
+    payload = {'device_id':'fixture-notification', 'subscription':{'endpoint':'https://example.invalid/unused',
+                                                                  'keys':{'auth':'test','p256dh':'test'}}}
+    assert browser.post('/api/web-push/subscriptions', json=payload, base_url=ORIGIN,
+                        headers=csrf_headers(browser, ORIGIN)).status_code == 200
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    with started_pair(monkeypatch, install, test_root=tmp_path) as source:
+        assert source.private == store.path
+        root = store.path.parent
+        if missing:
+            root.rename(root.with_name(root.name + '-removed'))
+        def forbidden(*args, **kwargs):
+            pytest.fail('ordinary settings consulted Health storage')
+        monkeypatch.setattr(device_catalog, 'MobileStore', forbidden)
+        monkeypatch.setattr(device_catalog, 'mobile_store_path', forbidden)
+        monkeypatch.setattr(cut.SealedSource, 'existing_store', forbidden)
+        for on in (False, True):
+            for kind in ('notifications', 'schedule'):
+                reply = browser.put(f'/api/devices/{did}/{kind}', json={'on':on}, base_url=ORIGIN,
+                                    headers=csrf_headers(browser, ORIGIN))
+                assert reply.status_code == 200, reply.text
+                assert reply.get_json()['function'] == {'kind':kind, 'on':on, 'can_change':True}
+            with get_cached_sqlite_engine().connect() as reg:
+                assert reg.execute(select(prefs.c.notifications_on, prefs.c.schedule_on).where(
+                    prefs.c.device_id == did, prefs.c.subject == 'owner')).one() == (int(on), int(on))
+            if missing:
+                assert not root.exists()
+
+
+@pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('operation', ['clear', 'revoke', 'unlinked-revoke'])
 @pytest.mark.parametrize('authorized', [False, True], ids=['issuer-revoked', 'issuer-current'])
 def test_signed_removal_checks_live_caller_before_changing_paired_health(install, tmp_path, monkeypatch, operation, authorized):
@@ -213,7 +252,6 @@ def test_signed_removal_checks_live_caller_before_changing_paired_health(install
 @pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('proof', ['current', 'owner-changed', 'issuer-offline', 'foreign-store'])
 def test_signed_detail_and_audits_bind_live_authority_to_started_pair(install, tmp_path, monkeypatch, proof):
-    from contextlib import closing
     from types import SimpleNamespace
     from tests.fixtures.device_fresh_paired import started_pair
     from tests.test_device_health_clear import seed, remember_owner, issuer_calls
