@@ -600,6 +600,7 @@ def process_reply(
     include_quick_replies: bool = True,
     allow_unseparated_quick_replies: bool = True,
     keep_file_links: bool = False,
+    allow_empty_button_body: bool = False,
 ) -> EnhancedReply:
     """Parse *text* and return an ``EnhancedReply``.
 
@@ -628,11 +629,16 @@ def process_reply(
             markdown_mask,
         )
     if include_quick_replies:
-        buttons, text_clean = _extract_buttons(
-            text_no_files,
-            mask_no_files,
-            allow_unseparated=allow_unseparated_quick_replies,
-        )
+        # An explicit footer needs a preceding line boundary. The Bot reply
+        # tool also accepts it at offset zero so a controls-only call is empty.
+        if allow_empty_button_body and text_no_files.startswith("---"):
+            buttons, cleaned = _extract_buttons("\n" + text_no_files, "\n" + mask_no_files,
+                                                allow_unseparated=allow_unseparated_quick_replies)
+            text_clean = cleaned.removeprefix("\n")
+        else:
+            buttons, text_clean = _extract_buttons(
+                text_no_files, mask_no_files, allow_unseparated=allow_unseparated_quick_replies,
+            )
     else:
         buttons, text_clean = [], text_no_files
     return EnhancedReply(

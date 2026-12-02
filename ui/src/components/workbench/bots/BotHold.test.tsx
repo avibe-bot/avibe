@@ -45,7 +45,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 const bot = (handle: string): Bot => ({
-  handle, display_name: handle, avatar: null, role: '', agent_name: handle, session_id: `ses_${handle}`, builtin: false, hide_details: true,
+  handle, display_name: handle, avatar: null, role: '', agent_name: handle, session_id: `ses_${handle}`, builtin: false, hide_details: true, reply_while_working: false,
 });
 const pm = bot('pm');
 const cso = bot('cso');
@@ -66,6 +66,7 @@ const state = (bots: Bot[]): BotsState => ({
   afterWrite: async () => undefined,
   holdOrder: () => () => undefined,
   setHideDetails: async () => true,
+  setReplyWhileWorking: async () => true,
   openProfile: () => undefined,
   profileRequest: null,
   closeProfile: () => undefined,

@@ -45,6 +45,7 @@ const mainBot: Bot = {
   session_id: 'ses_main',
   builtin: true,
   hide_details: true,
+  reply_while_working: false,
 };
 
 const botSession: WorkbenchSession = {
@@ -90,6 +91,7 @@ const botsContextValue: BotsContextValue = {
   role: (bot) => bot.role,
   openProfile: () => {},
   setHideDetails: async () => true,
+  setReplyWhileWorking: async () => true,
 };
 
 const authValue = {
@@ -222,6 +224,10 @@ describe('bot reset eligibility and menu visibility', () => {
     );
     fireEvent.click(screen.getAllByRole('button', { name: 'Session actions' })[0]);
     const resetItem = screen.getByRole('button', { name: 'Reset conversation' });
+    expect(resetItem.className.split(/\s+/)).toContain('text-pink-ink');
+    const resetIcon = resetItem.querySelector('svg');
+    expect(resetIcon).not.toBeNull();
+    expect(resetIcon?.getAttribute('class') ?? '').not.toContain('text-muted');
     fireEvent.click(resetItem);
     expect(onReset).toHaveBeenCalledTimes(1);
 
