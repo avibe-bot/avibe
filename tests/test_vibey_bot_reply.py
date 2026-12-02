@@ -7,8 +7,10 @@ able to tell which side of that particular call's delivery boundary it found.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+import threading
 from pathlib import Path
 
 import pytest
@@ -160,6 +162,61 @@ async def test_control_only_call_does_not_send_or_claim_success(bot_setup, engin
     [result] = [row for row in await h.context_rows() if row.kind == "tool_result"]
     assert not result.payload.get("details", {}).get("reply_sent") and result.message.content != (text("Reply sent."),)
     assert "internal" not in _wire([result.message])
+
+
+async def test_stop_while_reply_commit_is_landing_recovers_the_sent_result(
+    bot_setup, engine, tmp_path, published, monkeypatch,
+):
+    """Stop catches the live send after its SQLite commit, before publication or tool_result."""
+    from core import message_mirror, runtime_work
+
+    body = "Worker seven holds the lock."
+    h, request = _run_setup(bot_setup, engine, tmp_path, [[Done(assistant("", calls=(_reply(body),)))]])
+    loop = asyncio.get_running_loop()
+    committed, cancelled = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    persist = message_mirror._persist_agent_message_attempt
+    land = runtime_work.land_step
+
+    def pause_committed_reply(ctx, kind, value, **kwargs):
+        result = persist(ctx, kind, value, **kwargs)
+        if kind == "result" and value == body:
+            # Still in _land_mirror's worker. SQLite has committed; the controller
+            # has not received this result or published it to subscribers yet.
+            loop.call_soon_threadsafe(committed.set)
+            assert release.wait(30), "reply worker was not released"
+        return result
+
+    async def observe_cancel(step, *, on_cancel=None):
+        def caught():
+            if on_cancel is not None:
+                on_cancel()
+            if committed.is_set():
+                cancelled.set()
+
+        return await land(step, on_cancel=caught)
+
+    monkeypatch.setattr(message_mirror, "_persist_agent_message_attempt", pause_committed_reply)
+    monkeypatch.setattr(runtime_work, "land_step", observe_cancel)
+    running = asyncio.create_task(h.agent.handle_message(request))
+    try:
+        await asyncio.wait_for(committed.wait(), 10)
+        [receipt] = _results(h)
+        assert _announced(published, receipt["id"]) == 0
+        assert not any(row.kind == "tool_result" for row in await h.context_rows())
+        assert await h.agent.handle_stop(request)
+        await asyncio.wait_for(cancelled.wait(), 10)  # the real land_step caught Stop; no timing sleeps
+    finally:
+        release.set()
+        await asyncio.wait_for(running, 10)
+
+    [result] = [row for row in await h.context_rows() if row.kind == "tool_result"]
+    _check_sent(result)
+    assert result.payload["details"]["recovered"] is True  # T2, not ordinary ToolFinished
+    assert [row["id"] for row in h.rows("result")] == [receipt["id"]]
+    assert _announced(published, receipt["id"]) == 1
+    assert len(h.provider.requests) == 1
+    assert h.controller.terminals == [{"turn": _turn(request.context), "is_error": False, "settled_by": "stopped"}]
 
 
 @pytest.mark.parametrize("stored", [False, True], ids=["before-receipt", "after-receipt"])
