@@ -22,7 +22,7 @@ import json
 import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
+from typing import Any, AsyncIterator, Awaitable, Callable, Mapping, Optional, Sequence
 
 import httpx
 
@@ -73,7 +73,7 @@ class ToolSuite:
     #: The shell commands run in, as the environment block names it (C-7 tools.md section 8).
     shell: str = field(default_factory=lambda: default_shell().describe())
     #: Only the post-readiness recovery worker may enumerate the old job layout.
-    find_legacy_jobs: Optional[Callable[[set[CallInstance]], Awaitable[dict[CallInstance, str]]]] = None
+    find_legacy_jobs: Optional[Callable[[set[CallInstance]], AsyncIterator[tuple[CallInstance, Optional[str]]]]] = None
 
 
 #: The hand-over route for a job (``hand_over_job``'s keywords), from its owning Turn.
