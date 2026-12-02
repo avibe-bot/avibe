@@ -132,6 +132,42 @@ async def test_reply_is_visible_before_the_end_and_survives_model_retry(
         assert _wire(messages).count(body) == 1 and _wire(messages).count("Reply sent.") == 1
 
 
+async def test_presentation_failure_unblocks_the_reply_without_sending(bot_setup, engine, tmp_path, monkeypatch):
+    # The producer can already be waiting to send while presentation consumes
+    # MessageCommitted. Isolate its gate from independent stream-teardown cancellation.
+    h, request = _run_setup(bot_setup, engine, tmp_path, [
+        [Done(assistant("Checking.", calls=(_reply("Not delivered"),)))], [Done(assistant("Finished"))],
+    ])
+    on_event = h.agent._on_event
+    reached = asyncio.Event()
+    original_execute = ReplyTool.execute
+
+    async def execute(tool, arguments, ctx):
+        reached.set()
+        return await original_execute(tool, arguments, ctx)
+
+    class PresentationFault(Exception):
+        pass
+
+    async def fail_presentation(*args):
+        await reached.wait()
+        raise PresentationFault
+
+    async def consume(run, event):
+        try:
+            await on_event(run, event)
+        except PresentationFault:
+            pass  # Keep consuming to prove closing the stream isn't what releases the tool.
+
+    monkeypatch.setattr(ReplyTool, "execute", execute)
+    monkeypatch.setattr(h.agent, "_emit_narration", fail_presentation)
+    monkeypatch.setattr(h.agent, "_on_event", consume)
+    await asyncio.wait_for(h.agent.handle_message(request), timeout=10)
+    assert not _results(h)
+    [result] = [row for row in await h.context_rows() if row.kind == "tool_result"]
+    assert result.message.content == (text("No reply sent."),)
+
+
 async def test_mid_turn_reply_uses_the_normal_controls_and_media(bot_setup, engine, tmp_path):
     report = tmp_path / "report.txt"
     report.write_text("Report", encoding="utf-8")
