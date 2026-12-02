@@ -25,7 +25,15 @@ def paired_flow(enrollment, monkeypatch, seal_home):
     return _flow(enrollment, monkeypatch, seal_home)
 
 
-def _flow(enrollment, monkeypatch, seal):
+@pytest.fixture
+def started_flow(fresh_paired_home, monkeypatch, request):
+    # Enrollment must write its signed session to the same physical registry
+    # that startup paired, not to conftest's earlier isolated home.
+    enrollment = request.getfixturevalue('enrollment')
+    return _flow(enrollment, monkeypatch, None, started=True)
+
+
+def _flow(enrollment, monkeypatch, seal, *, started=False):
     from core import inbox_events
     monkeypatch.setattr(inbox_events, 'is_controller_process', lambda: True)  # local bus only, no controller IPC
     from tests.device_channel_fixture import accept_instance_account
@@ -51,6 +59,7 @@ def _flow(enrollment, monkeypatch, seal):
         from storage.mobile_store import MobileStore
         MobileStore()  # seal a released file before installing the first queue
         seal()
+    if started or seal is not None:
         ctx = devices.invocation()
     else:
         ctx = device_schedule.invocation()  # additive command-unit fixture

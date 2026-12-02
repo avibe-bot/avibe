@@ -2,14 +2,15 @@
 import pytest
 from core import device_channel_contract as wire
 from core.handlers import devices
-from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
-from tests.test_device_channel_schedule_flow import create, enrollment, paired_flow, paired_store, retained_result  # noqa: F401
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
+from tests.test_device_channel_schedule_flow import create, enrollment, started_flow, paired_store, retained_result  # noqa: F401
 from vibe import ui_device_channel_routes as routes
 
 
+@pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('code,reason,listed',[('item_not_found','item_not_managed',False),('alarm_cancel_failed','failed',True)])
-def test_exact_v1_cancel_not_managed(paired_flow, code,reason,listed):
-    ctx,_,_,post = paired_flow
+def test_exact_v1_cancel_not_managed(started_flow, code,reason,listed):
+    ctx,_,_,post = started_flow
     original = create(ctx)
     assert post(routes.RESULT_PATH,retained_result(post)).json()=={'state':'done'}
     cancel = devices.cancel_item(ctx,'alarm',original['id'])['request']
