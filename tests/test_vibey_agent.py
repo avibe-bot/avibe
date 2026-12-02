@@ -6736,6 +6736,47 @@ async def test_startup_lookup_is_bounded_and_legacy_misses_settle_after_readines
         await recovery.stop()
 
 
+@pytest.mark.parametrize("slot", ["missing", "corrupt", "foreign"])
+async def test_bad_call_job_slot_does_not_wedge_the_session(
+    engine, session, tmp_path, published, slot,
+) -> None:
+    """An absent or untrustworthy slot is not job evidence and cannot stall later Turns."""
+    from dataclasses import replace
+
+    suite = replace(local_tool_suite(str(tmp_path / "jobs")), prune=None)
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("Next turn finished"))]], suite=suite)
+    request = harness.request("run it")
+    harness.controller._native_start(request.context)
+    await harness.agent.store.consume_input(
+        SESSION, request.context.platform_specific["delivery_id"], UserMessage((text("run it"),)),
+    )
+    call = ToolCallBlock(id="call_bash", name="bash", arguments={"command": "printf old"})
+    response = await harness.agent.store.append_response(SESSION, assistant("", calls=(call,)), final=False)
+    if slot != "missing":
+        job_id = await _real_job(suite, "printf old", call=_instance(response, call.id), cwd=tmp_path)
+        await _until(lambda: suite.jobs.status(job_id).state == "exited", "the job never exited")
+        meta = Path(suite.jobs.job_dir(job_id)) / "meta.json"
+        if slot == "corrupt":
+            meta.write_text("{not json", encoding="utf-8")
+        else:
+            foreign = {**suite.jobs.meta(job_id), "session_id": "ses_foreign"}
+            meta.write_text(json.dumps(foreign), encoding="utf-8")
+
+    agent = harness.new_agent()
+    assert await agent.recover_runtime_state() == [SESSION]
+    assert not await _results(engine, SESSION)
+    agent.schedule_post_readiness_maintenance()
+    assert await agent.recover_runtime_state() == []
+    result = (await harness.context_rows())[-1]
+    assert result.kind == "tool_result" and result.message.is_error
+    assert "tool call interrupted" in result.message.content[0].text
+    assert agent._legacy_job_task is None  # A marked miss does not need the legacy scan.
+
+    await agent.handle_message(harness.request("continue"))
+    assert len(harness.provider.requests) == 1
+    assert "Next turn finished" in (await harness.context_rows())[-1].message.content[0].text
+
+
 async def test_recovery_with_only_an_open_read_does_not_search_for_a_shell_job(engine, session, tmp_path, published):
     def not_a_job(_call):
         pytest.fail("file reads do not launch a shell job")

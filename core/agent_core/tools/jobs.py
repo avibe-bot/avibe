@@ -127,6 +127,7 @@ _WRAPPER = FrozenScript(
 #: 0.5 s drain, and margin) before stopping the job itself.
 _WRAPPER_DECIDES_S = 1.0
 _JOB_ID = re.compile(r"^job_[a-z0-9]+$")
+_LEGACY_JOB_ID = re.compile(r"job_[0-9a-f]{16}")
 _RECOVERY_SCAN_PAGE = 256
 _RECOVERY_SCAN_SLICE_S = 0.025
 # tail.log starts with this line (written by the wrapper), so a reader of the file sees where it begins.
@@ -324,8 +325,12 @@ class LocalJobHost:
             meta = self.meta(job_id)
         except KeyError:
             return None
+        except (ValueError, OSError):
+            logger.warning("Ignoring unreadable metadata for job slot %s", job_id)
+            return None
         if call_instance(meta) != call:
-            raise ValueError(f"Job {job_id} does not belong to the call that addresses it")
+            logger.warning("Ignoring mismatched call identity for job slot %s", job_id)
+            return None
         return job_id
 
     async def find_legacy_jobs(self, calls: set[CallInstance]) -> dict[CallInstance, str]:
@@ -350,7 +355,8 @@ class LocalJobHost:
                 entry = next(entries, None)
                 if entry is None:
                     return True
-                if _JOB_ID.fullmatch(entry.name):
+                # Addressed slots are never legacy evidence for a different call.
+                if _LEGACY_JOB_ID.fullmatch(entry.name):
                     try:
                         call = call_instance(self.meta(entry.name))
                     except (KeyError, ValueError, OSError):
