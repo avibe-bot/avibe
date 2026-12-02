@@ -785,7 +785,7 @@ def test_erase_fences_unspent_legacy_and_unactivated_channel_work(phones,prior):
     assert not devices.health_status(invocation())['connected']
 
 
-@pytest.mark.parametrize('case', ['older-observation', 'confirmed-transfer', 'link-only', 'cached', 'absent', 'substituted'])
+@pytest.mark.parametrize('case', ['older-observation', 'confirmed-transfer', 'expired-at-commit', 'fresh-at-commit', 'link-only', 'cached', 'absent', 'substituted'])
 def test_only_an_ordered_live_owner_change_can_purge_days(phones, monkeypatch, case):
     from pathlib import Path
     from types import SimpleNamespace
@@ -825,7 +825,22 @@ def test_only_an_ordered_live_owner_change_can_purge_days(phones, monkeypatch, c
             path.rename(held)
             if case == 'substituted':
                 path.write_bytes(b'preserve foreign file')
+        crossed = []
+        if case in ('expired-at-commit', 'fresh-at-commit'):
+            # Move the clock only after the private writer's real revoke, in
+            # its uncommitted transaction. An entry-time check cannot pass this.
+            elapsed = proof.suspend_elapsed
+            original_revoke = type(store).revoke_locked
+            def observed_revoke(self, db, *args, **kwargs):
+                result = original_revoke(self, db, *args, **kwargs)
+                assert db.in_transaction and not db.execute('SELECT 1 FROM health_days').fetchone()
+                crossed.append(True)
+                return result
+            monkeypatch.setattr(type(store), 'revoke_locked', observed_revoke)
+            monkeypatch.setattr(proof, 'suspend_elapsed', lambda: elapsed() + (181 if crossed and case == 'expired-at-commit' else 0))
         assert not proof.refresh_service_proof(None if case == 'link-only' else store, periodic=True)
+        if case.endswith('-at-commit'):
+            assert crossed == [True]
         if case in ('absent', 'substituted'):
             if case == 'substituted':
                 assert path.read_bytes() == b'preserve foreign file'
@@ -833,14 +848,14 @@ def test_only_an_ordered_live_owner_change_can_purge_days(phones, monkeypatch, c
             else:
                 assert not path.exists()
             held.rename(path)
-        if case == 'confirmed-transfer':
+        if case in ('confirmed-transfer', 'fresh-at-commit'):
             assert values(store) == [] and not store.active_device()
             assert audits() == [('health.revoke', 'owner-transfer')]
         else:
             assert values(store) == before and audits() == old_audits
             assert store.active_device()
         with get_cached_sqlite_engine().connect() as reg:
-            assert sources.transfer_pending(reg) == (case in ('link-only', 'absent', 'substituted'))
+            assert sources.transfer_pending(reg) == (case in ('expired-at-commit', 'link-only', 'absent', 'substituted'))
         assert {p.name: p.read_bytes() for p in store.source.baseline.iterdir() if p.is_file()} == baseline
     finally:
         runtime.release_service_instance_lock()

@@ -218,7 +218,7 @@ def _cancel_health(db, now, *, instance=None, session=None):
             queue._end(db, req, 'canceled', 'withdrawn', now, consume=bool(session and session == req['session_id']))
 
 
-def settle_fresh_transfer(reg, owner, ticket, opener):
+def settle_fresh_transfer(reg, owner, ticket, opener, *, started):
     """Only the live sweep which recorded this transfer may erase the original root."""
     key = state_meta.c.key == sources.TRANSFER_ROOT
     raw = reg.scalar(select(state_meta.c.value_json).where(key))
@@ -233,17 +233,23 @@ def settle_fresh_transfer(reg, owner, ticket, opener):
         raise MobileError('private_storage_unavailable', 503)
     if store is not None:
         intent = dict(session=None, caller='owner-transfer', at=datetime.now(timezone.utc).isoformat())
-        _purge(store, intent, registered, transfer=True)
+        _purge(store, intent, registered, transfer_started=started)
     reg.execute(state_meta.delete().where(key, state_meta.c.value_json == raw))
 
 
-def _purge(store, intent, registered_queue, *, transfer=False):
+def _purge(store, intent, registered_queue, *, transfer_started=None):
+    from storage import mobile_read_proof as proof
+
+    def require_fresh_ticket():
+        if not 0 <= proof.suspend_elapsed() - transfer_started < 180:
+            raise MobileError('instance_eligibility_unavailable', 503)
+
     now = time.time()
-    with store.transaction() as db:
+    with store.transaction(before_commit=require_fresh_ticket if transfer_started is not None else None) as db:
         if registered_queue is not None:
             queue.require_incarnation(db, registered_queue)
             _cancel_health(db, now, session=intent['session'])
-        if transfer:
+        if transfer_started is not None:
             # The audit is private Health data too. Do not expose a former
             # owner's read history to the successor after lifting the fence.
             db.execute('DELETE FROM accesses')

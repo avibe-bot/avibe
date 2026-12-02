@@ -260,7 +260,7 @@ def publish_base(reservation, identity, *, already_observed=False, open_source=N
             if open_source is not None and 0 <= proof.suspend_elapsed() - reservation.started < 180:
                 from storage.device_health_retirement import settle_fresh_transfer
                 with try_admitted_sqlite_writer() as reg:
-                    settle_fresh_transfer(reg, owner, reservation.ticket, open_source)
+                    settle_fresh_transfer(reg, owner, reservation.ticket, open_source, started=reservation.started)
         if not prior or owner.subject != prior['subject']:
             return False
         with try_admitted_sqlite_writer() as reg:
