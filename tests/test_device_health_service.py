@@ -422,6 +422,34 @@ def started_phones(fresh_paired_home, install, monkeypatch):
     return SimpleNamespace(ctx=ctx, add=add, manifest=manifest)
 
 
+@pytest.mark.parametrize('local', [False, True], ids=['signed', 'loopback'])
+def test_three_a18_reads_make_no_issuer_requests_on_started_pair(started_phones, monkeypatch, local):
+    from tests.test_device_health_catalog_parity import assert_route_calls
+    from tests.test_device_health_clear import grant_rows, issuer_calls
+    from tests.test_instance_device_registry import ORIGIN
+    from vibe import ui_server
+    from vibe.authorization import invocation_authority
+
+    env = started_phones
+    phone, signed = env.add('issuer-count-phone')
+    connect(phone, env.ctx, ['steps'])
+    authority = env.ctx.authority if local else phone.ctx
+    actor, origin = (ui_server.app.test_client(), 'http://127.0.0.1:5123') if local else (signed, ORIGIN)
+    grants, asked = grant_rows(), issuer_calls(monkeypatch)
+    for path in ('/api/devices', '/api/devices/activity'):
+        asked.clear()
+        result = actor.get(path, base_url=origin)
+        assert result.status_code == 200, result.text
+        assert_route_calls('GET ' + path, local, asked)
+        assert grant_rows() == grants
+    asked.clear()
+    with invocation_authority(authority):
+        result = devices.health_status(devices.invocation())
+    assert result['read_allowed'] and result['device']['id'] == phone.device
+    assert_route_calls('Health status', local, asked)
+    assert grant_rows() == grants
+
+
 @pytest.mark.parametrize('closer', ['native', 'service', 'read'])
 def test_endorsement_pins_the_producer_even_with_a_different_valid_witness(started_phones, monkeypatch, closer):
     from storage import mobile_read_proof as proof

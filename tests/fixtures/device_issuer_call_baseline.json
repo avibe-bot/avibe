@@ -1,0 +1,29 @@
+{
+  "master": "4f880333eeadceb5c8fc7e8ee11e74d146703a00",
+  "scope": "issuer-call baseline, master fixture: not migration, release or pairing evidence",
+  "call_order": ["authorization-context", "permissions"],
+  "caller_order": ["signed owner", "loopback owner"],
+  "status_note": "No cached producer endorsement. On the master fixture the status request made its live lookup, then reported contract_unsupported. These counts do not imply usable Health storage.",
+  "intentional delta to zero (Amendment 18)": {
+    "GET /api/devices": [[0, 0], [0, 0]],
+    "GET /api/devices/activity": [[1, 1], [0, 1]],
+    "Health status": [[0, 1], [0, 1]]
+  },
+  "parity with master's switched code": {
+    "GET /api/devices/<id>/health": [[1, 1], [0, 1]],
+    "GET /api/devices/<id>/health/reads": [[1, 1], [0, 1]],
+    "POST /api/devices/health/clear": [[1, 0], [0, 0]],
+    "POST /api/devices/<id>/health/revoke": [[1, 1], [0, 1]],
+    "POST /api/devices/unlinked-health/<id>/revoke": [[1, 1], [0, 1]],
+    "PUT /api/devices/<id>/notifications": [[0, 0], [0, 1]],
+    "PUT /api/devices/<id>/schedule": [[0, 0], [0, 1]],
+    "POST /api/devices/<id>/sign-out": [[0, 0], [0, 0]],
+    "POST /api/devices/sign-out-others": [[0, 0], [0, 0]],
+    "POST /api/remote-access/unbind/preview": "not measured on master",
+    "POST /api/remote-access/unbind/commit": "not measured on master",
+    "POST /api/instance-address/preview": "not measured on master",
+    "POST /api/instance-address/change": "not measured on master",
+    "GET /api/instance-address": "not measured on master",
+    "GET /api/remote-access/status": "not measured on master"
+  }
+}

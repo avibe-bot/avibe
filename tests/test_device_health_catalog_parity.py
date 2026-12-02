@@ -1,6 +1,8 @@
 """Focused catalogue controls: lookup ordering off, optional Health projection on."""
+import json
 import sqlite3
 import time
+from pathlib import Path
 from contextlib import contextmanager
 
 import pytest
@@ -16,6 +18,19 @@ from tests.test_device_health_cleanup import pair_health_install, phone, code_fo
 from tests.test_instance_device_registry import install, client, ORIGIN  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import ui_server
+
+
+def assert_route_calls(route, local, calls):
+    """Compare the candidate to recorded master data; no master checkout needed."""
+    baseline = json.loads((Path(__file__).parent / 'fixtures/device_issuer_call_baseline.json').read_text())
+    delta = baseline['intentional delta to zero (Amendment 18)']
+    assert set(delta) == {'GET /api/devices', 'GET /api/devices/activity', 'Health status'}
+    before = (delta if route in delta else baseline["parity with master's switched code"])[route]
+    assert isinstance(before, list), (route, 'no measured baseline')
+    expected = [0, 0] if route in delta else before[int(local)]
+    # 'owner' is a call to a local helper; its permissions request is the issuer call.
+    assert set(calls) <= {'owner', *baseline['call_order']}
+    assert [calls.count(kind) for kind in baseline['call_order']] == expected, (route, local, calls, before)
 
 
 def test_off_unmatched_activity_never_constructs_private_store(install,monkeypatch):
@@ -247,7 +262,7 @@ def test_main_settings_survive_private_loss_without_creating_health(install, tmp
                 asked.clear()
                 reply = actor.put(f'/api/devices/{did}/{kind}', json={'on':on}, base_url=origin,
                                   headers=csrf_headers(actor, origin))
-                assert asked == (['permissions'] if local else [])
+                assert_route_calls('PUT /api/devices/<id>/' + kind, local, asked)
                 assert reply.status_code == 200, reply.text
                 assert reply.get_json()['function'] == {'kind':kind, 'on':on, 'can_change':True}
             with get_cached_sqlite_engine().connect() as reg:
@@ -305,10 +320,8 @@ def test_removal_checks_caller_before_changing_paired_health(install, tmp_path, 
             route = did + '/health/revoke' if operation == 'revoke' else 'unlinked-health/' + mid + '/revoke'
             reply = sign_out(browser, route, origin)
         if authorized or operation == 'clear':
-            expected = [] if local else ['authorization-context']
-            if operation != 'clear':
-                expected += ['owner', 'permissions']
-            assert sorted(asked) == sorted(expected)
+            path = {'clear':'health/clear','revoke':'<id>/health/revoke','unlinked-revoke':'unlinked-health/<id>/revoke'}[operation]
+            assert_route_calls('POST /api/devices/' + path, local, asked)
         else:
             # A denied caller does not join the concurrent owner lookup.
             assert asked.count('authorization-context') == 1
@@ -363,7 +376,7 @@ def test_detail_and_audits_bind_live_authority_to_started_pair(install, tmp_path
             local = actor == 'loopback'
             reader = ui_server.app.test_client() if local else browser
             reply = reader.get(f'/api/devices/{did}/health' + suffix, base_url='http://127.0.0.1:5123' if local else ORIGIN)
-            assert sorted(asked) == (['owner','permissions'] if local else ['authorization-context','owner','permissions'])
+            assert_route_calls('GET /api/devices/<id>/health' + suffix, local, asked)
             if proof == 'current':
                 assert reply.status_code == 200, reply.text
                 body = reply.get_json()
