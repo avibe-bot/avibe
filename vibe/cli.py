@@ -8913,8 +8913,19 @@ def cmd_data_cache(args):
         if until <= since:
             raise TaskCliError("--until must be later than --since", code="invalid_time_range", help_command=help_command)
         from core.handlers.cache_metrics import report
+        from storage.cache_window import DEFAULT_LOOKBACK_HOURS, cache_window_sql
 
+        bounded = getattr(args, 'creation_window', False)
+        hours = getattr(args, 'lookback_hours', None)
+        emit_sql = getattr(args, 'print_sql', False)
+        if (hours is not None or emit_sql) and not bounded:
+            raise TaskCliError("--lookback-hours and --print-sql require --creation-window", code="invalid_time_range", help_command=help_command)
+        hours = DEFAULT_LOOKBACK_HOURS if hours is None else hours
+        if emit_sql:
+            print(cache_window_sql(since, until, session_id=args.session_id, model=args.model, lookback_hours=hours))
+            return 0
         payload = report(
+            creation_window=bounded, lookback_hours=hours,
             since=since,
             until=until,
             session_id=getattr(args, "session_id", None),
@@ -21269,6 +21280,9 @@ def build_parser():
     data_cache_parser.add_argument("--until", help="Exclusive end time (ISO 8601 or relative value; default now).")
     data_cache_parser.add_argument("--session-id", help="Limit the report to one Session.")
     data_cache_parser.add_argument("--model", help="Limit the report to one served model id.")
+    data_cache_parser.add_argument("--creation-window", action="store_true", help="Bound source reads by row creation time; idle/classification still uses request start. Default: request-start window.")
+    data_cache_parser.add_argument("--lookback-hours", type=_non_negative_int, help="Hours before the creation window to search for a comparison baseline (default 1).")
+    data_cache_parser.add_argument("--print-sql", action="store_true", help="Print the bounded creation-window request SELECT for vibe data query instead of executing it.")
     _add_json_noop(data_cache_parser)
     data_query_parser = data_subparsers.add_parser(
         "query",
