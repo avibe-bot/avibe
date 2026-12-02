@@ -30,13 +30,17 @@ def mounted_volume(monkeypatch, tmp_path):
 
 @pytest.fixture
 def system_scratch(monkeypatch, tmp_path):
+    # A test may reach the fallback before anything has initialized Avibe home.
+    app_home = tmp_path / "avibe-home"
+    app_home.mkdir(mode=0o700)
+    monkeypatch.setenv(paths.AVIBE_HOME_ENV, str(app_home))
     if sys.platform == "darwin":
         native = tmp_path / "native-system-temp"
         native.mkdir(mode=0o700)
         confstr = os.confstr
         monkeypatch.setattr(os, "confstr", lambda key: str(native) if key == 65537 else confstr(key))
         return native
-    return paths.get_vibe_remote_dir().resolve() / "tmp"
+    return app_home.resolve() / "tmp"
 
 
 def _as_other_owner(monkeypatch, path):
