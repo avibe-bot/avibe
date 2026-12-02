@@ -69,7 +69,7 @@ from core.agent_core.ai.request_artifacts import RequestArtifactStore, capture_m
 from core.agent_core.ai.transform import in_flight_position
 from core.agent_core.tools.base import CallInstance
 from core.agent_core.tools.paths import to_thread_joined
-from core.agent_core.tools.jobs import call_instance
+from core.agent_core.tools.jobs import PrunePass, call_instance
 from core.agent_core.messages import (
     HOSTED_RENDER_EPOCH,
     HOSTED_RENDER_RULE,
@@ -937,15 +937,37 @@ class VibeyAgent(BaseAgent):
 
     async def _prune_settled_jobs(self) -> None:
         """J5: remove finished jobs whose call has a durable result and whose Watch settled."""
-        self._pruned_at = time.monotonic()
+        started = self._pruned_at = time.monotonic()
+        report = PrunePass()
         try:
             suite = self._tools()
-            if suite.prune is not None:
-                removed = await suite.prune(self._job_call_settled)
-                if removed:
-                    logger.info("Vibey pruned %d settled job(s)", len(removed))
+            if suite.prune is None:
+                return
+            await suite.prune(self._job_call_settled, report)
+        except asyncio.CancelledError:
+            report.stop = "cancelled"
+            self._log_prune_pass(report, started, logging.INFO)
+            raise
         except Exception:
-            logger.exception("Vibey job pruning failed")
+            report.stop = "error"
+            self._log_prune_pass(report, started, logging.WARNING)
+        else:
+            self._log_prune_pass(report, started, logging.INFO)
+
+    def _log_prune_pass(self, report: PrunePass, started: float, level: int) -> None:
+        logger.log(
+            level,
+            "Vibey pruned %d settled job(s) examined=%d removed=%d "
+            "skipped_young=%d skipped_unsettled=%d skipped_watch_owned=%d skipped_vanished=%d "
+            "skipped_invalid=%d skipped_unexpected_shape=%d skipped_empty=%d skipped_running=%d skipped_io_error=%d "
+            "deferred=%d elapsed_seconds=%.3f stop=%s cursor_start=%d cursor_end=%d list_size=%d",
+            report.removed, report.examined, report.removed,
+            *(report.skipped[reason] for reason in (
+                "young", "unsettled", "watch_owned", "vanished", "invalid", "unexpected_shape", "empty", "running", "io_error",
+            )),
+            report.deferred, time.monotonic() - started, report.stop,
+            report.cursor_start, report.cursor_end, report.list_size,
+        )
 
     async def _sweep_media(self) -> None:
         """Remove the media files no row registers, once per process, off the loop (``MediaSnapshots.sweep``)."""
