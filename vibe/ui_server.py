@@ -8539,6 +8539,22 @@ def slack_manifest():
     return jsonify(api.get_slack_manifest())
 
 
+@contextmanager
+def serving_device_listener():
+    global _DEVICE_LISTENER
+    _DEVICE_LISTENER = secrets.token_hex(16) if device_channel_release.SHIPS_V1 else None
+    try:
+        yield
+    finally:
+        _DEVICE_LISTENER = None
+
+
+async def device_listener_ready():
+    from vibe.device_listener_readiness import ready as listener_ready
+    listener = _DEVICE_LISTENER
+    return listener is not None and await listener_ready(listener=listener) and listener == _DEVICE_LISTENER
+
+
 @app.route("/api/version")
 async def version():
     from vibe import api
@@ -8546,9 +8562,7 @@ async def version():
     payload = await asyncio.to_thread(api.get_version_info)
     if not device_channel_release.SHIPS_V1:
         return jsonify(payload)
-    from vibe.device_listener_readiness import ready as listener_ready
-    listener = _DEVICE_LISTENER
-    proved = listener is not None and await listener_ready(listener=listener) and listener == _DEVICE_LISTENER
+    proved = await device_listener_ready()
     response = jsonify({**payload, 'device_channel': int(proved)})
     response.headers['Cache-Control'] = 'no-store'
     if not proved:
@@ -22763,7 +22777,7 @@ def _bind_ui_sockets(host: str, port: int, *, exclusive: bool = False) -> list[s
 def run_ui_server(host: str, port: int) -> None:
     """Start the FastAPI UI server."""
 
-    global _DEVICE_LISTENER, _UI_RUNTIME_ACTIVE, _server
+    global _UI_RUNTIME_ACTIVE, _server
     import time
     import uvicorn
     from vibe import runtime
@@ -22850,14 +22864,12 @@ def run_ui_server(host: str, port: int) -> None:
                 ).start()
                 from storage.web_push_cutover import serving_listener
 
-                with serving_listener():
-                    _DEVICE_LISTENER = secrets.token_hex(16) if device_channel_release.SHIPS_V1 else None
+                with serving_listener(), serving_device_listener():
                     _UI_RUNTIME_ACTIVE = True
                     try:
                         with service_claim_binding.serving(_on_claim_bound):
                             _server.run(sockets=bound_sockets)
                     finally:
-                        _DEVICE_LISTENER = None
                         _UI_RUNTIME_ACTIVE = False
                 break
             except OSError as e:

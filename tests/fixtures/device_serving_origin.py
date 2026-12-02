@@ -1,0 +1,69 @@
+"""In-process HTTP+control IPC fixture: real staged generation, no readiness override."""
+from contextlib import ExitStack, contextmanager
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+
+import pytest
+import uvicorn
+
+from config.v2_config import V2Config
+from core import control_ipc, internal_server
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
+from tests.test_internal_server import _build_controller_double
+from vibe import device_cutover_handoff as handoff, runtime, ui_server
+
+
+@contextmanager
+def _listening(app, sock):
+    server = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=False, lifespan='off', proxy_headers=False))
+    thread = threading.Thread(target=server.run, kwargs={'sockets': [sock]}, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 8
+        while not server.started:
+            assert thread.is_alive() and time.monotonic() < deadline, 'fixture listener did not start'
+            time.sleep(.01)
+        yield
+    finally:
+        server.should_exit = True
+        thread.join(8)
+        assert not thread.is_alive(), 'fixture listener did not stop'
+
+
+@pytest.fixture
+def serving_device_origin(monkeypatch, fresh_paired_home):
+    """Serve the actual app on its configured origin, with health from installed startup."""
+    import main as service
+    config = V2Config.default()
+    config.save()
+    with ExitStack() as stack:
+        def release():
+            if runtime.current_process_owns_service_instance():
+                runtime.release_service_instance_lock()
+        stack.callback(release)
+        with monkeypatch.context() as census:
+            census.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
+            with service._shipping_preparation() as prepare:
+                prepare(config)
+        controller = _build_controller_double()
+        controller.device_staged_generation = prepare.device_staged_generation
+        if os.name != 'nt':
+            # Isolate IPC and keep the pathname below sockaddr_un's limit.
+            short = stack.enter_context(tempfile.TemporaryDirectory(prefix='devipc-'))
+            monkeypatch.setenv('VIBE_INTERNAL_DISPATCH_SOCKET', str(Path(short) / 's'))
+        host = control_ipc.select_control_ipc_host()
+        bound = host.bind()
+        stack.callback(host.cleanup, bound)
+        host.publish(bound)
+        ipc = internal_server.create_app(controller, instance_id=host.instance_id, bearer_token=host.bearer_token)
+        stack.enter_context(_listening(ipc, bound.listener))
+        sock = ui_server._bind_ui_socket('127.0.0.1', 0)
+        stack.callback(sock.close)
+        port = sock.getsockname()[1]
+        monkeypatch.setenv('VIBE_UI_PORT', str(port))
+        stack.enter_context(ui_server.serving_device_listener())
+        stack.enter_context(_listening(ui_server.app, sock))
+        yield f'http://127.0.0.1:{port}'
