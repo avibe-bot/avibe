@@ -113,16 +113,20 @@ def main(tree: Path, home: Path, phase: str):
                     '--from','2026-11-17','--to','2026-11-18','--max-age','1h']))
             assert result.pop('kind') == 'mobile_health'
         else:
-            from core.handlers import devices, mobile_health
-            from storage import device_health_source as sources
+            from config.v2_config import V2Config
+            from core.handlers import devices
+            from pytest import MonkeyPatch
+            from storage.device_legacy_health import prepared_health_index
+            from tests.fixtures.device_fresh_paired import started_pair
+
+            # Verify the old enrollment while the released handle is still valid.
+            assert current_identity(store)['owner_subject'] == owner['owner_subject']
             device_channel_release.SHIPS_V1 = True
-            # Model the explicit cutover's exact legacy index. Neither this
-            # index nor a native credential is created by the read itself.
-            with devices._live_transaction() as (reg, who, now, _):
-                mobile_health.reconcile_live_owner(store,owner,store.active_device(),True,reg,who.binding)
-                with store.transaction() as private:
-                    sources.index_legacy(reg,private,who,now)
-            result = devices.health_read(devices.invocation(),['steps'],start='2026-11-17',end='2026-11-18',max_age=3600)
+            with MonkeyPatch.context() as patch, started_pair(patch, V2Config.load(), test_root=home) as source:
+                store = source.mobile_store()
+                with prepared_health_index(source) as index, devices._live_transaction() as (reg, who, _, _):
+                    assert index(reg, who)
+                result = devices.health_read(devices.invocation(),['steps'],start='2026-11-17',end='2026-11-18',max_age=3600)
         assert audits()[:-1] == before and len(audits()) == len(before)+1
         assert result['metrics']['steps']['items'][0]['value']['count'] == 987654321
         (home / 'observed.json').write_text(json.dumps([result,audits()[-1]]))
