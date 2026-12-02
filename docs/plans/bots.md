@@ -29,7 +29,7 @@ own. A Session has none of these; a Bot has all three.
 
 ### D1. A Bot is Agent metadata plus a reserved Session
 
-- No new table. Bot fields (handle, display name, avatar, Hide details) live
+- No new table. Bot fields (handle, display name, avatar, conversation switches) live
   in the Agent record's metadata. The Bot's role is the Agent's description (the
   Bots roster shows it); a richer persona goes in the Agent's system prompt.
 - One Agent is at most one Bot.
@@ -314,6 +314,9 @@ Owner decisions 2026-11-01, from the mockups in this Session's Show Page
   is written for Agents, so the UI never shows it. The empty conversation shows
   no role line for it; the hover card, the switch sheet, and the Agents page
   show its UI copy (`bots.mainRole`) instead.
+- **Reply while working** sits beside Hide details and defaults off. With it on,
+  the Bot can send an ordinary reply during work and then continue the same Turn.
+  A change applies to that Bot's next Turn. Ordinary Sessions have no switch or tool.
 - **Hide details** (owner decision, 2026-11-02). A switch per Bot, stored on the
   Bot record so every device agrees, and on by default (a record without it
   reads as on), so a Bot conversation reads like talking to a person. On, the
@@ -817,10 +820,10 @@ API invalidates immediately.
 
 | Route | Purpose |
 | --- | --- |
-| `GET /api/bots` | Bots in display order (D13): handle, display name (empty means the localized default for the main Bot), avatar (`emoji` with hue, `image` with URL, or the main Bot's mascot), role, Agent name, Session id, built-in flag, Hide details, `last_user_message_at`; beside them, `limit` (`count` custom Bots of `max`, D12) |
+| `GET /api/bots` | Bots in display order (D13): handle, display name (empty means the localized default for the main Bot), avatar (`emoji` with hue, `image` with URL, or the main Bot's mascot), role, Agent name, Session id, built-in flag, `hide_details`, `reply_while_working`, `last_user_message_at`; beside them, `limit` (`count` custom Bots of `max`, D12) |
 | `POST /api/bots` | Create: display name, handle (optional), role, avatar (optional), model (optional). Makes the Vibey Agent, the Bot, its directory, and its Session. Refused with `bot_limit_reached` once eight custom Bots count (D12) |
 | `POST /api/bots/set` | Make an existing Vibey Agent a Bot: Agent name, display name, avatar. Refused the same way (D12) |
-| `PATCH /api/bots/{handle}` | Display name, emoji avatar (custom Bots only), Hide details (`hide_details`) |
+| `PATCH /api/bots/{handle}` | Display name, emoji avatar (custom Bots only), `hide_details`, `reply_while_working` |
 | `DELETE /api/bots/{handle}` | Remove the Bot role (the main Bot refuses) |
 | `PUT /api/bots/{handle}/avatar` | Upload an image (custom Bots only); stored as `avatar.png` in the Bot's directory |
 | `GET /api/bots/{handle}/avatar` | Serve that image |
