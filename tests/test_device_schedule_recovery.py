@@ -15,7 +15,7 @@ from storage import device_channel_registry as registry, device_request_store as
 from storage.db import get_cached_sqlite_engine
 from storage.mobile_store import MobileStore
 from storage.models import agent_runs, agent_sessions
-from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
 from tests.test_device_channel_schedule_flow import create, flow as flow
 from tests.test_device_channel_service import enrollment as enrollment
 from vibe.authorization import AuthorizationContext

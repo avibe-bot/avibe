@@ -179,16 +179,17 @@ def test_adoption_uses_indexed_prior_and_returns_existing_history(phones, monkey
     p = add('owner', 'legacy')
     old, identity = legacy_phone(store,p)
     store.upload(store.authenticate(old['credential'],identity), dict(upload_payload(names=['steps'],seq=5), stream='recent'))
-    index(store)  # Indexing alone must not enable native traffic on an unsealed fixture.
+    index(store)
     raw, code = p.admission()
     native = ui_server.app.test_client()
     reply = native.post(routes.REDEEM_PATH, headers={'Authorization':'Bearer '+old['credential']},
                         json={'code':code,'credential':raw})
-    assert (reply.status_code, reply.json()['code']) == (503, 'private_storage_unavailable')
-    # Keep the additive writer's adoption and history contract independently of ingress.
-    # Positive native admission on a sealed tagged producer is in test_device_sealed_health_adopt.
-    assert devices.redeem_link({'code':code,'credential':raw},old['credential'])['device_id'] == p.device
-    manifest = devices.report_manifest(raw, MANIFEST)
+    assert reply.status_code == 200
+    assert reply.json()['device_id'] == p.device
+    reported = native.put(routes.MANIFEST_PATH, headers={'Authorization':'Bearer '+raw}, json=MANIFEST)
+    assert reported.status_code == 200
+    manifest = reported.json()
+    assert manifest['link_epoch'] == reply.json()['link_epoch']
     assert manifest['history']['from'] and manifest['grant_id']
 
 

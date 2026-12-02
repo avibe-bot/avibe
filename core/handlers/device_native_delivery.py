@@ -6,6 +6,7 @@ from core import device_channel_contract as wire
 from core.handlers import device_schedule as schedule, devices
 from core.handlers.device_health_transaction import live_writer
 from core.mobile_health_contract import MobileError
+from storage.device_legacy_provider import serving_resolver
 from storage import device_channel_registry as links, device_health_data as health, device_request_store as queue
 
 
@@ -55,7 +56,7 @@ def hint(token, *, request_id=None, claim=None, open_source=None):
             return None
         target = schedule._target(row)
         from storage.device_health_retirement import paired
-        with queue.snapshot(marker, source=paired(db, open_source)) as private:
+        with queue.snapshot(marker, source=paired(db, serving_resolver(open_source))) as private:
             if claim is None:
                 req = queue.find_request(private, request_id, **queue._scope(target))
             else:

@@ -26,7 +26,7 @@ from core.mobile_health_contract import MobileError, integer, object_fields, tex
 from storage import device_channel_registry as links, device_request_store as queue, workbench_sessions_service as sessions
 from storage.resource_access_service import metadata_with_resource_user_context
 from storage import device_legacy_attach as legacy
-from storage.device_legacy_provider import serving_errors
+from storage.device_legacy_provider import serving_errors, serving_resolver
 from storage import mobile_read_proof
 from storage.db import get_cached_sqlite_engine
 from storage.lock import MigrationFileLock, probe_lock_holder, remove_unheld_lock, try_shared_file_lease
@@ -109,6 +109,7 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
     auth = _caller(ctx) if token is None else None
     if ctx is not None and open_source is None:
         open_source = ctx.open_source
+    open_source = serving_resolver(open_source)
     # A local refusal discloses signed registry facts. Pin Session ACL, link
     # absence and any signed-device projection to one physical read snapshot.
     with config_file_lock(), get_cached_sqlite_engine().begin() as db:

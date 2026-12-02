@@ -8,32 +8,30 @@ from core.handlers import devices, device_schedule
 from core.mobile_health_contract import MobileError
 from storage.db import get_cached_sqlite_engine
 from storage.models import agent_sessions
-from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
 from tests.test_device_link_read_proof import channel as channel, enroll
 from tests.test_device_channel_service import candidate, enrollment as enrollment
 from vibe import ui_server, ui_device_channel_routes as routes
 
 
 @pytest.fixture
-def flow(enrollment, monkeypatch, request):
-    seal = request.getfixturevalue('seal_home') if getattr(request, 'param', None) == 'paired' else None
-    return _flow(enrollment, monkeypatch, seal)
+def flow(fresh_paired_home, monkeypatch, request):
+    return _started_flow(monkeypatch, request)
 
 
 @pytest.fixture
-def paired_flow(enrollment, monkeypatch, seal_home):
-    return _flow(enrollment, monkeypatch, seal_home)
+def paired_flow(fresh_paired_home, monkeypatch, request):
+    return _started_flow(monkeypatch, request)
 
 
 @pytest.fixture
 def started_flow(fresh_paired_home, monkeypatch, request):
-    # Enrollment must write its signed session to the same physical registry
-    # that startup paired, not to conftest's earlier isolated home.
+    return _started_flow(monkeypatch, request)
+
+
+def _started_flow(monkeypatch, request):
+    # Write the signed session into the physical registry that startup paired.
     enrollment = request.getfixturevalue('enrollment')
-    return _flow(enrollment, monkeypatch, None, started=True)
-
-
-def _flow(enrollment, monkeypatch, seal, *, started=False):
     from core import inbox_events
     monkeypatch.setattr(inbox_events, 'is_controller_process', lambda: True)  # local bus only, no controller IPC
     from tests.device_channel_fixture import accept_instance_account
@@ -55,14 +53,7 @@ def _flow(enrollment, monkeypatch, seal, *, started=False):
         db.execute(agent_sessions.insert().values(id='source',agent_backend='fixture',agent_variant='default',session_anchor='source',
                    native_session_id='source',status='active',metadata_json='{}',created_at='2026-01-01T00:00:00Z',updated_at='2026-01-01T00:00:00Z'))
     monkeypatch.setenv('AVIBE_SESSION_ID', 'source')
-    if seal is not None:
-        from storage.mobile_store import MobileStore
-        MobileStore()  # seal a released file before installing the first queue
-        seal()
-    if started or seal is not None:
-        ctx = devices.invocation()
-    else:
-        ctx = device_schedule.invocation()  # additive command-unit fixture
+    ctx = devices.invocation()
     assert ctx.session_id == 'source'
     client = ui_server.app.test_client()
     def post(path,data):

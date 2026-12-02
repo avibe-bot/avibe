@@ -62,13 +62,11 @@ def test_signed_devices_only_marks_the_exact_waiting_source(install, seal_home, 
         def fail_final(reg):
             with real(reg) as paired_store:
                 class LastReadFails:
-                    @contextmanager
-                    def transaction(self, **options):
+                    def open_reader(self, timeout):
                         reads.append(1)
                         if len(reads)==3:
                             raise failure('third private transaction only')
-                        with paired_store.transaction(**options) as private:
-                            yield private
+                        return paired_store.open_reader(timeout)
                 yield LastReadFails()
         with monkeypatch.context() as patch:
             patch.setattr(device_legacy_provider,'catalog_store',fail_final)

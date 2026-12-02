@@ -16,6 +16,7 @@ from core.handlers.device_schedule_admission import TargetVeto
 from core.handlers.mobile_health import LiveOwnerUnavailable
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as links, device_request_store as queue
+from storage.device_legacy_provider import serving_resolver
 from storage.db import get_cached_sqlite_engine
 from storage.lock import probe_lock_holder
 from storage.mobile_store import MobileStore, existing_mobile_store_path, mobile_store_path, open_mobile_reader
@@ -52,6 +53,7 @@ def _epoch_status(registry, target, now):
 
 @contextmanager
 def _writers(*, open_source=None):
+    open_source = serving_resolver(open_source)
     with get_cached_sqlite_engine().begin() as registry:
         registry.exec_driver_sql('BEGIN IMMEDIATE')
         marker = service._incarnation(registry)
@@ -110,6 +112,7 @@ def _maintain(_wake_hint, *, open_source=None):
 
 def next_wake(now, *, defer_cleanup=False, source=None, open_source=None):
     """Read only scheduling metadata. An absent store or pre-channel schema needs no job."""
+    open_source = serving_resolver(open_source)
     from storage import device_health_retirement as retire
     with get_cached_sqlite_engine().connect() as registry:
         if open_source is not None:
@@ -313,6 +316,11 @@ def recover_paired(request_store):
 
 
 def recover(request_store, *, open_source=None, release_schedule=None):
+    if open_source is None:
+        open_source = serving_resolver()
+        if open_source is not None and release_schedule is None:
+            from functools import partial
+            release_schedule = partial(service._release, open_source=open_source)
     storage = {'open_source':open_source} if open_source is not None else {}
     selection = {**storage,'release_schedule':release_schedule} if storage else {}
     from storage import device_health_retirement as retire

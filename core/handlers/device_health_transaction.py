@@ -11,6 +11,7 @@ from core.handlers.devices import _existing_store, _live_transaction
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as registry, device_health_source as sources, device_request_store as queue
 from storage.device_cutover_admission import CutoverNotReady
+from storage.device_legacy_provider import serving_resolver
 from storage.device_health_consent import _HealthWriter
 from vibe.connection_settings import suspend_elapsed
 
@@ -60,6 +61,7 @@ def private_writer(reg, owner, *, started, attachment=None, token=None, receipt=
 @contextmanager
 def live_writer(*, attachment=None, token=None, callback=False, upload=None, receipt=None, observation=None, open_source=None):
     """Caller preflights credentials locally. Only a committed change may wake consumers."""
+    open_source = serving_resolver(open_source)
     try:
         if observation is None:
             transaction = _live_transaction(callback=True) if callback else _live_transaction()
