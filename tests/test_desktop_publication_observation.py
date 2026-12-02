@@ -1,7 +1,9 @@
 """Only the original machine's durable publication can answer its read-only follow-up."""
 
+from contextlib import contextmanager
 import json
 import re
+import threading
 
 import pytest
 
@@ -10,7 +12,31 @@ from config.atomic_io import write_atomic
 from tests.test_desktop_claim_pipe import _parent
 from tests.test_pairing_recovery import pairing_host as pairing_host
 from tests.test_personal_claims import claim_peer as claim_peer
-from vibe import personal_claims, remote_access
+from vibe import desktop_claim_pipe, personal_claims, remote_access
+
+
+@contextmanager
+def _publication_parent(monkeypatch):
+    # The production pipe can return before a best-effort decline finishes.
+    # Here it is running in-process, so keep this case's fake peer and home
+    # installed until the claim worker is done, even on a failed assertion.
+    worker = None
+    run = desktop_claim_pipe.DesktopClaim.run
+
+    def track_worker(claim):
+        nonlocal worker
+        worker = threading.current_thread()
+        return run(claim)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(desktop_claim_pipe.DesktopClaim, "run", track_worker)
+        try:
+            with _parent() as parent:
+                yield parent
+        finally:
+            if worker is not None:
+                worker.join(timeout=45)
+                assert not worker.is_alive(), "claim worker outlived its case"
 
 
 def _replace(which):
@@ -52,14 +78,17 @@ def _replace(which):
     ],
 )
 def test_publication_follows_redeemed_ticket_and_recorded_generation_on_the_original_pipe(
-    claim_peer, pairing_host, when, which
+    claim_peer, pairing_host, sqlite_db_factory, monkeypatch, when, which
 ):
-    with _parent() as p:
+    # Test publication on initialized Runtime state, not SQLite bootstrapping.
+    sqlite_db_factory(paths.get_sqlite_state_path())
+    with _publication_parent(monkeypatch) as p:
         ticket = p.ticket()
         p.send(
             op="arm", claim_id=ticket["claim_id"], kind="new", hostname=claim_peer.hostname, existing_instance_id=None
         )
-        assert p.receive() == {"v": 1, "event": "result", "outcome": "publication_finished"}
+        # A real result or EOF wakes the receive; the timeout only bounds a hang.
+        assert p.receive(timeout=45) == {"v": 1, "event": "result", "outcome": "publication_finished"}
         # Everything from here on is a read, not a second grant, accept or redeem.
         assert claim_peer.decisions == ["owner-id"] and len(pairing_host[1]) == 1
         if when == "before":
