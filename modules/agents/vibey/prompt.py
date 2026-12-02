@@ -12,7 +12,9 @@ every input's ``[Now: ...]`` line (``core/agent_input.py``) carries them.
 Tool snippets and rules ported from Pi (MIT, Copyright (c) 2025 Mario Zechner),
 ``packages/coding-agent/src/core/system-prompt.ts`` and
 ``packages/coding-agent/src/core/tools/{read,write,edit,bash}.ts`` at ``7fbbd5f``;
-Pi-specific lines (its docs, ``PI_*`` variables) are left out. Avibe's deviations:
+Pi-specific lines (its docs, ``PI_*`` variables) and its ``Be concise in your
+responses`` style rule (response verbosity follows user preference and context)
+are left out. Avibe's deviations:
 the preamble (owner product decision, 2026-10-10) replaces Pi's coding-assistant
 framing. The backend's built-in Agent is Vibey, Avibe's own agent
 (``VIBEY_PREAMBLE``); any other Agent on the backend gets ``AGENT_PREAMBLE``, and its
@@ -109,7 +111,7 @@ def coding_prompt(tool_names: Iterable[str], *, builtin_agent: bool, rg: bool) -
         rules.extend(TOOL_GUIDELINES.get(name, ()))
     if names:
         rules.append(CONCURRENT_CALLS_RULE)
-    rules += ["Be concise in your responses", "Show file paths clearly when working with files", INSTRUCTIONS_RULE, FINAL_REPLY_RULE]
+    rules += ["Show file paths clearly when working with files", INSTRUCTIONS_RULE, FINAL_REPLY_RULE]
     return "\n\n".join(
         (
             preamble(builtin_agent),
