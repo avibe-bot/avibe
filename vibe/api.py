@@ -9201,12 +9201,19 @@ def agent_model_options(
     from storage.configured_assistants import configured_id
 
     if configured_id(normalized_backend):
+        from core.vibe_agents import ensure_agent_selection_access
         from storage.db import get_cached_sqlite_engine
         from storage.models import configured_assistants
 
         c = configured_assistants.c
-        with get_cached_sqlite_engine().connect() as conn:
-            raw = conn.execute(select(c.models_json).where(c.id == normalized_backend)).scalar_one_or_none()
+        with get_cached_sqlite_engine(read_only=True).connect() as conn:
+            try:
+                route = ensure_agent_selection_access(conn, agent_id=normalized_backend, missing_is_error=True)
+            except (LookupError, VibeAgentAccessError):
+                route = None
+            raw = None
+            if route is not None and route.enabled and not route.archived_at and route.backend == normalized_backend:
+                raw = conn.execute(select(c.models_json).where(c.id == normalized_backend, c.enabled == 1)).scalar_one_or_none()
         if raw is None:
             return {"ok": False, "backend": normalized_backend, "error": "assistant_not_found"}
         return {"ok": True, "backend": normalized_backend, "source": "assistant_trial", "live": False,
@@ -9364,6 +9371,8 @@ def route_menu_options(
     options = dict(agent_model_options(
         normalized_backend, provider=provider, **({"cached_only": True} if cached_only else {})
     ))
+    if options.get("source") == "assistant_trial":
+        return {**options, "mode": "direct", "authoritative": True}
     if options.get("ok"):
         options["mode"] = (
             "hub" if not is_native_cli_backend(normalized_backend)
