@@ -1528,10 +1528,16 @@ pre,
 .vr-markdown pre {
   margin: 0 0 0.6em;
   padding: 12px 14px;
+  max-width: 100%;
   background: var(--surface-3);
   border: 1px solid var(--border);
   border-radius: 10px;
   overflow-x: auto;
+}
+.vr-markdown pre.is-wrapped {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-x: hidden;
 }
 .vr-markdown pre code {
   background: none;
@@ -1540,13 +1546,28 @@ pre,
   font-size: 12px;
   line-height: 1.5;
 }
-/* Copy button for fenced code blocks. The wrapper is the positioning context so
-   the button stays pinned top-right while the <pre> scrolls horizontally. */
-.vr-markdown .vr-code-block { position: relative; }
-.vr-code-copy {
+.vr-markdown pre.is-wrapped code {
+  white-space: inherit;
+  overflow-wrap: inherit;
+}
+/* Action toolbar (wrap toggle + copy) for fenced code blocks. The wrapper is the
+   positioning context so the buttons stay pinned top-right while an unwrapped
+   <pre> scrolls horizontally. */
+.vr-markdown .vr-code-block {
+  position: relative;
+  max-width: 100%;
+}
+.vr-code-actions {
   position: absolute;
   top: 8px;
   right: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.vr-code-action {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1558,16 +1579,21 @@ pre,
   background: var(--surface-2);
   color: var(--muted);
   cursor: pointer;
-  opacity: 0;
-  transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
+  transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
 }
-.vr-code-block:hover .vr-code-copy,
-.vr-code-copy:focus-visible { opacity: 1; }
-.vr-code-copy:hover { color: var(--foreground); background: var(--surface-3); }
-.vr-code-copy.is-copied { opacity: 1; color: var(--mint-ink); border-color: rgba(91, 255, 160, 0.4); }
-/* Touch devices have no hover — keep the button gently visible so it's tappable. */
+.vr-code-block:hover .vr-code-actions,
+.vr-code-block:focus-within .vr-code-actions,
+.vr-code-actions.is-copied { opacity: 1; }
+.vr-code-action:hover { color: var(--foreground); background: var(--surface-3); }
+.vr-code-wrap.is-active {
+  color: var(--foreground);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
+}
+.vr-code-copy.is-copied { color: var(--mint-ink); border-color: rgba(91, 255, 160, 0.4); }
+/* Touch devices have no hover — keep the actions gently visible so they are tappable. */
 @media (hover: none) {
-  .vr-code-copy { opacity: 0.6; }
+  .vr-code-actions { opacity: 0.6; }
 }
 .vr-markdown blockquote {
   margin: 0 0 0.6em;

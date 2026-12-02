@@ -6,9 +6,10 @@ import { resolve } from 'node:path';
 import { createInstance } from 'i18next';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import en from '@/i18n/en.json';
+import zh from '@/i18n/zh.json';
 import { bindCitations, bodyDigest, type CitationSource } from '@/lib/citations';
 import { RouteSurfaceActiveContext } from '../../lib/routeSurfaceActivity';
 import { Markdown } from './markdown';
@@ -744,5 +745,200 @@ describe('Markdown source citations', () => {
 
     expect(badges(container)[0].getAttribute('aria-label')).toBe('Source 1: developers.openai.com');
     expect(screen.getAllByText('developers.openai.com').length).toBeGreaterThan(0);
+  });
+});
+
+describe('Markdown code block wrapping', () => {
+  const makeI18n = (lng: 'en' | 'zh' = 'en') => {
+    const instance = createInstance();
+    void instance.use(initReactI18next).init({
+      lng,
+      fallbackLng: 'en',
+      resources: {
+        en: { translation: en },
+        zh: { translation: zh },
+      },
+      interpolation: { escapeValue: false },
+    });
+    return instance;
+  };
+
+  const renderWithI18n = (content: string, lng: 'en' | 'zh' = 'en', interactive = true) => {
+    const i18n = makeI18n(lng);
+    const utils = render(
+      <I18nextProvider i18n={i18n}>
+        <Markdown content={content} interactive={interactive} />
+      </I18nextProvider>,
+    );
+    return { ...utils, i18n };
+  };
+
+  it.each([
+    ['no language tag', '```\nLong prose line\n```'],
+    ['text', '```text\nLong prose line\n```'],
+    ['TEXT (uppercase)', '```TEXT\nLong prose line\n```'],
+    ['plaintext', '```plaintext\nLong prose line\n```'],
+    ['PlainText (mixed case)', '```PlainText\nLong prose line\n```'],
+    ['txt', '```txt\nLong prose line\n```'],
+    ['markdown', '```markdown\n# Heading\n```'],
+    ['Markdown (mixed case)', '```Markdown\n# Heading\n```'],
+    ['md', '```md\n- item\n```'],
+    ['MD (uppercase)', '```MD\n- item\n```'],
+    ['indented code block', '    Indented prose line'],
+  ])('wraps prose blocks by default (%s)', (_label, content) => {
+    const { container } = renderWithI18n(content);
+    const pre = container.querySelector('pre');
+    const toggle = screen.getByRole('button', { name: en.common.wrapLines });
+
+    expect(pre?.classList.contains('is-wrapped')).toBe(true);
+    expect(pre?.getAttribute('data-code-wrap')).toBe('true');
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    expect(toggle.getAttribute('title')).toBe(en.common.unwrapLines);
+  });
+
+  it.each([
+    'python',
+    'ts',
+    'typescript',
+    'rust',
+    'json',
+    'bash',
+    'sh',
+    'yaml',
+    'diff',
+  ])('keeps %s code blocks unwrapped by default', (lang) => {
+    const { container } = renderWithI18n(`\`\`\`${lang}\nconst x = 1;\n\`\`\``);
+    const pre = container.querySelector('pre');
+    const toggle = screen.getByRole('button', { name: en.common.wrapLines });
+
+    expect(pre?.classList.contains('is-wrapped')).toBe(false);
+    expect(pre?.getAttribute('data-code-wrap')).toBe('false');
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    expect(toggle.getAttribute('title')).toBe(en.common.wrapLines);
+  });
+
+  it('toggles wrapping on and off for both prose and code blocks', () => {
+    const { container: proseContainer } = renderWithI18n('```md\nLong prose line\n```');
+    const prosePre = proseContainer.querySelector('pre');
+    const proseToggle = screen.getByRole('button', { name: en.common.wrapLines });
+
+    expect(prosePre?.classList.contains('is-wrapped')).toBe(true);
+    fireEvent.click(proseToggle);
+    expect(prosePre?.classList.contains('is-wrapped')).toBe(false);
+    expect(proseToggle.getAttribute('aria-pressed')).toBe('false');
+    expect(proseToggle.getAttribute('title')).toBe(en.common.wrapLines);
+    fireEvent.click(proseToggle);
+    expect(prosePre?.classList.contains('is-wrapped')).toBe(true);
+    expect(proseToggle.getAttribute('aria-pressed')).toBe('true');
+    expect(proseToggle.getAttribute('title')).toBe(en.common.unwrapLines);
+
+    cleanup();
+
+    const { container: codeContainer } = renderWithI18n('```python\ndef f():\n    return 1\n```');
+    const codePre = codeContainer.querySelector('pre');
+    const codeToggle = screen.getByRole('button', { name: en.common.wrapLines });
+
+    expect(codePre?.classList.contains('is-wrapped')).toBe(false);
+    fireEvent.click(codeToggle);
+    expect(codePre?.classList.contains('is-wrapped')).toBe(true);
+    expect(codeToggle.getAttribute('aria-pressed')).toBe('true');
+    expect(codeToggle.getAttribute('title')).toBe(en.common.unwrapLines);
+    fireEvent.click(codeToggle);
+    expect(codePre?.classList.contains('is-wrapped')).toBe(false);
+    expect(codeToggle.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('uses localized Chinese labels for wrap toggle', () => {
+    renderWithI18n('```markdown\n长文本内容\n```', 'zh');
+    const toggle = screen.getByRole('button', { name: zh.common.wrapLines });
+
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    expect(toggle.getAttribute('title')).toBe(zh.common.unwrapLines);
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    expect(toggle.getAttribute('title')).toBe(zh.common.wrapLines);
+  });
+
+  it('tracks streaming language changes until the user toggles manually', () => {
+    const { container, rerender, i18n } = renderWithI18n('```\nprint(1)\n```');
+    const pre = container.querySelector('pre');
+    expect(pre?.classList.contains('is-wrapped')).toBe(true);
+
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <Markdown content={'```python\nprint(1)\n```'} />
+      </I18nextProvider>,
+    );
+    expect(container.querySelector('pre')?.classList.contains('is-wrapped')).toBe(false);
+
+    const toggle = screen.getByRole('button', { name: en.common.wrapLines });
+    fireEvent.click(toggle);
+    expect(container.querySelector('pre')?.classList.contains('is-wrapped')).toBe(true);
+
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <Markdown content={'```python\nprint(1)\nprint(2)\n```'} />
+      </I18nextProvider>,
+    );
+    expect(container.querySelector('pre')?.classList.contains('is-wrapped')).toBe(true);
+  });
+
+  it('applies default wrap without buttons on non-interactive surfaces', () => {
+    const { container } = renderWithI18n('```markdown\nProse\n```\n\n```ts\nconst a = 1;\n```', 'en', false);
+    const pres = Array.from(container.querySelectorAll('pre'));
+
+    expect(pres).toHaveLength(2);
+    expect(pres[0].classList.contains('is-wrapped')).toBe(true);
+    expect(pres[1].classList.contains('is-wrapped')).toBe(false);
+    expect(container.querySelectorAll('button')).toHaveLength(0);
+  });
+
+  it('copies the exact original un-wrapped source text regardless of wrap state', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = navigator.clipboard;
+    const originalExecCommand = document.execCommand;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    const execCommand = vi.fn().mockReturnValue(false);
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      value: execCommand,
+    });
+
+    try {
+      const longLine = '  indented ' + 'a-very-long-unbroken-segment-'.repeat(8) + 'end';
+      const source = `${longLine}\n    second indented line\n`;
+      renderWithI18n(`\`\`\`markdown\n${source}\`\`\``);
+
+      const copyButton = screen.getByRole('button', { name: en.common.copy });
+      await act(async () => {
+        fireEvent.click(copyButton);
+      });
+      expect(writeText).toHaveBeenCalledWith(source);
+      expect(execCommand).not.toHaveBeenCalled();
+
+      // Toggle wrap off and verify copy still returns the exact same source text.
+      const toggle = screen.getByRole('button', { name: en.common.wrapLines });
+      fireEvent.click(toggle);
+      writeText.mockClear();
+
+      const copyButtonAfterToggle = screen.getByRole('button', { name: en.common.copied });
+      await act(async () => {
+        fireEvent.click(copyButtonAfterToggle);
+      });
+      expect(writeText).toHaveBeenCalledWith(source);
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: originalClipboard,
+      });
+      Object.defineProperty(document, 'execCommand', {
+        configurable: true,
+        value: originalExecCommand,
+      });
+    }
   });
 });
