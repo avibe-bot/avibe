@@ -486,7 +486,6 @@ agent_runs = Table(
     Index("ix_agent_runs_session_created", "session_id", "created_at"),
     Index("ix_who_runs_incoming", "session_id", "status", "run_type", "created_at", "id"),
     Index("ix_who_runs_outgoing", "source_kind", "source_actor", "status", "run_type", "session_id"),
-    Index("ix_runs_status_session", "status", "session_id"),
     Index("ix_agent_runs_session_status", "session_id", "status"),
     Index("ix_agent_runs_sender_status", "source_kind", "source_actor", "status"),
     Index("ix_agent_runs_pair_callback", "session_id", "callback_session_id", "callback_status"),
@@ -927,7 +926,6 @@ messages = Table(
         "id",
         sqlite_where=text(VIBEY_RECOVERY_INPUT_PREDICATE),
     ),
-    Index("ix_who_messages_accepted", "author", "session_id", "type", "delivered_at", "id"),
     Index("ix_who_messages_legacy", "author", "session_id", "type", "delivered_at", "created_at", "id"),
     Index("ix_messages_session_created", "session_id", "created_at"),
     Index("ix_messages_session_created_id", "session_id", "created_at", "id"),
@@ -1117,7 +1115,6 @@ session_turns = Table(
     ),
     Index("ix_session_turns_session_outcome", "session_id", "terminal_outcome", "id"),
     Index("ix_turns_session_started", "session_id", "start_receipt_outcome", "started_at", "id"),
-    Index("ix_turns_state_created", "state", "created_at", "session_id"),
     Index("ix_session_turns_session_created", "session_id", "created_at", "id"),
     Index(
         "ix_session_turns_recovery_owner",

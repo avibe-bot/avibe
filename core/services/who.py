@@ -66,7 +66,7 @@ def _snippet(row, *, sentence: bool = False) -> str:
     text = row["content_text"] or content.get("text")
     # Keep roster references as markers rather than trusting stored display names.
     clean = normalize_transcript_text(
-        text if isinstance(text, str) else "", {"result_footer": content.get("result_footer")}
+        text if isinstance(text, str) else "", {"result_footer": content.get("result_footer")}, render_link_labels=True
     ).strip()
     if not clean:
         return ""
@@ -105,7 +105,7 @@ def _matters(directory: Path) -> list[str]:
             inside = bool(re.match(r"^#{1,6}\s+(?:open matters\b|未结事项|在办事项|进行中的事项)", line, re.I))
         elif inside and (m := re.match(r"^[-*+]\s+(.+)", line)):
             label = re.split(r"[:：](?=\s|`)", m[1], maxsplit=1)[0]
-            name = _cut(_single(normalize_transcript_text(label, {})), 80)
+            name = _cut(_single(normalize_transcript_text(label, {}, render_link_labels=True)), 80)
             if name:
                 names.append(name)
     return names
@@ -513,12 +513,12 @@ class Roster:
             return activity[sid]
 
         live = set()
-        for state in ("starting", "active", "waiting"):
+        # Match the live-only partial indexes; terminal history is never visited.
+        for predicate in ("state in ('starting', 'active')", "state = 'waiting'"):
             live.update(
                 r["session_id"]
                 for r in self.query(
-                    "SELECT session_id FROM session_turns WHERE state=? ORDER BY created_at DESC LIMIT ?",
-                    state,
+                    f"SELECT session_id FROM session_turns WHERE {predicate} ORDER BY created_at DESC LIMIT ?",
                     ALL_LIMIT + len(self.bots) + 1,
                 )
             )

@@ -26,12 +26,6 @@ def upgrade() -> None:
         if_not_exists=True,
     )
     op.create_index(
-        "ix_who_messages_accepted",
-        "messages",
-        ["author", "session_id", "type", "delivered_at", "id"],
-        if_not_exists=True,
-    )
-    op.create_index(
         "ix_who_messages_legacy",
         "messages",
         ["author", "session_id", "type", "delivered_at", "created_at", "id"],
@@ -56,10 +50,6 @@ def upgrade() -> None:
         if_not_exists=True,
     )
     op.create_index(
-        "ix_turns_state_created", "session_turns", ["state", "created_at", "session_id"], if_not_exists=True
-    )
-    op.create_index("ix_runs_status_session", "agent_runs", ["status", "session_id"], if_not_exists=True)
-    op.create_index(
         "ix_definitions_armed_kind",
         "run_definitions",
         ["retired_at", "definition_type", "enabled", "deleted_at"],
@@ -71,12 +61,9 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.drop_index("ix_agents_archived", table_name="agents")
     op.drop_index("ix_definitions_armed_kind", table_name="run_definitions")
-    op.drop_index("ix_runs_status_session", table_name="agent_runs")
     op.drop_index("ix_delegations_recipient_message", table_name="session_delegations")
     op.drop_index("ix_who_runs_incoming", table_name="agent_runs")
     op.drop_index("ix_who_runs_outgoing", table_name="agent_runs")
-    op.drop_index("ix_who_messages_accepted", table_name="messages")
     op.drop_index("ix_who_messages_legacy", table_name="messages")
     op.drop_index("ix_turns_session_started", table_name="session_turns")
-    op.drop_index("ix_turns_state_created", table_name="session_turns")
     op.drop_table("session_who_lines", if_exists=True)

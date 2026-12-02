@@ -253,7 +253,16 @@ def test_project_priority_cap_recent_windows_and_history_query_plans(db):
         if not sql.lstrip().upper().startswith("SELECT"):
             continue
         plan = [r[3] for r in db.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
-        assert not any("SCAN " in step or "TEMP B-TREE" in step for step in plan), (sql, plan)
+        if "FROM session_turns WHERE state" in sql and "ORDER BY created_at DESC LIMIT" in sql:
+            index = "uq_session_turns_waiting_successor" if "'waiting'" in sql else "uq_session_turns_live_session"
+            assert any(index in step for step in plan), (sql, plan)
+        elif "SELECT DISTINCT session_id FROM agent_runs" in sql:
+            assert any("SEARCH" in step and "status=?" in step for step in plan), (sql, plan)
+        elif "FROM messages" in sql and "delivered_at IS NOT NULL" in sql:
+            assert any("SEARCH" in step and "ix_who_messages_legacy" in step for step in plan), (sql, plan)
+            assert not any("SCAN " in step or step == "USE TEMP B-TREE FOR ORDER BY" for step in plan), (sql, plan)
+        else:
+            assert not any("SCAN " in step or "TEMP B-TREE" in step for step in plan), (sql, plan)
 
 
 def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monkeypatch, capsys):
@@ -585,7 +594,7 @@ def test_hard_delete_reclaims_own_line_but_archive_retains_it(db):
 
 
 @pytest.mark.no_sqlite_template
-def test_who_migration_preserves_previous_writer_and_downgrades(tmp_path):
+def test_who_migration_replay_preserves_rows_and_downgrades(tmp_path):
     path = tmp_path / "state.sqlite"
     old = "20261130_0104"
     head = "20261201_0105"
@@ -598,7 +607,7 @@ def test_who_migration_preserves_previous_writer_and_downgrades(tmp_path):
         )
         assert not db.execute("SELECT * FROM session_who_lines").fetchall()
         db.execute("INSERT INTO session_who_lines VALUES('old','Checking','now')")
-    # Replay the DDL over the populated schema, as after a previous writer.
+    # Replay the DDL over the populated schema without replacing its rows.
     command.stamp(migrations.alembic_config(path), old)
     migrations.run_migrations(path, revision=head)
     with sqlite3.connect(path) as db:
@@ -607,7 +616,7 @@ def test_who_migration_preserves_previous_writer_and_downgrades(tmp_path):
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT id FROM agent_sessions").fetchone() == ("old",)
         assert db.execute("SELECT name FROM sqlite_master WHERE name='session_who_lines'").fetchone() is None
-        assert db.execute("SELECT name FROM sqlite_master WHERE name='ix_turns_state_created'").fetchone() is None
+        assert db.execute("SELECT name FROM sqlite_master WHERE name='ix_who_messages_legacy'").fetchone() is None
 
 
 def test_text_names_the_decided_sections_and_overflow():

@@ -725,7 +725,7 @@ def _replace_find_mentions(text: str, references: list[Mapping[str, Any]]) -> st
     return _FIND_MENTION_RE.sub(_sub, text)
 
 
-def normalize_transcript_text(text: str, content: Mapping[str, Any]) -> str:
+def normalize_transcript_text(text: str, content: Mapping[str, Any], *, render_link_labels: bool = False) -> str:
     """Lightly normalize stored transcript text: strip result footer, drop Markdown
     markup characters and link URLs, and replace mention tokens with resolved names."""
     out = _strip_find_result_footer(text, content)
@@ -733,10 +733,13 @@ def normalize_transcript_text(text: str, content: Mapping[str, Any]) -> str:
     refs = [r for r in raw_refs if isinstance(r, Mapping)] if isinstance(raw_refs, list) else []
     out = _replace_find_mentions(out, refs)
     out = _FIND_SECRET_REQ_RE.sub("", out)
-    from core.reply_enhancer import markdown_display_labels
-
     out = _FIND_PROXY_IMG_RE.sub("", out)
-    out = markdown_display_labels(out)
+    # Only the bounded roster projection needs nested Markdown labels. Find
+    # runs over every message in a Session and retains its lightweight rules.
+    if render_link_labels:
+        from core.reply_enhancer import markdown_display_labels
+
+        out = markdown_display_labels(out)
     out = _FIND_MD_IMG_RE.sub(r"\1", out)
     out = _FIND_MD_LINK_RE.sub(r"\1", out)
     out = _FIND_MD_REF_LINK_RE.sub(r"\1", out)
