@@ -16,7 +16,7 @@ from storage.db import get_cached_sqlite_engine
 from storage.mobile_store import MobileStore
 from storage.models import agent_runs, agent_sessions
 from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
-from tests.test_device_channel_schedule_flow import create, flow as flow
+from tests.test_device_channel_schedule_flow import create, flow as flow, paired_store
 from tests.test_device_channel_service import enrollment as enrollment
 from vibe.authorization import AuthorizationContext
 
@@ -35,7 +35,10 @@ async def test_switched_scheduler_does_not_spend_a_released_callback(monkeypatch
     req, _ = old.create_request('health.connect', IDENTITY, callback_session='waiting-session')
     old.cancel_request(req['id'])
     def saved():
-        with old.transaction(read_only=True) as db:
+        # Observe the released file read-only, independently of either product opener.
+        from contextlib import closing
+        import sqlite3
+        with closing(sqlite3.connect(old.path.as_uri() + '?mode=ro', uri=True)) as db:
             return tuple(db.execute('SELECT callback_run, callback_state FROM requests WHERE id=?', (req['id'],)).fetchone())
     before = saved()
     assert before[0] and before[1] == 'pending'
@@ -58,7 +61,7 @@ async def test_switched_scheduler_does_not_spend_a_released_callback(monkeypatch
 
 
 def states():
-    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+    with paired_store().transaction(read_only=True) as db:
         return {r['id']: (r['state'], r['continuation'], r['callback_run']) for r in db.execute('SELECT * FROM channel_requests')}
 
 
@@ -68,8 +71,6 @@ def runs():
 
 
 def fixture_store(ctx):
-    if ctx.open_source is None:
-        return MobileStore(existing_only=True)
     with devices._preflight_read() as reg:
         return ctx.open_source(reg).mobile_store()
 
@@ -91,7 +92,8 @@ def pair(flow):
 
 @pytest.fixture
 def parent_channel_store(flow):
-    store = MobileStore()
+    with devices._preflight_read() as reg:
+        store = flow[0].open_source(reg).mobile_store(create=True)
     with store.transaction() as db:
         db.executescript((Path(__file__).parent / 'fixtures' / 'channel_queue_7eaaa5cb.sql').read_text())
     queue.install(store)
@@ -153,12 +155,12 @@ def test_two_phone_recovery_boundaries(flow, pair, monkeypatch, boundary):
         monkeypatch.setattr(queue, 'expire', cross_after_stage)
     elif boundary == 'dispatch':
         dispatch = recovery._dispatch
-        def invalidate_before_dispatch(store, caller, hint, rid):
+        def invalidate_before_dispatch(store, caller, hint, rid, **selection):
             if rid == first:
                 with engine.begin() as db:
                     db.execute(registry.links.update().where(registry.links.c.device_id=='phone').values(epoch='broken'))
                 seen.append('dispatch')
-            return dispatch(store, caller, hint, rid)
+            return dispatch(store, caller, hint, rid, **selection)
         monkeypatch.setattr(recovery, '_dispatch', invalidate_before_dispatch)
     elif boundary == 'enqueue_final':
         enqueue = scheduled_tasks.enqueue_session_callback
@@ -172,7 +174,7 @@ def test_two_phone_recovery_boundaries(flow, pair, monkeypatch, boundary):
             return result
         monkeypatch.setattr(scheduled_tasks, 'enqueue_session_callback', cross_after_insert)
     else:
-        with MobileStore(existing_only=True).transaction() as db:
+        with paired_store().transaction() as db:
             db.execute("UPDATE channel_requests SET callback_run='broken' WHERE id=?", (first,))
     store = scheduled_tasks.TaskExecutionStore()
     if boundary in ('common_proof', 'store'):
@@ -204,7 +206,7 @@ def test_unready_binding_then_ready_preserves_obligation(flow, monkeypatch, tmp_
         instance_kind='organization', is_remote=True))
     remote = create(ctx)['id']
     local = create(origin)['id']
-    with MobileStore(existing_only=True).transaction() as db:
+    with paired_store().transaction() as db:
         db.execute('UPDATE channel_requests SET deadline=0')
     monkeypatch.setattr(access, '_configured_resource_instance', lambda: ('instance','organization'))
     generation = binding.begin_instance_binding_transition(instance_id='instance', instance_kind='organization')['generation']
@@ -272,7 +274,7 @@ def test_other_phones_epoch_cannot_prove_retirement(flow, pair, stage):
 @pytest.mark.parametrize('already_committed', [False, True])
 def test_archived_session_suppressed_unless_run_already_committed(flow, monkeypatch, already_committed):
     req = create(flow[0])['id']
-    with MobileStore(existing_only=True).transaction() as db:
+    with paired_store().transaction() as db:
         db.execute('UPDATE channel_requests SET deadline=0')
     stable = states()[req][2]
     store = scheduled_tasks.TaskExecutionStore()
