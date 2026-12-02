@@ -687,6 +687,12 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertEqual(after.state.completed["request-1"]?.acknowledged, true)
     }
 
+    // Observable contract: an ACK naming another sequence clears nothing; the
+    // entry and the result's dependency on it stay until a valid ACK, and the
+    // next wake sends it again, even a wake whose pass was already under way
+    // when that ACK came in. Credible regression: the failure decided a turn
+    // later, so that pass still found the entry in flight and skipped it, and
+    // in the background nothing sent it again before the following wake.
     @MainActor
     func testMismatchedUploadAckKeepsTheDurableDependencyUntilAValidAck() async throws {
         let fixture = try coordinatorFixture()
@@ -695,15 +701,24 @@ final class HealthSyncTests: XCTestCase {
         fixture.coordinator.answerConsent(true)
         try await eventually { fixture.uploader.uploads.count == 1 }
         let upload = try XCTUnwrap(fixture.uploader.uploads.first)
-        await fixture.uploader.onComplete?(upload.id, .success(["accepted_seq": upload.sequence.int64Value + 1]))
         let state = await operation.value
         XCTAssertEqual(state, "connected")
         XCTAssertTrue(fixture.client.results.isEmpty)
+        // The connect's own pass is over (the setup manifest, then its own).
+        try await eventually { fixture.client.calls.filter { $0.path.hasSuffix("/manifest") }.count == 2 }
+        // A background wake's pass waits on its manifest; the reply is in, and
+        // the mismatched ACK arrives before that pass goes on.
+        fixture.client.holdManifest = true
+        let wake = Task { await fixture.coordinator.resume(foreground: false) }
+        try await eventually { fixture.client.manifestContinuation != nil }
+        fixture.client.holdManifest = false
+        fixture.client.releaseManifest()
+        await fixture.uploader.onComplete?(upload.id, .success(["accepted_seq": upload.sequence.int64Value + 1]))
+        await wake.value
         let retained = try HealthDeviceStore(directory: fixture.directory)
         XCTAssertEqual(retained.state.uploads, [upload.id])
         XCTAssertEqual(retained.state.completed["request-1"]?.uploadID, upload.id)
         XCTAssertTrue(FileManager.default.fileExists(atPath: upload.file.path))
-        await fixture.coordinator.resume(foreground: false)
         XCTAssertEqual(fixture.uploader.uploads.map(\.id), [upload.id, upload.id])
         XCTAssertTrue(fixture.client.results.isEmpty)
         await fixture.uploader.acknowledge(upload)
@@ -895,13 +910,19 @@ final class HealthSyncTests: XCTestCase {
 
     // Observable contract: from the instance's frontier the phone sends one
     // earlier slice at a time on the history sequence, moves on only from the
-    // ACK's progress, and stops once a slice is complete.
+    // ACK's progress, and stops once a slice is complete. Each slice is read
+    // once, even when its predecessor's ACK is in before the send that
+    // carried it has returned. Credible regression: that earlier step, ending
+    // after it began the next slice's read, released the next one's handle,
+    // so a later pass read the same slice again, queued it twice and sent
+    // the third slice on device_seq 4.
     @MainActor
     func testHistoryWalksBackOneAcknowledgedSliceAtATime() async throws {
         let fixture = try coordinatorFixture(savedIdentity: true, history: true)
         fixture.coordinator.protectedDataAvailable = { true }
         fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
         fixture.reader.oldest = try localDay("2026-09-01")
+        fixture.uploader.holdUploads = true
         await fixture.coordinator.resume(foreground: false)
         var expected: [(to: String, from: String, complete: Bool)] = [
             ("2026-11-10", "2026-10-12", false), ("2026-10-11", "2026-09-12", false), ("2026-09-11", "2026-09-01", true),
@@ -918,12 +939,36 @@ final class HealthSyncTests: XCTestCase {
             let window = try XCTUnwrap(body["window"] as? [String: Any])
             XCTAssertEqual(window["to"] as? String, next.to)
             XCTAssertEqual(window["from"] as? String, next.from)
+            guard sequence == 1 else {
+                await fixture.uploader.acknowledgeHistory(upload, from: next.from, complete: next.complete)
+                sequence += 1
+                continue
+            }
+            // Slice 1's send has not returned when its ACK is in; meanwhile a
+            // wake's pass waits on its manifest, which carries that progress.
+            try await eventually { fixture.uploader.uploadHeld }
+            fixture.client.historyOffer = ["version": 1, "from": next.from, "complete": false, "accepted_seq": 1]
+            fixture.client.holdManifest = true
+            let wake = Task { await fixture.coordinator.resume(foreground: false) }
+            try await eventually { fixture.client.manifestContinuation != nil }
+            fixture.reader.holdQueries = true
             await fixture.uploader.acknowledgeHistory(upload, from: next.from, complete: next.complete)
+            // The send returns: its step begins slice 2's read, then ends.
+            fixture.uploader.releaseUpload()
+            try await eventually { fixture.reader.slices.count == 2 }
+            // The wake's pass goes on while that read is under way.
+            fixture.client.holdManifest = false
+            fixture.client.releaseManifest()
+            await wake.value
+            XCTAssertEqual(fixture.reader.slices.count, 2, "a slice being read is not read again")
+            fixture.reader.holdQueries = false
+            fixture.reader.releaseQuery()
             sequence += 1
         }
         for _ in 0..<50 { await Task.yield() }
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(fixture.uploader.uploads.count, 3, "a complete walk sends nothing more")
+        XCTAssertEqual(fixture.reader.slices.count, 3, "one read per slice")
         let history = try XCTUnwrap(try HealthDeviceStore(directory: fixture.directory).state.history)
         XCTAssertEqual(history.from, "2026-09-01")
         XCTAssertTrue(history.complete)
@@ -1004,6 +1049,9 @@ final class HealthSyncTests: XCTestCase {
         try await eventually { fixture.uploader.uploads.count == 1 }
         let first = fixture.uploader.uploads[0]
         XCTAssertEqual(fixture.uploader.payload(first)["grant_id"] as? String, Self.grantA)
+        // The wake's own pass is over: a pass still to run after the answer
+        // below would send the kept entry again.
+        try await eventually { !fixture.coordinator.hasWorkInFlight }
         // An ACK for another incarnation is no ACK.
         await fixture.uploader.onComplete?(first.id, .success(["accepted_seq": first.sequence, "grant_id": Self.grantB]))
         try await Task.sleep(for: .milliseconds(50))
@@ -5623,6 +5671,7 @@ final class HealthSyncTests: XCTestCase {
             fixture.reader.releaseAuthorization()
             fixture.reader.releaseDisable()
             fixture.uploader.releaseCancellation()
+            fixture.uploader.releaseUpload()
             await fixture.coordinator.logout()
             fixture.client.releasePending()
         }
@@ -5846,6 +5895,18 @@ final class HealthFakeUploader: HealthUploading {
     }
     var onComplete: (@MainActor (String, Result<[String: Any], Error>) async -> Void)?
     var autoAcknowledge = false
+    /// Holds a send, once recorded, until released: its answer can come in
+    /// before the call that sent it has returned.
+    var holdUploads = false
+    private var uploadContinuation: CheckedContinuation<Void, Never>?
+    var uploadHeld: Bool { uploadContinuation != nil }
+    @MainActor
+    func releaseUpload() {
+        holdUploads = false
+        let continuation = uploadContinuation
+        uploadContinuation = nil
+        continuation?.resume()
+    }
     private(set) var uploads: [Upload] = []
     private(set) var cancellations = 0
     func reconnect() {}
@@ -5856,6 +5917,7 @@ final class HealthFakeUploader: HealthUploading {
         }
         let upload = Upload(id: id, file: file, sequence: sequence, grant: payload?["grant_id"] as? String)
         uploads.append(upload)
+        if holdUploads { await withCheckedContinuation { uploadContinuation = $0 } }
         if autoAcknowledge {
             await acknowledge(upload)
         }
