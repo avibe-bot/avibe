@@ -55,8 +55,15 @@ jobs:
 
       - name: Sync isolated Python runtime dependencies
         run: |
-          uv sync --python 3.12 --locked --no-install-project
-          .venv/bin/python -c "import ssl, jwt, cryptography, fastapi, uvicorn; print('python-runtime-ok', ssl.OPENSSL_VERSION)"
+          uv sync --python 3.12 --locked --no-install-project --group dev
+          .venv/bin/python -c "import ssl, jwt, cryptography, fastapi, uvicorn, pytest; print('python-runtime-ok', ssl.OPENSSL_VERSION)"
+
+      - name: Run offline harness contract tests (no browser)
+        if: matrix.browser == 'chromium'
+        run: |
+          started=$SECONDS
+          .venv/bin/python -m pytest -q tests/e2e/test_browser_main_flow_harness.py
+          echo "CI_HARNESS_OFFLINE_CONTRACT seconds=$((SECONDS - started))"
 
       - name: Install UI dependencies and build real ui/dist
         working-directory: ui
@@ -97,3 +104,44 @@ jobs:
           path: ui/e2e/.artifacts/main-flow-smoke/evidence-*.json
           if-no-files-found: ignore
           retention-days: 7
+
+  update-check-contract-u1:
+    name: ui-update-check-contract-u1 (chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+
+      - name: Verify preinstalled Chromium engine
+        timeout-minutes: 5
+        working-directory: ui
+        run: |
+          node --input-type=module <<'JS'
+          import { chromium } from 'playwright';
+          const browser = await chromium.launch();
+          console.log(`${chromium.name()}: ${browser.version()}`);
+          await browser.close();
+          JS
+
+      - name: Run named U1 update-check contract (sidebar-floating.spec.ts)
+        working-directory: ui
+        run: |
+          started=$SECONDS
+          npm run test:workbench-general -- --project=chromium sidebar-floating.spec.ts
+          echo "CI_U1_UPDATE_CHECK_CONTRACT seconds=$((SECONDS - started))"

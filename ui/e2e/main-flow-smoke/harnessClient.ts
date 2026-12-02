@@ -135,12 +135,26 @@ export class ManagedHarness {
     return body.dropped;
   }
 
-  async eventStreamStats(instanceTag: string): Promise<{ active: number; total_opened: number }> {
+  async eventStreamStats(instanceTag: string): Promise<{ active: number; total_opened: number; total_closed: number }> {
     const res = await fetch(
       `${this.info.control_url}/__control/event-stream-stats?instance=${encodeURIComponent(instanceTag)}`,
     );
     if (!res.ok) throw new Error(`Failed to read event stream stats (${res.status})`);
-    return await res.json() as { active: number; total_opened: number };
+    return await res.json() as { active: number; total_opened: number; total_closed: number };
+  }
+
+  async idpStats(): Promise<{
+    authorize_count: number;
+    token_exchange_count: number;
+    token_exchange_succeeded_count: number;
+  }> {
+    const res = await fetch(`${this.info.control_url}/__control/idp-stats`);
+    if (!res.ok) throw new Error(`Failed to read IdP stats (${res.status})`);
+    return await res.json() as {
+      authorize_count: number;
+      token_exchange_count: number;
+      token_exchange_succeeded_count: number;
+    };
   }
 
   async egressAudit(): Promise<{ count: number; attempts: Array<Record<string, unknown>> }> {

@@ -15,6 +15,7 @@ import hashlib
 import http.client
 import json
 import os
+import secrets
 import socket
 import ssl
 import subprocess
@@ -24,6 +25,8 @@ import urllib.parse
 from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from tests.e2e.drivers.browser_main_flow_harness import (
     LOOPBACK_GUARD_SITE,
@@ -104,6 +107,7 @@ def _run_oidc_login(
     public_host: str,
     idp_port: int,
     next_param: str = "/",
+    tamper_state: bool = False,
 ) -> tuple[int, bytes, dict[str, str]]:
     """Execute the real /auth/login -> IdP /oauth/authorize -> /auth/callback flow."""
     host_header = f"{public_host}:{tls_port}"
@@ -131,12 +135,18 @@ def _run_oidc_login(
     assert parsed_cb.scheme == "https"
     assert parsed_cb.hostname == public_host
     assert parsed_cb.port == tls_port
+    cb_query = parsed_cb.query
+    if tamper_state:
+        params = urllib.parse.parse_qs(cb_query, keep_blank_values=True)
+        assert params.get("code") and params["code"][0]
+        params["state"] = ["tampered-invalid-state"]
+        cb_query = urllib.parse.urlencode(params, doseq=True)
 
     cb_status, cb_headers, cb_body = _https_request(
         tls_port,
         host_header,
         "GET",
-        parsed_cb.path + ("?" + parsed_cb.query if parsed_cb.query else ""),
+        parsed_cb.path + ("?" + cb_query if cb_query else ""),
         headers={"Cookie": _cookie_header(jar)},
     )
     _merge_cookies(jar, cb_headers.get("set-cookie", []))
@@ -194,12 +204,14 @@ print(json.dumps(results))
     assert {e["host"] for e in entries} == {"example.invalid", "198.51.100.1"}
 
 
+@pytest.mark.reap_processes
 def test_real_hosted_harness_end_to_end_positive_and_negative_controls(tmp_path: Path) -> None:
     """Verify full isolated dual-instance stack offline (zero browsers, zero non-loopback egress)."""
     with BrowserMainFlowHarness(
         host_a="inst-a.localhost",
         host_b="inst-b.localhost",
         root_dir=tmp_path / "harness",
+        sock_prefix=f"avibe-t-{secrets.token_hex(3)}-",
     ) as harness:
         inst_a = harness.instances["a"]
         inst_b = harness.instances["b"]
@@ -210,28 +222,43 @@ def test_real_hosted_harness_end_to_end_positive_and_negative_controls(tmp_path:
         status, _, _ = _https_request(inst_a.tls_proxy.port, host_a, "GET", "/api/sessions")
         assert status == 401
 
-        # BSMOKE-002-NEG: tampered state rejected without setting session cookie.
-        tamper_status, tamper_headers, tamper_body = _https_request(
-            inst_a.tls_proxy.port,
-            host_a,
-            "GET",
-            "/auth/callback?code=fake&state=tampered-invalid-state",
+        # BSMOKE-002-NEG: tampered state with a REAL handshake cookie & REAL valid IdP code
+        # must be rejected by the product itself (`invalid_oauth_state`) with 0 token exchanges.
+        before_tamper = harness.idp.stats()
+        tamper_status, tamper_body, tamper_jar = _run_oidc_login(
+            tls_port=inst_a.tls_proxy.port,
+            public_host="inst-a.localhost",
+            idp_port=harness.idp.port,
+            tamper_state=True,
         )
-        assert tamper_status in (400, 403)
-        assert b"invalid_oauth_state" in tamper_body or b"Sign in" in tamper_body
-        tamper_jar: dict[str, str] = {}
-        _merge_cookies(tamper_jar, tamper_headers.get("set-cookie", []))
+        after_tamper = harness.idp.stats()
+        assert tamper_status == 400
+        assert b"invalid_oauth_state" in tamper_body
+        assert b"handshake_cookie_present: true" in tamper_body
+        assert after_tamper["authorize_count"] - before_tamper["authorize_count"] == 1
+        assert after_tamper["token_exchange_count"] - before_tamper["token_exchange_count"] == 0
         assert "__Host-vibe_remote_session" not in tamper_jar
 
-        # BSMOKE-002-NEG: wrong nonce and wrong instance_id rejected without session cookie.
-        for neg_mode in ("wrong_nonce", "wrong_instance", "reject_token"):
+        # BSMOKE-002-NEG: wrong nonce, wrong instance_id, and IdP token rejection each reach
+        # `/oauth/token` (delta == 1) and yield their distinct product rejection code.
+        expected_error_markers = {
+            "wrong_nonce": b"invalid_oauth_nonce",
+            "wrong_instance": b"remote_pairing_mismatch",
+            "reject_token": b"oauth_exchange_failed",
+        }
+        for neg_mode, marker in expected_error_markers.items():
+            before_neg = harness.idp.stats()
             harness.idp.set_mode(neg_mode)
-            neg_status, _, neg_jar = _run_oidc_login(
+            neg_status, neg_body, neg_jar = _run_oidc_login(
                 tls_port=inst_a.tls_proxy.port,
                 public_host="inst-a.localhost",
                 idp_port=harness.idp.port,
             )
-            assert neg_status in (400, 403, 502), f"mode={neg_mode} unexpectedly returned {neg_status}"
+            after_neg = harness.idp.stats()
+            assert neg_status == 400, f"mode={neg_mode} unexpectedly returned {neg_status}"
+            assert marker in neg_body, f"mode={neg_mode} missing expected marker {marker!r}"
+            assert b"invalid_oauth_state" not in neg_body
+            assert after_neg["token_exchange_count"] - before_neg["token_exchange_count"] == 1
             assert "__Host-vibe_remote_session" not in neg_jar
         harness.idp.set_mode("normal")
 
@@ -485,6 +512,14 @@ def test_real_hosted_harness_end_to_end_positive_and_negative_controls(tmp_path:
             headers={"Cookie": f"__Host-vibe_remote_session={saved_cookie_a}"},
         )
         assert replay_api_status == 401
+        replay_events_status, _, _ = _https_request(
+            inst_a.tls_proxy.port,
+            host_a,
+            "GET",
+            "/api/events",
+            headers={"Cookie": f"__Host-vibe_remote_session={saved_cookie_a}"},
+        )
+        assert replay_events_status == 401
 
         # S2: Zero non-loopback egress attempts across all processes.
         # On Linux CI (where browser smokes execute), the audit must be strictly empty.
@@ -501,25 +536,43 @@ def test_real_hosted_harness_end_to_end_positive_and_negative_controls(tmp_path:
             assert unexpected == []
 
 
+@pytest.mark.reap_processes
 def test_startup_cancellation_reaps_descendants_without_affecting_sibling_instance(tmp_path: Path) -> None:
     """P2 #4765298131: SIGTERM during startup reaps every spawned descendant and temp state without touching a sibling."""
     import psutil
 
     harness_script = REPO_ROOT / "tests" / "e2e" / "drivers" / "browser_main_flow_harness.py"
-    with BrowserMainFlowHarness(host_a="localhost", root_dir=tmp_path / "sibling") as sibling:
+    sibling_sock_prefix = f"avibe-sb-{secrets.token_hex(3)}-"
+    cancel_sock_prefix = f"avibe-sc-{secrets.token_hex(3)}-"
+    cancel_tmp = tmp_path / "cancel-tmp"
+    cancel_tmp.mkdir(parents=True, exist_ok=True)
+    with BrowserMainFlowHarness(
+        host_a="localhost",
+        root_dir=tmp_path / "sibling",
+        sock_prefix=sibling_sock_prefix,
+    ) as sibling:
         sibling_inst = sibling.instances["a"]
         sibling_pids = {proc.pid for proc in sibling_inst._processes}
         assert sibling_pids and all(psutil.pid_exists(pid) for pid in sibling_pids)
 
-        # Launch a second independent harness CLI process and cancel it mid-startup with SIGTERM
-        # once controller + ui_server descendants have spawned (while _wait_ready() is polling),
-        # before ready-file appears.
-        before_tmp = set(Path(os.environ.get("TMPDIR", "/tmp")).glob("avibe-main-flow-smoke-*"))
-        before_sock = set(Path("/tmp").glob("avibe-s-*"))
+        # Launch a second independent harness CLI process inside a test-owned TMPDIR + unique
+        # socket prefix and cancel it mid-startup with SIGTERM once controller + ui_server
+        # descendants have spawned (while _wait_ready() is polling), before ready-file appears.
         ready_file = tmp_path / "cancelled-ready.json"
+        cancel_env = {**os.environ, "TMPDIR": str(cancel_tmp)}
         cancelled = subprocess.Popen(
-            [sys.executable, str(harness_script), "--host-a", "localhost", "--ready-file", str(ready_file)],
+            [
+                sys.executable,
+                str(harness_script),
+                "--host-a",
+                "localhost",
+                "--ready-file",
+                str(ready_file),
+                "--sock-prefix",
+                cancel_sock_prefix,
+            ],
             cwd=str(REPO_ROOT),
+            env=cancel_env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -550,7 +603,7 @@ def test_startup_cancellation_reaps_descendants_without_affecting_sibling_instan
                 cancelled.wait(timeout=5.0)
 
         # Every descendant spawned by the cancelled harness must be reaped (no orphans),
-        # and no temporary harness/socket directories may be left behind.
+        # and only the cancelled run's owned temp/socket directories are checked (never global globs).
         reap_deadline = time.monotonic() + 5.0
         while time.monotonic() < reap_deadline:
             alive = [pid for pid in observed_descendants if psutil.pid_exists(pid)]
@@ -559,10 +612,10 @@ def test_startup_cancellation_reaps_descendants_without_affecting_sibling_instan
             time.sleep(0.05)
         alive_after = [pid for pid in observed_descendants if psutil.pid_exists(pid)]
         assert alive_after == [], f"orphaned descendants survived startup SIGTERM: {alive_after}"
-        after_tmp = set(Path(os.environ.get("TMPDIR", "/tmp")).glob("avibe-main-flow-smoke-*"))
-        after_sock = set(Path("/tmp").glob("avibe-s-*"))
-        assert after_tmp - before_tmp == set(), f"leftover temp dirs: {after_tmp - before_tmp}"
-        assert after_sock - before_sock == set(), f"leftover socket dirs: {after_sock - before_sock}"
+        leftover_tmp = list(cancel_tmp.glob("avibe-main-flow-smoke-*"))
+        leftover_sock = list(Path("/tmp").glob(f"{cancel_sock_prefix}*"))
+        assert leftover_tmp == [], f"leftover temp dirs: {leftover_tmp}"
+        assert leftover_sock == [], f"leftover socket dirs: {leftover_sock}"
 
         # Parallel sibling instance must be completely unaffected and still answering HTTPS /api/session.
         assert all(psutil.pid_exists(pid) for pid in sibling_pids)

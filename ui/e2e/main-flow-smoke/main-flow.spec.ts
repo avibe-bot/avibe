@@ -18,6 +18,28 @@ const sendButton = (page: Page) => chatComposerRoot(page).getByRole('button', { 
 const assistantRows = (page: Page) => page.locator('[data-message-id]:not([data-transcript-side="end"])');
 const userRows = (page: Page) => page.locator('[data-message-id][data-transcript-side="end"]');
 
+async function readOAuthErrorPage(page: Page): Promise<{
+  code: string;
+  diagnostics: Record<string, string>;
+}> {
+  const codeLocator = page.locator('.oauth-error-code');
+  await expect(codeLocator).toBeVisible({ timeout: 15_000 });
+  const code = (await codeLocator.textContent() ?? '').trim();
+  const diagPre = page.locator('.oauth-error-details pre');
+  const rawDiag = (await diagPre.count()) > 0 ? ((await diagPre.textContent()) ?? '') : '';
+  const diagnostics: Record<string, string> = {};
+  for (const line of rawDiag.split(/\r?\n/)) {
+    const idx = line.indexOf(':');
+    if (idx === -1) continue;
+    const key = line.slice(0, idx).trim();
+    const val = line.slice(idx + 1).trim();
+    if (key === 'error' || key === 'reason' || key === 'handshake_cookie_present') {
+      diagnostics[key] = val;
+    }
+  }
+  return { code, diagnostics };
+}
+
 test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
   const harness = new ManagedHarness();
   const evidence: EvidenceRecord[] = [];
@@ -154,18 +176,69 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
     const observedSubcases: Record<string, unknown> = {};
 
     try {
-      // (a) Tampered OAuth state on /auth/callback must be rejected with zero session cookie.
-      const tamperResp = await page.goto(`${origin}/auth/callback?code=fake-code&state=tampered-invalid-state`);
+      // (a) Isolated tampered OAuth state with a real handshake cookie AND a real, valid,
+      // unused authorization code from the IdP. Proves the product itself rejects the
+      // mismatched state (`invalid_oauth_state`) BEFORE calling `/oauth/token` (0 token
+      // exchanges), distinct from an IdP rejection (`oauth_exchange_failed`), with no session.
+      const beforeTamperStats = await harness.idpStats();
+      await page.goto(`${origin}/auth/login?next=%2F`);
+      const approveForTamper = page.locator('#approve-login');
+      await expect(approveForTamper).toBeVisible({ timeout: 20_000 });
+      const approveHref = await approveForTamper.getAttribute('href');
+      expect(approveHref).toBeTruthy();
+      const tamperedCallbackUrl = new URL(approveHref!);
+      expect(tamperedCallbackUrl.pathname).toBe('/auth/callback');
+      expect(tamperedCallbackUrl.searchParams.get('code')).toBeTruthy();
+      expect(tamperedCallbackUrl.searchParams.get('state')).toBeTruthy();
+      // Keep the real exchangeable authorization code; tamper ONLY with `state`.
+      tamperedCallbackUrl.searchParams.set('state', 'tampered-invalid-state');
+
+      const tamperResp = await page.goto(tamperedCallbackUrl.toString());
       const tamperStatus = tamperResp?.status() ?? 0;
-      expect([400, 403]).toContain(tamperStatus);
+      expect(tamperStatus).toBe(400);
+      const tamperErr = await readOAuthErrorPage(page);
+      expect(tamperErr.code).toBe('invalid_oauth_state');
+      expect(tamperErr.diagnostics.error).toBe('invalid_oauth_state');
+      expect(tamperErr.diagnostics.handshake_cookie_present).toBe('true');
+
+      const afterTamperStats = await harness.idpStats();
+      const tamperAuthorizeDelta = afterTamperStats.authorize_count - beforeTamperStats.authorize_count;
+      const tamperTokenExchangeDelta = afterTamperStats.token_exchange_count - beforeTamperStats.token_exchange_count;
+      const tamperTokenSucceededDelta =
+        afterTamperStats.token_exchange_succeeded_count - beforeTamperStats.token_exchange_succeeded_count;
+      expect(tamperAuthorizeDelta).toBe(1);
+      expect(tamperTokenExchangeDelta).toBe(0);
+      expect(tamperTokenSucceededDelta).toBe(0);
+
       const tamperCookies = await context.cookies(origin);
-      expect(tamperCookies.some((c) => c.name === '__Host-vibe_remote_session')).toBe(false);
+      const tamperHasSessionCookie = tamperCookies.some((c) => c.name === '__Host-vibe_remote_session');
+      expect(tamperHasSessionCookie).toBe(false);
+      const afterTamperSession = await context.request.get(`${origin}/api/session`);
+      expect(afterTamperSession.status()).toBe(200);
+      const afterTamperSessionJson = await afterTamperSession.json() as { authenticated: boolean };
+      expect(afterTamperSessionJson.authenticated).toBe(false);
       const afterTamperApi = await context.request.get(`${origin}/api/sessions`, { failOnStatusCode: false });
       expect(afterTamperApi.status()).toBe(401);
-      observedSubcases.tampered_state = { callback_status: tamperStatus, api_sessions_status: afterTamperApi.status() };
+      observedSubcases.tampered_state = {
+        callback_status: tamperStatus,
+        rejection_error_code: tamperErr.code,
+        handshake_cookie_present: tamperErr.diagnostics.handshake_cookie_present === 'true',
+        token_exchange_calls_delta: tamperTokenExchangeDelta,
+        token_exchange_succeeded_delta: tamperTokenSucceededDelta,
+        session_cookie_present: tamperHasSessionCookie,
+        api_session_authenticated: afterTamperSessionJson.authenticated,
+        api_sessions_status: afterTamperApi.status(),
+      };
 
-      // (b) Wrong nonce, wrong vibe_instance_id, and token endpoint rejection.
+      // (b) Wrong nonce, wrong vibe_instance_id, and IdP token endpoint rejection.
+      // Each reaches `/oauth/token` (delta === 1) and yields its distinct product error code.
+      const expectedNegErrorByMode: Record<'wrong_nonce' | 'wrong_instance' | 'reject_token', string> = {
+        wrong_nonce: 'invalid_oauth_nonce',
+        wrong_instance: 'remote_pairing_mismatch',
+        reject_token: 'oauth_exchange_failed',
+      };
       for (const negMode of ['wrong_nonce', 'wrong_instance', 'reject_token'] as const) {
+        const beforeNegStats = await harness.idpStats();
         await harness.setIdpMode(negMode, true);
         await page.goto(`${origin}/auth/login?next=%2F`);
         await expect(page.locator('#approve-login')).toBeVisible({ timeout: 20_000 });
@@ -174,12 +247,35 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
           page.locator('#approve-login').click(),
         ]);
         const cbStatus = cbResp.status();
-        expect([400, 403, 502]).toContain(cbStatus);
+        expect(cbStatus).toBe(400);
+        const negErr = await readOAuthErrorPage(page);
+        expect(negErr.code).toBe(expectedNegErrorByMode[negMode]);
+        expect(negErr.code).not.toBe('invalid_oauth_state');
+        if (negMode === 'wrong_instance') {
+          expect(negErr.diagnostics.reason).toBe('invalid_instance_id');
+        }
+        const afterNegStats = await harness.idpStats();
+        const tokenDelta = afterNegStats.token_exchange_count - beforeNegStats.token_exchange_count;
+        expect(tokenDelta).toBe(1);
+
         const cookies = await context.cookies(origin);
-        expect(cookies.some((c) => c.name === '__Host-vibe_remote_session')).toBe(false);
+        const hasSessionCookie = cookies.some((c) => c.name === '__Host-vibe_remote_session');
+        expect(hasSessionCookie).toBe(false);
+        const sessResp = await context.request.get(`${origin}/api/session`);
+        expect(sessResp.status()).toBe(200);
+        const sessJson = await sessResp.json() as { authenticated: boolean };
+        expect(sessJson.authenticated).toBe(false);
         const apiResp = await context.request.get(`${origin}/api/sessions`, { failOnStatusCode: false });
         expect(apiResp.status()).toBe(401);
-        observedSubcases[negMode] = { callback_status: cbStatus, api_sessions_status: apiResp.status() };
+        observedSubcases[negMode] = {
+          callback_status: cbStatus,
+          rejection_error_code: negErr.code,
+          ...(negErr.diagnostics.reason ? { rejection_reason: negErr.diagnostics.reason } : {}),
+          token_exchange_calls_delta: tokenDelta,
+          session_cookie_present: hasSessionCookie,
+          api_session_authenticated: sessJson.authenticated,
+          api_sessions_status: apiResp.status(),
+        };
       }
 
       await harness.setIdpMode('normal', true);
@@ -205,6 +301,20 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
     const page = await context.newPage();
     const pageErrors: string[] = [];
     page.on('pageerror', (err) => pageErrors.push(err.message));
+    const trackedEventSockets: Array<{ closed: boolean }> = [];
+    page.on('websocket', (ws) => {
+      try {
+        if (new URL(ws.url()).pathname === '/api/events') {
+          const entry = { closed: ws.isClosed() };
+          ws.on('close', () => {
+            entry.closed = true;
+          });
+          trackedEventSockets.push(entry);
+        }
+      } catch {
+        // Ignore unparseable websocket URLs.
+      }
+    });
 
     try {
       await harness.setIdpMode('normal', true);
@@ -440,7 +550,21 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
         },
       });
 
-      // BSMOKE-005 & BSMOKE-005-NEG: real logout revokes cookie; replaying pre-logout cookie fails 401.
+      // BSMOKE-005 & BSMOKE-005-NEG: real logout terminates the ALREADY-OPEN tab's live
+      // `/api/events` subscription, forces that open tab itself off the workbench to IdP login,
+      // clears the browser cookie, intercepts fresh navigation, and rejects pre-logout cookie replay.
+      await expect(page).toHaveURL(new RegExp(`/chat/${sessionId}$`));
+      await expect.poll(
+        () => trackedEventSockets.filter((s) => !s.closed).length,
+        { timeout: 15_000 },
+      ).toBeGreaterThanOrEqual(1);
+      await expect.poll(
+        async () => (await harness.eventStreamStats('a')).active,
+        { timeout: 15_000 },
+      ).toBeGreaterThanOrEqual(1);
+      const preLogoutOpenSockets = trackedEventSockets.filter((s) => !s.closed);
+      const preLogoutEventStats = await harness.eventStreamStats('a');
+
       const csrfResp = await context.request.get(`${origin}/api/csrf-token`);
       expect(csrfResp.status()).toBe(200);
       const { csrf_token: csrfToken } = await csrfResp.json() as { csrf_token: string };
@@ -451,11 +575,32 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       expect(logoutResp.status()).toBe(200);
       expect((await logoutResp.json() as { ok: boolean }).ok).toBe(true);
 
+      // 1. Observe the original pre-logout `/api/events` subscription on the already-open tab
+      //    actually close on both client WebSocket and server proxy, with zero surviving streams.
+      await expect.poll(
+        () => preLogoutOpenSockets.every((s) => s.closed),
+        { timeout: 15_000 },
+      ).toBe(true);
+      await expect.poll(
+        async () => {
+          const stats = await harness.eventStreamStats('a');
+          return stats.active === 0 && stats.total_closed > preLogoutEventStats.total_closed;
+        },
+        { timeout: 15_000 },
+      ).toBe(true);
+      const postLogoutEventStats = await harness.eventStreamStats('a');
+
+      // 2. Observe the already-open tab ITSELF leave the workbench and land on IdP login
+      //    (do NOT substitute a fresh tab for this proof).
+      await expect(page.locator('#approve-login')).toBeVisible({ timeout: 20_000 });
+      await expect(page.locator('[data-composer-root]')).toHaveCount(0);
+      expect(new URL(page.url()).origin).toBe(harness.info.idp_origin);
+
+      // 3. Keep existing checks: cookie cleared in browser, fresh tab root also intercepted,
+      //    and pre-logout cookie replay rejected across /api/session, /api/sessions, and /api/events.
       const cookiesAfterLogout = await context.cookies(origin);
       expect(cookiesAfterLogout.some((c) => c.name === '__Host-vibe_remote_session')).toBe(false);
 
-      // Open a fresh page in the same BrowserContext to verify post-logout AuthGuard
-      // interception cleanly without racing the old tab's live session-revoked redirect.
       const postLogoutPage = await context.newPage();
       try {
         await postLogoutPage.goto(`${origin}/`);
@@ -482,6 +627,14 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       });
       expect(replayApi.status).toBe(401);
 
+      const replayEvents = await loopbackHttpsGet({
+        host: 'localhost',
+        port: tlsPort,
+        pathname: '/api/events',
+        cookieHeader: `__Host-vibe_remote_session=${preLogoutCookieValue}`,
+      });
+      expect(replayEvents.status).toBe(401);
+
       const egress = await assertZeroLoopbackViolations(harness, browserViolations);
       expect(pageErrors).toEqual([]);
       evidence.push({
@@ -491,6 +644,11 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
         status: 'passed',
         observed: {
           logout_status: logoutResp.status(),
+          pre_logout_open_event_ws_count: preLogoutOpenSockets.length,
+          pre_logout_event_ws_closed_on_logout: preLogoutOpenSockets.every((s) => s.closed),
+          server_active_event_streams_after_logout: postLogoutEventStats.active,
+          server_closed_event_streams_delta: postLogoutEventStats.total_closed - preLogoutEventStats.total_closed,
+          existing_open_tab_redirected_to_idp: true,
           cookie_cleared_in_browser: true,
           post_logout_root_intercepted: true,
         },
@@ -503,6 +661,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
         observed: {
           replayed_cookie_authenticated: replaySessionJson.authenticated,
           replayed_cookie_api_sessions_status: replayApi.status,
+          replayed_cookie_api_events_status: replayEvents.status,
           ...egress,
         },
       });

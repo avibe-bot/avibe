@@ -316,6 +316,9 @@ class LoopbackOIDCProvider:
         self._codes: dict[str, dict[str, Any]] = {}
         self._mode = "normal"
         self._consent_ui = False
+        self._authorize_count = 0
+        self._token_exchange_count = 0
+        self._token_exchange_succeeded_count = 0
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.port = 0
@@ -323,6 +326,15 @@ class LoopbackOIDCProvider:
     @property
     def issuer(self) -> str:
         return f"http://127.0.0.1:{self.port}"
+
+    def stats(self) -> dict[str, int]:
+        """Sanitized integer counters only (never exposes codes, tokens, or secrets)."""
+        with self._lock:
+            return {
+                "authorize_count": self._authorize_count,
+                "token_exchange_count": self._token_exchange_count,
+                "token_exchange_succeeded_count": self._token_exchange_succeeded_count,
+            }
 
     def register_client(self, spec: OIDCClientSpec) -> None:
         with self._lock:
@@ -409,6 +421,7 @@ class LoopbackOIDCProvider:
 
                     code = secrets.token_urlsafe(24)
                     with provider._lock:
+                        provider._authorize_count += 1
                         provider._codes[code] = {
                             "client_id": client_id,
                             "redirect_uri": redirect_uri,
@@ -471,6 +484,7 @@ class LoopbackOIDCProvider:
                 code_verifier = (form.get("code_verifier") or [""])[0]
 
                 with provider._lock:
+                    provider._token_exchange_count += 1
                     mode = provider._mode
                     client = provider._clients.get(client_id)
                     record = provider._codes.get(code)
@@ -493,6 +507,7 @@ class LoopbackOIDCProvider:
                         self._send_json(400, {"error": "invalid_grant", "detail": "pkce_mismatch"})
                         return
                     record["used"] = True
+                    provider._token_exchange_succeeded_count += 1
                     bound_nonce = record["nonce"]
 
                 now = int(time.time())
@@ -572,6 +587,7 @@ class LoopbackTLSProxy:
         self._start_error: BaseException | None = None
         self._active_event_streams: set[tuple[asyncio.StreamWriter, asyncio.StreamWriter]] = set()
         self._total_event_streams_opened = 0
+        self._total_event_streams_closed = 0
 
     def start(self) -> None:
         self._thread = threading.Thread(
@@ -751,6 +767,7 @@ class LoopbackTLSProxy:
         finally:
             if stream_pair is not None:
                 self._active_event_streams.discard(stream_pair)
+                self._total_event_streams_closed += 1
             for writer in (upstream_writer, client_writer):
                 if writer is not None:
                     with suppress(Exception):
@@ -777,12 +794,13 @@ class LoopbackTLSProxy:
 
     def event_stream_stats(self) -> dict[str, int]:
         if self._loop is None:
-            return {"active": 0, "total_opened": 0}
+            return {"active": 0, "total_opened": 0, "total_closed": 0}
 
         async def _stats() -> dict[str, int]:
             return {
                 "active": len(self._active_event_streams),
                 "total_opened": self._total_event_streams_opened,
+                "total_closed": self._total_event_streams_closed,
             }
 
         return asyncio.run_coroutine_threadsafe(_stats(), self._loop).result(timeout=5)
@@ -822,6 +840,7 @@ class IsolatedAvibeInstance:
     key_path: Path
     egress_log_path: Path
     stop_event: threading.Event | None = None
+    sock_prefix: str = "avibe-s-"
     ui_port: int = field(init=False)
     tls_proxy: LoopbackTLSProxy = field(init=False)
     fake_claude_state_dir: Path = field(init=False)
@@ -838,7 +857,7 @@ class IsolatedAvibeInstance:
     def __post_init__(self) -> None:
         self.root_dir.mkdir(parents=True, exist_ok=True)
         # Keep AF_UNIX socket path well under macOS (104B) and Linux (108B) limits.
-        self._sock_dir = tempfile.TemporaryDirectory(prefix="avibe-s-", dir="/tmp")
+        self._sock_dir = tempfile.TemporaryDirectory(prefix=self.sock_prefix, dir="/tmp")
         self.dispatch_socket_path = Path(self._sock_dir.name) / "d.sock"
         self.avibe_home = self.root_dir / "avibe_home"
         self.work_dir = self.root_dir / "workdir"
@@ -1149,6 +1168,7 @@ class BrowserMainFlowHarness:
         host_b: str | None = None,
         root_dir: Path | None = None,
         stop_event: threading.Event | None = None,
+        sock_prefix: str = "avibe-s-",
     ) -> None:
         self.stop_event = stop_event
         self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
@@ -1176,6 +1196,7 @@ class BrowserMainFlowHarness:
                 key_path=self.key_path,
                 egress_log_path=self.egress_log_path,
                 stop_event=self.stop_event,
+                sock_prefix=sock_prefix,
             )
         }
         if host_b:
@@ -1192,6 +1213,7 @@ class BrowserMainFlowHarness:
                 key_path=self.key_path,
                 egress_log_path=self.egress_log_path,
                 stop_event=self.stop_event,
+                sock_prefix=sock_prefix,
             )
         self._control_server: ThreadingHTTPServer | None = None
         self._control_thread: threading.Thread | None = None
@@ -1245,6 +1267,9 @@ class BrowserMainFlowHarness:
                 if parsed.path == "/__control/egress-audit":
                     entries = harness.read_egress_audit()
                     self._send_json(200, {"count": len(entries), "attempts": entries})
+                    return
+                if parsed.path == "/__control/idp-stats":
+                    self._send_json(200, harness.idp.stats())
                     return
                 if parsed.path == "/__control/event-stream-stats":
                     params = urllib.parse.parse_qs(parsed.query)
@@ -1357,6 +1382,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host-a", default="localhost")
     parser.add_argument("--host-b", default=None)
     parser.add_argument("--ready-file", default=None)
+    parser.add_argument("--sock-prefix", default="avibe-s-")
     args = parser.parse_args(argv)
 
     stop_event = threading.Event()
@@ -1367,7 +1393,12 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
 
-    harness = BrowserMainFlowHarness(host_a=args.host_a, host_b=args.host_b, stop_event=stop_event)
+    harness = BrowserMainFlowHarness(
+        host_a=args.host_a,
+        host_b=args.host_b,
+        stop_event=stop_event,
+        sock_prefix=args.sock_prefix,
+    )
     try:
         try:
             info = harness.start()
