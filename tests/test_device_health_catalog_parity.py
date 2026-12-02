@@ -214,9 +214,10 @@ def test_signed_offline_signout_commits_main_independently_of_health(install, tm
 
 @pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('missing', [False, True], ids=['intact', 'private-generation-absent'])
-def test_main_settings_survive_private_loss_without_creating_health(install, tmp_path, monkeypatch, missing):
+@pytest.mark.parametrize('local', [False, True], ids=['signed', 'loopback'])
+def test_main_settings_survive_private_loss_without_creating_health(install, tmp_path, monkeypatch, missing, local):
     from tests.fixtures.device_fresh_paired import started_pair
-    from tests.test_device_health_clear import seed
+    from tests.test_device_health_clear import issuer_calls, seed
     from storage import device_catalog
     from storage.models import device_function_settings as prefs
     from sqlalchemy import select
@@ -238,10 +239,15 @@ def test_main_settings_survive_private_loss_without_creating_health(install, tmp
         monkeypatch.setattr(device_catalog, 'MobileStore', forbidden)
         monkeypatch.setattr(device_catalog, 'mobile_store_path', forbidden)
         monkeypatch.setattr(cut.SealedSource, 'existing_store', forbidden)
+        origin = 'http://127.0.0.1:5123' if local else ORIGIN
+        actor = ui_server.app.test_client() if local else browser
+        asked = issuer_calls(monkeypatch)
         for on in (False, True):
             for kind in ('notifications', 'schedule'):
-                reply = browser.put(f'/api/devices/{did}/{kind}', json={'on':on}, base_url=ORIGIN,
-                                    headers=csrf_headers(browser, ORIGIN))
+                asked.clear()
+                reply = actor.put(f'/api/devices/{did}/{kind}', json={'on':on}, base_url=origin,
+                                  headers=csrf_headers(actor, origin))
+                assert asked == (['permissions'] if local else [])
                 assert reply.status_code == 200, reply.text
                 assert reply.get_json()['function'] == {'kind':kind, 'on':on, 'can_change':True}
             with get_cached_sqlite_engine().connect() as reg:
@@ -311,7 +317,8 @@ def test_signed_removal_checks_live_caller_before_changing_paired_health(install
 
 @pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('proof', ['current', 'owner-changed', 'issuer-offline', 'foreign-store'])
-def test_signed_detail_and_audits_bind_live_authority_to_started_pair(install, tmp_path, monkeypatch, proof):
+@pytest.mark.parametrize('actor', ['signed', 'loopback'])
+def test_detail_and_audits_bind_live_authority_to_started_pair(install, tmp_path, monkeypatch, proof, actor):
     from types import SimpleNamespace
     from tests.fixtures.device_fresh_paired import started_pair
     from tests.test_device_health_clear import seed, remember_owner, issuer_calls
@@ -342,8 +349,10 @@ def test_signed_detail_and_audits_bind_live_authority_to_started_pair(install, t
         asked = issuer_calls(monkeypatch)
         for suffix in ('', '/reads'):
             asked.clear()
-            reply = browser.get(f'/api/devices/{did}/health' + suffix, base_url=ORIGIN)
-            assert 'authorization-context' in asked and 'permissions' in asked
+            local = actor == 'loopback'
+            reader = ui_server.app.test_client() if local else browser
+            reply = reader.get(f'/api/devices/{did}/health' + suffix, base_url='http://127.0.0.1:5123' if local else ORIGIN)
+            assert sorted(asked) == (['owner','permissions'] if local else ['authorization-context','owner','permissions'])
             if proof == 'current':
                 assert reply.status_code == 200, reply.text
                 body = reply.get_json()
@@ -353,6 +362,14 @@ def test_signed_detail_and_audits_bind_live_authority_to_started_pair(install, t
                     assert body['function']['data'] == ['steps']
             elif proof == 'foreign-store':
                 assert (reply.status_code, reply.get_json()) == (503, {'error':'private_storage_unavailable'})
+            elif local and proof == 'issuer-offline':
+                assert (reply.status_code, reply.get_json()) == (503, {'error':'instance_eligibility_unavailable'})
+            elif local and proof == 'owner-changed':
+                # The host may inspect the new owner's scope, never the former owner's data.
+                if suffix:
+                    assert reply.status_code == 200 and reply.get_json()['items'] == []
+                else:
+                    assert (reply.status_code, reply.get_json()) == (404, {'error':'device_not_found'})
             else:
                 assert (reply.status_code, reply.get_json()) == (403, {'error':'device_access_forbidden'})
         if proof == 'foreign-store':
