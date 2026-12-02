@@ -134,6 +134,7 @@ fn perform_on_main(mtm: MainThreadMarker, redo: bool, page_first: bool) {
         send_system_action(mtm, action);
         return;
     };
+    let page_target = page.clone();
     let block = RcBlock::new(move |result: *mut AnyObject, error: *mut NSError| {
         let handled = error.is_null()
             && !result.is_null()
@@ -143,7 +144,14 @@ fn perform_on_main(mtm: MainThreadMarker, redo: bool, page_first: bool) {
                 .is_some_and(|value| value.as_bool());
         if !handled {
             if let Some(mtm) = MainThreadMarker::new() {
-                send_system_action(mtm, action);
+                let still_focused = NSApplication::sharedApplication(mtm)
+                    .keyWindow()
+                    .and_then(|window| window.firstResponder())
+                    .and_then(|responder| responder.downcast::<WKWebView>().ok())
+                    .is_some_and(|current| std::ptr::eq(&*current, &*page_target));
+                if still_focused {
+                    send_system_action(mtm, action);
+                }
             }
         }
     });
@@ -193,5 +201,27 @@ mod tests {
         let successor = NSObject::new();
         assert!(!listed(&children, &*successor));
         assert!(!listed(&[], &*child));
+    }
+
+    #[test]
+    fn command_maps_undo_and_redo_ids_only() {
+        assert_eq!(command(UNDO_MENU_ID), Some(false));
+        assert_eq!(command(REDO_MENU_ID), Some(true));
+        assert_eq!(command("quit"), None);
+        assert_eq!(command(""), None);
+    }
+
+    #[test]
+    fn page_script_carries_monaco_and_lexical_key_fields() {
+        let undo = page_script(false);
+        let redo = page_script(true);
+        assert!(undo.ends_with(")(false)"));
+        assert!(redo.ends_with(")(true)"));
+        for script in [undo, redo] {
+            assert!(script.contains("code: 'KeyZ'"));
+            assert!(script.contains("keyCode: 90"));
+            assert!(script.contains("which: 90"));
+            assert!(script.contains("metaKey: true"));
+        }
     }
 }
