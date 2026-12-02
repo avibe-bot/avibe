@@ -27,6 +27,8 @@ from vibe.remote_access import device_binding
 @pytest.fixture
 def channel(tmp_path, monkeypatch, request):
     from tests.test_mobile_health import _save_config
+    if getattr(request, 'param', None) == 'started':
+        request.getfixturevalue('fresh_paired_home')
     cfg = _save_config(tmp_path)
     cloud = cfg.remote_access.vibe_cloud
     cloud.instance_kind, cloud.instance_secret = 'personal', 'fixture-secret'

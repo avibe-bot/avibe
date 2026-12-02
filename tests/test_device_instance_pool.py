@@ -1,4 +1,5 @@
 """The observed owner, proof witness, target phone and command caller need not be the same account."""
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 import time
@@ -12,12 +13,15 @@ from storage import device_channel_registry as registry, device_push_registry as
 from storage import project_access_service as acl, projects_service, resource_access_service as access, web_push_service
 from storage.db import get_cached_sqlite_engine
 from storage.models import agent_runs, agent_sessions, remote_access_authorizations as authorizations
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
 from tests.device_channel_fixture import accept_instance_account
 from tests.test_device_link_read_proof import channel as channel, enroll, validated
 from tests.test_projects_service import _restrict_project_to
 from vibe import permissions
 from vibe.authorization import AuthorizationContext
 
+
+pytestmark = [pytest.mark.no_sqlite_template, pytest.mark.parametrize('channel', ['started'], indirect=True)]
 
 MANIFEST = {'contract': 1, 'app_version': '1', 'os_version': '1', 'timezone': 'UTC',
             'capabilities': {'alarm': 'authorized'}}
@@ -62,8 +66,8 @@ def test_empty_slot_member_witness_is_not_the_cloud_owner(channel, monkeypatch, 
     if owner_linked:
         req = devices.create_request(devices.invocation(), 'alarm.create', args('Owner work'))['request']
         assert req['device_id'] == 'phone'
-        assert schedule.claim_once(member, {**POLL, 'request_id': req['id']}) == {'requests': []}
-        assert schedule.claim_once(token, POLL)['requests'][0]['args']['title'] == 'Owner work'
+        assert schedule.claim_once(member, {**POLL, 'request_id': req['id']}, open_source=devices.invocation().open_source) == {'requests': []}
+        assert schedule.claim_once(token, POLL, open_source=devices.invocation().open_source)['requests'][0]['args']['title'] == 'Owner work'
 
 
 def test_disclosure_and_callback_use_target_and_initiator_not_witness(channel, tmp_path, monkeypatch):
@@ -79,7 +83,7 @@ def test_disclosure_and_callback_use_target_and_initiator_not_witness(channel, t
     installation(channel, owner[1], 'never-linked', 'owner')
     newest_witness('witness')
     assert proof.prepare_schedule_proof() and validated(cfg).witness_subject == 'A'
-    caller = schedule.Invocation('origin', AuthorizationContext(instance_role='editor', instance_id=instance,
+    caller = replace(devices.invocation(), session_id='origin', authority=AuthorizationContext(instance_role='editor', instance_id=instance,
         subject='C', email='C@example.invalid', instance_kind='personal', instance_access_source='email', is_remote=True))
     engine = get_cached_sqlite_engine()
     with engine.begin() as db:
@@ -109,7 +113,7 @@ def test_disclosure_and_callback_use_target_and_initiator_not_witness(channel, t
     monkeypatch.setattr(web_push, 'send_web_push', transport)
     req = devices.create_request(caller, 'alarm.create', args('Only the target may see this'), device='target')['request']
     assert handoffs == [True] and not deliveries and not req['notified']
-    assert schedule.claim_once(target, POLL) == {'requests': []}
+    assert schedule.claim_once(target, POLL, open_source=devices.invocation().open_source) == {'requests': []}
     assert devices.show_request(caller, req['id'])['request']['state'] == 'waiting_for_device'
 
     # End only the witness. B is still the same phone, but a new proof is required.
@@ -121,10 +125,10 @@ def test_disclosure_and_callback_use_target_and_initiator_not_witness(channel, t
     with engine.begin() as db:
         assert acl.apply_project_access_intent(db, {'project_id': project, 'revision': 2, 'mode': 'inherit',
                                                     'bindings': []}).outcome == 'applied'
-    assert schedule.claim_once(target, POLL)['requests'][0]['args']['title'] == 'Only the target may see this'
-    other = schedule.Invocation(None, caller.authority)
+    assert schedule.claim_once(target, POLL, open_source=devices.invocation().open_source)['requests'][0]['args']['title'] == 'Only the target may see this'
+    other = replace(caller, session_id=None)
     devices.cancel_request(other, req['id'])
-    recovery.recover(scheduled_tasks.TaskExecutionStore())
+    recovery.recover_paired(scheduled_tasks.TaskExecutionStore())
     with engine.connect() as db:
         run = db.execute(agent_runs.select().where(agent_runs.c.source_actor == 'device:' + req['id'])).mappings().one()
         saved = json.loads(run['metadata_json'])[access.RESOURCE_USER_CONTEXT_METADATA_KEY]
@@ -158,9 +162,9 @@ def test_no_title_lease_without_accepted_target_account(channel, monkeypatch, ba
                 values = {'revoked': {'authorization_state': 'revoked'}, 'wrong_scope': {'scope_kind': 'show_page'},
                           'malformed_claims': {'claims_json': '{'}}[bad]
             db.execute(authorizations.update().where(key).values(**values))
-    assert schedule.claim_once(target, POLL) == {'requests': []}
+    assert schedule.claim_once(target, POLL, open_source=devices.invocation().open_source) == {'requests': []}
     accept_instance_account(instance, 'B', 'viewer')
-    assert schedule.claim_once(target, POLL)['requests'][0]['id'] == req['id']
+    assert schedule.claim_once(target, POLL, open_source=devices.invocation().open_source)['requests'][0]['id'] == req['id']
 
 
 def test_contrary_get_fences_whole_pool_even_after_slot_veto(channel, monkeypatch):
