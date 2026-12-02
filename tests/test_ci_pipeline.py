@@ -446,10 +446,18 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     assert browsers.get("needs") == "changes"
 
     check_steps = [step for step in checks["steps"] if "run" in step]
+    ui_check_steps = [step for step in check_steps if step.get("working-directory") == "ui"]
+    desktop_check_steps = [step for step in check_steps if step.get("working-directory") == "desktop"]
     build_steps = [step for step in build["steps"] if step.get("working-directory") == "ui"]
-    assert all(step.get("working-directory") == "ui" for step in check_steps)
+    assert len(ui_check_steps) + len(desktop_check_steps) == len(check_steps)
+    assert len(desktop_check_steps) == 1
+    desktop_step = desktop_check_steps[0]
+    assert desktop_step["if"] == "needs.changes.outputs.desktop_bootstrap == 'run'"
+    assert not desktop_step.get("continue-on-error")
+    assert desktop_step["run"].splitlines() == ["npm ci", "npm run build"]
+    assert checks["steps"].index(desktop_step) > checks["steps"].index(ui_check_steps[0])
     # Static checks and Vitest run independently. Only the former is in MG_THIN.
-    shared = "\n".join(step["run"] for step in check_steps).splitlines()
+    shared = "\n".join(step["run"] for step in ui_check_steps).splitlines()
     assert "npm ci" in shared
     vitest = jobs["ui-tests"]
     shards = vitest["strategy"]["matrix"]["shard"]
@@ -474,7 +482,12 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     for name, job in (("ui-checks", checks), ("build-linux-artifacts", build)):
         assert job["if"] == f"fromJSON(needs.changes.outputs.dispatch_jobs)['{name}'] == 'run'"
         assert not job.get("continue-on-error")
-        assert all(not step.get("if") and not step.get("continue-on-error") for step in job["steps"])
+        assert all(not step.get("continue-on-error") for step in job["steps"])
+        assert all(
+            not step.get("if")
+            for step in job["steps"]
+            if not (name == "ui-checks" and step is desktop_step)
+        )
     assert browsers["if"] == "fromJSON(needs.changes.outputs.dispatch_jobs)['ui-browser-checks'] == 'run'"
     assert not browsers.get("continue-on-error")
     assert all(not step.get("continue-on-error") for step in browsers["steps"])

@@ -825,3 +825,275 @@ def test_native_lifecycle_harness_is_a_required_six_platform_pr_producer_not_qua
     assert "qualification" not in scripts and "workflow_dispatch" not in scripts
     for path in ("vibe/model_hub_runtime/lifecycle.py", "core/managed_runtime.py", "tests/model_hub_owner_crash_driver.py"):
         assert make_plan("PR", scope(path))["jobs"]["model-hub-lifecycle-native"] == "run"
+
+
+def test_desktop_bootstrap_build_graph_has_no_drift_and_wires_linux_ui_checks():
+    from scripts.ci_desktop_bootstrap_paths import (
+        DESKTOP_BOOTSTRAP_BUILD_FILES,
+        DESKTOP_BOOTSTRAP_CI_FILES,
+        check_desktop_bootstrap_graph_drift,
+    )
+
+    missing, stale = check_desktop_bootstrap_graph_drift(ROOT)
+    assert missing == [], f"Desktop bootstrap build graph added untracked inputs: {missing}"
+    assert stale == [], f"DESKTOP_BOOTSTRAP_BUILD_FILES has stale entries: {stale}"
+    for path in DESKTOP_BOOTSTRAP_BUILD_FILES | DESKTOP_BOOTSTRAP_CI_FILES:
+        assert (ROOT / path).is_file(), path
+
+    desktop_scripts = json.loads((ROOT / "desktop/package.json").read_text(encoding="utf-8"))["scripts"]
+    assert desktop_scripts["build"] == "tsc --noEmit && vite build && npm --prefix ../ui run build:desktop-account"
+
+    data = workflow()
+    assert data["jobs"]["changes"]["outputs"]["desktop_bootstrap"] == "${{ steps.scope.outputs.desktop_bootstrap }}"
+    ui_checks = data["jobs"]["ui-checks"]
+    assert ui_checks["runs-on"] == "ubuntu-latest"
+    setup_node = next(s for s in ui_checks["steps"] if str(s.get("uses", "")).startswith("actions/setup-node@"))
+    cache_paths = setup_node["with"]["cache-dependency-path"].splitlines()
+    assert {"ui/package-lock.json", "desktop/package-lock.json"} <= {p.strip() for p in cache_paths}
+
+
+def test_desktop_bootstrap_drift_guard_catches_future_edges_and_stale_entries(tmp_path):
+    from scripts.ci_desktop_bootstrap_paths import (
+        check_desktop_bootstrap_graph_drift,
+        trace_desktop_bootstrap_build_graph,
+    )
+
+    def write_file(rel: str, content: str) -> None:
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+    write_file("desktop/package.json", "{}\n")
+    write_file("desktop/package-lock.json", "{}\n")
+    write_file(
+        "desktop/tsconfig.json",
+        json.dumps({
+            "compilerOptions": {"paths": {"@/*": ["../ui/src/*"]}},
+            "include": ["src", "vite.config.ts", "../ui/src/i18n/i18next.d.ts"],
+        }),
+    )
+    write_file("desktop/vite.config.ts", "import cfg from '../ui/vite.desktop.config'\nexport default cfg\n")
+    write_file("desktop/index.html", '<script type="module" src="/src/main.ts"></script>\n')
+    write_file("desktop/account/index.html", '<script type="module" src="../src/account.tsx"></script>\n')
+    write_file("desktop/src/main.ts", "import './styles.css'\n")
+    write_file("desktop/src/styles.css", "@import '../../ui/src/desktop/bootstrap.css';\n")
+    write_file("desktop/src/account.tsx", "import '../../ui/src/desktop/mount'\n")
+    write_file("ui/package.json", "{}\n")
+    write_file("ui/package-lock.json", "{}\n")
+    write_file("ui/vite.desktop.config.ts", "export default {}\n")
+    write_file("ui/src/i18n/i18next.d.ts", "export {}\n")
+    write_file("ui/src/desktop/bootstrap.css", ".card {}\n")
+    write_file("ui/src/desktop/mount.tsx", "export const ok = true\n")
+
+    declared = frozenset({
+        "desktop/index.html",
+        "desktop/package-lock.json",
+        "desktop/package.json",
+        "desktop/tsconfig.json",
+        "desktop/vite.config.ts",
+        "ui/package-lock.json",
+        "ui/package.json",
+        "ui/src/desktop/bootstrap.css",
+        "ui/src/desktop/mount.tsx",
+        "ui/src/i18n/i18next.d.ts",
+        "ui/vite.desktop.config.ts",
+    })
+    assert check_desktop_bootstrap_graph_drift(tmp_path, declared) == ([], [])
+
+    # Future edge via tsconfig @/* alias + type import.
+    write_file("ui/src/lib/newType.ts", "export type T = string\n")
+    write_file("desktop/src/main.ts", "import type { T } from '@/lib/newType'\nimport './styles.css'\nexport type X = T\n")
+    missing, stale = check_desktop_bootstrap_graph_drift(tmp_path, declared)
+    assert missing == ["ui/src/lib/newType.ts"] and stale == []
+
+    # Future edge via CSS @import.
+    write_file("ui/src/desktop/tokens.css", ":root {}\n")
+    write_file("ui/src/desktop/bootstrap.css", "@import './tokens.css';\n")
+    missing, _ = check_desktop_bootstrap_graph_drift(tmp_path, declared)
+    assert set(missing) == {"ui/src/lib/newType.ts", "ui/src/desktop/tokens.css"}
+
+    # Stale entry when an existing import is removed.
+    write_file("desktop/src/main.ts", "export const clean = 1\n")
+    write_file("ui/src/desktop/bootstrap.css", ".card {}\n")
+    missing, stale = check_desktop_bootstrap_graph_drift(tmp_path, declared)
+    assert missing == [] and stale == ["ui/src/desktop/bootstrap.css"]
+
+    # Unresolvable relative specifier fails loud rather than silently dropping edges.
+    write_file("desktop/src/main.ts", "import '@/lib/doesNotExist'\n")
+    with pytest.raises(ValueError, match="Unresolved local import"):
+        trace_desktop_bootstrap_build_graph(tmp_path)
+
+
+def test_desktop_bootstrap_catches_4733_regression_without_dispatching_native(tmp_path):
+    from scripts.ci_desktop_bootstrap_paths import (
+        desktop_bootstrap_route,
+        matches_ui_root_vite_config_policy,
+    )
+    from scripts.ci_fast_pr import LINUX, selected
+    from tests.test_ci_docs_only import make_repo, synthetic_pr, writes
+
+    # Explicit root-level `ui/vite*.config.*` policy (distinct from traced imports).
+    for matching_vite in (
+        "ui/vite.config.ts",
+        "ui/vite.mobile.config.ts",
+        "ui/vite.desktop.config.ts",
+        "ui/vite.future.config.mjs",
+    ):
+        assert matches_ui_root_vite_config_policy(matching_vite)
+        assert desktop_bootstrap_route("PR", scope(matching_vite), desktop_shell_dispatched="skip") == "run"
+    for non_matching_vite in (
+        "ui/src/vite.config.ts",
+        "ui/e2e/vite.config.ts",
+        "ui/vite.ts",
+        "ui/playwright.config.ts",
+    ):
+        assert not matches_ui_root_vite_config_policy(non_matching_vite)
+        assert desktop_bootstrap_route("PR", scope(non_matching_vite), desktop_shell_dispatched="skip") == "skip"
+
+    # Exact 4-file diff of PR #4733 (Vite 8.3.8 -> 8.4.0 break in desktop bootstrap).
+    pr_4733 = (
+        "ui/package-lock.json",
+        "ui/package.json",
+        "ui/scripts/lintPolicy.mjs",
+        "ui/scripts/lintPolicy.test.mjs",
+    )
+    sc = scope(*pr_4733)
+    assert desktop_bootstrap_route("PR", sc, desktop_shell_dispatched="skip") == "run"
+    assert selected(sc) == (set(), LINUX)
+
+    repo = make_repo(tmp_path / "repo")
+    event, sha = synthetic_pr(repo, writes(*pr_4733))
+    payload = tmp_path / "event.json"
+    output = tmp_path / "scope.out"
+    payload.write_text(json.dumps(event))
+    base_env = {
+        **os.environ,
+        "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_REF": "refs/pull/4733/merge",
+        "GITHUB_EVENT_PATH": str(payload),
+        "GITHUB_SHA": sha,
+        "GITHUB_OUTPUT": str(output),
+    }
+    for fast_pr in ("true", "false"):
+        if output.exists():
+            output.unlink()
+        subprocess.run(
+            [sys.executable, str(ROOT / "scripts/ci_scope.py")],
+            cwd=repo,
+            env={**base_env, "FAST_PR_ENABLED": fast_pr},
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        dispatch = json.loads(outputs["dispatch_jobs"])
+        assert dispatch["ui-checks"] == "run"
+        if fast_pr == "true":
+            assert dispatch["desktop-shell"] == "skip"
+            assert outputs["desktop_bootstrap"] == "run"
+        else:
+            # Legacy PR mode already dispatches desktop-shell (Mac+Win) for ui/package.json;
+            # Linux desktop_bootstrap skips to avoid duplicating the build.
+            assert dispatch["desktop-shell"] == "run"
+            assert outputs["desktop_bootstrap"] == "skip"
+
+    # MASTER_FULL skips duplicate Linux desktop_bootstrap (desktop-shell runs unconditionally);
+    # MG_THIN keeps desktop_bootstrap=run because desktop-shell is skipped there.
+    for event_name, ref, expected_bootstrap in (
+        ("push", "refs/heads/master", "skip"),
+        ("merge_group", "refs/heads/gh-readonly-queue/master/pr-1", "run"),
+    ):
+        output.unlink()
+        subprocess.run(
+            [sys.executable, str(ROOT / "scripts/ci_scope.py")],
+            cwd=repo,
+            env={
+                **os.environ,
+                "GITHUB_EVENT_NAME": event_name,
+                "GITHUB_REF": ref,
+                "GITHUB_SHA": sha,
+                "GITHUB_OUTPUT": str(output),
+            },
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        assert outputs["desktop_bootstrap"] == expected_bootstrap
+
+
+@pytest.mark.parametrize("path", [
+    # Unrelated UI sources and tests
+    "ui/src/App.tsx",
+    "ui/src/components/workbench/Composer.tsx",
+    "ui/src/desktop/AccountApp.test.tsx",
+    "ui/src/desktop/bootstrapView.test.ts",
+    "ui/scripts/lintPolicy.mjs",
+    "ui/src/lib/vaultCrypto.ts",
+    # Native Rust test-only cross-root reads (not part of desktop npm run build)
+    "ui/src/pet/petBridge.ts",
+    "ui/src/apps/nativeWindowCloseGuard.ts",
+    "ui/index.html",
+    "ios/Avibe/Resources/InfoPlist.xcstrings",
+    "tests/fixtures/desktop_update_control.json",
+    # Docs and backend files
+    "desktop/README.md",
+    "docs/desktop-computer-use.md",
+    "docs/guide.md",
+    "core/controller.py",
+])
+def test_desktop_bootstrap_skips_unrelated_ui_native_test_reads_and_docs(path):
+    from scripts.ci_desktop_bootstrap_paths import desktop_bootstrap_route
+
+    assert desktop_bootstrap_route("PR", scope(path), desktop_shell_dispatched="skip") == "skip"
+
+
+def test_desktop_bootstrap_mixed_diffs_keep_all_existing_checks_and_deduplicate():
+    from scripts.ci_desktop_bootstrap_paths import desktop_bootstrap_route
+    from scripts.ci_fast_pr import LINUX, selected
+
+    def route_fast_pr(sc):
+        groups, jobs = selected(sc)
+        shell = "run" if "desktop-shell" in jobs else "skip"
+        return groups, jobs, desktop_bootstrap_route("PR", sc, desktop_shell_dispatched=shell)
+
+    # Mixed: #4733 dependency bump + identity admission -> desktop_bootstrap runs AND identity proofs stay intact.
+    groups, jobs, bootstrap = route_fast_pr(scope("ui/package.json", "vibe/binding_admission.py"))
+    assert bootstrap == "run"
+    assert (groups, jobs) == ({"identity", "shared"}, LINUX | IDENTITY_PRODUCERS | {"manifest-consistency"})
+
+    # Mixed: desktop account UI + desktop Rust native -> desktop-shell runs Mac+Win; Linux desktop_bootstrap skips (no dup).
+    groups, jobs, bootstrap = route_fast_pr(scope("ui/src/desktop/AccountApp.tsx", "desktop/src-tauri/src/lib.rs"))
+    assert bootstrap == "skip"
+    assert (groups, jobs) == ({"desktop"}, LINUX | {"desktop-shell"})
+
+    # Mixed: updater-ui already dispatches desktop-shell -> no duplicate Linux bootstrap build.
+    groups, jobs, bootstrap = route_fast_pr(scope("ui/src/components/update/versions.ts"))
+    assert bootstrap == "skip"
+    assert (groups, jobs) == ({"desktop"}, LINUX | {"desktop-shell"})
+
+    # Mixed: sensitive-request marker already dispatches desktop-shell -> no duplicate Linux bootstrap build.
+    groups, jobs, bootstrap = route_fast_pr(scope(".github/sensitive-requests/pr-123.md"))
+    assert bootstrap == "skip" and "desktop-shell" in jobs
+
+    # Mixed: bootstrap Dom + alembic migration -> desktop_bootstrap runs AND migration proof stays intact.
+    groups, jobs, bootstrap = route_fast_pr(scope("ui/src/desktop/bootstrapDom.ts", "storage/alembic/env.py"))
+    assert bootstrap == "run"
+    assert "migration" in groups and "install-upgrade-shards" in jobs and "desktop-shell" not in jobs
+
+    # Mixed: desktop UI + unrelated UI -> desktop_bootstrap runs, no Mac/Win dispatch.
+    groups, jobs, bootstrap = route_fast_pr(scope("ui/src/desktop/bootstrap.css", "ui/src/App.tsx"))
+    assert bootstrap == "run"
+    assert (groups, jobs) == (set(), LINUX)
+
+    # Rename diff counts both old (deleted) and new (added) paths.
+    rename_out = scope_of([("D", "100644", "000000", "ui/src/desktop/AccountApp.tsx"), ("A", "000000", "100644", "ui/src/unrelated.tsx")], True)
+    assert desktop_bootstrap_route("PR", rename_out, desktop_shell_dispatched="skip") == "run"
+
+    # Mode, deduplication, and fail-closed invariants.
+    assert desktop_bootstrap_route("MG_THIN", None) == "run"
+    assert desktop_bootstrap_route("MASTER_FULL", None) == "skip"
+    assert desktop_bootstrap_route("PR", full("Git failed", True), desktop_shell_dispatched="skip") == "run"
+    assert desktop_bootstrap_route("PR", full("Git failed", True), desktop_shell_dispatched="run") == "skip"
+    assert desktop_bootstrap_route("PR", scope("docs/guide.md"), desktop_shell_dispatched="skip") == "skip"
+
