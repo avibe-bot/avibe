@@ -1329,13 +1329,7 @@ def build_responses_payload(
         for message in messages
         for item in _message_to_response(message, request.supports_images, loaded_images)
     ]
-    payload: dict[str, Any] = {
-        "model": request.endpoint.model_id,
-        "input": input_items,
-        "max_output_tokens": request.max_tokens,
-        "stream": True,
-        "store": False,
-    }
+    payload: dict[str, Any] = {"model": request.endpoint.model_id}
     if request.endpoint.developer_instructions_wire:
         if request.system:
             input_items.insert(
@@ -1347,6 +1341,14 @@ def build_responses_payload(
             )
     else:
         payload["instructions"] = request.system
+    payload.update(
+        {
+            "input": input_items,
+            "max_output_tokens": request.max_tokens,
+            "stream": True,
+            "store": False,
+        }
+    )
     if request.endpoint.cache_ttl_wire and request.endpoint.cache_ttl in {"30m", "12h"}:
         payload["prompt_cache_options"] = {"ttl": request.endpoint.cache_ttl}
     # A hosted tool this hop runs natively is sent as the provider's declaration in its spec's place (§4.1).
