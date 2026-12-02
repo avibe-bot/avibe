@@ -118,8 +118,17 @@ def mobile_store_path() -> Path:
     return paths.get_mobile_sqlite_path()
 
 
+def _require_private_source(source):
+    # Applies before even the released directory/lock/file admission. A stale
+    # released handle must not be able to reconnect after a cut, either.
+    from core import device_channel_release
+    if device_channel_release.SHIPS_V1 and source is None:
+        raise MobileError('private_storage_unavailable', 503)
+
+
 def open_mobile_reader(path: Path, *, timeout: float = 5, source=None) -> sqlite3.Connection:
     """Only an explicit sealed source selects that reader and its live transaction guard."""
+    _require_private_source(source)
     if source is not None:
         store = source.mobile_store()
         if store.path != path:
@@ -158,6 +167,16 @@ def publish_mobile_schedule_changed() -> None:
 def health_held() -> bool:
     """What a full revoke would clear: a linked phone or kept history. Only a
     store known to be absent or read as empty is "nothing": never under-warn."""
+    from storage.device_legacy_provider import serving_resolver, resolved_snapshot
+    opener = serving_resolver()
+    if opener is not None:
+        with resolved_snapshot(opener) as source:
+            store = source.existing_store()
+            if store is None:
+                return False
+            with closing(store.open_reader(0)) as db:
+                return (db.execute('SELECT 1 FROM devices WHERE revoked_at IS NULL LIMIT 1').fetchone() is not None
+                        or db.execute('SELECT 1 FROM health_days LIMIT 1').fetchone() is not None)
     try:
         os.lstat(mobile_store_path())
     except FileNotFoundError:
@@ -247,6 +266,7 @@ class MobileStore:
     connection_factory = sqlite3.Connection
 
     def __init__(self, path: Path | None = None, *, existing_only: bool = False):
+        _require_private_source(None)
         self.path = path or mobile_store_path()
         with store_file_admission(self.path, existing_only=existing_only):
             with self.transaction() as conn:
@@ -255,6 +275,7 @@ class MobileStore:
     @contextmanager
     def transaction(self, *, read_only: bool = False, exclusive: bool = False, timeout: float = 5,
                     before_commit=None, after_commit=None) -> Iterator[sqlite3.Connection]:
+        _require_private_source(getattr(self, 'source', None))
         conn = sqlite3.connect(self.path.absolute().as_uri() + '?mode=rw', uri=True, timeout=timeout, isolation_level=None,
                                factory=self.connection_factory)
         conn.row_factory = sqlite3.Row
