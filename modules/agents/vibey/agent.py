@@ -220,7 +220,7 @@ class _Run:
     errors: list[AgentError] = field(default_factory=list)
     final_row: Optional[str] = None
     tool_calls: dict[str, ToolCallBlock] = field(default_factory=dict)
-    reply_ready: dict[str, asyncio.Event] = field(default_factory=dict)
+    reply_ready: dict[str, asyncio.Future[bool]] = field(default_factory=dict)
     tool_responses: dict[str, str] = field(default_factory=dict)
     # This run's committed responses by row id, for delivering them; released with the run.
     responses: dict[str, AssistantMessage] = field(default_factory=dict)
@@ -1338,8 +1338,7 @@ class VibeyAgent(BaseAgent):
                 run = self._run_for(session_id, (request.context.platform_specific or {}).get("turn_token"))
                 if run is None or run.request is not request or call.response_id not in run.reply_ready:
                     return False
-                await run.reply_ready[call.response_id].wait()
-                if run.stop_requested or run.settled:
+                if not await run.reply_ready[call.response_id] or run.stop_requested or run.settled:
                     return False
                 try:
                     receipt = await emit_output(self.controller, request.context, event)
@@ -1483,18 +1482,27 @@ class VibeyAgent(BaseAgent):
             if message is not None:
                 run.tool_calls.update({call.id: call for call in message.tool_calls})
                 run.tool_responses.update({call.id: event.message_id for call in message.tool_calls})
-            # A response's native hosted calls show before the text that reads their results.
-            await self._emit_native_hosted(run, event.message_id)
-            await self.controller.message_dispatcher.publish_tool_projection(run.request.context, event.message_id, unhosted_only=True)
-            if event.final:
-                # Delivered at the end of the run, which decides how the Turn settles.
-                run.final_row = event.message_id
-            elif event.superseded:
-                await self._emit_reply(run, event.message_id)
-            else:
-                await self._emit_narration(run, event.message_id)
-            if ready := run.reply_ready.get(event.message_id):
-                ready.set()
+            # Release the tool even when the presentation consumer fails or is
+            # cancelled. Failure is not permission to send out of order.
+            presented = False
+            try:
+                # A response's native hosted calls show before the text that reads their results.
+                await self._emit_native_hosted(run, event.message_id)
+                await self.controller.message_dispatcher.publish_tool_projection(
+                    run.request.context, event.message_id, unhosted_only=True,
+                )
+                if event.final:
+                    # Delivered at the end of the run, which decides how the Turn settles.
+                    run.final_row = event.message_id
+                elif event.superseded:
+                    await self._emit_reply(run, event.message_id)
+                else:
+                    await self._emit_narration(run, event.message_id)
+                presented = True
+            finally:
+                ready = run.reply_ready.get(event.message_id)
+                if ready is not None and not ready.done():
+                    ready.set_result(presented)
         elif isinstance(event, ToolStarted):
             if event.name == "reply":
                 return
@@ -2635,7 +2643,7 @@ class VibeyAgent(BaseAgent):
             return
         run.responses[row_id] = message
         if any(call.name == "reply" for call in message.tool_calls):
-            run.reply_ready[row_id] = asyncio.Event()
+            run.reply_ready[row_id] = asyncio.get_running_loop().create_future()
         if message.stop_reason not in {"error", "aborted"}:
             run.continuations = 0
             run.continuation_started_at = None
