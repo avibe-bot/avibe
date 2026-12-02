@@ -31,6 +31,8 @@ export interface WorkbenchFixtures {
   localSnapshotReader?: string;
   /** The service status the shell polls (`GET /status`), as the Status provider serves it. */
   status?: RuntimeStatus;
+  /** Active service control action in flight (e.g. 'start'), as StatusProvider exposes while a control call runs. */
+  statusControlPending?: string | null;
   projects?: WorkbenchProject[];
   /** The project list has not arrived yet (the tree's `projects` is null). */
   projectsLoading?: boolean;

@@ -8,7 +8,7 @@ from typing import Literal, TypedDict
 
 DESKTOP_START_RECEIPT_PREFIX = "@avibe-desktop-start:"
 DESKTOP_START_RECEIPT_SCHEMA_VERSION: Literal[1] = 1
-DESKTOP_START_RECEIPT_MAX_SCHEMA_VERSION: Literal[2] = 2
+DESKTOP_START_RECEIPT_MAX_SCHEMA_VERSION: Literal[3] = 3
 DESKTOP_START_RECEIPT_MAX_BYTES = 4096
 
 V1_RECEIPT_REASONS: frozenset[str] = frozenset(
@@ -40,13 +40,15 @@ V2_RECEIPT_REASONS: frozenset[str] = frozenset(
 
 
 class DesktopStartReceipt(TypedDict, total=False):
-    schema_version: Literal[1, 2]
+    schema_version: Literal[1, 2, 3]
     outcome: Literal["ready", "failed"]
     origin: str
     reason: str
     pid: int
     label: str
     path: str
+    need_bytes: int
+    nothing_changed: bool
 
 
 def desktop_start_receipt_line(
@@ -54,16 +56,28 @@ def desktop_start_receipt_line(
     origin: str,
     outcome: Literal["ready", "failed"],
     reason: str | None = None,
-    schema_version: Literal[1, 2] = DESKTOP_START_RECEIPT_SCHEMA_VERSION,
+    schema_version: Literal[1, 2, 3] = DESKTOP_START_RECEIPT_SCHEMA_VERSION,
     pid: int | None = None,
     label: str | None = None,
     path: str | None = None,
+    startup_refusal: dict | None = None,
 ) -> str:
     """Build one bounded receipt frame for the bundled desktop shell."""
 
-    if schema_version not in (1, 2):
+    if schema_version == 3:
+        from vibe.device_start_messages import valid_path
+
+        if outcome != "failed" or reason != "insufficient_disk_space" or not startup_refusal:
+            raise ValueError("v3 is only used for migration space refusal")
+        checked_path = valid_path(startup_refusal.get("path"))
+        need = startup_refusal.get("need_bytes")
+        unchanged = startup_refusal.get("nothing_changed")
+        if not (checked_path and type(need) is int and 0 < need <= 2**53 - 1 and type(unchanged) is bool):
+            # Never put an unsafe path on the shell, or leave it waiting for a receipt.
+            return desktop_start_receipt_line(origin=origin, outcome="failed", reason="runtime_not_ready")
+    elif schema_version not in (1, 2):
         raise ValueError(f"unsupported desktop startup receipt schema_version: {schema_version}")
-    if outcome == "ready":
+    elif outcome == "ready":
         if reason is not None or pid is not None or label is not None or path is not None:
             raise ValueError("a ready receipt cannot carry a failure reason or detail fields")
     elif outcome == "failed":
@@ -84,7 +98,9 @@ def desktop_start_receipt_line(
         "outcome": outcome,
         "origin": origin,
     }
-    if reason is not None:
+    if schema_version == 3:
+        payload.update(reason="insufficient_disk_space", path=checked_path, need_bytes=need, nothing_changed=unchanged)
+    elif reason is not None:
         if schema_version == 2 and reason in V2_RECEIPT_REASONS:
             from vibe.device_start_messages import PATH_REASONS, valid_label, valid_path, valid_pid
 
@@ -109,6 +125,8 @@ def desktop_start_receipt_line(
     encoded = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
     frame = DESKTOP_START_RECEIPT_PREFIX.encode("ascii") + encoded + b"\n"
     if len(frame) > DESKTOP_START_RECEIPT_MAX_BYTES:
+        if schema_version == 3:
+            return desktop_start_receipt_line(origin=origin, outcome="failed", reason="runtime_not_ready")
         raise ValueError("desktop startup receipt exceeds its byte limit")
     return frame.decode("utf-8")
 
@@ -118,10 +136,11 @@ def emit_desktop_start_receipt(
     origin: str,
     outcome: Literal["ready", "failed"],
     reason: str | None = None,
-    schema_version: Literal[1, 2] = DESKTOP_START_RECEIPT_SCHEMA_VERSION,
+    schema_version: Literal[1, 2, 3] = DESKTOP_START_RECEIPT_SCHEMA_VERSION,
     pid: int | None = None,
     label: str | None = None,
     path: str | None = None,
+    startup_refusal: dict | None = None,
 ) -> None:
     """Write and flush one receipt frame without changing normal CLI output."""
 
@@ -134,6 +153,7 @@ def emit_desktop_start_receipt(
             pid=pid,
             label=label,
             path=path,
+            startup_refusal=startup_refusal,
         )
     )
     sys.stdout.flush()

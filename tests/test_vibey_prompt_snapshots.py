@@ -269,3 +269,12 @@ def test_a_bots_own_memory_file_is_tier_three_and_the_shared_layer_tier_two(monk
     for path, expected in ((own, 3), (shared, 2), (nested, 2)):
         component = Component("file:" + path, "new", path)
         assert component_tier(replace(component, content="old"), component) == expected, path
+
+
+def test_the_model_is_told_once_and_again_only_when_the_session_is_switched():
+    first = {"session": "ses_a", "model": "claude-opus-5-5"}
+    shown = displayed_environment(first)
+    assert environment_delta({}, first) == first
+    assert environment_delta(shown, first) == {}
+    switched = {**first, "model": "gpt-6.2-astra"}
+    assert environment_delta(shown, switched) == {"model": "gpt-6.2-astra"}

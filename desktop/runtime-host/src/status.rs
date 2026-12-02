@@ -36,17 +36,23 @@ pub enum BootstrapNoticeCode {
     Probing,
     Adopted,
     Starting,
+    /// Still starting: the service is updating its database.
+    DatabaseMigrating,
     Ready,
     InvalidOrigin,
     RuntimeNotFound,
     RuntimeInstallFailed,
     RuntimeDiscoveryFailed,
+    InsufficientDiskSpace,
     RuntimeSpawnFailed,
     RuntimeStopped,
     RuntimeOwnershipLost,
     RuntimeStopFailed,
     LauncherExited,
     ReadyTimeout,
+    /// The wait reached its ceiling while the service was still updating its
+    /// database.
+    DatabaseMigrationTimeout,
     WorkbenchNavigationFailed,
     DatabaseDiskFull,
     DatabaseDiskFullUnconfirmed,
@@ -75,6 +81,10 @@ pub struct BootstrapNotice {
     pub label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub need_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nothing_changed: Option<bool>,
 }
 
 impl BootstrapNotice {
@@ -85,6 +95,8 @@ impl BootstrapNotice {
             pid: None,
             label: None,
             path: None,
+            need_bytes: None,
+            nothing_changed: None,
         }
     }
 
@@ -95,6 +107,8 @@ impl BootstrapNotice {
             pid: None,
             label: None,
             path: None,
+            need_bytes: None,
+            nothing_changed: None,
         }
     }
 
@@ -105,6 +119,8 @@ impl BootstrapNotice {
             pid: Some(pid),
             label: Some(label),
             path: None,
+            need_bytes: None,
+            nothing_changed: None,
         }
     }
 
@@ -115,6 +131,8 @@ impl BootstrapNotice {
             pid: None,
             label: None,
             path: Some(path),
+            need_bytes: None,
+            nothing_changed: None,
         }
     }
 }
@@ -168,6 +186,14 @@ impl BootstrapStatus {
             attempt,
             notice: BootstrapNotice::new(BootstrapNoticeCode::Starting),
             retryable: false,
+        }
+    }
+
+    /// Still starting, while the service updates its database.
+    pub fn migrating(origin: &LoopbackOrigin, attempt: u32) -> Self {
+        Self {
+            notice: BootstrapNotice::new(BootstrapNoticeCode::DatabaseMigrating),
+            ..Self::starting(origin, attempt)
         }
     }
 
@@ -284,6 +310,7 @@ mod tests {
             (BootstrapNoticeCode::Probing, "probing"),
             (BootstrapNoticeCode::Adopted, "adopted"),
             (BootstrapNoticeCode::Starting, "starting"),
+            (BootstrapNoticeCode::DatabaseMigrating, "database_migrating"),
             (BootstrapNoticeCode::Ready, "ready"),
             (BootstrapNoticeCode::InvalidOrigin, "invalid_origin"),
             (BootstrapNoticeCode::RuntimeNotFound, "runtime_not_found"),
@@ -295,6 +322,10 @@ mod tests {
             (BootstrapNoticeCode::RuntimeStopFailed, "runtime_stop_failed"),
             (BootstrapNoticeCode::LauncherExited, "launcher_exited"),
             (BootstrapNoticeCode::ReadyTimeout, "ready_timeout"),
+            (
+                BootstrapNoticeCode::DatabaseMigrationTimeout,
+                "database_migration_timeout",
+            ),
             (
                 BootstrapNoticeCode::WorkbenchNavigationFailed,
                 "workbench_navigation_failed",

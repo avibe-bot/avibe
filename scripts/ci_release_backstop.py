@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -23,6 +25,7 @@ from datetime import datetime
 from typing import Any, Callable
 
 API_ROOT = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+PAGE_SIZE = 50
 WORKFLOW = "lint.yml"
 WORKFLOW_PATH = ".github/workflows/lint.yml"
 MASTER_BRANCH = "master"
@@ -122,13 +125,20 @@ class GitHubApi:
                 "X-GitHub-Api-Version": "2022-11-28",
             },
         )
-        try:
-            with self.opener(request, timeout=30) as response:
-                return json.load(response)
-        except urllib.error.HTTPError as exc:
-            raise ReleaseBackstopError(f"GitHub API request failed (HTTP {exc.code})") from exc
-        except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
-            raise ReleaseBackstopError(f"GitHub API request failed ({type(exc).__name__})") from exc
+        for delay in (1, 2, 4, 0):  # No delay or retry after the last attempt.
+            try:
+                with self.opener(request, timeout=30) as response:
+                    return json.load(response)
+            except urllib.error.HTTPError as exc:
+                exc.close()
+                if not delay or not 500 <= exc.code < 600:
+                    raise ReleaseBackstopError(f"GitHub API request failed (HTTP {exc.code})") from None
+            except (OSError, http.client.IncompleteRead) as exc:  # Includes URLError and timeouts.
+                if not delay:
+                    raise ReleaseBackstopError(f"GitHub API request failed ({type(exc).__name__})") from None
+            except json.JSONDecodeError as exc:
+                raise ReleaseBackstopError(f"GitHub API request failed ({type(exc).__name__})") from None
+            time.sleep(delay)
 
 
 def _sha(value: Any, *, context: str) -> str:
@@ -163,11 +173,17 @@ def resolve_tag_sha(api: GitHubApi, tag: str) -> str:
 
 def _paged(api: GitHubApi, path: str, *, query: dict[str, str]) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
+    total: int | None = None
     page = 1
     while True:
-        payload = api.get(path, query={**query, "page": page, "per_page": 100})
+        payload = api.get(path, query={**query, "page": page, "per_page": PAGE_SIZE})
         page_items = payload
         if isinstance(payload, dict):
+            if "total_count" in payload:
+                count = payload["total_count"]
+                if type(count) is not int or count < 0 or (total is not None and count != total):
+                    raise ReleaseBackstopError("GitHub returned an invalid list response")
+                total = count
             page_items = next(
                 (payload[key] for key in ("jobs", "workflow_runs", "check_runs") if key in payload),
                 None,
@@ -177,7 +193,12 @@ def _paged(api: GitHubApi, path: str, *, query: dict[str, str]) -> list[dict[str
         for item in page_items:
             if isinstance(item, dict):
                 items.append(item)
-        if len(page_items) < 100:
+        if len(page_items) < PAGE_SIZE or (total is not None and len(items) >= total):
+            if total is not None:
+                # A repeated page can reach the advertised count while omitting jobs.
+                ids = [item["id"] for item in items if isinstance(item.get("id"), int)]
+                if len(items) != total or len(set(ids)) != len(ids):
+                    raise ReleaseBackstopError("GitHub returned an invalid list response")
             return items
         page += 1
 
