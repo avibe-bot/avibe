@@ -112,6 +112,7 @@ def _interrupted_unbind_worker(root):
     with pytest.MonkeyPatch.context() as m:
         m.setattr(device_channel_release, 'SHIPS_V1', True)
         m.setattr(binding_unbind, 'send_original', hosted)
+        m.setattr(remote_access, '_report_runtime_status_async', lambda *a, **kw: None)
         m.setattr(remote_access, 'stop', lambda *_: {'ok': True})
         m.setattr(remote_access, '_stop_direct_lifecycle_before_pairing_discard', lambda *_: None)
         m.setattr(direct_certificates, 'discard_direct_certificates', lambda: None)
@@ -126,6 +127,14 @@ def _interrupted_unbind_worker(root):
 
 @pytest.mark.no_sqlite_template
 def test_hosted_unbind_resumes_interrupted_health_phase(install, tmp_path, monkeypatch):
+    # The fresh worker must pass the normal source-checkout migration guard.
+    # Select the nondefault instance home before pairing, not after the cut.
+    home = tmp_path / 'unbind-instance'
+    home.mkdir(mode=0o700)
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    assert home.resolve() != (Path.home() / '.avibe').resolve()
+    assert paths.get_sqlite_state_path().resolve().is_relative_to(home.resolve())
+    monkeypatch.setattr(remote_access, '_report_runtime_status_async', lambda *a, **kw: None)
     install.remote_access.vibe_cloud.backend_url = 'https://avibe.bot'
     pair_health_install(install, monkeypatch)
     original, _, _ = seed(install)
