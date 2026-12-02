@@ -194,13 +194,68 @@ async def test_missing_parent_only_costs_one_replay(coded, tmp_path, monkeypatch
         ({"type": "create"}, 1, True),
         ({"type": "create"}, 1, True),
         ({"type": "continue", "previous_message_id": "msg_1"}, 1, True),
-        ({}, 3, False),
+        ({"type": "create"}, 3, True),
         ({"type": "continue", "previous_message_id": "msg_2"}, 1, True),
-        ({"type": "create"}, 5, True),
+        ({"type": "continue", "previous_message_id": "msg_4"}, 1, True),
     ]
 
 
-async def test_create_rejection_replays_once_and_remembers_route():
+async def test_five_creation_lock_failures_each_rebuild_the_parent(tmp_path, monkeypatch):
+    from tests.agent_core.ai import test_hosted_pause_turn as pause
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    first = UserMessage((TextBlock("old context " * 6000),))
+    follow = UserMessage((TextBlock("next"),))
+    req = _request(messages=(first,), tools=(), source_id=pause.SOURCE, model_id=pause.MODEL)
+    sent = []
+
+    def handle(wire):
+        sent.append(json.loads(wire.content))
+        if len(sent) in (1, 4, 7, 10, 13):
+            return httpx.Response(409, json=pause._PIN_UNAVAILABLE)
+        text = SUCCESS.replace('"usage":{"input_tokens":1}', f'"id":"msg_{len(sent)}","usage":{{"input_tokens":22000}}')
+        return httpx.Response(200, headers=pause._served(), text=text)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        adapter = AnthropicAdapter(client, gateway=True)
+        for i in range(5):
+            session = f"creation-lock-{i}"
+            obs = ThreadObservation(session)
+            request = replace(req, thread_observation=obs)
+            events = [event async for event in adapter.stream(request, CancelToken())]
+            assert isinstance(events[-1], Done)
+            assert len(obs.attempts) == 2
+            assert obs.attempts[0]["failure"] == "pin_unavailable"
+            assert obs.attempts[1]["binding"] == "bound"
+            assert obs.attempts[1]["ordinary_baseline_bytes"] == 0
+            request = replace(req, messages=(first, events[-1].message, follow), thread_observation=ThreadObservation(session))
+            assert isinstance([event async for event in adapter.stream(request, CancelToken())][-1], Done)
+            failed, replacement, next_turn = sent[3*i : 3*i + 3]
+            assert failed == replacement and replacement["thread"] == {"type": "create"}
+            assert next_turn["thread"] == {"type": "continue", "previous_message_id": f"msg_{3*i + 2}"}
+            assert len(next_turn["messages"]) == 1
+
+
+async def test_creation_replacement_does_not_loop_on_a_second_lock_failure(tmp_path, monkeypatch):
+    from core.agent_core.ai.provider import ProviderError
+    from tests.agent_core.ai import test_hosted_pause_turn as pause
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    request = replace(pause._request(), tools=(), thread_observation=ThreadObservation("second-lock"))
+    sends = []
+
+    def handle(wire):
+        sends.append(wire.content)
+        return httpx.Response(409, json=pause._PIN_UNAVAILABLE)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        adapter = AnthropicAdapter(client, gateway=True)
+        events = [event async for event in adapter.stream(request, CancelToken())]
+    assert len(sends) == 2 and sends[0] == sends[1]
+    assert isinstance(events[-1], ProviderError) and events[-1].refusal.kind == "pin_unavailable"
+
+
+async def test_create_format_rejection_replays_once_without_remembering_route():
     sent = []
 
     def handle(wire):
@@ -208,7 +263,9 @@ async def test_create_rejection_replays_once_and_remembers_route():
         betas = set(wire.headers.get("anthropic-beta", "").split(","))
         sent.append((body, betas))
         if "thread" in body or BETA in betas:
-            return httpx.Response(400, json={"error": {"type": "invalid_request_error"}})
+            return httpx.Response(400, json={"error": {
+                "type": "invalid_request_error", "details": {"error_code": "thread_unsupported_request"},
+            }})
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=SUCCESS)
 
     request = _request(provider="third-party", source_id="test-source")
@@ -222,8 +279,9 @@ async def test_create_rejection_replays_once_and_remembers_route():
         for _ in range(2):
             events = [event async for event in adapter.stream(request, CancelToken())]
             assert isinstance(events[-1], Done)
-    assert len(sent) == 3  # create, full replay; next request immediately full
-    (create, create_betas), (full, full_betas), next_full = sent
+    assert len(sent) == 4  # Each request tries create, then replays as ordinary full.
+    (create, create_betas), (full, full_betas), next_create, next_full = sent
+    assert next_create == (create, create_betas) and next_full == (full, full_betas)
     assert create.pop("thread") == {"type": "create"}
     assert create_betas == full_betas | {BETA} and full_betas == {"keep-me"}
     assert create["system"] == full["system"] and create["tools"] == full["tools"]
@@ -382,7 +440,7 @@ async def test_continuation_admission_and_full_recovery(case, monkeypatch, tmp_p
         assert seen[1]["thread"] == {"type": "continue", "previous_message_id": "msg_parent"}
         assert "system" not in seen[1] and "tools" not in seen[1] and len(seen[1]["messages"]) == 1
         if case not in ("ok", "breakdown_only"):
-            assert len(seen) == 3 and "thread" not in seen[-1]
+            assert len(seen) == 3 and seen[-1]["thread"] == {"type": "create"}
         else:
             assert len(seen) == 2
     else:
@@ -580,17 +638,11 @@ async def test_client_tool_reply_carries_its_parent_into_next_inner_request(call
     assert nxt["parent_state"] == prev["binding"]
 
 
-async def test_gateway_ttl_refusal_is_shared_by_live_and_inert_thread_plans(monkeypatch):
-    import time
-    from types import SimpleNamespace
-    from core.agent_core.ai import anthropic, message_threads as threads
+async def test_gateway_ttl_refusal_is_shared_by_live_and_inert_thread_plans():
+    from core.agent_core.ai import anthropic
     from core.agent_core.ai.preview import preview_wire_request
     from tests.agent_core.ai.test_anthropic_prompt_cache import ANTHROPIC_REJECTION
 
-    clock = [time.monotonic()]
-    fake = SimpleNamespace(monotonic=lambda: clock[0])
-    monkeypatch.setattr(anthropic, "time", fake)
-    monkeypatch.setattr(threads, "time", fake)
     session = "ttl-preview"
     first = UserMessage((TextBlock("old context " * 6000),))
     req = _request(messages=(first,), source_id="src_ttlcheck01")
@@ -619,19 +671,17 @@ async def test_gateway_ttl_refusal_is_shared_by_live_and_inert_thread_plans(monk
             assert isinstance(events[-1], Done)
             return events[-1].message
 
-        await send(req)
-        assert [b'"ttl":"1h"' in wire for wire in sent] == [True, True, False]
+        answer = await send(req)
+        assert [b'"ttl":"1h"' in wire for wire in sent] == [True, False]
         assert anthropic.cache_ttl_s(replace(req, endpoint=inert)) == 300
         assert anthropic.cache_ttl_s(replace(req, endpoint=replace(inert, source_identity="other"))) == 3600
         assert anthropic.cache_ttl_s(replace(req, endpoint=replace(ep, via_hub=False))) == 3600
-        clock[0] += threads.COOLDOWN_SECONDS + 1
-        answer = await send(req)
         assert json.loads(sent[-1])["thread"] == {"type": "create"}
         follow = replace(req, messages=(first, answer, UserMessage((TextBlock("next"),))))
         preview = await preview_wire_request(replace(follow, endpoint=inert), gateway=True, session_id=session)
-        assert len(sent) == 4 and preview.wire.body["thread"] == {"type": "continue", "previous_message_id": "msg_demo"}
+        assert len(sent) == 2 and preview.wire.body["thread"] == {"type": "continue", "previous_message_id": "msg_demo"}
         await send(follow)
-        assert len(sent) == 5 and sent[-1] == preview.body
+        assert len(sent) == 3 and sent[-1] == preview.body
 
 
 async def test_speculative_create_pin_does_not_authorize_unpinned_pause_followup():

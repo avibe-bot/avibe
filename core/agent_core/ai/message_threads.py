@@ -21,7 +21,6 @@ MIN_PARENT_TO_STATIC_RATIO = 3
 MAX_RESTORABLE_PERCENT = 75
 MIN_USAGE_PERCENT = 90
 PARENT_SECONDS = 300
-COOLDOWN_SECONDS = 86400
 MAX_ENTRIES = 4096
 
 
@@ -79,9 +78,6 @@ def parent_entry(session: str | None, *, claim: bool) -> tuple[Parent | None, st
     if isinstance(entry, Parent):
         return entry, "bound" if entry.message_id else "full_witness"
     return None, entry or "no_local_entry"
-
-
-failed_routes: OrderedDict[bytes, float] = OrderedDict()
 
 
 def remember(table, key, value):
@@ -347,6 +343,7 @@ async def plan_send(
     parent: Parent | None,
     repair: bool = False,
     ordinary: str | None = None,
+    create_only: bool = False,
     carry_projection: str = "",
 ) -> Attempt:
     route = route_key(ep, gateway)
@@ -359,9 +356,7 @@ async def plan_send(
             ordinary = "carry_projection_changed"
         elif repair:
             ordinary = "history_repair"
-        elif failed_routes.get(route, 0) > time.monotonic():
-            ordinary = "route_cooldown"
-    return await asyncio.to_thread(prepare, wire, ep, gateway, parent, route, ordinary)
+    return await asyncio.to_thread(prepare, wire, ep, gateway, parent, route, ordinary, create_only=create_only)
 
 
 def prepare(
@@ -371,6 +366,8 @@ def prepare(
     parent: Parent | None,
     route: bytes,
     ordinary: str | None,
+    *,
+    create_only: bool = False,
 ) -> Attempt:
     full = wire.body
     msgs = full["messages"]
@@ -430,7 +427,7 @@ def prepare(
             elif parent.terminal_mark and not _reaches_parent_mark(msgs[n], suffix):
                 mode, reason = "full", "terminal_marker_out_of_reach"
                 capture_witness = omitted_mark is not None
-            else:
+            elif not create_only:
                 mode = "continue"
                 body = {k: v for k, v in full.items() if k not in ("system", "tools")}
                 body.update(messages=suffix, thread={"type": "continue", "previous_message_id": parent.message_id})
