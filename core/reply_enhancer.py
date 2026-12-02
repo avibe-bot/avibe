@@ -1313,6 +1313,30 @@ def _markdown_units(
     return units, definitions, raw_html
 
 
+def markdown_display_labels(text: str) -> str:
+    """Render link/image labels without any destination or reference definition.
+
+    Use the same source ranges as delivery, including nested images, file links,
+    balanced parentheses, and reference links. Never reconstruct a URL from text.
+    """
+    if "[" not in text:
+        return text
+    units, definitions, _ = _markdown_units(text)
+    hidden = list(definitions)
+    for unit in units:
+        if unit.label_start >= 0:
+            hidden.extend(((unit.start, unit.label_start), (unit.label_end, unit.end)))
+        elif unit.data_start > unit.start:
+            # A valid empty label (including ![](url)) shows none of its source.
+            hidden.append((unit.start, unit.end))
+    parts = []
+    pos = 0
+    for start, end in _merged_ranges(hidden):
+        parts.append(text[pos:start])
+        pos = end
+    return "".join((*parts, text[pos:]))
+
+
 def markdown_link_units(text: str) -> List[MarkdownUnit]:
     """Locate every CommonMark link and image, nested ones included."""
     return _markdown_units(text)[0]

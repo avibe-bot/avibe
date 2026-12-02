@@ -4289,6 +4289,56 @@ def _run_other_outputs(run: Mapping[str, object]) -> list[str]:
     return texts
 
 
+def cmd_who(args) -> int:
+    from core.services.who import Roster, WhoNotFound, set_line
+    from vibe.who_output import render
+
+    setting = args.who_command == 'set'
+    help_command = 'vibe who set --help' if setting else 'vibe who --help'
+    try:
+        caller_context = caller_context_from_env()
+        caller = _default_session_id_from_caller(caller_context)
+        target = args.session_id
+        now = datetime.now(timezone.utc)
+        if setting:
+            if target or args.bot or args.all:
+                raise ValueError('vibe who set writes only the caller Session\'s own line.')
+            if not caller:
+                raise TaskCliError(
+                    'vibe who set requires an Avibe Agent caller Session.',
+                    code='missing_caller_session',
+                    hint="Run this from the Agent shell of the Session whose line it is; a line is what a Session says about itself.",
+                    help_command='vibe who set --help',
+                )
+            target = caller
+        elif target and args.all:
+            raise ValueError('--all cannot be used with --session-id.')
+        engine = _open_session_engine(read_only=not setting)
+        try:
+            if setting:
+                with engine.begin() as conn:
+                    set_line(conn, target, None if args.clear else args.line or '', now)
+            with engine.connect() as conn:
+                # sqlite3 does not begin a read transaction for a bare SELECT.
+                # Pin one snapshot before even the Bot lookup, through ranking and
+                # row assembly. Closing the connection releases it before rendering.
+                conn.exec_driver_sql("BEGIN")
+                payload = Roster(conn, None if setting else caller, now).snapshot(
+                    session_id=target, handle=args.bot, all_rows=args.all)
+        finally:
+            engine.dispose()
+        if args.json:
+            _print_cli_payload('who', **payload)
+        else:
+            print(render(payload))
+        return 0
+    except Exception as exc:
+        if isinstance(exc, WhoNotFound):
+            exc = TaskCliError(str(exc), code='not_found')
+        _print_task_error(exc, help_command=help_command)
+        return 1
+
+
 def cmd_harness_status(args) -> int:
     """Print one bounded operational snapshot across Harness work types."""
 
@@ -20494,6 +20544,19 @@ def build_parser():
     model_requests_export_parser.add_argument("--to", required=True, metavar="DIR", help="Directory to export into")
     _add_json_noop(model_requests_export_parser)
 
+    who = subparsers.add_parser('who', help='Who is doing what right now', error_help_command='vibe who --help')
+    who.add_argument('--all', action='store_true', help='Include Sessions active in the last 24 hours (at most 100)')
+    lookup = who.add_mutually_exclusive_group()
+    lookup.add_argument('--bot', metavar='HANDLE', help='Show one Bot and the Sessions it dispatched')
+    lookup.add_argument('--session-id', metavar='ID', help='Show one Session with every field')
+    _add_json_flag(who)
+    who_set = who.add_subparsers(dest='who_command').add_parser('set', help="Write this Session's own line",
+                                                                error_help_command='vibe who set --help')
+    own = who_set.add_mutually_exclusive_group()
+    own.add_argument('line', nargs='?', help='What this Session is doing')
+    own.add_argument('--clear', action='store_true', help='Remove the own line')
+    who_set.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='Print the row as JSON')
+
     harness_parser = subparsers.add_parser(
         "harness",
         help="Inspect unified Harness live state and anomalies",
@@ -22145,6 +22208,8 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("schedule", "create"): "editor",
     ("schedule", "status"): "editor",
     ("schedule", "cancel"): "editor",
+    ("who",): "owner",
+    ("who", "set"): "owner",
     ("harness", "status"): "editor",
     ("task", "add"): "editor",
     ("task", "update"): "editor",
@@ -22581,6 +22646,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         if args.model_requests_command == "export":
             sys.exit(cmd_model_requests_export(args))
         parser.error("model-requests command is required")
+    if args.command == "who":
+        sys.exit(cmd_who(args))
     if args.command == "harness":
         if args.harness_command == "status":
             sys.exit(cmd_harness_status(args))
