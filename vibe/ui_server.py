@@ -10680,6 +10680,9 @@ def device_self_description():
         return jsonify({'error': str(exc)}), 400
     binding, subject, _, caller = viewer
     if has_ticket:
+        if device_channel_release.SHIPS_V1:
+            from vibe.ui_mobile_routes import retired_device_response
+            return retired_device_response()
         from core.mobile_health_contract import MobileError
         from sqlalchemy.exc import SQLAlchemyError
         from storage import device_health_tickets

@@ -1020,8 +1020,13 @@ def resolve_skills(
 
 
 def _mobile_device_paired() -> bool:
+    from storage.device_legacy_provider import serving_resolver, resolved_snapshot
     from storage.mobile_store import mobile_job_mode
 
+    opener = serving_resolver()
+    if opener is not None:
+        with resolved_snapshot(opener) as source:
+            return mobile_job_mode(source=source) == "paired"
     return mobile_job_mode() == "paired"
 
 
