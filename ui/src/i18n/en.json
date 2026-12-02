@@ -606,7 +606,6 @@
     "copied": "Copied",
     "copyFailed": "Copy failed, please copy it manually",
     "wrapLines": "Wrap lines",
-    "unwrapLines": "Disable line wrap",
     "localLinkUnavailable": "This local link only opens on the computer running Avibe.",
     "remove": "Remove",
     "removing": "Removing…",

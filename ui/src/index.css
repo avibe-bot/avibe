@@ -1552,10 +1552,14 @@ pre,
 }
 /* Action toolbar (wrap toggle + copy) for fenced code blocks. The wrapper is the
    positioning context so the buttons stay pinned top-right while an unwrapped
-   <pre> scrolls horizontally. */
+   <pre> scrolls horizontally. Reserve space for the 60px toolbar (2x28px + 4px
+   gap at right: 8px) so wrapped line 1 is never covered by the buttons. */
 .vr-markdown .vr-code-block {
   position: relative;
   max-width: 100%;
+}
+.vr-markdown .vr-code-block pre {
+  padding-right: 76px;
 }
 .vr-code-actions {
   position: absolute;
@@ -1591,8 +1595,14 @@ pre,
   background: var(--surface-3);
 }
 .vr-code-copy.is-copied { color: var(--mint-ink); border-color: rgba(91, 255, 160, 0.4); }
-/* Touch devices have no hover — keep the actions gently visible so they are tappable. */
+/* Touch devices have no hover — keep the actions gently visible in a top strip
+   above the first line so mobile wrapped prose keeps full horizontal width
+   without ever overlapping the buttons. */
 @media (hover: none) {
+  .vr-markdown .vr-code-block pre {
+    padding-top: 42px;
+    padding-right: 14px;
+  }
   .vr-code-actions { opacity: 0.6; }
 }
 .vr-markdown blockquote {

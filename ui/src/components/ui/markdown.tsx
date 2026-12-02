@@ -430,8 +430,7 @@ const CodeBlock: React.FC<{
   }, []);
 
   const copyLabel = copied ? t('common.copied') : t('common.copy');
-  const wrapAriaLabel = t('common.wrapLines');
-  const wrapTitle = wrapped ? t('common.unwrapLines') : t('common.wrapLines');
+  const wrapLabel = t('common.wrapLines');
 
   return (
     <div className="vr-code-block" {...sourceSpan}>
@@ -447,9 +446,9 @@ const CodeBlock: React.FC<{
           type="button"
           className={cn('vr-code-action', 'vr-code-wrap', wrapped && 'is-active')}
           onClick={onToggleWrap}
-          aria-label={wrapAriaLabel}
+          aria-label={wrapLabel}
           aria-pressed={wrapped}
-          title={wrapTitle}
+          title={wrapLabel}
         >
           <WrapText size={14} />
         </button>

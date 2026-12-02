@@ -793,7 +793,7 @@ describe('Markdown code block wrapping', () => {
     expect(pre?.classList.contains('is-wrapped')).toBe(true);
     expect(pre?.getAttribute('data-code-wrap')).toBe('true');
     expect(toggle.getAttribute('aria-pressed')).toBe('true');
-    expect(toggle.getAttribute('title')).toBe(en.common.unwrapLines);
+    expect(toggle.getAttribute('title')).toBe(en.common.wrapLines);
   });
 
   it.each([
@@ -830,7 +830,7 @@ describe('Markdown code block wrapping', () => {
     fireEvent.click(proseToggle);
     expect(prosePre?.classList.contains('is-wrapped')).toBe(true);
     expect(proseToggle.getAttribute('aria-pressed')).toBe('true');
-    expect(proseToggle.getAttribute('title')).toBe(en.common.unwrapLines);
+    expect(proseToggle.getAttribute('title')).toBe(en.common.wrapLines);
 
     cleanup();
 
@@ -842,7 +842,7 @@ describe('Markdown code block wrapping', () => {
     fireEvent.click(codeToggle);
     expect(codePre?.classList.contains('is-wrapped')).toBe(true);
     expect(codeToggle.getAttribute('aria-pressed')).toBe('true');
-    expect(codeToggle.getAttribute('title')).toBe(en.common.unwrapLines);
+    expect(codeToggle.getAttribute('title')).toBe(en.common.wrapLines);
     fireEvent.click(codeToggle);
     expect(codePre?.classList.contains('is-wrapped')).toBe(false);
     expect(codeToggle.getAttribute('aria-pressed')).toBe('false');
@@ -853,7 +853,7 @@ describe('Markdown code block wrapping', () => {
     const toggle = screen.getByRole('button', { name: zh.common.wrapLines });
 
     expect(toggle.getAttribute('aria-pressed')).toBe('true');
-    expect(toggle.getAttribute('title')).toBe(zh.common.unwrapLines);
+    expect(toggle.getAttribute('title')).toBe(zh.common.wrapLines);
 
     fireEvent.click(toggle);
     expect(toggle.getAttribute('aria-pressed')).toBe('false');
