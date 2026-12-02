@@ -1,5 +1,5 @@
 import en from '../../src/i18n/en.json' with { type: 'json' };
-import { expect, stubVoiceWorklet, test, type Page, type Request } from '../support/browserTest';
+import { expect, stubVoiceWorklet, test, type Page, type Request, type Response } from '../support/browserTest';
 import {
   approveSyntheticIdpLogin,
   assertZeroLoopbackViolations,
@@ -113,6 +113,257 @@ function classifyReferencedRoute(message: string): ReferencedRouteTemplate {
   if (/\/api\/events(?:\b|$)/.test(message)) return '/api/events';
   if (/\/api\/session(?:\s|$|\.)/.test(message)) return '/api/session';
   return 'unknown';
+}
+
+type Turn2SessionGetOutcome = {
+  count: number;
+  httpStatus: 200;
+  finishedBeforeReload: true;
+};
+
+function createTurn2SessionGetObserver(options: {
+  page: Page;
+  origin: string;
+  sessionId: string;
+  getDocSeq: () => number;
+}) {
+  const { page, origin, sessionId, getDocSeq } = options;
+  const expectedDocSeq = getDocSeq();
+  const encodedSessionId = encodeURIComponent(decodeURIComponent(sessionId));
+  const targetSessionPath = `/api/sessions/${encodedSessionId}`;
+  const targetSessionMessagesPath = `${targetSessionPath}/messages`;
+
+  type TrackedTurn2SessionGet = {
+    startedDocSeq: number;
+    status: number | null;
+    fromServiceWorker: boolean;
+    responseReceived: boolean;
+    requestFinished: boolean;
+    responseFinishedChecked: boolean;
+    responseFinishedError: string | null;
+    failed: boolean;
+    failureCategory: RequestFailureCategory | null;
+  };
+
+  let turn2PostObserved = false;
+  let unexpectedDocChange = false;
+  const trackedList: TrackedTurn2SessionGet[] = [];
+  const trackedByRequest = new WeakMap<Request, TrackedTurn2SessionGet>();
+  let onStateChange: (() => void) | null = null;
+
+  const notify = () => {
+    onStateChange?.();
+  };
+
+  const parseSameOriginMainFrameUrl = (req: Request): URL | null => {
+    try {
+      if (req.frame() !== page.mainFrame()) return null;
+    } catch {
+      return null;
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(req.url());
+    } catch {
+      return null;
+    }
+    if (parsed.origin !== origin || parsed.search !== '') return null;
+    return parsed;
+  };
+
+  const handleDomContentLoaded = () => {
+    unexpectedDocChange = true;
+    notify();
+  };
+
+  const handleRequest = (req: Request) => {
+    if (unexpectedDocChange || getDocSeq() !== expectedDocSeq) return;
+    const parsed = parseSameOriginMainFrameUrl(req);
+    if (!parsed) return;
+    if (req.method() === 'POST' && parsed.pathname === targetSessionMessagesPath) {
+      turn2PostObserved = true;
+      notify();
+      return;
+    }
+    if (!turn2PostObserved) return;
+    if (req.method() !== 'GET' || parsed.pathname !== targetSessionPath) return;
+
+    const entry: TrackedTurn2SessionGet = {
+      startedDocSeq: getDocSeq(),
+      status: null,
+      fromServiceWorker: false,
+      responseReceived: false,
+      requestFinished: false,
+      responseFinishedChecked: false,
+      responseFinishedError: null,
+      failed: false,
+      failureCategory: null,
+    };
+    trackedList.push(entry);
+    trackedByRequest.set(req, entry);
+    notify();
+  };
+
+  const handleResponse = (resp: Response) => {
+    const entry = trackedByRequest.get(resp.request());
+    if (!entry) return;
+    entry.responseReceived = true;
+    entry.status = resp.status();
+    entry.fromServiceWorker = resp.fromServiceWorker();
+    void resp.finished().then(
+      (finishErr) => {
+        entry.responseFinishedChecked = true;
+        if (finishErr) {
+          entry.responseFinishedError = finishErr.message || 'response_finished_error';
+        }
+        notify();
+      },
+      (err) => {
+        entry.responseFinishedChecked = true;
+        const msg = err instanceof Error ? err.message : String(err);
+        entry.responseFinishedError = msg || 'response_finished_error';
+        notify();
+      },
+    );
+    notify();
+  };
+
+  const handleRequestFinished = (req: Request) => {
+    const entry = trackedByRequest.get(req);
+    if (!entry) return;
+    entry.requestFinished = true;
+    notify();
+  };
+
+  const handleRequestFailed = (req: Request) => {
+    const entry = trackedByRequest.get(req);
+    if (!entry) return;
+    entry.failed = true;
+    entry.failureCategory = classifyRequestFailure(req.failure()?.errorText);
+    notify();
+  };
+
+  page.on('domcontentloaded', handleDomContentLoaded);
+  page.on('request', handleRequest);
+  page.on('response', handleResponse);
+  page.on('requestfinished', handleRequestFinished);
+  page.on('requestfailed', handleRequestFailed);
+
+  const dispose = () => {
+    onStateChange = null;
+    page.off('domcontentloaded', handleDomContentLoaded);
+    page.off('request', handleRequest);
+    page.off('response', handleResponse);
+    page.off('requestfinished', handleRequestFinished);
+    page.off('requestfailed', handleRequestFailed);
+  };
+
+  const evaluateBarrier = ():
+    | { done: true; result: Turn2SessionGetOutcome }
+    | { done: false; error?: Error } => {
+    if (unexpectedDocChange || getDocSeq() !== expectedDocSeq) {
+      return {
+        done: false,
+        error: new Error(
+          `Old document changed before Turn 2 target session GET finished `
+            + `(expected doc_seq=${expectedDocSeq}, actual=${getDocSeq()})`,
+        ),
+      };
+    }
+    for (const entry of trackedList) {
+      if (entry.failed) {
+        return {
+          done: false,
+          error: new Error(
+            `Turn 2 target session GET failed before reload (failure_category=${entry.failureCategory ?? 'unknown'})`,
+          ),
+        };
+      }
+      if (entry.responseReceived && entry.fromServiceWorker) {
+        return {
+          done: false,
+          error: new Error('Turn 2 target session GET was answered by a service worker instead of origin'),
+        };
+      }
+      if (entry.responseReceived && entry.status !== 200) {
+        return {
+          done: false,
+          error: new Error(`Turn 2 target session GET returned HTTP ${entry.status} instead of 200`),
+        };
+      }
+      if (entry.responseFinishedError !== null) {
+        return {
+          done: false,
+          error: new Error(
+            `Turn 2 target session GET response body did not finish cleanly before reload `
+              + `(${classifyRequestFailure(entry.responseFinishedError)})`,
+          ),
+        };
+      }
+    }
+    if (!turn2PostObserved || trackedList.length === 0) {
+      return { done: false };
+    }
+    const allFinished = trackedList.every(
+      (entry) =>
+        entry.startedDocSeq === expectedDocSeq
+        && entry.responseReceived
+        && entry.status === 200
+        && !entry.fromServiceWorker
+        && entry.requestFinished
+        && entry.responseFinishedChecked
+        && entry.responseFinishedError === null
+        && !entry.failed,
+    );
+    if (!allFinished) {
+      return { done: false };
+    }
+    return {
+      done: true,
+      result: {
+        count: trackedList.length,
+        httpStatus: 200,
+        finishedBeforeReload: true,
+      },
+    };
+  };
+
+  const waitUntilFinished = (timeoutMs: number): Promise<Turn2SessionGetOutcome> =>
+    new Promise<Turn2SessionGetOutcome>((resolve, reject) => {
+      let settled = false;
+      const finish = (cb: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        onStateChange = null;
+        cb();
+      };
+      const check = () => {
+        const verdict = evaluateBarrier();
+        if (verdict.done) {
+          finish(() => resolve(verdict.result));
+          return;
+        }
+        if (verdict.error) {
+          finish(() => reject(verdict.error));
+        }
+      };
+      const timer = setTimeout(() => {
+        finish(() => {
+          reject(
+            new Error(
+              `Timed out after ${timeoutMs}ms waiting for Turn 2 same-origin GET /api/sessions/:id `
+                + `(post_observed=${turn2PostObserved}, matching_gets=${trackedList.length}, `
+                + `finished_gets=${trackedList.filter((e) => e.requestFinished && e.responseFinishedChecked).length})`,
+            ),
+          );
+        });
+      }, timeoutMs);
+      onStateChange = check;
+      check();
+    });
+
+  return { waitUntilFinished, dispose };
 }
 
 async function readOAuthErrorPage(page: Page): Promise<{
@@ -422,6 +673,9 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       settled_phase: DiagPhase | null;
       settled_doc_seq: number | null;
       settled_rel_ms: number | null;
+      finished_phase: DiagPhase | null;
+      finished_doc_seq: number | null;
+      finished_rel_ms: number | null;
       http_status: number | null;
       failure_category: RequestFailureCategory | null;
     };
@@ -479,6 +733,9 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
         settled_phase: null,
         settled_doc_seq: null,
         settled_rel_ms: null,
+        finished_phase: null,
+        finished_doc_seq: null,
+        finished_rel_ms: null,
         http_status: null,
         failure_category: null,
       };
@@ -493,6 +750,13 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       rec.settled_doc_seq = docSeq;
       rec.settled_rel_ms = relMs();
       rec.http_status = resp.status();
+    });
+    page.on('requestfinished', (req) => {
+      const rec = sessionGetByRequest.get(req);
+      if (!rec) return;
+      rec.finished_phase = diagPhase;
+      rec.finished_doc_seq = docSeq;
+      rec.finished_rel_ms = relMs();
     });
     page.on('requestfailed', (req) => {
       const rec = sessionGetByRequest.get(req);
@@ -728,10 +992,28 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       await chatComposerEditor(page).click();
       await page.keyboard.type(probe2);
       await expect(sendButton(page)).toBeEnabled({ timeout: 10_000 });
-      await sendButton(page).click();
 
-      await expect(userRows(page).filter({ hasText: probe2 })).toHaveCount(1, { timeout: 20_000 });
-      await expect(assistantRows(page).filter({ hasText: reply2 })).toHaveCount(1, { timeout: 30_000 });
+      // Observe on the same old document BEFORE triggering Turn 2 so we wait for
+      // this turn's real same-origin GET /api/sessions/:id to return HTTP 200 and
+      // finish reading in the browser before reloading (preventing WebKit from
+      // aborting the in-flight refresh fetch during reload into an old-doc pageerror).
+      const turn2SessionGetObserver = createTurn2SessionGetObserver({
+        page,
+        origin,
+        sessionId,
+        getDocSeq: () => docSeq,
+      });
+      let turn2SessionGetBarrier: Turn2SessionGetOutcome;
+      try {
+        await sendButton(page).click();
+
+        await expect(userRows(page).filter({ hasText: probe2 })).toHaveCount(1, { timeout: 20_000 });
+        await expect(assistantRows(page).filter({ hasText: reply2 })).toHaveCount(1, { timeout: 30_000 });
+
+        turn2SessionGetBarrier = await turn2SessionGetObserver.waitUntilFinished(20_000);
+      } finally {
+        turn2SessionGetObserver.dispose();
+      }
 
       // Reload persistence: both independent replies must survive reload from real SQLite.
       const statsBeforeReload = await harness.eventStreamStats('a');
@@ -751,6 +1033,9 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
           dropped_event_streams: droppedStreams,
           event_streams_reconnected: statsAfterRecover.total_opened > statsBeforeDrop.total_opened,
           turn_2_reply_distinct_from_turn_1: reply2 !== reply1,
+          turn_2_session_get_count: turn2SessionGetBarrier.count,
+          turn_2_session_get_http_status: turn2SessionGetBarrier.httpStatus,
+          turn_2_session_get_finished_before_reload: turn2SessionGetBarrier.finishedBeforeReload,
           reload_persisted_both_replies: true,
         },
       });
