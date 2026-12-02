@@ -46,6 +46,28 @@ def released_health_protected(registry):
     return False
 
 
+def has_device_data(registry):
+    """A visibility decision for pre-move startup; never admission to a writer."""
+    from contextlib import closing
+    if released_health_protected(registry):
+        return True
+    try:
+        with closing(sqlite3.connect(registry.absolute().as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+            db.execute('BEGIN')
+            return _main_data_present(db)
+    except (sqlite3.DatabaseError, OSError):
+        # Missing/busy/unreadable main alone is not positive device evidence.
+        return False
+
+
+def _main_data_present(db):
+    names = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type IN ('table','view')")}
+    return any(t in names and db.execute(f'SELECT 1 FROM {t} LIMIT 1').fetchone()
+               for t in (*MAIN_TABLES, 'device_health_links')) or bool('state_meta' in names and db.execute(
+        "SELECT 1 FROM state_meta WHERE key='device.storage.cut.v1' OR key='device_channel_queue_incarnation_v1' "
+        "OR key GLOB 'device.health.source.v1:*' LIMIT 1").fetchone())
+
+
 def both_siblings_absent(registry):
     return all(released_health_absent(p) for p in {registry, registry.resolve()})
 

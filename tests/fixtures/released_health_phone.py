@@ -37,7 +37,7 @@ def main(tree: Path, home: Path, phase: str):
     mobile = '/api/mobile/device/v1/'
     native = ui_server.app.test_client()
     identity_path = home / 'phone.json'
-    if phase in {'pair', 'pair-local', 'pair-ended', 'pair-signed-null'}:
+    if phase in {'pair', 'pair-local', 'pair-ended', 'pair-signed-null', 'pending-connect'}:
         if phase in {'pair-local', 'pair-signed-null'}:
             del projection['access']['owner']['user_id']
             owner['owner_subject'] = None
@@ -49,6 +49,9 @@ def main(tree: Path, home: Path, phase: str):
         signed = client(login(config, 'owner', 'owner', installation='test-iphone'))
         store = mobile_store.MobileStore()
         req, _ = store.create_request('health.connect', owner)
+        if phase == 'pending-connect':
+            store.issue_pairing(req['id'], owner)
+            return
         if phase == 'pair-local':
             from storage import device_health_registry
             code = device_health_registry.issue_pairing(store, req['id'], owner, None)['pairing_code']

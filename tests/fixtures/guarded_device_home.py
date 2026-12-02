@@ -21,7 +21,14 @@ def released_device_data(tmp_path, monkeypatch):
             released.setattr(device_channel_release, 'SHIPS_V1', False)
             if kind == 'health':
                 private = registry.parent / 'mobile' / 'mobile.sqlite3'
-                MobileStore(private)
+                store = MobileStore(private)
+                who = {'id': 'fixture-instance', 'name': 'Fixture', 'owner': 'owner@test.invalid', 'owner_subject': 'owner'}
+                request, _ = store.create_request('health.connect', who, names=['steps'])
+                pairing = store.issue_pairing(request['id'], who)
+                store.pair(dict(pairing_code=pairing['pairing_code'], device_name='Fixture phone',
+                                platform='ios', app_version='1', metrics=['steps']), who)
+                with store.transaction(read_only=True) as db:
+                    assert db.execute('SELECT 1 FROM devices').fetchone()
                 assert private.is_file()
                 return
             assert kind == 'alarm' and registry == paths.get_sqlite_state_path()

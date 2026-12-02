@@ -223,6 +223,67 @@ def test_service_empty_move_checks_registry_alias_and_both_health_siblings(tmp_p
 
 
 @pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('layout', ['pending-blocker', 'pending-ui', 'protected-ui', 'protected-blocker', 'pending-clean'])
+def test_guarded_health_store_visibility_and_first_start(tmp_path, monkeypatch, layout):
+    import main
+    from vibe import device_start_messages, restart_supervisor
+    from tests.fixtures.device_fresh_paired import started_pair
+    from tests.test_device_health_cleanup import pair_health_install, phone
+    from tests.test_device_health_consent import Phone
+    from vibe.authorization import AuthorizationContext
+
+    protected = layout.startswith('protected')
+    released_home(tmp_path, 'v3.2.10', monkeypatch, 'released_health_phone.py', 'pair' if protected else 'pending-connect')
+    registry = paths.get_sqlite_state_path()
+    private = registry.parent / 'mobile' / 'mobile.sqlite3'
+    inode = private.stat().st_ino
+    with closing(sqlite3.connect(private.as_uri() + '?mode=ro', uri=True)) as db:
+        if not protected:
+            assert [db.execute(f'SELECT count(*) FROM {t}').fetchone()[0] for t in
+                    ('devices', 'health_days', 'requests', 'pairings')] == [0, 0, 1, 1]
+    config = V2Config.load()
+    restarts = []
+    monkeypatch.setattr(restart_supervisor, 'schedule_restart', lambda **kw: restarts.append(kw))
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    if layout == 'pending-clean':
+        with started_pair(monkeypatch, config, test_root=tmp_path) as source:
+            assert source.private == private and source.file_identity[1] == inode
+        pair_health_install(config, monkeypatch)
+        _, viewer, device = phone(config, 'new-phone')
+        ctx = AuthorizationContext(is_remote=True, subject='owner', instance_id=config.remote_access.vibe_cloud.instance_id,
+                                   instance_role='owner', instance_kind='personal')
+        linked = Phone(viewer, device, ctx, paired=True).enroll()
+        from core.handlers import devices
+        from tests.test_device_health_service import connect
+        grant = connect(linked, devices.invocation(), ['steps'])
+        assert grant and not restarts
+        return
+    role = 'ui' if layout.endswith('-ui') else 'service'
+    from tests.fake_pid_helpers import fake_pid
+    visible = handoff.processes.Generation(fake_pid(), '1234.5', role)
+    monkeypatch.setattr(handoff.processes, 'discover', lambda **_: {visible})
+    monkeypatch.setattr(handoff, '_role_pids', lambda: {'ui': visible.pid if role == 'ui' else None, 'service': None})
+    monkeypatch.setattr(handoff, '_DRAIN_SECONDS', 0)
+    if not protected:
+        monkeypatch.setattr(handoff, '_publish_status', lambda *a, **kw: pytest.fail('transient handoff status'))
+    try:
+        with main._shipping_preparation() as prepare:
+            prepare(config)
+        assert handoff.cut_state() == 'predecessor' and private.stat().st_ino == inode
+        with closing(sqlite3.connect(registry)) as db:
+            from storage.compatibility import read_compatibility_epoch
+            assert read_compatibility_epoch(db) == 3
+            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0106',)]
+        assert len(restarts) == int(protected and role == 'ui')
+        assert handoff._status_path().exists() == protected
+        assert bool(device_start_messages.format_handoff_message(handoff.local_status())) == protected
+        assert bool(device_update_hold.update_hold()) == protected
+    finally:
+        if runtime.current_process_owns_service_instance():
+            runtime.release_service_instance_lock()
+
+
+@pytest.mark.no_sqlite_template
 def test_lazy_ensure_stays_at_parent_until_service_moves_empty_home(tmp_path, monkeypatch):
     from storage import db as factory
     from storage.compatibility import read_compatibility_epoch

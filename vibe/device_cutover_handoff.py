@@ -355,6 +355,8 @@ def _unguarded(phase, reason, generation=None, blocker=None):
     if generation is not None:
         blocker = generation.blocker('awaiting_exit')
     if phase in ('initial', 'uninitialized', 'predecessor'):
+        if not _has_device_data():
+            return PreCutDeferred(reason, blocker)
         _status(reason, generation, blocker=blocker)
         return PreCutDeferred(reason, blocker)
     if phase in ('main', 'sealed'):
@@ -688,6 +690,11 @@ class _RequestRestart(_Abandon):
         self.records, self.generations = records, generations
 
 
+def _has_device_data():
+    from storage.device_empty_move import has_device_data
+    return has_device_data(paths.get_sqlite_state_path())
+
+
 def _drain(previous: set[processes.Generation]) -> None:
     recorded = processes.recorded_pids()
     live = processes.discover(retained=previous, recorded=recorded)
@@ -699,7 +706,8 @@ def _drain(previous: set[processes.Generation]) -> None:
         # outlive their records. Do not signal them or discard their identity.
         current = min(live, key=lambda item: (item.role, item.pid))
         if current != announced:
-            _status('waiting_for_previous_' + current.role, current)
+            if _has_device_data():
+                _status('waiting_for_previous_' + current.role, current)
             announced = current
         if time.monotonic() >= next_check:
             # Status can keep naming a retiring P long after the real UI PID
@@ -923,7 +931,8 @@ def _admitted_start(previous: set[processes.Generation]):
             try:
                 gate = held.enter_context(admission.CutoverUILease())
             except MigrationLockTimeout:
-                _status('waiting_for_admission')
+                if phase in ('main', 'sealed') or _has_device_data():
+                    _status('waiting_for_admission')
                 held.close()  # End the borrow, not the lifetime lock.
                 require_service_owner()
                 runtime.release_service_instance_lock(verify_owner=True)
@@ -969,6 +978,10 @@ def storage_start():
                 from vibe.restart_supervisor import schedule_restart
 
                 require_service_owner()
+                phase = _startup_phase()
+                if phase in ('initial', 'uninitialized', 'predecessor') and not _has_device_data():
+                    outcome = _unguarded(phase, request.reason, request.generation)
+                    break
                 refusal = _stop_refusal(request.records, request.generations)
                 if refusal is not None:
                     if attempt < 2:
