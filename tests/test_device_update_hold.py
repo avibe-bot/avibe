@@ -256,6 +256,25 @@ def test_do_upgrade_declines_without_planning_or_state(monkeypatch: pytest.Monke
     assert res["upgrade_result"]["label"] == "python main.py"
 
 
+@pytest.mark.parametrize('switched', [False, True], ids=['released', 'switched-no-responder'])
+def test_version_without_a_serving_device_generation(monkeypatch, switched):
+    # A UI can accept a request without any paired, staged controller behind it.
+    # Preserve the ordinary version fields; an absent key means legacy to the phone.
+    ordinary = {'current': 'fixture', 'latest': 'fixture', 'has_update': False}
+    monkeypatch.setattr(api, 'get_version_info', lambda: ordinary.copy())
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', switched)
+    response = ui_server.app.test_client().get('/api/version', base_url='http://127.0.0.1:5123')
+    assert response.status_code == 200
+    payload = response.get_json()
+    if switched:
+        assert type(payload.get('device_channel')) is int and payload.pop('device_channel') == 0
+        assert 'no-store' in response.headers['Cache-Control']
+        assert int(response.headers['Retry-After']) > 0
+    else:
+        assert 'device_channel' not in payload
+    assert payload == ordinary
+
+
 def test_get_version_info_omits_update_hold_when_clear_and_includes_when_held(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(api, "is_desktop_managed_runtime", lambda *_a, **_kw: False)
     monkeypatch.setattr(api, "get_build_identity", lambda: SimpleNamespace(kind="package", as_dict=lambda: {"kind": "package"}))

@@ -8539,7 +8539,14 @@ def slack_manifest():
 def version():
     from vibe import api
 
-    return jsonify(api.get_version_info())
+    payload = api.get_version_info()
+    if not device_channel_release.SHIPS_V1:
+        return jsonify(payload)
+    # A switched instance must never look legacy while its current responder is unproved.
+    response = jsonify({**payload, 'device_channel': 0})
+    response.headers['Cache-Control'] = 'no-store'
+    response.headers['Retry-After'] = '2'
+    return response
 
 
 _DESKTOP_UPDATE_ACK_TIMEOUT_SECONDS = 10.0
