@@ -900,6 +900,13 @@ class VibeyAgent(BaseAgent):
         if self._legacy_job_task is None or self._legacy_job_task.done():
             self._legacy_job_task = asyncio.create_task(self._resolve_legacy_jobs(), name="vibey-legacy-job-lookup")
 
+    async def stop_legacy_job_lookup(self) -> None:
+        """Join the current worker slice and release the scan's directory cursor."""
+        task, self._legacy_job_task = self._legacy_job_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     async def _resolve_legacy_jobs(self) -> None:
         scan = self._tools().find_legacy_jobs
         assert scan is not None
@@ -1635,10 +1642,12 @@ class VibeyAgent(BaseAgent):
         session_id = runtime.session_id
         # T2 before every run: idempotent, and a Turn that waited behind an aborted one
         # finds the call that abort left open on the same, still-held runtime.
-        if not await self._settle_open_calls(
+        settled = await self._settle_open_calls(
             runtime, stop=stop, defer_continued=defer_continued, wait_for_legacy=wait_for_legacy,
-        ):
-            return False
+        )
+        if settled is not True:
+            # None means T2 is already owned by a continuing Turn, not missing evidence.
+            return settled is None
         if not runtime.cwd:
             runtime.cwd = await asyncio.to_thread(self._session_workdir, session_id)
         if (defer_continued or stop is not None) and await self._deferred_continuation_open(session_id):
@@ -1697,7 +1706,7 @@ class VibeyAgent(BaseAgent):
         Stop's reason, while the Turn's own outcome is still being settled.
         """
         try:
-            if await self._settle_open_calls(runtime):
+            if await self._settle_open_calls(runtime) is True:
                 return True
         except Exception:
             # The calls stay open, and the recovery owner settles them once this Turn releases the Session.
@@ -1712,13 +1721,16 @@ class VibeyAgent(BaseAgent):
         stop: Optional[asyncio.Event] = None,
         defer_continued: bool = False,
         wait_for_legacy: bool = False,
-    ) -> bool:
+    ) -> Optional[bool]:
         """T2: one committed result for every open tool call, chosen from its job's state.
+
+        ``False`` means job lookup is still pending; ``None`` means the continuing Turn
+        already owns T2. Neither case admits inputs or writes a result in this pass.
 
         With ``stop``, a job still running is first waited for as its live call would wait
         (its foreground window from the job's launch, or until ``stop``), so only a job still
         running then is handed to a Watch. With ``defer_continued``, a running job whose Turn
-        is not yet settled is left to that Turn's owner and nothing is written: ``False``.
+        is not yet settled is left to that Turn's owner.
         """
         session_id = runtime.session_id
         open_calls = open_tool_calls((await self.store.load_for_run(session_id)).entries)
@@ -1780,7 +1792,7 @@ class VibeyAgent(BaseAgent):
             and work == "open"
             and any(suite.jobs.status(job_id).state == "running" for job_id in job_ids.values())
         ):
-            return False
+            return None
         if work == "stopped" and stop is None:
             # A Stop settled the Turn while its command outlived the run: it ends the command,
             # as it ends a live foreground command, rather than leaving it to a Watch.

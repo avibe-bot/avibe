@@ -6734,9 +6734,6 @@ async def test_startup_lookup_is_bounded_and_legacy_misses_settle_after_readines
         assert "path=fallback outcome=miss seconds=" in caplog.text
     finally:
         await recovery.stop()
-        if agent._legacy_job_task is not None and not agent._legacy_job_task.done():
-            agent._legacy_job_task.cancel()
-            await asyncio.gather(agent._legacy_job_task, return_exceptions=True)
 
 
 async def test_recovery_with_only_an_open_read_does_not_search_for_a_shell_job(engine, session, tmp_path, published):
