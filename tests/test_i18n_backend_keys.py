@@ -8,8 +8,10 @@ Both failure modes are cheap to catch here.
 
 from __future__ import annotations
 
+import ast
 import json
 import sys
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import pytest
@@ -61,6 +63,79 @@ def test_backend_bundles_have_identical_keys() -> None:
     assert sorted(en) == sorted(zh), (
         f"missing in zh: {sorted(set(en) - set(zh))}; missing in en: {sorted(set(zh) - set(en))}"
     )
+
+
+def _key_patterns(expr: ast.expr) -> set[str]:
+    """Literal alternatives, with '*' for values only known at runtime."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return {expr.value}
+    if isinstance(expr, ast.IfExp):
+        return _key_patterns(expr.body) | _key_patterns(expr.orelse)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        return {left + right for left in _key_patterns(expr.left) for right in _key_patterns(expr.right)}
+    if isinstance(expr, ast.JoinedStr):
+        parts = {""}
+        for term in expr.values:
+            value = term.value if isinstance(term, ast.FormattedValue) and not term.format_spec and term.conversion == -1 else term
+            parts = {left + right for left in parts for right in _key_patterns(value)}
+        return parts
+    return {"*"}
+
+
+def test_backend_translation_call_sites_resolve_in_both_catalogs() -> None:
+    """Scan the shipped server packages' direct calls and the common `_t` wrapper.
+
+    Exact literals and inline conditional alternatives must resolve as written.
+    Interpolated or concatenated keys with a literal prefix/suffix must match a
+    catalog family. A wildcard cannot prove which suffixes the caller emits;
+    fully computed keys (variables, cross-module maps, returned keys) and
+    indirect calls through a callable passed around need their owning tests.
+    """
+    root = I18N_DIR.parents[1]
+    bundles = {lang: _bundle(lang) for lang in ("en", "zh")}
+    missing = []
+    for package in ("config", "core", "modules", "storage", "vibe"):
+        for path in sorted((root / package).rglob("*.py")):
+            tree = ast.parse(path.read_bytes(), filename=str(path))
+            nodes = list(ast.walk(tree))
+            aliases = {
+                item.asname or item.name
+                for node in nodes if isinstance(node, ast.ImportFrom) and node.module == "vibe.i18n"
+                for item in node.names if item.name == "t"
+            }
+            modules = {
+                item.asname or item.name
+                for node in nodes if isinstance(node, ast.Import)
+                for item in node.names if item.name == "vibe.i18n"
+            } | {
+                item.asname or item.name
+                for node in nodes if isinstance(node, ast.ImportFrom) and node.module == "vibe"
+                for item in node.names if item.name == "i18n"
+            }
+            for node in nodes:
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                if not (
+                    isinstance(func, ast.Name) and func.id in aliases
+                    or isinstance(func, ast.Attribute) and (
+                        func.attr == "_t" or (func.attr == "t" and ast.unparse(func.value) in modules)
+                    )
+                ):
+                    continue
+                key = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "key"), None)
+                if key is None:
+                    continue
+                for pattern in sorted(_key_patterns(key) - {"*"}):
+                    for lang, bundle in bundles.items():
+                        if "*" in pattern:
+                            valid = any(fnmatchcase(key, pattern) for key in bundle)
+                        else:
+                            value = bundle.get(pattern)
+                            valid = isinstance(value, str) and t(pattern, lang) == value != pattern
+                        if not valid:
+                            missing.append(f"{path.relative_to(root)}:{node.lineno}: {lang} {pattern}")
+    assert not missing, "Unresolved backend translations:\n" + "\n".join(missing)
 
 
 def test_no_backend_translation_is_blank() -> None:

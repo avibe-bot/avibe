@@ -3464,13 +3464,13 @@ describe('AgentsPage Bots and Agents', () => {
   // docs/plans/bots.md D12; ui/design: agents/bots-redesign/at-limit. The page is where adding
   // is explained: both ways to add stay in place, disabled, with the reason and the count.
   it('keeps Add and Set as Bot in place once every place is taken, disabled and saying why', async () => {
-    const bots = botsState([mainBot, cso], { limit: { count: 5, max: 5 }, atLimit: true });
+    const bots = botsState([mainBot, cso], { limit: { count: 8, max: 8 }, atLimit: true });
     renderPage(agentsApi([vibey, mainAgent, csoAgent, helper]), { canManageAgents: true, bots });
     await waitFor(() => expect(agentRow('helper')).toBeTruthy());
 
     // The main Bot is in the list but not in the count, so the reason names it, beside the count.
-    const reason = 'bots.limit.reached:{"max":5,"main":"bots.mainDefaultName"}';
-    const places = 'bots.limit.places:{"taken":5,"max":5}';
+    const reason = 'bots.limit.reached:{"max":8,"main":"bots.mainDefaultName"}';
+    const places = 'bots.limit.places:{"taken":8,"max":8}';
     const add = screen.getByText('bots.addLabel').closest('button')!;
     expect(add.disabled).toBe(true);
     expect(within(add).getByText(places).parentElement).toBe(within(add).getByText(reason));
@@ -3487,7 +3487,7 @@ describe('AgentsPage Bots and Agents', () => {
   });
 
   it('adds from the page while a place is free', async () => {
-    const bots = botsState([mainBot, cso], { limit: { count: 4, max: 5 }, atLimit: false });
+    const bots = botsState([mainBot, cso], { limit: { count: 7, max: 8 }, atLimit: false });
     renderPage(agentsApi([vibey, mainAgent, csoAgent, helper]), { canManageAgents: true, bots });
     await waitFor(() => expect(agentRow('helper')).toBeTruthy());
 

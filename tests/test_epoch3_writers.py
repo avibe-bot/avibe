@@ -30,35 +30,41 @@ def db(tmp_path, monkeypatch):
     path = tmp_path / "writers.sqlite"
     migrations.run_migrations(path)
     engine = create_sqlite_engine(path)
-    monkeypatch.setattr(compatibility, "VERIFIED_PREDECESSOR_EPOCH", 3)
+    monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", 3)
     yield engine
     engine.dispose()
 
 
 @pytest.fixture
 async def cache_backend(monkeypatch):
-    monkeypatch.setattr(compatibility, "VERIFIED_PREDECESSOR_EPOCH", 3)
+    monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", 3)
     backend = _SQLite(adapter=False)
     await _started(backend)
     yield backend
     backend.close()
 
 
-@pytest.mark.parametrize("proof,epoch,expected", [(None, 3, False), (2, 3, False), (3, 2, False), (3, 3, True)])
-def test_shared_gate_requires_both_proof_and_boundary(db, monkeypatch, proof, epoch, expected):
-    monkeypatch.setattr(compatibility, "VERIFIED_PREDECESSOR_EPOCH", proof)
+@pytest.mark.parametrize("proof,epoch,compact,projection", [
+    (None, 3, False, False), (2, 3, False, False), (3, 2, False, True),
+    (3, 3, True, True), (3, 4, False, False),
+])
+def test_shared_gate_requires_both_proof_and_boundary(db, monkeypatch, proof, epoch, compact, projection):
+    # Give the migration proof the opposite answer. It cannot authorize or
+    # disable any of these writes, including when a later head is refused.
+    monkeypatch.setattr(compatibility, "VERIFIED_PREDECESSOR_EPOCH", None if proof == 3 else 3)
+    monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", proof)
     with db.begin() as conn:
         conn.execute(state_meta.update().where(state_meta.c.key == "compatibility_epoch").values(value_json=str(epoch)))
-        assert compatibility.permits_compact_writes(conn) is expected
+        assert compatibility.permits_compact_writes(conn) is compact
         snapshot = _secret_snapshot(conn)
         vault_service.audit(conn, "proxied", secret_name="KEY", access_snapshot=snapshot)
         body = json.loads(conn.execute(select(vault_audit.c.delivery).where(vault_audit.c.event == "proxied")).scalar_one())
-        assert ("ref" in body["_resource_access_snapshot"]) is expected
+        assert ("ref" in body["_resource_access_snapshot"]) is compact
         observation = catalog()
         skill_observability.record(conn, observation, enabled=lambda: True, now=NOW)
         body = json.loads(conn.execute(select(agent_events.c.content_json)).scalar_one())
-        assert ("entries_ref" in body) is expected
-        assert compatibility.permits_tool_trace_suppression(conn) is (proof in (2, 3) and (epoch == 2 or proof == 3))
+        assert ("entries_ref" in body) is compact
+        assert compatibility.permits_tool_trace_suppression(conn) is projection
 
 
 async def test_cache_response_and_audits_compact_without_losing_routes(cache_backend):
@@ -88,10 +94,10 @@ async def test_first_compact_audit_carries_old_snapshot_only_route(cache_backend
     backend = cache_backend
     _, _, old_route = _record(now=100, model="historical")
     _, _, current = _record(now=110)
-    monkeypatch.setattr(compatibility, "VERIFIED_PREDECESSOR_EPOCH", 2)
+    monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", 2)
     await backend.store.append_audit(SESSION, "attempt", {"version": 1, "cache": current, "cache_state": [old_route, current]})
     restored = await _restore(backend)
-    monkeypatch.setattr(compatibility, "VERIFIED_PREDECESSOR_EPOCH", 3)
+    monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", 3)
     await backend.store.append_audit(SESSION, "attempt", {
         "version": 1, "cache": current, "cache_state": list(restored.latest.values()),
     })
@@ -109,11 +115,11 @@ async def test_cache_prefixless_ties_no_usage_and_old_writer_interleave(cache_ba
     await backend.store.append_response(SESSION, message, final=True, cache=newer)
     await backend.store.append_response(SESSION, message, final=True, cache={**old, "started_at": 120, "input_tokens": None})
     assert (await _restore(backend)).latest[(old["provider"], old["model"])] == newer
-    monkeypatch.setattr(compatibility, "VERIFIED_PREDECESSOR_EPOCH", 2)
+    monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", 2)
     inline = {**old, "started_at": 130}
     await backend.store.append_response(SESSION, message, final=True, cache=inline)
     assert (await _restore(backend)).latest[(old["provider"], old["model"])] == inline
-    monkeypatch.setattr(compatibility, "VERIFIED_PREDECESSOR_EPOCH", 3)
+    monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", 3)
     await backend.store.append_audit(SESSION, "attempt", {"version": 1, "cache": old, "cache_state": [inline]})
     assert (await _restore(backend)).latest[(old["provider"], old["model"])] == inline
 
@@ -243,7 +249,7 @@ def test_skill_shared_lifetime_duplicate_and_old_inline_writer(db, monkeypatch):
         assert json.loads(read_content(conn, row)) == one["content"]
         conn.execute(agent_events.delete().where(agent_events.c.id == one["id"]))
         assert len(conn.execute(select(skill_catalogs)).all()) == 1
-        monkeypatch.setattr(compatibility, "VERIFIED_PREDECESSOR_EPOCH", 2)
+        monkeypatch.setattr(compatibility, "VERIFIED_COMPACT_WRITER_EPOCH", 2)
         third = catalog()
         assert skill_observability.record(conn, third, enabled=lambda: True, now=NOW) == "accepted"
         assert "entries" in json.loads(conn.execute(select(agent_events.c.content_json).where(agent_events.c.id == third["id"])).scalar_one())

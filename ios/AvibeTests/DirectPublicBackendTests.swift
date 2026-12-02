@@ -10,7 +10,7 @@ final class DirectPublicBackendTests: XCTestCase {
 
     // MARK: The address policy
 
-    func testOnlyPublicUnicastIPv4AddressesAreAllowed() {
+    func testOnlyPublicUnicastAndFakeIPIPv4AddressesAreAllowed() {
         let allowed: [[UInt8]] = [
             [104, 16, 132, 229],
             [1, 1, 1, 1],
@@ -21,6 +21,10 @@ final class DirectPublicBackendTests: XCTestCase {
             [192, 169, 0, 1],
             [198, 20, 0, 1],
             [223, 255, 255, 255],
+            // Fake-IP VPNs' range (benchmarking, 198.18.0.0/15): the VPN
+            // carries the connection, and WebKit's TLS is end to end.
+            [198, 18, 0, 1],
+            [198, 19, 255, 255],
         ]
         let refused: [[UInt8]] = [
             [0, 0, 0, 0],
@@ -34,8 +38,6 @@ final class DirectPublicBackendTests: XCTestCase {
             [192, 168, 1, 20],
             [192, 0, 0, 1],
             [192, 0, 2, 1],
-            [198, 18, 0, 1],
-            [198, 19, 255, 255],
             [198, 51, 100, 1],
             [203, 0, 113, 1],
             [224, 0, 0, 1],
@@ -62,6 +64,8 @@ final class DirectPublicBackendTests: XCTestCase {
             "2a00:1450:4001::1",
             "::ffff:104.16.132.229",
             "64:ff9b::104.16.132.229",
+            // A fake-IP VPN's address, IPv4-mapped.
+            "::ffff:198.18.0.7",
         ]
         let refused = [
             "::",
@@ -77,6 +81,8 @@ final class DirectPublicBackendTests: XCTestCase {
             "::ffff:127.0.0.1",
             "64:ff9b::10.0.0.1",
             "64:ff9b::100.64.0.1",
+            // A translator drops a non-global address (RFC 6052 section 3.1).
+            "64:ff9b::198.18.0.7",
             "4000::1",
         ]
         for text in allowed {
@@ -137,13 +143,15 @@ final class DirectPublicBackendTests: XCTestCase {
             )
             _ = try? await backend.open(authority)
         }
-        let fake = DirectResolvedAddress(ipv4: [198, 18, 0, 7])!
-        let mappedFake = DirectResolvedAddress(ipv6: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 198, 19, 1, 2])!
+        // A fake-IP address is dialled as IPv4 or IPv4-mapped; only behind
+        // the NAT64 prefix is it refused, and counted as `address_benchmark`.
+        let fake = DirectResolvedAddress(ipv6: [0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0, 198, 18, 0, 7])!
+        let secondFake = DirectResolvedAddress(ipv6: [0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0, 198, 19, 1, 2])!
         let lan = DirectResolvedAddress(ipv4: [192, 168, 1, 20])!
         let documentation = DirectResolvedAddress(ipv4: [203, 0, 113, 9])!
         let edge = DirectResolvedAddress(ipv4: [104, 16, 132, 229])!
 
-        await open(StandInResolver(.answer([fake, mappedFake])))
+        await open(StandInResolver(.answer([fake, secondFake])))
         await open(StandInResolver(.answer([fake, lan])))
         await open(StandInResolver(.answer([documentation])))
         await open(StandInResolver(.answer([])))

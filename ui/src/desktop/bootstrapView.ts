@@ -8,7 +8,7 @@
 
 export type BootstrapPhase = 'probing' | 'starting' | 'ready' | 'failed';
 
-export type NoticeCode =
+export type PlainNoticeCode =
   | 'preparing'
   | 'probing'
   | 'adopted'
@@ -28,9 +28,26 @@ export type NoticeCode =
   | 'database_disk_full'
   | 'database_disk_full_unconfirmed';
 
+export type StructuredNoticeCode =
+  | 'registry_link_target_missing'
+  | 'registry_unreadable'
+  | 'registry_recovery_files_present'
+  | 'registry_phase_unknown'
+  | 'registry_busy'
+  | 'partial_cut_waiting_for_recovery'
+  | 'partial_cut_waiting_for_process'
+  | 'partial_cut_record_conflict'
+  | 'device_recovery_failed'
+  | 'device_recovery_busy';
+
+export type NoticeCode = PlainNoticeCode | StructuredNoticeCode;
+
 export interface BootstrapNotice {
   code: string;
   seconds?: number;
+  pid?: number;
+  label?: string;
+  path?: string;
 }
 
 export interface BootstrapStatus {
@@ -41,6 +58,13 @@ export interface BootstrapStatus {
   retryable: boolean;
 }
 
+export interface StructuredNoticeEntry {
+  do: string;
+  why: string;
+}
+
+export type NoticeEntry = string | StructuredNoticeEntry;
+
 export interface BootstrapCatalog {
   retry: string;
   installationHelp: string;
@@ -48,26 +72,55 @@ export interface BootstrapCatalog {
   shellUnavailable: string;
   slowStart: string;
   genericFailure: string;
-  notices: Record<NoticeCode, string>;
+  notices: Record<PlainNoticeCode, string> & Record<StructuredNoticeCode, StructuredNoticeEntry>;
 }
 
 export interface BootstrapViewOptions {
   slow?: boolean;
   unavailable?: boolean;
+  supportEmail?: string;
 }
+
+export type BootstrapMessagePart =
+  | { kind: 'text'; text: string }
+  | { kind: 'mail'; email: string }
+  | { kind: 'command'; text: string };
 
 export interface BootstrapCardView {
   phase: BootstrapPhase;
   message: string;
+  messageParts: readonly BootstrapMessagePart[];
+  /** Secondary text under the body: slow-start hint while starting, or refusal reason ("why"). */
+  hint: string | null;
+  hintParts: readonly BootstrapMessagePart[];
   showHint: boolean;
   showTrack: boolean;
-  /** Validated local loopback origin, shown only on failure states that have one. */
+  /** Mono line: refusal process (`label (PID pid)`) or database path, otherwise validated loopback origin on failures. */
   origin: string | null;
   showRetry: boolean;
   showHelp: boolean;
   showActions: boolean;
   documentTitle: string;
 }
+
+export const DEFAULT_SUPPORT_EMAIL = 'support@avibe.bot';
+
+const MAIL_SUPPORT_TOKEN = '<mail>{{support}}</mail>';
+const INLINE_COMMAND_PATTERN = /\bvibe (?:status|start|stop|restart|upgrade)\b/g;
+
+/** Closed vocabulary of namable blocker process labels (excluding `* command unreadable`). */
+export const VALID_BLOCKER_LABELS: ReadonlySet<string> = new Set([
+  'python main.py',
+  'python service_main.py',
+  'python module main',
+  'python module vibe.service_main',
+  'python page server',
+  'process main.py',
+  'process service_main.py',
+  'process module main',
+  'process module vibe.service_main',
+  'process page server',
+]);
 
 export const NOTICE_CODES: ReadonlySet<string> = new Set<NoticeCode>([
   'preparing',
@@ -88,7 +141,95 @@ export const NOTICE_CODES: ReadonlySet<string> = new Set<NoticeCode>([
   'workbench_navigation_failed',
   'database_disk_full',
   'database_disk_full_unconfirmed',
+  'registry_link_target_missing',
+  'registry_unreadable',
+  'registry_recovery_files_present',
+  'registry_phase_unknown',
+  'registry_busy',
+  'partial_cut_waiting_for_recovery',
+  'partial_cut_waiting_for_process',
+  'partial_cut_record_conflict',
+  'device_recovery_failed',
+  'device_recovery_busy',
 ]);
+
+const PATH_NOTICE_CODES: ReadonlySet<NoticeCode> = new Set([
+  'registry_link_target_missing',
+  'registry_unreadable',
+  'registry_recovery_files_present',
+]);
+
+function isForbiddenPathCodeUnit(code: number): boolean {
+  return (
+    code < 0x20
+    || (code >= 0x7f && code <= 0x9f)
+    || code === 0x061c
+    || code === 0x200e
+    || code === 0x200f
+    || (code >= 0x202a && code <= 0x202e)
+    || (code >= 0x2066 && code <= 0x2069)
+  );
+}
+
+function isValidPathValue(path: unknown): path is string {
+  if (typeof path !== 'string' || path.length === 0) {
+    return false;
+  }
+  for (let index = 0; index < path.length; index += 1) {
+    if (isForbiddenPathCodeUnit(path.charCodeAt(index))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function interpolateSegment(segment: string, values: Record<string, string>): string {
+  return segment.replace(/\{\{([a-zA-Z0-9_]+)\}\}/g, (match, key: string) =>
+    Object.prototype.hasOwnProperty.call(values, key) ? (values[key] ?? match) : match,
+  );
+}
+
+function pushTextWithCommands(parts: BootstrapMessagePart[], text: string): void {
+  let cursor = 0;
+  for (const match of text.matchAll(INLINE_COMMAND_PATTERN)) {
+    const start = match.index ?? 0;
+    if (start > cursor) {
+      parts.push({ kind: 'text', text: text.slice(cursor, start) });
+    }
+    parts.push({ kind: 'command', text: match[0] });
+    cursor = start + match[0].length;
+  }
+  if (cursor < text.length) {
+    parts.push({ kind: 'text', text: text.slice(cursor) });
+  }
+}
+
+function renderTemplateParts(
+  template: string,
+  values: Record<string, string>,
+  supportEmail: string,
+): readonly BootstrapMessagePart[] {
+  const pieces = template.split(MAIL_SUPPORT_TOKEN);
+  const parts: BootstrapMessagePart[] = [];
+  pieces.forEach((piece, index) => {
+    if (index > 0) {
+      parts.push({ kind: 'mail', email: supportEmail });
+    }
+    const text = interpolateSegment(piece, values);
+    if (text.length > 0) {
+      pushTextWithCommands(parts, text);
+    }
+  });
+  return parts;
+}
+
+function joinParts(parts: readonly BootstrapMessagePart[]): string {
+  return parts.map((part) => (part.kind === 'mail' ? part.email : part.text)).join('');
+}
+
+function plainParts(text: string): readonly BootstrapMessagePart[] {
+  return text.length > 0 ? [{ kind: 'text', text }] : [];
+}
 
 export function selectLocale(languages: readonly string[]): 'en' | 'zh' {
   for (const language of languages) {
@@ -103,19 +244,64 @@ export function selectLocale(languages: readonly string[]): 'en' | 'zh' {
   return 'en';
 }
 
-export function localizeNotice(notice: BootstrapNotice, catalog: BootstrapCatalog): string {
+interface ResolvedNotice {
+  messageParts: readonly BootstrapMessagePart[];
+  hintParts: readonly BootstrapMessagePart[];
+  /** Optional mono-line detail (process or path) that replaces the loopback address on refused starts. */
+  detail: string | null;
+}
+
+function renderNoticeEntry(
+  entry: NoticeEntry,
+  values: Record<string, string>,
+  supportEmail: string,
+  detail: string | null = null,
+): ResolvedNotice {
+  if (typeof entry === 'string') {
+    return {
+      messageParts: renderTemplateParts(entry, values, supportEmail),
+      hintParts: [],
+      detail,
+    };
+  }
+  return {
+    messageParts: renderTemplateParts(entry.do, values, supportEmail),
+    hintParts: renderTemplateParts(entry.why, values, supportEmail),
+    detail,
+  };
+}
+
+function resolveNotice(
+  notice: BootstrapNotice,
+  catalog: BootstrapCatalog,
+  supportEmail = DEFAULT_SUPPORT_EMAIL,
+): ResolvedNotice {
   if (!NOTICE_CODES.has(notice.code)) {
-    return catalog.genericFailure;
+    return { messageParts: plainParts(catalog.genericFailure), hintParts: [], detail: null };
   }
   const code = notice.code as NoticeCode;
-  const template = catalog.notices[code];
-  if (code !== 'ready_timeout') {
-    return template;
+  const entry = catalog.notices[code];
+  if (code === 'ready_timeout') {
+    if (!Number.isSafeInteger(notice.seconds) || (notice.seconds ?? -1) < 0) {
+      return { messageParts: plainParts(catalog.genericFailure), hintParts: [], detail: null };
+    }
+    return renderNoticeEntry(entry, { seconds: String(notice.seconds) }, supportEmail);
   }
-  if (!Number.isSafeInteger(notice.seconds) || (notice.seconds ?? -1) < 0) {
-    return catalog.genericFailure;
+  if (code === 'partial_cut_waiting_for_process') {
+    const validPid = Number.isSafeInteger(notice.pid) && (notice.pid ?? 0) > 0;
+    const validLabel = typeof notice.label === 'string' && VALID_BLOCKER_LABELS.has(notice.label);
+    if (!validPid || !validLabel) {
+      return renderNoticeEntry(catalog.notices.partial_cut_waiting_for_recovery, {}, supportEmail);
+    }
+    return renderNoticeEntry(entry, {}, supportEmail, `${notice.label as string} (PID ${notice.pid})`);
   }
-  return template.replace('{{seconds}}', String(notice.seconds));
+  if (PATH_NOTICE_CODES.has(code)) {
+    if (!isValidPathValue(notice.path)) {
+      return { messageParts: plainParts(catalog.genericFailure), hintParts: [], detail: null };
+    }
+    return renderNoticeEntry(entry, {}, supportEmail, notice.path);
+  }
+  return renderNoticeEntry(entry, {}, supportEmail);
 }
 
 export function showInstallHelp(notice: BootstrapNotice): boolean {
@@ -133,6 +319,9 @@ export function showInstallHelp(notice: BootstrapNotice): boolean {
  * to the Workbench — a user does not need to read `127.0.0.1:port` on startup.
  * It is shown only in failure states that carry a validated origin, where it
  * supports diagnosis and anchors copy such as `runtime_ownership_lost`.
+ * Structured device-start refusals render action ("do") in the body, cause
+ * ("why") in the secondary line, and any validated process or database path on
+ * the mono line in place of the loopback address.
  */
 export function projectBootstrapCard(
   status: BootstrapStatus | null,
@@ -140,10 +329,15 @@ export function projectBootstrapCard(
   options: BootstrapViewOptions = {},
 ): BootstrapCardView {
   const slow = Boolean(options.slow);
+  const supportEmail = options.supportEmail || DEFAULT_SUPPORT_EMAIL;
   if (options.unavailable) {
+    const messageParts = plainParts(catalog.shellUnavailable);
     return {
       phase: 'failed',
       message: catalog.shellUnavailable,
+      messageParts,
+      hint: null,
+      hintParts: [],
       showHint: false,
       showTrack: false,
       origin: null,
@@ -154,9 +348,15 @@ export function projectBootstrapCard(
     };
   }
   if (!status) {
+    const preparing = catalog.notices.preparing;
+    const messageParts = plainParts(preparing);
+    const hintParts = slow ? plainParts(catalog.slowStart) : [];
     return {
       phase: 'probing',
-      message: catalog.notices.preparing,
+      message: preparing,
+      messageParts,
+      hint: slow ? catalog.slowStart : null,
+      hintParts,
       showHint: slow,
       showTrack: true,
       origin: null,
@@ -169,14 +369,26 @@ export function projectBootstrapCard(
 
   const isFailed = status.phase === 'failed';
   const trimmedOrigin = status.origin.trim();
-  const origin = isFailed && trimmedOrigin.length > 0 ? trimmedOrigin : null;
+  const fallbackOrigin = isFailed && trimmedOrigin.length > 0 ? trimmedOrigin : null;
   const showRetry = isFailed && status.retryable;
   const showHelp = isFailed && showInstallHelp(status.notice);
+  const resolved = resolveNotice(status.notice, catalog, supportEmail);
+  const showSlow = slow && status.phase !== 'failed' && status.phase !== 'ready';
+  const hintParts = resolved.hintParts.length > 0
+    ? resolved.hintParts
+    : showSlow
+      ? plainParts(catalog.slowStart)
+      : [];
+  const hint = hintParts.length > 0 ? joinParts(hintParts) : null;
+  const origin = isFailed ? (resolved.detail ?? fallbackOrigin) : null;
 
   return {
     phase: status.phase,
-    message: localizeNotice(status.notice, catalog),
-    showHint: slow && status.phase !== 'failed' && status.phase !== 'ready',
+    message: joinParts(resolved.messageParts),
+    messageParts: resolved.messageParts,
+    hint,
+    hintParts,
+    showHint: hintParts.length > 0,
     // The Runtime is either coming up or it is not; a determinate bar would be a
     // lie, and a bar after failure would suggest work is still happening.
     showTrack: !isFailed,

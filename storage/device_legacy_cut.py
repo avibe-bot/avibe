@@ -33,6 +33,14 @@ def readonly(path: Path, *, immutable: bool = False) -> Iterator[sqlite3.Connect
         yield conn
 
 
+def witness(source, role):
+    # Master adapter; the switch integration replaces only this opener with
+    # the verified role + trusted manifest digest + path context manager.
+    if role not in ('main','private') or (role=='private' and source.private is None):
+        raise ValueError('no such evidence role')
+    return readonly(source.baseline / (role + '.sqlite3'), immutable=True)
+
+
 def require(condition):
     if not condition:
         raise MobileError('private_storage_unavailable', 503)
@@ -82,8 +90,8 @@ def _classify(db, witnesses, op):
     effects = [evidence.removal_effect(a, r) for a, r in removes]
     removed = 'removed' in effects
     uncertain = (create['lease_token'] and not receipt) or 'uncertain' in effects
-    raw = next(evidence.raw_rows(witnesses, 'SELECT * FROM device_schedule_links WHERE operation_id=?', (key,)), None)
-    proof = evidence.decoded(raw) if raw is not None else None
+    from storage.device_evidence_read import schedule
+    proof, installed = schedule(witnesses, op)
     if uncertain or (receipt and receipt['state'] == 'scheduled' and create['terminal_state'] == 'cancelled'):
         return Classification('quarantine')
     if not create['lease_token']:
@@ -98,10 +106,7 @@ def _classify(db, witnesses, op):
     if not proof or proof['schedule_probe_binding'] or not proof['registry_activity_id']:
         return Classification('quarantine')
     scope = (proof['registry_binding'], proof['registry_subject'], proof['registry_device'])
-    witness = witnesses.execute("SELECT 1 FROM remote_device_sessions WHERE binding=? AND subject=? AND device_id=? "
-                                "AND identity_source='installation' AND kind='iphone_app' AND schedule_alias=? LIMIT 1",
-                                (*scope, op['bound_device_id'])).fetchone()
-    if not witness:
+    if not installed:
         return Classification('quarantine')
     # Releases promote the first claim to this installation. The pruned activity feed
     # is neither a detach ledger nor evidence that the OS still has the item.
@@ -125,7 +130,7 @@ def stage_items(source: SealedSource) -> bool:
     Recovery may enumerate again; a committed disposition is never overwritten.
     Empty schedule roots do not materialize a private store.
     """
-    with readonly(source.main) as db, readonly(source.baseline / 'main.sqlite3', immutable=True) as witnesses:
+    with readonly(source.main) as db, witness(source, 'main') as witnesses:
         ops = evidence.raw_rows(db, f'SELECT rowid AS source_rowid,* FROM {OPS} ORDER BY operation_id')
         store = None
         for op in ops:

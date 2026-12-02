@@ -59,7 +59,47 @@
       "ready_timeout": "The Avibe Runtime did not become ready within {{seconds}} seconds.",
       "workbench_navigation_failed": "Avibe could not open the Workbench in this window.",
       "database_disk_full": "Avibe couldn't update its database because the disk is full. Nothing was changed. Free some space on the disk that holds your Avibe data, then choose Try again.",
-      "database_disk_full_unconfirmed": "Avibe couldn't update its database because the disk is full. Free some space on the disk that holds your Avibe data, then choose Try again."
+      "database_disk_full_unconfirmed": "Avibe couldn't update its database because the disk is full. Free some space on the disk that holds your Avibe data, then choose Try again.",
+      "partial_cut_waiting_for_recovery": {
+        "do": "Restart this computer, then open Avibe again.",
+        "why": "The last update didn't finish, and an older Avibe may still be running."
+      },
+      "partial_cut_waiting_for_process": {
+        "do": "Quit the program below and choose Try again, or restart this computer and open Avibe again.",
+        "why": "The last update didn't finish, and Avibe is waiting for that program to exit."
+      },
+      "registry_link_target_missing": {
+        "do": "Put the database file back (for example reconnect the drive it is on), then choose Try again.",
+        "why": "Avibe's database is a link to a file that can't be found. Nothing was changed. To start fresh instead, remove the link."
+      },
+      "registry_unreadable": {
+        "do": "Check that the drive holding the database is connected and the file can be read, then choose Try again.",
+        "why": "Avibe couldn't read its database. Nothing was changed."
+      },
+      "registry_recovery_files_present": {
+        "do": "Put the database file back (for example from a backup), leave the files beside it as they are, then choose Try again.",
+        "why": "Avibe's database is missing or empty. Nothing was changed. If you have no backup, send the output of vibe status and the newest log file to <mail>{{support}}</mail>."
+      },
+      "registry_busy": {
+        "do": "Wait a moment and choose Try again; if it still doesn't start, restart this computer.",
+        "why": "Another program is using Avibe's database."
+      },
+      "registry_phase_unknown": {
+        "do": "Restart this computer, then open Avibe again.",
+        "why": "Avibe couldn't tell what state its database is in, so it didn't start and changed nothing; that alone doesn't mean data is lost. If it still happens after the restart, don't delete, move or replace any Avibe files, and send the output of vibe status and the newest log file to <mail>{{support}}</mail>."
+      },
+      "partial_cut_record_conflict": {
+        "do": "Restart this computer, then open Avibe again.",
+        "why": "The last update didn't finish, and Avibe's record of its earlier processes doesn't match what is running. If it still happens after the restart, don't delete, move or replace any Avibe files, and send the output of vibe status and the newest log file to <mail>{{support}}</mail>."
+      },
+      "device_recovery_failed": {
+        "do": "Restart this computer, then open Avibe again.",
+        "why": "Avibe couldn't finish its update, so it didn't start. If it still happens after the restart, don't delete, move or replace any Avibe files, and send the output of vibe status and the newest log file to <mail>{{support}}</mail>."
+      },
+      "device_recovery_busy": {
+        "do": "Wait a moment and choose Try again; if it still doesn't start, restart this computer.",
+        "why": "Avibe's data is in use right now, so the update couldn't finish."
+      }
     },
     "tray": {
       "open": "Open Avibe",
@@ -321,7 +361,9 @@
       "sentTo": "Code sent to",
       "changeEmail": "Change email",
       "label": "Enter the 6-digit code from your email",
-      "hint": "Enter the 6-digit code from your email",
+      "paste": "Paste code",
+      "pasteDesktopHint": "Can’t read the clipboard. Click the field and press ⌘V or Ctrl+V.",
+      "pastePhoneHint": "Can’t read the clipboard. Press and hold the field, then choose Paste.",
       "verify": "Verify and sign in",
       "verifying": "Verifying…",
       "resendPrompt": "Didn’t receive a code?",
@@ -1289,6 +1331,61 @@
       "testFailureNotLoggedIn": "The backend CLI did not find a signed-in account. Sign in again, then rerun the test.",
       "testFailureCliFailed": "The CLI exited with an error. Expand the raw output below to see what it said.",
       "testConnectionRawOutputLabel": "Raw output",
+      "addAssistant": {
+        "entryTitle": "Add another assistant",
+        "entryNote": "Works with any agent supporting ACP",
+        "entryAction": "Add",
+        "dialogTitle": "Add another assistant",
+        "configureTitle": "Configure {{name}}",
+        "dialogDescription": "Connect an assistant installed on this computer. Avibe runs its start command to try it and see what it supports. Works with any ACP agent.",
+        "modeAriaLabel": "How to add",
+        "tabList": "Common assistants",
+        "tabCustom": "Enter command",
+        "searchPlaceholder": "Search common assistants ({{count}} available)",
+        "noMatch": "No matching assistants. Switch to \"Enter command\" to add it directly.",
+        "nameLabel": "Assistant name",
+        "namePlaceholder": "e.g. Kimi",
+        "commandLabel": "Start command",
+        "commandPlaceholder": "e.g. kimi acp",
+        "commandHelper": "Install and sign in via your terminal first, then enter the start command or full executable path.",
+        "permissionNote": "Like other assistants, it runs commands directly on your computer without asking each time.",
+        "testAction": "Test connection",
+        "testingAction": "Testing…",
+        "retryAction": "Try again",
+        "editAction": "Edit",
+        "saveAction": "Save",
+        "tryingTitle": "Testing connection to {{name}}…",
+        "tryingSubtitle": "Starting the process and checking what it supports. This usually takes a few seconds.",
+        "probePrompt": "Hi",
+        "capCanChat": "Can chat",
+        "capCanResume": "Can continue past chats",
+        "capResumeFallback": "Continues from a summary after idle or restart",
+        "capCanChooseModel": "Can choose model",
+        "capModelFallback": "Model is chosen by the assistant",
+        "capSignedIn": "Signed in",
+        "capNeedsSignIn": "Run it in your terminal to sign in first",
+        "trialPromptLabel": "Send a trial message",
+        "trialDefaultPrompt": "Hi, say hello",
+        "trialSend": "Send",
+        "trialCardTitle": "Trial message",
+        "localCommand": "Local command",
+        "statusDisabled": "Disabled",
+        "rowTestAction": "Test",
+        "removeButton": "Remove assistant",
+        "removeConfirm": "After removing it, you can't start or continue sessions with it. Existing history stays.",
+        "notFoundTitle": "Command {{command}} was not found on this computer",
+        "notFoundBody": "Install {{name}} in your terminal first, or replace the command above with its full path (for example /usr/local/bin/{{command}}), then try again.",
+        "errors": {
+          "unsupported_protocol": "This command didn't answer in ACP. Many assistants need a flag for it, for example gemini --acp.",
+          "session_failed": "Couldn't connect to this assistant. Make sure it runs in your terminal, then try again.",
+          "connection_failed": "Couldn't connect to this assistant. Make sure it runs in your terminal, then try again.",
+          "timed_out": "The assistant didn't respond. Try again.",
+          "incomplete_response": "Connected, but the trial message didn't get a complete reply. Send it again.",
+          "empty_response": "Connected, but the trial message didn't get a complete reply. Send it again.",
+          "reply_too_large": "The reply is too long to show here. Try a shorter message.",
+          "needs_sign_in": "Run it in your terminal to sign in first"
+        }
+      },
       "activeAuthOauth": "Active: OAuth",
       "activeAuthApiKey": "Active: API Key",
       "claudeActiveAuthCredential": "Active: Credential",
@@ -8060,6 +8157,13 @@
       "installing": "Installing the update…",
       "restarting": "Restarting Avibe…",
       "restartingHost": "The computer running Avibe is restarting it. Reconnecting automatically…",
+      "restartBlocked": "The new version is installed, but Avibe couldn't restart by itself. Restart Avibe to finish the update.",
+      "cutoverHoldNamedTitle": "Quit the program below, or restart the computer running Avibe, then update again.",
+      "cutoverHoldNamedDetail": "The update was not installed: the last update hasn't finished, and Avibe is waiting for that program to exit. Automatic updates try again by themselves.",
+      "cutoverHoldMono": "{{label}} (PID {{pid}})",
+      "cutoverHoldTitle": "Restart Avibe; if it is still the same, restart the computer running it, then update again.",
+      "cutoverHoldDetail": "The update was not installed: the last update hasn't finished. Automatic updates try again by themselves.",
+      "cutoverHoldRestartComputerTitle": "Restart the computer running Avibe, then update again.",
       "verifying": "Confirming the new version…",
       "updated": "Update installed",
       "updatedTo": "Updated to {{version}}",

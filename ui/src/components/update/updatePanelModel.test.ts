@@ -91,6 +91,75 @@ describe("a standalone Runtime's own report of an install", () => {
     // A Runtime that predates the report sends no field at all.
     expect(modelFromRuntime(runtime(undefined), idle).status).toEqual({ kind: 'available', version: '3.2.8rc4' });
   });
+
+  it('distinguishes installed_restart_blocked from install_failed and missing upgrade_result', () => {
+    const blocked = { state: 'installed_restart_blocked' as const, installed_version: '3.2.11', running_version: '3.2.10' };
+    // From GET /api/version after restart supervisor fails, even when instanceUpdateModel marks result.ok = false.
+    expect(modelFromRuntime({ ...runtime(null), upgrade_result: blocked }, idle).status)
+      .toEqual({ kind: 'restart-blocked' });
+    expect(modelFromRuntime({ ...runtime(null), upgrade_result: blocked }, { ...idle, result: { ok: false, target: '3.2.11' } }).status)
+      .toEqual({ kind: 'restart-blocked' });
+    // From POST /api/upgrade synchronous restart scheduling failure (ok: true, restarting: false).
+    expect(modelFromRuntime(runtime(null), { ...idle, result: { ok: true, target: '3.2.11', outcome: blocked } }).status)
+      .toEqual({ kind: 'restart-blocked' });
+    // Manual restart from the blocked state shows restarting (info), not green updated.
+    expect(modelFromRuntime({ ...runtime(null), upgrade_result: blocked }, { ...idle, restarting: true }).status)
+      .toEqual({ kind: 'restarting' });
+
+    // A fresher server state clears a stale local blocked result (installed_and_running or current catches up).
+    const running = { state: 'installed_and_running' as const, installed_version: '3.2.11', running_version: '3.2.11' };
+    expect(modelFromRuntime(
+      { current: '3.2.11', latest: '3.2.11', has_update: false, error: null, install: null, upgrade_result: running },
+      { ...idle, result: { ok: true, target: '3.2.11', outcome: blocked } },
+    ).status).toEqual({ kind: 'current', awaitingStable: false });
+    expect(modelFromRuntime(
+      { current: '3.2.11', latest: '3.2.11', has_update: false, error: null, install: null },
+      { ...idle, result: { ok: true, target: '3.2.11', outcome: blocked } },
+    ).status).toEqual({ kind: 'current', awaitingStable: false });
+
+    // install_failed keeps today's failure state.
+    const failed = { state: 'install_failed' as const, installed_version: null, running_version: '3.2.10' };
+    expect(modelFromRuntime(runtime(null), { ...idle, result: { ok: false, target: '3.2.11', outcome: failed } }).status)
+      .toEqual({ kind: 'update-failed', reason: 'install', retry: true });
+
+    // installed_restart_pending and installed_and_running keep today's flow.
+    const pending = { state: 'installed_restart_pending' as const, installed_version: '3.2.11', running_version: '3.2.10' };
+    expect(modelFromRuntime(
+      { ...runtime({ phase: 'restarting', target: '3.2.11', started_at: '2026-12-01T00:00:00Z' }), upgrade_result: pending },
+      idle,
+    ).status).toEqual({ kind: 'updated', version: '3.2.11', restarting: true });
+
+    expect(modelFromRuntime(
+      { current: '3.2.11', latest: '3.2.11', has_update: false, error: null, install: null, upgrade_result: running },
+      idle,
+    ).status).toEqual({ kind: 'current', awaitingStable: false });
+
+    // Missing upgrade_result (old server) keeps today's failure/available behavior and never treats missing as success.
+    expect(modelFromRuntime(runtime(null), { ...idle, result: { ok: false, target: '3.2.11' } }).status)
+      .toEqual({ kind: 'update-failed', reason: 'install', retry: true });
+    expect(modelFromRuntime(runtime(null), idle).status)
+      .toEqual({ kind: 'available', version: '3.2.8rc4' });
+  });
+
+  it('maps update_hold on runtime, desktop state, and desktop relay to cutover-hold', () => {
+    const namedHold = { reason: 'waiting_for_previous_service', pid: 4242, label: 'python main.py' };
+    expect(modelFromRuntime({ ...runtime(null), update_hold: namedHold }, idle).status)
+      .toEqual({ kind: 'cutover-hold', reason: 'waiting_for_previous_service', pid: 4242, label: 'python main.py' });
+
+    const conflictHold = { reason: 'record_conflict', pid: 4242, label: 'python main.py' };
+    expect(modelFromRuntime({ ...runtime(null), update_hold: conflictHold }, idle).status)
+      .toEqual({ kind: 'cutover-hold', reason: 'record_conflict' });
+
+    expect(modelFromDesktopState(
+      { phase: 'available', latest: '3.2.8', channel: 'stable', skippedVersion: null, interactive: true, updateHold: namedHold },
+      { current: '3.2.7' },
+    ).status).toEqual({ kind: 'cutover-hold', reason: 'waiting_for_previous_service', pid: 4242, label: 'python main.py' });
+
+    expect(modelFromDesktopRelay(
+      relay({ phase: 'available', latest: '3.2.8', has_update: true, update_hold: { reason: 'coverage_unknown' } }),
+      { requesting: false, error: null, timedOut: false, disconnected: false },
+    ).status).toEqual({ kind: 'cutover-hold', reason: 'coverage_unknown' });
+  });
 });
 
 describe('a host-started install on a desktop-managed host', () => {

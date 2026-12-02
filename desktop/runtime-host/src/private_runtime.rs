@@ -809,7 +809,7 @@ fn installed_runtime(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
     use zip::write::SimpleFileOptions;
@@ -833,7 +833,7 @@ mod tests {
         }
     }
 
-    fn write_bundle(root: &Path, extra_entry: Option<&str>) -> RuntimeBundleManifest {
+    pub(crate) fn write_bundle(root: &Path, extra_entry: Option<&str>) -> RuntimeBundleManifest {
         write_bundle_with_compression(root, extra_entry, CompressionMethod::Deflated)
     }
 

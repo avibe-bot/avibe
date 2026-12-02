@@ -30,18 +30,23 @@ WINDOWS_AGENT_PATHS = frozenset({
     'core/agent_core/tools/base.py',
     'core/agent_core/tools/edit.py',
     'core/agent_core/tools/edit_diff.py',
+    'core/agent_core/tools/job_wrapper.py',
+    'core/agent_core/tools/jobs.py',
     'core/agent_core/tools/normalize.py',
     'core/agent_core/tools/paths.py',
     'core/agent_core/tools/read.py',
     'core/agent_core/tools/text.py',
     'core/agent_core/tools/truncate.py',
     'core/agent_core/tools/windows_files.py',
+    'core/agent_core/tools/windows_job.py',
     'core/agent_core/tools/write.py',
     'core/file_browser_service.py',
     'core/live_database_files.py',
     'tests/agent_core/tools/test_args.py',
     'tests/agent_core/tools/test_database_file_reads.py',
     'tests/agent_core/tools/test_file_kinds.py',
+    'tests/agent_core/tools/test_jobs_retention.py',
+    'tests/agent_core/tools/test_jobs_windows.py',
     'tests/agent_core/tools/test_normalize.py',
     'tests/agent_core/tools/test_read.py',
     'tests/agent_core/tools/test_write_edit.py',
@@ -136,7 +141,7 @@ def _standard_portfolio(paths: tuple[str, ...]) -> tuple[set[str], set[str]]:
         groups.add('desktop')
     if 'admission' in named:
         groups.add('identity')
-    if 'core/update_checker.py' in paths:
+    if 'upgrade-runtime' in named:
         groups.add('install')
     return groups, set(LINUX).union(*(PROOFS[g] for g in groups))
 

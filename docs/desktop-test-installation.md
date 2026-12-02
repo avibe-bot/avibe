@@ -36,11 +36,15 @@ Accessibility and Screen Recording permissions, and Keychain access you allowed,
 across updates. Earlier ad-hoc builds changed identity with every build: after
 moving from one of them to a signed build, grant those permissions once more.
 
-The Windows NSIS installer carries a timestamped Authenticode signature.
-Windows may still ask you to confirm the first time you run it. If a prompt
-reports an unknown publisher, do not continue: delete the download and fetch it
-again. Keep Gatekeeper, SmartScreen, and antivirus enabled; managed machines may
-require administrator approval.
+Current Windows NSIS installers carry a timestamped Authenticode signature
+(earlier releases were unsigned). From 3.2.11 (`gh-v3.2.11rc1`) on, the
+installed `avibe-desktop.exe` and `computer-use\cua-driver.exe` are signed by
+the same publisher too, and `.SIGNATURE` lists all three; releases up to 3.2.10
+sign only the installer. Bundled Python and Node executables keep their upstream
+signatures or lack of one. Windows may still ask you to confirm the first time
+you run it. If a prompt reports an unknown publisher, do not continue: delete
+the download and fetch it again. Keep Gatekeeper, SmartScreen, and antivirus
+enabled; managed machines may require administrator approval.
 
 Python, Avibe, Node, and npm are bundled; no separate installation is required.
 Agent backends are detected or installed when selected in Avibe.
@@ -79,6 +83,3 @@ the macOS app or use the Windows system uninstaller. Removing only the app does
 not perform that cleanup. Sessions, settings, credentials, and projects under
 `~/.avibe` remain available for reinstall; external backend installations are
 untouched. Closing the window alone does not stop the Runtime.
-
-Windows installer signing (Authenticode) is tracked in
-[#1976](https://github.com/avibe-bot/avibe/issues/1976).

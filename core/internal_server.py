@@ -2054,6 +2054,20 @@ def create_app(
         asyncio.create_task(_runner(), name="vault-request-notification")
         return {"ok": True, "queued": True}
 
+    @app.post("/internal/bots/reset-conversation/{session_id}")
+    async def _reset_bot_conversation(session_id: str, language: str = "en") -> Any:
+        # The Web adapter owns browser authorization; this is private controller
+        # transport, not part of the versioned CLI/tool control operation table.
+        from vibe.i18n import t
+
+        result = await manager.reset_bot_conversation(
+            session_id, notice=t("error.conversationReset.divider", language),
+        )
+        if result["ok"]:
+            return result
+        status = 503 if result["code"] == "session_reset_unavailable" else 409
+        return JSONResponse(status_code=status, content=result)
+
     @app.post("/internal/cancel/{session_id}")
     async def _cancel(session_id: str, run_id: str | None = None) -> Any:
         """HTTP adapter: delegate Stop to the turn owner (FSM, Phase 1b) and map its

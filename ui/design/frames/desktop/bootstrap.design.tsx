@@ -8,6 +8,7 @@ import type { BootstrapStatus } from '@/desktop/bootstrapView';
 import { frames, type FrameSpec } from '../../frame';
 
 const LOOPBACK_ORIGIN = 'http://127.0.0.1:5123';
+const SAMPLE_DB_PATH = '/Users/alex/.avibe/state/vibe.sqlite';
 
 const frame = (
   name: string,
@@ -62,6 +63,76 @@ const designFrames = frames([
     origin: '',
     attempt: 0,
     notice: { code: 'runtime_not_found' },
+    retryable: true,
+  }),
+  frame('failed-device-partial-cut', '失败卡片 · A1 更新中断（无明确进程）', {
+    phase: 'failed',
+    origin: LOOPBACK_ORIGIN,
+    attempt: 1,
+    notice: { code: 'partial_cut_waiting_for_recovery' },
+    retryable: true,
+  }),
+  frame('failed-device-partial-cut-process', '失败卡片 · A1 更新中断（等待明确进程退出）', {
+    phase: 'failed',
+    origin: LOOPBACK_ORIGIN,
+    attempt: 1,
+    notice: { code: 'partial_cut_waiting_for_process', pid: 4821, label: 'python main.py' },
+    retryable: true,
+  }),
+  frame('failed-device-link-target-missing', '失败卡片 · A2 数据库链接指向的文件不见了', {
+    phase: 'failed',
+    origin: LOOPBACK_ORIGIN,
+    attempt: 1,
+    notice: { code: 'registry_link_target_missing', path: SAMPLE_DB_PATH },
+    retryable: true,
+  }),
+  frame('failed-device-db-unreadable', '失败卡片 · A3 数据库无法读取', {
+    phase: 'failed',
+    origin: LOOPBACK_ORIGIN,
+    attempt: 1,
+    notice: { code: 'registry_unreadable', path: SAMPLE_DB_PATH },
+    retryable: true,
+  }),
+  frame('failed-device-recovery-files', '失败卡片 · A4 数据库缺失但配套文件仍在', {
+    phase: 'failed',
+    origin: LOOPBACK_ORIGIN,
+    attempt: 1,
+    notice: { code: 'registry_recovery_files_present', path: SAMPLE_DB_PATH },
+    retryable: true,
+  }),
+  frame('failed-device-db-busy', '失败卡片 · A5 数据库正被其他程序占用', {
+    phase: 'failed',
+    origin: LOOPBACK_ORIGIN,
+    attempt: 1,
+    notice: { code: 'registry_busy' },
+    retryable: true,
+  }),
+  frame('failed-device-phase-unknown', '失败卡片 · A6 无法确定数据库状态', {
+    phase: 'failed',
+    origin: LOOPBACK_ORIGIN,
+    attempt: 1,
+    notice: { code: 'registry_phase_unknown' },
+    retryable: true,
+  }),
+  frame('failed-device-record-conflict', '失败卡片 · A7 更新中断且进程记录冲突', {
+    phase: 'failed',
+    origin: LOOPBACK_ORIGIN,
+    attempt: 1,
+    notice: { code: 'partial_cut_record_conflict' },
+    retryable: true,
+  }),
+  frame('failed-device-recovery-failed', '失败卡片 · 设备功能更新未能完成', {
+    phase: 'failed',
+    origin: LOOPBACK_ORIGIN,
+    attempt: 1,
+    notice: { code: 'device_recovery_failed' },
+    retryable: true,
+  }),
+  frame('failed-device-recovery-busy', '失败卡片 · 设备功能更新时数据正被占用', {
+    phase: 'failed',
+    origin: LOOPBACK_ORIGIN,
+    attempt: 1,
+    notice: { code: 'device_recovery_busy' },
     retryable: true,
   }),
 ]);

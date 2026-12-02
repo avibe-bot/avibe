@@ -33,6 +33,14 @@ def pair_health_install(config, monkeypatch):
     assert reconcile_instance_binding(instance_id=cloud.instance_id, instance_kind=cloud.instance_kind)['ready']
 
 
+def swept(store):
+    """What the service's Health maintenance does within a minute of starting: it asks the issuer
+    who owns the instance and moves a link made under an email to the owner's subject. A list
+    read no longer does that itself."""
+    from core.handlers import mobile_health
+    mobile_health.current_identity(store, retire=False)
+
+
 def phone(config, name):
     cookie = login(config, "owner", "owner", installation=name)
     sid = remote_access.parse_session_identity(config, cookie)["browser_session_id"]
@@ -70,6 +78,7 @@ def test_expired_cookie_pair_survives_signout_and_stays_individually_removable(i
         conn.execute(
             sessions.update().where(sessions.c.session_id == viewer[3]).values(cookie_exp=int(time.time()) - 1)
         )
+    swept(store)
     owner = client(login(install, "owner", "owner"))
     assert [p["pairing_id"] for p in listing(owner)["unlinked_health"]] == [mid]
     response = sign_out(owner, "sign-out-others" if bulk else target + "/sign-out")

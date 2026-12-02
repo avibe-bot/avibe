@@ -4103,16 +4103,19 @@ class SQLiteBackgroundTaskStore:
     def job_watch_settled(self, job_id: str) -> bool:
         """Whether every Watch of ``job_id`` has settled it (J5): ``True`` when none ever owned it."""
 
+        return job_id not in self.unsettled_job_watches([job_id])
+
+    def unsettled_job_watches(self, job_ids: list[str]) -> set[str]:
+        """Which candidate jobs have an unreleased Watch, including paused/deleted Watches."""
+        job_id = _watch_target_sql("job_id")
         with self.engine.connect() as conn:
-            unsettled = conn.execute(
-                select(run_definitions.c.id)
+            return set(conn.execute(
+                select(job_id)
                 .where(run_definitions.c.definition_type == "watch")
                 .where(_watch_target_sql("kind") == WATCH_TARGET_KIND_JOB)
-                .where(_watch_target_sql("job_id") == job_id)
+                .where(job_id.in_(job_ids))
                 .where(_watch_target_sql("released_at").is_(None))
-                .limit(1)
-            ).first()
-        return unsettled is None
+            ).scalars())
 
     def release_job_watch(self, watch_id: str, *, released_at: str) -> bool:
         """Record that ``watch_id`` no longer has a job to manage; one key, whatever else the row holds."""
