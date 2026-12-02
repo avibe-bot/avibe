@@ -102,6 +102,8 @@ def queue_disconnect(conn, binding, subject, device, *, sids, remove_pairing, co
 
 
 def _store_for(reg, open_source):
+    from storage.device_legacy_provider import serving_resolver
+    open_source = serving_resolver(open_source)
     if open_source is None:
         return MobileStore(existing_only=True)
     from storage.device_health_retirement import paired
@@ -110,6 +112,8 @@ def _store_for(reg, open_source):
 
 def finish_pending(engine, targets, *, open_source=None):
     """True if cleanup still needs retry. Both steps are idempotent across crashes."""
+    from storage.device_legacy_provider import serving_resolver
+    open_source = serving_resolver(open_source)
     import logging
     deferred = False
     for mid in targets:

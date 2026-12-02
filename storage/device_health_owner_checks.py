@@ -28,6 +28,8 @@ def queue(conn, *, binding, epoch, subject, device, email, now):
 
 
 def run_once(load_config, *, open_source=None):
+    from storage.device_legacy_provider import serving_resolver
+    open_source = serving_resolver(open_source)
     from config.v2_config import config_file_lock
     from storage.mobile_store import MobileStore
     from vibe import permissions
