@@ -631,6 +631,58 @@ def test_first_channel_observation_after_same_owner_repair_keeps_history(phones,
     assert not store.active_device() and values(store) == before
 
 
+@pytest.mark.parametrize('evidence', ['same-owner', 'other-owner', 'cached', 'superseded', 'substituted'])
+def test_repair_service_sweep_without_a_person(phones, install, monkeypatch, evidence):
+    from types import SimpleNamespace
+    from core.handlers.mobile_health import maintenance_pass
+    from vibe import permissions, runtime
+
+    store, add = phones
+    phone = add('owner', 'repair-sweep').enroll()
+    ctx = invocation()
+    connect(phone, ctx, ['steps'])
+    devices.health_read(ctx, ['steps'], period='today')
+    def reads():
+        with store.transaction(read_only=True) as db:
+            return [tuple(r) for r in db.execute("SELECT * FROM accesses WHERE operation='health.read' ORDER BY id")]
+    days, audits = values(store), reads()
+    assert days and audits
+    install.remote_access.vibe_cloud.instance_id = 'inst_repaired'
+    install.save()
+    # No data/status request, login, new consent or new-instance observation before the sweep.
+    original = permissions._get_current_permissions
+    def answer(config):
+        with monkeypatch.context() as m:
+            m.setattr(permissions, '_get_current_permissions', original)
+            if evidence == 'superseded':
+                devices._live_observation()
+            reply = original(config)
+        if evidence == 'other-owner':
+            reply.projection['access']['owner']['user_id'] = 'another-owner'
+        if evidence == 'cached':
+            return SimpleNamespace(source='cache', projection=reply.projection)
+        return reply
+    monkeypatch.setattr(permissions, '_get_current_permissions', answer)
+    path, held = store.path, store.path.with_suffix('.held')
+    if evidence == 'substituted':
+        path.rename(held)
+        path.write_bytes(b'not the paired generation')
+    runtime.acquire_service_instance_lock()
+    try:
+        if evidence == 'substituted':
+            with pytest.raises(MobileError, match='private_storage_unavailable'):
+                maintenance_pass(None, check_eligibility=True, open_source=ctx.open_source)
+            assert path.read_bytes() == b'not the paired generation'
+        else:
+            maintenance_pass(None, check_eligibility=True, open_source=ctx.open_source)
+    finally:
+        runtime.release_service_instance_lock()
+        if evidence == 'substituted':
+            held.replace(path)
+    assert bool(store.active_device()) == (evidence != 'same-owner')
+    assert values(store) == days and reads() == audits
+
+
 def test_repaired_instance_fresh_consent_does_not_reimport_former_days(phones, install):
     """A released day stays on disk, but belongs to its original instance ID."""
     from datetime import timedelta
