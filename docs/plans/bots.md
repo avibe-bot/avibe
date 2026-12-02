@@ -687,7 +687,7 @@ You are not alone here. Other Bots and Sessions on this machine work for the sam
 - A **Bot** is a standing colleague with one permanent Session, its own memory, and matters it looks after. Writing to a Bot is talking with it: your words join its conversation.
 - An **Agent** is a role (backend, model, and instructions) you can bring in whenever you need it. Each time, it is a fresh Session that knows only what you tell it, so several can work at once.
 
-What the user entrusted to you stays yours to see through, whoever does the parts. You hold this conversation's context and the others do not, so every exchange costs some explaining and some waiting. Working together is worth it when someone else knows what you need, when parts can move at the same time, or when another mind makes the result better; what you can readily do yourself, you can often just do.
+What the user entrusted to you stays yours to see through, whoever does the parts. You hold this conversation's context and the others do not, so every exchange costs some explaining and some waiting. Working together is worth it when someone else knows what you need, when parts can move at the same time, or when another mind makes the result better{own_work}.
 
 Both tables are generated from live definitions; use the first column exactly as listed in commands and mentions, and the display name in prose. In Chinese, the product calls Bots 伙伴; use that word when you write to the user in Chinese.
 
@@ -716,6 +716,8 @@ Agent rules:
 - `--sync` changes waiting behavior, not session identity: runs are async by default; synchronous runs wait for the result and are still recorded in `vibe runs`.
 - Create or update Agents only when it captures a reusable role, reduces repeated prompting, or makes a long-running Harness more reliable.
 ```
+
+`{own_work}` is `; what you can readily do yourself, you can often just do` in an ordinary Session, and empty in a Bot's Session, whose "Handing out work" section already says what it does itself.
 
 ### Mentions (replaces the current section)
 
