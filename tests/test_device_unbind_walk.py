@@ -1,6 +1,12 @@
 """Characterize hosted unbind on an installed pair, through the normal recovery entry."""
 from contextlib import closing
+import json
+import os
+from pathlib import Path
+import signal
 import sqlite3
+import subprocess
+import sys
 
 import pytest
 
@@ -84,3 +90,74 @@ def test_hosted_unbind_on_started_home(install, tmp_path, monkeypatch, populated
         assert devices.health_status(env.ctx) == {'read_allowed': True, 'connected': False, 'metrics': {}}
         assert connect(phone, env.ctx, ['steps'])
         assert devices.health_status(env.ctx)['device']['id'] == phone.device
+
+
+def _interrupted_unbind_worker(root):
+    """Fresh fixture process. Die inside the real private erase, before commit."""
+    from storage.device_health_retirement import _purge
+    from storage.mobile_store import MobileStore
+
+    assert paths.get_sqlite_state_path().resolve().is_relative_to(root.resolve())
+    def hosted(cfg, operation, *, accepted):
+        with (root / 'hosted.jsonl').open('a') as log:
+            print(json.dumps([cfg.remote_access.vibe_cloud.instance_id, operation, accepted]), file=log)
+        return 'unbound'
+
+    def interrupt(frame, event, arg):
+        if event == 'call' and frame.f_code is MobileStore.revoke_locked.__code__:
+            assert frame.f_back.f_code is _purge.__code__
+            assert binding_reset._read()['phase'] == 'health'
+            os.kill(os.getpid(), signal.SIGKILL)
+
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(device_channel_release, 'SHIPS_V1', True)
+        m.setattr(binding_unbind, 'send_original', hosted)
+        m.setattr(remote_access, 'stop', lambda *_: {'ok': True})
+        m.setattr(remote_access, '_stop_direct_lifecycle_before_pairing_discard', lambda *_: None)
+        m.setattr(direct_certificates, 'discard_direct_certificates', lambda: None)
+        with started_pair(m, V2Config.load(), test_root=root):
+            sys.setprofile(interrupt)
+            try:
+                remote_access._drive_pending_pairing()
+            finally:
+                sys.setprofile(None)
+    raise AssertionError('worker did not reach the private erase')
+
+
+@pytest.mark.no_sqlite_template
+def test_hosted_unbind_resumes_interrupted_health_phase(install, tmp_path, monkeypatch):
+    install.remote_access.vibe_cloud.backend_url = 'https://avibe.bot'
+    pair_health_install(install, monkeypatch)
+    original, _, _ = seed(install)
+    swept(original)
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    with started_pair(monkeypatch, install, test_root=tmp_path) as initial:
+        assert initial.private == original.path
+        assert binding_reset.accept_unbind(binding_reset.unbind_snapshot())['state'] == 'unbinding'
+        operation = binding_reset._read()['operation']
+
+    # Carry the test home and interpreter temp root, not host credentials or proxies.
+    env = {k: os.environ[k] for k in ('PATH', 'HOME', 'AVIBE_HOME', 'TMPDIR',
+           'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME') if k in os.environ}
+    child = subprocess.run([sys.executable, '-c',
+        'from tests.test_device_unbind_walk import _interrupted_unbind_worker as run; '
+        'from pathlib import Path; import sys; run(Path(sys.argv[1]))', str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, timeout=45)
+    assert child.returncode == -signal.SIGKILL, child.stderr.decode(errors='replace')
+    record = binding_reset._read()
+    assert (record['operation'], record['phase']) == (operation, 'health')
+    assert [json.loads(line) for line in (tmp_path / 'hosted.jsonl').read_text().splitlines()] == [
+        [install.remote_access.vibe_cloud.instance_id, operation, False]]
+    monkeypatch.setattr(binding_unbind, 'send_original', lambda *a, **kw: pytest.fail('duplicate hosted unbind'))
+    with started_pair(monkeypatch, V2Config.load(), test_root=tmp_path) as restarted:
+        assert restarted == initial
+        with closing(restarted.mobile_store().open_reader(5)) as db:
+            assert db.execute('SELECT 1 FROM health_days').fetchone()
+        assert binding_reset._read()['operation'] == operation
+        assert remote_access._drive_pending_pairing() == (True, 1)
+        assert not binding_admission.reset_in_progress()
+        assert not V2Config.load().remote_access.vibe_cloud.instance_id
+        assert cut_state() == 'paired'
+        with closing(restarted.mobile_store().open_reader(5)) as db:
+            assert not db.execute('SELECT 1 FROM health_days').fetchone()
+            assert not db.execute('SELECT 1 FROM devices WHERE revoked_at IS NULL').fetchone()
