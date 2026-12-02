@@ -210,7 +210,11 @@ def issue_link(viewer, instance, data, *, open_source=None):
                 raise MobileError('private_storage_unavailable', 503)
             issued = registry.issue(db, owner, subject, sid, now, challenge=data['challenge'], rotate='mode' in data)
             if index is not None and subject == owner.subject:
-                index(db, owner)
+                from storage.device_health_source import transfer_pending
+                # The installation code is not Health consent. Never index or
+                # adopt the previous owner's enrollment while its erase is owed.
+                if not transfer_pending(db):
+                    index(db, owner)
             return issued
 
 
