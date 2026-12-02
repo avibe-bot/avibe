@@ -40,3 +40,45 @@ test('starting and ready statuses never expose the local address, while failures
   assert.equal(failed.showTrack, false)
   assert.equal(failed.showRetry, true)
 })
+
+test('insufficient_disk_space projects rounded GB, nothing_changed clause, and mono path without altering older notices', async () => {
+  const [en, zh] = await Promise.all([loadCatalog('en'), loadCatalog('zh')])
+  const origin = 'http://127.0.0.1:5123'
+  const path = '/Volumes/Data/Avibe/state'
+
+  const unchanged = projectBootstrapCard(
+    {
+      phase: 'failed',
+      origin,
+      attempt: 1,
+      notice: { code: 'insufficient_disk_space', need_bytes: 2_100_000_001, path, nothing_changed: true },
+      retryable: true,
+    },
+    en,
+  )
+  assert.equal(unchanged.message, 'Free at least 2.2 GB on the disk that holds the location below, then choose Try again.')
+  assert.equal(unchanged.hint, "This update needs room for the database first, and there isn't enough. Avibe didn't start and nothing was changed.")
+  assert.equal(unchanged.origin, path)
+
+  const recovered = projectBootstrapCard(
+    {
+      phase: 'failed',
+      origin,
+      attempt: 1,
+      notice: { code: 'insufficient_disk_space', need_bytes: 1, path, nothing_changed: false },
+      retryable: true,
+    },
+    zh,
+  )
+  assert.equal(recovered.message, '请在下面这个位置所在的磁盘上腾出至少 0.1 GB，然后点「重试」。')
+  assert.equal(recovered.hint, '这次更新需要先给数据库留出空间，现在不够。Avibe 没有启动。')
+  assert.equal(recovered.origin, path)
+
+  const legacy = projectBootstrapCard(
+    { phase: 'failed', origin, attempt: 1, notice: { code: 'runtime_not_ready' }, retryable: true },
+    en,
+  )
+  assert.equal(legacy.message, en.genericFailure)
+  assert.equal(legacy.hint, null)
+  assert.equal(legacy.origin, origin)
+})
