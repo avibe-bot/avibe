@@ -1061,9 +1061,13 @@ class AnthropicAdapter(ProviderAdapter):
                                 )
                                 if prefix_ttl is not None and _rejects_ttl(event):
                                     _remember_ttl_rejection(sending.endpoint, gateway=self._gateway)
-                                elif attempt.mode == "create" and event.status in (400, 404):
-                                    # A request-format refusal of a create gives no evidence that an identical
-                                    # create could work; recover with the ordinary request on this turn only.
+                                elif (
+                                    failed == "thread_origin_mismatch"
+                                    or event.refusal is not None
+                                    or (attempt.mode == "create" and event.status in (400, 404))
+                                ):
+                                    # Unverified provenance or a format refusal of a full create needs the
+                                    # ordinary path, not another pinned send with the same shape.
                                     plain_replay = failed
                                 break
                             if event.status == 400:
