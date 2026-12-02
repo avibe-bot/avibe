@@ -131,3 +131,49 @@ def test_refused_start_and_retry(monkeypatch, tmp_path, capsys, recovered):
     runtime.clear_service_start_failure()
     assert runtime.render_status() == healthy
     assert 'startup_refusal' not in json.loads(healthy)
+
+
+def test_db_request_refusal_logs_once_until_changed_or_recovered(tmp_path, monkeypatch, caplog, sqlite_db_factory):
+    from core.services.settings import default_config
+    from storage import db, migrations
+    from storage.migration_space import InsufficientMigrationSpaceError
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    paths.ensure_data_dirs()
+    default_config().save()
+    database = sqlite_db_factory(paths.get_sqlite_state_path())
+    client = app.test_client()
+    healthy_status = client.get('/status').content
+    healthy = client.get('/api/projects')
+    assert healthy.status_code == 200
+    original = migrations.require_upgrade_space
+    required = 0
+
+    def admission(path, decision):
+        if required:
+            SpacePlan(0, 0, 0, 0, required, None, (Capacity(('/database',), 0),)).require()
+        return original(path, decision)
+
+    monkeypatch.setattr(migrations, 'require_upgrade_space', admission)
+    for required in (200_000_000, 300_000_000, 0, 300_000_000, 0):
+        db.dispose_cached_sqlite_engines(database)
+        caplog.clear()
+        if not required:
+            runtime.clear_service_start_failure()
+            response = client.get('/api/projects')
+            assert (response.status_code, response.content) == (200, healthy.content)
+            assert client.get('/status').content == healthy_status
+            continue
+        with pytest.raises(InsufficientMigrationSpaceError) as error:
+            admission(database, None)
+        refusal = error.value.startup_refusal
+        runtime.record_service_start_failure(refusal['kind'], startup_refusal=refusal)
+        for route in ('/api/projects', '/status', '/api/projects/missing', '/api/projects'):
+            response = client.get(route)
+            if route == '/status':
+                assert response.status_code == 200 and response.get_json()['startup_refusal'] == refusal
+            else:
+                assert response.status_code == 500 and response.get_json() == {'error': str(error.value)}
+        records = [r for r in caplog.records if r.name == 'vibe.ui_server' and r.levelno >= 30]
+        assert [r.getMessage() for r in records] == [runtime.space_refusal_detail(refusal)]
+        assert records[0].exc_info is None

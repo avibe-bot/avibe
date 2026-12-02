@@ -4166,6 +4166,37 @@ def _resolve_log_sources() -> list[dict[str, Any]]:
 # =============================================================================
 
 
+_space_refusal_lock = threading.Lock()
+_last_space_refusal: tuple[int, str, bool] | None = None
+_refused_endpoints: set[Callable] = set()
+
+
+def _log_ui_space_refusal(refusal: dict) -> None:
+    from vibe.runtime import space_refusal_detail
+
+    global _last_space_refusal
+    key = (refusal["need_bytes"], refusal["path"], refusal["nothing_changed"])
+    with _space_refusal_lock:
+        _refused_endpoints.add(request._request.scope["endpoint"])
+        if key == _last_space_refusal:
+            return
+        _last_space_refusal = key
+        logger.warning("%s", " ".join(space_refusal_detail(refusal).splitlines()))
+
+
+@app.after_request
+async def clear_recovered_space_refusal(response: Response) -> Response:
+    # /status and static assets still succeed while SQLite is refused. Only a
+    # successful retry of a previously refused endpoint is evidence of recovery.
+    global _last_space_refusal
+    if _last_space_refusal is not None and 200 <= response.status_code < 300:
+        with _space_refusal_lock:
+            if request._request.scope.get("endpoint") in _refused_endpoints:
+                _last_space_refusal = None
+                _refused_endpoints.clear()
+    return response
+
+
 @app.errorhandler(Exception)
 def handle_exception(e):
     """Global exception handler - ensures all errors return JSON."""
@@ -4194,6 +4225,12 @@ def handle_exception(e):
     detail = getattr(e, "detail", None)
     if isinstance(status_code, int) and 400 <= status_code < 500:
         return jsonify({"error": detail or str(e)}), status_code
+
+    from storage.migration_space import InsufficientMigrationSpaceError
+
+    if isinstance(e, InsufficientMigrationSpaceError):
+        _log_ui_space_refusal(e.startup_refusal)
+        return jsonify({"error": str(e)}), 500
 
     # The compatibility dispatcher runs this handler in a worker without the
     # endpoint's active exception context. Preserve the supplied traceback and
