@@ -731,6 +731,12 @@ def _run_restart_job(
             write("preparing Show Runtime after service restart")
             prepare_started_at = time.monotonic()
             try:
+                from core.services import settings as settings_service
+                from vibe.runtime_tmpdir import apply_runtime_tmpdir
+
+                config = settings_service.load_config_or_default()
+                env = dict(os.environ if env is None else env)
+                apply_runtime_tmpdir(config.runtime.tmpdir, env)
                 prepare_result = subprocess.run(
                     prepare_command,
                     cwd=safe_cwd,

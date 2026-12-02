@@ -22718,6 +22718,9 @@ def run_ui_server(host: str, port: int) -> None:
         config_load_error = exc
 
     _configure_ui_logging(getattr(getattr(config, "runtime", None), "log_level", "INFO"))
+    from vibe.runtime_tmpdir import configure_process_tmpdir
+
+    configure_process_tmpdir(getattr(getattr(config, "runtime", None), "tmpdir", ""), logger)
     try:
         if config_load_error is not None:
             logger.warning("Skipping UI startup reconciliation because config load failed: %s", config_load_error)

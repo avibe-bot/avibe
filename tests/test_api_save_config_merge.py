@@ -1341,7 +1341,9 @@ def test_full_config_serializers_cover_every_config_field(monkeypatch, tmp_path,
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     sqlite_schema_db_factory(tmp_path / "state" / "vibe.sqlite")
 
-    config = api.save_config(_full_config_payload())
+    config = api.save_config({**_full_config_payload(), "runtime": {"tmpdir": str(tmp_path / "scratch")}})
+    config = api.save_config({"language": "en"})
+    assert config.runtime.tmpdir == V2Config.load().runtime.tmpdir == str(tmp_path / "scratch")
 
     ui_field_names = {f.name for f in fields(UiConfig)}
     runtime_field_names = {f.name for f in fields(RuntimeConfig)}

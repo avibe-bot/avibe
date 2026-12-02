@@ -27,6 +27,7 @@ from vibe.service_logging import (
 from vibe.shutdown_diagnostics import ShutdownDiagnostics
 from vibe.macos_session_diagnostics import start_macos_session_diagnostics
 from vibe.process_limits import raise_open_file_limit
+from vibe.runtime_tmpdir import configure_process_tmpdir
 from vibe.runtime import (
     SERVICE_START_FAILURE_DATABASE_DISK_FULL,
     ServiceAlreadyRunningError,
@@ -218,6 +219,7 @@ def main():
             config = load_config()
             setup_logging(config.runtime.log_level)
             logger = logging.getLogger(__name__)
+            configure_process_tmpdir(getattr(config.runtime, "tmpdir", ""), logger)
 
             from core.managed_skills import (
                 BUILTIN_SKILLS_ROOT_ENV,

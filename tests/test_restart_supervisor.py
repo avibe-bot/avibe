@@ -18,6 +18,7 @@ import httpx
 import pytest
 
 from config import paths
+from config.v2_config import V2Config
 from core.control_ipc import ControlIpcClientEndpoint
 from vibe import internal_client
 from vibe import restart_supervisor
@@ -610,9 +611,18 @@ def test_restart_job_uses_lock_holder_when_pidfile_is_missing(monkeypatch, tmp_p
     assert status["new_pid"] == 222
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX temp permissions")
 def test_restart_job_prepares_show_runtime_after_service_start(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "old-scratch"))
     paths.ensure_data_dirs()
+    from vibe import runtime_tmpdir
+
+    monkeypatch.setattr(runtime_tmpdir, "_check_volume", lambda path, device: None)
+    scratch = tmp_path.resolve() / "scratch"
+    config = V2Config.default()
+    config.runtime.tmpdir = str(scratch)
+    config.save()
     paths.get_runtime_pid_path().write_text("111", encoding="utf-8")
     calls = []
 
@@ -624,7 +634,7 @@ def test_restart_job_prepares_show_runtime_after_service_start(monkeypatch, tmp_
     monkeypatch.setattr(restart_supervisor, "get_restart_environment", lambda vibe_path=None: None)
 
     def fake_run(command, **kwargs):
-        calls.append(("run", command))
+        calls.append(("run", command, kwargs["env"].get("TMPDIR")))
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(restart_supervisor.subprocess, "run", fake_run)
@@ -644,7 +654,7 @@ def test_restart_job_prepares_show_runtime_after_service_start(monkeypatch, tmp_
     assert calls == [
         "stop_runtime",
         "start_runtime",
-        ("run", ["/bin/vibe", "runtime", "prepare", "--strict"]),
+        ("run", ["/bin/vibe", "runtime", "prepare", "--strict"], str(scratch)),
     ]
     assert runtime.read_json(runtime.get_restart_status_path())["state"] == "succeeded"
 

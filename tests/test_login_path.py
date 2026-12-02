@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.fake_pid_helpers import fake_pid
 from vibe import login_path, runtime
 from vibe.login_path import LoginPath
 from vibe.upgrade import DESKTOP_MANAGED_RUNTIME_ENV
@@ -133,7 +134,7 @@ def test_the_service_and_the_web_ui_start_with_the_login_shell_path(monkeypatch,
 
     def spawn_service(args, stdout_name, stderr_name, env=None, *, hand_over, **kwargs):
         started["service"] = env["PATH"]
-        process = type("Process", (), {"pid": 12345, "poll": lambda self: None})()
+        process = type("Process", (), {"pid": fake_pid(), "poll": lambda self: None})()
         hand_over(process)
         return process
 

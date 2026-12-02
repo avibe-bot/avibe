@@ -1538,6 +1538,7 @@ def config_to_payload(
         **platform_payload,
         "runtime": {
             "default_cwd": config.runtime.default_cwd,
+            "tmpdir": config.runtime.tmpdir,
             "log_level": config.runtime.log_level,
             "show_page_api_timeout_seconds": config.runtime.show_page_api_timeout_seconds,
             "resource_governance": config.runtime.resource_governance,

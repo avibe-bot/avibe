@@ -2007,6 +2007,7 @@ class RuntimeConfig:
     agent_events_trace_retention_enabled: bool = True
     agent_events_trace_retention_days: int = 30
     skill_observability_enabled: bool = True
+    tmpdir: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.skill_observability_enabled, bool):
@@ -5088,6 +5089,7 @@ class V2Config:
             "runtime": {
                 "default_cwd": self.runtime.default_cwd,
                 "log_level": self.runtime.log_level,
+                **({"tmpdir": self.runtime.tmpdir} if self.runtime.tmpdir != "" else {}),
                 "show_page_api_timeout_seconds": self.runtime.show_page_api_timeout_seconds,
                 "resource_governance": self.runtime.resource_governance,
                 "harness_run_sweep_interval_seconds": self.runtime.harness_run_sweep_interval_seconds,
