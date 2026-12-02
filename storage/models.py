@@ -62,6 +62,19 @@ agents = Table(
     Index("ix_agents_updated", "updated_at"),
 )
 
+# The routing Agent uses this same immutable ID. Keep launch commands out of
+# agents.metadata_json, ACL projections, generic config, and ordinary pickers.
+configured_assistants = Table(
+    "configured_assistants",
+    metadata,
+    Column("id", String, primary_key=True),
+    Column("display_name", Text, nullable=False),
+    Column("command", Text, nullable=False),
+    Column("enabled", Integer, nullable=False),
+    Column("can_resume", Integer, nullable=False),
+    Column("models_json", Text, nullable=False),
+)
+
 scopes = Table(
     "scopes",
     metadata,
