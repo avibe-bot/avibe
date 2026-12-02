@@ -2256,6 +2256,9 @@ fn build_main_child(
             macos_title_bar::grant_remote_drag(app, label, destination);
         }
         macos_new_context::install(&view);
+        // wry keeps Command chords from a child's page; Undo and Redo hand
+        // it theirs.
+        macos_edit_history::adopt(&view);
         // A Workbench in a replacement web view opens the Vault sandbox's
         // window as the first one does.
         macos_vault_window::install(&view);

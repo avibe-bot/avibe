@@ -15,21 +15,33 @@
 //!
 //! The Edit menu therefore carries this app's own Undo and Redo, with the
 //! same titles and shortcuts. Chosen from the menu or by their chord, each
-//! first hands the focused page the key press it stands for, as a browser
-//! would. A page that handles it (calls `preventDefault`) has undone; for
-//! any other the system's `undo:` or `redo:` is sent along the responder
-//! chain exactly as the system's item sent it, so a plain text field keeps
-//! WebKit's own undo. A window whose keyboard is not held by a web view
-//! gets the system's action at once.
+//! first hands a focused Workbench child the key press it stands for, as a
+//! browser would. A page that handles it (calls `preventDefault`) has
+//! undone; for any other the system's `undo:` or `redo:` is sent along the
+//! responder chain exactly as the system's item sent it, so a plain text
+//! field keeps WebKit's own undo.
+//!
+//! Only the children the shell built for the Workbench ([`adopt`]) are
+//! handed the press. Every other holder gets the system's action at once, as
+//! before: a top-level page has already seen the real press, and a second
+//! one would act twice; the Vault sandbox's card and the account page are
+//! never given a key press by the shell.
 
 use block2::RcBlock;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, Sel};
-use objc2::{sel, MainThreadMarker};
+use objc2::{sel, MainThreadMarker, Message};
 use objc2_app_kit::NSApplication;
 use objc2_foundation::{NSError, NSNumber, NSString};
 use objc2_web_kit::WKWebView;
+use std::cell::RefCell;
 use tauri::menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem};
-use tauri::{AppHandle, Runtime};
+use tauri::{AppHandle, Runtime, Webview};
+
+thread_local! {
+    /// The Workbench views the shell put into the main window as children.
+    static CHILDREN: RefCell<Vec<Weak<WKWebView>>> = const { RefCell::new(Vec::new()) };
+}
 
 pub const UNDO_MENU_ID: &str = "desktop-edit-undo";
 pub const REDO_MENU_ID: &str = "desktop-edit-redo";
@@ -70,9 +82,33 @@ pub fn replace_items<R: Runtime>(app: &AppHandle<R>, menu: &Menu<R>) -> tauri::R
     Ok(())
 }
 
+/// Records `view`, a Workbench view just added to the main window as a
+/// child, as one whose page is handed Undo and Redo first.
+pub fn adopt(view: &Webview) {
+    let _ = view.with_webview(|platform| {
+        // SAFETY: Tauri hands out the live WKWebView, on the main thread, for
+        // the duration of this closure.
+        let Some(page) = (unsafe { Retained::retain(platform.inner().cast::<WKWebView>()) }) else {
+            return;
+        };
+        CHILDREN.with_borrow_mut(|children| {
+            children.retain(|child| child.load().is_some());
+            children.push(Weak::from_retained(&page));
+        });
+    });
+}
+
+/// Whether `view` is one of `children` and still alive: a view that has gone
+/// matches nothing, even one later made at its address.
+fn listed<T: Message>(children: &[Weak<T>], view: &T) -> bool {
+    children
+        .iter()
+        .any(|entry| entry.load().is_some_and(|entry| std::ptr::eq(&*entry, view)))
+}
+
 /// Runs Undo (`redo == false`) or Redo for the key window. `page_first`:
-/// whether a focused page is handed the key press before the system's
-/// action; without it this is exactly the system's item.
+/// whether a focused Workbench child is handed the key press before the
+/// system's action; without it this is exactly the system's item.
 pub fn perform<R: Runtime>(app: &AppHandle<R>, redo: bool, page_first: bool) {
     if let Some(mtm) = MainThreadMarker::new() {
         perform_on_main(mtm, redo, page_first);
@@ -92,7 +128,8 @@ fn perform_on_main(mtm: MainThreadMarker, redo: bool, page_first: bool) {
         .then(|| application.keyWindow())
         .flatten()
         .and_then(|window| window.firstResponder())
-        .and_then(|responder| responder.downcast::<WKWebView>().ok());
+        .and_then(|responder| responder.downcast::<WKWebView>().ok())
+        .filter(|page| CHILDREN.with_borrow(|children| listed(children, &**page)));
     let Some(page) = page else {
         send_system_action(mtm, action);
         return;
@@ -134,5 +171,27 @@ fn page_script(redo: bool) -> &'static str {
         concat!("(", include_str!("macos_edit_history.js"), ")(true)")
     } else {
         concat!("(", include_str!("macos_edit_history.js"), ")(false)")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2::runtime::NSObject;
+
+    /// Only a recorded view that is still alive is handed the press: never
+    /// another view, and never one recorded once and gone since.
+    #[test]
+    fn only_a_live_recorded_child_is_handed_the_press() {
+        let child = NSObject::new();
+        let other = NSObject::new();
+        let gone = NSObject::new();
+        let children = vec![Weak::from_retained(&child), Weak::from_retained(&gone)];
+        assert!(listed(&children, &*child));
+        assert!(!listed(&children, &*other));
+        drop(gone);
+        let successor = NSObject::new();
+        assert!(!listed(&children, &*successor));
+        assert!(!listed(&[], &*child));
     }
 }
