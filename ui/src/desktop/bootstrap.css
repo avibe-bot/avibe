@@ -107,6 +107,12 @@
   overflow-wrap: anywhere;
 }
 
+/* The starting line can run to two rows (the database update): keep them even
+ * rather than leave one word alone on the second. */
+[data-phase='starting'] .desktop-bootstrap__hint {
+  text-wrap: balance;
+}
+
 .desktop-bootstrap__hint[hidden] {
   display: none;
 }

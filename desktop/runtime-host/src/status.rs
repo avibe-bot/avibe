@@ -50,6 +50,9 @@ pub enum BootstrapNoticeCode {
     RuntimeStopFailed,
     LauncherExited,
     ReadyTimeout,
+    /// The wait reached its ceiling while the service was still updating its
+    /// database.
+    DatabaseMigrationTimeout,
     WorkbenchNavigationFailed,
     DatabaseDiskFull,
     DatabaseDiskFullUnconfirmed,
@@ -319,6 +322,10 @@ mod tests {
             (BootstrapNoticeCode::RuntimeStopFailed, "runtime_stop_failed"),
             (BootstrapNoticeCode::LauncherExited, "launcher_exited"),
             (BootstrapNoticeCode::ReadyTimeout, "ready_timeout"),
+            (
+                BootstrapNoticeCode::DatabaseMigrationTimeout,
+                "database_migration_timeout",
+            ),
             (
                 BootstrapNoticeCode::WorkbenchNavigationFailed,
                 "workbench_navigation_failed",

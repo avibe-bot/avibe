@@ -6,6 +6,7 @@ const expectedNoticeCodes = [
   'database_disk_full',
   'database_disk_full_unconfirmed',
   'database_migrating',
+  'database_migration_timeout',
   'device_recovery_busy',
   'device_recovery_failed',
   'insufficient_disk_space',

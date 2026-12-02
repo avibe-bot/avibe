@@ -59,11 +59,11 @@ const designFrames = frames([
     },
     true,
   ),
-  frame('failed-migration-ceiling', '失败卡片 · 数据库更新超过 30 分钟上限（沿用启动超时卡片与重试）', {
+  frame('failed-migration-ceiling', '失败卡片 · 数据库更新超过 30 分钟上限（说明原因，重试继续等）', {
     phase: 'failed',
     origin: LOOPBACK_ORIGIN,
     attempt: 1,
-    notice: { code: 'ready_timeout', seconds: 1800 },
+    notice: { code: 'database_migration_timeout' },
     retryable: true,
   }),
   frame('failed-timeout', '失败卡片 · 启动超时（保留已校验的本地地址用于排查）', {
