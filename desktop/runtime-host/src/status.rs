@@ -36,6 +36,8 @@ pub enum BootstrapNoticeCode {
     Probing,
     Adopted,
     Starting,
+    /// Still starting: the service is updating its database.
+    DatabaseMigrating,
     Ready,
     InvalidOrigin,
     RuntimeNotFound,
@@ -171,6 +173,14 @@ impl BootstrapStatus {
         }
     }
 
+    /// Still starting, while the service updates its database.
+    pub fn migrating(origin: &LoopbackOrigin, attempt: u32) -> Self {
+        Self {
+            notice: BootstrapNotice::new(BootstrapNoticeCode::DatabaseMigrating),
+            ..Self::starting(origin, attempt)
+        }
+    }
+
     pub fn ready(origin: &LoopbackOrigin, attempt: u32, code: BootstrapNoticeCode) -> Self {
         debug_assert!(matches!(
             code,
@@ -284,6 +294,7 @@ mod tests {
             (BootstrapNoticeCode::Probing, "probing"),
             (BootstrapNoticeCode::Adopted, "adopted"),
             (BootstrapNoticeCode::Starting, "starting"),
+            (BootstrapNoticeCode::DatabaseMigrating, "database_migrating"),
             (BootstrapNoticeCode::Ready, "ready"),
             (BootstrapNoticeCode::InvalidOrigin, "invalid_origin"),
             (BootstrapNoticeCode::RuntimeNotFound, "runtime_not_found"),

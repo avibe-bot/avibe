@@ -67,6 +67,16 @@ product logic.
    waiting out the timeout: nothing is coming, and the user is asked to update
    Avibe rather than watching a spinner for two minutes.
 
+   A start whose service is updating its database is not a failed start.
+   While `/ready` answers `database_migrating` (the live lock holder's own
+   record says so), that time is given back to the bound, as the Python start
+   does, up to the same 30-minute ceiling; the window keeps "Starting Avibe…"
+   and, once the wait is long, says the database is being updated. The receipt
+   wait below asks `/ready` for this every two seconds and once before its
+   bound ends; it does not otherwise poll. At the ceiling the ordinary timeout
+   failure is shown, and Try again waits on the same helper. A service that
+   predates the answer keeps the plain bound.
+
    Bundled product builds use an opt-in `vibe start --desktop-receipt` mode.
    Python remains the owner of config, process startup, ownership, rollback, and
    the combined UI/Controller readiness predicate. It writes one bounded

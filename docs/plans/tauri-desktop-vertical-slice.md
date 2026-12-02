@@ -244,7 +244,9 @@ exact product marker prevents accidental adoption of an unrelated service that
 happens to occupy the configured loopback port. It returns
 `503 {"schema_version": 1, "product": "avibe", "ready": false, "code": ...}`
 with one of `service_starting`, `service_unavailable`,
-`controller_unavailable`, `ownership_lost`, or `owner_probe_failed` otherwise.
+`controller_unavailable`, `ownership_lost`, or `owner_probe_failed` otherwise,
+or `database_migrating` while the live lock holder backs up, migrates or
+validates its database.
 IM login, Agent credentials, terminal capability, Vault, and Show Runtime are
 feature states, not shell readiness gates. `/health` proves only the UI HTTP
 process; `/status` cannot prove that Controller initialization and control IPC

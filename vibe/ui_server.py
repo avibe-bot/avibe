@@ -4266,6 +4266,16 @@ async def ready():
             return unavailable("owner_probe_failed")
         code = "service_starting" if starting_owner is not None else "service_unavailable"
         return unavailable(code)
+    # The lock holder is backing up, migrating or validating the database. Its
+    # Controller cannot answer yet; saying so lets the desktop shell keep waiting
+    # on a live update instead of timing out a normal start.
+    try:
+        migrating = await asyncio.to_thread(runtime.service_instance_migrating, owner_before)
+    except Exception:
+        logger.debug("Failed to read the service phase for readiness", exc_info=True)
+        migrating = False
+    if migrating:
+        return unavailable("database_migrating")
 
     controller_identity = await internal_client.health_identity()
     owner_after = await resolve_owner(include_starting=False)

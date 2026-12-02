@@ -75,6 +75,32 @@ describe('projectBootstrapCard', () => {
     ).toBe(false);
   });
 
+  it('says the database is being updated in place of the slow-start line', () => {
+    const migrating = status({ phase: 'starting', notice: { code: 'database_migrating' } });
+    for (const catalog of [enCatalog, zhCatalog]) {
+      const early = projectBootstrapCard(migrating, catalog);
+      expect(early.message).toBe(catalog.notices.starting);
+      expect(early.showHint).toBe(false);
+      expect(early.origin).toBeNull();
+      expect(early.showTrack).toBe(true);
+      expect(early.showActions).toBe(false);
+
+      const late = projectBootstrapCard(migrating, catalog, { slow: true });
+      expect(late.message).toBe(catalog.notices.starting);
+      expect(late.hint).toBe(catalog.notices.database_migrating);
+      expect(late.showHint).toBe(true);
+      expect(late.origin).toBeNull();
+      expect(late.documentTitle).toBe('Avibe');
+
+      // The ordinary start keeps its own line.
+      expect(projectBootstrapCard(status({}), catalog, { slow: true }).hint).toBe(catalog.slowStart);
+    }
+    expect(enCatalog.notices.database_migrating).toBe(
+      'Updating the database. This can take a few minutes. Please keep Avibe open.',
+    );
+    expect(zhCatalog.notices.database_migrating).toBe('正在更新数据库，可能需要几分钟。请先不要关闭 Avibe。');
+  });
+
   it('keeps the validated local address on failure states that carry one', () => {
     const timeout = projectBootstrapCard(
       status({ phase: 'failed', notice: { code: 'ready_timeout', seconds: 120 }, retryable: true }),

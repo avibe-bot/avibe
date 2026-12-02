@@ -5,6 +5,7 @@ const expectedNoticeCodes = [
   'adopted',
   'database_disk_full',
   'database_disk_full_unconfirmed',
+  'database_migrating',
   'device_recovery_busy',
   'device_recovery_failed',
   'invalid_origin',
