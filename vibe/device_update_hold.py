@@ -45,7 +45,7 @@ def _readable_label(value: object) -> str | None:
     return label
 
 
-def update_hold() -> dict[str, Any] | None:
+def update_hold(*, include_since: bool = False) -> dict[str, Any] | None:
     """Return the active cutover update hold for this home, or None."""
     from core import device_channel_release
 
@@ -94,6 +94,14 @@ def update_hold() -> dict[str, Any] | None:
         ):
             hold["pid"] = pid
             hold["label"] = label
+            if include_since:
+                from datetime import datetime, timezone
+                at = status.get('recorded_at')
+                if type(at) in (int, float):
+                    try:
+                        hold['since'] = datetime.fromtimestamp(at, timezone.utc).isoformat()
+                    except (ValueError, OSError, OverflowError):
+                        pass
     return hold
 
 

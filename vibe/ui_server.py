@@ -10498,6 +10498,11 @@ async def device_list():
             effective = 'unavailable'
         host['functions'] = [{'kind':'computerUse','fixed':True,'can_change':False,'on':status.enabled,'status':effective}]
     fields = await asyncio.to_thread(_device_owner_fields) if owner else {}
+    if caller and device_channel_release.SHIPS_V1:
+        from vibe.device_update_hold import update_hold
+        hold = await asyncio.to_thread(update_hold, include_since=True)
+        if hold and all(key in hold for key in ('pid', 'label', 'since')):
+            fields = {**fields, 'device_channel_wait': {key: hold[key] for key in ('pid', 'label', 'since')}}
     return jsonify({**groups, **fields, **health_fields, 'unlinked_health':unlinked, 'recent_sign_outs':history, 'bulk_action': ('other_sessions' if caller else 'all_remote') if binding else None})
 
 

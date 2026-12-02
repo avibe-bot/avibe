@@ -466,6 +466,9 @@ def _read_local_status(*, child_pid=None, child_start=None, since=None):
     if entry['reason'] not in refusals and runtime.process_start_token(pid) != start:
         return None
     result = dict(reason=entry['reason'], code=DeviceNotReady.code, writer_pid=pid, writer_start=start)
+    stamp = entry.get('recorded_at')
+    if type(stamp) in (int, float) and 0 <= stamp <= wall_time():
+        result['recorded_at'] = stamp
     blocker = processes.Blocker.from_status(entry.get('last_observed_blocker'))
     if blocker:
         result['last_observed_blocker'] = blocker.fields()

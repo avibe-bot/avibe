@@ -496,6 +496,45 @@ def test_first_observation_must_match_retained_health_enrollment(install, tmp_pa
 
 
 @pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('layout', ['named-hold', 'paired', 'empty'])
+def test_signed_device_list_wait_uses_the_named_hold_observation(install, tmp_path, monkeypatch, layout):
+    import os
+    from datetime import datetime
+    from tests.fixtures.device_fresh_paired import started_pair
+    from tests.test_instance_device_registry import listing, login
+    from vibe import device_cutover_handoff as handoff, runtime
+
+    pair_health_install(install, monkeypatch)
+    signed = client(login(install, 'owner', 'owner'))
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    if layout == 'paired':
+        with started_pair(monkeypatch, install, test_root=tmp_path):
+            pass
+    pid = os.getpid()
+    if layout != 'empty':
+        observed = handoff.processes.Generation(pid, runtime.process_start_token(pid), 'service', 'python main.py')
+        handoff._status('waiting_for_previous_service', observed)
+        stamp = handoff.local_status()['recorded_at']
+    reads = []
+    original = handoff.local_status
+    def local_status():
+        reads.append(True)
+        return original()
+    monkeypatch.setattr(handoff, 'local_status', local_status)
+    response = listing(signed)
+    assert reads == [True]
+    if layout == 'named-hold':
+        wait = response['device_channel_wait']
+        assert wait['pid'] == pid and wait['label'] == 'python main.py'
+        assert abs(datetime.fromisoformat(wait['since']).timestamp() - stamp) < 1e-6
+    else:
+        assert 'device_channel_wait' not in response
+    reads.clear()
+    assert 'device_channel_wait' not in listing(ui_server.app.test_client(), 'http://127.0.0.1:5123')
+    assert not reads
+
+
+@pytest.mark.no_sqlite_template
 def test_recorded_transfer_hides_retained_health_on_every_read(install, tmp_path, monkeypatch):
     from contextlib import closing
     from types import SimpleNamespace
