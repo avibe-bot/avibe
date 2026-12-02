@@ -12,7 +12,6 @@ from core.handlers import device_schedule as service, device_schedule_recovery a
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as registry, device_request_store as queue
 from storage.db import get_cached_sqlite_engine
-from storage.mobile_store import MobileStore
 from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
 from storage.models import agent_runs, agent_sessions, device_schedule_links
 from tests.test_device_channel_schedule_flow import create, flow as flow, paired_store, retained_result, started_flow as started_flow
@@ -62,7 +61,7 @@ def test_unusable_activity_preserves_native_work(flow, bad_seen):
     with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
         devices.show_request(ctx, request['id'])
     recovery._maintain(time.time())
-    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+    with paired_store().transaction(read_only=True) as db:
         assert tuple(db.execute('SELECT state,continuation,lease_token FROM channel_requests').fetchone()) == (
             'waiting_for_device','pending',None)
         assert db.execute('SELECT id FROM channel_items').fetchone()[0] == request['id']
@@ -72,7 +71,7 @@ def test_unusable_activity_preserves_native_work(flow, bad_seen):
     denied = post(routes.CLAIM_PATH, POLL)
     assert (denied.status_code, denied.json()['code']) == (403, 'link_revoked')
     recovery._maintain(time.time())
-    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+    with paired_store().transaction(read_only=True) as db:
         assert not db.execute('SELECT id FROM channel_items').fetchone()
 
 
@@ -120,7 +119,7 @@ def test_instance_items_do_not_upgrade_callback_authority(flow, tmp_path, deny_c
     assert devices.show_request(editor, foreign['id'])['request']['title'] == 'Wake up'
     assert devices.cancel_item(editor, 'alarm', foreign['id'])['request']['state'] == 'canceled'
     own_request = create(editor)
-    with MobileStore(existing_only=True).transaction() as db:
+    with paired_store().transaction() as db:
         db.execute('UPDATE channel_requests SET deadline=0 WHERE id=?', (own_request['id'],))
         snapshot = json.loads(db.execute('SELECT invocation_metadata FROM channel_requests WHERE id=?', (own_request['id'],)).fetchone()[0])
     if deny_callback:
@@ -154,12 +153,12 @@ def test_corrupt_link_does_not_stall_other_phone(flow, damage):
     when = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
     ids = [devices.create_request(ctx, 'alarm.create', {'title': device, 'at': when}, device=device)['request']['id']
            for device in ('phone', 'second')]
-    with MobileStore(existing_only=True).transaction() as db:
+    with paired_store().transaction() as db:
         db.execute('UPDATE channel_requests SET deadline=0')
     with engine.begin() as db:
         db.execute(registry.links.update().where(registry.links.c.device_id == 'phone').values(**damage))
     assert recovery.recover(scheduled_tasks.TaskExecutionStore())[1]
-    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+    with paired_store().transaction(read_only=True) as db:
         states = {r['id']: (r['state'], r['continuation']) for r in db.execute('SELECT * FROM channel_requests')}
     assert [states[rid] for rid in ids] == [('waiting_for_device', 'pending'), ('expired', 'sent')]
     with engine.connect() as db:
@@ -171,7 +170,7 @@ def test_callback_and_existence_probes_use_outstanding_index(flow):
     create(ctx)
     predicate = ("epoch=? AND ended IS NOT NULL AND operation IN ('alarm.create','alarm.cancel',"
                  "'reminder.create','reminder.cancel') AND continuation IN ('pending','claimed')")
-    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+    with paired_store().transaction(read_only=True) as db:
         for projection, suffix in [('id', 'ORDER BY ended,id LIMIT 100'), ('1','LIMIT 1')]:
             plan = ' '.join(r[3] for r in db.execute(f'EXPLAIN QUERY PLAN SELECT {projection} FROM channel_requests '
                             f'WHERE {predicate} {suffix}', ('epoch',)))
@@ -181,7 +180,7 @@ def test_callback_and_existence_probes_use_outstanding_index(flow):
 def test_retirement_search_skips_disposed_history_even_on_empty_pass(flow):
     ctx, _, _, _ = flow
     create(ctx)
-    with MobileStore(existing_only=True).transaction() as db:
+    with paired_store().transaction() as db:
         retired = db.execute('SELECT * FROM channel_epochs').fetchone()
         for expected in (1, 0):
             traced = []
@@ -411,7 +410,7 @@ def test_explicit_proven_unlinked_or_legacy_target(flow, monkeypatch, legacy, co
 def test_retire_delayed_epoch_after_relink_and_collect(flow, enrollment):
     ctx, _, _, _ = flow
     old = create(ctx)
-    with MobileStore(existing_only=True).transaction() as private:
+    with paired_store().transaction() as private:
         private.execute('UPDATE channel_requests SET lease_token=? WHERE id=?', ('a' * 43, old['id']))
         private.execute("UPDATE channel_items SET state='set' WHERE id=?",(old['id'],))
     with get_cached_sqlite_engine().begin() as db:
@@ -422,7 +421,7 @@ def test_retire_delayed_epoch_after_relink_and_collect(flow, enrollment):
     devices.report_manifest(token, {'contract':1,'app_version':'1','os_version':'1','timezone':'UTC','capabilities':{'alarm':'authorized'}})
     new = create(ctx)
     recovery._maintain(time.time())
-    with MobileStore(existing_only=True).transaction() as db:
+    with paired_store().transaction() as db:
         records = {r['id']:r for r in db.execute('SELECT * FROM channel_requests')}
         assert records[old['id']]['continuation'] == 'consumed' and records[old['id']]['state'] == 'canceled'
         assert records[old['id']]['epoch'] != records[new['id']]['epoch']
@@ -442,7 +441,7 @@ def test_retire_after_callback_selection_blocks_admission(flow, monkeypatch):
     from core import scheduled_tasks
     ctx, _, _, _ = flow
     create(ctx)
-    with MobileStore(existing_only=True).transaction() as db:
+    with paired_store().transaction() as db:
         db.execute('UPDATE channel_requests SET deadline=0')
     original = service._release
     @contextmanager
@@ -466,7 +465,7 @@ def test_callback_admission_and_retry_after_committed_run(flow, monkeypatch):
     store = scheduled_tasks.TaskExecutionStore()
     with get_cached_sqlite_engine().begin() as db:
         db.execute(service.settings.insert().values(binding='binding',subject='person',device_id='phone',schedule_on=0))
-    with MobileStore(existing_only=True).transaction() as db:
+    with paired_store().transaction() as db:
         db.execute('UPDATE channel_requests SET deadline=0')
     original = service._release
     @contextmanager
@@ -482,12 +481,12 @@ def test_callback_admission_and_retry_after_committed_run(flow, monkeypatch):
     with get_cached_sqlite_engine().begin() as db:
         row, = db.execute(agent_runs.select()).mappings()
         db.execute(agent_runs.update().where(agent_runs.c.id==row['id']).values(status='completed'))
-    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+    with paired_store().transaction(read_only=True) as db:
         assert db.execute('SELECT continuation FROM channel_requests').fetchone()[0] == 'claimed'
     monkeypatch.setattr(service,'_release',original)
     recovery.recover(store)
     with get_cached_sqlite_engine().connect() as db:
         recovered, = db.execute(agent_runs.select()).mappings()
         assert (recovered['id'], recovered['status']) == (row['id'], 'completed')
-    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+    with paired_store().transaction(read_only=True) as db:
         assert db.execute('SELECT continuation FROM channel_requests').fetchone()[0] == 'sent'

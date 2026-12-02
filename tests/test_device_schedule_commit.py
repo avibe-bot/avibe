@@ -322,7 +322,7 @@ def test_command_acceptance_begins_only_at_confirmed_private_commit(flow, monkey
     else:
         with pytest.raises(OSError, match='before commit'):
             create(ctx)
-    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+    with paired_store().transaction(read_only=True) as db:
         ids = [r[0] for r in db.execute('SELECT id FROM channel_requests')]
     assert ids == ([accepted['id']] if after else [])
 
@@ -352,8 +352,9 @@ def test_unconfirmed_driver_commit_reports_no_id(flow, monkeypatch, landed, clea
             super().close()
             if getattr(self, 'unconfirmed', False) and cleanup == 'close':
                 raise sqlite3.OperationalError('close unavailable')
+    private_rw = paired_store().path.absolute().as_uri() + '?mode=rw'
     def connect(database, *args, **kwargs):
-        if str(database).startswith(mobile_store_path().absolute().as_uri() + '?mode=rw'):
+        if str(database) == private_rw:
             kwargs['factory'] = Fault
         return orig_connect(database, *args, **kwargs)
     monkeypatch.setattr(sqlite3,'connect',connect)
@@ -362,7 +363,7 @@ def test_unconfirmed_driver_commit_reports_no_id(flow, monkeypatch, landed, clea
     with pytest.raises(MobileError) as error:
         devices.create_request(ctx, 'alarm.create', args)
     assert (error.value.code, error.value.status, error.value.details) == ('execution_unknown', 503, None)
-    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+    with paired_store().transaction(read_only=True) as db:
         assert bool(db.execute('SELECT 1 FROM channel_requests WHERE args LIKE ?', ('%Unconfirmed%',)).fetchone()) is landed
 
 
@@ -463,7 +464,7 @@ def test_cancel_item_withdraws_unleased_create_without_returning_intent(flow):
     withdrawn = devices.cancel_item(ctx, 'alarm', request['id'], device='phone')['request']
     assert withdrawn == {**{k:request[k] for k in ('id','operation','capability','device_id','device','notified')},
                          'state':'canceled'}
-    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+    with paired_store().transaction(read_only=True) as db:
         row = queue.lookup(db, db.execute('SELECT epoch FROM channel_epochs').fetchone()[0], request['id'])
         assert (row['lease_token'], row['continuation']) == (None, 'consumed')
 
