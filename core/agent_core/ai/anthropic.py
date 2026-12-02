@@ -348,7 +348,7 @@ class AnthropicAdapter(ProviderAdapter):
                             yield terminal
                         return
                     if event.event is not None and event.event not in _KNOWN_STREAM_EVENTS:
-                        lossless = False
+                        lossless = shape.reject("unknown_event")
                         # Pi filters by the SSE event name before parsing its
                         # JSON payload, so unknown event names are ignored
                         # even when their data is malformed.
@@ -362,7 +362,7 @@ class AnthropicAdapter(ProviderAdapter):
                         # still ignored rather than misclassified as provider
                         # payload errors.
                         if event.event is None:
-                            lossless = False
+                            lossless = shape.reject("invalid_data_frame")
                             continue
                         terminal = assembler.terminal(
                             assembler.error("Provider returned invalid Anthropic JSON", kind="invalid_request")
@@ -384,7 +384,7 @@ class AnthropicAdapter(ProviderAdapter):
                             yield terminal
                         return
                     if event_type is None:
-                        lossless = False
+                        lossless = shape.reject("unknown_event")
                         continue
                     shape_error = validate_wire_shape(
                         chunk,
@@ -413,7 +413,7 @@ class AnthropicAdapter(ProviderAdapter):
                         return
                     if event_type == "message_start":
                         if message_started or message_stopped:
-                            lossless = False
+                            lossless = shape.reject("duplicate_message_start")
                         if message_started and attempt and attempt.mode == "continue":
                             yield assembler.error("thread_duplicate_start", kind="invalid_request")
                             return
@@ -989,6 +989,8 @@ class AnthropicAdapter(ProviderAdapter):
                 shape = threads.ReplayShape()
                 visible = False
                 failed = None
+                successful_wires = request.successful_wires
+                prior_receipts = len(successful_wires or ())
                 driver = drive_sse_stream(
                     self._client,
                     method="POST",
@@ -1071,6 +1073,15 @@ class AnthropicAdapter(ProviderAdapter):
                                     veto = "missing_message_stop"
                                 elif not lossless:
                                     veto = shape.veto
+                                    if (
+                                        veto == "stream_lifecycle"
+                                        and shape.veto_detail is not None
+                                        and attempt.mode == "create"
+                                        and successful_wires is not None
+                                        and len(successful_wires) > prior_receipts
+                                        and successful_wires[-1].get("source_kind") == "subscription"
+                                    ):
+                                        attempt.record["binding_detail"] = shape.veto_detail
                                 elif message.stop_reason not in ("stop", "tool_use"):
                                     veto = "ineligible_stop"
                                 elif speculative and message.usage is None:

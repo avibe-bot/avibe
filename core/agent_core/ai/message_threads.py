@@ -119,16 +119,27 @@ class ReplayShape:
     block: str | None = None
     has_delta: bool = False
     veto: str = "stream_lifecycle"
+    veto_detail: str | None = None
+
+    def reject(self, detail: str) -> bool:
+        # Callers pass fixed labels, never response data. Preserve the first failing guard.
+        if self.veto_detail is None:
+            self.veto_detail = detail
+        return False
 
     def accepts(self, kind, chunk):
         if kind == "ping":
             return True
         if kind == "message_start":
-            ok = not self.started and isinstance(chunk.get("message"), dict) and not chunk["message"].get("content")
+            repeated = self.started
             self.started = True
-            return ok
+            if repeated:
+                return self.reject("duplicate_message_start")
+            if not isinstance(chunk.get("message"), dict):
+                return self.reject("invalid_message_start")
+            return not chunk["message"].get("content") or self.reject("nonempty_message_start")
         if not self.started:
-            return False
+            return self.reject("event_before_message_start")
         if kind == "content_block_start":
             block = chunk["content_block"]
             allowed = {
@@ -149,13 +160,13 @@ class ReplayShape:
                 self.veto = "unsupported_block_shape"
                 return False
             if self.has_delta or self.block is not None or chunk["index"] != self.index + 1:
-                return False
+                return self.reject("block_start_out_of_order")
             self.index += 1
             self.block = tag
             return True
         if kind == "content_block_stop":
             if self.block is None or self.index != chunk["index"]:
-                return False
+                return self.reject("block_stop_out_of_order")
             self.block = None
             return True
         if kind == "content_block_delta":
@@ -166,15 +177,12 @@ class ReplayShape:
                 "signature_delta": ("thinking", "signature"),
                 "input_json_delta": ("tool_use", "partial_json"),
             }.get(delta.get("type"))
-            return bool(
-                expected
-                and self.index == chunk["index"]
-                and self.block == expected[0]
-                and set(delta) == {"type", expected[1]}
-            )
+            if expected is None or set(delta) != {"type", expected[1]}:
+                return self.reject("unsupported_delta_shape")
+            return (self.index == chunk["index"] and self.block == expected[0]) or self.reject("block_delta_out_of_order")
         if kind == "message_delta":
             if self.has_delta:
-                return False
+                return self.reject("duplicate_message_delta")
             self.has_delta = True
             usage = chunk.get("usage") or {}
             iterations = usage.get("iterations") or []
@@ -183,8 +191,12 @@ class ReplayShape:
             ):
                 self.veto = "provider_fallback"
                 return False
-            return self.block is None and isinstance(iterations, list) and all(isinstance(i, dict) for i in iterations)
-        return kind == "message_stop" and self.has_delta and self.block is None
+            if self.block is not None:
+                return self.reject("message_delta_before_block_stop")
+            return (isinstance(iterations, list) and all(isinstance(i, dict) for i in iterations)) or self.reject("invalid_usage_iterations")
+        if kind != "message_stop":
+            return self.reject("unexpected_event")
+        return (self.has_delta and self.block is None) or self.reject("message_stop_out_of_order")
 
 
 @dataclass
