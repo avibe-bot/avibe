@@ -1,0 +1,107 @@
+{
+  "schema_version": 1,
+  "name": "cliproxyapi",
+  "version": "v8.1.7",
+  "source": "router-for-me/CLIProxyAPI",
+  "source_url": "https://github.com/router-for-me/CLIProxyAPI/tree/47f18e4d82bd72f7d2b5ecf5ede93e4837a4625e",
+  "source_sha": "47f18e4d82bd72f7d2b5ecf5ede93e4837a4625e",
+  "release_tag": "v8.1.7",
+  "asset_release_tag": "model-hub-engine-v8.1.7-2",
+  "license": "MIT",
+  "assets": [
+    {
+      "platform": "darwin-arm64",
+      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.7-2/CLIProxyAPI_8.1.7_darwin_aarch64.tar.gz",
+      "size_bytes": 47832639,
+      "sha256": "603ac3c4a876827c39c1e3f4473da3ddac25ed2a6a1ff3bcf04256edb6fd29d5",
+      "binary_sha256": "3b8ef2cba54b1dc147450e2f3295bc3a5154d15b66e5c2b237e63b5e8f6397d6",
+      "bin_path": "cli-proxy-api"
+    },
+    {
+      "platform": "darwin-x64",
+      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.7-2/CLIProxyAPI_8.1.7_darwin_amd64.tar.gz",
+      "size_bytes": 50821419,
+      "sha256": "ea5388b08472ea5929dff3dd78f6783a231aa41200050a3f7d5c1dcb1d904b89",
+      "binary_sha256": "5c76182732f273dc4eca380339500e84a8a342c9cadd9c2200350d460ee0768a",
+      "bin_path": "cli-proxy-api"
+    },
+    {
+      "platform": "linux-amd64",
+      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.7-2/CLIProxyAPI_8.1.7_linux_amd64.tar.gz",
+      "size_bytes": 48526039,
+      "sha256": "5af8759b984851bde9fe6784ccb80e931aba94b16a41dcd8d0211441ab0e46e4",
+      "binary_sha256": "bbba46c214dd4a5c1a05e421a43d73d3afd5ae8ae693cf4c26c45fa2df022fc7",
+      "bin_path": "cli-proxy-api"
+    },
+    {
+      "platform": "linux-arm64",
+      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.7-2/CLIProxyAPI_8.1.7_linux_aarch64.tar.gz",
+      "size_bytes": 44472159,
+      "sha256": "20d9b8aa45fcde90a89808c1e0c4726ea3267cfa2aa281b484f112982c8a44fe",
+      "binary_sha256": "4a4079f6950e3e87977031334d3c971f94a2e3dd027178841fd773a662a1aeab",
+      "bin_path": "cli-proxy-api"
+    },
+    {
+      "platform": "windows-amd64",
+      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.7-2/CLIProxyAPI_8.1.7_windows_amd64.tar.gz",
+      "size_bytes": 49115642,
+      "sha256": "cdab5a76f1d0ce02d23b6919e40e8a692afc3075c3397f2768620a1db51088f0",
+      "binary_sha256": "40374146d2bc1ee104993c42fc0920f91d2a8306b3fd108352046e39f2b0fb1b",
+      "bin_path": "cli-proxy-api.exe"
+    },
+    {
+      "platform": "windows-arm64",
+      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.7-2/CLIProxyAPI_8.1.7_windows_aarch64.tar.gz",
+      "size_bytes": 44766525,
+      "sha256": "3ce6c5b0dc12beb9c7037e2771927b5cc2f96c5ac1aa16d3626bd670ac74eae8",
+      "binary_sha256": "39e023c1ebb9d0bed1268c74abbfa87d6161fb48388418daf3073463e708d8df",
+      "bin_path": "cli-proxy-api.exe"
+    }
+  ],
+  "build": {
+    "builder": "scripts/build_model_hub_engine.py",
+    "go_version": "go1.26.10",
+    "cgo_enabled": false,
+    "trimpath": true,
+    "buildvcs": false,
+    "patches": [
+      {
+        "path": "patches/model-hub-cpa-v8.1.2/openai-compat-native-token-field.patch",
+        "sha256": "844a0bda93bad1436f0ab1bad1a9be2a7e1a879274e9acc18992b5a950d0a3c8"
+      },
+      {
+        "path": "patches/model-hub-cpa-v8.1.2/oauth-callback-forwarder-loopback.patch",
+        "sha256": "e9d854ed6376553bf24194b6926f18f98c8e0a9cec58498e62ae48dd2349eb85"
+      },
+      {
+        "path": "patches/model-hub-cpa-v8.1.2/antigravity-static-catalog-until-probe.patch",
+        "sha256": "86f00a29f2674f970579d91a68a198539e0870ffcb82c5069d35c4a257d75be0"
+      },
+      {
+        "path": "patches/model-hub-cpa-v8.1.2/codex-utls-h2-ping-health-check.patch",
+        "sha256": "a018086c971b7c0a6abe2ab4e8e797e54958a2f32e3ed724e6fe4469136f70dc"
+      },
+      {
+        "path": "patches/model-hub-cpa-v8.1.2/fallback-transport-h2-ping-health-check.patch",
+        "sha256": "0162cd93aacd08d1b2b1fe9575ca9b46263c568bb3c73c701023c2ca9ad82baf"
+      },
+      {
+        "path": "patches/model-hub-cpa-v8.1.2/codex-compat-upstream-item-ids.patch",
+        "sha256": "bdb1cdd8b38dfb01e914820ee8b8188c471426266a6a4d901e2f3fc1d2be1287"
+      },
+      {
+        "path": "patches/model-hub-cpa-v8.1.2/claude-retry-headers-on-error-responses.patch",
+        "sha256": "91b77d0f1cfdbba73d7e3b5300a8e81f27278b14fef22e378c507f637d33b352"
+      },
+      {
+        "path": "patches/model-hub-cpa-v8.1.7/status-error-comparability.patch",
+        "sha256": "b26afc7690dfbae4691837f57ce061e6cac2337a4e7e3b2e2747dc0579ff7f82"
+      },
+      {
+        "path": "patches/model-hub-cpa-v8.1.7/native-responses-websocket.patch",
+        "sha256": "7ff77773bfc47dabadfcafb86b8b4a80e8344f4c00f1786e8dd0c6d92c7f00f9"
+      }
+    ],
+    "source_date_epoch": 0
+  }
+}
