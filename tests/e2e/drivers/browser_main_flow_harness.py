@@ -365,6 +365,12 @@ class LoopbackOIDCProvider:
                     data = json.loads(catalog_path.read_text(encoding="utf-8")) if catalog_path.exists() else {}
                     self._send_json(200, data)
                     return
+                if parsed.path == "/fixtures/pypi-avibe-os.json":
+                    self._send_json(200, {"info": {"version": "0.0.0.dev0"}, "releases": {}})
+                    return
+                if parsed.path == "/fixtures/releases.json":
+                    self._send_json(200, {"schema_version": 1, "repository": "avibe-bot/avibe", "releases": []})
+                    return
                 if parsed.path.startswith("/api/v1/instances/"):
                     if parsed.path.endswith("/authorization-revision"):
                         self._send_json(200, {"authorization_revision": 1})
@@ -896,6 +902,8 @@ class IsolatedAvibeInstance:
                 "VIBE_INTERNAL_DISPATCH_SOCKET": str(self.dispatch_socket_path),
                 "AVIBE_MODELS_DEV_URL": f"{self.idp.issuer}/fixtures/models-dev.json",
                 "AVIBE_BACKEND_MODEL_CATALOG_URL": f"{self.idp.issuer}/fixtures/backend-models.json",
+                "AVIBE_UPDATE_METADATA_URL": f"{self.idp.issuer}/fixtures/pypi-avibe-os.json",
+                "AVIBE_RELEASE_INDEX_URL": f"{self.idp.issuer}/fixtures/releases.json",
                 "VIBE_MODEL_HUB_ENGINE_OFFLINE": "1",
                 "VIBE_SHOW_RUNTIME_OFFLINE": "1",
                 "VIBE_TMUX_OFFLINE": "1",

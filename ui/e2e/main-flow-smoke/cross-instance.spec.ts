@@ -47,6 +47,7 @@ test.describe.serial('real cross-instance isolation across distinct local hostna
         host_a: 'inst-a.localhost',
         host_b: 'inst-b.localhost',
         backend_non_loopback_attempts: egress.count,
+        backend_non_loopback_detail: egress.attempts,
         cases: evidence,
       });
     } finally {

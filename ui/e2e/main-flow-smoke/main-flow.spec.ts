@@ -12,13 +12,9 @@ import {
   type EvidenceRecord,
 } from './harnessClient';
 
-const escapeRegex = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const homeComposerInput = (page: Page) => page.getByPlaceholder(
-  new RegExp(`^(${escapeRegex(en.voice.composer.homePlaceholder)}|${escapeRegex(en.workbench.home.inputPlaceholder)})$`),
-);
 const chatComposerRoot = (page: Page) => page.locator('main [data-composer-root]');
 const chatComposerEditor = (page: Page) => chatComposerRoot(page).locator('[contenteditable="true"]');
-const sendButton = (page: Page) => page.getByRole('button', { name: en.chat.compose.send, exact: true });
+const sendButton = (page: Page) => chatComposerRoot(page).getByRole('button', { name: en.chat.compose.send, exact: true });
 const assistantRows = (page: Page) => page.locator('[data-message-id]:not([data-transcript-side="end"])');
 const userRows = (page: Page) => page.locator('[data-message-id][data-transcript-side="end"]');
 
@@ -45,6 +41,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
         engine: testInfo.project.name,
         host: 'localhost',
         backend_non_loopback_attempts: egress.count,
+        backend_non_loopback_detail: egress.attempts,
         cases: evidence,
       });
     } finally {
@@ -213,25 +210,45 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
         observed: { missing_csrf_post_sessions_status: csrfNegResp.status() },
       });
 
-      // BSMOKE-003 & BSMOKE-004 (Turn 1): create conversation from Home and receive independent reply #1.
+      // BSMOKE-003 & BSMOKE-004 (Turn 1): as an authenticated Owner on `/`, open a new
+      // conversation in the seeded "Smoke Workspace" project via the real sidebar button
+      // (WorkbenchSidebar -> onCreateSession -> /chat/:id), then send Turn 1 through the
+      // real ChatPage composer and verify an independent agent reply (not user echo).
       const probe1 = `SMOKE_PROBE_1_${engine}_${Date.now()}`;
       const reply1 = expectedAgentReply(1, probe1);
       expect(reply1).not.toBe(probe1);
 
-      const homeInput = homeComposerInput(page);
-      await expect(homeInput).toBeVisible({ timeout: 25_000 });
-      await homeInput.fill(probe1);
-      await expect(sendButton(page)).toBeEnabled({ timeout: 10_000 });
+      const sidebar = page.locator('aside');
+      const projectLabel = sidebar.getByText('Smoke Workspace', { exact: true });
+      await expect(projectLabel).toBeVisible({ timeout: 20_000 });
+      await projectLabel.hover();
+      const addSessionButton = sidebar.getByRole('button', { name: en.workbench.addSession, exact: true }).first();
+      await expect(addSessionButton).toBeVisible({ timeout: 10_000 });
       await Promise.all([
-        page.waitForURL((url) => url.origin === origin && /^\/chat\/[^/]+$/.test(url.pathname), { timeout: 25_000 }),
-        sendButton(page).click(),
+        page.waitForURL((url) => url.origin === origin && /^\/chat\/[^/]+$/.test(url.pathname), { timeout: 20_000 }),
+        addSessionButton.click(),
       ]);
       const sessionId = new URL(page.url()).pathname.replace('/chat/', '');
       expect(sessionId.length).toBeGreaterThan(0);
 
-      // Assert independent assistant reply row renders (distinct from user echo).
+      await expect(chatComposerEditor(page)).toBeVisible({ timeout: 20_000 });
+      await chatComposerEditor(page).click();
+      await page.keyboard.type(probe1);
+      await expect(sendButton(page)).toBeEnabled({ timeout: 10_000 });
+      await sendButton(page).click();
+
+      // Assert independent assistant reply row renders (distinct from user echo) and Turn 1 settles.
       await expect(userRows(page).filter({ hasText: probe1 })).toHaveCount(1, { timeout: 20_000 });
       await expect(assistantRows(page).filter({ hasText: reply1 })).toHaveCount(1, { timeout: 30_000 });
+      await expect.poll(
+        async () => {
+          const tsResp = await context.request.get(`${origin}/api/sessions/${sessionId}/turn-state`);
+          if (tsResp.status() !== 200) return false;
+          const ts = await tsResp.json() as { in_flight?: boolean };
+          return ts.in_flight === false;
+        },
+        { timeout: 15_000 },
+      ).toBe(true);
 
       evidence.push({
         id: 'BSMOKE-003',

@@ -297,6 +297,18 @@ def test_real_hosted_harness_end_to_end_positive_and_negative_controls(tmp_path:
         assert len(projects_list) >= 1
         project_id = projects_list[0]["id"]
 
+        # Exercise Workbench startup reads (/api/version, /api/workbench/projects-bootstrap)
+        # to prove they stay strictly on loopback (zero pypi.org / dl.avibe.bot egress).
+        for startup_path in ("/api/version", "/api/workbench/projects-bootstrap"):
+            st, _, bd = _https_request(
+                inst_a.tls_proxy.port,
+                host_a,
+                "GET",
+                startup_path,
+                headers={"Cookie": _cookie_header(jar_a)},
+            )
+            assert st == 200, f"{startup_path} failed: {st} {bd!r}"
+
         create_status, _, create_body = _https_request(
             inst_a.tls_proxy.port,
             host_a,
