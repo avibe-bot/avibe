@@ -67,13 +67,25 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         // Surface non-2xx responses as rejections so callers do not mistake a
         // failed restart/start for success and emit positive UI feedback. Carry
         // the server ``code`` (e.g. "restart_in_progress") so callers can react
-        // specifically instead of only showing a generic failure.
+        // specifically instead of only showing a generic failure. Apply any
+        // nested ``status`` from the refusal payload immediately so callers see
+        // updated state (such as ``startup_refusal``) without waiting for the
+        // next poll.
         const body = await res.json().catch(() => ({}));
+        if (body?.status && typeof body.status === 'object' && !Array.isArray(body.status)) {
+          setStatus(body.status);
+          setHealth(true);
+        }
         const err = new Error(`Control action ${action} failed with status ${res.status}`) as Error & {
           code?: string;
         };
         err.code = body?.code;
         throw err;
+      }
+      const body = await res.json();
+      if (body?.status && typeof body.status === 'object' && !Array.isArray(body.status)) {
+        setStatus(body.status);
+        setHealth(true);
       }
       await refreshStatus();
       // A restart bounces the service (and this UI server), so the next poll may
@@ -81,7 +93,7 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       // fast window from the action itself rather than from a (possibly failing)
       // read, so recovery is tracked at the fast cadence right away.
       wakePollRef.current?.(action === 'restart');
-      return await res.json();
+      return body;
     } catch (e) {
       console.error('Control action failed', e);
       throw e;

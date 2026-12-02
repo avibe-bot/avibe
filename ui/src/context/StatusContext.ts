@@ -1,8 +1,18 @@
 import { createContext, useContext } from 'react';
 
+export interface InsufficientDiskSpaceRefusal {
+  kind: 'insufficient_disk_space';
+  need_bytes: number;
+  path: string;
+  nothing_changed: boolean;
+}
+
+export type StartupRefusal = InsufficientDiskSpaceRefusal;
+
 export interface RuntimeStatus {
   state?: string;
   last_action?: string;
+  startup_refusal?: StartupRefusal | null;
   [key: string]: any;
 }
 

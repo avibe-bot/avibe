@@ -21,7 +21,8 @@ import { useWorkbenchInbox } from '../context/WorkbenchInboxContext';
 import { PendingVaultRequestsContext, usePendingVaultRequestsSource } from '../context/PendingVaultRequestsContext';
 import { useInstanceAuthorization } from '../context/InstanceAuthorizationContext';
 import { VersionBadge } from './VersionBadge';
-import { RunningStatus, SidebarStatusRow } from './SidebarStatusRow';
+import { RunningStatus, SidebarStatusNotice, SidebarStatusRow } from './SidebarStatusRow';
+import { formatStartupRefusalMessage } from '../lib/startupRefusal';
 import { WorkbenchSidebar } from './workbench/WorkbenchSidebar';
 import { lazyPage } from '../lib/lazyPage';
 import { useBots } from '../context/BotsContext';
@@ -623,11 +624,13 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
                 <Settings className="size-[18px] text-muted group-hover:text-foreground" />
               </Link>
             )}</>;
+          const startupRefusalNotice = formatStartupRefusalMessage(status, t);
           // One bottom row on every surface (ui/design: chrome/bottom-row).
           const defaultView = hasDesktopClient() ? <DesktopAccountRow /> : (
             <SidebarStatusRow
               status={<RunningStatus running={isRunning} />}
               version={capabilities.can_read_instance ? <VersionBadge openUpward /> : null}
+              notice={startupRefusalNotice ? <SidebarStatusNotice message={startupRefusalNotice} /> : undefined}
             />
           );
           return footer ? footer({ tools, defaultView }) : <AppShellFooter tools={tools} divided={hasDesktopClient()}>{defaultView}</AppShellFooter>;

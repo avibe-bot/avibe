@@ -566,6 +566,10 @@
     "default": "Default",
     "running": "Running",
     "stopped": "Stopped",
+    "startupRefusal": {
+      "insufficientDiskSpace": "Not enough free disk space, so Avibe didn't start; nothing was changed. Free at least {{need}} on the disk that holds {{path}}, then choose Start.",
+      "insufficientDiskSpaceUnconfirmed": "Not enough free disk space, so Avibe didn't start. Free at least {{need}} on the disk that holds {{path}}, then choose Start."
+    },
     "unknown": "Unknown",
     "online": "Online",
     "offline": "Offline",

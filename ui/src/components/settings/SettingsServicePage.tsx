@@ -14,6 +14,7 @@ import { Button } from '@/components/ui/button';
 import { setConfigField } from '@/lib/configMutations';
 import { consoleOriginAfterSave, formatListenAddress, isListenableHost } from '@/lib/consoleServerOrigin';
 import { applyAppTitle } from '@/lib/documentTitle';
+import { formatStartupRefusalMessage } from '@/lib/startupRefusal';
 
 // ui/design: settings/service/default. Two cards:
 // run control: header [16, 20] + value rows [12, 20] with bottom borders;
@@ -52,6 +53,7 @@ export const SettingsServicePage: React.FC = () => {
   }, [api]);
 
   const isRunning = status.state === 'running';
+  const startupRefusalMessage = formatStartupRefusalMessage(status, t);
   // Where the server listens decides who can reach this computer: the Owner's to change.
   const { capabilities } = useInstanceAuthorization();
   const canChangeListener = capabilities.is_instance_owner;
@@ -218,7 +220,21 @@ export const SettingsServicePage: React.FC = () => {
       >
         <SettingsRow
           title={t('settings.statusNow')}
-          description={controlMessage || `PID ${status.service_pid || status.pid || '-'}`}
+          tone={!controlMessage && startupRefusalMessage ? 'warning' : 'default'}
+          description={
+            controlMessage ||
+            (startupRefusalMessage ? (
+              <span
+                role="alert"
+                data-startup-refusal
+                className="block break-words [overflow-wrap:anywhere] text-foreground"
+              >
+                {startupRefusalMessage}
+              </span>
+            ) : (
+              `PID ${status.service_pid || status.pid || '-'}`
+            ))
+          }
           control={
             <div className="flex flex-wrap gap-2">
               {!isRunning && (

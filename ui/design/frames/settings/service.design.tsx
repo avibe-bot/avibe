@@ -18,6 +18,13 @@ const boundConfig = {
   },
 };
 
+const diskSpaceRefusal = {
+  kind: 'insufficient_disk_space' as const,
+  need_bytes: 2_100_000_001,
+  path: '/Volumes/Data/Avibe/state',
+  nothing_changed: true,
+};
+
 const designFrames = frames([
   {
     name: 'default',
@@ -67,6 +74,39 @@ const designFrames = frames([
     status: 'shipped',
     route,
     fixtures: settingsFixtures(),
+    render: page,
+  },
+  {
+    name: 'disk-space-refusal',
+    title: '设置 · 服务 · 磁盘空间不足未启动',
+    width: 1440,
+    height: 900,
+    status: 'shipped',
+    route,
+    fixtures: settingsFixtures({}, { status: { state: 'stopped', startup_refusal: diskSpaceRefusal } }),
+    render: page,
+  },
+  {
+    name: 'disk-space-refusal-phone',
+    title: '设置 · 服务 · 磁盘空间不足未启动 · 手机',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route,
+    fixtures: settingsFixtures({}, { status: { state: 'stopped', startup_refusal: diskSpaceRefusal } }),
+    render: page,
+  },
+  {
+    name: 'disk-space-refusal-unconfirmed',
+    title: '设置 · 服务 · 磁盘空间不足未启动（崩溃恢复后）',
+    width: 1440,
+    height: 900,
+    status: 'shipped',
+    route,
+    fixtures: settingsFixtures(
+      {},
+      { status: { state: 'stopped', startup_refusal: { ...diskSpaceRefusal, nothing_changed: false } } },
+    ),
     render: page,
   },
 ]);
