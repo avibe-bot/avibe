@@ -341,7 +341,7 @@ def _unindexed_target(reg, scope, owner, source=None):
     return (mid, digest), logical
 
 
-def withdraw(reg, owner, *, scope, device=None, session=None, caller='devices', mobile=None, source=None):
+def withdraw(reg, owner, *, scope, device=None, session=None, caller='devices', mobile=None, source=None, open_source=None):
     """Already-authorized withdrawal. Resolve the exact target before fencing any offer."""
     if pending(reg) is not None or pending_withdrawal(reg) is not None:
         raise MobileError('instance_eligibility_unavailable',503)
@@ -349,6 +349,19 @@ def withdraw(reg, owner, *, scope, device=None, session=None, caller='devices', 
     src = sources.current(reg, owner, now) if owner else sources.Source('initial')
     source_device = src.grant.device if src.grant else src.legacy['device'] if src.legacy else None
     mid = src.prior_mobile if src.grant or src.legacy else None
+    identity = _queue_id(reg)
+    cut = frozen_file = None
+    if open_source is not None:
+        if src.grant is not None and identity is not None:
+            # The exact grant and queue are already in main. Record the debt
+            # even on private loss; this receipt is NOT a private capability.
+            from storage.device_cutover import CutoverNotReady, completed_main_generation
+            try:
+                cut, frozen_file = completed_main_generation(reg)
+            except CutoverNotReady:
+                raise MobileError('private_storage_unavailable',503) from None
+        else:
+            source = paired(reg, open_source)
     unindexed = None
     if src.stamp == 'initial':
         unindexed, source_device = _unindexed_target(reg, scope, owner, source)
@@ -364,15 +377,16 @@ def withdraw(reg, owner, *, scope, device=None, session=None, caller='devices', 
     code = links.codes.c
     reg.execute(links.codes.update().where(code.instance_id == instance, code.binding == binding,
                 code.pairing_epoch == pairing, code.kind == 'consent').values(digest=None))
-    identity = _queue_id(reg)
     if identity is not None or mid is not None:
         # No later Health work may enter this root until this exact decision is
         # settled. Schedule still uses the same queue independently.
         intent = dict(nonce=secrets.token_hex(16), scope=list(scope), queue=identity,
-                      file=_file_id(source), mobile=mid, owner=owner.subject if owner else None,
+                      file=frozen_file if cut else _file_id(source), mobile=mid, owner=owner.subject if owner else None,
                       grant=json.loads(src.grant.identity) if src.grant else None,
                       digest=unindexed[1] if unindexed else src.legacy['digest'] if src.legacy else None,
                       session=session, caller=caller)
+        if cut is not None:
+            intent['cut'] = cut
         sources._set_meta(reg, sources.WITHDRAW_ROOT, intent, now)
     return {'disconnected': mid is not None}
 
@@ -397,6 +411,8 @@ def finish_withdrawal(expected, *, source=None, open_source=None):
                 raise ValueError
         except (TypeError, KeyError, ValueError, RecursionError):
             raise MobileError('registry_unavailable',503) from None
+        if 'cut' in intent and (source is None or source.cut != intent['cut'] or not identity or grant is None):
+            raise MobileError('private_storage_unavailable',503)
         if identity is not None and identity != _queue_id(reg):
             raise MobileError('private_storage_unavailable',503)
         store = _verified_store(intent['file'], identity, source)

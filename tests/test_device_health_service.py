@@ -93,6 +93,7 @@ def test_unavailable_registered_root_is_not_empty_and_cannot_be_replaced(phones,
 
 
 def test_withdrawal_identifies_a_restored_file_before_opening_it_for_write(phones):
+    import json
     store, add = phones
     connect(add('owner', 'missing-at-withdrawal').enroll(), invocation(), ['steps'])
     days = values(store)
@@ -106,6 +107,9 @@ def test_withdrawal_identifies_a_restored_file_before_opening_it_for_write(phone
         with get_cached_sqlite_engine().connect() as reg:
             obligation = retire.pending_withdrawal(reg)
             assert obligation
+            frozen = json.loads(obligation)
+            assert frozen['cut'] == store.source.cut and frozen['queue']
+            assert frozen['file'] == list(store.identity)
         path.touch()  # The registered path exists again, but this is not its queue.
         with pytest.raises(MobileError, match='private_storage_unavailable'):
             retire.finish_withdrawal(obligation, open_source=invocation().open_source)

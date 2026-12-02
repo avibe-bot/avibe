@@ -605,6 +605,13 @@ def require_completed_main(registry: sqlite3.Connection | Connection) -> None:
         _completed_main(_registry_transaction(registry))
 
 
+def completed_main_generation(registry):
+    """Main's expected cut and original inode; not evidence that private storage is present."""
+    with _not_ready():
+        record = _completed_main(_registry_transaction(registry))
+        return record['cut'], record['file']
+
+
 def _check_live_private(record) -> bool:
     """Check only live file evidence. True is the witnessed-empty layout."""
     old = _legacy_path()

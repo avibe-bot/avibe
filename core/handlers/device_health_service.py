@@ -330,7 +330,7 @@ def disconnect(ctx, *, device=None, open_source=None):
             _check_scope(expected, scope)
             owner = retire.observed_owner(reg,scope)
             result = retire.withdraw(reg,owner,scope=scope,device=device,session=ctx.session_id,caller=_caller(),
-                                     source=retire.paired(reg,open_source))
+                                     open_source=open_source)
             obligation = retire.pending_withdrawal(reg) if 'reason' not in result else None
         retire.finish_withdrawal(obligation, **({'open_source':open_source} if open_source is not None else {}))
     if result.get('reason') != 'not_source':
