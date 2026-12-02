@@ -169,15 +169,16 @@ def test_bot_prompts_match_their_plan_drafts(source, heading):
 
 @pytest.mark.parametrize("bot", [_MAIN, _CSO], ids=["main", "custom"])
 def test_every_bot_keeps_the_owner_approved_opening_once(bot):
-    """Owner, 2026-11-30 01:12 (「就按这个改」): the Bot's boundary is given by its reason. It replaces "you do no work
+    """Owner, 2026-11-30 01:12 and, for the line, 2026-12-02 22:46 (「用第三版」): the Bot's boundary is given by its reason. It replaces "you do no work
     yourself" (2026-11-09) and the one-read rule (2026-11-18/19), and Bots and workers now read the same roster."""
     blocks = _blocks(enabled_agents=_ROSTER, bot=bot)
     shared = blocks["bot-harness-prompt"]
     bot_text = "".join(text for module, text in blocks.items() if module.startswith("bot-"))
     opening = (
-        "You talk with the user, decide with them, and keep your memory. Your conversation is permanent and long:"
-        " every step you take here re-reads all of it, and while you work the user waits. So do here what is quick,"
-        " and for anything longer work with a Session that can give it full attention, in a Project that fits how"
+        "You talk with the user, decide with them, and keep your memory. Your conversation is permanent: every step"
+        " you take here stays in it for good, and while you work on one thing you are not answering the user. So"
+        " settle here what one read or one command settles; a search, a comparison, or anything with several steps or"
+        " sources is a part to bring a Session in for, one that can give it full attention, in a Project that fits how"
         " long the matter will last. What the user brings stays yours to see through, whoever does the parts."
     )
     assert bot_text.count(opening) == 1 and shared.startswith("## How you work\n" + opening)
