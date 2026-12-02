@@ -52,8 +52,8 @@ const workingTranscript = [
     'm_mid_reply',
     'agent',
     tText(
-      '安全审查刚过，登录流程没有阻塞项，可以按计划上线。我继续整理完整清单，好了发你。',
-      'The security review just passed with no blockers on sign-in, so it is clear for launch. I will keep finishing the full checklist and send it once it is ready.',
+      '安全审查刚过，登录流程没有阻塞项，可以按计划上线。',
+      'The security review just passed with no blockers on sign-in, so it is clear for launch.',
     ),
     1,
   ),
