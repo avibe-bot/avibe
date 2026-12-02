@@ -176,14 +176,25 @@ def _fallback_tmpdir() -> str | None:
                 return path
         except OSError:
             pass  # The instance-private fallback below is still available.
-    if os.name == "posix":
-        # On Linux an unset TMPDIR generally selects shared /tmp. Use private
-        # instance scratch on the state filesystem instead. Never chmod an
-        # existing directory that fails the private-directory checks.
-        from config.paths import get_vibe_remote_dir
+    if os.name != "posix":
+        return None  # The opted-in feature is not supported on non-POSIX.
 
-        return str(_private_directory(get_vibe_remote_dir().resolve(strict=True) / "tmp", external=False))
-    return None  # On non-POSIX the opted-in feature is not supported.
+    # An unset TMPDIR generally selects shared /tmp on Linux. Prefer stable
+    # instance-private scratch but never modify an unsafe existing directory.
+    from config.paths import get_vibe_remote_dir
+
+    home = get_vibe_remote_dir()
+    candidates = (home / "tmp", home / "runtime" / "tmp", Path("/tmp") / f"avibe-tmp-{uuid4().hex}")
+    failures = []
+    for candidate in candidates:
+        try:
+            # Allow the existing instance-home alias and macOS's OS-owned /tmp
+            # alias for these built-in fallbacks, never for a configured path.
+            parent = candidate.parent.resolve(strict=True)
+            return str(_private_directory(parent / candidate.name, external=False))
+        except (OSError, RuntimeError, ValueError) as exc:
+            failures.append(f"{str(candidate)!r}: {exc}")
+    raise ValueError("no private fallback could be used (" + "; ".join(failures) + ")")
 
 
 def apply_runtime_tmpdir(
@@ -206,7 +217,18 @@ def apply_runtime_tmpdir(
                 logger.info("Using runtime.tmpdir %r for TMPDIR", path)
             return True
 
-    fallback = _fallback_tmpdir()
+    try:
+        fallback = _fallback_tmpdir()
+    except (OSError, RuntimeError, ValueError) as exc:
+        # Even exhaustion of all private scratch locations must not make the
+        # optional setting prevent startup. Never keep the invalid override.
+        env.pop("TMPDIR", None)
+        if logger is not None:
+            logger.warning(
+                "Ignoring runtime.tmpdir %r; TMPDIR unset, children use platform defaults: %s; %s",
+                configured, reason or "override disabled", exc,
+            )
+        return reason is None
     if fallback is None:
         env.pop("TMPDIR", None)
     else:

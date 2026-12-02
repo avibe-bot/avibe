@@ -160,7 +160,10 @@ def test_darwin_ancestor_acl_denies_are_safe_but_grants_are_refused(mounted_volu
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX temp permissions")
-def test_service_entry_rechecks_config_on_each_start_and_child_inherits_it(mounted_volume, system_scratch, monkeypatch, caplog):
+@pytest.mark.parametrize("fallback_state", ["normal", "first unsafe", "exhausted"])
+def test_service_entry_rechecks_config_on_each_start_and_child_inherits_it(
+    mounted_volume, system_scratch, monkeypatch, caplog, fallback_state,
+):
     # The first entry has a login-like environment; the second inherits an
     # Agent's stale override the way the restart supervisor would.
     home = mounted_volume / "home"
@@ -177,7 +180,26 @@ def test_service_entry_rechecks_config_on_each_start_and_child_inherits_it(mount
     scratch = mount_parent / "scratch"
     config = V2Config.default()
     config.runtime.tmpdir = str(scratch)
-    expected_system_path = system_scratch if sys.platform == "darwin" else home / ".avibe" / "tmp"
+    app_home = home / ".avibe"
+    unsafe = app_home / "tmp"
+    expected_system_path = system_scratch if sys.platform == "darwin" else unsafe
+    if fallback_state != "normal" and sys.platform == "darwin":
+        monkeypatch.setattr(os, "confstr", lambda key: None)
+    if fallback_state == "first unsafe":
+        unsafe.mkdir(parents=True)
+        unsafe.chmod(0o755)
+        (app_home / "runtime").mkdir()
+        expected_system_path = app_home / "runtime" / "tmp"
+    elif fallback_state == "exhausted":
+        original = runtime_tmpdir._private_directory
+
+        def open_private(path, *, external):
+            if not external:
+                raise PermissionError("all private scratch locations are unwritable")
+            return original(path, external=external)
+
+        monkeypatch.setattr(runtime_tmpdir, "_private_directory", open_private)
+        expected_system_path = None
     config.save()
 
     class StopBeforeService(BaseException):
@@ -215,10 +237,18 @@ def test_service_entry_rechecks_config_on_each_start_and_child_inherits_it(mount
     assert inherited == [str(scratch), str(expected_system_path), str(expected_system_path)]
     first, second, third = [r.message for r in caplog.records if "runtime.tmpdir" in r.message]
     assert "Using runtime.tmpdir" in first
-    assert "using system scratch" in second
-    assert "runtime.tmpdir disabled" in third
+    if fallback_state == "exhausted":
+        assert "volume or parent directory is missing" in second
+        assert "TMPDIR unset" in second and "no private fallback could be used" in second
+        assert "TMPDIR unset" in third and "override disabled" in third
+    else:
+        assert "using system scratch" in second
+        assert "runtime.tmpdir disabled" in third
     assert "AVIBE_MANAGED_TMPDIR" not in os.environ
     assert not mount_parent.exists()
+    if fallback_state == "first unsafe":
+        assert stat.S_IMODE(unsafe.stat().st_mode) == 0o755
+        assert stat.S_IMODE(expected_system_path.stat().st_mode) == 0o700
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX volume check")
