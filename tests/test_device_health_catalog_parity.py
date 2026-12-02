@@ -153,6 +153,66 @@ def test_general_activity_keeps_main_events_and_types_unavailable_audits(install
 
 
 @pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('bulk', [False, True], ids=['single', 'others'])
+@pytest.mark.parametrize('available', [True, False], ids=['verified-private', 'private-unavailable'])
+def test_signed_offline_signout_commits_main_independently_of_health(install, tmp_path, monkeypatch, bulk, available):
+    from contextlib import closing
+    from sqlalchemy import select
+    from storage.models import device_health_links, remote_device_sessions, state_meta
+    from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
+    from tests.fixtures.device_fresh_paired import started_pair
+    from tests.test_device_health_clear import seed, grant_rows
+    from tests.test_device_health_cleanup import swept
+    from tests.test_instance_device_registry import login, sign_out
+    from vibe import permissions, remote_access
+
+    pair_health_install(install, monkeypatch)
+    store, target_cookie, target = seed(install)
+    swept(store)
+    caller_cookie = login(install, 'owner', 'owner', installation='keeper-phone')
+    caller = client(caller_cookie)
+    def sid(cookie):
+        return remote_access.parse_session_identity(install, cookie)['browser_session_id']
+    target_sid, keeper_sid = sid(target_cookie), sid(caller_cookie)
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    with started_pair(monkeypatch, install, test_root=tmp_path) as source:
+        guard_released_calls(monkeypatch)
+        def health_state():
+            with closing(source.mobile_store().open_reader(5)) as db:
+                mid, revoked = db.execute('SELECT id,revoked_at FROM devices').fetchone()
+                days = tuple(db.execute('SELECT device_id,metric,day,item FROM health_days ORDER BY 1,2,3'))
+                return mid, revoked, days
+        mid, revoked, days = health_state()
+        assert revoked is None and days
+        root = store.path.parent
+        if not available:
+            root.rename(root.with_name(root.name + '-held'))
+        calls = []
+        def offline(*args, **kwargs):
+            calls.append('issuer')
+            raise OSError('issuer unavailable')
+        monkeypatch.setattr(remote_access, '_device_json_request', offline)
+        monkeypatch.setattr(permissions, '_get_current_permissions', offline)
+        before = grant_rows()
+        reply = sign_out(caller, 'sign-out-others' if bulk else target + '/sign-out')
+        assert reply.status_code == 200, reply.text
+        answer = reply.get_json()
+        assert answer['revoked_sessions'] == 1 and not calls and grant_rows() == before
+        with get_cached_sqlite_engine().connect() as reg:
+            sessions = remote_device_sessions.c
+            assert reg.scalar(select(sessions.session_id).where(sessions.session_id == keeper_sid)) == keeper_sid
+            assert reg.scalar(select(sessions.session_id).where(sessions.session_id == target_sid)) is None
+            assert reg.scalar(select(state_meta.c.key).where(state_meta.c.key == REVOKED_BROWSER_SESSION_KEY_PREFIX + target_sid))
+            pending = reg.scalar(select(device_health_links.c.cleanup_pending).where(device_health_links.c.mobile_id == mid))
+        if available:
+            assert 'health_cleanup_pending' not in answer and pending is None
+            same_mid, ended, remaining = health_state()
+            assert same_mid == mid and ended and remaining == days
+        else:
+            assert answer['health_cleanup_pending'] is True and pending == 1 and not root.exists()
+
+
+@pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('missing', [False, True], ids=['intact', 'private-generation-absent'])
 def test_main_settings_survive_private_loss_without_creating_health(install, tmp_path, monkeypatch, missing):
     from tests.fixtures.device_fresh_paired import started_pair
