@@ -27,20 +27,21 @@ from vibe import ui_device_channel_routes as routes
     ('prewrite', 70, False, True), ('postwrite', 71, True, True),
     ('precommit', 72, True, True), ('postcommit', 73, True, False), ('return', 0, True, False),
 ])
-def test_wait_output_or_recovered_run_after_process_death(flow, tmp_path, entry, boundary, exit_code, wrote, owed):
+@pytest.mark.no_sqlite_template
+def test_wait_output_or_recovered_run_after_process_death(started_flow, tmp_path, entry, boundary, exit_code, wrote, owed):
     from pathlib import Path
     import subprocess
     from core.scheduled_tasks import TaskExecutionStore
     from storage.models import agent_runs
-    ctx, _, _, _ = flow
+    ctx, _, _, _ = started_flow
     rid = create(ctx)['id'] if entry == 'standalone' else ''
-    private_path = mobile_store_path().resolve()
     main_path = Path(get_cached_sqlite_engine().url.database).resolve()
+    private_path = main_path.parent / 'mobile' / 'device-v1.sqlite3'
     assert private_path.is_relative_to(tmp_path.resolve()) and main_path.is_relative_to(tmp_path.resolve())
     worker = subprocess.run([sys.executable, '-m', 'tests.device_schedule_output_worker', str(private_path),
                              str(main_path), entry, boundary, rid], capture_output=True, text=True, timeout=25)
     assert worker.returncode == exit_code, worker.stderr
-    with MobileStore(existing_only=True).transaction(read_only=True) as db:
+    with paired_store().transaction(read_only=True) as db:
         row, = db.execute('SELECT id,state,continuation,callback_run FROM channel_requests')
         assert row['state'] == 'expired' and row['continuation'] == ('pending' if owed else 'consumed')
         if rid:
@@ -49,8 +50,8 @@ def test_wait_output_or_recovered_run_after_process_death(flow, tmp_path, entry,
     written = [json.loads(line)['request'] for line in worker.stdout.splitlines()]
     assert [(r['id'], r['state']) for r in written] == ([(rid, 'expired')] if wrote else [])
     store = TaskExecutionStore()
-    recovery.recover(store)
-    recovery.recover(store)
+    recovery.recover_paired(store)
+    recovery.recover_paired(store)
     with get_cached_sqlite_engine().connect() as db:
         runs = db.execute(agent_runs.select().where(agent_runs.c.source_actor == 'device:'+rid)).mappings().all()
         assert [(r['id'], r['session_id']) for r in runs] == ([(row['callback_run'], 'source')] if owed else [])
