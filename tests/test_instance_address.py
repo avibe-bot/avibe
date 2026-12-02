@@ -2431,6 +2431,44 @@ def test_an_accepted_rename_says_applying_at_once_and_is_asked_again_within_seco
     assert binding().active_host == NEW and instance_address._journal(binding()) is None
 
 
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('layout', ['empty', 'connected', 'missing', 'foreign'])
+def test_paired_address_warns_on_private_uncertainty_without_blocking_change(address, tmp_path, monkeypatch, layout):
+    from config.v2_config import V2Config
+    from core import device_channel_release
+    from tests.fixtures.device_fresh_paired import started_pair
+
+    plane, _ = address
+    if layout != 'empty':
+        health_pairing()
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    with started_pair(monkeypatch, V2Config.load(), test_root=tmp_path) as source:
+        if layout in ('missing', 'foreign'):
+            path = source.private
+            path.rename(path.with_suffix('.held'))
+            if layout == 'foreign':
+                path.write_bytes(b'not this generation')
+        local = ui_server.app.test_client()
+        headers = csrf_headers(local, LOCAL)
+        info = local.get('/api/instance-address', base_url=LOCAL)
+        assert info.status_code == 200, info.text
+        connected = {'empty':False, 'connected':True}.get(layout)
+        assert info.get_json()['health'] == {'connected':connected, 'held':layout != 'empty', 'cleanup':'none'}
+        preview = local.post('/api/instance-address/preview', base_url=LOCAL, headers=headers, json={'prefix':'new'})
+        assert preview.status_code == 200, preview.text
+        body = preview.get_json()
+        assert body['health_connected'] is connected
+        assert body.get('health_preview') == ('unavailable' if connected is None else None)
+        change = local.post('/api/instance-address/change', base_url=LOCAL, headers=headers,
+                            json={'confirmation_id':body['confirmation_id']})
+        assert change.status_code == 202, change.text
+        assert not any(call[1] == 'hostname-renames' for call in plane.calls)
+        if layout == 'missing':
+            assert not path.exists()
+        elif layout == 'foreign':
+            assert path.read_bytes() == b'not this generation'
+
+
 def test_c4_kept_health_history_is_held_for_unbind_but_not_connected_for_a_rename(address):
     phone = health_pairing()
     assert instance_address.describe()["health"] == {"connected": True, "held": True, "cleanup": "none"}

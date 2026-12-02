@@ -167,16 +167,26 @@ def publish_mobile_schedule_changed() -> None:
 def health_held() -> bool:
     """What a full revoke would clear: a linked phone or kept history. Only a
     store known to be absent or read as empty is "nothing": never under-warn."""
-    from storage.device_legacy_provider import serving_resolver, resolved_snapshot
+    from storage.device_legacy_provider import serving_resolver
     opener = serving_resolver()
     if opener is not None:
-        with resolved_snapshot(opener) as source:
-            store = source.existing_store()
-            if store is None:
-                return False
-            with closing(store.open_reader(0)) as db:
-                return (db.execute('SELECT 1 FROM devices WHERE revoked_at IS NULL LIMIT 1').fetchone() is not None
-                        or db.execute('SELECT 1 FROM health_days LIMIT 1').fetchone() is not None)
+        from storage.db import get_cached_sqlite_engine
+        from storage.device_cutover import CutoverNotReady, require_completed_main
+        with get_cached_sqlite_engine().connect() as reg:
+            reg.exec_driver_sql('BEGIN')
+            # Refusal of the main home is not an actionable private-data warning.
+            require_completed_main(reg)
+            try:
+                store = opener(reg).existing_store()
+                if store is None:
+                    return False
+                with closing(store.open_reader(0)) as db:
+                    return (db.execute('SELECT 1 FROM devices WHERE revoked_at IS NULL LIMIT 1').fetchone() is not None
+                            or db.execute('SELECT 1 FROM health_days LIMIT 1').fetchone() is not None)
+            except (CutoverNotReady, OSError, sqlite3.Error, MobileError):
+                # This boolean warns about what an unbind may clear. A missing
+                # or unreadable generation is not proof there is nothing held.
+                return True
     try:
         os.lstat(mobile_store_path())
     except FileNotFoundError:
