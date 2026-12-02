@@ -72,6 +72,8 @@ class MessageOutput:
     # Avibe Agent). Persistence then writes that row's display columns instead of
     # inserting a second row; nothing else about delivery changes.
     persisted_row_id: str | None = None
+    # For a reply tool call the committed Web row itself is delivery, before SSE.
+    durable_call_reply: bool = False
 
     @property
     def settles_run(self) -> bool:
@@ -115,6 +117,10 @@ class MessageOutput:
         ).strip()
         if not backend and isinstance(target, dict):
             backend = str(target.get("agent_backend") or "").strip()
+        if self.durable_call_reply:
+            # The owning response in this key is globally unique. A restarted Turn
+            # may have different Run lineage but must find the same receipt.
+            return f"agent-output:vibey:{key}"
         activity_lineage = (
             f"activity-batch:{self.activity_batch_id}"
             if self.activity_batch_id

@@ -67,7 +67,7 @@ from core.agent_core.harness.projection import open_tool_calls
 from core.agent_core.hosted_continuations import pending_hosted
 from core.agent_core.ai.request_artifacts import RequestArtifactStore, capture_model_requests
 from core.agent_core.ai.transform import in_flight_position
-from core.agent_core.tools.base import CallInstance
+from core.agent_core.tools.base import CallInstance, ToolResult
 from core.agent_core.tools.paths import to_thread_joined
 from core.agent_core.tools.jobs import PrunePass, call_instance
 from core.agent_core.messages import (
@@ -124,6 +124,7 @@ from modules.agents.vibey.prompt import EnvironmentValue, current_environment, s
 from modules.agents.vibey.source_filter import LOCAL_TOOL_HOOKS, RECOVERY_MARKER, filter_local_tools, interrupted_local_result
 from core.handlers.model_hub.source_filter import SourceFilterHooks
 from modules.agents.vibey.store import AdapterTranscriptStore
+from modules.agents.vibey.reply import ReplyTool, reply_key, sent_result
 from modules.agents.vibey.tools import ToolSuite, hosted_tools, local_tool_suite
 from modules.agents.base import AGENT_RUNTIME_TURN_KEY, AgentRequest, BaseAgent
 from modules.agents.catalog import display_name_for_backend
@@ -218,6 +219,7 @@ class _Run:
     errors: list[AgentError] = field(default_factory=list)
     final_row: Optional[str] = None
     tool_calls: dict[str, ToolCallBlock] = field(default_factory=dict)
+    reply_ready: dict[str, asyncio.Event] = field(default_factory=dict)
     tool_responses: dict[str, str] = field(default_factory=dict)
     # This run's committed responses by row id, for delivering them; released with the run.
     responses: dict[str, AssistantMessage] = field(default_factory=dict)
@@ -423,6 +425,7 @@ class VibeyAgent(BaseAgent):
         environment = await asyncio.to_thread(self._turn_environment, request, cwd)
         files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
         self._start_agent(turn, cwd, join_prompt_blocks(sections), environment,
+                          offer_reply=await asyncio.to_thread(self._offer_reply, session_id),
                           builtin_agent=builtin_agent, instructions=project_context(files))
         prompt_state = await self._prepare_prompt(
             turn.agent, request, turn.router, sections, files, environment, builtin_agent=builtin_agent, catalog=skill_catalog,
@@ -1253,6 +1256,12 @@ class VibeyAgent(BaseAgent):
         backoff = min(policy.max_delay_s, policy.initial_delay_s * 2**turn.continuations)
         return elapsed + backoff >= policy.max_elapsed_s
 
+    def _offer_reply(self, session_id: str) -> bool:
+        from core.bots import reply_while_working
+
+        with self._engine.connect() as conn:
+            return reply_while_working(conn, session_id)
+
     def _start_agent(
         self,
         turn: _Run,
@@ -1261,13 +1270,14 @@ class VibeyAgent(BaseAgent):
         environment: Mapping[str, str],
         *,
         builtin_agent: bool,
+        offer_reply: bool = False,
         instructions: str = "",
     ) -> None:
         hooks = self.controller.model_hub_runtime.local_source_filter_hooks(turn.turn_id)
         turn.source_filter = hooks is not None
         turn.agent = self._build_agent(
             turn.request, turn.session_id, turn.router, cwd, sections, environment,
-            builtin_agent=builtin_agent, instructions=instructions, source_filter_hooks=hooks,
+            builtin_agent=builtin_agent, instructions=instructions, source_filter_hooks=hooks, offer_reply=offer_reply,
         )
         turn.cwd = cwd
 
@@ -1282,6 +1292,7 @@ class VibeyAgent(BaseAgent):
         *,
         builtin_agent: bool,
         instructions: str = "",
+        offer_reply: bool = False,
         source_filter_hooks: SourceFilterHooks | None = None,
     ) -> Agent:
         """Production construction shared with detached previews; this does not register or start a Turn.
@@ -1314,6 +1325,27 @@ class VibeyAgent(BaseAgent):
                 *suite.create_tools(agent.jobs, self.media.image_sink(session_id)),
             ), source_filter_hooks, lambda key, **values: i18n_t(key, self._language(), **values),
         ))
+        if offer_reply:
+            async def send(call: CallInstance, event: Reply) -> bool:
+                # Side turns/preview have no authority. The live turn's event
+                # consumer presents preceding narration before its reply lands.
+                run = self._run_for(session_id, (request.context.platform_specific or {}).get("turn_token"))
+                if run is None or run.request is not request or call.response_id not in run.reply_ready:
+                    return False
+                await run.reply_ready[call.response_id].wait()
+                if run.stop_requested or run.settled:
+                    return False
+                try:
+                    receipt = await emit_output(self.controller, request.context, event)
+                except Exception:
+                    # Local publication may fail *after* commit. Its row, not the
+                    # exception from SSE, says whether another send is owed.
+                    if await asyncio.to_thread(self._reply_stored, run.turn_id, call):
+                        return True
+                    raise
+                return receipt.delivered
+
+            tools = (*tools, ReplyTool(send))
         agent.set_tools(tools)
         finds_rg = shutil.which("rg", path=environment.get("PATH", "")) is not None
         agent.system = system_prompt(
@@ -1426,6 +1458,7 @@ class VibeyAgent(BaseAgent):
         files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
         agent = self._build_agent(
             request, session_id, router, cwd, join_prompt_blocks(sections), environment,
+            offer_reply=await asyncio.to_thread(self._offer_reply, session_id),
             builtin_agent=builtin_agent, instructions=project_context(files),
         )
         await self._prepare_prompt(agent, request, router, sections, files, environment,
@@ -1454,7 +1487,11 @@ class VibeyAgent(BaseAgent):
                 await self._emit_reply(run, event.message_id)
             else:
                 await self._emit_narration(run, event.message_id)
+            if ready := run.reply_ready.get(event.message_id):
+                ready.set()
         elif isinstance(event, ToolStarted):
+            if event.name == "reply":
+                return
             run.tool_started[event.tool_call_id] = time.monotonic()
             response_id = run.tool_responses.get(event.tool_call_id)
             if response_id:
@@ -1464,6 +1501,8 @@ class VibeyAgent(BaseAgent):
                 )
             await self._emit_tool_started(run, event)
         elif isinstance(event, ToolFinished):
+            if (call := run.tool_calls.get(event.tool_call_id)) is not None and call.name == "reply":
+                return
             started = run.tool_started.pop(event.tool_call_id, None)
             duration = int((time.monotonic() - started) * 1000) if started is not None else None
             response_id = run.tool_responses.get(event.tool_call_id)
@@ -1766,10 +1805,18 @@ class VibeyAgent(BaseAgent):
             self._response_owner, open_calls[0][0].row_id,
         )
 
-        def evidence() -> tuple[dict[CallInstance, str], list[CallInstance]]:
+        def evidence() -> tuple[dict[CallInstance, str], list[CallInstance], dict[CallInstance, ToolResult]]:
             found = {}
             missing = []
+            recorded = {}
             for owner, call in open_calls:
+                if call.name == "reply":
+                    instance = CallInstance(owner.session_id, owner.row_id, owner.context_seq, call.id)
+                    if self._reply_stored(owner_turn, instance):
+                        recorded[instance] = sent_result()
+                    else:
+                        recorded[instance] = ToolResult((TextBlock("No stored reply."),), is_error=True)
+                    continue
                 if call.name in {"read", "write", "edit"}:
                     continue  # File tools never launch a shell job.
                 if suite.find_legacy_jobs is not None and call.name not in {"bash", "powershell"}:
@@ -1786,9 +1833,9 @@ class VibeyAgent(BaseAgent):
                     instance.session_id, instance.response_id, instance.tool_call_id,
                     "hit" if job_id is not None else "miss", time.monotonic() - started,
                 )
-            return found, missing
+            return found, missing, recorded
 
-        job_ids, missing = await asyncio.to_thread(evidence)
+        job_ids, missing, recorded = await asyncio.to_thread(evidence)
         legacy: dict[CallInstance, asyncio.Future[Optional[str]]] = {}
         if missing:
             if not uses_slot:
@@ -1841,6 +1888,7 @@ class VibeyAgent(BaseAgent):
                 store=self.store,
                 jobs=suite.jobs,
                 job_ids=job_ids,
+                recorded_results=recorded,
                 render_result=render_recovered,
                 wait_running=wait_running,
             )
@@ -1857,6 +1905,18 @@ class VibeyAgent(BaseAgent):
                     run.request.context, owner.row_id, call_id=call.id,
                 )
         return True
+
+    def _reply_stored(self, turn_id: Optional[str], call: CallInstance) -> bool:
+        if not turn_id:
+            return False
+        # The Turn index bounds recovery even if an existing delivery override
+        # placed the receipt on a different surface from the model response.
+        with self._engine.connect() as conn:
+            return conn.execute(select(messages.c.id).where(
+                literal_column(MESSAGE_TURN_ID_SQL) == turn_id,
+                messages.c.native_message_id == f"agent-output:vibey:{reply_key(call)}",
+                messages.c.type == "result", messages.c.author == "agent",
+            ).limit(1)).scalar() is not None
 
     def _work_state(self, turn_id: Optional[str]) -> str:
         """Where the Turn owning an open call stands: ``open``, ``stopped``, or ``settled``.
@@ -2568,6 +2628,8 @@ class VibeyAgent(BaseAgent):
         if run is None:
             return
         run.responses[row_id] = message
+        if any(call.name == "reply" for call in message.tool_calls):
+            run.reply_ready[row_id] = asyncio.Event()
         if message.stop_reason not in {"error", "aborted"}:
             run.continuations = 0
             run.continuation_started_at = None
