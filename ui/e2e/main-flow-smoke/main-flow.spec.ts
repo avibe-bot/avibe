@@ -1,5 +1,5 @@
 import en from '../../src/i18n/en.json' with { type: 'json' };
-import { expect, stubVoiceWorklet, test, type Page } from '../support/browserTest';
+import { expect, stubVoiceWorklet, test, type Page, type Request } from '../support/browserTest';
 import {
   approveSyntheticIdpLogin,
   assertZeroLoopbackViolations,
@@ -17,6 +17,103 @@ const chatComposerEditor = (page: Page) => chatComposerRoot(page).locator('[cont
 const sendButton = (page: Page) => chatComposerRoot(page).getByRole('button', { name: en.chat.compose.send, exact: true });
 const assistantRows = (page: Page) => page.locator('[data-message-id]:not([data-transcript-side="end"])');
 const userRows = (page: Page) => page.locator('[data-message-id][data-transcript-side="end"]');
+
+type DiagPhase =
+  | 'login'
+  | 'turn_1'
+  | 's3_drop'
+  | 'turn_2'
+  | 'reload'
+  | 'turn_3_neg'
+  | 'logout'
+  | 'post_logout_replay';
+
+type AssertionOutcome = 'passed' | 'failed' | 'unreached';
+
+type SanitizedRouteTemplate =
+  | '/'
+  | '/chat/:id'
+  | '/auth/login'
+  | '/auth/callback'
+  | '/oauth/authorize'
+  | '/api/sessions'
+  | '/api/sessions/:id'
+  | '/api/sessions/:id/subresource'
+  | 'other'
+  | 'unknown';
+
+type RequestFailureCategory =
+  | 'access_control_checks'
+  | 'aborted_or_cancelled'
+  | 'network_or_connection'
+  | 'timeout'
+  | 'unknown';
+
+type PageErrorCategory =
+  | 'webkit_fetch_access_control'
+  | 'fetch_or_network_error'
+  | 'type_error'
+  | 'reference_error'
+  | 'syntax_error'
+  | 'dom_exception'
+  | 'unknown';
+
+type ReferencedRouteTemplate =
+  | '/api/sessions/:id'
+  | '/api/sessions/:id/subresource'
+  | '/api/events'
+  | '/api/session'
+  | 'unknown';
+
+function sanitizeRouteTemplate(rawUrl: string): SanitizedRouteTemplate {
+  let pathname: string;
+  try {
+    pathname = new URL(rawUrl).pathname;
+  } catch {
+    return 'unknown';
+  }
+  if (pathname === '/') return '/';
+  if (/^\/chat\/[^/]+$/.test(pathname)) return '/chat/:id';
+  if (pathname === '/auth/login') return '/auth/login';
+  if (pathname === '/auth/callback') return '/auth/callback';
+  if (pathname === '/oauth/authorize') return '/oauth/authorize';
+  if (pathname === '/api/sessions') return '/api/sessions';
+  if (/^\/api\/sessions\/[^/]+$/.test(pathname)) return '/api/sessions/:id';
+  if (/^\/api\/sessions\/[^/]+\/.+$/.test(pathname)) return '/api/sessions/:id/subresource';
+  return 'other';
+}
+
+function classifyRequestFailure(errorText: string | undefined): RequestFailureCategory {
+  if (!errorText) return 'unknown';
+  if (/access control/i.test(errorText)) return 'access_control_checks';
+  if (/abort|cancel/i.test(errorText)) return 'aborted_or_cancelled';
+  if (/timeout|timed out/i.test(errorText)) return 'timeout';
+  if (/network|connection|reset|closed|socket|tls|ssl|load failed/i.test(errorText)) {
+    return 'network_or_connection';
+  }
+  return 'unknown';
+}
+
+function classifyPageErrorCategory(name: string, message: string): PageErrorCategory {
+  const combined = `${name} ${message}`;
+  if (name === 'Fetch API cannot load https' || /due to access control checks/i.test(combined)) {
+    return 'webkit_fetch_access_control';
+  }
+  if (/fetch|network|load failed/i.test(combined)) return 'fetch_or_network_error';
+  if (name === 'TypeError') return 'type_error';
+  if (name === 'ReferenceError') return 'reference_error';
+  if (name === 'SyntaxError') return 'syntax_error';
+  if (name === 'DOMException') return 'dom_exception';
+  return 'unknown';
+}
+
+function classifyReferencedRoute(message: string): ReferencedRouteTemplate {
+  if (/\/api\/sessions\/[^/\s?]+\//.test(message)) return '/api/sessions/:id/subresource';
+  if (/\/api\/sessions\/[^/\s?]+(?:\s|$|\.)/.test(message)) return '/api/sessions/:id';
+  if (/\/api\/events(?:\b|$)/.test(message)) return '/api/events';
+  if (/\/api\/session(?:\s|$|\.)/.test(message)) return '/api/session';
+  return 'unknown';
+}
 
 async function readOAuthErrorPage(page: Page): Promise<{
   code: string;
@@ -299,8 +396,158 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
     await stubVoiceWorklet(context);
     const browserViolations = await installBrowserLoopbackGuard(context);
     const page = await context.newPage();
-    const pageErrors: string[] = [];
-    page.on('pageerror', (err) => pageErrors.push(err.message));
+    const diagStartMs = Date.now();
+    const relMs = () => Date.now() - diagStartMs;
+    let diagPhase: DiagPhase = 'login';
+    let docSeq = 0;
+
+    type SanitizedPageError = {
+      phase: DiagPhase;
+      doc_seq: number;
+      rel_ms: number;
+      page_route_template: SanitizedRouteTemplate;
+      error_category: PageErrorCategory;
+      referenced_route_template: ReferencedRouteTemplate;
+      has_stack: boolean;
+      correlated_session_get_req_id: number | 'unknown';
+    };
+    type SessionGetRecord = {
+      req_id: number;
+      method: 'GET';
+      route_template: '/api/sessions/:id';
+      started_phase: DiagPhase;
+      started_doc_seq: number;
+      started_rel_ms: number;
+      outcome: 'pending' | 'http_response' | 'request_failed';
+      settled_phase: DiagPhase | null;
+      settled_doc_seq: number | null;
+      settled_rel_ms: number | null;
+      http_status: number | null;
+      failure_category: RequestFailureCategory | null;
+    };
+    type NavTimelineEntry = {
+      kind: 'document_load' | 'frame_navigated';
+      doc_seq: number;
+      phase: DiagPhase;
+      rel_ms: number;
+      route_template: SanitizedRouteTemplate;
+    };
+
+    const pageErrors: SanitizedPageError[] = [];
+    const sessionGetTimeline: SessionGetRecord[] = [];
+    const sessionGetByRequest = new WeakMap<Request, SessionGetRecord>();
+    const navTimeline: NavTimelineEntry[] = [];
+
+    page.on('domcontentloaded', () => {
+      docSeq += 1;
+      navTimeline.push({
+        kind: 'document_load',
+        doc_seq: docSeq,
+        phase: diagPhase,
+        rel_ms: relMs(),
+        route_template: sanitizeRouteTemplate(page.url()),
+      });
+    });
+    page.on('framenavigated', (frame) => {
+      if (frame !== page.mainFrame()) return;
+      navTimeline.push({
+        kind: 'frame_navigated',
+        doc_seq: docSeq,
+        phase: diagPhase,
+        rel_ms: relMs(),
+        route_template: sanitizeRouteTemplate(frame.url()),
+      });
+    });
+
+    page.on('request', (req) => {
+      if (req.method() !== 'GET') return;
+      let parsed: URL;
+      try {
+        parsed = new URL(req.url());
+      } catch {
+        return;
+      }
+      if (parsed.origin !== origin || !/^\/api\/sessions\/[^/]+$/.test(parsed.pathname)) return;
+      const rec: SessionGetRecord = {
+        req_id: sessionGetTimeline.length + 1,
+        method: 'GET',
+        route_template: '/api/sessions/:id',
+        started_phase: diagPhase,
+        started_doc_seq: docSeq,
+        started_rel_ms: relMs(),
+        outcome: 'pending',
+        settled_phase: null,
+        settled_doc_seq: null,
+        settled_rel_ms: null,
+        http_status: null,
+        failure_category: null,
+      };
+      sessionGetTimeline.push(rec);
+      sessionGetByRequest.set(req, rec);
+    });
+    page.on('response', (resp) => {
+      const rec = sessionGetByRequest.get(resp.request());
+      if (!rec) return;
+      rec.outcome = 'http_response';
+      rec.settled_phase = diagPhase;
+      rec.settled_doc_seq = docSeq;
+      rec.settled_rel_ms = relMs();
+      rec.http_status = resp.status();
+    });
+    page.on('requestfailed', (req) => {
+      const rec = sessionGetByRequest.get(req);
+      if (!rec) return;
+      rec.outcome = 'request_failed';
+      rec.settled_phase = diagPhase;
+      rec.settled_doc_seq = docSeq;
+      rec.settled_rel_ms = relMs();
+      rec.failure_category = classifyRequestFailure(req.failure()?.errorText);
+    });
+
+    page.on('pageerror', (err) => {
+      const nowRel = relMs();
+      const referencedRoute = classifyReferencedRoute(err.message);
+      let correlatedReqId: number | 'unknown' = 'unknown';
+      if (referencedRoute === '/api/sessions/:id') {
+        const candidates = sessionGetTimeline.filter((rec) => {
+          if (rec.outcome === 'http_response') return false;
+          if (rec.outcome === 'request_failed') {
+            return rec.settled_rel_ms !== null && Math.abs(nowRel - rec.settled_rel_ms) <= 250;
+          }
+          return rec.started_doc_seq === docSeq;
+        });
+        if (candidates.length === 1) {
+          correlatedReqId = candidates[0].req_id;
+        }
+      }
+      pageErrors.push({
+        phase: diagPhase,
+        doc_seq: docSeq,
+        rel_ms: nowRel,
+        page_route_template: sanitizeRouteTemplate(page.url()),
+        error_category: classifyPageErrorCategory(err.name, err.message),
+        referenced_route_template: referencedRoute,
+        has_stack: Boolean(err.stack && err.stack.includes('    at ')),
+        correlated_session_get_req_id: correlatedReqId,
+      });
+    });
+
+    const assertionOutcomes: Record<string, AssertionOutcome> = {
+      logout_http_ok: 'unreached',
+      browser_current_doc_ws_closed: 'unreached',
+      proxy_active_zero_and_closed: 'unreached',
+      existing_open_tab_redirected_to_idp: 'unreached',
+      cookie_cleared_in_browser: 'unreached',
+      fresh_tab_root_intercepted: 'unreached',
+      replay_cookie_session_unauthenticated: 'unreached',
+      replay_cookie_sessions_401: 'unreached',
+      replay_cookie_events_401: 'unreached',
+      zero_loopback_egress: 'unreached',
+      page_errors_empty: 'unreached',
+    };
+    let latestLogoutObserved: Record<string, unknown> | null = null;
+    let smoke005Pushed = false;
+
     type TrackedEventSocket = {
       id: number;
       phase: 'before_s3_drop' | 'after_s3_drop' | 'after_reload' | 'after_logout';
@@ -397,6 +644,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       // conversation in the seeded "Smoke Workspace" project via the real sidebar button
       // (WorkbenchSidebar -> onCreateSession -> /chat/:id), then send Turn 1 through the
       // real ChatPage composer and verify an independent agent reply (not user echo).
+      diagPhase = 'turn_1';
       const probe1 = `SMOKE_PROBE_1_${engine}_${Date.now()}`;
       const reply1 = expectedAgentReply(1, probe1);
       expect(reply1).not.toBe(probe1);
@@ -442,6 +690,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       });
 
       // S3: Verify live /api/events transport, simulate background disconnect, recover on foreground return.
+      diagPhase = 's3_drop';
       await expect.poll(async () => (await harness.eventStreamStats('a')).active, { timeout: 15_000 }).toBeGreaterThanOrEqual(1);
       const statsBeforeDrop = await harness.eventStreamStats('a');
 
@@ -469,6 +718,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       const statsAfterRecover = await harness.eventStreamStats('a');
 
       // S3 Turn 2: send second message after foreground recovery and verify DIFFERENT real reply #2.
+      diagPhase = 'turn_2';
       const probe2 = `SMOKE_PROBE_2_${engine}_${Date.now()}`;
       const reply2 = expectedAgentReply(2, probe2);
       expect(reply2).not.toBe(reply1);
@@ -485,6 +735,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
 
       // Reload persistence: both independent replies must survive reload from real SQLite.
       const statsBeforeReload = await harness.eventStreamStats('a');
+      diagPhase = 'reload';
       wsPhase = 'after_reload';
       await page.reload();
       await expect(assistantRows(page).filter({ hasText: reply1 })).toHaveCount(1, { timeout: 25_000 });
@@ -505,6 +756,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       });
 
       // BSMOKE-004-NEG (S4): controlled agent error renders user echo but zero independent agent reply.
+      diagPhase = 'turn_3_neg';
       await harness.setAgentMode('a', 'error');
       const probe3 = `SMOKE_PROBE_3_NEG_${engine}_${Date.now()}`;
       const probe3Digest = sha256Prefix8(probe3);
@@ -602,13 +854,16 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       const csrfResp = await context.request.get(`${origin}/api/csrf-token`);
       expect(csrfResp.status()).toBe(200);
       const { csrf_token: csrfToken } = await csrfResp.json() as { csrf_token: string };
+      diagPhase = 'logout';
       wsPhase = 'after_logout';
       const logoutResp = await context.request.post(`${origin}/auth/logout`, {
         headers: { Origin: origin, 'X-Vibe-CSRF-Token': csrfToken, 'Content-Type': 'application/json' },
         data: {},
       });
+      const logoutBody = await logoutResp.json() as { ok: boolean };
+      assertionOutcomes.logout_http_ok = logoutResp.status() === 200 && logoutBody.ok === true ? 'passed' : 'failed';
       expect(logoutResp.status()).toBe(200);
-      expect((await logoutResp.json() as { ok: boolean }).ok).toBe(true);
+      expect(logoutBody.ok).toBe(true);
 
       // Collect all three post-logout observations (browser socket listener, proxy active/closed,
       // and existing open tab navigation) and always record sanitized evidence even if an earlier
@@ -619,7 +874,9 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
           () => currentDocPreLogoutSockets.every((s) => s.closed),
           { timeout: 15_000 },
         ).toBe(true);
+        assertionOutcomes.browser_current_doc_ws_closed = 'passed';
       } catch (err) {
+        assertionOutcomes.browser_current_doc_ws_closed = 'failed';
         logoutFailures.push(err instanceof Error ? err : new Error(String(err)));
       }
 
@@ -633,7 +890,9 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
           },
           { timeout: 15_000 },
         ).toBe(true);
+        assertionOutcomes.proxy_active_zero_and_closed = 'passed';
       } catch (err) {
+        assertionOutcomes.proxy_active_zero_and_closed = 'failed';
         logoutFailures.push(err instanceof Error ? err : new Error(String(err)));
       }
       const postLogoutEventStats = await harness.eventStreamStats('a');
@@ -642,7 +901,9 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
         await expect(page.locator('#approve-login')).toBeVisible({ timeout: 20_000 });
         await expect(page.locator('[data-composer-root]')).toHaveCount(0);
         expect(new URL(page.url()).origin).toBe(harness.info.idp_origin);
+        assertionOutcomes.existing_open_tab_redirected_to_idp = 'passed';
       } catch (err) {
+        assertionOutcomes.existing_open_tab_redirected_to_idp = 'failed';
         logoutFailures.push(err instanceof Error ? err : new Error(String(err)));
       }
 
@@ -656,8 +917,9 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
 
       const cookiesAfterLogout = await context.cookies(origin);
       const cookieClearedInBrowser = !cookiesAfterLogout.some((c) => c.name === '__Host-vibe_remote_session');
+      assertionOutcomes.cookie_cleared_in_browser = cookieClearedInBrowser ? 'passed' : 'failed';
 
-      const logoutObserved: Record<string, unknown> = {
+      latestLogoutObserved = {
         logout_status: logoutResp.status(),
         pre_logout_browser_current_doc_open_count: currentDocPreLogoutSockets.length,
         pre_logout_browser_prior_doc_unclosed_count: priorDocUnclosedInPlaywright.length,
@@ -678,34 +940,29 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
         server_active_stream_ids_after_logout: postLogoutEventStats.active_stream_ids,
         server_closed_event_streams_delta: postLogoutEventStats.total_closed - preLogoutEventStats.total_closed,
         existing_open_tab_redirected_to_idp: existingTabRedirectedToIdp,
-        existing_open_tab_pathname: existingTabUrl.pathname,
+        existing_open_tab_route_template: sanitizeRouteTemplate(page.url()),
         existing_open_tab_approve_visible: existingTabApproveVisible,
         existing_open_tab_composer_count: existingTabComposerCount,
         cookie_cleared_in_browser: cookieClearedInBrowser,
       };
 
       if (logoutFailures.length > 0) {
-        evidence.push({
-          id: 'BSMOKE-005',
-          kind: 'positive',
-          engine,
-          status: 'failed',
-          observed: {
-            ...logoutObserved,
-            failure_count: logoutFailures.length,
-          },
-        });
         throw logoutFailures[0];
       }
 
       // 3. Keep existing checks: cookie cleared in browser, fresh tab root also intercepted,
       //    and pre-logout cookie replay rejected across /api/session, /api/sessions, and /api/events.
+      diagPhase = 'post_logout_replay';
       expect(cookieClearedInBrowser).toBe(true);
 
       const postLogoutPage = await context.newPage();
       try {
         await postLogoutPage.goto(`${origin}/`);
         await expect(postLogoutPage.locator('#approve-login')).toBeVisible({ timeout: 20_000 });
+        assertionOutcomes.fresh_tab_root_intercepted = 'passed';
+      } catch (err) {
+        assertionOutcomes.fresh_tab_root_intercepted = 'failed';
+        throw err;
       } finally {
         await postLogoutPage.close();
       }
@@ -718,6 +975,8 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       });
       expect(replaySession.status).toBe(200);
       const replaySessionJson = JSON.parse(replaySession.body) as { authenticated: boolean };
+      assertionOutcomes.replay_cookie_session_unauthenticated =
+        replaySessionJson.authenticated === false ? 'passed' : 'failed';
       expect(replaySessionJson.authenticated).toBe(false);
 
       const replayApi = await loopbackHttpsGet({
@@ -726,6 +985,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
         pathname: '/api/sessions',
         cookieHeader: `__Host-vibe_remote_session=${preLogoutCookieValue}`,
       });
+      assertionOutcomes.replay_cookie_sessions_401 = replayApi.status === 401 ? 'passed' : 'failed';
       expect(replayApi.status).toBe(401);
 
       const replayEvents = await loopbackHttpsGet({
@@ -734,18 +994,28 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
         pathname: '/api/events',
         cookieHeader: `__Host-vibe_remote_session=${preLogoutCookieValue}`,
       });
+      assertionOutcomes.replay_cookie_events_401 = replayEvents.status === 401 ? 'passed' : 'failed';
       expect(replayEvents.status).toBe(401);
 
       const egress = await assertZeroLoopbackViolations(harness, browserViolations);
+      assertionOutcomes.zero_loopback_egress = 'passed';
+      assertionOutcomes.page_errors_empty = pageErrors.length === 0 ? 'passed' : 'failed';
       expect(pageErrors).toEqual([]);
+
+      smoke005Pushed = true;
       evidence.push({
         id: 'BSMOKE-005',
         kind: 'positive',
         engine,
         status: 'passed',
         observed: {
-          ...logoutObserved,
+          ...latestLogoutObserved,
           post_logout_root_intercepted: true,
+          assertions: { ...assertionOutcomes },
+          page_errors_count: pageErrors.length,
+          page_errors: pageErrors,
+          session_get_timeline: sessionGetTimeline,
+          nav_timeline: navTimeline,
         },
       });
       evidence.push({
@@ -761,6 +1031,25 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
         },
       });
     } finally {
+      if (!smoke005Pushed) {
+        if (assertionOutcomes.page_errors_empty === 'unreached' && pageErrors.length > 0) {
+          assertionOutcomes.page_errors_empty = 'failed';
+        }
+        evidence.push({
+          id: 'BSMOKE-005',
+          kind: 'positive',
+          engine,
+          status: 'failed',
+          observed: {
+            ...(latestLogoutObserved ?? { logout_stage_reached: false }),
+            assertions: { ...assertionOutcomes },
+            page_errors_count: pageErrors.length,
+            page_errors: pageErrors,
+            session_get_timeline: sessionGetTimeline,
+            nav_timeline: navTimeline,
+          },
+        });
+      }
       await harness.setAgentMode('a', 'reply');
       await context.close();
     }
