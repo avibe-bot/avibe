@@ -542,8 +542,21 @@ def _run_migrations_locked(
         _repair_unreleased_head_schema_drift(target_db, cfg=cfg)
         _stamp_existing_initial_schema(target_db, cfg)
     rollback_witness = _epoch3_transaction_state(target_db) if decision.clone_first_backup else None
+    from storage.device_empty_move import DeviceDataAppeared, finish_empty
+    binding = _migration_binding(target_db, cfg)
+    if binding is not None:
+        cfg.attributes['empty_move_binding'] = binding
     try:
         command.upgrade(cfg, decision.effective_revision)
+        sealed = cfg.attributes.pop('empty_move_record', None)
+        if sealed is not None:
+            finish_empty(binding, sealed)
+    except DeviceDataAppeared:
+        # Earlier revisions have their own commits; the cut transaction was
+        # rolled back before mutation. Bare callers may only use the parent.
+        from storage.device_migration_target import device_boundary
+        parent = device_boundary(_script_directory(cfg)).down_revision
+        return preflight_for_write(target_db, cfg=cfg, revision=parent)
     except Exception as exc:
         if rollback_witness is None or not _is_disk_full_error(exc):
             raise
@@ -679,7 +692,7 @@ def preflight_database(
     db_path = binding.path if binding is not None else resolve_sqlite_path(db_path)
     script = _script_directory(cfg)
     if not db_path.exists() or db_path.stat().st_size == 0:
-        return MigrationPreflight(effective_revision=target(script, revision, db_path))
+        return MigrationPreflight(effective_revision=target(script, revision, db_path, moving=True))
     installed_heads = set(script.get_heads())
     target_revisions: set[str] = set()
     current_revisions: set[str] = set()
@@ -700,7 +713,8 @@ def preflight_database(
                 if "alembic_version" in tables else set()
             )
             epoch = read_compatibility_epoch(conn)
-            effective_revision = target(script, revision, db_path, db=conn, epoch=epoch, tables=tables, stamps=current_revisions)
+            effective_revision = target(script, revision, db_path, db=conn, epoch=epoch, tables=tables,
+                                        stamps=current_revisions, moving=True)
             target_revisions = {item.revision for item in script.get_revisions(effective_revision)}
             installed_revisions = {item.revision for item in script.walk_revisions()}
             unknown = current_revisions - installed_revisions

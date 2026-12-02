@@ -317,7 +317,7 @@ def _capture(stage, main, private, record):
             store = snapshot(private, record['file'], private=True)
             _check_private(store, record['cut'])
         else:
-            _require(record['file'] is None and _absent(_legacy_path(), record['cut'], install=False) is None)
+            _require(record['file'] is None and _absent(main.parent / 'mobile' / 'mobile.sqlite3', record['cut'], install=False) is None)
         images = {}
         for role in (('private','main') if store is not None else ('main',)):
             target = stage / (role + '.sqlite3')
@@ -445,8 +445,8 @@ class SealedMobileStore(MobileStore):
             yield db
 
 
-def _publish_pair(main, private, path, record, db, guard):
-    guard.require_live()
+def _publish_pair(main, private, path, record, db, check):
+    check()
     # Register the private scratch directory's inode *before* putting owner
     # data in it. A death before registration can leave only an empty dir.
     cut = record['cut']
@@ -459,7 +459,7 @@ def _publish_pair(main, private, path, record, db, guard):
         record.update(stage=stage.name, stage_id=[info.st_dev, info.st_ino])
         db.execute('BEGIN IMMEDIATE')
         _record(db, record)
-        guard.require_live()
+        check()
         db.commit()
     _require(isinstance(record['stage'], str) and re.fullmatch(r'\.pair-' + cut + '-[a-zA-Z0-9_]+', record['stage']))
     stage = path.parent / record['stage']
@@ -476,7 +476,7 @@ def _publish_pair(main, private, path, record, db, guard):
         return  # Final promotion compares the anchor even in sealed phase.
     if 'manifest' in record:
         _verify_pair(stage, cut, private is not None, expected_manifest=record['manifest'])
-        guard.require_live()
+        check()
         rename_exclusive(stage, path)
         _fsync_directory(path.parent)
         return
@@ -505,10 +505,10 @@ def _publish_pair(main, private, path, record, db, guard):
     _require(_phase(db) == record)
     anchored = {**record, 'manifest': digest}
     _record(db, anchored)
-    guard.require_live()
+    check()
     db.commit()
     record.update(anchored)
-    guard.require_live()
+    check()
     rename_exclusive(stage, path)
     _fsync_directory(path.parent)
 
@@ -551,13 +551,13 @@ def _registry_transaction(registry):
     return registry
 
 
-def _completed_main(db):
+def _completed_main(db, main=None):
     """Only the final receipt on the supported, sealed, physical registry counts."""
     from storage.compatibility import require_recognized_storage_epoch
     from storage.device_migration_target import cut_epoch, device_boundary, _descendants
     from storage.migrations import alembic_config, _script_directory, declared_compatibility_epoch
 
-    main = paths.get_sqlite_state_path()
+    main = paths.get_sqlite_state_path() if main is None else main
     _require(Path(db.execute('PRAGMA database_list').fetchone()[2]).samefile(main))
     record = _phase(db)
     _require(record['phase'] == 'paired' and _check_file(main) == record['main_file'])
@@ -599,10 +599,10 @@ def _missing_entry(path):
     return False
 
 
-def require_completed_main(registry: sqlite3.Connection | Connection) -> None:
+def require_completed_main(registry: sqlite3.Connection | Connection, *, path=None) -> None:
     """Format evidence only. No private store, baseline handle or authority escapes."""
     with _not_ready():
-        _completed_main(_registry_transaction(registry))
+        _completed_main(_registry_transaction(registry), path)
 
 
 def completed_main_generation(registry):
@@ -750,7 +750,7 @@ def verify_sealed_source(*, guard: CutoverAdmissionGuard) -> SealedSource:
             db.commit()
             private_path = path if present else None
             if record['phase'] == 'sealed':
-                _publish_pair(main, private_path, pair, record, db, guard)
+                _publish_pair(main, private_path, pair, record, db, guard.require_live)
             digest = _verify_pair(pair, cut, present, expected_manifest=record['manifest'])
             db.execute('BEGIN IMMEDIATE')
             _require(_phase(db) == record and record.get('manifest') == digest)

@@ -13,9 +13,15 @@ COMPATIBILITY_EPOCH = 4
 
 def upgrade() -> None:
     from storage.device_cutover import seal_schedule
-    from vibe.device_cutover_handoff import current_guard
-
-    seal_schedule(op.get_bind(), guard=current_guard())
+    from storage.device_migration_target import live_guard
+    from alembic import context
+    cfg = context.config
+    guard = live_guard(cfg.get_main_option('sqlalchemy.url'))
+    if guard is not None:
+        seal_schedule(op.get_bind(), guard=guard)
+        return
+    from storage.device_empty_move import seal_empty
+    seal_empty(op.get_bind(), cfg, revision, down_revision)
 
 
 def downgrade() -> None:

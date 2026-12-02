@@ -84,7 +84,7 @@ def check_connection_cut(db, path) -> bool:
         raise IncompatibleDatabaseRevisionError(str(exc)) from exc
 
 
-def target(script, requested, registry_path, *, db=None, epoch=None, tables=(), stamps=()):
+def target(script, requested, registry_path, *, db=None, epoch=None, tables=(), stamps=(), moving=False):
     """Caller owns the SQLite snapshot (None only for a fresh registry)."""
     cut = device_boundary(script)
     if cut is None:
@@ -120,7 +120,7 @@ def target(script, requested, registry_path, *, db=None, epoch=None, tables=(), 
                 # that inherited a now-unusable handoff context.
                 if live_guard(sqlite_url(registry_path)) is not None:
                     return cut.revision
-            require_completed_main(db)
+            require_completed_main(db, path=registry_path)
             if stamps != requested_revs:
                 # A successor can need both stores. Main-only admission permits
                 # opening this revision, never advancing it on a lost store.
@@ -136,5 +136,11 @@ def target(script, requested, registry_path, *, db=None, epoch=None, tables=(), 
     if receipt or sealed_names.intersection(tables) or descendants.intersection(stamps):
         raise CompatibilityEpochError('Pre-cut registry contains device cut evidence')
     if descendants.intersection(requested_revs):
-        return cut.revision if live_guard(sqlite_url(registry_path)) is not None else cut.down_revision
+        from core import device_channel_release
+        allowed = live_guard(sqlite_url(registry_path)) is not None
+        if not allowed and moving and device_channel_release.SHIPS_V1:
+            from storage.device_empty_move import candidate
+            installed = {r.revision for r in script.walk_revisions()}
+            allowed = set(stamps) <= installed and candidate(db, registry_path)
+        return cut.revision if allowed else cut.down_revision
     return requested

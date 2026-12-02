@@ -1,0 +1,93 @@
+"""A visible predecessor matters only if this home has device state to protect."""
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+import sqlite3
+
+import pytest
+
+from config import paths
+from config.v2_config import V2Config
+from core import device_channel_release
+from storage import device_empty_move, migrations, system_schedule_service
+from tests.test_device_legacy_cut import released_home
+from vibe import device_cutover_handoff as handoff, device_update_hold, runtime
+
+
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('layout', ['empty', 'alarm', 'health', 'appeared', 'lost-health'])
+def test_empty_move_or_guarded_start(tmp_path, monkeypatch, layout):
+    import main
+    if layout in ('health', 'lost-health', 'appeared'):
+        released_home(tmp_path, 'v3.2.10', monkeypatch, 'released_health_phone.py', 'pair')
+    else:
+        released_home(tmp_path, 'v3.2.10', monkeypatch, 'released_schedule_items.py', '--empty')
+    registry = paths.get_sqlite_state_path()
+    directory = registry.parent / 'mobile'
+    if layout == 'lost-health':
+        directory.rename(tmp_path / 'preserved-health')
+        with closing(sqlite3.connect(registry)) as db:
+            assert db.execute('SELECT 1 FROM device_health_links').fetchone()
+    if layout == 'appeared':
+        # The competing first Health file comes from a real released writer. The
+        # destination is a separate released, signed-in home with no association.
+        import os
+        kept = directory.rename(tmp_path / 'prior-private')
+        other = tmp_path / 'other'
+        other.mkdir()
+        released_home(other, 'v3.2.10', monkeypatch, 'released_schedule_items.py', '--empty')
+        registry = paths.get_sqlite_state_path()
+        directory = registry.parent / 'mobile'
+        original = device_empty_move.seal_empty
+        def appearance(conn, *args):
+            assert conn.connection.driver_connection.in_transaction
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.rename(kept / 'mobile.sqlite3', directory / 'mobile.sqlite3')
+            return original(conn, *args)
+        monkeypatch.setattr(device_empty_move, 'seal_empty', appearance)
+    if layout == 'alarm':
+        system_schedule_service.create_operation(session_id='source', instance_id='instance', operation_id='alarm-one',
+            kind='alarm', title='One', time_zone='UTC', fire_at=(datetime.now(timezone.utc)+timedelta(days=1)).isoformat())
+    if layout not in ('health', 'lost-health'):
+        V2Config.default().save()
+    with closing(sqlite3.connect(registry)) as db:
+        assert db.execute('SELECT count(*) FROM system_schedule_operations').fetchone()[0] == int(layout == 'alarm')
+        assert db.execute('SELECT 1 FROM remote_device_sessions').fetchone()
+    visible = handoff.processes.Generation(700000, '1234.5', 'service')
+    scans = []
+    def inventory(**_):
+        scans.append(visible)
+        return {visible}
+    monkeypatch.setattr(handoff.processes, 'discover', inventory)
+    monkeypatch.setattr(handoff, '_DRAIN_SECONDS', 0)
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    try:
+        with main._shipping_preparation() as prepare:
+            prepare(V2Config.load())
+        if layout == 'empty':
+            assert not scans and handoff.cut_state() == 'paired'
+            assert not handoff._status_path().exists() and device_update_hold.update_hold() is None
+            assert (directory / 'mobile.sqlite3').is_dir() and not (directory / 'device-v1.sqlite3').exists()
+        else:
+            assert scans and handoff.cut_state() == 'predecessor'
+            assert handoff.local_status()['reason'] == 'waiting_for_previous_service'
+            assert device_update_hold.update_hold() is not None
+            with closing(sqlite3.connect(registry)) as db:
+                assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0106',)]
+                assert not db.execute("SELECT 1 FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()
+    finally:
+        if runtime.current_process_owns_service_instance():
+            runtime.release_service_instance_lock()
+
+
+@pytest.mark.no_sqlite_template
+def test_bare_migrator_moves_its_own_empty_registry(tmp_path, monkeypatch):
+    from storage.device_cutover import require_completed_main
+    registry = tmp_path / 'standalone' / 'vibe.sqlite'
+    registry.parent.mkdir()
+    migrations.run_migrations(registry)
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    migrations.run_migrations(registry)
+    with closing(sqlite3.connect(registry)) as db:
+        db.execute('BEGIN')
+        require_completed_main(db, path=registry)
+    assert (registry.parent / 'mobile' / 'mobile.sqlite3').is_dir()

@@ -860,7 +860,24 @@ def _admitted_start(previous: set[processes.Generation]):
         with ExitStack() as held:
             borrow = held.enter_context(runtime.borrow_service_instance_lock())
             require_service_owner()
-            ordinary = _ordinary_start(_startup_phase())
+            phase = _startup_phase()
+            if phase in ('initial', 'predecessor'):
+                from storage.device_empty_move import candidate
+                from storage.migrations import run_migrations
+                main = paths.get_sqlite_state_path()
+                if phase == 'initial':
+                    empty = candidate(None, main)
+                else:
+                    with closing(sqlite3.connect(main.absolute().as_uri() + '?mode=ro', uri=True)) as db:
+                        db.execute('BEGIN')
+                        empty = candidate(db, main)
+                if empty:
+                    # The ordinary migrator rechecks under its lock and in the cut's
+                    # writer. If data appeared it leaves the cut unapplied: drain below.
+                    with runtime.service_database_preparation():
+                        run_migrations(main)
+                    phase = _startup_phase()
+            ordinary = _ordinary_start(phase)
             if ordinary is not None:
                 yield ordinary
                 return
