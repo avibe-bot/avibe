@@ -91,6 +91,12 @@ export type SubresourceOutcome =
   | 'redirected'
   | 'failed';
 
+export type DocumentAttributionStatus = 'proven' | 'ambiguous_document' | 'unknown';
+
+export type CandidateSource = 'same_proven_doc' | 'old_doc' | 'new_doc' | 'unattributed';
+
+export type ObservedArrivalRelation = 'arrived_before' | 'arrived_after' | 'unknown';
+
 export type SubresourceRedirectHop = {
   hop_index: number;
   http_status: number;
@@ -102,13 +108,16 @@ export type SubresourceRequestRecord = {
   method: AllowedHttpMethod;
   route_template: SanitizedRouteTemplate;
   initiator_doc_id: number | 'unknown';
+  initiator_doc_attribution: DocumentAttributionStatus;
+  transition_old_doc_id: number | 'unknown';
+  transition_new_doc_id: number | 'unknown';
   started_phase: DiagPhase;
-  started_event_seq: number;
-  started_mono_ms: number;
-  headers_received_event_seq: number | null;
-  headers_received_mono_ms: number | null;
-  ended_event_seq: number | null;
-  ended_mono_ms: number | null;
+  started_observed_seq: number;
+  started_observed_mono_ms: number;
+  headers_observed_seq: number | null;
+  headers_observed_mono_ms: number | null;
+  ended_observed_seq: number | null;
+  ended_observed_mono_ms: number | null;
   outcome: SubresourceOutcome;
   http_status: number | null;
   body_completed: boolean;
@@ -119,17 +128,19 @@ export type SubresourceRequestRecord = {
 };
 
 export type PageErrorCandidateSnapshot = {
+  candidate_source: CandidateSource;
   req_id: number;
   method: AllowedHttpMethod;
   route_template: SanitizedRouteTemplate;
   initiator_doc_id: number | 'unknown';
+  initiator_doc_attribution: DocumentAttributionStatus;
   started_phase: DiagPhase;
-  started_event_seq: number;
-  started_mono_ms: number;
-  headers_received_event_seq: number | null;
-  headers_received_mono_ms: number | null;
-  ended_event_seq: number | null;
-  ended_mono_ms: number | null;
+  started_observed_seq: number;
+  started_observed_mono_ms: number;
+  headers_observed_seq: number | null;
+  headers_observed_mono_ms: number | null;
+  ended_observed_seq: number | null;
+  ended_observed_mono_ms: number | null;
   elapsed_since_end_ms: number | null;
   state_at_pageerror: SubresourceOutcome;
   http_status: number | null;
@@ -141,8 +152,8 @@ export type PageErrorCandidateSnapshot = {
 };
 
 export type MainDocumentCommitRecord = {
-  event_seq: number;
-  mono_ms: number;
+  observed_arrival_seq: number;
+  observed_mono_ms: number;
   doc_id: number;
   phase: DiagPhase;
   route_template: SanitizedRouteTemplate;
@@ -150,8 +161,8 @@ export type MainDocumentCommitRecord = {
 };
 
 export type MainDocumentPagehideRecord = {
-  event_seq: number;
-  mono_ms: number;
+  observed_arrival_seq: number;
+  observed_mono_ms: number;
   doc_id: number | 'unknown';
   phase: DiagPhase;
   route_template: SanitizedRouteTemplate;
@@ -161,30 +172,37 @@ export type MainDocumentPagehideRecord = {
 
 export type PageErrorDiagSnapshot = {
   page_error_index: number;
-  event_seq: number;
-  mono_ms: number;
+  observed_arrival_seq: number;
+  observed_mono_ms: number;
   phase: DiagPhase;
   doc_id: number | 'unknown';
+  doc_attribution: DocumentAttributionStatus;
+  transition_old_doc_id: number | 'unknown';
+  transition_new_doc_id: number | 'unknown';
   page_route_template: SanitizedRouteTemplate;
   error_category: PageErrorCategory;
   referenced_route_template: ReferencedRouteTemplate;
   has_stack: boolean;
   candidate_window_ms: 500;
-  candidate_capture_status: 'captured' | 'unknown_initiator_doc';
   causation_claimed: false;
   candidate_count: number;
+  candidate_counts_by_source: Record<CandidateSource, number>;
   candidates: PageErrorCandidateSnapshot[];
-  relative_to_old_doc_pagehide: 'before' | 'after' | 'unknown';
-  relative_to_next_main_document_commit: 'before' | 'after' | 'unknown';
+  observed_arrival_vs_old_doc_pagehide: ObservedArrivalRelation;
+  observed_arrival_vs_next_main_document_commit: ObservedArrivalRelation;
 };
 
 export type LogoutSubresourceDiagSummary = {
-  logout_started_event_seq: number | 'unknown';
-  logout_started_mono_ms: number | 'unknown';
+  ordering_basis: 'node_observed_arrival_order_not_browser_causality';
+  logout_started_observed_seq: number | 'unknown';
+  logout_started_observed_mono_ms: number | 'unknown';
   logout_old_doc_id: number | 'unknown';
   old_doc_pagehide: MainDocumentPagehideRecord | 'unknown';
   next_main_document_commit: MainDocumentCommitRecord | 'unknown';
-  old_doc_pagehide_vs_next_commit: 'pagehide_before_next_commit' | 'pagehide_after_next_commit' | 'unknown';
+  observed_arrival_old_doc_pagehide_vs_next_commit:
+    | 'pagehide_arrived_before_next_commit'
+    | 'pagehide_arrived_after_next_commit'
+    | 'unknown';
   main_document_commits: MainDocumentCommitRecord[];
   main_document_pagehides: MainDocumentPagehideRecord[];
   logout_doc_subresource_requests: Array<SubresourceRequestRecord & { started_before_logout: boolean | 'unknown' }>;
@@ -192,6 +210,8 @@ export type LogoutSubresourceDiagSummary = {
 };
 
 export const PAGE_ERROR_CANDIDATE_WINDOW_MS = 500 as const;
+
+const HTTP_REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
 
 const ALLOWED_METHODS: ReadonlySet<string> = new Set([
   'GET',
@@ -217,6 +237,10 @@ const ALLOWED_SESSION_SUBRESOURCES: ReadonlyMap<string, SanitizedSessionSubresou
   ['reset', '/api/sessions/:id/reset'],
   ['archive-preview', '/api/sessions/:id/archive-preview'],
 ]);
+
+export function isHttpRedirectStatus(status: number): boolean {
+  return HTTP_REDIRECT_STATUSES.has(status);
+}
 
 export function sanitizeHttpMethod(rawMethod: string): AllowedHttpMethod {
   const upper = rawMethod.toUpperCase();
@@ -352,25 +376,31 @@ function defaultMonotonicMs(): () => number {
 
 type StoredPageErrorSnapshot = Omit<
   PageErrorDiagSnapshot,
-  'relative_to_old_doc_pagehide' | 'relative_to_next_main_document_commit'
+  'observed_arrival_vs_old_doc_pagehide' | 'observed_arrival_vs_next_main_document_commit'
 >;
 
 export class LogoutSubresourceDiagnostics {
   private readonly instanceOrigin: string;
   private readonly idpOrigin: string;
   private readonly nowMonoMs: () => number;
-  private eventSeq = 0;
+  private observedSeq = 0;
   private nextDocId = 0;
-  private currentDocId: number | 'unknown' = 'unknown';
+  private latestCommittedDocId: number | 'unknown' = 'unknown';
+  private provenActiveDocId: number | 'unknown' = 'unknown';
+  private mainNavStartCount = 0;
+  private transitionActive = false;
+  private transitionOldDocId: number | 'unknown' = 'unknown';
+  private transitionNewDocId: number | 'unknown' = 'unknown';
   private readonly docKeyToId = new Map<string, number>();
+  private readonly pagehiddenDocIds = new Set<number>();
   private readonly commits: MainDocumentCommitRecord[] = [];
   private readonly pagehides: MainDocumentPagehideRecord[] = [];
   private readonly requests: SubresourceRequestRecord[] = [];
   private readonly requestByKey = new Map<object, SubresourceRequestRecord>();
   private readonly parentKeyByKey = new Map<object, object>();
   private readonly pageErrorSnapshots: StoredPageErrorSnapshot[] = [];
-  private logoutStartedEventSeq: number | 'unknown' = 'unknown';
-  private logoutStartedMonoMs: number | 'unknown' = 'unknown';
+  private logoutStartedObservedSeq: number | 'unknown' = 'unknown';
+  private logoutStartedObservedMonoMs: number | 'unknown' = 'unknown';
   private logoutOldDocId: number | 'unknown' = 'unknown';
 
   constructor(options: {
@@ -383,13 +413,66 @@ export class LogoutSubresourceDiagnostics {
     this.nowMonoMs = options.nowMonoMs ?? defaultMonotonicMs();
   }
 
-  private nextSeq(): number {
-    this.eventSeq += 1;
-    return this.eventSeq;
+  private nextObservedSeq(): number {
+    this.observedSeq += 1;
+    return this.observedSeq;
   }
 
-  currentMainDocumentId(): number | 'unknown' {
-    return this.currentDocId;
+  private enterNavigationTransition(oldDocHint?: number | 'unknown'): void {
+    const resolvedOld: number | 'unknown' =
+      oldDocHint !== undefined && oldDocHint !== 'unknown'
+        ? oldDocHint
+        : this.provenActiveDocId !== 'unknown'
+          ? this.provenActiveDocId
+          : this.transitionOldDocId !== 'unknown'
+            ? this.transitionOldDocId
+            : this.latestCommittedDocId;
+    this.transitionActive = true;
+    this.transitionOldDocId = resolvedOld;
+    this.provenActiveDocId = 'unknown';
+  }
+
+  private resolveCurrentDocAttribution(): {
+    docId: number | 'unknown';
+    attribution: DocumentAttributionStatus;
+    transitionOldDocId: number | 'unknown';
+    transitionNewDocId: number | 'unknown';
+  } {
+    if (!this.transitionActive && this.provenActiveDocId !== 'unknown') {
+      return {
+        docId: this.provenActiveDocId,
+        attribution: 'proven',
+        transitionOldDocId: 'unknown',
+        transitionNewDocId: 'unknown',
+      };
+    }
+    if (this.transitionActive) {
+      return {
+        docId: 'unknown',
+        attribution: 'ambiguous_document',
+        transitionOldDocId: this.transitionOldDocId,
+        transitionNewDocId: this.transitionNewDocId,
+      };
+    }
+    return {
+      docId: 'unknown',
+      attribution: 'unknown',
+      transitionOldDocId: 'unknown',
+      transitionNewDocId: 'unknown',
+    };
+  }
+
+  /**
+   * Call when a real main-frame document navigation request starts (`req.isNavigationRequest()`).
+   * Immediately opens a cross-navigation ambiguity window so neither early new-doc requests
+   * (arriving before commit RPC) nor late old-doc errors (arriving after commit RPC) are misattributed.
+   */
+  recordMainFrameNavigationStart(): void {
+    this.mainNavStartCount += 1;
+    if (this.commits.length >= 1 || this.mainNavStartCount >= 2) {
+      this.enterNavigationTransition();
+      this.transitionNewDocId = 'unknown';
+    }
   }
 
   recordMainDocumentCommit(options: {
@@ -403,10 +486,28 @@ export class LogoutSubresourceDiagnostics {
     if (existing === undefined) {
       this.docKeyToId.set(options.docKey, docId);
     }
-    this.currentDocId = docId;
+    const previousLatest = this.latestCommittedDocId;
+    this.latestCommittedDocId = docId;
+
+    if (this.commits.length === 0 && !this.transitionActive && this.mainNavStartCount <= 1) {
+      // Very first document on this page: structurally unique before any second navigation starts.
+      this.provenActiveDocId = docId;
+    } else {
+      // Never treat arrival of a new commit RPC alone as proof that all old-doc Playwright events
+      // have already been delivered; stay in ambiguous_document until structurally confirmed.
+      const oldHint =
+        this.provenActiveDocId !== 'unknown' && this.provenActiveDocId !== docId
+          ? this.provenActiveDocId
+          : previousLatest !== 'unknown' && previousLatest !== docId
+            ? previousLatest
+            : undefined;
+      this.enterNavigationTransition(oldHint);
+      this.transitionNewDocId = docId;
+    }
+
     const record: MainDocumentCommitRecord = {
-      event_seq: this.nextSeq(),
-      mono_ms: this.nowMonoMs(),
+      observed_arrival_seq: this.nextObservedSeq(),
+      observed_mono_ms: this.nowMonoMs(),
       doc_id: docId,
       phase: options.phase,
       route_template: sanitizePathnameTemplate(options.pathname),
@@ -426,9 +527,13 @@ export class LogoutSubresourceDiagnostics {
     phase: DiagPhase;
   }): MainDocumentPagehideRecord {
     const docId: number | 'unknown' = this.docKeyToId.get(options.docKey) ?? 'unknown';
+    if (docId !== 'unknown') {
+      this.pagehiddenDocIds.add(docId);
+    }
+    this.enterNavigationTransition(docId);
     const record: MainDocumentPagehideRecord = {
-      event_seq: this.nextSeq(),
-      mono_ms: this.nowMonoMs(),
+      observed_arrival_seq: this.nextObservedSeq(),
+      observed_mono_ms: this.nowMonoMs(),
       doc_id: docId,
       phase: options.phase,
       route_template: sanitizePathnameTemplate(options.pathname),
@@ -441,10 +546,41 @@ export class LogoutSubresourceDiagnostics {
     return record;
   }
 
-  markLogoutStarted(): void {
-    this.logoutStartedEventSeq = this.nextSeq();
-    this.logoutStartedMonoMs = this.nowMonoMs();
-    this.logoutOldDocId = this.currentDocId;
+  /**
+   * Structurally confirm the live main document AFTER a navigation has fully settled
+   * (e.g., after `page.reload()` + live DOM verification reading the active document's own `docKey`).
+   * Never uses a fixed wait period as identity proof.
+   */
+  confirmActiveMainDocument(liveDocKey: string | null | undefined): number | 'unknown' {
+    if (!liveDocKey) return 'unknown';
+    const docId = this.docKeyToId.get(liveDocKey);
+    if (docId === undefined) return 'unknown';
+    if (docId !== this.latestCommittedDocId) return 'unknown';
+    if (this.pagehiddenDocIds.has(docId)) return 'unknown';
+    this.provenActiveDocId = docId;
+    this.transitionActive = false;
+    this.transitionOldDocId = 'unknown';
+    this.transitionNewDocId = 'unknown';
+    return docId;
+  }
+
+  markLogoutStarted(liveDocKey?: string | null): void {
+    this.logoutStartedObservedSeq = this.nextObservedSeq();
+    this.logoutStartedObservedMonoMs = this.nowMonoMs();
+    if (liveDocKey) {
+      const resolved = this.docKeyToId.get(liveDocKey);
+      if (resolved !== undefined) {
+        this.logoutOldDocId = resolved;
+        if (!this.pagehiddenDocIds.has(resolved) && resolved === this.latestCommittedDocId) {
+          this.provenActiveDocId = resolved;
+          this.transitionActive = false;
+          this.transitionOldDocId = 'unknown';
+          this.transitionNewDocId = 'unknown';
+        }
+        return;
+      }
+    }
+    this.logoutOldDocId = this.provenActiveDocId;
   }
 
   recordRequestStart(options: {
@@ -452,9 +588,13 @@ export class LogoutSubresourceDiagnostics {
     method: string;
     rawUrl: string;
     phase: DiagPhase;
+    isNavigationRequest?: boolean;
     redirectedFromKey?: object | null;
-    initiatorDocId?: number | 'unknown';
   }): SubresourceRequestRecord | null {
+    if (options.isNavigationRequest) {
+      this.recordMainFrameNavigationStart();
+    }
+
     const parentRec = options.redirectedFromKey
       ? (this.requestByKey.get(options.redirectedFromKey) ?? null)
       : null;
@@ -467,30 +607,39 @@ export class LogoutSubresourceDiagnostics {
     }
     const routeTemplate = sanitizePathnameTemplate(parsed.pathname);
     const isSameOriginSubresource =
-      parsed.origin.toLowerCase() === this.instanceOrigin.toLowerCase()
+      !options.isNavigationRequest
+      && parsed.origin.toLowerCase() === this.instanceOrigin.toLowerCase()
       && isSessionSubresourceTemplate(routeTemplate);
 
     if (!isSameOriginSubresource && parentRec === null) {
       return null;
     }
 
-    const initiatorDocId =
+    const docContext =
       parentRec !== null
-        ? parentRec.initiator_doc_id
-        : (options.initiatorDocId ?? this.currentDocId);
+        ? {
+            docId: parentRec.initiator_doc_id,
+            attribution: parentRec.initiator_doc_attribution,
+            transitionOldDocId: parentRec.transition_old_doc_id,
+            transitionNewDocId: parentRec.transition_new_doc_id,
+          }
+        : this.resolveCurrentDocAttribution();
 
     const record: SubresourceRequestRecord = {
       req_id: this.requests.length + 1,
       method: sanitizeHttpMethod(options.method),
       route_template: routeTemplate,
-      initiator_doc_id: initiatorDocId,
+      initiator_doc_id: docContext.docId,
+      initiator_doc_attribution: docContext.attribution,
+      transition_old_doc_id: docContext.transitionOldDocId,
+      transition_new_doc_id: docContext.transitionNewDocId,
       started_phase: options.phase,
-      started_event_seq: this.nextSeq(),
-      started_mono_ms: this.nowMonoMs(),
-      headers_received_event_seq: null,
-      headers_received_mono_ms: null,
-      ended_event_seq: null,
-      ended_mono_ms: null,
+      started_observed_seq: this.nextObservedSeq(),
+      started_observed_mono_ms: this.nowMonoMs(),
+      headers_observed_seq: null,
+      headers_observed_mono_ms: null,
+      ended_observed_seq: null,
+      ended_observed_mono_ms: null,
       outcome: 'in_flight',
       http_status: null,
       body_completed: false,
@@ -539,14 +688,15 @@ export class LogoutSubresourceDiagnostics {
   }): void {
     const rec = this.requestByKey.get(options.requestKey);
     if (!rec) return;
-    rec.headers_received_event_seq = this.nextSeq();
-    rec.headers_received_mono_ms = this.nowMonoMs();
+    rec.headers_observed_seq = this.nextObservedSeq();
+    rec.headers_observed_mono_ms = this.nowMonoMs();
     rec.http_status = options.status;
     // Receiving HTTP headers does NOT prove the response body finished downloading.
     if (rec.outcome === 'in_flight') {
       rec.outcome = 'headers_received_body_in_flight';
     }
-    if (options.status >= 300 && options.status < 400) {
+    // Only true HTTP redirect statuses (301/302/303/307/308) record redirect hops; 304 is NOT a redirect.
+    if (isHttpRedirectStatus(options.status)) {
       const targetOriginClass = classifyRedirectLocationOriginClass(
         options.rawLocationHeader,
         options.rawUrl,
@@ -569,10 +719,10 @@ export class LogoutSubresourceDiagnostics {
   recordRequestFinished(requestKey: object): void {
     const rec = this.requestByKey.get(requestKey);
     if (!rec) return;
-    rec.ended_event_seq = this.nextSeq();
-    rec.ended_mono_ms = this.nowMonoMs();
+    rec.ended_observed_seq = this.nextObservedSeq();
+    rec.ended_observed_mono_ms = this.nowMonoMs();
     if (rec.outcome === 'failed') return;
-    if (rec.http_status !== null && rec.http_status >= 300 && rec.http_status < 400) {
+    if (rec.http_status !== null && isHttpRedirectStatus(rec.http_status)) {
       rec.outcome = 'redirected';
       rec.body_completed = false;
       return;
@@ -584,8 +734,8 @@ export class LogoutSubresourceDiagnostics {
   recordRequestFailed(requestKey: object, errorText: string | undefined): void {
     const rec = this.requestByKey.get(requestKey);
     if (!rec) return;
-    rec.ended_event_seq = this.nextSeq();
-    rec.ended_mono_ms = this.nowMonoMs();
+    rec.ended_observed_seq = this.nextObservedSeq();
+    rec.ended_observed_mono_ms = this.nowMonoMs();
     rec.outcome = 'failed';
     rec.body_completed = false;
     rec.failure_category = classifyRequestFailure(errorText);
@@ -597,62 +747,111 @@ export class LogoutSubresourceDiagnostics {
     errorName: string;
     errorMessage: string;
     errorStack?: string;
-    docId?: number | 'unknown';
   }): StoredPageErrorSnapshot {
-    const seq = this.nextSeq();
+    const seq = this.nextObservedSeq();
     const errorMonoMs = this.nowMonoMs();
-    const docId = options.docId ?? this.currentDocId;
+    const docContext = this.resolveCurrentDocAttribution();
     const candidates: PageErrorCandidateSnapshot[] = [];
+    const countsBySource: Record<CandidateSource, number> = {
+      same_proven_doc: 0,
+      old_doc: 0,
+      new_doc: 0,
+      unattributed: 0,
+    };
 
-    if (docId !== 'unknown') {
-      for (const rec of this.requests) {
-        if (rec.initiator_doc_id !== docId) continue;
-        const isInFlight = rec.ended_mono_ms === null;
-        let elapsedSinceEndMs: number | null = null;
-        if (!isInFlight && rec.ended_mono_ms !== null) {
-          elapsedSinceEndMs = errorMonoMs - rec.ended_mono_ms;
-          if (elapsedSinceEndMs < 0 || elapsedSinceEndMs > PAGE_ERROR_CANDIDATE_WINDOW_MS) {
-            continue;
-          }
+    for (const rec of this.requests) {
+      let source: CandidateSource | null = null;
+      if (docContext.attribution === 'proven') {
+        if (rec.initiator_doc_id === docContext.docId) {
+          source = 'same_proven_doc';
+        } else if (
+          rec.initiator_doc_id === 'unknown'
+          && (
+            rec.transition_new_doc_id === docContext.docId
+            || (
+              rec.transition_new_doc_id === 'unknown'
+              && typeof docContext.docId === 'number'
+              && rec.transition_old_doc_id === docContext.docId - 1
+            )
+          )
+        ) {
+          source = 'unattributed';
         }
-        candidates.push({
-          req_id: rec.req_id,
-          method: rec.method,
-          route_template: rec.route_template,
-          initiator_doc_id: rec.initiator_doc_id,
-          started_phase: rec.started_phase,
-          started_event_seq: rec.started_event_seq,
-          started_mono_ms: rec.started_mono_ms,
-          headers_received_event_seq: rec.headers_received_event_seq,
-          headers_received_mono_ms: rec.headers_received_mono_ms,
-          ended_event_seq: rec.ended_event_seq,
-          ended_mono_ms: rec.ended_mono_ms,
-          elapsed_since_end_ms: elapsedSinceEndMs,
-          state_at_pageerror: rec.outcome,
-          http_status: rec.http_status,
-          body_completed: rec.body_completed,
-          redirect_target_origin_class: rec.redirect_target_origin_class,
-          redirect_hops: rec.redirect_hops.map((hop) => ({ ...hop })),
-          failure_category: rec.failure_category,
-          redirect_from_req_id: rec.redirect_from_req_id,
-        });
+      } else if (docContext.attribution === 'ambiguous_document') {
+        if (docContext.transitionOldDocId !== 'unknown' && rec.initiator_doc_id === docContext.transitionOldDocId) {
+          source = 'old_doc';
+        } else if (docContext.transitionNewDocId !== 'unknown' && rec.initiator_doc_id === docContext.transitionNewDocId) {
+          source = 'new_doc';
+        } else if (
+          rec.initiator_doc_id === 'unknown'
+          && (
+            rec.transition_old_doc_id === 'unknown'
+            || rec.transition_old_doc_id === docContext.transitionOldDocId
+            || (docContext.transitionOldDocId !== 'unknown' && rec.transition_new_doc_id === docContext.transitionOldDocId)
+            || (docContext.transitionNewDocId !== 'unknown' && rec.transition_new_doc_id === docContext.transitionNewDocId)
+          )
+        ) {
+          source = 'unattributed';
+        }
+      } else {
+        if (rec.initiator_doc_id === 'unknown') {
+          source = 'unattributed';
+        }
       }
+      if (source === null) continue;
+
+      const isInFlight = rec.ended_observed_mono_ms === null;
+      let elapsedSinceEndMs: number | null = null;
+      if (!isInFlight && rec.ended_observed_mono_ms !== null) {
+        elapsedSinceEndMs = errorMonoMs - rec.ended_observed_mono_ms;
+        if (elapsedSinceEndMs < 0 || elapsedSinceEndMs > PAGE_ERROR_CANDIDATE_WINDOW_MS) {
+          continue;
+        }
+      }
+
+      countsBySource[source] += 1;
+      candidates.push({
+        candidate_source: source,
+        req_id: rec.req_id,
+        method: rec.method,
+        route_template: rec.route_template,
+        initiator_doc_id: rec.initiator_doc_id,
+        initiator_doc_attribution: rec.initiator_doc_attribution,
+        started_phase: rec.started_phase,
+        started_observed_seq: rec.started_observed_seq,
+        started_observed_mono_ms: rec.started_observed_mono_ms,
+        headers_observed_seq: rec.headers_observed_seq,
+        headers_observed_mono_ms: rec.headers_observed_mono_ms,
+        ended_observed_seq: rec.ended_observed_seq,
+        ended_observed_mono_ms: rec.ended_observed_mono_ms,
+        elapsed_since_end_ms: elapsedSinceEndMs,
+        state_at_pageerror: rec.outcome,
+        http_status: rec.http_status,
+        body_completed: rec.body_completed,
+        redirect_target_origin_class: rec.redirect_target_origin_class,
+        redirect_hops: rec.redirect_hops.map((hop) => ({ ...hop })),
+        failure_category: rec.failure_category,
+        redirect_from_req_id: rec.redirect_from_req_id,
+      });
     }
 
     const snapshot: StoredPageErrorSnapshot = {
       page_error_index: this.pageErrorSnapshots.length + 1,
-      event_seq: seq,
-      mono_ms: errorMonoMs,
+      observed_arrival_seq: seq,
+      observed_mono_ms: errorMonoMs,
       phase: options.phase,
-      doc_id: docId,
+      doc_id: docContext.docId,
+      doc_attribution: docContext.attribution,
+      transition_old_doc_id: docContext.transitionOldDocId,
+      transition_new_doc_id: docContext.transitionNewDocId,
       page_route_template: sanitizeRouteTemplate(options.rawPageUrl),
       error_category: classifyPageErrorCategory(options.errorName, options.errorMessage),
       referenced_route_template: classifyReferencedRoute(options.errorMessage),
       has_stack: Boolean(options.errorStack && options.errorStack.includes('    at ')),
       candidate_window_ms: PAGE_ERROR_CANDIDATE_WINDOW_MS,
-      candidate_capture_status: docId === 'unknown' ? 'unknown_initiator_doc' : 'captured',
       causation_claimed: false,
       candidate_count: candidates.length,
+      candidate_counts_by_source: countsBySource,
       candidates,
     };
     this.pageErrorSnapshots.push(snapshot);
@@ -670,60 +869,73 @@ export class LogoutSubresourceDiagnostics {
         ? 'unknown'
         : (this.commits.find((ev) => ev.doc_id > oldDocId) ?? 'unknown');
 
-    let pagehideVsNextCommit: 'pagehide_before_next_commit' | 'pagehide_after_next_commit' | 'unknown' = 'unknown';
+    let pagehideVsNextCommit:
+      | 'pagehide_arrived_before_next_commit'
+      | 'pagehide_arrived_after_next_commit'
+      | 'unknown' = 'unknown';
     if (oldDocPagehide !== 'unknown' && nextMainCommit !== 'unknown') {
       pagehideVsNextCommit =
-        oldDocPagehide.event_seq < nextMainCommit.event_seq
-          ? 'pagehide_before_next_commit'
-          : 'pagehide_after_next_commit';
+        oldDocPagehide.observed_arrival_seq < nextMainCommit.observed_arrival_seq
+          ? 'pagehide_arrived_before_next_commit'
+          : 'pagehide_arrived_after_next_commit';
     }
 
-    const compareEventSeq = (
+    const compareObservedArrival = (
       a: number,
-      target: { event_seq: number } | 'unknown',
-    ): 'before' | 'after' | 'unknown' => {
+      target: { observed_arrival_seq: number } | 'unknown',
+    ): ObservedArrivalRelation => {
       if (target === 'unknown') return 'unknown';
-      return a < target.event_seq ? 'before' : 'after';
+      return a < target.observed_arrival_seq ? 'arrived_before' : 'arrived_after';
     };
 
     const logoutDocRequests = this.requests
       .filter((rec) => {
-        if (oldDocId !== 'unknown') {
-          return rec.initiator_doc_id === oldDocId;
+        if (oldDocId !== 'unknown' && rec.initiator_doc_id === oldDocId) {
+          return true;
         }
-        return (
-          rec.started_phase === 'logout'
-          || rec.ended_mono_ms === null
-          || (this.logoutStartedMonoMs !== 'unknown' && rec.ended_mono_ms >= this.logoutStartedMonoMs)
-        );
+        if (rec.initiator_doc_id === 'unknown') {
+          if (rec.started_phase === 'logout') return true;
+          if (
+            this.logoutStartedObservedSeq !== 'unknown'
+            && (rec.ended_observed_seq === null || rec.ended_observed_seq >= this.logoutStartedObservedSeq)
+          ) {
+            return true;
+          }
+        }
+        return false;
       })
       .map((rec) => ({
         ...rec,
         redirect_hops: rec.redirect_hops.map((hop) => ({ ...hop })),
         started_before_logout:
-          this.logoutStartedEventSeq === 'unknown'
+          this.logoutStartedObservedSeq === 'unknown'
             ? ('unknown' as const)
-            : rec.started_event_seq < this.logoutStartedEventSeq,
+            : rec.started_observed_seq < this.logoutStartedObservedSeq,
       }));
 
     return {
-      logout_started_event_seq: this.logoutStartedEventSeq,
-      logout_started_mono_ms: this.logoutStartedMonoMs,
+      ordering_basis: 'node_observed_arrival_order_not_browser_causality',
+      logout_started_observed_seq: this.logoutStartedObservedSeq,
+      logout_started_observed_mono_ms: this.logoutStartedObservedMonoMs,
       logout_old_doc_id: oldDocId,
       old_doc_pagehide: oldDocPagehide === 'unknown' ? 'unknown' : { ...oldDocPagehide },
       next_main_document_commit: nextMainCommit === 'unknown' ? 'unknown' : { ...nextMainCommit },
-      old_doc_pagehide_vs_next_commit: pagehideVsNextCommit,
+      observed_arrival_old_doc_pagehide_vs_next_commit: pagehideVsNextCommit,
       main_document_commits: this.commits.map((c) => ({ ...c })),
       main_document_pagehides: this.pagehides.map((p) => ({ ...p })),
       logout_doc_subresource_requests: logoutDocRequests,
       page_error_snapshots: this.pageErrorSnapshots.map((snap) => ({
         ...snap,
+        candidate_counts_by_source: { ...snap.candidate_counts_by_source },
         candidates: snap.candidates.map((c) => ({
           ...c,
           redirect_hops: c.redirect_hops.map((hop) => ({ ...hop })),
         })),
-        relative_to_old_doc_pagehide: compareEventSeq(snap.event_seq, oldDocPagehide),
-        relative_to_next_main_document_commit: compareEventSeq(snap.event_seq, nextMainCommit),
+        observed_arrival_vs_old_doc_pagehide: compareObservedArrival(snap.observed_arrival_seq, oldDocPagehide),
+        observed_arrival_vs_next_main_document_commit: compareObservedArrival(
+          snap.observed_arrival_seq,
+          nextMainCommit,
+        ),
       })),
     };
   }

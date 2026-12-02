@@ -23,6 +23,7 @@ import {
   type RequestFailureCategory,
   type SanitizedRouteTemplate,
 } from './logoutDiagnostics';
+import { runAllLogoutDiagnosticsChecks } from './logoutDiagnosticsChecks';
 
 const chatComposerRoot = (page: Page) => page.locator('main [data-composer-root]');
 const chatComposerEditor = (page: Page) => chatComposerRoot(page).locator('[contenteditable="true"]');
@@ -304,6 +305,22 @@ async function readOAuthErrorPage(page: Page): Promise<{
   }
   return { code, diagnostics };
 }
+
+async function readLiveMainDocKey(page: Page): Promise<string | null> {
+  try {
+    const val = await page.evaluate(() => {
+      const key = (window as unknown as { __avibeDiagDocKey?: unknown }).__avibeDiagDocKey;
+      return typeof key === 'string' ? key : null;
+    });
+    return typeof val === 'string' && val.length > 0 ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+test('BSMOKE-DIAG-CONTRACT: offline logout subresource diagnostics contract (no browser)', () => {
+  runAllLogoutDiagnosticsChecks();
+});
 
 test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
   const harness = new ManagedHarness();
@@ -637,6 +654,16 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
     await page.addInitScript(() => {
       if (window !== window.top) return;
       const docKey = `${Math.random().toString(36).slice(2)}_${performance.now()}`;
+      try {
+        Object.defineProperty(window, '__avibeDiagDocKey', {
+          value: docKey,
+          enumerable: false,
+          configurable: false,
+          writable: false,
+        });
+      } catch {
+        // Ignore if non-configurable in an unusual environment.
+      }
       const emit = (payload: { kind: 'main_document_commit' | 'pagehide'; persisted?: boolean }) => {
         try {
           const fn = (window as unknown as { __avibeDiagMainDocEvent?: (p: Record<string, unknown>) => unknown })
@@ -693,6 +720,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
           method: req.method(),
           rawUrl: req.url(),
           phase: diagPhase,
+          isNavigationRequest: req.isNavigationRequest(),
           redirectedFromKey: req.redirectedFrom(),
         });
       }
@@ -845,6 +873,14 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       }
     });
 
+    const safeBuildLogoutDiag = () => {
+      try {
+        return logoutDiag.buildSnapshot();
+      } catch {
+        return 'unknown' as const;
+      }
+    };
+
     try {
       await harness.setIdpMode('normal', true);
       await harness.setAgentMode('a', 'reply');
@@ -854,6 +890,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       await approveSyntheticIdpLogin(page, origin);
       expect(new URL(page.url()).origin).toBe(origin);
       expect(new URL(page.url()).pathname).toBe('/');
+      logoutDiag.confirmActiveMainDocument(await readLiveMainDocKey(page));
 
       const cookiesAfterLogin = await context.cookies(origin);
       const sessionCookie = cookiesAfterLogin.find((c) => c.name === '__Host-vibe_remote_session');
@@ -1019,6 +1056,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       await page.reload();
       await expect(assistantRows(page).filter({ hasText: reply1 })).toHaveCount(1, { timeout: 25_000 });
       await expect(assistantRows(page).filter({ hasText: reply2 })).toHaveCount(1, { timeout: 25_000 });
+      logoutDiag.confirmActiveMainDocument(await readLiveMainDocKey(page));
 
       evidence.push({
         id: 'BSMOKE-004',
@@ -1138,7 +1176,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       const { csrf_token: csrfToken } = await csrfResp.json() as { csrf_token: string };
       diagPhase = 'logout';
       wsPhase = 'after_logout';
-      logoutDiag.markLogoutStarted();
+      logoutDiag.markLogoutStarted(await readLiveMainDocKey(page));
       const logoutResp = await context.request.post(`${origin}/auth/logout`, {
         headers: { Origin: origin, 'X-Vibe-CSRF-Token': csrfToken, 'Content-Type': 'application/json' },
         data: {},
@@ -1299,7 +1337,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
           page_errors: pageErrors,
           session_get_timeline: sessionGetTimeline,
           nav_timeline: navTimeline,
-          logout_subresource_diag: logoutDiag.buildSnapshot(),
+          logout_subresource_diag: safeBuildLogoutDiag(),
         },
       });
       evidence.push({
@@ -1316,24 +1354,28 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       });
     } finally {
       if (!smoke005Pushed) {
-        if (assertionOutcomes.page_errors_empty === 'unreached' && pageErrors.length > 0) {
-          assertionOutcomes.page_errors_empty = 'failed';
+        try {
+          if (assertionOutcomes.page_errors_empty === 'unreached' && pageErrors.length > 0) {
+            assertionOutcomes.page_errors_empty = 'failed';
+          }
+          evidence.push({
+            id: 'BSMOKE-005',
+            kind: 'positive',
+            engine,
+            status: 'failed',
+            observed: {
+              ...(latestLogoutObserved ?? { logout_stage_reached: false }),
+              assertions: { ...assertionOutcomes },
+              page_errors_count: pageErrors.length,
+              page_errors: pageErrors,
+              session_get_timeline: sessionGetTimeline,
+              nav_timeline: navTimeline,
+              logout_subresource_diag: safeBuildLogoutDiag(),
+            },
+          });
+        } catch {
+          // Never let diagnostic recording in finally mask the primary test failure.
         }
-        evidence.push({
-          id: 'BSMOKE-005',
-          kind: 'positive',
-          engine,
-          status: 'failed',
-          observed: {
-            ...(latestLogoutObserved ?? { logout_stage_reached: false }),
-            assertions: { ...assertionOutcomes },
-            page_errors_count: pageErrors.length,
-            page_errors: pageErrors,
-            session_get_timeline: sessionGetTimeline,
-            nav_timeline: navTimeline,
-            logout_subresource_diag: logoutDiag.buildSnapshot(),
-          },
-        });
       }
       await harness.setAgentMode('a', 'reply');
       await context.close();
