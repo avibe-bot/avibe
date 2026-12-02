@@ -167,9 +167,19 @@ final class AvibeAppDelegate: NSObject, UIApplicationDelegate,
             UNNotificationPresentationOptions
         ) -> Void
     ) {
-        completionHandler(
-            Self.foregroundPresentationOptions(for: notification.request.content)
-        )
+        let content = notification.request.content
+        // A device request (#4510): tried for an exact claim first, so its
+        // decision comes up without a tap; a banner only if it did not.
+        if DeviceChannelRelease.shipsV1,
+           DeviceRequestNotice.parse(userInfo: content.userInfo) != nil
+        {
+            Task { @MainActor in
+                let options = await DeviceRequestForeground.shared.options(for: content, enabled: true)
+                completionHandler(options ?? Self.foregroundPresentationOptions(for: content))
+            }
+            return
+        }
+        completionHandler(Self.foregroundPresentationOptions(for: content))
     }
 
     func userNotificationCenter(

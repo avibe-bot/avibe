@@ -4,6 +4,7 @@ import { ShieldCheck } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
+import { PasteCodeButton } from '../sign-in/PasteCodeButton';
 import { Label } from '../components/ui/label';
 import type { DesktopClientDirectResult } from './bridge';
 
@@ -39,6 +40,7 @@ export function AccountSecondFactorView({ code, busy, material, errorMessage,
         : <form onSubmit={(event) => { event.preventDefault(); onVerify(); }}>
           <Label htmlFor="factor-code">{t('desktopAccount.authenticatorCode')}</Label>
           <Input id="factor-code" className="mt-2 h-12" value={code} onChange={(event) => onCodeChange(event.target.value)} autoComplete="one-time-code" inputMode="numeric" disabled={busy} required />
+          <PasteCodeButton key={material.uri} value={code} disabled={busy} platform="desktop" onChange={onCodeChange} />
           <Button variant="brand" className="mt-6 w-full rounded-full" disabled={busy || !code.trim()}>{t('desktopAccount.finishFactor')}</Button>
         </form>}
       {errorMessage && <p role="alert" className="mt-4 text-sm leading-6 text-destructive-ink">{errorMessage}</p>}

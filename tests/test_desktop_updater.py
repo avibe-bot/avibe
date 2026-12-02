@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 
 import pytest
 import yaml
@@ -91,6 +93,7 @@ def test_resolver_appends_to_the_step_output_it_shares(tmp_path, monkeypatch):
     assert dict(line.split('=', 1) for line in output.read_text().splitlines()) == {
         'enabled': 'true', 'updater_enabled': 'false', 'tag': 'gh-v3.1.2rc15',
         'source_sha': source, 'version': '3.1.2-rc.15', 'package_version': '3.1.2rc15',
+        'inner_signing': 'false',
         'targets': '["aarch64-apple-darwin","x86_64-pc-windows-msvc"]',
     }
 
@@ -118,6 +121,127 @@ def test_release_cannot_publish_before_all_targets_and_signed_verification():
         i for i,s in enumerate(finalizer) if s.get('name') == 'Publish GitHub Release')
 
 
+def test_windows_package_handoff_uses_precompile_hashes_and_upload_ids(tmp_path):
+    # Upload IDs must come from these upload steps, not a name lookup. The
+    # driver and generated inputs must be admitted before the shell build can
+    # change them. Ordinary fixture bytes suffice; no desktop tools are run.
+    data = yaml.load((ROOT / '.github/workflows/desktop-package.yml').read_text(), Loader=yaml.BaseLoader)
+    package = data['jobs']['package']
+    steps = package['steps']
+    by_id = {s['id']: s for s in steps if 'id' in s}
+    outputs = {
+        'shell_sha256': 'inner.outputs.shell_sha256',
+        'driver_sha256': 'prepared_driver.outputs.driver_sha256',
+        'bundle_receipt_sha256': 'seal_bundle.outputs.bundle_receipt_sha256',
+        'inner_input_id': 'upload_inner.outputs.artifact-id',
+        'inner_input_archive_sha256': 'upload_inner.outputs.artifact-digest',
+        'bundle_input_id': 'upload_bundle.outputs.artifact-id',
+    }
+    for name, origin in outputs.items():
+        assert package['outputs'][name] == '${{ steps.' + origin + ' }}'
+        assert data['on']['workflow_call']['outputs'][name]['value'] == '${{ jobs.package.outputs.' + name + ' }}'
+    prepared = by_id['prepared_driver']
+    seal, stage = by_id['seal_bundle'], by_id['inner']
+    build = next(s for s in steps if s.get('name') == 'Compile Windows shell without NSIS')
+    recheck = next(s for s in steps if s.get('name') == 'Recheck generated Windows bundle inputs after compilation')
+    inner, bundle = by_id['upload_inner'], by_id['upload_bundle']
+    sequence = [prepared, seal, build, stage, inner, recheck, bundle]
+    assert sorted(sequence, key=steps.index) == sequence
+    assert all(s['if'] == "env.INNER_SIGNING == 'true'" for s in sequence[1:])
+    for s in (seal, stage, recheck):
+        assert s['env']['DRIVER_SHA256'] == '${{ steps.prepared_driver.outputs.driver_sha256 }}'
+    for s in (seal, recheck):
+        assert s['env']['SOURCE_SHA'] == '${{ inputs.source_sha }}'
+    assert recheck['env']['RECEIPT_SHA256'] == '${{ steps.seal_bundle.outputs.bundle_receipt_sha256 }}'
+    assert inner['with']['path'].splitlines() == ['inner-input/avibe-desktop.exe', 'inner-input/cua-driver.exe']
+    assert inner['with'].get('archive', 'true') == 'true'
+    assert set(bundle['with']['path'].splitlines()) == {
+        'desktop/bundle-receipt.json', 'desktop/tauri.release.conf.json',
+        'desktop/src-tauri/resources/runtime/runtime.zip', 'desktop/src-tauri/resources/runtime/runtime-manifest.json',
+        'desktop/src-tauri/binaries/cua-driver-x86_64-pc-windows-msvc.exe.provenance.json',
+    }
+
+    driver = tmp_path / 'desktop/src-tauri/binaries/cua-driver-x86_64-pc-windows-msvc.exe'
+    shell = tmp_path / 'desktop/target/release/avibe-desktop.exe'
+    for path in (driver, shell):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(path.name.encode())
+    output = tmp_path / 'output'
+    env = {'PATH': str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH'], 'HOME': str(tmp_path),
+           'DRIVER_SHA256': desktop_release.digest(driver), 'SOURCE_SHA': 'a' * 40, 'GITHUB_OUTPUT': str(output)}
+    scripts = tmp_path / 'scripts'
+    scripts.mkdir()
+    shutil.copyfile(ROOT / 'scripts/windows_bundle_receipt.py', scripts / 'windows_bundle_receipt.py')
+    config = tmp_path / 'desktop/tauri.release.conf.json'
+    config.write_text('{}')
+    runtime = tmp_path / 'desktop/src-tauri/resources/runtime'
+    runtime.mkdir(parents=True)
+    archive = runtime / 'runtime.zip'
+    archive.write_bytes(b'opaque runtime bytes')
+    (runtime / 'runtime-manifest.json').write_text(json.dumps({'archive': archive.name, 'archive_sha256': desktop_release.digest(archive)}))
+    driver.with_suffix('.exe.provenance.json').write_text(json.dumps({
+        'target': 'x86_64-pc-windows-msvc', 'prepared_binary_sha256': env['DRIVER_SHA256'],
+    }))
+    subprocess.run(['bash', '-ec', seal['run']], cwd=tmp_path, env=env, check=True)
+    receipt = tmp_path / 'desktop/bundle-receipt.json'
+    env['RECEIPT_SHA256'] = desktop_release.digest(receipt)
+    assert output.read_text().splitlines() == ['bundle_receipt_sha256=' + env['RECEIPT_SHA256']]
+    output.unlink()
+    subprocess.run(['bash', '-ec', recheck['run']], cwd=tmp_path, env=env, check=True)
+    config.write_text('{"version":"substituted"}')
+    rejected = subprocess.run(['bash', '-ec', recheck['run']], cwd=tmp_path, env=env, capture_output=True)
+    assert rejected.returncode and b'bundle inputs do not match' in rejected.stderr
+
+    subprocess.run(['bash', '-c', stage['run']], cwd=tmp_path, env=env, check=True)
+    assert output.read_text().splitlines() == ['shell_sha256=' + desktop_release.digest(shell)]
+    shutil.rmtree(tmp_path / 'inner-input')
+    output.unlink()
+    driver.write_bytes(b'changed during shell compilation')
+    failed = subprocess.run(['bash', '-c', stage['run']], cwd=tmp_path, env=env, capture_output=True)
+    assert failed.returncode != 0 and not output.exists()
+
+
+@pytest.mark.parametrize('valid', [True, False])
+def test_windows_prepare_exports_driver_hash_only_after_verification(tmp_path, valid):
+    pwsh = shutil.which('pwsh')
+    if not pwsh:
+        pytest.skip('PowerShell required for the driver preparation step')
+    target = 'x86_64-pc-windows-msvc'
+    driver = tmp_path / f'desktop/src-tauri/binaries/cua-driver-{target}.exe'
+    driver.parent.mkdir(parents=True)
+    driver.write_bytes(b'inert prepared driver')
+    driver.with_suffix('.exe.provenance.json').write_text('{}')
+    (tmp_path / 'avibe-windows-driver-package-evidence').mkdir()
+    snapshot = tmp_path / 'desktop/cua-driver/tools-windows-v0.31.0.json'
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_text('{}')
+    shutil.copyfile(snapshot, tmp_path / 'tools-windows-v0.31.0.captured.json')
+    output = tmp_path / 'outputs'
+    output.touch()
+    # Neither compile nor run the driver. The workflow must not publish its
+    # digest until the existing ordinary-user evidence verifier succeeds.
+    stubs = '''
+    function pwsh { $global:LASTEXITCODE = 0 }
+    function python {
+        $global:LASTEXITCODE = 0
+        if ($args -contains 'verify-driver-prepared') {
+            if ((Get-Item -LiteralPath $env:GITHUB_OUTPUT).Length -ne 0) { throw 'Hash published before verification' }
+            Set-Content -LiteralPath verified -Value 'called'
+            $global:LASTEXITCODE = [int]$env:VERIFY_EXIT
+        }
+    }
+    '''
+    step = next(s for s in workflow('desktop-package.yml')['package']['steps'] if s.get('id') == 'prepared_driver')
+    result = subprocess.run([pwsh, '-NoProfile', '-NonInteractive', '-Command', stubs + step['run'].replace('${{ matrix.target }}', target)],
+                            cwd=tmp_path, env={'PATH': os.environ['PATH'], 'HOME': str(tmp_path), 'RUNNER_TEMP': str(tmp_path),
+                                               'GITHUB_OUTPUT': str(output), 'VERIFY_EXIT': '0' if valid else '1',
+                                               'POWERSHELL_TELEMETRY_OPTOUT': '1', 'INNER_SIGNING': 'true'},
+                            capture_output=True, text=True, timeout=30)
+    assert (tmp_path / 'verified').is_file()
+    assert (result.returncode == 0) is valid, result.stderr
+    assert output.read_text().splitlines() == (['driver_sha256=' + desktop_release.digest(driver)] if valid else [])
+
+
 def test_signed_gate_refuses_missing_public_key_and_never_accepts_manual_signature(tmp_path, monkeypatch):
     monkeypatch.delenv('AVIBE_DESKTOP_UPDATER_PUBLIC_KEY', raising=False)
     with pytest.raises(ValueError, match='public key'):
@@ -128,41 +252,72 @@ def test_signed_gate_refuses_missing_public_key_and_never_accepts_manual_signatu
         desktop_release.verify(tmp_path, 'gh-v3.1.2rc15', 'a' * 40)
 
 
-@pytest.mark.parametrize('channel,tag,version', [
-    ('test', 'gh-v3.1.2rc15', '3.1.2-rc.15'), ('stable', 'v3.1.2', '3.1.2'),
-])
-def test_real_release_verifier_accepts_signed_fixtures_and_rejects_missing_or_tampered_assets(
-    tmp_path, monkeypatch, channel, tag, version,
-):
-    import shutil
-    executable = ROOT / 'desktop/target/debug/examples' / ('verify_update.exe' if os.name == 'nt' else 'verify_update')
+@pytest.fixture
+def rust_verifier(monkeypatch):
+    # Never fetch crates or invoke a toolchain from pytest's isolated HOME.
+    target_dir = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'desktop/target'))
+    executable = target_dir / 'debug/examples' / ('verify_update.exe' if os.name == 'nt' else 'verify_update')
     if not executable.is_file():
-        pytest.skip('Build the Rust verifier first; its contract is also tested by desktop-shell CI')
-    # Pytest isolates HOME. Use the already-built real verifier instead of
-    # invoking rustup or writing into the user's Cargo/toolchain stores.
+        if os.environ.get('AVIBE_TEST_PUBLIC_WINDOWS_UPDATES'):
+            pytest.fail(f'Public-update acceptance requested but Rust verifier is missing: {executable}')
+        pytest.skip('Prebuilt avibe-runtime-host verify_update example required')
     run = subprocess.run
 
     def launch(command, **kwargs):
         assert command[:4] == ['cargo', 'run', '--locked', '--quiet']
+        assert command[command.index('--example') + 1] == 'verify_update'
         return run([str(executable), *command[command.index('--') + 1:]], **kwargs)
 
     monkeypatch.setattr(desktop_updater.subprocess, 'run', launch)
+
+
+@pytest.mark.parametrize('channel,tag,version', [
+    ('test', 'gh-v3.1.2rc15', '3.1.2-rc.15'), ('stable', 'v3.1.2', '3.1.2'),
+])
+@pytest.mark.parametrize('target', ['aarch64-apple-darwin', 'x86_64-pc-windows-msvc'])
+def test_real_release_verifier_accepts_signed_fixtures_and_rejects_missing_or_tampered_assets(
+    tmp_path, rust_verifier, capfd, channel, tag, version, target,
+):
     fixtures = ROOT / 'desktop/runtime-host/tests/fixtures/updater'
-    target = 'aarch64-apple-darwin'
     manifest = tmp_path / f'desktop-update-{target}.json'
     signature = Path(str(manifest) + '.sig')
-    artifact = tmp_path / f'Avibe_{version}_{target}.app.tar.gz'
+    artifact = tmp_path / f'Avibe_{version}_{target}{desktop_updater.TARGETS[target][1]}'
     shutil.copyfile(fixtures / f'{channel}-{target}.json', manifest)
     shutil.copyfile(fixtures / f'{channel}-{target}.json.sig', signature)
     shutil.copyfile(fixtures / 'artifact.bin', artifact)
     key = fixtures / 'public-key.txt'
+    if target == 'x86_64-pc-windows-msvc':
+        from tests.test_desktop_release import assemble_assets
+
+        # Supply real schema-5 *format* next to the already signed fixture. Do
+        # not relabel/re-sign the old manifest: these descriptive sidecars are
+        # inputs to the release verifier, not to the client's trust decision.
+        new_tag = 'gh-v3.2.11rc1' if channel == 'test' else 'v3.2.11'
+        records = assemble_assets(tmp_path, tag=new_tag, inner_signed=True)
+        new_version = desktop_release.desktop_version_from_tag(new_tag)
+        for suffix in ('.SOURCE.json', '.SIGNATURE'):
+            shutil.copyfile(records / f'Avibe_{new_version}_{target}{suffix}', artifact.with_suffix(suffix))
     desktop_updater.verify(tmp_path, tag, 'a' * 40, key, [target])
     with pytest.raises(subprocess.CalledProcessError):
         desktop_updater.verify(tmp_path, tag, 'b' * 40, key, [target])
-    artifact.write_bytes(b'tampered executable')
+    assert 'update provenance mismatch' in capfd.readouterr().err
+    with artifact.open('r+b') as f:
+        first = f.read(1)[0]
+        f.seek(0)
+        f.write(bytes([first ^ 1]))  # Same length: a size-only check would pass.
     with pytest.raises(subprocess.CalledProcessError):
         desktop_updater.verify(tmp_path, tag, 'a' * 40, key, [target])
+    assert 'update artifact integrity mismatch' in capfd.readouterr().err
     shutil.copyfile(fixtures / 'artifact.bin', artifact)
+    stale_channel = 'stable' if channel == 'test' else 'test'
+    shutil.copyfile(fixtures / f'{stale_channel}-{target}.json.sig', signature)
+    with pytest.raises(subprocess.CalledProcessError):
+        desktop_updater.verify(tmp_path, tag, 'a' * 40, key, [target])
+    assert 'updater signature verification failed' in capfd.readouterr().err
+    shutil.copyfile(fixtures / f'{stale_channel}-{target}.json', manifest)
+    with pytest.raises(subprocess.CalledProcessError):
+        desktop_updater.verify(tmp_path, tag, 'a' * 40, key, [target])
+    assert 'update provenance mismatch' in capfd.readouterr().err
     signature.unlink()
     with pytest.raises(subprocess.CalledProcessError):
         desktop_updater.verify(tmp_path, tag, 'a' * 40, key, [target])
@@ -180,16 +335,9 @@ def test_default_signed_verifier_checks_each_required_channel_target(tmp_path, m
 @pytest.mark.parametrize('channel,tag,version', [
     ('test', 'gh-v3.1.2rc15', '3.1.2-rc.15'), ('stable', 'v3.1.2', '3.1.2'),
 ])
-def test_real_release_verifier_checks_complete_channel_set(tmp_path, monkeypatch, channel, tag, version):
-    import shutil
+def test_real_release_verifier_checks_complete_channel_set(tmp_path, monkeypatch, rust_verifier, channel, tag, version):
     from tests.test_desktop_release import assemble_assets
 
-    executable = ROOT / 'desktop/target/debug/examples' / ('verify_update.exe' if os.name == 'nt' else 'verify_update')
-    if not executable.is_file():
-        pytest.skip('Build the Rust verifier first; desktop-shell CI also runs this contract')
-    run = subprocess.run
-    monkeypatch.setattr(desktop_updater.subprocess, 'run',
-                        lambda command, **kw: run([str(executable), *command[command.index('--') + 1:]], **kw))
     directory = assemble_assets(tmp_path, tag=tag)
     fixtures = ROOT / 'desktop/runtime-host/tests/fixtures/updater'
     targets = desktop_release.release_targets(tag)
@@ -217,6 +365,58 @@ def test_real_release_verifier_checks_complete_channel_set(tmp_path, monkeypatch
                 with pytest.raises(subprocess.CalledProcessError):
                     desktop_release.verify(directory, tag, 'a' * 40, updater_enabled=True)
                 path.write_bytes(original)
+
+
+def test_public_windows_updater_bytes(tmp_path, rust_verifier, capfd):
+    """Optional, offline: AVIBE_TEST_PUBLIC_WINDOWS_UPDATES contains public-key.txt
+    (trusted production public key) and one subdirectory per tag, each holding
+    the public Windows EXE, desktop-update Windows JSON and its .json.sig.
+    Never run an installer or change the operator's original downloads.
+    """
+    cache = os.environ.get('AVIBE_TEST_PUBLIC_WINDOWS_UPDATES')
+    if not cache:
+        pytest.skip('Provide downloaded public releases to run the historical byte check')
+    root = Path(cache)
+    target = 'x86_64-pc-windows-msvc'
+    key = root / 'public-key.txt'
+    # At these exact commits, the production runtime-host src/update.rs and
+    # examples/verify_update.rs are identical (Git blobs 28968736386b and
+    # f8de3a230336). This runs that verification path, NOT three installed apps.
+    # Pin the raw public manifests as well as the peeled commits: a fixture
+    # key and freshly generated manifest with the right tag must not pass.
+    manifest = f'desktop-update-{target}.json'
+    releases = {
+        'v3.2.7': ('af7d0fb9ceebf7c961bdd21afa36e2bf6898f84b',
+                   '072c9ac1de8a29626018aa62b2030f7231e851d52e1d6f45d2f6cb31964fafa3'),
+        'v3.2.8': ('643075b3fa441939e4aa476e53cff747703e22a3',
+                   'e56b9824e4f81264b565e64ba2f4a78fa5505821aeb07c6421844f55344ddfd4'),
+        'gh-v3.2.10rc1': ('56e006ebd89c50d55ce5bbbbd57e8568ce3b98e4',
+                          '91e871ad02153c44148b3089cb6bae1ead40c586023e56168de6190c6e36506f'),
+    }
+    for tag, (source, manifest_sha) in releases.items():
+        assert desktop_release.digest(root / tag / manifest) == manifest_sha
+        desktop_updater.verify(root / tag, tag, source, key, [target])
+
+    # Authentic RC manifest + different, independently valid stable installer.
+    rc = 'gh-v3.2.10rc1'
+    source = releases[rc][0]
+    name = f'Avibe_3.2.10-rc.1_{target}.exe'
+    for metadata in (manifest, manifest + '.sig'):
+        shutil.copyfile(root / rc / metadata, tmp_path / metadata)
+    installer = tmp_path / name
+    shutil.copyfile(root / 'v3.2.8' / f'Avibe_3.2.8_{target}.exe', installer)
+    with pytest.raises(subprocess.CalledProcessError):
+        desktop_updater.verify(tmp_path, rc, source, key, [target])
+    assert 'update artifact integrity mismatch' in capfd.readouterr().err
+    shutil.copyfile(root / rc / name, installer)
+    with installer.open('r+b') as stream:
+        stream.seek(-1, os.SEEK_END)
+        last = stream.read(1)[0]
+        stream.seek(-1, os.SEEK_END)
+        stream.write(bytes([last ^ 1]))
+    with pytest.raises(subprocess.CalledProcessError):
+        desktop_updater.verify(tmp_path, rc, source, key, [target])
+    assert 'update artifact integrity mismatch' in capfd.readouterr().err
 
 
 def test_remote_tag_rebinding_prevents_signed_publication(tmp_path, monkeypatch):

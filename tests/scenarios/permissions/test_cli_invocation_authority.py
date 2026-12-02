@@ -379,9 +379,8 @@ def test_permissions_026_every_cli_command_declares_a_role_floor():
     # And nothing is classified that the parser cannot reach, so a renamed
     # command cannot leave a floor behind that silently guards nothing.
     assert set(cli._CLI_COMMAND_FLOORS) - reachable == set()
-    # Only the two namespaces that are themselves runnable carry a floor
-    # without being a leaf: bare ``vibe`` and bare ``vibe remote``.
-    assert set(cli._CLI_COMMAND_FLOORS) & (reachable - commands) == {(), ("remote",)}
+    # These namespaces are themselves runnable without selecting a leaf.
+    assert set(cli._CLI_COMMAND_FLOORS) & (reachable - commands) == {(), ("remote",), ("who",)}
 
 
 @pytest.mark.parametrize(
@@ -584,6 +583,9 @@ _CREATE_AGENT = ["agent", "create", "probe", "--backend", "codex"]
     ("role", "argv", "path", "admitted"),
     [
         ("viewer", ["session", "list"], ("session", "list"), True),
+        ("member", ["who", "--bot", "main"], ("who",), False),
+        ("owner", ["who"], ("who",), True),
+        ("member", ["who", "set", "private"], ("who", "set"), False),
         ("viewer", ["agent", "list"], ("agent", "list"), False),
         ("editor", ["agent", "list"], ("agent", "list"), True),
         ("editor", _CREATE_AGENT, ("agent", "create"), False),

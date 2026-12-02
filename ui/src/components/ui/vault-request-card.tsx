@@ -1,4 +1,4 @@
-import { createContext, Suspense, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { ArrowRight, ExternalLink, KeyRound, LockKeyhole, PenTool, Trash2, Wallet } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -10,7 +10,8 @@ import { vaultRequestNeedsFullRead } from '@/lib/vaultFullRequest';
 import { partitionTags } from '@/lib/vaultTags';
 import { Badge } from './badge';
 import { Button } from './button';
-import { VaultApprovalDialog } from './vault-approval-dialog';
+import { LazyDialog } from './lazy-dialog';
+import { LazyVaultApprovalDialog, VaultApprovalDialogHost } from './vault-approval-dialog-lazy';
 import { LazyVaultSecretDialog } from './vault-secret-dialog-lazy';
 
 type RequestType = 'access' | 'sign' | 'provision' | 'delete';
@@ -74,7 +75,7 @@ export const VaultProvisionDialogProvider: React.FC<{
     >
       {children}
       {activeRequest ? (
-        <Suspense fallback={null}>
+        <LazyDialog onFailed={() => setActiveRequestId(null)}>
         <LazyVaultSecretDialog
           open={!disabled}
           onOpenChange={(open) => {
@@ -89,7 +90,7 @@ export const VaultProvisionDialogProvider: React.FC<{
             onResolved();
           }}
         />
-        </Suspense>
+        </LazyDialog>
       ) : null}
     </VaultProvisionDialogContext.Provider>
   );
@@ -107,7 +108,10 @@ export const VaultRequestCard: React.FC<{ request: VaultRequest; onResolved: () 
   const provisionDialog = useContext(VaultProvisionDialogContext);
   const externallyOwnedProvision = type === 'provision' && provisionDialog !== null;
   // Fetch the dialog's code once the card is up, so opening it is not a wait.
-  useEffect(() => { if (type === 'provision') void LazyVaultSecretDialog.preload(); }, [type]);
+  useEffect(() => {
+    if (type === 'provision') void LazyVaultSecretDialog.preload().catch(() => undefined);
+    else void LazyVaultApprovalDialog.preload().catch(() => undefined);
+  }, [type]);
   const card = (request.card ?? {}) as {
     kind?: string;
     protection?: string;
@@ -169,8 +173,14 @@ export const VaultRequestCard: React.FC<{ request: VaultRequest; onResolved: () 
           className="shrink-0"
           onClick={() => {
             if (reviewInBrowser) openVaultsInBrowser({ kind: 'request', requestId: request.id });
-            else if (externallyOwnedProvision) provisionDialog.open(request);
-            else setOpen(true);
+            else if (externallyOwnedProvision) {
+              LazyVaultSecretDialog.reset();
+              provisionDialog.open(request);
+            } else {
+              if (type === 'provision') LazyVaultSecretDialog.reset();
+              else LazyVaultApprovalDialog.reset();
+              setOpen(true);
+            }
           }}
         >
           {reviewInBrowser ? t('vaults.requests.reviewInBrowser') : meta.action}
@@ -180,7 +190,7 @@ export const VaultRequestCard: React.FC<{ request: VaultRequest; onResolved: () 
 
       {type === 'provision' && !externallyOwnedProvision ? (
         open ? (
-          <Suspense fallback={null}>
+          <LazyDialog onFailed={() => setOpen(false)}>
             <LazyVaultSecretDialog
               open={open}
               onOpenChange={setOpen}
@@ -190,10 +200,10 @@ export const VaultRequestCard: React.FC<{ request: VaultRequest; onResolved: () 
                 onResolved();
               }}
             />
-          </Suspense>
+          </LazyDialog>
         ) : null
       ) : type !== 'provision' ? (
-        <VaultApprovalDialog
+        <VaultApprovalDialogHost
           request={open ? request : null}
           onResolved={() => {
             setOpen(false);

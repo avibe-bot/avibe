@@ -5,6 +5,7 @@ import {
   type VersionInfo,
   type UpgradeResult,
 } from '../context/ApiContext';
+import { StatusContext } from '../context/StatusContext';
 import { AlertCircle, GitCommitHorizontal, RefreshCw } from 'lucide-react';
 import { mobileHeaderPopoverClassName } from './ui/badge-variants';
 import { VersionChip } from './VersionChip';
@@ -77,6 +78,7 @@ export const VersionBadge: React.FC<{
   const client = useDesktopClientProjection();
   const { t } = useTranslation();
   const api = useApi();
+  const statusContext = React.useContext(StatusContext);
   const { capabilities } = useInstanceAuthorization();
   const inDesktopShell = isDesktopShell();
   const isDesktop = useIsDesktop();
@@ -97,6 +99,7 @@ export const VersionBadge: React.FC<{
   const [checking, setChecking] = React.useState(false);
   const [upgrading, setUpgrading] = React.useState(false);
   const [restarting, setRestarting] = React.useState(false);
+  const [restartRefused, setRestartRefused] = React.useState(false);
   const [upgradeResult, setUpgradeResult] = React.useState<UpgradeResult | null>(null);
   // The version an install was asked for, so its result never names a later offer.
   const [upgradeTarget, setUpgradeTarget] = React.useState<string | null>(null);
@@ -203,6 +206,16 @@ export const VersionBadge: React.FC<{
       setRemoteUpdateTimedOut(false);
       setRemoteDisconnected(false);
     }
+    setUpgradeResult((previous) => {
+      if (!previous || !('upgrade_result' in previous)) return previous;
+      const local = previous.upgrade_result;
+      if (local?.state !== 'installed_restart_blocked') return previous;
+      if (info.upgrade_result?.state === 'installed_and_running') return null;
+      if (local.installed_version && normalizeVersion(info.current) === normalizeVersion(local.installed_version)) {
+        return null;
+      }
+      return previous;
+    });
   }, [reconcileInstall]);
   const failControl = (
     action: 'check' | 'prereleases' | 'auto_update',
@@ -570,8 +583,13 @@ export const VersionBadge: React.FC<{
     try {
       const result = await api.requestDesktopUpdate(target, options);
       if (!result.ok) {
-        setRemoteRequestError(result.error);
-        if (result.error === 'update_in_progress') void checkVersion(true);
+        if (result.error === 'update_held_by_cutover' && 'update_hold' in result && result.update_hold) {
+          const hold = result.update_hold;
+          setVersionInfo((previous) => previous && ({ ...previous, update_hold: hold }));
+        } else {
+          setRemoteRequestError(result.error);
+          if (result.error === 'update_in_progress') void checkVersion(true);
+        }
       } else {
         setRemoteUpdateTimedOut(false);
         // Keep tracking this receipt even if the host disconnects before its
@@ -589,6 +607,25 @@ export const VersionBadge: React.FC<{
       setRemoteRequestError('request_failed');
     } finally {
       setRemoteRequesting(false);
+    }
+  };
+
+  const handleRestart = async () => {
+    if (!statusContext || restarting || upgrading) return;
+    setRestarting(true);
+    setRestartRefused(false);
+    try {
+      await statusContext.control('restart');
+      scheduleUpgradeReload(() => {
+        reportNativePageReloadReason('upgrade_reload');
+        window.location.reload();
+      });
+    } catch (error) {
+      console.error('Failed to restart Avibe:', error);
+      if ((error as { code?: unknown } | null)?.code === 'restart_refused') {
+        setRestartRefused(true);
+      }
+      setRestarting(false);
     }
   };
 
@@ -814,7 +851,11 @@ export const VersionBadge: React.FC<{
           checking,
           installing: upgrading,
           restarting,
-          result: upgradeResult && { ok: upgradeResult.ok, target: upgradeTarget },
+          result: upgradeResult && {
+            ok: upgradeResult.ok,
+            target: upgradeTarget,
+            outcome: 'upgrade_result' in upgradeResult ? upgradeResult.upgrade_result ?? null : null,
+          },
           prereleases: versionInfo && capabilities.can_manage_instance && !isSourceBuild ? prereleases : null,
           autoUpdate: versionInfo && capabilities.can_manage_instance && !isSourceBuild ? autoUpdate : null,
           checkedAt,
@@ -831,6 +872,7 @@ export const VersionBadge: React.FC<{
   const refresh = () => {
     // A new check supersedes the last install's result.
     setUpgradeResult(null);
+    setRestartRefused(false);
     setRemoteRequestError(null);
     nativeInstall.reset();
     resetOutage();
@@ -846,7 +888,7 @@ export const VersionBadge: React.FC<{
     // The desktop app's own updater, over its IPC.
     const actions = desktopUpdateState.hostActions;
     panelActions.check = { run: refresh, disabled: checkDisabled };
-    if (desktopUpdateState.phase === 'available') {
+    if (desktopUpdateState.phase === 'available' && !desktopUpdateState.updateHold) {
       panelActions.update = { run: () => void handleUpgrade(), disabled: upgrading };
       panelActions.skip = { run: () => void handleSkipDesktopUpdate(), ignoreRequest: Boolean(localRemoteRequest), disabled: upgrading };
     }
@@ -868,7 +910,7 @@ export const VersionBadge: React.FC<{
     }
     if (manager && actions.includes('prereleases')) panelActions.setPrereleases = (enabled) => void sendControl('prereleases', enabled);
     if (manager && actions.includes('auto_update')) panelActions.setAutoUpdate = (enabled) => void sendControl('auto_update', enabled);
-    if (canRequestRemoteUpdate) {
+    if (canRequestRemoteUpdate && !versionInfo?.update_hold) {
       panelActions.update = {
         run: () => void handleUpgrade(),
         disabled: remoteRequesting || Boolean(remoteRequest && !requestSettled) || remoteUpdateTimedOut || followingInstall || hostInstallActive || followTimedOut,
@@ -879,6 +921,9 @@ export const VersionBadge: React.FC<{
     panelActions.check = { run: refresh, disabled: checkDisabled };
     if (manager && !isSourceBuild) {
       panelActions.update = { run: () => void handleUpgrade(), disabled: upgrading || followingInstall };
+      if (statusContext) {
+        panelActions.restart = { run: () => void handleRestart(), disabled: restarting || upgrading || followingInstall };
+      }
       if (prereleases !== null) panelActions.setPrereleases = (enabled) => void handlePrereleasesToggle(enabled);
       if (autoUpdate !== null) panelActions.setAutoUpdate = (enabled) => void handleAutoUpdateToggle(enabled);
     }
@@ -966,6 +1011,9 @@ export const VersionBadge: React.FC<{
                 )}
                 {upgradeResult?.ok && upgradeResult.activation_notice && (
                   <p className="whitespace-pre-wrap break-words text-xs text-muted">{upgradeResult.activation_notice}</p>
+                )}
+                {restartRefused && (
+                  <p role="alert" className="text-xs text-destructive-ink">{t('settings.restartRefused')}</p>
                 )}
               </>}
             /></Suspense>

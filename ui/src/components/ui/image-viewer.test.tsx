@@ -9,12 +9,12 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { createInstance } from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter } from 'react-router-dom';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { RouteSurfaceActivityBoundary } from '../RouteSurfaceActivityBoundary';
 import en from '../../i18n/en.json';
 import { MotionPreferenceContext } from '@/lib/motion';
-import { ImageViewerProvider } from './image-viewer';
+import { ImageViewerProvider, LazyImageViewerLightbox } from './image-viewer';
 import { useImageViewer, type ImageViewerOpenOptions } from './image-viewer-context';
 
 const i18n = createInstance();
@@ -61,6 +61,8 @@ const transformScale = (element: Element | null): number => {
   return matrix && matrix.length >= 2 ? Math.hypot(matrix[0], matrix[1]) : 1;
 };
 
+// The lightbox is fetched on first open; load it once so these tests exercise its interactions synchronously.
+beforeAll(async () => { await LazyImageViewerLightbox.preload(); });
 // The zoom stage observes its own box; jsdom has no layout to report.
 beforeEach(() => {
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });

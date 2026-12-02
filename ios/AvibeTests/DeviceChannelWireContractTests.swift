@@ -144,6 +144,7 @@ final class DeviceChannelWireContractTests: XCTestCase {
         "error_409_receipt_conflict", "error_409_source_changed", "error_409_link_exists", "error_409_link_changed",
         "error_409_claim_mismatch", "error_410_request_terminal_result", "error_410_request_terminal_stale_lease",
         "error_503_instance_eligibility_unavailable",
+        "push_alarm_create", "push_alarm_cancel", "push_health_connect",
     ]
 
     /// Files this test does not parse, each with why.
@@ -151,9 +152,6 @@ final class DeviceChannelWireContractTests: XCTestCase {
         "health_days_ack": "an entry point exists in HealthSyncTests (uploader.onComplete) but is not wired to the fixtures here; not covered in this PR",
         "health_days_history_ack": "same as health_days_ack (history stream); not covered in this PR",
         "error_409_grant_retired": "an entry point exists in HealthSyncTests (HealthDeviceClient.overLink) but is not wired to the fixture here; not covered in this PR",
-        "push_alarm_create": "push parser is added by #4628",
-        "push_alarm_cancel": "push parser is added by #4628",
-        "push_health_connect": "push parser is added by #4628",
     ]
 
     func testEveryFixtureHasAnExpectation() throws {
@@ -168,6 +166,35 @@ final class DeviceChannelWireContractTests: XCTestCase {
                 _ = try Self.wire(name)
             }
         }
+    }
+
+    // MARK: Request pushes
+
+    /// The producer's encrypted-payload plaintexts, read by the extension's
+    /// parser (`DeviceRequestPush`): its fields agree with the claim fixtures'
+    /// and no title or body is needed for a Health connect.
+    func testTheRequestPushesAreReadByTheExtensionsParser() throws {
+        let before = Date(timeIntervalSince1970: 1_796_040_000) // 2026-11-30T12:00:00Z
+        func payload(_ name: String) throws -> [String: Any] {
+            try XCTUnwrap(try Self.json(name)["payload"] as? [String: Any], name)
+        }
+        let create = try XCTUnwrap(DeviceRequestPush.parse(try payload("push_alarm_create"), now: before))
+        XCTAssertEqual(create.operation, .alarmCreate)
+        XCTAssertEqual(create.intent?.title, "Take medicine")
+        XCTAssertEqual(create.intent?.timeZone.identifier, "America/Los_Angeles")
+        let cancel = try XCTUnwrap(DeviceRequestPush.parse(try payload("push_alarm_cancel"), now: before))
+        XCTAssertEqual(cancel.operation, .alarmCancel)
+        XCTAssertNil(cancel.intent, "a cancel carries no intent")
+        let health = try payload("push_health_connect")
+        XCTAssertEqual(Set(health.keys), ["device_id", "expires_at", "instance_id", "kind", "link_epoch", "operation", "request_id", "tag"])
+        let connect = try XCTUnwrap(DeviceRequestPush.parse(health, now: before))
+        XCTAssertEqual(connect.operation, .healthConnect)
+        XCTAssertNil(connect.intent)
+        // The same link and instance as the claims of these fixtures.
+        let claim = try XCTUnwrap((try Self.wire("claim_alarm_create").response["requests"] as? [[String: Any]])?.first)
+        XCTAssertEqual(try payload("push_alarm_create")["instance_id"] as? String, claim["instance_id"] as? String)
+        XCTAssertEqual(try payload("push_alarm_create")["device_id"] as? String, claim["device_id"] as? String)
+        XCTAssertEqual(try payload("push_alarm_create")["link_epoch"] as? String, claim["link_epoch"] as? String)
     }
 
     // MARK: Link and manifest

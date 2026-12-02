@@ -74,6 +74,13 @@ export const isBoundaryMessage = (message: TerminalMessageCandidate): boolean =>
 
 type TerminalAgentMessageCandidate = TerminalMessageCandidate & { author: string };
 
+export function isConversationResetNotice(message: {
+  type: string;
+  metadata?: Record<string, unknown> | null;
+}): boolean {
+  return isNotifyMessageType(message.type) && message.metadata?.event === 'conversation_reset';
+}
+
 export function isBackendFailureNotice(
   message: TerminalAgentMessageCandidate & { source?: string | null },
 ): boolean {

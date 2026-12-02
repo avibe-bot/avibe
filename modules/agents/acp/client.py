@@ -385,6 +385,15 @@ class AcpClient:
         params = self._session_params(cwd, mcp_servers, additional_directories, session_id)
         return await self.send_request("session/resume", params, timeout=self._request_timeout)
 
+    async def session_load(self, session_id: str, cwd: str) -> dict[str, Any]:
+        params = self._session_params(cwd, (), None, session_id)
+        return await self.send_request("session/load", params, timeout=self._request_timeout)
+
+    async def session_set_model(self, session_id: str, model_id: str) -> dict[str, Any]:
+        return await self.send_request(
+            "session/set_model", {"sessionId": session_id, "modelId": model_id}, timeout=self._request_timeout,
+        )
+
     async def session_fork(
         self,
         session_id: str,

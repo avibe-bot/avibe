@@ -1,0 +1,383 @@
+import XCTest
+
+@testable import Avibe
+
+/// What a request notification leads to (#4510 PR 5): an exact claim of its
+/// own request ID and nothing else. The notification is a way back to one
+/// pending request, not a command; the instance decides whether it is still
+/// there (docs/plans/device-channel.md, "Notification delivery" and the
+/// claim row).
+@MainActor
+final class DeviceRequestExactClaimTests: XCTestCase {
+    private let pending = "dreq_0123456789abcdef0123456789abcdef"
+    private let other = "dreq_ffffffffffffffffffffffffffffffff"
+    private let origin = "https://instance-one.example"
+    private let origin2 = "https://instance-two.example"
+    private let bearer = "bearer-one-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    private let bearer2 = "bearer-two-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+    private var store: MemoryDeviceLinkStore!
+    private var channel: FakeDeviceChannel!
+    private var results: DeviceResultMemoryStore!
+    private var links: DeviceLinkCoordinator!
+    private var open: String? = "instance-2"
+    private var exactAllows = true
+    private var clock = Date(timeIntervalSince1970: 1_000_000)
+    /// What the instance still holds, by request ID: the lease it would hand out.
+    private var held: [String: (operation: String, lease: String)] = [:]
+
+    override func setUp() async throws {
+        let suite = "DeviceRequestExactClaimTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        store = MemoryDeviceLinkStore()
+        store.records = [record("instance-1", origin, bearer), record("instance-2", origin2, bearer2)]
+        channel = FakeDeviceChannel()
+        channel.latency = .milliseconds(5)
+        results = DeviceResultMemoryStore()
+        links = DeviceLinkCoordinator(
+            store: store, defaults: defaults, client: channel, shellVersion: "2.0 (100)",
+            route: { _ in .normal }, manifestBody: { [:] }, adoption: { _, _, _ in .none }
+        )
+        links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
+        for instance in ["instance-1", "instance-2"] {
+            if let link = links.confirmationUse(accountID: "account-1", instanceID: instance) {
+                links.confirm(link, epoch: link.linkEpoch)
+            }
+        }
+        open = "instance-2"
+        exactAllows = true
+        held = [pending: ("alarm.create", "lease-1")]
+        // The instance: it answers a claim naming a request with that request
+        // if it still holds it, honours `exclude` and `allow_create`, and
+        // never answers with anything the claim did not name.
+        channel.respond = { [weak self] request in
+            guard let self else { return DeviceChannelResponse(status: 503, body: nil, retryAfter: nil) }
+            switch request.path {
+            case .result: return DeviceChannelResponse(status: 200, body: ["state": "done"], retryAfter: nil)
+            case .claim:
+                let body = request.body ?? [:]
+                let exclude = body["exclude"] as? [String] ?? []
+                let allowCreate = body["allow_create"] as? Bool ?? false
+                guard let id = body["request_id"] as? String, let have = self.held[id],
+                      !exclude.contains(have.lease), allowCreate || !have.operation.hasSuffix(".create")
+                else {
+                    return DeviceChannelResponse(status: 200, body: ["requests": []], retryAfter: nil)
+                }
+                return DeviceChannelResponse(status: 200, body: [
+                    "requests": [self.claimBody(id: id, operation: have.operation, lease: have.lease)],
+                ], retryAfter: nil)
+            default: return DeviceChannelResponse(status: 200, body: ["requests": []], retryAfter: nil)
+            }
+        }
+    }
+
+    private func record(_ instance: String, _ origin: String, _ bearer: String) -> DeviceLinkRecord {
+        DeviceLinkRecord(
+            accountID: "account-1", instanceID: instance, origin: origin, installationID: "installation",
+            current: DeviceLinkCredential(bearer: bearer, deviceID: "dev_1", linkEpoch: testEpoch(3), shellVersion: "2.0 (100)"),
+            candidate: nil
+        )
+    }
+
+    private func claimBody(id: String, operation: String, lease: String, instance: String = "instance-1") -> [String: Any] {
+        [
+            "id": id, "operation": operation, "instance_id": instance, "device_id": "dev_1", "link_epoch": testEpoch(3),
+            "item_id": id, "session_id": "ses123", "generation": 1, "lease_token": lease,
+            "deadline_at": "2026-11-30T10:00:00Z", "lease_expires_at": "2026-11-30T08:00:00Z",
+            "args": operation.hasSuffix(".create")
+                ? ["title": "Stretch", "fire_at": "2026-11-30T09:00:00Z", "time_zone": "Asia/Shanghai"]
+                : ["purpose": "user"],
+        ]
+    }
+
+    private func makeLoop(_ handler: DeviceRequestHandling) -> DeviceRequestLoop {
+        let loop = DeviceRequestLoop(
+            links: links, client: channel, route: { _ in .normal }, results: results,
+            accountID: { "account-1" },
+            openInstanceID: { [weak self] in self?.open },
+            isActive: { true },
+            // Only the open instance's poll and catch-up may lease a create.
+            presentable: { [weak self] id in self?.open == id },
+            exactPresentable: { [weak self] _, _ in self?.exactAllows ?? false },
+            manifestBody: { ["capabilities": ["alarm": "authorized"]] },
+            now: { [weak self] in self?.clock ?? Date() },
+            sleep: { _ in try await Task.sleep(for: .milliseconds(10)) }
+        )
+        loop.register(handler)
+        return loop
+    }
+
+    private func claims(_ origin: String? = nil) -> [FakeDeviceChannel.Request] {
+        channel.requests.filter { $0.path == .claim && (origin == nil || $0.origin == origin) }
+    }
+
+    // MARK: The exact claim
+
+    func testAnExactClaimHasZeroWaitNamesItsRequestAndIsNotAPoll() async throws {
+        let handler = RecordingHandler()
+        let loop = makeLoop(handler)
+        // Another instance than the open one.
+        let taken = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCreate)
+        XCTAssertTrue(taken)
+        let sent = try XCTUnwrap(claims().first)
+        XCTAssertEqual(sent.body?["wait_seconds"] as? Int, 0, "a held poll would mark the link live")
+        XCTAssertEqual(sent.body?["request_id"] as? String, pending)
+        XCTAssertEqual(sent.origin, origin)
+        XCTAssertEqual(claims().count, 1, "nothing else is asked for")
+        XCTAssertFalse(loop.isPolling)
+        XCTAssertNil(loop.polledInstanceID)
+        try await eventually { !handler.claims.isEmpty }
+        XCTAssertEqual(handler.claims.map(\.id), [pending])
+    }
+
+    func testACreateIsLeasedOnlyIfItsDecisionCanBeShown() async throws {
+        let handler = RecordingHandler()
+        let loop = makeLoop(handler)
+        exactAllows = false
+        let refused = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCreate)
+        XCTAssertFalse(refused)
+        XCTAssertEqual(claims().last?.body?["allow_create"] as? Bool, false)
+        XCTAssertTrue(handler.claims.isEmpty, "not leased: nothing is held for a decision nobody can see")
+        exactAllows = true
+        let taken = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCreate)
+        XCTAssertTrue(taken)
+        XCTAssertEqual(claims().last?.body?["allow_create"] as? Bool, true)
+    }
+
+    func testACancelIsAdmittedWithoutAllowCreate() async throws {
+        held = [pending: ("alarm.cancel", "lease-9")]
+        exactAllows = false
+        let handler = RecordingHandler()
+        let loop = makeLoop(handler)
+        let taken = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCancel)
+        XCTAssertTrue(taken)
+        XCTAssertEqual(claims().last?.body?["allow_create"] as? Bool, false)
+        try await eventually { handler.claims.map(\.operation) == [.alarmCancel] }
+    }
+
+    // MARK: The tap is a way back to one request, not a command
+
+    func testATapWhoseRequestIsNotThePendingOneDoesNothing() async throws {
+        let handler = RecordingHandler()
+        let loop = makeLoop(handler)
+        // The instance holds another request (a different alarm's removal),
+        // and the notification names one it does not hold.
+        held = [other: ("alarm.cancel", "lease-2")]
+        let taken = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCreate)
+        XCTAssertFalse(taken)
+        XCTAssertTrue(handler.claims.isEmpty)
+        XCTAssertEqual(claims().count, 1, "it asked for its own ID alone and never drained the other")
+        XCTAssertEqual(claims().first?.body?["request_id"] as? String, pending)
+
+        // An instance that answers with a different request than the one
+        // named is not acted on either.
+        channel.respond = { request in
+            guard request.path == .claim else {
+                return DeviceChannelResponse(status: 200, body: ["state": "done"], retryAfter: nil)
+            }
+            return DeviceChannelResponse(status: 200, body: [
+                "requests": [self.claimBody(id: self.other, operation: "alarm.cancel", lease: "lease-2")],
+            ], retryAfter: nil)
+        }
+        let mismatched = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCreate)
+        XCTAssertFalse(mismatched)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(handler.claims.isEmpty)
+    }
+
+    func testAnOldTapAfterTheRequestSettledDoesNothing() async throws {
+        let handler = SettlingHandler()
+        let loop = makeLoop(handler)
+        held = [pending: ("alarm.cancel", "lease-9")]
+        let first = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCancel)
+        XCTAssertTrue(first)
+        try await eventually { handler.finished == 1 }
+
+        // The instance has the request settled (withdrawn or done): it holds
+        // nothing for it any more.
+        held = [:]
+        let old = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCancel)
+        XCTAssertFalse(old)
+        XCTAssertEqual(handler.handled, 1, "an old tap does not act again")
+        XCTAssertEqual(claims().filter { ($0.body?["request_id"] as? String) == pending }.count, 2)
+    }
+
+    func testAnOldTapWhileTheReceiptIsStillWaitingDoesNotActAgain() async throws {
+        let handler = SettlingHandler()
+        let loop = makeLoop(handler)
+        held = [pending: ("alarm.cancel", "lease-9")]
+        // The receipt cannot go out: it is kept, and its lease is excluded.
+        let base = channel.respond
+        channel.respond = { request in
+            request.path == .result ? DeviceChannelResponse(status: 503, body: nil, retryAfter: 1) : try base(request)
+        }
+        let first = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCancel)
+        XCTAssertTrue(first)
+        try await eventually { handler.finished == 1 }
+        try await Task.sleep(for: .milliseconds(20))
+        let kept = try XCTUnwrap(try results.load().first)
+        XCTAssertEqual(kept.leaseToken, "lease-9")
+
+        clock = clock.addingTimeInterval(5)
+        let again = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCancel)
+        XCTAssertFalse(again, "the instance honours the exclusion of a lease already settled here")
+        XCTAssertEqual(claims().last?.body?["exclude"] as? [String], ["lease-9"])
+        XCTAssertEqual(handler.handled, 1)
+    }
+
+    func testADuplicateTapWhileTheDecisionIsUpDoesNotPresentItTwice() async throws {
+        let handler = RecordingHandler()
+        handler.holds = true
+        let loop = makeLoop(handler)
+        let first = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCreate)
+        XCTAssertTrue(first)
+        try await eventually { handler.claims.count == 1 }
+        let duplicate = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCreate)
+        XCTAssertFalse(duplicate)
+        XCTAssertEqual(claims().last?.body?["exclude"] as? [String], ["lease-1"], "the lease being shown is excluded")
+        XCTAssertEqual(handler.claims.count, 1)
+        handler.release()
+    }
+
+    func testALeaseThatCameToNothingCanBeClaimedByTheTap() async throws {
+        // The foreground claim leased it and the decision did not come up:
+        // the handler hands it back unsettled.
+        let handler = RecordingHandler()
+        let loop = makeLoop(handler)
+        let first = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCreate)
+        XCTAssertTrue(first)
+        try await eventually { handler.finished == 1 }
+        try await Task.sleep(for: .milliseconds(20))
+
+        // A poll or catch-up does not take it again at once ...
+        let before = claims().count
+        await loop.activated()
+        let catchUp = claims(origin).last(where: { $0.body?["request_id"] == nil })
+        XCTAssertEqual(claims().count > before, true)
+        XCTAssertEqual(catchUp?.body?["exclude"] as? [String], ["lease-1"])
+        // ... but the tap, which names it, does, with the same token still valid.
+        let tapped = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCreate)
+        XCTAssertTrue(tapped, "the banner's tap is not stranded by the hold-back")
+        XCTAssertEqual(claims().last?.body?["exclude"] as? [String], [])
+        try await eventually { handler.claims.count == 2 }
+        XCTAssertEqual(handler.claims.map(\.leaseToken), ["lease-1", "lease-1"])
+    }
+
+    func testAClaimOfAnotherOperationThanTheNotificationNamedIsNotActedOn() async throws {
+        // The notification said a create; the instance holds a removal for that ID.
+        held = [pending: ("alarm.cancel", "lease-9")]
+        let handler = RecordingHandler()
+        let loop = makeLoop(handler)
+        let taken = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .alarmCreate)
+        XCTAssertFalse(taken)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(handler.claims.isEmpty)
+    }
+
+    func testTheGateIsAskedAboutTheNotificationsOperation() async throws {
+        var asked: [DeviceRequestOperation] = []
+        let handler = RecordingHandler()
+        let loop = DeviceRequestLoop(
+            links: links, client: channel, route: { _ in .normal }, results: results,
+            accountID: { "account-1" }, openInstanceID: { nil }, isActive: { true },
+            presentable: { _ in false },
+            exactPresentable: { _, operation in asked.append(operation); return operation == .reminderCreate },
+            manifestBody: { [:] }, now: { Date(timeIntervalSince1970: 1_000_000) },
+            sleep: { _ in try await Task.sleep(for: .milliseconds(10)) }
+        )
+        loop.register(handler)
+        held = [pending: ("reminder.create", "lease-3")]
+        let reminder = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .reminderCreate)
+        XCTAssertTrue(reminder)
+        held = [pending: ("health.connect", "lease-4")]
+        let health = await loop.claimExact(requestID: pending, instanceID: "instance-1", operation: .healthConnect)
+        XCTAssertFalse(health, "Health connect has its own gate: it needs its instance open")
+        XCTAssertEqual(asked, [.reminderCreate, .healthConnect])
+    }
+
+    func testANotificationOfOneRegistrationNeverClaimsOnAnotherInstancesLink() async throws {
+        let handler = RecordingHandler()
+        let loop = makeLoop(handler)
+        // The notice came through the registration of instance two, but names
+        // instance one's request: the link resolved is instance one's.
+        let crossed = await loop.claimExact(
+            requestID: pending, instanceID: "instance-1", operation: .alarmCreate, target: ("account-1", origin2)
+        )
+        XCTAssertFalse(crossed)
+        // Another account's registration is not this link's either.
+        let foreign = await loop.claimExact(
+            requestID: pending, instanceID: "instance-1", operation: .alarmCreate, target: ("account-9", origin)
+        )
+        XCTAssertFalse(foreign)
+        XCTAssertTrue(channel.requests.isEmpty, "nothing is sent before the binding holds")
+        let port = await loop.claimExact(
+            requestID: pending, instanceID: "instance-1", operation: .alarmCreate, target: ("account-1", origin + ":8443")
+        )
+        XCTAssertFalse(port, "a different port is a different origin")
+        XCTAssertTrue(channel.requests.isEmpty)
+        // The registration's own account and origin, written differently.
+        let same = await loop.claimExact(
+            requestID: pending, instanceID: "instance-1", operation: .alarmCreate,
+            target: ("account-1", origin.uppercased() + ":443/")
+        )
+        XCTAssertTrue(same)
+    }
+
+    func testAClaimWhoseTapWasSupersededMeanwhileIsNotHandedOver() async throws {
+        let handler = RecordingHandler()
+        let loop = makeLoop(handler)
+        var wanted = true
+        // The tap is superseded while its claim is in flight.
+        let held = channel.pause { $0.path == .claim }
+        async let taken = loop.claimExact(
+            requestID: pending, instanceID: "instance-1", operation: .alarmCreate, stillWanted: { wanted }
+        )
+        try await eventually { !self.channel.requests.isEmpty }
+        wanted = false
+        await held.deliver()
+        let result = await taken
+        XCTAssertFalse(result)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(handler.claims.isEmpty, "nothing is shown late")
+        // Its lease stays claimable by its own tap.
+        wanted = true
+        let again = await loop.claimExact(
+            requestID: pending, instanceID: "instance-1", operation: .alarmCreate, stillWanted: { wanted }
+        )
+        XCTAssertTrue(again)
+    }
+
+    func testNothingIsAskedForAnUnsafeIDOrAnUnlinkedInstance() async throws {
+        let handler = RecordingHandler()
+        let loop = makeLoop(handler)
+        for bad in ["", "../x", "req_1", "dreq_" + String(repeating: "a", count: 200), "dreq_ x"] {
+            let taken = await loop.claimExact(requestID: bad, instanceID: "instance-1")
+            XCTAssertFalse(taken, bad)
+        }
+        let unlinked = await loop.claimExact(requestID: pending, instanceID: "instance-9")
+        XCTAssertFalse(unlinked)
+        XCTAssertTrue(channel.requests.isEmpty, "no request leaves for any of them")
+    }
+
+    // MARK: Helpers
+
+    private func eventually(_ condition: @MainActor () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+        for _ in 0..<300 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(condition(), file: file, line: line)
+    }
+}
+
+/// Settles every claim it is handed, as a finished removal does.
+@MainActor
+private final class SettlingHandler: DeviceRequestHandling {
+    let operations: Set<DeviceRequestOperation> = Set(DeviceRequestOperation.allCases)
+    private(set) var handled = 0
+    private(set) var finished = 0
+
+    func handle(_ claim: DeviceRequestClaim, reporter: DeviceRequestReporter) async {
+        handled += 1
+        _ = await reporter.settle(claim, receipt: ["state": "cancelled"])
+        finished += 1
+    }
+}

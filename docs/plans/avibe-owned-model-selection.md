@@ -9,8 +9,12 @@ Direct mode.
 - Avibe resolves a model from the Session, scope, Agent, or an explicitly
   selected subagent. Existing Avibe Agent recommendations remain owned by
   Avibe and are materialized when Agents are created.
-- Every inference request carries an explicit model. An unresolved selection
-  fails before backend dispatch; it never delegates selection to a CLI.
+- Every inference request to a backend with model selection carries an explicit model.
+  An unresolved selection fails before backend dispatch; it never delegates selection to a CLI.
+  A configured ACP assistant with **no advertised model choices** is the exception: with
+  no selection Avibe sends the prompt without a model RPC. An explicit selection still
+  fails before the prompt when the peer cannot honor it. This exception does not apply
+  to built-in backends or configured peers that advertise choices.
 - Native default models do not populate, rank, or label Avibe model catalogs,
   and do not select connection-probe models.
 - The Claude `default` pseudo-model is not a selectable model. Existing stored

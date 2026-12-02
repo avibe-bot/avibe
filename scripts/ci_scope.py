@@ -16,6 +16,7 @@ import sys
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from scripts.ci_desktop_bootstrap_paths import desktop_bootstrap_route
 from scripts.ci_docs_only import Scope, classify, narrative_path, well_formed
 
 MODES = ("PR", "MG_THIN", "MASTER_FULL")
@@ -292,18 +293,26 @@ def main() -> int:
                 native_receipt = native_path_receipt(scope.verified_checkout, scope.verified_paths)
             dispatch = {job: 'run' if job in chosen else 'skip' for job in PRODUCERS}
             advisory_ios = 'skip'  # selected native PR paths call the real required job instead
+        desktop_bootstrap = desktop_bootstrap_route(
+            mode, scope, desktop_shell_dispatched=dispatch['desktop-shell'],
+        )
         shards = unit_shards(portfolio)
         serialized = json.dumps(plan, separators=(",", ":"))
         if output := os.environ.get("GITHUB_OUTPUT"):
             with Path(output).open("a", encoding="utf-8") as stream:
                 stream.write(f"native_path_receipt={native_receipt}\n")
                 stream.write(f"advisory_ios={advisory_ios}\n")
+                stream.write(f"desktop_bootstrap={desktop_bootstrap}\n")
                 stream.write(f"portfolio={str(portfolio).lower()}\nsensitive={str(bool(groups)).lower()}\n")
                 stream.write(f"unit_shards={json.dumps(shards)}\nunit_total=[{len(shards)}]\n")
                 stream.write(f"dispatch_jobs={json.dumps(dispatch)}\n")
                 stream.write(f"unit_python={json.dumps(unit_python_versions(mode))}\n")
                 stream.write(f"mode={mode}\ndocs_only={str(plan['docs_only']).lower()}\nplan={serialized}\n")
-        summary = f"## CI scope: {mode} ({', '.join(sorted(groups)) or ('ordinary' if portfolio else 'legacy')})\n\n" + "\n".join(f"- `{job}`: **{route}**" for job, route in dispatch.items()) + "\n"
+        summary = (
+            f"## CI scope: {mode} ({', '.join(sorted(groups)) or ('ordinary' if portfolio else 'legacy')})\n\n"
+            + "\n".join(f"- `{job}`: **{route}**" for job, route in dispatch.items())
+            + f"\n- `desktop_bootstrap` (Linux static): **{desktop_bootstrap}**\n"
+        )
         if scope:
             summary += f"\n{scope.reason}\n"
         print(summary)

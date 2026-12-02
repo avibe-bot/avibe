@@ -32,6 +32,7 @@ jobs:
     outputs:
       native_path_receipt: ${{ steps.scope.outputs.native_path_receipt }}
       advisory_ios: ${{ steps.scope.outputs.advisory_ios }}
+      desktop_bootstrap: ${{ steps.scope.outputs.desktop_bootstrap }}
       portfolio: ${{ steps.scope.outputs.portfolio }}
       sensitive: ${{ steps.scope.outputs.sensitive }}
       unit_shards: ${{ steps.scope.outputs.unit_shards }}
@@ -313,7 +314,9 @@ jobs:
         with:
           node-version: "26.13.1"
           cache: "npm"
-          cache-dependency-path: ui/package-lock.json
+          cache-dependency-path: |
+            ui/package-lock.json
+            desktop/package-lock.json
       - name: Validate UI types and static contracts
         working-directory: ui
         run: |
@@ -324,6 +327,12 @@ jobs:
           npm run typecheck:design
           npm run typecheck:e2e
           npm run test:dev-event-proxy
+      - name: Validate desktop bootstrap build
+        if: needs.changes.outputs.desktop_bootstrap == 'run'
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run build
 
   ui-tests:
     needs: changes
@@ -367,8 +376,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Keep each suite's workers, server and type check unchanged. Four
-        # independent runners balance measured command wall times; see
+        # Keep each suite's workers, server and type check unchanged. Five
+        # independent runners balance measured command wall times and isolate
+        # pet-mini into bounded per-project/shard Vite dev servers; see
         # docs/plans/ci-browser-parallelism.md for the coverage contract.
         include:
           - lane: 1
@@ -376,9 +386,9 @@ jobs:
               # Chromium and WebKit (the macOS shell's engine).
               npm run test:safe-browser
               npm run test:show-system-entry
-              npm run test:pet-mini
               npm run test:chat-interactions
-              npm run test:inbox-return
+              npm run test:pet-mini -- --project=chromium --shard=1/2
+              npm run test:pet-mini -- --project=webkit --shard=1/2
           - lane: 2
             suites: |
               npm run test:workbench-general -- sidebar-floating.spec.ts desktop-window-chrome.spec.ts show-controls-cleanup.spec.ts composer-route-trigger.spec.ts skills-dialog.spec.ts bots.spec.ts project-expansion-return.spec.ts cocoon-script-editor.spec.ts
@@ -409,6 +419,11 @@ jobs:
               npm run test:address-retired
               npm run test:chat-selection
               npm run test:chat-scroll
+          - lane: 5
+            suites: |
+              npm run test:inbox-return
+              npm run test:pet-mini -- --project=chromium --shard=2/2
+              npm run test:pet-mini -- --project=webkit --shard=2/2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -1675,7 +1690,9 @@ jobs:
       # The job host's Windows backend: a job object instead of a process
       # group, and job files replaced and read in a way that cannot collide.
       - name: Verify the job host
-        run: python -m pytest -q -ra tests/agent_core/tools/test_jobs_windows.py
+        run: >-
+          python -m pytest -q -ra tests/agent_core/tools/test_jobs_windows.py
+          tests/agent_core/tools/test_jobs_retention.py
 
       # The command tool on Windows, under PowerShell 7 and under Windows
       # PowerShell 5.1, which every Windows has.

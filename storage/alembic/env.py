@@ -34,18 +34,39 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
+    from core import device_channel_release
+
+    guard = None
+    if device_channel_release.SHIPS_V1:
+        from vibe.device_cutover_handoff import alembic_guard
+
+        guard = alembic_guard(config.get_main_option('sqlalchemy.url'))
     connectable = engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        **({'creator': guard.connect_registry} if guard is not None else {}),
     )
+    if guard is not None:
+        # The revision returns before Alembic stamps and commits. Revalidate
+        # the same driver at the outer commit, not on a later pooled checkout.
+        @event.listens_for(connectable, 'commit')
+        def check_handoff_at_commit(conn):
+            if conn.connection.driver_connection.in_transaction:
+                guard.require_registry(conn)
+            else:
+                guard.require_live()  # e.g. the initial connection PRAGMAs
 
     # Only migration DDL emits this notice. Keep the revision itself literal
     # so the additive migration classifier can prove the operation as usual.
     @event.listens_for(connectable, "before_execute")
-    def log_timeline_index_build(conn, clauseelement, multiparams, params, execution_options):
-        if isinstance(clauseelement, CreateIndex) and clauseelement.element.name == "ix_agent_runs_timeline_times":
-            logging.getLogger("storage.migrations").info("Building SQLite index ix_agent_runs_timeline_times")
+    def log_index_build(conn, clauseelement, multiparams, params, execution_options):
+        if isinstance(clauseelement, CreateIndex) and clauseelement.element.name in {
+            "ix_agent_runs_timeline_times", "ix_turns_session_started", "ix_who_messages_legacy",
+            "ix_who_runs_incoming", "ix_who_runs_outgoing", "ix_delegations_recipient_message",
+            "ix_definitions_armed_kind", "ix_agents_archived",
+        }:
+            logging.getLogger("storage.migrations").info("Building SQLite index %s", clauseelement.element.name)
 
     with connectable.connect() as connection:
         connection.exec_driver_sql("PRAGMA journal_mode = WAL")

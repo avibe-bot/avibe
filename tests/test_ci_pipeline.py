@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import shlex
 import subprocess
@@ -445,10 +446,18 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     assert browsers.get("needs") == "changes"
 
     check_steps = [step for step in checks["steps"] if "run" in step]
+    ui_check_steps = [step for step in check_steps if step.get("working-directory") == "ui"]
+    desktop_check_steps = [step for step in check_steps if step.get("working-directory") == "desktop"]
     build_steps = [step for step in build["steps"] if step.get("working-directory") == "ui"]
-    assert all(step.get("working-directory") == "ui" for step in check_steps)
+    assert len(ui_check_steps) + len(desktop_check_steps) == len(check_steps)
+    assert len(desktop_check_steps) == 1
+    desktop_step = desktop_check_steps[0]
+    assert desktop_step["if"] == "needs.changes.outputs.desktop_bootstrap == 'run'"
+    assert not desktop_step.get("continue-on-error")
+    assert desktop_step["run"].splitlines() == ["npm ci", "npm run build"]
+    assert checks["steps"].index(desktop_step) > checks["steps"].index(ui_check_steps[0])
     # Static checks and Vitest run independently. Only the former is in MG_THIN.
-    shared = "\n".join(step["run"] for step in check_steps).splitlines()
+    shared = "\n".join(step["run"] for step in ui_check_steps).splitlines()
     assert "npm ci" in shared
     vitest = jobs["ui-tests"]
     shards = vitest["strategy"]["matrix"]["shard"]
@@ -473,7 +482,12 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     for name, job in (("ui-checks", checks), ("build-linux-artifacts", build)):
         assert job["if"] == f"fromJSON(needs.changes.outputs.dispatch_jobs)['{name}'] == 'run'"
         assert not job.get("continue-on-error")
-        assert all(not step.get("if") and not step.get("continue-on-error") for step in job["steps"])
+        assert all(not step.get("continue-on-error") for step in job["steps"])
+        assert all(
+            not step.get("if")
+            for step in job["steps"]
+            if not (name == "ui-checks" and step is desktop_step)
+        )
     assert browsers["if"] == "fromJSON(needs.changes.outputs.dispatch_jobs)['ui-browser-checks'] == 'run'"
     assert not browsers.get("continue-on-error")
     assert all(not step.get("continue-on-error") for step in browsers["steps"])
@@ -494,7 +508,7 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
         "include-hidden-files": True,
     }
     assert browsers["steps"][-1] is artifact
-    assert {leg["lane"] for leg in browsers["strategy"]["matrix"]["include"]} == {1, 2, 3, 4}
+    assert {leg["lane"] for leg in browsers["strategy"]["matrix"]["include"]} == {1, 2, 3, 4, 5}
     assert jobs["install-upgrade-shards"]["needs"] == ["changes", "build-linux-artifacts"]
     assert jobs["windows-install-smoke-runners"]["needs"] == ["changes", "build-linux-artifacts"]
 
@@ -987,7 +1001,10 @@ _BROWSER_COMMANDS = (
     "run test:workbench-general -- geometry.spec.ts native-keyboard.spec.ts unacknowledged-send.spec.ts",
     "run test:safe-browser",
     "run test:show-system-entry",
-    "run test:pet-mini",
+    "run test:pet-mini -- --project=chromium --shard=1/2",
+    "run test:pet-mini -- --project=chromium --shard=2/2",
+    "run test:pet-mini -- --project=webkit --shard=1/2",
+    "run test:pet-mini -- --project=webkit --shard=2/2",
     "run test:project-order",
     "run test:inbox-return",
     "run test:workbench-general -- sidebar-floating.spec.ts desktop-window-chrome.spec.ts "
@@ -1033,7 +1050,7 @@ def test_browser_matrix_runs_complete_disjoint_commands_and_propagates_each_fail
     job = _jobs()["ui-browser-checks"]
     assert job["strategy"]["fail-fast"] is False
     legs = job["strategy"]["matrix"]["include"]
-    assert len({leg["lane"] for leg in legs}) == len(legs) == 4
+    assert len({leg["lane"] for leg in legs}) == len(legs) == 5
     step, = [step for step in job["steps"] if "${{ matrix.suites }}" in step.get("run", "")]
     scripts = [step["run"].replace("${{ matrix.suites }}", leg["suites"]) for leg in legs]
     expected = [tuple(shlex.split(command)) for command in _BROWSER_COMMANDS]
@@ -1072,6 +1089,52 @@ def test_browser_matrix_runs_complete_disjoint_commands_and_propagates_each_fail
             assert failed.returncode == 17, (command, failed.stdout, failed.stderr)
             assert "exit=17 command=npm " + " ".join(command) in failed.stdout
     assert Counter(observed) == Counter(expected)
+
+
+def test_pet_mini_browser_shards_cover_declared_projects_with_bounded_servers() -> None:
+    """Every pet-mini project is split into complete bounded Vite-server shards placed after unrelated suites."""
+    config_text = (ROOT / "ui/playwright.pet-mini.config.ts").read_text(encoding="utf-8")
+    assert re.search(r"\bfullyParallel:\s*true\b", config_text)
+    assert re.search(r"\bworkers:\s*1\b", config_text)
+    assert re.search(r"\bretries:\s*0\b", config_text)
+    projects_block = re.search(r"projects:\s*\[(?P<body>.*?)\]", config_text, re.DOTALL)
+    assert projects_block is not None
+    declared_projects = re.findall(r"name:\s*['\"]([^'\"]+)['\"]", projects_block.group("body"))
+    assert declared_projects == ["chromium", "webkit"]
+
+    legs = _jobs()["ui-browser-checks"]["strategy"]["matrix"]["include"]
+    shards_by_project: dict[str, list[tuple[int, int]]] = {project: [] for project in declared_projects}
+    pet_mini_lanes: set[int] = set()
+    for leg in legs:
+        commands = [
+            line.strip() for line in leg["suites"].splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        seen_pet_mini = False
+        for command in commands:
+            if command.startswith("npm run test:pet-mini"):
+                seen_pet_mini = True
+                pet_mini_lanes.add(leg["lane"])
+                match = re.fullmatch(
+                    r"npm run test:pet-mini -- --project=([a-z0-9-]+) --shard=(\d+)/(\d+)",
+                    command,
+                )
+                assert match is not None, f"pet-mini must run as explicit project/shard invocations: {command}"
+                project, index_s, total_s = match.groups()
+                assert project in shards_by_project, f"undeclared pet-mini project in CI: {project}"
+                shards_by_project[project].append((int(index_s), int(total_s)))
+            else:
+                assert not seen_pet_mini, (
+                    f"lane {leg['lane']} runs {command!r} after pet-mini; a Vite crash in pet-mini would abort it"
+                )
+
+    assert len(pet_mini_lanes) >= 2
+    for project, shards in shards_by_project.items():
+        totals = {total for _, total in shards}
+        assert len(totals) == 1, (project, shards)
+        total = next(iter(totals))
+        assert total >= 2, (project, shards)
+        assert sorted(index for index, _ in shards) == list(range(1, total + 1)), (project, shards)
 
 
 def test_windows_platform_checks_route_prs_and_always_run_on_master() -> None:

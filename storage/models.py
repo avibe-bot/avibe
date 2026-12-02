@@ -58,6 +58,7 @@ agents = Table(
     Column("updated_at", String, nullable=False),
     UniqueConstraint("normalized_name", name="uq_agents_normalized_name"),
     Index("ix_agents_backend", "backend"),
+    Index("ix_agents_archived", "archived_at"),
     Index("ix_agents_updated", "updated_at"),
 )
 
@@ -274,6 +275,13 @@ agent_sessions = Table(
     Index("ix_agent_sessions_native_session", "native_session_id"),
 )
 
+session_who_lines = Table(
+    "session_who_lines", metadata,
+    Column("session_id", String, primary_key=True),
+    Column("line", Text, nullable=False),
+    Column("set_at", String, nullable=False),
+)
+
 runtime_records = Table(
     "runtime_records",
     metadata,
@@ -418,6 +426,7 @@ run_definitions = Table(
         "id",
         sqlite_where=text("deleted_at is null and retired_at is null"),
     ),
+    Index("ix_definitions_armed_kind", "retired_at", "definition_type", "enabled", "deleted_at"),
     Index("ix_run_definitions_session", "session_id"),
     Index("ix_run_definitions_session_pending", "session_id", "enabled", "deleted_at", "retired_at"),
     Index("ix_run_definitions_agent", "agent_name"),
@@ -488,6 +497,8 @@ agent_runs = Table(
     Index("ix_agent_runs_type_status_created", "run_type", "status", "created_at"),
     Index("ix_agent_runs_timeline_times", "id", "started_at", "completed_at"),
     Index("ix_agent_runs_session_created", "session_id", "created_at"),
+    Index("ix_who_runs_incoming", "session_id", "status", "run_type", "created_at", "id"),
+    Index("ix_who_runs_outgoing", "source_kind", "source_actor", "status", "run_type", "session_id"),
     Index("ix_agent_runs_session_status", "session_id", "status"),
     Index("ix_agent_runs_sender_status", "source_kind", "source_actor", "status"),
     Index("ix_agent_runs_pair_callback", "session_id", "callback_session_id", "callback_status"),
@@ -538,6 +549,7 @@ session_delegations = Table(
     Column("notice_run_id", String, nullable=True),
     Column("updated_at", String, nullable=False),
     Index("ix_session_delegations_pending", "state", "run_id"),
+    Index("ix_delegations_recipient_message", "recipient_session_id", "message_id"),
     Index("ix_session_delegations_sender_state", "sender_session_id", "state"),
 )
 
@@ -927,6 +939,7 @@ messages = Table(
         "id",
         sqlite_where=text(VIBEY_RECOVERY_INPUT_PREDICATE),
     ),
+    Index("ix_who_messages_legacy", "author", "session_id", "type", "delivered_at", "created_at", "id"),
     Index("ix_messages_session_created", "session_id", "created_at"),
     Index("ix_messages_session_created_id", "session_id", "created_at", "id"),
     Index("ix_messages_session_type_created_id", "session_id", "type", "created_at", "id"),
@@ -1114,6 +1127,7 @@ session_turns = Table(
         name="ck_session_turns_control_shape",
     ),
     Index("ix_session_turns_session_outcome", "session_id", "terminal_outcome", "id"),
+    Index("ix_turns_session_started", "session_id", "start_receipt_outcome", "started_at", "id"),
     Index("ix_session_turns_session_created", "session_id", "created_at", "id"),
     Index(
         "ix_session_turns_recovery_owner",

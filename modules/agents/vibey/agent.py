@@ -683,6 +683,21 @@ class VibeyAgent(BaseAgent):
                 cleared += 1
         return cleared
 
+    async def reset_conversation(
+        self, session_id: str, *, notice: str, stopped_turn_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Cut only while we own the same writer used by Turns and T2 recovery."""
+        async with self._held(session_id, wait=False) as runtime:
+            if runtime is None:
+                return {"ok": False, "code": "session_reset_busy"}
+            await self._settle_left_open(runtime)
+            if stopped_turn_id:
+                # A late accepted input may not have entered the old transcript yet.
+                # Finish T3 under the lock so recovery cannot admit both copies.
+                for item in await self._recovered_inputs(session_id, turn_id=stopped_turn_id):
+                    await self.store.consume_input(session_id, item.message_id, item.message)
+            return await self.store.reset_conversation(session_id, notice=notice, stopped_turn_id=stopped_turn_id)
+
     def runtime_turn_keys(self) -> set[str]:
         return {self.runtime_turn_key(rt.run.request) for rt in self._runtimes.values() if rt.run is not None}
 
@@ -881,7 +896,7 @@ class VibeyAgent(BaseAgent):
         try:
             suite = self._tools()
             if suite.prune is not None:
-                removed = await asyncio.to_thread(suite.prune, self._job_call_settled)
+                removed = await suite.prune(self._job_call_settled)
                 if removed:
                     logger.info("Vibey pruned %d settled job(s)", len(removed))
         except Exception:
@@ -1610,9 +1625,9 @@ class VibeyAgent(BaseAgent):
         with self._engine.connect() as conn:
             return delivery_store.active_turn(conn, session_id)
 
-    async def _recovered_inputs(self, session_id: str) -> tuple[AgentInput, ...]:
+    async def _recovered_inputs(self, session_id: str, *, turn_id: str | None = None) -> tuple[AgentInput, ...]:
         inputs = []
-        for message_id, text_value, files, delivery in await asyncio.to_thread(self._unconsumed_inputs, session_id):
+        for message_id, text_value, files, delivery in await asyncio.to_thread(self._unconsumed_inputs, session_id, turn_id=turn_id):
             message = await self._render_input(session_id, text_value, files, await self._input_metadata(delivery))
             inputs.append(AgentInput(message_id, message))
         return tuple(inputs)
@@ -1673,13 +1688,17 @@ class VibeyAgent(BaseAgent):
             # point is settled (C-10 fork.md section 2), so every open call is this Session's own.
             found = {}
             for owner, call in open_calls:
+                # The local file tools never launch a job. Looking one up for them would force
+                # the exhaustive miss path, and failure still returns their interrupted result.
+                if call.name in {"read", "write", "edit"}:
+                    continue
                 instance = CallInstance(owner.session_id, owner.row_id, owner.context_seq, call.id)
                 job_id = suite.find_job(instance)
                 if job_id is not None:
                     found[instance] = job_id
             return found
 
-        # Each job lookup lists the jobs directory: one pass, off the event loop.
+        # Job lookups can scan the directory on a recovery miss. Keep them off the controller loop.
         job_ids = await asyncio.to_thread(evidence)
         # A tool result is the Agent's that made the call: its owning response's author, not
         # the Turn writing it now (or none, at startup) or the Session's current selection.
@@ -1868,7 +1887,9 @@ class VibeyAgent(BaseAgent):
         ).mappings().first()
         return dict(row) if row is not None else None
 
-    def _unconsumed_inputs(self, session_id: str) -> list[tuple[str, str, list[FileAttachment], dict[str, Any]]]:
+    def _unconsumed_inputs(
+        self, session_id: str, *, turn_id: str | None = None,
+    ) -> list[tuple[str, str, list[FileAttachment], dict[str, Any]]]:
         """Inputs accepted into a ``vibey`` Turn but never consumed, in acceptance order.
 
         Only Turns this backend ran count, so history from an earlier backend of the
@@ -1891,9 +1912,10 @@ class VibeyAgent(BaseAgent):
                     f"where {VIBEY_RECOVERY_INPUT_PREDICATE} "
                     "and messages.session_id = :session_id "
                     "and message_deliveries.state = 'accepted' and session_turns.backend = :backend "
-                    "order by message_deliveries.materialized_at, message_deliveries.turn_position, messages.id"
+                    + ("and session_turns.id = :turn_id " if turn_id is not None else "")
+                    + "order by message_deliveries.materialized_at, message_deliveries.turn_position, messages.id"
                 ),
-                {"session_id": session_id, "backend": BACKEND},
+                {"session_id": session_id, "backend": BACKEND, "turn_id": turn_id},
             ).mappings().all()
             inputs = []
             seen: set[str] = set()

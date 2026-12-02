@@ -61,7 +61,8 @@ def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_ide
             store = MobileStore() if mobile_store_path().exists() else None
     if owner and health_scope and store is not None:
         with store.transaction(read_only=paired_store is not _RELEASED_STORE) as mobile:
-            for mid, func, legacy in mobile_registry.scoped_rows(mobile, health_scope["id"], health_scope["owner"], health_scope.get("owner_subject")):
+            for mid, func, legacy in mobile_registry.scoped_rows(mobile, health_scope["id"], health_scope["owner"], health_scope.get("owner_subject"),
+                                                                 registry=conn, binding=binding):
                 link = (
                     conn.execute(select(health).where(health.c.mobile_id == mid, health.c.binding == binding))
                     .mappings()
@@ -138,7 +139,7 @@ def _published_health(conn, rows, active, viewer, instance, owner_email, identit
         row['functions'].append({'kind':'health', 'on':True, 'data':[], 'can_change':True})
 
 
-def _channel_withdraw(conn, instance, binding, *, device=None, mobile=None):
+def _channel_withdraw(conn, instance, binding, *, device=None, mobile=None, source=None):
     from core import device_channel_release
     if not device_channel_release.SHIPS_V1:
         return False
@@ -151,7 +152,7 @@ def _channel_withdraw(conn, instance, binding, *, device=None, mobile=None):
         if scope[:2] != (instance,binding):
             raise DeviceError('device_access_forbidden',403)
         owner = retire.observed_owner(conn,scope)
-        retire.withdraw(conn,owner,scope=scope,device=device,mobile=mobile,caller='devices')
+        retire.withdraw(conn,owner,scope=scope,device=device,mobile=mobile,caller='devices',source=source)
         # A named non-source was adjudicated too. Never fall through to a
         # private revoke just because it was (correctly) a no-op.
         return True
@@ -159,12 +160,13 @@ def _channel_withdraw(conn, instance, binding, *, device=None, mobile=None):
         raise DeviceError(exc.code,exc.status) from None
 
 
-def change(conn, viewer, instance, owner_email, device, kind, on, now, *, health_identity=None):
-    rows, active, unlinked = snapshot(conn, viewer, instance, owner_email, now, health_identity=health_identity)
+def change(conn, viewer, instance, owner_email, device, kind, on, now, *, health_identity=None, source=None):
+    store = source.existing_store() if source is not None else _RELEASED_STORE
+    rows, active, unlinked = snapshot(conn, viewer, instance, owner_email, now, health_identity=health_identity, paired_store=store)
     if kind == "unlinkedHealth":
         if not viewer[2] or not any(h["pairing_id"] == device for h in unlinked):
             raise DeviceError("device_not_found", 404)
-        if not _channel_withdraw(conn,instance,viewer[0],mobile=device):
+        if not _channel_withdraw(conn,instance,viewer[0],mobile=device,source=source):
             MobileStore().revoke(device_id=device, caller="devices")
         return {"ok": True}
     row = rows.get(device)
@@ -178,7 +180,7 @@ def change(conn, viewer, instance, owner_email, device, kind, on, now, *, health
     if feature is None or not feature["can_change"]:
         raise DeviceError("device_enrollment_required", 409)
     if kind == "health":
-        if not _channel_withdraw(conn,instance,viewer[0],device=device):
+        if not _channel_withdraw(conn,instance,viewer[0],device=device,source=source):
             for mid in active[device]:
                 MobileStore(existing_only=True).revoke(device_id=mid, caller="devices")
         return {"function": {"kind": "health", "on": False, "data": [], "can_change": False}}

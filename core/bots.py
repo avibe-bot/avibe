@@ -15,7 +15,7 @@ update can neither set nor clear (``core.vibe_agents.STORE_OWNED_METADATA_KEYS``
 - **Avatars** (D5): a custom Bot shows an emoji on a hue, an uploaded image, or its name's first character. The main
   Bot always shows the Vibey mascot (owner decision, 2026-11-03): changing it is refused, and an avatar stored before
   that is ignored, not cleared, so no migration rewrites the record.
-- **At most five custom Bots** (D12): ``create`` and ``set`` are refused while ``MAX_CUSTOM_BOTS`` current Bots count
+- **At most eight custom Bots** (D12): ``create`` and ``set`` are refused while ``MAX_CUSTOM_BOTS`` current Bots count
   (``counts_toward_limit``). An install already over it keeps every Bot; only adding waits until one is removed.
 - **Order by recent use** (D13): the main Bot first, then the Bots the user last sent a message, newest first, then
   those never messaged, in creation order. Nothing is stored for it: the newest ``user`` message in each Bot's
@@ -64,9 +64,9 @@ BOT_HANDLE_MAX_LENGTH = 24
 SYSTEM_BOT_HANDLES = frozenset({"memory", "ops"})
 #: Handles kept for the built-in Bots: the main Bot and the system Bots (D2).
 RESERVED_BOT_HANDLES = frozenset({MAIN_BOT_HANDLE, *SYSTEM_BOT_HANDLES})
-#: Custom Bots a user can have at once (D12). Attention is limited: a person talks with about five Bots a day, and the
-#: limit keeps Bots standing members rather than conversations.
-MAX_CUSTOM_BOTS = 5
+#: Custom Bots a user can have at once (D12). Attention is limited, and the limit keeps Bots standing members
+#: rather than ordinary conversations.
+MAX_CUSTOM_BOTS = 8
 DISPLAY_NAME_MAX_LENGTH = 64
 AVATAR_FILENAME = "avatar.png"
 AVATAR_SIZE = 256

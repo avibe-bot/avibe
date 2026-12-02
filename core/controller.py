@@ -2455,7 +2455,6 @@ class Controller:
         from storage import agent_events_retention
         from storage.db import get_cached_sqlite_engine
 
-        self._run_sqlite_backup_expiry_pass(cancel_event)
         # Skill privacy retention remains active when collection/tool retention
         # is disabled; both policies share this bounded maintenance worker.
         engine = get_cached_sqlite_engine()
@@ -2477,11 +2476,12 @@ class Controller:
             cancel_event=cancel_event,
         )
 
-    def _run_sqlite_backup_expiry_pass(self, cancel_event=None) -> dict:
+    def _run_sqlite_backup_expiry_pass(self, cancel_event=None, *, at_start: bool = False) -> dict:
         import os
 
         from config import paths
-        from storage.backups import expire_sqlite_migration_backups
+        from storage.backups import expire_sqlite_migration_backups, prune_sqlite_startup_backups
+        from storage.lock import MigrationLockTimeout
         from vibe.runtime import (
             confirm_pending_sqlite_backup_readiness,
             current_process_owns_service_instance,
@@ -2490,18 +2490,26 @@ class Controller:
 
         if cancel_event is not None and cancel_event.is_set():
             return {"status": "cancelled", "removed": []}
-        if not current_process_owns_service_instance() or not service_instance_started(os.getpid()):
+        if not current_process_owns_service_instance():
             return {"status": "not_owner", "removed": []}
+        if not service_instance_started(os.getpid()):
+            return {"status": "not_ready", "removed": []}
         try:
+            target = paths.get_sqlite_state_path()
+            startup_status = prune_sqlite_startup_backups(target, cancel_event=cancel_event) if at_start else "ok"
+            if startup_status in {"busy", "cancelled"}:
+                return {"status": startup_status, "removed": []}
             confirm_pending_sqlite_backup_readiness()
-            result = expire_sqlite_migration_backups(
-                paths.get_sqlite_state_path(), cancel_event=cancel_event
-            )
+            result = expire_sqlite_migration_backups(target, cancel_event=cancel_event)
             if result["status"] == "unconfirmed":
                 logger.info("SQLite backup expiry deferred: no verified ready migration lifecycle")
+            if startup_status == "more" and result["status"] != "cancelled":
+                result["status"] = "more"
             return result
+        except MigrationLockTimeout:
+            return {"status": "busy", "removed": []}
         except Exception:
-            logger.warning("SQLite backup expiry deferred; retaining rollback files", exc_info=True)
+            logger.warning("SQLite backup maintenance deferred; retaining rollback files", exc_info=True)
             return {"status": "deferred", "removed": []}
 
     async def _join_trace_retention_future(self) -> None:
@@ -2527,6 +2535,18 @@ class Controller:
 
         from storage.db import get_cached_sqlite_engine
         from storage.message_search_index import run_pass
+
+        now = time.monotonic()
+        if now >= getattr(self, "_next_sqlite_backup_check", 0):
+            at_start = not getattr(self, "_sqlite_backup_start_checked", False)
+            result = self._run_sqlite_backup_expiry_pass(cancel_event, at_start=at_start)
+            status = result["status"]
+            self._sqlite_backup_retry_delay = {"not_ready": 1, "busy": 5, "more": 5}.get(status, 60)
+            if status in {"busy", "more", "not_ready"}:
+                self._next_sqlite_backup_check = now
+            else:
+                self._sqlite_backup_start_checked = True
+                self._next_sqlite_backup_check = now + self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS
 
         self._message_search_pending = False
         try:
@@ -2558,6 +2578,18 @@ class Controller:
         short-lived sessions still get their first pass on startup. Work runs
         on a single-worker executor so shutdown can join it.
         """
+        from core.device_channel_release import SHIPS_V1
+
+        if not SHIPS_V1:
+            await self._storage_maintenance_worker(None)
+            return
+        from storage.backup_maintenance import listen_for_backup_pass
+
+        wake = asyncio.Event()
+        with listen_for_backup_pass(asyncio.get_running_loop(), wake):
+            await self._storage_maintenance_worker(wake)
+
+    async def _storage_maintenance_worker(self, wake) -> None:
         import concurrent.futures
 
         executor = concurrent.futures.ThreadPoolExecutor(
@@ -2573,6 +2605,10 @@ class Controller:
         loop = asyncio.get_running_loop()
         try:
             while True:
+                if wake is not None and wake.is_set():
+                    wake.clear()
+                    self._sqlite_backup_start_checked = False
+                    self._next_sqlite_backup_check = 0
                 try:
                     future = loop.run_in_executor(
                         executor,
@@ -2599,7 +2635,15 @@ class Controller:
                     raise
                 except Exception:
                     logger.error("Agent trace-event retention failed", exc_info=True)
-                await asyncio.sleep(1 if getattr(self, "_message_search_pending", False) else 60)
+                search_delay = 1 if getattr(self, "_message_search_pending", False) else 60
+                delay = min(search_delay, getattr(self, "_sqlite_backup_retry_delay", 60))
+                if wake is None:
+                    await asyncio.sleep(delay)
+                    continue
+                try:
+                    await asyncio.wait_for(wake.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
         finally:
             cancel_event.set()
             await self._join_trace_retention_future()

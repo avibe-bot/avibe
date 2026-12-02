@@ -11,7 +11,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build && npm --prefix ../ui run build:desktop-account",
     "test:i18n": "node scripts/verify-i18n.mjs",
-    "test:bootstrap": "node --test scripts/connection.test.ts scripts/bootstrap.test.ts",
+    "test:bootstrap": "node --test scripts/connection.test.ts scripts/bootstrap.test.ts scripts/show-links.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri",
     "test:updater": "cargo test -p avibe-runtime-host update && cargo test -p avibe-desktop update"
@@ -22,6 +22,6 @@
   "devDependencies": {
     "@tauri-apps/cli": "2.12.6",
     "typescript": "~7.0.2",
-    "vite": "^8.3.8"
+    "vite": "^8.4.0"
   }
 }

@@ -1287,6 +1287,13 @@ def _non_negative_float(value: str) -> float:
     return parsed
 
 
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return parsed
+
+
 def _task_examples_text() -> str:
     return dedent(
         """\
@@ -4280,6 +4287,56 @@ def _run_other_outputs(run: Mapping[str, object]) -> list[str]:
         if isinstance(text, str) and text.strip() and text not in result_text and text not in texts:
             texts.append(text)
     return texts
+
+
+def cmd_who(args) -> int:
+    from core.services.who import Roster, WhoNotFound, set_line
+    from vibe.who_output import render
+
+    setting = args.who_command == 'set'
+    help_command = 'vibe who set --help' if setting else 'vibe who --help'
+    try:
+        caller_context = caller_context_from_env()
+        caller = _default_session_id_from_caller(caller_context)
+        target = args.session_id
+        now = datetime.now(timezone.utc)
+        if setting:
+            if target or args.bot or args.all:
+                raise ValueError('vibe who set writes only the caller Session\'s own line.')
+            if not caller:
+                raise TaskCliError(
+                    'vibe who set requires an Avibe Agent caller Session.',
+                    code='missing_caller_session',
+                    hint="Run this from the Agent shell of the Session whose line it is; a line is what a Session says about itself.",
+                    help_command='vibe who set --help',
+                )
+            target = caller
+        elif target and args.all:
+            raise ValueError('--all cannot be used with --session-id.')
+        engine = _open_session_engine(read_only=not setting)
+        try:
+            if setting:
+                with engine.begin() as conn:
+                    set_line(conn, target, None if args.clear else args.line or '', now)
+            with engine.connect() as conn:
+                # sqlite3 does not begin a read transaction for a bare SELECT.
+                # Pin one snapshot before even the Bot lookup, through ranking and
+                # row assembly. Closing the connection releases it before rendering.
+                conn.exec_driver_sql("BEGIN")
+                payload = Roster(conn, None if setting else caller, now).snapshot(
+                    session_id=target, handle=args.bot, all_rows=args.all)
+        finally:
+            engine.dispose()
+        if args.json:
+            _print_cli_payload('who', **payload)
+        else:
+            print(render(payload))
+        return 0
+    except Exception as exc:
+        if isinstance(exc, WhoNotFound):
+            exc = TaskCliError(str(exc), code='not_found')
+        _print_task_error(exc, help_command=help_command)
+        return 1
 
 
 def cmd_harness_status(args) -> int:
@@ -15923,20 +15980,32 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
     return 0
 
 
+_CLI_UPGRADE_RESTART_BLOCKED_MESSAGE = (
+    "The new version is installed, but Avibe couldn't restart by itself. "
+    "Restart Avibe to finish the update."
+)
+_CLI_MAINTENANCE_LOCK_HELD_MESSAGE = (
+    "Avibe can't start yet: a maintenance operation (restore or compaction) "
+    "is using its data. It starts normally once that has finished."
+)
+
+
 def cmd_start(
     *,
     open_browser: bool | None = None,
     hand_over: bool = False,
     desktop_receipt: bool = False,
+    desktop_receipt_version: int = 1,
     desktop_ready_timeout: float | None = None,
 ):
+    from core import device_channel_release
     from vibe import runtime
 
     # A service failure recorded from here on belongs to this start.
     invoked_at = time.time()
     _guard_cli_default_state_migration()
     if runtime.offline_maintenance_holds_service_lock():
-        print(runtime.MAINTENANCE_LOCK_HELD, file=sys.stderr)
+        print(_CLI_MAINTENANCE_LOCK_HELD_MESSAGE, file=sys.stderr)
         return 1
     paths.ensure_data_dirs()
     config = _ensure_config()
@@ -15948,15 +16017,34 @@ def cmd_start(
         receipt_bind_host = runtime.effective_ui_bind_host(config)
         receipt_origin = desktop_origin(receipt_bind_host, config.ui.setup_port)
 
-    def emit_receipt(outcome: str, reason: str | None = None) -> None:
+    def emit_receipt(
+        outcome: str,
+        reason: str | None = None,
+        *,
+        schema_version: int = 1,
+        pid: int | None = None,
+        label: str | None = None,
+        path: str | None = None,
+    ) -> None:
         if receipt_origin is None:
             return
         from vibe.desktop_startup import emit_desktop_start_receipt
 
+        if schema_version == 1:
+            emit_desktop_start_receipt(
+                origin=receipt_origin,
+                outcome=outcome,  # type: ignore[arg-type]
+                reason=reason,
+            )
+            return
         emit_desktop_start_receipt(
             origin=receipt_origin,
             outcome=outcome,  # type: ignore[arg-type]
             reason=reason,
+            schema_version=schema_version,  # type: ignore[arg-type]
+            pid=pid,
+            label=label,
+            path=path,
         )
 
     handover_status = _handover_superseded_desktop_runtime(allowed=hand_over)
@@ -15988,6 +16076,7 @@ def cmd_start(
 
     service_start = runtime.ProcessStartInfo()
     ui_start = runtime.ProcessStartInfo()
+    started_service_pid: int | None = None
     startup_committed = False
     # Everything from here to the end of the start is one region under one
     # invariant: nothing THIS invocation created may survive a start that did not
@@ -16025,6 +16114,7 @@ def cmd_start(
                 if desktop_ready_timeout is None else desktop_ready_timeout
             )
         service_pid = runtime.start_service(**service_kwargs)
+        started_service_pid = service_start.pid or service_pid
         service_reused = service_start.reused
         if not service_reused:
             from vibe.restart_supervisor import OUTSIDE_DESKTOP_SESSION_WARNING, outside_desktop_session
@@ -16037,6 +16127,8 @@ def cmd_start(
         ui_kwargs = {"start_info": ui_start}
         if desktop_receipt:
             ui_kwargs["wait_for_ready"] = False
+        else:
+            ui_kwargs["require_bind"] = True
         ui_pid = runtime.start_ui(bind_host, config.ui.setup_port, **ui_kwargs)
         if ui_pid is None:
             # No pid means start_ui found a stale UI it could not stop and refused
@@ -16174,27 +16266,73 @@ def cmd_start(
         # leaves evidence; either way the start has failed. Under a desktop
         # Runtime id only the processes this start created are stopped, so one
         # another Runtime started meanwhile is left running.
+        handoff_refusal = None
+        refused_service_pid = service_start.pid or started_service_pid
+        if (
+            device_channel_release.SHIPS_V1
+            and (launch := service_start.launch) is not None
+            and launch.pid == refused_service_pid
+            and not startup_committed
+            and isinstance(exc, RuntimeError)
+            and not isinstance(exc, (runtime.DesktopRuntimeClaimRefused, runtime.ServiceAlreadyRunningError))
+        ):
+            try:
+                from vibe.device_start_messages import refused_start_result
+
+                handoff_refusal = refused_start_result(pid=launch.pid, writer_start=launch.writer_start, since=launch.since)
+            except Exception:
+                logger.debug("Could not inspect device startup refusal", exc_info=True)
+                handoff_refusal = None
         if not startup_committed:
             runtime.roll_back_start(service_start, ui_start)
+        failure = (
+            runtime.service_start_failure(since=invoked_at)
+            if not startup_committed and (desktop_receipt or handoff_refusal is not None)
+            else None
+        )
         if desktop_receipt and not startup_committed:
-            failure = runtime.service_start_failure(since=invoked_at)
-            reason = (
-                "runtime_claim_refused" if isinstance(exc, runtime.DesktopRuntimeClaimRefused)
-                # The Desktop window shows the same sentence the CLI prints.
-                else failure["receipt_reason"] if failure is not None
-                else "runtime_not_ready" if isinstance(exc, RuntimeError)
-                else "startup_failed"
-            )
             try:
-                emit_receipt("failed", reason)
+                if isinstance(exc, runtime.DesktopRuntimeClaimRefused):
+                    emit_receipt("failed", "runtime_claim_refused")
+                elif failure is not None:
+                    # The Desktop window shows the same sentence the CLI prints.
+                    emit_receipt("failed", failure["receipt_reason"])
+                elif handoff_refusal is not None and desktop_receipt_version >= 2:
+                    emit_receipt(
+                        "failed",
+                        handoff_refusal.reason,
+                        schema_version=2,
+                        pid=handoff_refusal.pid,
+                        label=handoff_refusal.label,
+                        path=handoff_refusal.path,
+                    )
+                elif isinstance(exc, RuntimeError):
+                    emit_receipt("failed", "runtime_not_ready")
+                else:
+                    emit_receipt("failed", "startup_failed")
             except Exception:
                 logger.warning("Could not write the desktop startup failure receipt", exc_info=True)
         if isinstance(exc, runtime.DesktopRuntimeClaimRefused):
             _print_provenance_refusal("claim", exc)
             return 3
         if isinstance(exc, runtime.ServiceAlreadyRunningError):
-            print(runtime.MAINTENANCE_LOCK_HELD if runtime.offline_maintenance_holds_service_lock() else str(exc),
-                  file=sys.stderr)
+            print(
+                _CLI_MAINTENANCE_LOCK_HELD_MESSAGE
+                if runtime.offline_maintenance_holds_service_lock()
+                else str(exc),
+                file=sys.stderr,
+            )
+            return 1
+        if isinstance(exc, runtime.UIPortInUseError):
+            print(
+                f"Avibe didn't start: port {exc.port} is already used by another program or another Avibe instance. "
+                f"Open {paths.get_config_path()}, set ui.setup_port to a free port, then start again.",
+                file=sys.stderr,
+            )
+            return 1
+        if handoff_refusal is not None and failure is None:
+            runtime.write_status("error", handoff_refusal.message, refused_service_pid, ui_start.pid)
+            print(handoff_refusal.message, file=sys.stderr)
             return 1
         raise
     if service_ready and not desktop_receipt:
@@ -16497,12 +16635,21 @@ def cmd_stop(*, expect_runtime_id: str | None = None):
 
 
 def cmd_status():
+    from core import device_channel_release
     from vibe.upgrade import blocked_upgrade_for_cli
 
-    status = json.loads(_render_status())
+    payload = json.loads(_render_status())
     if blocked := blocked_upgrade_for_cli(__version__):
-        status["upgrade_result"] = blocked
-    _print_cli_payload("service_status", **status)
+        payload["upgrade_result"] = blocked
+    if device_channel_release.SHIPS_V1:
+        from vibe.device_cutover_handoff import local_status
+        from vibe.device_start_messages import format_handoff_message
+
+        if (handoff := local_status()) is not None:
+            if (message := format_handoff_message(handoff)) is not None:
+                handoff = {**handoff, "message": message}
+            payload['device_upgrade'] = handoff
+    _print_cli_payload("service_status", **payload)
     return 0
 
 
@@ -18457,7 +18604,6 @@ def cmd_upgrade():
         restart_is_pending,
         should_skip_show_runtime_prepare,
         upgrade_download_help,
-        upgrade_result,
         verify_upgrade_candidate,
     )
 
@@ -18465,8 +18611,13 @@ def cmd_upgrade():
     if is_desktop_managed_runtime():
         print("This Runtime is managed by the Avibe desktop app. Update the app to update Avibe.")
         return 0
-    if blocked := blocked_upgrade_for_cli(__version__):
-        _emit_upgrade_advisory(json.dumps(blocked))
+    from vibe.device_update_hold import format_cli_hold_message, update_hold
+
+    if (hold := update_hold()) is not None:
+        _emit_upgrade_advisory(format_cli_hold_message(hold))
+        return 2
+    if blocked_upgrade_for_cli(__version__):
+        _emit_upgrade_advisory(_CLI_UPGRADE_RESTART_BLOCKED_MESSAGE)
         return 2
     print("Checking for updates...")
 
@@ -18488,13 +18639,13 @@ def cmd_upgrade():
             package_spec=info.get("package_spec"),
         )
     except ValueError as exc:
-        print(f"\033[31mUpgrade failed: {exc}\033[0m")
+        print(f"\033[31mUpdate failed: {exc}\033[0m")
         return 1
     if info["error"]:
-        print("Attempting upgrade anyway...")
-    print("\nUpgrading...")
+        print("Attempting update anyway...")
+    print("\nUpdating...")
     if plan.preflight_error:
-        print(f"\033[31mUpgrade cannot be activated safely: {plan.preflight_error}\033[0m")
+        print(f"\033[31mUpdate cannot be activated safely: {plan.preflight_error}\033[0m")
         return 1
     print(f"Using {plan.method}: {' '.join(plan.command)}")
     runtime_was_running = _runtime_process_was_running()
@@ -18515,11 +18666,14 @@ def cmd_upgrade():
     try:
         with atomic_upgrade_lock():
             if restart_is_pending():
-                print("\033[31mUpgrade already has a restart in progress; wait for it to finish.\033[0m")
+                print("\033[31mUpdate already has a restart in progress; wait for it to finish.\033[0m")
                 return 1
             if plan.activation is not None and activation_block_reason(plan.activation) == "superseded":
-                print("\033[31mUpgrade was superseded by another activation; retry the upgrade.\033[0m")
+                print("\033[31mUpdate was superseded by another activation; retry the update.\033[0m")
                 return 1
+            if (hold := update_hold()) is not None:
+                _emit_upgrade_advisory(format_cli_hold_message(hold))
+                return 2
             record_install_locked(info.get("latest"))
             result = execute_upgrade_plan(
                 plan,
@@ -18555,7 +18709,7 @@ def cmd_upgrade():
                     activation_committed = activation_committed or plan.activation.committed
                     if not activation_committed:
                         discard_atomic_uv_install_generation(plan.activation.candidate_launcher)
-                        print(f"\033[31mUpgrade candidate failed integrity verification: {exc}\033[0m")
+                        print(f"\033[31mUpdate candidate failed integrity verification: {exc}\033[0m")
                         return 1
                     deferred_activation = deferred_activation or (
                         os.name == "nt" and launcher_is_current_process(plan.activation.launcher)
@@ -18567,7 +18721,7 @@ def cmd_upgrade():
             if result.returncode == 0 and plan.activation is None and plan.method == "pip":
                 integrity = verify_python_environment(sys.executable)
                 if not integrity.ok:
-                    print(f"\033[31mUpgrade installed an incomplete Python environment: {integrity.detail}\033[0m")
+                    print(f"\033[31mUpdate installed an incomplete Python environment: {integrity.detail}\033[0m")
                     return 1
             if result.returncode == 0 and runtime_was_running and not deferred_activation:
                 try:
@@ -18581,20 +18735,21 @@ def cmd_upgrade():
                 except Exception as exc:
                     restart_error = exc
                     record_install_blocked_locked()
+                    logger.debug("Upgrade installed, but restart scheduling failed: %s", exc)
         if result.returncode == 0:
             if not deferred_activation and restart is None and restart_error is None:
                 _prepare_show_runtime_after_install(current_vibe_path)
             if restart_error is None:
-                print("\033[32mUpgrade successful!\033[0m")
+                print("\033[32mUpdate successful!\033[0m")
             if activation_postcommit_error:
                 _emit_upgrade_advisory(
-                    f"Upgrade activated the new version, but post-activation cleanup reported: "
+                    f"Update activated the new version, but post-activation cleanup reported: "
                     f"{activation_postcommit_error}"
                 )
             if activation_outcome is not None:
                 _emit_activation_notice(activation_outcome)
             if deferred_activation:
-                print("Upgrade validated; launcher activation will complete after this command exits.")
+                print("Update validated; launcher activation will complete after this command exits.")
                 if deferred_activation_log_error is not None:
                     _emit_upgrade_advisory(
                         f"Deferred activation diagnostics unavailable: {deferred_activation_log_error}"
@@ -18605,7 +18760,7 @@ def cmd_upgrade():
                     print("Restart will be scheduled by the activation helper.")
                 return 0
             if restart_error is not None:
-                _emit_upgrade_advisory(json.dumps(upgrade_result("installed_restart_blocked", info.get("latest"), __version__)))
+                _emit_upgrade_advisory(_CLI_UPGRADE_RESTART_BLOCKED_MESSAGE)
                 return 2
             if restart is not None:
                 print("Restart scheduled to use the new version.")
@@ -18615,7 +18770,7 @@ def cmd_upgrade():
                 print("Avibe was not running; the new version will be used next time you start it.")
             return 0
         else:
-            print(f"\033[31mUpgrade failed:\033[0m\n{result.stderr}")
+            print(f"\033[31mUpdate failed:\033[0m\n{result.stderr}")
             print(upgrade_download_help(plan.method))
             return 1
     except Exception as e:
@@ -18624,14 +18779,14 @@ def cmd_upgrade():
         if plan.activation is not None and not activation_committed:
             discard_atomic_uv_install_generation(plan.activation.candidate_launcher)
         if restart_error is not None:
-            _emit_upgrade_advisory(json.dumps(upgrade_result("installed_restart_blocked", info.get("latest"), __version__)))
+            _emit_upgrade_advisory(_CLI_UPGRADE_RESTART_BLOCKED_MESSAGE)
             return 2
         if activation_committed:
             _emit_upgrade_advisory(
-                f"Upgrade activated the new version, but post-activation reporting failed: {e}"
+                f"Update activated the new version, but post-activation reporting failed: {e}"
             )
             return 0
-        print(f"\033[31mUpgrade failed: {e}\033[0m")
+        print(f"\033[31mUpdate failed: {e}\033[0m")
         print(upgrade_download_help(plan.method))
         return 1
 
@@ -19370,7 +19525,7 @@ def _cmd_restart_with_delay(delay_seconds: float) -> int:
     from vibe.restart_supervisor import schedule_restart
 
     if runtime.offline_maintenance_holds_service_lock():
-        print(runtime.MAINTENANCE_LOCK_HELD, file=sys.stderr)
+        print(_CLI_MAINTENANCE_LOCK_HELD_MESSAGE, file=sys.stderr)
         return 1
     if _desktop_provenance_refused("restart"):
         return 3
@@ -19418,6 +19573,12 @@ def build_parser():
     )
     start_parser.add_argument("--hand-over", action="store_true", help=argparse.SUPPRESS)
     start_parser.add_argument("--desktop-receipt", action="store_true", help=argparse.SUPPRESS)
+    start_parser.add_argument(
+        "--desktop-receipt-version",
+        type=_positive_int,
+        default=1,
+        help=argparse.SUPPRESS,
+    )
     start_parser.add_argument("--desktop-ready-timeout", type=_non_negative_float, help=argparse.SUPPRESS)
     # The desktop shell's own entry points: runnable, but never listed.
     desktop_parser = subparsers.add_parser("desktop")
@@ -19553,7 +19714,7 @@ def build_parser():
     _add_json_flag(version_parser)
     check_update_parser = subparsers.add_parser("check-update", help="Check for updates")
     _add_json_flag(check_update_parser)
-    subparsers.add_parser("upgrade", help="Upgrade to latest version")
+    subparsers.add_parser("upgrade", help="Update to latest version")
     skill_parser = subparsers.add_parser(
         "skill",
         help="List and load Skills through Avibe",
@@ -20382,6 +20543,19 @@ def build_parser():
     model_requests_export_parser.add_argument("request_id")
     model_requests_export_parser.add_argument("--to", required=True, metavar="DIR", help="Directory to export into")
     _add_json_noop(model_requests_export_parser)
+
+    who = subparsers.add_parser('who', help='Who is doing what right now', error_help_command='vibe who --help')
+    who.add_argument('--all', action='store_true', help='Include Sessions active in the last 24 hours (at most 100)')
+    lookup = who.add_mutually_exclusive_group()
+    lookup.add_argument('--bot', metavar='HANDLE', help='Show one Bot and the Sessions it dispatched')
+    lookup.add_argument('--session-id', metavar='ID', help='Show one Session with every field')
+    _add_json_flag(who)
+    who_set = who.add_subparsers(dest='who_command').add_parser('set', help="Write this Session's own line",
+                                                                error_help_command='vibe who set --help')
+    own = who_set.add_mutually_exclusive_group()
+    own.add_argument('line', nargs='?', help='What this Session is doing')
+    own.add_argument('--clear', action='store_true', help='Remove the own line')
+    who_set.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='Print the row as JSON')
 
     harness_parser = subparsers.add_parser(
         "harness",
@@ -22034,6 +22208,8 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("schedule", "create"): "editor",
     ("schedule", "status"): "editor",
     ("schedule", "cancel"): "editor",
+    ("who",): "owner",
+    ("who", "set"): "owner",
     ("harness", "status"): "editor",
     ("task", "add"): "editor",
     ("task", "update"): "editor",
@@ -22331,6 +22507,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         start_kwargs = {"open_browser": args.open_browser, "hand_over": args.hand_over}
         if args.desktop_receipt:
             start_kwargs["desktop_receipt"] = True
+            if args.desktop_receipt_version != 1:
+                start_kwargs["desktop_receipt_version"] = args.desktop_receipt_version
             if args.desktop_ready_timeout is not None:
                 start_kwargs["desktop_ready_timeout"] = args.desktop_ready_timeout
         sys.exit(cmd_start(**start_kwargs))
@@ -22468,6 +22646,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         if args.model_requests_command == "export":
             sys.exit(cmd_model_requests_export(args))
         parser.error("model-requests command is required")
+    if args.command == "who":
+        sys.exit(cmd_who(args))
     if args.command == "harness":
         if args.harness_command == "status":
             sys.exit(cmd_harness_status(args))

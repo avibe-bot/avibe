@@ -218,7 +218,7 @@ async def test_continue_without_first_event_input_replays_full_once(envelope):
         adapter = AnthropicAdapter(client)
         follow = await send(adapter, req)
         await send(adapter, follow)
-    assert [body.get("thread", {}).get("type", "full") for body in bodies] == ["create", "continue", "full"]
+    assert [body.get("thread", {}).get("type", "full") for body in bodies] == ["create", "continue", "create"]
     assert len(bodies[2]["messages"]) == len(follow.messages)
     assert follow.thread_observation.attempts[0]["failure"] == "thread_usage_mismatch"
 

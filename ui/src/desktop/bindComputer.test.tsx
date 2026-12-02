@@ -4,6 +4,7 @@
 // own (observe, then one review only when nothing is bound), what only a press calls, and what it
 // draws for each native answer. The Account page only reads.
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { createInstance } from 'i18next';
 import { I18nextProvider } from 'react-i18next';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -256,7 +257,11 @@ it('sends the code only on its own press, keeps a wrong code in place, and binds
   expect(page.types()).not.toContain('send_proof_code');
   fireEvent.click(screen.getByRole('button', { name: copy.sendCode }));
   const field = await screen.findByLabelText(en.mobileApp.code.label);
-  fireEvent.change(field, { target: { value: '111111' } });
+  const user = userEvent.setup();
+  vi.spyOn(navigator.clipboard, 'readText').mockResolvedValue('111111');
+  await user.click(screen.getByRole('button', { name: en.mobileApp.code.paste }));
+  expect((field as HTMLInputElement).value).toBe('111111');
+  expect(page.types()).not.toContain('submit_proof_code');
   fireEvent.click(screen.getByRole('button', { name: en.mobileApp.twoFactor.verify }));
   await screen.findByText(copy.problem.codeInvalid);
   // Still the code step, with the same email's delivery; not a restart.
@@ -451,7 +456,12 @@ it('recovery codes from a binding hold the document until they are saved', async
   await broadcast({ ...signedIn, revision: signedIn.revision + 3,
     account: { ...signedIn.account, status: 'second_factor_required', gate: 'enroll', methods: [] } });
   fireEvent.click(await screen.findByRole('button', { name: en.desktopAccount.addAuthenticator }, { timeout: 5000 }));
-  fireEvent.change(await screen.findByLabelText(en.desktopAccount.authenticatorCode), { target: { value: '123456' } });
+  const field = await screen.findByLabelText(en.desktopAccount.authenticatorCode);
+  const user = userEvent.setup();
+  vi.spyOn(navigator.clipboard, 'readText').mockResolvedValue('012345');
+  await user.click(screen.getByRole('button', { name: en.mobileApp.code.paste }));
+  expect((field as HTMLInputElement).value).toBe('012345');
+  expect(page.types()).not.toContain('finish_totp_setup');
   fireEvent.click(screen.getByRole('button', { name: en.desktopAccount.finishFactor }));
   await screen.findByText('•••••-••001');
   expect(screen.queryByRole('button', { name: en.desktopAccount.backWorkbench })).toBeNull();
