@@ -499,3 +499,78 @@ def test_real_hosted_harness_end_to_end_positive_and_negative_controls(tmp_path:
                 if not (e.get("host") == "api.github.com" and e.get("port") == 443 and e.get("api") == "socket.getaddrinfo")
             ]
             assert unexpected == []
+
+
+def test_startup_cancellation_reaps_descendants_without_affecting_sibling_instance(tmp_path: Path) -> None:
+    """P2 #4765298131: SIGTERM during startup reaps every spawned descendant and temp state without touching a sibling."""
+    import psutil
+
+    harness_script = REPO_ROOT / "tests" / "e2e" / "drivers" / "browser_main_flow_harness.py"
+    with BrowserMainFlowHarness(host_a="localhost", root_dir=tmp_path / "sibling") as sibling:
+        sibling_inst = sibling.instances["a"]
+        sibling_pids = {proc.pid for proc in sibling_inst._processes}
+        assert sibling_pids and all(psutil.pid_exists(pid) for pid in sibling_pids)
+
+        # Launch a second independent harness CLI process and cancel it mid-startup with SIGTERM
+        # once controller + ui_server descendants have spawned (while _wait_ready() is polling),
+        # before ready-file appears.
+        before_tmp = set(Path(os.environ.get("TMPDIR", "/tmp")).glob("avibe-main-flow-smoke-*"))
+        before_sock = set(Path("/tmp").glob("avibe-s-*"))
+        ready_file = tmp_path / "cancelled-ready.json"
+        cancelled = subprocess.Popen(
+            [sys.executable, str(harness_script), "--host-a", "localhost", "--ready-file", str(ready_file)],
+            cwd=str(REPO_ROOT),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        observed_descendants: set[int] = set()
+        try:
+            parent_proc = psutil.Process(cancelled.pid)
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                if cancelled.poll() is not None:
+                    break
+                children = parent_proc.children(recursive=True)
+                for child in children:
+                    observed_descendants.add(child.pid)
+                if len(children) >= 2 and not ready_file.exists():
+                    break
+                time.sleep(0.03)
+
+            assert len(observed_descendants) >= 2, (
+                f"expected controller + ui_server descendants before SIGTERM, saw {observed_descendants}"
+            )
+            cancelled.terminate()
+            exit_code = cancelled.wait(timeout=10.0)
+            assert exit_code == 0
+        finally:
+            if cancelled.poll() is None:
+                cancelled.kill()
+                cancelled.wait(timeout=5.0)
+
+        # Every descendant spawned by the cancelled harness must be reaped (no orphans),
+        # and no temporary harness/socket directories may be left behind.
+        reap_deadline = time.monotonic() + 5.0
+        while time.monotonic() < reap_deadline:
+            alive = [pid for pid in observed_descendants if psutil.pid_exists(pid)]
+            if not alive:
+                break
+            time.sleep(0.05)
+        alive_after = [pid for pid in observed_descendants if psutil.pid_exists(pid)]
+        assert alive_after == [], f"orphaned descendants survived startup SIGTERM: {alive_after}"
+        after_tmp = set(Path(os.environ.get("TMPDIR", "/tmp")).glob("avibe-main-flow-smoke-*"))
+        after_sock = set(Path("/tmp").glob("avibe-s-*"))
+        assert after_tmp - before_tmp == set(), f"leftover temp dirs: {after_tmp - before_tmp}"
+        assert after_sock - before_sock == set(), f"leftover socket dirs: {after_sock - before_sock}"
+
+        # Parallel sibling instance must be completely unaffected and still answering HTTPS /api/session.
+        assert all(psutil.pid_exists(pid) for pid in sibling_pids)
+        status, _, body = _https_request(
+            sibling_inst.tls_proxy.port,
+            f"localhost:{sibling_inst.tls_proxy.port}",
+            "GET",
+            "/api/session",
+        )
+        assert status == 200
+        assert json.loads(body.decode("utf-8"))["remote"] is True

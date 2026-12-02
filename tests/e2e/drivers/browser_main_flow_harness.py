@@ -821,6 +821,7 @@ class IsolatedAvibeInstance:
     cert_path: Path
     key_path: Path
     egress_log_path: Path
+    stop_event: threading.Event | None = None
     ui_port: int = field(init=False)
     tls_proxy: LoopbackTLSProxy = field(init=False)
     fake_claude_state_dir: Path = field(init=False)
@@ -831,7 +832,7 @@ class IsolatedAvibeInstance:
     dispatch_socket_path: Path = field(init=False)
     _session_secret: str = field(init=False, repr=False)
     _instance_secret: str = field(init=False, repr=False)
-    _processes: list[subprocess.Popen[bytes]] = field(default_factory=list, init=False, repr=False)
+    _processes: list[subprocess.Popen[Any]] = field(default_factory=list, init=False, repr=False)
     _log_handles: list[Any] = field(default_factory=list, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -998,17 +999,32 @@ class IsolatedAvibeInstance:
                 f"    projects_service.create_project(conn, {str(self.work_dir)!r}, display_name='Smoke Workspace')",
             ]
         )
-        result = subprocess.run(
+        seed_proc = subprocess.Popen(
             [sys.executable, "-c", seed_code],
             cwd=str(REPO_ROOT),
             env=self._child_env("seed"),
-            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=30,
+            start_new_session=True,
         )
-        if result.returncode != 0:
+        self._processes.append(seed_proc)
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            if self.stop_event is not None and self.stop_event.is_set():
+                raise RuntimeError(f"Instance {self.tag} seed cancelled by stop signal")
+            if seed_proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        if seed_proc.poll() is None:
+            raise RuntimeError(f"Timed out seeding isolated state for {self.tag}")
+        _, stderr_text = seed_proc.communicate(timeout=2)
+        if seed_proc in self._processes:
+            self._processes.remove(seed_proc)
+        if seed_proc.returncode != 0:
             raise RuntimeError(
-                f"Failed to seed isolated state for {self.tag}: {result.stderr.strip()}"
+                f"Failed to seed isolated state for {self.tag}: {(stderr_text or '').strip()}"
             )
 
     def _spawn(self, argv: list[str], role_tag: str) -> subprocess.Popen[bytes]:
@@ -1035,6 +1051,8 @@ class IsolatedAvibeInstance:
         ssl_ctx.verify_mode = ssl.CERT_NONE
         last_err = ""
         while time.monotonic() < deadline:
+            if self.stop_event is not None and self.stop_event.is_set():
+                raise RuntimeError(f"Instance {self.tag} startup cancelled by stop signal")
             for proc in self._processes:
                 if proc.poll() is not None:
                     raise RuntimeError(
@@ -1069,6 +1087,8 @@ class IsolatedAvibeInstance:
         raise RuntimeError(f"Instance {self.tag} did not become ready within {timeout}s ({last_err})")
 
     def start(self) -> None:
+        if self.stop_event is not None and self.stop_event.is_set():
+            raise RuntimeError(f"Instance {self.tag} startup cancelled by stop signal")
         self.tls_proxy.start()
         self.idp.register_client(
             OIDCClientSpec(
@@ -1081,6 +1101,8 @@ class IsolatedAvibeInstance:
             )
         )
         self._seed_config_and_state()
+        if self.stop_event is not None and self.stop_event.is_set():
+            raise RuntimeError(f"Instance {self.tag} startup cancelled by stop signal")
         self._spawn([sys.executable, str(REPO_ROOT / "main.py")], "controller")
         self._spawn(
             [
@@ -1126,7 +1148,9 @@ class BrowserMainFlowHarness:
         host_a: str = "localhost",
         host_b: str | None = None,
         root_dir: Path | None = None,
+        stop_event: threading.Event | None = None,
     ) -> None:
+        self.stop_event = stop_event
         self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
         if root_dir is None:
             self._temp_dir = tempfile.TemporaryDirectory(prefix="avibe-main-flow-smoke-")
@@ -1151,6 +1175,7 @@ class BrowserMainFlowHarness:
                 cert_path=self.cert_path,
                 key_path=self.key_path,
                 egress_log_path=self.egress_log_path,
+                stop_event=self.stop_event,
             )
         }
         if host_b:
@@ -1166,6 +1191,7 @@ class BrowserMainFlowHarness:
                 cert_path=self.cert_path,
                 key_path=self.key_path,
                 egress_log_path=self.egress_log_path,
+                stop_event=self.stop_event,
             )
         self._control_server: ThreadingHTTPServer | None = None
         self._control_thread: threading.Thread | None = None
@@ -1341,9 +1367,14 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
 
-    harness = BrowserMainFlowHarness(host_a=args.host_a, host_b=args.host_b)
+    harness = BrowserMainFlowHarness(host_a=args.host_a, host_b=args.host_b, stop_event=stop_event)
     try:
-        info = harness.start()
+        try:
+            info = harness.start()
+        except RuntimeError:
+            if stop_event.is_set():
+                return 0
+            raise
         payload = json.dumps(info, separators=(",", ":"))
         if args.ready_file:
             Path(args.ready_file).write_text(payload, encoding="utf-8")

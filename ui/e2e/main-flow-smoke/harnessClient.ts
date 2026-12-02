@@ -86,6 +86,7 @@ export class ManagedHarness {
     const deadline = Date.now() + 45_000;
     while (Date.now() < deadline) {
       if (child.exitCode !== null) {
+        await this.stop();
         throw new Error(
           `Harness exited prematurely with code ${child.exitCode}: ${this.stderrChunks.join('').slice(-1200)}`,
         );
@@ -101,6 +102,7 @@ export class ManagedHarness {
       }
       await new Promise((resolve) => setTimeout(resolve, 150));
     }
+    await this.stop();
     throw new Error(`Harness did not become ready within 45s: ${this.stderrChunks.join('').slice(-1200)}`);
   }
 
@@ -195,6 +197,22 @@ export async function installBrowserLoopbackGuard(
     violations.push({ method: request.method(), host, path: parsed.pathname });
     return route.abort('blockedbyclient');
   });
+  await context.routeWebSocket(
+    (url) => !allowedHosts.has(url.hostname.toLowerCase()),
+    (ws) => {
+      let host = '<unparseable>';
+      let pathname = '';
+      try {
+        const parsed = new URL(ws.url());
+        host = parsed.hostname.toLowerCase();
+        pathname = parsed.pathname;
+      } catch {
+        // Keep fallback host marker.
+      }
+      violations.push({ method: 'WEBSOCKET', host, path: pathname });
+      void ws.close({ code: 1008, reason: 'non-loopback WebSocket blocked' });
+    },
+  );
   return violations;
 }
 

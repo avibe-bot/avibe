@@ -93,6 +93,58 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
     }
   });
 
+  test('BSMOKE-WS-GUARD-NEG: browser WebSocket loopback allowlist rejects and counts non-loopback wss without egress', async ({ browser }, testInfo) => {
+    const engine = testInfo.project.name;
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, locale: 'en-US' });
+    await stubVoiceWorklet(context);
+    const browserViolations = await installBrowserLoopbackGuard(context);
+    const page = await context.newPage();
+    try {
+      // Load a real document on the loopback origin, then attempt a non-loopback WebSocket.
+      await page.goto(`${origin}/auth/callback?code=fake&state=ws-guard-probe`);
+      const wsOutcome = await page.evaluate(() => new Promise<{ opened: boolean; closed: boolean; readyState: number }>((resolve) => {
+        let opened = false;
+        const ws = new WebSocket('wss://blocked-egress.invalid/ws-probe');
+        const finish = (closed: boolean) => resolve({ opened, closed, readyState: ws.readyState });
+        ws.addEventListener('open', () => {
+          opened = true;
+          ws.close();
+          finish(false);
+        });
+        ws.addEventListener('close', () => finish(true));
+        ws.addEventListener('error', () => {
+          if (ws.readyState === WebSocket.CLOSED) finish(true);
+        });
+        setTimeout(() => finish(ws.readyState === WebSocket.CLOSED), 5_000);
+      }));
+
+      expect(wsOutcome.opened).toBe(false);
+      expect(wsOutcome.closed).toBe(true);
+      expect(browserViolations).toContainEqual({
+        method: 'WEBSOCKET',
+        host: 'blocked-egress.invalid',
+        path: '/ws-probe',
+      });
+      const backendAudit = await harness.egressAudit();
+      expect(backendAudit.count).toBe(0);
+
+      evidence.push({
+        id: 'BSMOKE-WS-GUARD-NEG',
+        kind: 'negative',
+        engine,
+        status: 'passed',
+        observed: {
+          non_loopback_ws_opened: wsOutcome.opened,
+          non_loopback_ws_closed: wsOutcome.closed,
+          blocked_ws_violations_recorded: browserViolations.filter((v) => v.method === 'WEBSOCKET').length,
+          backend_non_loopback_attempts: backendAudit.count,
+        },
+      });
+    } finally {
+      await context.close();
+    }
+  });
+
   test('BSMOKE-002-NEG: OAuth tampered state, wrong nonce, wrong instance, and token rejection', async ({ browser }, testInfo) => {
     const engine = testInfo.project.name;
     const context = await browser.newContext({ ignoreHTTPSErrors: true, locale: 'en-US' });
@@ -326,29 +378,51 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       await chatComposerEditor(page).click();
       await page.keyboard.type(probe3);
       await expect(sendButton(page)).toBeEnabled({ timeout: 10_000 });
-      await sendButton(page).click();
+      const [probe3PostResp] = await Promise.all([
+        page.waitForResponse(
+          (resp) => new URL(resp.url()).pathname === `/api/sessions/${sessionId}/messages`
+            && resp.request().method() === 'POST',
+          { timeout: 20_000 },
+        ),
+        sendButton(page).click(),
+      ]);
+      const probe3PostStatus = probe3PostResp.status();
+      expect([200, 201, 202]).toContain(probe3PostStatus);
 
       await expect(userRows(page).filter({ hasText: probe3 })).toHaveCount(1, { timeout: 20_000 });
+      let settledMessages: Array<{ author?: string; type?: string; text?: string }> = [];
       await expect.poll(
         async () => {
-          const tsResp = await context.request.get(`${origin}/api/sessions/${sessionId}/turn-state`);
-          if (tsResp.status() !== 200) return false;
+          const [tsResp, mResp] = await Promise.all([
+            context.request.get(`${origin}/api/sessions/${sessionId}/turn-state`),
+            context.request.get(`${origin}/api/sessions/${sessionId}/messages`),
+          ]);
+          if (tsResp.status() !== 200 || mResp.status() !== 200) return false;
           const ts = await tsResp.json() as { in_flight?: boolean };
-          return ts.in_flight === false;
+          const payload = await mResp.json() as { messages: Array<{ author?: string; type?: string; text?: string }> };
+          settledMessages = payload.messages;
+          const persistedUser = settledMessages.some(
+            (m) => m.author === 'user' && (m.text ?? '').includes(probe3),
+          );
+          const controlledErrorRow = settledMessages.some(
+            (m) => m.author === 'agent' && (m.text ?? '').includes('SMOKE_CONTROLLED_AGENT_ERROR'),
+          );
+          return persistedUser && controlledErrorRow && ts.in_flight === false;
         },
         { timeout: 25_000 },
       ).toBe(true);
 
       const matchingAssistantCount = await assistantRows(page).filter({ hasText: probe3Digest }).count();
       expect(matchingAssistantCount).toBe(0);
-      const msgsResp = await context.request.get(`${origin}/api/sessions/${sessionId}/messages`);
-      expect(msgsResp.status()).toBe(200);
-      const msgsPayload = await msgsResp.json() as { messages: Array<{ author?: string; text?: string }> };
-      const hasUserEcho = msgsPayload.messages.some((m) => m.author === 'user' && (m.text ?? '').includes(probe3));
-      const hasAgentReplyForProbe3 = msgsPayload.messages.some(
+      const hasUserEcho = settledMessages.some((m) => m.author === 'user' && (m.text ?? '').includes(probe3));
+      const controlledErrorObserved = settledMessages.some(
+        (m) => m.author === 'agent' && (m.text ?? '').includes('SMOKE_CONTROLLED_AGENT_ERROR'),
+      );
+      const hasAgentReplyForProbe3 = settledMessages.some(
         (m) => m.author === 'agent' && (m.text ?? '').includes(probe3Digest),
       );
       expect(hasUserEcho).toBe(true);
+      expect(controlledErrorObserved).toBe(true);
       expect(hasAgentReplyForProbe3).toBe(false);
       await harness.setAgentMode('a', 'reply');
 
@@ -358,9 +432,11 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
         engine,
         status: 'passed',
         observed: {
+          probe3_post_status: probe3PostStatus,
           user_echo_rendered: hasUserEcho,
+          controlled_agent_error_observed: controlledErrorObserved,
           independent_agent_reply_count: matchingAssistantCount,
-          echo_rejected_as_reply: hasUserEcho && !hasAgentReplyForProbe3,
+          echo_rejected_as_reply: hasUserEcho && controlledErrorObserved && !hasAgentReplyForProbe3,
         },
       });
 
