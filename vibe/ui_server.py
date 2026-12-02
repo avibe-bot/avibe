@@ -9951,7 +9951,7 @@ def _device_owner_scope(viewer):
 _DEVICE_READ_OWNER_RECENT_SECONDS = 180
 
 
-def _device_read_owner(config, instance, session):
+def _device_read_owner(config, instance, session, *, allow_cold_lookup=True):
     """The instance's owner for a read, and whether the issuer named it recently. No call for a caller.
 
     The owner is the one the issuer last named. A signed-in reader gets it only when it is that
@@ -9967,6 +9967,8 @@ def _device_read_owner(config, instance, session):
     except MobileError:
         owner, age = None, float('inf')
     if session is None:
+        if owner is None and not allow_cold_lookup:
+            return {}, False
         if owner is None:
             try:
                 owner, age = live_owner(config), 0
@@ -10140,6 +10142,43 @@ def _device_health_access(viewer, *, clearing=False):
                 raise denied
             raise DeviceError('remote_access_authorization_changed', 403)
         yield live, conn, identity
+
+
+@contextmanager
+def _paired_device_read(viewer):
+    """Bind a general Devices read to its admitted caller; never refresh a grant here."""
+    from config.v2_config import config_file_lock
+    from core.handlers.devices import _preflight_read
+    from storage.device_functions import DeviceError, live_caller
+    from vibe.authorization import current_invocation_authority
+    from vibe.binding_admission import reset_in_progress
+    from vibe.remote_access import device_binding
+
+    context = _request_authorization_context()
+    denied = DeviceError('device_access_forbidden', 403)
+    if (not context or not context.can_read_instance or current_invocation_authority() is not None
+            or 'X-Avibe-Delegated-Caller' in request.headers or 'X-Vibe-Delegated-Change' in request.headers):
+        raise denied
+    with config_file_lock(), _preflight_read() as conn:
+        config = _load_remote_access_config()
+        if (not config or reset_in_progress() or _device_viewer() != viewer or not viewer[0]
+                or device_binding(config) != viewer[0]):
+            raise denied
+        instance = config.remote_access.vibe_cloud.instance_id
+        if context.is_remote:
+            if not viewer[3] or context.instance_id != instance or context.subject != viewer[1]:
+                raise denied
+        elif viewer[3] or not _is_direct_loopback_connection():
+            raise denied
+        live_caller(conn, viewer, int(time.time()))
+        owner = viewer[2] and context.is_instance_owner
+        identity, recent = (_device_read_owner(config, instance, context if context.is_remote else None,
+                                               allow_cold_lookup=False) if owner else ({}, False))
+        email = (context.email if context.is_remote else identity.get('owner')) if owner else None
+        # Health audit entries need the remembered issuer identity, not a role or an email alone.
+        health = identity if (recent and identity.get('owner_subject') and identity.get('id') == instance
+                              and (not context.is_remote or context.instance_access_source == 'owner')) else {}
+        yield conn, context, (instance, (email or '').casefold() or None), health
 
 
 @contextmanager
@@ -10602,8 +10641,12 @@ def device_activity_list(device_id=None):
             scope, health_identity = _device_owner_scope(viewer), _device_health_identity(viewer)
     try:
         options = dict(limit=limit,raw_cursor=request.args.get('cursor'),device=device_id or request.args.get('device_id'),health_only=device_id is not None)
-        if device_channel_release.SHIPS_V1:
-            with _paired_device_catalog(viewer,require_health=device_id is not None) as (conn, viewer, identity, source, scope):
+        if device_channel_release.SHIPS_V1 and device_id is None:
+            with _paired_device_read(viewer) as (conn, context, scope, identity):
+                result = device_activity_feed.list_page(conn, viewer, context, *scope, health_identity=identity,
+                                                        paired_activity=True, **options)
+        elif device_channel_release.SHIPS_V1:
+            with _paired_device_catalog(viewer,require_health=True) as (conn, viewer, identity, source, scope):
                 result = device_activity_feed.list_page(conn,viewer,_request_authorization_context(),*scope,
                                                         health_identity=identity,source=source,**options)
         else:

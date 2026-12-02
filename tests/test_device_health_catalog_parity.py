@@ -84,5 +84,53 @@ def test_optional_health_never_hides_an_admitted_activity_event(install, request
             from storage.device_functions import DeviceError
             raise DeviceError('device_access_forbidden',403)
             yield
-        monkeypatch.setattr(ui_server,'_device_health_access',denied)
+        monkeypatch.setattr(ui_server,'_paired_device_read',denied)
         assert local.get('/api/devices/activity',base_url=origin).status_code == 403
+
+
+@pytest.mark.parametrize('layout', ['original', 'absent', 'foreign', 'generation-name', 'named-in-main', 'read-error'])
+def test_general_activity_keeps_main_events_and_types_unavailable_audits(install, request, monkeypatch, layout):
+    from tests.test_device_health_clear import seed, remember_owner, issuer_calls, grant_rows
+    from tests.test_device_health_cleanup import swept
+    pair_health_install(install, monkeypatch)
+    store, cookie, _ = seed(install)
+    swept(store)
+    store.read(['steps'], '2026-11-18', '2026-11-18', caller='synthetic-agent')
+    remember_owner(install)
+    with request.getfixturevalue('service'):
+        main_seal(); verified()
+        monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+        guard_released_calls(monkeypatch)
+        path = store.path
+        if layout not in ('original', 'read-error'):
+            target = path.with_name('device-' + 'a'*32 + '.sqlite3')
+            path.rename(target)
+            if layout == 'foreign':
+                path.write_bytes(b'foreign; do not open')
+            if layout == 'named-in-main':
+                with get_cached_sqlite_engine().begin() as reg:
+                    reg.exec_driver_sql('INSERT INTO state_meta VALUES (?,?,?)',
+                                        ('fixture.untrusted.private_filename', '"'+target.name+'"', '0'))
+        opened = []
+        reader = cut.SealedMobileStore.open_reader
+        def read_only(store, timeout):
+            assert layout in ('original','read-error')
+            opened.append(store.path)
+            if layout == 'read-error':
+                raise sqlite3.OperationalError('fixture private read failed')
+            return reader(store, timeout)
+        monkeypatch.setattr(cut.SealedMobileStore, 'open_reader', read_only)
+        monkeypatch.setattr(cut.SealedMobileStore, 'transaction', lambda *a, **kw: pytest.fail('used writer-capable private handle'))
+        monkeypatch.setattr(feed, 'MobileStore', lambda *a, **kw: pytest.fail('released fallback'))
+        before, asked = grant_rows(), issuer_calls(monkeypatch)
+        reply = client(cookie).get('/api/devices/activity', base_url=ORIGIN)
+        assert reply.status_code == 200, reply.text
+        data = reply.get_json()
+        assert asked == [] and grant_rows() == before
+        kinds = [row['kind'] for row in data['items']]
+        assert 'signedIn' in kinds
+        if layout == 'original':
+            assert 'healthRead' in kinds and 'health_activity' not in data and opened == [path]
+        else:
+            assert 'healthRead' not in kinds and data['health_activity'] == 'unavailable'
+            assert opened == ([path] if layout == 'read-error' else [])
