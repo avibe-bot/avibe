@@ -117,6 +117,10 @@ describe('StatusProvider startup_refusal handling', () => {
     });
     expect(screen.getByTestId('control-pending').textContent).toBe('start');
 
+    // Overlapping control calls reject so other callers (e.g. VersionBadge restart) never treat a skipped call as success.
+    await expect(controlFn?.('restart')).rejects.toMatchObject({ code: 'control_in_progress' });
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+
     await act(async () => {
       resolveControl?.(new Response(JSON.stringify({ ok: true, status: { state: 'running' } }), { status: 200 }));
       await pendingPromise;

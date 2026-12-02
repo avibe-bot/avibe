@@ -60,7 +60,11 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const control = useCallback(async (action: string, payload: any = {}) => {
     if (controlInFlightRef.current) {
-      return null;
+      const err = new Error(`Control action ${action} rejected: another control action is already in progress`) as Error & {
+        code?: string;
+      };
+      err.code = 'control_in_progress';
+      throw err;
     }
     controlInFlightRef.current = true;
     setControlPending(action);

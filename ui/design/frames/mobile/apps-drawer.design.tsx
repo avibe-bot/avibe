@@ -12,6 +12,7 @@ import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 import { frames } from '../../frame';
 import { BotCenterTabBar, MainBotVoiceLayer, PhoneScreen } from '../../shell/PhoneScreen';
 import { spoken, teamFixtures } from '../../shell/teamFixtures';
+import { settingsConfig } from '../settings/fixtures';
 import { showPagesApi } from '../show-pages/fixtures';
 import { phoneShell, workbenchFixtures } from '../workbench/fixtures';
 
@@ -111,9 +112,10 @@ const designFrames = frames([
     height: 844,
     status: 'shipped',
     route: '/inbox',
-    fixtures: workbenchFixtures(showPagesApi(), {
-      status: { state: 'stopped', startup_refusal: diskSpaceRefusal },
-    }),
+    fixtures: workbenchFixtures(
+      { ...showPagesApi(), '/api/config': { ...settingsConfig, language: '' } },
+      { status: { state: 'stopped', startup_refusal: diskSpaceRefusal } },
+    ),
     click: ['role=button[name="{t:nav.more}"]'],
     render: drawer,
   },
@@ -124,10 +126,13 @@ const designFrames = frames([
     height: 844,
     status: 'shipped',
     route: '/inbox',
-    fixtures: workbenchFixtures(showPagesApi(), {
-      status: { state: 'stopped', startup_refusal: diskSpaceRefusal },
-      statusControlPending: 'start',
-    }),
+    fixtures: workbenchFixtures(
+      { ...showPagesApi(), '/api/config': { ...settingsConfig, language: '' } },
+      {
+        status: { state: 'stopped', startup_refusal: diskSpaceRefusal },
+        statusControlPending: 'start',
+      },
+    ),
     click: ['role=button[name="{t:nav.more}"]'],
     render: drawer,
   },
