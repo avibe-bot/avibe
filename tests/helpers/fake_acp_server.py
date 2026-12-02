@@ -183,6 +183,9 @@ class FakeAcpServer:
                 msg = json.loads(line)
                 if isinstance(msg, dict):
                     self._dispatch(msg)
+        if self._config.get("holdAfterEof"):
+            # Exercise the owner's escalation path; self-expire even if a test fails.
+            await asyncio.sleep(45)
         for task in list(self._active_tasks):
             task.cancel()
         if self._active_tasks:
