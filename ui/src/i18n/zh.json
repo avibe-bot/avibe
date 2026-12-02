@@ -5602,6 +5602,17 @@
       "hideDetails": "隐藏细节",
       "hideDetailsFailed": "「隐藏细节」没能保存，请再试一次。",
       "editProfile": "编辑资料",
+      "reset": "重置对话",
+      "resetConfirmBody": "重置只清空{{name}}这次对话的上下文。长期记忆不会丢，聊天记录也都在，需要时它会自己找回来。",
+      "resetConfirmAction": "重置",
+      "resetDivider": "已重置对话",
+      "resetError": {
+        "unauthorized": "请先登录后再重置对话。",
+        "forbidden": "你没有权限重置这个对话。",
+        "notFound": "找不到这个对话。",
+        "unsupported": "这个对话不支持重置。",
+        "failed": "对话没能重置，请再试一次。"
+      },
       "emptyTitle": "嗨，我是{{name}}",
       "emptyBody": "想做的事、想记住的事，直接告诉我就好。我一直在这儿，也会记得我们聊过的。"
     },

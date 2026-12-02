@@ -162,6 +162,7 @@ HEAD_TABLES = INITIAL_TABLES | {
     "session_turn_replies",
     "session_delegations",
     "agent_events",
+    "session_who_lines",
     "session_digests",
     "session_cache_state",
     "skill_usage_daily",

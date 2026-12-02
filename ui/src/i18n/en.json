@@ -5602,6 +5602,17 @@
       "hideDetails": "Hide details",
       "hideDetailsFailed": "Couldn't save Hide details. Try again.",
       "editProfile": "Edit profile",
+      "reset": "Reset conversation",
+      "resetConfirmBody": "A reset only clears {{name}}'s current context. Its long-term memory is kept and the chat history stays; it looks things up from there when it needs to.",
+      "resetConfirmAction": "Reset",
+      "resetDivider": "Conversation reset",
+      "resetError": {
+        "unauthorized": "Sign in to reset this conversation.",
+        "forbidden": "You don't have permission to reset this conversation.",
+        "notFound": "This conversation couldn't be found.",
+        "unsupported": "This conversation can't be reset.",
+        "failed": "Couldn't reset the conversation. Try again."
+      },
       "emptyTitle": "Hi, I'm {{name}}",
       "emptyBody": "Just tell me what you'd like to get done, or anything you'd like me to keep in mind. I'm always here, and I'll remember what we talk about."
     },
