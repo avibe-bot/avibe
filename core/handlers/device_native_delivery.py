@@ -45,7 +45,7 @@ def mixed_head(db, private, row, target, now, rows, *, exact=False, reconciled=F
     return None
 
 
-def hint(token, *, request_id=None, claim=None):
+def hint(token, *, request_id=None, claim=None, open_source=None):
     devices._enabled()
     with devices._preflight_read() as db:
         now = schedule.time.time()
@@ -54,7 +54,8 @@ def hint(token, *, request_id=None, claim=None):
         if marker is None:
             return None
         target = schedule._target(row)
-        with queue.snapshot(marker) as private:
+        from storage.device_health_retirement import paired
+        with queue.snapshot(marker, source=paired(db, open_source)) as private:
             if claim is None:
                 req = queue.find_request(private, request_id, **queue._scope(target))
             else:
@@ -67,8 +68,8 @@ def hint(token, *, request_id=None, claim=None):
                 return Hint(marker, target.work_scope, req['id'], req['operation'])
 
 
-def health_scan(token, options, selected, *, detached, poll, until):
-    with live_writer(token=token, attachment=detached) as w:
+def health_scan(token, options, selected, *, detached, poll, until, open_source=None):
+    with live_writer(token=token, attachment=detached, open_source=open_source) as w:
         row = w._native(token)
         if schedule._superseded(poll, row):
             return {'requests': []}, None
@@ -87,8 +88,8 @@ def health_scan(token, options, selected, *, detached, poll, until):
         return schedule._scan_reply(w.reg, w.private, w.now, reply, detached, poll, until)
 
 
-def health_status_update(token, data, selected, *, progress):
-    with live_writer(token=token) as w:
+def health_status_update(token, data, selected, *, progress, open_source=None):
+    with live_writer(token=token, open_source=open_source) as w:
         row = w._native(token)
         target = schedule._target(row)
         if progress:

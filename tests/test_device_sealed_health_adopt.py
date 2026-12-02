@@ -8,8 +8,8 @@ import pytest
 from sqlalchemy import select
 
 from config.v2_config import V2Config
-from core import device_channel_release
-from core.handlers import devices, device_schedule as schedule, device_health_service as health, device_health_transaction as tx
+from tests.device_channel_fixture import enable_channel
+from core.handlers import devices, device_schedule as schedule, device_health_service as health
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as links, device_cutover as cut
 from storage import mobile_health_history as history
@@ -63,10 +63,8 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
     with request.getfixturevalue('service'):
         main_seal(); verified = guarded_source()
         engine=get_cached_sqlite_engine(); store=verified.mobile_store()
-        monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
+        enable_channel(monkeypatch)  # install the actual native receiver on the isolated test app
         guard_released_calls(monkeypatch, root_erase=True)
-        writer=tx.private_writer
-        monkeypatch.setattr(tx,'private_writer',lambda reg,*a,**kw:writer(reg,*a,**kw,source=cut.open_paired_source(reg)))
         legacy.prepare(verified,engine,0)
         if notice.stage(verified):
             notice.reconcile(verified,engine)
@@ -89,7 +87,7 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
             frontier = history.progress(db,mid)
         baseline = private_digest(store)
         # 426 on landed ingress is a separate, pending gate until #4636 is present.
-        from vibe import ui_mobile_routes, ui_server
+        from vibe import ui_device_channel_routes as channel, ui_mobile_routes, ui_server
         native = ui_server.app.test_client()
         routes = [('post','pair'), ('post','binding-ticket'), ('put','manifest'), ('put','health/days'),
                   ('post','requests/claim'), ('post',f"requests/{old['request']}/result"), ('delete','health'), ('delete','')]
@@ -103,19 +101,23 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
         assert private_digest(store)==baseline
         other,challenge=candidate()
         code = devices.issue_link(wrong,who.instance_id,{'challenge':challenge})['code']
-        with pytest.raises(MobileError, match='device_unauthorized'):
-            devices.redeem_link({'code':code,'credential':other},old['credential'])
+        prior_auth = {'Authorization':'Bearer '+old['credential']}
+        denied = native.post(channel.REDEEM_PATH, json={'code':code,'credential':other}, headers=prior_auth)
+        assert (denied.status_code, denied.json()['code']) == (401, 'device_unauthorized')
         assert private_digest(store)==baseline
-        assert devices.redeem_link({'code':owner_code,'credential':new},old['credential'])['device_id']==did
+        adopted = native.post(channel.REDEEM_PATH, json={'code':owner_code,'credential':new}, headers=prior_auth)
+        assert adopted.status_code == 200 and adopted.json()['device_id'] == did
+        auth = {'Authorization':'Bearer '+new}
         # Before manifest/upload: the first signed link itself published the grant.
         # No separate consent code or Health connect request was issued.
         with engine.connect() as reg:
             assert not reg.scalar(select(links.codes.c.kind).where(links.codes.c.kind == 'consent'))
         with store.transaction(read_only=True) as db:
             assert not db.execute("SELECT 1 FROM channel_requests WHERE operation='health.connect'").fetchone()
-        manifest=devices.report_manifest(new,{'contract':1,'app_version':'1','os_version':'1','timezone':'UTC',
-                                             'capabilities':{'health':'available'}})
-        gid=manifest['grant_id']
+        reply = native.put(channel.MANIFEST_PATH, headers=auth, json={'contract':1,'app_version':'1','os_version':'1',
+                           'timezone':'UTC','capabilities':{'health':'available'}})
+        assert reply.status_code == 200
+        gid = reply.json()['grant_id']
         with engine.connect() as reg:
             assert list(reg.scalars(select(links.links.c.grant_id).where(links.links.c.grant_id.is_not(None))))==[gid]
         with store.transaction(read_only=True) as db:
@@ -128,7 +130,9 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
             return [r['value'] for r in result['metrics']['steps']['items']]
         assert values()==[{'count':987654321},None]
         payload=upload_payload(seq=21,day='2026-11-18',names=['steps']); payload['items'][0]['value']={'count':42}
-        ack=devices.upload_health_days(new,dict(payload,stream='recent',grant_id=gid))
+        reply = native.put(channel.DAYS_PATH, headers=auth, json=dict(payload,stream='recent',grant_id=gid))
+        assert reply.status_code == 200
+        ack = reply.json()
         assert (ack['accepted_seq'],ack['grant_id'])==(21,gid)
         assert values()==[{'count':987654321},{'count':42}]
         # A real rotation renews the registry link without a private heartbeat.

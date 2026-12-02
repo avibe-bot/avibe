@@ -17,6 +17,7 @@ from storage.db import get_cached_sqlite_engine
 from storage.mobile_store import MobileStore
 from storage.models import agent_runs, agent_sessions
 from tests.device_channel_fixture import accept_instance_account, enable_channel
+from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
 from tests.test_device_health_cleanup import install  # noqa: F401
 from tests.test_device_health_consent import phones  # noqa: F401
 from tests.test_device_health_publication import index, legacy_phone
@@ -35,7 +36,7 @@ def delivery(phones, monkeypatch, tmp_path):
     monkeypatch.setattr(inbox_events, 'is_controller_process', lambda: True)  # never publish to a real service
     phone = add('member', 'target').enroll()
     accept_instance_account(phone.ctx.instance_id, 'member', 'viewer')
-    with live_writer() as w:
+    with phone.writer() as w:
         owner = w.owner
     # B's already established, independently eligible scheduling proof. No service IPC.
     proof = SimpleNamespace(instance_id=owner.instance, owner_subject=owner.subject, binding=owner.binding,
@@ -61,6 +62,7 @@ def result(claim, receipt):
     return {**{k: claim[k] for k in ('id', 'operation', 'lease_token', 'generation', 'item_id')}, 'receipt': receipt}
 
 
+@pytest.mark.parametrize('phones', ['paired'], indirect=True)
 def test_signed_partial_consent_first_manifest_and_exact_legacy_receipt(delivery, install, monkeypatch):
     store, p, native = delivery
     # Model the switch preserving a released ID, not its provenance or a synthetic grant.
@@ -92,6 +94,8 @@ def test_signed_partial_consent_first_manifest_and_exact_legacy_receipt(delivery
     gid = committed.json()['grant_id']
     manifest = native.put(routes.MANIFEST_PATH, headers=auth, json={**MANIFEST, 'capabilities': {}}).json()
     assert manifest['grant_id'] == gid and manifest['history'] == {'version':1, 'from':None, 'complete':False, 'accepted_seq':0}
+    with store.transaction(read_only=True) as private:
+        assert private.execute('SELECT applied FROM channel_health_proposals WHERE id=?', (gid,)).fetchone()[0] == 1
     receipt = result(claim, {'outcome':'succeeded', 'result':{'metrics':{'steps':'empty'}}})
     assert post(routes.RESULT_PATH, receipt).json()['code'] == 'incomplete_window'
     today = datetime.now(timezone.utc).date().isoformat()
@@ -117,12 +121,20 @@ def test_signed_partial_consent_first_manifest_and_exact_legacy_receipt(delivery
     assert post(routes.RESULT_PATH, out_of_scope).json()['code'] == 'invalid_payload'
     conflict = result(claim, {'outcome':'failed', 'error':{'code':'internal'}})
     assert post(routes.RESULT_PATH, conflict).json()['code'] == 'receipt_conflict'
-    tasks = scheduled_tasks.TaskExecutionStore()
-    assert recovery.recover(tasks)[1] and not recovery.recover(tasks)[1]
-    with get_cached_sqlite_engine().connect() as db:
-        assert db.execute(agent_runs.select().where(agent_runs.c.source_actor=='device:'+preserved)).mappings().one()['id'] == stable
+    import asyncio
+    scheduler = scheduled_tasks.ScheduledTaskService(None, request_store=scheduled_tasks.TaskExecutionStore())
+    scheduler._run_runtime_sync = asyncio.to_thread  # hermetic executor; use the production scheduler entry and stores
+    for _ in range(2):
+        asyncio.run(scheduler._reconcile_device_channel())
+        with get_cached_sqlite_engine().connect() as db:
+            run = db.execute(agent_runs.select().where(agent_runs.c.source_actor=='device:'+preserved)).mappings().one()
+            assert (run['id'], run['source_kind'], run['session_id']) == (stable, 'callback', 'origin')
+        with store.transaction(read_only=True) as db:
+            req = queue.lookup(db, p.epoch, preserved)
+            assert (req['continuation'], req['callback_run']) == ('sent', stable)
 
 
+@pytest.mark.parametrize('phones', ['paired'], indirect=True)
 def test_conflicting_success_after_failure_checks_only_this_connects_approval(delivery):
     _, phone, native = delivery
     claim, _, _ = phone.setup(['steps'])
@@ -137,6 +149,7 @@ def test_conflicting_success_after_failure_checks_only_this_connects_approval(de
         assert reply.json()['code'] == expected
 
 
+@pytest.mark.parametrize('phones', ['paired'], indirect=True)
 def test_old_health_offer_cannot_settle_or_disclose_the_replacement(delivery, phones):
     _, phone, native = delivery
     winner = phone.claim(phone.enqueue())
@@ -166,14 +179,17 @@ def test_adoption_uses_indexed_prior_and_returns_existing_history(phones, monkey
     p = add('owner', 'legacy')
     old, identity = legacy_phone(store,p)
     store.upload(store.authenticate(old['credential'],identity), dict(upload_payload(names=['steps'],seq=5), stream='recent'))
-    index(store)  # the explicit switch primitive, never called by traffic
+    index(store)  # Indexing alone must not enable native traffic on an unsealed fixture.
     raw, code = p.admission()
     native = ui_server.app.test_client()
     reply = native.post(routes.REDEEM_PATH, headers={'Authorization':'Bearer '+old['credential']},
                         json={'code':code,'credential':raw})
-    assert reply.status_code == 200 and reply.json()['device_id'] == p.device
-    manifest = native.put(routes.MANIFEST_PATH, headers={'Authorization':'Bearer '+raw}, json=MANIFEST)
-    assert manifest.status_code == 200 and manifest.json()['history']['from'] and manifest.json()['grant_id']
+    assert (reply.status_code, reply.json()['code']) == (503, 'private_storage_unavailable')
+    # Keep the additive writer's adoption and history contract independently of ingress.
+    # Positive native admission on a sealed tagged producer is in test_device_sealed_health_adopt.
+    assert devices.redeem_link({'code':code,'credential':raw},old['credential'])['device_id'] == p.device
+    manifest = devices.report_manifest(raw, MANIFEST)
+    assert manifest['history']['from'] and manifest['grant_id']
 
 
 @pytest.mark.parametrize('enabled', [False, True])
@@ -305,11 +321,12 @@ def test_parked_poll_observes_only_committed_enqueue(delivery, monkeypatch):
 
 
 @pytest.mark.parametrize('archived', [False, True])
+@pytest.mark.parametrize('phones', ['paired'], indirect=True)
 def test_restart_reconciles_covered_sibling_before_its_deadline(delivery, archived):
     store, p, native = delivery
     first = p.enqueue()
     sibling = p.enqueue(session='origin')
-    winner, = schedule.claim_once(p.token, {**POLL, 'request_id':first})['requests']
+    winner, = native.post(routes.CLAIM_PATH, headers=bearer(p), json={**POLL, 'request_id':first}).json()['requests']
     names = list(METRICS)
     p.consume(winner, names, p.approve(winner,names))
     # No consent replay, manifest, upload or intervening claim materializes the publication.
@@ -324,7 +341,7 @@ def test_restart_reconciles_covered_sibling_before_its_deadline(delivery, archiv
         with get_cached_sqlite_engine().begin() as db:
             db.execute(agent_sessions.update().where(agent_sessions.c.id == 'origin').values(status='archived'))
     tasks = scheduled_tasks.TaskExecutionStore()
-    assert recovery.recover(tasks)[1] is not archived and not recovery.recover(tasks)[1]
+    assert recovery.recover_paired(tasks)[1] is not archived and not recovery.recover_paired(tasks)[1]
     closed = native.post(routes.RESULT_PATH, headers=bearer(p), json=stale)
     assert (closed.status_code, closed.json()) == (410, {'ok': False, 'code': 'request_terminal'})
     with store.transaction(read_only=True) as db:
@@ -334,6 +351,7 @@ def test_restart_reconciles_covered_sibling_before_its_deadline(delivery, archiv
 
 
 @pytest.mark.parametrize('suspended', [False, True])
+@pytest.mark.parametrize('phones', ['paired'], indirect=True)
 def test_granted_manifest_uses_final_proof_and_activity_sample(delivery, monkeypatch, suspended):
     from storage import device_channel_registry as registry, mobile_health_history as history
     from core.handlers import device_health_transaction as tx
@@ -361,11 +379,12 @@ def test_granted_manifest_uses_final_proof_and_activity_sample(delivery, monkeyp
             assert registry.known_device(db,p.token,wall+2)['last_seen'] == wall+1
 
 
+@pytest.mark.parametrize('phones', ['paired'], indirect=True)
 def test_ungranted_connect_requires_readable_grant_revision(delivery):
     from storage import device_channel_registry as registry
     _, p, native = delivery
     rid = p.enqueue()
-    claim, = schedule.claim_once(p.token, POLL)['requests']
+    claim, = native.post(routes.CLAIM_PATH, headers=bearer(p), json=POLL).json()['requests']
     progress = dict(id=rid, lease_token=claim['lease_token'], phase='waiting_for_user')
     assert native.post(routes.PROGRESS_PATH, headers=bearer(p), json=progress).json() == {'state':'waiting_for_user'}
     with get_cached_sqlite_engine().begin() as db:

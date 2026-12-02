@@ -685,7 +685,7 @@ class _HeldPoll:
     presenting: bool = False
 
 
-def _claim_scan(token, data, *, detached, poll, until):
+def _claim_scan(token, data, *, detached, poll, until, open_source=None):
     """One admitted scan: return a wire reply, or (None, next wall-clock deadline)."""
     if detached.is_set():
         raise MobileError('poll_detached', 409)
@@ -693,16 +693,16 @@ def _claim_scan(token, data, *, detached, poll, until):
     from core.handlers.mobile_health import LiveOwnerUnavailable
     fallback = False
     options = {k: data[k] for k in ('allow_create', 'exclude', 'request_id') if k in data}
-    selected = native.hint(token, claim=options)
+    selected = native.hint(token, claim=options, open_source=open_source)
     if selected and selected.operation in wire.HEALTH:
         try:
-            return native.health_scan(token, options, selected, detached=detached, poll=poll, until=until)
+            return native.health_scan(token, options, selected, detached=detached, poll=poll, until=until, open_source=open_source)
         except LiveOwnerUnavailable:
             if 'request_id' in data:
                 raise
             fallback = True  # one fresh schedule-only pass; never spend the failed GET's hint
     admission = Admission()
-    with _release(token=token, attachment=detached, admission=admission) as (db, private, owner, now, row):
+    with _release(token=token, attachment=detached, admission=admission, open_source=open_source) as (db, private, owner, now, row):
         if _superseded(poll, row):
             return {'requests': []}, None  # superseded; even this empty reply needs admission
         target = _target(row)
@@ -734,7 +734,7 @@ def _scan_reply(db, private, now, claimed, detached, poll, until):
     return None, deadline if isinstance(deadline, (float, int)) and deadline > now else None
 
 
-def claim_once(token, data, *, detached=None):
+def claim_once(token, data, *, detached=None, open_source=None):
     object_fields(data, {'wait_seconds','allow_create','exclude'}, {'request_id'})
     wait = integer(data['wait_seconds'], 0, 25)
     exclude = data['exclude']
@@ -757,7 +757,7 @@ def claim_once(token, data, *, detached=None):
             # This commit fences the predecessor even if no candidate can be
             # admitted, or the worker dies before its first scan. NULL expiry
             # means not presenting: replacement is not evidence of reach.
-            with _release(token=token, registry_only=True, registry_write=True) as (db, _, owner, _, row):
+            with _release(token=token, registry_only=True, registry_write=True, open_source=open_source) as (db, _, owner, _, row):
                 if detached.is_set():
                     raise MobileError('poll_detached', 409)
                 epoch = row['epoch']
@@ -770,7 +770,7 @@ def claim_once(token, data, *, detached=None):
                 device_poll_wake.changed()
         while True:
             generation = device_poll_wake.generation() if wait else None
-            reply, deadline = _claim_scan(token, data, detached=detached, poll=poll, until=until)
+            reply, deadline = _claim_scan(token, data, detached=detached, poll=poll, until=until, open_source=open_source)
             if reply is not None:
                 return reply
             # IPC or replacement during the scan is visible before sleeping. Never
@@ -782,7 +782,7 @@ def claim_once(token, data, *, detached=None):
     except LeaseDeadline:
         # The failed lease admits nothing. Admit the empty response separately;
         # if proof or attachment was lost, do not substitute a successful poll.
-        with _release(token=token, existing_queue=True, attachment=detached):
+        with _release(token=token, existing_queue=True, attachment=detached, open_source=open_source):
             return {'requests': []}
     finally:
         detached.set()
@@ -845,17 +845,17 @@ def _lease_input(value):
         raise MobileError('invalid_payload')
 
 
-def progress(token, data):
+def progress(token, data, *, open_source=None):
     object_fields(data, {'id', 'lease_token', 'phase'})
     text(data['id'])
     _lease_input(data['lease_token'])
     if data['phase'] != 'waiting_for_user':
         raise MobileError('invalid_payload')
     from core.handlers import device_native_delivery as native
-    selected = native.hint(token, request_id=data['id'])
+    selected = native.hint(token, request_id=data['id'], open_source=open_source)
     if selected and selected.operation in wire.HEALTH:
-        return native.health_status_update(token, data, selected, progress=True)
-    with _release(token=token, existing_queue=True) as (_, private, _, now, row):
+        return native.health_status_update(token, data, selected, progress=True, open_source=open_source)
+    with _release(token=token, existing_queue=True, open_source=open_source) as (_, private, _, now, row):
         queue.expire(private, _target(row), now, schedule_only=True)
         def progress_target():
             req = queue.require_lease(private, _target(row), data['id'], data['lease_token'])
@@ -870,7 +870,7 @@ def progress(token, data):
         return {'state': req['state']}
 
 
-def result(token, data):
+def result(token, data, *, open_source=None):
     object_fields(data, {'id','lease_token','operation','item_id','generation','receipt'})
     text(data['id']); integer(data['generation'],1,2**31-1)
     _lease_input(data['lease_token'])
@@ -888,10 +888,10 @@ def result(token, data):
         if data['item_id'] is not None:
             raise MobileError('invalid_payload')
     from core.handlers import device_native_delivery as native
-    selected = native.hint(token, request_id=data['id'])
+    selected = native.hint(token, request_id=data['id'], open_source=open_source)
     if selected and selected.operation in wire.HEALTH:
-        return native.health_status_update(token, data, selected, progress=False)
-    with _release(token=token, existing_queue=True) as (_, private, _, now, row):
+        return native.health_status_update(token, data, selected, progress=False, open_source=open_source)
+    with _release(token=token, existing_queue=True, open_source=open_source) as (_, private, _, now, row):
         req, receipt, state, reason = checked(lambda: _result_evidence(private, row, data))
         queue.expire(private, _target(row), now, schedule_only=True)
         response = queue.settle(private, req, receipt=receipt, state=state, reason=reason, now=now)

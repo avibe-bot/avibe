@@ -32,6 +32,13 @@ class Phone:
     ctx: AuthorizationContext
     token: str | None = None
     epoch: str | None = None
+    paired: bool = False
+
+    def writer(self):
+        if self.paired:
+            from storage.device_cutover import open_paired_source
+            return live_writer(open_source=open_paired_source)
+        return live_writer()
 
     def admission(self, *, rotate=False):
         raw = secrets.token_urlsafe(32)
@@ -46,30 +53,30 @@ class Phone:
         # C2 wires the pool's manifest admission; its persisted wire shape is already known.
         manifest = wire.manifest(dict(contract=1,app_version='1',os_version='1',timezone='UTC',
                                       capabilities={'health':'available'}))
-        with live_writer() as w:
+        with self.writer() as w:
             row = registry.known_device(w.reg,raw,w.now)
             w.reg.execute(registry.links.update().where(registry.links.c.epoch == row['epoch']).values(
                 manifest=json.dumps(manifest)))
         return self
 
     def enqueue(self, op='health.connect', requested=None, *, session=None):
-        with live_writer() as w:
+        with self.writer() as w:
             req, _ = w.enqueue(self.ctx.subject,self.device,self.epoch,op,requested,session)
             return req['id'] if req else None
 
     def claim(self, rid=None, *, exclude=()):
-        with live_writer() as w:
+        with self.writer() as w:
             target = w.prepare_claim_target(self.token)
             claim, = queue.claim(w.private,target,w.now,allow_create=True,exclude=exclude,request_id=rid,
                                  allowed=lambda req: True)['requests']
             return w.display_connect(self.token,claim) if claim['operation'] == 'health.connect' else claim
 
     def approve(self, claim, names):
-        with live_writer() as w:
+        with self.writer() as w:
             return w.approve(self.ctx,self.viewer,claim['id'],names,claim.get('display_id'))['approval']
 
     def consume(self, claim, names, proof):
-        with live_writer() as w:
+        with self.writer() as w:
             return w.consume(self.token,claim['id'],claim['lease_token'],names,proof)['grant_id']
 
     def setup(self, names):
@@ -78,7 +85,7 @@ class Phone:
         return claim, proof, self.consume(claim,names,proof)
 
     def upload(self, gid, seq, names, *, failures=()):
-        with live_writer() as w:
+        with self.writer() as w:
             day = datetime.fromtimestamp(w.now,timezone.utc).date().isoformat()
             body = dict(upload_payload(seq=seq,day=day,names=names,empty=True),stream='recent',grant_id=gid)
             body['items'] = [item for item in body['items'] if item['metric'] not in failures]
@@ -86,22 +93,27 @@ class Phone:
             return w.upload(self.token,body)
 
     def acked(self, claim):
-        with live_writer() as w:
+        with self.writer() as w:
             return w.recent_acked(self.token,claim['id'],claim['lease_token'])
 
 
 @pytest.fixture
-def phones(install, monkeypatch):
+def phones(install, monkeypatch, request):
     pair_health_install(install,monkeypatch)
     mock_device_access(monkeypatch,{'owner':('owner','owner'),'member':('viewer','direct')})
     monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
     store = MobileStore()
+    paired = getattr(request, 'param', None) == 'paired'
+    instance = install.remote_access.vibe_cloud.instance_id
+    store.retire_other_identities(instance=instance,owner='owner@test.invalid',owner_subject='owner',expected_device=None)
+    if paired:
+        # Seal a released layout first. Installing the channel queue before the
+        # seal would produce a private schema that no released producer wrote.
+        store = request.getfixturevalue('seal_home')().mobile_store()
     incarnation = queue.install(store)
     with get_cached_sqlite_engine().begin() as db:
         db.execute(state_meta.insert().values(key=device_schedule._QUEUE_KEY,value_json=json.dumps(incarnation),
                    updated_at=datetime.now(timezone.utc).isoformat()))
-    instance = install.remote_access.vibe_cloud.instance_id
-    store.retire_other_identities(instance=instance,owner='owner@test.invalid',owner_subject='owner',expected_device=None)
 
     def add(subject, installation):
         role = 'owner' if subject == 'owner' else 'viewer'
@@ -110,7 +122,7 @@ def phones(install, monkeypatch):
         with get_cached_sqlite_engine().connect() as db:
             row = db.execute(select(registry.sessions).where(registry.sessions.c.session_id == sid)).mappings().one()
         ctx = AuthorizationContext(is_remote=True,subject=subject,instance_id=instance,instance_role=role,instance_kind='personal')
-        return Phone((row['binding'],subject,role=='owner',sid),row['device_id'],ctx)
+        return Phone((row['binding'],subject,role=='owner',sid),row['device_id'],ctx,paired=paired)
     return store, add
 
 
