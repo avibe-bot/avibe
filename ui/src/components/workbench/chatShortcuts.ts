@@ -94,15 +94,17 @@ export function archiveSessionShortcutLabel(): string {
 }
 
 /**
- * ⌘F / Ctrl+F — find within the current conversation (avibe-bot/avibe#4238).
+ * ⌘F on Apple platforms, Ctrl+F elsewhere — find within the current
+ * conversation (avibe-bot/avibe#4238).
  *
  * Matched on ``code`` so non-QWERTY layouts still resolve physical F, and
- * required EXACT: no Shift (⇧⌘F belongs to global/editor search), no Alt,
- * and only one of meta / ctrl.
+ * required EXACT: no Shift (⇧⌘F belongs to global/editor search), no Alt, and
+ * only the platform's command modifier. On macOS Ctrl+F is the text system's
+ * move-forward-one-character key, so it stays with the focused field (#4680).
  */
 export function isFindInChatChord(event: ChordEvent): boolean {
   if (event.altKey || event.shiftKey || event.code !== 'KeyF') return false;
-  return event.metaKey !== event.ctrlKey;
+  return isApplePlatform() ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
 }
 
 /**
