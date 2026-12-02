@@ -453,8 +453,20 @@ def install_restart_result(job_id: str) -> dict | None:
     return None
 
 
+def _current_space_refusal(result: dict) -> dict | None:
+    # The UI may already have updated, but it cannot attest to the controller.
+    # A later start clears the service's failure record.
+    if refusal := result.get("startup_refusal"):
+        failure = runtime_mod.service_start_failure()
+        if failure and failure.get("startup_refusal") == refusal and not runtime_mod.running_service_version():
+            return failure
+    return None
+
+
 def _observed_restart_result(result: dict, previous: str | None, current: str | None) -> dict | None:
     installed = result.get("installed_version")
+    if _current_space_refusal(result):
+        return result
     if current and current == installed:
         # A new Web UI can serve over the old, healthy controller after a
         # partial stop. Only the controller can attest to its release.
@@ -506,6 +518,8 @@ def blocked_upgrade_for_cli(version: str) -> dict | None:
         return None
     if outcome.get("installed_version") != version:
         return None
+    if failure := _current_space_refusal(outcome):
+        return {**outcome, "detail": failure["detail"]}
     replaced = record.get("replaced")
     if isinstance(replaced, list) and any(list(identity) in replaced for identity in _replaced_processes()):
         return outcome

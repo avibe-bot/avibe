@@ -266,14 +266,15 @@ def _service_start_failure_path() -> Path:
     return paths.get_runtime_dir() / "service-start-failure.json"
 
 
-def record_service_start_failure(code: str, *, rollback_confirmed: bool) -> None:
+def record_service_start_failure(code: str, *, rollback_confirmed: bool | None = None, startup_refusal: dict | None = None) -> None:
     """Called by the service itself, on its way out of a startup it could not finish."""
 
     try:
         write_json(_service_start_failure_path(), {
             "pid": os.getpid(),
             "code": code,
-            "rollback_confirmed": bool(rollback_confirmed),
+            **({"rollback_confirmed": rollback_confirmed} if rollback_confirmed is not None else {}),
+            **({"startup_refusal": startup_refusal} if startup_refusal is not None else {}),
             "recorded_at": time.time(),
         })
     except Exception:
@@ -302,6 +303,19 @@ def service_start_failure(pid: int | None = None, *, since: float | None = None)
     recorded_at = record.get("recorded_at")
     if since is not None and not (isinstance(recorded_at, (int, float)) and recorded_at >= since):
         return None
+    if record.get("code") == "insufficient_disk_space":
+        refusal = record.get("startup_refusal")
+        if not isinstance(refusal, dict) or refusal.get("kind") != record["code"]:
+            return None
+        need = refusal.get("need_bytes")
+        path = refusal.get("path")
+        unchanged = refusal.get("nothing_changed")
+        if type(need) is not int or need <= 0 or not isinstance(path, str) or not path or type(unchanged) is not bool:
+            return None
+        tenths = (need + 99_999_999) // 100_000_000
+        detail = "Not enough free disk space, so Avibe didn't start" + ("; nothing was changed. " if unchanged else ". ")
+        detail += f"Free at least {tenths // 10}.{tenths % 10} GB on the disk that holds {path}, then retry."
+        return {**record, "detail": detail, "receipt_reason": "runtime_not_ready"}
     if record.get("code") != SERVICE_START_FAILURE_DATABASE_DISK_FULL:
         return None
     confirmed = record.get("rollback_confirmed") is True
@@ -2166,6 +2180,8 @@ def render_status(*, detect_extra_processes: bool = True):
         status["state"] = "error"
         status["detail"] = failure["detail"]
         status["code"] = failure["code"]
+        if "startup_refusal" in failure:
+            status["startup_refusal"] = failure["startup_refusal"]
     else:
         status.pop("code", None)
     if extra_pids:

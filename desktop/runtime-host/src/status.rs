@@ -41,6 +41,7 @@ pub enum BootstrapNoticeCode {
     RuntimeNotFound,
     RuntimeInstallFailed,
     RuntimeDiscoveryFailed,
+    InsufficientDiskSpace,
     RuntimeSpawnFailed,
     RuntimeStopped,
     RuntimeOwnershipLost,
@@ -75,6 +76,10 @@ pub struct BootstrapNotice {
     pub label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub need_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nothing_changed: Option<bool>,
 }
 
 impl BootstrapNotice {
@@ -85,6 +90,8 @@ impl BootstrapNotice {
             pid: None,
             label: None,
             path: None,
+            need_bytes: None,
+            nothing_changed: None,
         }
     }
 
@@ -95,6 +102,8 @@ impl BootstrapNotice {
             pid: None,
             label: None,
             path: None,
+            need_bytes: None,
+            nothing_changed: None,
         }
     }
 
@@ -105,6 +114,8 @@ impl BootstrapNotice {
             pid: Some(pid),
             label: Some(label),
             path: None,
+            need_bytes: None,
+            nothing_changed: None,
         }
     }
 
@@ -115,6 +126,8 @@ impl BootstrapNotice {
             pid: None,
             label: None,
             path: Some(path),
+            need_bytes: None,
+            nothing_changed: None,
         }
     }
 }
