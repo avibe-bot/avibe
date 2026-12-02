@@ -2122,6 +2122,12 @@ class VibeyAgent(BaseAgent):
         runtime = self._runtimes.get(session_id)
         cwd = ((runtime.run.cwd if runtime.run is not None else "") or runtime.cwd) if runtime is not None else ""
         fields = {"session": session_id, **current_environment(cwd, self._watch_lines(session_id), shell=self._tools().shell)}
+        # The model this Session's next request uses: a rule that depends on the model (a GPT model asks first, say) can
+        # only work if the Session is told. It is a field of the per-input block, not of the cached prefix; the block
+        # carries it on the first input and again only when the Session is switched.
+        route = runtime.run.route if runtime is not None and runtime.run is not None else None
+        if route is not None and route.model:
+            fields["model"] = route.model
         if runtime is not None and runtime.run is not None and runtime.run.instructions_notice is not None:
             fields["instructions"] = runtime.run.instructions_notice
         return fields

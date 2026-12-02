@@ -897,7 +897,7 @@ async def test_a_turn_commits_its_context_once_and_shows_the_reply_once(
     rows = await harness.context_rows()
     assert [entry.kind for entry in rows] == ["input", "response", "tool_result", "response"]
     environment, typed = rows[0].message.content
-    assert environment.text.startswith(f"<environment>\nsession: {session}\ncwd: ") and typed == TextBlock(text="看一下目录")
+    assert environment.text.startswith(f"<environment>\nsession: {session}\nmodel: test-model\ncwd: ") and typed == TextBlock(text="看一下目录")
     # The shell is the one the commands run in, the job host's, not the user's login shell.
     assert f"\nshell: {harness.suite.shell}\n" in environment.text
     # The steer identity existed when the Turn owner bound the native start.

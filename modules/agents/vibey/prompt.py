@@ -128,7 +128,7 @@ def system_prompt(
 
 # --- environment block ---------------------------------------------------------
 
-ENVIRONMENT_FIELDS = ("session", "cwd", "os", "shell", "watches", "instructions")
+ENVIRONMENT_FIELDS = ("session", "model", "cwd", "os", "shell", "watches", "instructions")
 _BLOCK = re.compile(r"\A<environment>\n(?P<body>(?:[a-z]+: [^\n]*\n)*)</environment>\Z")
 
 
