@@ -10004,7 +10004,8 @@ def _device_read_scope(viewer):
     context = _request_authorization_context()
     config = _load_remote_access_config()
     instance = config.remote_access.vibe_cloud.instance_id if config and viewer[0] else None
-    owner, recent = (_device_read_owner(config, instance, context if remote else None)
+    owner, recent = (_device_read_owner(config, instance, context if remote else None,
+                                        allow_cold_lookup=not device_channel_release.SHIPS_V1)
                      if instance and viewer[2] else ({}, False))
     if remote:
         email = context.email.casefold() if viewer[2] and context.email and context.instance_id == instance else None
@@ -10016,7 +10017,8 @@ def _device_read_scope(viewer):
             and (remote or _is_direct_loopback_connection())):
         try:
             require_health_authority(context)
-            fields = {'health_history': has_health_history()}
+            # A switched read resolves history inside the admitted registry snapshot.
+            fields = {'health_history': None if device_channel_release.SHIPS_V1 else has_health_history()}
         except MobileError:
             pass
     # Without Health admission, or without a Health store, the list names no Health link. (The
@@ -10449,12 +10451,13 @@ async def device_list():
             return *snap, sign_outs, viewer[2]
 
         def paired_catalog(reg, identity):
+            from contextlib import closing
             from storage.device_legacy_provider import catalog_store
             try:
                 with catalog_store(reg) as store:
                     history = False
                     if store is not None:
-                        with store.transaction(read_only=True) as private:
+                        with closing(store.open_reader(5)) as private:
                             history = private.execute('SELECT 1 FROM health_days LIMIT 1').fetchone() is not None
                     return *snapshot(reg, identity or {}, paired_store=store), {'health_history': history}
             except ChannelRegistryUnavailable:

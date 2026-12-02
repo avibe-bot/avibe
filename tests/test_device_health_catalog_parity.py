@@ -93,7 +93,7 @@ def test_general_activity_keeps_main_events_and_types_unavailable_audits(install
     from tests.test_device_health_clear import seed, remember_owner, issuer_calls, grant_rows
     from tests.test_device_health_cleanup import swept
     pair_health_install(install, monkeypatch)
-    store, cookie, _ = seed(install)
+    store, cookie, device_id = seed(install)
     swept(store)
     store.read(['steps'], '2026-11-18', '2026-11-18', caller='synthetic-agent')
     remember_owner(install)
@@ -133,4 +133,20 @@ def test_general_activity_keeps_main_events_and_types_unavailable_audits(install
             assert 'healthRead' in kinds and 'health_activity' not in data and opened == [path]
         else:
             assert 'healthRead' not in kinds and data['health_activity'] == 'unavailable'
+            assert opened == ([path] if layout == 'read-error' else [])
+
+        # Listing the phone uses the same admitted main even if the optional
+        # Health read fails. An unknown history must not look like no history.
+        from storage import mobile_store
+        monkeypatch.setattr(mobile_store, 'has_health_history', lambda: pytest.fail('released history probe'))
+        opened.clear()
+        listing = client(cookie).get('/api/devices', base_url=ORIGIN)
+        assert listing.status_code == 200, listing.text
+        catalog = listing.get_json()
+        assert device_id in {row['id'] for row in catalog['mine']}
+        assert asked == [] and grant_rows() == before
+        if layout == 'original':
+            assert catalog['health_history'] is True and set(opened) == {path}
+        else:
+            assert catalog['health_history'] is None
             assert opened == ([path] if layout == 'read-error' else [])
