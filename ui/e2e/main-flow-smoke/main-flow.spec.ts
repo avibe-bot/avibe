@@ -301,13 +301,34 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
     const page = await context.newPage();
     const pageErrors: string[] = [];
     page.on('pageerror', (err) => pageErrors.push(err.message));
-    const trackedEventSockets: Array<{ closed: boolean }> = [];
+    type TrackedEventSocket = {
+      id: number;
+      phase: 'before_s3_drop' | 'after_s3_drop' | 'after_reload' | 'after_logout';
+      closed: boolean;
+      closed_in_phase: string | null;
+      received_login_required_frame: boolean;
+    };
+    let wsPhase: TrackedEventSocket['phase'] = 'before_s3_drop';
+    const trackedEventSockets: TrackedEventSocket[] = [];
     page.on('websocket', (ws) => {
       try {
         if (new URL(ws.url()).pathname === '/api/events') {
-          const entry = { closed: ws.isClosed() };
+          const entry: TrackedEventSocket = {
+            id: trackedEventSockets.length + 1,
+            phase: wsPhase,
+            closed: ws.isClosed(),
+            closed_in_phase: ws.isClosed() ? wsPhase : null,
+            received_login_required_frame: false,
+          };
+          ws.on('framereceived', ({ payload }) => {
+            const text = typeof payload === 'string' ? payload : payload.toString('utf8');
+            if (text.includes('event: remote.authorization') && text.includes('remote_access_login_required')) {
+              entry.received_login_required_frame = true;
+            }
+          });
           ws.on('close', () => {
             entry.closed = true;
+            entry.closed_in_phase = wsPhase;
           });
           trackedEventSockets.push(entry);
         }
@@ -428,6 +449,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
         Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
         document.dispatchEvent(new Event('visibilitychange'));
       });
+      wsPhase = 'after_s3_drop';
       const droppedStreams = await harness.dropEventStreams('a');
       expect(droppedStreams).toBeGreaterThanOrEqual(1);
 
@@ -462,6 +484,8 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       await expect(assistantRows(page).filter({ hasText: reply2 })).toHaveCount(1, { timeout: 30_000 });
 
       // Reload persistence: both independent replies must survive reload from real SQLite.
+      const statsBeforeReload = await harness.eventStreamStats('a');
+      wsPhase = 'after_reload';
       await page.reload();
       await expect(assistantRows(page).filter({ hasText: reply1 })).toHaveCount(1, { timeout: 25_000 });
       await expect(assistantRows(page).filter({ hasText: reply2 })).toHaveCount(1, { timeout: 25_000 });
@@ -555,19 +579,30 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       // clears the browser cookie, intercepts fresh navigation, and rejects pre-logout cookie replay.
       await expect(page).toHaveURL(new RegExp(`/chat/${sessionId}$`));
       await expect.poll(
-        () => trackedEventSockets.filter((s) => !s.closed).length,
+        () => trackedEventSockets.filter((s) => s.phase === 'after_reload' && !s.closed).length,
         { timeout: 15_000 },
       ).toBeGreaterThanOrEqual(1);
       await expect.poll(
-        async () => (await harness.eventStreamStats('a')).active,
+        async () => {
+          const stats = await harness.eventStreamStats('a');
+          return stats.active >= 1
+            && stats.active_stream_ids.every((id) => id > statsBeforeReload.total_opened);
+        },
         { timeout: 15_000 },
-      ).toBeGreaterThanOrEqual(1);
-      const preLogoutOpenSockets = trackedEventSockets.filter((s) => !s.closed);
+      ).toBe(true);
+      const currentDocPreLogoutSockets = trackedEventSockets.filter(
+        (s) => s.phase === 'after_reload' && !s.closed,
+      );
+      const priorDocUnclosedInPlaywright = trackedEventSockets.filter(
+        (s) => s.phase !== 'after_reload' && !s.closed,
+      );
       const preLogoutEventStats = await harness.eventStreamStats('a');
+      expect(currentDocPreLogoutSockets.length).toBe(preLogoutEventStats.active);
 
       const csrfResp = await context.request.get(`${origin}/api/csrf-token`);
       expect(csrfResp.status()).toBe(200);
       const { csrf_token: csrfToken } = await csrfResp.json() as { csrf_token: string };
+      wsPhase = 'after_logout';
       const logoutResp = await context.request.post(`${origin}/auth/logout`, {
         headers: { Origin: origin, 'X-Vibe-CSRF-Token': csrfToken, 'Content-Type': 'application/json' },
         data: {},
@@ -575,31 +610,97 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       expect(logoutResp.status()).toBe(200);
       expect((await logoutResp.json() as { ok: boolean }).ok).toBe(true);
 
-      // 1. Observe the original pre-logout `/api/events` subscription on the already-open tab
-      //    actually close on both client WebSocket and server proxy, with zero surviving streams.
-      await expect.poll(
-        () => preLogoutOpenSockets.every((s) => s.closed),
-        { timeout: 15_000 },
-      ).toBe(true);
-      await expect.poll(
-        async () => {
-          const stats = await harness.eventStreamStats('a');
-          return stats.active === 0 && stats.total_closed > preLogoutEventStats.total_closed;
-        },
-        { timeout: 15_000 },
-      ).toBe(true);
+      // Collect all three post-logout observations (browser socket listener, proxy active/closed,
+      // and existing open tab navigation) and always record sanitized evidence even if an earlier
+      // assertion fails, without weakening or swallowing any assertion.
+      const logoutFailures: Error[] = [];
+      try {
+        await expect.poll(
+          () => currentDocPreLogoutSockets.every((s) => s.closed),
+          { timeout: 15_000 },
+        ).toBe(true);
+      } catch (err) {
+        logoutFailures.push(err instanceof Error ? err : new Error(String(err)));
+      }
+
+      try {
+        await expect.poll(
+          async () => {
+            const stats = await harness.eventStreamStats('a');
+            return stats.active === 0
+              && stats.active_stream_ids.length === 0
+              && stats.total_closed >= preLogoutEventStats.total_closed + preLogoutEventStats.active;
+          },
+          { timeout: 15_000 },
+        ).toBe(true);
+      } catch (err) {
+        logoutFailures.push(err instanceof Error ? err : new Error(String(err)));
+      }
       const postLogoutEventStats = await harness.eventStreamStats('a');
 
-      // 2. Observe the already-open tab ITSELF leave the workbench and land on IdP login
-      //    (do NOT substitute a fresh tab for this proof).
-      await expect(page.locator('#approve-login')).toBeVisible({ timeout: 20_000 });
-      await expect(page.locator('[data-composer-root]')).toHaveCount(0);
-      expect(new URL(page.url()).origin).toBe(harness.info.idp_origin);
+      try {
+        await expect(page.locator('#approve-login')).toBeVisible({ timeout: 20_000 });
+        await expect(page.locator('[data-composer-root]')).toHaveCount(0);
+        expect(new URL(page.url()).origin).toBe(harness.info.idp_origin);
+      } catch (err) {
+        logoutFailures.push(err instanceof Error ? err : new Error(String(err)));
+      }
+
+      const existingTabUrl = new URL(page.url());
+      const existingTabApproveVisible = await page.locator('#approve-login').isVisible();
+      const existingTabComposerCount = await page.locator('[data-composer-root]').count();
+      const existingTabRedirectedToIdp =
+        existingTabApproveVisible
+        && existingTabComposerCount === 0
+        && existingTabUrl.origin === harness.info.idp_origin;
+
+      const cookiesAfterLogout = await context.cookies(origin);
+      const cookieClearedInBrowser = !cookiesAfterLogout.some((c) => c.name === '__Host-vibe_remote_session');
+
+      const logoutObserved: Record<string, unknown> = {
+        logout_status: logoutResp.status(),
+        pre_logout_browser_current_doc_open_count: currentDocPreLogoutSockets.length,
+        pre_logout_browser_prior_doc_unclosed_count: priorDocUnclosedInPlaywright.length,
+        pre_logout_proxy_active_count: preLogoutEventStats.active,
+        pre_logout_proxy_active_stream_ids: preLogoutEventStats.active_stream_ids,
+        post_logout_browser_current_doc_all_closed: currentDocPreLogoutSockets.every((s) => s.closed),
+        post_logout_browser_current_doc_received_revocation_frame: currentDocPreLogoutSockets.every(
+          (s) => s.received_login_required_frame,
+        ),
+        tracked_browser_sockets: trackedEventSockets.map((s) => ({
+          id: s.id,
+          phase: s.phase,
+          closed: s.closed,
+          closed_in_phase: s.closed_in_phase,
+          received_login_required_frame: s.received_login_required_frame,
+        })),
+        server_active_event_streams_after_logout: postLogoutEventStats.active,
+        server_active_stream_ids_after_logout: postLogoutEventStats.active_stream_ids,
+        server_closed_event_streams_delta: postLogoutEventStats.total_closed - preLogoutEventStats.total_closed,
+        existing_open_tab_redirected_to_idp: existingTabRedirectedToIdp,
+        existing_open_tab_pathname: existingTabUrl.pathname,
+        existing_open_tab_approve_visible: existingTabApproveVisible,
+        existing_open_tab_composer_count: existingTabComposerCount,
+        cookie_cleared_in_browser: cookieClearedInBrowser,
+      };
+
+      if (logoutFailures.length > 0) {
+        evidence.push({
+          id: 'BSMOKE-005',
+          kind: 'positive',
+          engine,
+          status: 'failed',
+          observed: {
+            ...logoutObserved,
+            failure_count: logoutFailures.length,
+          },
+        });
+        throw logoutFailures[0];
+      }
 
       // 3. Keep existing checks: cookie cleared in browser, fresh tab root also intercepted,
       //    and pre-logout cookie replay rejected across /api/session, /api/sessions, and /api/events.
-      const cookiesAfterLogout = await context.cookies(origin);
-      expect(cookiesAfterLogout.some((c) => c.name === '__Host-vibe_remote_session')).toBe(false);
+      expect(cookieClearedInBrowser).toBe(true);
 
       const postLogoutPage = await context.newPage();
       try {
@@ -643,13 +744,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
         engine,
         status: 'passed',
         observed: {
-          logout_status: logoutResp.status(),
-          pre_logout_open_event_ws_count: preLogoutOpenSockets.length,
-          pre_logout_event_ws_closed_on_logout: preLogoutOpenSockets.every((s) => s.closed),
-          server_active_event_streams_after_logout: postLogoutEventStats.active,
-          server_closed_event_streams_delta: postLogoutEventStats.total_closed - preLogoutEventStats.total_closed,
-          existing_open_tab_redirected_to_idp: true,
-          cookie_cleared_in_browser: true,
+          ...logoutObserved,
           post_logout_root_intercepted: true,
         },
       });

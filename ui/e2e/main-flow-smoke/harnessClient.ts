@@ -135,12 +135,22 @@ export class ManagedHarness {
     return body.dropped;
   }
 
-  async eventStreamStats(instanceTag: string): Promise<{ active: number; total_opened: number; total_closed: number }> {
+  async eventStreamStats(instanceTag: string): Promise<{
+    active: number;
+    active_stream_ids: number[];
+    total_opened: number;
+    total_closed: number;
+  }> {
     const res = await fetch(
       `${this.info.control_url}/__control/event-stream-stats?instance=${encodeURIComponent(instanceTag)}`,
     );
     if (!res.ok) throw new Error(`Failed to read event stream stats (${res.status})`);
-    return await res.json() as { active: number; total_opened: number; total_closed: number };
+    return await res.json() as {
+      active: number;
+      active_stream_ids: number[];
+      total_opened: number;
+      total_closed: number;
+    };
   }
 
   async idpStats(): Promise<{

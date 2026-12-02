@@ -585,7 +585,7 @@ class LoopbackTLSProxy:
         self._servers: list[asyncio.AbstractServer] = []
         self._ready = threading.Event()
         self._start_error: BaseException | None = None
-        self._active_event_streams: set[tuple[asyncio.StreamWriter, asyncio.StreamWriter]] = set()
+        self._active_event_streams: dict[int, tuple[asyncio.StreamWriter, asyncio.StreamWriter]] = {}
         self._total_event_streams_opened = 0
         self._total_event_streams_closed = 0
 
@@ -650,7 +650,7 @@ class LoopbackTLSProxy:
         client_writer: asyncio.StreamWriter,
     ) -> None:
         upstream_writer: asyncio.StreamWriter | None = None
-        stream_pair: tuple[asyncio.StreamWriter, asyncio.StreamWriter] | None = None
+        stream_id: int | None = None
         try:
             raw_head = await asyncio.wait_for(client_reader.readuntil(b"\r\n\r\n"), timeout=15)
             head_text = raw_head[:-4].decode("latin-1")
@@ -700,9 +700,9 @@ class LoopbackTLSProxy:
             await upstream_writer.drain()
 
             if is_event_stream:
-                stream_pair = (client_writer, upstream_writer)
-                self._active_event_streams.add(stream_pair)
                 self._total_event_streams_opened += 1
+                stream_id = self._total_event_streams_opened
+                self._active_event_streams[stream_id] = (client_writer, upstream_writer)
 
                 async def _pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
                     try:
@@ -765,8 +765,8 @@ class LoopbackTLSProxy:
         except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.CancelledError):
             pass
         finally:
-            if stream_pair is not None:
-                self._active_event_streams.discard(stream_pair)
+            if stream_id is not None:
+                self._active_event_streams.pop(stream_id, None)
                 self._total_event_streams_closed += 1
             for writer in (upstream_writer, client_writer):
                 if writer is not None:
@@ -779,26 +779,27 @@ class LoopbackTLSProxy:
             return 0
 
         async def _drop() -> int:
-            pairs = list(self._active_event_streams)
-            for client_w, upstream_w in pairs:
+            items = list(self._active_event_streams.items())
+            for sid, (client_w, upstream_w) in items:
+                self._active_event_streams.pop(sid, None)
                 for writer in (client_w, upstream_w):
                     with suppress(Exception):
                         transport = writer.transport
                         if transport is not None:
                             transport.abort()
                         writer.close()
-            self._active_event_streams.clear()
-            return len(pairs)
+            return len(items)
 
         return int(asyncio.run_coroutine_threadsafe(_drop(), self._loop).result(timeout=5))
 
-    def event_stream_stats(self) -> dict[str, int]:
+    def event_stream_stats(self) -> dict[str, Any]:
         if self._loop is None:
-            return {"active": 0, "total_opened": 0, "total_closed": 0}
+            return {"active": 0, "active_stream_ids": [], "total_opened": 0, "total_closed": 0}
 
-        async def _stats() -> dict[str, int]:
+        async def _stats() -> dict[str, Any]:
             return {
                 "active": len(self._active_event_streams),
+                "active_stream_ids": sorted(self._active_event_streams.keys()),
                 "total_opened": self._total_event_streams_opened,
                 "total_closed": self._total_event_streams_closed,
             }
@@ -810,7 +811,7 @@ class LoopbackTLSProxy:
             async def _shutdown() -> None:
                 for server in self._servers:
                     server.close()
-                for client_w, upstream_w in list(self._active_event_streams):
+                for client_w, upstream_w in list(self._active_event_streams.values()):
                     for writer in (client_w, upstream_w):
                         with suppress(Exception):
                             writer.close()
