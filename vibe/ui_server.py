@@ -10460,7 +10460,9 @@ async def device_list():
                     history = False
                     if store is not None:
                         with closing(store.open_reader(5)) as private:
-                            history = private.execute('SELECT 1 FROM health_days LIMIT 1').fetchone() is not None
+                            history = private.execute(
+                                'SELECT 1 FROM health_days h JOIN devices d ON d.id=h.device_id '
+                                'WHERE d.instance_id=? LIMIT 1', (scope[0],)).fetchone() is not None
                     return *snapshot(reg, identity or {}, paired_store=store), {'health_history': history}
             except ChannelRegistryUnavailable:
                 raise  # never widen authorization on a registry failure

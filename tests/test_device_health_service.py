@@ -713,8 +713,36 @@ def test_repaired_instance_fresh_consent_does_not_reimport_former_days(phones, i
     install.save()
     assert reconcile_instance_binding(instance_id='inst_repaired', instance_kind='personal',
                                       previous_instance_id=previous)['ready']
-    repaired, _ = signed_phones(install).add('after-repair')
+    repaired, browser = signed_phones(install).add('after-repair')
+
+    def check_routes(connected):
+        from tests.test_instance_device_registry import ORIGIN
+        from vibe import ui_server
+        for reader, origin in ((browser, ORIGIN), (ui_server.app.test_client(), 'http://127.0.0.1:5123')):
+            def get(path):
+                return reader.get('/api/devices' + path, base_url=origin)
+            listed = get('')
+            assert listed.status_code == 200, listed.text
+            page = listed.get_json()
+            assert page['health_history'] is connected and not page['unlinked_health']
+            activity = get('/activity')
+            assert activity.status_code == 200, activity.text
+            assert all(r.get('device_id') != old.device for r in activity.get_json()['items'] if r['kind'] == 'healthRead')
+            detail = get(f'/{old.device}/health')
+            assert (detail.status_code, detail.get_json()) == (404, {'error': 'device_not_found'})
+            audit = get(f'/{old.device}/health/reads')
+            assert audit.status_code == 200 and not audit.get_json()['items'], audit.text
+            if connected:
+                current = get(f'/{repaired.device}/health')
+                assert current.status_code == 200 and current.get_json()['function']['data'] == ['steps'], current.text
+    if changed_secret:
+        with pytest.raises(MobileError, match='not_connected'):
+            day()
+        assert devices.health_status(ctx) == {'read_allowed':True,'connected':False,'metrics':{}}
+        check_routes(False)
     connect(repaired, ctx, ['steps'])
+    if changed_secret:
+        check_routes(True)
     assert devices.health_status(ctx)['device']['id'] == repaired.device
     unseen = day()
     assert (unseen['day'], unseen['availability'], unseen['value']) == (yesterday, 'not_synced', None)
