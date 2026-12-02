@@ -65,6 +65,10 @@ def test_refused_start_and_retry(monkeypatch, tmp_path, capsys, recovered):
     client = app.test_client()
     web = client.get('/status').get_json()
     control = client.post('/api/control', json={'action': 'status'}, headers=csrf_headers(client)).get_json()['status']
+    zh = client.get('/status', headers={'Accept-Language': 'zh-CN'}).get_json()
+    assert '2.2 GB' in zh['detail'] and '/database' in zh['detail']
+    assert 'Avibe 没有启动' in zh['detail'] and ('数据没有改动' in zh['detail']) is (not recovered)
+    assert zh['startup_refusal'] == expected
     for status in [payload, web, control]:
         assert status['startup_refusal'] == expected
         assert status['detail'] == text
@@ -74,8 +78,10 @@ def test_refused_start_and_retry(monkeypatch, tmp_path, capsys, recovered):
         start()
         raise RuntimeError('child did not acquire lock')
     monkeypatch.setattr(runtime, 'start_service', refuse_again)
-    response = client.post('/api/control', json={'action': 'start'}, headers=csrf_headers(client))
+    response = client.post('/api/control', json={'action': 'start'},
+                           headers={**csrf_headers(client), 'Accept-Language': 'zh-CN'})
     assert response.status_code == 409
+    assert response.get_json()['error'] == response.get_json()['status']['detail'] == zh['detail']
     assert response.get_json()['status']['startup_refusal'] == expected
 
     # A new Desktop asks for details; older shells get their exact v1 fallback.

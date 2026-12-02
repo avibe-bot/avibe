@@ -288,6 +288,14 @@ def clear_service_start_failure() -> None:
         logger.debug("Could not clear the service start failure record", exc_info=True)
 
 
+def space_refusal_detail(refusal: dict, language: str = "en") -> str:
+    from vibe.i18n import t
+
+    tenths = (refusal["need_bytes"] + 99_999_999) // 100_000_000
+    key = "storage.startup.insufficientSpaceUnchanged" if refusal["nothing_changed"] else "storage.startup.insufficientSpace"
+    return t(key, language, need=f"{tenths // 10}.{tenths % 10} GB", path=refusal["path"])
+
+
 def service_start_failure(pid: int | None = None, *, since: float | None = None) -> dict | None:
     """The recorded failure with its user-facing ``detail``.
 
@@ -312,10 +320,7 @@ def service_start_failure(pid: int | None = None, *, since: float | None = None)
         unchanged = refusal.get("nothing_changed")
         if type(need) is not int or need <= 0 or not isinstance(path, str) or not path or type(unchanged) is not bool:
             return None
-        tenths = (need + 99_999_999) // 100_000_000
-        detail = "Not enough free disk space, so Avibe didn't start" + ("; nothing was changed. " if unchanged else ". ")
-        detail += f"Free at least {tenths // 10}.{tenths % 10} GB on the disk that holds {path}, then retry."
-        return {**record, "detail": detail, "receipt_reason": "runtime_not_ready"}
+        return {**record, "detail": space_refusal_detail(refusal), "receipt_reason": "runtime_not_ready"}
     if record.get("code") != SERVICE_START_FAILURE_DATABASE_DISK_FULL:
         return None
     confirmed = record.get("rollback_confirmed") is True
