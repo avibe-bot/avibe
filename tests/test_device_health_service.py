@@ -623,6 +623,37 @@ def test_first_channel_observation_after_same_owner_repair_keeps_history(phones,
     assert not store.active_device() and values(store) == before
 
 
+def test_repaired_instance_fresh_consent_does_not_reimport_former_days(phones, install):
+    """A released day stays on disk, but belongs to its original instance ID."""
+    from datetime import timedelta
+    from tests.test_mobile_health import upload_payload
+
+    store, add = phones
+    old = add('owner', 'before-repair').enroll()
+    ctx = invocation()
+    gid = connect(old, ctx, ['steps'])
+    yesterday = (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
+    with old.writer() as w:
+        body = dict(upload_payload(seq=2, day=yesterday, names=['steps']), stream='recent', grant_id=gid)
+        assert w.upload(old.token, body)['accepted_seq'] == 2
+    def day():
+        return devices.health_read(ctx, ['steps'], start=yesterday, end=yesterday)['metrics']['steps']['items'][0]
+    assert day()['value'] == {'count': 987654321}
+    prior = values(store)
+    from storage.remote_access_authorization_service import reconcile_instance_binding
+    previous = install.remote_access.vibe_cloud.instance_id
+    install.remote_access.vibe_cloud.instance_id = 'inst_repaired'
+    install.save()
+    assert reconcile_instance_binding(instance_id='inst_repaired', instance_kind='personal',
+                                      previous_instance_id=previous)['ready']
+    repaired, _ = signed_phones(install).add('after-repair')
+    connect(repaired, ctx, ['steps'])
+    assert devices.health_status(ctx)['device']['id'] == repaired.device
+    unseen = day()
+    assert (unseen['day'], unseen['availability'], unseen['value']) == (yesterday, 'not_synced', None)
+    assert set(prior) <= set(values(store))
+
+
 @pytest.mark.parametrize('prior',['adoptable','unactivated'])
 def test_erase_fences_unspent_legacy_and_unactivated_channel_work(phones,prior):
     from core.handlers import device_health_transaction as tx
