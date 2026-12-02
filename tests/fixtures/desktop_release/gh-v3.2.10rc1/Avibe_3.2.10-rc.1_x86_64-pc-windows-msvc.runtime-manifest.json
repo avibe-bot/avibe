@@ -1,0 +1,28 @@
+{
+  "arch": "x86_64",
+  "archive": "runtime.zip",
+  "archive_sha256": "db4afcdd59e95377a7ffabd72da1e527b82ea9cef84ee79779fd7c8bf729d792",
+  "archive_size": 189331063,
+  "avibe_wheel": {
+    "name": "avibe_os-3.2.10rc1-py3-none-any.whl",
+    "sha256": "635b39e7e139d6961936357c6f5586c43ab5cfc9867fb352ad26156c2cfd3de2"
+  },
+  "entry_count": 40495,
+  "node_distribution": {
+    "sha256": "cbc74b5e0982c9dbb41525fd8fb5dcd32fbee237863f7829072f4639a1ce5f20",
+    "url": "https://nodejs.org/dist/v22.23.4/node-v22.23.4-win-x64.zip"
+  },
+  "node_entrypoint": "tools/bin/node.exe",
+  "npm_entrypoint": "tools/npm/bin/npm-cli.js",
+  "npm_version": "10.9.9",
+  "os": "windows",
+  "python_distribution": {
+    "sha256": "1f2ab53880fc67ea323398c6388e05af28addc99a8e389209f08a51fdff4b149",
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261026/cpython-3.12.16%2B20261026-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+  },
+  "python_entrypoint": "python/python.exe",
+  "runtime_version": "3.2.10rc1",
+  "schema_version": 2,
+  "tree_sha256": "e1d036feaebcb558337c24d65278abc09efb675f3b7a224e6fb20523650b0a06",
+  "unpacked_size": 494352432
+}

@@ -28,6 +28,11 @@ fn main() {
     {
         panic!("app-lock-e2e authentication substitutes must never ship in release builds");
     }
+    if std::env::var_os("CARGO_FEATURE_SHOW_WINDOW_PROBE").is_some()
+        && std::env::var("PROFILE").as_deref() == Ok("release")
+    {
+        panic!("show-window-probe must never ship in release builds");
+    }
     println!("cargo:rerun-if-env-changed=AVIBE_DESKTOP_UPDATER_PUBLIC_KEY");
     // Application commands are ungated by default in Tauri v2: any page loaded in
     // any window could invoke them. Declaring them here makes `tauri-build`
@@ -50,6 +55,7 @@ fn main() {
         "bootstrap_status",
         "bootstrap_retry",
         "open_install_docs",
+        "open_support_mail",
         "open_app_window",
         "computer_use_enable",
         "computer_use_disable",

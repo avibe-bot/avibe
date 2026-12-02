@@ -131,7 +131,7 @@ fn the_bootstrap_capability_is_scoped_to_the_shell_window() {
 }
 
 #[test]
-fn the_bootstrap_capability_grants_only_the_three_shell_commands() {
+fn the_bootstrap_capability_grants_only_the_four_shell_commands() {
     let capability = capability();
     let permissions: Vec<&str> = capability["permissions"]
         .as_array()
@@ -147,6 +147,7 @@ fn the_bootstrap_capability_grants_only_the_three_shell_commands() {
             "allow-bootstrap-status",
             "allow-bootstrap-retry",
             "allow-open-install-docs",
+            "allow-open-support-mail",
         ],
         "widening this list widens what a WebView can ask the shell to do"
     );
@@ -696,6 +697,7 @@ fn every_shell_command_is_declared_so_its_permission_exists() {
         "bootstrap_status",
         "bootstrap_retry",
         "open_install_docs",
+        "open_support_mail",
         "open_app_window",
         "computer_use_enable",
         "computer_use_disable",
@@ -776,6 +778,23 @@ fn installation_help_is_a_fixed_bootstrap_only_destination() {
     assert!(
         source.contains("instance_client::is_current_runtime(window) && is_bootstrap_page_url(&url)"),
         "bootstrap commands must check both the invoking role and its bundled page"
+    );
+}
+
+#[test]
+fn support_mail_is_a_fixed_bootstrap_only_destination() {
+    let source = shipping_source("src/lib.rs");
+    assert!(
+        source.contains("\"mailto:support@avibe.bot\""),
+        "the support mail action must use the fixed product support address"
+    );
+    assert!(
+        source.contains("fn open_support_mail(window: Webview)"),
+        "the command must accept no URL or protocol argument from the WebView"
+    );
+    assert!(
+        source.contains("ensure_shell_ui(&window)?;"),
+        "bootstrap commands must enforce the shell UI gate"
     );
 }
 
@@ -1195,9 +1214,9 @@ fn native_lifecycle_controls_never_add_a_webview_permission() {
     ] {
         assert!(source.contains(required), "native lifecycle wiring missing {required}");
     }
-    // The three bootstrap commands, the native app window command, the
+    // The four bootstrap commands, the native app window command, the
     // three narrow Computer Use actions, and the update-panel readiness signal.
-    assert_eq!(source.matches("#[tauri::command]").count(), 8);
+    assert_eq!(source.matches("#[tauri::command]").count(), 9);
     for permission in capability()["permissions"].as_array().expect("capability permissions") {
         let permission = permission.as_str().expect("string permission");
         assert!(!permission.contains("autostart") && !permission.contains("tray") && !permission.contains("dialog"));

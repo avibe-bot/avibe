@@ -106,7 +106,21 @@ def end_idle(target):
             links.revoke(reg,scope & (c.epoch == target['epoch']) & c.grant_id.is_not(None),now)
 
 
-def finish_cleanup():
+def paired(reg, opener):
+    """An explicit paired opener must return evidence, never select the released policy on a miss."""
+    if opener is None:
+        return None
+    from storage.device_cutover import CutoverNotReady, SealedSource
+    try:
+        source = opener(reg)
+    except CutoverNotReady:
+        raise MobileError('private_storage_unavailable',503) from None
+    if not isinstance(source, SealedSource):
+        raise MobileError('private_storage_unavailable',503)
+    return source
+
+
+def finish_cleanup(*, open_source=None):
     with get_cached_sqlite_engine().connect() as reg:
         hints = list(reg.scalars(select(state_meta.c.key).where(_cleanup_scope()).limit(128)))
     deferred = False
@@ -125,7 +139,8 @@ def finish_cleanup():
             c = links.links.c
             successor = reg.scalar(select(c.grant_id).where(c.health_device_id == g.mobile,c.grant_id.is_not(None)))
             if not successor:
-                store = MobileStore(existing_only=True)
+                source = paired(reg,open_source)
+                store = source.mobile_store() if source is not None else MobileStore(existing_only=True)
                 with store.transaction() as db:
                     queue.require_incarnation(db,_queue_id(reg))
                     proposal = db.execute('SELECT 1 FROM channel_health_proposals WHERE id=? AND identity=?',
@@ -133,8 +148,8 @@ def finish_cleanup():
                     if not proposal:
                         deferred = True
                         continue  # One missing proposal cannot retire another phone or stall its work.
-                    if db.execute('SELECT 1 FROM devices WHERE id=? AND instance_id=? AND owner_subject=? AND revoked_at IS NULL',
-                                  (g.mobile,g.instance,g.owner)).fetchone():
+                    where, args = sources.data._live_row(g, g.mobile, source)
+                    if db.execute('SELECT 1 FROM devices WHERE ' + where, args).fetchone():
                         store.revoke_locked(db, device_id=g.mobile,caller='device_sign_out')
             reg.execute(state_meta.delete().where(state_meta.c.key == key, state_meta.c.value_json == raw))
     return deferred
@@ -234,13 +249,15 @@ def _verified_store(frozen_file, registered_queue, source=None):
     return source.mobile_store() if source is not None else MobileStore(existing_only=True)
 
 
-def finish_erase(expected, *, source=None):
+def finish_erase(expected, *, source=None, open_source=None):
     """A stale worker may not begin another erase, even after re-pair/re-enrollment."""
     if expected is None or not device_channel_release.SHIPS_V1:
         return
     with writer() as reg:
         if pending(reg) != expected:
             return
+        if open_source is not None:
+            source = paired(reg, open_source)
         try:
             intent = json.loads(expected)
             valid = (set(intent) == {'nonce','file','queue','caller','session','at'} and links.usable_epoch(intent['nonce'])
@@ -262,10 +279,10 @@ def finish_erase(expected, *, source=None):
         reg.execute(state_meta.delete().where(state_meta.c.key == sources.ERASE_ROOT, state_meta.c.value_json == expected))
 
 
-def erase(*, caller, session=None):
+def erase(*, caller, session=None, open_source=None):
     with writer() as reg:
-        intent = begin_erase(reg, caller=caller, session=session)
-    finish_erase(intent)
+        intent = begin_erase(reg, caller=caller, session=session, source=paired(reg, open_source))
+    finish_erase(intent, open_source=open_source)
     return {'purged': True}
 
 
@@ -285,8 +302,9 @@ def _unindexed_target(reg, scope, owner, source=None):
             raise MobileError('private_storage_unavailable',503)
         return None, None
     with closing(open_mobile_reader(path, source=source)) as db:
-        row = db.execute('SELECT id,instance_id,credential_hash FROM devices WHERE revoked_at IS NULL '
-                         'ORDER BY created_at DESC LIMIT 1').fetchone()
+        where, params = (' AND instance_id=?', (scope[0],)) if source is not None else ('', ())
+        row = db.execute('SELECT id,instance_id,credential_hash FROM devices WHERE revoked_at IS NULL'
+                         + where + ' ORDER BY created_at DESC,id LIMIT 1',params).fetchone()
     if row is None:
         return None, None
     mid, instance, digest = row
@@ -336,12 +354,14 @@ def withdraw(reg, owner, *, scope, device=None, session=None, caller='devices', 
     return {'disconnected': mid is not None}
 
 
-def finish_withdrawal(expected, *, source=None):
+def finish_withdrawal(expected, *, source=None, open_source=None):
     if expected is None or not device_channel_release.SHIPS_V1:
         return
     with writer() as reg:
         if pending_withdrawal(reg) != expected:
             return
+        if open_source is not None:
+            source = paired(reg, open_source)
         try:
             intent = json.loads(expected)
             instance, binding, pairing = intent['scope']
@@ -365,8 +385,14 @@ def finish_withdrawal(expected, *, source=None):
                                         (grant.id,grant.identity)).fetchone():
                 raise MobileError('private_storage_unavailable',503)
             if mid:
-                row = db.execute('SELECT owner_subject,credential_hash FROM devices WHERE id=? AND instance_id=? '
-                                 'AND revoked_at IS NULL', (mid,instance)).fetchone()
-                if row and ((grant and row[0] == owner) or (not grant and row[1] == intent['digest'])):
+                if source is not None:
+                    live = db.execute('SELECT credential_hash FROM devices WHERE id=? AND instance_id=? '
+                                      'AND revoked_at IS NULL',(mid,instance)).fetchone()
+                    exact = live and (grant or live[0] == intent['digest'])
+                else:
+                    row = db.execute('SELECT owner_subject,credential_hash FROM devices WHERE id=? AND instance_id=? '
+                                     'AND revoked_at IS NULL', (mid,instance)).fetchone()
+                    exact = row and ((grant and row[0] == owner) or (not grant and row[1] == intent['digest']))
+                if exact:
                     store.revoke_locked(db,device_id=mid,caller=intent['caller'],session_id=intent['session'])
         reg.execute(state_meta.delete().where(state_meta.c.key == sources.WITHDRAW_ROOT, state_meta.c.value_json == expected))

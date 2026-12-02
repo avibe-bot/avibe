@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 
-def run(action: str, home: Path) -> dict:
+def run(action: str, home: Path, *, expect) -> None:
     from sqlalchemy import select
 
     from core import skill_observability as observations
@@ -23,7 +23,7 @@ def run(action: str, home: Path) -> dict:
     from storage import agent_events_service, resource_access_service as acl, skill_observability as skills, vault_service as vault
     from storage.agent_transcript import SQLiteTranscriptStore
     from storage.db import create_sqlite_engine
-    from storage.models import agent_events, skill_catalogs, state_meta, vault_audit, vault_audit_access_snapshots, vault_secrets
+    from storage.models import agent_events, messages, skill_catalogs, state_meta, vault_audit, vault_audit_access_snapshots, vault_secrets
     from storage.sessions_service import SQLiteSessionsService
     from storage.vault_crypto import Sealed
     from vibe.authorization import AuthorizationContext
@@ -73,10 +73,12 @@ def run(action: str, home: Path) -> dict:
             observation["metadata"]["observed_at"] = skills.timestamp(now)
             second = deepcopy(observation)
             second["id"] += "-shared"
-            with patch("storage.compatibility.VERIFIED_PREDECESSOR_EPOCH", 3):
-                asyncio.run(store.append_response(session, message, final=True, cache=record))
+            with patch("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", 3):
+                response = asyncio.run(store.append_response(session, message, final=True, cache=record))
                 asyncio.run(store.append_audit(session, "attempt", {"version": 1, "cache": record, "cache_state": [record]}))
                 with engine.begin() as conn:
+                    raw = conn.execute(select(messages.c.content_json).where(messages.c.id == response.row_id)).scalar_one()
+                    assert "prefix" not in json.loads(raw)["model"]["cache"], "candidate wrote inline cache state"
                     for item in (observation, second):
                         assert skills.record(conn, item, enabled=lambda: True, now=now) == "accepted"
                     assert all("entries_ref" in json.loads(raw) for _, raw in raw_events(conn, [observation["id"], second["id"]]))
@@ -106,28 +108,29 @@ def run(action: str, home: Path) -> dict:
         session, record = fixture["session"], fixture["record"]
         now = datetime.fromisoformat(fixture["now"])
         if action in ("epoch3-seed", "epoch3-read", "epoch3-exercise"):
-            assert asyncio.run(restored(session)) == [record], "released cache reader lost normalized prefix state"
+            expect(asyncio.run(restored(session)) == [record], "cache")
             with engine.connect() as conn:
-                assert raw_events(conn, [fixture["observation"]["id"], fixture["second"]["id"]]) == fixture["events"]
+                expect(raw_events(conn, [fixture["observation"]["id"], fixture["second"]["id"]]) == fixture["events"], "catalog")
                 events = agent_events_service.list_session_events(conn, session_id=session)
-                assert len([e for e in events if e["event_type"] == "skill.catalog_result"
-                            and e["content"] == fixture["observation"]["content"]]) == 2
-                assert sorted(row["id"] for row in vault.list_audit(conn, user_context=member) if row["event"] == "proxied") == fixture["visible"]
+                expect(len([e for e in events if e["event_type"] == "skill.catalog_result"
+                            and e["content"] == fixture["observation"]["content"]]) == 2, "catalog")
+                visible = sorted(row["id"] for row in vault.list_audit(conn, user_context=member) if row["event"] == "proxied")
+                expect(visible == fixture["visible"], "vault")
         if action == "epoch3-exercise":
             # Execute the old binary's real inline writer and duplicate receipt.
             with engine.begin() as conn:
-                assert skills.record(conn, fixture["observation"], enabled=lambda: True, now=now) == "duplicate"
-                assert raw_events(conn, [fixture["observation"]["id"], fixture["second"]["id"]]) == fixture["events"]
+                expect(skills.record(conn, fixture["observation"], enabled=lambda: True, now=now) == "duplicate", "catalog")
+                expect(raw_events(conn, [fixture["observation"]["id"], fixture["second"]["id"]]) == fixture["events"], "catalog")
                 inline = deepcopy(fixture["observation"])
                 inline["id"] += "-old-writer"
-                assert skills.record(conn, inline, enabled=lambda: True, now=now) == "accepted"
+                expect(skills.record(conn, inline, enabled=lambda: True, now=now) == "accepted", "catalog")
                 # Old clear must trigger GC without a new table or Python helper.
                 skills.clear(conn, now=now)
-                assert conn.execute(select(skill_catalogs)).first() is None
+                expect(conn.execute(select(skill_catalogs)).first() is None, "catalog")
                 vault.audit(conn, "proxied", secret_name="EPOCH3_CONTRACT", access_snapshot=fixture["public"])
             newer = {**record, "started_at": 120}
             asyncio.run(store.append_response(session, message, final=True, cache=newer))
-            assert asyncio.run(restored(session)) == [newer]
+            expect(asyncio.run(restored(session)) == [newer], "cache")
         if action == "epoch3-return":
             newer = {**record, "started_at": 120}
             assert asyncio.run(restored(session)) == [newer], "returning reader ignored newer bridge inline state"
@@ -138,13 +141,12 @@ def run(action: str, home: Path) -> dict:
                 assert set(fixture["visible"]).issubset(row["id"] for row in vault.list_audit(conn, user_context=member))
                 high = conn.execute(select(state_meta.c.value_json).where(state_meta.c.key == "vault_audit_snapshot_high_water")).scalar_one()
                 assert int(high) >= 2
-            with patch("storage.compatibility.VERIFIED_PREDECESSOR_EPOCH", 3):
+            with patch("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", 3):
                 asyncio.run(store.append_audit(session, "attempt", {"version": 1, "cache": record, "cache_state": [newer]}))
                 assert asyncio.run(restored(session)) == [newer]
                 with engine.begin() as conn:
                     vault.audit(conn, "proxied", secret_name="EPOCH3_CONTRACT", access_snapshot=fixture["public"])
                     assert conn.execute(select(state_meta.c.value_json).where(state_meta.c.key == "vault_audit_snapshot_high_water")).scalar_one() == high
-        return {"epoch3_contract": "passed", "stage": action}
     finally:
         sessions.close()
         engine.dispose()

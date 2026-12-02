@@ -27,7 +27,7 @@ from tests.test_transcript_store_contract import SESSION, _SQLite, _started
 async def backend(monkeypatch):
     # These are the released reader/inline-writer coexistence fixtures. Actual
     # activated writes are exercised independently in test_epoch3_writers.
-    monkeypatch.setattr("storage.compatibility.VERIFIED_PREDECESSOR_EPOCH", 2)
+    monkeypatch.setattr("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", 2)
     value = _SQLite(adapter=False)
     await _started(value)
     yield value
@@ -74,7 +74,7 @@ async def test_break_details_survive_compact_restart_and_the_cache_report(backen
     from core.handlers.cache_metrics import report
     from vibe.authorization import instance_owner_context
 
-    monkeypatch.setattr("storage.compatibility.VERIFIED_PREDECESSOR_EPOCH", 3)
+    monkeypatch.setattr("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", 3)
     candidate, message, _ = _record()
     marker = "PRIVATE_FIXTURE_PAYLOAD"
     def tool(name):

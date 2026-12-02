@@ -156,6 +156,7 @@ export function backendsFixtures({ runtimes = {}, enabled = {}, api = {} }: Back
   return settingsFixtures({
     ...hubApi({ sources: [claudeMax, chatgptPro, relayGpt, relayClaude, deepseek], agents }),
     '/api/config': config,
+    '/api/settings/assistants': { ok: true, assistants: [] },
     ...Object.fromEntries((Object.keys(RUNTIMES) as Backend[]).map((name) => [
       `/api/backend/${name}/runtime`,
       { ...RUNTIMES[name], enabled: enabled[name] ?? true, ...runtimes[name] },

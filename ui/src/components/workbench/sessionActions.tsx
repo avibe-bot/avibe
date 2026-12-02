@@ -17,8 +17,8 @@ import { SESSION_ROW_ACTION_BUTTON_CLASS } from './sessionRowLayout';
 
 export type SessionActionId =
   | 'find' | 'pin' | 'reference' | 'fork' | 'pet' | 'rename' | 'visibility' | 'archive'
-  // A Bot's conversation (docs/plans/bots.md D5): its profile and its "Hide details" switch.
-  | 'profile' | 'details';
+  // A Bot's conversation (docs/plans/bots.md D5): its profile, "Hide details" switch, and reset.
+  | 'profile' | 'details' | 'reset';
 
 /** Menu grouping — rendered with a hairline divider between groups. */
 export type SessionActionGroup = 'find' | 'organize' | 'continue' | 'lifecycle';

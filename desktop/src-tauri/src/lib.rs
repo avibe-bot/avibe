@@ -36,6 +36,7 @@ mod notifications;
 mod pet;
 mod pet_native;
 mod show_entry;
+mod show_links;
 mod show_share;
 mod show_window_title;
 mod update_install;
@@ -100,6 +101,9 @@ const STATUS_EVENT: &str = "bootstrap-status";
 
 /// Fixed destination for the bootstrap's missing-Runtime help action.
 const INSTALL_DOCS_URL: &str = "https://docs.avibe.bot/get-started/install";
+
+/// Fixed destination for the bootstrap's support mail link.
+const SUPPORT_MAIL_URL: &str = "mailto:support@avibe.bot";
 
 /// How often the shell checks a Runtime after handing the window to it.
 const MONITOR_INTERVAL: Duration = Duration::from_secs(2);
@@ -1627,6 +1631,17 @@ fn open_install_docs(window: Webview) -> Result<(), String> {
         .map_err(|_| "Installation help could not be opened.".to_owned())
 }
 
+/// Opens the fixed Avibe support address in the system mail client.
+///
+/// The address is deliberately not an argument: even the privileged bootstrap
+/// page cannot turn this into an arbitrary `mailto:` or protocol opener.
+#[tauri::command]
+fn open_support_mail(window: Webview) -> Result<(), String> {
+    ensure_shell_ui(&window)?;
+    tauri_plugin_opener::open_url(SUPPORT_MAIL_URL, None::<&str>)
+        .map_err(|_| "Support mail could not be opened.".to_owned())
+}
+
 /// The Computer Use guide's "Turn on": the tray toggle's on half.
 #[tauri::command]
 fn computer_use_enable(window: Webview) -> Result<(), String> {
@@ -3041,6 +3056,14 @@ fn handle_menu(app: &AppHandle, id: &str) {
     }
 }
 
+#[cfg(all(feature = "show-window-probe", not(debug_assertions)))]
+compile_error!("show-window-probe must never ship in release builds");
+
+#[cfg(all(target_os = "macos", feature = "show-window-probe"))]
+pub fn run_show_window_probe() {
+    app_windows::run_probe();
+}
+
 fn desktop_context() -> tauri::Context<tauri::Wry> {
     tauri::generate_context!()
 }
@@ -3217,6 +3240,7 @@ pub fn run() {
             bootstrap_status,
             bootstrap_retry,
             open_install_docs,
+            open_support_mail,
             open_app_window,
             computer_use_enable,
             computer_use_disable,

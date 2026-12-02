@@ -236,7 +236,7 @@ def _repair_reason(config):
     return None
 
 
-def _advance(record):
+def _advance(record, *, open_source=None):
     from core import device_channel_release
     from storage import device_registry
     from storage.models import (instance_address_clearings, instance_address_clearing_receipts,
@@ -295,20 +295,14 @@ def _advance(record):
             conn.execute(instance_address_clearing_receipts.delete())
             conn.execute(instance_address_clearings.delete())
     elif phase == 'health':
-        try:
-            os.lstat(mobile_store_path())
-            present = True
-        except FileNotFoundError:
-            present = False
-        except OSError:
-            raise ClaimError('reset_repair_required') from None  # Unknown is not absent: retry the purge.
-        if device_channel_release.SHIPS_V1:
+        if open_source is not None:
             from storage.device_health_retirement import erase
-            if not erase(caller='binding-reset').get('purged'):
+            # The sealed reset intent, checked above, authorizes the full root,
+            # including ended enrollments. Never interpret a missing old path as success.
+            if not erase(caller='binding-reset',open_source=open_source).get('purged'):
                 raise ClaimError('reset_repair_required')
-        elif present:
-            if not MobileStore(existing_only=True).revoke(caller='binding-reset').get('purged'):
-                raise ClaimError('reset_repair_required')
+        else:
+            _released_reset_health(device_channel_release, MobileStore, mobile_store_path)
     elif phase == 'done':
         if record['schema'] == 2:
             from vibe import binding_unbind
@@ -321,6 +315,22 @@ def _advance(record):
     record['phase'] = _PHASES[_PHASES.index(phase) + 1]
     _save(record)
     return True
+
+
+def _released_reset_health(release, store, path):
+    try:
+        os.lstat(path())
+        present = True
+    except FileNotFoundError:
+        present = False
+    except OSError:
+        raise ClaimError('reset_repair_required') from None
+    if release.SHIPS_V1:
+        from storage.device_health_retirement import erase
+        if not erase(caller='binding-reset').get('purged'):
+            raise ClaimError('reset_repair_required')
+    elif present and not store(existing_only=True).revoke(caller='binding-reset').get('purged'):
+        raise ClaimError('reset_repair_required')
 
 
 def _require_local_terminal():
@@ -518,7 +528,7 @@ def _finish_denial(record):
     return {'state': 'not_unbound', 'reason_code': reason, 'operation': record['operation']}
 
 
-def resume():
+def resume(*, open_source=None):
     """Only replay a previously sealed intent. Absence is not authorization."""
     with gate.admitted('reset'):
         record = _read()
@@ -528,6 +538,6 @@ def resume():
                 return waiting
         if record['phase'] in ('ineligible', 'invalid_credential'):
             return _finish_denial(record)
-        while _advance(record):
+        while _advance(record, **({'open_source':open_source} if open_source is not None else {})):
             pass
         return {'state': 'unpaired'}

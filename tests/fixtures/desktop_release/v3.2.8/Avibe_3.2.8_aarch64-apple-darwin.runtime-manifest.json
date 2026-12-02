@@ -1,0 +1,28 @@
+{
+  "arch": "aarch64",
+  "archive": "runtime.zip",
+  "archive_sha256": "866b95885b0960f5f2b64641dee4459403b3efc98c0d308370948bf0e8f13f15",
+  "archive_size": 210250479,
+  "avibe_wheel": {
+    "name": "avibe_os-3.2.8-py3-none-any.whl",
+    "sha256": "c216457d42c3e09f82223b7387fa5840e4b28cb487e1307990259f40b8c1c603"
+  },
+  "entry_count": 38283,
+  "node_distribution": {
+    "sha256": "c9e1dbc748b33ed2d14f42445191ecaf14c56259c7a9a26d0042c49ec2b66428",
+    "url": "https://nodejs.org/dist/v22.23.4/node-v22.23.4-darwin-arm64.tar.gz"
+  },
+  "node_entrypoint": "tools/bin/node",
+  "npm_entrypoint": "tools/npm/bin/npm-cli.js",
+  "npm_version": "10.9.9",
+  "os": "macos",
+  "python_distribution": {
+    "sha256": "353d5f1b4fd2715e7053f12f068435d5bbad16b91e057006b5d01e0925709a7e",
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261026/cpython-3.12.16%2B20261026-aarch64-apple-darwin-install_only_stripped.tar.gz"
+  },
+  "python_entrypoint": "python/bin/python3",
+  "runtime_version": "3.2.8",
+  "schema_version": 2,
+  "tree_sha256": "454e8b41d897ce837cd51ef782be29a87bc9ec9433087b11f8a4942f6d8953d1",
+  "unpacked_size": 567663187
+}

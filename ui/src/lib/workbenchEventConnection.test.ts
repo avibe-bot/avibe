@@ -5,6 +5,7 @@ import {
   WORKBENCH_EVENT_HEARTBEAT_FALLBACK_MS,
   WORKBENCH_EVENT_OPEN_TIMEOUT_MS,
   WORKBENCH_EVENT_PING_COOLDOWN_MS,
+  WORKBENCH_EVENT_STABLE_MS,
   WORKBENCH_EVENT_WAKE_PROOF_MS,
   declaredWorkbenchHeartbeatInterval,
   heartbeatCoversGap,
@@ -41,7 +42,21 @@ describe('WorkbenchEventReconnectLoop', () => {
       reconnect.mockClear();
     }
 
+    // A handshake alone is not a recovery: a stream ended right after it keeps the backoff.
     loop.streamOpened();
+    vi.advanceTimersByTime(500);
+    loop.failed();
+    vi.advanceTimersByTime(14_999);
+    expect(reconnect).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(reconnect).toHaveBeenCalledTimes(1);
+    reconnect.mockClear();
+
+    // One that stayed up has recovered, however many frames reported it open.
+    loop.streamOpened();
+    vi.advanceTimersByTime(WORKBENCH_EVENT_STABLE_MS - 1);
+    loop.streamOpened();
+    vi.advanceTimersByTime(1);
     loop.failed();
     vi.advanceTimersByTime(999);
     expect(reconnect).not.toHaveBeenCalled();

@@ -845,9 +845,9 @@ vibe bot remove cso
   角色、模型或指令用 `vibe agent update` 修改。
 - `remove` 移出伙伴，保留 Agent、Session 和目录。主伙伴不能移出。
 
-除主伙伴外，最多 5 位伙伴。已有 5 位时，`create` 和 `set` 会以 `bot_limit_reached`
+除主伙伴外，最多 8 位伙伴。已有 8 位时，`create` 和 `set` 会以 `bot_limit_reached`
 拒绝；用 `remove` 移出一位即可空出位置（它的对话和记忆都会保留，重新设为伙伴后接上）。
-已经超过 5 位的安装会保留所有伙伴，只是要等少于 5 位后才能再添加。
+已经超过 8 位的安装会保留所有伙伴，只是要等少于 8 位后才能再添加。
 
 伙伴创建后代号不再改变：它的 Session 是 `ses_<handle>`，目录是
 `~/.avibe/bots/<handle>/`。主伙伴的 Session 是 `ses_main`。Agent 作为伙伴期间保持

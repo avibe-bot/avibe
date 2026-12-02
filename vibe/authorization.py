@@ -531,6 +531,8 @@ _REMOTE_ACCESS_MEMBER_HTTP_RULES = tuple(
 _MEMBER_HTTP_RULES = tuple(
     (method, re.compile(pattern))
     for method, pattern in (
+        # Same authority as non-preference backend settings writes.
+        ("POST", r"^/api/settings/assistants/trial$"),
         # Agent CRUD and instance-wide default selection.
         ("POST", r"^/api/agents$"),
         ("PATCH", r"^/api/agents/[^/]+$"),
@@ -716,7 +718,7 @@ _EDITOR_HTTP_RULES = tuple(
         ("POST", r"^/api/sessions/[^/]+/fork$"),
         ("PATCH", r"^/api/sessions/[^/]+$"),
         ("DELETE", r"^/api/sessions/[^/]+$"),
-        ("POST", r"^/api/sessions/[^/]+/(?:messages|attachments|cancel)$"),
+        ("POST", r"^/api/sessions/[^/]+/(?:messages|attachments|cancel|reset)$"),
         ("DELETE", r"^/api/sessions/[^/]+/queue/[^/]+$"),
         ("POST", r"^/api/sessions/[^/]+/queue/[^/]+/send-now$"),
         ("PUT", r"^/api/sessions/[^/]+/draft$"),

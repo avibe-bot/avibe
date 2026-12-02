@@ -53,8 +53,9 @@ from vibe.i18n import t as i18n_t
 ImageSink = Callable[[bytes, str, str], Awaitable[str]]
 #: Whether a job's tool call has a durable ``tool_result`` (the adapter's half of J5).
 CallSettled = Callable[[Mapping[str, Any]], bool]
-#: Keep one maintenance pass bounded even when old job directories accumulate.
-_JOB_PRUNE_BATCH = 64
+#: An hourly pass has headroom over 20,000 arrivals/day, even with young entries in the worklist.
+_JOB_PRUNE_BATCH = 4096
+_JOB_PRUNE_DISCOVERY_S = 5
 
 
 @dataclass(frozen=True)
@@ -64,7 +65,7 @@ class ToolSuite:
     render_recovered: RecoveryRenderer
     #: The job a call instance started, if any.
     find_job: Callable[[CallInstance], Optional[str]]
-    prune: Optional[Callable[[CallSettled], list[str]]] = None
+    prune: Optional[Callable[[CallSettled], Awaitable[list[str]]]] = None
     #: ``(call, job_id, stop)``: a surviving job settled as its live call would, from its launch, or until
     #: ``stop``: its status and Watch (``settle_in_foreground``); ``None`` hands a running job over at once.
     wait_recovered: Optional[Callable[[Any, str, asyncio.Event], Awaitable[tuple[JobStatus, Optional[str]]]]] = None
@@ -87,7 +88,8 @@ def local_tool_suite(jobs_dir: Optional[str] = None, *, route: Optional[HandOver
     from core.agent_core.tools.bash import recovered_result, settle_in_foreground
     from core.agent_core.tools.coding import create_coding_tools
     from core.agent_core.tools.jobs import LocalJobHost
-    from core.watches import ManagedWatchStore, agent_jobs_dir
+    from core.watches import agent_jobs_dir
+    from storage.background import SQLiteBackgroundTaskStore
 
     async def hand_over(meta: Mapping[str, Any]) -> str:
         import core.watches as watches
@@ -115,13 +117,24 @@ def local_tool_suite(jobs_dir: Optional[str] = None, *, route: Optional[HandOver
     async def wait_recovered(call: Any, job_id: str, stop: asyncio.Event) -> tuple[JobStatus, Optional[str]]:
         return await settle_in_foreground(host, call, job_id, stop=stop)
 
-    def prune(call_settled: CallSettled) -> list[str]:
-        # J5: a job's files stay until its call has a durable result and no Watch still manages it.
-        watches = ManagedWatchStore()
-        return host.prune(
-            lambda meta: call_settled(meta) and watches.job_watch_settled(str(meta.get("job_id"))),
-            max_jobs=_JOB_PRUNE_BATCH,
-        )
+    async def prune(call_settled: CallSettled) -> list[str]:
+        # Discover a worklist only once per rotation, in bounded off-loop pages. If discovery does
+        # not finish in this window, pick up the scanner at the next hourly pass.
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + _JOB_PRUNE_DISCOVERY_S
+        while not await asyncio.to_thread(host.prepare_prune):
+            if clock() >= deadline:
+                return []
+            await asyncio.sleep(0.01)
+
+        def remove() -> list[str]:
+            # J5: keep each job until it has both a durable result and no unreleased Watch.
+            watches = SQLiteBackgroundTaskStore()
+            return host.prune(
+                call_settled, max_jobs=_JOB_PRUNE_BATCH, unsettled_watches=watches.unsettled_job_watches
+            )
+
+        return await asyncio.to_thread(remove)
 
     return ToolSuite(
         jobs=host,

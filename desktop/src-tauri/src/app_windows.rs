@@ -26,11 +26,14 @@ const CLOSE_GUARD_QUERY: &str = "(()=>{try{const g=window.__AVIBE_APP_WINDOW_CLO
 /// A page that does not answer in time closes as it did before it could ask.
 const CLOSE_GUARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const CLOSE_GUARD_TEXT: usize = 512;
-pub(crate) const PROTOCOL_SCRIPT: &str = "if(window.self===window.top){Object.defineProperty(window,'__AVIBE_APP_LAUNCH_PROTOCOL__',{value:1});Object.defineProperty(window,'__AVIBE_APP_DOCUMENT__',{value:crypto.randomUUID()});}";
+pub(crate) const PROTOCOL_SCRIPT: &str = concat!("if(window.self===window.top){Object.defineProperty(window,'__AVIBE_APP_LAUNCH_PROTOCOL__',{value:1});Object.defineProperty(window,'__AVIBE_APP_DOCUMENT__',{value:crypto.randomUUID()});}", include_str!("show_links.js"));
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Request {
+    /// Native-verified shared link. Never accepted from the page launch payload.
+    #[serde(skip)]
+    pub shared_url: Option<Url>,
     pub app_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -132,6 +135,7 @@ impl Request {
                             | "file-browser"
                             | "chat-attachment"
                             | "deep-link"
+                            | "show-link"
                     )
                 })
                 && self.mode.as_deref() == Some(if self.new_window { "newWindow" } else { "activate" }))
@@ -140,6 +144,23 @@ impl Request {
         }
         if let Some(params) = &self.params {
             params.validate(&self.app_id)?;
+            if self.app_id == "showpage" {
+                if let Some(path) = &params.path {
+                    let url = Url::parse(&format!("https://show.invalid{path}")).map_err(|_| "invalid_app_launch")?;
+                    if !path.starts_with("/show/")
+                        || format!(
+                            "{}{}{}",
+                            url.path(),
+                            url.query().map(|q| format!("?{q}")).unwrap_or_default(),
+                            url.fragment().map(|h| format!("#{h}")).unwrap_or_default()
+                        ) != *path
+                        || crate::show_links::route(&url)
+                            != self.session_id.clone().map(crate::show_links::Route::Private)
+                    {
+                        return Err("invalid_app_launch".into());
+                    }
+                }
+            }
         }
         Ok(target)
     }
@@ -177,6 +198,7 @@ impl Params {
         for key in keys.as_object().expect("params object").keys() {
             let allowed = match app {
                 "files" => matches!(key.as_str(), "path" | "rootDir"),
+                "showpage" => key == "path",
                 "terminal" => key == "cwd",
                 "editor" => matches!(
                     key.as_str(),
@@ -421,6 +443,7 @@ pub(crate) fn document_load(view: &Webview, doc: &Arc<Document>, started: bool) 
     }
 }
 struct AppWindow {
+    destination: Mutex<Url>,
     runtime: AppRuntime,
     document: Arc<Document>,
     target: AppWindowTarget,
@@ -452,7 +475,8 @@ impl Source {
         let child = reg.windows.get(view.label()).cloned();
         drop(reg);
         let runtime = if let Some(child) = &child {
-            if child.retired.load(Ordering::SeqCst)
+            if matches!(child.target, AppWindowTarget::SharedShow(_))
+                || child.retired.load(Ordering::SeqCst)
                 || !child.runtime.current(app)
                 || !view.url().is_ok_and(|url| same_origin(&child.runtime.origin, &url))
             {
@@ -632,11 +656,75 @@ fn parse_navigation(url: &Url) -> Option<Request> {
     }
     serde_json::from_str(&pairs[0].1).ok()
 }
+
+/// A click carries its original URL; only this document's native Runtime can
+/// decide whether it names one of its Shows.
+fn open_link(view: &Webview, navigation: &Url) {
+    let Some((url, id)) = crate::show_links::parse_request(navigation) else {
+        return;
+    };
+    let Some(source) = Source::capture(view) else { return };
+    if crate::app_lock::is_locked(view.app_handle()) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        if !source.current() {
+            return;
+        }
+        let Some(client) = source.view.app_handle().try_state::<instance_client::Client>() else {
+            return;
+        };
+        if !crate::show_links::current_instance(&url, &source.runtime.origin, &client.coordinator.state()) {
+            crate::handle_new_window_request(url);
+            return;
+        }
+        let (app_id, session, params, shared_url) = match crate::show_links::route(&url) {
+            Some(crate::show_links::Route::Private(session)) => {
+                let path = format!(
+                    "{}{}{}",
+                    url.path(),
+                    url.query().map(|q| format!("?{q}")).unwrap_or_default(),
+                    url.fragment().map(|h| format!("#{h}")).unwrap_or_default()
+                );
+                (
+                    "showpage",
+                    session,
+                    Some(Params {
+                        path: Some(path),
+                        ..Params::default()
+                    }),
+                    None,
+                )
+            }
+            Some(crate::show_links::Route::Shared(share)) => ("sharedshow", share, None, Some(url.clone())),
+            None => return,
+        };
+        let request = Request {
+            shared_url,
+            app_id: app_id.into(),
+            session_id: Some(session),
+            title: None,
+            new_window: false,
+            source: Some("show-link".into()),
+            mode: Some("activate".into()),
+            origin: Some(source.runtime.origin.origin().ascii_serialization()),
+            request_id: Some(id),
+            params,
+        };
+        if launch(&source, &request, true).await == Status::Fallback && source.current() {
+            crate::handle_new_window_request(url);
+        }
+    });
+}
 /// Both per-WebView and plugin paths call this; the first consumes the scheme.
 /// Native WebView identity, not a page marker, admits the request.
 pub(crate) fn navigation(view: &Webview, url: &Url) -> Option<bool> {
     if url.scheme() != "avibe-app" {
         return None;
+    }
+    if url.host_str() == Some("show-link") {
+        open_link(view, url);
+        return Some(false);
     }
     if crate::direct::shell::page_request(view, url) {
         return Some(false);
@@ -722,12 +810,20 @@ pub(crate) fn child_navigation(view: &Webview, url: &Url) -> bool {
         .windows
         .get(view.label())
         .cloned();
-    entry.is_some_and(|entry| {
-        !entry.retired.load(Ordering::SeqCst)
-            && entry.document.owns(view)
-            && entry.runtime.current(view.app_handle())
-            && (url.as_str() == "about:blank" || same_origin(&entry.runtime.origin, url))
-    })
+    let Some(entry) = entry else { return false };
+    if entry.retired.load(Ordering::SeqCst) || !entry.document.owns(view) || !entry.runtime.current(view.app_handle()) {
+        return false;
+    }
+    let destination = entry.destination.lock().expect("destination").clone();
+    if url.as_str() == "about:blank" || same_origin(&destination, url) {
+        return true;
+    }
+    // A shared page's external identity-provider navigation needs the browser's
+    // own admission flow. Never promote that provider to an App window origin.
+    if matches!(entry.target, AppWindowTarget::SharedShow(_)) && matches!(url.scheme(), "http" | "https") {
+        crate::handle_new_window_request(destination);
+    }
+    false
 }
 pub(crate) async fn open_legacy(view: &Webview, request: Request) -> Result<(), String> {
     let source = Source::capture(view).ok_or_else(|| "stale_app_launch".to_owned())?;
@@ -763,6 +859,7 @@ pub(crate) fn prepare_show(
     let mut source = Source::capture(view)?;
     source.delivery = Some(delivery);
     let request = Request {
+        shared_url: None,
         app_id: "showpage".into(),
         session_id: Some(session.into()),
         title: None,
@@ -892,6 +989,18 @@ async fn launch_owned(
         return Status::Fallback;
     }
     let app = source.view.app_handle();
+    if let Some(url) = &request.shared_url {
+        let Some(client) = app.try_state::<instance_client::Client>() else {
+            return Status::Stale;
+        };
+        if !crate::show_links::current_instance(url, &source.runtime.origin, &client.coordinator.state()) {
+            return Status::Stale;
+        }
+    }
+    let destination = request
+        .shared_url
+        .clone()
+        .unwrap_or_else(|| target_url(&source.runtime.origin, &target));
     let Some(_windows) = instance_client::lock_app_runtime(app).await else {
         return Status::Stale;
     };
@@ -919,6 +1028,12 @@ async fn launch_owned(
     if let Some((label, entry)) = existing {
         let window = app.get_webview_window(&label).expect("registered app window");
         let snapshot = Snapshot::new(request, &label);
+        if request.shared_url.is_some() {
+            *entry.destination.lock().expect("destination") = destination.clone();
+            if window.navigate(destination).is_err() {
+                return Status::Fallback;
+            }
+        }
         *entry.snapshot.lock().expect("snapshot") = snapshot.clone();
         if let Some(title) = reused_title(&target, request) {
             let _ = window.set_title(title);
@@ -961,6 +1076,7 @@ async fn launch_owned(
     let doc = document(app, &label);
     let snapshot = Snapshot::new(request, &label);
     let entry = Arc::new(AppWindow {
+        destination: Mutex::new(destination.clone()),
         runtime: source.runtime.clone(),
         document: doc.clone(),
         target: target.clone(),
@@ -985,7 +1101,7 @@ async fn launch_owned(
     let loaded_entry = entry.clone();
     let ready = Arc::new(tokio::sync::Notify::new());
     let ready_callback = ready.clone();
-    let expected_url = target_url(&source.runtime.origin, &target);
+    let expected_url = destination.clone();
     let loaded = Arc::new(AtomicBool::new(false));
     let loaded_callback = loaded.clone();
     let mut builder =
@@ -1008,7 +1124,11 @@ async fn launch_owned(
             .incognito(source.runtime.disposable)
             .initialization_script(NATIVE_APP_WINDOW_MARKER)
             .initialization_script(crate::app_lock::VOICE_MARKER)
-            .initialization_script(PROTOCOL_SCRIPT)
+            .initialization_script(if matches!(target, AppWindowTarget::SharedShow(_)) {
+                ""
+            } else {
+                PROTOCOL_SCRIPT
+            })
             // Only a Show window learns it can share and export; `show_share` checks again.
             .initialization_script(if matches!(target, AppWindowTarget::ShowPage(_)) {
                 format!(
@@ -1192,7 +1312,7 @@ async fn launch_owned(
     });
     let projected = if source.runtime.disposable {
         let runtime = source.runtime.webview(app);
-        let destination = target_url(&source.runtime.origin, &target);
+        let destination = destination.clone();
         let child = window.as_ref().clone();
         let epoch = source.runtime.epoch.clone();
         let projected_source = source.clone();
@@ -1221,7 +1341,7 @@ async fn launch_owned(
         )
         .await;
     }
-    if window.navigate(target_url(&source.runtime.origin, &target)).is_err() {
+    if window.navigate(destination).is_err() {
         return discard(app, &label, entry, Status::Fallback, show_receipt.is_some()).await;
     }
     if !source.current() {
@@ -1586,6 +1706,12 @@ fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[cfg(all(target_os = "macos", feature = "show-window-probe"))]
+#[path = "app_windows_probe.rs"]
+mod probe;
+#[cfg(all(target_os = "macos", feature = "show-window-probe"))]
+pub(crate) use probe::run as run_probe;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1598,6 +1724,32 @@ mod tests {
             "requestId":"action_1","params":params}),
         )
         .unwrap()
+    }
+    #[test]
+    fn show_landing_metadata_is_canonical_and_bound_to_its_session() {
+        for path in [
+            "/show/legacy%3Asession.1/wake-routing?q=two#faces",
+            "/show/legacy%3asession.1/wake-routing?q=two#faces",
+            "/show/%6cegacy%3asession%2e1/wake-routing?q=two#faces",
+        ] {
+            let input = request("showpage", json!({"path":path}));
+            assert!(input.target(true).is_ok());
+            assert_eq!(input.params.unwrap().path.as_deref(), Some(path));
+        }
+        for path in [
+            "/show/other/",
+            "/show/legacy%3Asession.1/../other/",
+            "//external.example/show/legacy%3Asession.1/",
+            "/settings",
+        ] {
+            assert!(
+                request("showpage", json!({"path":path})).target(true).is_err(),
+                "{path}"
+            );
+        }
+        let mut payload = serde_json::to_value(request("showpage", json!({}))).unwrap();
+        payload["sharedUrl"] = json!("https://external.example/p/share/");
+        assert!(serde_json::from_value::<Request>(payload).is_err());
     }
     // Review of 9b67dcd0: a Show renamed since a Dock tile, a search result or an
     // in-flight request took its name must not have that old name written back

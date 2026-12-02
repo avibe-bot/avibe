@@ -3,11 +3,16 @@ import { useEffect, useState, type ReactNode } from 'react';
 import type { AgentBackend } from '../components/settings/models/types';
 import { hubCatalogModels, useAddModelAvailable, type BackendModels } from './backendModels';
 import { LazyDialog } from '../components/ui/lazy-dialog';
+import { withCopy } from '../i18n/surfaceCopy';
 import { lazyPage } from './lazyPage';
 
 // The add dialog's code (with the model editor and picker it opens) loads when a picker first
 // opens it: the composer's model picker that offers this exit is on the first screen.
-const AddModelsDialog = lazyPage(() => import('../components/settings/models/AddModelsDialog').then((module) => module.AddModelsDialog));
+// Its copy is the Settings surface's (src/i18n/surfaceCopy.ts), which loads with it.
+const AddModelsDialog = lazyPage(() =>
+  withCopy('settings', () => import('../components/settings/models/AddModelsDialog'))
+    .then((module) => module.AddModelsDialog),
+);
 
 /**
  * A model picker's "Add model" exit, opened in place: the add dialog over the

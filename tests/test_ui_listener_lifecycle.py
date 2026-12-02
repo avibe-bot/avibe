@@ -1,8 +1,13 @@
-"""Native UI listener contract; no Avibe process, LAN bind, or external connection."""
+"""Native UI listener contract; no Avibe process or external connection."""
 
 import asyncio
+import socket
+import sys
+import time
 from contextlib import ExitStack
 from types import SimpleNamespace
+
+import pytest
 
 from vibe.ui_network_access import active_listeners, loopback_target
 
@@ -42,3 +47,30 @@ def test_native_loopback_listener_lifecycle():
             await server.wait_closed()
 
     asyncio.run(asyncio.wait_for(exercise(), timeout=10))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Winsock exclusive-bind error")
+def test_windows_exclusive_wildcard_reports_occupied_loopback_port(monkeypatch, tmp_path):
+    from core.services import settings
+    from vibe import runtime, ui_server
+
+    result = tmp_path / "bind-result"
+    monkeypatch.setenv(runtime._UI_BIND_RESULT_ENV, str(result))
+    monkeypatch.setattr(runtime, "register_ui_start", lambda: None)
+    monkeypatch.setattr(settings, "load_config", lambda: SimpleNamespace())
+    monkeypatch.setattr(ui_server, "_configure_ui_logging", lambda _: None)
+    monkeypatch.setattr(ui_server, "shutdown_service_logging", lambda: None)
+    monkeypatch.setattr(ui_server, "_start_remote_monitors", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ui_server, "_start_instance_address", lambda: None)
+    monkeypatch.setattr(ui_server, "_create_ui_server", lambda _: pytest.fail("unexpected listener"))
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+
+    with socket.socket() as holder:
+        holder.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        # A bound wildcard socket is enough; do not accept traffic on it.
+        holder.bind(("0.0.0.0", 0))
+        with pytest.raises(OSError) as failure:
+            ui_server.run_ui_server("127.0.0.1", holder.getsockname()[1])
+
+    assert (getattr(failure.value, "winerror", None) or failure.value.errno) == 10013
+    assert result.read_text(encoding="ascii") == "in_use"

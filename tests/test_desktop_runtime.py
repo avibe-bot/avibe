@@ -1951,6 +1951,9 @@ def test_cmd_start_reused_controller_starts_missing_ui_and_emits_untagged_ready(
         return 5678
 
     monkeypatch.setattr(vibe.runtime, "spawn_background", spawn_ui)
+    # This fake child exercises Controller adoption and /ready, not the
+    # listener bind handshake (covered by the CLI socket regression).
+    monkeypatch.setattr(vibe.runtime, "_wait_for_ui_bind", lambda *args: None)
 
     def wait_for_ui(host, port):
         response = app.test_client().get("/ready", base_url=f"http://{host}:{port}")

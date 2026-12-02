@@ -1,0 +1,87 @@
+/* Motion for "Add another assistant" — matches Setup's calm disclosure and step transitions
+ * (docs/plans/web-ui-motion.md; ui/src/components/onboarding/onboarding.css).
+ * Uses only global motion tokens from src/index.css and honours prefers-reduced-motion. */
+
+@keyframes add-assistant-stage-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes add-assistant-row-settle {
+  from {
+    opacity: 0.45;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes add-assistant-mark-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.78);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.add-assistant-stage {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: calc(var(--spacing) * 3.5);
+  min-height: 0;
+}
+
+.add-assistant-disclose {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--motion-disclose-close-duration) var(--motion-ease-move),
+    opacity calc(var(--motion-disclose-close-duration) * 0.72) var(--motion-ease-move);
+}
+
+.add-assistant-disclose[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition:
+    grid-template-rows var(--motion-disclose-open-duration) var(--motion-ease-enter),
+    opacity calc(var(--motion-disclose-open-duration) * 0.75) var(--motion-ease-enter);
+}
+
+.add-assistant-disclose-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .add-assistant-stage {
+    animation: add-assistant-stage-enter var(--motion-duration-base) var(--motion-ease-enter) both;
+  }
+
+  .add-assistant-cap-row[data-settled="true"] {
+    animation: add-assistant-row-settle var(--motion-duration-base) var(--motion-ease-enter) both;
+  }
+
+  .add-assistant-cap-row[data-settled="true"] .add-assistant-cap-mark {
+    animation: add-assistant-mark-pop var(--motion-duration-fast) var(--motion-ease-enter) both;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .add-assistant-disclose,
+  .add-assistant-disclose[data-open="true"] {
+    transition: none;
+  }
+}

@@ -3,9 +3,10 @@ import { describe, expect, it } from 'vitest';
 
 import en from '../i18n/en.json';
 import zh from '../i18n/zh.json';
+import { SUPPORT_EMAIL } from '../lib/support';
 import { applyBootstrapCardView, mountBootstrapCard } from './bootstrapDom';
 import {
-  localizeNotice,
+  DEFAULT_SUPPORT_EMAIL,
   projectBootstrapCard,
   selectLocale,
   type BootstrapCatalog,
@@ -132,6 +133,9 @@ describe('projectBootstrapCard', () => {
     expect(unavailable).toEqual({
       phase: 'failed',
       message: zhCatalog.shellUnavailable,
+      messageParts: [{ kind: 'text', text: zhCatalog.shellUnavailable }],
+      hint: null,
+      hintParts: [],
       showHint: false,
       showTrack: false,
       origin: null,
@@ -143,7 +147,7 @@ describe('projectBootstrapCard', () => {
   });
 });
 
-describe('selectLocale and localizeNotice', () => {
+describe('selectLocale and notice fallbacks', () => {
   it('selects zh or en from navigator languages with en fallback', () => {
     expect(selectLocale(['zh-CN', 'en-US'])).toBe('zh');
     expect(selectLocale(['en-GB', 'zh-Hans'])).toBe('en');
@@ -151,10 +155,12 @@ describe('selectLocale and localizeNotice', () => {
   });
 
   it('falls back to genericFailure for unknown notice codes or invalid timeout seconds', () => {
-    expect(localizeNotice({ code: 'unknown_code' }, enCatalog)).toBe(enCatalog.genericFailure);
-    expect(localizeNotice({ code: 'ready_timeout' }, enCatalog)).toBe(enCatalog.genericFailure);
-    expect(localizeNotice({ code: 'ready_timeout', seconds: -1 }, enCatalog)).toBe(enCatalog.genericFailure);
-    expect(localizeNotice({ code: 'ready_timeout', seconds: 45 }, enCatalog)).toBe(
+    const projectMessage = (notice: BootstrapStatus['notice']) =>
+      projectBootstrapCard(status({ phase: 'failed', notice, retryable: true }), enCatalog).message;
+    expect(projectMessage({ code: 'unknown_code' })).toBe(enCatalog.genericFailure);
+    expect(projectMessage({ code: 'ready_timeout' })).toBe(enCatalog.genericFailure);
+    expect(projectMessage({ code: 'ready_timeout', seconds: -1 })).toBe(enCatalog.genericFailure);
+    expect(projectMessage({ code: 'ready_timeout', seconds: 45 })).toBe(
       enCatalog.notices.ready_timeout.replace('{{seconds}}', '45'),
     );
   });
@@ -196,5 +202,159 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
     );
     expect(card.originRowEl.hidden).toBe(true);
     expect(card.originEl.textContent).toBe('');
+  });
+
+  it('renders device start refusals in three parts (do, why, mono detail) with fallbacks and safe mailto links', () => {
+    expect(DEFAULT_SUPPORT_EMAIL).toBe(SUPPORT_EMAIL);
+
+    const a1NoProcEn = enCatalog.notices.partial_cut_waiting_for_recovery;
+    const a1NoProcZh = zhCatalog.notices.partial_cut_waiting_for_recovery;
+
+    // A1 with invalid/unreadable label falls back to A1 without process (keeps loopback origin).
+    const unreadable = projectBootstrapCard(
+      status({
+        phase: 'failed',
+        origin: LOOPBACK_ORIGIN,
+        notice: { code: 'partial_cut_waiting_for_process', pid: 4821, label: 'process command unreadable' },
+        retryable: true,
+      }),
+      enCatalog,
+    );
+    expect(unreadable.message).toBe(a1NoProcEn.do);
+    expect(unreadable.hint).toBe(a1NoProcEn.why);
+    expect(unreadable.showHint).toBe(true);
+    expect(unreadable.origin).toBe(LOOPBACK_ORIGIN);
+
+    const invalidPidZh = projectBootstrapCard(
+      status({
+        phase: 'failed',
+        origin: LOOPBACK_ORIGIN,
+        notice: { code: 'partial_cut_waiting_for_process', pid: 0, label: 'python main.py' },
+        retryable: true,
+      }),
+      zhCatalog,
+    );
+    expect(invalidPidZh.message).toBe(a1NoProcZh.do);
+    expect(invalidPidZh.hint).toBe(a1NoProcZh.why);
+    expect(invalidPidZh.origin).toBe(LOOPBACK_ORIGIN);
+
+    // A1 with valid pid and closed-vocabulary label renders do/why + "{label} (PID {pid})" on the mono line.
+    const a1Process = projectBootstrapCard(
+      status({
+        phase: 'failed',
+        origin: LOOPBACK_ORIGIN,
+        notice: { code: 'partial_cut_waiting_for_process', pid: 4821, label: 'python main.py' },
+        retryable: true,
+      }),
+      enCatalog,
+    );
+    expect(a1Process.message).toBe(
+      'Quit the program below and choose Try again, or restart this computer and open Avibe again.',
+    );
+    expect(a1Process.hint).toBe("The last update didn't finish, and Avibe is waiting for that program to exit.");
+    expect(a1Process.showHint).toBe(true);
+    expect(a1Process.origin).toBe('python main.py (PID 4821)');
+
+    // A2/A3/A4 with missing or control-char path fall back to genericFailure (no hint, loopback origin).
+    for (const code of ['registry_link_target_missing', 'registry_unreadable', 'registry_recovery_files_present']) {
+      const missing = projectBootstrapCard(
+        status({ phase: 'failed', origin: LOOPBACK_ORIGIN, notice: { code }, retryable: true }),
+        enCatalog,
+      );
+      expect(missing.message).toBe(enCatalog.genericFailure);
+      expect(missing.showHint).toBe(false);
+      expect(missing.origin).toBe(LOOPBACK_ORIGIN);
+
+      for (const badPath of ['/tmp/bad\npath', '/Users/a\u202eb/vibe.sqlite', '/Users/a\u2066b/vibe.sqlite']) {
+        const bad = projectBootstrapCard(
+          status({ phase: 'failed', origin: LOOPBACK_ORIGIN, notice: { code, path: badPath }, retryable: true }),
+          enCatalog,
+        );
+        expect(bad.message).toBe(enCatalog.genericFailure);
+        expect(bad.showHint).toBe(false);
+        expect(bad.origin).toBe(LOOPBACK_ORIGIN);
+      }
+    }
+
+    // A4 renders do in #message, why with a single mailto link in #hint, and hostile path verbatim on #origin.
+    const host = document.createElement('div');
+    const card = mountBootstrapCard(host, '/logo.png');
+    const hostilePath = '/Users/<mail>{{support}}</mail>/$&$1/vibe.sqlite';
+    applyBootstrapCardView(
+      card,
+      projectBootstrapCard(
+        status({
+          phase: 'failed',
+          origin: LOOPBACK_ORIGIN,
+          notice: { code: 'registry_recovery_files_present', path: hostilePath },
+          retryable: true,
+        }),
+        enCatalog,
+        { supportEmail: SUPPORT_EMAIL },
+      ),
+      enCatalog,
+    );
+    expect(card.messageEl.querySelectorAll('a')).toHaveLength(0);
+    expect(card.hintEl.hidden).toBe(false);
+    const links = card.hintEl.querySelectorAll('a');
+    expect(links).toHaveLength(1);
+    expect(links[0]?.getAttribute('href')).toBe(`mailto:${SUPPORT_EMAIL}`);
+    expect(links[0]?.textContent).toBe(SUPPORT_EMAIL);
+    expect(card.originRowEl.hidden).toBe(false);
+    expect(card.originEl.textContent).toBe(hostilePath);
+    expect(card.originEl.querySelectorAll('a')).toHaveLength(0);
+
+    // Inline commands (`vibe status` in A4, A6, A7, device_recovery_failed) sit inside a nowrap element with an ordinary ASCII space.
+    for (const catalog of [zhCatalog, enCatalog]) {
+      for (const notice of [
+        { code: 'registry_recovery_files_present', path: '/Users/alex/.avibe/state/vibe.sqlite' },
+        { code: 'registry_phase_unknown' },
+        { code: 'partial_cut_record_conflict' },
+        { code: 'device_recovery_failed' },
+      ]) {
+        applyBootstrapCardView(
+          card,
+          projectBootstrapCard(
+            status({ phase: 'failed', origin: LOOPBACK_ORIGIN, notice, retryable: true }),
+            catalog,
+            { supportEmail: SUPPORT_EMAIL },
+          ),
+          catalog,
+        );
+        const commands = card.hintEl.querySelectorAll('span.desktop-bootstrap__command');
+        expect(commands).toHaveLength(1);
+        expect(commands[0]?.textContent).toBe('vibe status');
+        expect(commands[0]?.textContent?.includes(' ')).toBe(true);
+        expect(commands[0]?.textContent?.includes('\u00a0')).toBe(false);
+        expect(card.hintEl.textContent?.includes('\u00a0')).toBe(false);
+        const supportLinks = card.hintEl.querySelectorAll('a.desktop-bootstrap__mail');
+        expect(supportLinks).toHaveLength(1);
+        expect(supportLinks[0]?.getAttribute('href')).toBe(`mailto:${SUPPORT_EMAIL}`);
+      }
+
+      // device_recovery_busy renders DO/WHY cleanly, ignores spurious detail fields, and keeps the loopback origin.
+      const busyView = projectBootstrapCard(
+        status({
+          phase: 'failed',
+          origin: LOOPBACK_ORIGIN,
+          notice: {
+            code: 'device_recovery_busy',
+            pid: 4821,
+            label: 'python main.py',
+            path: '/Users/alex/.avibe/state/vibe.sqlite',
+          },
+          retryable: true,
+        }),
+        catalog,
+        { supportEmail: SUPPORT_EMAIL },
+      );
+      expect(busyView.message).toBe(catalog.notices.device_recovery_busy.do);
+      expect(busyView.hint).toBe(catalog.notices.device_recovery_busy.why);
+      expect(busyView.showHint).toBe(true);
+      expect(busyView.origin).toBe(LOOPBACK_ORIGIN);
+      applyBootstrapCardView(card, busyView, catalog);
+      expect(card.hintEl.querySelectorAll('a')).toHaveLength(0);
+      expect(card.hintEl.querySelectorAll('span.desktop-bootstrap__command')).toHaveLength(0);
+    }
   });
 });

@@ -66,7 +66,15 @@ final class InstanceSessionCopyTests: XCTestCase {
         ] {
             await account.httpCookieStore.setCookie(cookie)
         }
-        let outcome = await Copy.copy(from: account, to: client, host: host)
+        // Give real WKWebsiteDataStore IPC WebKit's launch budget via the
+        // existing `within:` seam so a simulator stall does not trip the 3 s
+        // production `answerWait` (the bound itself is tested below).
+        let outcome = await Copy.copy(
+            host: host,
+            within: WebKitReadiness.webContentLaunch,
+            read: { account.httpCookieStore.getAllCookies($0) },
+            store: { session, done in client.httpCookieStore.setCookie(session, completionHandler: done) }
+        )
         XCTAssertEqual(outcome, .copied)
         let copied = await client.httpCookieStore.allCookies()
         XCTAssertEqual(copied.map(\.name), [Copy.cookieName])
@@ -78,7 +86,12 @@ final class InstanceSessionCopyTests: XCTestCase {
         let kept = await account.httpCookieStore.allCookies()
         XCTAssertEqual(kept.count, 3)
 
-        let none = await Copy.copy(from: account, to: empty, host: "three.example")
+        let none = await Copy.copy(
+            host: "three.example",
+            within: WebKitReadiness.webContentLaunch,
+            read: { account.httpCookieStore.getAllCookies($0) },
+            store: { session, done in empty.httpCookieStore.setCookie(session, completionHandler: done) }
+        )
         XCTAssertEqual(none, .none)
         let nothing = await empty.httpCookieStore.allCookies()
         XCTAssertTrue(nothing.isEmpty)

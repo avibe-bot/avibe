@@ -224,7 +224,7 @@ Rolling back to a pre-protocol binary requires the bridge-time backup with all
 writers stopped; restoring it discards later writes. **Once that backup expires,
 rollback to a pre-bridge binary is unsupported.**
 
-### One predecessor, one build literal
+### One predecessor, two build literals
 
 `scripts/sqlite_predecessor_contract.py` selects the immediately previous
 **published** GitHub release by publication time, including RCs and releases
@@ -245,26 +245,40 @@ loss are negative harness regressions. This does **not** make arbitrary new
 closed-schema settings meanings additive: semantic changes still need review
 and a breaking boundary.
 
-The existing migration-guard CI job runs this contract. The existing publisher
-runs it again immediately before packaging, and `--activate` fills just
-`storage.compatibility.VERIFIED_PREDECESSOR_EPOCH` with the verified epoch.
-`None` disables the capability; pre-protocol or unsupported predecessors leave
-it `None`, with an explicit **not-applicable**, never a passing rollback claim.
-The source literal is now `3` after the actual published 3.2.6 wheel passed the
-extended three-representation read/write/cleanup round trip and existing tool
-projection checks. Earlier RC19, RC20 and RC21 wheels established epoch-2 proof.
+The migration-guard CI job checks both source claims. The publisher reruns the
+contract against the same selected release and `--activate` fills or clears two
+literals in `storage.compatibility` before building the wheel and sdist:
+
+- `VERIFIED_PREDECESSOR_EPOCH` applies only to the migration snapshot policy.
+  The populated fixture must reach the candidate's declared graph head and
+  epoch. If the predecessor refuses that epoch without mutation, the result is
+  `None`, **not** a rollback claim. An unexpected admission or failed applicable
+  migration contract stops verification. A failed compact fact also withholds
+  the migration proof, even if a later RC admits the head: an upgraded home
+  can still contain compact rows from epoch 3. Skipping a snapshot still
+  requires a proven additive same-epoch path and complete import receipts.
+- `VERIFIED_COMPACT_WRITER_EPOCH = 3` means the released binary can read,
+  write and clean up after candidate compact writers on an **epoch-3 database**.
+  A separate fixture runs real migrations up to the last epoch-3 revision,
+  even when the graph head is newer. The probe checks that it stays there
+  through the cache, Vault, Skill and tool-projection round trip. If the wheel
+  does not support epoch 3, this literal stays `None`. If a released probe
+  completes but its observed read, write or cleanup facts disagree, the harness
+  warns in the log and GitHub job summary and withholds both proofs. A probe
+  crash, candidate failure, unexpected result or fixture error instead **stops
+  the build**: an incomplete run is not a reader verdict. Without the compact
+  proof, the writers stay inline and retain traces. This proof grants nothing
+  on epoch 4; a verified epoch-3 build preserves epoch-2 tool projection.
+
+CI and the publisher reject an enabled source literal without its own proof.
+`--activate` may fill an unclaimed capability but cannot silently downgrade a
+reviewed source claim. An intentional downgrade first clears it in source.
+There is no runtime
+network check, config switch, per-DB lineage or separate attestation registry.
 The [coordinated writer plan](../plans/epoch3-writer-activation.md) records the
-3.2.6 wheel digest and remaining populated Incus/performance gates. The
-[representation contract](../plans/vibey-tool-activity-projection.md#released-reader-proof)
-records the earlier wheel digests and RC18 refusal evidence. The no-copy decision
-still requires a proven additive same-epoch path; neither epoch transition may
-skip its rollback snapshot.
-CI rechecks an activated literal against the actual published predecessor;
-the publisher independently fills or clears it before packaging.
-A failed applicable reader/writer test stops the build. The literal ships in the
-wheel/sdist; there is no runtime network check, config switch, per-DB lineage or
-separate attestation registry. Local source-fixture tests validate the harness,
-not published-predecessor capability.
+actual 3.2.6 wheel and the [representation contract](../plans/vibey-tool-activity-projection.md#released-reader-proof)
+records the earlier projection checks. Local source fixtures test the harness;
+they are not released-binary evidence.
 
 ### Existing backup lifecycle
 
@@ -275,6 +289,30 @@ from a ready receipt's target to the live stamp, so additive upgrades do not
 freeze otherwise eligible expiry. Failed, unconfirmed, restored and wrong-inode
 receipts remain protected; the original 72-hour clock and exact-position count
 retention are unchanged.
+
+After the service publishes readiness, its maintenance worker also applies the
+SQLite count rule on an ordinary restart, even if no new copy was taken. It
+cleans up abandoned, exactly recognized copy and restore staging under the same
+lock used by their writers. Recognition uses names, metadata, and small
+manifests, not database contents. Deletion runs in batches; a busy lock defers
+maintenance without holding up readiness. The 72-hour eligibility rules are
+unchanged, but both passes leave linked state paths alone instead of resolving
+through a symlink, junction or reparse point.
+
+SQLite pruning removes only the copy, its reserved SQLite sidecars, and the
+pruning receipt. It preserves unrelated files and displaced databases
+(`vibe.sqlite.replaced` and `.replaced.incoming`, including their sidecars).
+The retired copy is no longer a rollback point even if its folder remains.
+Before unlinking any copy data, pruning renames and syncs the manifest as
+`manifest.json.pruning` (or renames the database for a legacy flat repair
+copy). Older builds ignore the retired name rather than discovering a partial
+rollback point; later starts can finish the cleanup. On POSIX, file removal
+stays within the originally opened directory even if its name is exchanged.
+Windows rechecks the directory identity, but cannot pin relative deletion or
+sync the directory with the Python interfaces used here. This does not change the
+importer's separate JSON retention or explicit repeated restores into the same
+point. Unlabelled folders are cleaned only where their original `0700` mode
+can be confirmed; inconclusive Windows folders are left alone.
 
 ### Physical verification and restore
 

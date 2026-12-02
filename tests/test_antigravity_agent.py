@@ -23,15 +23,14 @@ from core.native_dispatch_phase import DISPATCH_PHASE_PREWRITE, prewrite_failure
 from core.run_settlement import SETTLED_BY_STOPPED
 from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerReconcileRequest, SteerRequest
 from core.services.running_agents import _resolve_live_state, end_running_agent, snapshot_running_agents
+from modules.agents.acp import runtime_base as acp_runtime_module
 from modules.agents.acp.client import AcpRpcError
 from modules.agents.antigravity.agent import AntigravityAgent, build_antigravity_env
 from modules.agents.antigravity.rules import MAX_RULE_FILE_BYTES, MAX_RULE_TOTAL_BYTES, render_session_rules
 from modules.agents.antigravity.models import AntigravityModelSelectionError, apply_model_and_effort
-from modules.agents.antigravity.auth import AGY_CLI_DISABLE_AUTO_UPDATE_ENV, antigravity_acp_command
+from modules.agents.antigravity.auth import AGY_CLI_DISABLE_AUTO_UPDATE_ENV
 from modules.agents.antigravity import agent as agy_agent_module
 from modules.agents.antigravity.agent import resolve_antigravity_cli_path
-from modules.agents.native_sessions.antigravity import AntigravityNativeSessionProvider
-from modules.agents.native_sessions.providers import DEFAULT_PROVIDER_SPECS
 from modules.sessions_facade import SessionsFacade
 from storage import agent_session_rows
 from storage.importer import ensure_sqlite_state
@@ -813,7 +812,7 @@ def test_format_tool_activity_renders_real_diff_hunk_preview() -> None:
             locations=(),
             raw={},
         )
-        text, _ = agy_agent_module._format_tool_activity(update, {"title": "Edit file", "status": "completed"})
+        text, _ = acp_runtime_module._format_tool_activity(update, {"title": "Edit file", "status": "completed"})
         return text
 
     changed = _render("# header\nold\n", "# header\nnew\n")
@@ -838,13 +837,13 @@ async def test_large_diff_preview_is_bounded_and_offloaded_off_event_loop(
 ) -> None:
     loop_tid = threading.get_ident()
     observed_tids: list[int] = []
-    orig_format = agy_agent_module._format_tool_activity
+    orig_format = acp_runtime_module._format_tool_activity
 
     def _spy_format(update: Any, state: dict[str, Any]) -> tuple[str, str]:
         observed_tids.append(threading.get_ident())
         return orig_format(update, state)
 
-    monkeypatch.setattr(agy_agent_module, "_format_tool_activity", _spy_format)
+    monkeypatch.setattr(acp_runtime_module, "_format_tool_activity", _spy_format)
 
     async with make_agent_harness(tmp_path) as h:
         started = time.monotonic()
@@ -860,7 +859,9 @@ async def test_large_diff_preview_is_bounded_and_offloaded_off_event_loop(
     repeated = "repeat = 1\n" * 20_000
     # Distant edits spanning 40,000+ lines stay bounded by _DIFF_PREVIEW_COMPARE_WINDOW.
     span_started = time.monotonic()
-    span_preview = agy_agent_module._format_diff_preview_lines(
+    from modules.agents.acp.activity import _format_diff_preview_lines
+
+    span_preview = _format_diff_preview_lines(
         f"first_old\n{repeated}{repeated}last_old\n",
         f"first_new\n{repeated}{repeated}last_new\n",
     )

@@ -30,7 +30,7 @@ from vibe.authorization import AuthorizationContext
 def released_inline_writer(monkeypatch):
     # This module proves the reader-first contract; writer activation has its
     # own suite, including duplicate receipts and lifecycle cleanup.
-    monkeypatch.setattr("storage.compatibility.VERIFIED_PREDECESSOR_EPOCH", 2)
+    monkeypatch.setattr("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", 2)
 
 
 def catalog(*, entries=True, session_id=None):

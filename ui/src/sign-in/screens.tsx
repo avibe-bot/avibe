@@ -29,6 +29,7 @@ import { cn } from '@/lib/utils';
 import { alternative, PageMark, Primary, raised, SignInFrame } from './chrome';
 import { useSignInPlatform } from './chromeContext';
 import type { SecondFactorStep, SignInErrorKey } from './errors';
+import { PasteCodeButton } from './PasteCodeButton';
 import { SignInDivider, SignInProviderRow } from './SignInProviders';
 import type { SignInMethods, SignInProvider, SignInStep, WeakPasswordReason } from './types';
 
@@ -448,6 +449,7 @@ export function OtpCells({
   label,
   invalid,
   busy,
+  hasHint = false,
   onChange,
   onFocus,
 }: {
@@ -455,11 +457,13 @@ export function OtpCells({
   label: string;
   invalid: boolean;
   busy: boolean;
+  hasHint?: boolean;
   onChange: (value: string) => void;
   onFocus: () => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
-  const autoFocus = useSignInPlatform() === 'desktop' || !isTouchCapableDevice();
+  const platform = useSignInPlatform();
+  const autoFocus = platform === 'desktop' || !isTouchCapableDevice();
 
   // Entering a code step or finishing its operation restores desktop typing.
   // Touch browsers/iOS keep their existing tap-to-open-keyboard behavior.
@@ -468,43 +472,46 @@ export function OtpCells({
   }, [autoFocus, busy]);
 
   return (
-    <div className="group/otp relative">
-      <Label htmlFor="mobile-login-code" className="sr-only">
-        {label}
-      </Label>
-      <Input
-        ref={input}
-        id="mobile-login-code"
-        className="absolute inset-0 z-10 h-full w-full cursor-text opacity-0 disabled:opacity-0"
-        type="text"
-        inputMode="numeric"
-        autoComplete="one-time-code"
-        pattern="[0-9]{6}"
-        maxLength={6}
-        value={code}
-        disabled={busy}
-        aria-invalid={invalid || undefined}
-        aria-describedby="mobile-login-code-hint mobile-login-code-feedback"
-        onFocus={onFocus}
-        onChange={(event) => onChange(event.target.value.replace(/\D/g, '').slice(0, 6))}
-      />
-      <div aria-hidden="true" className="grid grid-cols-6 gap-2">
-        {Array.from({ length: 6 }, (_, index) => (
-          <span
-            key={index}
-            className={cn(
-              'grid aspect-square min-w-0 place-items-center rounded-2xl border bg-surface text-2xl font-medium tabular-nums shadow-elevation-0 transition-colors duration-(--motion-duration-fast)',
-              invalid ? 'border-destructive text-destructive-ink' : 'border-edge',
-              !invalid && !busy && index === code.length && 'group-focus-within/otp:border-mint group-focus-within/otp:ring-2 group-focus-within/otp:ring-mint/30',
-            )}
-          >
-            {code[index] || (!busy && index === code.length ? (
-              <span className="hidden h-6 w-px bg-mint-ink group-focus-within/otp:block" />
-            ) : null)}
-          </span>
-        ))}
+    <>
+      <div className="group/otp relative">
+        <Label htmlFor="mobile-login-code" className="sr-only">
+          {label}
+        </Label>
+        <Input
+          ref={input}
+          id="mobile-login-code"
+          className="absolute inset-0 z-10 h-full w-full cursor-text opacity-0 disabled:opacity-0"
+          type="text"
+          inputMode="numeric"
+          autoComplete="one-time-code"
+          pattern="[0-9]{6}"
+          maxLength={6}
+          value={code}
+          disabled={busy}
+          aria-invalid={invalid || undefined}
+          aria-describedby={hasHint ? 'mobile-login-code-hint mobile-login-code-feedback' : 'mobile-login-code-feedback'}
+          onFocus={onFocus}
+          onChange={(event) => onChange(event.target.value.replace(/\D/g, '').slice(0, 6))}
+        />
+        <div aria-hidden="true" className="grid grid-cols-6 gap-2">
+          {Array.from({ length: 6 }, (_, index) => (
+            <span
+              key={index}
+              className={cn(
+                'grid aspect-square min-w-0 place-items-center rounded-2xl border bg-surface text-2xl font-medium tabular-nums shadow-elevation-0 transition-colors duration-(--motion-duration-fast)',
+                invalid ? 'border-destructive text-destructive-ink' : 'border-edge',
+                !invalid && !busy && index === code.length && 'group-focus-within/otp:border-mint group-focus-within/otp:ring-2 group-focus-within/otp:ring-mint/30',
+              )}
+            >
+              {code[index] || (!busy && index === code.length ? (
+                <span className="hidden h-6 w-px bg-mint-ink group-focus-within/otp:block" />
+              ) : null)}
+            </span>
+          ))}
+        </div>
       </div>
-    </div>
+      <PasteCodeButton value={code} disabled={busy} platform={platform} onChange={onChange} />
+    </>
   );
 }
 
@@ -599,6 +606,7 @@ export function CodeEntry({
       </div>
       <div ref={codeActionRegion} data-mobile-code-actions className="scroll-mb-4">
         <OtpCells
+          key={email}
           code={code}
           label={t('mobileApp.code.label')}
           invalid={Boolean(invalidText) || errorKey === 'mobileApp.code.invalid'}
@@ -606,9 +614,6 @@ export function CodeEntry({
           onChange={onCodeChange}
           onFocus={revealCodeActions}
         />
-        <p id="mobile-login-code-hint" className="mt-5 text-center text-sm leading-6 text-muted">
-          {t('mobileApp.code.hint')}
-        </p>
         <div
           id="mobile-login-code-feedback"
           className="mt-3 min-h-6 text-center text-xs leading-6"
@@ -775,7 +780,9 @@ export function SecondFactor({
           onSubmit={submit}
         >
           <OtpCells
+            key={session.email}
             code={code}
+            hasHint
             label={t('mobileApp.twoFactor.totpLabel')}
             invalid={errorKey === 'mobileApp.twoFactor.codeInvalid'}
             busy={locked}

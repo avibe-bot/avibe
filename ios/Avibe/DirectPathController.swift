@@ -853,7 +853,8 @@ final class DirectPathController {
     /// The listener gave up every connection of `url`'s host on the current
     /// store, at least one, and carried none: neither leg could reach the
     /// instance from here (for example a VPN whose addresses the public leg
-    /// refuses, or a network that drops its connections), while WebKit's own
+    /// refuses, such as an IPv6 fake prefix, or a network that drops its
+    /// connections), while WebKit's own
     /// path may.
     func listenerCannotCarry(forInstanceURL url: URL) -> Bool {
         guard let host = DirectAuthority(instanceURL: url)?.host else { return false }
