@@ -1,7 +1,7 @@
 """Health command admission. Never use a scheduling witness to establish consent."""
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from datetime import timedelta
 import os
 import sqlite3
@@ -232,6 +232,57 @@ def _read(ctx, operation, expected, *, status=False, open_source=None):
     return operation(selection if selection is not None else store,admission)
 
 
+def _paired_status(ctx, expected, opener):
+    """Read only the remembered owner and the producer selected in this main snapshot."""
+    from storage.device_health_selection import APPROVED_WAITING_FOR_PHONE, Selection, local_source, unavailable
+    with config_file_lock(), devices._preflight_read() as reg:
+        _session(reg, ctx)
+        scope = devices._scope(V2Config.load())
+        _check_scope(expected, scope)
+        owner = retire.observed_owner(reg, scope)
+        if owner is None or proof._retired(reg, owner.binding):
+            raise unavailable()
+        now = time.time()
+        src = sources.current(reg, owner, now)  # includes retirement and observation fences
+        if src.prior_mobile and proof._pending(reg, src.prior_mobile):
+            raise unavailable()
+        source = retire.paired(reg, opener)
+        store = source.existing_store()
+        empty = {'read_allowed': True, 'connected': False, 'metrics': {}}
+        marker = schedule._incarnation(reg)
+        if store is None:
+            if marker is not None or src.stamp != 'initial':
+                raise MobileError('private_storage_unavailable', 503)
+            return empty
+        with closing(store.open_reader(5)) as db:
+            db.row_factory = sqlite3.Row
+            if marker is not None:
+                queue.require_incarnation(db, queue.marker_identity(marker))
+            if src.grant:
+                selected = Selection.published(source, reg, {'published_identity': src.grant.identity})
+                if selected.awaiting_application(db):
+                    return {'read_allowed': False, 'sync_state': 'unknown',
+                            'diagnostic': {'code': APPROVED_WAITING_FOR_PHONE}}
+            else:
+                if src.legacy:
+                    if sources.legacy_device(reg, db, owner, src.legacy, now, allow_ended=True, source=source) is None:
+                        return empty
+                    sources._association(reg, owner, src.legacy['account'], src.legacy['device'], src.prior_mobile)
+                else:
+                    src = local_source(reg, db, owner, src, now)
+                    if not src.local_digest:
+                        return empty
+                selected = Selection(source, owner.instance, src.prior_mobile,
+                                     digest=src.legacy['digest'] if src.legacy else src.local_digest)
+            row = selected.device(db)
+            result = store._status_snapshot(db, row)
+            if src.grant:
+                result['device'].update(id=src.grant.device, name=src.link['display_name'] or 'iPhone')
+            elif src.legacy:
+                result['device']['id'] = src.legacy['device']
+            return {'read_allowed': True, **result}
+
+
 def status(ctx, *, open_source=None):
     def snapshot(store, admission):
         result = store.status(proof=admission)
@@ -241,7 +292,9 @@ def status(ctx, *, open_source=None):
         return {'read_allowed': True, **result}
     try:
         with admitted(ctx) as expected:
-            return _read(ctx,snapshot,expected,status=True,open_source=open_source)
+            if open_source is not None:
+                return _paired_status(ctx, expected, open_source)
+            return _read(ctx,snapshot,expected,status=True)
     except MobileError as error:
         if error.code not in {'instance_eligibility_unavailable','instance_not_eligible','registry_unavailable','private_storage_unavailable',
                               'contract_unsupported','health_read_changed'}:

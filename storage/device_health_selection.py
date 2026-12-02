@@ -66,11 +66,25 @@ def catalog_device(reg, db, source, instance, binding, subject, now):
     # Consent can publish before its private proposal is applied. In that case
     # the catalog still shows the independent registry fact, without metrics.
     try:
-        return Selection.published(source,reg,{'published_identity':current.grant.identity}).device(db)
+        from storage import mobile_read_proof as proof
+        if proof._pending(reg, current.grant.mobile) or proof._retired(reg, owner.binding):
+            return None
+        selected = Selection.published(source, reg, {'published_identity': current.grant.identity})
+        if selected.awaiting_application(db):
+            return WaitingForPhone(current.grant.mobile)
+        return selected.device(db)
     except ChannelRegistryUnavailable:
         raise
     except MobileError:
         return None
+
+
+APPROVED_WAITING_FOR_PHONE = 'health_approved_waiting_for_phone'
+
+
+@dataclass(frozen=True)
+class WaitingForPhone:
+    mobile: str
 
 
 def enrollment(row):
@@ -143,6 +157,11 @@ class Selection:
         grant = data.Grant(**json.loads(producer['published_identity']))
         return cls(source, grant.instance, grant.mobile, grant=grant, queue_id=queue.marker_identity(marker[0]))
 
+    def awaiting_application(self, db):
+        queue.require_incarnation(db, self.queue_id)
+        proposal, _ = data.checked_proposal(db, self.grant)
+        return proposal['applied'] == 0
+
     def status(self, *, proof):
         require_health_command_authority()
         return self.source.mobile_store()._status_selected(proof, self.device)
@@ -161,13 +180,10 @@ class Selection:
             raise unavailable()
         if self.grant is not None:
             g = self.grant
-            proposal = db.execute('SELECT * FROM channel_health_proposals WHERE id=? AND identity=? AND applied=1',
-                                  (g.id, g.identity)).fetchone()
-            if not proposal or (g.instance,g.mobile) != (self.instance,self.mobile):
+            proposal, names = data.checked_proposal(db, g)
+            if not proposal['applied'] or (g.instance,g.mobile) != (self.instance,self.mobile):
                 raise unavailable()
-            names = data.stored_metrics(proposal['metrics'])
-            if (g.proposal_digest != data._seal(g.id,names,proposal['previous_mobile'],proposal['mode'],proposal['request_id'])
-                    or set(data.stored_metrics(row['metrics'])) != set(names)
+            if (set(data.stored_metrics(row['metrics'])) != set(names)
                     or type(row['device_seq']) is not int or row['device_seq'] < 0):
                 raise unavailable()
         return row

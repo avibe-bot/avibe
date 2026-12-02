@@ -690,6 +690,10 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path) -> dict[str, dict]:
             assert consent_resp.status_code == 200, consent_resp.text
             fixtures["consent.json"] = _http_fixture("POST", routes.CONSENT_PATH, consent_body, consent_resp)
             grant_a1 = consent_resp.json()["grant_id"]
+            pending_status = devices.health_status(ctx)
+            assert pending_status == {"read_allowed": False, "sync_state": "unknown",
+                                      "diagnostic": {"code": "health_approved_waiting_for_phone"}}
+            fixtures['health_status_approved_waiting.json'] = pending_status
 
             recent_upload_body = _health_upload_body(
                 stream="recent", seq=1, day=FIXED_DAY, metrics=["steps"], grant_id=grant_a1

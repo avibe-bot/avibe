@@ -79,11 +79,10 @@ def snapshot(conn, viewer, instance, owner_email, now, *, paths=None, health_ide
                     .first()
                 )
                 row = rows.get(link["device_id"]) if link else None
-                if not row or row["push_only"] or not row["account"] or row["account"]["subject"] != link["subject"]:
-                    unlinked.append(legacy)
-                    continue
-                if not _owns_health(row, viewer, owner_email, health_scope):
-                    unlinked.append(legacy)
+                if (not row or row['push_only'] or not row['account'] or row['account']['subject'] != link['subject']
+                        or not _owns_health(row, viewer, owner_email, health_scope)):
+                    if legacy is not None:
+                        unlinked.append(legacy)
                     continue
                 ids = active_ids.setdefault(row["id"], [])
                 ids.append(mid)

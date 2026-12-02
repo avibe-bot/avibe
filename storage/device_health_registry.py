@@ -169,9 +169,11 @@ def scoped_rows(conn, instance, owner, owner_subject=None, *, registry=None, bin
     # A guarded store carries its explicit selection into this shared projection.
     # The released query (including its label rules) remains unchanged below.
     if getattr(conn, 'paired_source', None) is not None:
-        from storage.device_health_selection import catalog_device
+        from storage.device_health_selection import APPROVED_WAITING_FOR_PHONE, WaitingForPhone, catalog_device
         row = catalog_device(registry, conn, conn.paired_source, instance, binding, owner_subject, time.time())
-        if row is not None:
+        if isinstance(row, WaitingForPhone):
+            yield row.mobile, {'kind':'health', 'on':True, 'diagnostic':{'code':APPROVED_WAITING_FOR_PHONE}}, None
+        elif row is not None:
             selected = conn.execute("""SELECT d.id,d.name,d.metrics,json_extract(d.manifest,'$.os_version') AS os_version,
                 d.last_seen,max(s.synced_at) AS latest,group_concat(CASE WHEN s.synced_at IS NOT NULL THEN s.metric END) AS synced
                 FROM devices d LEFT JOIN metric_sync s ON s.device_id=d.id WHERE d.id=? AND d.instance_id=? GROUP BY d.id""",

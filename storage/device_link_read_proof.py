@@ -206,10 +206,11 @@ def _stage(reservation, subject, store, observed, *, open_source=None):
                 if producer and not proof._pending(reg, mid):
                     selected = Selection.published(open_source(reg), reg, producer)
                     with selected.source.mobile_store().transaction(read_only=True, timeout=0) as db:
-                        dev = enrollment(selected.device(db))
-                    candidate = dict(device=mid,grant=dev['grant'],channel_grant=_grant_key(producer),
-                                     intent=proof._intent_generation(reg,mid),association=proof._association(reg,mid))
-                    reservation.selection = selected
+                        dev = None if selected.awaiting_application(db) else enrollment(selected.device(db))
+                    if dev is not None:
+                        candidate = dict(device=mid,grant=dev['grant'],channel_grant=_grant_key(producer),
+                                         intent=proof._intent_generation(reg,mid),association=proof._association(reg,mid))
+                        reservation.selection = selected
         elif observed and store is not None and observed['owner_subject'] == subject:
             mid = observed['id']
             producer = producing_link(reg, scope, subject, mid)

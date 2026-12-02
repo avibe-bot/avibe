@@ -7,6 +7,8 @@ from core.handlers import devices, device_schedule as schedule
 from core.mobile_health_contract import MobileError
 from storage import device_health_retirement as retire, device_channel_registry as links
 from storage.db import get_cached_sqlite_engine
+from config.v2_config import V2Config
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
 from tests.test_device_health_consent import phones  # noqa: F401
 from tests.test_device_health_cleanup import install  # noqa: F401
 from vibe.authorization import instance_owner_context
@@ -390,32 +392,141 @@ def test_current_service_endorsement_and_live_fallback(phones,monkeypatch):
         runtime.release_service_instance_lock()
 
 
-def test_endorsement_pins_the_producer_even_with_a_different_valid_witness(phones):
+@pytest.fixture
+def started_phones(fresh_paired_home, install, monkeypatch):
+    """Signed installations; create the paired queue only through the first actual request."""
+    from types import SimpleNamespace
+    from tests.test_device_health_cleanup import pair_health_install
+    from tests.test_instance_device_registry import client, login
+    from tests.test_device_health_consent import Phone
+    from vibe import remote_access
+    from vibe.authorization import AuthorizationContext
+    pair_health_install(install, monkeypatch)
+    ctx = devices.invocation()
+    manifest = dict(contract=1, app_version='1', os_version='1', timezone='UTC', capabilities={'health':'available'})
+    def add(name):
+        cookie = login(install, 'owner', 'owner', installation=name)
+        sid = remote_access.parse_session_identity(install, cookie)['browser_session_id']
+        with get_cached_sqlite_engine().connect() as reg:
+            row = reg.execute(select(links.sessions).where(links.sessions.c.session_id == sid)).mappings().one()
+        authority = AuthorizationContext(is_remote=True, subject='owner', instance_id=install.remote_access.vibe_cloud.instance_id,
+                                         instance_role='owner', instance_kind='personal')
+        p = Phone((row['binding'], 'owner', True, sid), row['device_id'], authority, paired=True)
+        import base64, hashlib, secrets
+        p.token = secrets.token_urlsafe(32)
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(p.token.encode()).digest()).decode().rstrip('=')
+        code = devices.issue_link(p.viewer, authority.instance_id, {'challenge':challenge}, open_source=ctx.open_source)['code']
+        p.epoch = devices.redeem_link({'code':code,'credential':p.token}, None, open_source=ctx.open_source)['link_epoch']
+        devices.report_manifest(p.token, manifest, open_source=ctx.open_source)
+        return p, client(cookie)
+    return SimpleNamespace(ctx=ctx, add=add, manifest=manifest)
+
+
+@pytest.mark.parametrize('closer', ['native', 'service', 'read'])
+def test_endorsement_pins_the_producer_even_with_a_different_valid_witness(started_phones, monkeypatch, closer):
     from storage import mobile_read_proof as proof
     from vibe import runtime
-    store, add = phones
-    witness = add('owner','schedule-witness').enroll()
+    from storage import device_link_read_proof as links_proof
+    from tests.test_device_health_clear import issuer_calls, grant_rows
+    from tests.test_instance_device_registry import listing
+    from core.handlers import device_schedule_recovery as recovery
+    env = started_phones
+    ctx = env.ctx
+    witness, _ = env.add('schedule-witness')
     runtime.acquire_service_instance_lock()
+    def endorse():
+        return links_proof.coordinated_refresh(None, periodic=False, open_source=ctx.open_source)
     try:
         assert proof.prepare_schedule_proof()
-        producer = add('owner','health-producer').enroll()
-        ctx = invocation()
+        producer, browser = env.add('health-producer')
         first = connect(producer,ctx,['steps'])
-        assert proof.refresh_service_proof(store)
+        assert endorse()
         record = proof._slot()
         assert record['witness'] == [witness.device,witness.epoch]
         assert record['health']['channel_grant'] == ['owner',producer.device,producer.epoch,first,1]
-        assert proof.local_result(lambda store, admission: store.status(proof=admission))['connected']
+        def private_state():
+            from contextlib import closing
+            from storage import device_health_source as sources
+            import time
+            with devices._preflight_read() as reg:
+                scope = devices._scope(V2Config.load())
+                grant = sources.current(reg, retire.observed_owner(reg, scope), time.time()).grant
+                with closing(ctx.open_source(reg).mobile_store().open_reader(5)) as db:
+                    identity, applied = db.execute('SELECT identity,applied FROM channel_health_proposals WHERE id=?', (grant.id,)).fetchone()
+                    assert identity == grant.identity
+                    return grant.id, grant.revision, grant.identity, applied
+        def listed():
+            row, = [r for r in listing(browser)['mine'] if r['id'] == producer.device]
+            return next(f for f in row['functions'] if f['kind'] == 'health')
+        assert proof.local_result(lambda store, admission: store.status(proof=admission), open_source=ctx.open_source)['connected']
+        assert listed()['data'] == ['steps']
         _, _, second = producer.setup(['sleep'])
-        assert second != first
-        assert proof.local_result(lambda *_: pytest.fail('retired grant endorsed the new revision')) is None
-        assert proof.refresh_service_proof(store)
-        assert proof._slot()['health'] is None  # consent committed, expansion not yet applied
-        assert set(devices.health_status(ctx)['confirmed_metrics']) == {'steps','sleep'}
-        assert proof.refresh_service_proof(store)
+        before = private_state()
+        assert second != first and before[:2] == (second, 2) and before[-1] == 0
+        assert proof.local_result(lambda *_: pytest.fail('retired grant endorsed the new revision'), open_source=ctx.open_source) is None
+        assert endorse() and proof._slot()['health'] is None
+        diagnostic = {'code':'health_approved_waiting_for_phone'}
+        asked, grants = issuer_calls(monkeypatch), grant_rows()
+        assert devices.health_status(ctx) == {'read_allowed':False, 'sync_state':'unknown', 'diagnostic':diagnostic}
+        feature = listed()
+        assert feature['diagnostic'] == diagnostic and 'data' not in feature and 'syncedAt' not in feature
+        assert private_state() == before and not asked and grant_rows() == grants
+        if closer == 'native':
+            devices.report_manifest(witness.token, env.manifest, open_source=ctx.open_source)
+            assert private_state() == before
+            assert devices.report_manifest(producer.token, env.manifest, open_source=ctx.open_source)['grant_id'] == second
+        elif closer == 'service':
+            recovery.recover_paired(None)
+        else:
+            result = devices.health_read(ctx, ['steps'], period='today')
+            assert asked and result['metrics']['steps']['items']
+        assert private_state() == (*before[:3], 1)
+        asked.clear()
+        status = devices.health_status(ctx)
+        assert status['device']['id'] == producer.device and set(status['confirmed_metrics']) == {'steps','sleep'}
+        assert set(listed()['data']) == {'steps','sleep'} and not asked
+        assert endorse()
+        assert proof._slot()['witness'] == [witness.device,witness.epoch]
         assert proof._slot()['health']['channel_grant'] == ['owner',producer.device,producer.epoch,second,2]
     finally:
         runtime.release_service_instance_lock()
+
+
+@pytest.mark.parametrize('damage', ['missing-receipt', 'changed-receipt', 'foreign-file'])
+def test_status_requires_positive_pending_evidence(started_phones, monkeypatch, damage):
+    from tests.test_device_health_clear import issuer_calls, grant_rows
+    from tests.test_instance_device_registry import listing
+    env = started_phones
+    producer, browser = env.add('approved-phone')
+    ctx = env.ctx
+    asked = issuer_calls(monkeypatch)
+    assert devices.health_status(ctx) == {'read_allowed':True, 'connected':False, 'metrics':{}}
+    with devices._preflight_read() as reg:
+        assert ctx.open_source(reg).existing_store() is None
+    assert not asked
+    connect(producer, ctx, ['steps'])
+    _, _, pending = producer.setup(['sleep'])
+    with devices._preflight_read() as reg:
+        store = ctx.open_source(reg).mobile_store()
+    if damage == 'foreign-file':
+        store.path.rename(store.path.with_suffix('.held'))
+        store.path.write_bytes(b'foreign file: preserve')
+    else:
+        with store.transaction() as db:
+            statement = ('DELETE FROM channel_health_proposals' if damage == 'missing-receipt' else
+                         "UPDATE channel_health_proposals SET metrics='[]'")
+            assert db.execute(statement + ' WHERE id=?', (pending,)).rowcount == 1
+    grants = grant_rows()
+    asked.clear()
+    status = devices.health_status(ctx)
+    assert status == {'read_allowed':False, 'sync_state':'unknown', 'diagnostic':{'code':'private_storage_unavailable'}}
+    row, = [r for r in listing(browser)['mine'] if r['id'] == producer.device]
+    for feature in row['functions']:
+        if feature['kind'] == 'health':
+            assert not feature.get('data') and not feature.get('diagnostic')
+    assert not asked and grant_rows() == grants
+    if damage == 'foreign-file':
+        assert store.path.read_bytes() == b'foreign file: preserve'
 
 
 @pytest.mark.parametrize('end',['signout','idle','replacement'])

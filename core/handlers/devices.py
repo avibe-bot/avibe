@@ -121,13 +121,13 @@ def create_request(ctx, operation, args, *, device=None, wait=0):
 def health_status(ctx):
     _enabled()
     from core.handlers.device_health_service import status
-    return status(ctx)
+    return status(ctx, open_source=ctx.open_source)
 
 
 def health_read(ctx, names, *, period=None, start=None, end=None, by=None, max_age=None):
     _enabled()
     from core.handlers.device_health_service import read
-    return read(ctx,names,period=period,start=start,end=end,by=by,max_age=max_age)
+    return read(ctx,names,period=period,start=start,end=end,by=by,max_age=max_age,open_source=ctx.open_source)
 
 
 def disconnect_health(ctx, *, device=None):
