@@ -292,18 +292,27 @@ for (const theme of ['dark', 'light'] as const) {
     await expect(popup).toBeVisible();
     expect(denied).toEqual([]);
     // Only the explicit Refresh below may check for updates. Keep opening the
-    // popup read-only and the suite's global write-denial audit unchanged.
+    // popup read-only and require exactly one request after Refresh (0 or >1 fails).
+    let updateCheckCalls = 0;
     await page.route(`${ORIGIN}/api/update/check`, (route) => {
+      updateCheckCalls += 1;
       expect(route.request().method()).toBe('POST');
       expect(route.request().postDataJSON()).toEqual({});
       return route.fulfill({ json: {
         ok: true, snapshot: { current: '0.0.0.dev0', has_update: false, build: { kind: 'source', revision } },
       } });
-    }, { times: 1 });
+    });
+    expect(updateCheckCalls).toBe(0);
+    const updateCheckResponse = page.waitForResponse(
+      (response) => response.url() === `${ORIGIN}/api/update/check` && response.request().method() === 'POST',
+    );
     await popup.getByRole('button', { name: 'Refresh build information' }).click();
+    await updateCheckResponse;
+    expect(updateCheckCalls).toBe(1);
     await expect(popup).toBeVisible();
     await popup.getByRole('button', { name: 'Close', exact: true }).click();
     await expect(popup).toHaveCount(0);
+    expect(updateCheckCalls).toBe(1);
     expect(denied).toEqual([]);
   });
 }
