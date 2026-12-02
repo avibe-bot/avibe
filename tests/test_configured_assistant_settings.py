@@ -22,10 +22,11 @@ def test_save_requires_matching_trial_and_removal_preserves_routing_identity(tmp
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     save_config(tmp_path)
     applied = []
+    receipts = iter(("restarted", "disabled", "absent"))
 
     async def reconcile(keys):
         applied.extend(keys)
-        return {"status_code": 200, "body": {"ok": True}}
+        return {"status_code": 200, "body": {"ok": True, "backends": keys, "states": {keys[0]: next(receipts)}}}
 
     monkeypatch.setattr(internal_client, "reconcile_agent_backends", reconcile)
     client = app.test_client()
@@ -53,3 +54,36 @@ def test_save_requires_matching_trial_and_removal_preserves_routing_identity(tmp
         agent = conn.execute(select(agents).where(agents.c.id == key)).one()
         assert agent.archived_at and not agent.enabled and agent.backend == key
     assert (tmp_path / "peer.json").read_bytes() == state  # mutations never prompt
+
+
+@pytest.mark.parametrize(("receipt", "status", "error"), [
+    (None, 503, "backend_ipc_unavailable"),
+    ({"status_code": 503, "body": {"ok": False, "error": "backend_runtime_unavailable"}}, 503, "backend_runtime_unavailable"),
+    ({"status_code": 502, "body": {"ok": False, "error": "backend_reconcile_unacknowledged"}}, 502, "backend_reconcile_unacknowledged"),
+    ({"status_code": 200, "body": {"ok": True}}, 502, "backend_reconcile_unacknowledged"),
+])
+def test_delete_without_retirement_receipt_reports_persisted_once(tmp_path, monkeypatch, receipt, status, error):
+    from storage import configured_assistants as registry
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    save_config(tmp_path)
+    ensure_sqlite_state()
+    with get_cached_sqlite_engine().begin() as conn:
+        key = registry.create(conn, name="Retire me", verified=registry.CheckedCommand("private-test-command", False, []))
+    requests = []
+
+    async def reconcile(keys):
+        requests.append(keys)
+        if receipt is None:
+            raise internal_client.InternalServerUnavailable("unreachable")
+        return receipt
+
+    monkeypatch.setattr(internal_client, "reconcile_agent_backends", reconcile)
+    client = app.test_client()
+    result = client.delete(BASE + "/" + key, headers=csrf_headers(client))
+    assert result.status_code == status
+    assert result.get_json() == {"ok": False, "persisted": True, "id": key, "error": error}
+    assert client.get(BASE).get_json()["assistants"] == []
+    assert requests == [[key]]

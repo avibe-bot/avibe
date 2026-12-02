@@ -113,7 +113,7 @@ async def _bounded_json(request: Request):
 def register_assistant_routes(app):
     async def dispatch_settings(request: Request, backend: str | None = None):
         from vibe.configured_assistant_settings import SettingsError, apply_settings
-        from vibe import internal_client, runtime
+        from vibe import internal_client
 
         async def handle():
             actor = _settings_actor()
@@ -129,14 +129,22 @@ def register_assistant_routes(app):
             except SettingsError as exc:
                 return _error(exc.key, exc.status)
             if changed is not None:
+                expected = ("absent" if request.method == "DELETE" else
+                            "restarted" if response["assistant"]["enabled"] else "disabled")
                 try:
-                    runtime_result = await internal_client.reconcile_agent_backends([changed])
-                    applied = runtime_result.get("status_code") == 200 and bool((runtime_result.get("body") or {}).get("ok"))
+                    receipt = await internal_client.reconcile_agent_backends([changed])
                 except internal_client.InternalServerUnavailable:
-                    applied = False
-                if not applied and await asyncio.to_thread(runtime.service_process_running):
-                    return JSONResponse({**response, "ok": False, "persisted": True, "error": "runtime_reconcile_failed"},
-                                        status_code=503, headers=_headers)
+                    receipt = {"status_code": 503, "body": {"error": "backend_ipc_unavailable"}}
+                status = receipt.get("status_code")
+                body = receipt.get("body")
+                body = body if isinstance(body, dict) else {}
+                if not (status == 200 and body.get("ok") is True and body.get("backends") == [changed]
+                        and body.get("states") == {changed: expected}):
+                    key = body.get("error")
+                    if key not in ("backend_runtime_unavailable", "backend_reconcile_unacknowledged", "backend_ipc_unavailable"):
+                        key = "backend_reconcile_unacknowledged"
+                    return JSONResponse({"ok": False, "persisted": True, "id": changed, "error": key},
+                                        status_code=503 if status == 503 else 502, headers=_headers)
             return JSONResponse(response, headers=_headers)
 
         return await app.dispatch_native_request(request, handle, parse_json=False)
