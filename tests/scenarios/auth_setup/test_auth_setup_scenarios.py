@@ -92,8 +92,16 @@ from vibe.model_hub_runtime.adapter import (
 )
 
 
+@pytest.fixture
+def _arrange_auth_storage(request, _isolate_vibe_remote_home):
+    # Only scenarios requesting paired storage pay for startup. Finish the real
+    # migration (including Linux's backup child) before installing auth fakes.
+    if 'fresh_paired_home' in request.fixturenames:
+        request.getfixturevalue('fresh_paired_home')
+
+
 @pytest.fixture(autouse=True)
-def _guard_native_auth_boundaries(monkeypatch, _isolate_vibe_remote_home):
+def _guard_native_auth_boundaries(monkeypatch, _arrange_auth_storage):
     """Scenario transports must be fakes, even when the suite runs on its own."""
     import subprocess
 
@@ -2205,6 +2213,9 @@ def test_signed_account_reports_iphone_and_enrolls_then_withdraws_channel(monkey
     from tests.device_channel_fixture import enable_channel
     from vibe import ui_device_channel_routes as routes
 
+    import subprocess
+    with pytest.raises(AssertionError, match='Real native processes and process inventory are forbidden'):
+        subprocess.run([])  # No executable even if the guard regresses.
     assert Path(os.environ['AVIBE_HOME']) == fresh_paired_home
     enable_channel(monkeypatch)
     cfg = _save_remote_session_authorization_config('personal')
