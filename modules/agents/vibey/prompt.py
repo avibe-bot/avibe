@@ -72,6 +72,8 @@ INSTRUCTIONS_RULE = (
     "update when the instructions reload."
 )
 FINAL_REPLY_RULE = "Only your final reply is reliably shown to the user; put anything the user must see in it"
+# Keep the existing text until the reply tool's final-rule wording is approved.
+REPLY_TOOL_FINAL_RULE = FINAL_REPLY_RULE
 #: Avibe's: the loop runs a response's neighbouring read and bash calls at the same time (C-3 loop-control.md section 2).
 CONCURRENT_CALLS_RULE = (
     "Send independent calls (reads, searches, separate commands) together in one response: they run at the same "
@@ -111,7 +113,8 @@ def coding_prompt(tool_names: Iterable[str], *, builtin_agent: bool, rg: bool) -
         rules.extend(TOOL_GUIDELINES.get(name, ()))
     if names:
         rules.append(CONCURRENT_CALLS_RULE)
-    rules += ["Show file paths clearly when working with files", INSTRUCTIONS_RULE, FINAL_REPLY_RULE]
+    final_rule = REPLY_TOOL_FINAL_RULE if "reply" in offered else FINAL_REPLY_RULE
+    rules += ["Show file paths clearly when working with files", INSTRUCTIONS_RULE, final_rule]
     return "\n\n".join(
         (
             preamble(builtin_agent),
