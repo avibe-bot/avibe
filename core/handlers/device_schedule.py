@@ -198,7 +198,9 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
                     try:
                         yield db, None, owner, confirm(), row
                     finally:
-                        confirm()
+                        admitted_at = confirm(attachment)
+                if row is not None and admission.empty_poll_replied:
+                    _refresh_link_activity(db, owner, row, admitted_at)
                 return
             raise MobileError('private_storage_unavailable', 503)
         store = open_source(db).mobile_store() if open_source is not None else MobileStore(existing_only=True)
@@ -240,8 +242,12 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
                     raise MobileError('poll_detached', 409)
             admitted_at = confirm(attachment)
             if row is not None:
-                db.execute(links.links.update().where(_link_key(owner, row),
-                    links.links.c.credential_hash == row['credential_hash']).values(last_seen=int(admitted_at)))
+                _refresh_link_activity(db, owner, row, admitted_at)
+
+
+def _refresh_link_activity(db, owner, row, admitted_at):
+    db.execute(links.links.update().where(_link_key(owner, row),
+        links.links.c.credential_hash == row['credential_hash']).values(last_seen=int(admitted_at)))
 
 
 def _link_key(owner, row):
@@ -716,13 +722,16 @@ def _claim_scan(token, data, *, detached, poll, until, open_source=None):
     admission = Admission()
     with _release(token=token, attachment=detached, admission=admission, open_source=open_source, allow_empty=True) as (db, private, owner, now, row):
         if _superseded(poll, row):
+            admission.empty_poll_replied = private is None
             return {'requests': []}, None  # superseded; even this empty reply needs admission
         if private is None:
             # The final writer proved the original pair and the absence of its queue.
             # Polling may wait for first work, but may never materialize it.
             if selected is not None:
                 raise MobileError('private_storage_unavailable', 503)
-            return _scan_reply(db, None, now, {'requests': []}, detached, poll, until)
+            reply, deadline = _scan_reply(db, None, now, {'requests': []}, detached, poll, until)
+            admission.empty_poll_replied = reply is not None  # a parked scan is not a successful response
+            return reply, deadline
         target = _target(row)
         claimed = queue.claim(private, target, now, schedule_only=True, **options, first_lease=admission.first_lease,
                               select_head=None if fallback else lambda rows: native.mixed_head(

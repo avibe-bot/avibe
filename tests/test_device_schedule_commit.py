@@ -482,6 +482,46 @@ def test_committed_withdrawal_returns_id_and_keeps_prior_item_state(started_flow
 
 
 @pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('refused', [False, True], ids=['confirmed', 'refused-at-final-check'])
+def test_empty_poll_refreshes_activity_only_on_success(started_flow, monkeypatch, refused):
+    from pathlib import Path
+    from urllib.parse import unquote, urlsplit
+
+    _, proof, _, post = started_flow
+    private_dir = mobile_store_path().parent
+    before_files = set(private_dir.glob('*.sqlite3*'))
+    assert before_files == {mobile_store_path()} and mobile_store_path().is_dir()  # absence witness, not a database
+    prior = int(time.time()) - registry.IDLE + 3600
+    with get_cached_sqlite_engine().begin() as db:
+        assert db.execute(registry.links.update().values(last_seen=prior)).rowcount == 1
+    connect = sqlite3.connect
+    def main_only(database, *args, **kwargs):
+        name = str(database)
+        path = Path(unquote(urlsplit(name).path) if name.startswith('file:') else name)
+        assert path.parent != private_dir, 'empty poll attempted a private open'
+        return connect(database, *args, **kwargs)
+    monkeypatch.setattr(sqlite3, 'connect', main_only)
+    if refused:
+        scan_reply = service._scan_reply
+        def lose_proof(*args):
+            reply = scan_reply(*args)
+            assert reply == ({'requests': []}, None)
+            proof.age_seconds = 181
+            return reply
+        monkeypatch.setattr(service, '_scan_reply', lose_proof)
+    response = post(routes.CLAIM_PATH, POLL)
+    with get_cached_sqlite_engine().connect() as db:
+        seen = db.execute(registry.links.select().with_only_columns(registry.links.c.last_seen)).scalar_one()
+        assert service._incarnation(db) is None
+    if refused:
+        assert (response.status_code, response.json()['code']) == (503, 'instance_eligibility_unavailable')
+        assert seen == prior
+    else:
+        assert (response.status_code, response.json()) == (200, {'requests': []})
+        assert seen > prior
+    assert set(private_dir.glob('*.sqlite3*')) == before_files
+
+
 def test_only_successful_native_traffic_advances_activity(started_flow):
     ctx, _, _, post = started_flow
     req = create(ctx)
