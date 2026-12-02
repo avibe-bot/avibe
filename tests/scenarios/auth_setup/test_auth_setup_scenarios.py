@@ -54,6 +54,7 @@ from core.handlers.model_hub.service import (
 from core.show_pages import ShowPageStore
 from modules.agents.codex.agent import CodexAgent
 from tests.scenario_harness.auth_setup import AuthSetupScenarioHarness, CliCommandObservations, FakeProcess, save_direct_auth_config
+from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
 from tests.scenario_harness.core import ScenarioExpect, ScenarioRunner, ScenarioStep
 from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_session_cookie
 from tests.test_desktop_local_instance import desktop_host as desktop_host
@@ -2192,8 +2193,9 @@ def test_device_account_signout_from_verified_exchange(monkeypatch, tmp_path, ca
 
 
 
+@pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('role', ['viewer', 'editor', 'member', 'owner'])
-def test_signed_account_reports_iphone_and_enrolls_then_withdraws_channel(monkeypatch, tmp_path, device_owner_permissions, role):
+def test_signed_account_reports_iphone_and_enrolls_then_withdraws_channel(monkeypatch, fresh_paired_home, device_owner_permissions, role):
     """Scenario: AUTH-SETUP-935. The cookie, installation report and channel registry are real."""
     import base64
     import hashlib
@@ -2203,7 +2205,7 @@ def test_signed_account_reports_iphone_and_enrolls_then_withdraws_channel(monkey
     from tests.device_channel_fixture import enable_channel
     from vibe import ui_device_channel_routes as routes
 
-    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    assert Path(os.environ['AVIBE_HOME']) == fresh_paired_home
     enable_channel(monkeypatch)
     cfg = _save_remote_session_authorization_config('personal')
     cloud = cfg.remote_access.vibe_cloud
