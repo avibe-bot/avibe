@@ -454,6 +454,7 @@ def run_migrations(
     *,
     revision: str = "head",
     prune_backups_after_upgrade: bool = True,
+    move_empty: bool = False,
 ) -> MigrationPreflight:
     """Bring one SQLite state database to `revision`, or open a compatible future schema.
 
@@ -487,6 +488,10 @@ def run_migrations(
 
     original = db_path or paths.get_sqlite_state_path()
     cfg = alembic_config(original) if device_channel_release.SHIPS_V1 else None
+    if cfg is not None and move_empty:
+        # Only the service owner opts into the breaking empty move. A lazy
+        # opener can coexist with a previous-generation service.
+        cfg.attributes['move_empty'] = True
     binding = _migration_binding(original, cfg)
     target_db = binding.path if binding is not None else resolve_sqlite_path(original)
     guard_source_checkout_default_state_migration(target_db)
@@ -691,8 +696,9 @@ def preflight_database(
     binding = _migration_binding(db_path, cfg)
     db_path = binding.path if binding is not None else resolve_sqlite_path(db_path)
     script = _script_directory(cfg)
+    move_empty = cfg.attributes.get('move_empty') is True
     if not db_path.exists() or db_path.stat().st_size == 0:
-        return MigrationPreflight(effective_revision=target(script, revision, db_path, moving=True))
+        return MigrationPreflight(effective_revision=target(script, revision, db_path, moving=move_empty))
     installed_heads = set(script.get_heads())
     target_revisions: set[str] = set()
     current_revisions: set[str] = set()
@@ -714,7 +720,7 @@ def preflight_database(
             )
             epoch = read_compatibility_epoch(conn)
             effective_revision = target(script, revision, db_path, db=conn, epoch=epoch, tables=tables,
-                                        stamps=current_revisions, moving=True)
+                                        stamps=current_revisions, moving=move_empty)
             target_revisions = {item.revision for item in script.get_revisions(effective_revision)}
             installed_revisions = {item.revision for item in script.walk_revisions()}
             unknown = current_revisions - installed_revisions

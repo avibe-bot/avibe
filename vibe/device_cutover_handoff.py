@@ -875,7 +875,7 @@ def _admitted_start(previous: set[processes.Generation]):
                     # The ordinary migrator rechecks under its lock and in the cut's
                     # writer. If data appeared it leaves the cut unapplied: drain below.
                     with runtime.service_database_preparation():
-                        run_migrations(main)
+                        run_migrations(main, move_empty=True)
                     phase = _startup_phase()
             ordinary = _ordinary_start(phase)
             if ordinary is not None:

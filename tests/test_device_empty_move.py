@@ -80,14 +80,27 @@ def test_empty_move_or_guarded_start(tmp_path, monkeypatch, layout):
 
 
 @pytest.mark.no_sqlite_template
-def test_bare_migrator_moves_its_own_empty_registry(tmp_path, monkeypatch):
+def test_lazy_ensure_stays_at_parent_until_service_moves_empty_home(tmp_path, monkeypatch):
     from storage import db as factory
+    from storage.compatibility import read_compatibility_epoch
     from storage.device_cutover import require_completed_main
-    registry = tmp_path / 'standalone' / 'vibe.sqlite'
-    registry.parent.mkdir()
-    migrations.run_migrations(registry)
+    from storage.importer import ensure_sqlite_state
+    from tests.fixtures.device_fresh_paired import started_pair
+
+    home = tmp_path / 'ordinary-instance'
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    registry = paths.get_sqlite_state_path()
+    ensure_sqlite_state()
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
-    migrations.run_migrations(registry)
+    ensure_sqlite_state()
+    migrations.run_migrations(registry)  # an explicit path alone does not opt in
+    with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
+        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0106',)]
+        assert read_compatibility_epoch(db) == 3
+        assert not db.execute("SELECT 1 FROM state_meta WHERE key='device.storage.cut.v1'").fetchone()
+    assert not (registry.parent / 'mobile').exists()
+    with started_pair(monkeypatch, V2Config.default(), test_root=tmp_path) as source:
+        assert source.existing_store() is None
     with closing(sqlite3.connect(registry)) as db:
         db.execute('BEGIN')
         require_completed_main(db, path=registry)
