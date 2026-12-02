@@ -111,10 +111,15 @@ impl ReadyBudget {
         }
     }
 
-    /// The timeout as the window states it: the whole wait once the ceiling
-    /// ended it, otherwise the ordinary budget.
+    /// The timeout as the window states it: that the database update outlasted
+    /// the ceiling, the whole wait once the ceiling ended it otherwise, or the
+    /// ordinary budget.
     fn timeout_notice(&self) -> BootstrapNotice {
-        let seconds = if Instant::now() >= self.ceiling {
+        let at_ceiling = Instant::now() >= self.ceiling;
+        if at_ceiling && self.migrating {
+            return BootstrapNotice::new(BootstrapNoticeCode::DatabaseMigrationTimeout);
+        }
+        let seconds = if at_ceiling {
             self.ready_timeout.max(MIGRATION_CEILING)
         } else {
             self.ready_timeout
@@ -2174,7 +2179,10 @@ mod tests {
 
         assert_eq!(first.phase, BootstrapPhase::Failed);
         assert!(first.retryable);
-        assert_eq!(first.notice, BootstrapNotice::timeout(MIGRATION_CEILING.as_secs()));
+        assert_eq!(
+            first.notice,
+            BootstrapNotice::new(BootstrapNoticeCode::DatabaseMigrationTimeout)
+        );
         let waited = started.elapsed();
         assert!(
             waited >= MIGRATION_CEILING && waited < MIGRATION_CEILING + secs(5),

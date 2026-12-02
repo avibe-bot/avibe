@@ -75,6 +75,34 @@ describe('projectBootstrapCard', () => {
     ).toBe(false);
   });
 
+  it('says the database update outlasted the wait, keeping the address and Try again', () => {
+    const ceiling = status({ phase: 'failed', notice: { code: 'database_migration_timeout' }, retryable: true });
+    for (const catalog of [enCatalog, zhCatalog]) {
+      const view = projectBootstrapCard(ceiling, catalog, { slow: true });
+      expect(view.message).toBe(catalog.notices.database_migration_timeout);
+      expect(view.showHint).toBe(false);
+      expect(view.origin).toBe(LOOPBACK_ORIGIN);
+      expect(view.showRetry).toBe(true);
+      expect(view.showHelp).toBe(false);
+      expect(view.showTrack).toBe(false);
+
+      // The ordinary timeout keeps its own sentence.
+      const timeout = projectBootstrapCard(
+        status({ phase: 'failed', notice: { code: 'ready_timeout', seconds: 120 }, retryable: true }),
+        catalog,
+      );
+      expect(timeout.message).toBe(catalog.notices.ready_timeout.replace('{{seconds}}', '120'));
+      expect(timeout.origin).toBe(LOOPBACK_ORIGIN);
+      expect(timeout.showRetry).toBe(true);
+    }
+    expect(enCatalog.notices.database_migration_timeout).toBe(
+      'The database update has taken more than 30 minutes. Choose Try again to keep waiting.',
+    );
+    expect(zhCatalog.notices.database_migration_timeout).toBe('数据库更新超过 30 分钟还没有完成。点「重试」可以继续等。');
+    expect(enCatalog.notices.ready_timeout).toBe('The Avibe Runtime did not become ready within {{seconds}} seconds.');
+    expect(zhCatalog.notices.ready_timeout).toBe('Avibe Runtime 未能在 {{seconds}} 秒内就绪。');
+  });
+
   it('says the database is being updated in place of the slow-start line', () => {
     const migrating = status({ phase: 'starting', notice: { code: 'database_migrating' } });
     for (const catalog of [enCatalog, zhCatalog]) {
