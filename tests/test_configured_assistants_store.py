@@ -6,6 +6,7 @@ import pytest
 from alembic import command
 from sqlalchemy import select
 
+from core.vibe_agents import VibeAgentStore, agent_reference_is_usable
 from storage import configured_assistants as registry
 from storage.db import get_cached_sqlite_engine
 from storage import migrations
@@ -15,6 +16,7 @@ from storage.models import agents
 def test_definition_and_routing_identity_share_one_transaction(sqlite_schema_db_factory, tmp_path):
     engine = get_cached_sqlite_engine(sqlite_schema_db_factory(tmp_path / "registry.sqlite"))
     checked = registry.CheckedCommand("local-test --private-arg", True, [{"id": "m", "label": "Model"}])
+    assert "private-arg" not in repr(checked)
     with pytest.raises(RuntimeError, match="abort"):
         with engine.begin() as conn:
             discarded = registry.create(conn, name="Test", verified=checked)
@@ -36,8 +38,11 @@ def test_definition_and_routing_identity_share_one_transaction(sqlite_schema_db_
         registry.remove(conn, backend)
     with engine.connect() as conn:
         assert registry.settings_rows(conn) == []
-        route = conn.execute(select(agents).where(agents.c.id == backend)).one()
+        row = conn.execute(select(agents).where(agents.c.id == backend)).mappings().one()
+        route = VibeAgentStore._from_row(row)
         assert route.name == backend and route.archived_at and not route.enabled
+        assert route.to_dict()["display_name"] == "Renamed"
+        assert not agent_reference_is_usable(enabled=route.enabled, archived_at=route.archived_at, metadata=route.metadata)
 
 
 @pytest.mark.no_sqlite_template

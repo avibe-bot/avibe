@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.engine import Connection
 
+from storage.agent_session_rows import reserve_write_lock
 from storage.models import agents, configured_assistants as definitions
 
 _ID = re.compile(r"assistant-[0-9a-f]{16}\Z")
@@ -24,7 +25,7 @@ def configured_id(value: object) -> bool:
 
 @dataclass(frozen=True)
 class CheckedCommand:
-    command: str
+    command: str = field(repr=False)
     can_resume: bool
     models: Sequence[Mapping]
 
@@ -121,9 +122,16 @@ def change(conn: Connection, backend: str, *, name: str | None = None, enabled: 
 
 
 def remove(conn: Connection, backend: str) -> None:
-    if conn.execute(definitions.delete().where(definitions.c.id == backend)).rowcount != 1:
+    reserve_write_lock(conn)
+    label = conn.scalar(select(definitions.c.display_name).where(definitions.c.id == backend))
+    if label is None:
         raise KeyError("assistant_not_found")
     now = _now()
-    # Preserve all identifiers and prior execution records; no target rewrite.
-    conn.execute(agents.update().where(agents.c.backend == backend, agents.c.archived_at.is_(None))
-                 .values(enabled=0, archived_at=now, updated_at=now))
+    # Archive readers already know this metadata. Keep a named variant's own label;
+    # neither historical identity is a usable target after backend retirement.
+    c = agents.c
+    archive = func.json_set(c.metadata_json, "$._avibe_archive.original_name",
+                            case((c.id == backend, label), else_=c.name), "$._avibe_archive.was_enabled", 0)
+    conn.execute(agents.update().where(c.backend == backend, c.archived_at.is_(None))
+                 .values(enabled=0, archived_at=now, updated_at=now, metadata_json=archive))
+    conn.execute(definitions.delete().where(definitions.c.id == backend))
