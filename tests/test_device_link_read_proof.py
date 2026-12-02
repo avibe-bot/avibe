@@ -372,43 +372,9 @@ def flight_registered(monkeypatch):
     return lambda: completed.acquire(timeout=5)
 
 
-def test_unstaged_slot_still_commits_health_get_transfer(channel, store, monkeypatch):
-    from tests.test_device_instance_pool import installation
-    cfg, _, calls = channel
-    phones = [enroll(channel)[0], enroll(installation(channel, 'member', 'member-phone'))[0]]
-    assert proof.prepare_schedule_proof()
-    new_pair(store, subject_identity())
-    get = permissions._get_current_permissions
-    failures = []
-    def no_slot(*args):
-        failures.append(True)
-        raise OSError('unwritable test proof')
-    def transfer(config):
-        result = get(config)
-        result.projection['access']['owner']['user_id'] = 'member'
-        return result
-    monkeypatch.setattr(proof, 'write_atomic', no_slot)
-    monkeypatch.setattr(permissions, '_get_current_permissions', transfer)
-    calls.clear()
-    assert not proof.refresh_service_proof(store) and failures and len(calls) == 1
-    assert validated(cfg) is None and not store.active_device()
-    with get_cached_sqlite_engine().connect() as db:
-        for phone in phones:
-            with pytest.raises(MobileError, match='link_revoked'):
-                registry.known_device(db, phone, int(time.time()))
-
-
-def test_refused_observation_factory_does_not_abort_live_health(channel, store, monkeypatch):
-    from storage.migrations import IncompatibleDatabaseRevisionError
-    cfg, _, calls = channel
-    enroll(channel)
-    new_pair(store, subject_identity())
-    def refused():
-        raise IncompatibleDatabaseRevisionError('not admitted')
-    monkeypatch.setattr(links, 'try_admitted_sqlite_writer', refused)
-    calls.clear()
-    assert not proof.refresh_service_proof(store)
-    assert len(calls) == 1 and store.active_device() and not validated(cfg)
+# The pre-cut additive refresh's transfer and refused-writer assertions run on
+# their original master in test_device_health_release_compat. The paired
+# nondisclosure contract is test_recorded_transfer_hides_retained_health_on_every_read.
 
 
 def test_proof_observation_never_checks_out_from_full_application_pool(channel, monkeypatch):

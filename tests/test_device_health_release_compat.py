@@ -53,6 +53,19 @@ def phone_env(home):
            'CLAUDE_CONFIG_DIR': str(home / '.claude'), 'CODEX_HOME': str(home / '.codex')}
 
 
+def test_historical_master_health_refresh_controls(tmp_path):
+    """Pre-cut, additive channel enabled: run the two original assertions, not a switch-off proof."""
+    tree, home = tmp_path / 'master', tmp_path / 'home'
+    tree.mkdir()
+    home.mkdir(mode=0o700)
+    source('1a889e4a82de6ab83cc1ea39f780e1076877b6bf', tree, 'tests', 'scripts')
+    module = 'tests/test_device_link_read_proof.py::'
+    subprocess.run([sys.executable, '-B', '-m', 'pytest', '-q', '--basetemp', str(tmp_path / 'historical-pytest'),
+                    module + 'test_unstaged_slot_still_commits_health_get_transfer',
+                    module + 'test_refused_observation_factory_does_not_abort_live_health'],
+                   cwd=tree, env=phone_env(home), check=True, timeout=120)
+
+
 def run_phone(tree, home, phase):
     # No real caller, credentials, IPC routes, CLI profiles or service. An
     # isolated interpreter imports product code only from the selected tree.
