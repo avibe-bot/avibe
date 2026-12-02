@@ -46,6 +46,7 @@
       "probing": "Getting Avibe ready…",
       "adopted": "Connected to Avibe, already running on this computer.",
       "starting": "Starting Avibe…",
+      "database_migrating": "Updating the database. This can take a few minutes. Please keep Avibe open.",
       "ready": "Avibe is ready.",
       "invalid_origin": "Avibe refused an unsafe Runtime address.",
       "runtime_not_found": "No Avibe Runtime is installed on this machine.",

@@ -46,6 +46,7 @@
       "probing": "正在准备 Avibe…",
       "adopted": "已连接到这台电脑上正在运行的 Avibe。",
       "starting": "正在启动 Avibe…",
+      "database_migrating": "正在更新数据库，可能需要几分钟。请先不要关闭 Avibe。",
       "ready": "Avibe 已就绪。",
       "invalid_origin": "Avibe 已拒绝不安全的 Runtime 地址。",
       "runtime_not_found": "本机尚未安装 Avibe Runtime。",

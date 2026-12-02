@@ -13,6 +13,7 @@ export type PlainNoticeCode =
   | 'probing'
   | 'adopted'
   | 'starting'
+  | 'database_migrating'
   | 'ready'
   | 'invalid_origin'
   | 'runtime_not_found'
@@ -138,6 +139,7 @@ export const NOTICE_CODES: ReadonlySet<string> = new Set<NoticeCode>([
   'probing',
   'adopted',
   'starting',
+  'database_migrating',
   'ready',
   'invalid_origin',
   'runtime_not_found',
@@ -415,12 +417,17 @@ export function projectBootstrapCard(
   const fallbackOrigin = isFailed && trimmedOrigin.length > 0 ? trimmedOrigin : null;
   const showRetry = isFailed && status.retryable;
   const showHelp = isFailed && showInstallHelp(status.notice);
-  const resolved = resolveNotice(status.notice, catalog, supportEmail);
+  // Still starting while the service updates its database: the same first
+  // line, and the second line, once the wait is long, says why and what to do.
+  const migrating = status.notice.code === 'database_migrating';
+  const resolved = migrating
+    ? renderNoticeEntry(catalog.notices.starting, {}, supportEmail)
+    : resolveNotice(status.notice, catalog, supportEmail);
   const showSlow = slow && status.phase !== 'failed' && status.phase !== 'ready';
   const hintParts = resolved.hintParts.length > 0
     ? resolved.hintParts
     : showSlow
-      ? plainParts(catalog.slowStart)
+      ? plainParts(migrating ? catalog.notices.database_migrating : catalog.slowStart)
       : [];
   const hint = hintParts.length > 0 ? joinParts(hintParts) : null;
   const origin = isFailed ? (resolved.detail ?? fallbackOrigin) : null;

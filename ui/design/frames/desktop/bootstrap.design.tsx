@@ -47,6 +47,25 @@ const designFrames = frames([
     },
     true,
   ),
+  frame(
+    'starting-migrating',
+    '启动卡片 · 正在更新数据库（超过 15 秒后第二行说明，不显示本地地址）',
+    {
+      phase: 'starting',
+      origin: LOOPBACK_ORIGIN,
+      attempt: 1,
+      notice: { code: 'database_migrating' },
+      retryable: false,
+    },
+    true,
+  ),
+  frame('failed-migration-ceiling', '失败卡片 · 数据库更新超过 30 分钟上限（沿用启动超时卡片与重试）', {
+    phase: 'failed',
+    origin: LOOPBACK_ORIGIN,
+    attempt: 1,
+    notice: { code: 'ready_timeout', seconds: 1800 },
+    retryable: true,
+  }),
   frame('failed-timeout', '失败卡片 · 启动超时（保留已校验的本地地址用于排查）', {
     phase: 'failed',
     origin: LOOPBACK_ORIGIN,

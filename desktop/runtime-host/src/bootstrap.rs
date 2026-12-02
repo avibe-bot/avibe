@@ -42,6 +42,87 @@ pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const READY_TIMEOUT_CEILING_SECONDS: u64 = 600;
 
+/// How long a start may wait in all while its service updates its database.
+///
+/// Matches `SERVICE_MIGRATION_TIMEOUT_SECONDS` in the Python service, which
+/// pauses its own startup budget for the same phase under the same cap.
+pub const MIGRATION_CEILING: Duration = Duration::from_secs(30 * 60);
+
+/// How often a start waiting on a startup receipt asks whether the service is
+/// updating its database. That wait does not poll `/ready` otherwise. Each
+/// question is bounded by the probe timeout.
+const MIGRATION_PROBE_INTERVAL: Duration = Duration::from_secs(2);
+
+/// The readiness budget of one wait.
+///
+/// Time the service is seen updating its database is given back to the budget,
+/// as the Python start does: an interval is charged to the phase observed at its
+/// start. The wait ends when the service is not updating and the budget is
+/// spent, or at the ceiling. Without that signal this is the plain deadline.
+struct ReadyBudget {
+    deadline: Instant,
+    ceiling: Instant,
+    observed_at: Instant,
+    migrating: bool,
+    ready_timeout: Duration,
+}
+
+impl ReadyBudget {
+    fn new(ready_timeout: Duration) -> Self {
+        let now = Instant::now();
+        Self {
+            deadline: now + ready_timeout,
+            ceiling: now + ready_timeout.max(MIGRATION_CEILING),
+            observed_at: now,
+            migrating: false,
+            ready_timeout,
+        }
+    }
+
+    /// Records one observation of the phase. Returns whether it changed.
+    fn observe(&mut self, migrating: bool) -> bool {
+        let now = Instant::now();
+        if self.migrating {
+            self.deadline = (self.deadline + now.saturating_duration_since(self.observed_at)).min(self.ceiling);
+        }
+        self.observed_at = now;
+        std::mem::replace(&mut self.migrating, migrating) != migrating
+    }
+
+    fn expired(&self) -> bool {
+        let now = Instant::now();
+        now >= self.ceiling || (!self.migrating && now >= self.deadline)
+    }
+
+    /// When the wait must next decide whether it is over.
+    fn next_check(&self) -> Instant {
+        if self.migrating {
+            self.ceiling
+        } else {
+            self.deadline
+        }
+    }
+
+    fn starting(&self, origin: &LoopbackOrigin, attempt: u32) -> BootstrapStatus {
+        if self.migrating {
+            BootstrapStatus::migrating(origin, attempt)
+        } else {
+            BootstrapStatus::starting(origin, attempt)
+        }
+    }
+
+    /// The timeout as the window states it: the whole wait once the ceiling
+    /// ended it, otherwise the ordinary budget.
+    fn timeout_notice(&self) -> BootstrapNotice {
+        let seconds = if Instant::now() >= self.ceiling {
+            self.ready_timeout.max(MIGRATION_CEILING)
+        } else {
+            self.ready_timeout
+        };
+        BootstrapNotice::timeout(seconds.as_secs())
+    }
+}
+
 /// Where bootstrap progress goes. The Tauri layer implements this by storing the
 /// latest status and emitting it to the bootstrap window; tests record it.
 pub trait StatusSink: Send + Sync {
@@ -203,7 +284,7 @@ impl LaunchState {
                 self.owner = launcher.cloned();
                 self.runtime_may_be_running = true;
             }
-            Presence::Unknown => {}
+            Presence::Unknown | Presence::Migrating => {}
             Presence::Foreign { .. } | Presence::Unmanaged | Presence::Absent => self.owner = None,
         }
     }
@@ -615,14 +696,15 @@ impl RuntimeHost {
                 .await;
         }
 
-        let deadline = Instant::now() + self.settings.ready_timeout;
-        while Instant::now() < deadline {
+        let mut budget = ReadyBudget::new(self.settings.ready_timeout);
+        while !budget.expired() {
             sleep(self.settings.poll_interval).await;
             attempt += 1;
             // Read before the probe, so a predecessor judged below was seen
             // after this app's helper had exited.
             let settled = !self.launched_runtime().launch_pending();
             let presence = self.observe_presence(run, &origin, Some(&launcher)).await;
+            budget.observe(presence == Presence::Migrating);
             match presence {
                 // While the helper runs, this app's Runtime may be the one it
                 // is replacing. Once it has exited, the one serving is the
@@ -680,7 +762,7 @@ impl RuntimeHost {
             if identified && settled && matches!(presence, Presence::Foreign { .. }) {
                 return publish(sink, ownership_lost(&origin, attempt));
             }
-            publish(sink, BootstrapStatus::starting(&origin, attempt));
+            publish(sink, budget.starting(&origin, attempt));
         }
 
         // Do not retain a completed zero-exit helper forever when the Runtime
@@ -689,12 +771,7 @@ impl RuntimeHost {
         self.clear_successful_launch();
         publish(
             sink,
-            BootstrapStatus::failed(
-                &origin,
-                attempt,
-                BootstrapNotice::timeout(self.settings.ready_timeout.as_secs()),
-                true,
-            ),
+            BootstrapStatus::failed(&origin, attempt, budget.timeout_notice(), true),
         )
     }
 
@@ -708,24 +785,31 @@ impl RuntimeHost {
         watch: crate::launcher::LaunchWatch,
     ) -> BootstrapStatus {
         let identified = launcher.expected_runtime_id().is_some();
-        let deadline = Instant::now() + self.settings.ready_timeout;
+        let mut budget = ReadyBudget::new(self.settings.ready_timeout);
+        let mut next_probe = Instant::now() + MIGRATION_PROBE_INTERVAL;
         loop {
             if !self.receipt_run_current(run) {
                 return publish(sink, receipt_invalid(&origin, attempt));
             }
-            if Instant::now() >= deadline {
+            // Whether the service is updating its database: asked at an
+            // interval, and once more before the budget may end the wait.
+            if budget.expired() || Instant::now() >= next_probe {
+                if let Some(migrating) = self.probe_migrating(&origin, &launcher, &watch).await {
+                    if budget.observe(migrating) {
+                        publish(sink, budget.starting(&origin, attempt));
+                    }
+                }
+                next_probe = Instant::now() + MIGRATION_PROBE_INTERVAL;
+            }
+            if budget.expired() {
                 // The timeout ends this wait, not the helper or its receipt. A
-                // helper still running (a long database update) is retained, and
-                // the next Retry waits on the same receipt for its real outcome.
+                // helper still running (a database update past the ceiling) is
+                // retained, and the next Retry waits on the same receipt for its
+                // real outcome.
                 self.clear_successful_launch();
                 return publish(
                     sink,
-                    BootstrapStatus::failed(
-                        &origin,
-                        attempt,
-                        BootstrapNotice::timeout(self.settings.ready_timeout.as_secs()),
-                        true,
-                    ),
+                    BootstrapStatus::failed(&origin, attempt, budget.timeout_notice(), true),
                 );
             }
             let receipt = match watch.receipt_event() {
@@ -767,6 +851,7 @@ impl RuntimeHost {
                 // events observed after this point belong to the monitor.
                 launcher.record_bootstrap_event("runtime.start.receipt.accepted");
                 attempt += 1;
+                let deadline = budget.next_check();
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let presence =
                     match tokio::time::timeout(remaining, self.observe_presence(run, &origin, Some(&launcher))).await {
@@ -818,8 +903,33 @@ impl RuntimeHost {
             if let Some(notice) = self.retained_exit_failure(&origin).await {
                 return publish(sink, BootstrapStatus::failed(&origin, attempt, notice, true));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = budget
+                .next_check()
+                .min(next_probe)
+                .saturating_duration_since(Instant::now());
             let _ = tokio::time::timeout(remaining, watch.receipt_changed(remaining)).await;
+        }
+    }
+
+    /// Whether the origin says its service is updating its database, or `None`
+    /// when the receipt changed first. An answer that does not come within the
+    /// probe timeout is "not updating": a service in that phase answers before
+    /// it reaches its Controller, and a hung Controller is what the ordinary
+    /// budget bounds. The answer is not recorded: it proves nothing about who
+    /// owns the origin.
+    async fn probe_migrating(
+        &self,
+        origin: &LoopbackOrigin,
+        launcher: &Arc<dyn ResolvedRuntimeLauncher>,
+        watch: &crate::launcher::LaunchWatch,
+    ) -> Option<bool> {
+        let timeout = self.settings.probe_timeout;
+        let probe = tokio::time::timeout(timeout, self.probe.presence(origin, launcher.expected_runtime_id()));
+        tokio::select! {
+            biased;
+            presence = probe => Some(presence.is_ok_and(|presence| presence == Presence::Migrating)),
+            // Outlasts the probe, so only a receipt event ends the probe early.
+            () = watch.receipt_changed(timeout + Duration::from_secs(1)) => None,
         }
     }
 
@@ -1806,7 +1916,9 @@ mod tests {
         assert_eq!(legacy_status.notice.code, BootstrapNoticeCode::ReadyTimeout);
         let receipt_calls = receipt_probe.calls.load(Ordering::SeqCst);
         let legacy_calls = legacy_probe.calls.load(Ordering::SeqCst);
-        assert_eq!(receipt_calls, 1, "receipt waiting does not poll /ready");
+        // The first probe, and one question before the deadline ends the wait
+        // (is the service updating its database?). Nothing at the poll interval.
+        assert_eq!(receipt_calls, 2, "receipt waiting does not poll /ready");
         assert!(
             legacy_calls > receipt_calls,
             "legacy Rust polling should exceed the receipt path"
@@ -1908,6 +2020,267 @@ mod tests {
         host.launch_if_needed(resolved, false, true)
             .expect("a prepared run launches");
         assert_eq!(counting.launches.load(Ordering::SeqCst), 1);
+    }
+
+    /// Records every status a run publishes.
+    #[derive(Default)]
+    struct Recorded(Mutex<Vec<BootstrapStatus>>);
+
+    impl StatusSink for Recorded {
+        fn publish(&self, status: BootstrapStatus) {
+            self.0.lock().expect("recorded statuses").push(status);
+        }
+    }
+
+    impl Recorded {
+        fn codes(&self) -> Vec<BootstrapNoticeCode> {
+            self.0
+                .lock()
+                .expect("recorded statuses")
+                .iter()
+                .map(|s| s.notice.code)
+                .collect()
+        }
+    }
+
+    /// What the origin answers, by virtual time since the test began: each
+    /// `(until, presence)` holds before `until`, the last one after that.
+    struct Timeline {
+        started: Instant,
+        phases: Vec<(Duration, Presence)>,
+    }
+
+    impl Timeline {
+        fn new(phases: impl IntoIterator<Item = (Duration, Presence)>) -> Arc<Self> {
+            Arc::new(Self {
+                started: Instant::now(),
+                phases: phases.into_iter().collect(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HealthProbe for Timeline {
+        async fn presence(&self, _origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+            let elapsed = self.started.elapsed();
+            self.phases
+                .iter()
+                .find(|(until, _)| elapsed < *until)
+                .or(self.phases.last())
+                .map(|(_, presence)| presence.clone())
+                .expect("a timeline has phases")
+        }
+    }
+
+    /// One helper for the whole test: every launch hands back the same
+    /// receipt, as a retained helper does.
+    #[derive(Clone)]
+    struct OneHelper {
+        watch: LaunchWatch,
+        launches: Arc<AtomicUsize>,
+        runtime_id: Arc<String>,
+    }
+
+    impl OneHelper {
+        fn new() -> (Self, StartupReceiptStream) {
+            let stream = StartupReceiptStream::from_events([]);
+            let helper = Self {
+                watch: LaunchWatch::with_receipt(stream.clone()),
+                launches: Arc::new(AtomicUsize::new(0)),
+                runtime_id: Arc::new("b".repeat(64)),
+            };
+            (helper, stream)
+        }
+    }
+
+    impl RuntimeLauncher for OneHelper {
+        fn resolve(&self) -> Result<Arc<dyn ResolvedRuntimeLauncher>, LaunchError> {
+            Ok(Arc::new(self.clone()))
+        }
+    }
+
+    impl ResolvedRuntimeLauncher for OneHelper {
+        fn endpoint(&self) -> Result<LoopbackOrigin, LaunchError> {
+            Ok(LoopbackOrigin::parse(ORIGIN).expect("test origin"))
+        }
+
+        fn launch(&self, _hand_over: bool) -> Result<LaunchedRuntime, LaunchError> {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            Ok(LaunchedRuntime {
+                pid: 4242,
+                watch: self.watch.clone(),
+            })
+        }
+
+        fn expected_runtime_id(&self) -> Option<&str> {
+            Some(&self.runtime_id)
+        }
+    }
+
+    fn mine() -> Presence {
+        Presence::Mine { ready: true }
+    }
+
+    fn secs(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
+
+    /// A start whose service is still updating its database at 120 s is not
+    /// a failure: the window says so, and the start completes when it is done.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_still_migrating_at_the_deadline_keeps_waiting() {
+        let (helper, stream) = OneHelper::new();
+        let probe = Timeline::new([
+            (secs(300), Presence::Migrating),
+            (secs(301), Presence::Unknown),
+            (secs(1), mine()),
+        ]);
+        let host = RuntimeHost::new(probe, Arc::new(helper.clone()), RuntimeHostSettings::default());
+        let receipt = stream.clone();
+        tokio::spawn(async move {
+            sleep(secs(305)).await;
+            receipt.deliver(ready_receipt(ORIGIN));
+        });
+        let statuses = Recorded::default();
+        let started = Instant::now();
+
+        let status = host.bootstrap(&statuses, BootstrapTrigger::Launch).await;
+
+        assert_eq!(status.phase, BootstrapPhase::Ready);
+        assert!(started.elapsed() >= secs(305));
+        let codes = statuses.codes();
+        assert!(codes.contains(&BootstrapNoticeCode::DatabaseMigrating), "{codes:?}");
+        assert!(!codes.contains(&BootstrapNoticeCode::ReadyTimeout), "{codes:?}");
+        // Back to the plain line once the update is over.
+        let last_migrating = codes
+            .iter()
+            .rposition(|c| *c == BootstrapNoticeCode::DatabaseMigrating)
+            .unwrap();
+        assert_eq!(codes[last_migrating + 1], BootstrapNoticeCode::Starting);
+    }
+
+    /// The ceiling ends the wait with the existing failure, stating the whole
+    /// wait. The helper is kept: Try again waits on it with a fresh budget and
+    /// follows the update again.
+    #[tokio::test(start_paused = true)]
+    async fn the_ceiling_ends_a_migrating_wait_and_try_again_waits_on_the_same_helper() {
+        let (helper, stream) = OneHelper::new();
+        let finished = MIGRATION_CEILING + secs(600);
+        let probe = Timeline::new([(finished, Presence::Migrating), (secs(1), mine())]);
+        let host = RuntimeHost::new(probe, Arc::new(helper.clone()), RuntimeHostSettings::default());
+        let started = Instant::now();
+
+        let first = host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
+
+        assert_eq!(first.phase, BootstrapPhase::Failed);
+        assert!(first.retryable);
+        assert_eq!(first.notice, BootstrapNotice::timeout(MIGRATION_CEILING.as_secs()));
+        let waited = started.elapsed();
+        assert!(
+            waited >= MIGRATION_CEILING && waited < MIGRATION_CEILING + secs(5),
+            "{waited:?}"
+        );
+
+        let receipt = stream.clone();
+        tokio::spawn(async move {
+            sleep(finished - MIGRATION_CEILING + secs(2)).await;
+            receipt.deliver(ready_receipt(ORIGIN));
+        });
+        let retry = host.bootstrap(&DiscardStatus, BootstrapTrigger::Retry).await;
+
+        assert_eq!(retry.phase, BootstrapPhase::Ready, "{retry:?}");
+        assert_eq!(
+            helper.launches.load(Ordering::SeqCst),
+            1,
+            "Try again starts nothing new"
+        );
+    }
+
+    /// Once the service stops saying it is migrating (it died, and the lock
+    /// went with it), the ordinary budget that is left applies and the wait
+    /// ends as it does today.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_migration_signal_ends_the_wait_as_today() {
+        /// Says it is migrating until `lost_at`; after that answers nothing,
+        /// as a hung Controller behind `/ready` or a slow refused connect does.
+        struct Hangs(Arc<Timeline>);
+        #[async_trait::async_trait]
+        impl HealthProbe for Hangs {
+            async fn presence(&self, origin: &LoopbackOrigin, expected: Option<&str>) -> Presence {
+                let presence = self.0.presence(origin, expected).await;
+                if presence != Presence::Migrating {
+                    sleep(secs(10)).await;
+                }
+                presence
+            }
+        }
+        for (lost_at, ends_by, hangs) in [
+            (secs(60), secs(185), false),
+            (secs(500), secs(625), false),
+            (secs(60), secs(190), true),
+        ] {
+            let (helper, _stream) = OneHelper::new();
+            let timeline = Timeline::new([(lost_at, Presence::Migrating), (secs(1), Presence::Absent)]);
+            let probe: Arc<dyn HealthProbe> = if hangs { Arc::new(Hangs(timeline)) } else { timeline };
+            let host = RuntimeHost::new(probe, Arc::new(helper), RuntimeHostSettings::default());
+            let started = Instant::now();
+
+            let status = host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
+
+            assert_eq!(status.phase, BootstrapPhase::Failed);
+            assert_eq!(status.notice, BootstrapNotice::timeout(120));
+            let waited = started.elapsed();
+            assert!(
+                waited > lost_at + secs(110) && waited < ends_by,
+                "{lost_at:?} hangs={hangs}: {waited:?}"
+            );
+        }
+    }
+
+    /// Without the signal (an older service, or a start with no database
+    /// work) the wait and what it publishes are what they were.
+    #[tokio::test(start_paused = true)]
+    async fn without_the_migration_signal_the_wait_is_unchanged() {
+        let (helper, _stream) = OneHelper::new();
+        let host = RuntimeHost::new(
+            Timeline::new([(secs(1), Presence::Unknown)]),
+            Arc::new(helper),
+            RuntimeHostSettings::default(),
+        );
+        let statuses = Recorded::default();
+        let started = Instant::now();
+
+        let status = host.bootstrap(&statuses, BootstrapTrigger::Launch).await;
+
+        assert_eq!(started.elapsed(), DEFAULT_READY_TIMEOUT);
+        assert_eq!(status.notice, BootstrapNotice::timeout(120));
+        assert_eq!(
+            statuses.codes(),
+            [
+                BootstrapNoticeCode::Preparing,
+                BootstrapNoticeCode::Probing,
+                BootstrapNoticeCode::Starting,
+                BootstrapNoticeCode::ReadyTimeout,
+            ]
+        );
+    }
+
+    /// The wait without a receipt (an installed `vibe`) follows the same signal.
+    #[tokio::test(start_paused = true)]
+    async fn a_legacy_start_still_migrating_at_the_deadline_keeps_waiting() {
+        let counting = Arc::new(CountingLauncher::default());
+        let probe = Timeline::new([(secs(300), Presence::Migrating), (secs(1), Presence::Unmanaged)]);
+        let host = RuntimeHost::new(
+            probe,
+            Arc::new(PreparingLauncher { inner: counting }),
+            RuntimeHostSettings::default(),
+        );
+        let statuses = Recorded::default();
+
+        let status = host.bootstrap(&statuses, BootstrapTrigger::Launch).await;
+
+        assert_eq!(status.phase, BootstrapPhase::Ready, "{status:?}");
+        assert!(statuses.codes().contains(&BootstrapNoticeCode::DatabaseMigrating));
     }
 
     #[test]
