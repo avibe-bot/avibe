@@ -153,6 +153,64 @@ def test_general_activity_keeps_main_events_and_types_unavailable_audits(install
 
 
 @pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('operation', ['clear', 'revoke', 'unlinked-revoke'])
+@pytest.mark.parametrize('authorized', [False, True], ids=['issuer-revoked', 'issuer-current'])
+def test_signed_removal_checks_live_caller_before_changing_paired_health(install, tmp_path, monkeypatch, operation, authorized):
+    from storage import device_health_retirement as retire
+    from storage.models import remote_device_sessions as sessions
+    from tests.fixtures.device_fresh_paired import started_pair
+    from tests.test_device_health_clear import seed, clear, remember_owner, issuer_calls
+    from tests.test_device_health_cleanup import swept
+    from tests.test_instance_device_registry import login, mock_device_access, sign_out
+    from vibe import remote_access
+
+    pair_health_install(install, monkeypatch)
+    store, cookie, did = seed(install)
+    swept(store)
+    remember_owner(install)
+    with store.transaction(read_only=True) as db:
+        mid, = db.execute('SELECT id FROM devices WHERE revoked_at IS NULL').fetchone()
+    if operation == 'unlinked-revoke':
+        old_sid = remote_access.parse_session_identity(install, cookie)['browser_session_id']
+        with get_cached_sqlite_engine().begin() as reg:
+            reg.execute(sessions.update().where(sessions.c.session_id == old_sid).values(cookie_exp=int(time.time()) - 1))
+        cookie = login(install, 'owner', 'owner')
+    browser = client(cookie)
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    with started_pair(monkeypatch, install, test_root=tmp_path) as source:
+        guard_released_calls(monkeypatch, root_erase=operation == 'clear')
+        def health_state():
+            from contextlib import closing
+            with closing(source.mobile_store().open_reader(5)) as db:
+                enrollment = tuple(db.execute('SELECT id,revoked_at FROM devices ORDER BY id'))
+                days = tuple(db.execute('SELECT device_id,metric,day,item FROM health_days ORDER BY 1,2,3'))
+                return enrollment, days
+        before = health_state()
+        assert before[0] == ((mid,None),) and before[1]
+        if not authorized:
+            mock_device_access(monkeypatch, {})
+        asked = issuer_calls(monkeypatch)
+        if operation == 'clear':
+            reply = clear(browser)
+        else:
+            route = did + '/health/revoke' if operation == 'revoke' else 'unlinked-health/' + mid + '/revoke'
+            reply = sign_out(browser, route)
+        assert 'authorization-context' in asked
+        after = health_state()
+        if authorized:
+            assert reply.status_code == 200, reply.text
+            assert after[0][0][0] == mid and after[0][0][1] is not None
+            assert after[1] == (() if operation == 'clear' else before[1])
+            if operation != 'clear':
+                assert 'permissions' in asked
+        else:
+            assert reply.status_code == 403 and reply.get_json()['error'] == 'remote_access_revoked'
+            assert after == before
+        with get_cached_sqlite_engine().connect() as reg:
+            assert retire.pending(reg) is None and retire.pending_withdrawal(reg) is None
+
+
+@pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('proof', ['current', 'owner-changed', 'issuer-offline', 'foreign-store'])
 def test_signed_detail_and_audits_bind_live_authority_to_started_pair(install, tmp_path, monkeypatch, proof):
     from contextlib import closing
