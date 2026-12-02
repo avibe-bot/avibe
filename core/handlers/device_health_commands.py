@@ -73,7 +73,8 @@ def request_hint(ctx,rid, *, open_source=None):
         marker = schedule._incarnation(reg)
         if marker is None:
             return None
-        from storage.device_legacy_provider import serving_errors
+        from storage.device_legacy_provider import serving_errors, serving_resolver
+        open_source = serving_resolver(open_source)
         with (serving_errors() if open_source is not None else nullcontext()), queue.snapshot(
                 marker, source=open_source(reg) if open_source is not None else None) as private:
             row = private.execute('SELECT operation FROM channel_requests WHERE id=? AND instance_id=?',
