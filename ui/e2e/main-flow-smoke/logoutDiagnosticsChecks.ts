@@ -72,8 +72,8 @@ export function check500vs501BoundaryAndFreeze(): void {
   diag.recordResponseHeaders({ requestKey: reqAt0, status: 200, rawUrl: `${INSTANCE_ORIGIN}/api/sessions/ses_alpha/mark-read` });
   diag.recordRequestFinished(reqAt0);
 
-  // Page error at t=1500ms on proven doc 1: 500ms (ended at 1000), 0ms (ended at 1500), and in-flight are included;
-  // 501ms (ended at 999) is strictly excluded.
+  // Page error at t=1500ms on single-document doc 1: 500ms (ended at 1000), 0ms (ended at 1500),
+  // and in-flight are included; 501ms (ended at 999) is strictly excluded.
   const errSnap = diag.recordPageError({
     phase: 'logout',
     rawPageUrl: `${INSTANCE_ORIGIN}/chat/ses_alpha`,
@@ -85,13 +85,14 @@ export function check500vs501BoundaryAndFreeze(): void {
   clockMs = 1550;
   diag.recordRequestFailed(reqInFlight, 'net::ERR_ABORTED');
 
-  assert.equal(errSnap.doc_attribution, 'proven');
-  assert.equal(errSnap.doc_id, 1);
+  assert.equal(errSnap.event_doc_attribution, 'single_document_only');
+  assert.equal(errSnap.observed_live_doc_id, 1);
+  assert.equal(errSnap.previous_nav_doc_id, 'unknown');
   assert.equal(errSnap.causation_claimed, false);
   assert.equal(errSnap.candidate_count, 3);
   assert.deepEqual(errSnap.candidate_counts_by_source, {
-    same_proven_doc: 3,
-    old_doc: 0,
+    current_live_doc: 3,
+    previous_doc_possible_late: 0,
     new_doc: 0,
     unattributed: 0,
   });
@@ -103,13 +104,14 @@ export function check500vs501BoundaryAndFreeze(): void {
       elapsed: c.elapsed_since_end_ms,
     })),
     [
-      { source: 'same_proven_doc', route: '/api/sessions/:id/turn-state', state: 'completed', elapsed: 500 },
-      { source: 'same_proven_doc', route: '/api/sessions/:id/bootstrap', state: 'in_flight', elapsed: null },
-      { source: 'same_proven_doc', route: '/api/sessions/:id/mark-read', state: 'completed', elapsed: 0 },
+      { source: 'current_live_doc', route: '/api/sessions/:id/turn-state', state: 'completed', elapsed: 500 },
+      { source: 'current_live_doc', route: '/api/sessions/:id/bootstrap', state: 'in_flight', elapsed: null },
+      { source: 'current_live_doc', route: '/api/sessions/:id/mark-read', state: 'completed', elapsed: 0 },
     ],
   );
 
   const summary = diag.buildSnapshot();
+  assert.equal(/proven/i.test(JSON.stringify(summary)), false);
   assert.equal(summary.ordering_basis, 'node_observed_arrival_order_not_browser_causality');
   assert.equal(summary.logout_doc_subresource_requests.length, 4);
   const bootstrapRec = summary.logout_doc_subresource_requests.find((r) => r.route_template === '/api/sessions/:id/bootstrap');
@@ -141,7 +143,7 @@ export function checkOutOfOrderNewCommitBeforeOldPageErrorAndFailed(): void {
     phase: 'turn_1',
   });
 
-  // Reload to Doc 2 and structurally confirm Doc 2 is active.
+  // Reload to Doc 2 and confirm live page is Doc 2 (previous_nav_doc_id = 1).
   clockMs = 200;
   diag.recordRequestStart({
     requestKey: { id: 'nav-reload' },
@@ -167,10 +169,11 @@ export function checkOutOfOrderNewCommitBeforeOldPageErrorAndFailed(): void {
     rawUrl: `${INSTANCE_ORIGIN}/api/sessions/ses_1/bootstrap`,
     phase: 'turn_3_neg',
   });
-  assert.equal(oldRec?.initiator_doc_id, 2);
-  assert.equal(oldRec?.initiator_doc_attribution, 'proven');
+  assert.equal(oldRec?.observed_live_doc_id, 2);
+  assert.equal(oldRec?.previous_nav_doc_id, 1);
+  assert.equal(oldRec?.event_doc_attribution, 'observed_live_doc_only');
 
-  // Logout starts -> main-frame navigation to /auth/login begins -> transition active (old=2, new=unknown).
+  // Logout starts -> main-frame navigation to /auth/login begins -> transition active (previous=2, new=unknown).
   clockMs = 600;
   diag.markLogoutStarted('doc-2');
   diag.recordRequestStart({
@@ -190,8 +193,9 @@ export function checkOutOfOrderNewCommitBeforeOldPageErrorAndFailed(): void {
     rawUrl: `${INSTANCE_ORIGIN}/api/sessions/ses_1/turn-state`,
     phase: 'logout',
   });
-  assert.equal(transRec?.initiator_doc_id, 'unknown');
-  assert.equal(transRec?.initiator_doc_attribution, 'ambiguous_document');
+  assert.equal(transRec?.observed_live_doc_id, 'unknown');
+  assert.equal(transRec?.previous_nav_doc_id, 2);
+  assert.equal(transRec?.event_doc_attribution, 'ambiguous_document');
 
   // OUT-OF-ORDER RACE 1: New doc 3 commit RPC arrives at Node FIRST, BEFORE old doc 2's failed & pageerror!
   clockMs = 620;
@@ -202,7 +206,7 @@ export function checkOutOfOrderNewCommitBeforeOldPageErrorAndFailed(): void {
     phase: 'logout',
   });
 
-  // Old doc 2's requestfailed arrives AFTER doc 3's commit RPC -> must keep initiator_doc_id = 2!
+  // Old doc 2's requestfailed arrives AFTER doc 3's commit RPC -> must keep observed_live_doc_id = 2!
   clockMs = 625;
   diag.recordRequestFailed(oldDocBootstrap, 'net::ERR_ABORTED');
 
@@ -215,31 +219,33 @@ export function checkOutOfOrderNewCommitBeforeOldPageErrorAndFailed(): void {
     errorMessage: `Fetch API cannot load ${INSTANCE_ORIGIN}/api/sessions/ses_1/bootstrap due to access control checks.`,
   });
 
-  assert.equal(errSnap.doc_attribution, 'ambiguous_document');
-  assert.equal(errSnap.doc_id, 'unknown');
-  assert.equal(errSnap.transition_old_doc_id, 2);
+  assert.equal(errSnap.event_doc_attribution, 'ambiguous_document');
+  assert.equal(errSnap.observed_live_doc_id, 'unknown');
+  assert.equal(errSnap.previous_nav_doc_id, 2);
   assert.equal(errSnap.transition_new_doc_id, 3);
   assert.equal(errSnap.causation_claimed, false);
-  // Must include old_doc (doc 2's failed bootstrap) AND unattributed (transition turn-state),
+  // Must include previous_doc_possible_late (doc 2's failed bootstrap) AND unattributed (transition turn-state),
   // and must EXCLUDE unrelated earlier doc 1's request.
   assert.equal(errSnap.candidate_count, 2);
   assert.deepEqual(errSnap.candidate_counts_by_source, {
-    same_proven_doc: 0,
-    old_doc: 1,
+    current_live_doc: 0,
+    previous_doc_possible_late: 1,
     new_doc: 0,
     unattributed: 1,
   });
-  const oldCand = errSnap.candidates.find((c) => c.candidate_source === 'old_doc');
+  const prevCand = errSnap.candidates.find((c) => c.candidate_source === 'previous_doc_possible_late');
   const unattrCand = errSnap.candidates.find((c) => c.candidate_source === 'unattributed');
-  assert.equal(oldCand?.route_template, '/api/sessions/:id/bootstrap');
-  assert.equal(oldCand?.initiator_doc_id, 2);
-  assert.equal(oldCand?.state_at_pageerror, 'failed');
-  assert.equal(oldCand?.elapsed_since_end_ms, 5);
+  assert.equal(prevCand?.route_template, '/api/sessions/:id/bootstrap');
+  assert.equal(prevCand?.observed_live_doc_id, 2);
+  assert.equal(prevCand?.state_at_pageerror, 'failed');
+  assert.equal(prevCand?.failure_category, 'aborted_or_cancelled');
+  assert.equal(prevCand?.elapsed_since_end_ms, 5);
   assert.equal(unattrCand?.route_template, '/api/sessions/:id/turn-state');
-  assert.equal(unattrCand?.initiator_doc_id, 'unknown');
+  assert.equal(unattrCand?.observed_live_doc_id, 'unknown');
   assert.equal(unattrCand?.state_at_pageerror, 'in_flight');
 
   const summary = diag.buildSnapshot();
+  assert.equal(/proven/i.test(JSON.stringify(summary)), false);
   assert.equal(summary.page_error_snapshots[0]?.observed_arrival_vs_next_main_document_commit, 'arrived_after');
   assert.equal(summary.page_error_snapshots[0]?.observed_arrival_vs_old_doc_pagehide, 'unknown');
 }
@@ -269,6 +275,9 @@ export function checkOutOfOrderNewDocRequestBeforeCommitRpc(): void {
     isNavigationRequest: true,
   });
 
+  // Negative control: cannot confirm pre-nav doc-1 once navigation away from it started.
+  assert.equal(diag.confirmActiveMainDocument('doc-1'), 'unknown');
+
   // OUT-OF-ORDER RACE 2: New doc 2 fires GET /messages and Playwright delivers it BEFORE doc 2 commit RPC!
   clockMs = 220;
   const earlyNewDocReq = { id: 'early-new-doc-req' };
@@ -279,9 +288,9 @@ export function checkOutOfOrderNewDocRequestBeforeCommitRpc(): void {
     phase: 'reload',
   });
   // Must NOT be falsely attributed to old doc 1!
-  assert.equal(earlyRec?.initiator_doc_id, 'unknown');
-  assert.equal(earlyRec?.initiator_doc_attribution, 'ambiguous_document');
-  assert.equal(earlyRec?.transition_old_doc_id, 1);
+  assert.equal(earlyRec?.observed_live_doc_id, 'unknown');
+  assert.equal(earlyRec?.event_doc_attribution, 'ambiguous_document');
+  assert.equal(earlyRec?.previous_nav_doc_id, 1);
   assert.equal(earlyRec?.transition_new_doc_id, 'unknown');
 
   // Doc 2 commit RPC arrives AFTER the early request.
@@ -298,7 +307,7 @@ export function checkOutOfOrderNewDocRequestBeforeCommitRpc(): void {
   assert.equal(diag.confirmActiveMainDocument('doc-1'), 'unknown');
   assert.equal(diag.confirmActiveMainDocument(null), 'unknown');
 
-  // Pageerror during transition sees the early request labeled 'unattributed', not 'old_doc'.
+  // Pageerror during transition sees the early request labeled 'unattributed', not 'previous_doc_possible_late'.
   clockMs = 240;
   const errDuringTransition = diag.recordPageError({
     phase: 'reload',
@@ -306,12 +315,13 @@ export function checkOutOfOrderNewDocRequestBeforeCommitRpc(): void {
     errorName: 'TypeError',
     errorMessage: 'Load failed',
   });
-  assert.equal(errDuringTransition.doc_attribution, 'ambiguous_document');
+  assert.equal(errDuringTransition.event_doc_attribution, 'ambiguous_document');
   assert.equal(errDuringTransition.candidate_count, 1);
   assert.equal(errDuringTransition.candidates[0]?.candidate_source, 'unattributed');
-  assert.equal(errDuringTransition.candidates[0]?.initiator_doc_id, 'unknown');
+  assert.equal(errDuringTransition.candidates[0]?.observed_live_doc_id, 'unknown');
 
-  // Even after confirming doc-2, the still-in-flight early request remains honestly unattributed.
+  // Even after confirming doc-2 as live page, event attribution stays observed_live_doc_only (never proven),
+  // previous_nav_doc_id stays 1, and the still-in-flight early request remains honestly unattributed.
   assert.equal(diag.confirmActiveMainDocument('doc-2'), 2);
   clockMs = 250;
   const errAfterConfirm = diag.recordPageError({
@@ -320,12 +330,19 @@ export function checkOutOfOrderNewDocRequestBeforeCommitRpc(): void {
     errorName: 'TypeError',
     errorMessage: 'Load failed',
   });
-  assert.equal(errAfterConfirm.doc_attribution, 'proven');
-  assert.equal(errAfterConfirm.doc_id, 2);
+  assert.equal(errAfterConfirm.event_doc_attribution, 'observed_live_doc_only');
+  assert.equal(errAfterConfirm.observed_live_doc_id, 2);
+  assert.equal(errAfterConfirm.previous_nav_doc_id, 1);
+  assert.equal(errAfterConfirm.causation_claimed, false);
   assert.equal(errAfterConfirm.candidates[0]?.candidate_source, 'unattributed');
 }
 
-export function checkCrossDocHeaders304AndRedirects(): void {
+export function checkPreviousDocLateCandidatesAfterConfirmation(): void {
+  // Single-variable old-red/new-green contract:
+  // Confirming liveDocKey only identifies the live page (`observed_live_doc_id`); it NEVER proves
+  // that a subsequent Playwright pageerror came from it. Previous-nav-doc requests still in-flight
+  // or ended within [0, 500]ms MUST remain included as `previous_doc_possible_late`, while 501ms
+  // and unrelated earlier documents (< previous_nav_doc_id) MUST stay excluded.
   let clockMs = 100;
   const diag = new LogoutSubresourceDiagnostics({
     instanceOrigin: INSTANCE_ORIGIN,
@@ -333,7 +350,8 @@ export function checkCrossDocHeaders304AndRedirects(): void {
     nowMonoMs: () => clockMs,
   });
 
-  // Document 1 with in-flight + recently ended requests.
+  // Doc 1 commits and starts three requests: one in-flight, one ended at t=500 (500ms before err),
+  // and one ended at t=499 (501ms before err).
   diag.recordMainDocumentCommit({
     docKey: 'doc-1',
     pathname: '/chat/ses_1',
@@ -341,7 +359,9 @@ export function checkCrossDocHeaders304AndRedirects(): void {
     phase: 'turn_2',
   });
   const doc1InFlight = { id: 'doc1-inflight' };
-  const doc1Ended = { id: 'doc1-ended' };
+  const doc1Ended500 = { id: 'doc1-ended-500' };
+  const doc1Ended501 = { id: 'doc1-ended-501' };
+
   diag.recordRequestStart({
     requestKey: doc1InFlight,
     method: 'GET',
@@ -349,17 +369,28 @@ export function checkCrossDocHeaders304AndRedirects(): void {
     phase: 'turn_2',
   });
   diag.recordRequestStart({
-    requestKey: doc1Ended,
+    requestKey: doc1Ended500,
     method: 'GET',
     rawUrl: `${INSTANCE_ORIGIN}/api/sessions/ses_1/queue`,
     phase: 'turn_2',
   });
-  clockMs = 150;
-  diag.recordResponseHeaders({ requestKey: doc1Ended, status: 200, rawUrl: `${INSTANCE_ORIGIN}/api/sessions/ses_1/queue` });
-  diag.recordRequestFinished(doc1Ended);
+  diag.recordRequestStart({
+    requestKey: doc1Ended501,
+    method: 'GET',
+    rawUrl: `${INSTANCE_ORIGIN}/api/sessions/ses_1/draft`,
+    phase: 'turn_2',
+  });
+
+  clockMs = 499;
+  diag.recordResponseHeaders({ requestKey: doc1Ended501, status: 200, rawUrl: `${INSTANCE_ORIGIN}/api/sessions/ses_1/draft` });
+  diag.recordRequestFinished(doc1Ended501);
+
+  clockMs = 500;
+  diag.recordResponseHeaders({ requestKey: doc1Ended500, status: 200, rawUrl: `${INSTANCE_ORIGIN}/api/sessions/ses_1/queue` });
+  diag.recordRequestFinished(doc1Ended500);
 
   // Real reload -> Doc 2 confirmed active.
-  clockMs = 200;
+  clockMs = 600;
   diag.recordMainDocumentCommit({
     docKey: 'doc-2',
     pathname: '/chat/ses_1',
@@ -368,17 +399,207 @@ export function checkCrossDocHeaders304AndRedirects(): void {
   });
   assert.equal(diag.confirmActiveMainDocument('doc-2'), 2);
 
-  // Zero-candidate pageerror on proven doc 2 must NOT pick up doc 1's requests.
-  const zeroSnap = diag.recordPageError({
+  // Pageerror at t=1000ms on confirmed Doc 2:
+  // - doc1InFlight (still in-flight) -> included as previous_doc_possible_late
+  // - doc1Ended500 (ended at 500ms => elapsed 500ms) -> included as previous_doc_possible_late
+  // - doc1Ended501 (ended at 499ms => elapsed 501ms) -> excluded
+  clockMs = 1000;
+  const afterConfirmSnap = diag.recordPageError({
     phase: 'reload',
     rawPageUrl: `${INSTANCE_ORIGIN}/chat/ses_1`,
     errorName: 'TypeError',
     errorMessage: `Fetch API cannot load ${INSTANCE_ORIGIN}/api/sessions/ses_1/activity due to access control checks.`,
   });
-  assert.equal(zeroSnap.doc_attribution, 'proven');
-  assert.equal(zeroSnap.doc_id, 2);
+  assert.equal(afterConfirmSnap.event_doc_attribution, 'observed_live_doc_only');
+  assert.equal(afterConfirmSnap.observed_live_doc_id, 2);
+  assert.equal(afterConfirmSnap.previous_nav_doc_id, 1);
+  assert.equal(afterConfirmSnap.causation_claimed, false);
+  assert.equal(afterConfirmSnap.candidate_count, 2);
+  assert.deepEqual(afterConfirmSnap.candidate_counts_by_source, {
+    current_live_doc: 0,
+    previous_doc_possible_late: 2,
+    new_doc: 0,
+    unattributed: 0,
+  });
+  assert.deepEqual(
+    afterConfirmSnap.candidates.map((c) => ({
+      source: c.candidate_source,
+      route: c.route_template,
+      liveDoc: c.observed_live_doc_id,
+      state: c.state_at_pageerror,
+      elapsed: c.elapsed_since_end_ms,
+    })),
+    [
+      {
+        source: 'previous_doc_possible_late',
+        route: '/api/sessions/:id/activity',
+        liveDoc: 1,
+        state: 'in_flight',
+        elapsed: null,
+      },
+      {
+        source: 'previous_doc_possible_late',
+        route: '/api/sessions/:id/queue',
+        liveDoc: 1,
+        state: 'completed',
+        elapsed: 500,
+      },
+    ],
+  );
+
+  // Now test 3-document chain (doc 1 -> doc 2 -> doc 3) to verify unrelated earlier doc 1 does NOT mix in.
+  clockMs = 1100;
+  const doc2InFlight = { id: 'doc2-inflight' };
+  const doc2Ended500 = { id: 'doc2-ended-500' };
+  const doc2Ended501 = { id: 'doc2-ended-501' };
+  diag.recordRequestStart({
+    requestKey: doc2InFlight,
+    method: 'GET',
+    rawUrl: `${INSTANCE_ORIGIN}/api/sessions/ses_1/bootstrap`,
+    phase: 'turn_3_neg',
+  });
+  diag.recordRequestStart({
+    requestKey: doc2Ended500,
+    method: 'GET',
+    rawUrl: `${INSTANCE_ORIGIN}/api/sessions/ses_1/turn-state`,
+    phase: 'turn_3_neg',
+  });
+  diag.recordRequestStart({
+    requestKey: doc2Ended501,
+    method: 'GET',
+    rawUrl: `${INSTANCE_ORIGIN}/api/sessions/ses_1/mark-read`,
+    phase: 'turn_3_neg',
+  });
+  clockMs = 1499;
+  diag.recordResponseHeaders({ requestKey: doc2Ended501, status: 200, rawUrl: `${INSTANCE_ORIGIN}/api/sessions/ses_1/mark-read` });
+  diag.recordRequestFinished(doc2Ended501);
+  clockMs = 1500;
+  diag.recordResponseHeaders({ requestKey: doc2Ended500, status: 200, rawUrl: `${INSTANCE_ORIGIN}/api/sessions/ses_1/turn-state` });
+  diag.recordRequestFinished(doc2Ended500);
+
+  // Navigate doc 2 -> doc 3 and confirm doc 3 as live page (previous_nav_doc_id = 2).
+  clockMs = 1600;
+  diag.recordMainDocumentCommit({
+    docKey: 'doc-3',
+    pathname: '/chat/ses_1',
+    origin: INSTANCE_ORIGIN,
+    phase: 'reload',
+  });
+  assert.equal(diag.confirmActiveMainDocument('doc-3'), 3);
+
+  // Late pagehide from doc 2 arriving AFTER doc 3 was confirmed must NOT clobber doc 3's live state.
+  clockMs = 1610;
+  diag.recordMainDocumentPagehide({
+    docKey: 'doc-2',
+    pathname: '/chat/ses_1',
+    origin: INSTANCE_ORIGIN,
+    persisted: false,
+    phase: 'reload',
+  });
+
+  // Doc 3 starts its own request.
+  clockMs = 1700;
+  const doc3InFlight = { id: 'doc3-inflight' };
+  diag.recordRequestStart({
+    requestKey: doc3InFlight,
+    method: 'GET',
+    rawUrl: `${INSTANCE_ORIGIN}/api/sessions/ses_1/messages`,
+    phase: 'logout',
+  });
+
+  // Even though doc1InFlight is STILL in-flight, doc 1 is an earlier document (< previous_nav_doc_id=2)
+  // and MUST NOT mix into doc 3's pageerror candidates.
+  clockMs = 2000;
+  const doc3Snap = diag.recordPageError({
+    phase: 'logout',
+    rawPageUrl: `${INSTANCE_ORIGIN}/chat/ses_1`,
+    errorName: 'TypeError',
+    errorMessage: 'Load failed',
+  });
+  assert.equal(doc3Snap.event_doc_attribution, 'observed_live_doc_only');
+  assert.equal(doc3Snap.observed_live_doc_id, 3);
+  assert.equal(doc3Snap.previous_nav_doc_id, 2);
+  assert.equal(doc3Snap.causation_claimed, false);
+  assert.equal(doc3Snap.candidate_count, 3);
+  assert.deepEqual(doc3Snap.candidate_counts_by_source, {
+    current_live_doc: 1,
+    previous_doc_possible_late: 2,
+    new_doc: 0,
+    unattributed: 0,
+  });
+  assert.deepEqual(
+    doc3Snap.candidates.map((c) => ({
+      source: c.candidate_source,
+      route: c.route_template,
+      liveDoc: c.observed_live_doc_id,
+      elapsed: c.elapsed_since_end_ms,
+    })),
+    [
+      { source: 'previous_doc_possible_late', route: '/api/sessions/:id/bootstrap', liveDoc: 2, elapsed: null },
+      { source: 'previous_doc_possible_late', route: '/api/sessions/:id/turn-state', liveDoc: 2, elapsed: 500 },
+      { source: 'current_live_doc', route: '/api/sessions/:id/messages', liveDoc: 3, elapsed: null },
+    ],
+  );
+  assert.equal(/proven/i.test(JSON.stringify(diag.buildSnapshot())), false);
+
+  // Clean zero-candidate negative control: when neither current live doc nor previous nav doc
+  // has any in-flight or [0, 500]ms subresource request, candidate_count is 0.
+  let cleanClock = 100;
+  const cleanDiag = new LogoutSubresourceDiagnostics({
+    instanceOrigin: INSTANCE_ORIGIN,
+    idpOrigin: IDP_ORIGIN,
+    nowMonoMs: () => cleanClock,
+  });
+  cleanDiag.recordMainDocumentCommit({
+    docKey: 'clean-doc-1',
+    pathname: '/chat/ses_clean',
+    origin: INSTANCE_ORIGIN,
+    phase: 'turn_2',
+  });
+  cleanClock = 200;
+  cleanDiag.recordMainDocumentCommit({
+    docKey: 'clean-doc-2',
+    pathname: '/chat/ses_clean',
+    origin: INSTANCE_ORIGIN,
+    phase: 'reload',
+  });
+  assert.equal(cleanDiag.confirmActiveMainDocument('clean-doc-2'), 2);
+  cleanClock = 300;
+  const zeroSnap = cleanDiag.recordPageError({
+    phase: 'reload',
+    rawPageUrl: `${INSTANCE_ORIGIN}/chat/ses_clean`,
+    errorName: 'TypeError',
+    errorMessage: 'Load failed',
+  });
+  assert.equal(zeroSnap.event_doc_attribution, 'observed_live_doc_only');
+  assert.equal(zeroSnap.observed_live_doc_id, 2);
+  assert.equal(zeroSnap.previous_nav_doc_id, 1);
   assert.equal(zeroSnap.candidate_count, 0);
   assert.equal(zeroSnap.causation_claimed, false);
+}
+
+export function checkHeaders304AndRedirects(): void {
+  let clockMs = 100;
+  const diag = new LogoutSubresourceDiagnostics({
+    instanceOrigin: INSTANCE_ORIGIN,
+    idpOrigin: IDP_ORIGIN,
+    nowMonoMs: () => clockMs,
+  });
+
+  diag.recordMainDocumentCommit({
+    docKey: 'doc-1',
+    pathname: '/chat/ses_1',
+    origin: INSTANCE_ORIGIN,
+    phase: 'turn_2',
+  });
+  clockMs = 200;
+  diag.recordMainDocumentCommit({
+    docKey: 'doc-2',
+    pathname: '/chat/ses_1',
+    origin: INSTANCE_ORIGIN,
+    phase: 'reload',
+  });
+  assert.equal(diag.confirmActiveMainDocument('doc-2'), 2);
 
   // 304 Not Modified must NOT be treated as a redirect.
   assert.equal(isHttpRedirectStatus(304), false);
@@ -426,8 +647,10 @@ export function checkCrossDocHeaders304AndRedirects(): void {
     errorName: 'TypeError',
     errorMessage: 'Load failed',
   });
+  assert.equal(singleSnap.event_doc_attribution, 'observed_live_doc_only');
   assert.equal(singleSnap.candidate_count, 1);
   assert.equal(singleSnap.causation_claimed, false);
+  assert.equal(singleSnap.candidates[0]?.candidate_source, 'current_live_doc');
   assert.equal(singleSnap.candidates[0]?.state_at_pageerror, 'headers_received_body_in_flight');
   assert.equal(singleSnap.candidates[0]?.body_completed, false);
   assert.equal(singleSnap.candidates[0]?.ended_observed_mono_ms, null);
@@ -437,6 +660,7 @@ export function checkCrossDocHeaders304AndRedirects(): void {
   diag.recordRequestFinished(reqHeadersOnly);
 
   // Redirect (302) to synthetic IdP origin records status + target origin class without raw Location URL.
+  // Request failure is recorded as a fact about that request only; causation_claimed remains false.
   clockMs = 1900;
   diag.markLogoutStarted('doc-2');
   const reqRedirect = { id: 'redirect-root' };
@@ -481,10 +705,11 @@ export function checkCrossDocHeaders304AndRedirects(): void {
   assert.deepEqual(rootCand?.redirect_hops, [{ hop_index: 1, http_status: 302, target_origin_class: 'synthetic_idp_origin' }]);
   assert.equal(childCand?.state_at_pageerror, 'failed');
   assert.equal(childCand?.failure_category, 'access_control_checks');
-  assert.equal(childCand?.initiator_doc_id, 2);
+  assert.equal(childCand?.observed_live_doc_id, 2);
 
   // Confirm 304 record in logout_doc_subresource_requests was completed (not redirected).
   const snap = diag.buildSnapshot();
+  assert.equal(/proven/i.test(JSON.stringify(snap)), false);
   const rec304 = snap.logout_doc_subresource_requests.find((r) => r.http_status === 304);
   assert.equal(rec304?.outcome, 'completed');
   assert.equal(rec304?.body_completed, true);
@@ -513,8 +738,8 @@ export function checkPagehideCommitOrderUnknownAndSanitization(): void {
     errorName: 'TypeError',
     errorMessage: secretErrText,
   });
-  assert.equal(preCommitErr.doc_attribution, 'unknown');
-  assert.equal(preCommitErr.doc_id, 'unknown');
+  assert.equal(preCommitErr.event_doc_attribution, 'unknown');
+  assert.equal(preCommitErr.observed_live_doc_id, 'unknown');
   assert.equal(preCommitErr.candidate_count, 0);
 
   // Commit old document (doc 1), mark logout, fire pageerror, then pagehide, then next real commit (doc 2).
@@ -596,8 +821,10 @@ export function checkPagehideCommitOrderUnknownAndSanitization(): void {
   assert.equal(missingSnap.next_main_document_commit, 'unknown');
   assert.equal(missingSnap.observed_arrival_old_doc_pagehide_vs_next_commit, 'unknown');
 
-  // Strict sanitization: ZERO raw session IDs, query tokens, cookies, raw URLs, raw error text, or internal keys.
+  // Strict sanitization: ZERO raw session IDs, query tokens, cookies, raw URLs, raw error text,
+  // internal keys, or 'proven' strings anywhere in serialized output.
   const serialized = JSON.stringify(snap);
+  assert.equal(/proven/i.test(serialized), false, 'serialized diagnostics must never emit proven');
   for (const forbidden of [
     secretSessionId,
     secretQueryToken,
@@ -624,6 +851,7 @@ export function runAllLogoutDiagnosticsChecks(): void {
   check500vs501BoundaryAndFreeze();
   checkOutOfOrderNewCommitBeforeOldPageErrorAndFailed();
   checkOutOfOrderNewDocRequestBeforeCommitRpc();
-  checkCrossDocHeaders304AndRedirects();
+  checkPreviousDocLateCandidatesAfterConfirmation();
+  checkHeaders304AndRedirects();
   checkPagehideCommitOrderUnknownAndSanitization();
 }

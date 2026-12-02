@@ -91,9 +91,17 @@ export type SubresourceOutcome =
   | 'redirected'
   | 'failed';
 
-export type DocumentAttributionStatus = 'proven' | 'ambiguous_document' | 'unknown';
+export type EventDocumentAttributionStatus =
+  | 'single_document_only'
+  | 'observed_live_doc_only'
+  | 'ambiguous_document'
+  | 'unknown';
 
-export type CandidateSource = 'same_proven_doc' | 'old_doc' | 'new_doc' | 'unattributed';
+export type CandidateSource =
+  | 'current_live_doc'
+  | 'previous_doc_possible_late'
+  | 'new_doc'
+  | 'unattributed';
 
 export type ObservedArrivalRelation = 'arrived_before' | 'arrived_after' | 'unknown';
 
@@ -107,9 +115,9 @@ export type SubresourceRequestRecord = {
   req_id: number;
   method: AllowedHttpMethod;
   route_template: SanitizedRouteTemplate;
-  initiator_doc_id: number | 'unknown';
-  initiator_doc_attribution: DocumentAttributionStatus;
-  transition_old_doc_id: number | 'unknown';
+  observed_live_doc_id: number | 'unknown';
+  previous_nav_doc_id: number | 'unknown';
+  event_doc_attribution: EventDocumentAttributionStatus;
   transition_new_doc_id: number | 'unknown';
   started_phase: DiagPhase;
   started_observed_seq: number;
@@ -132,8 +140,8 @@ export type PageErrorCandidateSnapshot = {
   req_id: number;
   method: AllowedHttpMethod;
   route_template: SanitizedRouteTemplate;
-  initiator_doc_id: number | 'unknown';
-  initiator_doc_attribution: DocumentAttributionStatus;
+  observed_live_doc_id: number | 'unknown';
+  event_doc_attribution: EventDocumentAttributionStatus;
   started_phase: DiagPhase;
   started_observed_seq: number;
   started_observed_mono_ms: number;
@@ -175,9 +183,9 @@ export type PageErrorDiagSnapshot = {
   observed_arrival_seq: number;
   observed_mono_ms: number;
   phase: DiagPhase;
-  doc_id: number | 'unknown';
-  doc_attribution: DocumentAttributionStatus;
-  transition_old_doc_id: number | 'unknown';
+  observed_live_doc_id: number | 'unknown';
+  previous_nav_doc_id: number | 'unknown';
+  event_doc_attribution: EventDocumentAttributionStatus;
   transition_new_doc_id: number | 'unknown';
   page_route_template: SanitizedRouteTemplate;
   error_category: PageErrorCategory;
@@ -386,10 +394,10 @@ export class LogoutSubresourceDiagnostics {
   private observedSeq = 0;
   private nextDocId = 0;
   private latestCommittedDocId: number | 'unknown' = 'unknown';
-  private provenActiveDocId: number | 'unknown' = 'unknown';
+  private observedLiveDocId: number | 'unknown' = 'unknown';
+  private previousNavDocId: number | 'unknown' = 'unknown';
   private mainNavStartCount = 0;
   private transitionActive = false;
-  private transitionOldDocId: number | 'unknown' = 'unknown';
   private transitionNewDocId: number | 'unknown' = 'unknown';
   private readonly docKeyToId = new Map<string, number>();
   private readonly pagehiddenDocIds = new Set<number>();
@@ -422,44 +430,83 @@ export class LogoutSubresourceDiagnostics {
     const resolvedOld: number | 'unknown' =
       oldDocHint !== undefined && oldDocHint !== 'unknown'
         ? oldDocHint
-        : this.provenActiveDocId !== 'unknown'
-          ? this.provenActiveDocId
-          : this.transitionOldDocId !== 'unknown'
-            ? this.transitionOldDocId
+        : this.observedLiveDocId !== 'unknown'
+          ? this.observedLiveDocId
+          : this.transitionActive && this.previousNavDocId !== 'unknown'
+            ? this.previousNavDocId
             : this.latestCommittedDocId;
     this.transitionActive = true;
-    this.transitionOldDocId = resolvedOld;
-    this.provenActiveDocId = 'unknown';
+    this.previousNavDocId = resolvedOld;
+    this.observedLiveDocId = 'unknown';
   }
 
-  private resolveCurrentDocAttribution(): {
-    docId: number | 'unknown';
-    attribution: DocumentAttributionStatus;
-    transitionOldDocId: number | 'unknown';
+  private resolveCurrentDocContext(): {
+    observedLiveDocId: number | 'unknown';
+    previousNavDocId: number | 'unknown';
+    eventDocAttribution: EventDocumentAttributionStatus;
     transitionNewDocId: number | 'unknown';
   } {
-    if (!this.transitionActive && this.provenActiveDocId !== 'unknown') {
+    if (!this.transitionActive && this.observedLiveDocId !== 'unknown') {
+      // Only when literally one main document has ever existed on this Page is event source unique.
+      // After any prior navigation, confirming the live page identifies `observed_live_doc_id`
+      // (`observed_live_doc_only`), NOT the source of an independently delivered Playwright event.
+      const attribution: EventDocumentAttributionStatus =
+        this.previousNavDocId === 'unknown' && this.commits.length === 1 && this.mainNavStartCount <= 1
+          ? 'single_document_only'
+          : 'observed_live_doc_only';
       return {
-        docId: this.provenActiveDocId,
-        attribution: 'proven',
-        transitionOldDocId: 'unknown',
+        observedLiveDocId: this.observedLiveDocId,
+        previousNavDocId: this.previousNavDocId,
+        eventDocAttribution: attribution,
         transitionNewDocId: 'unknown',
       };
     }
     if (this.transitionActive) {
       return {
-        docId: 'unknown',
-        attribution: 'ambiguous_document',
-        transitionOldDocId: this.transitionOldDocId,
+        observedLiveDocId: 'unknown',
+        previousNavDocId: this.previousNavDocId,
+        eventDocAttribution: 'ambiguous_document',
         transitionNewDocId: this.transitionNewDocId,
       };
     }
     return {
-      docId: 'unknown',
-      attribution: 'unknown',
-      transitionOldDocId: 'unknown',
+      observedLiveDocId: 'unknown',
+      previousNavDocId: this.previousNavDocId,
+      eventDocAttribution: 'unknown',
       transitionNewDocId: 'unknown',
     };
+  }
+
+  private classifyCandidateSource(
+    rec: SubresourceRequestRecord,
+    docContext: ReturnType<LogoutSubresourceDiagnostics['resolveCurrentDocContext']>,
+  ): CandidateSource | null {
+    if (docContext.observedLiveDocId !== 'unknown' && rec.observed_live_doc_id === docContext.observedLiveDocId) {
+      return 'current_live_doc';
+    }
+    if (docContext.previousNavDocId !== 'unknown' && rec.observed_live_doc_id === docContext.previousNavDocId) {
+      return 'previous_doc_possible_late';
+    }
+    if (docContext.transitionNewDocId !== 'unknown' && rec.observed_live_doc_id === docContext.transitionNewDocId) {
+      return 'new_doc';
+    }
+    if (rec.observed_live_doc_id === 'unknown') {
+      if (
+        (docContext.observedLiveDocId !== 'unknown' && rec.transition_new_doc_id === docContext.observedLiveDocId)
+        || (docContext.transitionNewDocId !== 'unknown' && rec.transition_new_doc_id === docContext.transitionNewDocId)
+        || (
+          docContext.previousNavDocId !== 'unknown'
+          && (
+            rec.previous_nav_doc_id === docContext.previousNavDocId
+            || rec.transition_new_doc_id === docContext.previousNavDocId
+          )
+        )
+        || (docContext.previousNavDocId === 'unknown' && rec.previous_nav_doc_id === 'unknown')
+      ) {
+        return 'unattributed';
+      }
+    }
+    return null;
   }
 
   /**
@@ -490,14 +537,11 @@ export class LogoutSubresourceDiagnostics {
     this.latestCommittedDocId = docId;
 
     if (this.commits.length === 0 && !this.transitionActive && this.mainNavStartCount <= 1) {
-      // Very first document on this page: structurally unique before any second navigation starts.
-      this.provenActiveDocId = docId;
+      this.observedLiveDocId = docId;
     } else {
-      // Never treat arrival of a new commit RPC alone as proof that all old-doc Playwright events
-      // have already been delivered; stay in ambiguous_document until structurally confirmed.
       const oldHint =
-        this.provenActiveDocId !== 'unknown' && this.provenActiveDocId !== docId
-          ? this.provenActiveDocId
+        this.observedLiveDocId !== 'unknown' && this.observedLiveDocId !== docId
+          ? this.observedLiveDocId
           : previousLatest !== 'unknown' && previousLatest !== docId
             ? previousLatest
             : undefined;
@@ -530,7 +574,15 @@ export class LogoutSubresourceDiagnostics {
     if (docId !== 'unknown') {
       this.pagehiddenDocIds.add(docId);
     }
-    this.enterNavigationTransition(docId);
+    // A late pagehide from an older document must not clobber an already-confirmed newer live document.
+    const isLateSupersededPagehide =
+      docId !== 'unknown'
+      && !this.transitionActive
+      && this.observedLiveDocId !== 'unknown'
+      && docId !== this.observedLiveDocId;
+    if (!isLateSupersededPagehide) {
+      this.enterNavigationTransition(docId);
+    }
     const record: MainDocumentPagehideRecord = {
       observed_arrival_seq: this.nextObservedSeq(),
       observed_mono_ms: this.nowMonoMs(),
@@ -547,9 +599,10 @@ export class LogoutSubresourceDiagnostics {
   }
 
   /**
-   * Structurally confirm the live main document AFTER a navigation has fully settled
-   * (e.g., after `page.reload()` + live DOM verification reading the active document's own `docKey`).
-   * Never uses a fixed wait period as identity proof.
+   * Record which main document is live right now (`observed_live_doc_id`) after navigation.
+   * Preserves `previous_nav_doc_id` for the most recent navigation so late previous-doc
+   * requests/errors remain visible as `previous_doc_possible_late`. Never proves the source
+   * of subsequent independently delivered Playwright events.
    */
   confirmActiveMainDocument(liveDocKey: string | null | undefined): number | 'unknown' {
     if (!liveDocKey) return 'unknown';
@@ -557,9 +610,9 @@ export class LogoutSubresourceDiagnostics {
     if (docId === undefined) return 'unknown';
     if (docId !== this.latestCommittedDocId) return 'unknown';
     if (this.pagehiddenDocIds.has(docId)) return 'unknown';
-    this.provenActiveDocId = docId;
+    if (this.transitionActive && docId === this.previousNavDocId) return 'unknown';
+    this.observedLiveDocId = docId;
     this.transitionActive = false;
-    this.transitionOldDocId = 'unknown';
     this.transitionNewDocId = 'unknown';
     return docId;
   }
@@ -571,16 +624,11 @@ export class LogoutSubresourceDiagnostics {
       const resolved = this.docKeyToId.get(liveDocKey);
       if (resolved !== undefined) {
         this.logoutOldDocId = resolved;
-        if (!this.pagehiddenDocIds.has(resolved) && resolved === this.latestCommittedDocId) {
-          this.provenActiveDocId = resolved;
-          this.transitionActive = false;
-          this.transitionOldDocId = 'unknown';
-          this.transitionNewDocId = 'unknown';
-        }
+        this.confirmActiveMainDocument(liveDocKey);
         return;
       }
     }
-    this.logoutOldDocId = this.provenActiveDocId;
+    this.logoutOldDocId = this.observedLiveDocId;
   }
 
   recordRequestStart(options: {
@@ -618,20 +666,20 @@ export class LogoutSubresourceDiagnostics {
     const docContext =
       parentRec !== null
         ? {
-            docId: parentRec.initiator_doc_id,
-            attribution: parentRec.initiator_doc_attribution,
-            transitionOldDocId: parentRec.transition_old_doc_id,
+            observedLiveDocId: parentRec.observed_live_doc_id,
+            previousNavDocId: parentRec.previous_nav_doc_id,
+            eventDocAttribution: parentRec.event_doc_attribution,
             transitionNewDocId: parentRec.transition_new_doc_id,
           }
-        : this.resolveCurrentDocAttribution();
+        : this.resolveCurrentDocContext();
 
     const record: SubresourceRequestRecord = {
       req_id: this.requests.length + 1,
       method: sanitizeHttpMethod(options.method),
       route_template: routeTemplate,
-      initiator_doc_id: docContext.docId,
-      initiator_doc_attribution: docContext.attribution,
-      transition_old_doc_id: docContext.transitionOldDocId,
+      observed_live_doc_id: docContext.observedLiveDocId,
+      previous_nav_doc_id: docContext.previousNavDocId,
+      event_doc_attribution: docContext.eventDocAttribution,
       transition_new_doc_id: docContext.transitionNewDocId,
       started_phase: options.phase,
       started_observed_seq: this.nextObservedSeq(),
@@ -750,54 +798,17 @@ export class LogoutSubresourceDiagnostics {
   }): StoredPageErrorSnapshot {
     const seq = this.nextObservedSeq();
     const errorMonoMs = this.nowMonoMs();
-    const docContext = this.resolveCurrentDocAttribution();
+    const docContext = this.resolveCurrentDocContext();
     const candidates: PageErrorCandidateSnapshot[] = [];
     const countsBySource: Record<CandidateSource, number> = {
-      same_proven_doc: 0,
-      old_doc: 0,
+      current_live_doc: 0,
+      previous_doc_possible_late: 0,
       new_doc: 0,
       unattributed: 0,
     };
 
     for (const rec of this.requests) {
-      let source: CandidateSource | null = null;
-      if (docContext.attribution === 'proven') {
-        if (rec.initiator_doc_id === docContext.docId) {
-          source = 'same_proven_doc';
-        } else if (
-          rec.initiator_doc_id === 'unknown'
-          && (
-            rec.transition_new_doc_id === docContext.docId
-            || (
-              rec.transition_new_doc_id === 'unknown'
-              && typeof docContext.docId === 'number'
-              && rec.transition_old_doc_id === docContext.docId - 1
-            )
-          )
-        ) {
-          source = 'unattributed';
-        }
-      } else if (docContext.attribution === 'ambiguous_document') {
-        if (docContext.transitionOldDocId !== 'unknown' && rec.initiator_doc_id === docContext.transitionOldDocId) {
-          source = 'old_doc';
-        } else if (docContext.transitionNewDocId !== 'unknown' && rec.initiator_doc_id === docContext.transitionNewDocId) {
-          source = 'new_doc';
-        } else if (
-          rec.initiator_doc_id === 'unknown'
-          && (
-            rec.transition_old_doc_id === 'unknown'
-            || rec.transition_old_doc_id === docContext.transitionOldDocId
-            || (docContext.transitionOldDocId !== 'unknown' && rec.transition_new_doc_id === docContext.transitionOldDocId)
-            || (docContext.transitionNewDocId !== 'unknown' && rec.transition_new_doc_id === docContext.transitionNewDocId)
-          )
-        ) {
-          source = 'unattributed';
-        }
-      } else {
-        if (rec.initiator_doc_id === 'unknown') {
-          source = 'unattributed';
-        }
-      }
+      const source = this.classifyCandidateSource(rec, docContext);
       if (source === null) continue;
 
       const isInFlight = rec.ended_observed_mono_ms === null;
@@ -815,8 +826,8 @@ export class LogoutSubresourceDiagnostics {
         req_id: rec.req_id,
         method: rec.method,
         route_template: rec.route_template,
-        initiator_doc_id: rec.initiator_doc_id,
-        initiator_doc_attribution: rec.initiator_doc_attribution,
+        observed_live_doc_id: rec.observed_live_doc_id,
+        event_doc_attribution: rec.event_doc_attribution,
         started_phase: rec.started_phase,
         started_observed_seq: rec.started_observed_seq,
         started_observed_mono_ms: rec.started_observed_mono_ms,
@@ -840,9 +851,9 @@ export class LogoutSubresourceDiagnostics {
       observed_arrival_seq: seq,
       observed_mono_ms: errorMonoMs,
       phase: options.phase,
-      doc_id: docContext.docId,
-      doc_attribution: docContext.attribution,
-      transition_old_doc_id: docContext.transitionOldDocId,
+      observed_live_doc_id: docContext.observedLiveDocId,
+      previous_nav_doc_id: docContext.previousNavDocId,
+      event_doc_attribution: docContext.eventDocAttribution,
       transition_new_doc_id: docContext.transitionNewDocId,
       page_route_template: sanitizeRouteTemplate(options.rawPageUrl),
       error_category: classifyPageErrorCategory(options.errorName, options.errorMessage),
@@ -890,10 +901,10 @@ export class LogoutSubresourceDiagnostics {
 
     const logoutDocRequests = this.requests
       .filter((rec) => {
-        if (oldDocId !== 'unknown' && rec.initiator_doc_id === oldDocId) {
+        if (oldDocId !== 'unknown' && rec.observed_live_doc_id === oldDocId) {
           return true;
         }
-        if (rec.initiator_doc_id === 'unknown') {
+        if (rec.observed_live_doc_id === 'unknown') {
           if (rec.started_phase === 'logout') return true;
           if (
             this.logoutStartedObservedSeq !== 'unknown'
