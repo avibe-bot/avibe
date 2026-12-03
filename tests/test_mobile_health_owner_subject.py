@@ -793,15 +793,36 @@ def test_deferred_signout_retries_subject_absence_until_live_proof_returns(prepa
     assert values(store) == before
 
 
-def test_unswept_expired_legacy_request_does_not_block_subject_status(store, mobile_http, clock):
-    from datetime import timedelta
-    _, projection = mobile_http
-    req, _ = store.create_request('health.connect', IDENTITY)
-    clock[0] += timedelta(days=2)
-    projection['access']['owner']['user_id'] = SUBJECT
-    result = cli_mobile.execute(cli.build_parser().parse_args(['mobile', 'health', 'status']))
-    assert result['read_allowed'] and not result['connected']
-    assert store.show_request(req['id'])['state'] == 'expired'
+def test_unswept_expired_legacy_request_does_not_block_subject_status(prepare_moved_device, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from config import paths
+    from tests.test_device_health_cleanup import pair_health_install
+    from tests.test_remote_access_vibe_cloud import _config
+
+    config = _config()
+    def configure():
+        # Age the real tagged request on this test's independent pre-cut copy.
+        path = paths.get_sqlite_state_path().parent / 'mobile/mobile.sqlite3'
+        with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True)) as db, db:
+            assert db.execute("UPDATE requests SET created_at='2000-01-01T00:00:00+00:00', "
+                              "expires_at='2000-01-02T00:00:00+00:00' WHERE state='queued'").rowcount == 1
+        pair_health_install(config, monkeypatch)
+        return config
+    source = prepare_moved_device('callback-request', configure=configure)
+    _live_owner(monkeypatch, config, 'owner', None)
+    with devices._live_transaction() as (_, owner, _, _):
+        assert owner.subject == 'owner'
+    store = source.mobile_store()
+    def pending():
+        with store.transaction(read_only=True) as db:
+            return db.execute('SELECT id,state,expires_at FROM requests').fetchall()
+    before = [tuple(r) for r in pending()]
+    # Shipping startup ends legacy work at the cut, before status can be served.
+    # The expired but unswept pre-cut request above must not deny the owner's status.
+    assert len(before) == 1 and before[0][1:] == ('expired', '2000-01-02T00:00:00+00:00')
+    assert devices.health_status(devices.invocation()) == {'read_allowed': True, 'connected': False, 'metrics': {}}
+    assert [tuple(r) for r in pending()] == before  # Status does not run expiry maintenance.
 
 
 def test_unproven_legacy_phone_disconnect_is_blocked_but_cli_revoke_recovers(store, mobile_http):
