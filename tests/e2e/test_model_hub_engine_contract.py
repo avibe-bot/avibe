@@ -277,7 +277,10 @@ def test_engine_management_surface_avibe_reads(tmp_path, monkeypatch) -> None:
     evidence: dict = {}
     with contextlib.ExitStack() as stack:
         upstream, seen = stack.enter_context(_capturing_server())
-        adapter = stack.enter_context(_isolated_engine_adapter(tmp_path, monkeypatch))
+        google, _ = stack.enter_context(_antigravity_upstream("delayed_success"))
+        adapter = stack.enter_context(_isolated_engine_adapter(
+            tmp_path, monkeypatch, extra_engine_env={"ANTIGRAVITY_MODEL_ENDPOINT_URL": google},
+        ))
         client = EngineClient(adapter.supervisor.ensure_running())
         adapter.state_store.write_oauth_auth_file(auth_name, grant)
 
@@ -352,7 +355,6 @@ def test_engine_management_surface_avibe_reads(tmp_path, monkeypatch) -> None:
         # grant lists models before its entitlement probe has answered. The
         # probe goes to a loopback stand-in for Google, never to Google.
         antigravity = "antigravity-contract-fixture.json"
-        google = stack.enter_context(_antigravity_upstream("delayed_success"))[0]
         adapter.state_store.write_oauth_auth_file(antigravity, _antigravity_grant(google))
         _await(
             lambda: any(item.get("name") == antigravity
@@ -509,7 +511,7 @@ def _antigravity_grant(upstream: str, *, prefix: str | None = None) -> dict:
         "email": "fixture@example.invalid",
         "project_id": "synthetic-project",
         "expired": "2099-01-01T00:00:00Z",
-        "base_url": upstream,
+        "base_url": upstream,  # Used by older CPA pins before the environment override.
     }
     if prefix:
         grant["prefix"] = prefix
@@ -563,7 +565,12 @@ def test_antigravity_grant_routes_at_once_and_narrows_when_the_probe_answers(tmp
     """
     auth_name = "antigravity-window-fixture.json"
     evidence: dict = {"probe": probe}
-    with _antigravity_upstream(probe) as (upstream, seen), _isolated_engine_adapter(tmp_path, monkeypatch) as adapter:
+    with (
+        _antigravity_upstream(probe) as (upstream, seen),
+        _isolated_engine_adapter(
+            tmp_path, monkeypatch, extra_engine_env={"ANTIGRAVITY_MODEL_ENDPOINT_URL": upstream},
+        ) as adapter,
+    ):
         client = EngineClient(adapter.supervisor.ensure_running())
         adapter.state_store.write_oauth_auth_file(auth_name, _antigravity_grant(upstream, prefix=_ANTIGRAVITY_PREFIX))
         loaded = time.monotonic()
@@ -606,8 +613,12 @@ async def _refresh(service, source_id: str) -> dict:
 async def test_antigravity_source_refresh_right_after_engine_start(tmp_path, monkeypatch) -> None:
     """A Gemini subscription Source refreshed right after the engine starts keeps its models."""
     auth_name = "antigravity-refresh-fixture.json"
-    with _antigravity_upstream("delayed_success") as (upstream, seen), \
-            _isolated_engine_adapter(tmp_path, monkeypatch) as adapter:
+    with (
+        _antigravity_upstream("delayed_success") as (upstream, seen),
+        _isolated_engine_adapter(
+            tmp_path, monkeypatch, extra_engine_env={"ANTIGRAVITY_MODEL_ENDPOINT_URL": upstream},
+        ) as adapter,
+    ):
         adapter.state_store.write_oauth_auth_file(auth_name, _antigravity_grant(upstream))
         source = _source("src_gemini0001", "Gemini subscription", vendor="gemini", protocol="openai_chat",
                          model_id="gemini-3-flash")
