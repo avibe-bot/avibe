@@ -711,6 +711,135 @@ def test_nightly_browser_regression_is_linux_only_serialized_with_max_two_runner
     assert "needs.pet-mini.result == 'failure'" in browser_if and "needs.pet-mini.result == 'success'" in browser_if
 
 
+def test_verdict_uses_git_authenticated_candidate_policy_when_source_differs_from_workflow_sha(tmp_path, monkeypatch):
+    """Codex P2: verdict stays on trusted workflow_sha code while authenticating source_sha policy from Git."""
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    subprocess.run(['git', 'init', '-q', repo], check=True)
+    git_cfg = ['-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false']
+    e_method = APP + '/DormantTests/testDormant'
+    catalog = {APP: [A, C, e_method], UI: [B, D]}
+
+    def commit_policy(label: str, *, promoted: bool, flag_enabled: bool) -> str:
+        ci = repo / 'ios/ci'
+        ci.mkdir(parents=True, exist_ok=True)
+        (ci / 'reviewed-tests.tsv').write_text(
+            'target\tclass\tmethod\tcategory\tmedian_s\twhy\n'
+            + ''.join(m.replace('/', '\t') + f'\tGATING\t{s}.0\tguard\n'
+                      for m, s in ((A, 6), (B, 5), (C, 4), (D, 3), (e_method, 2))),
+            encoding='utf-8',
+        )
+        (ci / 'test-owners.tsv').write_text('method\tdisposition\towner\n', encoding='utf-8')
+        dormant_bucket = 'BOUNDARY_CONFIRMED' if promoted else 'RETAIN_NOT_AUTOMATIC'
+        (ci / 'rc-candidate-set.tsv').write_text(
+            'target\tclass\tmethod\tbucket\tmedian_s\tevidence\n'
+            + ''.join(m.replace('/', '\t') + f'\tMAIN_PATH\t{s}.0\tread\n' for m, s in ((A, 6), (B, 5), (C, 4), (D, 3)))
+            + e_method.replace('/', '\t') + f'\t{dormant_bucket}\t2.0\tguard\n',
+            encoding='utf-8',
+        )
+        e_cols = e_method.replace('/', '\t')
+        (ci / 'dormant-feature-rc.tsv').write_text(
+            'feature_flag\ttarget\tclass\tmethod\tswift_file\tcontainer\n'
+            f'shipsV1\t{e_cols}\tios/Avibe/DeviceLink.swift\tDeviceChannelRelease\n',
+            encoding='utf-8',
+        )
+        flag_path = repo / 'ios/Avibe/DeviceLink.swift'
+        flag_path.parent.mkdir(parents=True, exist_ok=True)
+        flag_path.write_text(
+            f'enum DeviceChannelRelease {{\n    static let shipsV1 = {"true" if flag_enabled else "false"}\n}}\n',
+            encoding='utf-8',
+        )
+        subprocess.run(['git', '-C', repo, 'add', '-A'], check=True)
+        subprocess.run(['git', '-C', repo, *git_cfg, 'commit', '-qm', label], check=True)
+        return subprocess.check_output(['git', '-C', repo, 'rev-parse', 'HEAD'], text=True).strip()
+
+    old_sha = commit_policy('old-policy', promoted=False, flag_enabled=False)
+    new_sha = commit_policy('new-promoted-policy', promoted=True, flag_enabled=True)
+    bad_flag_sha = commit_policy('flag-on-without-promotion', promoted=False, flag_enabled=True)
+
+    def run_verdict(case_name: str, *, workflow_sha: str, source_sha: str, mode: str) -> dict:
+        subprocess.run(['git', '-C', repo, 'checkout', '-q', workflow_sha], check=True)
+        monkeypatch.chdir(repo)
+        case_dir = tmp_path / case_name
+        case_dir.mkdir()
+        pol, _ = gate.load_candidate_policy(source_sha, workflow_sha, checkout_role='trusted', temp=case_dir)
+        assignment = pol.select(catalog, [], 'workflow_dispatch', mode)
+        ident = dict(
+            repository='toy/test',
+            workflow_path='.github/workflows/ios-gate.yml',
+            workflow_ref='refs/heads/master',
+            workflow_sha=workflow_sha,
+            source_sha=source_sha,
+            run='42',
+            attempt='2',
+            event='workflow_dispatch',
+            mode=mode,
+        )
+        tools = dict(arch='arm64', developer='/toy', xcode='Xcode toy', sdk='toy', sdk_build='toy')
+        plan = dict(
+            version=2, identity=ident, toolchain=tools, products='a' * 64,
+            specs={t: t + '.xctestrun' for t in TARGETS}, catalogs=catalog,
+            assignment=assignment, node_fixture=None,
+        )
+        plan_file = case_dir / 'gate-input/plan.json'
+        plan_file.parent.mkdir()
+        write(plan_file, plan)
+        plan_sha = sha(plan_file)
+        for key, value in {
+            'SOURCE_SHA': source_sha, 'WORKFLOW_SHA': workflow_sha, 'WORKFLOW_REF': 'refs/heads/master',
+            'WORKFLOW_PATH': '.github/workflows/ios-gate.yml', 'GITHUB_REPOSITORY': 'toy/test',
+            'GITHUB_RUN_ID': '42', 'GITHUB_RUN_ATTEMPT': '2', 'GITHUB_EVENT_NAME': 'workflow_dispatch',
+            'IOS_GATE_MODE': mode, 'PRODUCTS_ID': '88', 'BUILD_RESULT': 'success',
+            'SHARDS_RESULT': 'success', 'PLAN_SHA': plan_sha,
+        }.items():
+            monkeypatch.setenv(key, value)
+        for i, shard_methods in enumerate(assignment['shards']):
+            folder = case_dir / 'gate-evidence' / str(i)
+            folder.mkdir(parents=True)
+            executions = {}
+            for target in TARGETS:
+                t_methods = [m for m in shard_methods if m.startswith(target + '/')]
+                if not t_methods:
+                    continue
+                report = folder / f'{target}.json'
+                write(report, {'testNodes': [{'nodeType': 'UI test bundle' if target == UI else 'Unit test bundle',
+                                              'name': target, 'children': [
+                                                  {'nodeType': 'Test Case', 'nodeIdentifier': m.split('/', 1)[1] + '()',
+                                                   'result': 'Passed'} for m in t_methods]}]})
+                executions[target] = {'exit': 0, 'report': sha(report)}
+            write(folder / 'receipt.json', dict(index=i, plan=plan_sha, products='a' * 64, products_id='88',
+                                                identity=ident, toolchain=tools, executions=executions))
+        return gate.verdict(case_dir)
+
+    # 1. Forward: optional-pr promotes dormant method while trusted master (old_sha) still has 4 methods.
+    fwd = run_verdict('forward-optional-pr', workflow_sha=old_sha, source_sha=new_sha, mode='optional-pr')
+    assert fwd['assigned_count'] == 5 and fwd['passed_count'] == 5 and fwd['source_sha'] == new_sha
+
+    # 2. Backward: RC on older master commit (old_sha, 4 methods) after trusted master moved to new_sha (5 methods).
+    bwd = run_verdict('backward-rc', workflow_sha=new_sha, source_sha=old_sha, mode='rc')
+    assert bwd['assigned_count'] == 4 and bwd['passed_count'] == 4 and bwd['source_sha'] == old_sha
+
+    # 3. Negative: candidate turns on shipsV1 without promoting its dormant method -> verdict fails closed.
+    with pytest.raises(ValueError, match=e_method):
+        run_verdict('flag-violation', workflow_sha=old_sha, source_sha=bad_flag_sha, mode='optional-pr')
+
+    # 4. Negative: missing candidate commit objects fail closed.
+    subprocess.run(['git', '-C', repo, 'checkout', '-q', old_sha], check=True)
+    monkeypatch.chdir(repo)
+    with pytest.raises(ValueError, match='Missing candidate policy file'):
+        gate.load_candidate_policy('f' * 40, old_sha, checkout_role='trusted', temp=tmp_path / 'missing')
+
+    # 5. Workflow checks out trusted workflow_sha and fetches source_sha objects without checking them out.
+    workflow = yaml.safe_load((ROOT / '.github/workflows/ios-gate.yml').read_text(encoding='utf-8'))
+    fetch_step, = [
+        s for s in workflow['jobs']['ios-gate-verdict']['steps']
+        if s.get('name') == 'Fetch candidate commit objects for read-only policy verification'
+    ]
+    assert 'source_sha != needs.prepare.outputs.workflow_sha' in fetch_step['if']
+    assert 'git fetch --no-tags --depth=1 origin "$SOURCE_SHA"' in fetch_step['run']
+    assert 'git checkout' not in fetch_step['run']
+
+
 def test_no_workflow_has_automatic_ios_simulator_triggers():
     for path in sorted((ROOT / '.github/workflows').glob('*.yml')):
         data = yaml.safe_load(path.read_text(encoding='utf-8'))

@@ -426,6 +426,13 @@ jobs:
             exit 1
           fi
 
+      - name: Fetch candidate commit objects for read-only policy verification
+        if: needs.prepare.outputs.source_sha != needs.prepare.outputs.workflow_sha
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$SOURCE_SHA"
+          git cat-file -e "${SOURCE_SHA}^{commit}"
+
       - name: Download exact-attempt gate plan
         uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
         with:

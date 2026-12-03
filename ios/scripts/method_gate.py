@@ -225,6 +225,49 @@ def _validate_node_fixture_spec(plan: dict, *, check_lockfile: bool) -> None:
         raise ValueError('Invalid node_fixture archive digest')
 
 
+POLICY_FILES = ('reviewed-tests.tsv', 'test-owners.tsv', 'rc-candidate-set.tsv', 'dormant-feature-rc.tsv')
+
+
+def load_candidate_policy(
+    source_sha: str,
+    workflow_sha: str,
+    *,
+    checkout_role: str,
+    temp: Path,
+) -> tuple[Policy, Path]:
+    """Load Git-authenticated policy manifests and flag files for exact ``source_sha``.
+
+    On ``ios-gate-verdict`` (``checkout_role == 'trusted'``), the verifier code
+    stays on trusted ``workflow_sha`` while policy manifests and Swift shipping
+    flags are read directly from Git commit ``source_sha`` via ``git show``
+    whenever ``source_sha != workflow_sha``.
+    """
+    if checkout_role == 'candidate' or source_sha == workflow_sha:
+        return Policy.load(), Path.cwd()
+    stage = temp / f'candidate-policy-{source_sha}'
+    if stage.exists():
+        shutil.rmtree(stage)
+    ci_dir = stage / 'ios/ci'
+    ci_dir.mkdir(parents=True)
+    for name in POLICY_FILES:
+        rel = f'ios/ci/{name}'
+        try:
+            blob = subprocess.check_output(['git', 'show', f'{source_sha}:{rel}'])
+        except subprocess.CalledProcessError:
+            raise ValueError(f'Missing candidate policy file {rel} at {source_sha}') from None
+        (ci_dir / name).write_bytes(blob)
+    policy = Policy.load(ci_dir)
+    for swift_file in sorted({entry.swift_file for entry in policy.dormant_entries}):
+        try:
+            blob = subprocess.check_output(['git', 'show', f'{source_sha}:{swift_file}'])
+        except subprocess.CalledProcessError:
+            raise ValueError(f'Missing candidate Swift flag file {swift_file} at {source_sha}') from None
+        dst = stage / swift_file
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(blob)
+    return policy, stage
+
+
 def load_plan(file, *, mac: bool, checkout_role: str = 'candidate'):
     if transport.digest(file) != os.environ['PLAN_SHA']:
         raise ValueError('Plan digest mismatch')
@@ -234,9 +277,21 @@ def load_plan(file, *, mac: bool, checkout_role: str = 'candidate'):
     if mac and plan.get('toolchain') != toolchain():
         raise ValueError('Different Apple toolchain')
     ident = plan['identity']
+    policy, flag_root = load_candidate_policy(
+        ident['source_sha'],
+        ident['workflow_sha'],
+        checkout_role=checkout_role,
+        temp=file.parent.parent,
+    )
     if (set(plan['specs']) != set(TARGETS) or not SHA64.fullmatch(plan['products']) or
-            Policy.load().select(plan['catalogs'], [], ident['event'], ident['mode']) != plan['assignment']):
+            policy.select(plan['catalogs'], [], ident['event'], ident['mode']) != plan['assignment']):
         raise ValueError('Plan does not cover the expected assignments')
+    if checkout_role == 'trusted' and policy.dormant_entries:
+        policy.verify_dormant_shipping_flags(
+            flag_root,
+            selected_rc=set(sum(plan['assignment']['shards'], [])),
+            check_swift_sources=False,
+        )
     _validate_node_fixture_spec(plan, check_lockfile=(checkout_role == 'candidate'))
     return plan
 
