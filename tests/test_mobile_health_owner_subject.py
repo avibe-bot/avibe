@@ -90,9 +90,18 @@ def test_new_instance_id_for_the_same_subject_keeps_history_isolated(store):
         store.authenticate(live['credential'], identity)
 
 
-def test_unchanged_owner_check_does_not_walk_ended_devices(store):
+@pytest.fixture
+def moved_empty_owner_store(prepare_moved_device):
+    def configure():
+        config = V2Config.default()
+        config.save()
+        return config
+    return prepare_moved_device('empty-file', configure=configure).mobile_store()
+
+
+def test_unchanged_owner_check_does_not_walk_ended_devices(moved_empty_owner_store):
     """Tombstones of the same owner add no steady-state work to the owner check."""
-    identity = subject_identity()
+    store = moved_empty_owner_store
     with store.transaction() as conn:
         conn.executemany(
             "INSERT INTO devices(id,credential_hash,instance_id,owner,owner_subject,name,app_version,metrics,"
@@ -116,7 +125,8 @@ def test_unchanged_owner_check_does_not_walk_ended_devices(store):
     assert statements and not any('revoked_at IS NOT NULL' in sql or 'health_days' in sql for sql in statements)
 
 
-def test_recorded_history_owner_fences_an_old_cloud_on_an_empty_store(store):
+def test_recorded_history_owner_fences_an_old_cloud_on_an_empty_store(moved_empty_owner_store):
+    store = moved_empty_owner_store
     kwargs = dict(instance=IDENTITY['id'], owner=IDENTITY['owner'], expected_device=None)
     store.retire_other_identities(**kwargs, owner_subject=SUBJECT)
     with pytest.raises(MobileError) as exc:
@@ -199,16 +209,14 @@ def test_bound_store_never_downgrades_to_old_cloud(channel_owner, monkeypatch):
     upload_days(phone, ctx, grant, upload_payload(seq=3, names=['steps']))
 
 
-def test_unavailable_status_does_not_open_private_store(monkeypatch, tmp_path, capsys):
-    from tests.ui_server_test_helpers import _save_config
-    _save_config(tmp_path)
-    monkeypatch.setattr(cli_mobile, 'MobileStore', lambda: pytest.fail('private store opened'))
-    args = cli.build_parser().parse_args(['mobile', 'health', 'status'])
-    assert cli_mobile.cmd_mobile(args) == 0
-    import json
-    result = json.loads(capsys.readouterr().out)
+def test_unavailable_status_does_not_open_private_store(moved_empty_owner_store):
+    from dataclasses import replace
+    # This home has moved, but no owner observation authorizes Health metadata.
+    def unexpected(_registry):
+        pytest.fail('status resolved private storage before owner admission')
+    result = devices.health_status(replace(devices.invocation(), open_source=unexpected))
     assert result['read_allowed'] is False and result['sync_state'] == 'unknown'
-    assert 'devices' not in result and 'metrics' not in result
+    assert 'device' not in result and 'metrics' not in result
 
 
 def test_live_subject_status_after_upload_without_read(channel_owner, monkeypatch):
@@ -385,44 +393,52 @@ def test_owner_cli_is_english_while_http_uses_ui_language(store, mobile_http, ca
 
 @pytest.mark.parametrize('legacy', [False, True])
 @pytest.mark.parametrize('answer', ['same', 'other', 'old-cloud', 'offline'])
-def test_deferred_signout_owner_proof_preserves_or_revokes_exact_pairing(store, mobile_http, monkeypatch, legacy, answer):
+def test_deferred_signout_owner_proof_preserves_or_revokes_exact_pairing(prepare_moved_device, monkeypatch, legacy, answer):
     import time
-    from storage import device_health_owner_checks as checks
+    from sqlalchemy import select
+    from storage import device_health_owner_checks as checks, device_registry
+    from storage.models import device_health_owner_checks as debt
+    from tests.test_device_health_service import connect, signed_phones, values
+    from tests.test_instance_device_registry import mock_device_access
     from vibe.account_session_revoke import pairing_epoch
-    _, projection = mobile_http
-    if legacy:
-        paired, _ = pair_device(store)
-        device = device_for(store, paired)
-    else:
-        paired, _ = new_pair(store, subject_identity())
-        device = store.authenticate(paired['credential'], subject_identity())
-    store.upload(device, upload_payload())
-    link_device(paired['device_id'])
-    config = V2Config.load()
-    with get_cached_sqlite_engine().begin() as conn:
-        checks.queue(conn, binding=device_binding(config), epoch=pairing_epoch(config), subject=SUBJECT,
-                     device='synthetic-phone', email=IDENTITY['owner'], now=int(time.time()))
-    if answer in ('same', 'other'):
-        projection['access']['owner'] = {'user_id': SUBJECT if answer == 'same' else 'other', 'email': None}
-    elif answer == 'offline':
-        monkeypatch.setattr(permissions, 'get_current_permissions', lambda *_: SimpleNamespace(source='cache'))
-    checks.run_once(lambda: config)
-    should_revoke = answer == 'same' or (legacy and answer == 'old-cloud')
-    assert bool(store.active_device()) is not should_revoke
-    # Sign-out ends the link; the owner's history stays.
-    assert counts(store)[:2] == ((2, 0) if should_revoke else (2, 2))
+
+    source = prepare_moved_device('auth-personal-email' if legacy else 'auth-personal-subject')
+    store, config = source.mobile_store(), V2Config.load()
+    prior = store.active_device()
+    assert prior['owner_subject'] == (None if legacy else 'owner')
+    before = values(store)
+    assert before
+    with get_cached_sqlite_engine().connect() as reg:
+        link = reg.execute(select(device_health_links).where(device_health_links.c.mobile_id == prior['id'])).mappings().one()
+    device_registry.sign_out(link['binding'], None, owner=True, caller=None, device_id=link['device_id'],
+                             now=int(time.time()), lifetime=3600, host_epoch=pairing_epoch(config),
+                             open_source=devices.invocation().open_source)
+    def pending():
+        with get_cached_sqlite_engine().connect() as reg:
+            return reg.scalar(select(debt.c.mobile_id))
+    assert pending() == prior['id'] and store.active_device()['id'] == prior['id']
+    with monkeypatch.context() as proof:
+        record = {'email': 'owner@test.invalid'}
+        if answer in ('same', 'other'):
+            record = {'user_id': 'owner' if answer == 'same' else 'other', 'email': None}
+        proof.setattr(permissions, '_get_current_permissions', lambda cfg: SimpleNamespace(
+            source='cache' if answer == 'offline' else 'live',
+            projection={'instance': {'id': cfg.remote_access.vibe_cloud.instance_id}, 'access': {'owner': record}}))
+        checks.run_once(lambda: config, open_source=devices.invocation().open_source)
+    assert (store.active_device() is None) == (answer == 'same')
+    assert values(store) == before
+    assert pending() == (prior['id'] if answer in ('offline','old-cloud') else None)
     if answer == 'same':
-        # A proven legacy pairing keeps its days through the next owner check and a reconnection,
-        # even once sign-out cleanup has removed its registry link.
-        with get_cached_sqlite_engine().begin() as conn:
-            conn.execute(device_health_links.delete().where(device_health_links.c.mobile_id == paired['device_id']))
-        assert mobile_health.current_identity(store)['owner_subject'] == SUBJECT
-        assert counts(store)[0] == 2
-        again, _ = new_pair(store, subject_identity())
-        link_device(again['device_id'])
-        assert mobile_health.current_identity(store)['owner_subject'] == SUBJECT
-        read = store.read(['steps'], '2026-11-18', '2026-11-18', caller='synthetic-agent')
-        assert read['metrics']['steps']['items'][0]['value']['count'] == 987654321
+        _live_owner(monkeypatch, config, 'owner', 'owner@test.invalid')
+        mock_device_access(monkeypatch, {'owner': ('owner', 'owner')})
+        with get_cached_sqlite_engine().begin() as reg:
+            reg.execute(device_health_links.delete().where(device_health_links.c.mobile_id == prior['id']))
+        phones = signed_phones(config)
+        successor, _ = phones.add('successor')
+        connect(successor, phones.ctx, ['steps'])
+        day = '2026-11-18'
+        item, = devices.health_read(phones.ctx, ['steps'], start=day, end=day)['metrics']['steps']['items']
+        assert item['value'] == {'count': 987654321}
 
 
 def test_native_notification_uses_authorization_subject_not_claim_email(store, mobile_http, monkeypatch):
