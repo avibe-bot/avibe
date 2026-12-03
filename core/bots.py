@@ -15,7 +15,7 @@ update can neither set nor clear (``core.vibe_agents.STORE_OWNED_METADATA_KEYS``
 - **Avatars** (D5): a custom Bot shows an emoji on a hue, an uploaded image, or its name's first character. The main
   Bot always shows the Vibey mascot (owner decision, 2026-11-03): changing it is refused, and an avatar stored before
   that is ignored, not cleared, so no migration rewrites the record.
-- **At most five custom Bots** (D12): ``create`` and ``set`` are refused while ``MAX_CUSTOM_BOTS`` current Bots count
+- **At most eight custom Bots** (D12): ``create`` and ``set`` are refused while ``MAX_CUSTOM_BOTS`` current Bots count
   (``counts_toward_limit``). An install already over it keeps every Bot; only adding waits until one is removed.
 - **Order by recent use** (D13): the main Bot first, then the Bots the user last sent a message, newest first, then
   those never messaged, in creation order. Nothing is stored for it: the newest ``user`` message in each Bot's
@@ -64,9 +64,9 @@ BOT_HANDLE_MAX_LENGTH = 24
 SYSTEM_BOT_HANDLES = frozenset({"memory", "ops"})
 #: Handles kept for the built-in Bots: the main Bot and the system Bots (D2).
 RESERVED_BOT_HANDLES = frozenset({MAIN_BOT_HANDLE, *SYSTEM_BOT_HANDLES})
-#: Custom Bots a user can have at once (D12). Attention is limited: a person talks with about five Bots a day, and the
-#: limit keeps Bots standing members rather than conversations.
-MAX_CUSTOM_BOTS = 5
+#: Custom Bots a user can have at once (D12). Attention is limited, and the limit keeps Bots standing members
+#: rather than ordinary conversations.
+MAX_CUSTOM_BOTS = 8
 DISPLAY_NAME_MAX_LENGTH = 64
 AVATAR_FILENAME = "avatar.png"
 AVATAR_SIZE = 256
@@ -241,6 +241,7 @@ class Bot:
     avatar: Optional[dict[str, Any]]
     agent: VibeAgent
     hide_details: bool = True
+    reply_while_working: bool = False
     #: When the user last sent this Bot a message (D13), read only for the display order (``list_bots_by_recent_use``).
     last_user_message_at: Optional[str] = None
 
@@ -288,6 +289,7 @@ class Bot:
             "session_id": self.session_id,
             "builtin": self.builtin,
             "hide_details": self.hide_details,
+            "reply_while_working": self.reply_while_working,
             "last_user_message_at": self.last_user_message_at,
         }
 
@@ -307,7 +309,37 @@ def bot_from_agent(agent: VibeAgent) -> Optional[Bot]:
         agent=agent,
         # Records written before the switch existed have no value: details stay hidden.
         hide_details=record.get("hide_details") is not False,
+        reply_while_working=record.get("reply_while_working") is True,
     )
+
+
+def _session_bot(conn: Connection, session_id: str) -> Bot | None:
+    """The active Bot that owns this permanent Session, not an ordinary Session using its Agent or namespace."""
+    handle = bot_handle_for_session_id(session_id)
+    if handle is None:
+        return None
+    from storage.workbench_sessions_service import (
+        BOT_SESSION_METADATA_VALUE, MAIN_SESSION_METADATA_KEY, MAIN_SESSION_METADATA_VALUE,
+    )
+
+    kind = MAIN_SESSION_METADATA_VALUE if handle == MAIN_BOT_HANDLE else BOT_SESSION_METADATA_VALUE
+    row = conn.execute(
+        select(agents)
+        .select_from(agent_sessions.join(agents, agents.c.id == agent_sessions.c.agent_id))
+        .where(
+            agent_sessions.c.id == session_id, agent_sessions.c.scope_id.is_(None), agent_sessions.c.status == "active",
+            func.json_extract(agent_sessions.c.metadata_json, f"$.{MAIN_SESSION_METADATA_KEY}") == kind,
+            agents.c.enabled.is_(True),
+        )
+    ).mappings().first()
+    bot = bot_from_agent(VibeAgentStore._from_row(row)) if row is not None else None
+    return bot if bot is not None and bot.handle == handle else None
+
+
+def reply_while_working(conn: Connection, session_id: str) -> bool:
+    """Whether to offer the reply tool in this Session's next Turn or preview."""
+    bot = _session_bot(conn, session_id)
+    return bot is not None and bot.reply_while_working
 
 
 def bot_display_name(agent: VibeAgent, language: str) -> Optional[str]:
@@ -715,8 +747,9 @@ class BotService:
                 "avatar": avatar_record if avatar is not None else previous.get("avatar"),
             }
             # Setting a removed Bot again reconnects its conversation as the user left it.
-            if isinstance(previous.get("hide_details"), bool):
-                record["hide_details"] = previous["hide_details"]
+            for key in ("hide_details", "reply_while_working"):
+                if isinstance(previous.get(key), bool):
+                    record[key] = previous[key]
             self._write_record(conn, agent, record)
             self._sync_session_title(conn, bot_session_id(handle), name)
             # A Bot set again reconnects its conversation, and with it when the user last wrote there.
@@ -732,9 +765,10 @@ class BotService:
         display_name: Any = ...,
         avatar: Any = ...,
         hide_details: Any = ...,
+        reply_while_working: Any = ...,
         authorization_context: Any = None,
     ) -> Bot:
-        """Change a Bot's display name, emoji avatar, or Hide details (D5 ``PATCH``). Its place follows use (D13)."""
+        """Change a Bot's profile or conversation settings (D5 ``PATCH``). Its place follows use (D13)."""
         context = require_instance_role(authorization_context, "owner")
         with self.engine.begin() as conn:
             reserve_write_lock(conn)
@@ -751,6 +785,13 @@ class BotService:
                 if not isinstance(hide_details, bool):
                     raise BotError("bot_hide_details_invalid", "Hide details is on or off")
                 record["hide_details"] = hide_details
+            if reply_while_working is not ...:
+                if not isinstance(reply_while_working, bool):
+                    raise BotError("bot_reply_while_working_invalid", "reply_while_working must be a boolean")
+                owner = _session_bot(conn, bot.session_id)
+                if owner is None or owner.agent.id != bot.agent.id:
+                    raise _not_found(handle)
+                record["reply_while_working"] = reply_while_working
             self._write_record(conn, bot.agent, record)
             if display_name is not ...:
                 self._sync_session_title(conn, bot.session_id, record["display_name"])

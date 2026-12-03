@@ -69,13 +69,13 @@ def test_bot_create_and_set_say_the_limit_to_the_agent_that_runs_them(home, monk
     from core.bots import BotService
 
     with BotService() as service:
-        for name in ("Alpha", "Beta", "Gamma", "Delta", "Epsilon"):
+        for name in ("Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta"):
             service.create_bot(display_name=name)
         service.store.create(name="reviewer", backend="vibey")
-    for argv in (("bot", "create", "--name", "Zeta"), ("bot", "set", "reviewer", "--name", "Reviewer")):
+    for argv in (("bot", "create", "--name", "Iota"), ("bot", "set", "reviewer", "--name", "Reviewer")):
         code, refused = _run(monkeypatch, capsys, *argv)
         assert (code, refused["code"]) == (1, "bot_limit_reached"), argv
-        assert "at most 5 Bots, not counting the main Bot" in refused["error"]
+        assert "at most 8 Bots, not counting the main Bot" in refused["error"]
         assert "`vibe bot remove <handle>`" in refused["error"] and "conversation and memory" in refused["error"]
 
 

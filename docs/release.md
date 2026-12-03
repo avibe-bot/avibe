@@ -63,18 +63,19 @@ stable tag or PyPI. There are two ways to qualify:
   full run by hand and attests that the named job is the only one not green
   and was queued without a runner or cancelled before a runner took it. The
   script does not prove that. Stage 1 refuses a fresh no-runner attestation
-  if it sees that the named job already completed with failure. If the job
-  later runs and fails after the attestation is published, fix forward in the
-  next RC.
-- **Finished red (proven narrow).** Only `ios-shell / simulator` is
-  allow-listed. The script checks the newest full master `lint` run for this
-  tag's exact SHA. The attempt must be complete, with the simulator job and
-  `unit-tests` and `master-full-backstop` concluded `failure` and all other
-  jobs concluded `success` or `skipped`. Each of the two aggregate jobs must
-  have failed only in its verdict step. Its failure annotations must show
-  exactly the dependency mismatches caused by `ios-shell` (plus `unit-tests`
-  in `master-full-backstop`), with no other failure beyond the runner's exit
-  code report. A missing, running or otherwise unproven attempt is refused.
+  if it sees that the named job already got a runner. If the job later runs
+  and fails after the attestation is published, fix forward in the next RC.
+- **Finished red (proven narrow).** Only the legacy `ios-shell / simulator`
+  job is allow-listed; `ios-shell / gate-verdict` never qualifies. The script
+  checks the newest full master `lint` run for this tag's exact SHA. One
+  completed attempt must match its reviewed job inventory exactly, with all
+  planned producers green except `ios-shell / simulator`, and the declared
+  skips intact. `unit-tests` and `master-full-backstop` must each fail only in
+  their verdict step. Their GitHub Actions check runs must belong to those
+  jobs and the exact run and SHA; their failure annotations must contain
+  only the expected dependency errors for `ios-shell` (plus `unit-tests`
+  in `master-full-backstop`) and the runner's exit-code report. A missing,
+  extra, unknown, running, or otherwise unproven job blocks the exception.
   If a partial rerun cannot supply the whole job list for one attempt, rerun
   all jobs or choose another SHA.
 

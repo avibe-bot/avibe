@@ -11,6 +11,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -265,14 +266,15 @@ def _service_start_failure_path() -> Path:
     return paths.get_runtime_dir() / "service-start-failure.json"
 
 
-def record_service_start_failure(code: str, *, rollback_confirmed: bool) -> None:
+def record_service_start_failure(code: str, *, rollback_confirmed: bool | None = None, startup_refusal: dict | None = None) -> None:
     """Called by the service itself, on its way out of a startup it could not finish."""
 
     try:
         write_json(_service_start_failure_path(), {
             "pid": os.getpid(),
             "code": code,
-            "rollback_confirmed": bool(rollback_confirmed),
+            **({"rollback_confirmed": rollback_confirmed} if rollback_confirmed is not None else {}),
+            **({"startup_refusal": startup_refusal} if startup_refusal is not None else {}),
             "recorded_at": time.time(),
         })
     except Exception:
@@ -284,6 +286,14 @@ def clear_service_start_failure() -> None:
         _service_start_failure_path().unlink(missing_ok=True)
     except OSError:
         logger.debug("Could not clear the service start failure record", exc_info=True)
+
+
+def space_refusal_detail(refusal: dict, language: str = "en") -> str:
+    from vibe.i18n import t
+
+    tenths = (refusal["need_bytes"] + 99_999_999) // 100_000_000
+    key = "storage.startup.insufficientSpaceUnchanged" if refusal["nothing_changed"] else "storage.startup.insufficientSpace"
+    return t(key, language, need=f"{tenths // 10}.{tenths % 10} GB", path=refusal["path"])
 
 
 def service_start_failure(pid: int | None = None, *, since: float | None = None) -> dict | None:
@@ -301,6 +311,16 @@ def service_start_failure(pid: int | None = None, *, since: float | None = None)
     recorded_at = record.get("recorded_at")
     if since is not None and not (isinstance(recorded_at, (int, float)) and recorded_at >= since):
         return None
+    if record.get("code") == "insufficient_disk_space":
+        refusal = record.get("startup_refusal")
+        if not isinstance(refusal, dict) or refusal.get("kind") != record["code"]:
+            return None
+        need = refusal.get("need_bytes")
+        path = refusal.get("path")
+        unchanged = refusal.get("nothing_changed")
+        if type(need) is not int or need <= 0 or not isinstance(path, str) or not path or type(unchanged) is not bool:
+            return None
+        return {**record, "detail": space_refusal_detail(refusal), "receipt_reason": "runtime_not_ready"}
     if record.get("code") != SERVICE_START_FAILURE_DATABASE_DISK_FULL:
         return None
     confirmed = record.get("rollback_confirmed") is True
@@ -2165,6 +2185,8 @@ def render_status(*, detect_extra_processes: bool = True):
         status["state"] = "error"
         status["detail"] = failure["detail"]
         status["code"] = failure["code"]
+        if "startup_refusal" in failure:
+            status["startup_refusal"] = failure["startup_refusal"]
     else:
         status.pop("code", None)
     if extra_pids:
@@ -2502,8 +2524,8 @@ def wait_for_service_ready(
             deadline += now - previous_tick
         if migrating != was_migrating:
             detail = (
-                "Database migration in progress (backup, migration or validation); waiting for service readiness."
-                if migrating else "Database migration finished; waiting for service readiness."
+                "Database preparation in progress (space check, backup, migration or validation); waiting for service readiness."
+                if migrating else "Database preparation phase ended; waiting for service readiness."
             )
             logger.info(detail)
             if on_progress is not None:
@@ -3185,11 +3207,40 @@ def ui_server_argv(python: str, host: str, port: int) -> list[str]:
     return [python, "-c", command, host, str(port)]
 
 
+_UI_BIND_RESULT_ENV = "AVIBE_UI_BIND_RESULT_PATH"
+
+
+class UIPortInUseError(RuntimeError):
+    def __init__(self, port: int):
+        super().__init__(f"UI listener port {port} is already in use")
+        self.port = port
+
+
+def _wait_for_ui_bind(pid: int, port: int, result_path: Path) -> None:
+    deadline = time.monotonic() + SERVICE_SLOW_START_TIMEOUT_SECONDS
+    while True:
+        # Observe exit before reading: the child's last action may have been
+        # to publish the port error, which takes precedence over a dead PID.
+        finished = time.monotonic() >= deadline or not pid_alive(pid)
+        try:
+            result = result_path.read_text(encoding="ascii")
+        except FileNotFoundError:
+            result = None
+        if result == "in_use":
+            raise UIPortInUseError(port)
+        if result == "listening":
+            return
+        if finished:
+            raise RuntimeError(f"Avibe Web UI did not confirm startup on port {port}")
+        time.sleep(0.05)
+
+
 def start_ui(
     host,
     port,
     *,
     wait_for_ready: bool = True,
+    require_bind: bool = False,
     start_info: ProcessStartInfo | None = None,
     launcher: ServiceLauncher | None = None,
 ):
@@ -3244,14 +3295,18 @@ def start_ui(
     # which undoes only what `start_info` names as created, never looked at.
     if start_info is not None:
         spawn_kwargs["start_info"] = start_info
-    pid = spawn_background(
-        ui_server_argv((launcher or current_service_launcher()).python, host, port),
-        pid_path,
-        "ui_stdout.log",
-        "ui_stderr.log",
-        env=runtime_environment(),
-        **spawn_kwargs,
-    )
+    argv = ui_server_argv((launcher or current_service_launcher()).python, host, port)
+    env = runtime_environment()
+    with ExitStack() as launch:
+        if require_bind:
+            # One private result per launch. HTTP replies only identify the
+            # product, not the child we just spawned or the home it serves.
+            result_dir = launch.enter_context(tempfile.TemporaryDirectory(prefix="avibe-ui-bind-"))
+            result_path = Path(result_dir) / "result"
+            env[_UI_BIND_RESULT_ENV] = str(result_path)
+        pid = spawn_background(argv, pid_path, "ui_stdout.log", "ui_stderr.log", env=env, **spawn_kwargs)
+        if require_bind:
+            _wait_for_ui_bind(pid, port, result_path)
     if wait_for_ready and not wait_for_ui_server(host, port):
         logger.warning(
             "Started UI pid=%s but required health checks did not pass for %s",

@@ -45,6 +45,7 @@ const mentionBot = {
   session_id: 'ses_product',
   builtin: false,
   hide_details: true,
+  reply_while_working: false,
 };
 
 const mentionBotsState: BotsState = {
@@ -63,6 +64,7 @@ const mentionBotsState: BotsState = {
   afterWrite: async () => undefined,
   holdOrder: () => () => undefined,
   setHideDetails: async () => false,
+  setReplyWhileWorking: async () => false,
   openProfile: () => undefined,
   profileRequest: null,
   closeProfile: () => undefined,

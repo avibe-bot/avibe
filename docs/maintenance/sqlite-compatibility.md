@@ -65,7 +65,15 @@ opening the source read/write, checkpointing WAL, creating a backup directory,
 or pruning. Import/bootstrap and explicit engine factories share that boundary.
 Standalone migration backups also check their actual destination before mkdir or
 clone. Current-schema, compatible-open and proven no-copy paths do not acquire an
-upgrade-sized normal-use free-space requirement.
+upgrade-sized normal-use free-space requirement. For a same-epoch, proven
+additive upgrade of the selected home, an absent deferred-resource receipt
+can also mean there is no importer work: the other receipts must be valid,
+the config must read as unpaired without recovery, and the existing deferred
+record predicate must find nothing to bind or seal. The probe uses the shipped
+definition-type, Run-status and Delivery-state indexes. Missing indexes,
+unreadable data, or a probe beyond its candidate/JSON budget keep the copy
+requirement. It writes no receipt, so the first pairing can still migrate
+legacy records. Current-schema readiness and the epoch-3 boundary are unchanged.
 
 `storage/migration_space.py` reports a **conservative reserve**, not a measured
 minimum or a reservation. It never assumes sparse-file savings, reusable backups,
@@ -289,6 +297,30 @@ from a ready receipt's target to the live stamp, so additive upgrades do not
 freeze otherwise eligible expiry. Failed, unconfirmed, restored and wrong-inode
 receipts remain protected; the original 72-hour clock and exact-position count
 retention are unchanged.
+
+After the service publishes readiness, its maintenance worker also applies the
+SQLite count rule on an ordinary restart, even if no new copy was taken. It
+cleans up abandoned, exactly recognized copy and restore staging under the same
+lock used by their writers. Recognition uses names, metadata, and small
+manifests, not database contents. Deletion runs in batches; a busy lock defers
+maintenance without holding up readiness. The 72-hour eligibility rules are
+unchanged, but both passes leave linked state paths alone instead of resolving
+through a symlink, junction or reparse point.
+
+SQLite pruning removes only the copy, its reserved SQLite sidecars, and the
+pruning receipt. It preserves unrelated files and displaced databases
+(`vibe.sqlite.replaced` and `.replaced.incoming`, including their sidecars).
+The retired copy is no longer a rollback point even if its folder remains.
+Before unlinking any copy data, pruning renames and syncs the manifest as
+`manifest.json.pruning` (or renames the database for a legacy flat repair
+copy). Older builds ignore the retired name rather than discovering a partial
+rollback point; later starts can finish the cleanup. On POSIX, file removal
+stays within the originally opened directory even if its name is exchanged.
+Windows rechecks the directory identity, but cannot pin relative deletion or
+sync the directory with the Python interfaces used here. This does not change the
+importer's separate JSON retention or explicit repeated restores into the same
+point. Unlabelled folders are cleaned only where their original `0700` mode
+can be confirmed; inconclusive Windows folders are left alone.
 
 ### Physical verification and restore
 

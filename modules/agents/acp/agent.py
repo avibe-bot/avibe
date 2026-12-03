@@ -36,6 +36,12 @@ from .permissions import managed_permission_response
 from .runtime_base import AcpRuntimeBase
 
 
+# Leave time for an identity-checked descendant reap after EOF / TERM / KILL.
+CLOSE_EOF_SECONDS = 1.0
+CLOSE_TERM_SECONDS = 1.0
+SHUTDOWN_SECONDS = 14.0
+
+
 @dataclass
 class _Turn:
     request: AgentRequest
@@ -50,7 +56,7 @@ class _Turn:
     finished: asyncio.Event = field(default_factory=asyncio.Event)
 
 
-@dataclass
+@dataclass(eq=False)
 class _Session:
     client: AcpClient
     runtime_key: str
@@ -68,6 +74,8 @@ class _Session:
     active_turn: _Turn | None = None
     last_activity: float = field(default_factory=time.monotonic)
     turn_started_at: float | None = None
+    spawn: asyncio.Task | None = None
+    close_task: asyncio.Task | None = None
     retired: bool = False
     exit_failure: tuple[str, str] | None = None
 
@@ -82,6 +90,9 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
         self._epoch = 0
         self._disabled = False
         self._sessions: dict[str, _Session] = {}
+        # Routing stops before a close finishes. Keep ownership from spawn through reap.
+        self._owned: set[_Session] = set()
+        self._shutdown: asyncio.Task | None = None
         self._session_locks = weakref.WeakValueDictionary()
 
     def _launch_env(self, request, caller):
@@ -122,8 +133,14 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
         s = _Session(
             client, key, request.base_session_id, request.session_key, public, request.working_path, self._epoch, caller
         )
+        if self._disabled:
+            raise RuntimeError("runtime_retired")
+        self._owned.add(s)
+        s.spawn = asyncio.create_task(client.start())
         try:
-            await client.start()
+            await asyncio.shield(s.spawn)
+            if s.retired:
+                raise RuntimeError("runtime_retired")
             handshake = await client.initialize()
             version = handshake.get("protocolVersion")
             if type(version) is not int or version != DEFAULT_PROTOCOL_VERSION:
@@ -164,7 +181,7 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
             self._sessions[key] = s
             return s
         except BaseException:
-            await client.close()
+            await self._close_session(s)
             raise
 
     async def _notify(self, s, method, params):
@@ -310,7 +327,20 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
         if retire_activation:
             self._retire_activation(session)
         was_alive = session.client.is_alive
-        await session.client.close()
+
+        async def close_owned():
+            # Shutdown can arrive before spawn publishes its process handle. Do not
+            # cancel spawn, and never run two reapers for the same process identity.
+            if session.spawn is not None:
+                await asyncio.gather(session.spawn, return_exceptions=True)
+            await session.client.close(
+                graceful_timeout=CLOSE_EOF_SECONDS, terminate_timeout=CLOSE_TERM_SECONDS, require_reap=True
+            )
+            self._owned.discard(session)
+
+        if session.close_task is None or (session.close_task.done() and session in self._owned):
+            session.close_task = asyncio.create_task(close_owned())
+        await asyncio.shield(session.close_task)
         return was_alive
 
     async def handle_stop(self, request: AgentRequest) -> bool:
@@ -371,4 +401,21 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
 
     async def shutdown_runtime(self, settle_reason: str | None = None) -> None:
         self._disabled = True
-        await self._end(set(self._sessions) | set(self._session_locks), TurnOutcome.TEARDOWN)
+        async def drain():
+            sessions = tuple(self._owned)
+            turns = [s.active_turn for s in sessions if s.active_turn is not None]
+            for turn in turns:
+                if not turn.responded and not turn.settled:
+                    turn.interrupted = TurnOutcome.TEARDOWN
+            # Neither a slow handshake, an already detached close, nor a slow
+            # terminal notification may prevent other children receiving EOF.
+            results = await asyncio.gather(*(self._close_session(s) for s in sessions), return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            await asyncio.gather(*(turn.finished.wait() for turn in turns))
+
+        if self._shutdown is None or (self._shutdown.done() and self._owned):
+            self._shutdown = asyncio.create_task(drain())
+        # A timeout is not a receipt. A retry joins the same pending drain.
+        await asyncio.wait_for(asyncio.shield(self._shutdown), SHUTDOWN_SECONDS)

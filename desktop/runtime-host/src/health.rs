@@ -23,6 +23,10 @@ pub enum Presence {
     Foreign { runtime_id: String, ready: bool },
     /// A ready Avibe Runtime whose Controller carries no desktop identity.
     Unmanaged,
+    /// The service holding the lock is backing up, migrating or validating
+    /// its database. Not ready and not proof of whose Runtime it is; it only
+    /// tells a start that is waiting that the service is alive and busy.
+    Migrating,
     /// Nothing accepted the connection.
     Absent,
     /// Anything else: not ready, not Avibe, or not provable.
@@ -72,6 +76,9 @@ impl HealthProbe for HttpHealthProbe {
         let Some(body) = bounded_response_body(response).await else {
             return Presence::Unknown;
         };
+        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE && is_database_migrating_body(&body) {
+            return Presence::Migrating;
+        }
         let controller = match status {
             reqwest::StatusCode::OK => parse_readiness_body(&body).map(|runtime_id| (runtime_id, true)),
             reqwest::StatusCode::SERVICE_UNAVAILABLE => {
@@ -183,6 +190,21 @@ fn parse_runtime_identity_mismatch_body(body: &str) -> Option<String> {
         return None;
     }
     Some(runtime_id.to_owned())
+}
+
+/// The exact not-ready payload of a service updating its database. A service
+/// that predates it answers `controller_unavailable` instead.
+fn is_database_migrating_body(body: &str) -> bool {
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    payload
+        == serde_json::json!({
+            "schema_version": 1,
+            "product": "avibe",
+            "ready": false,
+            "code": "database_migrating",
+        })
 }
 
 fn is_runtime_id(value: &str) -> bool {
@@ -515,6 +537,32 @@ mod tests {
                 Presence::Unknown,
             ),
             ("200 OK", "ok".to_owned(), Some(ours.as_str()), Presence::Unknown),
+            (
+                "503 Service Unavailable",
+                r#"{"schema_version":1,"product":"avibe","ready":false,"code":"database_migrating"}"#.to_owned(),
+                Some(ours.as_str()),
+                Presence::Migrating,
+            ),
+            // Only the exact payload with its own status says so.
+            (
+                "200 OK",
+                r#"{"schema_version":1,"product":"avibe","ready":false,"code":"database_migrating"}"#.to_owned(),
+                Some(ours.as_str()),
+                Presence::Unknown,
+            ),
+            (
+                "503 Service Unavailable",
+                r#"{"schema_version":1,"product":"avibe","ready":false,"code":"database_migrating","extra":1}"#
+                    .to_owned(),
+                Some(ours.as_str()),
+                Presence::Unknown,
+            ),
+            (
+                "503 Service Unavailable",
+                r#"{"schema_version":2,"product":"avibe","ready":false,"code":"database_migrating"}"#.to_owned(),
+                Some(ours.as_str()),
+                Presence::Unknown,
+            ),
         ];
         for (status, body, expected, presence) in cases {
             assert_eq!(

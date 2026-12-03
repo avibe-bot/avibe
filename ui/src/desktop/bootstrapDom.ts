@@ -95,6 +95,11 @@ function renderPartsInto(target: HTMLElement, parts: readonly BootstrapCardView[
       command.className = 'desktop-bootstrap__command';
       command.textContent = part.text;
       target.appendChild(command);
+    } else if (part.kind === 'nowrap') {
+      const nowrap = doc.createElement('span');
+      nowrap.className = 'desktop-bootstrap__nowrap';
+      nowrap.textContent = part.text;
+      target.appendChild(nowrap);
     } else if (part.text.length > 0) {
       target.appendChild(doc.createTextNode(part.text));
     }

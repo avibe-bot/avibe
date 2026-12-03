@@ -1,5 +1,6 @@
 import base64
 import asyncio
+import errno
 import functools
 import gzip
 import hashlib
@@ -4165,6 +4166,37 @@ def _resolve_log_sources() -> list[dict[str, Any]]:
 # =============================================================================
 
 
+_space_refusal_lock = threading.Lock()
+_last_space_refusal: tuple[int, str, bool] | None = None
+_refused_endpoints: set[Callable] = set()
+
+
+def _log_ui_space_refusal(refusal: dict) -> None:
+    from vibe.runtime import space_refusal_detail
+
+    global _last_space_refusal
+    key = (refusal["need_bytes"], refusal["path"], refusal["nothing_changed"])
+    with _space_refusal_lock:
+        _refused_endpoints.add(request._request.scope["endpoint"])
+        if key == _last_space_refusal:
+            return
+        _last_space_refusal = key
+        logger.warning("%s", " ".join(space_refusal_detail(refusal).splitlines()))
+
+
+@app.after_request
+async def clear_recovered_space_refusal(response: Response) -> Response:
+    # /status and static assets still succeed while SQLite is refused. Only a
+    # successful retry of a previously refused endpoint is evidence of recovery.
+    global _last_space_refusal
+    if _last_space_refusal is not None and 200 <= response.status_code < 300:
+        with _space_refusal_lock:
+            if request._request.scope.get("endpoint") in _refused_endpoints:
+                _last_space_refusal = None
+                _refused_endpoints.clear()
+    return response
+
+
 @app.errorhandler(Exception)
 def handle_exception(e):
     """Global exception handler - ensures all errors return JSON."""
@@ -4194,6 +4226,12 @@ def handle_exception(e):
     if isinstance(status_code, int) and 400 <= status_code < 500:
         return jsonify({"error": detail or str(e)}), status_code
 
+    from storage.migration_space import InsufficientMigrationSpaceError
+
+    if isinstance(e, InsufficientMigrationSpaceError):
+        _log_ui_space_refusal(e.startup_refusal)
+        return jsonify({"error": str(e)}), 500
+
     # The compatibility dispatcher runs this handler in a worker without the
     # endpoint's active exception context. Preserve the supplied traceback and
     # log only method/path, not query strings, headers, cookies, or bodies.
@@ -4216,14 +4254,23 @@ def health():
     return jsonify({"status": "ok"})
 
 
+def _web_runtime_status() -> dict:
+    from vibe import runtime
+
+    payload = json.loads(runtime.render_status(detect_extra_processes=False))
+    if refusal := payload.get("startup_refusal"):
+        payload["detail"] = runtime.space_refusal_detail(refusal, _request_ui_language())
+    return payload
+
+
 @app.route("/status")
 def status():
     from vibe import runtime
 
-    payload = json.loads(runtime.render_status(detect_extra_processes=False))
+    payload = _web_runtime_status()
     if not payload.get("running") and runtime.read_status().get("state") == "running":
         runtime.write_status("stopped", "process not running", None, payload.get("ui_pid"))
-        payload = json.loads(runtime.render_status(detect_extra_processes=False))
+        payload = _web_runtime_status()
     return jsonify(payload)
 
 
@@ -4265,6 +4312,16 @@ async def ready():
             return unavailable("owner_probe_failed")
         code = "service_starting" if starting_owner is not None else "service_unavailable"
         return unavailable(code)
+    # The lock holder is backing up, migrating or validating the database. Its
+    # Controller cannot answer yet; saying so lets the desktop shell keep waiting
+    # on a live update instead of timing out a normal start.
+    try:
+        migrating = await asyncio.to_thread(runtime.service_instance_migrating, owner_before)
+    except Exception:
+        logger.debug("Failed to read the service phase for readiness", exc_info=True)
+        migrating = False
+    if migrating:
+        return unavailable("database_migrating")
 
     controller_identity = await internal_client.health_identity()
     owner_after = await resolve_owner(include_starting=False)
@@ -8954,7 +9011,12 @@ def control():
     action = payload.get("action")
     status = runtime.read_status()
     status["last_action"] = action
+    if action == "status":
+        failure = runtime.service_start_failure()
+        if failure and "startup_refusal" in failure:
+            return jsonify({"ok": True, "action": action, "status": _web_runtime_status()})
     if action == "start":
+        invoked_at = time.time()
         runtime.ensure_config()
         try:
             service_pid = runtime.start_service()
@@ -8965,6 +9027,12 @@ def control():
                 jsonify({**_runtime_refusal_payload("start", refusal), "action": action, "status": runtime.read_status()}),
                 409,
             )
+        except RuntimeError:
+            failure = runtime.service_start_failure(since=invoked_at)
+            if not failure or "startup_refusal" not in failure:
+                raise
+            detail = runtime.space_refusal_detail(failure["startup_refusal"], _request_ui_language())
+            return jsonify({"ok": False, "action": action, "error": detail, "status": _web_runtime_status()}), 409
         runtime.write_status("running", "started", service_pid, status.get("ui_pid"))
     elif action == "stop":
         runtime.write_status("stopping", "stopping", status.get("service_pid"), status.get("ui_pid"))
@@ -13474,7 +13542,7 @@ def bots_update(handle):
     from core.bots import BotService
 
     payload = request.json or {}
-    editable = ("display_name", "avatar", "hide_details")
+    editable = ("display_name", "avatar", "hide_details", "reply_while_working")
     fields = {key: payload[key] for key in editable if key in payload}
     unknown = sorted(set(payload) - set(editable))
     try:
@@ -13482,9 +13550,7 @@ def bots_update(handle):
         if unknown or not fields:
             from core.bots import BotError
 
-            raise BotError(
-                "bot_update_invalid", "Change the display name, the emoji avatar, or Hide details"
-            )
+            raise BotError("bot_update_invalid", "Invalid Bot update")
         with BotService() as service:
             bot = service.update_bot(handle, authorization_context=context, **fields)
     except Exception as exc:
@@ -16379,6 +16445,22 @@ def _publish_visible_input_message(
     return row
 
 
+def _load_workbench_send_target(engine, session_id: str, *, continuing: bool = False):
+    """Resolve the Session and Agent access for a user-facing message action."""
+    from core.services import sessions as workbench_sessions_service
+    from core.vibe_agents import ensure_session_agent_access
+
+    with engine.connect() as conn:
+        session = workbench_sessions_service.get_session(
+            conn, session_id, authorization_context=getattr(g, "authorization_context", None),
+        )
+        _, _, user_context = _remote_resource_access_context()
+        # A continue-on-backend action checks its replacement Agent instead.
+        if not continuing:
+            ensure_session_agent_access(conn, session, user_context=user_context)
+    return session, user_context
+
+
 @app.route("/api/sessions/<session_id>/messages", methods=["POST"])
 async def sessions_messages_create(session_id: str):
     """Persist a user message and fire-and-forget the agent turn.
@@ -16399,6 +16481,7 @@ async def sessions_messages_create(session_id: str):
 
     from core.agent_input import is_voice_input
     from core.services import sessions as workbench_sessions_service
+    from core.vibe_agents import ensure_session_agent_access
     from core.web_push_notifications import (
         WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA,
         web_push_authorization_context_record,
@@ -16441,8 +16524,6 @@ async def sessions_messages_create(session_id: str):
     message_kind = workbench_message_kind(payload, quick_reply_for)
     if retry_for:
         message_kind = "quick_reply"
-    from core.vibe_agents import ensure_session_agent_access
-
     def request_identity():
         return _web_push_user_key(), _workbench_author_id(), _projects_engine()
 
@@ -16452,22 +16533,10 @@ async def sessions_messages_create(session_id: str):
         getattr(g, "authorization_context", None),
     )
 
-    def load_session():
-        with engine.connect() as conn:
-            session = workbench_sessions_service.get_session(
-                conn,
-                session_id,
-                authorization_context=getattr(g, "authorization_context", None),
-            )
-            _config, _session_payload, user_context = _remote_resource_access_context()
-            # Continuing on another Agent never runs the session's current one,
-            # which may be deleted; the target Agent's access is checked below.
-            if continue_on_backend is None:
-                ensure_session_agent_access(conn, session, user_context=user_context)
-        return session, user_context
-
     try:
-        session, user_context = await asyncio.to_thread(load_session)
+        session, user_context = await asyncio.to_thread(
+            _load_workbench_send_target, engine, session_id, continuing=continue_on_backend is not None,
+        )
     except LookupError as err:
         if native_answer:
             return jsonify({"answer": answer.receipt("not_found")}), 404
@@ -16942,6 +17011,38 @@ async def sessions_messages_create(session_id: str):
             "detail": body,
         }
     ), 502
+
+
+@app.route("/api/sessions/<session_id>/reset", methods=["POST"])
+async def sessions_reset(session_id: str):
+    """A Workbench user action, not a registered Agent or CLI operation."""
+    from vibe import internal_client
+
+    authority = getattr(g, "authorization_context", None)
+    if authority is None:
+        return jsonify({"ok": False, "code": "remote_access_login_required"}), 401
+    if not authority.can_chat:
+        return jsonify({"ok": False, "code": "forbidden"}), 403
+    if request.json not in (None, {}):
+        return jsonify({"ok": False, "code": "invalid_request"}), 400
+    try:
+        session, _ = await asyncio.to_thread(_load_workbench_send_target, _projects_engine(), session_id)
+    except LookupError:
+        return jsonify({"ok": False, "code": "not_found"}), 404
+    except PermissionError as err:
+        return _coded_error_response("agent_access_forbidden", str(err), 403)
+    if session.get("status") == "archived":
+        return _session_archived_response()
+    try:
+        result = await internal_client.reset_bot_conversation(session_id, language=_request_ui_language())
+    except internal_client.InternalServerUnavailable:
+        result = {"status_code": 503, "body": {"ok": False, "code": "session_reset_unavailable"}}
+    status = result["status_code"]
+    body = result["body"]
+    if body.get("code") in {"session_reset_not_bot", "session_reset_unsupported_backend", "session_reset_busy",
+                           "session_reset_stop_failed", "session_reset_unavailable"}:
+        body["message"] = t(f"error.conversationReset.{body['code']}", _request_ui_language())
+    return jsonify(body), status
 
 
 @app.route("/api/sessions/<session_id>/cancel", methods=["POST"])
@@ -22620,26 +22721,31 @@ _CLOUDFLARED_PROXY_KEEPALIVE_TIMEOUT_SECONDS = 90
 _UI_KEEPALIVE_TIMEOUT_SECONDS = 120
 
 
-def _bind_ui_socket(host: str, port: int) -> socket.socket:
+def _bind_ui_socket(host: str, port: int, *, exclusive: bool = False) -> socket.socket:
     family = socket.AF_INET6 if host and ":" in host else socket.AF_INET
     sock = socket.socket(family)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
+        if exclusive and sys.platform == "win32":
+            # Winsock SO_REUSEADDR can take over another process's listener.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((host, port))
+        sock.set_inheritable(True)
+        return sock
     except OSError:
         sock.close()
         raise
-    sock.set_inheritable(True)
-    return sock
 
 
-def _bind_ui_sockets(host: str, port: int) -> list[socket.socket]:
+def _bind_ui_sockets(host: str, port: int, *, exclusive: bool = False) -> list[socket.socket]:
     from vibe.desktop_runtime import ui_listener_hosts
 
+    bind = functools.partial(_bind_ui_socket, exclusive=True) if exclusive else _bind_ui_socket
     sockets: list[socket.socket] = []
     try:
         for listener_host in ui_listener_hosts(host):
-            sockets.append(_bind_ui_socket(listener_host, port))
+            sockets.append(bind(listener_host, port))
     except OSError:
         for sock in sockets:
             sock.close()
@@ -22655,6 +22761,8 @@ def run_ui_server(host: str, port: int) -> None:
     import uvicorn
     from vibe import runtime
 
+    bind_result_value = os.environ.pop(runtime._UI_BIND_RESULT_ENV, None)
+    bind_result = Path(bind_result_value) if bind_result_value else None
     # Direct/container entry and reload must pass the same admission boundary
     # as start_ui, before config reconciliation or any serving/background work.
     runtime.register_ui_start()
@@ -22715,7 +22823,14 @@ def run_ui_server(host: str, port: int) -> None:
                     workers=1,
                     timeout_keep_alive=_UI_KEEPALIVE_TIMEOUT_SECONDS,
                 )
-                bound_sockets = _bind_ui_sockets(host, port)
+                bound_sockets = _bind_ui_sockets(host, port, exclusive=bind_result is not None)
+                if bind_result is not None:
+                    # On some platforms bind alone doesn't exclude another
+                    # socket with SO_REUSEADDR. Claim every listener first.
+                    for bound_socket in bound_sockets:
+                        bound_socket.listen(uvicorn_config.backlog)
+                    bind_result.write_text("listening", encoding="ascii")
+                    bind_result = None
                 _server = _create_ui_server(uvicorn_config)
                 # Reconcile remote_access in the background so cloudflared download/
                 # connector start does not block /health and the rest of the UI
@@ -22739,13 +22854,20 @@ def run_ui_server(host: str, port: int) -> None:
             except OSError as e:
                 for bound_socket in bound_sockets:
                     bound_socket.close()
-                if e.errno == 48 and attempt < 9:  # Address already in use (macOS)
-                    print(f"Port {port} in use, retrying in 1s... (attempt {attempt + 1})")
-                    time.sleep(1)
-                elif e.errno == 98 and attempt < 9:  # Address already in use (Linux)
+                address_in_use = e.errno in (48, 98)  # Existing macOS/Linux bind retries.
+                if bind_result is not None:
+                    address_in_use |= e.errno == errno.EADDRINUSE
+                    if sys.platform == "win32":
+                        # An exclusive wildcard socket can make a specific
+                        # bind fail with WSAEACCES rather than WSAEADDRINUSE.
+                        winerror = getattr(e, "winerror", None) or e.errno
+                        address_in_use |= winerror in (10013, 10048)
+                if address_in_use and attempt < 9:
                     print(f"Port {port} in use, retrying in 1s... (attempt {attempt + 1})")
                     time.sleep(1)
                 else:
+                    if address_in_use and bind_result is not None:
+                        bind_result.write_text("in_use", encoding="ascii")
                     raise
     finally:
         shutdown_service_logging()

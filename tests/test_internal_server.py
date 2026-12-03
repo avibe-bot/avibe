@@ -1011,6 +1011,39 @@ def test_reconcile_agent_backends_endpoint_calls_controller():
     assert calls == [["codex", "opencode"]]
 
 
+def test_configured_reconcile_deadline_does_not_acknowledge_or_wait_for_late_cleanup(monkeypatch):
+    from core import configured_backend_runtime as configured
+
+    async def run():
+        controller = _build_controller_double()
+        controller.agent_service = controller.backend_restart_coordinator = SimpleNamespace()
+        release, cleaning, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def reconcile(_):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await release.wait()
+                finished.set()
+
+        controller.reconcile_agent_backends = reconcile
+        monkeypatch.setattr(configured, "RECONCILE_SECONDS", 0.05)
+        transport = httpx.ASGITransport(app=internal_server.create_app(controller))
+        try:
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                response = await asyncio.wait_for(client.post("/internal/reconcile-agent-backends",
+                    json={"backends": ["assistant-1234567890abcdef"]}), 3)
+            assert response.status_code == 502 and response.json()["error"] == "backend_reconcile_unacknowledged"
+            await asyncio.wait_for(cleaning.wait(), 3)
+            assert not finished.is_set()
+        finally:
+            release.set()
+        await asyncio.wait_for(finished.wait(), 3)
+
+    asyncio.run(run())
+
+
 def test_reconcile_agent_backends_endpoint_rejects_invalid_shape():
     app = internal_server.create_app(_build_controller_double())
 

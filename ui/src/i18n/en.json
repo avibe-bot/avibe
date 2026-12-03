@@ -46,6 +46,7 @@
       "probing": "Getting Avibe ready…",
       "adopted": "Connected to Avibe, already running on this computer.",
       "starting": "Starting Avibe…",
+      "database_migrating": "Updating the database. This can take a few minutes. Please keep Avibe open.",
       "ready": "Avibe is ready.",
       "invalid_origin": "Avibe refused an unsafe Runtime address.",
       "runtime_not_found": "No Avibe Runtime is installed on this machine.",
@@ -57,6 +58,7 @@
       "runtime_stop_failed": "Avibe could not confirm that the Runtime stopped, so some or all of it may still be running. Choose Try again to reconnect to it, then stop it again if you need to.",
       "launcher_exited": "The Avibe Runtime stopped instead of starting. Update Avibe, then try again.",
       "ready_timeout": "The Avibe Runtime did not become ready within {{seconds}} seconds.",
+      "database_migration_timeout": "The database update has taken more than 30 minutes. Choose Try again to keep waiting.",
       "workbench_navigation_failed": "Avibe could not open the Workbench in this window.",
       "database_disk_full": "Avibe couldn't update its database because the disk is full. Nothing was changed. Free some space on the disk that holds your Avibe data, then choose Try again.",
       "database_disk_full_unconfirmed": "Avibe couldn't update its database because the disk is full. Free some space on the disk that holds your Avibe data, then choose Try again.",
@@ -99,6 +101,11 @@
       "device_recovery_busy": {
         "do": "Wait a moment and choose Try again; if it still doesn't start, restart this computer.",
         "why": "Avibe's data is in use right now, so the update couldn't finish."
+      },
+      "insufficient_disk_space": {
+        "do": "Free at least {{need}} on the disk that holds the location below, then choose Try again.",
+        "why": "This update needs room for the database first, and there isn't enough. Avibe didn't start and nothing was changed.",
+        "whyUnconfirmed": "This update needs room for the database first, and there isn't enough. Avibe didn't start."
       }
     },
     "tray": {
@@ -361,7 +368,9 @@
       "sentTo": "Code sent to",
       "changeEmail": "Change email",
       "label": "Enter the 6-digit code from your email",
-      "hint": "Enter the 6-digit code from your email",
+      "paste": "Paste code",
+      "pasteDesktopHint": "Can’t read the clipboard. Click the field and press ⌘V or Ctrl+V.",
+      "pastePhoneHint": "Can’t read the clipboard. Press and hold the field, then choose Paste.",
       "verify": "Verify and sign in",
       "verifying": "Verifying…",
       "resendPrompt": "Didn’t receive a code?",
@@ -564,6 +573,10 @@
     "default": "Default",
     "running": "Running",
     "stopped": "Stopped",
+    "startupRefusal": {
+      "insufficientDiskSpace": "Not enough free disk space, so Avibe didn't start; nothing was changed. Free at least {{need}} on the disk that holds {{path}}, then choose Start.",
+      "insufficientDiskSpaceUnconfirmed": "Not enough free disk space, so Avibe didn't start. Free at least {{need}} on the disk that holds {{path}}, then choose Start."
+    },
     "unknown": "Unknown",
     "online": "Online",
     "offline": "Offline",
@@ -592,6 +605,7 @@
     "copy": "Copy",
     "copied": "Copied",
     "copyFailed": "Copy failed, please copy it manually",
+    "wrapLines": "Wrap lines",
     "localLinkUnavailable": "This local link only opens on the computer running Avibe.",
     "remove": "Remove",
     "removing": "Removing…",
@@ -5599,7 +5613,20 @@
       "cancelSend": "Don't send",
       "hideDetails": "Hide details",
       "hideDetailsFailed": "Couldn't save Hide details. Try again.",
+      "replyWhileWorking": "Reply while working",
+      "replyWhileWorkingFailed": "Couldn't save Reply while working. Try again.",
       "editProfile": "Edit profile",
+      "reset": "Reset conversation",
+      "resetConfirmBody": "A reset only clears {{name}}'s current context. Its long-term memory is kept and the chat history stays; it looks things up from there when it needs to.",
+      "resetConfirmAction": "Reset",
+      "resetDivider": "Conversation reset",
+      "resetError": {
+        "unauthorized": "Sign in to reset this conversation.",
+        "forbidden": "You don't have permission to reset this conversation.",
+        "notFound": "This conversation couldn't be found.",
+        "unsupported": "This conversation can't be reset.",
+        "failed": "Couldn't reset the conversation. Try again."
+      },
       "emptyTitle": "Hi, I'm {{name}}",
       "emptyBody": "Just tell me what you'd like to get done, or anything you'd like me to keep in mind. I'm always here, and I'll remember what we talk about."
     },

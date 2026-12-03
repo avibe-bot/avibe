@@ -4,6 +4,10 @@
     "enableOnDevice": "能接收这条的手机都关着「闹钟与提醒」。先请用户在「设备」中打开，再发新的闹钟或提醒。"
   },
   "storage": {
+    "startup": {
+      "insufficientSpace": "磁盘空间不够，Avibe 没有启动。请在 {path} 所在的磁盘上腾出至少 {need}，然后重试。",
+      "insufficientSpaceUnchanged": "磁盘空间不够，Avibe 没有启动，数据没有改动。请在 {path} 所在的磁盘上腾出至少 {need}，然后重试。"
+    },
     "notice": {
       "epoch3BackupSkipped": "磁盘空间快满了，这次更新数据库时没有另存备份。你仍然可以装回 3.2.6；3.2.5 及更早的版本无法再打开这个数据库。建议腾出一些磁盘空间。"
     }
@@ -409,6 +413,14 @@
         "hint": "请选择使用相同 backend 的已启用 Agent 作为覆盖项。"
       }
     },
+    "conversationReset": {
+      "divider": "已重置对话",
+      "session_reset_not_bot": "只能重置伙伴的对话。",
+      "session_reset_unsupported_backend": "这个伙伴的后端无法重置对话。",
+      "session_reset_busy": "对话正在重置，请稍后再试。",
+      "session_reset_stop_failed": "当前轮次未能停止，对话没有重置。",
+      "session_reset_unavailable": "暂时无法重置对话，请稍后再试。"
+    },
     "sessionArchived": "该会话已归档，无法再修改。",
     "sessionArchiveUnavailable": "Avibe 控制器当前不可用，暂时无法归档该会话。请稍后重试。",
     "projectAccessDenied": "你没有权限在这个项目中创建会话。",
@@ -485,6 +497,8 @@
       "bot_main_not_removable": "主伙伴不能移出。",
       "bot_main_avatar": "主伙伴始终使用 Vibey 吉祥物头像，不能更换。",
       "bot_hide_details_invalid": "「隐藏细节」只能是开或关。",
+      "bot_reply_while_working_invalid": "「中途回复」只能是开或关。",
+      "bot_update_invalid": "这次伙伴更新无效。",
       "bot_main_unavailable": "主伙伴暂时不可用。"
     },
     "agentNameValidation": {

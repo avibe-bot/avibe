@@ -32,6 +32,7 @@ jobs:
     outputs:
       native_path_receipt: ${{ steps.scope.outputs.native_path_receipt }}
       advisory_ios: ${{ steps.scope.outputs.advisory_ios }}
+      desktop_bootstrap: ${{ steps.scope.outputs.desktop_bootstrap }}
       portfolio: ${{ steps.scope.outputs.portfolio }}
       sensitive: ${{ steps.scope.outputs.sensitive }}
       unit_shards: ${{ steps.scope.outputs.unit_shards }}
@@ -313,7 +314,9 @@ jobs:
         with:
           node-version: "26.13.1"
           cache: "npm"
-          cache-dependency-path: ui/package-lock.json
+          cache-dependency-path: |
+            ui/package-lock.json
+            desktop/package-lock.json
       - name: Validate UI types and static contracts
         working-directory: ui
         run: |
@@ -324,6 +327,12 @@ jobs:
           npm run typecheck:design
           npm run typecheck:e2e
           npm run test:dev-event-proxy
+      - name: Validate desktop bootstrap build
+        if: needs.changes.outputs.desktop_bootstrap == 'run'
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run build
 
   ui-tests:
     needs: changes
@@ -367,18 +376,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Keep each suite's workers, server and type check unchanged. Four
-        # independent runners balance measured command wall times; see
-        # docs/plans/ci-browser-parallelism.md for the coverage contract.
+        # Keep each suite's workers, server and type check unchanged. Five
+        # independent runners balance measured command wall times; pet-mini
+        # runs on the scheduled nightly workflow instead of blocking PRs/master.
+        # See docs/plans/ci-browser-parallelism.md for the coverage contract.
         include:
           - lane: 1
             suites: |
               # Chromium and WebKit (the macOS shell's engine).
               npm run test:safe-browser
               npm run test:show-system-entry
-              npm run test:pet-mini
               npm run test:chat-interactions
-              npm run test:inbox-return
           - lane: 2
             suites: |
               npm run test:workbench-general -- sidebar-floating.spec.ts desktop-window-chrome.spec.ts show-controls-cleanup.spec.ts composer-route-trigger.spec.ts skills-dialog.spec.ts bots.spec.ts project-expansion-return.spec.ts cocoon-script-editor.spec.ts
@@ -409,6 +417,9 @@ jobs:
               npm run test:address-retired
               npm run test:chat-selection
               npm run test:chat-scroll
+          - lane: 5
+            suites: |
+              npm run test:inbox-return
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -450,9 +461,10 @@ jobs:
           JS
 
       - name: Test browser interactions
-        # The Model Hub catalog regression (about ten minutes) runs on the
-        # scheduled/manual model-hub-ui-regression workflow instead of blocking
-        # every PR. Its provider suite runs here, in lane 2.
+        # The Model Hub catalog regression (about ten minutes) and pet-mini
+        # (Chromium/WebKit shards) run on the scheduled/manual
+        # model-hub-ui-regression workflow instead of blocking every PR/master.
+        # The Model Hub provider suite runs here, in lane 2.
         working-directory: ui
         run: |
           # Time the entire npm command (including built-app preparation), not

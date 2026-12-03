@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -24,6 +26,7 @@ from datetime import datetime
 from typing import Any, Callable
 
 API_ROOT = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+PAGE_SIZE = 50
 WORKFLOW = "lint.yml"
 WORKFLOW_PATH = ".github/workflows/lint.yml"
 MASTER_BRANCH = "master"
@@ -42,6 +45,38 @@ _RC_ECHOES = {
     "unit-tests": ("Require exactly the results declared by this CI mode", ("ios-shell",)),
     TERMINAL_JOB: ("Certify this exact SHA only after every full-scope job succeeded", ("ios-shell", "unit-tests")),
 }
+# Frozen job-name inventories for the reviewed legacy simulator workflow only.
+# The four-lane browser shape precedes #4740; current master has five lanes.
+# Do not auto-adopt new layouts (in particular ios-shell / gate-verdict).
+_RC_MASTER_PASS = frozenset({
+    "changes", "python-smoke", "memory-insight-contract", "manifest-consistency",
+    "migration-release-guard", "show-router-integration", "ruff", "build-linux-artifacts",
+    "npm-wrapper", "ui-checks (static)", "model-hub-hosted-wire", "windows-control-ipc",
+    "desktop-shell / macos-26", "desktop-shell / windows-latest",
+    "desktop-shell / windows-driver / Windows ordinary-user driver",
+    "windows-install-smoke", "install-upgrade-regression", "scenario-evidence",
+    "web-fetch-macos / web-fetch-runtime (macos-15, 3.12)",
+    "web-fetch-macos / web-fetch-runtime (macos-15-intel, 3.12)",
+    *(f"ui-checks (tests {lane}/3)" for lane in range(1, 4)),
+    *(f"ui-browser-checks ({lane})" for lane in range(1, 5)),
+    *(f"unit-tests (Python {version}, {lane}/8)" for version in ("3.12", "3.15") for lane in range(8)),
+    *(f"{job} ({runner})" for job in ("windows-agent", "windows-model-hub", "windows-install-smoke")
+      for runner in ("windows-latest", "windows-11-arm")),
+    *(f"model-hub-lifecycle-native ({runner})" for runner in
+      ("ubuntu-latest", "ubuntu-24.04-arm", "macos-15", "macos-15-intel", "windows-latest", "windows-11-arm")),
+    *(f"install-upgrade-regression (installer, {runner})" for runner in ("ubuntu-latest", "macos-15")),
+    *(f"web-fetch-runtime / web-fetch-runtime ({runner}, {version})" for runner, version in
+      (("ubuntu-latest", "3.10-3.14"), ("ubuntu-24.04-arm", "3.12"), ("windows-latest", "3.12"))),
+})
+_RC_MASTER_SKIP = frozenset({
+    "advisory-ios", "fast-gate", "sensitive-proof", "ios-shell / pr-shard",
+    "ios-shell / pr-full-inputs", "ios-shell / pr-full-verdict",
+})
+_RC_BROWSER_LANE_FIVE = "ui-browser-checks (5)"
+# #4740 introduced lane 5. Compare the exact source to this master commit;
+# inspecting the attempted names alone could mistake a missing lane for history.
+_FIVE_BROWSER_LANES_SHA = "9d63490b6b5308d4b76a1ecd1a780da103c73fb0"
+_GITHUB_ACTIONS_APP_ID = 15368
 
 
 class ReleaseBackstopError(RuntimeError):
@@ -130,13 +165,20 @@ class GitHubApi:
                 "X-GitHub-Api-Version": "2022-11-28",
             },
         )
-        try:
-            with self.opener(request, timeout=30) as response:
-                return json.load(response)
-        except urllib.error.HTTPError as exc:
-            raise ReleaseBackstopError(f"GitHub API request failed (HTTP {exc.code})") from exc
-        except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
-            raise ReleaseBackstopError(f"GitHub API request failed ({type(exc).__name__})") from exc
+        for delay in (1, 2, 4, 0):  # No delay or retry after the last attempt.
+            try:
+                with self.opener(request, timeout=30) as response:
+                    return json.load(response)
+            except urllib.error.HTTPError as exc:
+                exc.close()
+                if not delay or not 500 <= exc.code < 600:
+                    raise ReleaseBackstopError(f"GitHub API request failed (HTTP {exc.code})") from None
+            except (OSError, http.client.IncompleteRead) as exc:  # Includes URLError and timeouts.
+                if not delay:
+                    raise ReleaseBackstopError(f"GitHub API request failed ({type(exc).__name__})") from None
+            except json.JSONDecodeError as exc:
+                raise ReleaseBackstopError(f"GitHub API request failed ({type(exc).__name__})") from None
+            time.sleep(delay)
 
 
 def _sha(value: Any, *, context: str) -> str:
@@ -170,34 +212,40 @@ def resolve_tag_sha(api: GitHubApi, tag: str) -> str:
 
 
 def _paged(
-    api: GitHubApi, path: str, *, query: dict[str, str], shape: str | None = None,
+    api: GitHubApi, path: str, *, query: dict[str, str],
+    strict_jobs: bool = False, annotation_count: int | None = None,
 ) -> list[dict[str, Any]]:
-    """The exception's proof additionally checks the jobs count or raw annotations shape."""
     items: list[dict[str, Any]] = []
+    total = annotation_count
+    strict = strict_jobs or annotation_count is not None
+    page_size = 30 if strict_jobs else PAGE_SIZE  # Full job records include every step.
     page = 1
-    total = None
-    # Full master job objects can include thousands of step records in a run.
-    page_size = 30 if shape == "jobs" else 100
     while True:
         payload = api.get(path, query={**query, "page": page, "per_page": page_size})
         page_items = payload
-        if shape == "jobs":
-            count = payload.get("total_count") if isinstance(payload, dict) else None
-            if type(count) is not int or count < 1 or (total is not None and count != total):
-                raise ReleaseBackstopError("GitHub returned an incomplete job list for the full master run")
-            total = count
-            page_items = payload.get("jobs")
-        elif shape is None and isinstance(payload, dict):
-            page_items = next(
+        if strict_jobs and (not isinstance(payload, dict) or "total_count" not in payload or "jobs" not in payload):
+            raise ReleaseBackstopError("GitHub returned an incomplete job list for the full master run")
+        if isinstance(payload, dict) and annotation_count is None:
+            if "total_count" in payload:
+                count = payload["total_count"]
+                if type(count) is not int or count < 0 or (total is not None and count != total):
+                    raise ReleaseBackstopError("GitHub returned an invalid list response")
+                total = count
+            page_items = payload["jobs"] if strict_jobs else next(
                 (payload[key] for key in ("jobs", "workflow_runs", "check_runs") if key in payload),
                 None,
             )
-        if not isinstance(page_items, list) or (shape is not None and not all(isinstance(x, dict) for x in page_items)):
+        if not isinstance(page_items, list) or (strict and not all(isinstance(x, dict) for x in page_items)):
             raise ReleaseBackstopError("GitHub returned an invalid list response")
         items.extend(item for item in page_items if isinstance(item, dict))
-        if total is not None and (len(items) > total or (len(page_items) < page_size and len(items) != total)):
-            raise ReleaseBackstopError("GitHub returned an incomplete job list for the full master run")
-        if len(page_items) < page_size or len(items) == total:
+        if len(page_items) < page_size or (total is not None and len(items) >= total):
+            if total is not None:
+                # A repeated page can reach the advertised count while omitting jobs.
+                ids = [item["id"] for item in items if isinstance(item.get("id"), int)]
+                if len(items) != total or len(set(ids)) != len(ids):
+                    if strict_jobs:
+                        raise ReleaseBackstopError("GitHub returned an incomplete job list for the full master run")
+                    raise ReleaseBackstopError("GitHub returned an invalid list response")
             return items
         page += 1
 
@@ -244,15 +292,20 @@ def _backstop(
     candidates = _candidate_runs(api, source_sha)
     if newly_attested_job is not None:
         ids = [run["id"] for run in candidates if type(run.get("id")) is int and run["id"] > 0]
-        if ids and any(
-            job.get("name") == newly_attested_job and job.get("status") == "completed"
-            and job.get("conclusion") == "failure"
-            for job in _jobs(api, max(ids))
-        ):
-            raise ReleaseBackstopError(
-                f"{newly_attested_job} actually completed with failure; a no-runner attestation cannot "
-                "cover it. Use the finished-red format only for an allow-listed job."
-            )
+        if ids:
+            for job in _jobs(api, max(ids)):
+                if job.get("name") != newly_attested_job:
+                    continue
+                if job.get("status") == "completed" and job.get("conclusion") == "failure":
+                    raise ReleaseBackstopError(
+                        f"{newly_attested_job} actually completed with failure; a no-runner attestation cannot "
+                        "cover it. Use the finished-red format only for an allow-listed job."
+                    )
+                runner_id = job.get("runner_id")
+                if (type(runner_id) is int and runner_id > 0) or job.get("steps") or (
+                    job.get("status") == "completed" and job.get("conclusion") in ("success", "timed_out")
+                ):
+                    raise ReleaseBackstopError(f"{newly_attested_job} already got a runner; no-runner attestation refused")
     state: tuple[str, int | None] = ("missing", None)
     for run in candidates:
         run_id = run.get("id")
@@ -431,7 +484,9 @@ def prove_rc_pull_request(api: GitHubApi, *, tag: str) -> PullRequestProof:
     )
 
 
-def _require_rc_echo(api: GitHubApi, name: str, job: dict[str, Any]) -> None:
+def _require_rc_echo(
+    api: GitHubApi, name: str, job: dict[str, Any], run: dict[str, Any], source_sha: str,
+) -> None:
     verdict_step, echoed = _RC_ECHOES[name]
     steps = job.get("steps")
     if (
@@ -442,13 +497,30 @@ def _require_rc_echo(api: GitHubApi, name: str, job: dict[str, Any]) -> None:
     ):
         raise ReleaseBackstopError(f"{name} must fail in its verdict step alone; refusing the finished-red RC exception")
 
-    # The jobs list says which step failed, not why. Read the linked Actions
-    # check's failure annotations from this repo (never follow a response URL).
-    url = job.get("check_run_url")
-    match = re.search(r"/check-runs/([0-9]+)$", url) if isinstance(url, str) else None
-    if match is None:
-        raise ReleaseBackstopError(f"{name} has no linked check run for its failure annotations")
-    annotations = _paged(api, f"check-runs/{match[1]}/annotations", query={}, shape="array")
+    # For Actions, the job and its check run share an ID. Verify the linked
+    # record is from this job, run and suite at this SHA before reading errors.
+    job_id = job["id"]
+    check_path = f"check-runs/{job_id}"
+    link = job.get("check_run_url")
+    if not isinstance(link, str) or not link.endswith(f"/{check_path}"):
+        raise ReleaseBackstopError(f"{name} has the wrong linked check run for its failure annotations")
+    check = api.get(check_path)
+    check = check if isinstance(check, dict) else {}
+    app, suite, output = check.get("app"), check.get("check_suite"), check.get("output")
+    suite_id, run_url = run.get("check_suite_id"), run.get("html_url")
+    if (
+        (check.get("id"), check.get("name"), check.get("head_sha"), check.get("status"), check.get("conclusion"))
+        != (job_id, name, source_sha, "completed", "failure")
+        or not isinstance(app, dict) or app.get("id") != _GITHUB_ACTIONS_APP_ID
+        or not isinstance(suite, dict) or type(suite_id) is not int or suite_id < 1 or suite.get("id") != suite_id
+        or not isinstance(run_url, str) or not run_url.endswith(f"/actions/runs/{run['id']}")
+        or check.get("details_url") != f"{run_url}/job/{job_id}"
+    ):
+        raise ReleaseBackstopError(f"{name} check run does not belong to this Actions job and source SHA")
+    count = output.get("annotations_count") if isinstance(output, dict) else None
+    if type(count) is not int or count < 1:
+        raise ReleaseBackstopError(f"{name} is missing its failure annotations")
+    annotations = _paged(api, f"{check_path}/annotations", query={}, annotation_count=count)
     expected = {f"{dependency}: 'failure'; expected success in MASTER_FULL" for dependency in echoed}
     actual = [a.get("message") for a in annotations if a.get("annotation_level") == "failure"]
     if (
@@ -457,6 +529,20 @@ def _require_rc_echo(api: GitHubApi, name: str, job: dict[str, Any]) -> None:
         or sorted(actual) != sorted({"Process completed with exit code 1.", *expected})
     ):
         raise ReleaseBackstopError(f"{name} failure annotations do not prove it only echoed the simulator failure")
+
+
+def _rc_master_inventory(api: GitHubApi, source_sha: str) -> frozenset[str]:
+    if source_sha == _FIVE_BROWSER_LANES_SHA:
+        return _RC_MASTER_PASS | {_RC_BROWSER_LANE_FIVE}
+    comparison = api.get(f"compare/{_FIVE_BROWSER_LANES_SHA}...{source_sha}", query={"per_page": 1})
+    comparison = comparison if isinstance(comparison, dict) else {}
+    merge_base = comparison.get("merge_base_commit")
+    merge_base = merge_base.get("sha") if isinstance(merge_base, dict) else None
+    if comparison.get("status") == "ahead" and merge_base == _FIVE_BROWSER_LANES_SHA:
+        return _RC_MASTER_PASS | {_RC_BROWSER_LANE_FIVE}
+    if comparison.get("status") == "behind" and merge_base == source_sha:
+        return _RC_MASTER_PASS
+    raise ReleaseBackstopError(f"Cannot determine the reviewed master job inventory for exact source SHA {source_sha}")
 
 
 def _prove_finished_red_rc(api: GitHubApi, source_sha: str, unverified: UnverifiedJob) -> UnverifiedProof:
@@ -476,7 +562,7 @@ def _prove_finished_red_rc(api: GitHubApi, source_sha: str, unverified: Unverifi
     if run.get("conclusion") != "failure" or type(attempt) is not int or attempt < 1:
         raise ReleaseBackstopError(f"Full master lint run {run_id} must have concluded failure with a known attempt")
 
-    jobs = _paged(api, f"actions/runs/{run_id}/attempts/{attempt}/jobs", query={}, shape="jobs")
+    jobs = _paged(api, f"actions/runs/{run_id}/attempts/{attempt}/jobs", query={}, strict_jobs=True)
     by_name = {}
     ids = set()
     for job in jobs:
@@ -485,23 +571,32 @@ def _prove_finished_red_rc(api: GitHubApi, source_sha: str, unverified: Unverifi
             raise ReleaseBackstopError(f"Full master lint run {run_id} returned a job without a valid name or ID")
         if name in by_name or job_id in ids:
             raise ReleaseBackstopError(f"Full master lint run {run_id} returned a duplicate job: {name}")
-        if (job.get("run_id"), job.get("run_attempt"), job.get("head_sha")) != (run_id, attempt, source_sha):
+        if (job.get("run_id"), job.get("run_attempt"), job.get("head_sha")) != (run_id, attempt, source_sha) or any(
+            type(job.get(field)) is not int for field in ("run_id", "run_attempt")
+        ):
             raise ReleaseBackstopError(f"{name} does not belong to this run attempt at exact source SHA {source_sha}")
         if job.get("status") != "completed":
             raise ReleaseBackstopError(f"{name} is not completed in full master lint run {run_id}")
         by_name[name] = job
         ids.add(job_id)
 
-    for name in (unverified.job, *_RC_ECHOES):
-        if by_name.get(name, {}).get("conclusion") != "failure":
-            raise ReleaseBackstopError(f"{name} must have concluded failure in full master lint run {run_id}")
-    if by_name.get("changes", {}).get("conclusion") != "success":
-        raise ReleaseBackstopError(f"Run {run_id} has no successful full-run change classification")
+    failed = {unverified.job, *_RC_ECHOES}
+    required = _rc_master_inventory(api, source_sha) | _RC_MASTER_SKIP | failed
+    missing = required - by_name.keys()
+    extra = by_name.keys() - required
+    if missing or extra:
+        raise ReleaseBackstopError(
+            f"Full master run {run_id} does not match the reviewed simulator job inventory: "
+            f"missing {sorted(missing)}; extra or unknown {sorted(extra)}"
+        )
     for name, job in by_name.items():
-        if name != unverified.job and name not in _RC_ECHOES and job.get("conclusion") not in ("success", "skipped"):
-            raise ReleaseBackstopError(f"Additional non-green job in full master lint run {run_id}: {name} ({job.get('conclusion')})")
+        expected = "failure" if name in failed else "skipped" if name in _RC_MASTER_SKIP else "success"
+        if job.get("conclusion") != expected:
+            raise ReleaseBackstopError(
+                f"{name} must have concluded {expected} in full master lint run {run_id}; got {job.get('conclusion')}"
+            )
     for name in _RC_ECHOES:
-        _require_rc_echo(api, name, by_name[name])
+        _require_rc_echo(api, name, by_name[name], run, source_sha)
     return UnverifiedProof(source_sha, unverified, "failed", run_id, failed_run_attempt=attempt)
 
 

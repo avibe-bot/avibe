@@ -25,6 +25,8 @@ const RESTARTING_FAST_WINDOW_MS = 45_000;
 export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [status, setStatus] = useState<RuntimeStatus>({});
   const [health, setHealth] = useState(false);
+  const [controlPending, setControlPending] = useState<string | null>(null);
+  const controlInFlightRef = useRef(false);
   // Set by the polling effect; lets out-of-effect callers (control actions)
   // poke the poll loop so it re-evaluates its cadence immediately instead of
   // waiting out the current idle interval. The boolean opens the fast restart
@@ -57,6 +59,15 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, []);
 
   const control = useCallback(async (action: string, payload: any = {}) => {
+    if (controlInFlightRef.current) {
+      const err = new Error(`Control action ${action} rejected: another control action is already in progress`) as Error & {
+        code?: string;
+      };
+      err.code = 'control_in_progress';
+      throw err;
+    }
+    controlInFlightRef.current = true;
+    setControlPending(action);
     try {
       const res = await apiFetch('/api/control', {
         method: 'POST',
@@ -67,13 +78,25 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         // Surface non-2xx responses as rejections so callers do not mistake a
         // failed restart/start for success and emit positive UI feedback. Carry
         // the server ``code`` (e.g. "restart_in_progress") so callers can react
-        // specifically instead of only showing a generic failure.
+        // specifically instead of only showing a generic failure. Apply any
+        // nested ``status`` from the refusal payload immediately so callers see
+        // updated state (such as ``startup_refusal``) without waiting for the
+        // next poll.
         const body = await res.json().catch(() => ({}));
+        if (body?.status && typeof body.status === 'object' && !Array.isArray(body.status)) {
+          setStatus(body.status);
+          setHealth(true);
+        }
         const err = new Error(`Control action ${action} failed with status ${res.status}`) as Error & {
           code?: string;
         };
         err.code = body?.code;
         throw err;
+      }
+      const body = await res.json().catch(() => null);
+      if (body?.status && typeof body.status === 'object' && !Array.isArray(body.status)) {
+        setStatus(body.status);
+        setHealth(true);
       }
       await refreshStatus();
       // A restart bounces the service (and this UI server), so the next poll may
@@ -81,10 +104,13 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       // fast window from the action itself rather than from a (possibly failing)
       // read, so recovery is tracked at the fast cadence right away.
       wakePollRef.current?.(action === 'restart');
-      return await res.json();
+      return body;
     } catch (e) {
       console.error('Control action failed', e);
       throw e;
+    } finally {
+      controlInFlightRef.current = false;
+      setControlPending(null);
     }
   }, [refreshStatus]);
 
@@ -177,7 +203,7 @@ export const StatusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   // here would be a no-op, and reference-stabilizing status to make it meaningful
   // would freeze those labels. The re-render is load-bearing, not waste.
   return (
-    <StatusContext.Provider value={{ status, health, refreshStatus, control }}>
+    <StatusContext.Provider value={{ status, health, refreshStatus, control, controlPending }}>
       {children}
     </StatusContext.Provider>
   );

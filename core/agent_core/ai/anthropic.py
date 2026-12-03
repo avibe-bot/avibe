@@ -241,7 +241,7 @@ class AnthropicAdapter(ProviderAdapter):
         if session:
             threads.remember(threads.claims, session, claim)
         route = threads.route_key(request.endpoint, self._gateway)
-        replay: str | None = None
+        plain_replay: str | None = None
         replacement = False
         attempt: threads.Attempt | None = None
         response_id: str | None = None
@@ -348,7 +348,7 @@ class AnthropicAdapter(ProviderAdapter):
                             yield terminal
                         return
                     if event.event is not None and event.event not in _KNOWN_STREAM_EVENTS:
-                        lossless = False
+                        lossless = shape.reject("unknown_event")
                         # Pi filters by the SSE event name before parsing its
                         # JSON payload, so unknown event names are ignored
                         # even when their data is malformed.
@@ -362,7 +362,7 @@ class AnthropicAdapter(ProviderAdapter):
                         # still ignored rather than misclassified as provider
                         # payload errors.
                         if event.event is None:
-                            lossless = False
+                            lossless = shape.reject("invalid_data_frame")
                             continue
                         terminal = assembler.terminal(
                             assembler.error("Provider returned invalid Anthropic JSON", kind="invalid_request")
@@ -384,7 +384,7 @@ class AnthropicAdapter(ProviderAdapter):
                             yield terminal
                         return
                     if event_type is None:
-                        lossless = False
+                        lossless = shape.reject("unknown_event")
                         continue
                     shape_error = validate_wire_shape(
                         chunk,
@@ -413,7 +413,7 @@ class AnthropicAdapter(ProviderAdapter):
                         return
                     if event_type == "message_start":
                         if message_started or message_stopped:
-                            lossless = False
+                            lossless = shape.reject("duplicate_message_start")
                         if message_started and attempt and attempt.mode == "continue":
                             yield assembler.error("thread_duplicate_start", kind="invalid_request")
                             return
@@ -958,8 +958,11 @@ class AnthropicAdapter(ProviderAdapter):
                         parent=parent,
                         carry_projection=observation.carry_projection,
                         repair=observation.ordinary_retry or bool(prepared.hosted_render_omitted),
-                        ordinary=replay,
+                        ordinary=plain_replay,
+                        create_only=replacement,
                     )
+                    if replacement and attempt.mode == "create":
+                        attempt.record["reason"] = "recovery_create"
                     wire = attempt.wire
 
                 def binding(reason: str) -> None:
@@ -989,6 +992,8 @@ class AnthropicAdapter(ProviderAdapter):
                 shape = threads.ReplayShape()
                 visible = False
                 failed = None
+                successful_wires = request.successful_wires
+                prior_receipts = len(successful_wires or ())
                 driver = drive_sse_stream(
                     self._client,
                     method="POST",
@@ -1006,7 +1011,7 @@ class AnthropicAdapter(ProviderAdapter):
                     bound_pin_handback=speculative,
                     on_send=record_send if attempt else None,
                     on_http_error=(lambda status, body: threads.record_http_error(attempt.record, status, body, hub=self._gateway)) if attempt else None,
-                    refused=_rejects_ttl if prefix_ttl is not None and not speculative else None,
+                    refused=_rejects_ttl if prefix_ttl is not None and (not speculative or replacement) else None,
                 )
                 rejected = continued = paused = message_started = message_stopped = False
                 unavailable: PinUnavailable | None = None
@@ -1015,8 +1020,11 @@ class AnthropicAdapter(ProviderAdapter):
                     async for event in driver:
                         if isinstance(event, PinUnavailable):
                             binding("pin_unavailable")
-                            if speculative:
+                            if speculative and not replacement:
                                 failed = "pin_unavailable"
+                                # A narrow hosted refusal still needs the ordinary handback path.
+                                if event.tool is not None:
+                                    plain_replay = failed
                                 break
                             unavailable = event
                             break
@@ -1032,6 +1040,7 @@ class AnthropicAdapter(ProviderAdapter):
                             binding("provider_error")
                             if (
                                 speculative
+                                and not replacement
                                 and not event.silence_exhausted
                                 and not cancel.cancelled
                                 and not (visible or assembler.streamed)
@@ -1052,6 +1061,16 @@ class AnthropicAdapter(ProviderAdapter):
                                     if event.status
                                     else event.kind
                                 )
+                                if prefix_ttl is not None and _rejects_ttl(event):
+                                    _remember_ttl_rejection(sending.endpoint, gateway=self._gateway)
+                                elif (
+                                    failed == "thread_origin_mismatch"
+                                    or event.refusal is not None
+                                    or (attempt.mode == "create" and event.status in (400, 404))
+                                ):
+                                    # Unverified provenance or a format refusal of a full create needs the
+                                    # ordinary path, not another pinned send with the same shape.
+                                    plain_replay = failed
                                 break
                             if event.status == 400:
                                 _log_refused_request_shape(sending, wire.body, continuations)
@@ -1071,6 +1090,15 @@ class AnthropicAdapter(ProviderAdapter):
                                     veto = "missing_message_stop"
                                 elif not lossless:
                                     veto = shape.veto
+                                    if (
+                                        veto == "stream_lifecycle"
+                                        and shape.veto_detail is not None
+                                        and attempt.mode == "create"
+                                        and successful_wires is not None
+                                        and len(successful_wires) > prior_receipts
+                                        and successful_wires[-1].get("source_kind") == "subscription"
+                                    ):
+                                        attempt.record["binding_detail"] = shape.veto_detail
                                 elif message.stop_reason not in ("stop", "tool_use"):
                                     veto = "ineligible_stop"
                                 elif speculative and message.usage is None:
@@ -1114,11 +1142,7 @@ class AnthropicAdapter(ProviderAdapter):
                 finally:
                     await driver.aclose()
                 if failed is not None:
-                    # Only a failed full-history create risks paying for a second full upload on every retry.
-                    # A refused delta consumes its single-use parent, not the route's other Sessions.
-                    if attempt.mode == "create":
-                        threads.remember(threads.failed_routes, route, time.monotonic() + threads.COOLDOWN_SECONDS)
-                    attempt.record["failure"] = replay = failed
+                    attempt.record["failure"] = failed
                     replacement = True
                     if (
                         observation.settle_discard
@@ -1192,9 +1216,8 @@ class AnthropicAdapter(ProviderAdapter):
                     sending = replace(sending, messages=(*request.messages, so_far))
                 elif rejected:
                     # The endpoint refused the lifetime before answering, so nothing reached the consumer: the same
-                    # send once more with the default lifetime, which this route keeps from now on.
-                    # Later ordinary TTL/paused sends have their own ordinary baseline.
-                    replacement = False
+                    # send once more with the default lifetime, which this route keeps from now on. If this was a
+                    # replacement, its TTL retry is still a full-history send and cannot replay the thread again.
                     _remember_ttl_rejection(sending.endpoint, gateway=self._gateway)
                     continue
                 else:

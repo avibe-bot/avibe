@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import json
 import re
+import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock, call
+from urllib.error import HTTPError, URLError
 
 import pytest
 import yaml
@@ -71,9 +76,10 @@ class FakeApi:
         if path.startswith("actions/runs/") and path.endswith("/jobs"):
             run_id = int(path.split("/")[2])
             assert query is not None
-            if query["page"] == 1:
-                return {"jobs": self.jobs.get(run_id, [])}
-            return {"jobs": []}
+            rows = self.jobs.get(run_id, [])
+            size = int(query["per_page"])
+            start = (int(query["page"]) - 1) * size
+            return {"total_count": len(rows), "jobs": rows[start:start + size]}
         raise AssertionError(f"unexpected GitHub API path: {path}")
 
 
@@ -280,9 +286,57 @@ def test_backstop_cli_requires_exactly_one_source(args) -> None:
     assert error.value.code == 2
 
 
+def test_large_job_list_proves_the_same_run_as_one_page(monkeypatch) -> None:
+    jobs = [_job(name=f"unit-{i}") for i in range(119)] + [_job()]
+    api = FakeApi(runs=[_run()], jobs={1: jobs})
+    proof = gate.prove_backstop(api, tag=TAG)
+    queries = [q for path, q in api.calls if path.endswith("/jobs")]
+    assert [(q["page"], q["per_page"]) for q in queries] == [(1, 50), (2, 50), (3, 50)]
+
+    assert gate._jobs(api, 1) == jobs
+    monkeypatch.setattr(gate, "PAGE_SIZE", 120)
+    assert gate.prove_backstop(api, tag=TAG) == proof
+
+
+@pytest.mark.parametrize("total,second_ids", [(120, []), (120, range(50, 69)), (70, range(20))],
+                         ids=["empty-middle", "short-middle", "repeated"])
+def test_incomplete_job_listing_rejects_even_a_green_prefix(total, second_ids) -> None:
+    api = Mock()
+    api.get.side_effect = [
+        {"total_count": total, "jobs": [dict(_job(), id=i) for i in range(50)]},
+        {"total_count": total, "jobs": [{"id": i} for i in second_ids]},
+    ]
+    with pytest.raises(gate.ReleaseBackstopError, match="GitHub returned an invalid list response"):
+        gate._jobs(api, 1)
+
+
+@pytest.mark.parametrize("failure", [HTTPError("url", 502, "secret", {}, None), URLError("secret")])
+def test_transient_get_retries_then_succeeds(monkeypatch, failure) -> None:
+    sleep = Mock()
+    monkeypatch.setattr(time, "sleep", sleep)
+    opener = Mock(side_effect=[failure, io.BytesIO(b'{"ok": true}')])
+    assert gate.GitHubApi("o/r", "secret", opener=opener).get("endpoint") == {"ok": True}
+    assert opener.call_count == 2
+    sleep.assert_called_once_with(1)
+
+
+@pytest.mark.parametrize("status,delays", [(502, [1, 2, 4]), (403, [])])
+def test_failed_second_page_never_returns_partial_jobs_or_secret(monkeypatch, status, delays) -> None:
+    sleep = Mock()
+    monkeypatch.setattr(time, "sleep", sleep)
+    first = {"total_count": 70, "jobs": [_job()] * 50}
+    error = HTTPError("url", status, "secret", {}, None)
+    opener = Mock(side_effect=[io.BytesIO(json.dumps(first).encode()), *([error] * 4)])
+    with pytest.raises(gate.ReleaseBackstopError) as caught:
+        gate._jobs(gate.GitHubApi("o/r", "secret", opener=opener), 1)
+    assert str(caught.value) == f"GitHub API request failed (HTTP {status})"
+    assert opener.call_count == 2 + len(delays)
+    assert sleep.call_args_list == [call(delay) for delay in delays]
+
+
 def test_workflow_run_pagination_is_followed() -> None:
     api = FakeApi(
-        runs=[_run(run_id=index, conclusion="failure") for index in range(1, 101)],
+        runs=[_run(run_id=index, conclusion="failure") for index in range(1, 51)],
         pages={2: [_run(run_id=101)]},
         jobs={101: [_job()]},
     )
@@ -679,13 +733,68 @@ FAILED_TESTS = "Failed tests: NavigationPolicyTests/testRedirect; runner stalled
 RED_OVERRIDES = gate.UnverifiedJob(SIMULATOR, FAILED_TESTS, "Product: ship this RC")
 UNIT_STEP = "Require exactly the results declared by this CI mode"
 MASTER_STEP = "Certify this exact SHA only after every full-scope job succeeded"
+BROWSER_CUTOVER = "9d63490b6b5308d4b76a1ecd1a780da103c73fb0"
+RUN_URL = "https://github.com/fixture/release/actions/runs/1"
+# Job display names from historical lint run 46658921567, attempt 1.
+HISTORICAL_LEAVES = """
+python-smoke
+memory-insight-contract
+manifest-consistency
+migration-release-guard
+show-router-integration
+build-linux-artifacts
+npm-wrapper
+ui-checks (static)
+ui-checks (tests 1/3)
+ui-checks (tests 2/3)
+ui-checks (tests 3/3)
+ui-browser-checks (1)
+ui-browser-checks (2)
+ui-browser-checks (3)
+ui-browser-checks (4)
+desktop-shell / macos-26
+desktop-shell / windows-latest
+desktop-shell / windows-driver / Windows ordinary-user driver
+model-hub-lifecycle-native (windows-latest)
+model-hub-lifecycle-native (macos-15)
+model-hub-lifecycle-native (macos-15-intel)
+model-hub-lifecycle-native (ubuntu-latest)
+model-hub-lifecycle-native (windows-11-arm)
+model-hub-lifecycle-native (ubuntu-24.04-arm)
+model-hub-hosted-wire
+windows-agent (windows-latest)
+windows-agent (windows-11-arm)
+windows-model-hub (windows-latest)
+windows-model-hub (windows-11-arm)
+windows-control-ipc
+windows-install-smoke (windows-latest)
+windows-install-smoke (windows-11-arm)
+windows-install-smoke
+install-upgrade-regression (installer, macos-15)
+install-upgrade-regression (installer, ubuntu-latest)
+install-upgrade-regression
+web-fetch-macos / web-fetch-runtime (macos-15, 3.12)
+web-fetch-macos / web-fetch-runtime (macos-15-intel, 3.12)
+web-fetch-runtime / web-fetch-runtime (ubuntu-latest, 3.10-3.14)
+web-fetch-runtime / web-fetch-runtime (ubuntu-24.04-arm, 3.12)
+web-fetch-runtime / web-fetch-runtime (windows-latest, 3.12)
+scenario-evidence
+""".strip().splitlines()
 
 
 def _simulator_jobs() -> list[dict[str, Any]]:
     jobs = [
         _job(name="changes"),
         _job(name="ruff"),
-        _job(name="ios-shell / pr-shard", conclusion="skipped"),
+        *(_job(name=name) for name in HISTORICAL_LEAVES),
+        *(_job(name=f"unit-tests (Python {v}, {i}/8)") for v in ("3.12", "3.15") for i in range(8)),
+        *(_job(name=name, conclusion="skipped") for name in (
+            "advisory-ios", "fast-gate", "sensitive-proof", "ios-shell / pr-shard",
+            "ios-shell / pr-full-inputs", "ios-shell / pr-full-verdict",
+        )),
+    ]
+    # Keep the three red jobs at stable fixture IDs and cross a page boundary.
+    jobs[2:2] = [
         _job(name=SIMULATOR, conclusion="failure"),
         _job(name="unit-tests", conclusion="failure"),
         _job(name="master-full-backstop", conclusion="failure"),
@@ -693,40 +802,64 @@ def _simulator_jobs() -> list[dict[str, Any]]:
     for index, job in enumerate(jobs, start=101):
         job.update(id=index, run_id=1, run_attempt=2, head_sha=SOURCE_SHA,
                    check_run_url=f"https://api.github.com/repos/fixture/release/check-runs/{index}")
-    for job, step in zip(jobs[-2:], (UNIT_STEP, MASTER_STEP), strict=True):
-        job["steps"] = [
-            _job(name="Set up job"), _job(name=step, conclusion="failure"), _job(name="Complete job"),
-        ]
+    for job, step in zip(jobs[3:5], (UNIT_STEP, MASTER_STEP), strict=True):
+        job["steps"] = [_job(name="Set up job"), _job(name=step, conclusion="failure"), _job(name="Complete job")]
     return jobs
 
 
 class SimulatorApi(NotesApi):
-    def __init__(self, *, runs=None, body=""):
-        super().__init__(runs=[_run(conclusion="failure")] if runs is None else runs, jobs={1: _simulator_jobs()}, body=body)
+    def __init__(self, *, runs=None, body="", five_lanes=False):
+        runs = [_run(conclusion="failure")] if runs is None else runs
+        for run in runs:
+            run.update(html_url=RUN_URL, check_suite_id=20)
+        jobs = _simulator_jobs()
+        if five_lanes:
+            jobs.append({**jobs[1], "name": "ui-browser-checks (5)", "id": 999})
+        super().__init__(runs=runs, jobs={1: jobs}, body=body)
         self.annotation_messages = {
-            105: ["ios-shell: 'failure'; expected success in MASTER_FULL", "Process completed with exit code 1."],
-            106: ["unit-tests: 'failure'; expected success in MASTER_FULL",
+            104: ["ios-shell: 'failure'; expected success in MASTER_FULL", "Process completed with exit code 1."],
+            105: ["unit-tests: 'failure'; expected success in MASTER_FULL",
                   "ios-shell: 'failure'; expected success in MASTER_FULL", "Process completed with exit code 1."],
         }
-        self.total_count = len(self.jobs[1])
+        self.checks = {
+            row["id"]: {
+                "id": row["id"], "name": row["name"], "head_sha": SOURCE_SHA,
+                "status": "completed", "conclusion": "failure", "app": {"id": ACTIONS_APP},
+                "check_suite": {"id": 20}, "details_url": f"{RUN_URL}/job/{row['id']}",
+                "output": {"annotations_count": len(self.annotation_messages[row["id"]])},
+            }
+            for row in jobs[3:5]
+        }
+        self.inventory = {"status": "ahead" if five_lanes else "behind",
+                          "merge_base_commit": {"sha": BROWSER_CUTOVER if five_lanes else SOURCE_SHA}}
+        self.total_count = None
+
+    def job(self, name: str) -> dict[str, Any]:
+        return next(job for job in self.jobs[1] if job["name"] == name)
 
     def get(self, path: str, *, query: dict[str, str | int] | None = None) -> Any:
         if path.startswith("actions/runs/1/") and path.endswith("/jobs"):
             self.calls.append((path, query))
             assert query is not None
             start = (int(query["page"]) - 1) * int(query["per_page"])
-            return {"total_count": self.total_count, "jobs": self.jobs[1][start:start + int(query["per_page"])]}
-        if path.startswith("check-runs/") and path.endswith("/annotations"):
+            count = len(self.jobs[1]) if self.total_count is None else self.total_count
+            return {"total_count": count, "jobs": self.jobs[1][start:start + int(query["per_page"])]}
+        if path == f"compare/{BROWSER_CUTOVER}...{SOURCE_SHA}":
             self.calls.append((path, query))
-            return [{"annotation_level": "failure", "message": msg}
-                    for msg in self.annotation_messages[int(path.split("/")[1])]]
+            return self.inventory
+        if path.startswith("check-runs/"):
+            self.calls.append((path, query))
+            check_id = int(path.split("/")[1])
+            if path.endswith("/annotations"):
+                return [{"annotation_level": "failure", "message": msg} for msg in self.annotation_messages[check_id]]
+            return self.checks[check_id]
         return super().get(path, query=query)
 
 
 @pytest.mark.parametrize(
     ("case", "error"),
     [
-        ("second-red-job", r"second-red.*failure"),
+        ("second-red-job", r"web-fetch.*got failure"),
         ("outside-allow-list", "not allow-listed"),
         ("stable", r"only to gh-vX\.Y\.ZrcN tags"),
         ("pypi", r"only to gh-vX\.Y\.ZrcN tags"),
@@ -734,7 +867,21 @@ class SimulatorApi(NotesApi):
         ("other-source", "No full master lint run found for exact source SHA"),
         ("named-job-green", r"simulator.*must have concluded failure"),
         ("missing-job-data", "incomplete job list"),
+        ("missing-leaf", r"missing .*scenario-evidence"),
+        ("missing-lane-five", r"missing .*ui-browser-checks \(5\)"),
+        ("skipped-mandatory", r"scenario-evidence.*got skipped"),
+        ("unknown-green-job", r"extra or unknown .*unreviewed"),
+        ("new-verdict-job", r"extra or unknown .*gate-verdict"),
+        ("new-verdict-name", "not allow-listed"),
+        ("unknown-layout", "Cannot determine the reviewed master job inventory"),
         ("other-attempt", "does not belong to this run attempt"),
+        ("other-job-source", "does not belong to this run attempt"),
+        ("rollup-wrong-link", "wrong linked check run"),
+        ("rollup-wrong-source", "check run does not belong"),
+        ("rollup-wrong-suite", "check run does not belong"),
+        ("rollup-wrong-details", "check run does not belong"),
+        ("rollup-wrong-app", "check run does not belong"),
+        ("missing-annotations", "invalid list response"),
         ("ambiguous-job", "duplicate job"),
         ("setup-failed", "must fail in its verdict step alone"),
         ("unexplained-aggregate", "failure annotations do not prove"),
@@ -744,15 +891,11 @@ class SimulatorApi(NotesApi):
     ],
 )
 def test_finished_red_rc_exception_refuses_other_or_unproven_failures(case: str, error: str) -> None:
-    api = SimulatorApi()
+    api = SimulatorApi(five_lanes=case == "missing-lane-five")
     job, reason, tag = SIMULATOR, FAILED_TESTS, RC_TAG
     if case == "second-red-job":
-        # An unrelated failure on page 2 is just as disqualifying as one on page 1.
-        api.jobs[1].extend(
-            {**api.jobs[1][1], "id": n, "name": f"green-{n}"} for n in range(200, 230)
-        )
-        api.jobs[1].append({**api.jobs[1][1], "id": 230, "name": "second-red", "conclusion": "failure"})
-        api.total_count = len(api.jobs[1])
+        # An unrelated failure on the final page is just as disqualifying.
+        api.job("web-fetch-runtime / web-fetch-runtime (windows-latest, 3.12)")["conclusion"] = "failure"
     elif case == "outside-allow-list":
         job = "ruff"
         api.jobs[1][1]["conclusion"] = "failure"
@@ -765,19 +908,48 @@ def test_finished_red_rc_exception_refuses_other_or_unproven_failures(case: str,
     elif case == "other-source":
         api.runs[0]["head_sha"] = HEAD_SHA
     elif case == "named-job-green":
-        api.jobs[1][3]["conclusion"] = "success"
+        api.job(SIMULATOR)["conclusion"] = "success"
     elif case == "missing-job-data":
-        api.total_count += 1
+        api.total_count = len(api.jobs[1]) + 1
+    elif case == "missing-leaf":
+        api.jobs[1].remove(api.job("scenario-evidence"))
+    elif case == "missing-lane-five":
+        api.jobs[1].remove(api.job("ui-browser-checks (5)"))
+    elif case == "skipped-mandatory":
+        api.job("scenario-evidence")["conclusion"] = "skipped"
+    elif case in ("unknown-green-job", "new-verdict-job"):
+        api.jobs[1].append({**api.job("ruff"), "id": 999,
+                            "name": "unreviewed" if case == "unknown-green-job" else "ios-shell / gate-verdict"})
+    elif case == "new-verdict-name":
+        job = "ios-shell / gate-verdict"
+        api.job(SIMULATOR)["name"] = job
+    elif case == "unknown-layout":
+        api.inventory["status"] = "diverged"
     elif case == "other-attempt":
-        api.jobs[1][1]["run_attempt"] = 1
+        api.job("ruff")["run_attempt"] = 1
+    elif case == "other-job-source":
+        api.job("ruff")["head_sha"] = HEAD_SHA
+    elif case == "rollup-wrong-link":
+        api.job("unit-tests")["check_run_url"] = api.job("master-full-backstop")["check_run_url"]
+    elif case == "rollup-wrong-source":
+        api.checks[104]["head_sha"] = HEAD_SHA
+    elif case == "rollup-wrong-suite":
+        api.checks[104]["check_suite"]["id"] = 21
+    elif case == "rollup-wrong-details":
+        api.checks[104]["details_url"] = "https://github.com/fixture/release/actions/runs/2/job/104"
+    elif case == "rollup-wrong-app":
+        api.checks[104]["app"]["id"] = 1
+    elif case == "missing-annotations":
+        api.annotation_messages[105].pop()
     elif case == "ambiguous-job":
-        api.jobs[1][1]["name"] = SIMULATOR
+        api.job("ruff")["name"] = SIMULATOR
     elif case == "setup-failed":
-        api.jobs[1][-1]["steps"][0]["conclusion"] = "failure"
+        api.job("master-full-backstop")["steps"][0]["conclusion"] = "failure"
     elif case == "unexplained-aggregate":
-        api.annotation_messages[106].remove("unit-tests: 'failure'; expected success in MASTER_FULL")
+        api.annotation_messages[105][0] = "unexplained rollup failure"
     elif case == "extra-aggregate-failure":
-        api.annotation_messages[106].append("desktop-shell: 'skipped'; expected success in MASTER_FULL")
+        api.annotation_messages[105].append("desktop-shell: 'skipped'; expected success in MASTER_FULL")
+        api.checks[105]["output"]["annotations_count"] += 1
     elif case == "running-job":
         api.jobs[1][1].update(status="in_progress", conclusion=None)
     elif case == "missing-tests":
@@ -791,9 +963,22 @@ def test_finished_red_rc_exception_refuses_other_or_unproven_failures(case: str,
 @pytest.mark.parametrize("status", ["completed", "in_progress"])
 def test_attestation_cannot_relabel_a_named_finished_failure(job: str, status: str) -> None:
     api = SimulatorApi(runs=[_run(status=status, conclusion="failure" if status == "completed" else None)])
-    api.jobs[1][3]["name"] = job  # The named job finished red, whatever its name.
+    api.job(job)["conclusion"] = "failure"
     with pytest.raises(gate.ReleaseBackstopError, match="actually completed with failure"):
         gate.prove_release(api, tag=RC_TAG, unverified=gate.UnverifiedJob(job, "no runner", RED_OVERRIDES.go))
+
+
+@pytest.mark.parametrize("runner_id", [None, 17], ids=["no-runner", "assigned-runner"])
+def test_fresh_no_runner_attestation_is_distinct_from_the_finished_red_proof(runner_id) -> None:
+    api = SimulatorApi(runs=[_run(status="in_progress", conclusion=None)])
+    api.job("ruff").update(status="queued", conclusion=None, runner_id=runner_id)
+    record = gate.UnverifiedJob("ruff", "no runner", RED_OVERRIDES.go)
+    if runner_id is None:
+        assert gate.prove_release(api, tag=RC_TAG, unverified=record).backstop == "pending"
+        assert not any(path.startswith(("compare/", "check-runs/")) for path, _ in api.calls)
+    else:
+        with pytest.raises(gate.ReleaseBackstopError, match="already got a runner"):
+            gate.prove_release(api, tag=RC_TAG, unverified=record)
 
 
 def test_stage2_keeps_a_published_no_runner_attestation_after_the_job_runs(monkeypatch, tmp_path) -> None:
@@ -805,13 +990,14 @@ def test_stage2_keeps_a_published_no_runner_attestation_after_the_job_runs(monke
     assert gate.main(["--repository", "fixture/release", "--token", "t", "--tag", RC_TAG, "--unverified-from-notes"]) == 0
 
 
+@pytest.mark.parametrize("five_lanes", [False, True], ids=["historical", "current"])
 def test_simulator_only_rc_exception_proves_the_same_attempt_in_both_stages(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, five_lanes: bool,
 ) -> None:
     output, summary = tmp_path / "output", tmp_path / "summary"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
-    api = SimulatorApi()
+    api = SimulatorApi(five_lanes=five_lanes)
     monkeypatch.setattr(gate, "GitHubApi", lambda *_args: api)
     args = ["--repository", "fixture/release", "--token", "t", "--tag", RC_TAG]
 

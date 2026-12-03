@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import io
 import json
 import logging
@@ -60,11 +61,12 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from heapq import nlargest
-from itertools import chain, islice
+from dataclasses import dataclass, field
+from itertools import islice
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, Mapping, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Mapping, Optional
 
 import psutil
 
@@ -127,7 +129,9 @@ _WRAPPER = FrozenScript(
 #: 0.5 s drain, and margin) before stopping the job itself.
 _WRAPPER_DECIDES_S = 1.0
 _JOB_ID = re.compile(r"^job_[a-z0-9]+$")
-_RECENT_JOB_LOOKUP = 2048
+_LEGACY_JOB_ID = re.compile(r"job_[0-9a-f]{16}")
+_RECOVERY_SCAN_PAGE = 256
+_RECOVERY_SCAN_SLICE_S = 0.025
 # tail.log starts with this line (written by the wrapper), so a reader of the file sees where it begins.
 _TAIL_HEADER = re.compile(rb"\[output from byte (\d+)\]\n")
 _GO = "go"
@@ -248,6 +252,27 @@ def call_instance(meta: Mapping[str, Any]) -> Optional[CallInstance]:
     return CallInstance(session_id, response_id, response_seq, tool_call_id)
 
 
+def _call_job_id(call: CallInstance) -> str:
+    # The committed response is the call's start boundary. Address its single possible job
+    # directly, rather than inferring recency from filesystem timestamps or listing order.
+    key = json.dumps((call.session_id, call.response_id, call.response_seq, call.tool_call_id))
+    return "job_" + hashlib.sha256(key.encode("ascii")).hexdigest()[:32]
+
+
+@dataclass
+class PrunePass:
+    """In-memory observations of one maintenance attempt; never used as deletion evidence."""
+
+    examined: int = 0
+    removed: int = 0
+    skipped: Counter[str] = field(default_factory=Counter)
+    deferred: int = 0
+    cursor_start: int = 0
+    cursor_end: int = 0
+    list_size: int = 0
+    stop: str = "error"
+
+
 class LocalJobHost:
     """Job handles under ``jobs_dir`` (``<state>/agent_core/jobs``).
 
@@ -310,49 +335,70 @@ class LocalJobHost:
         _write_atomic(self._path(job_id, "meta.json"), _meta_text(meta))
 
     def find_job(self, call: CallInstance) -> Optional[str]:
-        """The job a call instance started, for settling the call at resume; it starts at most one.
+        """Look at the call's one job slot; this never enumerates the jobs directory."""
+        job_id = _call_job_id(call)
+        try:
+            meta = self.meta(job_id)
+        except KeyError:
+            return None
+        except (ValueError, OSError):
+            logger.warning("Ignoring unreadable metadata for job slot %s", job_id)
+            return None
+        if call_instance(meta) != call:
+            logger.warning("Ignoring mismatched call identity for job slot %s", job_id)
+            return None
+        return job_id
 
-        Matched on the whole instance, never the call id alone: a provider may reuse an id in a later response.
+    async def find_legacy_jobs(self, calls: set[CallInstance]) -> AsyncIterator[tuple[CallInstance, Optional[str]]]:
+        """Yield hits after each worker slice, and misses only when the shared cursor is exhausted.
+
+        Only the post-readiness owner scans. Cancellation joins the current slice before closing its iterator.
         """
-        recent = self._recent_job_ids()
-        tried = set(recent)
-        # Most restart-open calls belong to recent jobs. Directory mtime is cheap to read and
-        # changes on the atomic pid/exit writes, but a long-running job can have an old mtime.
-        # Neither mtime nor a transcript wall clock proves absence, so keep the exhaustive fallback.
-        for name in chain(recent, self._older_job_ids(tried)):
-            try:
-                meta = self.meta(name)
-            except (KeyError, ValueError, OSError):
-                continue
-            if call_instance(meta) == call:
-                return name
-        return None
+        pending = set(calls)
+        entries = None
 
-    def _recent_job_ids(self) -> list[str]:
-        def by_mtime(entries):
-            for entry in entries:
-                if _JOB_ID.fullmatch(entry.name):
+        def page(hits: list[tuple[CallInstance, str]]) -> bool:
+            nonlocal entries
+            if entries is None:
+                try:
+                    entries = os.scandir(self._jobs_dir)
+                except FileNotFoundError:
+                    return True
+            deadline = time.monotonic() + _RECOVERY_SCAN_SLICE_S
+            for _ in range(_RECOVERY_SCAN_PAGE):
+                entry = next(entries, None)
+                if entry is None:
+                    return True
+                # Addressed slots are never legacy evidence for a different call.
+                if _LEGACY_JOB_ID.fullmatch(entry.name):
                     try:
-                        yield entry.stat(follow_symlinks=False).st_mtime_ns, entry.name
-                    except OSError:
-                        pass  # Any readable metadata is still discoverable on the exhaustive path.
+                        call = call_instance(self.meta(entry.name))
+                    except (KeyError, ValueError, OSError):
+                        pass
+                    else:
+                        if call is not None and call in pending:
+                            hits.append((call, entry.name))
+                            pending.remove(call)
+                            if not pending:
+                                return True
+                if time.monotonic() >= deadline:
+                    break
+            return False
 
         try:
-            with os.scandir(self._jobs_dir) as entries:
-                return [name for _, name in nlargest(_RECENT_JOB_LOOKUP, by_mtime(entries))]
-        except FileNotFoundError:
-            return []
-
-    def _older_job_ids(self, tried: set[str]):
-        # The second listing is only for a miss in the recent window, which avoids holding the
-        # full set of names in memory on a hit. Do not read any metadata twice.
-        yield from (name for name in self._job_ids() if name not in tried)
-
-    def _job_ids(self) -> list[str]:
-        try:
-            return sorted(name for name in os.listdir(self._jobs_dir) if _JOB_ID.match(name))
-        except FileNotFoundError:
-            return []
+            while pending:
+                hits: list[tuple[CallInstance, str]] = []
+                exhausted = await read_in_worker(page, hits)
+                for hit in hits:
+                    yield hit
+                if exhausted:
+                    break
+                await asyncio.sleep(0.01)
+            for call in pending:
+                yield call, None
+        finally:
+            if entries is not None:
+                entries.close()
 
     # --- decision (J1) ----------------------------------------------------
 
@@ -443,7 +489,7 @@ class LocalJobHost:
         call: CallInstance,
     ) -> tuple[str, subprocess.Popen, str, dict[str, Any]]:
         """The job directory, ``meta.json``, and the wrapper, which waits for the decision (J1)."""
-        job_id = f"job_{secrets.token_hex(8)}"
+        job_id = _call_job_id(call)
         job_dir = self.job_dir(job_id)
         created = datetime.now(timezone.utc)
         deadline = _ceil_ms(created + timedelta(seconds=timeout_s)) if timeout_s is not None else None
@@ -477,7 +523,10 @@ class LocalJobHost:
         except OSError as exc:
             raise JobStartError(f"Could not start the command: {os_reason(exc)}.") from exc
         os.makedirs(self._jobs_dir, exist_ok=True)
-        os.mkdir(job_dir, 0o700)
+        try:
+            os.mkdir(job_dir, 0o700)
+        except FileExistsError as exc:
+            raise JobStartError("This tool call already has a job directory.") from exc
         self._write_meta(job_id, meta)
 
         marker = new_process_identity_marker()
@@ -799,14 +848,19 @@ class LocalJobHost:
         max_jobs: int = 4096,
         max_time_s: float = 15,
         unsettled_watches: Optional[Callable[[list[str]], set[str]]] = None,
+        report: Optional[PrunePass] = None,
     ) -> list[str]:
         """Prune one bounded page of the durable worklist; never use it as deletion evidence."""
+        if report is None:
+            report = PrunePass()
         if max_jobs <= 0 or max_time_s <= 0:
+            report.stop = "batch_done" if max_jobs <= 0 else "time_cap"
             return []
         with _PRUNE_LOCK:
             if not self._prepare_prune():
+                report.stop = "discovery_pending"
                 return []
-            return self._prune(settled, older_than_s, max_jobs, max_time_s, unsettled_watches)
+            return self._prune(settled, older_than_s, max_jobs, max_time_s, unsettled_watches, report)
 
     def _prune(
         self,
@@ -815,6 +869,7 @@ class LocalJobHost:
         max_jobs: int,
         max_time_s: float,
         unsettled_watches: Optional[Callable[[list[str]], set[str]]],
+        report: PrunePass,
     ) -> list[str]:
         removed: list[str] = []
         cutoff = time.time() - older_than_s
@@ -823,9 +878,10 @@ class LocalJobHost:
         try:
             stream = open(worklist, "rb")
         except FileNotFoundError:
+            report.stop = "list_exhausted"
             return removed
         with stream:
-            size = os.fstat(stream.fileno()).st_size
+            size = report.list_size = os.fstat(stream.fileno()).st_size
             try:
                 offset = int(_read_text(cursor) or "0")
                 if not 0 <= offset <= size:
@@ -833,44 +889,72 @@ class LocalJobHost:
             except ValueError:
                 offset = 0
             stream.seek(offset)
+            report.cursor_start = report.cursor_end = offset
+            stop = "batch_done"
             for examined in range(0, max_jobs, _PRUNE_SETTLE_PAGE):
-                if time.monotonic() >= deadline or stream.tell() == size:
+                if time.monotonic() >= deadline:
+                    stop = "time_cap"
+                    break
+                if stream.tell() == size:
                     break
                 candidates: list[tuple[int, str]] = []
                 for _ in range(min(max_jobs - examined, _PRUNE_SETTLE_PAGE)):
                     position = stream.tell()
-                    if time.monotonic() >= deadline or not (line := stream.readline(256)):
+                    if time.monotonic() >= deadline:
+                        stop = "time_cap"
                         break
+                    if not (line := stream.readline(256)):
+                        break
+                    report.examined += 1
                     if not re.fullmatch(rb"job_[a-z0-9]+\n", line):
+                        report.skipped["invalid"] += 1
                         continue
                     name = line[:-1].decode("ascii")
                     try:
-                        if self._prunable(name, cutoff) and settled(self.meta(name)):
-                            candidates.append((position, name))
-                    except (KeyError, ValueError, OSError):
-                        continue
+                        if self._prunable(name, cutoff, report):
+                            if settled(self.meta(name)):
+                                candidates.append((position, name))
+                            else:
+                                report.skipped["unsettled"] += 1
+                    except (KeyError, FileNotFoundError):
+                        report.skipped["vanished"] += 1
+                    except (ValueError, NotADirectoryError):
+                        report.skipped["invalid"] += 1
+                    except OSError:
+                        report.skipped["io_error"] += 1
                 # Check Watch ownership *after* durable results, as before, but share the query
                 # for this page instead of scanning Watch definitions separately for each job.
                 owned = unsettled_watches([name for _, name in candidates]) if candidates and unsettled_watches else set()
                 for index, (position, name) in enumerate(candidates):
                     if name in owned:
+                        report.skipped["watch_owned"] += 1
                         continue
                     if index and time.monotonic() >= deadline:
+                        report.deferred += len(candidates) - index
+                        stop = "time_cap"
                         stream.seek(position)  # Resume at the first candidate we didn't finish.
                         break
                     try:
-                        if self._prunable(name, cutoff):
+                        if self._prunable(name, cutoff, report):
                             shutil.rmtree(self.job_dir(name))
                             removed.append(name)
-                    except (KeyError, ValueError, OSError):
-                        continue
+                            report.removed += 1
+                    except (KeyError, FileNotFoundError):
+                        report.skipped["vanished"] += 1
+                    except (ValueError, NotADirectoryError):
+                        report.skipped["invalid"] += 1
+                    except OSError:
+                        report.skipped["io_error"] += 1
                 offset = stream.tell()
             _write_atomic(cursor, str(offset))
+            report.cursor_end = offset
         if offset == size:
             os.unlink(worklist)
+            stop = "list_exhausted"
+        report.stop = stop
         return removed
 
-    def _prunable(self, name: str, cutoff: float) -> bool:
+    def _prunable(self, name: str, cutoff: float, report: PrunePass) -> bool:
         job_dir = self.job_dir(name)
         with os.scandir(job_dir) as entries:
             # Runtime artifacts are a small flat set. Unexpected trees or oversized directories
@@ -879,12 +963,20 @@ class LocalJobHost:
             for index, entry in enumerate(entries):
                 found = True
                 info = entry.stat()
-                if index >= 64 or stat.S_ISDIR(info.st_mode) or info.st_mtime > cutoff:
+                if index >= 64 or stat.S_ISDIR(info.st_mode):
+                    report.skipped["unexpected_shape"] += 1
+                    return False
+                if info.st_mtime > cutoff:
+                    report.skipped["young"] += 1
                     return False
             if not found:
+                report.skipped["empty"] += 1
                 return False
         # An exited wrapper can still be draining children that hold its pipe.
-        return self.status(name).state != "running" and not self._alive(name)
+        prunable = self.status(name).state != "running" and not self._alive(name)
+        if not prunable:
+            report.skipped["running"] += 1
+        return prunable
 
     # --- internals --------------------------------------------------------
 

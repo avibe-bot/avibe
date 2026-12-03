@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import struct
+import threading
 import time
 import zlib
 from pathlib import Path
@@ -897,7 +898,7 @@ async def test_a_turn_commits_its_context_once_and_shows_the_reply_once(
     rows = await harness.context_rows()
     assert [entry.kind for entry in rows] == ["input", "response", "tool_result", "response"]
     environment, typed = rows[0].message.content
-    assert environment.text.startswith(f"<environment>\nsession: {session}\ncwd: ") and typed == TextBlock(text="看一下目录")
+    assert environment.text.startswith(f"<environment>\nsession: {session}\nmodel: test-model\ncwd: ") and typed == TextBlock(text="看一下目录")
     # The shell is the one the commands run in, the job host's, not the user's login shell.
     assert f"\nshell: {harness.suite.shell}\n" in environment.text
     # The steer identity existed when the Turn owner bound the native start.
@@ -1941,6 +1942,90 @@ async def test_a_second_silent_stop_keeps_the_existing_empty_response_failure(
     assert harness.controller.im_client.sent == [empty_copy]
     assert len(harness.rows("error")) == 1
     assert harness.controller.terminals[-1]["is_error"] is True
+
+
+@pytest.mark.parametrize(("ending", "expected", "continues"), [
+    (assistant(" \n"), "", False),
+    (AssistantMessage((ThinkingBlock("private"),), ORIGIN, "stop"), "", False),
+    (assistant("<silent>done</silent>"), "", False),
+    (assistant(""), "", True),
+    (assistant("Final answer"), "Final answer", False),
+    (assistant("Partial answer", stop_reason="length"), "Partial answer", False),
+    (assistant("", stop_reason="safety"), None, False),
+])
+async def test_confirmed_tool_reply_counts_only_for_a_normal_stop(
+    engine, session, tmp_path, published, continuation_policy, ending, expected, continues,
+) -> None:
+    from core.agent_core.ai.provider import ProviderError
+
+    continuation_policy(initial_delay_s=0)
+    # MESSAGE-DELIVERY-335: the delivery boundary supplied both the Run's last reply and this call's receipt.
+    async def sent(arguments, ctx):
+        assert harness.controller.session_turns.record_turn_reply(_turn(request.context), "Earlier answer")
+        return ToolResult((text("Reply sent."),), details={"reply_sent": True})
+
+    call = ToolCallBlock(id="call_1", name="reply", arguments={})
+    transient = [[ProviderError("server", "temporary upstream failure", False, continuable=True)]] if continues else []
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("", calls=(call,)))], *transient, [Done(ending)]],
+                       tools=[FakeTool("reply", execute=sent)])
+    request = harness.request("keep working after replying")
+    await harness.agent.handle_message(request)
+
+    failed = ending.stop_reason != "stop"
+    assert len(harness.provider.requests) == 2 + len(transient)  # No empty-response continuation or replay.
+    assert harness.controller.terminals[-1]["is_error"] is failed
+    if not failed:
+        assert harness.controller.terminal_texts == [expected or "Earlier answer"]
+    final = (await harness.context_rows())[-1]
+    [row] = [row for row in harness.rows("error" if failed else "result" if expected else "assistant")
+             if row["id"] == final.row_id]
+    if expected is None:
+        assert row["content_text"].strip()
+    else:
+        assert row["content_text"].strip() == expected
+
+
+@pytest.mark.parametrize(("name", "is_error", "details", "same_turn", "success"), [
+    ("reply", False, {"reply_sent": True}, True, True),
+    ("reply", False, {"reply_sent": True}, False, False),
+    ("reply", False, {}, True, False),
+    ("reply", True, {"reply_sent": True}, True, False),
+    ("echo", False, {"reply_sent": True}, True, False),
+])
+async def test_transcript_resume_counts_only_this_turns_confirmed_tool_reply(
+    engine, session, tmp_path, published, name, is_error, details, same_turn, success,
+) -> None:
+    from dataclasses import replace
+
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant(""))]])
+    request = harness.request("original")
+    owner = _turn(request.context)
+    harness.controller._native_start(request.context)
+    store = harness.agent.store
+    store.bind_agent(SESSION, None, turn_id=owner)
+    await store.consume_input(SESSION, request.context.platform_specific["delivery_id"], UserMessage((text("original"),)))
+    call = ToolCallBlock(id="call_1", name=name, arguments={})
+    response = await store.append_response(SESSION, assistant("", calls=(call,)), final=False)
+    await store.append_tool_result(SESSION, ToolResultMessage(call.id, call.name, (text("Reply sent."),), is_error),
+                                   details=details)
+    if not same_turn:
+        request = harness.request("new turn")
+        harness.controller._native_start(request.context)
+        await store.consume_input(SESSION, request.context.platform_specific["delivery_id"], UserMessage((text("new turn"),)))
+    cut_turn = _turn(request.context)
+    with engine.begin() as conn:
+        turn = message_deliveries.get_turn(conn, cut_turn)
+        assert message_deliveries.rotate_restart_generation(
+            conn, cut_turn, expected_version=int(turn["version"]), streak=1, response_seq=response.context_seq,
+        )
+    request.context.platform_specific.update({"vibey_resume": True, "vibey_source_turn_id": cut_turn})
+    harness.new_agent()
+    await harness.agent.handle_message(replace(request, message="", user_message=""))
+
+    assert len(harness.provider.requests) == 1
+    assert harness.controller.terminals[-1]["is_error"] is not success
+    assert len(harness.rows("error")) == (0 if success else 1)
+    assert len([row for row in await harness.context_rows() if row.kind == "tool_result"]) == 1
 
 
 async def test_a_silent_stop_after_a_tool_reuses_the_committed_result_without_rerunning_it(
@@ -3278,6 +3363,8 @@ async def test_the_system_prompt_lists_every_tool_the_run_offers(engine, session
     assert "Use edit for precise changes" in system
     # Short text between tool calls may never reach the user's transcript (the shared interim threshold).
     assert "- Only your final reply is reliably shown to the user; put anything the user must see in it" in system
+    # Response verbosity follows user preference and context, not a hardcoded coding-CLI default.
+    assert "Be concise in your responses" not in system
 
 
 @pytest.mark.parametrize("model,gpt", (("gpt-5.5", True), ("test-model", False)))
@@ -5765,6 +5852,23 @@ def test_a_route_cache_ttl_reaches_vibey_selection_endpoint(cache_ttl: str) -> N
     assert endpoint.cache_ttl_wire is True
 
 
+def test_developer_instructions_wire_reaches_vibey_selection_endpoint_and_rejects_non_bool() -> None:
+    from modules.agents.vibey.models import HopResolutionError, selection_from_hop
+
+    hop = ModelHubLaunch(
+        backend="vibey", channel="hub", requested_model="gpt-6.2-astra", target_model="gpt-6.2-astra",
+        runtime_model="gpt-6.2-astra", source_id="src_openai001", source_identity="sha256:openai-identity",
+        gateway_base_url="http://hub.invalid/vibey", gateway_token="hub-token",
+        protocol="openai_responses", provider="openai", developer_instructions_wire=True,
+    ).to_hop_resolution()
+
+    endpoint = selection_from_hop(hop).endpoint
+    assert endpoint.developer_instructions_wire is True
+
+    with pytest.raises(HopResolutionError, match="developer_instructions_wire"):
+        selection_from_hop({**hop, "developer_instructions_wire": "yes"})
+
+
 @pytest.mark.parametrize("refused", [True, False], ids=["refused-by-its-source", "never-offered-natively"])
 async def test_a_proxied_search_names_the_source_that_refused_it(refused) -> None:
     """MH-HOSTED-VIBEY-004 (vibey-hosted-tools.md §3.5): a search call runs as its function either because the turn's
@@ -6608,6 +6712,187 @@ async def test_startup_recovery_leaves_settled_job_pruning_until_after_readiness
 
 
 
+@pytest.mark.parametrize("directory_size", [3, 300_000])
+async def test_legacy_hit_settles_once_before_shared_scan_ends_and_miss_waits_for_exhaustion(
+    engine, session, tmp_path, published, monkeypatch, caplog, directory_size,
+) -> None:
+    """Startup never enumerates; one Session's missing job cannot delay another's hit."""
+    from dataclasses import replace
+
+    from core.agent_core.tools import jobs as jobs_module
+    from modules.agents.vibey import recovery as recovery_module
+
+    jobs_root = (tmp_path / "jobs").resolve()
+    suite = local_tool_suite(str(jobs_root))
+    missing, legacy = "ses_missing_job", "ses_legacy_job"
+    with engine.begin() as conn:
+        for session_id in (missing, legacy):
+            _insert_session(conn, session_id, _SCOPES["avibe"])
+    jobs = {}
+    for session_id in (SESSION, missing, legacy):
+        harness = _Harness(engine, tmp_path, "avibe", [], suite=suite, session_id=session_id)
+        request = harness.request("run it")
+        harness.controller._native_start(request.context)
+        await harness.agent.store.consume_input(
+            session_id, request.context.platform_specific["delivery_id"], UserMessage((text("run it"),)),
+        )
+        call = ToolCallBlock(id="call_bash", name="bash", arguments={"command": "printf done"})
+        response = await harness.agent.store.append_response(session_id, assistant("", calls=(call,)), final=False)
+        instance = _instance(response, call.id)
+        if session_id == SESSION:
+            jobs[session_id] = await _real_job(suite, "printf done", call=instance, cwd=tmp_path)
+        else:
+            with engine.begin() as conn:
+                # Released responses have no call-slot marker. Keep the owning Turn metadata.
+                metadata = json.loads(conn.execute(select(messages.c.metadata_json).where(messages.c.id == response.row_id)).scalar_one())
+                metadata.pop("call_job_slot_v1", None)
+                conn.execute(update(messages).where(messages.c.id == response.row_id).values(metadata_json=json.dumps(metadata)))
+            if session_id == legacy:
+                jobs[legacy] = "job_abc0123456789def"
+                job = jobs_root / jobs[legacy]
+                job.mkdir()
+                (job / "meta.json").write_text(json.dumps(vars(instance)), encoding="utf-8")
+                (job / "decision").write_text("go", encoding="utf-8")
+                (job / "exit").write_text("0", encoding="utf-8")
+                (job / "output.log").write_text("legacy output", encoding="utf-8")
+                old = time.time() - 8 * 86400
+                os.utime(job, (old, old))
+    await _until(lambda: suite.jobs.status(jobs[SESSION]).state == "exited", "the new job never exited")
+
+    real_scan, real_listdir, real_meta = os.scandir, os.listdir, suite.jobs.meta
+    entry_count = 0
+    enumerations = []
+    lookups = []
+    unrelated = SimpleNamespace(name="job_0000000000000000")
+
+    at_tail, finish_scan = threading.Event(), threading.Event()
+
+    def directory_entries():
+        nonlocal entry_count
+        for i in range(directory_size):
+            if i == directory_size - 1:
+                at_tail.set()
+                assert finish_scan.wait(timeout=10), "test did not release the last entry"
+            entry_count += 1
+            yield SimpleNamespace(name=jobs[legacy]) if i == 0 else unrelated
+
+    class Scan:
+        def __init__(self):
+            self.entries = directory_entries()
+
+        def __next__(self):
+            return next(self.entries)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            self.close()
+
+        def close(self):
+            self.entries.close()
+
+    def scandir(path):
+        if str(path) != str(jobs_root):
+            return real_scan(path)
+        enumerations.append("scan")
+        return Scan()
+
+    def listdir(path):
+        if str(path) == str(jobs_root):
+            pytest.fail("recovery must not materialize the jobs directory")
+        return real_listdir(path)
+
+    def meta(name):
+        if name == unrelated.name:
+            return {}  # No filesystem I/O for unrelated entries.
+        lookups.append(name)
+        return real_meta(name)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    monkeypatch.setattr(os, "listdir", listdir)
+    monkeypatch.setattr(suite.jobs, "meta", meta)
+    monkeypatch.setattr(jobs_module, "_RECOVERY_SCAN_PAGE", min(directory_size - 1, 8192))
+    monkeypatch.setattr(recovery_module, "RETRY_DELAYS_S", (0.05,))
+    monkeypatch.setattr(recovery_module, "RETRY_PERIOD_S", 0.05)
+    # Disable unrelated retention; its deletion contract is tested separately.
+    harness.suite = replace(suite, prune=None)
+    agent = harness.new_agent()
+    recovery = _controller_with(agent).vibey_recovery
+    try:
+        with caplog.at_level(logging.INFO, logger="modules.agents.vibey.agent"):
+            assert set(await recovery.start()) == {missing, legacy}
+            assert not await recovery.settle_session(legacy)  # T4's pre-readiness path also cannot scan.
+            assert entry_count == 0 and not enumerations and len(set(lookups)) == 3
+            assert not await _results(engine, missing) and not await _results(engine, legacy)
+            result = (await agent.store.load(SESSION))[-1]
+            assert result.kind == "tool_result" and "done" in result.message.content[0].text
+
+            agent.schedule_post_readiness_maintenance()
+            assert agent._legacy_job_task is not None
+            await _until(at_tail.is_set, "shared scan never reached its last entry")
+            assert await recovery.settle_session(legacy)
+            [early] = [row for row in await agent.store.load(legacy) if row.kind == "tool_result"]
+            assert "legacy output" in early.message.content[0].text
+            assert not await _results(engine, missing)
+            finish_scan.set()
+            await asyncio.wait_for(asyncio.shield(agent._legacy_job_task), timeout=8)
+            await _until(lambda: not recovery.retrying, "deferred calls never settled")
+        assert enumerations == ["scan"] and entry_count == directory_size
+        assert [row.row_id for row in await agent.store.load(legacy) if row.kind == "tool_result"] == [early.row_id]
+        [missing_result] = [row for row in await agent.store.load(missing) if row.kind == "tool_result"]
+        assert missing_result.message.is_error
+        assert "tool call interrupted" in missing_result.message.content[0].text
+        assert (jobs_root / jobs[legacy]).is_dir()
+        assert "path=window outcome=hit seconds=" in caplog.text
+        assert "path=fallback outcome=hit seconds=" in caplog.text
+        assert "path=fallback outcome=miss seconds=" in caplog.text
+    finally:
+        finish_scan.set()
+        await recovery.stop()
+
+
+@pytest.mark.parametrize("slot", ["missing", "corrupt", "foreign"])
+async def test_bad_call_job_slot_does_not_wedge_the_session(
+    engine, session, tmp_path, published, slot,
+) -> None:
+    """An absent or untrustworthy slot is not job evidence and cannot stall later Turns."""
+    from dataclasses import replace
+
+    suite = replace(local_tool_suite(str(tmp_path / "jobs")), prune=None)
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("Next turn finished"))]], suite=suite)
+    request = harness.request("run it")
+    harness.controller._native_start(request.context)
+    await harness.agent.store.consume_input(
+        SESSION, request.context.platform_specific["delivery_id"], UserMessage((text("run it"),)),
+    )
+    call = ToolCallBlock(id="call_bash", name="bash", arguments={"command": "printf old"})
+    response = await harness.agent.store.append_response(SESSION, assistant("", calls=(call,)), final=False)
+    if slot != "missing":
+        job_id = await _real_job(suite, "printf old", call=_instance(response, call.id), cwd=tmp_path)
+        await _until(lambda: suite.jobs.status(job_id).state == "exited", "the job never exited")
+        meta = Path(suite.jobs.job_dir(job_id)) / "meta.json"
+        if slot == "corrupt":
+            meta.write_text("{not json", encoding="utf-8")
+        else:
+            foreign = {**suite.jobs.meta(job_id), "session_id": "ses_foreign"}
+            meta.write_text(json.dumps(foreign), encoding="utf-8")
+
+    agent = harness.new_agent()
+    assert await agent.recover_runtime_state() == [SESSION]
+    assert not await _results(engine, SESSION)
+    agent.schedule_post_readiness_maintenance()
+    assert await agent.recover_runtime_state() == []
+    result = (await harness.context_rows())[-1]
+    assert result.kind == "tool_result" and result.message.is_error
+    assert "tool call interrupted" in result.message.content[0].text
+    assert agent._legacy_job_task is None  # A marked miss does not need the legacy scan.
+
+    await agent.handle_message(harness.request("continue"))
+    assert len(harness.provider.requests) == 1
+    assert "Next turn finished" in (await harness.context_rows())[-1].message.content[0].text
+
+
 async def test_recovery_with_only_an_open_read_does_not_search_for_a_shell_job(engine, session, tmp_path, published):
     def not_a_job(_call):
         pytest.fail("file reads do not launch a shell job")
@@ -6627,6 +6912,101 @@ async def test_recovery_with_only_an_open_read_does_not_search_for_a_shell_job(e
 
     [result] = [row for row in await harness.context_rows() if row.kind == "tool_result"]
     assert result.message.tool_call_id == call.id and result.message.is_error
+
+
+@pytest.mark.parametrize(
+    ("case", "stop", "examined", "removed"),
+    [
+        ("removed", "list_exhausted", 1, 1),
+        ("batch", "batch_done", 1, 1),
+        ("time", "time_cap", 2, 1),
+        ("discovery", "discovery_time_cap", 0, 0),
+        *((reason, "list_exhausted", 1, 0) for reason in (
+            "young", "unsettled", "watch_owned", "vanished", "invalid", "unexpected_shape",
+            "empty", "running", "io_error",
+        )),
+    ],
+)
+async def test_prune_pass_logs_its_outcome(
+    engine, session, tmp_path, monkeypatch, caplog, case, stop, examined, removed,
+):
+    from core.agent_core.tools import jobs as jobs_module
+    from modules.agents.vibey import tools as tools_module
+    from storage.background import SQLiteBackgroundTaskStore
+
+    root = tmp_path / "jobs"
+    root.mkdir()
+    name = "job_testprivate"
+    job = root / name
+    job.mkdir()
+    line = f"{name}\n"
+    suffix = "job_second\n" if case in {"batch", "time"} else ""
+    # Use a published list with an already-processed prefix, so the reported start is nonzero.
+    prefix = "job_previous\n"
+    worklist = prefix + line + suffix
+    (root / ".prune-list").write_bytes(worklist.encode())
+    (root / ".prune-offset").write_text(str(len(prefix)), encoding="utf-8")
+    old = time.time() - 8 * 86400
+    if case != "empty":
+        (job / "exit").write_text("0", encoding="utf-8")
+        (job / "meta.json").write_text("{" if case == "invalid" else "{}", encoding="utf-8")
+        if case != "young":
+            for entry in job.iterdir():
+                os.utime(entry, (old, old))
+    if case == "vanished":
+        job.rename(root / "job_other")
+    if case == "unexpected_shape":
+        (job / "nested").mkdir()
+    if case == "running":
+        monkeypatch.setattr(jobs_module.LocalJobHost, "_alive", lambda *args: True)
+    if case == "io_error":
+        def unreadable(*_):
+            raise PermissionError
+
+        monkeypatch.setattr(jobs_module.LocalJobHost, "meta", unreadable)
+
+    clock = [0.0]
+
+    def watch_owners(_store, names):
+        if case == "time":
+            assert len(names) == 2
+            clock[0] = 15.0
+        return set(names) if case == "watch_owned" else set()
+
+    monkeypatch.setattr(SQLiteBackgroundTaskStore, "unsettled_job_watches", watch_owners)
+    if case == "batch":
+        monkeypatch.setattr(tools_module, "_JOB_PRUNE_BATCH", 1)
+    if case == "time":
+        other = root / "job_second"
+        other.mkdir()
+        for file, text_value in (("exit", "0"), ("meta.json", "{}")):
+            path = other / file
+            path.write_text(text_value, encoding="utf-8")
+            os.utime(path, (old, old))
+        monkeypatch.setattr(jobs_module, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock[0]))
+    if case == "discovery":
+        monkeypatch.setattr(jobs_module.LocalJobHost, "prepare_prune", lambda _: False)
+        monkeypatch.setattr(tools_module, "_JOB_PRUNE_DISCOVERY_S", 0)
+
+    harness = _Harness(engine, tmp_path, "avibe", [], suite=local_tool_suite(str(root)))
+    monkeypatch.setattr(harness.agent, "_job_call_settled", lambda _: case != "unsettled")
+    with caplog.at_level(logging.INFO, logger="modules.agents.vibey.agent"):
+        await harness.agent._prune_settled_jobs()
+    [summary] = [r.message for r in caplog.records if r.message.startswith("Vibey pruned ")]
+    log_prefix = f"Vibey pruned {removed} settled job(s) "
+    assert summary.startswith(log_prefix)
+    assert name not in summary and str(root) not in summary
+    fields = dict(word.split("=", 1) for word in summary[len(log_prefix):].split())
+    assert fields["stop"] == stop
+    assert float(fields["elapsed_seconds"]) >= 0
+    assert (int(fields["examined"]), int(fields["removed"])) == (examined, removed)
+    expected_skips = {f"skipped_{reason}": str(int(case == reason)) for reason in (
+        "young", "unsettled", "watch_owned", "vanished", "invalid", "unexpected_shape", "empty", "running", "io_error",
+    )}
+    assert {k: v for k, v in fields.items() if k.startswith("skipped_")} == expected_skips
+    assert int(fields["deferred"]) == int(case == "time")
+    cursor = tuple(int(fields[k]) for k in ("cursor_start", "cursor_end", "list_size"))
+    assert cursor == ((0, 0, 0) if case == "discovery" else (len(prefix), len(prefix + line), len(worklist)))
 
 
 async def test_a_running_service_prunes_settled_jobs_after_its_runs(engine, session, tmp_path, published) -> None:

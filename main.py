@@ -109,14 +109,18 @@ def _record_database_disk_full(exc: BaseException, logger: logging.Logger) -> No
     """Leave the user-facing reason behind when the database update ran out of disk."""
 
     try:
+        from storage.migration_space import InsufficientMigrationSpaceError
         from storage.migrations import DatabaseDiskFullError
 
-        if not isinstance(exc, DatabaseDiskFullError):
+        if isinstance(exc, InsufficientMigrationSpaceError):
+            record_service_start_failure(exc.startup_refusal["kind"], startup_refusal=exc.startup_refusal)
+        elif isinstance(exc, DatabaseDiskFullError):
+            record_service_start_failure(
+                SERVICE_START_FAILURE_DATABASE_DISK_FULL,
+                rollback_confirmed=exc.rollback_confirmed is True,
+            )
+        else:
             return
-        record_service_start_failure(
-            SERVICE_START_FAILURE_DATABASE_DISK_FULL,
-            rollback_confirmed=exc.rollback_confirmed is True,
-        )
         failure = service_start_failure(os.getpid())
         if failure:
             logger.error(failure["detail"])

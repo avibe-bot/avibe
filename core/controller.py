@@ -55,6 +55,7 @@ from core.vibe_agents import VibeAgent, VibeAgentStore
 from core.blocking import run_blocking
 from vibe.i18n import get_supported_languages, t as i18n_t
 from core.loop_watchdog import EventLoopWatchdog
+from storage.configured_assistants import configured_id
 from storage import loop_writers
 from vibe.runtime import current_process_owns_service_instance, mark_service_instance_started
 
@@ -384,7 +385,7 @@ class Controller:
         result: list[str] = []
         agent_config = getattr(self.config, "agents", None)
         if agent_config is None:
-            return list(getattr(self.agent_service, "agents", {}).keys()) or [DEFAULT_AGENT_BACKEND]
+            return [key for key in getattr(self.agent_service, "agents", {}) if not configured_id(key)] or [DEFAULT_AGENT_BACKEND]
         for backend in AGENT_BACKENDS:
             cfg = getattr(agent_config, backend, None)
             if bool(getattr(cfg, "enabled", False)):
@@ -634,7 +635,7 @@ class Controller:
 
         requested: list[str] = []
         for backend in backends:
-            if backend not in AGENT_BACKENDS:
+            if backend not in AGENT_BACKENDS and not configured_id(backend):
                 raise ValueError(f"Unsupported agent backend: {backend}")
             if backend not in requested:
                 requested.append(backend)
@@ -901,6 +902,10 @@ class Controller:
                 logger.error(f"Failed to initialize Antigravity agent: {e}")
         # Built in: always registered, never unregistered.
         self.agent_service.register(VibeyAgent(self))
+
+        from core import configured_backend_runtime as configured
+
+        configured.register_enabled(self)
 
     def _setup_callbacks(self):
         """Setup callback connections between modules"""
@@ -1945,7 +1950,7 @@ class Controller:
             )
             if vibe_agent:
                 return vibe_agent.backend
-        if target_backend and str(target_backend) in AGENT_BACKENDS:
+        if target_backend and (str(target_backend) in AGENT_BACKENDS or configured_id(target_backend)):
             return str(target_backend)
 
         vibe_agent = self.resolve_vibe_agent_for_context(context, required=False)
@@ -1995,7 +2000,7 @@ class Controller:
                 return self.vibe_agent_store.require("default")
             return None
         except Exception as exc:
-            if required:
+            if required or configured_id(agent_id) or configured_id(agent_name):
                 raise
             logger.warning(
                 "Scope references Vibe Agent '%s' but it cannot be resolved: %s",
@@ -2455,7 +2460,6 @@ class Controller:
         from storage import agent_events_retention
         from storage.db import get_cached_sqlite_engine
 
-        self._run_sqlite_backup_expiry_pass(cancel_event)
         # Skill privacy retention remains active when collection/tool retention
         # is disabled; both policies share this bounded maintenance worker.
         engine = get_cached_sqlite_engine()
@@ -2477,11 +2481,12 @@ class Controller:
             cancel_event=cancel_event,
         )
 
-    def _run_sqlite_backup_expiry_pass(self, cancel_event=None) -> dict:
+    def _run_sqlite_backup_expiry_pass(self, cancel_event=None, *, at_start: bool = False) -> dict:
         import os
 
         from config import paths
-        from storage.backups import expire_sqlite_migration_backups
+        from storage.backups import expire_sqlite_migration_backups, prune_sqlite_startup_backups
+        from storage.lock import MigrationLockTimeout
         from vibe.runtime import (
             confirm_pending_sqlite_backup_readiness,
             current_process_owns_service_instance,
@@ -2490,18 +2495,26 @@ class Controller:
 
         if cancel_event is not None and cancel_event.is_set():
             return {"status": "cancelled", "removed": []}
-        if not current_process_owns_service_instance() or not service_instance_started(os.getpid()):
+        if not current_process_owns_service_instance():
             return {"status": "not_owner", "removed": []}
+        if not service_instance_started(os.getpid()):
+            return {"status": "not_ready", "removed": []}
         try:
+            target = paths.get_sqlite_state_path()
+            startup_status = prune_sqlite_startup_backups(target, cancel_event=cancel_event) if at_start else "ok"
+            if startup_status in {"busy", "cancelled"}:
+                return {"status": startup_status, "removed": []}
             confirm_pending_sqlite_backup_readiness()
-            result = expire_sqlite_migration_backups(
-                paths.get_sqlite_state_path(), cancel_event=cancel_event
-            )
+            result = expire_sqlite_migration_backups(target, cancel_event=cancel_event)
             if result["status"] == "unconfirmed":
                 logger.info("SQLite backup expiry deferred: no verified ready migration lifecycle")
+            if startup_status == "more" and result["status"] != "cancelled":
+                result["status"] = "more"
             return result
+        except MigrationLockTimeout:
+            return {"status": "busy", "removed": []}
         except Exception:
-            logger.warning("SQLite backup expiry deferred; retaining rollback files", exc_info=True)
+            logger.warning("SQLite backup maintenance deferred; retaining rollback files", exc_info=True)
             return {"status": "deferred", "removed": []}
 
     async def _join_trace_retention_future(self) -> None:
@@ -2527,6 +2540,18 @@ class Controller:
 
         from storage.db import get_cached_sqlite_engine
         from storage.message_search_index import run_pass
+
+        now = time.monotonic()
+        if now >= getattr(self, "_next_sqlite_backup_check", 0):
+            at_start = not getattr(self, "_sqlite_backup_start_checked", False)
+            result = self._run_sqlite_backup_expiry_pass(cancel_event, at_start=at_start)
+            status = result["status"]
+            self._sqlite_backup_retry_delay = {"not_ready": 1, "busy": 5, "more": 5}.get(status, 60)
+            if status in {"busy", "more", "not_ready"}:
+                self._next_sqlite_backup_check = now
+            else:
+                self._sqlite_backup_start_checked = True
+                self._next_sqlite_backup_check = now + self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS
 
         self._message_search_pending = False
         try:
@@ -2558,6 +2583,18 @@ class Controller:
         short-lived sessions still get their first pass on startup. Work runs
         on a single-worker executor so shutdown can join it.
         """
+        from core.device_channel_release import SHIPS_V1
+
+        if not SHIPS_V1:
+            await self._storage_maintenance_worker(None)
+            return
+        from storage.backup_maintenance import listen_for_backup_pass
+
+        wake = asyncio.Event()
+        with listen_for_backup_pass(asyncio.get_running_loop(), wake):
+            await self._storage_maintenance_worker(wake)
+
+    async def _storage_maintenance_worker(self, wake) -> None:
         import concurrent.futures
 
         executor = concurrent.futures.ThreadPoolExecutor(
@@ -2573,6 +2610,10 @@ class Controller:
         loop = asyncio.get_running_loop()
         try:
             while True:
+                if wake is not None and wake.is_set():
+                    wake.clear()
+                    self._sqlite_backup_start_checked = False
+                    self._next_sqlite_backup_check = 0
                 try:
                     future = loop.run_in_executor(
                         executor,
@@ -2599,7 +2640,15 @@ class Controller:
                     raise
                 except Exception:
                     logger.error("Agent trace-event retention failed", exc_info=True)
-                await asyncio.sleep(1 if getattr(self, "_message_search_pending", False) else 60)
+                search_delay = 1 if getattr(self, "_message_search_pending", False) else 60
+                delay = min(search_delay, getattr(self, "_sqlite_backup_retry_delay", 60))
+                if wake is None:
+                    await asyncio.sleep(delay)
+                    continue
+                try:
+                    await asyncio.wait_for(wake.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
         finally:
             cancel_event.set()
             await self._join_trace_retention_future()
@@ -2633,7 +2682,14 @@ class Controller:
 
                 # Retiring runtime generations stop once drained, whatever the
                 # idle timeouts say.
-                for agent in list(getattr(self.agent_service, "agents", {}).values()):
+                for backend, agent in list(getattr(self.agent_service, "agents", {}).items()):
+                    if configured_id(backend):
+                        # A single ownership scan handles both idle and superseded transports.
+                        try:
+                            await agent.evict_idle_transports(DEFAULT_AGENT_IDLE_TIMEOUT_SECONDS)
+                        except Exception:
+                            logger.exception("Configured runtime sweep failed for %s", backend)
+                        continue
                     reap = getattr(agent, "reap_runtime_generations", None)
                     if callable(reap):
                         try:
@@ -2695,18 +2751,21 @@ class Controller:
         cleanup_started_at = time.monotonic()
         logger.info("Shutdown phase=controller_cleanup_sync start")
 
-        def _stop_loop_coroutine(coro, label: str, *, timeout: float | None = 5) -> None:
+        def _stop_loop_coroutine(coro, label: str, *, timeout: float | None = 5) -> bool:
             try:
                 loop = self._loop
                 if not loop or loop.is_closed():
-                    return
+                    coro.close()
+                    return False
                 if loop.is_running():
                     future = asyncio.run_coroutine_threadsafe(coro, loop)
                     future.result(timeout=timeout)
-                    return
-                loop.run_until_complete(coro)
+                else:
+                    loop.run_until_complete(coro)
+                return True
             except Exception as e:
                 logger.debug(f"{label} cleanup skipped: {e}")
+                return False
 
         mcp_runtime = getattr(self, "mcp_runtime", None)
         if mcp_runtime is not None:
@@ -2876,6 +2935,13 @@ class Controller:
                 _stop_loop_coroutine(antigravity_agent.shutdown_runtime(), "Antigravity runtime")
         except Exception as e:
             logger.debug(f"Antigravity runtime cleanup skipped: {e}")
+        from core import configured_backend_runtime as configured
+
+        if not _stop_loop_coroutine(
+            configured.shutdown_all(self), "Configured ACP runtimes", timeout=configured.CONTROLLER_SHUTDOWN_SECONDS
+        ):
+            logger.error("Configured ACP shutdown unconfirmed; service lock is not safe to release")
+            self._shutdown_tainted = True
         try:
             # A disabled backend whose stop failed has no other owner: its
             # agent is out of routing and the idle sweep that retries it is

@@ -31,11 +31,11 @@ vi.mock('./ApiContext', async () => {
 
 const MAIN: Bot = {
   handle: 'main', display_name: '', avatar: { kind: 'mascot' }, role: 'First point of contact',
-  agent_name: 'main', session_id: 'ses_main', builtin: true, hide_details: true,
+  agent_name: 'main', session_id: 'ses_main', builtin: true, hide_details: true, reply_while_working: false,
 };
 const CSO: Bot = {
   handle: 'cso', display_name: 'Security Lead', avatar: null, role: 'Audits',
-  agent_name: 'cso', session_id: 'ses_cso', builtin: false, hide_details: true,
+  agent_name: 'cso', session_id: 'ses_cso', builtin: false, hide_details: true, reply_while_working: false,
 };
 
 function fakeApi() {
@@ -166,16 +166,16 @@ describe('saving a Bot from the dialog reads the Bots once', () => {
 describe('the add dialog and the places for custom Bots', () => {
   const create = () => screen.getByRole('button', { name: 'bots.dialog.create' }) as HTMLButtonElement;
   // The main Bot does not count, so the reason names it.
-  const reason = 'bots.limit.reached:{"max":5,"main":"bots.mainDefaultName"}';
+  const reason = 'bots.limit.reached:{"max":8,"main":"bots.mainDefaultName"}';
 
   it('opened with every place taken, says why and adds nothing', async () => {
     const { api } = fakeApi();
-    api.listBots.mockResolvedValue({ bots: [MAIN, CSO], limit: { count: 5, max: 5 } });
+    api.listBots.mockResolvedValue({ bots: [MAIN, CSO], limit: { count: 8, max: 8 } });
     renderDialog(api, <OpenCreate />);
     await flush();
 
     expect(await screen.findByText(reason)).toBeTruthy();
-    expect(screen.getByText('bots.limit.places:{"taken":5,"max":5}')).toBeTruthy();
+    expect(screen.getByText('bots.limit.places:{"taken":8,"max":8}')).toBeTruthy();
     expect(create().disabled).toBe(true);
     // Asking the main Bot instead would meet the same limit, so the dialog does not suggest it.
     expect(screen.queryByText(/^bots\.dialog\.chatHint/)).toBeNull();
@@ -184,10 +184,10 @@ describe('the add dialog and the places for custom Bots', () => {
   it('shows the same words when another add took the last place first, until the list frees a place', async () => {
     const { api, stream } = fakeApi();
     // Every read parses a fresh body, as `api.listBots` does.
-    api.listBots.mockImplementation(async () => ({ bots: [MAIN, CSO], limit: { count: 4, max: 5 } }));
-    const suggestBotHandle = vi.fn(async () => ({ handle: 'zeta', source: 'transliteration' }));
+    api.listBots.mockImplementation(async () => ({ bots: [MAIN, CSO], limit: { count: 7, max: 8 } }));
+    const suggestBotHandle = vi.fn(async () => ({ handle: 'iota', source: 'transliteration' }));
     const createBot = vi.fn(async () => {
-      throw new ApiError('最多 5 位伙伴，移出一位后可以再添加。移出的伙伴会保留对话和记忆。', 409, 'bot_limit_reached');
+      throw new ApiError('最多 8 位伙伴，移出一位后可以再添加。移出的伙伴会保留对话和记忆。', 409, 'bot_limit_reached');
     });
     Object.assign(api, { suggestBotHandle, createBot });
     renderDialog(api, <OpenCreate />);
@@ -197,14 +197,14 @@ describe('the add dialog and the places for custom Bots', () => {
     expect(screen.queryByText(reason)).toBeNull();
     expect(screen.getByText(/^bots\.dialog\.chatHint/)).toBeTruthy();
 
-    fireEvent.change(await screen.findByPlaceholderText('bots.dialog.namePlaceholder'), { target: { value: 'Zeta' } });
+    fireEvent.change(await screen.findByPlaceholderText('bots.dialog.namePlaceholder'), { target: { value: 'Iota' } });
     fireEvent.click(create());
     await flush();
 
     expect(createBot).toHaveBeenCalledTimes(1);
     // The list has not been read since; the refusal itself says every place is taken.
     expect(await screen.findByText(reason)).toBeTruthy();
-    expect(screen.getByText('bots.limit.places:{"taken":5,"max":5}')).toBeTruthy();
+    expect(screen.getByText('bots.limit.places:{"taken":8,"max":8}')).toBeTruthy();
     expect(screen.queryByRole('alert')).toBeNull();
     expect(create().disabled).toBe(true);
 
@@ -213,7 +213,7 @@ describe('the add dialog and the places for custom Bots', () => {
     await flush();
     expect(screen.queryByText(reason)).toBeNull();
     expect(create().disabled).toBe(false);
-    expect(screen.getByDisplayValue('Zeta')).toBeTruthy();
+    expect(screen.getByDisplayValue('Iota')).toBeTruthy();
   });
 });
 
@@ -364,5 +364,51 @@ describe('holding the order of the Bots', () => {
     expect(shown()).toEqual(['main:', 'cso:Security Lead', 'pm:Product Lead', 'writer:Writer']);
     act(() => releaseStrip());
     expect(shown()).toEqual(['main:', 'pm:Product Lead', 'writer:Writer', 'cso:Security Lead']);
+  });
+});
+
+describe('toggling Reply while working', () => {
+  it('flips optimistically, patches PATCH /api/bots/<handle>, and reverts on failure', async () => {
+    const { api, stream } = fakeApi();
+    apiRef.current = api;
+    const latestRef: { current: ReturnType<typeof useBots> | null } = { current: null };
+    const Probe = ({ onState }: { onState: (state: ReturnType<typeof useBots>) => void }) => {
+      const state = useBots();
+      useEffect(() => onState(state));
+      return null;
+    };
+    render(
+      <InstanceAuthorizationContext.Provider
+        value={{
+          remote: false,
+          instanceKind: null,
+          instanceRole: null,
+          capabilities: { ...DENIED_INSTANCE_CAPABILITIES, is_instance_owner: true },
+        }}
+      >
+        <BotsProvider>
+          <Probe onState={(state) => { latestRef.current = state; }} />
+        </BotsProvider>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    await flush();
+    act(() => stream.handlers?.onConnectionState?.('connected'));
+    expect(latestRef.current?.botForHandle('cso')?.reply_while_working).toBe(false);
+
+    let saved = false;
+    await act(async () => {
+      saved = await latestRef.current!.setReplyWhileWorking('cso', true);
+    });
+    expect(saved).toBe(true);
+    expect(api.updateBot).toHaveBeenCalledWith('cso', { reply_while_working: true });
+    expect(latestRef.current?.botForHandle('cso')?.reply_while_working).toBe(true);
+
+    api.updateBot.mockRejectedValueOnce(new Error('network'));
+    let failedSave = true;
+    await act(async () => {
+      failedSave = await latestRef.current!.setReplyWhileWorking('cso', false);
+    });
+    expect(failedSave).toBe(false);
+    expect(latestRef.current?.botForHandle('cso')?.reply_while_working).toBe(true);
   });
 });

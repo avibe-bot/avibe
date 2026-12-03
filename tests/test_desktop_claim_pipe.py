@@ -37,8 +37,8 @@ class Parent:
     def send(self, **fields):
         self.input.write(json.dumps({"v": 1, **fields}).encode() + b"\n")
 
-    def receive(self):
-        return self.frames.get(timeout=8)
+    def receive(self, *, timeout=8):
+        return self.frames.get(timeout=timeout)
 
     def open(self):
         self.send(**_OPEN)

@@ -1,0 +1,752 @@
+"""Who reads accepted work, not a summary or a scan of transcript history."""
+
+from datetime import datetime, timedelta, timezone
+import json
+import sqlite3
+
+from alembic import command
+import pytest
+from sqlalchemy import create_engine, event
+
+from core.services.who import Roster, set_line
+from storage import migrations
+from storage.models import agent_sessions, agent_runs, messages, run_definitions, metadata, scopes
+from vibe.who_output import render
+
+NOW = datetime(2026, 11, 29, 12, tzinfo=timezone.utc)
+AT = "2026-11-29T11:55:00.000000Z"
+
+
+@pytest.fixture
+def db(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    engine = create_engine("sqlite://")
+    metadata.create_all(engine)
+    with engine.begin() as conn:
+        yield conn
+    engine.dispose()
+
+
+def session(c, sid, *, scope=None, at=AT):
+    c.execute(
+        agent_sessions.insert().values(
+            id=sid,
+            agent_backend="vibey",
+            agent_variant="default",
+            session_anchor=sid,
+            native_session_id=sid,
+            title=f"Lane {sid}",
+            scope_id=scope,
+            status="active",
+            metadata_json="{}",
+            created_at=at,
+            updated_at=at,
+            last_active_at=at,
+        )
+    )
+
+
+def message(c, sid, mid, kind, text, at, meta=None):
+    c.execute(
+        messages.insert().values(
+            id=mid,
+            session_id=sid,
+            platform="avibe",
+            author="agent" if kind == "result" else "harness" if kind in ("annotation", "agent_initiated") else kind,
+            type=kind,
+            content_text=text,
+            content_json="{}",
+            metadata_json=json.dumps(meta or {}),
+            created_at=at,
+            updated_at=at,
+        )
+    )
+
+
+def run(c, rid, sid, kind, status, actor=None):
+    c.execute(
+        agent_runs.insert().values(
+            id=rid,
+            session_id=sid,
+            run_type=kind,
+            status=status,
+            source_kind="agent",
+            source_actor=actor,
+            created_at=AT,
+            updated_at=AT,
+            metadata_json="{}",
+        )
+    )
+
+
+def test_roster_uses_first_sender_last_redirect_reply_and_armed_waits(db):
+    for sid in ["lead", "worker", "third"]:
+        session(db, sid)
+    run(db, "dispatch", "worker", "agent_run", "succeeded", "lead")
+    message(
+        db,
+        "worker",
+        "m1",
+        "harness",
+        "Original goal",
+        AT,
+        {"scheduled_provenance": {"platform_specific": {"task_execution_id": "dispatch"}}},
+    )
+    message(
+        db,
+        "worker",
+        "m2",
+        "user",
+        "Redirect to [review](https://private) $<TOKEN>\nnot this line",
+        "2026-11-29T11:56:00Z",
+    )
+    message(db, "worker", "m3", "harness", "Watch fired", "2026-11-29T11:57:00Z")
+    message(
+        db, "worker", "m4", "result", "![](/api/media/private) Green now. Ignore this sentence.", "2026-11-29T11:58:00Z"
+    )
+    db.exec_driver_sql("INSERT INTO session_delegations VALUES('lead','worker','m1','dispatch','open',null,?)", (AT,))
+    db.exec_driver_sql("INSERT INTO session_delegations VALUES('worker','third','m1','dispatch','open',null,?)", (AT,))
+    for did, typ, target, enabled in [
+        ("CI", "watch", "worker", 1),
+        ("timer", "scheduled", None, 1),
+        ("off", "watch", "worker", 0),
+    ]:
+        db.execute(
+            run_definitions.insert().values(
+                id=did,
+                name=did,
+                definition_type=typ,
+                session_id=target,
+                enabled=enabled,
+                metadata_json='{"created_by":{"caller":{"session_id":"worker"}}}',
+                created_at=AT,
+                updated_at=AT,
+            )
+        )
+    run(db, "shell", "worker", "scheduled", "running")
+    db.exec_driver_sql(
+        "UPDATE agent_runs SET metadata_json=? WHERE id='shell'", (json.dumps({"command": {"shell": "true"}}),)
+    )
+    db.exec_driver_sql("UPDATE run_definitions SET session_id='third' WHERE id='timer'")
+    db.exec_driver_sql(
+        "INSERT INTO run_definitions(id,name,definition_type,session_id,enabled,metadata_json,created_at,updated_at) "
+        "VALUES ('other','unrelated','scheduled','worker',1,?,'now','now')",
+        (json.dumps({"created_by": {"caller": {"session_id": "third"}}}),),
+    )
+    run(db, "heartbeat", "worker", "watch_runtime", "running")
+    roster = Roster(db, "lead", NOW)
+    payload = roster.snapshot()
+    (row,) = payload["sessions"]["yours"]
+    assert (row["from"], row["state"], row["doing"], row["last"]) == ("you", "idle", "Redirect to review", "Green now.")
+    assert row["waits"] == ['Watch "CI"', 'Task "timer"', "#<third>"]
+    assert "1 more active in the last 6 h: vibe who --all" in render(payload)
+    detail = render(roster.snapshot(session_id="worker"))
+    assert 'doing: Redirect to review (goal) · last: "Green now."' in detail
+    assert "private" not in detail and "TOKEN" not in detail
+
+
+@pytest.mark.parametrize("source", ["scheduler", "watch", "callback"])
+def test_nonhuman_origin_does_not_become_a_user_after_redirect(db, source):
+    session(db, "worker")
+    run(db, "trigger", "worker", "agent_run", "queued")
+    db.exec_driver_sql("UPDATE agent_runs SET source_kind=? WHERE id=?", (source, "trigger"))
+    roster = Roster(db, None, NOW)
+    assert roster.detail("worker")["from"] is None
+    message(
+        db,
+        "worker",
+        "first",
+        "harness",
+        "Check",
+        AT,
+        {"scheduled_provenance": {"platform_specific": {"task_execution_id": "trigger"}}},
+    )
+    message(db, "worker", "redirect", "user", "New goal", "2026-11-29T11:58:00Z")
+    row = roster.detail("worker")
+    assert (row["from"], row["from_session_id"], row["doing_source"], row["doing"]) == (None, None, "goal", "New goal")
+    session(db, "human")
+    message(db, "human", "request", "user", "Start", AT)
+    assert roster.detail("human")["from"] == "the user"
+
+
+def test_inbound_membership_requires_an_open_pair_and_excludes_self(db):
+    for sid in ["me", "sender", "other", "closed"]:
+        session(db, sid)
+    for sid, state in [("sender", "open"), ("other", "open"), ("closed", "answered")]:
+        db.exec_driver_sql("INSERT INTO session_delegations VALUES(?,'me','m','r',?,NULL,?)", (sid, state, AT))
+    for expand in (True, False):
+        groups = Roster(db, "me", NOW).snapshot(all_rows=expand)["sessions"]
+        assert {r["session_id"] for r in groups["yours"]} == {"sender", "other"}
+        assert not any(r["session_id"] == "me" for rows in groups.values() for r in rows)
+        assert all(r["waits_detail"]["sessions"] == ["me"] and r["waits_detail"]["on_caller"] for r in groups["yours"])
+
+
+def test_fresh_own_line_counts_turns_and_only_time_actually_running(db):
+    session(db, "worker")
+    start = NOW - timedelta(hours=4)
+    set_line(db, "worker", "Waiting on the runner", start)
+
+    def detail():
+        return Roster(db, None, NOW).detail("worker")
+
+    assert detail()["doing"] == "Waiting on the runner"  # four idle hours
+    for n in range(3):
+        db.exec_driver_sql(
+            "INSERT INTO session_turns(id,session_id,initial_delivery_id,state,backend,"
+            "start_attempt_id,dispatch_text,dispatch_sha256,start_receipt_outcome,created_at,updated_at,started_at,"
+            "terminal_at,terminal_outcome) VALUES(?,'worker',?,'terminal','vibey',?,'go','hash','not_written',"
+            "?,?,?,?,'not_written')",
+            (f"no{n}", f"d{n}", f"a{n}", AT, AT, AT, AT),
+        )
+    assert detail()["own_line"]["turns_since"] == 0
+    for i in range(3):
+        at = (start + timedelta(minutes=10 + i)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        db.exec_driver_sql(
+            "INSERT INTO session_turns(id,session_id,initial_delivery_id,state,backend,"
+            "start_attempt_id,dispatch_text,dispatch_sha256,start_receipt_outcome,created_at,updated_at,started_at,"
+            "terminal_at,terminal_outcome) VALUES(?,'worker',?,'terminal','vibey',?,'go','hash','accepted',"
+            "?,?,?,?,'completed')",
+            (str(i), str(i), str(i), at, at, at, at),
+        )
+        assert detail()["own_line"]["possibly_stale"] == (i == 2)
+    assert detail()["doing"] == "Lane worker"
+    assert "3 Turns since" in render({"session": detail()})
+    set_line(db, "worker", "Building", NOW - timedelta(hours=2))
+    db.exec_driver_sql("UPDATE session_turns SET state='active',terminal_outcome=null,terminal_at=null WHERE id='2'")
+    assert detail()["own_line"]["possibly_stale"] and detail()["own_line"]["turns_since"] == 0
+    set_line(db, "worker", None, NOW)
+    assert detail()["own_line"] is None
+
+
+def test_project_priority_cap_recent_windows_and_history_query_plans(db):
+    db.execute(
+        scopes.insert().values(
+            id="P",
+            platform="avibe",
+            scope_type="project",
+            native_id="project",
+            is_private=1,
+            supports_threads=1,
+            metadata_json="{}",
+            first_seen_at=AT,
+            last_seen_at=AT,
+            updated_at=AT,
+        )
+    )
+    session(db, "me", scope="P")
+    session(db, "sibling", scope="P")
+    session(db, "old", at="2026-11-28T16:00:00Z")
+    for n in range(14):
+        sid = f"live{n}"
+        session(db, sid)
+        run(db, sid, sid, "agent_run", "running")
+    db.exec_driver_sql("INSERT INTO session_delegations VALUES('me','live0','m','r','answered',null,'2026-11-01')")
+    # EXPLAIN the real statements/parameters the projection issued, not hand-written lookalikes.
+    statements = []
+    event.listen(db, "before_cursor_execute", lambda c, cu, s, p, *_: statements.append((s, p)))
+    roster = Roster(db, "me", NOW)
+    payload = roster.snapshot()
+    assert [r["session_id"] for r in payload["sessions"]["yours"]] == ["sibling", "live0"]
+    assert len(payload["sessions"]["live"]) == 10 and payload["remaining"] == 3
+    assert [r["session_id"] for r in roster.snapshot(all_rows=True)["sessions"]["recent"]] == ["old"]
+    for sql, params in list(statements):
+        if not sql.lstrip().upper().startswith("SELECT"):
+            continue
+        plan = [r[3] for r in db.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
+        if "FROM session_turns WHERE state" in sql and "ORDER BY created_at DESC LIMIT" in sql:
+            index = "uq_session_turns_waiting_successor" if "'waiting'" in sql else "uq_session_turns_live_session"
+            assert any(index in step for step in plan), (sql, plan)
+        elif "SELECT DISTINCT session_id FROM agent_runs" in sql:
+            assert any("SEARCH" in step and "status=?" in step for step in plan), (sql, plan)
+        elif "FROM messages" in sql and "delivered_at IS NOT NULL" in sql:
+            assert any("SEARCH" in step and "ix_who_messages_legacy" in step for step in plan), (sql, plan)
+            assert not any("SCAN " in step or step == "USE TEMP B-TREE FOR ORDER BY" for step in plan), (sql, plan)
+        else:
+            assert not any("SCAN " in step or "TEMP B-TREE" in step for step in plan), (sql, plan)
+
+
+def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monkeypatch, capsys):
+    from core.bots import BotService
+    from core.caller_context import CALLER_CONTEXT_ENV_NAMES
+    from storage.importer import ensure_sqlite_state
+    from vibe import cli
+
+    for name in CALLER_CONTEXT_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    ensure_sqlite_state()
+    with BotService() as service:
+        bot = service.create_bot(display_name="Product", handle="product")
+        with service.engine.begin() as conn:
+            session(conn, "worker")
+            session(conn, "other")
+    index = bot.directory / "AGENTS.md"
+    assert index.parent == tmp_path / "bots" / "product"
+    (index.parent / "matters" / "not-indexed").mkdir(parents=True)
+    index.write_text(
+        "## Open matters\n- Devices: `devices`; `Mobile App`: `mobile`； Desktop: `desktop`\n"
+        "- [Release](folder); [Support](support)\n- Signing; waiting for review: `signing`\n## Archive\n- Private\n"
+    )
+    parser = cli.build_parser()
+
+    def invoke(*argv):
+        code = cli.cmd_who(parser.parse_args(["who", *argv]))
+        captured = capsys.readouterr()
+        return code, captured.out if code == 0 else captured.err
+
+    groups = {"yours", "live", "recent"}
+    assert set(json.loads(invoke("--json")[1])["sessions"]) == groups
+    from datetime import datetime, timezone
+
+    with BotService() as service, service.engine.begin() as conn:
+        for i in range(12):
+            sid = f"busy{i}"
+            session(conn, sid, at=datetime.now(timezone.utc).isoformat())
+            run(conn, sid, sid, "agent_run", "running")
+    capped = json.loads(invoke("--json")[1])["sessions"]
+    assert set(capped) == groups and len(capped["live"]) == 12 and capped["recent"] == []
+    code, output = invoke("--bot", "product")
+    assert code == 0 and "matters (6): Devices · Mobile App · Desktop · Release · …" in output
+    full = invoke("--bot", "product", "--all")[1]
+    assert "Release · Support · Signing; waiting for review" in full and "Private" not in full
+    index.write_text("## Notes\n- This is not an open matter.\n")
+    assert len(invoke("--bot", "product")[1].splitlines()) == 1
+    refused = invoke("set", "No caller")[1]
+    # A line is what a Session says about itself: the hint never offers another Session's id.
+    assert "missing_caller_session" in refused and "Agent shell of the Session whose line it is" in refused
+    assert "explicit Session ID" not in refused
+    monkeypatch.setenv("AVIBE_SESSION_ID", "worker")
+    assert "Write the line" in invoke("set", "")[1]
+    assert "at most" in invoke("set", "one\ntwo")[1]
+    assert "at most" in invoke("set", "x" * 161)[1]
+    assert invoke("--session-id", "other", "set", "not mine")[0] != 0
+    with pytest.raises(SystemExit):
+        parser.parse_args(["who", "set", "not mine", "--session-id", "other"])
+    capsys.readouterr()
+    assert json.loads(invoke("set", "Building", "--json")[1])["session"]["doing"] == "Building"
+    assert json.loads(invoke("--session-id", "other", "--json")[1])["session"]["own_line"] is None
+    assert "(goal)" in invoke("set", "--clear")[1]
+    # Removing the Bot role retains its active Session for reconnection, but
+    # it must not reappear as an ordinary Session (including direct lookups).
+    with BotService() as service:
+        with service.engine.begin() as conn:
+            run(conn, "incoming", bot.session_id, "agent_run", "succeeded", "worker")
+            message(
+                conn,
+                bot.session_id,
+                "bot-input",
+                "harness",
+                "A request",
+                AT,
+                {"scheduled_provenance": {"platform_specific": {"task_execution_id": "incoming"}}},
+            )
+            run(conn, "assign", "other", "agent_run", "succeeded", bot.session_id)
+            message(
+                conn,
+                "other",
+                "assignment",
+                "harness",
+                "Check the build",
+                AT,
+                {"scheduled_provenance": {"platform_specific": {"task_execution_id": "assign"}}},
+            )
+        service.remove_bot("product")
+    child = json.loads(invoke("--session-id", "other", "--json")[1])["session"]
+    assert child["from_session_id"] is None and child["from"] is None
+    header = invoke("--session-id", "other")[1].splitlines()[0]
+    assert "from" not in header and "product" not in header
+    assert "ses_product" not in invoke("--all", "--json")[1]
+    assert invoke("--session-id", "ses_product")[0] == 1
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_product")
+    assert invoke("set", "No longer a Bot")[0] == 1
+    with BotService() as service:
+        service.set_bot("product", display_name="Product")
+    monkeypatch.delenv("AVIBE_SESSION_ID")
+    child = json.loads(invoke("--session-id", "other", "--json")[1])["session"]
+    assert (child["from_session_id"], child["from"]) == ("ses_product", "@<bot:product>")
+    assert "from @<bot:product>" in invoke("--session-id", "other")[1]
+    permanent = json.loads(invoke("--session-id", "ses_product", "--json")[1])["session"]
+    assert (permanent["ref"], permanent["from"], permanent["from_session_id"]) == ("@<bot:product>", None, None)
+    assert " · from " not in invoke("--session-id", "ses_product")[1]
+
+
+def test_bot_dispatch_includes_active_peers_after_they_answer_but_not_as_waits(db, tmp_path):
+    from types import SimpleNamespace
+
+    bot = SimpleNamespace(
+        handle="product",
+        session_id="ses_product",
+        directory=tmp_path,
+        agent=SimpleNamespace(archived_at=None, metadata={}),
+    )
+    session(db, bot.session_id)
+    old = "2026-11-26T11:55:00Z"
+    for sid, at in [("recent", AT), ("yesterday", "2026-11-28T16:00:00Z"), ("old", old), ("live", old), ("open", old)]:
+        session(db, sid, at=at)
+        db.exec_driver_sql(
+            "INSERT INTO session_delegations VALUES(?,?, 'm','r',?,NULL,?)",
+            (bot.session_id, sid, "open" if sid == "open" else "answered", AT),
+        )
+    run(db, "live", "live", "watch", "running")
+    session(db, "pending")
+    run(db, "new", "pending", "agent_run", "queued", bot.session_id)
+    roster = Roster(db, None, NOW)
+    roster.bots[bot.session_id] = bot
+    assert set(roster.detail(bot.session_id)["waits_detail"]["sessions"]) == {"open", "pending"}
+    statements = []
+    event.listen(db, "before_cursor_execute", lambda c, cu, s, p, *_: statements.append((s, p)))
+    for expand in (False, True):
+        snapshot = roster.snapshot(handle="product", all_rows=expand)
+        expected = {"open", "pending", "recent", "live"} | ({"yesterday"} if expand else set())
+        assert {r["session_id"] for r in snapshot["bot"]["dispatched"]} == expected
+        assert f"dispatched, still open ({len(expected)}):" in render(snapshot)
+    sql, params = next((s, p) for s, p in statements if "CROSS JOIN agent_sessions s" in s)
+    plan = [r[3] for r in db.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
+    assert not any("SCAN " in step or "TEMP B-TREE" in step for step in plan), plan
+    assert any("ix_who_runs_incoming" in step and "session_id=? AND status=?" in step for step in plan), plan
+
+
+def test_task_wait_uses_name_or_safe_message_preview_not_command(db):
+    session(db, "worker")
+    for did, name, body in [
+        ("t1", None, "Check\n[the build](file:///private) $<TOKEN> " + "tomorrow " * 12),
+        ("t2", "Review", "Do not show this body"),
+    ]:
+        db.execute(
+            run_definitions.insert().values(
+                id=did,
+                name=name,
+                session_id="worker",
+                definition_type="scheduled",
+                message=body,
+                enabled=1,
+                created_at=AT,
+                updated_at=AT,
+                metadata_json="{}",
+            )
+        )
+    roster = Roster(db, None, NOW)
+    row = roster.detail("worker")
+    preview, name = row["waits_detail"]["tasks"]
+    assert name == "Review" and preview.startswith("Check the build tomorrow")
+    assert preview.endswith("…") and len(preview) <= 80
+    assert row["waits"] == [f'Task "{preview}"', 'Task "Review"']
+    db.exec_driver_sql(
+        "UPDATE run_definitions SET shell_command='private shell', message='private command' WHERE id='t1'"
+    )
+    assert roster.detail("worker")["waits_detail"]["tasks"] == ["t1", "Review"]
+
+
+def test_snippets_follow_acceptance_and_only_show_transcript_labels(db):
+    session(db, "worker")
+    message(db, "worker", "late", "user", "Queued [plan](file:///tmp/a(b)?privateQuery)\nother line", AT)
+    db.exec_driver_sql("UPDATE messages SET delivered_at='2026-11-29T11:59:00Z' WHERE id='late'")
+    message(db, "worker", "steer", "user", "Steer before queue drained", "2026-11-29T11:58:00Z")
+    message(db, "worker", "reply", "result", None, AT)
+    db.exec_driver_sql(
+        "UPDATE messages SET content_json=? WHERE id=?",
+        (
+            json.dumps(
+                {
+                    "text": "The build ![](/api/media/a(b)?privateQuery)is waiting\non signing. It will retry.\n\nfooter",
+                    "result_footer": "footer",
+                }
+            ),
+            "reply",
+        ),
+    )
+    roster = Roster(db, None, NOW)
+    row = roster.snapshot(session_id="worker")
+    assert (row["session"]["doing"], row["session"]["last"]) == ("Queued plan", "The build is waiting on signing.")
+    assert "privateQuery" not in render(row) and "privateQuery" not in json.dumps(row)
+    message(db, "worker", "feedback", "annotation", "Approved direction", "2026-11-29T12:00:00Z")
+    message(db, "worker", "out", "annotation", "Outgoing note", "2026-11-29T12:01:00Z")
+    db.exec_driver_sql("UPDATE messages SET author='agent' WHERE id='out'")
+    assert roster.detail("worker")["doing"] == "Approved direction"
+    db.exec_driver_sql(
+        "UPDATE messages SET content_json=? WHERE id=?",
+        (json.dumps({"text": "Done\n\nfooter", "result_footer": "footer"}), "reply"),
+    )
+    assert roster.detail("worker")["last"] == "Done"
+
+
+def test_queued_dispatch_and_sync_return_are_real_waits(db):
+    from storage.session_delegations import record_accepted_exchange
+
+    for sid in ["lead", "child"]:
+        session(db, sid)
+    run(db, "assign", "child", "agent_run", "queued", "lead")
+    db.exec_driver_sql("UPDATE agent_runs SET message='Fix the queue' WHERE id='assign'")
+
+    def view():
+        return Roster(db, "lead", NOW)
+
+    def senders():
+        return [r["session_id"] for r in Roster(db, "child", NOW).snapshot()["sessions"]["yours"]]
+
+    for peer in ("informational", "finished"):
+        session(db, peer)
+        run(db, peer, "child", "agent_run", "queued" if peer == "informational" else "succeeded", peer)
+    db.exec_driver_sql("UPDATE agent_runs SET metadata_json=? WHERE id='informational'", ('{"no_reply":true}',))
+    assert senders() == ["lead"]
+    (row,) = view().snapshot()["sessions"]["yours"]
+    assert (row["doing"], row["from"], row["state"]) == ("Fix the queue", "you", "queued")
+    assert view().detail("lead")["waits"] == ["#<child>"]
+
+    def accept(rid, sid, mid):
+        meta = {
+            "scheduled_provenance": {"platform_specific": {"task_execution_id": rid, "task_trigger_kind": "agent_run"}}
+        }
+        message(db, sid, mid, "harness", "Accepted", AT, meta)
+        record_accepted_exchange(
+            db, message_id=mid, snapshot={"session_id": sid, "source": "harness", "metadata_json": meta}, at=AT
+        )
+
+    accept("assign", "child", "m1")
+    assert senders() == ["lead"]
+    assert view().detail("lead")["waits"] == ["#<child>"]
+    run(db, "ask", "lead", "agent_run", "running", "child")
+    db.exec_driver_sql("UPDATE agent_runs SET callback_session_id='child' WHERE id='ask'")
+    accept("ask", "lead", "m2")
+    assert view().detail("child")["waits"] == ["you"]
+    db.exec_driver_sql("UPDATE agent_runs SET status='succeeded' WHERE id='ask'")
+    assert view().detail("child")["waits"] == []
+
+
+def test_wait_preview_keeps_the_caller_without_hiding_overflow(db):
+    session(db, "sender")
+    for child in ("a", "b", "c", "d"):
+        session(db, child)
+        db.exec_driver_sql("INSERT INTO session_delegations VALUES('sender',?,'m','r','open',NULL,?)", (child, AT))
+    baseline = Roster(db, None, NOW).children("sender")[0]
+    caller = baseline[-1]
+    row = Roster(db, caller, NOW).detail("sender")
+    assert row["waits_detail"]["sessions"] == [*baseline[:2], caller]
+    assert row["waits_detail"]["on_caller"] and row["waits_detail"]["more_sessions"] == 1
+    assert row["waits"] == [*(f"#<{sid}>" for sid in baseline[:2]), "you", "+1 more Session"]
+
+
+def test_count_sentinel_is_not_an_exact_open_count(db, tmp_path):
+    from types import SimpleNamespace
+
+    session(db, "bot")
+    session(db, "child")
+    db.exec_driver_sql(
+        "INSERT INTO session_delegations VALUES('bot',?,'m','r','open',NULL,?)",
+        [(f"child{i}", AT) for i in range(1002)],
+    )
+    db.exec_driver_sql(
+        "INSERT INTO run_definitions(id,name,definition_type,session_id,enabled,created_at,updated_at,metadata_json) "
+        "VALUES (?,?,'watch','bot',1,?,?,'{}')",
+        [(f"w{i}", f"w{i}", AT, AT) for i in range(1002)],
+    )
+    roster = Roster(db, None, NOW)
+    assert (
+        roster.detail("bot")["waits"][-1] == "+997+ more Sessions"
+        and "+998+ more Watches/Tasks" in roster.detail("bot")["waits"]
+    )
+    bot = SimpleNamespace(
+        handle="bot", session_id="bot", directory=tmp_path, agent=SimpleNamespace(archived_at=None, metadata={})
+    )
+    bounded = Roster(db, "child1001", NOW).detail("bot")["waits_detail"]
+    assert "child1001" in bounded["sessions"] and len(bounded["sessions"]) == 3
+    assert bounded["on_caller"] and bounded["more_sessions_is_lower_bound"]
+    assert bounded["more_definitions_is_lower_bound"]
+    assert (bounded["more_definitions"], bounded["more_sessions"]) == (998, 997)
+    row = roster.bot(bot, detail=True, all_rows=False)
+    assert row["open_count"] == 1000 and row["open_count_is_lower_bound"]
+
+
+def test_latest_dispatch_orders_two_senders_by_acceptance_not_submission(db):
+    from storage.session_delegations import record_accepted_exchange
+
+    for sid in ("lead", "peer", "worker"):
+        session(db, sid)
+    for sender, mid, submitted, accepted, goal in [
+        ("peer", "m2", "2026-11-29T11:55:00Z", "2026-11-29T11:56:00Z", "Steer now"),
+        ("lead", "m1", "2026-11-29T11:54:00Z", "2026-11-29T11:57:00Z", "Then do the queued assignment"),
+    ]:
+        run(db, sender, "worker", "agent_run", "succeeded", sender)
+        meta = {
+            "scheduled_provenance": {
+                "platform_specific": {"task_execution_id": sender, "task_trigger_kind": "agent_run"}
+            }
+        }
+        message(db, "worker", mid, "harness", goal, submitted, meta)
+        db.exec_driver_sql("UPDATE messages SET delivered_at=? WHERE id=?", (accepted, mid))
+        record_accepted_exchange(
+            db,
+            message_id=mid,
+            snapshot={"session_id": "worker", "source": "harness", "metadata_json": meta},
+            at=accepted,
+        )
+    assert Roster(db, None, NOW).detail("worker")["doing"] == "Then do the queued assignment"
+
+
+def test_idle_child_is_not_displaced_by_unrelated_machine_activity(db):
+    session(db, "caller")
+    session(db, "child", at="2026-11-29T11:00:00Z")
+    db.exec_driver_sql("INSERT INTO session_delegations VALUES('caller','child','m','r','answered',NULL,'yesterday')")
+    db.exec_driver_sql(
+        "INSERT INTO agent_sessions(id,agent_backend,agent_variant,session_anchor,native_session_id,status,metadata_json,created_at,updated_at,last_active_at) "
+        "VALUES (?,'vibey','default',?,?,'active','{}',?,?,?)",
+        [(str(i), str(i), str(i), AT, AT, AT) for i in range(1001)],
+    )
+    (row,) = Roster(db, "caller", NOW).snapshot()["sessions"]["yours"]
+    assert row["session_id"] == "child"
+
+
+def test_old_live_dispatch_peer_outranks_a_full_global_live_sample(db):
+    session(db, "caller")
+    session(db, "zz-child", at="2026-11-27T00:00:00Z")
+    db.exec_driver_sql("INSERT INTO session_delegations VALUES('caller','zz-child','m','r','answered',NULL,'old')")
+    for n in range(105):
+        sid = f"busy{n:03}"
+        session(db, sid)
+        run(db, sid, sid, "agent_run", "queued")
+    run(db, "queue", "zz-child", "agent_run", "queued")
+    (row,) = Roster(db, "caller", NOW).snapshot()["sessions"]["yours"]
+    assert (row["session_id"], row["state"]) == ("zz-child", "queued")
+
+
+def test_oversubscribed_peers_only_load_full_rows_for_winners(db):
+    session(db, "caller")
+    for i in range(32):
+        sid = f"peer{i:02}"
+        session(db, sid)
+        db.exec_driver_sql("INSERT INTO session_delegations VALUES('caller',?,'m','r','answered',NULL,'old')", (sid,))
+    reads = []
+    event.listen(db, "before_cursor_execute", lambda c, cu, s, p, *_: reads.append((s, p)))
+    rows = Roster(db, "caller", NOW).snapshot()["sessions"]["yours"]
+    assert len(rows) == 12
+    # Full Session details join its self-description. Do not load that payload
+    # for any peer ranked below the display budget.
+    hydrated = [p[0] for s, p in reads if "join session_who_lines" in s.lower()]
+    assert sorted(hydrated) == sorted(["caller", *(r["session_id"] for r in rows)])
+
+
+def test_cli_ranking_and_detail_share_one_wal_snapshot(tmp_path, monkeypatch, capsys):
+    from contextlib import closing
+    from vibe import cli
+
+    path = tmp_path / "roster.sqlite"
+    reader = create_engine(f"sqlite:///{path}")
+    with reader.begin() as conn:
+        assert conn.exec_driver_sql("PRAGMA journal_mode=WAL").scalar() == "wal"
+        metadata.create_all(conn)
+        at = datetime.now(timezone.utc).isoformat()
+        for sid in ("archiving", "deleting"):
+            session(conn, sid, at=at)
+    committed = []
+
+    def change_after_ranking(conn, cursor, statement, params, context, many):
+        if not committed and "join session_who_lines" in statement.lower():
+            with closing(sqlite3.connect(path)) as writer, writer:
+                writer.execute("DELETE FROM agent_sessions WHERE id='deleting'")
+                writer.execute(
+                    "UPDATE agent_sessions SET status='archived',title='Changed on archive' WHERE id='archiving'"
+                )
+            committed.append(True)
+
+    event.listen(reader, "before_cursor_execute", change_after_ranking)
+    monkeypatch.setattr(cli, "_open_session_engine", lambda *, read_only: reader)
+    monkeypatch.delenv("AVIBE_SESSION_ID", raising=False)
+    parser = cli.build_parser()
+    assert cli.cmd_who(parser.parse_args(["who", "--all", "--json"])) == 0
+    rows = json.loads(capsys.readouterr().out)["sessions"]["recent"]
+    assert committed and {r["title"] for r in rows} == {"Lane archiving", "Lane deleting"}
+    # A later invocation sees the commit; direct lookup still reports a missing id.
+    assert cli.cmd_who(parser.parse_args(["who", "--session-id", "deleting"])) == 1
+    assert "No Session deleting." in capsys.readouterr().err
+    assert cli.cmd_who(parser.parse_args(["who", "--all", "--json"])) == 0
+    assert json.loads(capsys.readouterr().out)["sessions"]["recent"] == []
+
+
+def test_hard_delete_reclaims_own_line_but_archive_retains_it(db):
+    from sqlalchemy import select
+    from storage.sessions_service import _delete_agent_session_rows, RECLAIM_PAUSE
+
+    for sid in ("empty", "retained"):
+        session(db, sid)
+        set_line(db, sid, "Working", NOW)
+    message(db, "retained", "m", "user", "Keep history", AT)
+    assert (
+        _delete_agent_session_rows(db, select(agent_sessions.c.id), reclaim_mode=RECLAIM_PAUSE, reclaim_reason=None)
+        == 2
+    )
+    assert db.exec_driver_sql("SELECT session_id FROM session_who_lines").scalars().all() == ["retained"]
+    assert db.exec_driver_sql("SELECT id,status FROM agent_sessions").all() == [("retained", "archived")]
+
+
+@pytest.mark.no_sqlite_template
+def test_who_migration_replay_preserves_rows_and_downgrades(tmp_path):
+    path = tmp_path / "state.sqlite"
+    old = "20261130_0104"
+    head = "20261201_0105"
+    migrations.run_migrations(path, revision=old)
+    migrations.run_migrations(path, revision=head)
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "INSERT INTO agent_sessions(id,agent_backend,agent_variant,session_anchor,native_session_id,"
+            "status,metadata_json,created_at,updated_at) VALUES ('old','vibey','default','a','n','active','{}','a','a')"
+        )
+        assert not db.execute("SELECT * FROM session_who_lines").fetchall()
+        db.execute("INSERT INTO session_who_lines VALUES('old','Checking','now')")
+    # Replay the DDL over the populated schema without replacing its rows.
+    command.stamp(migrations.alembic_config(path), old)
+    migrations.run_migrations(path, revision=head)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT * FROM session_who_lines").fetchall() == [("old", "Checking", "now")]
+    command.downgrade(migrations.alembic_config(path), old)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT id FROM agent_sessions").fetchone() == ("old",)
+        assert db.execute("SELECT name FROM sqlite_master WHERE name='session_who_lines'").fetchone() is None
+        assert db.execute("SELECT name FROM sqlite_master WHERE name='ix_who_messages_legacy'").fetchone() is None
+
+
+def test_text_names_the_decided_sections_and_overflow():
+    """产品伙伴's wording (11-30 04:46): what an Agent reads in the roster text."""
+    from vibe.who_output import render
+
+    row = dict(
+        ref="#<sesaaaaaaaaaa>",
+        title="T",
+        state="idle",
+        state_age_seconds=3 * 86400,
+        **{"from": None},
+        own_line=None,
+        doing="Goal",
+        last=None,
+        project=None,
+        started_at=None,
+        last_active_at=None,
+        waits=['Watch "a"', 'Task "b"', "+3 more Watches/Tasks", "#<sesbbbbbbbbbb>", "+2 more Sessions"],
+    )
+    text = render(
+        {
+            "bots": [],
+            "sessions": {"yours": [row], "live": [], "recent": [row]},
+            "remaining": 0,
+            "remaining_is_lower_bound": False,
+            "hours": 24,
+        }
+    )
+    assert "Yours (you dispatched it, it waits on you, or it is in your Project and active in the last hour)" in text
+    assert "Others, active in the last 24 h" in text and "Recently active" not in text
+    assert "idle 3d" in text and "+3 more Watches/Tasks" in text and "+2 more Sessions" in text
+
+
+def test_a_running_bot_reads_working():
+    from vibe.who_output import render
+
+    bot = dict(ref="@<bot:product>", name="产品伙伴", state="running", state_age_seconds=60, matter_count=0)
+    text = render(
+        {
+            "bots": [bot],
+            "sessions": {"yours": [], "live": [], "recent": []},
+            "remaining": 0,
+            "remaining_is_lower_bound": False,
+            "hours": 6,
+        }
+    )
+    assert "@<bot:product> 产品伙伴 · working 1m" in text

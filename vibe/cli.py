@@ -4289,6 +4289,56 @@ def _run_other_outputs(run: Mapping[str, object]) -> list[str]:
     return texts
 
 
+def cmd_who(args) -> int:
+    from core.services.who import Roster, WhoNotFound, set_line
+    from vibe.who_output import render
+
+    setting = args.who_command == 'set'
+    help_command = 'vibe who set --help' if setting else 'vibe who --help'
+    try:
+        caller_context = caller_context_from_env()
+        caller = _default_session_id_from_caller(caller_context)
+        target = args.session_id
+        now = datetime.now(timezone.utc)
+        if setting:
+            if target or args.bot or args.all:
+                raise ValueError('vibe who set writes only the caller Session\'s own line.')
+            if not caller:
+                raise TaskCliError(
+                    'vibe who set requires an Avibe Agent caller Session.',
+                    code='missing_caller_session',
+                    hint="Run this from the Agent shell of the Session whose line it is; a line is what a Session says about itself.",
+                    help_command='vibe who set --help',
+                )
+            target = caller
+        elif target and args.all:
+            raise ValueError('--all cannot be used with --session-id.')
+        engine = _open_session_engine(read_only=not setting)
+        try:
+            if setting:
+                with engine.begin() as conn:
+                    set_line(conn, target, None if args.clear else args.line or '', now)
+            with engine.connect() as conn:
+                # sqlite3 does not begin a read transaction for a bare SELECT.
+                # Pin one snapshot before even the Bot lookup, through ranking and
+                # row assembly. Closing the connection releases it before rendering.
+                conn.exec_driver_sql("BEGIN")
+                payload = Roster(conn, None if setting else caller, now).snapshot(
+                    session_id=target, handle=args.bot, all_rows=args.all)
+        finally:
+            engine.dispose()
+        if args.json:
+            _print_cli_payload('who', **payload)
+        else:
+            print(render(payload))
+        return 0
+    except Exception as exc:
+        if isinstance(exc, WhoNotFound):
+            exc = TaskCliError(str(exc), code='not_found')
+        _print_task_error(exc, help_command=help_command)
+        return 1
+
+
 def cmd_harness_status(args) -> int:
     """Print one bounded operational snapshot across Harness work types."""
 
@@ -8863,8 +8913,19 @@ def cmd_data_cache(args):
         if until <= since:
             raise TaskCliError("--until must be later than --since", code="invalid_time_range", help_command=help_command)
         from core.handlers.cache_metrics import report
+        from storage.cache_window import DEFAULT_LOOKBACK_HOURS, cache_window_sql
 
+        bounded = getattr(args, 'creation_window', False)
+        hours = getattr(args, 'lookback_hours', None)
+        emit_sql = getattr(args, 'print_sql', False)
+        if (hours is not None or emit_sql) and not bounded:
+            raise TaskCliError("--lookback-hours and --print-sql require --creation-window", code="invalid_time_range", help_command=help_command)
+        hours = DEFAULT_LOOKBACK_HOURS if hours is None else hours
+        if emit_sql:
+            print(cache_window_sql(since, until, session_id=args.session_id, model=args.model, lookback_hours=hours))
+            return 0
         payload = report(
+            creation_window=bounded, lookback_hours=hours,
             since=since,
             until=until,
             session_id=getattr(args, "session_id", None),
@@ -15975,6 +16036,7 @@ def cmd_start(
         pid: int | None = None,
         label: str | None = None,
         path: str | None = None,
+        startup_refusal: dict | None = None,
     ) -> None:
         if receipt_origin is None:
             return
@@ -15992,6 +16054,7 @@ def cmd_start(
             outcome=outcome,  # type: ignore[arg-type]
             reason=reason,
             schema_version=schema_version,  # type: ignore[arg-type]
+            **({"startup_refusal": startup_refusal} if startup_refusal else {}),
             pid=pid,
             label=label,
             path=path,
@@ -16077,6 +16140,8 @@ def cmd_start(
         ui_kwargs = {"start_info": ui_start}
         if desktop_receipt:
             ui_kwargs["wait_for_ready"] = False
+        else:
+            ui_kwargs["require_bind"] = True
         ui_pid = runtime.start_ui(bind_host, config.ui.setup_port, **ui_kwargs)
         if ui_pid is None:
             # No pid means start_ui found a stale UI it could not stop and refused
@@ -16238,12 +16303,21 @@ def cmd_start(
             if not startup_committed and (desktop_receipt or handoff_refusal is not None)
             else None
         )
+        if (
+            failure is None and not startup_committed and not desktop_receipt
+            and refused_service_pid and isinstance(exc, RuntimeError)
+        ):
+            # An ordinary terminal start also owns its child's explanation, not
+            # a traceback from the parent that merely saw the child exit.
+            failure = runtime.service_start_failure(pid=refused_service_pid, since=invoked_at)
         if desktop_receipt and not startup_committed:
             try:
                 if isinstance(exc, runtime.DesktopRuntimeClaimRefused):
                     emit_receipt("failed", "runtime_claim_refused")
+                elif failure and desktop_receipt_version >= 3 and (refusal := failure.get("startup_refusal")):
+                    emit_receipt("failed", refusal["kind"], schema_version=3, startup_refusal=refusal)
                 elif failure is not None:
-                    # The Desktop window shows the same sentence the CLI prints.
+                    # Older hosts get a reason they understand.
                     emit_receipt("failed", failure["receipt_reason"])
                 elif handoff_refusal is not None and desktop_receipt_version >= 2:
                     emit_receipt(
@@ -16270,6 +16344,16 @@ def cmd_start(
                 else str(exc),
                 file=sys.stderr,
             )
+            return 1
+        if isinstance(exc, runtime.UIPortInUseError):
+            print(
+                f"Avibe didn't start: port {exc.port} is already used by another program or another Avibe instance. "
+                f"Open {paths.get_config_path()}, set ui.setup_port to a free port, then start again.",
+                file=sys.stderr,
+            )
+            return 1
+        if not startup_committed and failure and failure.get("startup_refusal"):
+            print(failure["detail"], file=sys.stderr)
             return 1
         if handoff_refusal is not None and failure is None:
             runtime.write_status("error", handoff_refusal.message, refused_service_pid, ui_start.pid)
@@ -18521,6 +18605,23 @@ def cmd_check_update(args=None):
     return 0
 
 
+def _wait_for_upgrade_restart(job_id: str, timeout: float = 8.0) -> dict | None:
+    """The scheduler seeded this job before returning. Never wait on a replacement job."""
+    from vibe import runtime
+
+    deadline = time.monotonic() + timeout
+    while True:
+        job = runtime.read_json(runtime.get_restart_status_path())
+        if not isinstance(job, dict) or job.get("job_id") != job_id:
+            return None
+        if isinstance(job.get("ok"), bool):
+            return job
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(0.2, remaining))
+
+
 def cmd_upgrade():
     """Upgrade avibe-os to the latest version."""
     from core.install_integrity import verify_python_environment
@@ -18557,8 +18658,11 @@ def cmd_upgrade():
     if (hold := update_hold()) is not None:
         _emit_upgrade_advisory(format_cli_hold_message(hold))
         return 2
-    if blocked_upgrade_for_cli(__version__):
-        _emit_upgrade_advisory(_CLI_UPGRADE_RESTART_BLOCKED_MESSAGE)
+    if blocked := blocked_upgrade_for_cli(__version__):
+        if blocked.get("startup_refusal"):
+            _emit_upgrade_advisory(f"Update installed but not started. {blocked['detail']}")
+        else:
+            _emit_upgrade_advisory(_CLI_UPGRADE_RESTART_BLOCKED_MESSAGE)
         return 2
     print("Checking for updates...")
 
@@ -18680,7 +18784,7 @@ def cmd_upgrade():
         if result.returncode == 0:
             if not deferred_activation and restart is None and restart_error is None:
                 _prepare_show_runtime_after_install(current_vibe_path)
-            if restart_error is None:
+            if restart is None and restart_error is None and not deferred_activation:
                 print("\033[32mUpdate successful!\033[0m")
             if activation_postcommit_error:
                 _emit_upgrade_advisory(
@@ -18704,8 +18808,16 @@ def cmd_upgrade():
                 _emit_upgrade_advisory(_CLI_UPGRADE_RESTART_BLOCKED_MESSAGE)
                 return 2
             if restart is not None:
-                print("Restart scheduled to use the new version.")
+                print("Update installed. Restart scheduled to use the new version.")
                 _print_restart_job(restart)
+                # Outside the installation lock: the supervisor needs it to proceed.
+                completed = _wait_for_upgrade_restart(restart["job_id"])
+                if completed is not None:
+                    if completed["ok"]:
+                        print("Update successful! The service is running.")
+                        return 0
+                    print(f"Update installed but not started. {completed.get('error') or 'Restart failed.'}")
+                    return 2
                 print("Run `vibe status` to inspect the restart result and database migration progress.")
             else:
                 print("Avibe was not running; the new version will be used next time you start it.")
@@ -20485,6 +20597,19 @@ def build_parser():
     model_requests_export_parser.add_argument("--to", required=True, metavar="DIR", help="Directory to export into")
     _add_json_noop(model_requests_export_parser)
 
+    who = subparsers.add_parser('who', help='Who is doing what right now', error_help_command='vibe who --help')
+    who.add_argument('--all', action='store_true', help='Include Sessions active in the last 24 hours (at most 100)')
+    lookup = who.add_mutually_exclusive_group()
+    lookup.add_argument('--bot', metavar='HANDLE', help='Show one Bot and the Sessions it dispatched')
+    lookup.add_argument('--session-id', metavar='ID', help='Show one Session with every field')
+    _add_json_flag(who)
+    who_set = who.add_subparsers(dest='who_command').add_parser('set', help="Write this Session's own line",
+                                                                error_help_command='vibe who set --help')
+    own = who_set.add_mutually_exclusive_group()
+    own.add_argument('line', nargs='?', help='What this Session is doing')
+    own.add_argument('--clear', action='store_true', help='Remove the own line')
+    who_set.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='Print the row as JSON')
+
     harness_parser = subparsers.add_parser(
         "harness",
         help="Inspect unified Harness live state and anomalies",
@@ -21155,6 +21280,9 @@ def build_parser():
     data_cache_parser.add_argument("--until", help="Exclusive end time (ISO 8601 or relative value; default now).")
     data_cache_parser.add_argument("--session-id", help="Limit the report to one Session.")
     data_cache_parser.add_argument("--model", help="Limit the report to one served model id.")
+    data_cache_parser.add_argument("--creation-window", action="store_true", help="Bound source reads by row creation time; idle/classification still uses request start. Default: request-start window.")
+    data_cache_parser.add_argument("--lookback-hours", type=_non_negative_int, help="Hours before the creation window to search for a comparison baseline (default 1).")
+    data_cache_parser.add_argument("--print-sql", action="store_true", help="Print the bounded creation-window request SELECT for vibe data query instead of executing it.")
     _add_json_noop(data_cache_parser)
     data_query_parser = data_subparsers.add_parser(
         "query",
@@ -22136,6 +22264,8 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("schedule", "create"): "editor",
     ("schedule", "status"): "editor",
     ("schedule", "cancel"): "editor",
+    ("who",): "viewer",
+    ("who", "set"): "member",
     ("harness", "status"): "editor",
     ("task", "add"): "editor",
     ("task", "update"): "editor",
@@ -22572,6 +22702,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         if args.model_requests_command == "export":
             sys.exit(cmd_model_requests_export(args))
         parser.error("model-requests command is required")
+    if args.command == "who":
+        sys.exit(cmd_who(args))
     if args.command == "harness":
         if args.harness_command == "status":
             sys.exit(cmd_harness_status(args))
