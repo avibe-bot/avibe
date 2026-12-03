@@ -28,10 +28,10 @@ const designFrames = frames([
         onCodeChange={noop} onVerify={noop} onEnroll={noop} onLocal={noop} />
     </div>
   ), [1200, 800]),
+  ...bilingual('empty-clipboard-desktop', 'Desktop paste button with no code', () => (
+    <div className="bg-background p-4 text-foreground">
+      <PasteCodeAction disabled={false} platform="desktop" hint="empty" onPaste={noop} />
+    </div>
+  ), [400, 160]),
 ]);
-const emptyClipboard = bilingual('empty-clipboard-desktop', 'Desktop paste button with no code', () => (
-  <div className="bg-background p-4 text-foreground">
-    <PasteCodeAction disabled={false} platform="desktop" hint="empty" onPaste={noop} />
-  </div>
-), [400, 160]);
-export default frames([...designFrames, ...emptyClipboard]);
+export default designFrames;

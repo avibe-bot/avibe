@@ -16,31 +16,31 @@ export function PasteCodeButton({ value, disabled, platform, onChange }: {
   platform: SignInChromeValue['platform'];
   onChange: (code: string) => void;
 }) {
-  const [hint, setHint] = useState<PasteHint>(null);
+  const [feedback, setFeedback] = useState<{ hint: 'empty' | 'refused'; value: string } | null>(null);
+  if (feedback && (feedback.value !== value || disabled)) setFeedback(null);
   const read = useRef(0);
   // A system Paste prompt may outlive an edit, a submission, or the whole field.
   useLayoutEffect(() => {
-    setHint(null);
     return () => { read.current++; };
   }, [value, disabled]);
 
   async function paste() {
     const request = ++read.current;
-    setHint(null);
+    setFeedback(null);
     const native = platform === 'desktop' ? desktopPasteCodeReader() : null;
     let text: string | null;
     try {
       text = native ? await native() : await navigator.clipboard.readText();
     } catch {
-      if (read.current === request) setHint('refused');
+      if (read.current === request) setFeedback({ hint: 'refused', value });
       return;
     }
     if (read.current !== request) return;
-    if (text === null) setHint('empty');
+    if (text === null) setFeedback({ hint: 'empty', value });
     else if (CODE_PATTERN.test(text)) onChange(text);
   }
 
-  return <PasteCodeAction disabled={disabled} platform={platform} hint={hint} onPaste={paste} />;
+  return <PasteCodeAction disabled={disabled} platform={platform} hint={feedback?.hint ?? null} onPaste={paste} />;
 }
 
 /** The button and its live feedback, also drawn by the shipped design frames. */
