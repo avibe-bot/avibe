@@ -1800,7 +1800,9 @@ final class DirectPathAppTests: XCTestCase {
                 )
             )
         }
-        try await eventually { app.systemScheduleConfirmation != nil }
+        try await eventually(timeout: WebKitReadiness.launchedTransportOperation) {
+            app.systemScheduleConfirmation != nil
+        }
         let retry = Task { @MainActor in
             try await page.systemScheduleRequest(
                 scheduleParams(
@@ -1924,7 +1926,9 @@ final class DirectPathAppTests: XCTestCase {
                 try await page.systemScheduleRequest(scheduleParams(
                     requestID: "create-A", operationID: "operation-A", now: now))
             }
-            try await eventually { app.systemScheduleConfirmation != nil }
+            try await eventually(timeout: WebKitReadiness.launchedTransportOperation) {
+                app.systemScheduleConfirmation != nil
+            }
             app.confirmSystemSchedule(id: try XCTUnwrap(app.systemScheduleConfirmation).id)
             try await eventually { platform.isWaitingForPermission }
             let otherRequest = try XCTUnwrap(SystemScheduleRequest.parse(scheduleParams(
@@ -2737,7 +2741,9 @@ final class DirectPathAppTests: XCTestCase {
                 )
             )
         }
-        try await eventually { app.systemScheduleConfirmation != nil }
+        try await eventually(timeout: WebKitReadiness.launchedTransportOperation) {
+            app.systemScheduleConfirmation != nil
+        }
         let revokedConfirmation = try XCTUnwrap(app.systemScheduleConfirmation)
 
         // Drive the production provisional delegate before the old WebKit
@@ -9901,6 +9907,10 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
         guard continuation == nil else {
             throw LoadError.alreadyLoading
         }
+        let deadline = WebKitReadiness.pageLoadDeadline { [weak self] in
+            self?.finish(with: .failure($0))
+        }
+        defer { deadline.cancel() }
         try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
             loadingWebView = webView

@@ -2648,6 +2648,11 @@ private final class Loader: NSObject, WKNavigationDelegate {
 
     @MainActor
     func load(_ html: String, baseURL: URL, in webView: WKWebView) async throws {
+        let deadline = WebKitReadiness.pageLoadDeadline { [weak self] in
+            self?.continuation?.resume(throwing: $0)
+            self?.continuation = nil
+        }
+        defer { deadline.cancel() }
         try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
             webView.loadHTMLString(html, baseURL: baseURL)
