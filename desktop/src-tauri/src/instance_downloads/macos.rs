@@ -27,9 +27,9 @@ use url::Url;
 use crate::instance_client::{app_runtime_at, AppRuntime};
 
 thread_local! {
-    static VIEWS: RefCell<Vec<(Weak<WKWebView>, AppHandle, String)>> = RefCell::new(Vec::new());
+    static VIEWS: RefCell<Vec<(Weak<WKWebView>, AppHandle, String)>> = const { RefCell::new(Vec::new()) };
     // WKDownload.delegate is weak. Keep it alive through its terminal callback.
-    static DOWNLOADS: RefCell<Vec<(Retained<WKDownload>, Retained<Delegate>)>> = RefCell::new(Vec::new());
+    static DOWNLOADS: RefCell<Vec<(Retained<WKDownload>, Retained<Delegate>)>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(crate) fn register(native: &Retained<WKWebView>, view: &Webview) {
