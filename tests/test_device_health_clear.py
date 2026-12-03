@@ -120,7 +120,7 @@ def forbidden(*args, **kwargs):
 @pytest.mark.parametrize('role,source', [('viewer', 'email'), ('editor', 'email'), ('member', 'email'),
                                           ('owner', 'email'), ('owner', 'owner')])
 def test_current_instance_user_can_erase_but_gains_no_other_device_rights(install, monkeypatch, role, source, moved_clear_seed):
-    from core.handlers import mobile_health
+    from core.handlers import device_health_transaction, mobile_health
 
     store, owner_cookie, target = moved_clear_seed()
     owner = source == 'owner'
@@ -128,7 +128,7 @@ def test_current_instance_user_can_erase_but_gains_no_other_device_rights(instal
     calls = mock_device_access(monkeypatch, {subject: (role, source)})
     browser = client(owner_cookie if owner else login(install, subject, role))
     published = []
-    monkeypatch.setattr(mobile_store, 'publish_mobile_schedule_changed', lambda: published.append(True))
+    monkeypatch.setattr(device_health_transaction, 'changed', lambda: published.append(True))
     swept(store)
     monkeypatch.setattr(mobile_health, 'live_owner', forbidden)  # The list never asks who owns the instance.
     data = listing(browser)
@@ -150,6 +150,7 @@ def test_current_instance_user_can_erase_but_gains_no_other_device_rights(instal
 
 def test_targeted_revoke_keeps_history_and_old_owner_is_not_an_erasure_fence(install, monkeypatch, moved_clear_seed):
     store, cookie, target = moved_clear_seed()
+    swept(store)  # Establish the original owner before asking for targeted withdrawal.
     owner = client(cookie)
     assert sign_out(owner, target + '/health/revoke').status_code == 200
     assert counts(store)[0] == 0 and counts(store)[1] > 0
@@ -508,9 +509,10 @@ def test_device_health_does_not_use_cached_revision_if_another_process_updates_d
 
 def test_registry_writer_is_excluded_during_revoke_but_not_cloud_or_notification(install, monkeypatch, moved_clear_seed):
     from config.paths import get_sqlite_state_path
+    from core.handlers import device_health_transaction
 
     store, cookie, _ = moved_clear_seed()
-    original = MobileStore.revoke
+    original = MobileStore.revoke_locked
     request = remote_access._device_json_request
     ordering = []
     def begin_signout():
@@ -520,17 +522,17 @@ def test_registry_writer_is_excluded_during_revoke_but_not_cloud_or_notification
         begin_signout()
         ordering.append('unlocked proof')
         return request(*args, **kwargs)
-    def revoke(store, **kwargs):
+    def revoke(store, conn, **kwargs):
         with pytest.raises(sqlite3.OperationalError, match='locked'):
             begin_signout()
         ordering.append('guarded revoke')
-        return original(store, **kwargs)
+        return original(store, conn, **kwargs)
     def notify():
         begin_signout()
         ordering.append('unlocked notification')
     monkeypatch.setattr(remote_access, '_device_json_request', issuer)
-    monkeypatch.setattr(MobileStore, 'revoke', revoke)
-    monkeypatch.setattr(mobile_store, 'publish_mobile_schedule_changed', notify)
+    monkeypatch.setattr(MobileStore, 'revoke_locked', revoke)
+    monkeypatch.setattr(device_health_transaction, 'changed', notify)
     assert clear(client(cookie)).status_code == 200
     assert ordering == ['unlocked proof', 'guarded revoke', 'unlocked notification'] and not counts(store)[1]
 
