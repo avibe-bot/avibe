@@ -39,10 +39,8 @@ def test_deferred_routes(tmp_path, monkeypatch, request, phase, action):
     monkeypatch.setattr(binding_unbind, 'send_original', lambda *a, **kw: 'unbound')
     registry = paths.get_sqlite_state_path()
     private = registry.parent / 'mobile'
-    off = instance_address._health_connected(), instance_address._health_held()
-    assert off == ((True, True) if phase == 'pair' else (False, False))
-    from tests.device_channel_fixture import enable_channel
-    enable_channel(monkeypatch)  # install the same routes the switched process registers at import
+    expected = {'pair': (True, True), 'pending-connect': (None, True), 'no-file': (False, False)}[phase]
+    assert (instance_address._health_connected(), instance_address._health_held()) == expected
     assert device_channel_release.SHIPS_V1
     visible = handoff.processes.Generation(fake_pid(), '1234.5', 'service')
     with monkeypatch.context() as census:
@@ -82,7 +80,6 @@ def test_deferred_routes(tmp_path, monkeypatch, request, phase, action):
             return res.get_json()
 
         info = call('/api/instance-address')
-        expected = (None, True) if phase == 'pending-connect' else off
         assert (info['health']['connected'], info['health']['held']) == expected
         catalog = call('/api/devices')
         assert any(row['id'] == 'host' for row in catalog['mine'])

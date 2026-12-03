@@ -480,9 +480,10 @@ def test_guarded_health_store_visibility_and_first_start(tmp_path, monkeypatch, 
     config = V2Config.load()
     if layout.endswith('-blocker'):
         from vibe import instance_address
-        # Read the switch-off answer on this exact released registry, before
-        # startup acquires a lock or selects the migration target.
-        off_health = (instance_address._health_connected(), instance_address._health_held())
+        # The installed reader never opens a released private file to decide
+        # whether an unassociated installation has Health data.
+        expected_health = (True, True) if layout == 'protected-blocker' else (None, True)
+        assert (instance_address._health_connected(), instance_address._health_held()) == expected_health
     restarts = []
     monkeypatch.setattr(restart_supervisor, 'schedule_restart', lambda **kw: restarts.append(kw))
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
@@ -512,14 +513,7 @@ def test_guarded_health_store_visibility_and_first_start(tmp_path, monkeypatch, 
             prepare(config)
         assert handoff.cut_state() == 'predecessor' and private.stat().st_ino == inode
         if layout.endswith('-blocker'):
-            if layout in ('pending-blocker', 'protected-local-blocker'):
-                # A released file exists but no signed association identifies it.
-                # No private open is allowed just to distinguish these two homes.
-                assert off_health == ((True, True) if protected else (False, False))
-                expected = (None, True)
-            else:
-                expected = off_health
-            assert (instance_address._health_connected(), instance_address._health_held()) == expected
+            assert (instance_address._health_connected(), instance_address._health_held()) == expected_health
         with closing(sqlite3.connect(registry)) as db:
             from storage.compatibility import read_compatibility_epoch
             assert read_compatibility_epoch(db) == 3
