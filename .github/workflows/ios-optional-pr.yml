@@ -18,6 +18,11 @@ on:
         description: "Exact 40-character PR head commit SHA to test manually (never RC proof)"
         required: true
         type: string
+      only_fixture_test:
+        description: "Optional exact Class.method from ios/ci/test-owners.tsv (kind=fixture); omit for 4-shard optional PR run"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -51,16 +56,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      source_sha: ${{ steps.resolve.outputs.source_sha }}
-      workflow_sha: ${{ steps.resolve.outputs.workflow_sha }}
+      source_sha: ${{ steps.dispatch.outputs.source_sha }}
+      workflow_sha: ${{ steps.dispatch.outputs.workflow_sha }}
+      execution_mode: ${{ steps.resolve_fixture.outputs.execution_mode || steps.dispatch.outputs.execution_mode }}
+      only_fixture_test: ${{ steps.resolve_fixture.outputs.only_fixture_test || '' }}
+      fixture_method: ${{ steps.resolve_fixture.outputs.fixture_method || '' }}
+      fixture_target: ${{ steps.resolve_fixture.outputs.fixture_target || '' }}
+      fixture_scheme: ${{ steps.resolve_fixture.outputs.fixture_scheme || '' }}
+      fixture_owner: ${{ steps.resolve_fixture.outputs.fixture_owner || '' }}
+      fixture_node_mode: ${{ steps.resolve_fixture.outputs.fixture_node_mode || 'none' }}
     steps:
       - name: Validate manual optional-PR dispatch inputs
-        id: resolve
+        id: dispatch
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF: ${{ github.ref }}
           GITHUB_SHA: ${{ github.sha }}
           INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
+          INPUT_ONLY_FIXTURE_TEST: ${{ inputs.only_fixture_test }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -71,6 +84,7 @@ jobs:
           event = os.environ["GITHUB_EVENT_NAME"]
           workflow_sha = os.environ["GITHUB_SHA"].strip().lower()
           source_sha = os.environ["INPUT_SOURCE_SHA"].strip().lower()
+          raw_only_fixture_test = os.environ.get("INPUT_ONLY_FIXTURE_TEST", "")
 
           if ref != "refs/heads/master":
               raise SystemExit(f"::error::ios-optional-pr must run from refs/heads/master, got {ref!r}")
@@ -81,15 +95,56 @@ jobs:
           if not re.fullmatch(r"[0-9a-f]{40}", source_sha):
               raise SystemExit(f"::error::ios-optional-pr requires an exact 40-hex source_sha, got {source_sha!r}")
 
+          needs_fixture_resolve = raw_only_fixture_test != ""
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
               handle.write(f"source_sha={source_sha}\n")
               handle.write(f"workflow_sha={workflow_sha}\n")
-          print(f"Resolved ios-optional-pr (non-RC): source_sha={source_sha} workflow_sha={workflow_sha}")
+              handle.write(f"needs_fixture_resolve={'true' if needs_fixture_resolve else 'false'}\n")
+              if not needs_fixture_resolve:
+                  handle.write("execution_mode=shards\n")
+              else:
+                  handle.write("execution_mode=\n")
+          print(
+              f"Resolved ios-optional-pr dispatch (non-RC): source_sha={source_sha} "
+              f"workflow_sha={workflow_sha} needs_fixture_resolve={needs_fixture_resolve}"
+          )
           PY
+
+      - name: Checkout trusted workflow commit for fixture validation
+        if: steps.dispatch.outputs.needs_fixture_resolve == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ steps.dispatch.outputs.workflow_sha }}
+          fetch-depth: 1
+
+      - name: Resolve and validate only_fixture_test against candidate test-owners.tsv
+        id: resolve_fixture
+        if: steps.dispatch.outputs.needs_fixture_resolve == 'true'
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          SOURCE_SHA: ${{ steps.dispatch.outputs.source_sha }}
+          WORKFLOW_SHA: ${{ steps.dispatch.outputs.workflow_sha }}
+          INPUT_ONLY_FIXTURE_TEST: ${{ inputs.only_fixture_test }}
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$WORKFLOW_SHA" ]; then
+            echo "::error::Prepare checked out $actual, expected trusted workflow_sha $WORKFLOW_SHA." >&2
+            exit 1
+          fi
+          if [ "$SOURCE_SHA" != "$WORKFLOW_SHA" ]; then
+            git fetch --no-tags --depth=1 origin "$SOURCE_SHA"
+          fi
+          git cat-file -e "${SOURCE_SHA}^{commit}"
+          python3 -I ios/scripts/optional_fixture_test.py resolve --repo "$PWD"
 
   gate-build:
     name: gate-build
     needs: prepare
+    if: >-
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.execution_mode == 'shards'
     runs-on: xcode-27
     timeout-minutes: 45
     env:
@@ -219,6 +274,7 @@ jobs:
     name: gate-shard (${{ matrix.shard }})
     needs: [prepare, gate-build]
     if: >-
+      needs.prepare.outputs.execution_mode == 'shards' &&
       needs.gate-build.result == 'success' &&
       needs.gate-build.outputs.plan != '' &&
       needs.gate-build.outputs.products != ''
@@ -323,7 +379,10 @@ jobs:
   ios-optional-pr-verdict:
     name: ios-optional-pr-verdict
     needs: [prepare, gate-build, gate-shard]
-    if: always()
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.execution_mode == 'shards'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -415,3 +474,110 @@ jobs:
           path: ${{ runner.temp }}/gate-proof
           retention-days: 14
           if-no-files-found: error
+
+  fixture-test:
+    name: fixture-test
+    needs: prepare
+    if: >-
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.execution_mode == 'fixture'
+    runs-on: xcode-27
+    timeout-minutes: 30
+    env:
+      IOS_GATE_MODE: optional-pr-fixture
+      SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+      WORKFLOW_SHA: ${{ needs.prepare.outputs.workflow_sha }}
+      WORKFLOW_REF: ${{ github.ref }}
+      WORKFLOW_PATH: .github/workflows/ios-optional-pr.yml
+      INPUT_ONLY_FIXTURE_TEST: ${{ inputs.only_fixture_test }}
+      FIXTURE_METHOD: ${{ needs.prepare.outputs.fixture_method }}
+      FIXTURE_TARGET: ${{ needs.prepare.outputs.fixture_target }}
+      FIXTURE_SCHEME: ${{ needs.prepare.outputs.fixture_scheme }}
+      FIXTURE_OWNER: ${{ needs.prepare.outputs.fixture_owner }}
+      FIXTURE_NODE_MODE: ${{ needs.prepare.outputs.fixture_node_mode }}
+    steps:
+      - name: Checkout candidate source commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          path: candidate
+          fetch-depth: 1
+
+      - name: Checkout trusted workflow commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.workflow_sha }}
+          path: trusted
+          fetch-depth: 1
+
+      - name: Confirm exact candidate and trusted commits
+        run: |
+          set -euo pipefail
+          actual_source="$(git -C candidate rev-parse HEAD)"
+          if [ "$actual_source" != "$SOURCE_SHA" ]; then
+            echo "::error::Checked out candidate $actual_source, expected source_sha $SOURCE_SHA." >&2
+            exit 1
+          fi
+          actual_workflow="$(git -C trusted rev-parse HEAD)"
+          if [ "$actual_workflow" != "$WORKFLOW_SHA" ]; then
+            echo "::error::Checked out trusted $actual_workflow, expected workflow_sha $WORKFLOW_SHA." >&2
+            exit 1
+          fi
+
+      - name: Check pinned Xcode toolchain
+        run: ${{ env.IOS_TOOLCHAIN_CHECK }}
+
+      - name: Select the pinned iPhone 18 Pro / iOS 27.2 simulator
+        run: |
+          set -euo pipefail
+          xcrun simctl list devices available --json > "$RUNNER_TEMP/ios-simulators.json"
+          simulator_id="$(python3 -I trusted/ios/scripts/select_simulator.py "$RUNNER_TEMP/ios-simulators.json")"
+          echo "SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"
+
+      - name: Prepare published iroh App artifact
+        working-directory: candidate
+        run: python3 ios/scripts/prepare_iroh_app.py stage --staging ios/Avibe/IrohLib
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: candidate/ui/package-lock.json
+
+      - name: Build bundled mobile UI
+        working-directory: candidate/ui
+        run: |
+          npm ci
+          npm run build:mobile
+
+      - name: Generate the App's license notices
+        working-directory: candidate
+        run: python3 ios/scripts/app_licenses.py generate --bundle ios/Avibe/Resources/MobileApp --support-zip ios/Avibe/IrohLib/IrohLib-support.zip
+
+      - name: Verify bundled mobile UI
+        working-directory: candidate
+        run: ios/scripts/verify_mobile_bundle.sh ios/Avibe/Resources/MobileApp
+
+      - name: Build single fixture scheme
+        run: python3 -I "$GITHUB_WORKSPACE/trusted/ios/scripts/optional_fixture_test.py" build --candidate "$GITHUB_WORKSPACE/candidate"
+
+      - name: Prepare fixture, run single method, and verify xcresult
+        run: python3 -I "$GITHUB_WORKSPACE/trusted/ios/scripts/optional_fixture_test.py" run --candidate "$GITHUB_WORKSPACE/candidate"
+
+      - name: Upload optional single-fixture evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ios-optional-pr-fixture-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fixture-evidence
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload failed single-fixture xcresult diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ios-optional-pr-fixture-xcresult-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fixture-xcresults
+          retention-days: 7
+          if-no-files-found: ignore

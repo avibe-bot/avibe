@@ -725,14 +725,30 @@ def test_ios_gate_workflow_is_dispatch_only_and_wires_all_method_gate_env_and_pa
     assert opt['run-name'] == 'ios-optional-pr ${{ inputs.source_sha }}'
     opt_triggers = opt.get(True) or opt.get('on')
     assert set(opt_triggers) == {'workflow_dispatch'}
-    assert set(opt_triggers['workflow_dispatch']['inputs']) == {'source_sha'}
+    opt_inputs = opt_triggers['workflow_dispatch']['inputs']
+    assert set(opt_inputs) == {'source_sha', 'only_fixture_test'}
+    assert opt_inputs['source_sha']['required'] is True
+    assert opt_inputs['only_fixture_test']['required'] is False
+    assert opt_inputs['only_fixture_test']['default'] == ''
+    assert opt_inputs['only_fixture_test']['type'] == 'string'
     assert opt['permissions'] == {'contents': 'read'}
     assert opt['concurrency']['cancel-in-progress'] is False
     opt_jobs = opt['jobs']
-    assert set(opt_jobs) == {'prepare', 'gate-build', 'gate-shard', 'ios-optional-pr-verdict'}
+    assert set(opt_jobs) == {'prepare', 'gate-build', 'gate-shard', 'ios-optional-pr-verdict', 'fixture-test'}
     for name in ('gate-build', 'gate-shard', 'ios-optional-pr-verdict'):
         assert opt_jobs[name]['env']['IOS_GATE_MODE'] == 'optional-pr', name
         assert opt_jobs[name]['env']['WORKFLOW_PATH'] == '.github/workflows/ios-optional-pr.yml', name
+    fixture_job = opt_jobs['fixture-test']
+    assert fixture_job['runs-on'] == 'xcode-27'
+    assert 'strategy' not in fixture_job
+    assert 'permissions' not in fixture_job
+    assert fixture_job['env']['IOS_GATE_MODE'] == 'optional-pr-fixture'
+    assert fixture_job['env']['WORKFLOW_PATH'] == '.github/workflows/ios-optional-pr.yml'
+    fixture_uploads = [s['with']['name'] for s in fixture_job['steps'] if s.get('uses', '').startswith('actions/upload-artifact@')]
+    assert fixture_uploads == [
+        'ios-optional-pr-fixture-evidence-${{ github.run_attempt }}',
+        'ios-optional-pr-fixture-xcresult-${{ github.run_attempt }}',
+    ]
     opt_uploads = [s['with']['name'] for s in opt_jobs['ios-optional-pr-verdict']['steps'] if s.get('uses', '').startswith('actions/upload-artifact@')]
     assert opt_uploads == ['ios-optional-pr-proof-${{ github.run_attempt }}']
 
@@ -1818,3 +1834,481 @@ def test_ios_workflows_external_action_pins_match_distinct_repo_workflow(tmp_pat
     )
     with pytest.raises(ValueError, match='unpinned or non-40-hex'):
         verify_ios_workflow_action_pins(sandbox)
+
+
+SHOW_HOME_CLASS_METHOD = 'ShowHomeScreenUITests.testSharePanelShowsTextOnlyHomeScreenGuidance'
+
+
+def test_optional_fixture_tsv_resolution_positive_and_negative_controls(tmp_path):
+    """Positive & negative controls for ios-optional-pr only_fixture_test TSV resolution."""
+    from ios.scripts import optional_fixture_test as opt_fix
+
+    owners_text = (DATA / 'test-owners.tsv').read_text(encoding='utf-8')
+    reviewed_text = (DATA / 'reviewed-tests.tsv').read_text(encoding='utf-8')
+
+    # Positive control: live repo TSV resolves exact target Class.method cleanly.
+    resolved = opt_fix.resolve_fixture_test(
+        SHOW_HOME_CLASS_METHOD,
+        owners_text,
+        reviewed_tsv_text=reviewed_text,
+        source_sha='a' * 40,
+    )
+    assert resolved == opt_fix.ResolvedFixtureTest(
+        only_fixture_test=SHOW_HOME_CLASS_METHOD,
+        full_method=SHOW_HOME,
+        target='AvibeSheetFixtureTests',
+        cls='ShowHomeScreenUITests',
+        method='testSharePanelShowsTextOnlyHomeScreenGuidance',
+        scheme='AvibeSheetFixture',
+        owner='ios/scripts/show_home_fixture.py',
+        node_mode='setup',
+        grant_microphone_bundle_id='bot.avibe.ios.sheet-fixture',
+    )
+
+    # Positive control: Git blob resolution against real HEAD reads TSVs purely as Git data.
+    head_sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    git_resolved = opt_fix.resolve_fixture_from_git(ROOT, head_sha, SHOW_HOME_CLASS_METHOD)
+    assert git_resolved == resolved
+
+    # Negative controls: wrong kind (external, retired, retained-nightly, reviewed GATING/NIGHTLY).
+    for bad_method, expected_err in (
+        ('RealBundleCaptureUITests.testRealBundledPageCaptureMatrix', "disposition 'external'"),
+        ('DirectIrohInteropTests.testEngine', "disposition 'external'"),
+        ('DirectPublicBackendTests.testOnlyPublicUnicastIPv4AddressesAreAllowed', "disposition 'retired'"),
+        ('DirectPathAppTests.testAReplacementAnswerCountsTheDirectRelayOnTheIrohTransportsPathOnce', "disposition 'retained-nightly'"),
+        ('NavigationPolicyTests.testConfiguredOriginRequiresHTTPSAndCanonicalizesToOrigin', 'not a fixture method'),
+    ):
+        with pytest.raises(ValueError, match=expected_err):
+            opt_fix.resolve_fixture_test(bad_method, owners_text, reviewed_tsv_text=reviewed_text)
+
+    # Negative controls: unknown / missing row never falls back to RC.
+    for unknown in ('ShowHomeScreenUITests.testDoesNotExist', 'UnknownSuite.testMissing'):
+        with pytest.raises(ValueError, match='Unknown only_fixture_test.*refusing to fall back'):
+            opt_fix.resolve_fixture_test(unknown, owners_text, reviewed_tsv_text=reviewed_text)
+
+    # Negative controls: missing row when removed from test-owners.tsv.
+    owners_without_show_home = '\n'.join(
+        line for line in owners_text.splitlines() if SHOW_HOME not in line
+    ) + '\n'
+    with pytest.raises(ValueError, match='Unknown only_fixture_test'):
+        opt_fix.resolve_fixture_test(SHOW_HOME_CLASS_METHOD, owners_without_show_home, reviewed_tsv_text=reviewed_text)
+
+    # Negative controls: unsupported kind=fixture owners fail closed with clear reason.
+    for unsupported_method, bad_owner in (
+        ('NativeScreenCaptureTests.testCaptureNativeScreens', 'scripts/ci_native_pr_tests.py'),
+        ('ShowShareForegroundTests.testRealShowControlsPresentTheSystemSheetInBothLanguagesAndThemes', 'ios/scripts/show_share_foreground.mjs'),
+    ):
+        with pytest.raises(ValueError, match=f'Unsupported fixture owner.*{re.escape(bad_owner)}'):
+            opt_fix.resolve_fixture_test(unsupported_method, owners_text, reviewed_tsv_text=reviewed_text)
+
+    # Negative control: custom unknown owner and incompatible target/prefix for show_home_fixture.py.
+    extra_unknown_owner = owners_text + 'AvibeSheetFixtureTests/ShowHomeScreenUITests/testCustom\tfixture\tios/scripts/custom.py\n'
+    with pytest.raises(ValueError, match='Unsupported fixture owner'):
+        opt_fix.resolve_fixture_test('ShowHomeScreenUITests.testCustom', extra_unknown_owner, reviewed_tsv_text=reviewed_text)
+
+    wrong_prefix_owner = owners_text + 'AvibeSheetFixtureTests/OtherUITests/testWrongPrefix\tfixture\tios/scripts/show_home_fixture.py\n'
+    with pytest.raises(ValueError, match='incompatible with owner'):
+        opt_fix.resolve_fixture_test('OtherUITests.testWrongPrefix', wrong_prefix_owner, reviewed_tsv_text=reviewed_text)
+
+    # Negative controls: ambiguous Class.method (duplicate across targets in test-owners.tsv OR across test-owners + reviewed-tests).
+    ambiguous_owners = (
+        owners_text
+        + 'AvibeTests/ShowHomeScreenUITests/testSharePanelShowsTextOnlyHomeScreenGuidance\tfixture\tios/scripts/show_home_fixture.py\n'
+    )
+    with pytest.raises(ValueError, match='Ambiguous only_fixture_test'):
+        opt_fix.resolve_fixture_test(SHOW_HOME_CLASS_METHOD, ambiguous_owners, reviewed_tsv_text=reviewed_text)
+
+    ambiguous_reviewed = (
+        reviewed_text
+        + 'AvibeTests\tShowHomeScreenUITests\ttestSharePanelShowsTextOnlyHomeScreenGuidance\tGATING\t1.0\tdup\n'
+    )
+    with pytest.raises(ValueError, match='Ambiguous only_fixture_test'):
+        opt_fix.resolve_fixture_test(SHOW_HOME_CLASS_METHOD, owners_text, reviewed_tsv_text=ambiguous_reviewed)
+
+    # Negative controls: injection / filter expressions / whitespace / bad syntax rejected before TSV lookup.
+    for bad_input in (
+        '',
+        '   ',
+        f' {SHOW_HOME_CLASS_METHOD}',
+        f'{SHOW_HOME_CLASS_METHOD} ',
+        f'{SHOW_HOME_CLASS_METHOD}\n',
+        SHOW_HOME,
+        'ShowHomeScreenUITests.*',
+        'ShowHomeScreenUITests',
+        'ShowHomeScreenUITests.helperNotStartingWithTest',
+        'ShowHomeScreenUITests.testFoo;id',
+        '$(whoami).testFoo',
+        '-only-testing:AvibeTests',
+    ):
+        with pytest.raises(ValueError, match='Invalid only_fixture_test'):
+            opt_fix.resolve_fixture_test(bad_input, owners_text, reviewed_tsv_text=reviewed_text)
+
+    # Negative control: malformed TSV header and missing TSV on a git commit fail closed.
+    with pytest.raises(ValueError, match='Wrong TSV header'):
+        opt_fix.resolve_fixture_test(SHOW_HOME_CLASS_METHOD, 'bad\theader\n')
+    bare_repo = tmp_path / 'empty-git'
+    bare_repo.mkdir()
+    subprocess.run(['git', 'init', '-q'], cwd=bare_repo, check=True)
+    subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=bare_repo, check=True)
+    subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=bare_repo, check=True)
+    (bare_repo / 'README.md').write_text('no tsv\n', encoding='utf-8')
+    subprocess.run(['git', 'add', 'README.md'], cwd=bare_repo, check=True)
+    subprocess.run(['git', 'commit', '-q', '-m', 'init'], cwd=bare_repo, check=True)
+    empty_sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=bare_repo, text=True).strip()
+    with pytest.raises(ValueError, match='Missing ios/ci/test-owners.tsv'):
+        opt_fix.resolve_fixture_from_git(bare_repo, empty_sha, SHOW_HOME_CLASS_METHOD)
+
+
+def test_optional_fixture_workflow_job_graph_mutual_exclusion_and_trusted_boundaries(tmp_path):
+    """Execute real ios-optional-pr prepare step and verify mutually exclusive Mac job graphs."""
+    wf_text = (ROOT / '.github/workflows/ios-optional-pr.yml').read_text(encoding='utf-8')
+    wf = yaml.safe_load(wf_text)
+    jobs = wf['jobs']
+
+    # 1. Execute the real prepare dispatch step for empty, named, and whitespace-only inputs.
+    dispatch_step = next(s for s in jobs['prepare']['steps'] if s.get('id') == 'dispatch')
+    source_sha = 'a' * 40
+    workflow_sha = 'b' * 40
+    for raw_input, exp_needs_resolve, exp_mode in (
+        ('', 'false', 'shards'),
+        (SHOW_HOME_CLASS_METHOD, 'true', ''),
+        ('   ', 'true', ''),
+    ):
+        gh_out = tmp_path / f'dispatch-{abs(hash(raw_input))}'
+        env = {
+            **os.environ,
+            'GITHUB_EVENT_NAME': 'workflow_dispatch',
+            'GITHUB_REF': 'refs/heads/master',
+            'GITHUB_SHA': workflow_sha,
+            'INPUT_SOURCE_SHA': source_sha,
+            'INPUT_ONLY_FIXTURE_TEST': raw_input,
+            'GITHUB_OUTPUT': str(gh_out),
+        }
+        res = subprocess.run(['bash', '-e', '-c', dispatch_step['run']], env=env, capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr
+        outs = dict(line.split('=', 1) for line in gh_out.read_text(encoding='utf-8').splitlines())
+        assert outs['source_sha'] == source_sha
+        assert outs['workflow_sha'] == workflow_sha
+        assert outs['needs_fixture_resolve'] == exp_needs_resolve
+        assert outs['execution_mode'] == exp_mode
+
+    # 2. Verify Mac job graph mutual exclusion between empty (shards) and named (fixture) modes.
+    mac_jobs = {name for name, cfg in jobs.items() if cfg.get('runs-on') == 'xcode-27'}
+    assert mac_jobs == {'gate-build', 'gate-shard', 'fixture-test'}
+    assert 'strategy' not in jobs['fixture-test']
+    assert jobs['gate-shard']['strategy']['matrix'] == {'shard': [0, 1, 2, 3]}
+
+    def eval_job_if(expr: str, *, prepare_result: str, execution_mode: str, gate_build_result: str = 'skipped',
+                    gate_build_plan: str = '', gate_build_products: str = '') -> bool:
+        py_expr = ' '.join(expr.split())
+        replacements = {
+            'always()': 'True',
+            "needs.prepare.result == 'success'": repr(prepare_result == 'success'),
+            "needs.prepare.outputs.execution_mode == 'shards'": repr(execution_mode == 'shards'),
+            "needs.prepare.outputs.execution_mode == 'fixture'": repr(execution_mode == 'fixture'),
+            "needs.gate-build.result == 'success'": repr(gate_build_result == 'success'),
+            "needs.gate-build.outputs.plan != ''": repr(gate_build_plan != ''),
+            "needs.gate-build.outputs.products != ''": repr(gate_build_products != ''),
+            '&&': 'and',
+            '||': 'or',
+        }
+        for token, val in replacements.items():
+            py_expr = py_expr.replace(token, val)
+        assert set(re.findall(r'[A-Za-z_][A-Za-z0-9_.-]*', py_expr)) <= {'True', 'False', 'and', 'or'}, py_expr
+        return bool(eval(py_expr, {'__builtins__': {}}))  # noqa: S307
+
+    # Empty input (execution_mode='shards'): gate-build + gate-shard + verdict run; fixture-test skipped.
+    assert eval_job_if(jobs['gate-build']['if'], prepare_result='success', execution_mode='shards') is True
+    assert eval_job_if(
+        jobs['gate-shard']['if'], prepare_result='success', execution_mode='shards',
+        gate_build_result='success', gate_build_plan='p' * 64, gate_build_products='123',
+    ) is True
+    assert eval_job_if(jobs['ios-optional-pr-verdict']['if'], prepare_result='success', execution_mode='shards') is True
+    assert eval_job_if(jobs['fixture-test']['if'], prepare_result='success', execution_mode='shards') is False
+
+    # Named input (execution_mode='fixture'): ONLY fixture-test (single Mac) runs; 0 gate-build/shard/verdict jobs.
+    assert eval_job_if(jobs['fixture-test']['if'], prepare_result='success', execution_mode='fixture') is True
+    assert eval_job_if(jobs['gate-build']['if'], prepare_result='success', execution_mode='fixture') is False
+    assert eval_job_if(jobs['gate-shard']['if'], prepare_result='success', execution_mode='fixture') is False
+    assert eval_job_if(jobs['ios-optional-pr-verdict']['if'], prepare_result='success', execution_mode='fixture') is False
+
+    # Prepare failure: ZERO Mac jobs and ZERO verdict jobs run.
+    for jname in ('gate-build', 'gate-shard', 'ios-optional-pr-verdict', 'fixture-test'):
+        assert eval_job_if(jobs[jname]['if'], prepare_result='failure', execution_mode='') is False, jname
+
+    # 3. Trusted validator boundary: input passed only as env data, never interpolated into run:,
+    #    and validator runs isolated (`python3 -I`) from trusted workflow_sha checkout, never candidate.
+    for jname, jcfg in jobs.items():
+        for step in jcfg.get('steps', []):
+            run_body = step.get('run', '')
+            assert 'inputs.only_fixture_test' not in run_body, (jname, step.get('name'))
+    resolve_checkout = next(
+        s for s in jobs['prepare']['steps'] if s.get('uses', '').startswith('actions/checkout@')
+    )
+    assert resolve_checkout['with']['ref'] == '${{ steps.dispatch.outputs.workflow_sha }}'
+    resolve_step = next(s for s in jobs['prepare']['steps'] if s.get('id') == 'resolve_fixture')
+    assert 'python3 -I ios/scripts/optional_fixture_test.py resolve' in resolve_step['run']
+
+    fixture_checkouts = [s for s in jobs['fixture-test']['steps'] if s.get('uses', '').startswith('actions/checkout@')]
+    assert [(s['with']['path'], s['with']['ref']) for s in fixture_checkouts] == [
+        ('candidate', '${{ needs.prepare.outputs.source_sha }}'),
+        ('trusted', '${{ needs.prepare.outputs.workflow_sha }}'),
+    ]
+    fixture_runs = [s.get('run', '') for s in jobs['fixture-test']['steps']]
+    assert any(
+        'python3 -I "$GITHUB_WORKSPACE/trusted/ios/scripts/optional_fixture_test.py" build --candidate "$GITHUB_WORKSPACE/candidate"'
+        in r for r in fixture_runs
+    )
+    assert any(
+        'python3 -I "$GITHUB_WORKSPACE/trusted/ios/scripts/optional_fixture_test.py" run --candidate "$GITHUB_WORKSPACE/candidate"'
+        in r for r in fixture_runs
+    )
+    assert 'ios-gate-rc-proof-' not in wf_text
+
+
+def test_optional_fixture_single_mac_run_and_xcresult_positive_and_negative_controls(tmp_path, monkeypatch, capsys):
+    """Positive & negative controls for single-Mac fixture execution and strict xcresult verification."""
+    from contextlib import contextmanager
+    from ios.scripts import optional_fixture_test as opt_fix
+
+    # 1. Create a real candidate git repo containing the real ios/ci TSVs.
+    cand = tmp_path / 'candidate'
+    shutil.copytree(DATA, cand / 'ios/ci')
+    subprocess.run(['git', 'init', '-q'], cwd=cand, check=True)
+    subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=cand, check=True)
+    subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=cand, check=True)
+    subprocess.run(['git', 'add', 'ios/ci'], cwd=cand, check=True)
+    subprocess.run(['git', 'commit', '-q', '-m', 'candidate'], cwd=cand, check=True)
+    source_sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=cand, text=True).strip()
+    workflow_sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+
+    outer_sim = '11111111-1111-4111-8111-111111111111'
+    owned_sim = '22222222-2222-4222-8222-222222222222'
+    summary_file = tmp_path / 'summary.md'
+    for k, v in {
+        'GITHUB_EVENT_NAME': 'workflow_dispatch',
+        'GITHUB_REPOSITORY': 'avibe-bot/avibe',
+        'GITHUB_RUN_ID': '9001',
+        'GITHUB_RUN_ATTEMPT': '1',
+        'WORKFLOW_REF': 'refs/heads/master',
+        'WORKFLOW_PATH': '.github/workflows/ios-optional-pr.yml',
+        'IOS_GATE_MODE': 'optional-pr-fixture',
+        'SOURCE_SHA': source_sha,
+        'WORKFLOW_SHA': workflow_sha,
+        'INPUT_ONLY_FIXTURE_TEST': SHOW_HOME_CLASS_METHOD,
+        'FIXTURE_METHOD': SHOW_HOME,
+        'FIXTURE_TARGET': 'AvibeSheetFixtureTests',
+        'FIXTURE_SCHEME': 'AvibeSheetFixture',
+        'FIXTURE_OWNER': 'ios/scripts/show_home_fixture.py',
+        'FIXTURE_NODE_MODE': 'setup',
+        'SIMULATOR_ID': outer_sim,
+        'GITHUB_STEP_SUMMARY': str(summary_file),
+    }.items():
+        monkeypatch.setenv(k, v)
+
+    temp = tmp_path / 'runner-temp'
+    products = temp / opt_fix.transport.PRODUCTS
+    products.mkdir(parents=True)
+    (products / 'AvibeSheetFixture.xctestrun').write_text('stub', encoding='utf-8')
+
+    passing_report = {
+        'testNodes': [{
+            'nodeType': 'UI test bundle',
+            'name': 'AvibeSheetFixtureTests',
+            'result': 'Passed',
+            'children': [{
+                'nodeType': 'Test Case',
+                'nodeIdentifier': 'ShowHomeScreenUITests/testSharePanelShowsTextOnlyHomeScreenGuidance()',
+                'result': 'Passed',
+            }],
+        }],
+    }
+
+    seen_simctl: list[list[str]] = []
+    seen_xcodebuild: list[tuple[list[str], dict[str, str]]] = []
+    node_verified: list[tuple[str, Path, bool]] = []
+
+    def fake_verify_node(env, *, expected_version, root, require_vite):
+        node_verified.append((expected_version, Path(root), require_vite))
+        return Path('/fake/node')
+
+    @contextmanager
+    def fake_show_home_env(required, env, tmp_dir):
+        assert required == [SHOW_HOME]
+        assert Path.cwd().resolve() == cand.resolve()
+        yield {
+            **env,
+            'SIMULATOR_ID': owned_sim,
+            'TEST_RUNNER_AVIBE_FIXTURE_SHOW_HOME_URL': 'https://127.0.0.1:43210/e2e/show-home-native/fixture.html',
+        }
+
+    orig_run = subprocess.run
+
+    def fake_subproc_run(cmd, **kwargs):
+        if cmd[0] == 'git':
+            return orig_run(cmd, **kwargs)
+        if cmd[:2] == ['xcrun', 'simctl']:
+            seen_simctl.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0)
+        if cmd[:4] == ['xcrun', 'xcresulttool', 'get', 'test-results']:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(passing_report), stderr='')
+        raise AssertionError(f'Unexpected subprocess.run: {cmd}')
+
+    def fake_run_logged(cmd, env, log_path):
+        seen_xcodebuild.append((list(cmd), dict(env)))
+        log_path.write_text('Test Case passed\n', encoding='utf-8')
+        xcresult = Path(cmd[cmd.index('-resultBundlePath') + 1])
+        xcresult.mkdir(parents=True, exist_ok=True)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(opt_fix.transport, 'verify_node_fixture_runtime', fake_verify_node)
+    monkeypatch.setattr(opt_fix.transport, 'runfile', lambda prods, target: 'AvibeSheetFixture.xctestrun')
+    monkeypatch.setattr(opt_fix.show_home_fixture, 'show_home_env', fake_show_home_env)
+    monkeypatch.setattr(opt_fix.subprocess, 'run', fake_subproc_run)
+    monkeypatch.setattr(opt_fix.native, 'run_logged', fake_run_logged)
+
+    record = opt_fix.run_single_fixture_test(cand, temp)
+    assert record['rc_proof'] is False
+    assert record['mode'] == 'optional-pr-fixture'
+    assert record['source_sha'] == source_sha
+    assert record['method'] == SHOW_HOME
+    assert record['executed'] == 1
+    assert record['outcome'] == 'Passed'
+    assert record['node_fixture_mode'] == 'setup'
+    assert node_verified == [('v26.13.1', cand, True)]
+    assert seen_simctl == [
+        ['xcrun', 'simctl', 'bootstatus', owned_sim, '-b'],
+        ['xcrun', 'simctl', 'privacy', owned_sim, 'grant', 'microphone', 'bot.avibe.ios.sheet-fixture'],
+    ]
+    assert len(seen_xcodebuild) == 1
+    xb_cmd, xb_env = seen_xcodebuild[0]
+    assert f'-only-testing:{SHOW_HOME}' in xb_cmd
+    assert xb_cmd[xb_cmd.index('-destination') + 1] == f'platform=iOS Simulator,id={owned_sim}'
+    assert xb_env['TEST_RUNNER_AVIBE_FIXTURE_SHOW_HOME_URL'].endswith('/fixture.html')
+    assert not any('install' in c for c in seen_simctl), 'Single-fixture AvibeSheetFixture must not install Avibe.app'
+    assert (temp / 'fixture-evidence/optional-fixture-result.json').is_file()
+    assert not (temp / 'fixture-evidence/candidate-proof.json').exists()
+    out = capsys.readouterr().out
+    assert source_sha in out and SHOW_HOME in out and 'executed=1' in out and 'outcome=Passed' in out
+    summary_text = summary_file.read_text(encoding='utf-8')
+    assert source_sha in summary_text and SHOW_HOME in summary_text and 'Not RC Proof' in summary_text
+
+    # 2. Negative control: Node fixture runtime failure fails BEFORE entering show_home_env.
+    entered = False
+
+    @contextmanager
+    def forbid_show_home_env(*args, **kwargs):
+        nonlocal entered
+        entered = True
+        yield {}
+
+    monkeypatch.setattr(opt_fix.transport, 'verify_node_fixture_runtime', lambda *a, **kw: (_ for _ in ()).throw(ValueError('Missing ui/node_modules/vite')))
+    monkeypatch.setattr(opt_fix.show_home_fixture, 'show_home_env', forbid_show_home_env)
+    with pytest.raises(ValueError, match='Missing ui/node_modules/vite'):
+        opt_fix.run_single_fixture_test(cand, temp)
+    assert not entered
+
+    # 3. Negative control: zero execution inside run_single_fixture_test writes failed receipt and raises.
+    monkeypatch.setattr(opt_fix.transport, 'verify_node_fixture_runtime', fake_verify_node)
+    monkeypatch.setattr(opt_fix.show_home_fixture, 'show_home_env', fake_show_home_env)
+    empty_report = {'testNodes': [{'nodeType': 'UI test bundle', 'name': 'AvibeSheetFixtureTests', 'children': []}]}
+    monkeypatch.setattr(
+        opt_fix.subprocess,
+        'run',
+        lambda cmd, **kw: (
+            subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(empty_report), stderr='')
+            if cmd[:4] == ['xcrun', 'xcresulttool', 'get', 'test-results']
+            else fake_subproc_run(cmd, **kw)
+        ),
+    )
+    with pytest.raises(ValueError, match='Zero XCTest cases executed'):
+        opt_fix.run_single_fixture_test(cand, temp)
+    failed_doc = json.loads((temp / 'fixture-evidence/optional-fixture-result.json').read_text(encoding='utf-8'))
+    assert failed_doc['outcome'] == 'Failed' and failed_doc['executed'] == 0 and 'Zero XCTest' in failed_doc['error']
+
+
+@pytest.mark.parametrize('fault,expected_match', [
+    ('zero-empty-children', 'Zero XCTest cases executed'),
+    ('zero-empty-nodes', 'Zero XCTest cases executed'),
+    ('wrong-method', 'Executed wrong XCTest case'),
+    ('wrong-bundle', 'Unexpected XCTest bundle'),
+    ('duplicate-same-method', 'Expected exactly 1 executed XCTest case.*found 2'),
+    ('extra-other-method', 'Expected exactly 1 executed XCTest case.*found 2'),
+    ('skipped', 'non-passing XCTest node.*Skipped'),
+    ('failed', 'non-passing XCTest node.*Failed'),
+    ('expected-failure', 'non-passing XCTest node.*Expected Failure'),
+    ('flaky', 'non-passing XCTest node.*Flaky'),
+    ('failed-repetition', 'non-passing XCTest node.*Failed'),
+    ('failure-message-node', 'non-passing XCTest node.*Failure Message'),
+    ('xcodebuild-nonzero', 'xcodebuild exited 65'),
+    ('missing-xcresult', 'missing xcresult bundle'),
+    ('xcresulttool-nonzero', 'xcresulttool exited 1'),
+    ('malformed-xcresult', 'Malformed xcresult JSON'),
+])
+def test_optional_fixture_xcresult_verifier_rejects_every_non_passing_or_ambiguous_case(fault, expected_match):
+    """Strict fail-closed xcresult verification: zero execution, wrong/duplicate method, skip/fail, or tool error must fail."""
+    from ios.scripts import optional_fixture_test as opt_fix
+
+    case = {
+        'nodeType': 'Test Case',
+        'nodeIdentifier': 'ShowHomeScreenUITests/testSharePanelShowsTextOnlyHomeScreenGuidance()',
+        'result': 'Passed',
+    }
+    report: object = {
+        'testNodes': [{
+            'nodeType': 'UI test bundle',
+            'name': 'AvibeSheetFixtureTests',
+            'result': 'Passed',
+            'children': [case],
+        }],
+    }
+    xb_code = 0
+    xc_exists = True
+    tool_code = 0
+
+    if fault == 'zero-empty-children':
+        report['testNodes'][0]['children'] = []
+    elif fault == 'zero-empty-nodes':
+        report = {'testNodes': []}
+    elif fault == 'wrong-method':
+        case['nodeIdentifier'] = 'ShowHomeScreenUITests/testSomeOtherMethod()'
+    elif fault == 'wrong-bundle':
+        report['testNodes'][0]['name'] = 'AvibeTests'
+    elif fault == 'duplicate-same-method':
+        report['testNodes'][0]['children'].append(dict(case))
+    elif fault == 'extra-other-method':
+        report['testNodes'][0]['children'].append({
+            'nodeType': 'Test Case',
+            'nodeIdentifier': 'OtherUITests/testExtra()',
+            'result': 'Passed',
+        })
+    elif fault == 'skipped':
+        case['result'] = 'Skipped'
+    elif fault == 'failed':
+        case['result'] = 'Failed'
+    elif fault == 'expected-failure':
+        case['result'] = 'Expected Failure'
+    elif fault == 'flaky':
+        case['result'] = 'Flaky'
+    elif fault == 'failed-repetition':
+        case['children'] = [{'nodeType': 'Repetition', 'name': 'Repetition 1', 'result': 'Failed'}]
+    elif fault == 'failure-message-node':
+        case['children'] = [{'nodeType': 'Failure Message', 'name': 'Assertion failed'}]
+    elif fault == 'xcodebuild-nonzero':
+        xb_code = 65
+    elif fault == 'missing-xcresult':
+        xc_exists = False
+    elif fault == 'xcresulttool-nonzero':
+        tool_code = 1
+    elif fault == 'malformed-xcresult':
+        report = {'notTestNodes': []}
+
+    with pytest.raises(ValueError, match=expected_match):
+        opt_fix.verify_single_fixture_execution(
+            expected_method=SHOW_HOME,
+            expected_target='AvibeSheetFixtureTests',
+            xcodebuild_returncode=xb_code,
+            xcresult_exists=xc_exists,
+            xcresulttool_returncode=tool_code,
+            report=report,
+        )
