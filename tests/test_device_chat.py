@@ -331,3 +331,34 @@ async def test_missing_main_is_refused_without_recreating_or_using_other_bot(con
     }).to_payload())
     assert response["payload"]["code"] == "device_target_missing"
     assert controller.device_chat.active is None
+
+
+@pytest.mark.asyncio
+async def test_bot_handle_resolves_existing_agent_without_shared_session_reads(controller, monkeypatch):
+    """Converted Agents keep their name; voice selection follows the Bot handle."""
+    from core.bots import BotService
+    import core.bots as bots_module
+
+    controller.vibe_agent_store.create(name="writer_1", backend="vibey", model="synthetic-model")
+    with BotService(controller.vibe_agent_store) as bots:
+        bot = bots.set_bot("writer_1", display_name="Writer")
+    assert bot.handle == "writer-1" and bot.agent.name == "writer_1"
+
+    def refuse_history(*_args, **_kwargs):
+        raise AssertionError("voice target lookup read shared session activity")
+
+    monkeypatch.setattr(bots_module, "last_user_messages", refuse_history)
+    controller.model_hub_runtime = SyntheticHub()
+    for action in ("target", "open"):
+        arguments = {"action": action, "bot": "writer-1"}
+        if action == "open":
+            arguments["device_id"] = "board"
+        response = await handle_control_request(controller, new_request("device.voice", arguments).to_payload())
+        assert response["payload"]["ok"], response
+        if action == "target":
+            assert response["payload"]["display_name"] == "Writer"
+        else:
+            chat = controller.device_chat
+            assert chat.active.bot_id == bot.agent.id
+            assert chat.history(response["payload"]["conversation_id"])["bot"] == "writer-1"
+            await chat.close_device("board")

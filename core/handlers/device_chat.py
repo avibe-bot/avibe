@@ -91,23 +91,28 @@ class DeviceChat:
             return await self._open(device_id, bot_handle)
 
     async def target(self, bot_handle: str = "main"):
-        from core.bots import bot_from_agent
-        from core.vibe_agents import AgentUnavailableError
+        from core.bots import bot_from_agent, list_bots_in
 
         if not isinstance(bot_handle, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", bot_handle):
             raise TargetBotError("device_target_invalid")
-        try:
-            if bot_handle == "main":
-                agent = await asyncio.to_thread(self.controller.vibe_agent_store.get_main_bot_agent)
-                if agent is None:
-                    raise TargetBotError("device_target_missing")
-                if not agent.enabled or agent.archived_at is not None:
-                    raise TargetBotError("device_target_disabled")
-            else:
-                agent = await asyncio.to_thread(self.controller.vibe_agent_store.require_enabled, bot_handle)
-        except AgentUnavailableError as error:
-            raise TargetBotError("device_target_disabled" if error.reason == "disabled"
-                                 else "device_target_missing") from None
+        store = self.controller.vibe_agent_store
+        if bot_handle == "main":
+            agent = await asyncio.to_thread(store.get_main_bot_agent)
+        else:
+            def resolve_handle():
+                # Use the canonical Bot catalog, without its recent-use sort:
+                # that sort reads shared session activity, which voice excludes.
+                with store.engine.connect() as conn:
+                    return next((bot.agent for bot in list_bots_in(conn) if bot.handle == bot_handle), None)
+
+            agent = await asyncio.to_thread(resolve_handle)
+            if agent is None and await asyncio.to_thread(store.get, bot_handle) is not None:
+                # Diagnostic only: an Agent name is never a fallback target.
+                raise TargetBotError("device_target_not_bot")
+        if agent is None:
+            raise TargetBotError("device_target_missing")
+        if not agent.enabled or agent.archived_at is not None:
+            raise TargetBotError("device_target_disabled")
         bot = bot_from_agent(agent)
         if bot is None or bot.handle != bot_handle:
             raise TargetBotError("device_target_not_bot")

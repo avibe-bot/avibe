@@ -266,3 +266,22 @@ Local validation: 180 device/chat/pairing/scope and copy checks passed. A furthe
 regressions passed after the final IPC assertions. Changed Python Ruff, diff
 whitespace checks and the optional wheel build passed. Current-head CI and
 Codex review remain required; review triggering belongs to the coordinator.
+
+Review of `a99c6d1caa` found one target-resolution defect (`4781286978`):
+converting an existing Agent can give its Bot a different handle, such as Agent
+`writer_1` / Bot `writer-1`. This is the first findings-bearing head for the
+new configurable-target change; inventory is nine threads, eight previously
+resolved and this one open. The correction resolves custom handles from the
+canonical Bot catalog (`list_bots_in`) off the controller loop, then validates
+the resulting Agent. It deliberately does not use recent-use sorting, which
+would query shared session activity. Agent-name lookup is only used to classify
+an invalid target error, never as a routing fallback.
+
+The regression first failed on the reviewed code with device_target_missing,
+then passes for target validation and conversation creation without shared
+session activity reads. The existing second-target two-turn integration now
+uses the converted-Agent case, covering handle propagation through the plugin
+and production Unix IPC rather than adding a duplicate conversation test.
+
+After the handle correction, all 181 focused tests pass, including both real
+two-turn targets; changed-file Ruff and whitespace checks also pass.

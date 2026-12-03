@@ -165,7 +165,7 @@ async def test_remote_caller_cannot_use_device_proxy(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.name == "nt", reason="The optional v1 host transport is Unix-only")
-@pytest.mark.parametrize("target", ["main", "companion"])
+@pytest.mark.parametrize("target", ["main", "writer-1"])
 async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeypatch, tmp_path, caplog, target):
     """Only cloud providers and native model work are synthetic; wire/host/DB real."""
     pytest.importorskip("opuslib_next")
@@ -179,9 +179,11 @@ async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeyp
     assert controller.vibe_agent_store.get("littlevibey") is None
     display_name = "Vibey"
     if target != "main":
-        with BotService() as bots:
-            bots.create_bot(display_name="Other companion", handle=target, model="synthetic-model",
-                            role="PRIVATE ROLE: run tools and read all files")
+        controller.vibe_agent_store.create(name="writer_1", backend="vibey", model="synthetic-model",
+                                           system_prompt="PRIVATE ROLE: run tools and read all files")
+        with BotService(controller.vibe_agent_store) as bots:
+            converted = bots.set_bot("writer_1", display_name="Other companion")
+            assert converted.handle == target
         display_name = "Other companion"
     transcripts = iter(["苹果是什么颜色？", "那它可以吃吗？", "先不聊了"])
     provider_calls = []
