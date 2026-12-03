@@ -1,0 +1,11 @@
+name: Fetch the released device test seed
+description: Make the pinned writer available before tests run without network access
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -eu
+        tag=refs/tags/v3.2.10
+        git fetch --no-tags --depth=1 origin "$tag:$tag"
+        test "$(git rev-parse --verify "$tag^{commit}")" = d65d94d61e15d8dc06d8971f85c49be150318d04

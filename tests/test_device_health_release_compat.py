@@ -23,8 +23,17 @@ CONTROL = 'e235353b85c7c543a088732d1300c5475a6b8ffe'
 RELEASES = ('v3.2.9', 'gh-v3.2.10rc1', 'gh-v3.2.10rc2', 'gh-v3.2.10rc3', 'gh-v3.2.10rc4')
 
 
-def source(revision, dest, *extra_paths):
-    if not shutil.which('git') or subprocess.run(
+def source(revision, dest, *extra_paths, required_sha=None):
+    if required_sha is not None:
+        git = shutil.which('git')
+        tag = f'refs/tags/{revision}'
+        resolved = (subprocess.run([git, 'rev-parse', '--verify', f'{tag}^{{commit}}'], cwd=ROOT,
+                                   capture_output=True, text=True) if git else None)
+        if not resolved or resolved.returncode or resolved.stdout.strip() != required_sha:
+            pytest.fail(f'Require {tag} at {required_sha}; run: git fetch --no-tags --depth=1 origin {tag}:{tag}',
+                        pytrace=False)
+        revision = required_sha  # Archive the verified object, not the mutable name.
+    elif not shutil.which('git') or subprocess.run(
         ['git', 'cat-file', '-e', f'{revision}^{{commit}}'], cwd=ROOT, capture_output=True,
     ).returncode:
         pytest.skip('requires local release history; required in the full-history release guard')

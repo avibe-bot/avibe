@@ -574,6 +574,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
+      - uses: ./.github/actions/device-test-seed
+
       # Editable installs require the force-included directory, but unit tests
       # build their own UI fixtures and do not need the production bundle.
       - name: Prepare minimal UI asset placeholder
@@ -1453,6 +1455,7 @@ jobs:
       - name: Verify owner-private Model Hub state
         run: python -m pytest tests/test_private_fs.py tests/test_model_hub_state_private.py -q -ra
 
+      - uses: ./.github/actions/device-test-seed
       - name: Verify shared publication leases on native Windows
         shell: pwsh
         run: |

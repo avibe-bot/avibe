@@ -15,7 +15,7 @@ def tagged_device_seed(tmp_path_factory):
     root = tmp_path_factory.mktemp('release-device-seed')
     tree = root / 'release'
     tree.mkdir()
-    source('v3.2.10', tree)
+    source('v3.2.10', tree, required_sha='d65d94d61e15d8dc06d8971f85c49be150318d04')
 
     @lru_cache(maxsize=2)
     def seed(phase):
