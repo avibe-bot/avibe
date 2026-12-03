@@ -601,26 +601,44 @@ def test_unproven_owner_blocks_consumers_and_status_hides_metadata(store, mobile
     assert counts(store)[:2] == (2, 2)
 
 
-def test_read_audit_projection_matches_subject_after_email_change(install):
-    from storage import device_activity_feed as feed, device_health_tickets as tickets
-    from tests.test_device_health_cleanup import phone
-    from tests.test_instance_device_registry import client, report
-    from vibe.authorization import AuthorizationContext
-    store = MobileStore()
-    identity = subject_identity('prior@example.test', 'owner')
-    paired, _ = new_pair(store, identity)
-    cookie, viewer, target = phone(install, 'audit-phone')
-    token = tickets.issue(store, {'id': paired['device_id']}, viewer[0])['health_binding_ticket']
-    assert report(client(cookie), 'audit-phone', health_binding_ticket=token).status_code == 200
-    store.read(['steps'], '2026-11-18', '2026-11-18', caller='synthetic-agent')
-    context = AuthorizationContext(instance_role='owner', subject='owner', is_remote=True)
-    with get_cached_sqlite_engine().connect() as conn:
-        page = feed.list_page(conn, viewer, context, identity['id'], 'new@example.test', limit=100,
-                              raw_cursor=None, device=target, health_identity={**identity, 'owner': ''})
-        denied = feed.list_page(conn, viewer, context, identity['id'], 'new@example.test', limit=100,
-                                raw_cursor=None, device=target, health_identity={})
-    assert any(x['kind'] == 'healthRead' for x in page['items'])
-    assert not any(x['kind'] == 'healthRead' for x in denied['items'])
+def test_read_audit_projection_matches_subject_after_email_change(prepare_moved_device, monkeypatch):
+    from tests.test_device_health_service import connect
+    from tests.test_instance_device_registry import ORIGIN
+
+    from tests.test_permissions import _projection
+    get_permissions = permissions._get_current_permissions
+    config, _, ctx, phone, browser = _signed_owner_on_moved_store(prepare_moved_device, monkeypatch,
+                                                                 email='prior@example.test')
+    connect(phone, ctx, ['steps'])
+    # The activity feed includes agent reads, not the owner's local reads.
+    monkeypatch.setenv('AVIBE_AGENT_NAME', 'synthetic-agent')
+    devices.health_read(ctx, ['steps'], period='today')
+    # No remembered projection yet: the ordinary feed must not disclose the
+    # agent's audit, even though the read itself succeeded.
+    cold = browser.get('/api/devices/activity', base_url=ORIGIN)
+    assert cold.status_code == 200
+    assert not any(r['kind'] == 'healthRead' for r in cold.get_json()['items'])
+    owner = {'user_id': 'owner', 'email': 'new@example.test'}
+    def issuer(cfg, _reload, method, suffix):
+        assert (method, suffix) == ('GET', '')
+        projection = _projection(cfg.remote_access.vibe_cloud.instance_id)
+        projection['access']['owner'].update(owner)
+        return projection, {}
+    monkeypatch.setattr(permissions, '_backend_request', issuer)
+    monkeypatch.setattr(permissions, '_get_current_permissions', get_permissions)
+    path = f'/api/devices/{phone.device}/health/reads'
+    response = browser.get(path, base_url=ORIGIN)
+    assert response.status_code == 200
+    assert [(r['kind'], r['device_id']) for r in response.get_json()['items']] == [('healthRead', phone.device)]
+    activity = browser.get('/api/devices/activity', base_url=ORIGIN)
+    assert activity.status_code == 200
+    assert any(r['kind'] == 'healthRead' and r['device_id'] == phone.device for r in activity.get_json()['items'])
+
+    # Device-scoped audits require live authority. The general activity feed
+    # has a different cached policy; do not infer its denial from this request.
+    owner['user_id'] = 'different-owner'
+    denied = browser.get(path, base_url=ORIGIN)
+    assert (denied.status_code, denied.get_json()) == (403, {'error': 'device_access_forbidden'})
 
 
 def test_verified_status_never_queries_health_value_rows(channel_owner, monkeypatch):
