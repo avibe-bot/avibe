@@ -1,5 +1,6 @@
 """Native retirement is decided by ingress, not by device or Session identity."""
 import asyncio
+import json
 from collections import OrderedDict
 from urllib.parse import unquote
 
@@ -11,7 +12,6 @@ from core import device_channel_release
 from storage.mobile_store import MobileStore
 from tests import test_instance_address as hosts
 from tests.test_instance_address import address  # noqa: F401 (pytest fixture)
-from tests.test_mobile_health import pair_device
 from vibe import instance_address, instance_address_responses, remote_access, ui_mobile_routes, ui_server
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 from vibe.ui_compat import _build_scope
@@ -21,12 +21,16 @@ MISSING = 'mreq_' + '0' * 32
 RETIRED = b'{"ok":false,"code":"contract_unsupported"}'
 
 
-@pytest.fixture
-def roles(address, monkeypatch):
+def rename_hosts(monkeypatch):
     hosts.rename_to('new')
     hosts.run()
     assert hosts.binding().active_host == hosts.NEW and instance_address.cleanup_ready(hosts.OLD)
     monkeypatch.setattr(ui_server, '_auth_ratelimit', OrderedDict())
+
+
+@pytest.fixture
+def roles(address, monkeypatch):
+    rename_hosts(monkeypatch)
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     return address
 
@@ -86,23 +90,13 @@ def no_business_sql():
         event.remove(Engine, 'before_cursor_execute', forbid)
 
 
-def test_all_retired_routes_are_identity_independent(address, monkeypatch, request, tmp_path):
-    from config.v2_config import V2Config
-    from tests.fixtures.device_fresh_paired import started_pair
-
-    # Produce the credential on the released path before starting the switched home.
-    store = MobileStore()
-    phone, existing = pair_device(store)
-    bearer = phone['credential']
-    assert store.lookup_credential(bearer)['id'] == phone['device_id']
-    with store.transaction() as db:
-        assert [r[0] for r in db.execute('SELECT id FROM requests WHERE id IN (?,?)', (existing['id'], MISSING))] == [existing['id']]
-    request.getfixturevalue('roles')
-    with started_pair(monkeypatch, V2Config.load(), test_root=tmp_path) as source:
-        # The bearer was valid before the move. Do not require the retired authenticator
-        # to accept it now; prove the request still exists on the actual paired source.
-        with source.mobile_store().transaction(read_only=True) as db:
-            assert db.execute('SELECT id FROM requests WHERE id=?', (existing['id'],)).fetchone()[0] == existing['id']
+def test_ingress_fences_body_credentials_and_cleanup_lease(monkeypatch, request, tagged_device_seed, moved_device_source):
+    issued = json.loads((tagged_device_seed('pair').parent / 'phone.json').read_text())
+    bearer, rid = issued['credential'], issued['request']
+    with moved_device_source.mobile_store().transaction(read_only=True) as db:
+        assert [r[0] for r in db.execute('SELECT id FROM requests WHERE id IN (?,?)', (rid, MISSING))] == [rid]
+    request.getfixturevalue('address')
+    rename_hosts(monkeypatch)
     request.getfixturevalue('no_business_sql')
     guard_device_work(monkeypatch)
     for host in (hosts.NEW, hosts.OLD):
@@ -113,7 +107,7 @@ def test_all_retired_routes_are_identity_independent(address, monkeypatch, reque
             for method, suffix in (
                 ('POST', 'pair'), ('POST', 'binding-ticket'), ('PUT', 'manifest'), ('PUT', 'health/days'),
                 ('POST', 'requests/claim'), ('DELETE', 'health'), ('DELETE', ''),
-                ('POST', f"requests/{existing['id']}/result"), ('POST', f'requests/{MISSING}/result'),
+                ('POST', f'requests/{rid}/result'), ('POST', f'requests/{MISSING}/result'),
             ):
                 status, headers, body = call(host, method, ROOT + suffix, credential=credential, on_send=lease,
                                              opaque_credentials=host == hosts.OLD)
