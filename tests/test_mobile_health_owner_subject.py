@@ -65,13 +65,23 @@ def test_subject_survives_changed_or_absent_email(channel_owner, monkeypatch):
         assert devices.health_status(ctx)['device']['id'] == phone.device
 
 
-def test_subject_change_with_identical_email_revokes(store):
-    paired, _ = new_pair(store, subject_identity())
-    store.upload(store.authenticate(paired['credential'], subject_identity()), upload_payload())
-    with pytest.raises(MobileError) as exc:
-        store.authenticate(paired['credential'], subject_identity(subject='other'))
-    assert exc.value.status == 403
-    assert counts(store)[:2] == (0, 0)
+def test_subject_change_with_identical_email_revokes(channel_owner, monkeypatch):
+    from tests.test_device_health_service import connect, values
+    from storage.device_health_source import transfer_pending
+
+    phone, ctx, config, source = channel_owner()
+    grant = connect(phone, ctx, ['steps'])
+    upload_days(phone, ctx, grant)
+    store = source.mobile_store()
+    before = values(store)
+    assert before
+    _live_owner(monkeypatch, config, 'successor', 'owner@test.invalid')
+    with pytest.raises(MobileError) as refused:
+        upload_days(phone, ctx, grant, upload_payload(seq=3, names=['steps']))
+    assert refused.value.status == 403
+    with get_cached_sqlite_engine().connect() as reg:
+        assert transfer_pending(reg)
+    assert values(store) == before  # Refusing an old credential is not permission to erase.
 
 
 def test_new_instance_id_for_the_same_subject_keeps_history_isolated(store):
@@ -136,19 +146,35 @@ def test_recorded_history_owner_fences_an_old_cloud_on_an_empty_store(moved_empt
         assert conn.execute('SELECT owner_subject FROM history_owner').fetchone()[0] == SUBJECT
 
 
-def test_owner_change_purges_history_kept_from_ended_links(store):
-    """History kept after sign-out never passes to a different subject, even with no live phone."""
-    identity = subject_identity()
-    paired, _ = new_pair(store, identity)
-    store.upload(store.authenticate(paired['credential'], identity), upload_payload())
-    store.revoke(device_id=paired['device_id'], caller='device_sign_out')
-    assert counts(store)[0] == 2
-    store.retire_other_identities(instance=IDENTITY['id'], owner='changed@example.test', owner_subject=SUBJECT,
-                                  expected_device=None)
-    assert counts(store)[0] == 2  # An email change is not an owner change.
-    store.retire_other_identities(instance=IDENTITY['id'], owner=IDENTITY['owner'], owner_subject='other',
-                                  expected_device=None)
-    assert counts(store)[0] == 0
+def test_owner_change_purges_history_kept_from_ended_links(prepare_moved_device, monkeypatch):
+    from storage import device_health_owner_checks as checks, mobile_read_proof
+    from tests.test_device_health_service import signed_phones, values
+    from tests.test_instance_device_registry import mock_device_access
+    from vibe import runtime
+
+    config, store, prior, before, pending = _pending_released_signout(prepare_moved_device, legacy=False)
+    _live_owner(monkeypatch, config, 'owner', 'changed@example.test')
+    checks.run_once(lambda: config, open_source=devices.invocation().open_source)
+    assert pending() is None and store.active_device() is None
+    assert {row[0] for row in before} == {prior['id']} and values(store) == before
+
+    # The scheduled sweep needs a live channel witness, not a Health grant.
+    # Sign in a phone without connecting Health; all Health enrollments stay ended.
+    mock_device_access(monkeypatch, {'owner': ('owner', 'owner')})
+    signed_phones(config).add('channel-only')
+    runtime.acquire_service_instance_lock()
+    try:
+        _live_owner(monkeypatch, config, 'owner', 'changed@example.test')
+        assert mobile_read_proof.refresh_service_proof(store, periodic=True)
+        assert store.active_device() is None and values(store) == before
+        _live_owner(monkeypatch, config, 'successor', 'changed@example.test')
+        assert not mobile_read_proof.refresh_service_proof(store, periodic=True)
+        assert store.active_device() is None and values(store) == []
+        with store.transaction(read_only=True) as db:
+            assert [tuple(r) for r in db.execute('SELECT operation,caller FROM accesses')] == [
+                ('health.revoke', 'owner-transfer')]
+    finally:
+        runtime.release_service_instance_lock()
 
 
 def test_linked_legacy_migration_preserves_all_tables(store, mobile_http):
