@@ -306,29 +306,64 @@ def test_lifecycle_release_clears_only_a_pairing_suspension():
     assert len(woke) == 1
 
 
-@pytest.mark.parametrize('channel', [False,True], ids=['released','channel'])
-def test_worker_finishes_authorized_reset_including_private_health_store(reset_host, monkeypatch, channel):
-    from core import device_channel_release
-    from tests.fixtures.device_fresh_paired import started_pair
-    from contextlib import nullcontext
+@pytest.mark.parametrize('retry_before_move', [True, False], ids=['pending-before-move', 'already-moved'])
+def test_worker_finishes_authorized_reset_including_private_health_store(reset_host, monkeypatch, tagged_device_seed, retry_before_move):
+    import sqlite3
+    from contextlib import closing
     from storage import mobile_store
-    _, workspace, calls = reset_host
-    # Prove the separate mobile database is in the fixture home before writing any values.
-    assert mobile_store.mobile_store_path().is_relative_to(workspace.parent)
-    monkeypatch.setattr(mobile_store, 'publish_mobile_schedule_changed', lambda: None)
-    store = mobile_store.MobileStore()
-    with store.transaction() as conn:
-        for device in ('fixture-phone', 'fixture-tablet'):
+    from tests.fixtures.device_fresh_paired import started_pair
+    from tests.fixtures.device_moved_home import copy_released_empty_file
+    from vibe import ui_server
+
+    record, workspace, calls = reset_host
+    path = mobile_store.mobile_store_path()
+    copy_released_empty_file(tagged_device_seed, path, workspace.parent)
+    devices = ('fixture-phone', 'fixture-tablet')
+    with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True)) as conn, conn:
+        for device in devices:
             conn.execute('INSERT INTO devices(id, credential_hash, instance_id, owner, name, app_version, metrics,'
                          ' created_at,last_seen) VALUES(?,?,?,?,?,?,?,?,?)',
                          (device, device, 'inst_A', 'owner', device, '1', '[]', '2026-11-01', '2026-11-02'))
             conn.execute('INSERT INTO health_days VALUES(?,?,?,?,?)', (device, 'fixture', '2026-11-01', '{}', 'now'))
         conn.execute('INSERT INTO pairings(code_hash,request_id,instance_id,owner,expires_at) VALUES(?,?,?,?,?)', ('code', 'request', 'inst_A', 'owner', 'later'))
-    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', channel)
-    start = started_pair(monkeypatch, V2Config.load(), test_root=workspace.parent) if channel else nullcontext(None)
-    with start as source:
-        if source is not None:
-            store = source.mobile_store()
+    def intact(conn):
+        assert [r[0] for r in conn.execute('SELECT id FROM devices WHERE revoked_at IS NULL ORDER BY id')] == list(devices)
+        assert [tuple(r) for r in conn.execute('SELECT device_id,metric,day,item FROM health_days ORDER BY device_id')] == [
+            (device, 'fixture', '2026-11-01', '{}') for device in devices]
+        assert [r[0] for r in conn.execute('SELECT code_hash FROM pairings')] == ['code']
+
+    def waiting():
+        assert gate.reset_in_progress() and reset._read()['operation'] == record['operation']
+        assert reset._read()['phase'] == 'health'
+        assert not V2Config.load().remote_access.vibe_cloud.instance_id
+        assert remote.pair('key_B', 'https://backend.test')['error'] == 'operation_in_progress'
+        assert len(calls) == 1  # no new caller or issuer redemption
+        url = '/api/devices/fixture-phone/health'
+        origin = 'http://127.0.0.1:5123'
+        reply = ui_server.app.test_client().get(url, base_url=origin)
+        assert reply.status_code == 403 and reply.get_json() == {'error': 'device_access_forbidden'}
+        # The HTTP route can already refuse the blank binding. Verify its own
+        # Health admission also refuses the actual direct caller under the marker.
+        from storage.device_functions import DeviceError
+        with ui_server.app.test_request_context(url, base_url=origin):
+            assert ui_server.enforce_remote_access_cookie() is None
+            viewer = ui_server._device_viewer()
+            assert viewer is not None and viewer[2] and viewer[3] is None
+            with pytest.raises(DeviceError) as refusal, ui_server._device_health_access(viewer):
+                pytest.fail('pending reset admitted Health detail')
+            assert refusal.value.code == 'device_access_forbidden'
+
+    if retry_before_move:
+        assert remote._drive_pending_pairing() == (True, 60)
+        waiting()
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
+            intact(conn)
+    with started_pair(monkeypatch, V2Config.load(), test_root=workspace.parent) as source:
+        store = source.mobile_store()
+        if retry_before_move:
+            waiting()
+        with store.transaction(read_only=True) as conn:
+            intact(conn)
         assert remote._drive_pending_pairing() == (True, 1)
         assert not gate.reset_in_progress() and local._installation_id() is None
         assert not V2Config.load().remote_access.vibe_cloud.instance_id
@@ -337,6 +372,8 @@ def test_worker_finishes_authorized_reset_including_private_health_store(reset_h
             for table in ('health_days', 'pairings'):
                 assert conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == 0
     assert workspace.read_text() == 'keep' and len(calls) == 1
+    assert remote.pair('key_B', 'https://backend.test')['ok']
+    assert V2Config.load().remote_access.vibe_cloud.instance_id == 'inst_B' and len(calls) == 2
 
 
 @pytest.fixture
