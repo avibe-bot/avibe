@@ -710,12 +710,25 @@ def test_explicit_health_maintenance_requires_former_issuer_continuity(phones, i
 
 
 @pytest.mark.parametrize('changed_secret', [False, True], ids=['same-secret','rotated-secret'])
-def test_repaired_instance_fresh_consent_does_not_reimport_former_days(phones, install, changed_secret):
+def test_repaired_instance_fresh_consent_does_not_reimport_former_days(request, monkeypatch, changed_secret):
     """A released day stays on disk, but belongs to its original instance ID."""
     from datetime import timedelta
     from tests.test_mobile_health import upload_payload
+    from tests.test_permissions import _projection
+    from vibe import permissions
 
-    store, add = phones
+    # This case checks a loopback read as well as the signed one. Emulate only
+    # issuer transport; keep the real pairing-bound cache write on every live GET.
+    get_permissions = permissions._get_current_permissions
+    store, add = request.getfixturevalue('phones')
+    install = request.getfixturevalue('install')
+    def issuer(config, _reload, method, suffix):
+        assert (method, suffix) == ('GET', '')
+        projection = _projection(config.remote_access.vibe_cloud.instance_id)
+        projection['access']['owner'].update(user_id='owner', email='owner@test.invalid')
+        return projection, {}
+    monkeypatch.setattr(permissions, '_backend_request', issuer)
+    monkeypatch.setattr(permissions, '_get_current_permissions', get_permissions)
     old = add('owner', 'before-repair').enroll()
     ctx = invocation()
     gid = connect(old, ctx, ['steps'])

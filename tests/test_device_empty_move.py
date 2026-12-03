@@ -617,6 +617,12 @@ if operation == 'restore':
             return os.stat_result(fields, {k: getattr(st,k) for k in ('st_atime_ns','st_mtime_ns','st_ctime_ns')})
         return inspect
     os.stat, os.lstat, os.fstat = (moved(f) for f in (os.stat, os.lstat, os.fstat))
+    # Python 3.10's Path retains the original os.stat on its accessor. Use
+    # the simulated mount for Path.stat/lstat as well as the current fd.
+    if hasattr(Path(), '_accessor'):
+        Path()._accessor.stat = os.stat
+    with paths.get_sqlite_state_path().open('rb') as fp:
+        assert Path(fp.name).lstat().st_dev == os.fstat(fp.fileno()).st_dev
 with main._shipping_preparation() as prepare: prepare(V2Config.load())
 ensure_sqlite_state()
 assert handoff.cut_state() == 'paired'

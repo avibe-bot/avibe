@@ -666,6 +666,8 @@ def test_fresh_handoff_refuses_changed_unsealed_input(service, released_empty_fi
         reg.execute('BEGIN')
         with pytest.raises(cut.CutoverNotReady):
             cut.open_paired_source(reg)
+    # Leaving the fresh borrow hands the service lock to its ordinary owner.
+    service.callback(runtime.release_service_instance_lock)
     with CutoverUILease() as gate, admitted(gate):
         with pytest.raises(cut.CutoverNotReady):
             verified()
