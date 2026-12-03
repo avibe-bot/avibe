@@ -155,7 +155,7 @@ def main(tree: Path, home: Path, phase: str):
         return
     auth_phases = {f'auth-{kind}-{owner_kind}' for kind in ('personal', 'organization')
                    for owner_kind in ('email', 'subject')}
-    if phase in {'pair', 'pair-local', 'pair-ended', 'pair-signed-null', 'pending-connect'} | auth_phases:
+    if phase in {'pair', 'pair-local', 'pair-ended', 'pair-signed-null', 'pair-expired-catalog', 'pending-connect'} | auth_phases:
         auth_seed = phase in auth_phases
         if phase in {'pair-local', 'pair-signed-null'} or (auth_seed and phase.endswith('-email')):
             del projection['access']['owner']['user_id']
@@ -218,6 +218,20 @@ def main(tree: Path, home: Path, phase: str):
             response = native.put(mobile + 'health/days', headers=headers, json=extra)
             assert response.status_code == 200 and response.get_json()['accepted_seq'] == 21
         phone.update(request=req['id'], history=history, now=datetime.now(timezone.utc).isoformat())
+        if phase == 'pair-expired-catalog':
+            from sqlalchemy import select
+            from core.handlers.mobile_health import current_identity
+            from storage.db import get_cached_sqlite_engine
+            from storage.models import device_health_links as links, remote_device_sessions as sessions
+            from tests.test_device_health_cleanup import phone as signed_phone
+            current_identity(store)
+            _, _, phone['neighbor'] = signed_phone(config, 'another-installation')
+            with get_cached_sqlite_engine().begin() as reg:
+                assoc = reg.execute(select(links).where(links.c.mobile_id == phone['device_id'])).mappings().one()
+                phone['viewer'] = [assoc['binding'], assoc['subject'], True, assoc['issuer_sid']]
+                phone['installation'] = assoc['device_id']
+                assert reg.execute(sessions.update().where(sessions.c.session_id == assoc['issuer_sid'])
+                                   .values(expires_at=1, cookie_exp=1)).rowcount == 1
         if phase == 'pair-ended':
             from sqlalchemy import select
             from storage.db import get_cached_sqlite_engine
