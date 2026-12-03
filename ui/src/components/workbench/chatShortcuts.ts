@@ -41,6 +41,44 @@ export function inForegroundSurface(el: Element | null): boolean {
 }
 
 /**
+ * True when an active shortcut-capture control or open modal dialog currently
+ * owns keyboard input in the document (so conversation-level shortcuts like
+ * model switching must stay out of the way).
+ */
+export function isConversationShortcutBlocked(
+  target: Element | null,
+  excludeSurfaceSelector?: string,
+): boolean {
+  if (typeof document === 'undefined') return false;
+  if (
+    target?.closest?.('[data-shortcut-capture="active"]')
+    || document.activeElement?.closest?.('[data-shortcut-capture="active"]')
+    || document.querySelector('[data-shortcut-capture="active"]')
+  ) {
+    return true;
+  }
+  const activeEl = document.activeElement instanceof Element ? document.activeElement : null;
+  const targetOutsideOwn = !excludeSurfaceSelector || !target?.closest?.(excludeSurfaceSelector);
+  const activeOutsideOwn = !excludeSurfaceSelector || !activeEl?.closest?.(excludeSurfaceSelector);
+  if ((targetOutsideOwn && inForegroundSurface(target)) || (activeOutsideOwn && inForegroundSurface(activeEl))) {
+    return true;
+  }
+  const modals = document.querySelectorAll(
+    '[role="dialog"][aria-modal="true"]:not([data-window-id]), '
+      + '[role="dialog"][data-state="open"]:not([data-window-id]), '
+      + '[role="alertdialog"], '
+      + 'dialog[open]',
+  );
+  for (const modal of modals) {
+    if (excludeSurfaceSelector && modal.matches(excludeSurfaceSelector)) continue;
+    if (modal.closest('[inert], [aria-hidden="true"]')) continue;
+    if (modal.getAttribute('data-state') === 'closed') continue;
+    return true;
+  }
+  return false;
+}
+
+/**
  * The whole window-level decision for the archive chord: it is our chord, AND the
  * keystroke belongs to the chat rather than to a surface stacked on top of it.
  * ChatPage binds this on `window` only while the session is actually archivable, so
@@ -53,4 +91,40 @@ export function isArchiveSessionKeydown(event: ChordEvent, target: Element | nul
 /** Display label for the archive chord, shown as the menu row's hint badge. */
 export function archiveSessionShortcutLabel(): string {
   return isApplePlatform() ? '⇧⌘D' : 'Ctrl+Shift+D';
+}
+
+/**
+ * ⌘F on Apple platforms, Ctrl+F elsewhere — find within the current
+ * conversation (avibe-bot/avibe#4238).
+ *
+ * Matched on ``code`` so non-QWERTY layouts still resolve physical F, and
+ * required EXACT: no Shift (⇧⌘F belongs to global/editor search), no Alt, and
+ * only the platform's command modifier. On macOS Ctrl+F is the text system's
+ * move-forward-one-character key, so it stays with the focused field (#4680).
+ */
+export function isFindInChatChord(event: ChordEvent): boolean {
+  if (event.altKey || event.shiftKey || event.code !== 'KeyF') return false;
+  return isApplePlatform() ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+}
+
+/**
+ * Window-level decision for in-chat Find: our chord, not already consumed, not
+ * behind a foreground window/dialog, and not while the Show Page iframe is on top.
+ */
+export function isFindInChatKeydown(
+  event: ChordEvent,
+  target: Element | null,
+  options?: { showPageActive?: boolean },
+): boolean {
+  return (
+    !event.defaultPrevented &&
+    !options?.showPageActive &&
+    isFindInChatChord(event) &&
+    !inForegroundSurface(target)
+  );
+}
+
+/** Display label for the in-chat Find chord, shown in the desktop ⋯ menu. */
+export function findInChatShortcutLabel(): string {
+  return isApplePlatform() ? '⌘F' : 'Ctrl+F';
 }

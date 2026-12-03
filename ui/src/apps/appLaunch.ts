@@ -96,7 +96,7 @@ function currentAppTabContext(): AppTabContext {
  * Library's ordinary command route from reopening the Workbench. New built-ins
  * opt in here only once their body route can render independently.
  */
-const STANDALONE_BUILTIN_ROUTES = new Set(['files', 'terminal', 'editor', 'preview', 'library']);
+const STANDALONE_BUILTIN_ROUTES = new Set(['files', 'terminal', 'editor', 'preview', 'library', 'models']);
 
 /**
  * Marks a tab that was opened to show ONE app, so `AppShell` mounts without the

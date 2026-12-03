@@ -8,7 +8,11 @@ import en from '../../../i18n/en.json';
 import { RouteSurfaceActivityBoundary } from '../../RouteSurfaceActivityBoundary';
 import { SearchPalette } from './SearchPalette';
 
-const api = vi.hoisted(() => ({ searchMessages: vi.fn(), connectWorkbenchEvents: vi.fn() }));
+const api = vi.hoisted(() => ({
+  searchMessages: vi.fn(),
+  connectWorkbenchEvents: vi.fn(),
+  getConfig: vi.fn(),
+}));
 const inventory = vi.hoisted(() => ({ demand: vi.fn() }));
 vi.mock('../../../context/ApiContext', () => ({ useApi: () => api }));
 vi.mock('../../useShowPages', async () => {
@@ -35,6 +39,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   api.searchMessages.mockResolvedValue(results);
   api.connectWorkbenchEvents.mockImplementation(() => vi.fn());
+  api.getConfig.mockResolvedValue({ capabilities: { model_hub: { enabled: true } } });
   Element.prototype.scrollIntoView = vi.fn();
 });
 afterEach(cleanup);

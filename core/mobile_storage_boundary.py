@@ -10,6 +10,7 @@ import stat
 from urllib.parse import unquote
 
 from config import paths
+from core.live_database_files import is_link_resolution_loop
 
 
 _PROC_DESCRIPTOR = re.compile(
@@ -58,7 +59,7 @@ def _identity(path: Path) -> tuple[int, int] | None:
     try:
         info = path.stat()
     except OSError as error:
-        if error.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+        if error.errno in {errno.ENOENT, errno.ENOTDIR} or is_link_resolution_loop(error):
             return None
         raise
     return info.st_dev, info.st_ino

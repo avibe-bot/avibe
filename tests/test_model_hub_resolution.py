@@ -13,6 +13,7 @@ from unittest.mock import patch
 import pytest
 
 from config.v2_config import (
+    MODEL_HUB_BACKENDS,
     ModelHubAgentSupplyConfig,
     ModelHubBackendModelConfig,
     ModelHubConfig,
@@ -562,8 +563,6 @@ def test_runtime_opencode_resolution_preserves_absent_selection():
 
 
 def test_hub_subscription_is_cross_backend_eligible_and_origin_unrestricted():
-    from modules.agents.catalog import AGENT_BACKENDS
-
     source = _source(
         "src_hubsub002",
         ("shared-model",),
@@ -577,7 +576,7 @@ def test_hub_subscription_is_cross_backend_eligible_and_origin_unrestricted():
     )
     config.agents["codex"].sources.order = [source.id]
 
-    assert all(ModelHubConfig.source_eligible_for_backend(source, backend) for backend in AGENT_BACKENDS)
+    assert all(ModelHubConfig.source_eligible_for_backend(source, backend) for backend in MODEL_HUB_BACKENDS)
     assert allowed_origins(source) == ("vibey", "opencode", "claude", "codex")
     resolution = resolve_model_hub_turn(config, "codex", "shared-model")
     assert resolution.source is source
@@ -1124,6 +1123,46 @@ def test_runtime_fallback_continues_when_recovery_blocks_runtime_state_save(tmp_
         (second.id, "upstream-second"),
     ]
     assert resolved.source_id == second.id
+
+
+@pytest.mark.parametrize("kind,second_status,expected", [
+    ("api_key", None, "models.source.needs_action.credential_revoked"),
+    ("subscription", 200, None),
+    ("subscription", 401, "models.source.needs_action.oauth_expired"),
+])
+async def test_passed_source_diagnostic_401_vs_routed_401(tmp_path, kind, second_status, expected):
+    from dataclasses import replace
+
+    first = _source("src_authpass1", kind=kind)
+    fallback = _source("src_authpass2", credential_ref="cred_other")
+    service, store, adapter = _service(tmp_path, _config([first, fallback]))
+    model = first.models[0].id
+    ok = RawCallOutcome(kind=RawOutcomeKind.SUCCESS, recovery_verified=True, http_status=200,
+                        error_code=None, redacted_message=None, stream_started=False, model_id=model, source_id=first.id)
+    denied = replace(ok, kind=RawOutcomeKind.HTTP_ERROR, http_status=401, error_code="unauthorized", recovery_verified=False)
+    adapter.outcomes.extend([ok, replace(denied, error_code="token_revoked"), denied])
+    if second_status:
+        adapter.refreshable_credential_refs.add(first.credential_ref)
+        adapter.outcomes.append(ok if second_status == 200 else denied)
+    if expected:
+        adapter.outcomes.append(replace(ok, source_id=fallback.id))
+
+    assert (await service.probe_source(first.id, {"model": model}))["reachable"]
+    saved = store.load().to_payload()
+    proof = saved["sources"][0]["manual_test_identity"]
+    assert not (await service.probe_source(first.id, {"model": model}))["reachable"]
+    assert store.load().to_payload() == saved
+    assert not adapter.capability_queries
+    result = await service.resolve(backend="claude", model_id=model, request={})
+    assert result.source_id == (fallback.id if expected else first.id)
+    assert not adapter.outcomes and adapter.capability_queries == [first.credential_ref]
+    config = ModelHubConfig.from_payload(store.load().to_payload())
+    service, _, _ = _service(tmp_path, config, adapter)
+    for _ in range(2):
+        row = next(row for row in await service.read_sources() if row["id"] == first.id)
+        assert row["state"]["status"] == ("needs_action" if expected else "standby")
+        assert row["state"].get("detail_key") == expected
+    assert config.sources[0].manual_test_identity == proof
 
 
 def test_static_api_key_401_falls_through_without_retry(tmp_path):

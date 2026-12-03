@@ -347,17 +347,19 @@ def test_session_endpoint_only_adds_fields_to_its_released_shape(
 
     assert _session_set_cookie(response) is None
     if state == "current":
+        assert body.pop("event_stream_transport") == "websocket-sse-v1"
         assert body.pop("instance_id") == "inst_123"
         assert body.pop("session_expires_at") == _cookie_payload(cookie)["exp"]
         assert body.pop("capabilities")["is_instance_owner"] is True
         assert re.fullmatch(r"[0-9a-f]{32}", body.pop("access_digest"))
     assert body == released
-    # Local and signed-out readers get exactly the released shape.
+    # Signed-out readers keep the released shape; local readers also advertise transport.
     assert app.test_client().get(
         "/api/session",
         base_url="https://alex.avibe.bot",
     ).get_json() == {"remote": True, "authenticated": False}
     local = app.test_client().get("/api/session", base_url="http://localhost").get_json()
+    assert local.pop("event_stream_transport") == "websocket-sse-v1"
     assert set(local) == {"remote", "instance_kind", "instance_role", "capabilities", "author_id"}
 
 
@@ -1342,14 +1344,70 @@ def test_remote_login_forces_revoked_authorization_revalidation(monkeypatch, tmp
     assert refresh_flags.count(True) == 1
 
 
-def test_browser_logout_invalidates_http_sse_and_websocket(monkeypatch, tmp_path):
+def test_pending_pairing_keeps_remote_organization_session_current(tmp_path, monkeypatch):
+    from vibe import binding_health
+    config = _paired_config(tmp_path)
+    cookie = _organization_cookie(config)
+    identity = remote_access.parse_session_identity(config, cookie)
+    assert remote_access.resolve_current_authorization(config, identity).current
+    remote_access._pending_pairing_path().write_text('{')
+    now = time.time() + 90  # beyond the freshness limit of the old watermark
+    monkeypatch.setattr(time, 'time', lambda: now)
+    calls = []
+    def live(_cfg, method, suffix, **kw):
+        calls.append((method, suffix))
+        return {'authorization_revision': 41}
+    monkeypatch.setattr(remote_access, '_device_json_request', live)
+    monkeypatch.setattr(binding_health, 'read_revision', lambda *_: pytest.fail('detector ran during recovery'))
+    class TickFinished(Exception):
+        pass
+    def sleep(_delay):
+        raise TickFinished
+    monkeypatch.setattr(remote_access.time, 'sleep', sleep)
+    workers = []
+    class Worker:
+        def __init__(self, *, target, **_):
+            workers.append(target)
+        def start(self):
+            pass
+    with monkeypatch.context() as patch:
+        patch.setattr(remote_access, '_AUTHORIZATION_REVISION_POLL_STARTED', False)
+        patch.setattr(remote_access.threading, 'Thread', Worker)
+        remote_access.start_authorization_revision_polling()
+    with pytest.raises(TickFinished):
+        workers[0]()
+    assert calls == [('GET', 'authorization-revision')]
+    assert remote_access.resolve_current_authorization(config, identity).current
+    assert remote_access._pending_pairing_path().read_text() == '{'
+
+
+@pytest.mark.parametrize('boundary', ['logout', 'retire-binding', 'reset-fence'])
+def test_browser_logout_invalidates_http_sse_and_websocket(monkeypatch, tmp_path, boundary):
     config = _paired_config(tmp_path)
     cookie = _organization_cookie(config)
     identity = remote_access.parse_session_identity(config, cookie)
     payload = remote_access.parse_session_cookie(config, cookie)
     assert identity is not None
     assert payload is not None
-    assert remote_access.revoke_browser_session(identity) is True
+    from vibe.show_live_authority import InstanceStreamFence, ShowAccessEnded
+    stream_fence = InstanceStreamFence.admit(cookie, "alex.avibe.bot")
+    socket_fence = InstanceStreamFence.admit(cookie, "alex.avibe.bot")
+    if boundary == 'logout':
+        assert remote_access.revoke_browser_session(identity) is True
+    elif boundary == 'retire-binding':
+        # A valid pre-registry cookie and an already accepted stream. Simulate
+        # the interval after predecessor retirement but before config publication.
+        from storage import device_registry
+        from storage.db import get_cached_sqlite_engine
+        from storage.models import remote_device_sessions
+        with get_cached_sqlite_engine().begin() as conn:
+            conn.execute(remote_device_sessions.delete().where(remote_device_sessions.c.session_id == identity['browser_session_id']))
+        assert remote_access.session_identity_is_current(identity)
+        device_registry.retire_binding(remote_access.device_binding(config), now=int(time.time()))
+    else:
+        from vibe.binding_admission import reset_intent_path
+        reset_intent_path().write_text('{')  # even a damaged marker keeps old consumers out
+    assert not remote_access.session_identity_is_current(identity)
 
     client = app.test_client()
     client.set_cookie(remote_access.SESSION_COOKIE_NAME, cookie, domain="alex.avibe.bot")
@@ -1366,6 +1424,7 @@ def test_browser_logout_invalidates_http_sse_and_websocket(monkeypatch, tmp_path
             base_url="https://alex.avibe.bot",
             headers={"Cookie": f"{remote_access.SESSION_COOKIE_NAME}={cookie}"},
         ):
+            g.workbench_stream_fence = stream_fence
             g.authorization_context = context_from_session_payload(payload)
             g.remote_session_identity = identity
             g.remote_session_payload = payload
@@ -1378,17 +1437,9 @@ def test_browser_logout_invalidates_http_sse_and_websocket(monkeypatch, tmp_path
                     await iterator.__anext__()
             finally:
                 await iterator.aclose()
-        outcome = await asyncio.wait_for(
-            ui_server._wait_for_remote_session_authorization_loss(
-                config,
-                identity,
-                payload,
-                session_cookie=cookie,
-                request_host="alex.avibe.bot",
-            ),
-            timeout=1,
-        )
-        assert outcome == "invalid_identity"
+        with pytest.raises(ShowAccessEnded) as ended:
+            await asyncio.wait_for(ui_server._monitor_instance_stream(socket_fence), timeout=1)
+        assert ended.value.state == "invalid_identity"
 
     asyncio.run(exercise())
 
@@ -2035,12 +2086,20 @@ def test_workbench_and_show_sse_end_after_revision_change(monkeypatch, tmp_path)
         ),
     )
 
+    from vibe.show_live_authority import InstanceStreamFence, ShowFence
+    from tests.test_ui_show_pages import _create_show_page
+    from tests.ui_server_test_helpers import permissions_backend_unreachable
+    permissions_backend_unreachable(monkeypatch)
+    _create_show_page('ses123', 'private')
+    fence = ShowFence.remote('ses123', cookie, 'alex.avibe.bot')
+
     async def exercise() -> None:
         with app.test_request_context(
             "/api/events",
             base_url="https://alex.avibe.bot",
             headers={"Cookie": f"{remote_access.SESSION_COOKIE_NAME}={cookie}"},
         ):
+            g.workbench_stream_fence = InstanceStreamFence.admit(cookie, "alex.avibe.bot")
             g.authorization_context = context
             g.remote_session_identity = identity
             g.remote_session_payload = payload
@@ -2053,6 +2112,7 @@ def test_workbench_and_show_sse_end_after_revision_change(monkeypatch, tmp_path)
                 session = (identity['sub'], identity['browser_session_id'])
                 assert session in broker.tunnel_sessions(identity['_device_binding'])
                 remote_access._replace_authorization_revision(config, 42)
+                broker.publish("authorization.changed", {})
                 terminal = await asyncio.wait_for(iterator.__anext__(), timeout=1)
                 assert '"state":"revoked"' in terminal
                 with pytest.raises(StopAsyncIteration):
@@ -2066,11 +2126,7 @@ def test_workbench_and_show_sse_end_after_revision_change(monkeypatch, tmp_path)
             "ses123",
             after_id="show_evt_resume",
             authorization_context=context,
-            remote_session_identity=identity,
-            remote_session_payload=payload,
-            remote_session_cookie=cookie,
-            remote_request_host="alex.avibe.bot",
-            remote_config=config,
+            fence=fence,
         )
         show_iterator = show_response.body_iterator.__aiter__()
         try:
@@ -2112,109 +2168,41 @@ def test_websocket_reconnect_and_active_waiter_recheck_revision(monkeypatch, tmp
     assert payload is not None
     assert identity is not None
 
+    from vibe.show_live_authority import InstanceStreamFence, ShowAccessEnded
+    fence = InstanceStreamFence.admit(cookie, "alex.avibe.bot")
+
     async def exercise() -> None:
-        waiter = asyncio.create_task(
-            ui_server._wait_for_remote_session_authorization_loss(
-                config,
-                identity,
-                payload,
-                session_cookie=cookie,
-                request_host="alex.avibe.bot",
-            )
-        )
+        waiter = asyncio.create_task(ui_server._monitor_instance_stream(fence))
         await asyncio.sleep(0)
         remote_access._replace_authorization_revision(config, 42)
-        assert await asyncio.wait_for(waiter, timeout=1) == "revoked"
+        with pytest.raises(ShowAccessEnded) as ended:
+            await asyncio.wait_for(waiter, timeout=1)
+        assert ended.value.state == "revoked"
 
     asyncio.run(exercise())
     assert ui_server._remote_access_websocket_session_payload(websocket, config) is None
 
 
-def test_remote_websocket_authorization_rejects_disabled_cloud(monkeypatch, tmp_path):
+@pytest.mark.parametrize("change", ["disabled", "secret", "host"])
+def test_live_remote_authorization_rechecks_the_remote_entry_gate(monkeypatch, tmp_path, change):
+    from vibe.show_live_authority import InstanceStreamFence, ShowAccessEnded
+
     config = _paired_config(tmp_path)
     cookie = _organization_cookie(config)
-    config.remote_access.vibe_cloud.enabled = False
-
-    class Socket:
-        cookies = {remote_access.SESSION_COOKIE_NAME: cookie}
-
-    monkeypatch.setattr(ui_server, "_websocket_is_local_request", lambda *args: False)
-    monkeypatch.setattr(ui_server, "_remote_access_host_allowed", lambda *args: True)
-    monkeypatch.setattr(ui_server, "_websocket_normalized_host", lambda *args: "alex.avibe.bot")
-    monkeypatch.setattr(
-        remote_access,
-        "resolve_current_authorization_async",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            AssertionError("disabled remote socket reached the authorization resolver")
-        ),
-    )
-
-    identity, resolution = asyncio.run(
-        ui_server._remote_access_websocket_authorization(Socket(), config)
-    )
-
-    assert identity is None
-    assert resolution.state == "invalid_identity"
-    assert resolution.reason == "remote_access_disabled"
-
-
-def test_live_remote_authorization_rechecks_the_remote_entry_gate(
-    monkeypatch,
-    tmp_path,
-):
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    config = _paired_config(tmp_path)
-    cookie = _organization_cookie(config)
-    identity = remote_access.parse_session_identity(config, cookie)
-    assert identity is not None
-    monkeypatch.setattr(
-        remote_access,
-        "resolve_current_authorization_async",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            AssertionError("invalid live session reached the authorization resolver")
-        ),
-    )
-
-    config.remote_access.vibe_cloud.enabled = False
+    fence = InstanceStreamFence.admit(cookie, "alex.avibe.bot")
+    cloud = config.remote_access.vibe_cloud
+    if change == "disabled":
+        cloud.enabled = False
+    elif change == "secret":
+        cloud.session_secret = "fixture-rotated"
+    else:
+        cloud.public_url = "https://other.avibe.bot"
     config.save()
-    disabled = asyncio.run(
-        ui_server._live_remote_authorization_resolution(
-            config,
-            identity,
-            session_cookie=cookie,
-            request_host="alex.avibe.bot",
-        )
-    )
-    assert disabled.state == "invalid_identity"
-    assert disabled.reason == "remote_access_disabled"
-
-    config.remote_access.vibe_cloud.enabled = True
-    config.remote_access.vibe_cloud.session_secret = "rotated-session-secret"
-    config.save()
-    rotated = asyncio.run(
-        ui_server._live_remote_authorization_resolution(
-            config,
-            identity,
-            session_cookie=cookie,
-            request_host="alex.avibe.bot",
-        )
-    )
-    assert rotated.state == "invalid_identity"
-    assert rotated.reason == "identity_invalid"
-
-    config.remote_access.vibe_cloud.session_secret = "session-secret"
-    config.remote_access.vibe_cloud.public_url = "https://other.avibe.bot"
-    config.save()
-    moved = asyncio.run(
-        ui_server._live_remote_authorization_resolution(
-            config,
-            identity,
-            session_cookie=cookie,
-            request_host="alex.avibe.bot",
-        )
-    )
-    assert moved.state == "invalid_identity"
-    assert moved.reason == "remote_access_host_mismatch"
+    with pytest.raises(ShowAccessEnded) as ended:
+        asyncio.run(fence.check())
+    assert ended.value.state == "invalid_identity"
+    with pytest.raises(ShowAccessEnded):
+        InstanceStreamFence.admit(cookie, "alex.avibe.bot")
 
 
 def test_terminal_websocket_reports_stale_remote_session_after_accept(
@@ -2246,14 +2234,9 @@ def test_terminal_websocket_reports_stale_remote_session_after_accept(
     monkeypatch.setattr(ui_server, "_terminal_origin_allowed", lambda socket: True)
     monkeypatch.setattr(ui_server, "_load_remote_access_config", lambda: config)
     monkeypatch.setattr(ui_server, "_websocket_is_local_request", lambda *a: False)
-    monkeypatch.setattr(
-        ui_server,
-        "_remote_access_websocket_authorization",
-        lambda *args, **kwargs: asyncio.sleep(
-            0,
-            result=(None, remote_access.AuthorizationResolution("unavailable")),
-        ),
-    )
+    websocket.cookies = {remote_access.SESSION_COOKIE_NAME: _organization_cookie(config)}
+    monkeypatch.setattr(remote_access, "resolve_current_authorization",
+                        lambda *args: remote_access.AuthorizationResolution("unavailable"))
     monkeypatch.setattr(
         ui_server,
         "get_terminal_service",

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
@@ -14,13 +14,17 @@ import stat
 from typing import Iterator, Literal
 
 from config import paths
+from core.mobile_health_authority import require_health_command_authority
 from core.mobile_health_contract import (
     METRICS, TERMINAL, MobileError, metrics, object_fields, text, timezone_name,
     validate_result, validate_upload,
 )
-from storage.lock import MigrationFileLock, probe_lock_holder
+from storage import mobile_health_history as history
+from storage import mobile_health_reads as health_reads
+from storage.lock import probe_lock_holder
+from storage.mobile_store_file import store_file_admission
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE devices (
@@ -67,6 +71,33 @@ CREATE INDEX push_budget ON push_attempts(device_key, at);
 """
 
 
+def owner_unavailable(reason):
+    return MobileError("instance_eligibility_unavailable", 503, details={"reason": reason})
+
+
+def owner_matches(row, identity):
+    row = dict(row)
+    subject = identity.get("owner_subject")
+    if bool(row.get("owner_subject")) != bool(subject):
+        return False
+    return row["instance_id"] == identity["id"] and (
+        row["owner_subject"] == subject if subject else row["owner"] == identity["owner"]
+    )
+
+
+def same_person(row, owner, owner_subject):
+    """Owner identity without the instance: a new instance id is not a new person."""
+    row = dict(row)
+    if owner_subject is not None:
+        return row.get("owner_subject") == owner_subject
+    return row.get("owner_subject") is None and row.get("owner") == owner
+
+
+def _proven(proof, subject):
+    return bool(proof and proof["subject"] == subject and proof["device_id"]
+                and proof["linked_at"] and not proof["cleanup_pending"])
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -84,19 +115,31 @@ def _json(value) -> str:
 
 
 def mobile_store_path() -> Path:
-    return paths.get_state_dir() / "mobile" / "mobile.sqlite3"
+    return paths.get_mobile_sqlite_path()
 
 
-def mobile_job_mode() -> Literal["paired", "callbacks"] | None:
+def open_mobile_reader(path: Path, *, timeout: float = 5, source=None) -> sqlite3.Connection:
+    """Only an explicit sealed source selects that reader and its live transaction guard."""
+    if source is not None:
+        store = source.mobile_store()
+        if store.path != path:
+            raise MobileError('private_storage_unavailable', 503)
+        return store.open_reader(timeout)
+    return sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=timeout, factory=MobileStore.connection_factory)
+
+
+def mobile_job_mode(*, source=None) -> Literal["paired", "callbacks"] | None:
     """Never initialize, migrate or acquire a writer lock for a scheduling hint."""
-    path = mobile_store_path()
+    path = existing_mobile_store_path(source=source) if source is not None else mobile_store_path()
+    if path is None:
+        return None
     try:
         info = path.lstat()
     except FileNotFoundError:
         return None
     if path.parent.is_symlink() or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         return None
-    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn:
+    with closing(open_mobile_reader(path, source=source)) as conn:
         if conn.execute("SELECT 1 FROM devices WHERE revoked_at IS NULL LIMIT 1").fetchone():
             return "paired"
         # Include queued connects: even if a phone never pairs, expiry owes a continuation.
@@ -112,55 +155,126 @@ def publish_mobile_schedule_changed() -> None:
     publish_definitions_updated(definition_type="mobile-health")
 
 
+def health_held() -> bool:
+    """What a full revoke would clear: a linked phone or kept history. Only a
+    store known to be absent or read as empty is "nothing": never under-warn."""
+    try:
+        os.lstat(mobile_store_path())
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return True
+    try:
+        return MobileStore(existing_only=True).holds_health()
+    except Exception:
+        return True
+
+
+def existing_mobile_store_path(*, source=None) -> Path | None:
+    """Distinguish a legitimately absent store from lost state without creating it."""
+    if source is not None:
+        store = source.existing_store()
+        return store.path if store is not None else None
+    path = mobile_store_path()
+    try:
+        if not stat.S_ISDIR(path.parent.lstat().st_mode):
+            raise MobileError('private_storage_unavailable', 503)
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise MobileError('private_storage_unavailable', 503) from None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise MobileError('private_storage_unavailable', 503)
+    return path
+
+
+def has_health_history(*, source=None) -> bool | None:
+    """A missing store is empty; an unreadable store is unknown. Never initialize or migrate it."""
+    try:
+        path = existing_mobile_store_path(source=source)
+        if path is None:
+            return False
+        with closing(open_mobile_reader(path, timeout=0, source=source)) as conn:
+            return conn.execute('SELECT 1 FROM health_days LIMIT 1').fetchone() is not None
+    except (MobileError, sqlite3.Error, OSError):
+        return None
+
+
+def install_mobile_schema(conn):
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version > SCHEMA_VERSION:
+        raise MobileError("contract_unsupported", 426)
+    if version == 0:
+        # executescript commits implicitly; execute each schema statement
+        # under the migration lock and the same explicit transaction.
+        for statement in _SCHEMA.split(";"):
+            if statement.strip():
+                conn.execute(statement)
+        conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+    if version < 2:
+        for table in ("devices", "pairings", "requests"):
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN owner_subject TEXT")
+        conn.execute("PRAGMA user_version=2")
+    # Preserve released audit rows; schema v2 separately fences old binaries.
+    if not any(col[1] == "device_id" for col in conn.execute("PRAGMA table_info(accesses)")):
+        conn.execute("ALTER TABLE accesses ADD COLUMN device_id TEXT")
+    # Preserve the consent extension introduced before schema v2.
+    if not any(col[1] == "consent_device_id" for col in conn.execute("PRAGMA table_info(requests)")):
+        conn.execute("ALTER TABLE requests ADD COLUMN consent_device_id TEXT")
+    # The one owner whose health history the store holds; an owner change purges it.
+    conn.execute("CREATE TABLE IF NOT EXISTS history_owner ("
+                 "id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT, owner_subject TEXT)")
+    history.install(conn)
+    # Private-store schema owns these indexes (not the shared state's Alembic schema).
+    # Null-subject candidates and exact provenance must not scan historical work.
+    for statement in (
+        "CREATE INDEX IF NOT EXISTS devices_owner_live ON devices(owner_subject,revoked_at)",
+        "CREATE INDEX IF NOT EXISTS devices_active ON devices(revoked_at,created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS requests_owner_state ON requests(owner_subject,state)",
+        "CREATE INDEX IF NOT EXISTS requests_pending_legacy_expiry ON requests(expires_at) "
+        "WHERE owner_subject IS NULL AND state IN ('queued','claimed')",
+        "CREATE INDEX IF NOT EXISTS requests_device_owner ON requests(device_id,owner_subject)",
+        "CREATE INDEX IF NOT EXISTS requests_consent_owner ON requests(consent_device_id,owner_subject)",
+        "CREATE INDEX IF NOT EXISTS pairings_owner_expiry ON pairings(owner_subject,expires_at)",
+        "CREATE INDEX IF NOT EXISTS pairings_expiry ON pairings(expires_at)",
+        "CREATE INDEX IF NOT EXISTS pairings_request_owner ON pairings(request_id,owner_subject)",
+    ):
+        conn.execute(statement)
+
+
 class MobileStore:
+    connection_factory = sqlite3.Connection
+
     def __init__(self, path: Path | None = None, *, existing_only: bool = False):
         self.path = path or mobile_store_path()
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if self.path.parent.is_symlink() or not self.path.parent.is_dir():
-            raise MobileError("private_storage_unavailable", 503)
-        self.path.parent.chmod(0o700)
-        with MigrationFileLock(self.path.with_suffix(".migration.lock")):
-            try:
-                if self.path.is_symlink():
-                    raise MobileError("private_storage_unavailable", 503)
-                fd = os.open(self.path, (0 if existing_only else os.O_CREAT) | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                try:
-                    if not stat.S_ISREG(os.fstat(fd).st_mode) or os.fstat(fd).st_nlink != 1:
-                        raise MobileError("private_storage_unavailable", 503)
-                    if hasattr(os, "fchmod"):
-                        os.fchmod(fd, 0o600)
-                    else:
-                        # Windows Python before 3.13 lacks descriptor chmod.
-                        self.path.chmod(0o600)
-                finally:
-                    os.close(fd)
-            except OSError:
-                raise MobileError("private_storage_unavailable", 503) from None
+        with store_file_admission(self.path, existing_only=existing_only):
             with self.transaction() as conn:
-                version = conn.execute("PRAGMA user_version").fetchone()[0]
-                if version > SCHEMA_VERSION:
-                    raise MobileError("contract_unsupported", 426)
-                if version == 0:
-                    # executescript commits implicitly; execute each schema statement
-                    # under the migration lock and the same explicit transaction.
-                    for statement in _SCHEMA.split(";"):
-                        if statement.strip():
-                            conn.execute(statement)
-                    conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-                # Compatible with released v1 writers, which name every audit column.
-                if not any(col[1] == "device_id" for col in conn.execute("PRAGMA table_info(accesses)")):
-                    conn.execute("ALTER TABLE accesses ADD COLUMN device_id TEXT")
+                install_mobile_schema(conn)
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.path.absolute().as_uri() + '?mode=rw', uri=True, timeout=5, isolation_level=None)
+    def transaction(self, *, read_only: bool = False, exclusive: bool = False, timeout: float = 5,
+                    before_commit=None, after_commit=None) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.path.absolute().as_uri() + '?mode=rw', uri=True, timeout=timeout, isolation_level=None,
+                               factory=self.connection_factory)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA secure_delete=ON")
-            conn.execute("BEGIN IMMEDIATE")
+            conn.execute('BEGIN EXCLUSIVE' if exclusive else 'BEGIN' if read_only else 'BEGIN IMMEDIATE')
             yield conn
-            conn.commit()
+            if before_commit is not None:
+                before_commit()
+            try:
+                conn.commit()
+            except Exception:
+                if after_commit is not None:
+                    # The command reached COMMIT but did not get its confirmation.
+                    # Rollback/close cannot prove that the first commit did not land.
+                    raise MobileError('execution_unknown', 503) from None
+                raise
+            if after_commit is not None:
+                after_commit()  # commit was confirmed; close/outer teardown is not a second commit
         except BaseException:
             conn.rollback()
             raise
@@ -179,15 +293,16 @@ class MobileStore:
             "created_at": row["created_at"], "expires_at": row["expires_at"],
             "requires_user": row["operation"] == "health.connect",
             "metrics": json.loads(row["metrics"]),
+            "minimum_health_version": 2 if row["consent_device_id"] else 1,
             "result": json.loads(row["result"]) if row["result"] else None,
             "error": {"code": row["error"]} if row["error"] else None,
         }
 
     @staticmethod
-    def _audit(conn, operation, *, caller, session_id=None, names=(), start=None, end=None, device_id=None):
+    def _audit(conn, operation, *, caller, session_id=None, names=(), start=None, end=None, device_id=None, grouping=None, at=None):
         conn.execute(
-            "INSERT INTO accesses(at,caller,session_id,operation,metrics,from_day,to_day,device_id) VALUES(?,?,?,?,?,?,?,?)",
-            (_now(), caller, session_id, operation, _json(list(names)), start, end, device_id),
+            "INSERT INTO accesses(at,caller,session_id,operation,metrics,from_day,to_day,device_id,grouping) VALUES(?,?,?,?,?,?,?,?,?)",
+            (at or _now(), caller, session_id, operation, _json(list(names)), start, end, device_id, grouping),
         )
 
     @staticmethod
@@ -213,37 +328,71 @@ class MobileStore:
     def create_request(
         self, operation: str, identity: dict, *, names=METRICS, caller="local",
         callback_session=None, waiter_id=None, wait_seconds=0,
-    ) -> tuple[dict, bool]:
-        metrics(list(names))
+    ) -> tuple[dict | None, bool]:
+        """Select work atomically; None means confirmed scope already has upload ACKs."""
+        require_health_command_authority()
+        if operation == "health.refresh":
+            metrics(list(names))
         if operation not in {"health.connect", "health.refresh"}:
             raise MobileError("invalid_payload")
         now = _now()
         with self.transaction() as conn:
             self._expire(conn, now)
             device = self.active_device(conn)
-            if operation == "health.refresh" and not device:
-                raise MobileError("not_connected", 409)
+            if device and not owner_matches(device, identity):
+                raise owner_unavailable("cloud_unavailable")
+            if operation == "health.connect":
+                existing = conn.execute(
+                    "SELECT * FROM requests WHERE operation='health.connect' AND instance_id=? AND owner_subject IS ? AND (owner_subject IS NOT NULL OR owner=?) "
+                    "AND state IN ('queued','claimed') ORDER BY created_at LIMIT 1",
+                    (identity["id"], identity.get("owner_subject"), identity["owner"]),
+                ).fetchone()
+                if existing:
+                    # Pairing/consent is not completion: retain the original
+                    # continuation until upload ACK and the request result.
+                    return self._request(existing), False
+            confirmed = json.loads(device["metrics"]) if device else []
+            expand = operation == "health.connect" and device is not None
+            if operation == "health.connect":
+                selected = [name for name in METRICS if name not in confirmed]
+                if not selected:
+                    acknowledged = {row[0] for row in conn.execute(
+                        "SELECT metric FROM metric_sync WHERE device_id=? AND synced_at IS NOT NULL",
+                        (device["id"],),
+                    )}
+                    if set(confirmed) <= acknowledged:
+                        return None, False
+                    # A canceled/expired setup can leave consent without data.
+                    # Reuse ordinary synchronization; never reopen permission.
+                    operation, expand, names = "health.refresh", False, confirmed
+            if operation == "health.refresh":
+                if not device:
+                    raise MobileError("not_connected", 409)
+                selected = confirmed
+                required = set(names) & set(confirmed)
+                candidates = conn.execute(
+                    "SELECT * FROM requests WHERE operation='health.refresh' AND instance_id=? AND owner_subject IS ? AND (owner_subject IS NOT NULL OR owner=?) "
+                    "AND device_id=? AND state IN ('queued','claimed') ORDER BY created_at",
+                    (identity["id"], identity.get("owner_subject"), identity["owner"], device["id"]),
+                ).fetchall()
+                existing = next((row for row in candidates if required <= set(json.loads(row["metrics"]))), None)
+                if existing:
+                    # An immutable pre-expansion claim cannot satisfy a caller
+                    # asking for newly confirmed types it never queried.
+                    return self._request(existing), False
             device_id = device["id"] if operation == "health.refresh" else None
-            existing = conn.execute(
-                "SELECT * FROM requests WHERE operation=? AND device_id IS ? AND instance_id=? "
-                "AND owner=? AND state IN ('queued','claimed') ORDER BY created_at LIMIT 1",
-                (operation, device_id, identity["id"], identity["owner"]),
-            ).fetchone()
-            if existing:
-                # Refresh always queries all consented groups. A coalesced caller
-                # cannot change the original request's continuation owner.
-                return self._request(existing), False
             request_id = "mreq_" + secrets.token_hex(16)
-            selected = json.loads(device["metrics"]) if device else list(names)
             conn.execute(
-                "INSERT INTO requests(id,operation,device_id,instance_id,owner,metrics,state,created_at,"
+                "INSERT INTO requests(id,operation,device_id,instance_id,owner,owner_subject,metrics,state,created_at,"
                 "expires_at,callback_session,callback_run,waiter_id,waiter_until,caller) "
-                "VALUES(?,?,?,?,?,?,'queued',?,?,?,?,?,?,?)",
-                (request_id, operation, device_id, identity["id"], identity["owner"], _json(selected),
+                "VALUES(?,?,?,?,?,?,?,'queued',?,?,?,?,?,?,?)",
+                (request_id, operation, device_id, identity["id"], identity["owner"], identity.get("owner_subject"), _json(selected),
                  now, _after(now, hours=24) if operation == "health.connect" else _after(now, minutes=15),
                  callback_session, secrets.token_hex(16), waiter_id,
                  _after(now, seconds=wait_seconds) if waiter_id else None, caller),
             )
+            if expand:
+                conn.execute("UPDATE requests SET consent_device_id=? WHERE id=?", (device["id"], request_id))
             self._audit(conn, operation, caller=caller, session_id=callback_session, names=selected)
             row = conn.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
         if callback_session and not device:
@@ -259,15 +408,17 @@ class MobileStore:
                 raise MobileError("request_not_found", 404)
             if row["operation"] != "health.connect" or row["state"] in TERMINAL or row["device_id"]:
                 raise MobileError("request_terminal", 410)
-            if (row["instance_id"], row["owner"]) != (identity["id"], identity["owner"]):
+            if not owner_matches(row, identity):
                 raise MobileError("instance_not_eligible", 403)
             code = secrets.token_urlsafe(16)
             expiry = _after(now, minutes=5)
             conn.execute(
-                "INSERT INTO pairings VALUES(?,?,?,?,?)",
-                (_hash(code), request_id, identity["id"], identity["owner"], expiry),
+                "INSERT INTO pairings(code_hash,request_id,instance_id,owner,expires_at,owner_subject) VALUES(?,?,?,?,?,?)",
+                (_hash(code), request_id, identity["id"], identity["owner"], expiry, identity.get("owner_subject")),
             )
-            return {"pairing_code": code, "expires_at": expiry}
+            return {"pairing_code": code, "expires_at": expiry,
+                    "supported_metrics": list(METRICS), "metrics": json.loads(row["metrics"]),
+                    "expansion": bool(row["consent_device_id"])}
 
     def precheck_pairing(self, payload: dict) -> None:
         """Reject unknown/expired codes locally; pair still consumes atomically."""
@@ -299,40 +450,67 @@ class MobileStore:
             pairing = conn.execute("SELECT * FROM pairings WHERE code_hash=?", (_hash(code),)).fetchone()
             if not pairing or pairing["expires_at"] <= now:
                 raise MobileError("device_unauthorized", 401)
-            if (pairing["instance_id"], pairing["owner"]) != (identity["id"], identity["owner"]):
+            if not owner_matches(pairing, identity):
                 raise MobileError("instance_not_eligible", 403)
             request = conn.execute("SELECT * FROM requests WHERE id=?", (pairing["request_id"],)).fetchone()
             if not request or request["state"] in TERMINAL or request["device_id"]:
                 raise MobileError("request_terminal", 410)
+            if request["consent_device_id"]:
+                raise MobileError("contract_unsupported", 426)
             if installation:
                 for old in conn.execute(
                     "SELECT id FROM devices WHERE installation_hash=? AND revoked_at IS NULL",
                     (installation,),
                 ).fetchall():
+                    # A replacement pairing continues the owner's history.
                     self._revoke_device(conn, old["id"], now)
             device_id = reserved_device_id or 'mdev_' + secrets.token_hex(16)
             credential = secrets.token_urlsafe(32)
             conn.execute(
-                "INSERT INTO devices(id,credential_hash,installation_hash,instance_id,owner,name,"
-                "app_version,metrics,created_at,last_seen) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (device_id, _hash(credential), installation, identity["id"], identity["owner"],
+                "INSERT INTO devices(id,credential_hash,installation_hash,instance_id,owner,owner_subject,name,"
+                "app_version,metrics,created_at,last_seen) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (device_id, _hash(credential), installation, identity["id"], identity["owner"], identity.get("owner_subject"),
                  name, payload["app_version"], _json(names), now, now),
             )
             conn.execute("UPDATE requests SET device_id=?,metrics=? WHERE id=?",
                          (device_id, _json(names), request["id"]))
             conn.execute("DELETE FROM pairings WHERE request_id=?", (request["id"],))
+            self._settle_other_connects(conn, identity, device_id, names, request["id"], now)
         publish_mobile_schedule_changed()
         return {"device_id": device_id, "credential": credential,
                 "instance": {"id": identity["id"], "name": identity["name"]}}
 
     @staticmethod
-    def _revoke_device(conn, device_id: str, now: str):
+    def _settle_other_connects(conn, identity, device_id, confirmed, winner_id, now):
+        """Retire stale approval cards atomically with a confirmed-scope change.
+
+        Covered requests finish without inventing a sync receipt. The winning
+        request still follows the existing query/upload/ACK/result lifecycle.
+        """
+        rows = conn.execute(
+            "SELECT * FROM requests WHERE operation='health.connect' AND instance_id=? AND owner_subject IS ? AND (owner_subject IS NOT NULL OR owner=?) "
+            "AND id<>? AND state IN ('queued','claimed')",
+            (identity["id"], identity.get("owner_subject"), identity["owner"], winner_id),
+        ).fetchall()
+        for row in rows:
+            covered = (row["consent_device_id"] in (None, device_id)
+                       and row["device_id"] in (None, device_id)
+                       and set(json.loads(row["metrics"])) <= set(confirmed))
+            conn.execute("UPDATE requests SET state=?,ended_at=?,result=NULL,error=NULL WHERE id=?",
+                         ("succeeded" if covered else "canceled", now, row["id"]))
+            conn.execute("DELETE FROM pairings WHERE request_id=?", (row["id"],))
+
+    @staticmethod
+    def _revoke_device(conn, device_id: str, now: str, *, purge: bool = False):
+        """End one device's link. Health history belongs to the owner, not the
+        phone: it is purged only for an owner change or an explicit clear."""
         conn.execute("UPDATE devices SET revoked_at=?,polling_until=NULL WHERE id=?", (now, device_id))
-        conn.execute("DELETE FROM health_days WHERE device_id=?", (device_id,))
+        if purge:
+            conn.execute("DELETE FROM health_days WHERE device_id=?", (device_id,))
         conn.execute("DELETE FROM metric_sync WHERE device_id=?", (device_id,))
         conn.execute(
-            "UPDATE requests SET state='canceled',ended_at=? WHERE device_id=? "
-            "AND state IN ('queued','claimed')", (now, device_id),
+            "UPDATE requests SET state='canceled',ended_at=? WHERE (device_id=? OR consent_device_id=?) "
+            "AND state IN ('queued','claimed')", (now, device_id, device_id),
         )
 
     def authenticate(self, credential: str, identity: dict) -> dict:
@@ -346,11 +524,14 @@ class MobileStore:
                 refusal = MobileError("device_unauthorized", 401)
             elif row["revoked_at"]:
                 refusal = MobileError("device_revoked", 403)
+            elif bool(row["owner_subject"]) != bool(identity.get("owner_subject")):
+                raise owner_unavailable("legacy_owner_unproven" if identity.get("owner_subject") else "cloud_owner_subject_unsupported")
             elif row["last_seen"] <= _after(now, days=-60):
                 self._revoke_device(conn, row["id"], now)
                 refusal = MobileError("device_revoked", 403)
-            elif (row["instance_id"], row["owner"]) != (identity["id"], identity["owner"]):
-                self._revoke_device(conn, row["id"], now)
+            elif not owner_matches(row, identity):
+                self._revoke_device(conn, row["id"], now,
+                                    purge=not same_person(row, identity["owner"], identity.get("owner_subject")))
                 refusal = MobileError("instance_not_eligible", 403)
             else:
                 conn.execute("UPDATE devices SET last_seen=? WHERE id=?", (now, row["id"]))
@@ -372,23 +553,58 @@ class MobileStore:
 
     def manifest(self, device: dict, payload: dict) -> dict:
         object_fields(payload, {"contract", "app_version", "os_version", "timezone", "metrics",
-                                "background_delivery", "push_wake"})
+                                "background_delivery", "push_wake"}, {"pairing_code", "request_id"})
         if type(payload["contract"]) is not int or payload["contract"] != 1:
             raise MobileError("contract_unsupported", 426)
         text(payload["app_version"], limit=80)
         text(payload["os_version"], limit=80)
         timezone_name(payload["timezone"])
         names = metrics(payload["metrics"])
-        if not set(names) <= set(json.loads(device["metrics"])):
-            raise MobileError("unsupported_metric")
         if type(payload["background_delivery"]) is not bool or type(payload["push_wake"]) is not bool:
             raise MobileError("invalid_payload")
         now = _now()
+        consent_changed = False
         with self.transaction() as conn:
             self._ensure_active(conn, device["id"])
+            self._expire(conn, now)
+            current = conn.execute("SELECT * FROM devices WHERE id=?", (device["id"],)).fetchone()
+            confirmed = json.loads(current["metrics"])
+            if "pairing_code" in payload or "request_id" in payload:
+                code = text(payload.get("pairing_code"), limit=100)
+                request_id = text(payload.get("request_id"), limit=100)
+                row = conn.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
+                if (not row or row["consent_device_id"] != device["id"]
+                        or not owner_matches(row, {**device, "id": device["instance_id"]})):
+                    raise MobileError("request_not_found", 404)
+                if row["device_id"] is None:
+                    pairing = conn.execute("SELECT * FROM pairings WHERE code_hash=? AND request_id=?",
+                                           (_hash(code), request_id)).fetchone()
+                    if row["state"] in TERMINAL:
+                        raise MobileError("request_terminal", 410)
+                    if not pairing or pairing["expires_at"] <= now:
+                        raise MobileError("request_terminal", 410)
+                    additions = json.loads(row["metrics"])
+                    if set(names) != set(confirmed) | set(additions):
+                        raise MobileError("unsupported_metric")
+                    confirmed = [name for name in METRICS if name in names]
+                    conn.execute("UPDATE devices SET metrics=? WHERE id=?", (_json(confirmed), device["id"]))
+                    conn.execute("UPDATE requests SET device_id=? WHERE id=?", (device["id"], request_id))
+                    conn.execute("DELETE FROM pairings WHERE request_id=?", (request_id,))
+                    self._settle_other_connects(conn, {"id": device["instance_id"], "owner": device["owner"], "owner_subject": device.get("owner_subject")},
+                                                device["id"], confirmed, request_id, now)
+                    consent_changed = True
+                # Bound requests already consumed consent; retries do not expand it further.
+            if not set(names) <= set(confirmed):
+                raise MobileError("unsupported_metric")
+            stored_manifest = {key: value for key, value in payload.items()
+                               if key not in {"pairing_code", "request_id"}}
             conn.execute("UPDATE devices SET manifest=?,app_version=? WHERE id=?",
-                         (_json(payload), payload["app_version"], device["id"]))
-        return {"accepted_at": now}
+                         (_json(stored_manifest), payload["app_version"], device["id"]))
+            cursor, seq = history.progress(conn, device["id"])
+        if consent_changed:
+            publish_mobile_schedule_changed()
+        return {"accepted_at": now, "supported_metrics": list(METRICS), "confirmed_metrics": confirmed,
+                "health_history": {"version": 1, "accepted_seq": seq, **(cursor or {"from": None, "complete": False})}}
 
     @staticmethod
     def _ensure_active(conn, device_id):
@@ -396,18 +612,29 @@ class MobileStore:
         if row is None or row["revoked_at"]:
             raise MobileError("device_revoked", 403)
 
-    def upload(self, device: dict, payload: dict) -> dict:
-        validate_upload(payload, allowed_metrics=json.loads(device["metrics"]))
+    def upload(self, device: dict, payload: dict, *, _writer=None) -> dict:
+        confirmed = json.loads(device["metrics"])
+        validate_upload(payload, allowed_metrics=confirmed)
         now = _now()
-        with self.transaction() as conn:
+        # Channel callers own the writer through both the day write and its ACK evidence.
+        with (self.transaction() if _writer is None else nullcontext(_writer)) as conn:
             self._ensure_active(conn, device["id"])
-            current = conn.execute("SELECT device_seq FROM devices WHERE id=?", (device["id"],)).fetchone()[0]
-            if payload["device_seq"] <= current:
+            current = conn.execute("SELECT device_seq,metrics FROM devices WHERE id=?", (device["id"],)).fetchone()
+            scope = set(json.loads(current["metrics"]))
+            if payload.get("stream") == "history":
+                if set(confirmed) != scope:  # consent may have expanded since authentication
+                    raise MobileError("unsupported_metric")
+                return history.accept(conn, device["id"], payload, now)
+            if payload["device_seq"] <= current["device_seq"]:
                 raise MobileError("stale_seq", 409)
             for item in payload["items"]:
+                # An entirely empty day never replaces a stored day with data: a withdrawn
+                # iOS read permission reads as empty and must not blank history.
                 conn.execute(
                     "INSERT INTO health_days VALUES(?,?,?,?,?) ON CONFLICT(device_id,metric,day) "
-                    "DO UPDATE SET item=excluded.item,received_at=excluded.received_at",
+                    "DO UPDATE SET item=excluded.item,received_at=excluded.received_at "
+                    "WHERE json_extract(excluded.item,'$.availability')!='empty' "
+                    "OR json_extract(health_days.item,'$.availability')='empty'",
                     (device["id"], item["metric"], item["day"], _json(item), now),
                 )
             for name in payload["window"]["metrics"]:
@@ -424,8 +651,11 @@ class MobileStore:
                         "DO UPDATE SET synced_at=excluded.synced_at,last_failure=NULL",
                         (device["id"], name, now),
                     )
+            if (payload.get("stream") == "recent" and not payload["failures"]
+                    and set(payload["window"]["metrics"]) == scope):
+                conn.execute("INSERT INTO health_history(device_id,from_day) VALUES(?,?) "
+                             "ON CONFLICT(device_id) DO NOTHING", (device["id"], payload["window"]["from"]))
             conn.execute("UPDATE devices SET device_seq=? WHERE id=?", (payload["device_seq"], device["id"]))
-            self._trim_days(conn, now)
         return {"accepted_seq": payload["device_seq"], "received_at": now}
 
     def set_polling(self, device_id: str, seconds: int) -> None:
@@ -497,7 +727,7 @@ class MobileStore:
                         (device["id"], row["created_at"]),
                     )
                 }
-                if synced != set(json.loads(row["metrics"])):
+                if not set(json.loads(row["metrics"])) <= synced:
                     raise MobileError("incomplete_window")
             conn.execute(
                 "UPDATE requests SET state=?,result=?,error=?,ended_at=? WHERE id=?",
@@ -507,6 +737,7 @@ class MobileStore:
             return {"state": payload["outcome"], "recorded": True}
 
     def show_request(self, request_id: str) -> dict:
+        require_health_command_authority()
         with self.transaction() as conn:
             self._expire(conn, _now())
             row = conn.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
@@ -518,8 +749,8 @@ class MobileStore:
         with self.transaction() as conn:
             self._expire(conn, _now())
             row = conn.execute(
-                "SELECT * FROM requests WHERE id=? AND instance_id=? AND owner=?",
-                (request_id, identity["id"], identity["owner"]),
+                "SELECT * FROM requests WHERE id=? AND instance_id=? AND owner_subject IS ? AND (owner_subject IS NOT NULL OR owner=?)",
+                (request_id, identity["id"], identity.get("owner_subject"), identity["owner"]),
             ).fetchone()
             if row is None:
                 raise MobileError("request_not_found", 404)
@@ -553,6 +784,7 @@ class MobileStore:
         return updated
 
     def arm_wait(self, request_id: str, waiter_id: str, seconds: float) -> bool:
+        require_health_command_authority()
         with self.transaction() as conn:
             row = conn.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
             if row is None:
@@ -610,47 +842,178 @@ class MobileStore:
             conn.execute("INSERT INTO push_attempts VALUES(?,?)", (device_key, now))
             return True
 
-    def revoke_confirmed_pairing(self, device_id: str, *, instance: str, owner: str) -> None:
-        """Recheck the exact private enrollment in the same transaction that erases it."""
+    def has_subject(self, conn=None) -> bool:
+        if conn is None:
+            with self.transaction() as connection:
+                return self.has_subject(connection)
+        return any(conn.execute(f"SELECT 1 FROM {table} WHERE owner_subject IS NOT NULL LIMIT 1").fetchone()
+                   for table in ("devices", "pairings", "requests", "history_owner"))
+
+    @staticmethod
+    def _migrate_owner(conn, identity, proof_for, now):
+        """Only exact registry links can promote legacy provenance to an identity."""
+        subject = identity["owner_subject"]
+        instance = identity["id"]
+
+        def proven(column, value):
+            return _proven(proof_for(column, value) if proof_for else None, subject)
+
+        proven_devices = set()
+        for row in conn.execute("SELECT * FROM devices WHERE owner_subject IS NULL AND revoked_at IS NULL"):
+            if row["instance_id"] == instance and proven("mobile_id", row["id"]):
+                proven_devices.add(row["id"])
+            else:
+                raise owner_unavailable("legacy_owner_unproven")
+        candidates = {row["id"]: row for row in conn.execute(
+            "SELECT * FROM requests WHERE owner_subject IS NULL AND state IN ('queued','claimed')")}
+        # A device's related history is promoted once, by indexed exact device keys.
+        # Unrelated terminal history and revoked devices never become recurring work.
+        for device_id in proven_devices:
+            for column in ("device_id", "consent_device_id"):
+                for row in conn.execute(f"SELECT * FROM requests WHERE {column}=? AND owner_subject IS NULL",
+                                        (device_id,)):
+                    candidates[row["id"]] = row
+        live_pairings = conn.execute(
+            "SELECT * FROM pairings WHERE owner_subject IS NULL AND expires_at>?", (now,)).fetchall()
+        for pairing in live_pairings:
+            row = conn.execute("SELECT * FROM requests WHERE id=? AND owner_subject IS NULL",
+                               (pairing["request_id"],)).fetchone()
+            if row:
+                candidates[row["id"]] = row
+        proven_requests = set()
+        for row in candidates.values():
+            if row["instance_id"] == instance and (
+                row["device_id"] in proven_devices or row["consent_device_id"] in proven_devices
+                or any(proven("code_hash", code[0]) for code in conn.execute(
+                    "SELECT code_hash FROM pairings WHERE request_id=?", (row["id"],)))
+            ):
+                proven_requests.add(row["id"])
+            elif row["state"] not in TERMINAL:
+                raise owner_unavailable("legacy_owner_unproven")
+        for row in live_pairings:
+            if row["request_id"] not in proven_requests:
+                raise owner_unavailable("legacy_owner_unproven")
+        conn.executemany("UPDATE devices SET owner_subject=? WHERE id=?", [(subject, key) for key in proven_devices])
+        conn.executemany("UPDATE requests SET owner_subject=? WHERE id=?", [(subject, key) for key in proven_requests])
+        conn.executemany("UPDATE pairings SET owner_subject=? WHERE request_id=? AND instance_id=?",
+                         [(subject, key, instance) for key in proven_requests])
+
+    def retire_other_identities(self, *, instance: str, owner: str, expected_device: str | None,
+                                owner_subject=None, proof_for=None, retire=True) -> None:
+        """Migrate before comparing, under registry-before-private-store lock order."""
+        now = _now()
         with self.transaction() as conn:
-            if not conn.execute('SELECT 1 FROM devices WHERE id=? AND instance_id=? AND owner=? AND revoked_at IS NULL',
-                                (device_id, instance, owner)).fetchone():
+            current = self.active_device(conn)
+            if (current['id'] if current else None) != expected_device:
+                raise owner_unavailable("cloud_unavailable")
+            if owner_subject is None and self.has_subject(conn):
+                raise owner_unavailable("cloud_owner_subject_unsupported")
+            self._expire(conn, now)
+            if owner_subject is not None:
+                self._migrate_owner(conn, {"id": instance, "owner_subject": owner_subject}, proof_for, now)
+                other = '(owner_subject IS NOT NULL AND (instance_id != ? OR owner_subject != ?))'
+                args = (instance, owner_subject)
+            else:
+                other = '(instance_id != ? OR owner != ?)'
+                args = (instance, owner)
+            if not retire:
                 return
+            devices = conn.execute(f'SELECT * FROM devices WHERE revoked_at IS NULL AND {other}', args).fetchall()
+            for row in devices:
+                # A new instance id for the same person ends the link but keeps history.
+                self._revoke_device(conn, row['id'], now, purge=not same_person(row, owner, owner_subject))
+            history = self._settle_history_owner(conn, instance, owner, owner_subject, proof_for)
+            # Expired codes grant no authority and remain ordinary cleanup work.
+            codes = conn.execute(f'DELETE FROM pairings WHERE expires_at>? AND {other}', (now, *args)).rowcount
+            requests = conn.execute(f"UPDATE requests SET state='canceled',ended_at=? WHERE state IN ('queued','claimed')"
+                                    f' AND {other}', (now, *args)).rowcount
+            if not (devices or codes or requests or history):
+                return
+            self._audit(conn, 'health.revoke', caller='instance-policy')
+        publish_mobile_schedule_changed()
+
+    @staticmethod
+    def _settle_history_owner(conn, instance, owner, owner_subject, proof_for) -> int:
+        """History kept from ended links never passes to another owner.
+
+        O(1) while the owner is unchanged; on a change, ended devices of anyone
+        else lose their days once. Under a subject, an ended legacy device keeps
+        its days only with exact registry proof; unproven provenance is another owner.
+        """
+        held = conn.execute("SELECT owner, owner_subject FROM history_owner WHERE id=1").fetchone()
+        if held and same_person(held, owner, owner_subject):
+            return 0
+        purged = 0
+        for row in conn.execute("SELECT * FROM devices WHERE revoked_at IS NOT NULL").fetchall():
+            if same_person(row, owner, owner_subject):
+                continue
+            if (owner_subject is not None and row["owner_subject"] is None and row["instance_id"] == instance
+                    and proof_for and _proven(proof_for("mobile_id", row["id"]), owner_subject)):
+                conn.execute("UPDATE devices SET owner_subject=? WHERE id=?", (owner_subject, row["id"]))
+                continue
+            purged += conn.execute("DELETE FROM health_days WHERE device_id=?", (row["id"],)).rowcount
+        conn.execute("INSERT INTO history_owner(id,owner,owner_subject) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE "
+                     "SET owner=excluded.owner,owner_subject=excluded.owner_subject", (owner, owner_subject))
+        return purged
+
+    def holds_health(self) -> bool:
+        """A linked phone or kept history: what a full revoke would clear."""
+        with self.transaction() as conn:
+            return (self.active_device(conn) is not None
+                    or conn.execute("SELECT 1 FROM health_days LIMIT 1").fetchone() is not None)
+
+    def revoke_confirmed_pairing(self, device_id: str, *, instance: str, owner: str, owner_subject=None,
+                                 legacy_subject_proven=False) -> None:
+        """Recheck the exact private enrollment in the same transaction that ends it."""
+        with self.transaction() as conn:
+            row = conn.execute('SELECT * FROM devices WHERE id=? AND revoked_at IS NULL', (device_id,)).fetchone()
+            if row is None:
+                return
+            # The deferred worker holds the registry lock and proved this exact
+            # legacy enrollment against the live subject, including its link timestamp.
+            legacy_match = (legacy_subject_proven and owner_subject is not None
+                            and row["owner_subject"] is None and row["instance_id"] == instance)
+            if not legacy_match and not owner_matches(row, {"id": instance, "owner": owner, "owner_subject": owner_subject}):
+                return
+            if legacy_match:
+                # The proof makes this history the subject's: keep it through the next owner check.
+                conn.execute("UPDATE devices SET owner_subject=? WHERE id=?", (owner_subject, device_id))
             self._revoke_device(conn, device_id, _now())
             self._audit(conn, 'health.revoke', caller='device_sign_out')
         publish_mobile_schedule_changed()
 
-    def revoke(self, *, device_id: str | None = None, caller="local", session_id=None) -> dict:
-        now = _now()
+    def revoke(self, *, device_id: str | None = None, caller="local", session_id=None, notify=True) -> dict:
+        """Without device_id: disconnect and clear (every device, all history).
+        With device_id: end that device's link; the owner's history stays."""
+        require_health_command_authority()
         with self.transaction() as conn:
-            ids = ([device_id] if device_id else [
-                row["id"] for row in conn.execute("SELECT id FROM devices WHERE revoked_at IS NULL")
-            ])
-            for identifier in ids:
-                self._revoke_device(conn, identifier, now)
-            if device_id is None:
-                conn.execute("UPDATE requests SET state='canceled',ended_at=? WHERE state IN ('queued','claimed')",
-                             (now,))
-                conn.execute("DELETE FROM pairings")
-            # A targeted disconnect must not cancel unused codes on other phones.
-            self._audit(conn, "health.revoke", caller=caller, session_id=session_id)
-        publish_mobile_schedule_changed()
-        return {"purged": True}
+            self.revoke_locked(conn, device_id=device_id, caller=caller, session_id=session_id)
+        if notify:
+            publish_mobile_schedule_changed()
+        return {"purged": device_id is None}
 
-    @staticmethod
-    def _trim_days(conn, now: str):
-        # Timestamp offsets in daily items preserve the phone's local calendar;
-        # prune against that calendar instead of truncating a UTC date.
-        rows = conn.execute("SELECT device_id,metric,day,item FROM health_days").fetchall()
-        from zoneinfo import ZoneInfo
-        for row in rows:
-            zone = ZoneInfo(json.loads(row["item"])["timezone"])
-            cutoff = (datetime.fromisoformat(now).astimezone(zone).date() - timedelta(days=29)).isoformat()
-            if row["day"] < cutoff:
-                conn.execute("DELETE FROM health_days WHERE device_id=? AND metric=? AND day=?",
-                             (row["device_id"], row["metric"], row["day"]))
+    def revoke_locked(self, conn, *, device_id=None, caller, session_id=None, erase_at=None):
+        """Apply a previously authorized retirement inside the caller's private writer."""
+        now = _now()
+        ids = ([device_id] if device_id else [r[0] for r in conn.execute('SELECT id FROM devices WHERE revoked_at IS NULL')])
+        for identifier in ids:
+            self._revoke_device(conn, identifier, now)
+        if device_id is None:
+            conn.execute('DELETE FROM health_days')
+            conn.execute('DELETE FROM metric_sync')
+            conn.execute("UPDATE requests SET state='canceled',ended_at=? WHERE state IN ('queued','claimed')", (now,))
+            conn.execute('DELETE FROM pairings')
+        # The registry can lose the acknowledgement of a committed root erase.
+        # Retry its mutations under the root fence, not its audit entry.
+        if erase_at is None or not conn.execute(
+            "SELECT 1 FROM accesses WHERE at=? AND operation='health.revoke' AND caller=? AND session_id IS ?",
+            (erase_at, caller, session_id),
+        ).fetchone():
+            self._audit(conn, 'health.revoke', caller=caller, session_id=session_id, at=erase_at)
 
     def cleanup(self) -> None:
+        # Health days have no age limit. An unused credential is revoked, but its
+        # history stays; only revoke() without a device or an owner change clears it.
         now = _now()
         with self.transaction() as conn:
             self._expire(conn, now)
@@ -658,7 +1021,6 @@ class MobileStore:
                                    (_after(now, days=-60),)).fetchall()
             for row in expired:
                 self._revoke_device(conn, row["id"], now)
-            self._trim_days(conn, now)
             conn.execute("DELETE FROM pairings WHERE expires_at<=?", (now,))
             conn.execute("DELETE FROM pairings WHERE request_id IN "
                          "(SELECT id FROM requests WHERE ended_at<=?)", (_after(now, days=-7),))
@@ -668,84 +1030,177 @@ class MobileStore:
         if expired:
             publish_mobile_schedule_changed()
 
-    def status(self) -> dict:
+    @staticmethod
+    def read_enrollment(conn):
+        row = conn.execute('SELECT id,instance_id,owner_subject,last_seen,metrics FROM devices WHERE revoked_at IS NULL '
+                           'ORDER BY created_at DESC LIMIT 1').fetchone()
+        if row and row[3] > _after(_now(), days=-60):
+            return dict(id=row[0], instance_id=row[1], owner_subject=row[2], grant=_hash(row[4]))
+        return None
+
+    @staticmethod
+    def read_owner_settled(conn, subject):
+        now = _now()
+        return (conn.execute('SELECT 1 FROM history_owner WHERE id=1 AND owner_subject=?', (subject,)).fetchone()
+                and not conn.execute('SELECT 1 FROM devices WHERE owner_subject IS NULL AND revoked_at IS NULL '
+                                     'UNION ALL SELECT 1 FROM requests WHERE owner_subject IS NULL '
+                                     "AND state IN ('queued','claimed') AND expires_at>? "
+                                     'UNION ALL SELECT 1 FROM pairings WHERE owner_subject IS NULL AND expires_at>? '
+                                     'LIMIT 1', (now, now)).fetchone())
+
+    def status(self, *, proof=None) -> dict:
+        require_health_command_authority()
         self.cleanup()
-        with self.transaction() as conn:
-            device = self.active_device(conn)
-            if device is None:
-                return {"connected": False, "metrics": {}}
-            manifest = json.loads(device["manifest"]) if device["manifest"] else {}
-            return {
-                "connected": True,
-                "device": {"id": device["id"], "name": device["name"], "app_version": device["app_version"],
-                           "last_contact_at": device["last_seen"]},
-                "metrics": {
-                    row["metric"]: {"synced_at": row["synced_at"],
-                                    "last_failure": json.loads(row["last_failure"]) if row["last_failure"] else None}
-                    for row in conn.execute("SELECT * FROM metric_sync WHERE device_id=?", (device["id"],))
-                },
-                "background_delivery": manifest.get("background_delivery", False),
-                "live": bool(device["polling_until"] and device["polling_until"] > _now()),
-            }
+        return self._status_selected(proof, self.active_device)
+
+    def _status_selected(self, proof, select_device):
+        for _ in self._attempts(proof is not None, proof):
+            with (self.transaction(read_only=True) if proof else self.transaction()) as conn:
+                version = self._snapshot_version(conn) if proof else None
+                device = select_device(conn)
+                if proof:
+                    proof.check_producer(conn, device)
+                if device is None:
+                    return {"connected": False, "metrics": {}}
+                result = self._status_snapshot(conn, device)
+                if proof:
+                    conn.commit()
+                    if not self._release_snapshot(conn, version, proof):
+                        continue
+                return result
+        raise MobileError("health_read_changed", 409)
+
+    @staticmethod
+    def _status_snapshot(conn, device):
+        manifest = json.loads(device["manifest"]) if device["manifest"] else {}
+        cursor, _ = history.progress(conn, device["id"])
+        return {
+            **({"history": cursor} if cursor else {}),
+            "connected": True,
+            "confirmed_metrics": json.loads(device["metrics"]),
+            "device": {"id": device["id"], "name": device["name"], "app_version": device["app_version"],
+                       "last_contact_at": device["last_seen"]},
+            "metrics": {
+                row["metric"]: {"synced_at": row["synced_at"],
+                                "last_failure": json.loads(row["last_failure"]) if row["last_failure"] else None}
+                for row in conn.execute("SELECT * FROM metric_sync WHERE device_id=?", (device["id"],))
+            },
+            "background_delivery": manifest.get("background_delivery", False),
+            "live": bool(device["polling_until"] and device["polling_until"] > _now()),
+        }
+
+    @staticmethod
+    def _attempts(optimistic, proof):
+        for attempt in range(3 if optimistic else 1):
+            if attempt and proof:
+                # Original preflight ran before private open. Repeat it outside
+                # *all* private transactions, against that same proof attempt.
+                proof.check_external()
+            yield attempt
+
+    @staticmethod
+    def _snapshot_version(conn):
+        return conn.execute('PRAGMA data_version').fetchone()[0]
+
+    @classmethod
+    def _release_snapshot(cls, conn, version, proof):
+        # External admission pins its read snapshot with no private transaction.
+        if proof:
+            proof.check_external()
+        conn.execute('BEGIN IMMEDIATE')
+        unchanged = cls._snapshot_version(conn) == version
+        if proof:
+            proof.check_release(conn)  # Authority or age change is a miss, never a retry.
+        return unchanged
 
     def calendar_today(self) -> date:
         """Relative CLI windows use the phone's local daily calendar."""
-        from zoneinfo import ZoneInfo
+        require_health_command_authority()
         with self.transaction() as conn:
-            device = self.active_device(conn)
-            manifest = json.loads(device["manifest"]) if device and device["manifest"] else {}
-            zone = manifest.get("timezone")
-            if zone is None and device:
-                row = conn.execute(
-                    "SELECT item FROM health_days WHERE device_id=? ORDER BY received_at DESC LIMIT 1",
-                    (device["id"],),
-                ).fetchone()
-                zone = json.loads(row["item"])["timezone"] if row else None
+            return self._calendar_today(conn)
+
+    def _calendar_today(self, conn) -> date:
+        return self._device_today(conn, self.active_device(conn))
+
+    @staticmethod
+    def _device_today(conn, device) -> date:
+        from zoneinfo import ZoneInfo
+        manifest = json.loads(device["manifest"]) if device and device["manifest"] else {}
+        zone = manifest.get("timezone")
+        if zone is None and device:
+            row = conn.execute(
+                "SELECT item FROM health_days WHERE device_id=? ORDER BY received_at DESC LIMIT 1",
+                (device["id"],),
+            ).fetchone()
+            zone = json.loads(row["item"])["timezone"] if row else None
         now = datetime.fromisoformat(_now())
         return now.astimezone(ZoneInfo(zone) if zone else None).date()
 
-    def read(self, names: list[str], start: str, end: str, *, caller: str, session_id=None,
-             max_age: float | None = None) -> dict:
+    def read(self, names: list[str], start: str | None, end: str | None, *, caller: str, session_id=None,
+             max_age: float | None = None, by: str | None = None, proof=None, window=None) -> dict:
+        return self._read_selected(names, start, end, caller=caller, session_id=session_id, max_age=max_age,
+                                   by=by, proof=proof, window=window, selection=None)
+
+    def _read_selected(self, names, start, end, *, caller, session_id, max_age, by, proof, window, selection):
         from core.mobile_health_contract import day
+        require_health_command_authority()
         metrics(names)
-        first, last = day(start), day(end)
-        if not 0 <= (last - first).days < 30:
-            raise MobileError("invalid_period")
-        self.cleanup()
-        now = _now()
-        with self.transaction() as conn:
-            device = self.active_device(conn)
-            if not device:
-                raise MobileError("not_connected", 409)
-            manifest = json.loads(device["manifest"]) if device["manifest"] else {}
-            result = {}
-            for name in names:
-                indexed = {
-                    row["day"]: {**json.loads(row["item"]), "received_at": row["received_at"]}
-                    for row in conn.execute(
-                        "SELECT * FROM health_days WHERE device_id=? AND metric=? AND day>=? AND day<=?",
-                        (device["id"], name, start, end),
-                    )
-                }
-                items = [
-                    indexed.get(day_value, {
-                        "day": day_value, "timezone": manifest.get("timezone"), "availability": "not_synced",
-                        "closed": False, "value": None, "latest_sample_end_at": None,
-                        "queried_at": None, "received_at": None,
-                    })
-                    for offset in range((last - first).days + 1)
-                    for day_value in [(first + timedelta(days=offset)).isoformat()]
-                ]
-                queried = [item["queried_at"] for item in items if item["queried_at"]]
-                freshness = {"queried_at": min(
-                    queried, key=lambda value: datetime.fromisoformat(value.replace("Z", "+00:00")),
-                ) if queried else None}
-                if max_age is not None:
-                    freshness["stale"] = len(queried) < len(items) or any(
-                        datetime.fromisoformat(now) - datetime.fromisoformat(value.replace("Z", "+00:00"))
-                        > timedelta(seconds=max_age) for value in queried
-                    )
-                result[name] = {"items": items, "freshness": freshness}
-            self._audit(conn, "health.read", caller=caller, session_id=session_id, names=names,
-                        start=start, end=end, device_id=device["id"])
-            return {"metrics": result}
+        # A cached read stages its calendar here; a live read keeps the shipped
+        # short atomic path and long/grouped three-attempt retry unchanged.
+        optimistic = proof is not None
+        if not optimistic:
+            first, last = day(start), day(end)
+            selected = health_reads.grouping(by, (last - first).days + 1)
+            optimistic = selected != 'day' or (last - first).days >= 30
+        if selection is None:
+            self.cleanup()
+            select_device, snapshot_metric = self.active_device, health_reads.snapshot_metric
+        else:
+            select_device, snapshot_metric = selection.device, selection.snapshot
+        # Recompute all read inputs across retries; never carry forward a winner or cursor.
+        enrollment = None
+        for _ in self._attempts(optimistic, proof):
+            with self.transaction(read_only=optimistic) as conn:
+                # Both fences on the same connection: data_version is connection-local.
+                version = self._snapshot_version(conn) if optimistic else None
+                device = select_device(conn)
+                if proof:
+                    proof.check_producer(conn, device)
+                    if window is not None:
+                        zone = getattr(proof, 'source_zone', None)
+                        if zone:
+                            from zoneinfo import ZoneInfo
+                            today = datetime.fromisoformat(_now()).astimezone(ZoneInfo(zone)).date()
+                        else:
+                            today = self._calendar_today(conn) if selection is None else self._device_today(conn, device)
+                        start, end = window(today)
+                    first, last = day(start), day(end)
+                    selected = health_reads.grouping(by, (last - first).days + 1)
+                if not device:
+                    raise MobileError("not_connected", 409)
+                key = (device['id'], device['instance_id'])
+                if selection is None:
+                    key += (device['owner_subject'], device['owner'] if device['owner_subject'] is None else None)
+                if enrollment is not None and key != enrollment:
+                    raise MobileError("not_connected", 409)
+                enrollment = key
+                if selection is None and device["owner_subject"] is None and self.has_subject(conn):
+                    raise owner_unavailable("cloud_owner_subject_unsupported")
+                cursor, _ = history.progress(conn, device["id"])
+                snapshot = {name: snapshot_metric(conn, device, name, start, end, cursor) for name in names}
+                if optimistic:
+                    conn.commit()  # No private-store lock while reducing a long range.
+                now = datetime.fromisoformat(_now())
+                result = {name: health_reads.read_metric(snapshot.pop(name), device, name, first, last, selected, cursor, max_age, now)
+                          for name in names}
+                if optimistic and not self._release_snapshot(conn, version, proof):
+                    active = select_device(conn)
+                    if not active or active["id"] != device["id"]:
+                        raise MobileError("not_connected", 409)
+                    del result
+                    continue
+                self._audit(conn, "health.read", caller=caller, session_id=session_id, names=names,
+                            start=start, end=end, device_id=device["id"], grouping=selected)
+                return {**({"by": selected} if by is not None or selected != "day" else {}),
+                        **({"history": cursor} if cursor else {}), "metrics": result}
+        raise MobileError("health_read_changed", 409)

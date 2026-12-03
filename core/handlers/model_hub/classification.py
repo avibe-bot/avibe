@@ -25,6 +25,7 @@ ResolutionReason = Literal[
     "server_error",
     "network",
     "credential_expired",
+    "request_refused",
     "credential_revoked",
     "balance_exhausted",
     "account_banned",
@@ -115,6 +116,10 @@ _MACHINE_ERROR_TAXONOMY: Final[Mapping[str, _MachineErrorRule]] = {
     "authentication_error": _MachineErrorRule("auth", True, 90, "refresh", None, None, 0, None),
     "invalid_api_key": _MachineErrorRule("auth", True, 90, "refresh", None, None, 0, None),
     "account_banned": _MachineErrorRule("auth", True, 90, "fallback", "account_banned", None, 0, None),
+    **dict.fromkeys(
+        ("api_key_revoked", "token_revoked", "access_token_revoked", "refresh_token_revoked", "credential_revoked"),
+        _MachineErrorRule("auth", True, 95, "fallback", "credential_revoked", None, 0, None),
+    ),
     "account_disabled": _MachineErrorRule("auth", True, 90, "fallback", "account_banned", None, 0, None),
     "account_suspended": _MachineErrorRule("auth", True, 90, "fallback", "account_banned", None, 0, None),
     "request_too_large": _MachineErrorRule("request", True, 80, "surface", None, "upstream_request_invalid", 0, 400),
@@ -130,6 +135,7 @@ _MACHINE_ERROR_TAXONOMY: Final[Mapping[str, _MachineErrorRule]] = {
     "not_found_error": _MachineErrorRule("request", True, 80, "surface", None, "upstream_request_invalid", 0, 400),
     "rate_limit_error": _MachineErrorRule("transient", True, 80, "fallback", "rate_limited", None, 60, None),
     "rate_limit_exceeded": _MachineErrorRule("transient", True, 80, "fallback", "rate_limited", None, 60, None),
+    "quota_exhausted": _MachineErrorRule("transient", True, 80, "fallback", "quota_exhausted", None, 300, None),
     "quota_exceeded": _MachineErrorRule("transient", True, 80, "fallback", "quota_exhausted", None, 300, None),
     "insufficient_quota": _MachineErrorRule("transient", True, 80, "fallback", "quota_exhausted", None, 300, None),
     # A ChatGPT subscription past its usage cap: a 429 whose envelope also names
@@ -170,14 +176,12 @@ MACHINE_ERROR_CODES: Final = frozenset(_MACHINE_ERROR_TAXONOMY)
 UPSTREAM_MACHINE_ERROR_CODES: Final = frozenset(
     code for code, rule in _MACHINE_ERROR_TAXONOMY.items() if rule.upstream_visible
 )
+# Display-only facts are not routing rules (in particular, not 408 retry evidence).
+UPSTREAM_POLICY_CODES: Final = frozenset({"misalignment_policy_violation"})
+UPSTREAM_DIAGNOSTIC_CODES: Final = UPSTREAM_MACHINE_ERROR_CODES | UPSTREAM_POLICY_CODES
 _QUOTA_PATTERNS = re.compile(
     r"(?:quota[_ -]?(?:exhausted|exceeded)|insufficient[_ -]?(?:quota|credits)|"
     r"billing[_ -]?(?:limit|exhausted)|usage[_ -]?limit|credit[_ -]?balance)",
-    re.IGNORECASE,
-)
-_BANNED_PATTERNS = re.compile(
-    r"(?:account[_ -]?(?:banned|suspended|disabled)|"
-    r"(?:banned|suspended|disabled)[_ -]?account)",
     re.IGNORECASE,
 )
 
@@ -315,6 +319,11 @@ def _classify_unstreamed(
             )
         return ResolutionDecision("refresh")
 
+    # A forbidden request says nothing about the grant. Only the closed rows
+    # above can establish a Source-wide cause from a provider 403.
+    if outcome.http_status == 403:
+        return ResolutionDecision("fallback", reason="request_refused", downstream_status=400)
+
     error_text = _error_text(outcome)
     if not clears_request and (_SURFACE_PATTERNS.search(error_text) or names_model_refusal(outcome)):
         return ResolutionDecision("surface", error_code="upstream_request_invalid")
@@ -324,11 +333,6 @@ def _classify_unstreamed(
             "fallback",
             reason="quota_exhausted",
             cooldown_seconds=300,
-        )
-    if outcome.http_status == 403:
-        return ResolutionDecision(
-            "fallback",
-            reason=("account_banned" if _BANNED_PATTERNS.search(error_text) else "credential_revoked"),
         )
     if outcome.http_status == 429:
         return ResolutionDecision(

@@ -346,7 +346,13 @@ const ActivityAssistantRow: React.FC<{ row: ActivityRow }> = ({ row }) => {
       <Sparkles className="mt-0.5 size-3.5 shrink-0 text-mint-ink" aria-hidden="true" />
       <div className="min-w-0 flex-1 text-[12px] leading-relaxed text-foreground/90 [&_p]:my-0.5 [&_pre]:max-w-full [&_pre]:overflow-x-auto">
         {row.text ? (
-          <Markdown content={row.text} className="vr-markdown--inherit-size" citations={citations} />
+          <Markdown
+            content={row.text}
+            className="vr-markdown--inherit-size"
+            citations={citations}
+            references={row.references}
+            agentMentions
+          />
         ) : (
           <span className="text-muted">—</span>
         )}
@@ -406,6 +412,26 @@ const ActivityRows: React.FC<{ rows: ActivityRow[]; showToolCalls: boolean; vari
 // it grows downward from a single row (no reserved blank space) and only becomes a
 // constant-height, bottom-following, top-fading viewport once content reaches the cap.
 const COMPACT_CAP_PX = 110;
+// True alpha mask for the compact body top fade: fades clipped older rows smoothly
+// into any background without an opaque gradient overlay (which wraps back to 0% at
+// its bottom edge on high-DPI displays under default `background-repeat: repeat`).
+const COMPACT_TOP_FADE_MASK = 'linear-gradient(to bottom, transparent 0px, black 28px)';
+
+/** Turns Agent Activity off (the Settings switch), from a running card's or an opened group's header. */
+function DisableActivityButton({ onClick }: { onClick: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={t('chat.agentActivity.disable')}
+      title={t('chat.agentActivity.disable')}
+      className="inline-flex size-6 shrink-0 items-center justify-center rounded-full border border-edge text-foreground/80 transition-colors hover:bg-foreground/[0.08] bg-field"
+    >
+      <X className="size-3.5" aria-hidden="true" />
+    </button>
+  );
+}
 
 export const ActivityCard: React.FC<{
   rows: ActivityRow[];
@@ -446,10 +472,11 @@ export const ActivityCard: React.FC<{
   const [mountedAt] = useState(() => Date.now());
   const scrollRef = useRef<HTMLDivElement>(null);
   const [following, setFollowing] = useState(true);
-  // Compact body reached its cap → clamp to the cap + show the top "older rows
-  // fading up" gradient. Below the cap the body is exactly content-tall (no fade,
-  // no blank space).
+  // Compact body clipped at its cap → apply the top alpha fade mask so older rows
+  // fade smoothly at the top edge. Below the cap (or fitting without clipping) the
+  // body stays unmasked and exactly content-tall.
   const compactBodyRef = useRef<HTMLDivElement>(null);
+  const compactContentRef = useRef<HTMLDivElement>(null);
   const [compactAtCap, setCompactAtCap] = useState(false);
 
   // Tick the elapsed clock once a second while mounted (the card only mounts
@@ -466,21 +493,32 @@ export const ActivityCard: React.FC<{
     }
   }, [rows.length, expanded, following, showToolCalls]);
 
-  // Measure whether the compact body has hit the cap (content clamped) — drives the
-  // top fade so it only appears once older rows are actually clipped. A ResizeObserver
-  // ties the gate to ACTUAL layout, so it also tracks resizes that don't change
-  // ``rows.length``: a tool row expanding its stored call text, a late-loading image,
-  // or a width change reflowing an assistant markdown row.
+  // Measure whether older rows are actually clipped above the compact viewport — drives
+  // the top fade mask. Observing both the viewport and its inner content wrapper catches
+  // growth that happens after the viewport is already clamped at `COMPACT_CAP_PX` (and
+  // top-direction overflow in `flex-col justify-end`, where `scrollHeight` does not
+  // always exceed `clientHeight` across engines).
   useLayoutEffect(() => {
     if (full.present) return;
     const el = compactBodyRef.current;
+    const content = compactContentRef.current;
     if (!el) return;
-    const measure = () => setCompactAtCap(el.offsetHeight >= COMPACT_CAP_PX);
+    const measure = () => {
+      if (el.clientHeight <= 0) {
+        setCompactAtCap(false);
+        return;
+      }
+      const style = getComputedStyle(el);
+      const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+      const contentClipped = content ? content.offsetHeight + padY > el.clientHeight + 1 : false;
+      setCompactAtCap(el.scrollHeight > el.clientHeight + 1 || contentClipped);
+    };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(el);
+    if (content) observer.observe(content);
     return () => observer.disconnect();
-  }, [full.present]);
+  }, [full.present, rows.length, showToolCalls]);
 
   const elapsedMs = Math.max(0, nowMs - (startedAtMs ?? mountedAt));
   const clock = formatActivityElapsedClock(elapsedMs, t('chat.agentActivity.dayShort'));
@@ -508,17 +546,7 @@ export const ActivityCard: React.FC<{
             <span className="ml-auto shrink-0 font-mono text-[11px] text-muted">{clock}</span>
           </button>
           <ToolsEyePill shown={showToolCalls} onToggle={onToggleTools} />
-          {onDisableActivity && (
-            <button
-              type="button"
-              onClick={onDisableActivity}
-              aria-label={t('chat.agentActivity.disable')}
-              title={t('chat.agentActivity.disable')}
-              className="inline-flex size-6 shrink-0 items-center justify-center rounded-full border border-edge text-foreground/80 transition-colors hover:bg-foreground/[0.08] bg-field"
-            >
-              <X className="size-3.5" aria-hidden="true" />
-            </button>
-          )}
+          {onDisableActivity && <DisableActivityButton onClick={onDisableActivity} />}
           {/* A disclosure control like the label beside it, so opening by either is the same tap. */}
           <button type="button" onClick={onToggleExpanded} aria-expanded={expanded} aria-label={t('chat.agentActivity.collapse')}>
             <ChevronDown
@@ -571,12 +599,17 @@ export const ActivityCard: React.FC<{
             key="compact"
             ref={compactBodyRef}
             className={clsx('relative flex flex-col justify-end overflow-hidden px-1.5 py-1.5', full.closed && 'motion-summary-in')}
-            style={{ maxHeight: COMPACT_CAP_PX }}
+            style={compactAtCap ? {
+              maxHeight: COMPACT_CAP_PX,
+              maskImage: COMPACT_TOP_FADE_MASK,
+              maskRepeat: 'no-repeat',
+              WebkitMaskImage: COMPACT_TOP_FADE_MASK,
+              WebkitMaskRepeat: 'no-repeat',
+            } : { maxHeight: COMPACT_CAP_PX }}
           >
-            <ActivityRows rows={rows} showToolCalls={showToolCalls} variant="compact-live" />
-            {compactAtCap && (
-              <div className="pointer-events-none absolute inset-x-0 top-0 h-8 bg-gradient-to-b from-background to-transparent" />
-            )}
+            <div ref={compactContentRef} className="shrink-0">
+              <ActivityRows rows={rows} showToolCalls={showToolCalls} variant="compact-live" />
+            </div>
           </div>
         )}
       </div>
@@ -600,7 +633,10 @@ export const ActivityChip: React.FC<{
   onToggleTools: () => void;
   /** What makes the chip a transcript item (its key, what it hangs on), on its root. */
   itemAttributes?: Record<string, string>;
-}> = ({ group, expanded, loading, error, onToggle, onRetry, showToolCalls, onToggleTools, itemAttributes }) => {
+  /** Turns Agent Activity off, from the opened panel's header (as the running card offers it). The
+   *  closed pill stays one control: a second one beside it would change its shape. */
+  onDisableActivity?: () => void;
+}> = ({ group, expanded, loading, error, onToggle, onRetry, showToolCalls, onToggleTools, itemAttributes, onDisableActivity }) => {
   const { t } = useTranslation();
   const StatusIcon =
     group.status === 'failed' ? AlertTriangle : group.status === 'interrupted' ? CircleSlash : CheckCircle2;
@@ -747,6 +783,7 @@ export const ActivityChip: React.FC<{
                 <span data-transcript-shared="label" className="min-w-0 truncate text-[12px] font-medium text-foreground/90">{label}</span>
               </button>
               <ToolsEyePill shown={showToolCalls} onToggle={onToggleTools} />
+              {onDisableActivity && <DisableActivityButton onClick={onDisableActivity} />}
               <button type="button" onClick={onToggle} aria-label={t('chat.agentActivity.collapse')}>
                 <ChevronDown className="size-3.5 shrink-0 rotate-180 text-muted" aria-hidden="true" />
               </button>

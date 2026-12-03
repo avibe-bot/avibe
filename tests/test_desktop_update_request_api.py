@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import json
+import os
+
 import pytest
 
 from tests.ui_server_test_helpers import (
@@ -17,7 +21,7 @@ from vibe.ui_server import app
 TARGET = "3.2.4-rc.1"
 
 
-def _version(*, has_update: bool = True):
+def _version(*, has_update: bool = True, explicit: bool = False):
     return {
         "current": "3.2.3rc11",
         "latest": TARGET if has_update else None,
@@ -119,7 +123,7 @@ def test_native_instance_update_session_origin_and_csrf(monkeypatch, tmp_path, p
         monkeypatch.setenv("AVIBE_DESKTOP_MANAGED_RUNTIME", "1")
     else:
         monkeypatch.delenv("AVIBE_DESKTOP_MANAGED_RUNTIME", raising=False)
-    monkeypatch.setattr(api, "do_upgrade", lambda: {"ok": True})
+    monkeypatch.setattr(api, "do_upgrade", lambda **_: {"ok": True})
     monkeypatch.setattr(api, "get_version_info", _version)
     async def no_interruptions():
         return UpgradeInterruptions(0, 0, 0)
@@ -322,6 +326,32 @@ def test_desktop_update_request_preconditions(
     assert response.get_json()["error"] == expected
 
 
+def test_other_surface_sees_local_install_without_enqueuing_another_action(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVIBE_DESKTOP_MANAGED_RUNTIME", "1")
+    monkeypatch.setenv("AVIBE_COMPUTER_USE_STATE_DIR", str(tmp_path))
+    now = datetime.now(timezone.utc).isoformat()
+    (tmp_path / "update-status.json").write_text(json.dumps({
+        "schema_version": 1, "current": "3.2.3", "latest": TARGET, "has_update": True,
+        "host_actions": ["check", "install"],
+        "install": {"target": TARGET, "started_at": now, "shell_pid": os.getpid(), "restarting_at": None},
+    }), encoding="utf-8")
+    client = app.test_client()
+    base = "http://127.0.0.1"
+    snapshot = client.get("/api/version", base_url=base).get_json()
+    assert snapshot["managed_by"] == "desktop" and snapshot["remote_request"] is None
+    assert snapshot["install"] == {"phase": "installing", "target": TARGET, "started_at": now}
+
+    async def no_interruptions():
+        return UpgradeInterruptions(0, 0, 0)
+
+    monkeypatch.setattr("vibe.upgrade_interruptions.count_upgrade_interruptions", no_interruptions)
+    for path, body in [("/api/desktop/update/request", {"target_version": TARGET}), ("/api/update/check", {})]:
+        response = client.post(path, json=body, base_url=base, headers=csrf_headers(client, base))
+        assert response.status_code == 409 and response.get_json()["error"] == "update_in_progress"
+    assert not (tmp_path / "desktop-update-request.json").exists()
+    assert not (tmp_path / "desktop-update-control.json").exists()
+
+
 def test_desktop_update_request_expires_when_shell_does_not_ack(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("AVIBE_DESKTOP_MANAGED_RUNTIME", "1")
     monkeypatch.setenv("AVIBE_COMPUTER_USE_STATE_DIR", str(tmp_path))
@@ -361,7 +391,7 @@ def test_upgrade_keeps_legacy_shape_and_optional_confirmation(monkeypatch) -> No
         "restarting": True,
     }
     calls = []
-    monkeypatch.setattr(api, "do_upgrade", lambda: calls.append(True) or expected)
+    monkeypatch.setattr(api, "do_upgrade", lambda **kwargs: calls.append(kwargs) or expected)
 
     async def active():
         return UpgradeInterruptions(1, 0, 0)
@@ -378,7 +408,7 @@ def test_upgrade_keeps_legacy_shape_and_optional_confirmation(monkeypatch) -> No
     )
     assert legacy.status_code == 200
     assert legacy.get_json() == expected
-    assert calls == [True]
+    assert calls == [{"target_version": None}]
 
     new_client = client.post(
         "/api/upgrade",
@@ -388,7 +418,7 @@ def test_upgrade_keeps_legacy_shape_and_optional_confirmation(monkeypatch) -> No
     )
     assert new_client.status_code == 409
     assert new_client.get_json()["error"] == "confirmation_required"
-    assert calls == [True]
+    assert calls == [{"target_version": None}]
 
     confirmed = client.post(
         "/api/upgrade",
@@ -398,4 +428,21 @@ def test_upgrade_keeps_legacy_shape_and_optional_confirmation(monkeypatch) -> No
     )
     assert confirmed.status_code == 200
     assert confirmed.get_json() == expected
-    assert calls == [True, True]
+    assert calls == [{"target_version": None}, {"target_version": None}]
+
+    # The panel names the version it shows; a malformed one is refused before anything runs.
+    named = client.post(
+        "/api/upgrade",
+        json={"confirm_interrupt": True, "target_version": "3.2.8rc1"},
+        headers=headers,
+        base_url="http://127.0.0.1",
+    )
+    assert named.status_code == 200
+    malformed = client.post(
+        "/api/upgrade",
+        json={"confirm_interrupt": True, "target_version": "3.2.8 ; os_name=='nt'"},
+        headers=headers,
+        base_url="http://127.0.0.1",
+    )
+    assert malformed.status_code == 422
+    assert calls[2:] == [{"target_version": "3.2.8rc1"}]

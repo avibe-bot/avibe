@@ -11,16 +11,16 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from config.paths import get_state_dir
+from core.anthropic_thread_errors import thread_error_fields
 from core.agent_core.ai._common import PIN_MODEL_HEADER, PIN_SOURCE_HEADER, WireRequest, _header_value
-from core.agent_core.ai import thread_bootstrap as bootstrap
 from core.agent_core.ai.provider import ModelEndpoint
 
 BETA = "message-threads-2026-08-12"
 MIN_PARENT_TOKENS = 20_000
 MIN_PARENT_TO_STATIC_RATIO = 3
+MAX_RESTORABLE_PERCENT = 75
 MIN_USAGE_PERCENT = 90
 PARENT_SECONDS = 300
-COOLDOWN_SECONDS = 86400
 MAX_ENTRIES = 4096
 
 
@@ -58,12 +58,12 @@ class Parent:
     count: int
     history: bytes
     assistant: bytes
-    message_id: str | None  # None: ordinary warm witness, never a server parent.
-    tokens: int
+    message_id: str | None  # None: ordinary full witness, never a server parent.
+    tokens: int | None  # Only a server parent needs a size for delta admission.
     expires: float
-    reads: int = 0
-    trial: bootstrap.Trial | None = None
     terminal_mark: bool = False
+    pinned_drop_block: bool = False
+    carry_projection: str = ""
 
 
 # Only bounded hashes and opaque ids, never prompts or credentials. Missing/evicted entries cost one full upload.
@@ -76,11 +76,8 @@ def parent_entry(session: str | None, *, claim: bool) -> tuple[Parent | None, st
         return None, "no_session"
     entry = parents.pop(session, None) if claim else parents.get(session)
     if isinstance(entry, Parent):
-        return entry, "bound" if entry.message_id else "warm_full"
+        return entry, "bound" if entry.message_id else "full_witness"
     return None, entry or "no_local_entry"
-
-
-failed_routes: OrderedDict[bytes, float] = OrderedDict()
 
 
 def remember(table, key, value):
@@ -118,16 +115,27 @@ class ReplayShape:
     block: str | None = None
     has_delta: bool = False
     veto: str = "stream_lifecycle"
+    veto_detail: str | None = None
+
+    def reject(self, detail: str) -> bool:
+        # Callers pass fixed labels, never response data. Preserve the first failing guard.
+        if self.veto_detail is None:
+            self.veto_detail = detail
+        return False
 
     def accepts(self, kind, chunk):
         if kind == "ping":
             return True
         if kind == "message_start":
-            ok = not self.started and isinstance(chunk.get("message"), dict) and not chunk["message"].get("content")
+            repeated = self.started
             self.started = True
-            return ok
+            if repeated:
+                return self.reject("duplicate_message_start")
+            if not isinstance(chunk.get("message"), dict):
+                return self.reject("invalid_message_start")
+            return not chunk["message"].get("content") or self.reject("nonempty_message_start")
         if not self.started:
-            return False
+            return self.reject("event_before_message_start")
         if kind == "content_block_start":
             block = chunk["content_block"]
             allowed = {
@@ -148,13 +156,13 @@ class ReplayShape:
                 self.veto = "unsupported_block_shape"
                 return False
             if self.has_delta or self.block is not None or chunk["index"] != self.index + 1:
-                return False
+                return self.reject("block_start_out_of_order")
             self.index += 1
             self.block = tag
             return True
         if kind == "content_block_stop":
             if self.block is None or self.index != chunk["index"]:
-                return False
+                return self.reject("block_stop_out_of_order")
             self.block = None
             return True
         if kind == "content_block_delta":
@@ -165,15 +173,12 @@ class ReplayShape:
                 "signature_delta": ("thinking", "signature"),
                 "input_json_delta": ("tool_use", "partial_json"),
             }.get(delta.get("type"))
-            return bool(
-                expected
-                and self.index == chunk["index"]
-                and self.block == expected[0]
-                and set(delta) == {"type", expected[1]}
-            )
+            if expected is None or set(delta) != {"type", expected[1]}:
+                return self.reject("unsupported_delta_shape")
+            return (self.index == chunk["index"] and self.block == expected[0]) or self.reject("block_delta_out_of_order")
         if kind == "message_delta":
             if self.has_delta:
-                return False
+                return self.reject("duplicate_message_delta")
             self.has_delta = True
             usage = chunk.get("usage") or {}
             iterations = usage.get("iterations") or []
@@ -182,8 +187,12 @@ class ReplayShape:
             ):
                 self.veto = "provider_fallback"
                 return False
-            return self.block is None and isinstance(iterations, list) and all(isinstance(i, dict) for i in iterations)
-        return kind == "message_stop" and self.has_delta and self.block is None
+            if self.block is not None:
+                return self.reject("message_delta_before_block_stop")
+            return (isinstance(iterations, list) and all(isinstance(i, dict) for i in iterations)) or self.reject("invalid_usage_iterations")
+        if kind != "message_stop":
+            return self.reject("unexpected_event")
+        return (self.has_delta and self.block is None) or self.reject("message_stop_out_of_order")
 
 
 @dataclass
@@ -195,19 +204,8 @@ class Attempt:
     fixed: bytes
     history: bytes
     record: dict
-    capture_warm: bool
-    trial: bootstrap.Trial | None
-
-    async def check_reads(self, route: bytes, reads: int) -> None:
-        if self.trial is None:
-            return
-        self.record["bootstrap_observed_reads"] = reads
-        if reads * 100 < self.trial.reads * MIN_USAGE_PERCENT:
-            self.record["bootstrap_outcome"] = "bootstrap_read_loss"
-            saved = await asyncio.to_thread(bootstrap.settle, route, self.trial, "bootstrap_read_loss")
-            if saved != "bootstrap_read_loss":
-                self.record["bootstrap_ledger"] = saved
-            self.trial = None
+    capture_witness: bool
+    pinned_drop_block: bool = False
 
 
 def _cache_plan(full: dict) -> tuple[str | None, int | None]:
@@ -232,7 +230,8 @@ def _cache_plan(full: dict) -> tuple[str | None, int | None]:
             offset += 1
     if static + len(marks) <= 3:
         return None, None
-    if len(marks) != 2 or static != 2:
+    if (len(marks) != 2 or static != 2 or marks[0][1] == marks[1][1]
+            or any(full["messages"][index]["role"] != "user" for _, index in marks)):
         return "preserve_cache_breakpoints", None
     if offset > 20 or marks[-1][0] - marks[0][0] >= 20:
         return "preserve_cache_breakpoints", marks[0][1]
@@ -260,6 +259,71 @@ def terminal_mark(body: dict) -> bool:
     return bool(isinstance(blocks, list) and blocks and "cache_control" in blocks[-1])
 
 
+def _engine_adds_drop_block(full: dict) -> bool:
+    """Mirror the shipped CPA preserved-thinking default on the supported gateway model IDs.
+
+    On a delta CPA no longer sees the signed blocks that caused it to derive the create's fixed fields.
+    Never invent this policy for unknown models, disabled thinking, explicit bindings or forced tool use.
+    """
+    model = full["model"].lower().rsplit("/", 1)[-1].split("[", 1)[0]
+    # Only identify provider IDs whose wire capability is known. Other models still try threads normally.
+    families = (
+        "claude-opus-5-5",
+        "claude-fable-5-2",
+        "claude-fable-5.2",
+        "claude-fable-5-1",
+        "claude-fable-5.1",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "claude-haiku-5.5",
+    )
+    if not any(
+        model == family or (family != "claude-opus-5-5" and model.startswith(family + "-")) for family in families
+    ):
+        return False
+    thinking = full.get("thinking", {"type": "adaptive"})
+    if not isinstance(thinking, dict) or "block_binding" in thinking:
+        return False
+    if thinking.get("type") != "adaptive" and not (
+        thinking.get("type") == "enabled" and ("opus" in model or "fable" in model)
+    ):
+        return False
+    choice = full.get("tool_choice")
+    if isinstance(choice, dict) and choice.get("type") in ("tool", "any"):
+        return False
+    return any(
+        isinstance(block.get(key), str) and block[key].strip()
+        for msg in full["messages"]
+        if isinstance(msg["content"], list)
+        for block in msg["content"]
+        for tag, key in (("thinking", "signature"), ("redacted_thinking", "data"))
+        if block.get("type") == tag
+    )
+
+
+def record_http_error(record: dict, status: int, body: str, *, hub: bool = False) -> None:
+    record.update(thread_error_fields(status, body, hub=hub))
+
+
+def _continuation_budget(full: dict, suffix: list, parent_tokens: int) -> str | None:
+    # Same four UTF-8 bytes/token estimate as the context planner, but over rendered JSON
+    # so tool schemas, block framing and structured results are included. Not a tokenizer.
+    suffix_bytes = len(encoded(suffix))
+    static_bytes = len(encoded([full.get("tools"), full.get("system")]))
+    restorable_bytes = static_bytes + 1 + suffix_bytes  # comma before the final array element
+    estimated_tokens = (restorable_bytes + 3) // 4
+    if parent_tokens < MIN_PARENT_TO_STATIC_RATIO * estimated_tokens:
+        return "large_static_or_delta"
+    # Bound the bare suffix independently. A relay can also restore the real system/tools
+    # without restoring the conversation: budget all that text at one token per UTF-8 byte,
+    # leaving headroom below the first-event floor. Neither estimate proves provenance.
+    if parent_tokens < MIN_PARENT_TO_STATIC_RATIO * suffix_bytes:
+        return "dense_delta_risk"
+    if 100 * restorable_bytes > MAX_RESTORABLE_PERCENT * parent_tokens:
+        return "restorable_text_risk"
+    return None
+
+
 def _contains_image(messages: list) -> bool:
     def has_image(content) -> bool:
         return isinstance(content, list) and any(
@@ -279,7 +343,8 @@ async def plan_send(
     parent: Parent | None,
     repair: bool = False,
     ordinary: str | None = None,
-    preview: bool = False,
+    create_only: bool = False,
+    carry_projection: str = "",
 ) -> Attempt:
     route = route_key(ep, gateway)
     if not ordinary:
@@ -287,11 +352,11 @@ async def plan_send(
             ordinary = "side_or_pause"
         elif gateway and (not ep.source_id or ep.portable):
             ordinary = "unbound_source"
+        elif parent is not None and parent.carry_projection != carry_projection:
+            ordinary = "carry_projection_changed"
         elif repair:
             ordinary = "history_repair"
-        elif failed_routes.get(route, 0) > time.monotonic():
-            ordinary = "route_cooldown"
-    return await asyncio.to_thread(prepare, wire, ep, gateway, parent, route, ordinary, preview=preview)
+    return await asyncio.to_thread(prepare, wire, ep, gateway, parent, route, ordinary, create_only=create_only)
 
 
 def prepare(
@@ -302,7 +367,7 @@ def prepare(
     route: bytes,
     ordinary: str | None,
     *,
-    preview: bool = False,
+    create_only: bool = False,
 ) -> Attempt:
     full = wire.body
     msgs = full["messages"]
@@ -327,9 +392,8 @@ def prepare(
         cache_reason, omitted_mark = _cache_plan(full)
         if cache_reason == "native_history":
             ordinary = cache_reason
-    warm = False
-    trial = None
-    capture_warm = False
+    matched_append = False
+    capture_witness = False
     mode = "full" if ordinary or (get_state_dir() / "disable-message-threads").exists() else "create"
     if mode == "full":
         reason = ordinary or "disabled"
@@ -347,39 +411,38 @@ def prepare(
             or message_digest([msgs[n]]) != parent.assistant
         ):
             reason = "history_changed"
-        elif parent.tokens < MIN_PARENT_TOKENS:
-            reason = "small_parent"
         else:
+            matched_append = True
             suffix = msgs[n + 1 :]
             # Encoded bytes bound text, not the tokens billed for decoded pixels. Never rely on the
             # usage heuristic for a suffix containing images, including a tool's returned images.
             if _contains_image(suffix):
                 mode, reason = "full", "image_delta"
-            elif parent.tokens < MIN_PARENT_TO_STATIC_RATIO * len(
-                encoded([full.get("tools"), full.get("system"), suffix])
-            ):
-                reason = "large_static_or_delta"
             elif parent.message_id is None:
-                warm = parent.reads > 0
-            elif parent.trial is not None and not bootstrap.owns(route, parent.trial):
-                mode, reason = "full", "bootstrap_stale"
-            elif parent.terminal_mark and parent.trial is None and not _reaches_parent_mark(msgs[n], suffix):
+                pass  # A full-history create neither restores parent tokens nor needs a small suffix.
+            elif parent.tokens is None or parent.tokens < MIN_PARENT_TOKENS:
+                reason = "small_parent"
+            elif budget_reason := _continuation_budget(full, suffix, parent.tokens):
+                reason = budget_reason
+            elif parent.terminal_mark and not _reaches_parent_mark(msgs[n], suffix):
                 mode, reason = "full", "terminal_marker_out_of_reach"
-                capture_warm = omitted_mark is not None
-            else:
+                capture_witness = omitted_mark is not None
+            elif not create_only:
                 mode = "continue"
-                trial = parent.trial
                 body = {k: v for k, v in full.items() if k not in ("system", "tools")}
                 body.update(messages=suffix, thread={"type": "continue", "previous_message_id": parent.message_id})
     # Only a create actually sends the marker-stripped full history. For a verified delta,
     # the unsent full body's lookup windows are irrelevant.
+    delta_rejection = (
+        reason if parent is not None and parent.message_id and mode != "continue" and not ordinary else None
+    )
     if mode == "create" and cache_reason:
         reason = cache_reason
-        if warm and omitted_mark is not None:
-            trial, reason = bootstrap.reserve(route, parent.reads, preview)
-        if trial is None:
+        if matched_append and omitted_mark is not None:
+            reason = "full_history_create"
+        else:
             mode = "full"
-            capture_warm = omitted_mark is not None
+            capture_witness = omitted_mark is not None
     if mode == "create":
         body = {**full, "thread": {"type": "create"}}
         if omitted_mark is not None:
@@ -387,6 +450,18 @@ def prepare(
             msg = msgs[omitted_mark]
             unmarked = [{k: v for k, v in b.items() if k != "cache_control"} for b in msg["content"]]
             body["messages"] = [*msgs[:omitted_mark], {**msg, "content": unmarked}, *msgs[omitted_mark + 1 :]]
+    pinned_drop_block = gateway and (
+        (mode == "create" and _engine_adds_drop_block(body))
+        or (mode == "continue" and parent is not None and parent.pinned_drop_block)
+    )
+    if pinned_drop_block:
+        body = {
+            **body,
+            "thinking": {
+                **body.get("thinking", {"type": "adaptive"}),
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+            },
+        }
     if mode != "full":
         betas.append(BETA)
         if gateway:
@@ -402,16 +477,16 @@ def prepare(
     # The transport records actual bytes only once a send is handed to HTTPX.
     # A plain send needs no extra serialization to measure the counterfactual.
     record = {"mode": mode, "reason": reason, "full_bytes": len(encoded(full)) if mode != "full" else 0}
-    if trial:
-        record.update(bootstrap_baseline_reads=trial.reads, bootstrap_prior_proven=trial.proven)
+    if delta_rejection and delta_rejection != reason:
+        record["delta_rejection"] = delta_rejection
     return Attempt(
         replace(wire, headers=headers, body=body),
         mode,
         reason,
         parent,
         fixed,
-        message_digest(msgs) if mode != "full" or capture_warm else b"",
+        message_digest(msgs) if mode != "full" or capture_witness else b"",
         record,
-        capture_warm,
-        trial,
+        capture_witness,
+        pinned_drop_block,
     )

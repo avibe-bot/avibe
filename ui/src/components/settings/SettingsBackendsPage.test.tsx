@@ -6,6 +6,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import i18n from '@/i18n';
+import { AssistantApiError } from '@/lib/customAssistants';
 import { modelsApi } from './models/modelsApi';
 import type { AgentSupply } from './models/types';
 import { SettingsBackendPage } from './SettingsBackendPage';
@@ -19,6 +20,11 @@ const mocks = vi.hoisted(() => ({
     getBackendRuntime: vi.fn(),
     installAgent: vi.fn(),
     restartBackend: vi.fn(),
+    listCustomAssistants: vi.fn(),
+    trialCustomAssistant: vi.fn(),
+    createCustomAssistant: vi.fn(),
+    updateCustomAssistant: vi.fn(),
+    removeCustomAssistant: vi.fn(),
   },
   showToast: vi.fn(),
 }));
@@ -38,6 +44,7 @@ beforeEach(async () => {
   await i18n.changeLanguage('en');
   mocks.api.getConfig.mockResolvedValue({ agents: {} });
   mocks.api.detectCli.mockImplementation(async (binary: string) => ({ found: true, status: 'ok' as const, path: binary }));
+  mocks.api.listCustomAssistants.mockResolvedValue({ ok: true, assistants: [] });
 });
 
 afterEach(() => {
@@ -67,18 +74,18 @@ describe('built-in backend settings', () => {
     const vibey = await rowOf('Vibey');
     const rows = [...document.querySelectorAll('.rounded-xl')];
     expect(rows.map((row) => row.querySelector('span.font-semibold')?.textContent)).toEqual([
-      'Vibey', 'Claude Code', 'Codex', 'OpenCode',
+      'Vibey', 'Claude Code', 'Codex', 'OpenCode', 'Antigravity', 'Add another assistant',
     ]);
     expect(within(vibey).getByText('Built-in')).toBeTruthy();
     expect(within(vibey).queryByRole('switch')).toBeNull();
     expect(within(vibey).queryByTestId('lifecycle-vibey')).toBeNull();
-    for (const name of ['OpenCode', 'Claude Code', 'Codex']) {
+    for (const name of ['OpenCode', 'Claude Code', 'Codex', 'Antigravity']) {
       const row = await rowOf(name);
       expect(within(row).getByRole('switch')).toBeTruthy();
       expect(within(row).queryByText('Built-in')).toBeNull();
     }
-    await waitFor(() => expect(mocks.api.detectCli).toHaveBeenCalledTimes(3));
-    expect(mocks.api.detectCli.mock.calls.map(([binary]) => binary).sort()).toEqual(['claude', 'codex', 'opencode']);
+    await waitFor(() => expect(mocks.api.detectCli).toHaveBeenCalledTimes(4));
+    expect(mocks.api.detectCli.mock.calls.map(([binary]) => binary).sort()).toEqual(['agy', 'claude', 'codex', 'opencode']);
     const configure = within(vibey).getByRole('link', { name: 'Configure' });
     expect(configure.getAttribute('href')).toBe('/settings/backends/vibey');
     fireEvent.click(configure);
@@ -90,7 +97,7 @@ describe('built-in backend settings', () => {
     expect(screen.queryByRole('button', { name: /Detect|Install|Restart|Save|Sign in/i })).toBeNull();
     expect(screen.queryByTestId('lifecycle-vibey')).toBeNull();
     expect(mocks.api.mutateConfig).not.toHaveBeenCalled();
-    expect(mocks.api.detectCli).toHaveBeenCalledTimes(3);
+    expect(mocks.api.detectCli).toHaveBeenCalledTimes(4);
     expect(mocks.api.getBackendRuntime).not.toHaveBeenCalled();
     expect(mocks.api.installAgent).not.toHaveBeenCalled();
     expect(mocks.api.restartBackend).not.toHaveBeenCalled();
@@ -177,5 +184,60 @@ describe('backend attention', () => {
     fireEvent.click(within(vibey).getByRole('link', { name: 'Configure' }));
     expect(await screen.findByText('Model Hub is disabled on this instance, so Vibey has no model to run on.')).toBeTruthy();
     expect(screen.queryByRole('link', { name: 'Open Models page' })).toBeNull();
+  });
+
+  it('gates the custom-assistant entry row on backend endpoint support and labels custom rows honestly', async () => {
+    mocks.api.listCustomAssistants.mockResolvedValueOnce({ ok: false, assistants: [] });
+    renderBackends();
+
+    await rowOf('Vibey');
+    expect(screen.queryByRole('button', { name: 'Add' })).toBeNull();
+
+    cleanup();
+    mocks.api.listCustomAssistants.mockResolvedValueOnce({
+      ok: true,
+      assistants: [
+        {
+          id: 'acp_gemini_cli',
+          name: 'Gemini CLI',
+          command: 'gemini --acp',
+          enabled: true,
+          capabilities: { can_resume: true, offers_models: true },
+        },
+      ],
+    });
+    renderBackends();
+
+    const gemini = await rowOf('Gemini CLI');
+    expect(within(gemini).getByText('Enabled')).toBeTruthy();
+    expect(within(gemini).queryByText('Ready')).toBeNull();
+    expect(within(gemini).getByRole('switch', { name: 'Enable Gemini CLI' })).toBeTruthy();
+    expect(await screen.findByRole('button', { name: 'Add' })).toBeTruthy();
+
+    // Inline row Test maps typed 429 trial_busy to Product copy and unknown errors to connection_failed.
+    mocks.api.trialCustomAssistant.mockRejectedValueOnce(new AssistantApiError(429, 'trial_busy'));
+    fireEvent.click(within(gemini).getByRole('button', { name: 'Test' }));
+    expect(
+      await within(gemini).findByText(
+        'Too many assistants are being tested right now. Try again in a moment.',
+      ),
+    ).toBeTruthy();
+
+    mocks.api.trialCustomAssistant.mockRejectedValueOnce(new AssistantApiError(500, null));
+    fireEvent.click(within(gemini).getByRole('button', { name: 'Test' }));
+    expect(
+      await within(gemini).findByText(
+        "Couldn't connect to this assistant. Make sure it runs in your terminal, then try again.",
+      ),
+    ).toBeTruthy();
+
+    // Toggle failure (5xx or network error) rolls back state and shows localized Save failed toast.
+    const toggle = within(gemini).getByRole('switch', { name: 'Enable Gemini CLI' });
+    mocks.api.updateCustomAssistant.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(mocks.showToast).toHaveBeenCalledWith('Save failed', 'error');
+      expect(toggle.getAttribute('aria-checked')).toBe('true');
+    });
   });
 });

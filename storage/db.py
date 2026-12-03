@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
 from typing import Callable, TypeVar
@@ -175,16 +176,42 @@ def get_cached_sqlite_engine(db_path: Path | None = None, *, read_only: bool = F
         return engine
 
 
-def dispose_cached_sqlite_engines() -> None:
-    """Dispose process-local cached SQLite engines.
+@contextmanager
+def try_admitted_sqlite_writer():
+    """Optional work only: never bootstrap a DB, run cold preflight or wait in the shared pool."""
+    from sqlalchemy.pool import NullPool
 
-    Production relies on process lifetime cleanup. Tests call this around
-    isolated homes so cached connections never point at a previous test's state.
-    """
+    path = _resolve_sqlite_path(None)
+    if not _cached_engine_lock.acquire(blocking=False):
+        raise TimeoutError('database factory busy')
+    try:
+        info = path.stat()
+        if ((path, False) not in _cached_engines or
+                _checked_sqlite_paths.get(path) != (info.st_dev, info.st_ino)):
+            raise RuntimeError('database not yet admitted for writes')
+    finally:
+        _cached_engine_lock.release()
+    # Only a service that already passed normal compatibility/space admission
+    # on this inode can get here. No create, migration, journal change or pool wait.
+    engine = create_engine(URL.create('sqlite', database=path.as_uri(), query={'mode': 'rw', 'uri': 'true'}),
+                           poolclass=NullPool, hide_parameters=True, connect_args={'timeout': 0})
+    with engine.begin() as conn:
+        conn.exec_driver_sql('PRAGMA foreign_keys=ON')
+        conn.exec_driver_sql('BEGIN IMMEDIATE')
+        yield conn
+
+
+def dispose_cached_sqlite_engines(db_path: Path | None = None) -> None:
+    """Drop idle pools before an offline restore, or all pools when resetting test state."""
     with _cached_engine_lock:
-        engines = list(_cached_engines.values())
-        _cached_engines.clear()
-        _checked_sqlite_paths.clear()
+        if db_path is None:
+            engines = list(_cached_engines.values())
+            _cached_engines.clear()
+            _checked_sqlite_paths.clear()
+        else:
+            path = _resolve_sqlite_path(db_path)
+            engines = [_cached_engines.pop(key) for key in ((path, False), (path, True)) if key in _cached_engines]
+            _checked_sqlite_paths.pop(path, None)
     for engine in engines:
         engine.dispose()
 

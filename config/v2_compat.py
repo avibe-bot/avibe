@@ -4,8 +4,6 @@ from typing import Optional
 from config.v2_config import (
     DEFAULT_AGENT_BACKEND,
     DEFAULT_AGENT_IDLE_TIMEOUT_SECONDS,
-    DEFAULT_OPENCODE_ACTIVE_TURN_TIMEOUT_SECONDS,
-    DEFAULT_OPENCODE_ERROR_RETRY_LIMIT,
     V2Config,
     SlackConfig,
     DiscordConfig,
@@ -48,13 +46,23 @@ class CodexCompatConfig:
 
 
 @dataclass
+class AntigravityCompatConfig:
+    enabled: bool
+    binary: str
+    idle_timeout_seconds: int = DEFAULT_AGENT_IDLE_TIMEOUT_SECONDS
+    auth_mode: str = "oauth-personal"
+    api_key: Optional[str] = None
+    base_url: Optional[str] = None
+    gcp_project: Optional[str] = None
+    gcp_location: Optional[str] = None
+
+
+@dataclass
 class OpenCodeCompatConfig:
     enabled: bool
     binary: str
     request_timeout_seconds: int
     default_reasoning_effort: Optional[str] = None
-    error_retry_limit: int = DEFAULT_OPENCODE_ERROR_RETRY_LIMIT  # Max retries on LLM stream errors (0 = no retry)
-    active_turn_timeout_seconds: int = DEFAULT_OPENCODE_ACTIVE_TURN_TIMEOUT_SECONDS
     # User's saved default provider from Settings → Backends → OpenCode.
     # Used as the ``providerID`` when a routed model string has no ``provider/``
     # prefix (most agents.opencode model entries are bare model IDs).
@@ -77,6 +85,7 @@ class AppCompatConfig:
     wechat: Optional[WeChatConfig] = None
     codex: Optional[CodexCompatConfig] = None
     opencode: Optional[OpenCodeCompatConfig] = None
+    antigravity: Optional[AntigravityCompatConfig] = None
     show_duration: bool = False
     include_time_info: bool = True
     include_user_info: bool = True
@@ -179,11 +188,25 @@ def to_app_config(
             ),
             request_timeout_seconds=60,
             default_reasoning_effort=v2.agents.opencode.default_reasoning_effort,
-            error_retry_limit=v2.agents.opencode.error_retry_limit,
-            active_turn_timeout_seconds=v2.agents.opencode.active_turn_timeout_seconds,
             # Surface the user's saved provider choice so the OpenCode agent
             # adapter can prepend it as ``providerID`` for bare-model strings.
             default_provider=v2.agents.opencode.default_provider,
+        )
+    antigravity = None
+    if v2.agents.antigravity.enabled:
+        antigravity = AntigravityCompatConfig(
+            enabled=True,
+            binary=runtime_agent_cli_path(
+                v2.agents.antigravity.cli_path,
+                "agy",
+                resolve_agent_paths=resolve_agent_paths,
+            ),
+            idle_timeout_seconds=v2.agents.antigravity.idle_timeout_seconds,
+            auth_mode=v2.agents.antigravity.auth_mode,
+            api_key=v2.agents.antigravity.api_key,
+            base_url=v2.agents.antigravity.base_url,
+            gcp_project=v2.agents.antigravity.gcp_project,
+            gcp_location=v2.agents.antigravity.gcp_location,
         )
     slack = SlackConfig(**v2.slack.__dict__)
     return AppCompatConfig(
@@ -200,6 +223,7 @@ def to_app_config(
         claude=claude,
         codex=codex,
         opencode=opencode,
+        antigravity=antigravity,
         log_level=v2.runtime.log_level,
         ack_mode=v2.ack_mode,
         language=v2.language,

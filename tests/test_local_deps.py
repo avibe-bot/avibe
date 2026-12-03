@@ -1320,12 +1320,19 @@ def test_refresh_askill_if_stale_repairs_an_unorderable_local_version(monkeypatc
     ),
 )
 def test_model_hub_engine_dependency_status_projects_exact_avibe_pin(
+    tmp_path,
     monkeypatch,
     managed,
     platform_supported,
     expected,
 ):
     class Manager:
+        runtime_dir = tmp_path / "engine"
+        manifest_path = manifest_url = None
+
+        def bundled_manifest(self):
+            return None
+
         def __init__(self, *, offline):
             assert offline is True
 
@@ -1340,8 +1347,10 @@ def test_model_hub_engine_dependency_status_projects_exact_avibe_pin(
         Manager,
     )
 
+    monkeypatch.setattr("vibe.model_hub_client.engine_control_sync", lambda _: None)
     dependency = api._model_hub_engine_dependency_status()
 
+    assert dependency["update_state"] == "uncommissioned"
     status, action_class, has_update = expected
     assert dependency["required"] is platform_supported
     assert dependency["latest_version"] == managed["selected_version"]
@@ -2062,7 +2071,7 @@ def test_dependencies_status_shape(monkeypatch):
     monkeypatch.setattr(
         api.V2Config,
         "load",
-        classmethod(lambda _cls: SimpleNamespace()),
+        classmethod(lambda _cls: SimpleNamespace(whole_config_recovery=False, recovered_sections=(), update=SimpleNamespace(model_hub_engine_auto_update=True))),
     )
     monkeypatch.setattr(
         api,
@@ -2240,7 +2249,7 @@ def test_dependencies_status_projects_show_runtime_identity_without_pairing(monk
     monkeypatch.setattr(
         api.V2Config,
         "load",
-        classmethod(lambda _cls: SimpleNamespace()),
+        classmethod(lambda _cls: SimpleNamespace(whole_config_recovery=False, recovered_sections=(), update=SimpleNamespace(model_hub_engine_auto_update=True))),
     )
 
     import core.show_runtime as show_runtime

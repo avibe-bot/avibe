@@ -14,6 +14,39 @@ extension Notification.Name {
     )
 }
 
+/// What the App starts at launch.
+///
+/// Under XCTest the App is the unit tests' host. Its tests build their own
+/// models, each with stand-ins; a live model here would share their main
+/// thread while it reads avibe.bot, the keychain and the notification center
+/// for real (on CI it once held that thread for 120 s and every fixture's
+/// WebView waited). So the host starts none of it: no live model, no Health
+/// sync, no App Lock.
+struct LaunchServices: Equatable {
+    /// The model reads avibe.bot, opens the selected instance and starts
+    /// the direct path; otherwise it only exists.
+    var liveModel: Bool
+    var healthSync: Bool
+    var appLock: Bool
+
+    static func forProcess(runningTests: Bool) -> LaunchServices {
+        LaunchServices(liveModel: !runningTests, healthSync: !runningTests, appLock: !runningTests)
+    }
+
+    /// This process's.
+    static let current = forProcess(runningTests: AvibeAppDelegate.isRunningTests || showsOnlyAFixtureCard)
+
+    /// A DEBUG launch that only shows a fixture Turn card starts nothing else
+    /// (`TurnActivityFixtureLaunch`).
+    private static var showsOnlyAFixtureCard: Bool {
+        #if DEBUG
+        TurnActivityFixtureLaunch.anyRequested
+        #else
+        false
+        #endif
+    }
+}
+
 final class AvibeAppDelegate: NSObject, UIApplicationDelegate,
     UNUserNotificationCenterDelegate
 {
@@ -78,18 +111,30 @@ final class AvibeAppDelegate: NSObject, UIApplicationDelegate,
         ]? = nil
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        // The start of a cold start's measured times (`ColdStartTimings`).
+        MainActor.assumeIsolated { ColdStartTimings.shared.launched() }
         // Before any scene draws: a locked App opens behind its lock (docs/plans/app-lock.md).
-        if !Self.isRunningTests {
+        if LaunchServices.current.appLock {
             MainActor.assumeIsolated { AppLockController.shared.start() }
         }
         VoiceCaptureLaunch.markLaunched()
+        #if DEBUG
+        Task { @MainActor in
+            await TurnActivityFixtureLaunch.run()
+            await TurnActivityFixtureLaunch.runVoice()
+        }
+        let fixtureCard = TurnActivityFixtureLaunch.anyRequested
+        #else
+        let fixtureCard = false
+        #endif
         // A Live Activity left by a process that is gone (killed while a
         // take ran) would otherwise show a timer no one can stop.
         Task { @MainActor in
             ShowShareCoordinator.shared.cleanAtLaunch()
-            await VoiceCaptureController.shared.endLeftoversAtLaunch()
+            // A fixture voice card is not a leftover (DEBUG only).
+            if !fixtureCard { await VoiceCaptureController.shared.endLeftoversAtLaunch() }
             await VoiceCaptureController.shared.restoreOutbox()
-            if !Self.isRunningTests { await Self.healthSync.resume(foreground: Self.applicationIsForeground) }
+            if LaunchServices.current.healthSync { await Self.healthSync.resume(foreground: Self.applicationIsForeground) }
         }
         return true
     }
@@ -122,9 +167,19 @@ final class AvibeAppDelegate: NSObject, UIApplicationDelegate,
             UNNotificationPresentationOptions
         ) -> Void
     ) {
-        completionHandler(
-            Self.foregroundPresentationOptions(for: notification.request.content)
-        )
+        let content = notification.request.content
+        // A device request (#4510): tried for an exact claim first, so its
+        // decision comes up without a tap; a banner only if it did not.
+        if DeviceChannelRelease.shipsV1,
+           DeviceRequestNotice.parse(userInfo: content.userInfo) != nil
+        {
+            Task { @MainActor in
+                let options = await DeviceRequestForeground.shared.options(for: content, enabled: true)
+                completionHandler(options ?? Self.foregroundPresentationOptions(for: content))
+            }
+            return
+        }
+        completionHandler(Self.foregroundPresentationOptions(for: content))
     }
 
     func userNotificationCenter(
@@ -159,14 +214,21 @@ struct AvibeApp: App {
 
     init() {
         let source = DirectRendezvousWebViewSource()
-        let transport = DirectIrohTransport(
-            engine: DirectIrohBinding(),
-            fetchRendezvous: source.fetch
-        )
-        let model = AppModel(
-            directTransport: transport,
-            healthSync: AvibeAppDelegate.isRunningTests ? nil : AvibeAppDelegate.healthSync
-        )
+        let services = LaunchServices.current
+        let model: AppModel
+        if services.liveModel {
+            let transport = DirectIrohTransport(
+                engine: DirectIrohBinding(),
+                fetchRendezvous: source.fetch
+            )
+            model = AppModel(
+                directTransport: transport,
+                healthSync: services.healthSync ? AvibeAppDelegate.healthSync : nil
+            )
+        } else {
+            // The test host: a model that starts nothing (`LaunchServices`).
+            model = AppModel(startsAtLaunch: false)
+        }
         source.appModel = model
         directRendezvousSource = source
         _appModel = StateObject(wrappedValue: model)

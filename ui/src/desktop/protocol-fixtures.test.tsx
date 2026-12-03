@@ -3,8 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { createInstance } from 'i18next';
 import { I18nextProvider } from 'react-i18next';
 import { afterEach, expect, expectTypeOf, it, vi } from 'vitest';
-import en from '../i18n/en.json';
-import zh from '../i18n/zh.json';
+import { desktopEn as en, desktopZh as zh } from '../i18n/desktop';
 import { AccountApp } from './AccountApp';
 import { DESKTOP_CLIENT_STATE_EVENT, DESKTOP_PRESENT_EVENT, DESKTOP_CLIENT_VIEWS, withLocalIdentity, type DesktopClientAction, type DesktopClientProjection, type DesktopClientRequest, type DesktopClientState } from './bridge';
 import states from './__fixtures__/instance-client-v1/states.json';
@@ -24,9 +23,15 @@ function mount(initial: unknown, response: (request: DesktopClientRequest) => un
     expect(command).toBe('desktop_client_request');
     return response(request);
   });
-  vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+  // The Account page's two reads of this computer's binding (useDesktopClaim) have their own
+  // commands; they answer "not bound, nothing to recover" here. Binding has its own tests.
+  const claim = vi.fn(async (command: string, { request }: { request: { action: { type: string } } }) =>
+    command === 'desktop_account_recovery' ? { state: 'unavailable' }
+      : request.action.type === 'observe_current_binding' ? { state: 'no_published_binding' } : null);
+  vi.stubGlobal('__TAURI_INTERNALS__', { invoke: vi.fn((command: string, args: { request: DesktopClientRequest }) =>
+    command === 'desktop_client_request' ? invoke(command, args) : claim(command, args as never)) });
   render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
-  return invoke;
+  return Object.assign(invoke, { claim });
 }
 
 // Remote restrictions remain native-owned; the retired static notice must not
@@ -50,16 +55,14 @@ it.each([['en', 'instances'], ['en', 'account'], ['zh', 'instances'], ['zh', 'ac
   }
   const beforeNavigation = invoke.mock.calls.length;
   expect(document.querySelector('[data-instance-id="offline-control"] button')?.hasAttribute('disabled')).toBe(true);
-  fireEvent.click(screen.getByRole('button', { name: state.account.identity!.email, exact: true }));
-  expect(document.querySelector('[data-account-details]')).toBeTruthy();
-  expect(screen.queryByText(notice)).toBeNull();
-  fireEvent.click(screen.getByRole('button', { name: lng === 'en' ? 'Instances' : '实例', exact: true }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledTimes(beforeNavigation + 1));
+  fireEvent.click(screen.getByText(state.account.identity!.email));
+  expect(document.querySelector('[data-account-details]')).toBeNull();
+  expect(invoke).toHaveBeenCalledTimes(beforeNavigation);
   expect(screen.queryByText(notice)).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: lng === 'en' ? 'Back to Workbench' : '返回工作台' }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledTimes(beforeNavigation + 2));
+  await waitFor(() => expect(invoke).toHaveBeenCalledTimes(beforeNavigation + 1));
   expect(invoke.mock.calls.map((call) => call[1].request.action.type)).toEqual(
-    view === 'account' ? ['get_state', 'refresh_instances', 'refresh_instances', 'cancel'] : ['get_state', 'refresh_instances', 'cancel']);
+    view === 'account' ? ['get_state', 'refresh_instances', 'cancel'] : ['get_state', 'cancel']);
   expect(state.remote_auxiliary).toBe('disabled_incomplete');
   expect(state.connection.committed.kind).toBe('remote');
 });
@@ -182,7 +185,7 @@ it('keeps opening, failure and retry on the selected instance without replacing 
   expect(document.querySelector('[data-instance-mask]')).toBeTruthy();
   for (const button of document.querySelectorAll('[data-instance-list] button')) expect((button as HTMLButtonElement).disabled).toBe(true);
   await act(async () => finish({ ...replies.success, request_id: pendingRequest.request_id, ok: false, error: { code: 'instance_upgrade_required' } }));
-  expect(within(row as HTMLElement).getByRole('alert').textContent).toContain(en.desktopClient.errors.upgrade);
+  expect(within(row as HTMLElement).getByRole('alert').textContent).toContain(en.desktopAccount.errors.upgrade);
   expect(document.querySelector('[data-instance-mask]')).toBeNull();
   fireEvent.click(within(row as HTMLElement).getByRole('button', { name: 'Retry' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledTimes(3));
@@ -200,7 +203,7 @@ it('disables offline instances without expansion or a retry bypass and keeps pag
   expect(button.hasAttribute('aria-expanded')).toBe(false);
   fireEvent.click(button); fireEvent.keyDown(button, { key: 'Enter' });
   expect(invoke).toHaveBeenCalledOnce();
-  expect(within(row).queryByText(en.desktopClient.offlineInstructions)).toBeNull();
+  expect(within(row).queryByText(en.desktopAccount.offlineInstructions)).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Refresh instances' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
   expect(invoke.mock.calls[1][1].request.action).toEqual({ type: 'refresh_instances' });
@@ -277,10 +280,10 @@ it.each([false, true])('selection generation advancement retains only a current 
   } }));
   await act(async () => finish({ version: 1, request_id: request.request_id, ok: false,
     state: { ...advanced, connection: initial.connection }, error: { code: 'instance_upgrade_required' } }));
-  if (superseded) expect(screen.queryByText(en.desktopClient.errors.upgrade)).toBeNull();
+  if (superseded) expect(screen.queryByText(en.desktopAccount.errors.upgrade)).toBeNull();
   else {
     const row = screen.getByText(target.name).closest('[data-instance-id]') as HTMLElement;
-    expect(within(row).getByRole('alert').textContent).toContain(en.desktopClient.errors.upgrade);
+    expect(within(row).getByRole('alert').textContent).toContain(en.desktopAccount.errors.upgrade);
     expect(within(row).getByRole('button', { name: 'Retry' })).toBeTruthy();
   }
 });
@@ -354,7 +357,7 @@ it.each(['reject', 'malformed'] as const)('correlates selected-row %s with its a
     } }));
     await act(async () => finish());
     const row = screen.getByText(target.name).closest('[data-instance-id]') as HTMLElement;
-    expect(within(row).getByRole('alert').textContent).toContain(en.desktopClient.errors.bridge);
+    expect(within(row).getByRole('alert').textContent).toContain(en.desktopAccount.errors.bridge);
     expect((within(row).getByRole('button', { name: 'Retry' }) as HTMLButtonElement).disabled).toBe(false);
     expect(document.querySelector('[data-instance-list]')).toBeTruthy();
     expect(document.querySelector('[data-instance-mask]')).toBeNull();
@@ -400,47 +403,48 @@ it('shows a native get_state cleanup error without manufacturing a sign-out rece
   }
 });
 
-// The entry and details are distinct surfaces: the previous test checked email
-// only after navigation, allowing the entry to ship a fixed Account label.
+// The inline card keeps identity/fallback text current across native broadcasts.
 it.each([
   { identityEmail: 'identity@example.test', email: 'fallback@example.test', label: 'identity@example.test' },
   { identityEmail: null, email: 'fallback@example.test', label: 'fallback@example.test' },
   { identityEmail: null, email: null, label: 'Account' },
   { identityEmail: undefined, email: undefined, label: 'Account' },
-])('account entry identifies the current account before navigation ($label/$identityEmail)', async ({ identityEmail, email, label }) => {
+])('inline account identifies the current account without navigation ($label/$identityEmail)', async ({ identityEmail, email, label }) => {
   let state = { ...states.signed_in, account: { ...states.signed_in.account,
     identity: identityEmail ? { id: 'entry-account', email: identityEmail } : null, email } };
   let finishRefresh: (() => void) | undefined;
+  // An Account document (claim commands are admitted only there) opens on the details.
+  window.history.replaceState(null, '', '/account/index.html?view=account');
   const invoke = mount(state, (request) => {
     const reply = { ...replies.success, state, request_id: request.request_id };
     if (request.action.type === 'refresh_instances') return new Promise((resolve) => { finishRefresh = () => resolve(reply); });
     return reply;
   });
   await waitFor(() => expect(invoke).toHaveBeenCalledOnce());
-  // Email is absent here on the pre-fix product, before details can mask the omission.
-  const entry = screen.getByRole('button', { name: label, exact: true });
-  expect(within(entry).getByText(label)).toBeTruthy();
-  expect(screen.getByRole('heading', { name: 'Account', level: 2 })).toBeTruthy();
-  fireEvent.click(entry);
   const details = document.querySelector('[data-account-details]') as HTMLElement;
   expect(within(details).getByRole('heading', { name: 'Account' })).toBeTruthy();
   if (email || identityEmail) expect(within(details).getByText(label)).toBeTruthy();
-  expect(invoke).toHaveBeenCalledOnce();
   fireEvent.click(within(details).getByRole('button', { name: 'Instances', exact: true }));
   await waitFor(() => expect(finishRefresh).toBeDefined());
-  expect(screen.getByRole('button', { name: label, exact: true }).hasAttribute('disabled')).toBe(true);
-  fireEvent.click(screen.getByRole('button', { name: label, exact: true }));
+  // The list's entry names the account itself, not a fixed Account label.
+  const entry = document.querySelector('[data-instance-account] > div') as HTMLElement;
+  const emailText = within(entry).getByText(label);
+  expect(emailText.closest('button')).toBeNull();
+  expect(screen.getByRole('heading', { name: 'Account', level: 2 })).toBeTruthy();
+  expect(within(entry).getByRole('button', { name: en.desktopClient.signOut }).hasAttribute('disabled')).toBe(true);
+  fireEvent.click(emailText);
   expect(document.querySelector('[data-account-details]')).toBeNull();
   await act(async () => finishRefresh!());
   state = { ...state, generation: state.generation + 1, revision: state.revision + 1,
     account: { ...state.account, identity: { id: 'next-account', email: 'next@example.test' }, email: 'next@example.test' } };
   fireEvent(window, new CustomEvent(DESKTOP_CLIENT_STATE_EVENT, { detail: state }));
-  expect(screen.getByRole('button', { name: 'next@example.test' })).toBeTruthy();
-  expect(screen.queryByRole('button', { name: label, exact: true })).toBeNull();
+  expect(within(entry).getByText('next@example.test')).toBeTruthy();
+  expect(within(entry).queryByText(label)).toBeNull();
   fireEvent(window, new CustomEvent(DESKTOP_CLIENT_STATE_EVENT, { detail: { ...state, generation: state.generation + 1,
     account: { ...state.account, identity: null, email: null },
     connection: { ...state.connection, status: 'switching', pending: { kind: 'remote', name: 'Pending', instance_id: 'pending', canonical_origin: 'https://pending.example.test' } } } }));
-  const cleared = screen.getByRole('button', { name: 'Account', exact: true });
+  expect(within(entry).getByText('Account')).toBeTruthy();
+  const cleared = within(entry).getByRole('button', { name: en.desktopClient.signOut });
   expect(cleared.hasAttribute('disabled')).toBe(true);
   fireEvent.click(cleared);
   expect(screen.queryByText('next@example.test')).toBeNull();
@@ -450,18 +454,18 @@ it.each([
 
 // The removed popup used to own the local link and sign-out. The real container
 // must retain them on the account page without treating presentation as consent.
-it.each(['on', 'off', 'starting', 'unavailable'])('account page shows only the enabled local address and signs out explicitly (%s)', async (access) => {
+it.each(['on', 'off', 'starting', 'unavailable'])('account page shows no unobserved address and signs out explicitly (%s)', async (access) => {
   const state = { ...states.signed_in, local: { ...states.signed_in.local, remote_access: access, remote_access_url: 'https://local-fixture-app.avibe.bot' } };
+  window.history.replaceState(null, '', '/account/index.html?view=account');
   const invoke = mount(state, (request) => request.action.type === 'sign_out'
     ? { ...replies.success, state, request_id: request.request_id, ok: false, error: { code: 'cleanup_error' } }
     : { ...replies.success, state, request_id: request.request_id });
   await waitFor(() => expect(invoke).toHaveBeenCalledOnce());
-  fireEvent.click(screen.getByRole('button', { name: state.account.identity!.email, exact: true }));
   expect(screen.getByRole('heading', { name: 'Account' })).toBeTruthy();
   expect(screen.getByText(state.account.identity!.email)).toBeTruthy();
-  const link = screen.queryByRole('link', { name: state.local.remote_access_url });
-  if (access === 'on') expect(link?.getAttribute('href')).toBe(state.local.remote_access_url);
-  else expect(link).toBeNull();
+  // The address belongs to this computer's binding card, which shows it only for a binding
+  // native has observed; the local descriptor alone never draws it.
+  expect(screen.queryByRole('link', { name: state.local.remote_access_url })).toBeNull();
   expect(invoke).toHaveBeenCalledOnce();
   fireEvent.click(screen.getByRole('button', { name: 'Sign out on this device' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
@@ -600,7 +604,7 @@ it('does not auto-cancel a restored signed-in state or a later successful broadc
   expect(invoke.mock.calls.map((call) => call[1].request.action.type)).toEqual(['get_state']);
 });
 
-it.each(['paired_this_account', 'failed', 'conflict', 'registering', 'paired_tunnel_unavailable', 'paired_error', 'new_owner']
+it.each(['unknown', 'unpaired', 'paired_this_account', 'failed', 'conflict', 'registering', 'paired_tunnel_unavailable', 'paired_error', 'new_owner']
   .flatMap((status) => ['back', 'escape'].map((exit) => ({ status, exit }))))(
   'acknowledges recovery codes before any eligible return ($status/$exit)', async ({ status, exit }) => {
     window.history.replaceState(null, '', '/account/index.html?view=account');
@@ -610,7 +614,7 @@ it.each(['paired_this_account', 'failed', 'conflict', 'registering', 'paired_tun
     const invoke = mount(states.enroll, (request) => {
       const reply = request.action.type === 'begin_totp_enrollment' ? replies.totp_enrollment
         : request.action.type === 'finish_totp_enrollment' ? { ...replies.totp_enrolled, state: completed }
-        : { ...replies.success, state: request.action.type === 'cancel' ? completed : states.enroll };
+        : { ...replies.success, state: ['cancel', 'return_home'].includes(request.action.type) ? completed : states.enroll };
       return { ...reply, request_id: request.request_id };
     });
     await waitFor(() => expect(invoke).toHaveBeenCalledOnce());
@@ -637,13 +641,13 @@ it.each(['paired_this_account', 'failed', 'conflict', 'registering', 'paired_tun
     }
     fireEvent.click(screen.getByRole('button', { name: 'I have saved these codes' }));
     await waitFor(() => expect(screen.queryByText(replies.totp_enrolled.result.recoveryCodes[0])).toBeNull());
-    const cancels = invoke.mock.calls.filter((call) => call[1].request.action.type === 'cancel');
-    expect(cancels).toHaveLength(status === 'paired_this_account' ? 1 : 0);
-    if (status === 'failed') expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+    const cancels = invoke.mock.calls.filter((call) => call[1].request.action.type === 'return_home');
+    const returnsHome = ['unknown', 'unpaired', 'paired_this_account', 'paired_tunnel_unavailable'].includes(status);
+    expect(cancels).toHaveLength(returnsHome ? 1 : 0);
     if (status === 'paired_error') expect(screen.getByRole('alert')).toBeTruthy();
     const back = screen.getByRole('button', { name: 'Back to Workbench' });
     expect(back.hasAttribute('disabled')).toBe(false);
-    if (status !== 'paired_this_account') {
+    if (!returnsHome) {
       fireEvent.click(back);
       await waitFor(() => expect(invoke.mock.calls.filter((call) => call[1].request.action.type === 'cancel')).toHaveLength(1));
     }
@@ -679,6 +683,24 @@ function askAccountPresentation(detail: unknown, cancelable = true) {
   window.dispatchEvent(event);
   return event;
 }
+
+it('Account readiness is reported after its actual listener is installed, once per mounted document', async () => {
+  const assign = capturePresentationUrls();
+  const ready = vi.fn(() => {
+    expect(askAccountPresentation({ view: 'instances', presentationToken: 'ready-probe' }).defaultPrevented).toBe(true);
+  });
+  vi.stubGlobal('__AVIBE_ACCOUNT_PRESENTATION_READY__', ready);
+  const invoke = mount(states.signed_in, (request) => ({ ...replies.success, request_id: request.request_id }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+  expect(ready).toHaveBeenCalledOnce();
+  expect(assign).toHaveBeenCalledExactlyOnceWith('avibe://desktop/instances?native_request=ready-probe&locale=en');
+  fireEvent(window, new CustomEvent(DESKTOP_CLIENT_STATE_EVENT, { detail: {
+    ...states.signed_in, generation: states.signed_in.generation + 1,
+  } }));
+  expect(ready).toHaveBeenCalledOnce();
+  cleanup();
+  expect(askAccountPresentation({ view: 'account', presentationToken: 'retired' }).defaultPrevented).toBe(false);
+});
 
 it.each(['en', 'zh'] as const)('account native presentation preserves all five views, exact token and current locale (%s)', async (lang) => {
   const assign = capturePresentationUrls();
@@ -721,6 +743,53 @@ it('account native presentation rejects malformed or incompatible input without 
   expect(askAccountPresentation({ view: 'account', presentationToken: 'embedded' }).defaultPrevented).toBe(false);
   expect(assign).not.toHaveBeenCalled();
 });
+
+it.each(['acknowledge', 'generation', 'ordinary', 'unmount'] as const)(
+  'Show departure keeps recovery material and only resumes the latest valid token: %s', async (finish) => {
+    window.history.replaceState(null, '', '/account/index.html?view=account');
+    const assign = capturePresentationUrls();
+    const completed = { ...states.signed_in, enrollment: {
+      ...states.signed_in.enrollment, status: 'paired_this_account', error_code: null,
+    } };
+    const invoke = mount(states.enroll, (request) => ({
+      ...(request.action.type === 'begin_totp_enrollment' ? replies.totp_enrollment
+        : request.action.type === 'finish_totp_enrollment' ? { ...replies.totp_enrolled, state: completed }
+        : { ...replies.success, state: request.action.type === 'return_home' ? completed : states.enroll }),
+      request_id: request.request_id,
+    }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole('button', { name: 'Add authenticator' }));
+    await screen.findByText(replies.totp_enrollment.result.secret);
+    fireEvent.change(screen.getByLabelText('Authenticator code'), { target: { value: '123456' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Verify and enable' }));
+    expect(await screen.findByText(replies.totp_enrolled.result.recoveryCodes[0])).toBeTruthy();
+    for (const token of ['show-a', 'show-b']) {
+      const detail = { view: 'account', presentationToken: token, resumeShow: true, protectedRefusal: null };
+      expect(askAccountPresentation(detail).defaultPrevented).toBe(true);
+      expect(detail.protectedRefusal).toBeNull(); // retained for acknowledgement, not refused
+    }
+    expect(assign).not.toHaveBeenCalled();
+    expect(screen.getByText(replies.totp_enrolled.result.recoveryCodes[0])).toBeTruthy();
+    if (finish === 'unmount') cleanup();
+    else if (finish === 'generation') {
+      fireEvent(window, new CustomEvent(DESKTOP_CLIENT_STATE_EVENT, { detail: {
+        ...completed, generation: completed.generation + 1, revision: completed.revision + 1,
+        account: { ...completed.account, status: 'signed_out', identity: null },
+      } }));
+    } else {
+      if (finish === 'ordinary') {
+        const detail = { view: 'instances', presentationToken: 'ordinary', protectedRefusal: null };
+        expect(askAccountPresentation(detail).defaultPrevented).toBe(true);
+        expect(detail.protectedRefusal).toBe('ordinary');
+      }
+      fireEvent.click(screen.getByRole('button', { name: 'I have saved these codes' }));
+      await waitFor(() => expect(screen.queryByText(replies.totp_enrolled.result.recoveryCodes[0])).toBeNull());
+    }
+    if (finish === 'acknowledge') {
+      expect(assign).toHaveBeenCalledExactlyOnceWith('avibe://desktop/account?native_request=show-b&locale=en');
+      expect(invoke.mock.calls.some((call) => call[1].request.action.type === 'return_home')).toBe(false);
+    } else expect(assign).not.toHaveBeenCalled();
+  });
 
 it.each(['acknowledge', 'generation', 'native-sign-out', 'failure', 'unmount', 'generation-inflight'] as const)(
   'account native presentation protects finalization and pre-commit material, then retires on %s', async (retire) => {
@@ -855,7 +924,7 @@ it('AUTH-SETUP-183 says when a different account could not forget the stored one
   });
   fireEvent.click(await screen.findByRole('button', { name: en.mobileApp.twoFactor.differentAccount }));
   await waitFor(() => expect(invoke.mock.calls.map((call) => call[1].request.action.type)).toContain('abort_sign_in'));
-  expect(await screen.findByText(en.desktopClient.errors.request)).toBeTruthy();
+  expect(await screen.findByText(en.desktopAccount.errors.request)).toBeTruthy();
   expect(screen.getByRole('button', { name: en.mobileApp.welcome.continueWithEmail })).toBeTruthy();
 });
 
@@ -886,3 +955,49 @@ it('B1 instance update state and actions are bundled-page protocol only', () => 
   const { instance_update: _omitted, ...older } = remote;
   expect(withLocalIdentity(older as DesktopClientState).instance_update).toBeNull();
 });
+
+// A successful login completes the account presentation, not just the form.
+// Existing tests began signed in and could not detect the stranded Account page.
+it.each(['account', 'instances'])('completed email-code login returns home from %s only after its successful reply', async (view) => {
+  window.history.replaceState(null, '', `/account/index.html?view=${view}`);
+  const initial = { ...states.signed_out, account: { ...states.signed_out.account, status: 'verifying', email: 'fixture@example.test' } };
+  const completed = { ...states.signed_in, generation: initial.generation + 1, revision: initial.revision + 10 };
+  let finish!: (value: unknown) => void;
+  const invoke = mount(initial, (request) => request.action.type === 'verify_otp'
+    ? new Promise((resolve) => { finish = resolve; })
+    : { ...replies.success, request_id: request.request_id, state: request.action.type === 'return_home' ? completed : initial });
+  fireEvent.change(document.querySelector('#mobile-login-code')!, { target: { value: '123456' } });
+  await waitFor(() => expect(finish).toBeTypeOf('function'));
+  const request = invoke.mock.calls.find((call) => call[1].request.action.type === 'verify_otp')![1].request;
+  await act(async () => { fireEvent(window, new CustomEvent(DESKTOP_CLIENT_STATE_EVENT, { detail: completed })); });
+  expect(invoke.mock.calls.some((call) => call[1].request.action.type === 'return_home')).toBe(false);
+  await act(async () => { finish({ ...replies.success, state: completed, request_id: request.request_id }); });
+  await waitFor(() => expect(invoke.mock.calls.filter((call) => call[1].request.action.type === 'return_home')).toHaveLength(1));
+  expect(invoke.mock.calls.some((call) => call[1].request.action.type === 'return_local')).toBe(false);
+});
+
+it.each(['failed-reply', 'consent', 'pending-instance', 'unreachable', 'persistence-error', 'stale-reply'])(
+  'completed login stays for required follow-up: %s', async (reason) => {
+    window.history.replaceState(null, '', '/account/index.html?view=account');
+    const initial = { ...states.signed_out, sign_in: { providers: ['github'], passkey: false } };
+    const completed = { ...states.signed_in, generation: initial.generation + 1, revision: initial.revision + 10,
+      consent: reason === 'consent' ? states.consent.consent : null,
+      enrollment: { ...states.signed_in.enrollment, error_code: reason === 'persistence-error' ? 'persistence_failed' : null },
+      connection: reason === 'pending-instance' ? states.consent.connection
+        : reason === 'unreachable' ? { ...states.signed_in.connection, status: 'remote_unreachable' } : states.signed_in.connection };
+    let finish!: (value: unknown) => void;
+    const invoke = mount(initial, (request) => request.action.type === 'sign_in_with_provider'
+      ? new Promise((resolve) => { finish = resolve; })
+      : { ...replies.success, request_id: request.request_id, state: initial });
+    fireEvent.click(await screen.findByRole('button', { name: en.mobileApp.welcome.continueWithGitHub }));
+    await waitFor(() => expect(finish).toBeTypeOf('function'));
+    const request = invoke.mock.calls.find((call) => call[1].request.action.type === 'sign_in_with_provider')![1].request;
+    await act(async () => {
+      fireEvent(window, new CustomEvent(DESKTOP_CLIENT_STATE_EVENT, { detail: reason === 'stale-reply'
+        ? { ...initial, generation: completed.generation + 1, revision: completed.revision + 1 } : completed }));
+      finish({ ...replies.success, state: completed, request_id: request.request_id,
+        ...(reason === 'failed-reply' ? { ok: false, error: { code: 'credentials_unavailable' } } : {}) });
+    });
+    expect(invoke.mock.calls.some((call) => call[1].request.action.type === 'return_home')).toBe(false);
+  },
+);

@@ -41,7 +41,10 @@ XCSTRINGS_CATALOGS = (
     "ios/Avibe/Resources/InfoPlist.xcstrings",
     "ios/Avibe/Resources/AppShortcuts.xcstrings",
 )
-STRINGS_CATALOGS = ("ios/NotificationService/Localizable.strings",)
+STRINGS_CATALOGS = (
+    "ios/NotificationService/en.lproj/Localizable.strings",
+    "ios/NotificationService/zh-Hans.lproj/Localizable.strings",
+)
 
 FORBIDDEN = re.compile(
     "|".join(

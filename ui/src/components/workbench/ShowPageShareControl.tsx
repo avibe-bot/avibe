@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Copy, ExternalLink, FileText, Image as ImageIcon, LayoutGrid, Loader2, Plus, Share2 } from 'lucide-react';
+import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { Check, Copy, ExternalLink, FileText, Image as ImageIcon, LayoutGrid, Loader2, Share2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { Button } from '../ui/button';
 import { ConfirmDialog } from '../ui/confirm-dialog';
+import { ErrorBoundary } from '../ui/error-boundary';
 import { Input } from '../ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { Switch } from '../ui/switch';
@@ -13,18 +14,33 @@ import { showDockId } from '../../context/dockDoc';
 import { useToast } from '../../context/ToastContext';
 import {
   hasNativeShare,
+  hasNativeShowHomeScreen,
   hasNativeShareExport,
   isNativeShell,
   nativeSharePresent,
+  openNativeExternal,
   type NativeShareKind,
   type NativeShareResult,
 } from '../../lib/native';
-import { isIosDevice, isRealMobileSafari, isStandalonePwa } from '../../lib/platform';
+import { isIosDevice, isRealMobileSafari, isRealSafari, isStandalonePwa } from '../../lib/platform';
 import type { ShowPageAccess } from '../../lib/showPageAccess';
 import { copyHref, type ShowPageLinkInfo, type ShowPagePayload } from '../../lib/showPageLinks';
+import { lazyPage } from '../../lib/lazyPage';
 import { cn, copyTextToClipboard } from '../../lib/utils';
 import { useShowPageInventory, type ShowPage } from '../useShowPages';
-import { ShowPageSharingSettings } from './ShowPageSharingSettings';
+import { ShowPageIOSHomeEntry } from './ShowPageIOSHomeEntry';
+import { ShowPageSystemEntryGuide, type ShowPageSystemEntryMode } from './ShowPageSystemEntryGuide';
+import { useMacShowApp } from '../../lib/macShowApp';
+import { ShowPageMacAppEntry } from './ShowPageMacAppEntry';
+import { showPagePrivatePath } from '../../apps/showPageAvatar';
+
+// The public-sharing settings draw only inside the open share popover, and only for someone who
+// can publish, so their code stays off a conversation's first screen
+// (docs/plans/web-ui-first-load.md). It is fetched once the access says the section will show,
+// well before a press opens the popover.
+const ShowPageSharingSettings = lazyPage(
+  () => import('./ShowPageSharingSettings').then((module) => module.ShowPageSharingSettings),
+);
 
 type ShowExportKind = Exclude<NativeShareKind, 'link'>;
 
@@ -81,6 +97,8 @@ export const ShowPageShareControl: React.FC<{
   onOpenChange?: (open: boolean) => void;
   compact?: boolean;
   ownerWindowId?: string;
+  /** The route this host opens for the Show. Shared /p routes keep Safari's entry. */
+  showRoute?: string;
   /** The popover is opened by something else (a native Show window's title-bar button), so the
    *  trigger stays out of sight, out of the tab order, and takes no focus back. */
   anchorOnly?: boolean;
@@ -93,6 +111,7 @@ export const ShowPageShareControl: React.FC<{
   onOpenChange,
   compact = false,
   ownerWindowId,
+  showRoute,
   anchorOnly = false,
 }) => {
   const { t } = useTranslation();
@@ -135,6 +154,10 @@ export const ShowPageShareControl: React.FC<{
   const payload = canReadPayload ? candidatePayload : null;
   const offline = payload?.visibility === 'offline' || payload?.offline === true;
   const link = payload && !offline ? copyHref(payload) ?? '' : '';
+  const macShowApp = useMacShowApp();
+  const nativeAppEntry = macShowApp.supported
+    && showRoute === showPagePrivatePath(sessionId)
+    && !window.location.pathname.startsWith('/p/');
   const nativeShell = isNativeShell();
   const nativeShareAvailable = hasNativeShare();
   const exportAvailable = hasNativeShareExport();
@@ -144,7 +167,20 @@ export const ShowPageShareControl: React.FC<{
   // phone app that predates them explains the update instead.
   const showExport = (nativeShell || exportAvailable) && !!payload && frameVisible;
   const iosStandalone = isIosDevice() && isStandalonePwa();
-  const showAddToHome = !nativeShell && !!link && (iosStandalone || isRealMobileSafari());
+  const safariBrowser = isRealSafari();
+  const iosSafari = isRealMobileSafari();
+  const systemEntryUnavailable = nativeShell && payload?.url_available === false;
+  const iosHomeEntry = hasNativeShowHomeScreen();
+  const showSystemEntry = Boolean(payload && !offline && (iosHomeEntry || link || systemEntryUnavailable || nativeAppEntry));
+  const systemEntryMode: ShowPageSystemEntryMode = systemEntryUnavailable
+    ? 'unavailable'
+    : nativeShell
+      ? 'native'
+      : iosSafari || iosStandalone
+        ? 'ios'
+        : safariBrowser && !isIosDevice()
+          ? 'mac'
+          : 'other';
 
   const applyPayload = (next: ShowPagePayload) => {
     setLocalPayload(next);
@@ -181,6 +217,39 @@ export const ShowPageShareControl: React.FC<{
     setAccess(initialAccess);
     setAccessError(false);
   }, [initialAccess, sessionId]);
+
+  useEffect(() => {
+    if (!open || frameVisible || !(nativeShell || exportAvailable)) return;
+    // Keep the successful pre-open sample: some hosts suppress frame pointer
+    // events while their share popover is open. If the body was still loading,
+    // wait for the existing visibility gate to pass without reopening.
+    let pendingFrame = 0;
+    const refreshFrame = () => {
+      if (pendingFrame) return;
+      pendingFrame = window.requestAnimationFrame(() => {
+        pendingFrame = 0;
+        setFrameVisible(isShowFrameVisible(sessionId));
+      });
+    };
+    const observer = new MutationObserver(refreshFrame);
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true });
+    window.addEventListener('resize', refreshFrame);
+    document.addEventListener('scroll', refreshFrame, true);
+    document.addEventListener('load', refreshFrame, true);
+    refreshFrame();
+    return () => {
+      observer.disconnect();
+      window.cancelAnimationFrame(pendingFrame);
+      window.removeEventListener('resize', refreshFrame);
+      document.removeEventListener('scroll', refreshFrame, true);
+      document.removeEventListener('load', refreshFrame, true);
+    };
+  }, [open, frameVisible, nativeShell, exportAvailable, sessionId]);
+
+  const canPublishPublic = access?.can_publish_public === true;
+  useEffect(() => {
+    if (canPublishPublic) ShowPageSharingSettings.preload().catch(() => {});
+  }, [canPublishPublic]);
 
   const refresh = () => {
     const seq = ++reqSeq.current;
@@ -252,6 +321,11 @@ export const ShowPageShareControl: React.FC<{
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2000);
     }
+  };
+
+  const openInBrowser = async () => {
+    if (!link) return;
+    await openNativeExternal(link);
   };
 
   const reportShareResult = (result: NativeShareResult) => {
@@ -446,13 +520,17 @@ export const ShowPageShareControl: React.FC<{
 
         {access?.can_publish_public ? (
           <div className="border-t border-border pt-3">
-            <ShowPageSharingSettings
-              active={open}
-              canManage
-              sessionId={sessionId}
-              onApplied={handleShowAccessApplied}
-              ownerWindowId={ownerWindowId}
-            />
+            <ErrorBoundary variant="inline">
+              <Suspense fallback={null}>
+                <ShowPageSharingSettings
+                  active={open}
+                  canManage
+                  sessionId={sessionId}
+                  onApplied={handleShowAccessApplied}
+                  ownerWindowId={ownerWindowId}
+                />
+              </Suspense>
+            </ErrorBoundary>
           </div>
         ) : null}
 
@@ -462,27 +540,19 @@ export const ShowPageShareControl: React.FC<{
           </p>
         ) : null}
 
-        {showAddToHome ? (
-          <div className="border-t border-border pt-3">
-            <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-              <Plus className="size-3.5 shrink-0 text-cyan-ink" />
-              {t('chat.showPage.addToHomeTitle')}
-            </div>
-            {iosStandalone ? (
-              <p className="mt-1 text-xs leading-relaxed text-muted">
-                {t('chat.showPage.addToHomeBodyPwa')}
-              </p>
-            ) : (
-              <a
-                href={link}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="mt-1 block text-xs leading-relaxed text-foreground underline underline-offset-2"
-              >
-                {t('chat.showPage.addToHomeBodySafari')}
-              </a>
-            )}
-          </div>
+        {showSystemEntry && payload ? (
+          nativeAppEntry ? <ShowPageMacAppEntry key={JSON.stringify([sessionId, access?.instance_id])} sessionId={sessionId} open={open} /> : iosHomeEntry ? <ShowPageIOSHomeEntry
+            key={sessionId}
+            payload={payload}
+            access={access}
+            onOpenBrowser={openInBrowser}
+            onCopyLink={copyLink}
+          /> : <ShowPageSystemEntryGuide
+            mode={systemEntryMode}
+            link={link}
+            onOpenBrowser={openInBrowser}
+            onCopyLink={copyLink}
+          />
         ) : null}
 
         {payload && canPinToDock ? (

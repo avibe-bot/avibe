@@ -24,6 +24,16 @@ DESKTOP_SOURCE_SCHEMA_VERSION = 3
 # Windows schema 4 adds the pinned, source-built Computer Use helper. Older
 # Windows records remain verifiable; macOS records and packaging stay schema 3.
 WINDOWS_DRIVER_SOURCE_SCHEMA_VERSION = 4
+WINDOWS_INNER_SOURCE_SCHEMA_VERSION = 5
+# First (major, minor, patch, rc) requiring both installed payload signatures.
+WINDOWS_INNER_SIGNING_CUTOFF = (3, 2, 11, 1)
+WINDOWS_SHELL_PATH = "avibe-desktop.exe"
+WINDOWS_DRIVER_PATH = "computer-use/cua-driver.exe"
+WINDOWS_OUTER_LAYER = "installer-certum-authenticode-timestamped"
+PATCHED_DRIVER_FIELDS = (
+    "version", "tag", "source_commit", "source_archive", "source_archive_sha256",
+    "patch_variant", "patch_file", "patch_sha256", "patch_contract", "tool_snapshot_sha256",
+)
 CUA_DRIVER_SOURCES = Path(__file__).resolve().parents[1] / "desktop" / "cua-driver" / "sources.json"
 TARGETS = {
     "aarch64-apple-darwin": ("macos", "aarch64", ".dmg"),
@@ -47,7 +57,12 @@ SIGNING_PROFILES = {
     },
     "windows": {
         "unsigned": ("installer-unsigned",),
-        "certum-authenticode": ("installer-certum-authenticode-timestamped",),
+        "certum-authenticode": (WINDOWS_OUTER_LAYER,),
+        "certum-authenticode-inner": (
+            WINDOWS_OUTER_LAYER,
+            "shell-certum-authenticode-timestamped",
+            "driver-certum-authenticode-timestamped",
+        ),
     },
 }
 RELEASE_SIGNING_PROFILE = {"macos": "developer-id", "windows": "certum-authenticode"}
@@ -68,6 +83,14 @@ def desktop_version_from_tag(tag: str) -> str:
         raise ValueError("desktop TEST release requires a canonical gh-vX.Y.ZrcN or vX.Y.Z tag")
     package_version = package_version_from_release_tag(tag)
     return package_version.replace("rc", "-rc.")
+
+
+def requires_inner_signing(tag: str) -> bool:
+    if match := RC_TAG.fullmatch(tag):
+        return tuple(map(int, match.groups())) >= WINDOWS_INNER_SIGNING_CUTOFF
+    if match := STABLE_TAG.fullmatch(tag):
+        return tuple(map(int, match.groups())) >= WINDOWS_INNER_SIGNING_CUTOFF[:3]
+    return False
 
 
 def release_targets(tag: str) -> tuple[str, ...]:
@@ -93,7 +116,10 @@ def resolve(tag: str, source_sha: str | None = None) -> dict[str, str]:
     if SHA.fullmatch(actual) is None or (source_sha is not None and actual != source_sha):
         raise ValueError("desktop release tag does not match the exact source SHA")
     return {"tag": tag, "source_sha": actual, "version": version,
+            # Older tagged tooling doesn't emit this: never flip a legacy silent body on recovery.
+            **({"deferred_announcement": "true"} if STABLE_TAG.fullmatch(tag) else {}),
             "package_version": package_version_from_release_tag(tag),
+            "inner_signing": "true" if requires_inner_signing(tag) else "false",
             "targets": json.dumps(release_targets(tag), separators=(",", ":"))}
 
 
@@ -231,8 +257,7 @@ def prepare(
             raise ValueError("desktop checkout/version does not match the release tag")
         # Tauri never signs with an identity: macOS Developer ID signing and
         # notarization belong to desktop/scripts/macos_signing.py. Windows
-        # Authenticode is applied in the isolated Certum signing job after the
-        # unsigned NSIS build has been uploaded.
+        # Authenticode belongs to isolated Certum jobs, never the build.
         override["bundle"] = {
             "macOS": {"signingIdentity": "-"},
             "windows": {"certificateThumbprint": None, "signCommand": None},
@@ -295,9 +320,11 @@ def signature(target: str, profile: str | None = None) -> str:
 def release_signature(target: str, tag: str) -> str:
     """Return the current release policy for the target's channel."""
     system = TARGETS[target][0]
-    if system == "windows" and not (tag.startswith("gh-v") or STABLE_TAG.fullmatch(tag)):
-        # Manual builds and non-release refs remain explicitly unsigned.
-        return signature(target, "unsigned")
+    if system == "windows":
+        if not (RC_TAG.fullmatch(tag) or STABLE_TAG.fullmatch(tag)):
+            return signature(target, "unsigned")
+        if requires_inner_signing(tag):
+            return signature(target, "certum-authenticode-inner")
     return signature(target)
 
 
@@ -386,6 +413,7 @@ def driver_provenance(
     *,
     packaged_driver: Path | None = None,
     packaged_cdhash: str | None = None,
+    signed_windows_driver: bool = False,
 ) -> dict:
     windows = target == "x86_64-pc-windows-msvc"
     if windows:
@@ -394,7 +422,8 @@ def driver_provenance(
         verify_windows_driver_pe(prepared_driver)
     if prepared_driver.is_symlink() or not prepared_driver.is_file():
         raise ValueError("Invalid prepared Cua Driver provenance")
-    provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+    provenance = (read_evidence(provenance_path) if signed_windows_driver else
+                  json.loads(provenance_path.read_text(encoding="utf-8")))
     required_hashes = (
         "source_archive_sha256",
         "patch_sha256",
@@ -402,18 +431,7 @@ def driver_provenance(
         "prepared_binary_sha256",
     )
     pinned = pinned_driver_source(target)
-    patched_fields = (
-        "version",
-        "tag",
-        "source_commit",
-        "source_archive",
-        "source_archive_sha256",
-        "patch_variant",
-        "patch_file",
-        "patch_sha256",
-        "patch_contract",
-        "tool_snapshot_sha256",
-    )
+    patched_fields = PATCHED_DRIVER_FIELDS
     if windows:
         patched_fields += ("patch_order", "patch_chain")
     if (
@@ -430,9 +448,17 @@ def driver_provenance(
         return provenance
     if windows:
         verify_windows_driver_pe(packaged_driver)
-        if digest(packaged_driver) != provenance["prepared_binary_sha256"]:
+        packaged_sha = digest(packaged_driver)
+        if signed_windows_driver:
+            if "packaged_sha256" in provenance:
+                raise ValueError("Prepared Windows Cua Driver provenance already contains a packaged digest")
+            # The extraction receipt alone cannot establish that the signed PE
+            # contains the code built and measured by the preparation gate.
+            certum = run_path(str(Path(__file__).with_name("certum_signing.py")))
+            certum["verify_payload_unchanged"](prepared_driver, packaged_driver)
+        elif packaged_sha != provenance["prepared_binary_sha256"]:
             raise ValueError("Windows Cua Driver changed after preparation")
-        return {**provenance, "packaged_sha256": digest(packaged_driver)}
+        return {**provenance, "packaged_sha256": packaged_sha}
     if (
         packaged_driver is None
         or packaged_driver.is_symlink()
@@ -486,17 +512,73 @@ def verify_driver_prepared(
             )
 
 
+def read_evidence(path: Path) -> dict:
+    def unique_fields(pairs: list) -> dict:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("Duplicate desktop evidence field")
+        return result
+
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Desktop evidence must be a regular file")
+    value = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
+    if not isinstance(value, dict):
+        raise ValueError("Desktop evidence must be a JSON object")
+    return value
+
+
+def validate_installed_hashes(hashes: object, packaged_driver_sha: str) -> None:
+    if (not isinstance(hashes, dict) or set(hashes) != {WINDOWS_SHELL_PATH, WINDOWS_DRIVER_PATH}
+            or any(not isinstance(h, str) or not re.fullmatch(r"[0-9a-f]{64}", h) for h in hashes.values())
+            or hashes[WINDOWS_DRIVER_PATH] != packaged_driver_sha
+            or hashes[WINDOWS_SHELL_PATH] == packaged_driver_sha):
+        raise ValueError("Invalid installed Windows payload hashes")
+
+
+def validate_windows_driver_record(target: str, driver: dict, *, inner_signed: bool) -> None:
+    pinned = pinned_driver_source(target)
+    fields = PATCHED_DRIVER_FIELDS
+    if inner_signed:
+        fields += ("patch_order", "patch_chain")
+    if (
+        not isinstance(driver, dict)
+        or driver.get("schema_version") != 2
+        or any(driver.get(field) != pinned[field] for field in fields)
+        or driver.get("target") != target or driver.get("arch") != "x86_64"
+        or driver.get("build_origin") != "repository_patch_built"
+        or re.fullmatch(r"[0-9a-f]{64}", str(driver.get("prepared_binary_sha256"))) is None
+        or "packaged_cdhash" in driver
+    ):
+        raise ValueError("Desktop Windows Cua Driver provenance mismatch")
+    if inner_signed:
+        if (set(driver) != {*fields, "schema_version", "target", "arch", "build_origin",
+                            "prepared_binary_sha256", "packaged_sha256"}
+                or type(driver["schema_version"]) is not int
+                or not isinstance(driver["prepared_binary_sha256"], str)
+                or not isinstance(driver["packaged_sha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", driver["packaged_sha256"])
+                or driver["prepared_binary_sha256"] == driver["packaged_sha256"]):
+            raise ValueError("Invalid signed Windows Cua Driver provenance")
+    elif driver.get("packaged_sha256") != driver["prepared_binary_sha256"]:
+        raise ValueError("Desktop Windows Cua Driver provenance mismatch")
+
+
 def record(*, version: str, target: str, tag: str, source_sha: str,
            installer: Path, runtime: Path, output: Path, signing: str,
            intermediate: bool = False,
            prepared_driver: Path | None = None,
            driver: Path | None = None, driver_provenance_path: Path | None = None,
-           driver_cdhash: str | None = None) -> None:
+           driver_cdhash: str | None = None, inner_receipt: Path | None = None) -> None:
     if SHA.fullmatch(source_sha) is None:
         raise ValueError("Invalid source SHA")
     if tag and target not in release_targets(tag):
         raise ValueError("Desktop target is not published for this release channel")
+    inner_signed = TARGETS[target][0] == "windows" and requires_inner_signing(tag)
+    if (inner_receipt is not None) != inner_signed:
+        raise ValueError("Windows inner receipt does not match the release policy")
     signature_text = signature(target, signing)
+    if (signing == "certum-authenticode-inner") != inner_signed or (inner_signed and intermediate):
+        raise ValueError("Windows inner signing profile does not match the release policy")
     if tag and not intermediate and (version != desktop_version_from_tag(tag) or signature_text != release_signature(target, tag)):
         raise ValueError("Release version/signature policy mismatch")
     manifest_path = runtime / "runtime-manifest.json"
@@ -508,12 +590,7 @@ def record(*, version: str, target: str, tag: str, source_sha: str,
         raise ValueError("Runtime archive hash/size mismatch")
     if installer.suffix != TARGETS[target][2] or installer.stat().st_size == 0:
         raise ValueError("Missing or wrong installer")
-    output.mkdir(parents=True, exist_ok=True)
-    if list(output.iterdir()):
-        raise ValueError("Desktop artifact output must be empty")
     names = asset_names(version, target)
-    shutil.copyfile(installer, output / names[0])
-    shutil.copyfile(manifest_path, output / names[1])
     source = {
         "schema_version": WINDOWS_DRIVER_SOURCE_SCHEMA_VERSION if TARGETS[target][0] == "windows" else DESKTOP_SOURCE_SCHEMA_VERSION,
         "tag": tag, "source_sha": source_sha,
@@ -536,8 +613,23 @@ def record(*, version: str, target: str, tag: str, source_sha: str,
             raise ValueError("Windows desktop artifacts require Cua Driver provenance")
         source["computer_use_driver"] = driver_provenance(
             target, prepared_driver, driver_provenance_path,
-            packaged_driver=driver, packaged_cdhash=driver_cdhash,
+            packaged_driver=driver, packaged_cdhash=driver_cdhash, signed_windows_driver=inner_signed,
         )
+        if inner_signed:
+            evidence = read_evidence(inner_receipt)
+            if (set(evidence) != {"source_sha", "target", "installed_sha256"}
+                    or evidence["source_sha"] != source_sha or evidence["target"] != target):
+                raise ValueError("Windows inner receipt identity mismatch")
+            driver_record = source["computer_use_driver"]
+            validate_windows_driver_record(target, driver_record, inner_signed=True)
+            validate_installed_hashes(evidence["installed_sha256"], driver_record["packaged_sha256"])
+            source.update(schema_version=WINDOWS_INNER_SOURCE_SCHEMA_VERSION,
+                          installed_sha256=evidence["installed_sha256"])
+    output.mkdir(parents=True, exist_ok=True)
+    if list(output.iterdir()):
+        raise ValueError("Desktop artifact output must be empty")
+    shutil.copyfile(installer, output / names[0])
+    shutil.copyfile(manifest_path, output / names[1])
     (output / names[2]).write_text(json.dumps(source, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     (output / names[3]).write_text(signature_text, encoding="utf-8")
     (output / names[4]).write_text(
@@ -545,16 +637,25 @@ def record(*, version: str, target: str, tag: str, source_sha: str,
     )
 
 
-def verify(directory: Path, tag: str, source_sha: str, *, updater_enabled: bool = False) -> list[Path]:
+def expected_asset_names(tag: str, *, updater_enabled: bool) -> set[str]:
     version = desktop_version_from_tag(tag)
-    if SHA.fullmatch(source_sha) is None:
-        raise ValueError("Invalid source SHA")
     targets = release_targets(tag)
     expected = {name for target in targets for name in asset_names(version, target)}
     if updater_enabled:
         updater = run_path(str(Path(__file__).with_name("desktop_updater.py")))
         for target in targets:
             expected.update(updater["names"](version, target))
+    return expected
+
+
+def verify(directory: Path, tag: str, source_sha: str, *, updater_enabled: bool = False) -> list[Path]:
+    version = desktop_version_from_tag(tag)
+    if SHA.fullmatch(source_sha) is None:
+        raise ValueError("Invalid source SHA")
+    targets = release_targets(tag)
+    expected = expected_asset_names(tag, updater_enabled=updater_enabled)
+    if updater_enabled:
+        updater = run_path(str(Path(__file__).with_name("desktop_updater.py")))
         public = os.environ.get("AVIBE_DESKTOP_UPDATER_PUBLIC_KEY", "")
         if not public.strip():
             raise ValueError("Missing updater verification public key")
@@ -573,13 +674,24 @@ def verify(directory: Path, tag: str, source_sha: str, *, updater_enabled: bool 
         checksums = "".join(f"{digest(directory / name)}  {name}\n" for name in sorted(names[:4]))
         if (directory / names[4]).read_text(encoding="utf-8") != checksums:
             raise ValueError("Desktop asset hash mismatch")
-        source = json.loads((directory / names[2]).read_text(encoding="utf-8"))
-        schema_version = source.get("schema_version")
-        supported_schemas = {1, 2, DESKTOP_SOURCE_SCHEMA_VERSION}
-        if TARGETS[target][0] == "windows":
-            supported_schemas.add(WINDOWS_DRIVER_SOURCE_SCHEMA_VERSION)
-        if schema_version not in supported_schemas:
-            raise ValueError("Desktop source provenance schema mismatch")
+        # Select the parser from the admitted tag and target, never a field in
+        # the evidence. Other records keep the original UTF-8 JSON decoder
+        # (no BOM, last duplicate wins) and numeric schema comparisons.
+        source_path = directory / names[2]
+        inner_signed = TARGETS[target][0] == "windows" and requires_inner_signing(tag)
+        if inner_signed:
+            source = read_evidence(source_path)
+            schema_version = source.get("schema_version")
+            if type(schema_version) is not int or schema_version != WINDOWS_INNER_SOURCE_SCHEMA_VERSION:
+                raise ValueError("Desktop source provenance schema mismatch")
+        else:
+            source = json.loads(source_path.read_text(encoding="utf-8"))
+            schema_version = source.get("schema_version")
+            supported_schemas = {1, 2, DESKTOP_SOURCE_SCHEMA_VERSION}
+            if TARGETS[target][0] == "windows":
+                supported_schemas.add(WINDOWS_DRIVER_SOURCE_SCHEMA_VERSION)
+            if schema_version not in supported_schemas:
+                raise ValueError("Desktop source provenance schema mismatch")
         expected_source = {"schema_version": schema_version, "tag": tag, "source_sha": source_sha,
                            "version": version, "target": target,
                            "package_version": package_version_from_release_tag(tag)}
@@ -594,18 +706,7 @@ def verify(directory: Path, tag: str, source_sha: str, *, updater_enabled: bool 
                 "archive",
                 "archive_sha256",
             )
-            patched_fields = (
-                "version",
-                "tag",
-                "source_commit",
-                "source_archive",
-                "source_archive_sha256",
-                "patch_variant",
-                "patch_file",
-                "patch_sha256",
-                "patch_contract",
-                "tool_snapshot_sha256",
-            )
+            patched_fields = PATCHED_DRIVER_FIELDS
             legacy_hashes = (
                 "release_checksums_sha256",
                 "archive_sha256",
@@ -663,31 +764,17 @@ def verify(directory: Path, tag: str, source_sha: str, *, updater_enabled: bool 
                     raise ValueError("Desktop Cua Driver provenance mismatch")
             else:
                 raise ValueError("Desktop Cua Driver provenance mismatch")
-        elif schema_version == WINDOWS_DRIVER_SOURCE_SCHEMA_VERSION:
-            pinned = pinned_driver_source(target)
-            fields = (
-                "version", "tag", "source_commit", "source_archive", "source_archive_sha256",
-                "patch_variant", "patch_file", "patch_sha256", "patch_contract", "tool_snapshot_sha256",
-            )
-            if (
-                not isinstance(driver, dict)
-                or driver.get("schema_version") != 2
-                or any(driver.get(field) != pinned[field] for field in fields)
-                or driver.get("target") != target
-                or driver.get("arch") != "x86_64"
-                or driver.get("build_origin") != "repository_patch_built"
-                or re.fullmatch(r"[0-9a-f]{64}", str(driver.get("prepared_binary_sha256"))) is None
-                or driver.get("packaged_sha256") != driver.get("prepared_binary_sha256")
-                or "packaged_cdhash" in driver
-            ):
-                raise ValueError("Desktop Windows Cua Driver provenance mismatch")
+        elif inner_signed or schema_version == WINDOWS_DRIVER_SOURCE_SCHEMA_VERSION:
+            validate_windows_driver_record(target, driver, inner_signed=inner_signed)
+            if inner_signed:
+                validate_installed_hashes(source.pop("installed_sha256", None), driver["packaged_sha256"])
         elif driver is not None:
             raise ValueError("Legacy Windows desktop source unexpectedly carries Cua Driver provenance")
         if source != expected_source:
             raise ValueError("Desktop source provenance mismatch")
         expected_signature = (
             release_signature(target, tag)
-            if schema_version in {DESKTOP_SOURCE_SCHEMA_VERSION, WINDOWS_DRIVER_SOURCE_SCHEMA_VERSION}
+            if schema_version >= DESKTOP_SOURCE_SCHEMA_VERSION
             else LEGACY_SIGNATURE[TARGETS[target][0]]
         )
         if (directory / names[3]).read_text(encoding="utf-8") != expected_signature:
@@ -763,6 +850,8 @@ def main() -> None:
     resolver.add_argument("--tag", required=True)
     resolver.add_argument("--source-sha", help="Require this exact backstop-certified tag source")
     resolver.add_argument("--output", type=Path, required=True)
+    policy = sub.add_parser("windows-signing-policy", help="Print the inner-signing requirement for a release tag")
+    policy.add_argument("--tag", required=True)
     build_version = sub.add_parser("verify-macos-build-version")
     build_version.add_argument(
         "--binary",
@@ -786,12 +875,13 @@ def main() -> None:
     producer.add_argument("--installer", type=Path, required=True)
     producer.add_argument("--runtime", type=Path, required=True)
     producer.add_argument("--output", type=Path, required=True)
-    producer.add_argument("--signing", required=True, help="signing profile: developer-id, ad-hoc, unsigned, or certum-authenticode")
+    producer.add_argument("--signing", required=True, help="signing profile for the produced layers")
     producer.add_argument("--intermediate", action="store_true", help="record a non-publishable unsigned staging artifact")
     producer.add_argument("--prepared-driver", type=Path)
     producer.add_argument("--driver", type=Path)
     producer.add_argument("--driver-provenance-path", type=Path)
     producer.add_argument("--driver-cdhash")
+    producer.add_argument("--inner-receipt", type=Path, help="Installed shell/driver extraction receipt (schema 5 only)")
     verifier = sub.add_parser("verify-driver-prepared")
     verifier.add_argument("--target", choices=TARGETS, required=True)
     verifier.add_argument("--driver", type=Path, required=True)
@@ -810,7 +900,12 @@ def main() -> None:
             consumer.add_argument("--complete", action="store_true")
     args = vars(parser.parse_args())
     command = args.pop("command")
-    if command == "resolve":
+    if command == "windows-signing-policy":
+        # The dispatch-owned checkout need not contain the tag or its resolver.
+        tag = args["tag"]
+        desktop_version_from_tag(tag)  # Noncanonical input is an error, never the outer-only policy.
+        print("true" if requires_inner_signing(tag) else "false")
+    elif command == "resolve":
         # $GITHUB_OUTPUT is shared by the whole step: append, never replace
         # outputs the step already wrote (enabled/updater_enabled).
         resolved = resolve(args["tag"], args["source_sha"])

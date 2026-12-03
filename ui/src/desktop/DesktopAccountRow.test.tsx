@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import userEvent from '@testing-library/user-event';
 import { createInstance } from 'i18next';
 import { I18nextProvider } from 'react-i18next';
 import en from '../i18n/en.json';
@@ -8,7 +9,7 @@ import { DESKTOP_OPEN_UPDATES_EVENT } from '../lib/desktopShell';
 import { DesktopAccountRow } from './DesktopAccountRow';
 
 const mock = vi.hoisted(() => ({
-  present: vi.fn(), remote: false, phase: 'available', signedIn: true,
+  present: vi.fn(), connectionStatus: null as string | null, remote: false, phase: 'available', signedIn: true,
   invoke: vi.fn(), getVersion: vi.fn(), localUrl: null as string | null, localAccess: 'off', slug: undefined as string | null | undefined,
 }));
 vi.mock('../context/ApiContext', () => ({ useApi: () => ({ getVersion: mock.getVersion }) }));
@@ -18,7 +19,7 @@ vi.mock('./useDesktopClient', () => ({
   usePresentDesktopClient: () => mock.present,
   useDesktopClientProjection: () => ({
     account: { status: mock.signedIn ? 'signed_in' : 'signed_out', identity: { id: 'fixture', email: 'max@example.test' } },
-    connection: { status: mock.remote ? 'remote_connected' : 'local', committed: { kind: mock.remote ? 'remote' : 'local', name: 'Studio', instance_id: 'studio' }, pending: null },
+    connection: { status: mock.connectionStatus ?? (mock.remote ? 'remote_connected' : 'local'), committed: { kind: mock.remote ? 'remote' : 'local', name: 'Studio', instance_id: 'studio' }, pending: null },
     local: { slug: mock.slug, name: '小麦的 Mac.local', remote_access: mock.localAccess, remote_access_url: mock.localUrl },
     desktop: { version: '3.2.6rc12', update: { phase: mock.phase, latest: '3.2.7' } },
     remote_auxiliary: 'disabled_incomplete',
@@ -27,7 +28,7 @@ vi.mock('./useDesktopClient', () => ({
 const i18n = createInstance();
 await i18n.init({ lng: 'en', resources: { en: { translation: en } } });
 beforeEach(() => {
-  mock.remote = false; mock.phase = 'available'; mock.signedIn = true; mock.localUrl = null; mock.localAccess = 'off'; mock.slug = undefined;
+  mock.connectionStatus = null; mock.remote = false; mock.phase = 'available'; mock.signedIn = true; mock.localUrl = null; mock.localAccess = 'off'; mock.slug = undefined;
   mock.getVersion.mockResolvedValue({ current: '3.2.6rc12', latest: '3.2.7', has_update: true, managed_by: 'desktop' });
   mock.invoke.mockImplementation(async (command: string) => command === 'desktop_update_state'
     ? {
@@ -91,8 +92,7 @@ it('AUTH-SETUP-178 current version offers no install; account entry stays separa
   expect(document.querySelector('[data-update-menu]')).toBeNull();
   fireEvent.click(within(dialog).getByRole('button', { name: en.common.close }));
   fireEvent.click(document.querySelector('[data-account-trigger]')!);
-  expect(document.querySelector('[data-instance-menu]')).toBeNull();
-  expect(mock.present).toHaveBeenCalledWith('instances');
+  expect(mock.present).toHaveBeenCalledExactlyOnceWith('instances');
 });
 
 // ui/design: update/instance-and-app. The version beside another computer's name is that instance's, read by
@@ -146,16 +146,36 @@ it('AUTH-SETUP-177 signed-out footer directly presents account without opening a
   expect(document.querySelector('[data-instance-menu]')).toBeNull();
 });
 
-it('AUTH-SETUP-178 the whole signed-in footer directly opens instances without a popup or caret', async () => {
+// Owner, 2026-11-28: one activation of the signed-in row is the Instances page, as on the iPhone. A menu
+// in between fails here, and so does a row that stops answering while its instance is offline or being
+// switched: the page is where the way back to this computer is.
+it.each([
+  { connection: 'local', remote: false },
+  { connection: 'remote_connected', remote: true },
+  { connection: 'remote_unreachable', remote: true },
+  { connection: 'switching', remote: false },
+])('AUTH-SETUP-178 the whole signed-in footer directly opens instances without a popup or caret ($connection)', ({ connection, remote }) => {
+  mock.connectionStatus = connection; mock.remote = remote;
   mount();
   const trigger = document.querySelector('[data-account-trigger]')!;
   fireEvent.click(trigger.querySelector('[data-status-indicator]')!);
   expect(mock.present).toHaveBeenCalledExactlyOnceWith('instances');
+  expect(screen.queryByRole('menu')).toBeNull();
+  // Nothing expands, so the button claims neither a popup nor an expansion state.
+  expect(trigger.hasAttribute('aria-haspopup')).toBe(false);
   expect(trigger.hasAttribute('aria-expanded')).toBe(false);
-  expect(document.querySelector('[data-instance-menu]')).toBeNull();
   expect(document.querySelector('[data-account-chevron]')).toBeNull();
   expect(document.querySelector('[data-account-avatar]')).toBeNull();
-  expect(trigger.textContent).toBe('This computer');
+  expect(trigger.textContent).toBe(remote ? 'Studio' : 'This computer');
+});
+
+it.each(['{Enter}', ' '])('AUTH-SETUP-178 keyboard %s on the signed-in footer opens instances at once', async (key) => {
+  mount();
+  const trigger = document.querySelector<HTMLButtonElement>('[data-account-trigger]')!;
+  trigger.focus();
+  await userEvent.keyboard(key);
+  expect(mock.present).toHaveBeenCalledExactlyOnceWith('instances');
+  expect(screen.queryByRole('menu')).toBeNull();
 });
 
 // A5 display data must not fall back to an OS hostname or leak the local slug

@@ -3,7 +3,8 @@
 // Model Hub keeps its own, larger chunk (SettingsModelsPage).
 export { ChannelList } from '../steps/ChannelList';
 export { UserList } from '../steps/UserList';
-export { RemoteAccessPage } from '../RemoteAccessPage';
+export { DevicesPage } from '../devices/DevicesPage';
+export { ConnectionPage } from '../devices/ConnectionPage';
 export { PermissionsPage } from '../../features/permissions/PermissionsPage';
 export { SettingsLayout } from './SettingsLayout';
 export { SettingsDiagnosticsPage } from './SettingsDiagnosticsPage';
@@ -11,6 +12,7 @@ export { SettingsBackendsPage } from './SettingsBackendsPage';
 export { SettingsDependenciesPage } from './SettingsDependenciesPage';
 export { SettingsClaudeProviderPage } from './SettingsClaudeProviderPage';
 export { SettingsCodexProviderPage } from './SettingsCodexProviderPage';
+export { SettingsAntigravityProviderPage } from './SettingsAntigravityProviderPage';
 export { SettingsBackendPage } from './SettingsBackendPage';
 export { SettingsOpencodeProviderPage } from './SettingsOpencodeProviderPage';
 export { SettingsLogsPage } from './SettingsLogsPage';
@@ -22,3 +24,4 @@ export { SettingsShortcutsPage } from './SettingsShortcutsPage';
 export { SettingsMicrophonePage } from './MicrophoneSettingsPage';
 export { SettingsNotificationsPage } from './SettingsNotificationsPage';
 export { SettingsComputerUsePage } from './SettingsComputerUsePage';
+export { SettingsExperimentalPage, SettingsSourceFilterPage } from './experimental/SettingsExperimentalPages';

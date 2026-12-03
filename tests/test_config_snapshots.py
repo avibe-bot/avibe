@@ -191,6 +191,34 @@ def test_read_only_config_still_refuses_publication_and_preserves_files(config_p
         config_path.chmod(stat.S_IREAD | stat.S_IWRITE)
 
 
+@pytest.mark.parametrize('publication', ['in_place', 'atomic'])
+def test_hot_config_revision_observes_equal_size_equal_mtime_edit(config_path, publication):
+    """Real OS file identity, including native Windows ChangeTime (not CRT birth time)."""
+    before = config_path.stat()
+    old = V2Config.read_network()
+    with patch.object(v2_config, 'open_snapshot', wraps=v2_config.open_snapshot) as opens, patch.object(
+        V2Config, '_recover_payload', wraps=V2Config._recover_payload,
+    ) as parses:
+        for _ in range(3):
+            assert V2Config.read_network() is old
+        assert opens.call_count == (3 if os.name == 'nt' else 0)
+        assert parses.call_count == 0
+    raw = config_path.read_bytes()
+    replacement = raw.replace(b'"setup_port": 5123', b'"setup_port": 7654')
+    assert raw != replacement and len(raw) == len(replacement)
+    target = config_path if publication == 'in_place' else config_path.with_suffix('.next')
+    target.write_bytes(replacement)
+    os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+    if publication == 'atomic':
+        target.replace(config_path)
+    after = config_path.stat()
+    assert (after.st_mtime_ns, after.st_size) == (before.st_mtime_ns, before.st_size)
+    assert (after.st_ino == before.st_ino) is (publication == 'in_place')
+    assert V2Config.read_network().ui.setup_port == 7654
+    update_config_fields(lambda cfg: setattr(cfg, 'language', 'zh'))
+    assert V2Config.load().ui.setup_port == 7654
+
+
 def test_snapshot_text_retains_newlines_and_bytes_contract(tmp_path):
     """Migration comparisons used read_text; loads used exact decoded bytes."""
     path = tmp_path / "config.json"

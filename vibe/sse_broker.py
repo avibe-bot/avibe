@@ -5,11 +5,9 @@ handler subscribes here. The REST routes that mutate messages / sessions /
 unread counts publish events back through ``broker.publish``; the broker fans
 them out to every subscriber.
 
-Why SSE over WebSocket (per Cloudflare Tunnel research, 2026-05-24):
-    SSE rides on plain HTTP, has automatic browser reconnect via
-    ``EventSource``, and Cloudflare proxies + tunnels handle it without
-    the WS upgrade handshake. A 15-second keep-alive comment line keeps
-    intermediaries from killing idle streams.
+    The same SSE generators also feed WebSocket subscribers, so multiple
+    documents do not exhaust the browser's HTTP/1.1 connection pool. Existing
+    SSE clients keep their wire format and automatic browser reconnect.
 
 Threading model:
     - Subscribers hold ``asyncio.Queue``; the SSE generator awaits them.
@@ -42,9 +40,10 @@ class _Subscription:
     that subscriber's stream tell it that its view has a hole in it.
     """
 
-    __slots__ = ("queue", "dropped", "closed")
+    __slots__ = ("queue", "dropped", "closed", "show_session")
 
-    def __init__(self, queue: asyncio.Queue) -> None:
+    def __init__(self, queue: asyncio.Queue, show_session: str | None = None) -> None:
+        self.show_session = show_session
         self.queue = queue
         self.dropped = 0
         self.closed = False
@@ -53,6 +52,8 @@ class _Subscription:
 class SSEBroker:
     def __init__(self) -> None:
         self._subscribers: dict[int, _Subscription] = {}
+        self._general: set[int] = set()
+        self._show: dict[str, set[int]] = {}
         self._next_id = 0
         # Best-effort device telemetry; never limit actual subscriptions.
         self._tunnels: dict[int, tuple[str, str, str]] = {}
@@ -68,6 +69,19 @@ class SSEBroker:
     def subscribe(self) -> tuple[int, asyncio.Queue]:
         """Register a new subscriber. Must be called from an event-loop coroutine."""
 
+        return self._subscribe(None)
+
+    def subscribe_show(self, session_id: str) -> tuple[int, asyncio.Queue]:
+        """Route only this page's data, plus authorization and shutdown wakeups."""
+        if not session_id:
+            raise ValueError("missing Show session")
+        return self._subscribe(session_id)
+
+    def subscribe_authorization(self) -> tuple[int, asyncio.Queue]:
+        """HMR monitors receive control signals but never page or Workbench data."""
+        return self._subscribe("")
+
+    def _subscribe(self, session_id: str | None) -> tuple[int, asyncio.Queue]:
         self._loop = asyncio.get_event_loop()
         queue: asyncio.Queue = asyncio.Queue(maxsize=200)
         with self._lock:
@@ -79,7 +93,9 @@ class SSEBroker:
                 queue.put_nowait((SSE_BROKER_CLOSED_EVENT, ""))
                 total = len(self._subscribers)
             else:
-                self._subscribers[sub_id] = _Subscription(queue)
+                self._subscribers[sub_id] = _Subscription(queue, session_id)
+                bucket = self._general if session_id is None else self._show.setdefault(session_id, set())
+                bucket.add(sub_id)
                 total = len(self._subscribers)
         logger.debug("SSE subscriber %s connected (total=%s)", sub_id, total)
         return sub_id, queue
@@ -98,7 +114,16 @@ class SSEBroker:
     def unsubscribe(self, sub_id: int) -> None:
         with self._lock:
             self._tunnels.pop(sub_id, None)
-            removed = self._subscribers.pop(sub_id, None) is not None
+            removed = self._subscribers.pop(sub_id, None)
+            if removed is not None:
+                removed.closed = True
+                key = removed.show_session
+                if key is None:
+                    self._general.discard(sub_id)
+                else:
+                    self._show[key].discard(sub_id)
+                    if not self._show[key]:
+                        del self._show[key]
             total = len(self._subscribers)
         if removed:
             logger.debug("SSE subscriber %s disconnected (total=%s)", sub_id, total)
@@ -168,11 +193,21 @@ class SSEBroker:
             return
         # Snapshot under the lock so a concurrent subscribe/unsubscribe on
         # the event loop thread cannot mutate the dict mid-iteration.
-        payload = json.dumps({"type": event_type, "data": data}, sort_keys=True, separators=(",", ":"))
         with self._lock:
-            if self._closed or not self._subscribers:
+            if self._closed:
                 return
-            subscriptions = list(self._subscribers.values())
+            if event_type in {"authorization.changed", "authorization.session-revoked"}:
+                subscriptions = list(self._subscribers.values())
+            else:
+                ids = self._general
+                if event_type in {"show.event", "show.dispatch"} and isinstance(data, dict):
+                    session_id = data.get("session_id")
+                    if isinstance(session_id, str) and session_id and session_id in self._show:
+                        ids = ids | self._show[session_id]
+                subscriptions = [self._subscribers[key] for key in ids]
+        if not subscriptions:
+            return
+        payload = json.dumps({"type": event_type, "data": data}, sort_keys=True, separators=(",", ":"))
         for subscription in subscriptions:
             try:
                 loop.call_soon_threadsafe(self._put_nowait, subscription, event_type, payload)

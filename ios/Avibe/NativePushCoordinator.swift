@@ -40,19 +40,21 @@ protocol PushNotificationCentering: AnyObject {
     func removePendingNotificationRequests(withIdentifiers identifiers: [String])
 }
 
+/// The system's notification center, called on `NotificationCenterQueue`
+/// (never on the main thread), in the order of the calls.
 @MainActor
 final class SystemPushNotificationCenter: PushNotificationCentering {
-    private let center: UNUserNotificationCenter
+    private let queue: NotificationCenterQueue
 
-    init(center: UNUserNotificationCenter = .current()) {
-        self.center = center
+    init(queue: NotificationCenterQueue = .system) {
+        self.queue = queue
     }
 
     func deliveredNotifications() async -> [PushNotificationCenterEntry] {
-        await withCheckedContinuation { continuation in
-            center.getDeliveredNotifications { notifications in
-                continuation.resume(
-                    returning: notifications.map {
+        await queue.value { answer in
+            UNUserNotificationCenter.current().getDeliveredNotifications { notifications in
+                answer(
+                    notifications.map {
                         PushNotificationCenterEntry(
                             identifier: $0.request.identifier,
                             userInfo: $0.request.content.userInfo,
@@ -66,10 +68,10 @@ final class SystemPushNotificationCenter: PushNotificationCentering {
     }
 
     func pendingNotificationRequests() async -> [PushNotificationCenterEntry] {
-        await withCheckedContinuation { continuation in
-            center.getPendingNotificationRequests { requests in
-                continuation.resume(
-                    returning: requests.map {
+        await queue.value { answer in
+            UNUserNotificationCenter.current().getPendingNotificationRequests { requests in
+                answer(
+                    requests.map {
                         PushNotificationCenterEntry(
                             identifier: $0.identifier,
                             userInfo: $0.content.userInfo,
@@ -82,11 +84,15 @@ final class SystemPushNotificationCenter: PushNotificationCentering {
     }
 
     func removeDeliveredNotifications(withIdentifiers identifiers: [String]) {
-        center.removeDeliveredNotifications(withIdentifiers: identifiers)
+        queue.run {
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: identifiers)
+        }
     }
 
     func removePendingNotificationRequests(withIdentifiers identifiers: [String]) {
-        center.removePendingNotificationRequests(withIdentifiers: identifiers)
+        queue.run {
+            UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: identifiers)
+        }
     }
 }
 
@@ -141,6 +147,7 @@ final class NativePushCoordinator {
     typealias RemoteRegistration = @MainActor () -> Void
     typealias TapHandler = @MainActor (PushNotificationTap) -> Void
     typealias TapRecoveryHandler = @MainActor () -> Void
+    typealias DeviceRequestTapHandler = @MainActor (DeviceRequestNotice) -> Void
     typealias RequestNotificationAuthorization = @MainActor () async throws -> Bool
     typealias NotificationAuthorizationStatus = @MainActor () async
         -> UNAuthorizationStatus
@@ -168,6 +175,8 @@ final class NativePushCoordinator {
     private let notificationAuthorizationStatus: NotificationAuthorizationStatus
     private let onTap: TapHandler
     private let onTapRecovery: TapRecoveryHandler
+    private let onDeviceRequestTap: DeviceRequestTapHandler?
+    private let deviceRequestsEnabled: Bool
     private let installationMarker: PushInstallationMarkerStoring
     private let notificationCenter: PushNotificationCentering
     private let tokenWaitSeconds: Double
@@ -178,6 +187,7 @@ final class NativePushCoordinator {
     private var mutationTask: Task<Void, Never>?
     private var providerPatchTask: Task<Void, Error>?
     private var recoveryTask: Task<Void, Never>?
+    private var signedOutCleanupTask: Task<Void, Never>?
     private var mutationsInFlight = 0
 
     /// The live coordinator, so voice capture can tell whether push work is
@@ -186,7 +196,8 @@ final class NativePushCoordinator {
 
     /// Registration, a provider patch, a recovery or a mutation under way.
     var hasWorkInFlight: Bool {
-        mutationsInFlight > 0 || providerPatchTask != nil || recoveryTask != nil || !tokenWaiters.isEmpty
+        mutationsInFlight > 0 || providerPatchTask != nil || recoveryTask != nil
+            || signedOutCleanupTask != nil || !tokenWaiters.isEmpty
     }
 
     init(
@@ -203,9 +214,9 @@ final class NativePushCoordinator {
             )
         },
         notificationAuthorizationStatus: @escaping NotificationAuthorizationStatus = {
-            await withCheckedContinuation { continuation in
+            await NotificationCenterQueue.system.value { answer in
                 UNUserNotificationCenter.current().getNotificationSettings {
-                    continuation.resume(returning: $0.authorizationStatus)
+                    answer($0.authorizationStatus)
                 }
             }
         },
@@ -215,7 +226,9 @@ final class NativePushCoordinator {
         tokenWaitSeconds: Double = 15,
         now: @escaping () -> Date = Date.init,
         onTap: @escaping TapHandler = { _ in },
-        onTapRecovery: @escaping TapRecoveryHandler = {}
+        onTapRecovery: @escaping TapRecoveryHandler = {},
+        onDeviceRequestTap: DeviceRequestTapHandler? = nil,
+        deviceRequestsEnabled: Bool = DeviceChannelRelease.shipsV1
     ) {
         self.keychain = keychain
         self.generationStore = generationStore
@@ -231,6 +244,8 @@ final class NativePushCoordinator {
         self.now = now
         self.onTap = onTap
         self.onTapRecovery = onTapRecovery
+        self.onDeviceRequestTap = onDeviceRequestTap
+        self.deviceRequestsEnabled = deviceRequestsEnabled
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(didReceiveDeviceToken(_:)),
@@ -264,6 +279,7 @@ final class NativePushCoordinator {
         mutationTask?.cancel()
         providerPatchTask?.cancel()
         recoveryTask?.cancel()
+        signedOutCleanupTask?.cancel()
         for waiter in tokenWaiters.values {
             waiter.timeoutTask?.cancel()
             waiter.continuation?.resume(throwing: NativePushError.unavailable)
@@ -302,6 +318,7 @@ final class NativePushCoordinator {
     @objc
     private func applicationDidBecomeActive() {
         guard accountProvider() != nil else {
+            startSignedOutCleanup()
             return
         }
         resumeAfterAccountActivation()
@@ -732,12 +749,15 @@ final class NativePushCoordinator {
         installation.pendingBulkRevokeReason = reason.rawValue
         try? keychain.saveInstallation(installation)
         advanceAccountGeneration()
-        let notificationKids = (try? keychain.listRecords())
-            .map {
-                $0.filter {
-                    $0.bindGeneration <= throughBindGeneration
-                }.map(\.kid)
-            } ?? []
+        let formerRecords = ((try? keychain.listRecords()) ?? []).filter {
+            $0.bindGeneration <= throughBindGeneration
+        }
+        let notificationKids = formerRecords.map(\.kid)
+        // A decrypted alert names its account; its key record may already be
+        // gone (a retired key past its deadline, a confirmed revoke).
+        let notificationAccountIDs = Set(
+            formerRecords.map(\.accountID) + [installation.accountID].compactMap { $0 }
+        )
 
         let createsReconciled =
             (try? await reconcileRegistrationCreates(
@@ -751,6 +771,7 @@ final class NativePushCoordinator {
         )
         await Self.removeNotifications(
             forKids: notificationKids,
+            accountIDs: notificationAccountIDs,
             center: notificationCenter
         )
         if let latest = try? keychain.loadInstallation() {
@@ -790,6 +811,17 @@ final class NativePushCoordinator {
     }
 
     func handleNotificationTap(userInfo: [AnyHashable: Any]) {
+        // A request notification is not an instance push and carries no URL:
+        // the tap leads back to that one pending request (a claim of exactly
+        // its ID), never to an action of its own.
+        if deviceRequestsEnabled, userInfo["kind"] as? String == DeviceRequestPush.kind {
+            guard let notice = DeviceRequestNotice.parse(userInfo: userInfo), let onDeviceRequestTap else {
+                onTapRecovery()
+                return
+            }
+            onDeviceRequestTap(notice)
+            return
+        }
         guard
             let accountID = userInfo["account_id"] as? String,
             let instanceOrigin = userInfo["instance_origin"] as? String,
@@ -1339,6 +1371,52 @@ final class NativePushCoordinator {
         }
     }
 
+    /// Signed out, a return to the foreground still finishes what a sign-out
+    /// or a reinstall left owed to the relay (the installation's bulk revoke,
+    /// an orphaned installation, a pending revoke), with the installation's
+    /// own credential. It turns nothing on: APNs registration, the provider
+    /// and every subscription wait for a sign-in.
+    private func startSignedOutCleanup() {
+        guard signedOutCleanupTask == nil, hasPendingInstallationCleanup() else {
+            return
+        }
+        signedOutCleanupTask = Task { @MainActor [weak self] in
+            guard let self else {
+                return
+            }
+            defer { self.signedOutCleanupTask = nil }
+            _ = try? await self.enqueueMutation {
+                guard
+                    self.accountProvider() == nil,
+                    let installation = try? self.loadOrCreateInstallation()
+                else {
+                    return
+                }
+                try? await self.reconcileOrphanedInstallations()
+                try? await self.reconcilePersistedBulkRevoke(for: installation)
+                try? await self.reconcilePendingRevokes(for: installation)
+            }
+        }
+    }
+
+    private func hasPendingInstallationCleanup() -> Bool {
+        if let orphans = try? keychain.loadOrphanedInstallations(), !orphans.isEmpty {
+            return true
+        }
+        guard let installation = try? keychain.loadInstallation() else {
+            return false
+        }
+        // One from before a reinstall becomes an orphan revoke.
+        if installationMarker.installationID != installation.installationID
+            || (installation.pendingBulkRevokeThroughGeneration ?? 0) > 0
+        {
+            return true
+        }
+        return (try? keychain.listRecords().contains {
+            $0.state == .retiring && $0.pendingRevoke
+        }) == true
+    }
+
     private func reconcileOrphanedInstallations() async throws {
         var orphans = try keychain.loadOrphanedInstallations()
         var remaining: [PushOrphanedInstallation] = []
@@ -1464,24 +1542,21 @@ final class NativePushCoordinator {
 
     private static func removeNotifications(
         forKids kids: [String],
+        accountIDs: Set<String>,
         center: PushNotificationCentering
     ) async {
         let kidSet = Set(kids)
-        guard !kidSet.isEmpty else {
+        guard !kidSet.isEmpty || !accountIDs.isEmpty else {
             return
+        }
+        let matches = { (entry: PushNotificationCenterEntry) -> Bool in
+            containsCapturedKid(kidSet, in: entry.userInfo)
+                || (entry.userInfo["account_id"] as? String).map { accountIDs.contains($0) } == true
         }
         let delivered = await center.deliveredNotifications()
         let pending = await center.pendingNotificationRequests()
-        let deliveredIDs = delivered.compactMap { entry in
-            containsCapturedKid(kidSet, in: entry.userInfo)
-                ? entry.identifier
-                : nil
-        }
-        let pendingIDs = pending.compactMap { entry in
-            containsCapturedKid(kidSet, in: entry.userInfo)
-                ? entry.identifier
-                : nil
-        }
+        let deliveredIDs = delivered.filter(matches).map(\.identifier)
+        let pendingIDs = pending.filter(matches).map(\.identifier)
         center.removeDeliveredNotifications(withIdentifiers: deliveredIDs)
         center.removePendingNotificationRequests(withIdentifiers: pendingIDs)
     }

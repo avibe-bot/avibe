@@ -166,12 +166,13 @@ async fn run(changed_selection: bool) {
         None
     };
     let handover = client.handover();
-    let retired = client.window_credential("second").unwrap();
+    let view = handover.window_credential("instance-view").unwrap();
+    let retired = handover.window_credential("second").unwrap();
     let delayed = handover.close_quiet_public_for_window(host.host(), &retired);
-    client.revoke_window(&retired);
+    handover.revoke_window(&retired);
     let pooled = if let Some((a, b, other)) = public {
-        let first = client.window_credential("first").unwrap();
-        let second = client.window_credential("second").unwrap();
+        let first = handover.window_credential("first").unwrap();
+        let second = handover.window_credential("second").unwrap();
         let mut one = super::credential_tests::connect_as(&client, &first, 200).await;
         let mut two = super::credential_tests::connect_as(&client, &second, 200).await;
         super::credential_tests::echo(&mut one).await;
@@ -185,16 +186,14 @@ async fn run(changed_selection: bool) {
     client.publish(link.clone(), super::EndpointDrain::new(ep));
     assert_eq!(changes_status.borrow_and_update().sequence, 1);
     assert_eq!(
-        handover.close_quiet_public("other-app.avibe.bot", || Some(())).await,
+        handover
+            .close_quiet_public_for_window("other-app.avibe.bot", &view)
+            .await,
         super::HandoverResult::NotUsable
-    );
-    assert_eq!(
-        handover.close_quiet_public(host.host(), || None::<()>).await,
-        super::HandoverResult::OtherDocuments
     );
     if pooled.is_none() {
         assert_eq!(
-            handover.close_quiet_public(host.host(), || Some(())).await,
+            handover.close_quiet_public_for_window(host.host(), &view).await,
             super::HandoverResult::Done { closed: 0, kept: 0 }
         );
     }
@@ -204,13 +203,14 @@ async fn run(changed_selection: bool) {
         "the CONNECT probe is not a browser stream"
     );
     use base64::{engine::general_purpose::STANDARD, Engine};
-    let credential = client.window_credential("to-close").unwrap();
+    handover.set_direct_only(true);
+    let credential = handover.window_credential("to-close").unwrap();
     let mut closing = super::credential_tests::connect_as(&client, &credential, 200).await;
     super::credential_tests::echo(&mut closing).await;
-    client.revoke_window(&credential);
+    handover.revoke_window(&credential);
     assert_retired_read(closing.read(&mut [0]).await);
     drop(super::credential_tests::connect_as(&client, &credential, 407).await);
-    let active = client.window_credential("second").unwrap();
+    let active = handover.window_credential("second").unwrap();
     let (user, pass) = active.native_login();
     let auth = STANDARD.encode(format!("{user}:{pass}"));
     let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, client.listener.port))
@@ -238,7 +238,7 @@ async fn run(changed_selection: bool) {
     let retained = RefreshOutcome::Retained {
         retry_before: Duration::from_secs(1),
     };
-    for reply in [Reply::NotReady, Reply::Failed, Reply::Refused(503)] {
+    for reply in [Reply::NotReady, Reply::Failed, Reply::TimedOut, Reply::Refused(503)] {
         assert_eq!(client.refresh_reply(|_| async { reply }).await, retained);
         assert!(!deadlines.has_changed().unwrap());
     }
@@ -258,7 +258,7 @@ async fn run(changed_selection: bool) {
         // First poll is after label reuse, with a replacement leg eligible to close.
         assert_eq!(delayed.await, super::HandoverResult::NotUsable);
         assert_eq!(handover.window_census(&retired), None);
-        client.revoke_window(&retired);
+        handover.revoke_window(&retired);
         assert_eq!(
             handover.window_census(&second),
             Some(super::PublicCensus { quiet: 1, busy: 0 })
@@ -270,10 +270,14 @@ async fn run(changed_selection: bool) {
         assert_retired_read(one.read(&mut [0]).await);
         super::credential_tests::echo(&mut two).await;
         assert_eq!(
-            handover.close_quiet_public(host.host(), || Some(())).await,
+            handover.close_quiet_public_for_window(host.host(), &view).await,
             super::HandoverResult::Done { closed: 1, kept: 0 }
         );
         assert_retired_read(mine.read(&mut [0]).await);
+        // Only the remaining public window is cut off. The committed direct
+        // stream `r` and the other session still exchange payload below.
+        assert_eq!(handover.close_public(), 1);
+        assert_retired_read(two.read(&mut [0]).await);
         foreign.write_all(b"z").await.unwrap();
         assert_eq!(foreign.read_u8().await.unwrap(), b'z');
         assert!(
@@ -321,10 +325,50 @@ async fn run(changed_selection: bool) {
             candidates: link.offer.candidates.clone()
         }));
     }
-    timeout(Duration::from_secs(1), changes.wait_for(Option::is_none))
+    timeout(Duration::from_secs(1), Client::wait_link_loss(&mut changes))
         .await
         .unwrap()
         .unwrap();
+    if !changed_selection {
+        // The monitor removed the link without a rendezvous call, a network
+        // notification, or the local listener ending. This is the shell's
+        // actual wake source and the deadline used by its next select.
+        let now = tokio::time::Instant::now();
+        let mut pace = super::wiring::Pace::default();
+        let renewal = pace.next(&RefreshOutcome::Renewed, now);
+        assert!(client.route().is_some());
+        assert_eq!(pace.lost(now, renewal), now + Duration::from_secs(5));
+    }
+    // Why the link was withdrawn is on record for the instance's log, once,
+    // under the kind of path it was on, and counted in its minute; the
+    // CONNECTs the link carried are counted there as well.
+    let withdrawn: Vec<_> = client
+        .faults
+        .take()
+        .iter()
+        .map(super::faults::LegFault::json)
+        .filter(|fault| fault["stage"] == "handover")
+        .collect();
+    let last = withdrawn.last().expect("the withdrawal is on record");
+    assert_eq!(
+        last["code"],
+        if changed_selection { "superseded" } else { "expired" },
+        "{withdrawn:?}"
+    );
+    assert_eq!(last["path"], "lan", "{withdrawn:?}");
+    // Exactly one, on the LAN path, also where new connections had left
+    // that path before the link went (the terminal accept error above).
+    // Summed: the expiry arm waits between the CONNECT and the withdrawal,
+    // and the count's clock is the real one, so a minute may end between.
+    assert_eq!(
+        (withdrawn.len(), &last["count"]),
+        (1, &serde_json::json!(1)),
+        "{withdrawn:?}"
+    );
+    let usage = &client.listener.access.usage;
+    let lan = Some(super::faults::PathWord::Lan);
+    assert_eq!((usage.total(lan, "retired"), usage.total(None, "retired")), (1, 1));
+    assert!(usage.total(lan, "direct") >= 1);
     assert_eq!(
         client.refresh_reply(|_| async { Reply::Failed }).await,
         RefreshOutcome::Retired
@@ -337,11 +381,12 @@ async fn run(changed_selection: bool) {
         super::PathStatus {
             preferred: super::PreferredPath::Tunnel,
             sequence: 2,
-            closure: u64::from(!changed_selection)
+            closure: u64::from(!changed_selection),
+            strict_failures: 0,
         }
     );
     assert_eq!(
-        handover.close_quiet_public(host.host(), || Some(())).await,
+        handover.close_quiet_public_for_window(host.host(), &view).await,
         super::HandoverResult::NotUsable
     );
     ingress_task.await.unwrap();

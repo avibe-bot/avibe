@@ -12,6 +12,10 @@
     "enableOnDevice": "No phone that can receive this has Alarms and reminders turned on. Ask the user to turn it on in Devices before proposing another."
   },
   "storage": {
+    "startup": {
+      "insufficientSpace": "Not enough free disk space, so Avibe didn't start. Free at least {need} on the disk that holds {path}, then retry.",
+      "insufficientSpaceUnchanged": "Not enough free disk space, so Avibe didn't start; nothing was changed. Free at least {need} on the disk that holds {path}, then retry."
+    },
     "notice": {
       "epoch3BackupSkipped": "The disk is nearly full, so Avibe updated its database without keeping a backup copy. You can still go back to 3.2.6; 3.2.5 and older can no longer open this database. Freeing some disk space is recommended."
     }
@@ -56,7 +60,13 @@
     "title": "Fork {title}",
     "titleUntitled": "Fork"
   },
+  "session": {
+    "untitled": "Untitled session"
+  },
   "show": {
+    "systemEntry": {
+      "defaultTitle": "Show Page"
+    },
     "event": {
       "acceptanceUnknown": "The Show event may still be processing. It was not replayed locally.",
       "dispatchFailed": "The Show event was recorded, but its agent turn could not be delivered.",
@@ -213,6 +223,8 @@
     },
     "notice": {
       "failed": "[Avibe Harness] Scheduled work \"{name}\" failed.",
+      "taskFailedFallback": "Scheduled task \"{name}\" failed, and no session handled it.",
+      "watchFailedFallback": "Watch \"{name}\" failed, and no session handled it.",
       "watchProcessingFailed": "[Avibe Harness] Watch \"{name}\" detected an event, but Agent processing failed.",
       "watchFailureReportFailed": "[Avibe Harness] Watch \"{name}\" stopped because its waiter failed, but the Agent could not report that failure.",
       "watchCircuitRepairFailed": "[Avibe Harness] Watch \"{name}\" remains paused because its circuit-repair Agent Run failed.",
@@ -409,6 +421,14 @@
         "hint": "Choose an enabled Agent override that uses the same backend."
       }
     },
+    "conversationReset": {
+      "divider": "Conversation reset",
+      "session_reset_not_bot": "Only a Bot’s conversation can be reset.",
+      "session_reset_unsupported_backend": "This Bot’s backend cannot reset its conversation.",
+      "session_reset_busy": "A reset is already in progress. Try again shortly.",
+      "session_reset_stop_failed": "The current turn did not stop. The conversation was not reset.",
+      "session_reset_unavailable": "The conversation cannot be reset right now. Try again shortly."
+    },
     "sessionArchived": "This session is archived and can no longer be changed.",
     "sessionArchiveUnavailable": "This session cannot be archived while the Avibe controller is unavailable. Please try again shortly.",
     "projectAccessDenied": "You do not have permission to create a session in this project.",
@@ -485,6 +505,8 @@
       "bot_main_not_removable": "The main Bot cannot be removed.",
       "bot_main_avatar": "The main Bot always shows the Vibey mascot; its avatar cannot be changed.",
       "bot_hide_details_invalid": "Hide details is either on or off.",
+      "bot_reply_while_working_invalid": "Reply while working is either on or off.",
+      "bot_update_invalid": "This Bot update is not valid.",
       "bot_main_unavailable": "The main Bot is not available right now."
     },
     "agentNameValidation": {
@@ -526,6 +548,7 @@
       "opencode": "Enable the OpenCode backend, install the OpenCode CLI, or set OPENCODE_CLI_PATH.",
       "claude": "Enable the Claude Code backend and make sure the Claude Code CLI path is configured.",
       "codex": "Enable the Codex backend, install the Codex CLI, or set CODEX_CLI_PATH.",
+      "antigravity": "Enable the Antigravity backend, install the Antigravity CLI (agy), or configure its CLI path.",
       "generic": "Choose an enabled Agent in Agent settings, or enable the backend this Agent uses."
     },
     "processMessageFailed": "Error: {error}",
@@ -559,6 +582,16 @@
     "codexCliPermissionDenied": "Codex could not start because the system did not allow the Codex CLI to run. Retrying alone will not fix this. Make the Codex CLI executable or reinstall Codex, then retry this input.",
     "codexCliNotFound": "Codex could not start because its CLI was not found. Install Codex or set its CLI path on the Backends page in Settings, then retry this input.",
     "agentRuntimeRetired": "{agent} was turned off, or Avibe is stopping, so this message was not started. Send it again once {agent} is enabled.",
+    "antigravityAuthRequired": "Antigravity needs you to sign in: {detail}",
+    "antigravityVerificationRequired": "Your Antigravity account still needs a one-time Google verification. Run `agy` once in a terminal, follow its prompts, then retry.\n\n{detail}",
+    "antigravityCapabilityMissing": "This Antigravity CLI (agy) version lacks a feature Avibe needs. Upgrade it and retry.",
+    "antigravityCliNotFound": "Antigravity CLI not found: {detail}",
+    "antigravityLaunchFailed": "Antigravity CLI failed to launch: {detail}",
+    "antigravityError": "Antigravity error: {detail}",
+    "antigravityTurnIncomplete": "Antigravity did not complete this reply ({reason}).",
+    "antigravityTurnRefused": "The model provider blocked this request. Send the message again, or rephrase it.",
+    "antigravityTurnUnexpectedStop": "Antigravity ended this reply unexpectedly ({reason}).",
+    "antigravityTurnMissingStopReason": "Antigravity did not finish this reply properly.",
     "codexResponseTooLarge": "Codex returned a response larger than {limitMiB} MiB, so this connection cannot continue. Check or update Codex before retrying.",
     "opencodeRuntimeConfigInvalid": "OpenCode could not start because OPENCODE_CONFIG_CONTENT is invalid. Fix the runtime configuration and retry.",
     "opencodeDirectoryBootstrapTimeout": "OpenCode is still finishing its first-time setup. Send your message again shortly.",
@@ -571,7 +604,6 @@
     "opencodeEmptyResponse": "OpenCode finished without a model reply. Provider: {provider}; model: {model}; reasoning: {variant}. OpenCode did not expose a provider error for this run.",
     "opencodeProviderRuntimeError": "OpenCode provider request failed. Provider: {provider}; model: {model}; reasoning: {variant}. Detail: {detail}",
     "opencodeBackendError": "OpenCode error: {error}",
-    "opencodeActiveTurnTimeout": "OpenCode did not produce a result within the configured active-turn limit ({seconds} seconds). The native turn was aborted.",
     "opencodePollTransportFailure": "OpenCode was unreachable after {count} consecutive polling failures; the native turn was aborted and recorded as failed."
   },
   "success": {
@@ -615,28 +647,28 @@
   },
   "update": {
     "actionUnavailable": "Update action unavailable for this message.",
-    "alreadyInProgress": "Upgrade already in progress. Please wait.",
-    "alreadyInProgressShort": "Upgrade already in progress",
-    "alreadyInProgressWarning": "⚠️ An upgrade is already in progress. Please wait.",
+    "alreadyInProgress": "Update already in progress. Please wait.",
+    "alreadyInProgressShort": "Update already in progress",
+    "alreadyInProgressWarning": "⚠️ An update is already in progress. Please wait.",
     "alreadyUpToDate": "Already up to date.",
     "latestVersionSlack": "✅ Already running the latest version.",
     "checkFailed": "Update check failed. Please try again later.",
     "infoUnavailable": "Update information unavailable. Please try again later.",
-    "upgradeFailed": "Upgrade failed. Please check logs.",
-    "downloadHelp": "If PyPI or its dependency downloads are unreachable (including in mainland China), retry from a terminal with an HTTPS proxy: {proxyCommand}\nOr explicitly choose an index you trust: {indexCommand}\nReplace the example addresses with your actual proxy or trusted index. These variables must be set in the terminal running the upgrade, not only in a browser. Exact version pins do not authenticate dependency bytes.",
-    "upgradeFailedShort": "Upgrade failed",
-    "upgradeFailedSlack": "❌ *Upgrade Failed*\n\nPlease check the logs for details.",
+    "upgradeFailed": "Update failed. Please check logs.",
+    "downloadHelp": "If PyPI or its dependency downloads are unreachable (including in mainland China), retry from a terminal with an HTTPS proxy: {proxyCommand}\nOr explicitly choose an index you trust: {indexCommand}\nReplace the example addresses with your actual proxy or trusted index. These variables must be set in the terminal running the update, not only in a browser. Exact version pins do not authenticate dependency bytes.",
+    "upgradeFailedShort": "Update failed",
+    "upgradeFailedSlack": "❌ *Update Failed*\n\nPlease check the logs for details.",
     "stableLauncherRepairInstruction": "run `{repairCommand}` from the activated launcher",
     "stableLauncherRepairPowerShellInstruction": "in PowerShell, run `{repairCommand}` from the activated launcher",
-    "stableLauncherActivationFailed": "Upgrade activated the new version, but could not move stable launcher {launcher}: {reason}\nAfter addressing the reported cause, {repairInstruction} to repair the remaining managed stable launchers.",
-    "stableLauncherActivationPermissionDenied": "Upgrade activated the new version, but could not move stable launcher {launcher} because its launcher file or directory is not writable ({reason}). Correct its permissions or ownership first, then {repairInstruction}.",
-    "stableLauncherActivationChanged": "Upgrade activated the new version, but could not move stable launcher {launcher} because it changed after discovery, so it was left untouched. Inspect that launcher and confirm its intended target or installation. After addressing it as needed, {repairInstruction} to repair other remaining managed stable launchers.",
+    "stableLauncherActivationFailed": "Update activated the new version, but could not move stable launcher {launcher}: {reason}\nAfter addressing the reported cause, {repairInstruction} to repair the remaining managed stable launchers.",
+    "stableLauncherActivationPermissionDenied": "Update activated the new version, but could not move stable launcher {launcher} because its launcher file or directory is not writable ({reason}). Correct its permissions or ownership first, then {repairInstruction}.",
+    "stableLauncherActivationChanged": "Update activated the new version, but could not move stable launcher {launcher} because it changed after discovery, so it was left untouched. Inspect that launcher and confirm its intended target or installation. After addressing it as needed, {repairInstruction} to repair other remaining managed stable launchers.",
     "deferredActivationLog": "The deferred activation helper will record its result in {logPath}.",
     "updating": "Updating Avibe...",
     "updatingSlack": "⏳ *Updating Avibe...*\n\nPlease wait, the service will restart shortly.",
-    "restartRequired": "Upgrade complete. Please restart Avibe.",
-    "restartRequiredShort": "Upgrade completed - restart required",
-    "restartRequiredSlack": "✅ *Upgrade complete*\n\nPlease restart Avibe to apply the update.",
+    "restartRequired": "Update complete. Please restart Avibe.",
+    "restartRequiredShort": "Update completed - restart required",
+    "restartRequiredSlack": "✅ *Update complete*\n\nPlease restart Avibe to apply the update.",
     "postUpdateVersionMismatch": "❌ Avibe update did not take effect. Tried to update to {target}, but the service is still running {current}. Automatic retries for this version have been paused; please check the install path and restart logs.",
     "updated": "✅ Avibe has been updated to {version}",
     "updatedSlack": "✅ *Avibe Updated Successfully*\n\nNow running version {version}",
@@ -645,7 +677,10 @@
     "availableDiscord": "🚀 **Avibe Update Available**\n\nUpdate from {current} → {latestLink}",
     "availableMarkdown": "🚀 Avibe Update Available\n\nUpdate from {current} → {latestLink}",
     "availableText": "🚀 Avibe Update Available\n\nUpdate from {current} → {latestLink}",
-    "actionUpdateNow": "Update Now"
+    "actionUpdateNow": "Update Now",
+    "cutoverHoldNamed": "Quit the program below, or restart the computer running Avibe, then choose Update Now again. The update was not installed: the last update hasn't finished, and Avibe is waiting for that program to exit.\n{label} (PID {pid})",
+    "cutoverHold": "Restart Avibe; if it is still the same, restart the computer running it, then choose Update Now again. The update was not installed: the last update hasn't finished.",
+    "cutoverHoldRestartComputer": "Restart the computer running Avibe, then choose Update Now again. The update was not installed: the last update hasn't finished."
   },
   "discord": {
     "settingsSubtitle": "Adjust message visibility, mention behavior, and language.",
@@ -831,6 +866,9 @@
       "manualFallback": "If inline buttons are unavailable, run `/setup {backend}`.",
       "codexInstructions": "Codex setup started.\n\n1. Open this URL in your browser:\n{url}\n\n2. Enter this one-time code:\n`{code}`\n\nThe bot will keep waiting here and confirm when login finishes.",
       "claudeInstructions": "Claude setup started.\n\nOpen this URL in your browser and finish the login flow:\n{url}\n\nWhen the browser callback page shows the final `authorizationCode#state` value, send it back directly in this chat.",
+      "antigravityInstructions": "Antigravity setup started.\n\nOpen this URL in your browser and finish signing in:\n{url}\n\nWhen the browser shows the authorization code, send it back directly in this chat. You can also paste the full URL from the browser address bar after approving.",
+      "antigravityBusinessFallback": "If Gemini Enterprise does not support web sign-in here, you can run `{command}` in a terminal, but Avibe cannot verify the terminal account type and has not changed your saved connection method.",
+      "antigravityAdcRecoveryPrompt": "Antigravity Agent Platform requires valid Application Default Credentials. Run `{command}` in a terminal or check Settings, then retry.",
       "claudeCodePrompt": "Claude is waiting for a follow-up value. Send it directly in this chat.",
       "opencodeDeviceInstructions": "OpenCode setup started.\n\n1. Open this URL in your browser:\n{url}\n\n2. Enter this one-time code:\n`{code}`\n\nThe bot will keep waiting here and confirm when authorization finishes.",
       "opencodeInstructions": "OpenCode setup started for `{provider}`.\n\nOpen this page to create or retrieve a credential:\n{url}\n\nWhen you get the key, reply with it directly in this chat.",
@@ -838,7 +876,7 @@
       "opencodeCodeRetryPrompt": "OpenCode is still waiting for the `{provider}` API key. The previous value may not have been accepted. Reply with the key directly in this chat.",
       "timedOut": "{backend} setup timed out. Start setup again to retry.",
       "success": "{backend} login is active again.",
-      "loginInProgress": "A {vendor} login for {backend} is already in progress. Finish or cancel it before starting another.",
+      "loginInProgress": "A {backend} sign-in is already in progress. Finish or cancel it where it was started.",
       "hubOwned": "Manage {backend} authentication in Model Hub.",
       "failed": "{backend} setup failed: {detail}",
       "unknownFailure": "Unknown login failure."
@@ -948,11 +986,6 @@
         "scriptMessageTooLarge": "The Computer Use script message exceeded the size limit.",
         "scriptNotifyFailed": "The Computer Use notification could not be delivered.",
         "scriptInvalidMessage": "Computer Use script messages must be non-empty text.",
-        "confirmRefused": "The owner refused the confirmation.",
-        "confirmAlreadyPending": "The script already has a confirmation waiting for an answer.",
-        "confirmApproverUnavailable": "The owner identity for this confirmation is unavailable.",
-        "confirmPromptFailed": "The confirmation question could not be delivered, so nothing was approved.",
-        "confirmUnattended": "This script asks for an owner confirmation, which an unattended run cannot give.",
         "scriptControllerUnavailable": "The Controller is unavailable.",
         "scriptDeadlineExpired": "The script deadline expired.",
         "scriptElementNotActionable": "The matched element is not actionable.",
@@ -1000,11 +1033,6 @@
         "upstreamToolError": "The Computer Use driver returned an error.",
         "upstreamUnavailable": "The Computer Use driver is unavailable. Observe again before retrying.",
         "windowTargetRequired": "Input must target an exact observed window or element."
-      },
-      "confirm": {
-        "prompt": "{message}\n\nReply yes or no. Only the person who started this task can answer.",
-        "approved": "Confirmed. Continuing.",
-        "declined": "Declined. The script will not take this step."
       },
       "status": {
         "off": "off",
@@ -1173,6 +1201,13 @@
       "upstream_unauthorized": "The provider rejected authorization after refresh.",
       "upstream_error": "The provider returned an error."
     },
+    "sourceFilter": {
+      "blocked": "Blocked by the information cocoon: {reason}",
+      "blockedNoReason": "Blocked by the information cocoon.",
+      "failed": "The information cocoon script {hook} failed, so this call was blocked: {reason}.",
+      "refused": "The arguments the information cocoon wrote were refused ({code}).",
+      "interrupted": "The information cocoon result was interrupted. The original output was withheld; the command was not run again."
+    },
     "hostedTools": {
       "noExecutor": {
         "web_search": {"one": "No provider can run web search right now. Add an API key from {vendors} as a provider in Models › Providers & routing; a key stored in Vaults is not used for this.", "several": "No provider can run web search right now. Add an API key from one of {vendors} as a provider in Models › Providers & routing; a key stored in Vaults is not used for this.", "refused": "{sources} refused web search, so no provider can run it right now. Clear the refusal in Models › Tools to try again."},
@@ -1218,6 +1253,7 @@
         "upstream_tiers": "upstream model metadata",
         "catalog_tiers": "Avibe's built-in model catalog",
         "credential_expired": "credential expired",
+        "request_refused": "request refused",
         "credential_revoked": "credential invalid or lacks permission",
         "balance_exhausted": "balance exhausted",
         "account_banned": "account unavailable",
@@ -1249,13 +1285,22 @@
       "last_connection_failure": "Last connection error ({source}): {detail}",
       "passthrough_model_unlisted": "The provider doesn't list {model}; try another model.",
       "model_unlisted": "Model {model} is not in the {backend} model list. Choose another model to continue.",
+      "request_refused": "{source} refused this request. Try again, or choose another model.",
       "request_incompatible": "This request is incompatible; switching providers will not help.",
       "request_incompatible_detail": "The provider rejected this request, and switching providers will not help. The provider said: {detail}"
-    }
+    },
+    "blockerSeparator": ": ",
+    "blockerJoiner": ", "
   },
   "remote_access": {
     "address_retired": {
       "line": "This Avibe has a new address. People who can access it can open it after signing in at avibe.bot."
+    },
+    "bound_address": {
+      "title": "This address no longer opens Avibe",
+      "body": "This Avibe is bound to an account, so other devices sign in first. Sign in at avibe.bot, then open it from your list.",
+      "account_action": "Go to avibe.bot",
+      "local": "Or open it on the computer that runs Avibe (replace the IP in this address with localhost); the switch for remote access is there too."
     },
     "oauth_error": {
       "sign_in_again": "Sign in again",
@@ -1709,7 +1754,7 @@
   },
   "vibeyAgent": {
     "error": {
-      "refusal": "The model declined to answer this request.",
+      "refusal": "The model provider blocked this request. Send the message again, or rephrase it.",
       "safety": "The model stopped this reply for safety reasons.",
       "emptyResponse": "The model returned an empty reply. Try again or rephrase the request.",
       "interrupted": "{backend}'s run was interrupted before it finished.",
@@ -1745,6 +1790,7 @@
     "mainSessionProtected": "The desktop mini's main session is managed by Avibe and cannot be archived or edited."
   },
   "hostedTools": {
+    "keylessKeenable": "Keenable (free)",
     "keylessParallel": "Parallel (free)",
     "keylessExa": "Exa (free)",
     "rateLimitSwitch": "Rate-limited: {sources}; switched to {provider}. Retry after the cooldown, or use Retry now in Models › Tools.",
@@ -1791,7 +1837,9 @@
       "fetch_unsupported_content": "the document type is not supported",
       "fetch_refused": "the page request was refused",
       "fetch_unavailable": "the page is unavailable",
-      "fetch_sources_blocked": "all page-reading sources are blocked or disabled"
+      "fetch_sources_blocked": "all page-reading sources are blocked or disabled",
+      "source_filter_blocked": "the information cocoon blocked this call",
+      "source_filter_failed": "an information cocoon script failed, so this call was blocked"
     },
     "tool": {
       "web_search": "Web search",
@@ -1922,11 +1970,41 @@
   "mcp_oauth_start_failure": "MCP OAuth login could not be started. Return to Avibe and try again.",
   "mcp_oauth_start_rejected": "This MCP OAuth link must be opened from Avibe.",
   "mobile": {
+    "cutoverNotice": {
+      "labels": {"alarm": "alarm", "reminder": "reminder"},
+      "schedule_create_unissued": "An Avibe update ended request {id} before any phone received it, so it had no effect: no {kind} was set by it. If the user still wants it, create it again with `vibe device {kind} create`, after checking the time is still ahead.",
+      "schedule_create_unconfirmed": "An Avibe update ended request {id} before the phone confirmed it, so the {kind} may or may not be set there, and `vibe device {kind} list` will not show it. Ask the user to look in Clock or Reminders. Create it again only if it is not there, or if they accept a possible duplicate.",
+      "schedule_remove_unissued_last_set": "An Avibe update ended request {id} before any phone received it, so this removal did nothing; the {kind} was last confirmed set, which may be out of date. Run `vibe device {kind} list` and, if it is listed and the user still wants it gone, `vibe device {kind} cancel ID`. If it is not listed, it may still be in Clock or Reminders: Avibe cannot remove it there, so the user deletes it.",
+      "schedule_remove_unissued": "An Avibe update ended request {id} before any phone received it, so this removal did nothing; Avibe has no confirmed state for the {kind}. If the user still wants it gone, look in `vibe device {kind} list` and cancel it with `vibe device {kind} cancel ID`. If it is not listed, it may still be in Clock or Reminders: Avibe cannot remove it there, so the user deletes it.",
+      "schedule_remove_unconfirmed": "An Avibe update ended request {id} before the phone confirmed this removal, so the {kind} may still be there or may be gone. Run `vibe device {kind} list`: if it is listed and the user still wants it gone, cancel it again with `vibe device {kind} cancel ID`. If it is not listed, Avibe cannot tell; ask the user to look in Clock or Reminders and delete it there if it remains.",
+      "health_ended_at_upgrade": "An Avibe update ended Health request {id} before it finished, so Health may or may not be connected: an approval or an upload can have landed just before. Check `vibe device health status`, then repeat the connect (`vibe device health connect`) or the refresh (`vibe device health read --refresh`) only if it is still needed.",
+      "health_previously_succeeded": "Health request {id} had succeeded before an Avibe update; its answer was still owed to this conversation. This says nothing about the current connection or data: run `vibe device health status` for that.",
+      "health_previously_failed": "Health request {id} had failed before an Avibe update; its answer was still owed to this conversation. That is all this says: run `vibe device health status` for where Health stands, and ask again only if it is still needed.",
+      "health_previously_expired": "Health request {id} had expired (it was not completed in time) before an Avibe update; its answer was still owed to this conversation. That is all this says: run `vibe device health status` for where Health stands, and ask again only if it is still needed.",
+      "health_previously_canceled": "Health request {id} had been canceled before an Avibe update; its answer was still owed to this conversation. That is all this says: run `vibe device health status` for where Health stands, and ask again only if it is still needed."
+    },
     "health": {
+      "owner": {
+        "cloud_unavailable": "Can't reach Cloud. Health sync is paused and your data is kept. Check the Cloud connection and try again.",
+        "cloud_owner_subject_unsupported": "Avibe Cloud is out of date. Health sync is paused and your data is kept. Update Avibe Cloud and try again.",
+        "legacy_owner_unproven": "This health connection can't confirm its owner. Sync is paused and your data is kept. Disconnect and reconnect Health (this clears old data and restores the last 30 days).",
+        "owner_record_missing": "Cloud is missing this instance's owner. Health sync is paused and your data is kept. Contact Avibe support."
+      },
       "requestCreated": "Health data requested on iPhone.",
       "connectTitle": "{name} requests access to your health data",
       "refreshTitle": "{name} requests a health data update",
       "notificationBody": "Open Avibe on iPhone to handle this request."
     }
+  },
+  "antigravityNotice": {
+      "summaryFork": "This fork starts from a summary of the conversation, not its full history.",
+      "effortAdjusted": "{model} uses reasoning effort \"{effort}\".",
+      "noEffort": "{model} does not take a reasoning effort."
+  },
+  "antigravityAuth": {
+    "invalidPayload": "Send the Antigravity settings as an object.",
+    "invalidMode": "Choose a valid Antigravity sign-in method.",
+    "fieldString": "Enter text for {field}.",
+    "apiKeyRequired": "Enter a Gemini API key before saving."
   }
 }

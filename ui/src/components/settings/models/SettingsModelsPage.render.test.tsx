@@ -315,6 +315,8 @@ const closeSourceDetails = async () => {
 
 beforeEach(() => {
   vi.spyOn(modelsApi, 'getAgentProvenance').mockResolvedValue(null);
+  // A Direct card reads its backend's menu; these cases are about the page around it.
+  vi.spyOn(modelsApi, 'getDirectMenu').mockResolvedValue({ models: [], removed: [] });
   vi.spyOn(modelsApi, 'refreshAgentPresence').mockReturnValue(new Promise(() => {}));
 });
 
@@ -600,7 +602,7 @@ describe('SettingsModelsPage surface branches', () => {
         { name: 'unset', effective_model_id: null, supply_status: null, route_reason: null },
       ],
     };
-    const weibi: Bot = { handle: 'main', display_name: '歪比', avatar: null, role: '', agent_name: 'main', session_id: 'ses_main', builtin: true, hide_details: true };
+    const weibi: Bot = { handle: 'main', display_name: '歪比', avatar: null, role: '', agent_name: 'main', session_id: 'ses_main', builtin: true, hide_details: true, reply_while_working: false };
     const bots = { botForAgent: (name: string | null | undefined) => (name === weibi.agent_name ? weibi : undefined), displayName: (bot: Bot) => bot.display_name } as unknown as BotsState;
     vi.spyOn(modelsApi, 'listSources').mockResolvedValue([retainedSource]);
     vi.spyOn(modelsApi, 'listAgents').mockResolvedValue([vibey]);
@@ -3362,5 +3364,105 @@ describe('SettingsModelsPage tools region', () => {
     await userEvent.click(await screen.findByRole('button', { name: /^Clear the web search refusal of claude-opus-5-5$|^清除 claude-opus-5-5 的网页搜索拒绝记录$/ }));
     expect(clear).toHaveBeenCalledWith('web_search', { source_id: withModel.id, model_id: 'claude-opus-5-5' });
     await waitFor(() => expect(document.querySelector('[data-capability]')).toBeNull());
+  });
+
+  it('reconciles a passing manual test onto the live row without reload while keeping scoped effort evidence', async () => {
+    const blocked: Source = {
+      ...retainedSource,
+      verification_pending: 'vp_pending',
+      credential_generation: 'vp_pending',
+      state: { status: 'needs_action', retry_at: null, detail_key: 'models.source.needs_action.credential_revoked' },
+      models: [{
+        id: 'claude-opus-5-5',
+        display_name: null,
+        origin: 'discovered',
+        reasoning_efforts: ['high'],
+        reasoning_efforts_source: 'upstream',
+        refused_efforts: [{ effort: 'high', basis: 'observed', observed_at: '2026-10-14T09:00:00Z', detail: '400 invalid_effort' }],
+      }],
+    };
+    const restored: Source = {
+      ...blocked,
+      verification_pending: null,
+      state: { status: 'standby', retry_at: null, detail_key: null },
+    };
+    renderPage([blocked]);
+    const listSources = vi.mocked(modelsApi.listSources);
+    vi.spyOn(modelsApi, 'probeSource').mockResolvedValue({
+      source_id: blocked.id, model_id: 'claude-opus-5-5', protocol: 'anthropic',
+      reachable: true, latency_ms: 88, error: null,
+    });
+
+    const rowBefore = (await screen.findByText('Retained source')).closest('button') as HTMLButtonElement;
+    expect(rowBefore.textContent).toContain(i18n.t('settings.models.sourceDetail.status.needsAction.credentialRevoked'));
+
+    await userEvent.click(rowBefore);
+    const detailDialog = await screen.findByRole('dialog', { name: 'Retained source' });
+    await userEvent.click(within(detailDialog).getByRole('button', { name: /^Test$|^测试$/ }));
+    const testDialog = await screen.findByRole('dialog', { name: /Test Retained source|测试 Retained source/ });
+    expect(testDialog.textContent).toMatch(/makes this provider available again right away|测试成功会立即恢复这个供应商/);
+
+    listSources.mockResolvedValue([restored]);
+    await userEvent.click(within(testDialog).getByRole('button', { name: /^Run test$|^开始测试$/ }));
+    const result = await within(testDialog).findByText(/responded successfully|调用成功/);
+    expect(result.textContent).not.toMatch(/still marked unavailable|仍标记为暂不可用/);
+
+    await userEvent.click(within(testDialog).getAllByRole('button', { name: /^Close$|^关闭$/ })[0]);
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: /Test Retained source|测试 Retained source/ })).toBeNull());
+    const liveDetail = screen.getByRole('dialog', { name: 'Retained source' });
+    expect(liveDetail.textContent).toMatch(/Available · not currently supplying|可用 · 当前未使用/);
+    expect(liveDetail.textContent).not.toContain(i18n.t('settings.models.sourceDetail.status.needsAction.credentialRevoked'));
+    expect(within(liveDetail).getByText(/high · not supported|高 · 不支持/i)).toBeTruthy();
+
+    await closeSourceDetails();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    const rowAfter = screen.getByText('Retained source').closest('button') as HTMLButtonElement;
+    expect(rowAfter.textContent).toMatch(/Available · not currently supplying|可用 · 当前未使用/);
+    expect(rowAfter.textContent).not.toContain(i18n.t('settings.models.sourceDetail.status.needsAction.credentialRevoked'));
+  });
+
+  it('keeps the newer reconciled blocker on the live row when a passing test loses a race', async () => {
+    const blocked: Source = {
+      ...retainedSource,
+      kind: 'subscription',
+      vendor: 'openai',
+      billing: 'monthly',
+      base_url: null,
+      state: { status: 'error', retry_at: null, detail_key: 'models.source.error.unclassified' },
+      models: [{
+        id: 'gpt-5.6-luna',
+        display_name: null,
+        origin: 'discovered',
+        reasoning_efforts: [],
+        reasoning_efforts_source: null,
+      }],
+    };
+    const newerBlocker: Source = {
+      ...blocked,
+      state: { status: 'needs_action', retry_at: null, detail_key: 'models.source.needs_action.oauth_expired' },
+    };
+    renderPage([blocked]);
+    const listSources = vi.mocked(modelsApi.listSources);
+    vi.spyOn(modelsApi, 'probeSource').mockResolvedValue({
+      source_id: blocked.id, model_id: 'gpt-5.6-luna', protocol: 'anthropic',
+      reachable: true, latency_ms: 91, error: null,
+    });
+
+    await userEvent.click((await screen.findByText('Retained source')).closest('button') as HTMLButtonElement);
+    const detailDialog = await screen.findByRole('dialog', { name: 'Retained source' });
+    await userEvent.click(within(detailDialog).getByRole('button', { name: /^Test$|^测试$/ }));
+    const testDialog = await screen.findByRole('dialog', { name: /Test Retained source|测试 Retained source/ });
+
+    listSources.mockResolvedValue([newerBlocker]);
+    await userEvent.click(within(testDialog).getByRole('button', { name: /^Run test$|^开始测试$/ }));
+    const result = await within(testDialog).findByText(/responded successfully|调用成功/);
+    expect(result.textContent).toMatch(/still marked unavailable|仍标记为暂不可用/);
+
+    await userEvent.click(within(testDialog).getAllByRole('button', { name: /^Close$|^关闭$/ })[0]);
+    await closeSourceDetails();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    const rowAfter = screen.getByText('Retained source').closest('button') as HTMLButtonElement;
+    expect(rowAfter.textContent).toContain(i18n.t('settings.models.sourceDetail.status.needsAction.oauthExpired'));
+    expect(rowAfter.textContent).not.toMatch(/Available · not currently supplying|可用 · 当前未使用/);
   });
 });

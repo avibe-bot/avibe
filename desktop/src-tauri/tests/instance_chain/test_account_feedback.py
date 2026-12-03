@@ -7,14 +7,17 @@ admission/cleanup execute. This does not claim a live provider or installed app.
 """
 
 import http.server
+import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import queue
+import shutil
 import subprocess
 import threading
 import time
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import pytest
 
@@ -52,6 +55,15 @@ def account_native(tmp_path, request):
             app_response = app_bodies.response(self.command, self.path) if options.get("actual_ui") else None
             if app_response is not None:
                 status, content_type, value = app_response
+                if path.startswith("/p/") and policy.get("shared_admission"):
+                    status, location = 302, "https://avibe.bot/show-admission"
+                if path.startswith("/api/show-pages/") and path.endswith("/access"):
+                    value["can_manage"] = options.get("show_manage", True)
+                    value["instance_id"] = ("local" if policy.get("paired") else None) if headers["host"].startswith("127.0.0.1:") else headers["host"].split(".")[0]
+                elif path.startswith("/api/show-pages/") and options.get("show_visibility"):
+                    value.update(visibility=options["show_visibility"], share_id="original-share")
+                if path.startswith("/api/show-pages/") and isinstance(value, dict) and "title" in value and policy.get("show_title"):
+                    value["title"] = policy["show_title"]
             elif path == "/api/config/auth":
                 value = {"supabase_url": "https://provider.fixture.test", "supabase_anon_key": "public-fixture"}
                 if policy.get("failure") == "config":
@@ -69,8 +81,16 @@ def account_native(tmp_path, request):
                     status = 429 if grant == "rate" else 400
                     value = {"error_code": "invalid_credentials" if grant == "invalid" else "unexpected",
                              "error_description": "secret-should-never-reach-reply"}
-            elif path == "/auth/v1/verify":
-                value = {"access_token": "synthetic-access", "refresh_token": "synthetic-refresh"}
+            elif path == "/api/auth/first-party/start":
+                assert headers["origin"] == "https://avibe.bot" and "authorization" not in headers
+                assert body == {"kind": "email_code", "email": "user@example.test"}
+                value = {"transaction": "t" * 43}
+                cookie = "__Host-avibe-sign-in-start=fixture; Secure; HttpOnly; Path=/; SameSite=Lax; Max-Age=600"
+            elif path == "/api/auth/first-party/email-code":
+                assert headers["origin"] == "https://avibe.bot" and "authorization" not in headers
+                assert "__Host-avibe-sign-in-start=fixture" in headers.get("cookie", "")
+                assert body == {"transaction": "t" * 43, "email": "user@example.test", "code": "123456"}
+                value, cookie = {"bound": True}, "account=synthetic; Path=/; Secure; HttpOnly"
             elif path == "/auth/v1/otp":
                 value = {}
             elif path == "/api/desktop/session":
@@ -111,7 +131,11 @@ def account_native(tmp_path, request):
                 location = "https://avibe.bot/oauth/authorize?state=owned&redirect_uri=" + quote(f"https://{host}/auth/callback", safe="")
             elif path == "/api/desktop/instance-authorization":
                 callback = parse_qs(body["authorize_query"])["redirect_uri"][0]
-                value = {"status": "authorized", "redirect_url": callback + "?code=fixture&state=owned"}
+                value = ({"status": "denied"} if body["decision"] == "deny" else
+                         {"status": "consent_required", "scope": "openid", "account": identity["account"],
+                          "instance": {"id": "studio", "host": "studio.avibe.bot"}}
+                         if policy.get("consent") and body["decision"] == "inspect" else
+                         {"status": "authorized", "redirect_url": callback + "?code=fixture&state=owned"})
             elif path == "/auth/callback":
                 status = 302
                 cookie = "__Host-vibe_remote_session=fixture; Secure; HttpOnly; Path=/"
@@ -122,9 +146,12 @@ def account_native(tmp_path, request):
                 if options.get("actual_ui"):
                     value.update({"remote": not headers["host"].startswith("127.0.0.1:"),
                                   "instance_kind": "personal", "instance_role": "owner"})
+                    value["capabilities"]["can_use_show_pages"] = True
             elif path == "/api/desktop/local-instance":
                 if policy.get("paired"):
                     value = local_descriptor()
+                    if policy.get("public_access"):
+                        value["remote_access"].update(requested=True, running=True)
                 else:
                     status, value = 404, {"error": "not_supported"}
             elif path == "/api/csrf-token":
@@ -199,7 +226,7 @@ window.addEventListener('avibe:app-launch',event=>window.fixtureLaunches.push(ev
         threading.Thread(target=alternate.serve_forever, daemon=True).start()
     alternate_origin = f"http://127.0.0.1:{alternate.server_port}" if alternate else None
     mappings = tmp_path / "mappings.json"
-    mapped = {"avibe.bot": base, "provider.fixture.test": base, "studio.avibe.bot": base, "other.avibe.bot": base,
+    mapped = {"avibe.bot": base, "provider.fixture.test": base, "studio.avibe.bot": base, "other.avibe.bot": base, "local.avibe.bot": base,
               f"127.0.0.1:{server.server_port}": base}
     if alternate:
         mapped[f"127.0.0.1:{alternate.server_port}"] = alternate_origin
@@ -208,7 +235,7 @@ window.addEventListener('avibe:app-launch',event=>window.fixtureLaunches.push(ev
     config = tmp_path / "native.json"
     config.write_text(json.dumps({"root": str(tmp_path), "backend": base, "provider": base,
                                  "local": base, "proxy": tunnel_url, "mappings": str(mappings)}))
-    foreground = os.environ.get("AVIBE_FIXTURE_FOREGROUND") == "1"
+    foreground = not options.get("quiet_only") and os.environ.get("AVIBE_FIXTURE_FOREGROUND") == "1"
     locale = getattr(request.node, "callspec", None)
     locale = locale.params.get("locale", options.get("locale", "en")) if locale else options.get("locale", "en")
     environment = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "AVIBE_FIXTURE_TLS_SHA256": fingerprint,
@@ -222,6 +249,14 @@ window.addEventListener('avibe:app-launch',event=>window.fixtureLaunches.push(ev
         destination = tmp_path / key.lower()
         destination.mkdir()
         environment[key] = str(destination)
+    if options.get("install_entry"):
+        environment["CFFIXED_USER_HOME"] = environment["HOME"]
+        host = tmp_path / "inert-host.app"
+        (host / "Contents/MacOS").mkdir(parents=True)
+        (host / "Contents/Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": "bot.avibe.fixture.inert-host",
+        }))
+        environment["AVIBE_FIXTURE_SHOW_HOST"] = str(host / "Contents/MacOS/not-an-executable")
     executable = Path(os.environ["DESKTOP_NATIVE_PROBE"]).resolve()
     assert not any(part.endswith(".app") for part in executable.parts)
     process = subprocess.Popen([str(executable), str(config)], cwd=tmp_path, env=environment,
@@ -231,11 +266,23 @@ window.addEventListener('avibe:app-launch',event=>window.fixtureLaunches.push(ev
     log = (tmp_path / "native.log").open("w")
 
     def collect():
+        guard_results = 0
         for line in process.stdout:
             log.write(line)
             log.flush()
             try:
                 event = json.loads(line)
+                if event.get("event") == "guard_result":
+                    guard_results += 1
+                    if guard_results > 64:
+                        event = {"event": "fixture_guard_limit", "count": guard_results, "limit": 64}
+                        log.write(json.dumps(event) + "\n")
+                        log.flush()
+                        (tmp_path / "guard-limit.json").write_text(json.dumps(event))
+                        history.append(event)
+                        events.put(event)
+                        process.terminate()
+                        return
                 history.append(event)
                 events.put(event)
             except ValueError:
@@ -254,6 +301,8 @@ window.addEventListener('avibe:app-launch',event=>window.fixtureLaunches.push(ev
                 value = events.get(timeout=max(.01, deadline - time.monotonic()))
             except queue.Empty:
                 pytest.fail(f"native {kind} timeout; evidence {tmp_path}")
+            if value.get("event") == "fixture_guard_limit":
+                pytest.fail(f"native guard loop exceeded {value['limit']} events; evidence {tmp_path}")
             if value.get("event") == kind and predicate(value):
                 return value
 
@@ -294,9 +343,13 @@ window.addEventListener('avibe:app-launch',event=>window.fixtureLaunches.push(ev
         wait("native_ready")
         wait("loaded", lambda event: "/account/index.html" in event["url"])
         presentation_ready("account")
-        deadline = time.monotonic() + 8
-        while not js("return Boolean(document.querySelector('h1'));"):
-            assert time.monotonic() < deadline, "actual AccountApp has not rendered"
+        # Send one result only after mount. Repeated fixture-result navigations
+        # during module loading can cancel WebKit's pending document work.
+        assert js("return await new Promise(resolve=>{"
+                  "const poll=setInterval(()=>{if(document.querySelector('h1')){"
+                  "clearInterval(poll);clearTimeout(timeout);resolve(true);}},20);"
+                  "const timeout=setTimeout(()=>{clearInterval(poll);resolve(false);},8000);"
+                  "});"), "actual AccountApp has not rendered"
         if options.get("apps") or options.get("actual_ui"):
             send(action="presentation_snapshot")
             snapshot = wait("presentation_snapshot")
@@ -355,6 +408,32 @@ def test_plain_admitted_signout_returns_native_receipt(account_native):
     f = account_native
     f["present"]("sign-out", None)
     assert f["request"]({"type": "get_state"}).get("result", {}).get("type") == "sign_out_intent"
+
+
+@pytest.mark.parametrize("account_native", [{"quiet_only": True}], indirect=True)
+def test_account_paste_button_verifies_code_through_native_command(account_native):
+    """AUTH-SETUP-182: one click in the bundled AccountApp verifies the code from the archive's reader."""
+    f = account_native
+    assert not f["foreground"]
+    assert f["request"]({"type": "request_otp", "email": "user@example.test"})["ok"]
+    assert f["js"]("""
+        const deadline = Date.now() + 5000;
+        let button;
+        do {
+            button = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Paste code');
+            if (button && !button.disabled) break;
+            await new Promise(resolve => setTimeout(resolve, 25));
+        } while (Date.now() < deadline);
+        if (!button || button.disabled || window.__AVIBE_DESKTOP_CODE_PASTE__ !== true) return false;
+        // Even a regression to browser paste must never inspect the system clipboard.
+        Object.defineProperty(navigator, 'clipboard', { value: { readText: () => Promise.reject('fixture') } });
+        button.click();
+        return true;
+    """) is True
+    eventually(f, lambda state: state["state"]["account"]["status"] == "signed_in")
+    codes = [body["code"] for method, path, _, body in f["calls"]
+             if method == "POST" and path == "/api/auth/first-party/email-code"]
+    assert codes == ["123456"]
 
 
 @pytest.mark.parametrize("factor", [None, "totp", "recovery"])
@@ -763,7 +842,7 @@ def test_remote_update_popup_requires_recovery_acknowledgement_and_fresh_request
     start = len(f["history"])
     ordinary_presentation(f, entry)
     current, callbacks = presentation_outcome(f, start, original["label"])
-    assert current["label"] == original["label"] and callbacks[-1]["result"] == '"dispatched"'
+    assert current["label"] == original["label"] and callbacks[-1]["result"] == '"protected_refused"'
     assert popup_snapshot(f) is None and not current["logout"]
     assert f["js"]("return document.body.innerText.includes('fixture-recovery');")
     assert f["state"]()["erase_calls"] == before["erase_calls"]
@@ -879,7 +958,7 @@ def test_recovery_finalization_retires_an_approved_loading_remote_popup(account_
     start = len(f["history"])
     f["send"](action="menu", view="updates")
     refused, callbacks = presentation_outcome(f, start, current["label"])
-    assert callbacks[-1]["result"] == '"dispatched"' and refused["label"] == current["label"]
+    assert callbacks[-1]["result"] == '"protected_refused"' and refused["label"] == current["label"]
     assert popup_snapshot(f) is None
     f["js"]("[...document.querySelectorAll('button')].find(b=>b.textContent==='I have saved these codes').click();return true;")
     eventually(f, lambda _: f["js"]("return !document.body.innerText.includes('fixture-recovery');"))
@@ -1224,7 +1303,10 @@ def test_terminal_selection_failure_converges_without_success_or_recency(account
         record_path.rmdir()
         record_path.write_bytes(original_record)
     else:
-        assert json.loads(record_path.read_text())["last_committed"]["kind"] == "local"
+        # A switch that failed lands on this computer and forgets nothing: the
+        # instance that was open before it is still what the next launch opens.
+        remembered = "remote" if failure == "retire_failure" else "local"
+        assert json.loads(record_path.read_text())["last_committed"]["kind"] == remembered
     assert f["state"]()["state"]["connection"]["committed"]["kind"] == "local"
     deadline = time.monotonic() + 5
     while not f["js"]("return Boolean(document.querySelector('[role=alert]')?.textContent.trim());"):
@@ -1569,7 +1651,7 @@ def test_recovery_presentation_preserves_receiver_and_foregrounds_then_requires_
     ordinary_presentation(f, entry)
     current, callbacks = presentation_outcome(f, start, original["label"])
     assert current["label"] == original["label"], (entry, original, current)
-    assert callbacks and callbacks[-1]["result"] == '"dispatched"', callbacks
+    assert callbacks and callbacks[-1]["result"] == '"protected_refused"', callbacks
     assert current["document"] == original["document"] and current["owner"] == original["owner"], current
     assert current["pending"] is None and not current["logout"], current
     assert f["js"]("return [window.__AVIBE_DESKTOP_DOCUMENT__,window.recoveryMarker];") == document
@@ -1624,7 +1706,7 @@ def test_recovery_presentation_during_actual_finalize_preserves_late_material(ac
     ordinary_presentation(f, "menu:instances")
     current, callbacks = presentation_outcome(f, start, before["label"])
     assert current["label"] == before["label"], current
-    assert callbacks[-1]["result"] == '"dispatched"'
+    assert callbacks[-1]["result"] == '"protected_refused"'
     assert current["owner"] == before["owner"] and not current["logout"]
     f["send"](action="release")
     eventually(f, lambda _: f["js"]("return document.body.innerText.includes('fixture-recovery');"))
@@ -1663,13 +1745,13 @@ def test_recovery_presentation_same_url_delivery_retires_only_old_approval(accou
         start = len(f["history"])
         ordinary_presentation(f, "avibe://settings")
         current, callbacks = presentation_outcome(f, start, before["label"])
-        assert current["label"] == before["label"] and callbacks[-1]["result"] == '"dispatched"'
+        assert current["label"] == before["label"] and callbacks[-1]["result"] == '"protected_refused"'
         tokens.append(f["js"]("return window.observedPresentation.presentationToken;"))
     assert tokens[0] != tokens[1]
     f["send"](action="eval", script="location=" + json.dumps("avibe://desktop/account?native_request=" + tokens[0]))
     assert f["js"]("return document.body.innerText.includes('fixture-recovery');")
     assert presentation_snapshot(f)["owner"] == before["owner"]
-    assert presentation_snapshot(f)["approval"] == tokens[1]
+    assert presentation_snapshot(f)["approval"] is None
     f["js"]("[...document.querySelectorAll('button')].find(b=>b.textContent==='I have saved these codes').click();return true;")
     eventually(f, lambda _: f["js"]("return !document.body.innerText.includes('fixture-recovery');"))
     f["send"](action="shell_control", operation="finished")
@@ -2382,3 +2464,688 @@ def test_w1_pending_show_resumes_after_app_serializer_without_another_user_actio
                 if entry["snapshot"].get("sessionId") == "during-deposit"]) == 1
     f["send"](action="shell_status")
     assert f["wait"]("shell_status")["pending"] is False
+
+
+def show_entry_click(f, session="fixture-session", instance=None):
+    f["send"](action="app_control", operation="show-entry", entry={
+        "version": 1, "instance": instance or {"kind": "local", "instance_id": None},
+        "session_id": session, "show": {"kind": "owner", "session_id": session},
+        "title": "Fixture Show",
+    })
+    return f["wait"]("show_entry_received")
+
+
+@pytest.mark.parametrize("account_native", [
+    {"shell": True, "actual_ui": True, "install_entry": True, "show_visibility": visibility, "show_manage": False}
+    for visibility in ("public", "limited")
+], indirect=True)
+def test_show_entry_shared_route_rejects_without_writes_but_instance_viewer_installs(account_native):
+    """Direct native IPC follows the document route, never a management flag."""
+    f = account_native
+    f["send"](action="escape")
+    assert f["wait"]("escaped")["ok"]
+    runtime = active(f)["label"]
+    home = f["root"] / "home"
+    assert not list(home.rglob("show-entries/*.json")) and not list(home.rglob("*.app"))
+    for reveal in (False, True):
+        result = f["js"](
+            "history.replaceState(null,'','/p/original-share/');"
+            "try { return {value:await window.__TAURI_INTERNALS__.invoke('desktop_show_install',"
+            "{request:{sessionId:'fixture-session',reveal:" + json.dumps(reveal) + "}})}; }"
+            "catch(error) { return {error:String(error)}; }", runtime,
+        )
+        assert result == {"error": "entry_share_admission_unavailable"}
+        assert not list(home.rglob("show-entries/*.json")) and not list(home.rglob("*.app"))
+    result = f["js"](
+        "try { return await window.__TAURI_INTERNALS__.invoke('desktop_show_status',"
+        "{request:{sessionId:'fixture-session'}}); } catch(error) { return {error:String(error)}; }", runtime,
+    )
+    assert result == {"error": "entry_share_admission_unavailable"}
+    assert not list(home.rglob("show-entries/*.json")) and not list(home.rglob("*.app"))
+    # The same non-manager has the authenticated Workbench route. Audience is
+    # unchanged; installation neither publishes a link nor changes permission.
+    result = f["js"]("history.replaceState(null,'','/');"
+                     "return await window.__TAURI_INTERNALS__.invoke('desktop_show_install',"
+                     "{request:{sessionId:'fixture-session',reveal:false}});", runtime)
+    assert result == {"installed": True}
+    records = list(home.rglob("show-entries/*.json"))
+    assert len(records) == 1 and len(list(home.rglob("*.app"))) == 1
+    receipt = json.loads(records[0].read_text())
+    assert receipt["entry"]["show"] == {"kind": "owner", "session_id": "fixture-session"}
+    assert all(method == "GET" for method, path, *_ in f["calls"] if path.startswith("/api/show-pages/"))
+    f["send"](action="app_control", operation="open-installed-entry", key=records[0].stem)
+    f["wait"]("show_entry_opened")
+    assert len(w1_windows(f)) == 1
+    assert w1_windows(f)[0]["snapshot"]["sessionId"] == "fixture-session"
+
+
+@pytest.mark.parametrize("account_native", [{"shell": True, "actual_ui": True, "install_entry": True}], indirect=True)
+def test_show_entry_status_restores_actual_panel_without_mutating_installed_files(account_native):
+    """Real share component, native status and installer; no Finder/foreground."""
+    f = account_native
+    f["send"](action="escape")
+    assert f["wait"]("escaped")["ok"]
+    runtime = active(f)["label"]
+    assert w1_launch(f, "showpage", {}, request_id="status-share")["status"] == "opened"
+    show = next(w for w in w1_windows(f) if w["snapshot"]["appId"] == "showpage")["label"]
+    w1_dom(f, "Boolean(document.querySelector('[data-native-share-anchor] button'))", show)
+    home = f["root"] / "home"
+    assert not list(home.rglob("show-entries/*.json")) and not list(home.rglob("*.app"))
+
+    def toggle():
+        f["js"]("window.dispatchEvent(new Event('avibe:show-share-open'));return true;", show)
+
+    def button(name):
+        return "[...document.querySelectorAll('[role=dialog][data-state=open] button')].some(b=>b.textContent.trim()===" + json.dumps(name) + "&&!b.disabled)"
+
+    def read_status(session="fixture-session", label=runtime):
+        return f["js"]("try {return await window.__TAURI_INTERNALS__.invoke('desktop_show_status',"
+                       "{request:{sessionId:" + json.dumps(session) + "}});}catch(error){return {error:String(error)};}", label)
+
+    def snapshot(paths):
+        return {str(p.relative_to(f["root"])): [hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_mtime_ns]
+                for p in paths if p.is_file()}
+
+    assert read_status() == {"installed": False}
+    toggle()
+    w1_dom(f, button("Install as App"), show)
+    f["js"]("[...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Install as App').click();return true;", show)
+    w1_dom(f, button("Show in Finder"), show)
+    record = next(home.rglob("show-entries/*.json"))
+    receipt = json.loads(record.read_text())
+    application = Path(receipt["application"])
+    assert application.is_relative_to(home)
+    paths = [record, *application.rglob("*")]
+    installed_files = snapshot(paths)
+    assert read_status() == {"installed": True}
+    assert read_status("other-show") == {"installed": False}
+    assert read_status("other-show", show) == {"error": "forbidden"}
+    assert read_status("foo%bar") == {"error": "invalid_request"}
+    toggle()
+    # Hidden WebViews can retain the closed Radix exit-animation DOM. Observe
+    # its real state, not animation removal or a longer wait.
+    w1_dom(f, "!document.querySelector('[role=dialog][data-state=open]')", show)
+    closed = f["js"]("return [...document.querySelectorAll('[role=dialog]')].map(e=>e.dataset.state);", show)
+    (f["root"] / "closed-panel-state.json").write_text(json.dumps(closed))
+    toggle()
+    w1_dom(f, button("Show in Finder"), show)
+    assert f["js"]("return document.body.innerText.includes('Installed');", show)
+    # The loaded product page, not a persisted JavaScript boolean, restores it.
+    f["js"]("window.statusOldDocument=true;return true;", show)
+    f["send"](action="eval", label=show, script="location.reload();")
+    # Wait on the native load notification. A fixture-result navigation from
+    # an immediate JS poll would cancel the just-requested reload.
+    f["wait"]("page_load", lambda event: event["label"] == show and event["finished"])
+    w1_dom(f, "!window.statusOldDocument && Boolean(document.querySelector('[data-native-share-anchor] button'))", show)
+    toggle()
+    w1_dom(f, button("Show in Finder"), show)
+    assert snapshot(paths) == installed_files
+    assert len(list(home.rglob("show-entries/*.json"))) == 1
+
+    # A corrupt/mismatched receipt or existing bundle is an error, never missing.
+    original = record.read_bytes()
+    record.write_text("invalid")
+    assert read_status() == {"error": "entry_invalid"}
+    assert record.read_text() == "invalid"
+    record.write_bytes(original)
+    info = application / "Contents/Info.plist"
+    original_info = info.read_bytes()
+    wrong = plistlib.loads(original_info)
+    wrong["AvibeShowEntryKey"] = "0" * 64
+    info.write_bytes(plistlib.dumps(wrong))
+    assert read_status() == {"error": "entry_invalid"}
+    assert plistlib.loads(info.read_bytes())["AvibeShowEntryKey"] == "0" * 64
+    info.write_bytes(original_info)
+    assert read_status() == {"installed": True}
+    toggle()
+    w1_dom(f, "!document.querySelector('[role=dialog][data-state=open]')", show)
+    shutil.rmtree(application)  # Only the exact app this fixture just installed.
+    deleted_receipt = snapshot([record])
+    assert read_status() == {"installed": False}
+    toggle()
+    w1_dom(f, button("Install as App"), show)
+    assert not f["js"]("return document.querySelector('[role=dialog][data-state=open]').innerText.includes('Installed');", show)
+    assert snapshot([record]) == deleted_receipt and not application.exists()
+    (f["root"] / "status-result.json").write_text(json.dumps({
+        "installed_file_count": len(installed_files), "reads_unchanged": True,
+        "reopen_installed": True, "reload_installed": True, "deleted_not_installed": True,
+        "other_show_not_installed": True, "invalid_receipt_and_identity_rejected": True,
+    }, indent=2))
+
+
+@pytest.mark.parametrize("account_native", [{"shell": True, "actual_ui": True}], indirect=True)
+def test_show_entry_legacy_shared_receipt_rejects_before_instance_selection(account_native):
+    f = account_native
+    f["send"](action="escape")
+    assert f["wait"]("escaped")["ok"]
+    runtime = active(f)["label"]
+    before = f["state"]()["state"]["connection"]["committed"]
+    start = len(f["history"])
+    f["send"](action="app_control", operation="show-entry", entry={
+        "version": 1, "instance": {"kind": "remote", "instance_id": "studio", "canonical_origin": "https://studio.avibe.bot"},
+        "session_id": "fixture-session", "show": {"kind": "shared", "share_id": "original-share"},
+        "title": "Fixture Show",
+    })
+    assert f["wait"]("show_entry_failed")["error"] == "entry_share_admission_unavailable"
+    f["wait"]("show_entry_received")
+    assert f["state"]()["state"]["connection"]["committed"] == before
+    assert active(f)["label"] == runtime
+    assert w1_windows(f) == []
+    assert not any(event["event"] == "show_entry_opened" for event in f["history"][start:])
+
+
+@pytest.mark.parametrize("account_native", [{"shell": True, "actual_ui": True, "install_entry": True}], indirect=True)
+def test_show_entry_multibyte_basename_install_status_and_reveal_keep_receipt_target(account_native):
+    """Use the actual installer; only the final Finder process is observed."""
+    f = account_native
+    f["policy"]["show_title"] = title = "测" * 79
+    f["send"](action="escape")
+    assert f["wait"]("escaped")["ok"]
+    runtime = active(f)["label"]
+    home = f["root"] / "home"
+
+    def invoke(command, **fields):
+        return f["js"](
+            "try {return await window.__TAURI_INTERNALS__.invoke(" + json.dumps(command) +
+            ",{request:" + json.dumps({"sessionId": "fixture-session", **fields}) +
+            "});}catch(error){return {error:String(error)};}", runtime,
+        )
+
+    result = invoke("desktop_show_install", reveal=False)
+    records = list(home.rglob("show-entries/*.json"))
+    receipt = json.loads(records[0].read_text()) if records else None
+    application = Path(receipt["application"]) if receipt else None
+    # Retain the OS observation even when the old code violates the byte budget.
+    boundary = {
+        "title_bytes": len(title.encode()), "legacy_basename_bytes": len(title.encode()) + 19,
+        "install_result": result,
+        "actual_basename_bytes": len(application.name.encode()) if application else None,
+    }
+    (f["root"] / "filename-boundary.json").write_text(json.dumps(boundary, indent=2))
+    assert result == {"installed": True}
+    assert application.is_relative_to(home) and application.exists()
+    assert len(application.name.encode()) <= 255
+    key = records[0].stem
+    assert application.name.endswith(f" ({key[:12]}).app")
+    info = plistlib.loads((application / "Contents/Info.plist").read_bytes())
+    assert info["CFBundleDisplayName"] == title and receipt["entry"]["title"] == title
+    assert info["AvibeShowEntryKey"] == key
+    assert invoke("desktop_show_status") == {"installed": True}
+    sealed = {str(p.relative_to(application)): [hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_mtime_ns]
+              for p in application.rglob("*") if p.is_file()}
+    # A changed title must not recompute the destination of an existing receipt.
+    f["policy"]["show_title"] = "Renamed fixture Show"
+    start = len(f["history"])
+    assert invoke("desktop_show_install", reveal=True) == {"installed": True}
+    # The reveal runs before the IPC promise completes; js() already consumes
+    # its event while waiting for that completion, retaining it in history.
+    revealed = next(event for event in f["history"][start:] if event["event"] == "show_entry_reveal")
+    assert Path(revealed["application"]) == application
+    assert invoke("desktop_show_status") == {"installed": True}
+    assert json.loads(records[0].read_text())["application"] == str(application)
+    assert len(list(home.rglob("show-entries/*.json"))) == len(list(home.rglob("*.app"))) == 1
+    assert {str(p.relative_to(application)): [hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_mtime_ns]
+            for p in application.rglob("*") if p.is_file()} == sealed
+    boundary.update(status_installed=True, reveal_same_target=True, existing_receipt_path_retained=True,
+                    existing_application_unchanged=True, finder_launched=False)
+    (f["root"] / "filename-boundary.json").write_text(json.dumps(boundary, indent=2))
+
+
+@pytest.mark.parametrize("account_native", [{"shell": True, "actual_ui": True, "install_entry": True}], indirect=True)
+def test_show_entry_colon_install_parse_and_open_actual_consumer(account_native):
+    """Actual IPC, isolated-world metadata, Swift installer, receipt and window.
+
+    Only host executable discovery points at an inert test-owned bundle. The
+    probe never launches Finder/AppKit; it delivers the installer's actual key
+    through the existing native receive path, without pre-seeding a receipt.
+    """
+    f = account_native
+    f["send"](action="escape")
+    assert f["wait"]("escaped")["ok"]
+    runtime = active(f)["label"]
+    home = f["root"] / "home"
+    records = lambda: sorted(home.rglob("show-entries/*.json"))
+    apps = lambda: sorted(home.rglob("*.app"))
+    assert not records() and not apps()
+
+    def install(session):
+        return f["js"](
+            "try { return {value: await window.__TAURI_INTERNALS__.invoke('desktop_show_install',"
+            "{request:{sessionId:" + json.dumps(session) + ",reveal:false}})}; }"
+            "catch(error) { return {error:String(error)}; }", runtime,
+        )
+
+    for invalid in ("foo%bar", "foo%3Abar", "foo/bar", "foo bar"):
+        assert install(invalid) == {"error": "invalid_request"}
+        assert not records() and not apps()
+    assert install("foo:bar") == {"value": {"installed": True}}
+    assert len(records()) == len(apps()) == 1
+    receipt = json.loads(records()[0].read_text())
+    assert receipt["entry"]["session_id"] == "foo:bar"
+    assert receipt["entry"]["show"] == {"kind": "owner", "session_id": "foo:bar"}
+    entry = Path(receipt["application"])
+    assert entry.is_relative_to(home) and entry == apps()[0]
+    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(entry)], check=True)
+    assert install("foo:bar") == {"value": {"installed": True}}
+    assert len(records()) == len(apps()) == 1
+    key = records()[0].stem
+    info = plistlib.loads((entry / "Contents/Info.plist").read_bytes())
+    assert info["AvibeShowEntryKey"] == key
+    f["send"](action="app_control", operation="open-installed-entry", key=key)
+    f["wait"]("show_entry_opened")
+    windows = w1_windows(f)
+    assert len(windows) == 1 and windows[0]["snapshot"]["sessionId"] == "foo:bar"
+    url = f["js"]("return location.href;", windows[0]["label"])
+    assert unquote(urlsplit(url).path) == "/apps/show/foo:bar"
+    assert urlsplit(url).netloc == urlsplit(f["local_origin"]).netloc
+    assert not windows[0]["visible"] and not windows[0]["focused"]
+
+
+@pytest.mark.parametrize("account_native", [{"shell": True, "actual_ui": True}], indirect=True)
+def test_show_entry_resumes_retained_runtime_and_same_show_without_losing_editor(account_native):
+    """Real Account/React/Monaco documents; only final AppKit effects suppressed.
+
+    Regression: using Cancel to dismiss Account retires every App document and
+    loses the Editor buffer. Coordinator unit mocks cannot observe that loss.
+    """
+    f = account_native
+    f["send"](action="escape")
+    assert f["wait"]("escaped")["ok"]
+    w1_dom(f, "[...document.querySelectorAll('button')].some(button=>button.textContent==='Apps')")
+    assert w1_launch(f, "editor", {"newFileDir": "/fixture"})["status"] == "opened"
+    editor = next(w for w in w1_windows(f) if w["snapshot"]["appId"] == "editor")["label"]
+    w1_dom(f, "document.querySelector('.monaco-editor textarea')!==null", editor)
+    identity = f["js"]("window.entryDocument=crypto.randomUUID();"
+                       "Object.defineProperty(navigator,'clipboard',{configurable:true,value:{"
+                       "writeText:async text=>{window.fixtureCopiedBuffer=text;}}});"
+                       "return window.entryDocument;", editor)
+    read_buffer = ("window.fixtureCopiedBuffer=null;"
+                   "[...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Copy all').click();"
+                   "return window.fixtureCopiedBuffer;")
+    # Monaco creates DOM before onMount publishes the editor ref. Wait for the
+    # real Copy all handler to read its model before exercising accessory edits.
+    deadline = time.monotonic() + 15
+    while f["js"](read_buffer, editor) is None:
+        assert time.monotonic() < deadline, "Monaco onMount did not publish its model"
+        time.sleep(.02)
+    f["js"]("const insert=[...document.querySelectorAll('button')].find(b=>b.textContent==='(');"
+            "insert.click();insert.click();return true;", editor)
+    assert f["js"](read_buffer, editor) == "(("
+    show_entry_click(f)
+    f["wait"]("show_entry_opened")
+    before = w1_windows(f)
+    show = next(w for w in before if w["snapshot"].get("sessionId") == "fixture-session")
+    w1_dom(f, "Boolean(document.querySelector('iframe')?.contentDocument?.querySelector('#show-draft'))", show["label"])
+    show_document = f["js"]("window.entryDocument=crypto.randomUUID();"
+                            "document.querySelector('iframe').contentDocument.querySelector('#show-draft').value='retained';return window.entryDocument;", show["label"])
+    runtime = presentation_snapshot(f)["runtime"]
+    f["present"]("account")
+    assert presentation_snapshot(f)["runtime"] == runtime
+    show_entry_click(f)
+    try:
+        f["wait"]("show_entry_opened")
+    finally:
+        (f["root"] / "same-show-final.json").write_text(json.dumps({
+            "presentation": presentation_snapshot(f),
+            "apps": w1_windows(f),
+            "editor": f["js"]("return window.entryDocument;", editor),
+            "editor_buffer": f["js"](read_buffer, editor),
+            "show": f["js"]("return [window.entryDocument,document.querySelector('iframe').contentDocument.querySelector('#show-draft').value];", show["label"]),
+            "expected_editor": identity, "expected_show": show_document,
+            "before_apps": before, "before_runtime": runtime,
+        }, indent=2))
+    assert presentation_snapshot(f)["runtime"] == runtime
+    after = w1_windows(f)
+    assert sorted((w["label"], w["document"]) for w in after) == sorted((w["label"], w["document"]) for w in before)
+    assert f["js"]("return window.entryDocument;", editor) == identity
+    assert f["js"](read_buffer, editor) == "(("
+    assert f["js"]("return [window.entryDocument,document.querySelector('iframe').contentDocument.querySelector('#show-draft').value];", show["label"]) == [show_document, "retained"]
+    show_entry_click(f, "second-show")
+    f["wait"]("show_entry_opened")
+    assert len(w1_windows(f)) == 3
+    assert f["js"](read_buffer, editor) == "(("
+    assert all(not w["visible"] and not w["focused"] for w in w1_windows(f))
+
+
+@pytest.mark.parametrize("account_native", [{"shell": True, "actual_ui": True}], indirect=True)
+@pytest.mark.parametrize("failed_cleanup", [False, True])
+def test_show_entry_new_click_before_effect_prevents_old_show_activation(account_native, failed_cleanup):
+    """Hold after real document load, before the shared activation permit.
+
+    A late metadata/document completion must not activate A after B/C arrive;
+    a final-state-only assertion would miss an intermediate wrong focus.
+    """
+    f = account_native
+    f["send"](action="escape")
+    assert f["wait"]("escaped")["ok"]
+    w1_control(f, "hold", phase="show-effect")
+    show_entry_click(f, "show-a")
+    f["wait"]("app_held", lambda e: e["phase"] == "show-effect")
+    old = next(w for w in w1_windows(f) if w["snapshot"].get("sessionId") == "show-a")["label"]
+    show_entry_click(f, "show-b")
+    show_entry_click(f, "show-c")
+    if failed_cleanup:
+        w1_control(f, "fail", phase="destroy")
+    w1_control(f, "release")
+    if failed_cleanup:
+        assert f["wait"]("show_entry_failed")["error"] == "entry_retirement_failed"
+        assert not [e for e in f["history"] if e.get("event") in ("show_entry_opened", "show_activation_suppressed")]
+        assert all(w["retired"] and not w["visible"] for w in w1_windows(f))
+        return
+    f["wait"]("show_entry_opened")
+    windows = w1_windows(f)
+    assert [w["snapshot"].get("sessionId") for w in windows] == ["show-c"]
+    effects = [e["label"] for e in f["history"] if e.get("event") == "show_activation_suppressed"]
+    assert old not in effects
+    assert effects == [windows[0]["label"]]
+
+
+@pytest.mark.parametrize("account_native", [{"shell": True, "actual_ui": True}], indirect=True)
+@pytest.mark.parametrize("mode", ["ordinary", "bound", "recovery", "recovery_replacement", "recovery_latest", "recovery_ordinary_then_entry", "cancel", "replacement", "consent", "consent_deny"])
+def test_show_entry_actual_account_login_returns_to_its_native_destination(account_native, mode):
+    """AccountApp's real automatic return differs only for its native association.
+
+    Mocked bridge tests cannot establish that the native document is the one
+    associated with this entry, nor that selection resumes after the real IPC.
+    """
+    f = account_native
+    bound = mode != "ordinary"
+    f["identity"]["instances"] = [catalog_entry()]
+    if mode in ("recovery", "recovery_replacement", "recovery_latest", "recovery_ordinary_then_entry"):
+        f["policy"].update(factor=True, gate="enroll")
+    if mode in ("consent", "consent_deny"):
+        f["policy"]["consent"] = True
+    if bound:
+        f["send"](action="escape")
+        assert f["wait"]("escaped")["ok"]
+        entry_start = len(f["history"])
+        show_entry_click(f, instance={"kind": "remote", "instance_id": "studio",
+                                     "canonical_origin": "https://studio.avibe.bot"})
+        f["wait"]("loaded", lambda e: "view=account" in e["url"])
+    w1_dom(f, "[...document.querySelectorAll('button')].some(b=>b.textContent==='Continue with email')")
+    f["js"]("[...document.querySelectorAll('button')].find(b=>b.textContent==='Continue with email').click();return true;")
+    w1_dom(f, "document.querySelector('#mobile-login-email')!==null")
+    f["js"]("[...document.querySelectorAll('button')].find(b=>b.textContent==='Sign in with password').click();return true;")
+    w1_dom(f, "document.querySelector('#mobile-login-password')!==null")
+    f["js"]("for(const [id,value] of [['mobile-login-email','user@example.test'],['mobile-login-password','synthetic-password']]){"
+            "const input=document.getElementById(id);Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,value);"
+            "input.dispatchEvent(new Event('input',{bubbles:true}));}return true;")
+    w1_dom(f, "!document.querySelector('#mobile-login-password').form.querySelector('button[type=submit]').disabled")
+    if mode in ("cancel", "replacement"):
+        f["send"](action="hold", path="/auth/v1/token")
+        f["wait"]("control_ready")
+    f["send"](action="eval", script="document.querySelector('#mobile-login-password').form.requestSubmit();")
+    if mode in ("cancel", "replacement"):
+        f["wait"]("http_held", lambda e: e["path"] == "/auth/v1/token")
+        if mode == "cancel":
+            dispatch(f, {"type": "cancel"})
+            f["wait"]("reply", lambda e: e.get("action") == "cancel")
+        else:
+            show_entry_click(f, "replacement")
+        f["send"](action="release")
+        eventually(f, lambda _: any(e.get("event") == "reply" and e.get("action") == "sign_in_password" for e in f["history"]))
+        if mode == "replacement":
+            f["wait"]("show_entry_opened")
+            windows = w1_windows(f)
+            assert [w["snapshot"].get("sessionId") for w in windows] == ["replacement"]
+        else:
+            eventually(f, lambda _: (active(f)["url"] or "").startswith(f["local_origin"]))
+            assert w1_windows(f) == []
+        assert f["state"]()["state"]["connection"]["committed"]["kind"] == "local"
+        return
+    if mode in ("recovery", "recovery_replacement", "recovery_latest", "recovery_ordinary_then_entry"):
+        w1_dom(f, "[...document.querySelectorAll('button')].some(b=>b.textContent==='Add authenticator')")
+        f["js"]("[...document.querySelectorAll('button')].find(b=>b.textContent==='Add authenticator').click();return true;")
+        w1_dom(f, "document.querySelector('#factor-code')!==null")
+        f["js"]("const input=document.querySelector('#factor-code');"
+                "Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'123456');"
+                "input.dispatchEvent(new Event('input',{bubbles:true}));return true;")
+        w1_dom(f, "!document.querySelector('#factor-code').form.querySelector('button').disabled")
+        f["send"](action="eval", script="document.querySelector('#factor-code').form.requestSubmit();")
+        w1_dom(f, "document.body.innerText.includes('fixture-recovery')")
+        assert w1_windows(f) == []
+        assert not [e for e in f["history"] if e.get("event") == "show_entry_opened"]
+        if mode in ("recovery_replacement", "recovery_latest", "recovery_ordinary_then_entry"):
+            # The user has not acknowledged the actual recovery-code page.
+            # A second local entry must retain that exact document until they do.
+            account = active(f)["label"]
+            identity = f["js"]("window.recoveryDocument=crypto.randomUUID();return window.recoveryDocument;", account)
+            if mode == "recovery_ordinary_then_entry":
+                start = len(f["history"])
+                ordinary_presentation(f, "menu:instances")
+                snapshot, callbacks = presentation_outcome(f, start, account)
+                assert snapshot["label"] == account and snapshot["approval"] is None, (snapshot, callbacks)
+                assert any(json.loads(event["result"]) == "protected_refused" for event in callbacks)
+                (f["root"] / "ordinary-refusal.json").write_text(json.dumps(snapshot, indent=2))
+            if mode == "recovery_latest":
+                start = len(f["history"])
+                show_entry_click(f, "superseded")
+                presentation_outcome(f, start, account)
+            show_entry_click(f, "replacement")
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                state = f["state"]()
+                assert account in [v["label"] for v in state["views"]], state
+                assert not [e for e in f["history"] if e.get("event") == "show_entry_opened"]
+                assert f["js"]("return [window.recoveryDocument,document.body.innerText.includes('fixture-recovery')];", account) == [identity, True]
+                time.sleep(.02)
+            (f["root"] / "before-codes-ack.json").write_text(json.dumps({
+                "presentation": presentation_snapshot(f), "account_document": identity,
+                "views": f["state"]()["views"], "apps": w1_windows(f),
+            }, indent=2))
+            # The product click can synchronously navigate to its native approval
+            # URL. A fixture-result navigation in the same microtask would race
+            # it. Send only the click, then observe the actual native terminal.
+            f["send"](action="eval", label=account,
+                      script="[...document.querySelectorAll('button')].find(b=>b.textContent==='I have saved these codes').click();")
+            try:
+                f["wait"]("show_entry_opened")
+            finally:
+                (f["root"] / "after-codes-ack.json").write_text(json.dumps({
+                    "presentation": presentation_snapshot(f), "views": f["state"]()["views"],
+                    "apps": w1_windows(f),
+                }, indent=2))
+            assert [w["snapshot"].get("sessionId") for w in w1_windows(f)] == ["replacement"]
+            assert len([e for e in f["history"] if e.get("event") == "show_entry_opened"]) == 1
+            assert f["state"]()["state"]["connection"]["committed"]["kind"] == "local"
+            return
+        f["send"](action="eval", script="[...document.querySelectorAll('button')].find(b=>b.textContent==='I have saved these codes').click();")
+    if mode in ("consent", "consent_deny"):
+        w1_dom(f, "[...document.querySelectorAll('[role=dialog] button')].some(b=>b.textContent==='Allow and connect')")
+        assert w1_windows(f) == []
+        (f["root"] / "consent-buttons.json").write_text(json.dumps(f["js"](
+            "return [...document.querySelectorAll('[role=dialog] button')].map(b=>({text:b.textContent,disabled:b.disabled}));"
+        ), indent=2))
+        if mode == "consent_deny":
+            # Account uses the Desktop locale resource, whose actual label is
+            # "Decline"; the ordinary Web locale's "Don't allow" is unrelated.
+            f["send"](action="eval", script="[...document.querySelectorAll('[role=dialog] button')].find(b=>b.textContent==='Decline').click();")
+            try:
+                reply = f["wait"]("reply", lambda e: e.get("action") == "decide_consent")
+            finally:
+                (f["root"] / "consent-final.json").write_text(json.dumps({
+                    "presentation": presentation_snapshot(f), "state": f["state"]()["state"],
+                    "apps": w1_windows(f),
+                }, indent=2))
+            assert reply["error"] == "consent_denied", reply
+            assert not [e for e in f["history"] if e.get("event") == "show_entry_opened"]
+            assert w1_windows(f) == []
+            assert f["state"]()["state"]["connection"]["committed"]["kind"] == "local"
+            return
+        f["send"](action="eval", script="[...document.querySelectorAll('[role=dialog] button')].find(b=>b.textContent==='Allow and connect').click();")
+        reply = f["wait"]("reply", lambda e: e.get("action") == "decide_consent")
+        # A successful selection can retire this exact caller before its reply.
+        # Its late IPC denial must not be "fixed" by weakening native admission.
+        assert reply["error"] in (None, "untrusted_desktop_caller"), reply
+    if bound:
+        f["wait"]("show_entry_opened")
+        windows = w1_windows(f)
+        assert len(windows) == 1 and windows[0]["snapshot"]["sessionId"] == "fixture-session"
+        assert f["js"]("return location.origin;", windows[0]["label"]) == "https://studio.avibe.bot"
+        assert f["state"]()["state"]["connection"]["committed"]["instance_id"] == "studio"
+        account_loads = [e for e in f["history"][entry_start:]
+                         if e.get("event") == "loaded" and "view=account" in e.get("url", "")]
+        assert len(account_loads) == 1, account_loads
+        assert sum(e.get("event") == "show_entry_opened" for e in f["history"][entry_start:]) == 1
+    else:
+        eventually(f, lambda _: (active(f)["url"] or "").startswith(f["local_origin"]))
+        assert w1_windows(f) == []
+        assert f["state"]()["state"]["connection"]["committed"]["kind"] == "local"
+    assert f["state"]()["state"]["account"]["status"] == "signed_in"
+    assert not [e for e in f["history"] if e.get("event") == "show_entry_failed"]
+
+
+def show_entry_outcome(f, start):
+    """Observe the actual consumer terminal, including a wrong successful open."""
+    eventually(f, lambda _: any(
+        e.get("event") in ("show_entry_opened", "show_entry_failed")
+        for e in f["history"][start:]
+    ))
+    return next(e for e in f["history"][start:]
+                if e.get("event") in ("show_entry_opened", "show_entry_failed"))
+
+
+@pytest.mark.parametrize("account_native", [{"shell": True, "actual_ui": True}], indirect=True)
+@pytest.mark.parametrize("attempt", range(3))
+def test_show_entry_returns_from_remote_to_paired_local_show(account_native, attempt):
+    """F2: ordinary account selection, then an entry bound to discovered local ID."""
+    f = account_native
+    f["policy"]["paired"] = True
+    f["identity"]["instances"] = [catalog_entry()]
+    assert password(f)["ok"]
+    dispatch(f, {"type": "select_instance", "instance_id": "studio"})
+    eventually(f, lambda s: s["state"]["connection"]["committed"].get("instance_id") == "studio")
+    assert active(f)["url"].startswith("https://studio.avibe.bot/")
+    start = len(f["history"])
+    show_entry_click(f, "paired-local-show", {"kind": "local", "instance_id": "local"})
+    outcome = show_entry_outcome(f, start)
+    state = f["state"]()["state"]
+    (f["root"] / "paired-local-result.json").write_text(json.dumps({
+        "outcome": outcome, "local": state["local"], "enrollment": state["enrollment"],
+        "committed": state["connection"]["committed"],
+    }, indent=2))
+    assert outcome["event"] == "show_entry_opened", outcome
+    assert state["connection"]["committed"]["instance_id"] == "local"
+    window = w1_windows(f)[0]
+    assert window["snapshot"]["sessionId"] == "paired-local-show"
+    assert f["js"]("return location.origin;", window["label"]) == f["local_origin"]
+
+
+@pytest.mark.parametrize("account_native", [{"shell": True, "actual_ui": True}], indirect=True)
+def test_show_entry_account_cleanup_failure_blocks_next_click(account_native):
+    """F4: native destruction failure must not become success on a later click."""
+    f = account_native
+    f["send"](action="escape")
+    assert f["wait"]("escaped")["ok"]
+    w1_dom(f, "[...document.querySelectorAll('button')].some(b=>b.textContent==='Apps')")
+    f["present"]("account")
+    account = active(f)["label"]
+    # Existing archive-only fault seam fails the actual destroy_completed call,
+    # before OS removal; this is not a mock Show result or a production change.
+    w1_control(f, "fail", phase="account-destroy")
+    start = len(f["history"])
+    show_entry_click(f, "first")
+    first = show_entry_outcome(f, start)
+    assert first["event"] == "show_entry_failed", first
+    assert any(e.get("event") == "account_destroy_failed" and e["label"] == account
+               for e in f["history"][start:])
+    assert account in [v["label"] for v in f["state"]()["views"]]
+    start = len(f["history"])
+    show_entry_click(f, "second")
+    second = show_entry_outcome(f, start)
+    result = {"first": first, "second": second, "account": account,
+              "views": f["state"]()["views"], "apps": w1_windows(f)}
+    (f["root"] / "account-cleanup-result.json").write_text(json.dumps(result, indent=2))
+    assert second["event"] == "show_entry_failed", result
+    assert result["apps"] == []
+
+
+@pytest.mark.parametrize("account_native", [{"shell": True, "apps": True, "actual_ui": True}], indirect=True)
+@pytest.mark.parametrize("mode", ["local", "public-local", "remote"])
+def test_show_https_links_keep_subpage_reuse_and_instance_cookies(account_native, mode):
+    """The shipping click listener, native owner and React frame consume the same URL."""
+    f = account_native
+    remote = mode == "remote"
+    if remote:
+        committed_remote(f)
+    elif mode == "public-local":
+        f["policy"].update(paired=True, public_access=True)
+        f["send"](action="escape")
+        assert f["wait"]("escaped")["ok"]
+        # The full shell's readiness monitor performs this descriptor read.
+        # The finite fixture has no background monitor.
+        f["send"](action="app_control", operation="refresh-local")
+        f["wait"]("local_descriptor_refreshed")
+        assert f["state"]()["state"]["local"]["remote_access_url"] == "https://local.avibe.bot"
+    else:
+        f["send"](action="escape")
+        assert f["wait"]("escaped")["ok"]
+    origin = f["js"]("return location.origin;")
+    link_origin = "https://local.avibe.bot" if mode == "public-local" else origin
+
+    def click(url, modifiers=None):
+        # Observe the native outcome directly; a JS-result wait can consume a
+        # faster browser fallback event before the caller starts waiting for it.
+        f["send"](action="eval", script="(()=>{const a=document.createElement('a');a.href="
+                  + json.dumps(url) + ";a.target='_blank';"
+                  "a.textContent='Show link';document.body.append(a);"
+                  "a.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,button:0,..."
+                  + json.dumps(modifiers or {}) + "}));a.remove();})();")
+
+    path = "/show/fixture-session/wake-routing?q=two#faces"
+    click(link_origin + path)
+    assert f["wait"]("app_launch_finished")["status"] == "opened"
+    windows = w1_windows(f)
+    assert len(windows) == 1
+    label = windows[0]["label"]
+    expected = origin + "/show/fixture-session/wake-routing?q=two&vibe-embed=1#faces"
+    w1_dom(f, "document.querySelector('iframe')?.contentWindow?.location.href===" + json.dumps(expected), label)
+    document = f["js"]("window.linkDocument=crypto.randomUUID();return window.linkDocument;", label)
+    second = "/show/fixture-session/second?mode=full#end"
+    click(link_origin + second)
+    assert f["wait"]("app_launch_finished")["status"] == "opened"
+    assert [window["label"] for window in w1_windows(f)] == [label]
+    expected = origin + "/show/fixture-session/second?mode=full&vibe-embed=1#end"
+    w1_dom(f, "document.querySelector('iframe')?.contentWindow?.location.href===" + json.dumps(expected), label)
+    assert f["js"]("return window.linkDocument;", label) == document
+    requests = [call for call in f["calls"] if call[1].startswith("/show/fixture-session/")]
+    assert len(requests) >= 2
+    for _, _, headers, _ in requests:
+        assert ("__Host-vibe_remote_session=fixture" in headers.get("cookie", "")) == remote
+        assert "account=synthetic" not in headers.get("cookie", "")
+
+    shared = link_origin + "/p/public-one/chapter?q=2#faces"
+    click(shared)
+    assert f["wait"]("app_launch_finished")["status"] == "opened"
+    shared_window = next(window for window in w1_windows(f) if window["snapshot"]["appId"] == "sharedshow")
+    w1_dom(f, "Boolean(document.querySelector('#shared-route'))", shared_window["label"])
+    assert f["js"]("return location.href;", shared_window["label"]) == shared
+    assert f["js"]("return window.__AVIBE_APP_LAUNCH_PROTOCOL__ ?? null;", shared_window["label"]) is None
+    assert len(w1_windows(f)) == 2
+    other = "https://other.avibe.bot/show/other-session/"
+    click(other)
+    assert f["wait"]("external_browser_request")["url"] == other
+    assert len(w1_windows(f)) == 2
+    # Shared reuse navigates the existing window and keeps its original origin.
+    shared_next = link_origin + "/p/public-one/second?view=full#end"
+    click(shared_next)
+    assert f["wait"]("app_launch_finished")["status"] == "opened"
+    # The JS result probe navigates to a fixture scheme. Wait for the real
+    # request first so the probe cannot cancel WebKit's pending navigation.
+    deadline = time.monotonic() + 10
+    while not any(call[1] == "/p/public-one/second?view=full" for call in f["calls"]):
+        assert time.monotonic() < deadline, "shared reuse did not request the destination"
+        time.sleep(.02)
+    w1_dom(f, "location.href===" + json.dumps(shared_next), shared_window["label"])
+    assert len(w1_windows(f)) == 2
+    # Limited admission redirects remain server-owned. Hand the original /p
+    # link to the browser rather than granting an external origin native access.
+    f["policy"]["shared_admission"] = True
+    limited = link_origin + "/p/limited-one/?invite=fixture#faces"
+    click(limited)
+    assert f["wait"]("external_browser_request")["url"] == limited
+    shared_requests = [call for call in f["calls"] if call[1].startswith("/p/")]
+    assert len(shared_requests) >= 3
+    for _, _, headers, _ in shared_requests:
+        assert ("__Host-vibe_remote_session=fixture" in headers.get("cookie", "")) == remote
+        assert "account=synthetic" not in headers.get("cookie", "")

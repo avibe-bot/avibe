@@ -642,34 +642,63 @@ def test_without_a_verified_backup_nothing_is_uploaded(tmp_path: Path, engine_re
     assert archive not in github.release and github.actions() == []
 
 
-def test_the_guard_covers_the_packaged_engine_and_every_release_the_channel_lists(tmp_path: Path) -> None:
-    """MH-ENGINE-CHANNEL-011: the guard's list is the packaged engine plus every channel-listed release."""
+def test_guard_unions_shipped_bundles_with_live_channel_manifests(tmp_path: Path, monkeypatch) -> None:
+    """MH-ENGINE-CHANNEL-011: a pin from an old stable or RC needs no live channel entry."""
+    from scripts import release_mirror
+    from tests.engine_channel_support import manifest_bytes
 
-    (tmp_path / "packaged").mkdir()
-    packaged, _owned, _built = _manifest(tmp_path / "packaged")
+    repo = tmp_path / "repo"
+    packaged = repo / guard.BUNDLED_MANIFEST
+    packaged.parent.mkdir(parents=True)
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=test", "-c", "user.email=test@example.org",
+                        "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args], check=True)
+
+    git("init", "-q")
+    # Build 2 was shipped by a stable, build 3 only by an RC. Neither is
+    # offered by the channel. An older Avibe tag, a tag without a release,
+    # a draft, and a release without its wheel are not shipment evidence.
+    tags = ["v3.2.5", "v3.2.6", "gh-v3.2.7rc1", "gh-v3.2.7rc2", "gh-v3.2.7rc3", "v3.2.7"]
+    for build, tag in enumerate(tags, start=1):
+        packaged.write_bytes(manifest_bytes(build=build))
+        git("add", ".")
+        git("commit", "-qm", tag)
+        git("tag", tag)
+    releases = [
+        {"tag_name": tag, "published_at": "2026-11-01T00:00:00Z", "draft": tag == "gh-v3.2.7rc3",
+         "assets": [] if tag == "v3.2.7" else [{"name": f"avibe_os-{tag.split('v')[1]}-py3-none-any.whl", "state": "uploaded"}]}
+        for tag in tags if tag != "gh-v3.2.7rc2"
+    ]
+    monkeypatch.setattr(release_mirror, "github_releases", lambda _repo: releases)
+    packaged.write_bytes(manifest_bytes(build=7))
     listed = tmp_path / "listed"
     listed.mkdir()
-    # The packaged release listed again with the same bytes, and two others.
-    (listed / "model-hub-engine-v7.2.149-1.json").write_bytes(packaged.read_bytes())
-    for build in (2, 3):
-        other = json.loads(packaged.read_text(encoding="utf-8"))
-        tag = f"model-hub-engine-v7.2.149-{build}"
-        other["asset_release_tag"] = tag
-        for asset in other["assets"]:
-            asset["url"] = asset["url"].replace("model-hub-engine-v7.2.149-1", tag)
-        (listed / f"{tag}.json").write_text(json.dumps(other), encoding="utf-8")
+    (listed / "live.json").write_bytes(manifest_bytes(build=8))
+    (listed / "also-bundled.json").write_bytes(manifest_bytes(build=3))
 
-    releases = guard.plan_guarded_releases(packaged, listed, tmp_path / "plan")
+    for source, needed in ((listed, [2, 3, 7, 8]), (None, [2, 3, 7])):
+        output = tmp_path / ("plan" if source else "bundles-only")
+        expected = {f"model-hub-engine-v8.0.63-{i}": manifest_bytes(build=i) for i in needed}
+        assert guard.plan_guarded_releases(packaged, source, output, repo=repo) == sorted(expected)
+        assert {p.stem: p.read_bytes() for p in output.iterdir()} == expected
 
-    assert releases == [f"model-hub-engine-v7.2.149-{build}" for build in (1, 2, 3)]
-    assert (tmp_path / "plan" / "model-hub-engine-v7.2.149-1.json").read_bytes() == packaged.read_bytes()
-    assert guard.plan_guarded_releases(packaged, None, tmp_path / "alone") == ["model-hub-engine-v7.2.149-1"]
-    # One release has one manifest.
-    changed = json.loads(packaged.read_text(encoding="utf-8"))
-    changed["assets"][0]["sha256"] = "0" * 64
-    (listed / "model-hub-engine-v7.2.149-1.json").write_text(json.dumps(changed), encoding="utf-8")
+    (listed / "also-bundled.json").write_bytes(manifest_bytes(build=3, salt="conflict"))
     with pytest.raises(guard.ReleaseGuardError, match="two different manifests"):
-        guard.plan_guarded_releases(packaged, listed, tmp_path / "conflict")
+        guard.plan_guarded_releases(packaged, listed, tmp_path / "conflict", repo=repo)
+
+
+def test_release_inventory_outage_fails_primary_but_leaves_master_recoverable(tmp_path, monkeypatch) -> None:
+    from scripts import release_mirror
+
+    def outage(_repo):
+        raise release_mirror.MirrorError("release API unavailable")
+
+    monkeypatch.setattr(release_mirror, "github_releases", outage)
+    packaged, _, _ = _manifest(tmp_path)
+    with pytest.raises(guard.ReleaseGuardError, match="cannot list published Avibe releases"):
+        guard.plan_guarded_releases(packaged, tmp_path / "listed", tmp_path / "primary", repo=tmp_path)
+    assert guard.plan_guarded_releases(packaged, None, tmp_path / "fallback", repo=tmp_path) == ["model-hub-engine-v7.2.149-1"]
 
 
 def test_the_guard_workflow_plans_every_guarded_release_and_recovers_each_through_the_script() -> None:
@@ -693,8 +722,22 @@ def test_the_guard_workflow_plans_every_guarded_release_and_recovers_each_throug
     assert "model_hub_engine_channel.py listed" in plan_run
     assert "model_hub_engine_release_guard.py plan" in plan_run
     # Each release is verified and recovered by the tested script, then backed up under its manifest digest.
-    assert job["needs"] == ["plan"] and job["if"] == "always() && needs.plan.result == 'success'"
-    assert job["strategy"] == {"fail-fast": False, "matrix": {"release": "${{ fromJSON(needs.plan.outputs.releases) }}"}}
+    fallback = workflow["jobs"]["packaged-plan"]
+    for job_name in ("plan", "packaged-plan"):
+        checkout = workflow["jobs"][job_name]["steps"][0]["with"]
+        assert checkout["ref"] == "refs/heads/master" and checkout["fetch-depth"] == 0
+    assert fallback["needs"] == ["plan"] and fallback["if"] == "!cancelled() && needs.plan.result == 'failure'"
+    assert fallback["permissions"] == {"contents": "read"}
+    fallback_run = "\n".join(step.get("run", "") for step in fallback["steps"])
+    assert "release_guard.py plan" in fallback_run and "--listed-dir" not in fallback_run
+    assert job["needs"] == ["plan", "packaged-plan"]
+    assert job["if"] == "!cancelled() && (needs.plan.result == 'success' || needs.packaged-plan.result == 'success')"
+    assert job["strategy"]["fail-fast"] is False
+    assert "needs.plan.result == 'success' && needs.plan.outputs.releases || needs.packaged-plan.outputs.releases" in job["strategy"]["matrix"]["release"]
+    assert fallback["steps"][-1]["with"]["name"] == "model-hub-engine-packaged-manifest"
+    assert job["steps"][1]["with"]["name"] == (
+        "${{ needs.plan.result == 'success' && 'model-hub-engine-guarded-manifests' || 'model-hub-engine-packaged-manifest' }}"
+    )
     assert "guard \\\n" in guard_run and '--manifest "$RUNNER_TEMP/guarded-manifests/$RELEASE.json"' in guard_run
     backup = job["steps"][-1]
     assert backup["with"]["name"] == guard.BACKUP_ARTIFACT_PREFIX + "${{ steps.guard.outputs.sha256 }}"

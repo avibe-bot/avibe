@@ -127,4 +127,54 @@ describe('ApiProvider agent detail transport', () => {
     });
     expect(showToast).not.toHaveBeenCalled();
   });
+
+  it('clears the TTL read cache after successful custom assistant create, update, and remove', async () => {
+    render(<ApiProvider><CaptureApi /></ApiProvider>);
+    await waitFor(() => expect(capturedApi).not.toBeNull());
+
+    const created = {
+      id: 'acp_kimi',
+      name: 'Kimi',
+      command: 'kimi acp',
+      enabled: true,
+      capabilities: { can_resume: true, offers_models: false },
+    };
+
+    // Seed TTL cache for /api/agents (5 s).
+    apiFetch.mockResolvedValueOnce(response({ ok: true, agents: [{ id: 'v1', name: 'vibey' }] }));
+    await expect(capturedApi!.listVibeAgents()).resolves.toMatchObject({
+      agents: [{ id: 'v1', name: 'vibey' }],
+    });
+
+    // Successful create must clear readCacheRef so the next listVibeAgents refetches immediately.
+    apiFetch
+      .mockResolvedValueOnce(response({ ok: true, assistant: created }))
+      .mockResolvedValueOnce(response({ ok: true, agents: [{ id: 'v1', name: 'vibey' }, { id: 'acp_kimi', name: 'acp_kimi' }] }));
+    await capturedApi!.createCustomAssistant({ name: 'Kimi', command: 'kimi acp', trial_id: 'trl_1' });
+    await expect(capturedApi!.listVibeAgents()).resolves.toMatchObject({
+      agents: [{ id: 'v1', name: 'vibey' }, { id: 'acp_kimi', name: 'acp_kimi' }],
+    });
+
+    // Successful update must clear readCacheRef.
+    apiFetch
+      .mockResolvedValueOnce(response({ ok: true, assistant: { ...created, enabled: false } }))
+      .mockResolvedValueOnce(response({ ok: true, agents: [{ id: 'v1', name: 'vibey' }] }));
+    await capturedApi!.updateCustomAssistant('acp_kimi', { enabled: false });
+    await expect(capturedApi!.listVibeAgents()).resolves.toMatchObject({
+      agents: [{ id: 'v1', name: 'vibey' }],
+    });
+
+    // Successful remove must clear readCacheRef.
+    apiFetch
+      .mockResolvedValueOnce(response({ ok: true }))
+      .mockResolvedValueOnce(response({ ok: true, agents: [] }));
+    await capturedApi!.removeCustomAssistant('acp_kimi');
+    await expect(capturedApi!.listVibeAgents()).resolves.toMatchObject({
+      agents: [],
+    });
+
+    const agentReads = apiFetch.mock.calls.filter(([path]) => path === '/api/agents');
+    expect(agentReads).toHaveLength(4);
+    expect(showToast).not.toHaveBeenCalled();
+  });
 });

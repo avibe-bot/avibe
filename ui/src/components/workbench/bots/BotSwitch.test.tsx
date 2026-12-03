@@ -39,6 +39,7 @@ const bot = (handle: string, name: string, builtin = false): Bot => ({
   session_id: `ses_${handle}`,
   builtin,
   hide_details: true,
+  reply_while_working: false,
 });
 const team = [bot('main', 'Vibey', true), bot('cso', 'Security lead'), bot('pm', 'PM')];
 const openProfile = vi.fn();
@@ -59,6 +60,7 @@ const state: BotsState = {
   afterWrite: async () => undefined,
   holdOrder: () => () => undefined,
   setHideDetails: async () => true,
+  setReplyWhileWorking: async () => true,
   openProfile,
   profileRequest: null,
   closeProfile: () => undefined,
@@ -146,7 +148,7 @@ describe('BotConversationTitle', () => {
 
   // docs/plans/bots.md D12: as on the sidebar strip, a full team leaves no Add in the sheet.
   it('has no Add once every place for a custom Bot is taken', () => {
-    renderTitle('ses_cso', { ...state, limit: { count: 5, max: 5 }, atLimit: true });
+    renderTitle('ses_cso', { ...state, limit: { count: 8, max: 8 }, atLimit: true });
     fireEvent.click(screen.getByRole('button', { name: 'bots.switchBot:{"name":"Security lead"}' }));
     const sheet = screen.getByRole('dialog');
     expect(within(sheet).getAllByRole('listitem')).toHaveLength(3);

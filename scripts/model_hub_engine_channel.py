@@ -254,13 +254,14 @@ def baseline_manifests(current: ChannelPayload | None, bundled: Sequence[bytes])
 
 
 def listed_manifests(current: ChannelPayload | None) -> dict[str, bytes]:
-    """The manifest of every release the index lists, withdrawn ones included.
+    """Channel archives to guard, including live rollback targets.
 
-    A withdrawn release keeps its assets, and a rollback target must stay
-    downloadable, so the release guard keeps all of them available.
+    A withdrawn fallback can remain listed to explain an older withdrawal.
+    Its metadata isn't an archive requirement; shipped bundles are guarded
+    independently of what the channel offers.
     """
 
-    return {item.asset_release_tag: item.manifest_bytes for item in (current.releases if current else ())}
+    return baseline_manifests(current, ())
 
 
 # ----- trust roots, verification and signing ---------------------------------
@@ -1037,7 +1038,7 @@ def _build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
 
     authorize_parser = commands.add_parser("authorize", help="Prove this run may use a protected environment.")
-    authorize_parser.add_argument("--environment", required=True, choices=[SIGNER_ENVIRONMENT, WRITER_ENVIRONMENT])
+    authorize_parser.add_argument("--environment", required=True, choices=[SIGNER_ENVIRONMENT, WRITER_ENVIRONMENT, "model-hub-engine-asset-approval"])
     authorize_parser.add_argument("--operation", required=True)
     authorize_parser.add_argument("--require-approval", action="store_true")
 
@@ -1070,7 +1071,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     commands.add_parser("commissioned", help="Print whether Avibe ships a channel key.")
 
-    listed_parser = commands.add_parser("listed", help="Write the manifest of every release the index lists.")
+    listed_parser = commands.add_parser("listed", help="Write the manifests of non-withdrawn releases in the signed index.")
     listed_parser.add_argument("--avault")
     listed_parser.add_argument("--output-dir", type=Path, required=True)
 

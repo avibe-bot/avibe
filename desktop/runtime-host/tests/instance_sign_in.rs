@@ -4,7 +4,7 @@
 //! listener; no real browser, provider, account or passkey is involved.
 use async_trait::async_trait;
 use avibe_runtime_host::instance_client::{
-    account::{Passkeys, SystemBrowser},
+    account::{AccountFlow, Passkeys, SystemBrowser},
     coordinator::{ClientView, Coordinator},
     loopback::CallbackCopy,
     protocol::*,
@@ -113,7 +113,12 @@ impl ClientView for View {
     async fn commit(&self, epoch: Epoch, _: ClientTarget, _: Vec<cookie::Cookie<'static>>) -> Result<(), ClientError> {
         epoch.check()
     }
-    async fn restore(&self, _: Epoch, _: ClientTarget, _: bool) -> Result<(), ClientError> {
+    async fn restore(
+        &self,
+        _: Epoch,
+        _: ClientTarget,
+        _: avibe_runtime_host::instance_client::protocol::RestoreDestination,
+    ) -> Result<(), ClientError> {
         Ok(())
     }
     async fn signed_out(&self, _: Epoch, _: ClientTarget, _: bool) -> Result<(), ClientError> {
@@ -188,6 +193,11 @@ impl SystemBrowser for Browser {
         CallbackCopy {
             done: done.into(),
             failed: failed.into(),
+            server_error: failed.into(),
+            verify_in_app: "Verify in App".into(),
+            cancelled: "Cancelled".into(),
+            timed_out: "Timed out".into(),
+            ..Default::default()
         }
     }
 }
@@ -292,11 +302,7 @@ fn browsers(browsing: Vec<Browsing>) -> Arc<Browser> {
         pages: Arc::new(Mutex::new(vec![])),
     })
 }
-/// Tests that check that a port was released run one at a time, so no other
-/// test's listener is on the port they check. A refused connection proves the
-/// release here because no test in this binary spawns a process: in the
-/// library's tests, where some do, a child can inherit a listener on macOS and
-/// keep its port open (see `unanswered` in loopback.rs).
+/// Keep port-sensitive scenario fixtures serial within this test binary.
 static PORTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn act(client: &Coordinator, action: ClientAction) -> ClientReply {
@@ -395,10 +401,20 @@ async fn provider_sign_in_redeems_its_own_code_and_keeps_the_two_step_gate() {
         .find(|request| request.path == "/api/desktop/session")
         .unwrap();
     assert_eq!(session.body.clone().unwrap()["access_token"], "synthetic-access");
-    // The attempt's port is gone: a late redirect cannot reach a new attempt.
-    assert!(TcpStream::connect(("127.0.0.1", redirect.port().unwrap()))
-        .await
-        .is_err());
+    // Late callbacks can read the terminal page but cannot redeem another code.
+    for path in ["/callback?code=second", "/callback", "/favicon.ico"] {
+        assert!(get(redirect.port().unwrap(), path).await.contains("Verify in App"));
+    }
+    assert_eq!(
+        f.http
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path == "/auth/v1/token")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -438,17 +454,17 @@ async fn the_browsers_last_page_speaks_the_asking_pages_language() {
         (
             json!({"type":"sign_in_with_provider","provider":"google","locale":"zh"}),
             Browsing::Code("c"),
-            "<p>夹具完成。</p>",
+            "<h1>夹具完成。</h1>",
         ),
         (
             json!({"type":"sign_in_with_provider","provider":"google","locale":"zh"}),
             Browsing::Error("error=server_error&error_description=x"),
-            "<p>夹具未完成。</p>",
+            "<h1>夹具未完成。</h1>",
         ),
         (
             json!({"type":"sign_in_with_provider","provider":"google"}),
             Browsing::Error("error=server_error&error_description=x"),
-            "<p>Fixture failed.</p>",
+            "<h1>Fixture failed.</h1>",
         ),
     ];
     for (request, browsing, line) in cases {
@@ -472,15 +488,17 @@ async fn the_browsers_last_page_speaks_the_asking_pages_language() {
             .unwrap();
         let pages = browser.pages.lock().unwrap().clone();
         assert_eq!(pages.len(), 1);
-        assert!(pages[0].ends_with(line), "{}", pages[0]);
+        assert!(pages[0].contains(line), "{}", pages[0]);
     }
 }
 
 #[tokio::test]
 async fn provider_sign_in_answers_each_ending_with_its_code() {
     let _ports = PORTS.lock().await;
-    let cases: [(bool, Browsing, &str); 3] = [
+    let cases: [(bool, Browsing, &str); 5] = [
         (false, Browsing::Nothing, "provider_unavailable"),
+        (true, Browsing::Error("error=access_denied"), "provider_denied"),
+        (true, Browsing::Error("error=server_error&error_code=unexpected_failure&error_description=Multiple+accounts+with+the+same+email+address+in+the+same+linking+domain+detected%3A+default"), "provider_account_conflict"),
         (
             true,
             Browsing::Error("error=access_denied&error_code=provider_email_needs_verification&error_description=x"),
@@ -489,7 +507,7 @@ async fn provider_sign_in_answers_each_ending_with_its_code() {
         (
             true,
             Browsing::Error("error=server_error&error_description=x"),
-            "invalid_or_expired",
+            "provider_server_error",
         ),
     ];
     for (enabled, browsing, code) in cases {
@@ -520,7 +538,7 @@ async fn provider_sign_in_answers_each_ending_with_its_code() {
 /// The browser has no cancel the app can see: abort ends the wait, releases
 /// the port and leaves the window where it is.
 #[tokio::test]
-async fn abort_ends_a_waiting_provider_sign_in_and_frees_its_port() {
+async fn abort_ends_authentication_and_keeps_a_cancelled_result_page() {
     let _ports = PORTS.lock().await;
     let browser = browser(Browsing::Nothing);
     let f = fixture(
@@ -550,7 +568,8 @@ async fn abort_ends_a_waiting_provider_sign_in_and_frees_its_port() {
         .unwrap();
     assert_eq!(ended.error.unwrap().code, "stale_generation");
     assert_eq!(f.client.state().account.status, AccountStatus::SignedOut);
-    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+    assert!(get(port, "/callback?code=late").await.contains("Cancelled"));
+    assert!(f.http.seen.lock().unwrap().iter().all(|r| r.path != "/auth/v1/token"));
     // A signed-in account cannot be aborted out.
     let g = fixture(
         vec![
@@ -708,14 +727,14 @@ async fn an_accepted_passkey_whose_session_read_failed_is_read_again() {
         vec![
             ("/api/passkey-primary/options", primary_options()),
             ("/api/passkey-primary/verify", primary_verified()),
-            ("/api/mobile/session", reply(503, json!({"error":"unavailable"}), None)),
+            ("/api/mobile/session", reply(503, json!({"error":"signed_out"}), None)),
             ("/api/mobile/session", reply(200, signed_in(), None)),
         ],
         None,
         keys.clone(),
     );
     let failed = act(&f.client, ClientAction::SignInWithPasskey).await;
-    assert!(!failed.ok);
+    assert_eq!(failed.error.unwrap().code, "request_failed");
     assert_eq!(failed.state.account.status, AccountStatus::SignedOut);
     let again = act(&f.client, ClientAction::SignInWithPasskey).await;
     assert!(again.ok, "{:?}", again.error);
@@ -747,7 +766,7 @@ async fn an_accepted_passkey_whose_session_read_failed_is_read_again() {
 #[tokio::test]
 async fn an_answered_read_or_another_first_factor_ends_an_accepted_passkey() {
     let keys = passkeys(Ok(json!({"id":"cred","rawId":"cred","type":"public-key"})));
-    let f = fixture(
+    let f = restored_owing_a_second_factor_with_keys(
         vec![
             ("/api/passkey-primary/options", primary_options()),
             ("/api/passkey-primary/verify", primary_verified()),
@@ -757,18 +776,17 @@ async fn an_answered_read_or_another_first_factor_ends_an_accepted_passkey() {
             ("/api/passkey-primary/verify", primary_verified()),
             ("/api/mobile/session", reply(200, signed_in(), None)),
         ],
-        None,
         keys.clone(),
-    );
+    )
+    .await;
+    let saved = f.private.read("account-a").unwrap().unwrap();
     assert!(!act(&f.client, ClientAction::SignInWithPasskey).await.ok);
-    assert_eq!(
-        act(&f.client, ClientAction::SignInWithPasskey)
-            .await
-            .error
-            .unwrap()
-            .code,
-        "signed_out"
-    );
+    let denied = act(&f.client, ClientAction::SignInWithPasskey).await;
+    assert_eq!(denied.error.unwrap().code, "signed_out");
+    assert_eq!(denied.state.account.status, AccountStatus::SecondFactorRequired);
+    assert_eq!(denied.state.account.email.as_deref(), Some("a@example.test"));
+    assert_eq!(saved_account(&f.path).as_deref(), Some("account-a"));
+    assert_eq!(f.private.read("account-a").unwrap(), Some(saved));
     let outcome = act(&f.client, ClientAction::SignInWithPasskey).await;
     assert!(outcome.ok, "{:?}", outcome.error);
     assert_eq!(keys.options.lock().unwrap().len(), 2);
@@ -820,14 +838,152 @@ fn code_sent() -> Vec<(&'static str, Response)> {
         ("/auth/v1/otp", reply(200, json!({}), None)),
     ]
 }
-fn code_verified() -> Vec<(&'static str, Response)> {
+fn code_verified(mailbox: &str) -> Vec<(&'static str, Response)> {
+    let mut projection = signed_in();
+    projection["account"]["email"] = json!(mailbox);
     vec![
-        ("/auth/v1/verify", tokens()),
         (
-            "/api/desktop/session",
-            reply(200, signed_in(), Some("account=fixture; Path=/; Secure; HttpOnly")),
+            "/api/auth/first-party/start",
+            reply(
+                200,
+                json!({"transaction":"t".repeat(43)}),
+                Some("__Host-avibe-sign-in-start=fixture; Secure; HttpOnly; Path=/; SameSite=Lax; Max-Age=600"),
+            ),
         ),
+        (
+            "/api/auth/first-party/email-code",
+            reply(
+                200,
+                json!({"bound":true}),
+                Some("account=fixture; Path=/; Secure; HttpOnly"),
+            ),
+        ),
+        ("/api/mobile/session", reply(200, projection, None)),
     ]
+}
+
+/// AUTH-SETUP-182: a lost read after bound:true retries discovery, never the one-use code.
+#[tokio::test]
+async fn accepted_email_code_discovers_only_and_persists_the_ordinary_session() {
+    let mailbox = "owner@example.test";
+    let mut replies = code_sent();
+    let mut verified = code_verified(mailbox);
+    verified.insert(
+        2,
+        (
+            "/api/mobile/session",
+            reply(503, json!({"error":"private_canary"}), None),
+        ),
+    );
+    replies.extend(verified);
+    let f = fixture(replies, None, passkeys(Err("unused")));
+    assert!(act(&f.client, email_code("  Owner@example.test  ")).await.ok);
+    let verify = || ClientAction::VerifyOtp { code: "123456".into() };
+    assert_eq!(act(&f.client, verify()).await.error.unwrap().code, "request_failed");
+    assert!(act(&f.client, verify()).await.ok);
+    let seen = f.http.seen.lock().unwrap();
+    assert_eq!(
+        seen.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(),
+        [
+            "/api/config/auth",
+            "/auth/v1/otp",
+            "/api/auth/first-party/start",
+            "/api/auth/first-party/email-code",
+            "/api/mobile/session",
+            "/api/mobile/session"
+        ]
+    );
+    assert_eq!(seen[1].body, Some(json!({"email":mailbox,"create_user":true})));
+    assert_eq!(seen[2].body, Some(json!({"email":mailbox,"kind":"email_code"})));
+    assert_eq!(
+        seen[3].body,
+        Some(json!({"transaction":"t".repeat(43),"email":mailbox,"code":"123456"}))
+    );
+    assert!(seen[2..]
+        .iter()
+        .all(|s| !s.headers.contains_key("authorization") && !s.headers.contains_key("apikey")));
+    assert!(seen[2..4].iter().all(|s| s.headers["origin"] == "https://avibe.bot"));
+    assert!(seen[3].headers["cookie"] == "__Host-avibe-sign-in-start=fixture");
+    assert!(seen[4..].iter().all(|s| s.headers["cookie"] == "account=fixture"));
+    let saved = f.private.read("account-xiaoming").unwrap().unwrap();
+    let text = String::from_utf8(saved).unwrap();
+    assert!(text.contains("account=fixture") && !text.contains("sign-in-start"));
+}
+
+#[tokio::test]
+async fn ambiguous_completion_blocks_another_submission_and_unforwarded_requires_an_explicit_one() {
+    for (status, body, first, next) in [
+        (
+            503,
+            json!({"error":"unavailable"}),
+            "code_delivery_unknown",
+            "fresh_code_required",
+        ),
+        (
+            503,
+            json!({"error":"unavailable","code_delivery":"unknown"}),
+            "code_delivery_unknown",
+            "fresh_code_required",
+        ),
+        (
+            200,
+            json!({"bound":false}),
+            "code_delivery_unknown",
+            "fresh_code_required",
+        ),
+        (429, json!({"error":"private_canary"}), "rate_limited", "rate_limited"),
+        (
+            429,
+            json!({"error":"rate_limited","code_delivery":"not_forwarded"}),
+            "rate_limited",
+            "rate_limited",
+        ),
+        (
+            503,
+            json!({"error":"unavailable","code_delivery":"not_forwarded"}),
+            "provider_unavailable",
+            "ok",
+        ),
+        (403, json!({"error":"verification_invalid"}), "invalid_or_expired", "ok"),
+    ] {
+        let mut replies = code_sent();
+        let mut typed = code_verified("owner@example.test");
+        let mut refused = reply(status, body, None);
+        refused.headers.insert("retry-after", "420".parse().unwrap());
+        replies.push(typed.remove(0));
+        replies.push(("/api/auth/first-party/email-code", refused));
+        if next == "ok" {
+            replies.extend(code_verified("owner@example.test"));
+        }
+        let f = fixture(replies, None, passkeys(Err("unused")));
+        assert!(act(&f.client, email_code("owner@example.test")).await.ok);
+        for bad in ["12345", "１２３４５６"] {
+            assert_eq!(
+                act(&f.client, ClientAction::VerifyOtp { code: bad.into() })
+                    .await
+                    .error
+                    .unwrap()
+                    .code,
+                "invalid_or_expired"
+            );
+        }
+        let verify = || ClientAction::VerifyOtp { code: "123456".into() };
+        let error = act(&f.client, verify()).await.error.unwrap();
+        assert_eq!(error.code, first);
+        if status == 429 {
+            assert_eq!(error.retry_after_seconds, Some(420));
+            assert_eq!(serde_json::to_value(&error).unwrap()["retry_after_seconds"], 420);
+        }
+        assert_eq!(f.http.seen.lock().unwrap().len(), 4);
+        let next_reply = act(&f.client, verify()).await;
+        if next == "ok" {
+            assert!(next_reply.ok);
+        } else {
+            assert_eq!(next_reply.error.unwrap().code, next);
+            assert_eq!(f.http.seen.lock().unwrap().len(), 4);
+            assert!(f.private.0.lock().unwrap().is_empty());
+        }
+    }
 }
 
 /// AUTH-SETUP-184/183: after an email code was sent, a passkey sign-in or a provider sign-in that
@@ -841,7 +997,7 @@ async fn a_failed_passkey_or_provider_after_a_code_keeps_that_code() {
         ("/api/passkey-primary/options", primary_options()),
         ("/api/passkey-primary/cancel", reply(200, json!({"ok":true}), None)),
     ]);
-    replies.extend(code_verified());
+    replies.extend(code_verified("old@example.test"));
     let f = fixture(replies, None, passkeys(Err("passkey_cancelled")));
     assert!(act(&f.client, email_code("old@example.test")).await.ok);
     let cancelled = act(&f.client, ClientAction::SignInWithPasskey).await;
@@ -853,7 +1009,7 @@ async fn a_failed_passkey_or_provider_after_a_code_keeps_that_code() {
 
     let mut replies = code_sent();
     replies.push(("/api/config/auth", config(true)));
-    replies.extend(code_verified());
+    replies.extend(code_verified("old@example.test"));
     let f = fixture(
         replies,
         Some(browser(Browsing::Error("error=access_denied&error_description=x"))),
@@ -877,7 +1033,7 @@ async fn the_later_first_factor_wins_over_one_still_waiting() {
     let browser = browser(Browsing::Nothing);
     let mut replies = vec![("/api/config/auth", config(true))];
     replies.extend(code_sent());
-    replies.extend(code_verified());
+    replies.extend(code_verified("new@example.test"));
     let f = fixture(replies, Some(browser.clone()), passkeys(Err("x")));
     let client = f.client.clone();
     let waiting = tokio::spawn(async move { act(&client, google()).await });
@@ -994,7 +1150,7 @@ async fn a_new_attempt_retires_the_waiting_one_and_signs_in() {
         .unwrap()
         .unwrap();
     assert_eq!(first.error.unwrap().code, "stale_generation");
-    assert!(TcpStream::connect(("127.0.0.1", first_port)).await.is_err());
+    assert!(get(first_port, "/callback?code=late").await.contains("Cancelled"));
     let seen = f.http.seen.lock().unwrap().clone();
     let tokens: Vec<_> = seen.iter().filter(|request| request.path == "/auth/v1/token").collect();
     assert_eq!(tokens.len(), 1);
@@ -1422,6 +1578,12 @@ struct Restored {
     _root: tempfile::TempDir,
 }
 async fn restored_owing_a_second_factor(after: Vec<(&'static str, Response)>) -> Restored {
+    restored_owing_a_second_factor_with_keys(after, passkeys(Err("x"))).await
+}
+async fn restored_owing_a_second_factor_with_keys(
+    after: Vec<(&'static str, Response)>,
+    keys: Arc<FakePasskeys>,
+) -> Restored {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("connection.json");
     let store = ConnectionStore::new(path.clone());
@@ -1442,7 +1604,7 @@ async fn restored_owing_a_second_factor(after: Vec<(&'static str, Response)>) ->
         store,
         http.clone(),
         private.clone(),
-        passkeys(Err("x")),
+        keys,
         Arc::new(View),
     ));
     client.restore_account().await.unwrap();
@@ -1936,4 +2098,91 @@ async fn the_same_account_finishing_its_second_factor_erases_nothing() {
     assert!(l.keychain.erased.lock().unwrap().is_empty());
     assert!(l.keychain.jar(B).is_some_and(|jar| jar.contains("account=done;")));
     assert_eq!(saved_account(&l.path).as_deref(), Some(B));
+}
+
+/// AUTH-SETUP-183: receiving a code must never claim success before exchange and storage.
+#[tokio::test]
+async fn a_failed_exchange_or_account_save_serves_failure_without_redeeming_again() {
+    for fail_save in [false, true] {
+        let browser = browser(Browsing::Code("synthetic-code"));
+        let mut replies = vec![("/api/config/auth", config(true))];
+        if fail_save {
+            replies.extend([
+                ("/auth/v1/token", tokens()),
+                (
+                    "/api/desktop/session",
+                    reply(200, signed_in(), Some("account=fixture; Path=/; Secure; HttpOnly")),
+                ),
+            ]);
+        } else {
+            replies.push(("/auth/v1/token", reply(500, json!({}), None)));
+        }
+        let f = fixture(replies, Some(browser.clone()), passkeys(Err("x")));
+        if fail_save {
+            std::fs::remove_file(f._root.path().join("connection.json")).unwrap();
+            std::fs::create_dir(f._root.path().join("connection.json")).unwrap();
+        }
+        let result = act(&f.client, google()).await;
+        assert!(!result.ok);
+        tokio::time::timeout(Duration::from_secs(3), browser.redirected.notified())
+            .await
+            .unwrap();
+        let first = browser.pages.lock().unwrap()[0].clone();
+        assert!(first.contains("Fixture failed.") && !first.contains("Fixture done."));
+        assert_eq!(get(redirect_port(&browser, 0), "/callback?code=second").await, first);
+        assert_eq!(
+            f.http
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path == "/auth/v1/token")
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn retaining_the_result_owner_does_not_make_a_failed_exchange_reusable() {
+    let f = fixture(
+        vec![
+            ("/api/config/auth", config(true)),
+            ("/auth/v1/token", reply(500, json!({}), None)),
+        ],
+        None,
+        passkeys(Err("x")),
+    );
+    let epoch = Epoch::new(Arc::new(std::sync::atomic::AtomicU64::new(1)), 1);
+    let mut attempt = AccountFlow::start_provider_sign_in(
+        SignInProvider::Google,
+        f.http.clone(),
+        epoch.clone(),
+        &CallbackCopy::default(),
+    )
+    .await
+    .unwrap();
+    let mut flow = AccountFlow::new(f.http.clone(), false);
+    let mut state = f.client.state();
+    assert!(flow
+        .finish_provider_sign_in(&mut attempt, "first".into(), epoch.clone(), &mut state)
+        .await
+        .is_err());
+    assert_eq!(
+        flow.finish_provider_sign_in(&mut attempt, "second".into(), epoch, &mut state)
+            .await
+            .unwrap_err()
+            .code,
+        "invalid_action"
+    );
+    assert_eq!(
+        f.http
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path == "/auth/v1/token")
+            .count(),
+        1
+    );
 }

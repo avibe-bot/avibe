@@ -1126,6 +1126,36 @@ async def test_a_use_request_without_a_readable_200_is_unknown_and_sent_once(ven
     assert len(_vendor_writes(engine)) == 1
 
 
+async def test_quota_and_card_answers_omit_private_display_fields(tmp_path, monkeypatch):
+    """MH-QUOTA-047: Wrong values in display fields are private on all three quota surfaces."""
+
+    vendor = _ChatGPT(held=2)
+    plan, label = "private-plan@example.invalid", "OpaqueWindowMarker123456789"
+
+    def respond(method, url, data):
+        answer = vendor(method, url, data)
+        if url.endswith("/usage"):
+            report = json.loads(answer["body"])
+            window = {"primary_window": {"used_percent": 17, "limit_window_seconds": 18000}}
+            return _body({**report, "plan_type": plan, "rate_limit": window,
+                          "additional_rate_limits": [{"limit_name": label, "rate_limit": window}]})
+        return answer
+
+    service, source = _stack(tmp_path, monkeypatch, "openai", respond)
+    summary = await service.quota_summary(force=True)
+    press = {"kind": "account", "count": 2}
+    used = await service.use_reset_card(source.source_id, press)
+    assert used["use"]["outcome"] == "used"
+    with pytest.raises(ModelHubError) as refused:
+        await service.use_reset_card(source.source_id, press)
+    assert (refused.value.status, refused.value.code) == (409, "reset_card_count_changed")
+    for quota in (summary, used["quota"], refused.value.data["quota"]):
+        row = quota["sources"][0]
+        assert row["plan"] is None and row["windows"][0]["used_pct"] == 17
+    surfaces = json.dumps([summary, used, refused.value.data])
+    assert plan not in surfaces and label not in surfaces
+
+
 async def test_one_engine_post_picks_matching_kind_and_uses_fresh_quota(tmp_path, monkeypatch, caplog):
     """MH-QUOTA-047: The card is chosen by kind and earliest expiry, not the vendor's next one; one request is sent; the limits returned are read afterwards; a paused account resumes; nothing of the vendor's reaches any surface."""
 

@@ -2,7 +2,7 @@
 // model providers, AI assistants) and the dialogs it opens, served through the design network stub.
 // The journey reads the config, each assistant's CLI and connection, the Model Hub (sources, agent
 // supply, routes, the gateway engine), and each card's built-in Agent.
-import type { BackendConnectionState, BackendRuntimeInfo, ClaudeAuthState, CliStatus, CodexAuthState, OpencodeProvider, VibeAgentFull } from '@/context/ApiContext';
+import type { AntigravityAuthState, BackendConnectionState, BackendRuntimeInfo, ClaudeAuthState, CliStatus, CodexAuthState, OpencodeProvider, VibeAgentFull } from '@/context/ApiContext';
 import type { MigrationItem, RuntimeHealth, Source, SuppliedModel } from '@/components/settings/models/types';
 
 import { agentBrief } from '../agents/fixtures';
@@ -25,6 +25,7 @@ export const setupConfig = {
     claude: { ...settingsConfig.agents.claude, enabled: false },
     codex: { ...settingsConfig.agents.codex, enabled: false },
     opencode: { ...settingsConfig.agents.opencode, enabled: false },
+    antigravity: { enabled: false, cli_path: 'agy', auto_update: true },
   },
 };
 
@@ -83,7 +84,7 @@ export const candidatesApi = {
 
 // ── Assistants ──────────────────────────────────────────────────────────
 
-type Cli = 'claude' | 'codex' | 'opencode';
+type Cli = 'claude' | 'codex' | 'opencode' | 'antigravity';
 type Assistant = Cli | 'vibey';
 
 export type AssistantSpec = {
@@ -101,30 +102,41 @@ export type AssistantSpec = {
   auth?: BackendConnectionState['auth'];
 };
 
-/** Each assistant on the gateway, with the model its built-in Agent uses and the source serving it. */
+/** Each assistant on the gateway, with the model its built-in Agent uses and the source serving it.
+ *  Antigravity runs outside Model Hub (direct sign-in). */
 const DEFAULT_ASSISTANTS: Record<Assistant, AssistantSpec> = {
   vibey: { model: 'gpt-5.6-sol' },
   claude: { model: 'claude-opus-5' },
   codex: { model: 'gpt-5.6-sol' },
   opencode: { model: 'gpt-5.6-sol' },
+  antigravity: { model: 'gemini-4-neon', mode: 'direct', auth: 'none' },
 };
 
 const VERSIONS: Record<Cli, [string, string]> = {
   claude: ['2.1.30', '2.1.32'],
   codex: ['0.66.0', '0.66.2'],
   opencode: ['1.4.11', '1.4.13'],
+  antigravity: ['1.5.16', '1.5.16'],
+};
+
+const CLI_BINARIES: Record<Cli, string> = {
+  claude: 'claude',
+  codex: 'codex',
+  opencode: 'opencode',
+  antigravity: 'agy',
 };
 
 const cliRuntime = (name: Cli, spec: AssistantSpec): BackendRuntimeInfo => {
   const status = spec.cli ?? 'ok';
   const [current, latest] = VERSIONS[name];
+  const binary = CLI_BINARIES[name];
   return {
     ok: true,
     name,
     enabled: spec.enabled ?? false,
     auto_update: true,
-    cli_path: name,
-    resolved_path: status === 'missing' ? null : `/Users/demo/.local/bin/${name}`,
+    cli_path: binary,
+    resolved_path: status === 'missing' ? null : `/Users/demo/.local/bin/${binary}`,
     installed: status !== 'missing',
     status,
     reason: status === 'missing' ? 'not_found' : null,
@@ -203,8 +215,9 @@ export function setupFixtures({
     agents: Object.fromEntries(Object.entries(setupConfig.agents).map(([name, value]) =>
       [name, name in specs && name !== 'vibey' ? { ...value, enabled: specs[name as Assistant].enabled ?? false } : value])),
   };
-  // Each assistant routes its model through the first source that supplies it.
-  const agentSpecs: AgentSpec[] = (Object.keys(specs) as Assistant[]).map((backend) => {
+  // Each Model Hub assistant routes its model through the first source that supplies it.
+  const hubBackends = ['vibey', 'claude', 'codex', 'opencode'] as const;
+  const agentSpecs: AgentSpec[] = hubBackends.map((backend) => {
     const spec = specs[backend];
     const routes: AgentSpec['routes'] = {};
     for (const src of sources) {
@@ -224,6 +237,7 @@ export function setupFixtures({
   const reads: Record<string, unknown> = {
     ...hubApi({ sources, agents: agentSpecs, runtime: runtime(health, !gatewayOff), migration }),
     '/api/config': config,
+    '/api/settings/assistants': { ok: true, assistants: [] },
     '/api/agents': { ok: true, agents, default_agent_name: 'vibey' },
     // The providers screen starts an engine that is not running; the start answers with the engine as it is.
     '/api/models/runtime/start': ok({ runtime: runtime(health, !gatewayOff) }),
@@ -315,10 +329,28 @@ const signIns = {
   chatgpt: awaiting('flow_chatgpt', { url: 'https://auth.openai.com/oauth/authorize?client_id=app_EMoamEEZ73f0CkXaXp7hrann&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback', callback_kind: 'redirect' }),
 };
 
+const antigravitySignedOut: AntigravityAuthState = {
+  ok: true,
+  auth_mode: 'oauth-personal',
+  authenticated: false,
+  credentials_present: false,
+  catalog_available: true,
+  cli_installed: true,
+  cli_version: '1.5.16',
+  has_api_key: false,
+  api_key_masked: null,
+  base_url: null,
+  gcp_project: null,
+  gcp_location: null,
+  adc_present: false,
+  adc_command: 'gcloud auth application-default login',
+};
+
 /** The reads and sign-in answers behind the connection dialogs, for assistants that are not signed in. */
 export const connectionApi: Record<string, unknown> = {
   '/api/backend/claude/auth': claudeSignedOut,
   '/api/backend/codex/auth': codexSignedOut,
+  '/api/backend/antigravity/auth': antigravitySignedOut,
   '/api/backend/opencode/providers': opencodeCatalog,
   '/api/backend/claude/auth/oauth/start': signIns.claude,
   '/api/backend/claude/auth/oauth/status/flow_claude': signIns.claude,

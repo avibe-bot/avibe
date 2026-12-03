@@ -35,13 +35,16 @@ struct DirectIrohStreamTag: Equatable, Sendable {
 }
 
 enum DirectIrohReport: Equatable, Sendable {
+    /// A validated instance answer ended without a usable link. Emitted after retry scheduling
+    /// so a synchronous consumer can change the selection without leaving work behind.
+    case answeredWithoutLink
     /// A path to the instance answered a CONNECT. `generation` is the
     /// rendezvous answer's.
     case usable(generation: String)
     /// The network changed and the path is being probed again.
     case verifying
     /// The path is gone, or its probe failed.
-    case lost
+    case lost(DirectLossCause)
     /// The App went to the background: everything stopped, and the path is
     /// gone.
     case lostToBackground
@@ -222,6 +225,39 @@ final class DirectIrohTransport {
         case candidateFailure
         /// An answer that had run out was renewed.
         case renewal
+        /// The path is waiting on probation and carries nothing: it is
+        /// asked once a minute whether it still answers.
+        case probation
+    }
+
+    /// Which path a connection was last found to have selected, and how
+    /// often that was another than the time before (`DirectPathMark`).
+    ///
+    /// Every observation is a read of the connection made now, under this
+    /// lock: after a report of the path watch, on whichever thread the
+    /// binding reports on, and at each read of the mark on the main actor.
+    /// What a report itself carries is not compared: it is the state as the
+    /// binding found it, and may be delivered after the path has moved on.
+    /// Reading under the lock keeps two observations from crossing, so the
+    /// paths noted are in the order they were selected.
+    private final class PathFence: @unchecked Sendable {
+        private let lock = NSLock()
+        private var path: String?
+        private var moves = 0
+
+        /// Reads the selected path with `read` and notes it. Returns what
+        /// was read and how often, so far, a read found another path than
+        /// the read before.
+        func observe(_ read: () -> DirectSelectedPathRead?) -> (path: DirectSelectedPathRead?, moves: Int) {
+            lock.withLock {
+                let found = read()
+                if found?.identity != path {
+                    path = found?.identity
+                    moves += 1
+                }
+                return (found, moves)
+            }
+        }
     }
 
     /// One endpoint and one connection, for one accepted answer.
@@ -244,6 +280,8 @@ final class DirectIrohTransport {
         /// that reports changes.
         var lastPath: DirectPathKind?
         var pathWatch: (any DirectPathWatch)?
+        /// For a measurement's fence (`markedPath`).
+        let pathFence = PathFence()
 
         init(id: Int, offer: DirectRendezvousOffer, link: Link, authority: DirectIrohAuthority) {
             self.id = id
@@ -338,6 +376,19 @@ final class DirectIrohTransport {
 
     /// Consecutive failures: the index into the retry ladder.
     private var failures = 0
+    /// Dials in a row that connected and whose probe got no `200`, for one
+    /// instance on one network, and the time before which it is not dialled
+    /// again (`DirectIrohTiming.probeHoldAfter`). Kept across everything
+    /// that restarts the ladder.
+    private struct ProbeFailures {
+        let host: String
+        let store: UUID
+        /// The network they were counted on (`DirectIrohNetworkMonitoring.identity`).
+        let network: Data?
+        var count: Int
+        var holdUntil: TimeInterval?
+    }
+    private var probeFailures: ProbeFailures?
     private var pageRetries = 0
     private var isSpacingFailureProbes = false
     /// The highest path generation seen in a tag, and the lowest still
@@ -467,6 +518,22 @@ final class DirectIrohTransport {
         startProbe(.candidateFailure)
     }
 
+    /// The usable path is waiting on probation and carries nothing: one
+    /// probe, the same single stream and CONNECT as any other, bounded by
+    /// `probeSeconds` and closed at once. It keeps the instance from closing
+    /// a connection that has had no stream, and shows the path still
+    /// carries something, which keep-alives do not. Never two at a time. A
+    /// pass reports nothing; a failure is a loss, with the connection's own
+    /// close reason if it has one. The lease is neither read as renewed nor
+    /// extended by it.
+    func probeWaitingPath() {
+        reconcileLease()
+        guard let session, session.isUsable, probeStamp == nil else {
+            return
+        }
+        startProbe(.probation)
+    }
+
     /// Opens one stream over the path reported usable for `tag`. Throws
     /// when that path is gone or the tag is stale, and at once when the
     /// caller's task is cancelled. A stream that opens after either is
@@ -558,6 +625,14 @@ final class DirectIrohTransport {
             !isInBackground,
             DirectIrohProbe.connectHead(for: selection.host) != nil
         else {
+            return
+        }
+        if session == nil, let wait = probeHoldRemaining() {
+            // The last links to this instance connected and carried
+            // nothing: whatever asked now (a new selection, a return, an
+            // update of the same network, the ladder), the rendezvous is
+            // asked and the instance dialled when the wait is over.
+            scheduleFetch(after: wait)
             return
         }
         let key: DirectIrohLaunchKey
@@ -655,10 +730,11 @@ final class DirectIrohTransport {
             // The newest accepted answer speaks for the instance: whatever
             // an earlier one started, a dial under way included, ends.
             cancelDial()
-            guard endSessionReportingLoss() else {
+            guard endSessionReportingLoss(.lost(.notReady)) else {
                 return
             }
             scheduleFetch(after: TimeInterval(retryAfterSeconds))
+            emit(.answeredWithoutLink)
         case .ready(let offer):
             // The instance issued the answer after the request was sent, so
             // a deadline counted from then is never later than the
@@ -713,7 +789,14 @@ final class DirectIrohTransport {
             // A new endpoint key, address set or relay. The old path is retired
             // before the new one is dialled: new connections use the
             // public origin until the new path answers.
-            guard endSessionReportingLoss() else {
+            guard endSessionReportingLoss(.lost(.superseded)) else {
+                return
+            }
+            if let wait = probeHoldRemaining() {
+                // This answer was asked for before the wait began (a dial
+                // was still under way then): it is not dialled either. The
+                // rendezvous is asked again when the wait is over.
+                scheduleFetch(after: wait)
                 return
             }
             startDial(under: accepted, key: key, host: selection.host)
@@ -832,7 +915,59 @@ final class DirectIrohTransport {
         let ladder = timing.retryLadder
         let delay = ladder.isEmpty ? 1 : ladder[min(failures, ladder.count - 1)]
         failures += 1
-        scheduleFetch(after: delay)
+        scheduleFetch(after: max(delay, probeHoldRemaining() ?? 0))
+    }
+
+    // MARK: A link that connects and carries nothing
+
+    /// A dial connected and its probe then ended without the instance's
+    /// `200`. From the `probeHoldAfter`th in a row, for this instance on
+    /// this network, the next dial waits.
+    private func probeFailedAfterConnecting() {
+        guard let selection else {
+            return
+        }
+        let network = network.identity()
+        var counted = ProbeFailures(
+            host: selection.host, store: selection.storeIdentifier, network: network, count: 0, holdUntil: nil
+        )
+        if let known = probeFailures,
+           known.host == counted.host, known.store == counted.store, known.network == network {
+            counted = known
+        }
+        counted.count += 1
+        let waits = timing.probeHoldSeconds
+        if counted.count >= timing.probeHoldAfter, !waits.isEmpty {
+            let wait = waits[min(counted.count - timing.probeHoldAfter, waits.count - 1)]
+            counted.holdUntil = uptime() + wait
+            Self.logger.info(
+                "Direct transport: \(counted.count, privacy: .public) links connected and carried nothing; the next dial waits \(Int(wait), privacy: .public) s"
+            )
+        }
+        probeFailures = counted
+    }
+
+    /// How long the selected instance is not to be dialled yet, if at all.
+    /// The count is the instance's on the network it was made on: asked for
+    /// another instance or on another network, it is dropped.
+    private func probeHoldRemaining() -> TimeInterval? {
+        guard let known = probeFailures else {
+            return nil
+        }
+        guard
+            let selection,
+            known.host == selection.host,
+            known.store == selection.storeIdentifier,
+            known.network == network.identity()
+        else {
+            probeFailures = nil
+            return nil
+        }
+        guard let until = known.holdUntil else {
+            return nil
+        }
+        let remaining = until - uptime()
+        return remaining > 0 ? remaining : nil
     }
 
     private func scheduleFetch(after seconds: TimeInterval) {
@@ -965,12 +1100,13 @@ final class DirectIrohTransport {
                     }
                 )
             }
+            // The handshake already proves the identity that was dialled;
+            // this is the second line.
+            guard connection.remoteEndpointID == offer.endpointID else {
+                connection.close()
+                throw DirectIrohError.wrongPeer
+            }
             do {
-                // The handshake already proves the identity that was
-                // dialled; this is the second line.
-                guard connection.remoteEndpointID == offer.endpointID else {
-                    throw DirectIrohError.wrongPeer
-                }
                 try await DirectIrohProbe.run(
                     on: connection,
                     host: host,
@@ -979,7 +1115,7 @@ final class DirectIrohTransport {
                 )
             } catch {
                 connection.close()
-                throw error
+                throw ProbeFailure(underlying: error)
             }
             return .success(Link(endpoint: endpoint, connection: connection))
         } catch {
@@ -989,7 +1125,24 @@ final class DirectIrohTransport {
             Task {
                 await endpoint.close()
             }
-            return .failure(DialFailure(underlying: error, local: local))
+            let probe = error as? ProbeFailure
+            return .failure(DialFailure(
+                underlying: probe?.underlying ?? error, local: local, carriedNothing: probe?.isVerdict ?? false
+            ))
+        }
+    }
+
+    /// The probe of a connection that had just been made did not end with
+    /// the instance's `200`.
+    private struct ProbeFailure: Error {
+        let underlying: Error
+
+        /// Whether that says something of the link: it does unless the
+        /// probe was not allowed to finish (the answer's lifetime ran out,
+        /// or the dial was given up).
+        var isVerdict: Bool {
+            let own = underlying as? DirectIrohError
+            return own != .stale && own != .cancelled && !(underlying is CancellationError)
         }
     }
 
@@ -998,6 +1151,8 @@ final class DirectIrohTransport {
     private struct DialFailure: Error {
         let underlying: Error
         let local: DirectAddressFamilies?
+        /// The dial connected, and its probe then got no `200`.
+        let carriedNothing: Bool
     }
 
     /// Records how an attempt ended, for `pathDiagnostics` and the log.
@@ -1028,10 +1183,16 @@ final class DirectIrohTransport {
         guard case .success(let link) = outcome else {
             if case .failure(let failure) = outcome {
                 recordAttempt(offer, local: (failure as? DialFailure)?.local, path: nil)
+                // A dial that did not connect is not one of them, and
+                // ends nothing: only a dial that passes does.
+                if (failure as? DialFailure)?.carriedNothing == true {
+                    probeFailedAfterConnecting()
+                }
             }
             Self.logger.info("Direct transport: no path to the instance")
             dropLease()
             scheduleRetry()
+            emit(.answeredWithoutLink)
             return
         }
         stamp += 1
@@ -1042,6 +1203,7 @@ final class DirectIrohTransport {
             authority: DirectIrohAuthority(deadline: accepted.deadline, clock: uptime)
         )
         self.session = session
+        probeFailures = nil
         session.lastPath = link.connection.selectedPath
         recordAttempt(offer, local: link.endpoint.localFamilies, path: session.lastPath)
         watchPath(of: session)
@@ -1073,23 +1235,27 @@ final class DirectIrohTransport {
         let connection = session.link.connection
         let id = session.id
         Task { @MainActor [weak self] in
-            await connection.closed()
-            self?.connectionDidClose(id)
+            let text = await connection.closed()
+            self?.connectionDidClose(id, text)
         }
     }
 
-    private func connectionDidClose(_ id: Int) {
+    private func connectionDidClose(_ id: Int, _ text: String) {
         guard let session, session.id == id else {
             return
         }
-        sessionDidEnd(retryNow: false)
+        // Our own lease comes first: a connection this App had no more
+        // right to use did not die of its path, however it ended. The
+        // deadline is read here too, in case its timer has not run yet.
+        let expired = session.isExpired || (lease.map { uptime() >= $0.deadline } ?? false)
+        sessionDidEnd(retryNow: false, cause: expired ? .leaseExpired : DirectLossCause(closeText: text))
     }
 
-    /// The path is gone: it is reported, closed, and the next attempt is
-    /// arranged.
-    private func sessionDidEnd(retryNow: Bool) {
-        Self.logger.info("Direct transport: lost")
-        guard endSessionReportingLoss() else {
+    /// The path is gone: it is reported with its cause, closed, and the
+    /// next attempt is arranged.
+    private func sessionDidEnd(retryNow: Bool, cause: DirectLossCause) {
+        Self.logger.info("Direct transport: lost (\(cause.rawValue, privacy: .public))")
+        guard endSessionReportingLoss(.lost(cause)) else {
             return
         }
         cancelFetch()
@@ -1131,6 +1297,9 @@ final class DirectIrohTransport {
             counts.probesAfterCandidateFailure += 1
         case .renewal:
             counts.probesAfterRenewal += 1
+        case .probation:
+            // Not a check of a path in use: it is in no count.
+            break
         }
         probeTask = Task { @MainActor [weak self] in
             let verdict: ProbeVerdict
@@ -1167,7 +1336,23 @@ final class DirectIrohTransport {
         case .passed:
             break
         case .failed:
-            sessionDidEnd(retryNow: reason == .networkChange)
+            // A probe also fails on a connection that has just closed. A
+            // close the instance sent (or this App's own), read now, says
+            // more than the probe's failure and comes first: it is not a
+            // dead path. After that, a
+            // loss the network change's own probe found is the network
+            // change's, whatever the connection says of itself; any other
+            // probe's failure is the connection's own end if it has one.
+            let closed = session.link.connection.closeReason.map(DirectLossCause.init(closeText:))
+            let cause: DirectLossCause
+            if let closed, closed.linkEnd == .instanceEnded {
+                cause = closed
+            } else if reason == .networkChange {
+                cause = .networkChange
+            } else {
+                cause = closed ?? .probeTimeout
+            }
+            sessionDidEnd(retryNow: reason == .networkChange, cause: cause)
             return
         case .refused:
             // The probe was not allowed to finish, and the lease in force
@@ -1194,6 +1379,9 @@ final class DirectIrohTransport {
         case .renewal:
             session.isUsable = true
             emit(.usable(generation: session.offer.generation))
+        case .probation:
+            // It answers: nothing changes, and nothing is reported.
+            break
         }
     }
 
@@ -1250,7 +1438,7 @@ final class DirectIrohTransport {
     /// report led to. `false` when the report led to new work here (another
     /// selection, a return to the foreground, a new attempt): that work is
     /// its owner's, and the caller does nothing more.
-    private func endSessionReportingLoss(_ report: DirectIrohReport = .lost) -> Bool {
+    private func endSessionReportingLoss(_ report: DirectIrohReport) -> Bool {
         guard let ending = detachSession() else {
             return true
         }
@@ -1278,7 +1466,13 @@ final class DirectIrohTransport {
     /// runs on (relay, IPv4, IPv6) while the session is current and usable.
     private func watchPath(of session: Session) {
         let id = session.id
-        session.pathWatch = session.link.connection.watchSelectedPath { [weak self] kind in
+        let fence = session.pathFence
+        let connection = session.link.connection
+        session.pathWatch = connection.watchSelectedPath { [weak self, weak connection] kind in
+            // A report says that the paths changed: the selected one is
+            // read now, here, not a turn of the main actor later. Found to
+            // be the one it was, nothing changes (`PathFence`).
+            _ = fence.observe { connection?.selectedPathRead }
             Task { @MainActor [weak self] in
                 self?.pathDidChange(to: kind, session: id)
             }
@@ -1424,12 +1618,14 @@ extension DirectIrohStreamTag {
 extension DirectPathReport {
     init(_ report: DirectIrohReport) {
         switch report {
+        case .answeredWithoutLink:
+            self = .answeredWithoutLink
         case .usable(let generation):
             self = .usable(generation: generation)
         case .verifying:
             self = .verifying
-        case .lost:
-            self = .lost
+        case .lost(let cause):
+            self = .lost(cause)
         case .lostToBackground:
             self = .lostToBackground
         case .pathChanged(let kind):
@@ -1457,6 +1653,36 @@ extension DirectIrohTransport: DirectTransporting {
         // Read apart from `current`: kept only while the two agree.
         let selected = connection?.selectedPathDetail.flatMap { $0.kind == current ? $0 : nil }
         return DirectPathDiagnostics(current: current, attempts: attempts, selected: selected)
+    }
+
+    /// The path the usable session's connection runs on now, read now, with
+    /// its mark (`DirectMarkedPath`). The read is an observation like the
+    /// one a report of the watch causes: it finds a change of the selected
+    /// path that has not been reported yet, and the change stays counted if
+    /// the path changes back. Nil from the moment the answer the path was
+    /// admitted under has run out, by the clock.
+    var markedPath: DirectMarkedPath? {
+        // Without a watch nothing is told of a path that changed and
+        // changed back between two reads. The watch ends only with its
+        // connection, whose end ends the session.
+        guard let session, session.isUsable, session.pathWatch != nil else {
+            return nil
+        }
+        let connection = session.link.connection
+        let observed = session.pathFence.observe { connection.selectedPathRead }
+        // `isUsable` turns false at the answer's deadline only once the
+        // timer for it has run on this actor. Streams opened before go on
+        // carrying, so a request could be answered and counted in between.
+        // The deadline is read from the clock here, at the observation
+        // itself. Only read: ending the path stays the timer's work
+        // (`reconcileLease`).
+        guard session.authority.isWithinDeadline, let labels = observed.path?.labels else {
+            return nil
+        }
+        return DirectMarkedPath(
+            mark: DirectPathMark(connection: session.id, moves: observed.moves),
+            path: labels
+        )
     }
 
     func select(
@@ -1496,7 +1722,13 @@ final class DirectRendezvousWebViewSource {
         appModel?.directRendezvousWebView(for: selection)
     }
 
-    /// The transport's `fetchRendezvous`.
+    /// Which of the listener's failures an answered request has carried.
+    private var faultReport = DirectListenerFaultReport()
+
+    /// The transport's `fetchRendezvous`. Each request also reports the
+    /// failures of the App's own listener that no answered request has
+    /// carried yet, so that the instance's log has them without anyone
+    /// asking. A request that fails reports them again with the next.
     var fetch: DirectIrohRendezvousFetch {
         { [weak self] selection, clientEndpointID in
             guard
@@ -1505,11 +1737,48 @@ final class DirectRendezvousWebViewSource {
             else {
                 throw DirectRendezvousFetchError.pageNotReady
             }
-            return try await DirectRendezvousFetcher.fetch(
+            let faults = self?.faultReport.pending(
+                from: self?.appModel?.directListenerFailures ?? []
+            ) ?? []
+            // And the App's slow store removals, the same way.
+            let removals = SlowStoreRemovals.shared.pending
+            // And the account of which leg carried the pages' connections:
+            // the minutes that are over, until a request is answered.
+            // Only this instance's, under this account's store.
+            let scope = DirectPathUse.Scope(store: selection.storeIdentifier, host: selection.host)
+            let use = DirectPathUse.shared.pending(for: scope)
+            // And the hand-overs its page asked for, one record each.
+            let handovers = DirectPathUse.shared.pendingHandovers(for: scope)
+            // And the probation level of its link, minute by minute.
+            let pathGuard = DirectPathUse.shared.pendingGuard(for: scope)
+            // And this App's measured cold starts, the same way.
+            let starts = ColdStartTimings.shared.pending
+            // And why the public leg failed, and how often the App went
+            // around its listener, by cause.
+            let publicFaults = DirectPublicFaults.shared.pending
+            let fallbacks = DirectRouteFallbacks.shared.pending
+            let answer = try await DirectRendezvousFetcher.fetch(
                 in: webView,
                 origin: origin,
-                clientEndpointID: clientEndpointID
+                clientEndpointID: clientEndpointID,
+                listenerFaults: faults,
+                slowStoreRemovalsMs: removals.map(\.milliseconds),
+                pathUse: use,
+                startup: starts.map(\.json),
+                handovers: handovers.json,
+                publicFaults: publicFaults.map(\.json),
+                routeFallbacks: fallbacks.map(\.json),
+                pathGuard: pathGuard.json
             )
+            self?.faultReport.answered(faults)
+            SlowStoreRemovals.shared.answered(removals)
+            ColdStartTimings.shared.answered(starts)
+            DirectPublicFaults.shared.answered(publicFaults)
+            DirectRouteFallbacks.shared.answered(fallbacks)
+            DirectPathUse.shared.answered(use)
+            DirectPathUse.shared.answered(handovers)
+            DirectPathUse.shared.answered(pathGuard)
+            return answer
         }
     }
 }

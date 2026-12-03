@@ -12,7 +12,9 @@ every input's ``[Now: ...]`` line (``core/agent_input.py``) carries them.
 Tool snippets and rules ported from Pi (MIT, Copyright (c) 2025 Mario Zechner),
 ``packages/coding-agent/src/core/system-prompt.ts`` and
 ``packages/coding-agent/src/core/tools/{read,write,edit,bash}.ts`` at ``7fbbd5f``;
-Pi-specific lines (its docs, ``PI_*`` variables) are left out. Avibe's deviations:
+Pi-specific lines (its docs, ``PI_*`` variables) and its ``Be concise in your
+responses`` style rule (response verbosity follows user preference and context)
+are left out. Avibe's deviations:
 the preamble (owner product decision, 2026-10-10) replaces Pi's coding-assistant
 framing. The backend's built-in Agent is Vibey, Avibe's own agent
 (``VIBEY_PREAMBLE``); any other Agent on the backend gets ``AGENT_PREAMBLE``, and its
@@ -24,6 +26,7 @@ threshold (``core.presentation.interim_worthy``).
 from __future__ import annotations
 
 import functools
+from dataclasses import replace
 import platform
 import re
 from pathlib import Path
@@ -69,6 +72,10 @@ INSTRUCTIONS_RULE = (
     "update when the instructions reload."
 )
 FINAL_REPLY_RULE = "Only your final reply is reliably shown to the user; put anything the user must see in it"
+REPLY_TOOL_FINAL_RULE = (
+    "Only your final reply and what you send with `reply` are reliably shown to the user; "
+    "put anything the user must see in one of them"
+)
 #: Avibe's: the loop runs a response's neighbouring read and bash calls at the same time (C-3 loop-control.md section 2).
 CONCURRENT_CALLS_RULE = (
     "Send independent calls (reads, searches, separate commands) together in one response: they run at the same "
@@ -108,7 +115,8 @@ def coding_prompt(tool_names: Iterable[str], *, builtin_agent: bool, rg: bool) -
         rules.extend(TOOL_GUIDELINES.get(name, ()))
     if names:
         rules.append(CONCURRENT_CALLS_RULE)
-    rules += ["Be concise in your responses", "Show file paths clearly when working with files", INSTRUCTIONS_RULE, FINAL_REPLY_RULE]
+    final_rule = REPLY_TOOL_FINAL_RULE if "reply" in offered else FINAL_REPLY_RULE
+    rules += ["Show file paths clearly when working with files", INSTRUCTIONS_RULE, final_rule]
     return "\n\n".join(
         (
             preamble(builtin_agent),
@@ -127,7 +135,7 @@ def system_prompt(
 
 # --- environment block ---------------------------------------------------------
 
-ENVIRONMENT_FIELDS = ("session", "cwd", "os", "shell", "watches", "instructions")
+ENVIRONMENT_FIELDS = ("session", "model", "cwd", "os", "shell", "watches", "instructions")
 _BLOCK = re.compile(r"\A<environment>\n(?P<body>(?:[a-z]+: [^\n]*\n)*)</environment>\Z")
 
 
@@ -241,10 +249,10 @@ def with_fork_notice(message: UserMessage, *, source_session_id: str, source_tit
         source=display(source_session_id),
         history=FORK_HISTORY.format(seq=int(through_seq)) if through_seq else FORK_NO_HISTORY,
     )
-    return UserMessage(content=(TextBlock(text=notice), *message.content))
+    return replace(message, content=(TextBlock(text=notice), *message.content))
 
 
 def with_environment(message: UserMessage, delta: Mapping[str, EnvironmentValue]) -> UserMessage:
     if not delta:
         return message
-    return UserMessage(content=(TextBlock(text=render_environment(delta)), *message.content))
+    return replace(message, content=(TextBlock(text=render_environment(delta)), *message.content))

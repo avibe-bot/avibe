@@ -67,7 +67,7 @@ On macOS, a restart run from outside the desktop session (over SSH) behaves diff
 Updates:
 
 - `vibe check-update` — query the release feed and print whether an upgrade is available
-- `vibe upgrade` — install the latest release. When Avibe was running, the command schedules the restart onto the new version itself, as soon as the install succeeds, and prints `Restart scheduled to use the new version.` with a job ID; do not follow it with another `vibe restart`. There is no delayed form, so from inside an active conversation the restart can cut off the current reply. When Avibe was stopped, it stays stopped and the new version is used at the next start. Exit status 2 means the install succeeded but the restart could not be scheduled: run `vibe restart`. Inside a desktop app's Runtime it changes nothing; the app updates Avibe. `POST /api/upgrade` does the same.
+- `vibe upgrade` — install the latest release. When Avibe was running, the command schedules the restart onto the new version itself, as soon as the install succeeds, and prints `Restart scheduled to use the new version.` with a job ID; do not follow it with another `vibe restart`. There is no delayed form, so from inside an active conversation the restart can cut off the current reply. When Avibe was stopped, it stays stopped and the new version is used at the next start. Exit status 2 means the install succeeded but the restart could not be scheduled: run `vibe restart`. Inside a desktop app's Runtime it changes nothing; the app updates Avibe. `POST /api/upgrade` restarts the same way, but installs exactly the update `GET /api/version` offers, or the release named in `target_version`, and nothing when neither is newer; `GET /api/version` leaves out a release published without announcement, which `vibe check-update` and `vibe upgrade` still see.
 
 Remote access:
 
@@ -75,6 +75,7 @@ Remote access:
 - `vibe remote pair <key>` — pair using an existing one-time key
 - `vibe remote status [--json]` — show tunnel + OIDC state
 - `vibe remote start` / `vibe remote stop` — manage the cloudflared tunnel after pairing
+- `vibe remote rebind` — bind this computer again. The user runs it by hand in a terminal on that computer; it refuses an Agent, a Task, a script or a pipe. See [Remote access](remote-access.md).
 
 Screenshots:
 

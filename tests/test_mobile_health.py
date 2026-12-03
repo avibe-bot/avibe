@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from core.handlers import mobile_health
-from core.mobile_health_contract import MobileError, validate_result, validate_upload
+from core.mobile_health_contract import LEGACY_METRICS, MobileError, validate_result, validate_upload
 from storage import mobile_store
 from storage.mobile_store import MobileStore
 from tests.ui_server_test_helpers import _save_config, csrf_headers
@@ -37,9 +37,26 @@ def store(clock):
     return MobileStore()
 
 
-def pair_device(store, *, installation="synthetic-install", names=None):
+def legacy_initial_request(store, identity=IDENTITY):
+    """Seed a released initial card; current connect cannot add a second phone."""
+    request_id = "mreq_" + mobile_store.secrets.token_hex(16)
+    now = mobile_store._now()
+    with store.transaction() as conn:
+        conn.execute(
+            "INSERT INTO requests(id,operation,instance_id,owner,metrics,state,created_at,expires_at,caller) "
+            "VALUES(?,'health.connect',?,?,?,'queued',?,?,'legacy-fixture')",
+            (request_id, identity["id"], identity["owner"], json.dumps(list(LEGACY_METRICS)),
+             now, mobile_store._after(now, hours=24)),
+        )
+    return store.show_request(request_id)
+
+
+def pair_device(store, *, installation="synthetic-install", names=None, legacy_initial=False):
     names = names or ["steps", "sleep"]
-    request, _ = store.create_request("health.connect", IDENTITY, names=names)
+    if legacy_initial:
+        request = legacy_initial_request(store)
+    else:
+        request, _ = store.create_request("health.connect", IDENTITY, names=names)
     code = store.issue_pairing(request["id"], IDENTITY)
     result = store.pair({
         "pairing_code": code["pairing_code"], "device_name": "假设备 iPhone",
@@ -90,9 +107,10 @@ def test_pairing_is_one_use_request_bound_and_stores_only_hashes(store, clock):
         assert row["credential_hash"] == hashlib.sha256(paired["credential"].encode()).hexdigest()
         assert paired["credential"] not in json.dumps(row)
         assert conn.execute("SELECT count(*) FROM pairings").fetchone()[0] == 0
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
     assert store.path.stat().st_mode & 0o777 == 0o600
     assert store.show_request(request["id"])["state"] == "queued"
+    store.cancel_request(request["id"])  # Finish the first connection before requesting another.
     other_request, _ = store.create_request("health.connect", IDENTITY, names=["steps"])
     code = store.issue_pairing(other_request["id"], IDENTITY)
     clock[0] += timedelta(minutes=5)
@@ -101,16 +119,17 @@ def test_pairing_is_one_use_request_bound_and_stores_only_hashes(store, clock):
 
 
 def test_targeted_disconnect_preserves_other_phone_data_and_pending_pairing(store, clock):
-    # Two independent clients check before either creates its request. The
-    # second creation happens after the first phone has actually paired.
+    # Separate completed connections may belong to different installations.
     assert not store.status()['connected']
     assert not store.status()['connected']
     first, req_a = pair_device(store, installation="phone-a")
     store.upload(device_for(store, first), upload_payload())
+    store.cancel_request(req_a["id"])
     clock[0] += timedelta(seconds=1)
-    second, req_b = pair_device(store, installation="phone-b")
+    second, req_b = pair_device(store, installation="phone-b", legacy_initial=True)
     assert req_b['id'] != req_a['id']
     store.upload(device_for(store, second), upload_payload())
+    store.cancel_request(req_b["id"])
     pending, _ = store.create_request("health.connect", IDENTITY)
     code = store.issue_pairing(pending["id"], IDENTITY)
 
@@ -120,15 +139,154 @@ def test_targeted_disconnect_preserves_other_phone_data_and_pending_pairing(stor
         device_for(store, first)
     assert device_for(store, second)["id"] == second["device_id"]
     with store.transaction() as conn:
-        assert [(r[0], r[1]) for r in conn.execute(
+        # Ending one phone's link keeps the owner's history.
+        assert sorted((r[0], r[1]) for r in conn.execute(
             "SELECT device_id,count(*) FROM health_days GROUP BY device_id"
-        )] == [(second["device_id"], 2)]
+        )) == sorted([(first["device_id"], 2), (second["device_id"], 2)])
     store.precheck_pairing({"pairing_code": code["pairing_code"]})
 
 
+def test_history_follows_the_owner_and_the_connected_phone_wins_a_shared_day(store, clock):
+    first, request = pair_device(store, installation="phone-a")
+    store.upload(device_for(store, first), upload_payload(day="2026-11-16"))
+    store.cancel_request(request["id"])
+    clock[0] += timedelta(seconds=1)
+    # A replacement pairing of the same installation continues the history.
+    again, request = pair_device(store, installation="phone-a", legacy_initial=True)
+    with pytest.raises(MobileError, match="device_revoked"):
+        device_for(store, first)
+    store.upload(device_for(store, again), upload_payload(day="2026-11-17"))
+    store.cancel_request(request["id"])
+    clock[0] += timedelta(seconds=1)
+    # A new iPhone continues it as well; an older phone still linked loses a shared day to it.
+    new, _ = pair_device(store, installation="phone-b", legacy_initial=True)
+    store.upload(device_for(store, new), upload_payload(day="2026-11-18"))
+    clock[0] += timedelta(seconds=1)
+    store.upload(device_for(store, again), upload_payload(seq=2, day="2026-11-18"))
+    items = store.read(["steps"], "2026-11-16", "2026-11-18", caller="codex")["metrics"]["steps"]["items"]
+    assert [item["value"] is not None for item in items] == [True, True, True]
+    with store.transaction() as conn:
+        mine = conn.execute("SELECT received_at FROM health_days WHERE device_id=? AND day='2026-11-18'",
+                            (new["device_id"],)).fetchone()[0]
+    assert items[2]["received_at"] == mine
+
+
+def test_kept_history_without_a_phone_still_counts_as_held_for_a_reset(store, clock):
+    assert not store.holds_health()
+    paired, _ = pair_device(store)
+    store.upload(device_for(store, paired), upload_payload())
+    store.revoke(device_id=paired["device_id"])
+    assert store.active_device() is None and store.holds_health()
+    store.revoke()
+    assert not store.holds_health()
+
+
+def test_an_unreadable_store_is_never_taken_for_nothing_to_clear(store, monkeypatch):
+    assert not mobile_store.health_held()
+    pair_device(store)
+    assert mobile_store.health_held()
+
+    def locked(*_args, **_kwargs):
+        raise MobileError("private_storage_unavailable", 503)
+
+    original = mobile_store.MobileStore.holds_health
+    monkeypatch.setattr(mobile_store.MobileStore, "holds_health", locked)
+    assert mobile_store.health_held()
+    monkeypatch.setattr(mobile_store.MobileStore, "holds_health", original)
+    store.revoke()
+    assert not mobile_store.health_held()
+    real_lstat = mobile_store.os.lstat
+    target = str(mobile_store.mobile_store_path())
+
+    def denied(path, *args, **kwargs):
+        if str(path) == target:
+            raise PermissionError(13, "denied")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(mobile_store.os, "lstat", denied)
+    assert mobile_store.health_held()
+
+
+def test_later_receipt_wins_a_day_only_ended_phones_hold(store, clock):
+    first, request = pair_device(store, installation="phone-a")
+    store.upload(device_for(store, first), upload_payload(day="2026-11-16"))
+    store.cancel_request(request["id"])
+    clock[0] += timedelta(seconds=1)
+    second, request = pair_device(store, installation="phone-b", legacy_initial=True)
+    store.upload(device_for(store, second), upload_payload(day="2026-11-16"))
+    store.cancel_request(request["id"])
+    store.revoke(device_id=first["device_id"])
+    store.revoke(device_id=second["device_id"])
+    clock[0] += timedelta(seconds=1)
+    pair_device(store, installation="phone-c", legacy_initial=True)
+    item = store.read(["steps"], "2026-11-16", "2026-11-16", caller="codex")["metrics"]["steps"]["items"][0]
+    with store.transaction() as conn:
+        later = conn.execute("SELECT received_at FROM health_days WHERE device_id=? AND metric='steps'",
+                             (second["device_id"],)).fetchone()[0]
+    assert item["received_at"] == later
+
+
+def test_an_empty_day_never_blanks_a_day_with_data(store, clock):
+    """A withdrawn iOS read permission reads as empty; whole-day replacement still applies otherwise."""
+    paired, request = pair_device(store, installation="phone-a")
+    device = device_for(store, paired)
+    store.upload(device, upload_payload(day="2026-11-16"))
+    store.upload(device, upload_payload(seq=2, day="2026-11-16", empty=True))
+    items = store.read(["steps", "sleep"], "2026-11-16", "2026-11-16", caller="codex")["metrics"]
+    assert items["steps"]["items"][0]["value"] == {"count": 987654321}
+    assert items["sleep"]["items"][0]["availability"] == "ok"
+    # An empty day may be replaced by data.
+    store.upload(device, upload_payload(seq=3, day="2026-11-17", empty=True))
+    store.upload(device, upload_payload(seq=4, day="2026-11-17"))
+    assert store.read(["steps"], "2026-11-17", "2026-11-17", caller="codex")["metrics"]["steps"]["items"][0]["value"]
+    # Data replaces data as a whole day, including a partly present one.
+    partial = upload_payload(seq=5, day="2026-11-16")
+    for item in partial["items"]:
+        if item["metric"] == "steps":
+            item["value"] = {"count": 1234}
+        else:
+            item["value"] = {**item["value"], "asleep_minutes": 380.0, "stages": {"core": 280.0}}
+    store.upload(device, partial)
+    days = store.read(["steps", "sleep"], "2026-11-16", "2026-11-16", caller="codex")["metrics"]
+    assert days["steps"]["items"][0]["value"] == {"count": 1234}
+    sleep = days["sleep"]["items"][0]["value"]
+    assert sleep["asleep_minutes"] == 380.0 and sleep["stages"] == {"core": 280.0}
+    # Across phones too: the connected phone's empty day does not hide an ended phone's data.
+    store.cancel_request(request["id"])
+    clock[0] += timedelta(seconds=1)
+    store.revoke(device_id=paired["device_id"])
+    new, _ = pair_device(store, installation="phone-b", legacy_initial=True)
+    store.upload(device_for(store, new), upload_payload(day="2026-11-16", empty=True))
+    item = store.read(["steps"], "2026-11-16", "2026-11-16", caller="codex")["metrics"]["steps"]["items"][0]
+    assert item["value"] == {"count": 1234}
+
+
+def test_owner_change_and_explicit_clear_remove_history_of_ended_links(store, clock):
+    paired, _ = pair_device(store)
+    store.upload(device_for(store, paired), upload_payload())
+    assert store.revoke(device_id=paired["device_id"], caller="devices") == {"purged": False}
+    with store.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 2
+    # Same owner: nothing to retire, history stays.
+    store.retire_other_identities(instance=IDENTITY["id"], owner=IDENTITY["owner"], expected_device=None)
+    with store.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 2
+    store.retire_other_identities(instance=IDENTITY["id"], owner="someone-else@example.test", expected_device=None)
+    with store.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 0
+    assert b"987654321" not in store.path.read_bytes()
+
+    again, _ = pair_device(store, installation="other-install")
+    store.upload(device_for(store, again), upload_payload())
+    store.revoke(device_id=again["device_id"])
+    assert store.revoke(caller="codex") == {"purged": True}
+    with store.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 0
+
+
 def test_health_read_audit_upgrades_v1_without_breaking_its_named_insert_and_cleanup(store, clock):
-    # The released v1 writer omitted device_id. An upgraded install must remain usable
-    # on rollback; neither legacy nor rollback reads acquire an invented attribution.
+    # Released rows omitted device_id. Preserve unattributed audit history while
+    # the subject migration version fence separately refuses old binaries.
     with store.transaction() as conn:
         conn.execute('ALTER TABLE accesses DROP COLUMN device_id')
         v1_insert = ('INSERT INTO accesses(at,caller,session_id,operation,metrics,from_day,to_day) '
@@ -139,7 +297,7 @@ def test_health_read_audit_upgrades_v1_without_breaking_its_named_insert_and_cle
     paired, _ = pair_device(upgraded)
     upgraded.read(['steps'], '2026-11-18', '2026-11-18', caller='v2')
     with upgraded.transaction() as conn:
-        assert conn.execute('PRAGMA user_version').fetchone()[0] == 1
+        assert conn.execute('PRAGMA user_version').fetchone()[0] == 2
         conn.execute(v1_insert, v1_row)
         conn.execute('DELETE FROM accesses WHERE at<=?', ((clock[0] - timedelta(days=90)).isoformat(),))
         assert [r[0] for r in conn.execute("SELECT device_id FROM accesses WHERE operation='health.read' ORDER BY id")] == [None, paired['device_id'], None]
@@ -150,15 +308,13 @@ def test_day_window_is_atomic_monotonic_and_preserves_empty_and_failure(store):
     """Incomplete uploads cannot partially replace data; failures keep prior days."""
     paired, _ = pair_device(store)
     device = device_for(store, paired)
-    first = upload_payload()
+    first = upload_payload(empty=True)
     incomplete = {**first, "items": first["items"][:1]}
     with pytest.raises(MobileError, match="incomplete_window"):
         store.upload(device, incomplete)
     store.upload(device, first)
     with pytest.raises(MobileError, match="stale_seq"):
         store.upload(device, first)
-    empty = upload_payload(seq=2, empty=True)
-    store.upload(device, empty)
     read = store.read(["steps", "sleep"], "2026-11-17", "2026-11-18", caller="codex", max_age=21600)
     for name in ("steps", "sleep"):
         items = read["metrics"][name]["items"]
@@ -222,21 +378,22 @@ def test_claims_are_bound_leased_bounded_and_results_are_value_free(store, clock
     assert store.show_request(next_request["id"])["state"] == "failed"
 
 
-def test_retention_credential_expiry_and_revoke_physically_remove_health_values(store, clock):
-    """Retention is enforced by local calendar and revoke scrubs database pages."""
+def test_health_days_never_age_out_and_outlive_credential_expiry_until_cleared(store, clock):
+    """No age limit; an expired credential ends sync, not history; clearing scrubs pages."""
     paired, request = pair_device(store)
     device = device_for(store, paired)
     store.upload(device, upload_payload(day="2026-10-19"))
-    assert not store.read(["steps"], "2026-11-18", "2026-11-18", caller="codex")[
-        "metrics"]["steps"]["items"][0]["value"]
     store.upload(device, upload_payload(seq=2, day="2026-10-20"))
     with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 2
-    clock[0] += timedelta(days=1)
+        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 4
+    clock[0] += timedelta(days=40)
+    device = device_for(store, paired)
     store.cleanup()
+    store.upload(device, upload_payload(seq=3, day="2026-12-28"))
+    old = store.read(["steps"], "2026-10-19", "2026-10-20", caller="codex")["metrics"]["steps"]["items"]
+    assert [item["value"] is not None for item in old] == [True, True]
     with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 0
-    store.upload(device, upload_payload(seq=3, day="2026-11-19"))
+        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 6
     store.cancel_request(request["id"])
     clock[0] += timedelta(days=8)
     store.cleanup()
@@ -248,6 +405,12 @@ def test_retention_credential_expiry_and_revoke_physically_remove_health_values(
         device_for(store, paired)
     with store.transaction() as conn:
         assert conn.execute("SELECT count(*) FROM accesses").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 6
+    reconnected, _ = pair_device(store)
+    old = store.read(["steps"], "2026-10-19", "2026-10-20", caller="codex")["metrics"]["steps"]["items"]
+    assert [item["value"] is not None for item in old] == [True, True]
+    store.revoke(caller="codex")
+    with store.transaction() as conn:
         assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 0
     assert b"987654321" not in store.path.read_bytes()
 
@@ -468,7 +631,7 @@ def mobile_http(monkeypatch, tmp_path, store):
     config.remote_access.vibe_cloud.instance_kind = "personal"
     config.remote_access.vibe_cloud.instance_secret = "fake-test-secret"
     config.save()
-    monkeypatch.setattr(permissions, "get_current_permissions", lambda *_args: SimpleNamespace(
+    monkeypatch.setattr(permissions, "_get_current_permissions", lambda *_args: SimpleNamespace(
         source="live", projection=projection,
     ))
     ui_server._auth_ratelimit.clear()
@@ -498,7 +661,7 @@ def test_device_http_auth_scope_owner_pairing_and_no_cookie_health_read(store, m
     status = client.get(f"/api/mobile/requests/{request['id']}")
     assert status.status_code == 200
     assert set(status.get_json()) == {
-        "id", "operation", "state", "created_at", "expires_at", "requires_user", "metrics", "error",
+        "id", "operation", "state", "created_at", "expires_at", "requires_user", "metrics", "error", "minimum_health_version",
     }
     for path in ("/api/mobile/health", "/api/mobile/device/v1/health/days"):
         assert client.get(path, headers=headers).status_code in {404, 405}
@@ -603,6 +766,29 @@ def test_unconfirmed_eligibility_pauses_without_revoking_or_purging(store, mobil
     assert store.status()["connected"] and _health_days(store) == before
 
 
+def test_delayed_owner_check_cannot_purge_after_same_instance_rotation(store, mobile_http, monkeypatch):
+    from config.v2_config import V2Config
+
+    paired, _ = pair_device(store)
+    auth = {'Authorization': f"Bearer {paired['credential']}"}
+    client, projection = mobile_http
+    assert client.put('/api/mobile/device/v1/health/days', json=upload_payload(), headers=auth).status_code == 200
+    before = _health_days(store)
+
+    def late_answer(_):
+        config = V2Config.load()
+        config.remote_access.vibe_cloud.instance_secret = 'new-fixture-key'
+        config.save()
+        return SimpleNamespace(source='live', projection={**projection, 'access': {'owner': {'email': 'prior@example.test'}}})
+
+    with monkeypatch.context() as patch:
+        patch.setattr(permissions, 'get_current_permissions', late_answer)
+        with pytest.raises(MobileError, match='instance_eligibility_unavailable'):
+            mobile_health.current_identity(store)
+    assert _health_days(store) == before and before > 0
+    assert client.put('/api/mobile/device/v1/health/days', json=upload_payload(seq=2), headers=auth).status_code == 200
+
+
 def test_live_permissions_unavailability_pauses_and_device_signout_revokes(store, mobile_http, monkeypatch):
     client, _ = mobile_http
     paired, _ = pair_device(store)
@@ -636,7 +822,8 @@ def test_empty_device_delete_revokes_with_explicit_zero_length(
     assert response.status_code == 200
     assert not store.status()["connected"]
     with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 0
+        # The phone ending its link is not a clear: the owner's history stays.
+        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 2
     rejected = client.post("/api/mobile/device/v1/requests/claim",
                            json={"wait_seconds": 0, "max": 1}, headers=auth)
     assert rejected.status_code == 403 and rejected.get_json()["code"] == "device_revoked"
@@ -1519,6 +1706,7 @@ def test_unknown_expired_and_used_pairing_codes_do_not_query_live_permissions(
     assert len(checks) == 1
     assert client.post(route, json=payload).status_code == 401
     assert len(checks) == 1
+    store.cancel_request(request["id"])
     other, _ = store.create_request("health.connect", IDENTITY, names=["steps"])
     expiry = store.issue_pairing(other["id"], IDENTITY)
     clock[0] += timedelta(minutes=5)
@@ -1655,3 +1843,273 @@ def test_native_health_push_filters_owner_and_keeps_budget_across_endpoint_rotat
     clock[0] += timedelta(hours=1)
     mobile_health.notify_phone(store, request, IDENTITY, caller="synthetic Agent")
     assert len(sent) == 4 and "987654321" not in json.dumps(sent)
+
+
+def test_replacement_keeps_days_no_longer_readable_on_phone(store):
+    """A retained day HealthKit can no longer return survives a replacement's empty backfill."""
+    first, setup = pair_device(store)
+    store.cancel_request(setup["id"])
+    store.upload(device_for(store, first), upload_payload(day="2026-11-01"))
+    assert store.read(["steps"], "2026-11-01", "2026-11-01", caller="test")["metrics"]["steps"]["items"][0]["value"]
+    second, _ = pair_device(store, legacy_initial=True)
+    store.upload(device_for(store, second), upload_payload(day="2026-11-01", empty=True))
+    assert store.read(["steps"], "2026-11-01", "2026-11-01", caller="test")["metrics"]["steps"]["items"][0]["value"]
+
+
+def heart_manifest(names, **extra):
+    return dict(contract=1, app_version="2", os_version="26", timezone="Asia/Shanghai",
+                metrics=names, background_delivery=True, push_wake=False, **extra)
+
+
+def test_heart_expansion_preserves_identity_history_and_request_scopes(store):
+    from core.mobile_health_contract import METRICS
+    paired, setup = pair_device(store)
+    store.cancel_request(setup["id"])
+    old = device_for(store, paired)
+    store.upload(old, upload_payload(day="2026-11-01"))
+    refresh, _ = store.create_request("health.refresh", IDENTITY)
+    expansion, _ = store.create_request("health.connect", IDENTITY, names=["hrv"])
+    assert expansion["minimum_health_version"] == 2
+    assert expansion["metrics"] == [m for m in METRICS if m not in ["steps", "sleep"]]
+    code = store.issue_pairing(expansion["id"], IDENTITY)
+    assert code["supported_metrics"] == list(METRICS)
+    assert code["expansion"] is True
+    assert all(r["id"] != expansion["id"] for r in store.claim(old["id"], maximum=10)["requests"])
+    response = store.manifest(old, heart_manifest(list(METRICS),
+                              pairing_code=code["pairing_code"], request_id=expansion["id"]))
+    assert response["confirmed_metrics"] == list(METRICS)
+    assert device_for(store, paired)["device_seq"] == 1
+    assert store.show_request(refresh["id"])["metrics"] == ["steps", "sleep"]
+    assert store.read(["steps"], "2026-11-01", "2026-11-01", caller="test")["metrics"]["steps"]["items"][0]["value"]
+    # The exact approved request is idempotent after the response was lost.
+    assert store.manifest(old, heart_manifest(list(METRICS),
+                          pairing_code=code["pairing_code"], request_id=expansion["id"]))["confirmed_metrics"] == response["confirmed_metrics"]
+    assert store.manifest(old, heart_manifest(list(METRICS)))["confirmed_metrics"] == list(METRICS)
+
+
+def test_heart_values_and_missing_rows_are_distinct(store):
+    values = {"heart_rate": {"min_bpm": 50, "average_bpm": 70.5, "max_bpm": 130},
+              "resting_heart_rate": {"bpm": 55}, "hrv": {"sdnn_ms": 42.5}}
+    paired, _ = pair_device(store, names=list(values))
+    device = device_for(store, paired)
+    payload = upload_payload(names=tuple(values))
+    for row in payload["items"]:
+        row["value"] = values[row["metric"]]
+    store.upload(device, payload)
+    result = store.read(list(values), "2026-11-17", "2026-11-18", caller="test")
+    for name, value in values.items():
+        assert result["metrics"][name]["items"][0]["availability"] == "not_synced"
+        assert result["metrics"][name]["items"][1]["value"] == value
+    payload["items"][0]["value"]["average_bpm"] = 140
+    with pytest.raises(MobileError, match="invalid_payload"):
+        validate_upload(payload, allowed_metrics=list(values))
+
+
+@pytest.mark.parametrize("failure,code,status", [
+    ("wrong-device", "request_not_found", 404),
+    ("expired", "request_terminal", 410),
+    ("wrong-union", "unsupported_metric", 422),
+    ("revoked", "device_revoked", 403),
+    ("missing-code", "request_terminal", 410),
+])
+def test_heart_expansion_failure_cannot_change_existing_data_or_consent(store, clock, failure, code, status):
+    from core.mobile_health_contract import METRICS
+    other, setup = pair_device(store, installation="other-phone")
+    store.cancel_request(setup["id"])
+    clock[0] += timedelta(seconds=1)
+    paired, setup = pair_device(store, legacy_initial=True)
+    store.cancel_request(setup["id"])
+    original = device_for(store, paired)
+    store.upload(original, upload_payload(day="2026-11-01"))
+    request, _ = store.create_request("health.connect", IDENTITY)
+    pairing_code = store.issue_pairing(request["id"], IDENTITY)["pairing_code"]
+    target = original
+    names = list(METRICS)
+    if failure == "wrong-device":
+        target = device_for(store, other)
+    elif failure == "expired":
+        clock[0] += timedelta(minutes=6)
+    elif failure == "wrong-union":
+        names.remove("heart_rate")
+    elif failure == "revoked":
+        store.revoke(device_id=original["id"])
+    elif failure == "missing-code":
+        pairing_code = "invalid-code"
+    with pytest.raises(MobileError, match=code) as caught:
+        store.manifest(target, heart_manifest(names, pairing_code=pairing_code, request_id=request["id"]))
+    assert caught.value.status == status
+    if failure != "revoked":
+        assert json.loads(device_for(store, paired)["metrics"]) == ["steps", "sleep"]
+        with store.transaction() as conn:
+            assert conn.execute("SELECT count(*) FROM health_days WHERE device_id=?", (original["id"],)).fetchone()[0] == 2
+    else:
+        assert store.show_request(request["id"])["state"] == "canceled"
+
+
+@pytest.mark.parametrize("metric,value", [
+    ("heart_rate", {"min_bpm": 70, "average_bpm": 50, "max_bpm": 80}),
+    ("heart_rate", {"min_bpm": 50, "average_bpm": 70, "max_bpm": float("inf")}),
+    ("resting_heart_rate", {"bpm": True}),
+    ("resting_heart_rate", {"bpm": -1}),
+    ("hrv", {"sdnn_ms": float("nan")}),
+    ("hrv", {"sdnn_ms": 40, "sample_count": 2}),
+])
+def test_heart_values_reject_invalid_numbers_and_unknown_fields(metric, value):
+    payload = upload_payload(names=(metric,))
+    payload["items"][0]["value"] = value
+    with pytest.raises(MobileError, match="invalid_payload"):
+        validate_upload(payload, allowed_metrics=[metric])
+
+
+def test_legacy_device_on_new_instance_keeps_four_metric_claims(store):
+    from core.mobile_health_contract import LEGACY_METRICS, METRICS
+    paired, _ = pair_device(store, names=list(LEGACY_METRICS))
+    device = device_for(store, paired)
+    response = store.manifest(device, heart_manifest(list(LEGACY_METRICS)))
+    assert response["supported_metrics"] == list(METRICS)
+    refresh, _ = store.create_request("health.refresh", IDENTITY, names=["hrv"])
+    assert refresh["metrics"] == list(LEGACY_METRICS)
+    result = store.read(["hrv"], "2026-11-18", "2026-11-18", caller="test")["metrics"]["hrv"]
+    assert result["confirmation_required"]
+    assert result["items"][0]["availability"] == "not_synced"
+
+@pytest.mark.parametrize("expand", [False, True])
+def test_connect_has_one_full_scope_and_keeps_the_first_continuation(store, expand):
+    from core.mobile_health_contract import METRICS
+    confirmed = ["steps", "sleep"] if expand else []
+    if expand:
+        _, setup = pair_device(store, names=confirmed)
+        store.cancel_request(setup["id"])
+    first, _ = store.create_request("health.connect", IDENTITY, names=["heart_rate"],
+                                    callback_session="first-owner")
+    second, created = store.create_request("health.connect", IDENTITY, names=["hrv"],
+                                          callback_session="second-owner")
+    assert first["metrics"] == [m for m in METRICS if m not in confirmed]
+    assert not created and second == first
+    with store.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM requests WHERE state IN ('queued','claimed')").fetchone()[0] == 1
+        assert conn.execute("SELECT callback_session FROM requests WHERE id=?", (first["id"],)).fetchone()[0] == "first-owner"
+
+
+@pytest.mark.parametrize("expand", [False, True])
+def test_concurrent_connect_callers_share_one_transactional_request(store, expand):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from core.mobile_health_contract import METRICS
+
+    confirmed = ["steps", "sleep"] if expand else []
+    if expand:
+        _, setup = pair_device(store, names=confirmed)
+        store.cancel_request(setup["id"])
+    barrier = Barrier(4)
+
+    def request(index):
+        barrier.wait(timeout=5)
+        return store.create_request("health.connect", IDENTITY,
+                                    callback_session=f"caller-{index}")
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        answers = list(pool.map(request, range(4)))
+    assert sum(created for _, created in answers) == 1
+    assert len({row["id"] for row, _ in answers}) == 1
+    assert all(row["metrics"] == [m for m in METRICS if m not in confirmed] for row, _ in answers)
+    with store.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM requests WHERE state IN ('queued','claimed')").fetchone()[0] == 1
+
+
+def test_bound_connect_still_waiting_for_sync_is_the_only_pending_connect(store):
+    _, bound = pair_device(store)
+    repeated, created = store.create_request("health.connect", IDENTITY)
+    assert not created and repeated["id"] == bound["id"]
+
+
+def test_connect_flag_is_removed_while_read_metric_stays_selective():
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["mobile", "health", "connect", "--metric", "hrv"])
+    args = cli.build_parser().parse_args(["mobile", "health", "read", "--metric", "hrv"])
+    assert args.metric == "hrv"
+
+
+@pytest.mark.parametrize("expand", [False, True])
+def test_confirmed_scope_transition_atomically_settles_stale_connect_cards(store, expand):
+    from core.mobile_health_contract import LEGACY_METRICS, METRICS
+    if expand:
+        paired, setup = pair_device(store, names=list(LEGACY_METRICS))
+        store.cancel_request(setup["id"])
+        device = device_for(store, paired)
+        store.upload(device, upload_payload())
+    winning, _ = store.create_request("health.connect", IDENTITY)
+    code = store.issue_pairing(winning["id"], IDENTITY)["pairing_code"]
+    # Persisted rows from the superseded selective-request model. They cannot
+    # be created concurrently through the new API, but must become harmless.
+    with store.transaction() as conn:
+        template = dict(conn.execute("SELECT * FROM requests WHERE id=?", (winning["id"],)).fetchone())
+        for digit, scope, target, owner in [
+            ("a", ["hrv"] if expand else ["steps"], template["consent_device_id"], IDENTITY["owner"]),
+            ("b", ["hrv"], "old-device" if expand else None, IDENTITY["owner"]),
+            ("c", ["steps"], None, "another-owner@example.test"),
+        ]:
+            row = dict(template, id="mreq_" + digit * 32, metrics=json.dumps(scope), consent_device_id=target,
+                       owner=owner, callback_session="callback-" + digit)
+            conn.execute(f"INSERT INTO requests({','.join(row)}) VALUES({','.join('?' for _ in row)})", tuple(row.values()))
+    stale_code = store.issue_pairing("mreq_" + "a" * 32, IDENTITY)["pairing_code"]
+    if expand:
+        store.manifest(device, heart_manifest(list(METRICS), pairing_code=code, request_id=winning["id"]))
+        assert device_for(store, paired)["device_seq"] == 1
+        with store.transaction() as conn:
+            assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 2
+    else:
+        paired = store.pair({"pairing_code": code, "device_name": "Legacy iPhone", "platform": "ios",
+                             "app_version": "1", "metrics": list(LEGACY_METRICS)}, IDENTITY)
+    assert store.show_request("mreq_" + "a" * 32)["state"] == "succeeded"
+    assert store.show_request("mreq_" + "a" * 32)["result"] is None  # No invented sync result.
+    assert store.show_request("mreq_" + "b" * 32)["state"] == "canceled"
+    assert store.show_request("mreq_" + "c" * 32)["state"] == "queued"
+    assert store.show_request(winning["id"])["state"] == "queued"  # Winner still needs upload/ACK.
+    with pytest.raises(MobileError) as error:
+        store.issue_pairing("mreq_" + "a" * 32, IDENTITY)
+    assert (error.value.code, error.value.status) == ("request_terminal", 410)
+    with pytest.raises(MobileError) as error:
+        store.pair({"pairing_code": stale_code, "device_name": "Stale card", "platform": "ios",
+                    "app_version": "1", "metrics": ["steps"]}, IDENTITY)
+    assert error.value.status == 401
+    with store.transaction() as conn:
+        assert conn.execute("SELECT callback_session FROM requests WHERE id=?", ("mreq_" + "a" * 32,)).fetchone()[0] == "callback-a"
+
+
+@pytest.mark.parametrize("average", [72.00000000000001, 71.99999999999999, 72.0005, 71.9995])
+def test_heart_average_accepts_only_tiny_boundary_rounding(average):
+    payload = upload_payload(names=("heart_rate",))
+    payload["items"][0]["value"] = {"min_bpm": 72, "average_bpm": average, "max_bpm": 72}
+    validate_upload(payload, allowed_metrics=["heart_rate"])
+
+
+@pytest.mark.parametrize("value", [
+    {"min_bpm": 72, "average_bpm": 72.01, "max_bpm": 72},
+    {"min_bpm": 72, "average_bpm": 71.99, "max_bpm": 72},
+    {"min_bpm": 72.0001, "average_bpm": 72, "max_bpm": 72},
+])
+def test_heart_rounding_tolerance_never_hides_invalid_ranges(value):
+    payload = upload_payload(names=("heart_rate",))
+    payload["items"][0]["value"] = value
+    with pytest.raises(MobileError) as error:
+        validate_upload(payload, allowed_metrics=["heart_rate"])
+    assert (error.value.code, error.value.status) == ("invalid_payload", 422)
+
+
+def test_heart_expansion_migration_preserves_released_rows_and_old_named_writers(store):
+    paired, request = pair_device(store)
+    store.upload(device_for(store, paired), upload_payload())
+    with store.transaction() as conn:
+        before = {table: [dict(row) for row in conn.execute(f"SELECT * FROM {table}")]
+                  for table in ("devices", "health_days", "metric_sync")}
+        conn.execute("DROP INDEX requests_consent_owner")
+        conn.execute("ALTER TABLE requests DROP COLUMN consent_device_id")
+    upgraded = MobileStore(store.path)
+    with upgraded.transaction() as conn:
+        for table, rows in before.items():
+            assert [dict(row) for row in conn.execute(f"SELECT * FROM {table}")] == rows
+        # Named legacy updates retain their data shape; schema v2 refuses old binaries.
+        conn.execute("UPDATE requests SET caller=? WHERE id=?", ("released-writer", request["id"]))
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert upgraded.show_request(request["id"])["minimum_health_version"] == 1

@@ -335,7 +335,10 @@ def _install_details(raw: object) -> dict | None:
     if not isinstance(started, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", started):
         return None
     target = target if isinstance(target, str) and 0 < len(target) <= 256 and _parse_version(target) else None
-    return {"target": target, "started_at": started}
+    details = {"target": target, "started_at": started}
+    if isinstance(raw.get("running_version"), str):
+        details["running_version"] = raw["running_version"]
+    return details
 
 
 def _publish_install_locked(details: dict) -> None:
@@ -351,7 +354,12 @@ def _publish_install_locked(details: dict) -> None:
 
 
 def record_install_locked(target: str | None) -> None:
-    _publish_install_locked({"target": target, "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    from vibe import __version__
+
+    _publish_install_locked({"target": target, "running_version": __version__,
+                             "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    # An older restart no longer describes this attempt, even if this install fails.
+    _save_install_handoff(_restart_handoff_path())
 
 
 def _active_install() -> dict | None:
@@ -399,7 +407,7 @@ def _status_record(path: Path) -> dict:
         return {}
 
 
-def _save_install_handoff(path: Path, **owner: str) -> None:
+def _save_install_handoff(path: Path, **owner: object) -> None:
     """Bind the install's display metadata to its exact next owner, before launch."""
     details = _active_install()
     if details:
@@ -409,8 +417,21 @@ def _save_install_handoff(path: Path, **owner: str) -> None:
             logger.warning("Could not hand off install progress", exc_info=True)
 
 
+def _replaced_processes() -> list[tuple[int, str]]:
+    identities = []
+    for path in (config_paths.get_runtime_ui_pid_path(), config_paths.get_runtime_pid_path()):
+        if (pid := runtime_mod._read_pid_file(path)) and (token := runtime_mod.process_start_token(pid)):
+            identities.append((pid, token))
+    return identities
+
+
 def record_install_restart_locked(job_id: str) -> None:
-    _save_install_handoff(_restart_handoff_path(), job_id=job_id)
+    _save_install_handoff(_restart_handoff_path(), job_id=job_id, replaced=_replaced_processes())
+
+
+def record_install_blocked_locked() -> None:
+    # Scheduling can fail before there is a job to own the result.
+    _save_install_handoff(_restart_handoff_path(), state="installed_restart_blocked", replaced=_replaced_processes())
 
 
 def resume_deferred_install_locked(candidate: Path) -> None:
@@ -420,16 +441,89 @@ def resume_deferred_install_locked(candidate: Path) -> None:
         _publish_install_locked(details)
 
 
-def get_install_status() -> dict | None:
+def upgrade_result(state: str, installed: str | None, running: str | None) -> dict:
+    return {"state": state, "installed_version": installed, "running_version": running}
+
+
+def install_restart_result(job_id: str) -> dict | None:
     record = _status_record(_restart_handoff_path())
     details = _install_details(record)
+    if details and record.get("job_id") == job_id:
+        return upgrade_result("installed_restart_pending", details["target"], details.get("running_version"))
+    return None
+
+
+def _current_space_refusal(result: dict) -> dict | None:
+    # The UI may already have updated, but it cannot attest to the controller.
+    # A later start clears the service's failure record.
+    if refusal := result.get("startup_refusal"):
+        failure = runtime_mod.service_start_failure()
+        if failure and failure.get("startup_refusal") == refusal and not runtime_mod.running_service_version():
+            return failure
+    return None
+
+
+def _observed_restart_result(result: dict, previous: str | None, current: str | None) -> dict | None:
+    installed = result.get("installed_version")
+    if _current_space_refusal(result):
+        return result
+    if current and current == installed:
+        # A new Web UI can serve over the old, healthy controller after a
+        # partial stop. Only the controller can attest to its release.
+        if result.get("state") == "installed_and_running":
+            return upgrade_result("installed_and_running", installed, current)
+        service_version = runtime_mod.running_service_version()
+        state = "installed_and_running" if service_version == installed else "installed_restart_blocked"
+        return upgrade_result(state, installed, service_version)
+    if result.get("state") == "installed_restart_blocked" and current == previous:
+        return upgrade_result("installed_restart_blocked", installed, current)
+    return None
+
+
+def install_snapshot(running_version: str | None = None) -> tuple[dict | None, dict | None]:
+    """Live install progress (released shape), and the outcome of its own restart."""
+    record = _status_record(_restart_handoff_path())
+    details = _install_details(record)
+    if details and record.get("state") == "installed_restart_blocked":
+        outcome = upgrade_result(record["state"], details["target"], details.get("running_version"))
+        return None, _observed_restart_result(outcome, details.get("running_version"), running_version)
     if details and record.get("job_id"):
         path = runtime_mod.get_restart_status_path()
         job = _status_record(path)
-        if job.get("job_id") == record["job_id"] and restart_record_is_pending(job, path):
-            return {"phase": "restarting", **details}
+        if job.get("job_id") == record["job_id"]:
+            outcome = job.get("upgrade_result") or {}
+            if restart_record_is_pending(job, path):
+                return {"phase": "restarting", "target": details["target"], "started_at": details["started_at"]}, (
+                    upgrade_result("installed_restart_pending", details["target"], running_version)
+                )
+            if isinstance(outcome, dict) and outcome.get("state") in {"installed_restart_blocked", "installed_and_running"}:
+                return None, _observed_restart_result(outcome, details.get("running_version"), running_version)
     active = _active_install()
-    return {"phase": "installing", **active} if active else None
+    if active:
+        return {"phase": "installing", "target": active["target"], "started_at": active["started_at"]}, None
+    return None, None
+
+
+def blocked_upgrade_for_cli(version: str) -> dict | None:
+    """A fresh CLI is already the installed code. Confirm a replaced process still lives."""
+    record = _status_record(_restart_handoff_path())
+    if record.get("state") == "installed_restart_blocked":
+        outcome = upgrade_result(record["state"], record.get("target"), record.get("running_version"))
+    elif record.get("job_id"):
+        job = _status_record(runtime_mod.get_restart_status_path())
+        outcome = job.get("upgrade_result") if job.get("job_id") == record["job_id"] else None
+    else:
+        return None
+    if not isinstance(outcome, dict) or outcome.get("state") != "installed_restart_blocked":
+        return None
+    if outcome.get("installed_version") != version:
+        return None
+    if failure := _current_space_refusal(outcome):
+        return {**outcome, "detail": failure["detail"]}
+    replaced = record.get("replaced")
+    if isinstance(replaced, list) and any(list(identity) in replaced for identity in _replaced_processes()):
+        return outcome
+    return None
 
 
 def restart_is_pending() -> bool:
@@ -1554,7 +1648,32 @@ def _is_yanked_release(files: object) -> bool:
     return bool(yanked_flags) and all(yanked_flags)
 
 
-def select_latest_update_version(metadata: Mapping[str, object], current_version: str) -> str:
+def release_index_notifications(index: Mapping[str, object]) -> dict[str, bool]:
+    """Each version the release index lists, and whether it is silent.
+
+    A silent release carries ``update_notification: "none"`` (docs/release.md);
+    the index lists a release only once its assets are mirrored.
+    """
+
+    if index.get("schema_version") != 1 or index.get("repository") != RELEASE_INDEX_REPOSITORY:
+        return {}
+    releases = index.get("releases")
+    listed: dict[str, bool] = {}
+    for release in releases if isinstance(releases, list) else []:
+        if not isinstance(release, Mapping):
+            continue
+        tag = str(release.get("tag") or "")
+        version = tag.removeprefix("gh-v") if tag.startswith("gh-v") else tag.removeprefix("v")
+        listed[version] = release.get("update_notification") == "none"
+    return listed
+
+
+def select_latest_update_version(
+    metadata: Mapping[str, object],
+    current_version: str,
+    *,
+    sees: Callable[[str], bool] = lambda _version: True,
+) -> str:
     allow_prereleases = _is_prerelease_version(current_version)
     releases = metadata.get("releases")
 
@@ -1568,7 +1687,7 @@ def select_latest_update_version(metadata: Mapping[str, object], current_version
                 continue
             if not allow_prereleases and _is_prerelease_version(version_str):
                 continue
-            if _is_yanked_release(files):
+            if _is_yanked_release(files) or not sees(version_str):
                 continue
             candidates.append((parsed, version_str))
 
@@ -1577,7 +1696,7 @@ def select_latest_update_version(metadata: Mapping[str, object], current_version
         return candidates[-1][1]
 
     latest = str((metadata.get("info") or {}).get("version") or "")
-    if latest and (allow_prereleases or not _is_prerelease_version(latest)):
+    if latest and sees(latest) and (allow_prereleases or not _is_prerelease_version(latest)):
         return latest
     return ""
 
@@ -1629,8 +1748,13 @@ def prerelease_updates_enabled() -> bool:
     return isinstance(update, dict) and update.get("prereleases") is True
 
 
-def select_latest_prerelease(index: Mapping[str, object], index_url: str) -> tuple[str, str] | None:
-    """The newest release candidate with a mirrored core wheel, and its install spec.
+def select_latest_prerelease(
+    index: Mapping[str, object],
+    index_url: str,
+    *,
+    sees: Callable[[str], bool] = lambda _version: True,
+) -> tuple[str, str] | None:
+    """The newest release candidate ``sees`` admits with a mirrored core wheel, and its install spec.
 
     The spec pins the wheel's mirrored URL and SHA-256 from the index, so pip
     and uv verify the bytes they install.
@@ -1649,6 +1773,8 @@ def select_latest_prerelease(index: Mapping[str, object], index_url: str) -> tup
         match = _PRERELEASE_TAG_RE.fullmatch(str(release.get("tag") or ""))
         parsed = _parse_version(match["version"]) if match else None
         if parsed is None or (best is not None and parsed <= best[0]):
+            continue
+        if not sees(match["version"]):
             continue
         version = match["version"]
         wheel = f"{wheel_prefix}-{version}-py3-none-any.whl"
@@ -1669,22 +1795,73 @@ def select_latest_prerelease(index: Mapping[str, object], index_url: str) -> tup
     return None if best is None else (best[1], best[2])
 
 
-def _fetch_latest_prerelease() -> tuple[str, str] | None:
+# Unprompted version reads (every open page polls them) reuse one index read for
+# a while; a failed read is retried sooner. Checks always read afresh.
+_RELEASE_INDEX_TTL_SECONDS = (300.0, 60.0)
+_release_index_reads: dict[str, tuple[float, Mapping[str, object] | Exception]] = {}
+
+
+def _fetch_release_index(*, cached: bool = False) -> tuple[Mapping[str, object], str]:
     url = get_release_index_url()
-    req = urllib.request.Request(url, headers={"User-Agent": PACKAGE_NAME})
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        return select_latest_prerelease(json.loads(resp.read().decode("utf-8")), url)
+    if cached:
+        expires, kept = _release_index_reads.get(url, (0.0, None))
+        if kept is not None and time.monotonic() < expires:
+            if isinstance(kept, Exception):
+                raise kept
+            return kept, url
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": PACKAGE_NAME})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            index = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(index, Mapping):
+            raise ValueError("invalid release index")
+    except Exception as exc:
+        _release_index_reads[url] = (time.monotonic() + _RELEASE_INDEX_TTL_SECONDS[1], exc)
+        raise
+    _release_index_reads[url] = (time.monotonic() + _RELEASE_INDEX_TTL_SECONDS[0], index)
+    return index, url
 
 
-def get_latest_version_info(current_version: str, *, prereleases: bool = False) -> dict:
+def get_latest_version_info(
+    current_version: str,
+    *,
+    prereleases: bool = False,
+    announced_only: bool = False,
+    listed_only: bool = False,
+) -> dict:
     """The newest release to offer: stable from PyPI, plus release candidates when opted in.
 
     An offered release candidate also carries ``package_spec``, the requirement
     that installs it. Turning pre-releases off never offers a downgrade: an
     older stable release is not newer than the running candidate.
+
+    ``announced_only`` is automatic discovery: it skips every release the
+    release index marks silent and reports ``announced``, whether the index
+    lists the offer without the marker. An offer the index does not (yet) list
+    is unclassified; the automatic caller reads its notes before acting.
+    ``listed_only`` (with ``announced_only``) is an unprompted read: it offers
+    only releases the index lists as announced, and nothing while the index
+    cannot be read; it reuses a recent index read.
     """
 
     result = {"current": current_version, "latest": None, "has_update": False, "error": None}
+
+    index: Mapping[str, object] | None = None
+    index_url = ""
+    if prereleases or announced_only:
+        try:
+            index, index_url = _fetch_release_index(cached=listed_only)
+        except Exception as exc:
+            # Checks keep offering stable releases when the release index is unreachable;
+            # unprompted reads (polled by every open page) offer nothing and log quietly.
+            (logger.debug if listed_only else logger.warning)("Release index check failed: %s", exc)
+    listed = release_index_notifications(index) if index is not None else {}
+
+    def sees(version: str) -> bool:
+        silent = listed.get(version)
+        if listed_only and silent is None:
+            return False
+        return not (announced_only and silent)
 
     try:
         url = get_update_metadata_url()
@@ -1692,7 +1869,7 @@ def get_latest_version_info(current_version: str, *, prereleases: bool = False) 
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
 
-        latest = select_latest_update_version(data, current_version)
+        latest = select_latest_update_version(data, current_version, sees=sees)
         result["latest"] = latest
 
         if latest and latest != current_version:
@@ -1701,18 +1878,46 @@ def get_latest_version_info(current_version: str, *, prereleases: bool = False) 
         result["error"] = str(e)
         return result
 
-    if prereleases:
-        try:
-            candidate = _fetch_latest_prerelease()
-        except Exception as exc:
-            # Stable releases remain on offer when the pre-release index is unreachable.
-            logger.warning("Pre-release update check failed: %s", exc)
-            candidate = None
+    if prereleases and index is not None:
+        candidate = select_latest_prerelease(index, index_url, sees=sees)
         if candidate and (not result["latest"] or has_newer_version(candidate[0], result["latest"])):
             result["latest"], result["package_spec"] = candidate
             result["has_update"] = has_newer_version(candidate[0], current_version)
 
+    if announced_only:
+        result["announced"] = listed.get(str(result["latest"] or "")) is False
     return result
+
+
+def exact_release_spec(version: str) -> str:
+    """The requirement that installs exactly ``version``, never a newer release.
+
+    A release candidate installs its mirrored wheel from the release index;
+    a stable release pins the package, once the package index shows it
+    published and not yanked (a pin would install a yanked release). A
+    configured custom package spec cannot carry a pin and is returned as it
+    is. Raises ``LookupError`` when the release is not available, and other
+    errors when an index cannot be read.
+    """
+
+    if _parse_version(version) is None:
+        raise LookupError(f"{version!r} is not a release version")
+    if _PRERELEASE_TAG_RE.fullmatch(f"gh-v{version}"):
+        index, index_url = _fetch_release_index()
+        candidate = select_latest_prerelease(index, index_url, sees=lambda listed: listed == version)
+        if candidate is None:
+            raise LookupError(f"release candidate {version} is not in the release index")
+        return candidate[1]
+    package_spec = get_upgrade_package_spec()
+    if package_spec != PACKAGE_NAME:
+        return package_spec
+    req = urllib.request.Request(get_update_metadata_url(), headers={"User-Agent": PACKAGE_NAME})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        releases = json.loads(resp.read().decode("utf-8")).get("releases")
+    files = releases.get(version) if isinstance(releases, Mapping) else None
+    if files is None or _is_yanked_release(files):
+        raise LookupError(f"release {version} is not available")
+    return pinned_package_spec(version, package_name=PACKAGE_NAME)
 
 
 def is_uv_tool_install(python_executable: str | None = None) -> bool:

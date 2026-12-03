@@ -143,6 +143,66 @@ def test_task_resume_rejects_retired_one_shot_until_schedule_changes(
     assert saved.retirement_reason == "schedule_missed"
 
 
+@pytest.mark.parametrize(("state", "flag", "value", "armed"), [
+    ("fired_zone_edit", "--at", "2090-01-01T00:00:00Z", True),
+    ("fired", "--at", "2090-01-01T00:00:00Z", True),
+    ("fired", "--cron", "0 9 * * *", True),
+    ("paused", "--at", "2090-01-01T00:00:00Z", False),
+    ("fired_then_paused", "--at", "2090-01-01T00:00:00Z", False),
+    ("fired_then_ui_paused", "--at", "2090-01-01T00:00:00Z", False),
+    ("cron", "--cron", "0 9 * * *", True),
+    ("paused_cron", "--cron", "0 9 * * *", False),
+    ("fired", "--name", "renamed", False),
+    ("fired", "--at", "2000-01-01T00:00:00Z", False),
+])
+def test_task_update_arm_state(state, flag, value, armed, capsys):
+    store = scheduled_tasks.ScheduledTaskStore()
+    recurring = state.endswith("cron")
+    task = store.add_task(session_key="", prompt="", shell_command="true", timezone_name="UTC",
+                          schedule_type="cron" if recurring else "at", cron="0 * * * *" if recurring else None,
+                          run_at=None if recurring else "2001-01-01T00:00:00+00:00")
+    if state.startswith("fired"):
+        assert scheduled_tasks.TaskExecutionStore().enqueue_task_run(
+            task.id, source_kind="scheduler", task=task, expected_run_at=task.run_at,
+            expected_timezone=task.timezone, expected_job_id="old-generation",
+        )
+        store.load()
+    if state == "fired_zone_edit":
+        zone_args = cli.build_parser().parse_args(["task", "update", task.id, "--timezone", "Asia/Tokyo"])
+        result, error = _capture_stderr_json(cli.cmd_task_update, zone_args)
+        assert result == 1 and error["code"] == "task_schedule_retired"
+        owner = store.get_task(task.id)
+        generation = scheduled_tasks.TaskExecutionStore().get_run(owner.last_run_id)["metadata"]["task_schedule_consumed"]
+        assert store.mark_task_result(task.id, error=None, expected_schedule_generation=generation,
+                                      expected_terminal_run_id=owner.last_run_id)
+    if state.endswith("ui_paused"):
+        assert store.sqlite_backend.set_definition_enabled(task.id, False, definition_type="scheduled")
+    elif "paused" in state:
+        store.set_enabled(task.id, False)
+    extra = ["--timezone", "Asia/Tokyo"] if state == "fired_zone_edit" else []
+    args = cli.build_parser().parse_args(["task", "update", task.id, flag, value, *extra])
+    if value.startswith("2000-"):
+        status, error = _capture_stderr_json(cli.cmd_task_update, args)
+        assert status == 1 and error["code"] == "invalid_run_at"
+        assert scheduled_tasks.ScheduledTaskStore().get_task(task.id).run_at == task.run_at
+        return
+    assert cli.cmd_task_update(args) == 0
+    row = json.loads(capsys.readouterr().out)["definition"]
+    assert row["enabled"] is armed
+    assert (row["next_run_at"] is not None) is armed
+    assert scheduled_tasks.ScheduledTaskStore().get_task(task.id).enabled is armed
+    if flag == "--at" and armed:
+        assert row["next_run_at"] == ("2090-01-01T09:00:00+09:00" if state == "fired_zone_edit" else "2090-01-01T00:00:00+00:00")
+    if "paused" in state:
+        assert row["hint"] == f"paused; run `vibe task resume {task.id}` to arm it"
+        assert cli.cmd_task_show(task.id) == 0
+        shown = json.loads(capsys.readouterr().out)["definition"]
+        assert shown["enabled"] is False and shown["next_run_at"] is None
+        assert cli.cmd_task_list(scope=cli.SessionListScope()) == 0
+        listed = next(item for item in json.loads(capsys.readouterr().out)["definitions"] if item["id"] == task.id)
+        assert listed["enabled"] is False and listed["next_run_at"] is None
+
+
 def test_task_update_preserves_archived_agent_reference(capsys) -> None:
     db_path = cli.paths.get_sqlite_state_path()
     agent_store = vibe_agents.VibeAgentStore(db_path)
@@ -371,8 +431,8 @@ def test_task_add_help_states_task_kinds_and_cron_weekday_names(capsys) -> None:
     text = " ".join(capsys.readouterr().out.split())
     assert "A message task stores --message and sends it to the target Session on each run." in text
     assert "A command task (--shell, or a command after '--') runs with no Agent turn." in text
-    assert "with --on-failure agent starts one Agent turn" in text
-    assert "Only that form takes Session, scope, or Agent flags." in text
+    assert "second matching failure once" in text
+    assert "agent-on-repeat" not in text
     assert "Write cron weekdays as names (mon ... sun): numbers are rejected" in text
     assert "vibe task add --cron '0 9 * * mon-fri' --message" in text
 
@@ -1150,7 +1210,8 @@ def test_task_list_row_carries_only_decision_fields(tmp_path: Path, capsys) -> N
     assert rows[unnamed.id]["message_preview"] == "Share the nightly summary."
     assert rows[paused.id]["lifecycle_state"] == "paused"
     assert rows[paused.id]["last_error"] == "delivery failed"
-    assert "next_run_at" not in rows[paused.id]
+    assert rows[paused.id]["enabled"] is False
+    assert rows[paused.id]["next_run_at"] is None
 
 
 def test_task_list_defaults_to_first_page(tmp_path: Path, capsys) -> None:
@@ -1697,15 +1758,7 @@ def test_task_update_keeps_a_command_tasks_cwd_through_an_unrelated_edit(
 def test_task_update_retarget_does_not_pull_the_command_back_to_its_sessions_directory(
     tmp_path: Path, capsys, monkeypatch, sqlite_schema_db_factory
 ) -> None:
-    """SCT-059 -- once the two halves differ, neither may be read as the other.
-
-    ``--cwd`` on a bound escalating command moves the command to B and leaves its
-    Session on A, which is the whole point of SCT-050. A later ``--create-session*``
-    carries A forward as the Session's answer -- correct -- and
-    ``_command_definition_spawn_cwd`` read that before the stored command half, so the
-    command was pulled back to A with nothing in the edit asking to. SCT-051's rule in
-    the retarget lane: only the explicit flag replaces a stored directory.
-    """
+    """SCT-059: retargeting a legacy command at an existing owner must not move it."""
 
     _bare_terminal_caller(monkeypatch)
     db_path, agent_store = _caller_session_state(tmp_path, sqlite_schema_db_factory)
@@ -1728,7 +1781,7 @@ def test_task_update_retarget_does_not_pull_the_command_back_to_its_sessions_dir
             "on_failure": "agent",
         },
     )
-    args = _parse_task_update(task.id, ["--create-session-per-run"])
+    args = _parse_task_update(task.id, ["--session-id", "sesCaller"])
 
     with (
         patch("vibe.cli.paths.get_state_dir", return_value=db_path.parent),
@@ -1741,15 +1794,13 @@ def test_task_update_retarget_does_not_pull_the_command_back_to_its_sessions_dir
 
     assert result == 0
     definition = json.loads(capsys.readouterr().out)["definition"]
-    assert definition["session_policy"] == "create_per_run"
+    assert definition["session_policy"] == "existing"
+    assert definition["session_id"] == "sesCaller"
     assert definition["cwd"] == str(command_dir), (
         "the policy change pulled the command back to its Session's directory: "
         f"{definition['cwd']!r}"
     )
-    assert definition["metadata"]["session_workdir"] == str(session_dir), (
-        "the Session half did not survive the retarget: "
-        f"{definition['metadata'].get('session_workdir')!r}"
-    )
+    assert not definition["metadata"].get("session_workdir"), "an existing Session owns its own directory"
 
 
 def test_task_update_unrelated_edit_leaves_a_per_run_definitions_sessions_unplaced(
@@ -1803,156 +1854,21 @@ def test_task_update_unrelated_edit_leaves_a_per_run_definitions_sessions_unplac
     )
 
 
-def test_task_update_retarget_does_not_promote_a_command_cwd_onto_a_new_session(
-    tmp_path: Path, capsys, monkeypatch, sqlite_schema_db_factory
-) -> None:
-    """SCT-053 -- the two halves of ``cwd`` survive a policy change separately.
-
-    Retargeting at ``--create-session-per-run`` without naming a directory carries
-    forward the one the definition already has. For a message task that is right --
-    ``cwd`` IS its Session's directory. For an escalating command task it is where the
-    COMMAND runs, and carrying it across pins the newly created escalation Session to a
-    directory the user chose for a subprocess, instead of letting it inherit from its
-    Scope. The command must keep it; the Session must not receive it.
-    """
-
+@pytest.mark.parametrize("flag,prior_policy", [("--create-session-per-run", "existing"), ("--create-session", "create_once")])
+def test_task_update_cannot_create_a_replacement_failure_owner(tmp_path, monkeypatch, flag, prior_policy):
+    """SCT-053/SCT-056: changing a command cannot allocate a Session for errors."""
     _bare_terminal_caller(monkeypatch)
-    db_path, agent_store = _caller_session_state(tmp_path, sqlite_schema_db_factory)
     store = _command_task_store(tmp_path)
-    pinned = tmp_path / "pinned"
-    pinned.mkdir()
     task = _stored_command_task(
-        store,
-        session_id="sesCaller",
-        session_policy="existing",
-        cwd=str(pinned),
+        store, session_id="sesOriginal", session_policy=prior_policy, cwd=str(tmp_path),
         metadata={"on_failure": "agent"},
     )
-    args = _parse_task_update(task.id, ["--create-session-per-run"])
-
-    with (
-        patch("vibe.cli.paths.get_state_dir", return_value=db_path.parent),
-        patch("vibe.cli.paths.get_sqlite_state_path", return_value=db_path),
-        patch("vibe.cli._agent_store", return_value=agent_store),
-        patch.object(lent, "task_store", store),
-        patch("os.getcwd", return_value=str(tmp_path)),
-    ):
-        result = cli.cmd_task_update(args)
-
-    assert result == 0
-    definition = json.loads(capsys.readouterr().out)["definition"]
-    assert definition["session_policy"] == "create_per_run"
-    assert definition["cwd"] == str(pinned), (
-        "the policy change moved the command, which nothing in the edit asked for: "
-        f"{definition['cwd']!r}"
-    )
-    assert "session_workdir" not in (definition["metadata"] or {}), (
-        "the command's directory was promoted into the created Session's placement, so "
-        "the escalation Session stopped following its Scope"
-    )
-
-
-def test_task_update_reserves_a_replacement_session_without_the_commands_directory(
-    tmp_path: Path, capsys
-) -> None:
-    """SCT-056 -- the reservation reads the Session's half, not the command's.
-
-    ``--create-session`` on a ``create_once`` definition reserves a replacement Session
-    there and then, and it was handed ``cwd`` -- the variable
-    ``_command_definition_spawn_cwd`` had already overwritten with the COMMAND's answer.
-    So an escalating command task pinned to a build directory reserved its replacement
-    escalation Session *in that build directory*, instead of letting it take the Scope's
-    workdir. ``_stored_session_workdir`` closes the branch one step earlier; this is the
-    line that could put it straight back.
-    """
-
-    from sqlalchemy import select
-    from storage.db import create_sqlite_engine
-    from storage.importer import ensure_sqlite_state
-    from storage.models import agent_sessions, scope_settings
-    from storage.settings_service import upsert_scope
-
-    state_home = tmp_path / "home"
-    scope_cwd = tmp_path / "scope"
-    scope_cwd.mkdir()
-    pinned = tmp_path / "pinned"
-    pinned.mkdir()
-    with patch.dict("os.environ", {"AVIBE_HOME": str(state_home)}):
-        ensure_sqlite_state()
-        db_path = state_home / "state" / "vibe.sqlite"
-        engine = create_sqlite_engine(db_path)
-        with engine.begin() as conn:
-            scope_id = upsert_scope(conn, "avibe", "project", "proj-command-cwd", now="2026-06-16T00:00:00Z")
-            conn.execute(
-                scope_settings.insert().values(
-                    scope_id=scope_id,
-                    enabled=1,
-                    role=None,
-                    workdir=str(scope_cwd),
-                    agent_name="worker",
-                    agent_backend="codex",
-                    agent_variant="codex",
-                    model=None,
-                    reasoning_effort=None,
-                    require_mention=None,
-                    settings_version=1,
-                    settings_json="{}",
-                    created_at="2026-06-16T00:00:00Z",
-                    updated_at="2026-06-16T00:00:00Z",
-                )
-            )
-            conn.execute(
-                agent_sessions.insert().values(
-                    id="sesOld",
-                    scope_id=scope_id,
-                    agent_backend="codex",
-                    agent_name="worker",
-                    agent_variant="codex",
-                    session_anchor="avibe_proj-command-cwd:definition_old",
-                    native_session_id="native-old",
-                    status="active",
-                    metadata_json="{}",
-                    created_at="2026-06-16T00:00:00Z",
-                    updated_at="2026-06-16T00:00:00Z",
-                    last_active_at="2026-06-16T00:00:00Z",
-                    workdir=str(scope_cwd),
-                )
-            )
-        agent_store = vibe_agents.VibeAgentStore(db_path)
-        agent_store.create(name="worker", backend="codex")
-        store = _command_task_store(tmp_path)
-        task = _stored_command_task(
-            store,
-            session_id="sesOld",
-            session_policy="create_once",
-            agent_name="worker",
-            cwd=str(pinned),
-            metadata={"session_scope_id": scope_id, "on_failure": "agent"},
-        )
-        parser = cli.build_parser()
-        args = parser.parse_args(["task", "update", task.id, "--create-session"])
-
-        with (
-            patch("vibe.cli._ensure_config", return_value=_configured_v2(set())),
-            patch("vibe.cli._agent_store", return_value=agent_store),
-            patch.object(lent, "task_store", store),
-            patch("vibe.cli.paths.get_sqlite_state_path", return_value=db_path),
-        ):
-            result = cli.cmd_task_update(args)
-
-        definition = json.loads(capsys.readouterr().out)["definition"]
-        with engine.connect() as conn:
-            reserved = conn.execute(
-                select(agent_sessions.c.workdir).where(agent_sessions.c.id == definition["session_id"]).limit(1)
-            ).mappings().one()
-
-    assert result == 0
-    assert definition["session_id"] != "sesOld"
-    assert definition["cwd"] == str(pinned), "the command lost the directory it was pinned to"
-    assert reserved["workdir"] != str(pinned), (
-        "the replacement escalation Session was reserved in the command's working "
-        f"directory: {reserved['workdir']!r}"
-    )
+    args = _parse_task_update(task.id, [flag])
+    with patch.object(lent, "task_store", store), patch("vibe.cli._reserve_definition_session") as reserve:
+        result, error = _capture_stderr_json(cli.cmd_task_update, args)
+    assert result == 1 and error["code"] == "command_requires_existing_owner"
+    reserve.assert_not_called()
+    assert store.get_task(task.id).to_dict() == task.to_dict()
 
 
 def test_task_update_repoints_a_reserved_command_task_without_replacing_its_session(
@@ -4060,6 +3976,15 @@ def test_task_add_rejects_on_failure_without_command(monkeypatch) -> None:
     assert payload["code"] == "on_failure_requires_command"
 
 
+def test_one_shot_command_without_override_keeps_immediate_notice(tmp_path, capsys, monkeypatch):
+    _bare_terminal_caller(monkeypatch)
+    store = _command_task_store(tmp_path)
+    args = _parse_task_add(["--at", "2030-01-01T12:00:00Z", "--shell", "false"])
+    with patch.object(lent, "task_store", store):
+        assert cli.cmd_task_add(args) == 0
+    assert json.loads(capsys.readouterr().out)["definition"]["on_failure"] == "auto"
+
+
 def test_task_add_rejects_timeout_without_command(monkeypatch) -> None:
     _bare_terminal_caller(monkeypatch)
     args = _parse_task_add(
@@ -4125,7 +4050,7 @@ def test_task_add_rejects_session_flags_for_pure_command_task(
     monkeypatch, flag_argv: list[str], flag_name: str
 ) -> None:
     _bare_terminal_caller(monkeypatch)
-    args = _parse_task_add(["--cron", "0 3 * * *", "--shell", "./scripts/sync.sh", *flag_argv])
+    args = _parse_task_add(["--cron", "0 3 * * *", "--shell", "./scripts/sync.sh", "--on-failure", "none", *flag_argv])
 
     result, payload = _capture_stderr_json(cli.cmd_task_add, args)
 
@@ -4151,7 +4076,7 @@ def test_task_add_pure_command_task_ignores_caller_session_default(
     _agent_shell_caller(monkeypatch)
     db_path, agent_store = _caller_session_state(tmp_path, sqlite_schema_db_factory)
     store = _command_task_store(tmp_path)
-    args = _parse_task_add(["--cron", "0 3 * * *", "--shell", "./scripts/sync.sh"])
+    args = _parse_task_add(["--cron", "0 3 * * *", "--shell", "./scripts/sync.sh", "--on-failure", "none"])
 
     with (
         patch("vibe.cli.paths.get_state_dir", return_value=db_path.parent),
@@ -4172,11 +4097,13 @@ def test_task_add_pure_command_task_ignores_caller_session_default(
     assert definition["metadata"]["created_by"]["caller"]["session_id"] == "sesCaller"
 
 
+@pytest.mark.parametrize("policy,target", [("agent", None), (None, None), (None, "sesMaintainer")])
 def test_task_add_escalating_command_task_binds_caller_session(
-    tmp_path: Path, capsys, monkeypatch, sqlite_schema_db_factory
+    tmp_path: Path, capsys, monkeypatch, sqlite_schema_db_factory, policy, target,
 ) -> None:
     _agent_shell_caller(monkeypatch)
-    db_path, agent_store = _caller_session_state(tmp_path, sqlite_schema_db_factory)
+    db_path, agent_store = _caller_session_state(tmp_path, sqlite_schema_db_factory, session_id=target or "sesCaller")
+    monkeypatch.chdir(tmp_path)
     store = _command_task_store(tmp_path)
     args = _parse_task_add(
         [
@@ -4184,8 +4111,8 @@ def test_task_add_escalating_command_task_binds_caller_session(
             "0 3 * * *",
             "--shell",
             "./scripts/sync.sh",
-            "--on-failure",
-            "agent",
+            *(["--on-failure", policy] if policy else []),
+            *(["--session-id", target] if target else []),
             "--message",
             "The nightly sync failed. Diagnose it.",
         ]
@@ -4202,11 +4129,13 @@ def test_task_add_escalating_command_task_binds_caller_session(
     assert result == 0
     payload = json.loads(capsys.readouterr().out)
     definition = payload["definition"]
-    assert definition["session_id"] == "sesCaller"
+    assert definition["session_id"] == (target or "sesCaller")
+    if policy is None:
+        assert Path(definition["cwd"]).resolve() == tmp_path.resolve()
     assert definition["session_policy"] == "existing"
     assert definition["shell_command"] == "./scripts/sync.sh"
     assert definition["message"] == "The nightly sync failed. Diagnose it."
-    assert definition["metadata"]["on_failure"] == "agent"
+    assert definition["metadata"]["on_failure"] == (policy or "auto")
     assert definition["kind"] == "command"
     assert "session_default_notice" not in payload
 
@@ -4337,62 +4266,17 @@ def test_task_add_message_task_still_refuses_cwd_for_a_bound_session(
     assert payload["code"] == "cwd_with_existing_session"
 
 
-def test_task_add_per_run_command_records_the_directory_it_was_described_in(
-    tmp_path: Path, capsys, monkeypatch, sqlite_schema_db_factory
-) -> None:
-    """SCT-047 -- a command whose Session does not exist yet still runs somewhere.
-
-    ``--create-session-per-run`` stores no ``cwd``, on purpose: that Session is created
-    at escalation, and its workdir is resolved then from the Scope or the runtime
-    default. The COMMAND cannot wait for it. It fires on the next tick out of the
-    definition's ``cwd``, and with nothing there it fell through to the ``~/.avibe``
-    fallback -- so the documented ``--shell './scripts/sync.sh'`` ran from the product
-    state directory, where the script does not exist and a relative write lands in
-    persisted state.
-
-    The Session's half of the answer must stay unanswered: recording the invocation
-    directory as the definition's ``cwd`` must not also pin the Session that escalation
-    creates, or a scope-bound definition would stop following its Scope's workdir.
-    """
-
+@pytest.mark.parametrize("flag", ["--create-session-per-run", "--create-session"])
+def test_task_add_cannot_create_a_failure_owner(tmp_path, monkeypatch, flag):
+    """SCT-047: a command runs no Agent; there is no Session to place on success."""
     _bare_terminal_caller(monkeypatch)
-    db_path = sqlite_schema_db_factory(tmp_path / "state" / "vibe.sqlite")
-    agent_store = vibe_agents.VibeAgentStore(db_path)
-    agent_store.create(name="worker", backend="codex")
     store = _command_task_store(tmp_path)
-    invoke_dir = tmp_path / "repo"
-    invoke_dir.mkdir()
-    args = _parse_task_add(
-        [
-            "--agent",
-            "worker",
-            "--create-session-per-run",
-            "--cron",
-            "0 3 * * *",
-            "--shell",
-            "./scripts/sync.sh",
-            "--on-failure",
-            "agent",
-        ]
-    )
-
-    with (
-        patch("os.getcwd", return_value=str(invoke_dir)),
-        patch("vibe.cli._agent_store", return_value=agent_store),
-        patch.object(lent, "task_store", store),
-    ):
-        result = cli.cmd_task_add(args)
-
-    assert result == 0
-    definition = json.loads(capsys.readouterr().out)["definition"]
-    assert definition["session_policy"] == "create_per_run"
-    assert definition["cwd"] == str(invoke_dir), (
-        "the command was recorded with no directory of its own, so it fires from the "
-        f"product state directory instead of where it was described: {definition['cwd']!r}"
-    )
-    assert "session_workdir" not in definition["metadata"], (
-        "recording the command's directory also pinned the Session escalation creates"
-    )
+    args = _parse_task_add(["--cron", "0 3 * * *", "--shell", "false", "--on-failure", "agent", flag])
+    with patch.object(lent, "task_store", store), patch("vibe.cli._reserve_definition_session") as reserve:
+        result, error = _capture_stderr_json(cli.cmd_task_add, args)
+    assert result == 1 and error["code"] == "command_requires_existing_owner"
+    reserve.assert_not_called()
+    assert not store.list_tasks()
 
 
 # --- persisted shape ------------------------------------------------------
@@ -4429,12 +4313,12 @@ def test_task_add_pure_shell_command_persists_command_fields(
     assert definition["timeout_seconds"] == 0
     assert "message" not in definition
     assert definition["cwd"] == str(tmp_path)
-    assert definition["metadata"]["on_failure"] == "none"
+    assert definition["metadata"]["on_failure"] == "auto"
     assert "session_workdir" not in definition["metadata"]
 
     stored = store.get_task(definition["id"])
     assert stored.has_command is True
-    assert stored.on_failure == "none"
+    assert stored.on_failure == "auto"
     assert stored.shell_command == "./scripts/sync.sh"
     assert stored.timeout_seconds == 0
 
@@ -4829,9 +4713,9 @@ def test_agent_run_starts_a_new_session_on_a_chosen_model_that_its_later_turns_k
         # The pair the Session would run on: an effort override over the Agent's default model...
         ({"model": "claude-opus-5-5"}, ["--reasoning-effort", "medium"], None,
          "reasoning_effort 'medium' is not valid for model 'claude-opus-5-5'"),
-        # ...and a model override over the Agent's default effort.
+        # A model override clears an incompatible inherited Agent effort.
         ({"model": "claude-opus-5-5", "reasoning_effort": "xhigh"}, ["--model", "gpt-6-astra"], None,
-         "reasoning_effort 'xhigh' is not valid for model 'gpt-6-astra'"),
+         None),
         # A menu that cannot be loaded vouches for nothing.
         ({}, ["--model", "claude-opus-5-5"], {"ok": False, "error": "config_unavailable"},
          "the vibey model catalog could not be loaded, so the model and reasoning effort cannot be checked"),
@@ -4839,12 +4723,12 @@ def test_agent_run_starts_a_new_session_on_a_chosen_model_that_its_later_turns_k
     ids=["unknown-model", "effort-the-model-does-not-take", "effort-on-a-model-that-takes-none",
          "effort-over-the-agents-model", "model-over-the-agents-effort", "menu-unavailable"],
 )
-def test_agent_run_refuses_a_vibey_model_its_menu_does_not_offer_and_keeps_no_session(
+def test_agent_run_checks_vibey_menu_and_distinguishes_inherited_effort(
     tmp_path: Path, capsys, sqlite_schema_db_factory, defaults, extra, catalog, message
 ) -> None:
-    """The effective pair a new Vibey Session would run on (each override over the Agent's default) is checked against
-    the Model Hub menu, which is authoritative: a pair it does not offer, or a menu that cannot load, is refused with the
-    catalog hint; the reserved Session is released and no run is queued."""
+    """Explicit choices must pass the authoritative menu; an incompatible inherited
+    effort clears with a warning. A refusal releases the Session and queues no Run.
+    """
     db_path = sqlite_schema_db_factory(tmp_path / "state" / "vibe.sqlite")
     agent_store = vibe_agents.VibeAgentStore(db_path)
     agent_store.create(name="worker", backend="vibey", **defaults)
@@ -4855,6 +4739,18 @@ def test_agent_run_refuses_a_vibey_model_its_menu_does_not_offer_and_keeps_no_se
             tmp_path, capsys, db_path, agent_store, request_store, ["--agent", "worker", *extra, "--message", "hi"]
         )
 
+    if message is None:
+        assert result == 0, payload
+        assert any("xhigh" in note and "cleared" in note for note in payload["warnings"])
+        with sqlite3.connect(db_path) as conn:
+            row = conn.execute(
+                "select model, reasoning_effort from agent_sessions where id = ?", (payload["run"]["session_id"],)
+            ).fetchone()
+        assert row == ("gpt-6-astra", None)
+        queued = json.loads((request_store.pending_dir / f"{payload['run']['id']}.json").read_text())
+        assert queued["reasoning_effort"] is None
+        assert agent_store.get("worker").reasoning_effort == "xhigh"
+        return
     assert result == 1
     assert (payload["code"], payload["error"]) == ("session_model_unavailable", message)
     assert payload["hint"] == "Run `vibe agent models worker` to list valid models and reasoning efforts."

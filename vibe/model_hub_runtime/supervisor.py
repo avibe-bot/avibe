@@ -42,6 +42,7 @@ from vibe.model_hub_runtime.config import (
 )
 from vibe.model_hub_runtime.environment import engine_subprocess_environment
 from vibe.model_hub_runtime.installer import EngineRuntimeManager
+from vibe.model_hub_runtime.native_responses_projection import NativeRoute, projected_sources
 from vibe.model_hub_runtime.state import EngineStateContentError, EngineStateStore, SourceRecord
 
 
@@ -143,6 +144,7 @@ class EngineSupervisor:
         self._verified_at: float | None = None
         self._record_os_errno: int | None = None
         self._config_generation = 0
+        self._native_launch = ""
         self._config_loss_reported = False
         # Whether this engine process has answered a health check: before its
         # first answer a refused connection is a start still binding its port.
@@ -425,7 +427,7 @@ class EngineSupervisor:
     def _render_config_locked(self, port: int, sources: list[SourceRecord], generation: str) -> str:
         if self._instance is None:
             raise EngineUnavailableError("models.engine.start_failed", reason="engine_running_identity_unknown")
-        _managed, _binary, instance_dir, runtime_secrets = self._instance
+        managed, _binary, instance_dir, runtime_secrets = self._instance
         return render_engine_config(
             instance_dir / "config.yaml",
             host="127.0.0.1",
@@ -435,7 +437,41 @@ class EngineSupervisor:
             sources=sources,
             state_store=self.state_store,
             generation=generation,
+            engine_version=managed.get("version"),
+            native_sources=self._native_projection(sources),
         )
+
+    def _native_projection(self, sources):
+        manifest = self._generation.manifest_sha256 if self._generation is not None else None
+        return projected_sources(manifest, sources)
+
+    def native_route_current(self, route: NativeRoute) -> bool:
+        """Non-waiting generation fence for the event-loop handoff after an off-thread snapshot.
+
+        Lifecycle work owns this lock while replacing the launch/config. A busy supervisor is not
+        evidence that the previous projection still serves this request. Never wait on it here.
+        """
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            return (self._connection is route.connection and self._is_running_locked()
+                    and route.launch == f"{self._native_launch}:{self._config_generation}")
+        finally:
+            self._lock.release()
+
+    def native_route(self, source_id: str, model: str) -> NativeRoute | None:
+        """Snapshot only: do not start or probe an old/stopped engine to discover capability."""
+        with self._lock:
+            if not self._native_launch or not self._is_running_locked() or self._connection is None:
+                return None
+            source = self.state_store.get_source(source_id)
+            if source is None or not self._native_projection([source]):
+                return None
+            if (model not in (*source.model_ids, *source.route_model_ids)
+                    or self.state_store.credential_metadata(source.credential_ref).get("kind") != "api_key"):
+                return None
+            return NativeRoute(source.source_id, source.credential_ref, source.prefix, model,
+                               f"{self._native_launch}:{self._config_generation}", self._connection)
 
     def _prepare_instance_locked(self):
         if self.lifecycle is not None:
@@ -583,15 +619,18 @@ class EngineSupervisor:
         self._instance = (managed, binary, instance_dir, runtime_secrets)
         port = self._port_allocator()
         config_path = instance_dir / "config.yaml"
+        sources = self.state_store.list_sources()
         write_engine_config(
             config_path,
             host="127.0.0.1",
             port=port,
             auth_dir=self.state_store.auth_dir,
             runtime_secrets=runtime_secrets,
-            sources=self.state_store.list_sources(),
+            sources=sources,
             state_store=self.state_store,
             generation=self._next_generation_locked(),
+            engine_version=managed.get("version"),
+            native_sources=self._native_projection(sources),
         )
         connection = EngineConnection(
             base_url=f"http://127.0.0.1:{port}",
@@ -633,6 +672,7 @@ class EngineSupervisor:
             raise EngineUnavailableError("models.engine.start_failed") from exc
         self._process = process
         self._connection = connection
+        self._native_launch = launch.worker_fingerprint
         if not self._record_engine_locked(process, marker):
             # The marker-only launch record still names the tree, so the stop below
             # confirms every process it forked is gone before the record retires.
@@ -816,6 +856,7 @@ class EngineSupervisor:
         process = self._process
         self._process = None
         self._connection = None
+        self._native_launch = ""
         self._generation = None
         self._instance = None
         self._published_release = None

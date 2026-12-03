@@ -18,6 +18,7 @@ import {
   draftRowFor,
   draftWithId,
   heldRowFor,
+  hintedCandidates,
   offeredCandidates,
   MODELS_DEV_FIELDS,
   clearModelsDevParameters,
@@ -839,6 +840,47 @@ describe('offeredCandidates', () => {
   it('drops an id the response left blank', () => {
     expect([...offeredCandidates(read({ providers: [candidate(''), candidate('glm-5.2')] })).keys()])
       .toEqual(['glm-5.2']);
+  });
+});
+
+describe('hintedCandidates and fresh picker group', () => {
+  const row = (id: string): ModelCandidate => ({
+    id,
+    display_name: id.toUpperCase(),
+    reasoning_efforts: ['high'],
+    suppliers: [{ source_id: 'src_a', source_name: 'Claude API', model_id: id }],
+    origin: 'provider',
+  });
+  const read = (groups: Partial<BackendModelCandidates> = {}): BackendModelCandidates => ({
+    builtin: groups.builtin ?? [],
+    providers: groups.providers ?? [],
+    in_list: groups.in_list ?? [],
+    ...(groups.new_model_ids !== undefined ? { new_model_ids: groups.new_model_ids } : {}),
+  });
+
+  it('joins new_model_ids strictly against providers in order and drops unjoined ids', () => {
+    const a = row('claude-opus-5-5');
+    const b = row('gpt-6.1-terra');
+    const joined = hintedCandidates(read({
+      providers: [b, a],
+      new_model_ids: ['claude-opus-5-5', 'missing-row', 'claude-opus-5-5', 'gpt-6.1-terra'],
+    }));
+
+    expect(joined).toEqual([a, b]);
+  });
+
+  it('files new_model_ids into fresh first and does not repeat them under providers', () => {
+    const a = row('claude-opus-5-5');
+    const b = row('gpt-6.1-terra');
+    const c = row('gpt-5.5');
+    const groups = pickerGroups(
+      read({ providers: [a, b, c], new_model_ids: ['claude-opus-5-5', 'gpt-6.1-terra'] }),
+      new Set(['gpt-6.1-terra']),
+    );
+
+    expect(groups.fresh.map((entry) => entry.id)).toEqual(['claude-opus-5-5']);
+    expect(groups.providers.map((entry) => entry.id)).toEqual(['gpt-5.5']);
+    expect(groups.listed.map((entry) => entry.id)).toEqual(['gpt-6.1-terra']);
   });
 });
 

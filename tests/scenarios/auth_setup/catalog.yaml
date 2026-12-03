@@ -238,6 +238,76 @@ scenarios:
     layer: contract
     backend: web
     test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-189 still goes to setup in a browser, without a replayed shell, and on a definite refusal
+  - id: AUTH-SETUP-190
+    name: A changed-authorization signal is checked behind the mounted shell, which stays when the answer grants the same authority
+    status: covered
+    kind: retry
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-190 keeps the shell mounted through a changed signal whose check answers the same authority
+    reason: >-
+      3.2.10 sent `changed` to every stream of an account for each Devices read
+      and the guard unmounted the app for each one, so the Devices page read
+      again and every client remounted without end. The shell stays through the
+      check; only the answer may replace it.
+  - id: AUTH-SETUP-191
+    name: A signal's check that answers another authority mounts the shell again once, and one that answers revoked puts up the gate
+    status: covered
+    kind: authorization
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-191 mounts the shell again once under another authority, and gates an access that was removed
+  - id: AUTH-SETUP-192
+    name: Signals that keep coming start three checks a minute; the rest are held behind the unavailable notice and followed once
+    status: covered
+    kind: retry
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-192 starts three checks a minute for signals that keep coming, holds the rest, and follows them once
+  - id: AUTH-SETUP-193
+    name: A signal's check that gets no verdict keeps the mounted shell and shows the unavailable notice
+    status: covered
+    kind: negative_path
+    layer: contract
+    backend: web
+    test:
+      - ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-193 keeps the shell, with the unavailable notice, when the check cannot reach the instance
+      - ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-193 keeps the shell, with the unavailable notice, when the check is answered that access cannot be verified now
+  - id: AUTH-SETUP-194
+    name: A signal that ends access is never held, and an answer from a check that left before it does not reopen the shell
+    status: covered
+    kind: negative_path
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-194 never holds a signal that ends access, and a late answer does not reopen the shell
+  - id: AUTH-SETUP-195
+    name: A check behind the mounted shell that answers signed out takes the shell down
+    status: covered
+    kind: negative_path
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-195 takes the shell down when the check behind it answers signed out
+  - id: AUTH-SETUP-196
+    name: A narrower role sent while signals are held is applied when the hold ends, and the hold does not follow the wall clock
+    status: covered
+    kind: authorization
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-196 applies a narrower role sent during a hold when the hold ends, whatever the wall clock did
+  - id: AUTH-SETUP-197
+    name: A signal during a replayed shell's first check does not make the replay a confirmed session
+    status: covered
+    kind: concurrency
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-197 does not take a replayed shell for a confirmed one when a signal lands during its first check
+  - id: AUTH-SETUP-198
+    name: The check a signal asks for reads the session anew and never joins a read that left before the signal
+    status: covered
+    kind: concurrency
+    layer: contract
+    backend: web
+    test: ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-198 reads the session anew for a signal, never joining a read that left before it
   - id: AUTH-SETUP-201
     name: Re-entering setup replaces the active flow
     status: covered
@@ -565,6 +635,42 @@ scenarios:
     backend: shared
     scope: same_service_instance
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_same_service_instance_native_login_conflict_is_localized
+  - id: AUTH-SETUP-212
+    name: A bound computer is reset at the terminal only on a typed yes, then bound only after the account and domain shown are accepted
+    status: covered
+    kind: happy_path
+    layer: scenario
+    backend: personal-claims
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_terminal_rebind_resets_on_a_typed_yes_then_binds_the_accepted_account
+    reason: The command as typed, through the real parser, admission, reset, link claim, guarded redemption and publication, read back with `vibe remote status`. Only avibe.bot and the connector are peers; the terminal's answers are scripted.
+    supporting_tests:
+      - tests/test_remote_rebind_cli.py
+      - tests/test_binding_reset.py
+      - tests/test_binding_recovery.py
+  - id: AUTH-SETUP-213
+    name: A bound computer publishes the replacement accepted through its constrained browser return
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: personal-claims
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_constrained_browser_rebind_publishes_replacement
+    reason: Follow the predecessor-bound claim through the initiating browser callback, issuer redemption and durable local publication; read the binding back and verify that Off stays Off.
+  - id: AUTH-SETUP-214
+    name: A qualifying constrained refusal leaves the old binding intact until the initiating browser confirms reset
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: personal-claims
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_constrained_browser_refusal_then_confirmed_reset
+    reason: Observe the machine's refusal and reset offer, preview without changing local identity, confirm once in the same browser, delete the binding on avibe.bot first (issuer peer, one request), and read back unpaired without redeeming a new key.
+  - id: AUTH-SETUP-215
+    name: Cancelled on avibe.bot, the initiating browser comes back to a declined bind-again attempt
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: personal-claims
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_cancel_at_avibe_bot_returns_the_initiating_browser_to_a_declined_rebind
+    reason: avibe.bot declines and sends the initiating browser back with the same state proof and outcome=declined; the claim reads declined, nothing more is sent or redeemed, and the existing binding and its Off choice are unchanged.
   - id: AUTH-SETUP-901
     name: Codex setup success refreshes runtime before the next turn
     status: covered
@@ -1209,7 +1315,12 @@ scenarios:
     kind: authorization
     layer: scenario
     backend: desktop
-    reason: Native password/OTP owner and isolated HTTP/cookie/second-factor consumers exist; live provider and installed acceptance remain separate.
+    reason: >-
+      Native password and typed-code adapters are separate: only the hosted
+      first-party endpoint verifies a typed code. The runtime-host fixtures
+      exercise discovery-only recovery after an accepted code and reject a
+      different subject after MFA even when the email matches. Live issuer,
+      private claim-owner integration, and installed acceptance remain gates.
     supporting_tests:
       - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_password_native_http_session_and_cookie_isolation
       - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_native_auth_completion_returns_retained_document_only_after_paired_success
@@ -1268,7 +1379,7 @@ scenarios:
     kind: concurrency
     layer: scenario
     backend: desktop
-    reason: Native coordinator and isolated WebView receipt/cleanup consumers exist; these are owning-layer tests, not execution by the canonical Python harness or installed acceptance.
+    reason: Native coordinator and isolated WebView receipt/cleanup consumers exist; these are owning-layer tests, not execution by the canonical Python harness or installed acceptance. A restart that restored the account and did not open the remembered instance (it ended first, or the opening failed) keeps that instance for the next start; only a return to this computer, a sign-out, another account, or the account's list no longer having it forgets it (desktop/runtime-host tests/instance_coordinator.rs, which the citation checker does not collect).
     supporting_tests:
       - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_plain_admitted_signout_returns_native_receipt
       - desktop/src-tauri/tests/instance_chain/test_account_feedback.py::test_receipt_cleanup_failure_is_visible_and_only_explicit_current_action_retries
@@ -1363,10 +1474,21 @@ scenarios:
     layer: contract
     backend: shared
     test:
+      - "ui/src/sign-in/signInMatrix.test.tsx::AUTH-SETUP-182 Desktop: preserves the edit when paste cannot supply a complete code"
+      - "ui/src/sign-in/signInMatrix.test.tsx::AUTH-SETUP-182 Desktop: preserves input and clears stale native paste feedback on retry"
+      - "ui/src/sign-in/signInMatrix.test.tsx::AUTH-SETUP-182 iPhone: preserves the edit when paste cannot supply a complete code"
       - "ui/src/sign-in/signInMatrix.test.tsx::AUTH-SETUP-182 iPhone: signs in with an email code on the same steps"
       - "ui/src/sign-in/signInMatrix.test.tsx::AUTH-SETUP-182 Desktop: signs in with an email code on the same steps"
       - "ui/src/sign-in/signInMatrix.test.tsx::AUTH-SETUP-182 iPhone: drops a verification an account change ended while it ran"
       - "ui/src/sign-in/signInMatrix.test.tsx::AUTH-SETUP-182 Desktop: drops a verification an account change ended while it ran"
+      - "ui/src/sign-in/OtpCells.test.tsx::AUTH-SETUP-182 code entry focus focuses desktop code entry with touch=false, accepts paste, and stays editable after clearing"
+      - "ui/src/sign-in/OtpCells.test.tsx::AUTH-SETUP-182 code entry focus focuses desktop code entry with touch=true, accepts paste, and stays editable after clearing"
+      - "ui/src/sign-in/OtpCells.test.tsx::AUTH-SETUP-182 code entry focus focuses ios code entry with touch=false, accepts paste, and stays editable after clearing"
+      - "ui/src/sign-in/OtpCells.test.tsx::AUTH-SETUP-182 code entry focus restores focus after a busy verification fails without stealing it on ordinary rerenders"
+      - "ui/src/sign-in/OtpCells.test.tsx::AUTH-SETUP-182 code entry focus waits for an initially busy step to unlock before focusing"
+      - "ui/src/sign-in/OtpCells.test.tsx::AUTH-SETUP-182 code entry focus does not open the iOS/touch keyboard on entry or retry, but still accepts a tap and paste"
+      - "ui/src/desktop/protocol-fixtures.test.tsx::completed email-code login returns home from account only after its successful reply"
+      - "ui/src/desktop/protocol-fixtures.test.tsx::completed email-code login returns home from instances only after its successful reply"
     reason: >-
       #3946 moved the sign-in steps into ui/src/sign-in, reached through one
       adapter per app. The matrix runs every case against both adapters: the
@@ -1386,7 +1508,13 @@ scenarios:
       reports avibe.bot switched on (only Google, Apple off, all off, missing,
       only passkey, every way). Fakes prove the wiring, not real accounts, providers
       or devices; the existing MobileOnboarding cases still own the iPhone
-      shell.
+      shell. Code-entry focus tests cover Desktop/non-touch browser entry,
+      paste, clearing, busy/error retry, deliberate focus leaving, and the
+      preserved iOS/touch tap-to-focus behavior. The real browser check also
+      verifies the focus-dependent caret and ring against built CSS. Desktop
+      account-shell fixtures additionally require the successful direct login
+      reply before returning to the selected instance home; pending consent,
+      failed persistence, stale replies and one-time recovery codes cannot be skipped.
   - id: AUTH-SETUP-183
     name: Desktop signs in with Google, GitHub or Apple through the default browser and loopback PKCE
     status: partial
@@ -1400,13 +1528,17 @@ scenarios:
       code with its own verifier and reuses the email code's session endpoint
       and two-step gate. Rust tests in desktop/runtime-host own the boundary:
       loopback.rs (exact GET /callback with this Host and state, the fixed
-      Supabase callback grammar, bounds, single consumption, port release on
-      success, generation change and timeout) and tests/instance_sign_in.rs
+      Supabase callback grammar, bounds, single consumption, immutable result pages for ten minutes after
+      success, cancellation and timeout, then port release) and tests/instance_sign_in.rs
       (the forged callback is never redeemed, the verifier matches the
       challenge, tokens never reach published state, each ending's code, abort
-      frees the port and cannot sign a signed-in account out). The browser's
+      prevents exchange while preserving its result page and cannot sign a signed-in account out). The browser's
       last page speaks the asking page's language, from the product catalogs
-      (desktopBootstrap.providerCallback), one language at a time. The public
+      (desktopBootstrap.providerCallback), one language at a time. The
+      result page persists after authentication ends; refresh cannot redeem again.
+      A production UI browser probe (desktop/scripts/provider-callback-browser-probe.mjs)
+      drives the actual native listener in both languages with isolated synthetic
+      replies, including fragment errors, cancellation and expiry. The public
       switches are avibe.bot's, not the account's: an account change during
       the read does not drop them, a commit or rollback that began earlier
       keeps them, and reads show in the order they started. "Use a different
@@ -1496,7 +1628,11 @@ scenarios:
       request, and the abandoned code cannot replay after pairing. Native
       consent dismissal, bounded setup/cleanup, callback ownership and optional
       empty-step help are owned by HealthSyncTests; page retry and legacy
-      pending-owner recovery by HealthRequest.lifecycle.test.tsx.
+      pending-owner recovery by HealthRequest.lifecycle.test.tsx. An explicit heart-metric
+      expansion retains the credential and original data, negotiates capabilities,
+      uploads all three synthetic summaries, and completes through the local CLI.
+      Both old email-only Cloud and new subject Cloud run this loop; null Cloud
+      email and a later email change retain the subject-bound connection and data.
   - id: AUTH-SETUP-914
     name: The initiating owner browser completes a personal installation claim without disclosing the pairing key
     status: covered
@@ -1504,7 +1640,7 @@ scenarios:
     layer: scenario
     backend: personal-claims
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_personal_claim_redirect_through_pairing_journal
-    reason: Owner browser on loopback or an admitted private-network origin. Actual owner routes, browser cookie, return gate, guarded redemption, credentials publication and connector start. Only the control plane and connector are peers.
+    reason: Owner returns on the initiating loopback or private-network origin before publication. After publication only loopback retains the local claim outcome; old private-origin poll and replay are refused without name or account. Real routes, return proof and journal; only control plane and connector are peers.
   - id: AUTH-SETUP-915
     name: Signing out a device revokes its Runtime cookie before the issuer accepts its account sign-out
     status: covered
@@ -1513,4 +1649,118 @@ scenarios:
     backend: web
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_device_account_signout_from_verified_exchange
     reason: Two signed exchanges, real callbacks, local sign-out, pending fence and receipt; fake issuer wire response, not evidence of provider deletion.
+  - id: AUTH-SETUP-917
+    name: The same browser signing in again keeps its one device row and signs its old session out
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: web
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_the_same_browser_signing_in_again_keeps_one_device_row
+    supporting_tests:
+      - tests/test_device_relogin.py::test_signing_in_again_keeps_one_row_and_signs_the_old_session_out
+      - tests/test_device_relogin.py::test_another_accounts_cookie_is_left_alone
+      - tests/test_device_relogin.py::test_a_new_session_that_cannot_be_issued_replaces_nothing
+      - tests/test_device_relogin.py::test_signing_the_device_out_while_the_login_waits
+      - tests/test_device_relogin.py::test_two_callbacks_with_the_same_old_cookie_replace_it_once
+    reason: >-
+      Real handshake, signed id_token, callback, registry and routes; only the
+      issuer's token endpoint and keys are fixtures. Only the session the
+      callback request's own cookie proves (same instance, current, same
+      account) is replaced; another browser of the same account keeps its row.
+      Push, Health, settings and lock-order cases are in tests/test_device_relogin.py.
+  - id: AUTH-SETUP-918
+    name: An owner sign-out of a session with no account reference is finished at that browser's next owner sign-in
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: web
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_an_owner_sign_out_without_a_reference_is_finished_at_the_next_owner_sign_in
+    supporting_tests:
+      - tests/test_owner_signout_finish.py::test_the_owners_signed_out_browser_coming_back_is_refused_once_and_its_sign_in_ended
+      - tests/test_owner_signout_finish.py::test_after_that_the_same_cookie_is_an_ordinary_sign_in
+      - tests/test_owner_signout_finish.py::test_a_member_coming_back_with_a_cookie_the_owner_signed_out_signs_in_as_today
+      - tests/test_owner_signout_finish.py::test_two_callbacks_with_the_same_cookie_use_the_mark_once
+    reason: >-
+      Real handshake, signed id_token, callback, registry, sign-out route and
+      account sign-out worker; the issuer's token endpoint, keys and revoke
+      endpoint are fixtures. A session signed in before references were
+      recorded (everything from 3.2.7) is signed out by its owner; when that
+      browser comes back and avibe.bot signs the owner in silently, the
+      instance refuses once, clears the old cookie and queues the sign-out of
+      that exact account session. The mark is used once; a later sign-in with
+      a new account session is ordinary.
+  - id: AUTH-SETUP-916
+    name: Setup offers remote access once, after completion, and neither skipping nor using it re-enters setup
+    status: covered
+    kind: happy_path
+    layer: contract
+    backend: web
+    test:
+      - ui/src/components/onboarding/WizardCompletion.test.tsx::AUTH-SETUP-916 offers remote access only after setup is complete, and skipping lands home without re-entering setup
+      - ui/src/components/onboarding/WizardCompletion.test.tsx::AUTH-SETUP-916 turns remote access on with the claim the instance issued, and comes back to Devices
+      - ui/src/components/onboarding/WizardCompletion.test.tsx::AUTH-SETUP-916 goes straight home when the status cannot be read
+    reason: >-
+      The continuation is client-only: the Wizard writes completion and confirms
+      it by a fresh read (AUTH-SETUP-161), then routes to the optional step only
+      for a local or admitted-private session on an instance that is not bound.
+      The Vitest cases run the real Wizard into the real step on one router:
+      skipping lands home with the completion written exactly once, and turning
+      it on submits only the form the instance issued and hands the open claim
+      to the Devices page. The claim's server side (owner routes, browser
+      cookie, return gate, redemption) is the closed loop of AUTH-SETUP-914.
+  - id: AUTH-SETUP-930
+    name: An Owner unbinds this computer; it is removed on avibe.bot first and cleared here only on that exact receipt
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: remote-access
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_owner_unbind_survives_a_lost_reply_and_clears_on_the_exact_receipt
+    reason: >-
+      Real preview and commit routes with CSRF and a single-use confirmation, the
+      sealed operation, remote access stopped before the 202, the scheduled worker
+      and the Devices readback. The issuer is a socket-level peer that drops the
+      first reply; the same operation and key are sent again and only the exact
+      receipt clears the binding. The workspace stays; no claim starts.
+  - id: AUTH-SETUP-932
+    name: Antigravity passive status, API-key and Agent Platform ADC settings save, and API-key removal complete through HTTP without inference
+    status: covered
+    kind: happy_path
+    layer: scenario
+    backend: antigravity
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_antigravity_auth_settings_and_passive_status_closed_loop
+    supporting_tests:
+      - tests/test_antigravity_auth_and_install.py::test_passive_status_uses_session_list_never_infers_or_exposes_sessions
+      - tests/test_antigravity_auth_and_install.py::test_api_key_save_authenticate_and_remove_never_touches_gemini_dir
+      - tests/test_antigravity_auth_and_install.py::test_antigravity_auth_save_validation_uses_configured_language
+      - tests/test_antigravity_auth_and_install.py::test_agent_platform_adc_detection_and_gcp_settings
+  - id: AUTH-SETUP-931
+    name: Antigravity Web re-login shadows the system opener for the login child, shows a link, accepts the callback URL, and reaches account-scoped catalog cutover
+    status: covered
+    kind: recovery
+    layer: scenario
+    backend: antigravity
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_antigravity_auth_error_recovery_and_explicit_probe_closed_loop
+    supporting_tests:
+      - tests/test_antigravity_auth_and_install.py::test_pipe_paste_code_oauth_personal_flow_and_acp_logout
+      - tests/test_antigravity_auth_and_install.py::test_oauth_credential_cutover_discards_previous_account_model_menu
+      - tests/test_antigravity_auth_and_install.py::test_oauth_business_surfaces_terminal_fallback_when_paste_code_unsupported
+  - id: AUTH-SETUP-934
+    name: An abandoned Web login is replaced when the user returns and signs in again
+    status: covered
+    kind: retry
+    layer: scenario
+    backend: shared
+    scope: same_service_instance
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_abandoned_web_login_can_restart_and_complete
+  - id: AUTH-SETUP-935
+    name: A signed-in account of any recognized role reports an iPhone installation, enrolls its native channel, and withdraws the link
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: remote-access
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_signed_account_reports_iphone_and_enrolls_then_withdraws_channel
+    reason: >-
+      The signed callback sets the page cookie; the installation report and link issuance use that
+      cookie with CSRF. A separate native client redeems the code, recovers that exact device and epoch
+      on manifest without opening Health storage, withdraws, and observes retirement. Only test-owned state enables the dormant channel.
 next_priority: []

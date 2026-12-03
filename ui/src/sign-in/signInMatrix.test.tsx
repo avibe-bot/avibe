@@ -10,11 +10,12 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { createInstance, type i18n as I18n } from 'i18next';
 import { useCallback, useEffect, useState } from 'react';
 import { I18nextProvider } from 'react-i18next';
+import userEvent from '@testing-library/user-event';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { DesktopSignIn } from '@/desktop/DesktopSignIn';
 import { isNewerClientState, type DesktopClientAction, type DesktopClientReply, type DesktopClientState } from '@/desktop/bridge';
-import en from '@/i18n/en.json';
+import { desktopEn as en } from '@/i18n/desktop';
 import { mobileSignInAdapter } from '@/mobile/signInAdapter';
 import type { MobileSessionState } from '@/mobile/bridge';
 import { advertisedSignInMethods, EMAIL_ONLY } from '@/mobile/useSignInMethods';
@@ -24,7 +25,7 @@ import { useOperationOwner } from './operationOwner';
 import { type SignInBusyAction, useSignInFlow } from './useSignInFlow';
 
 const EMAIL = 'max@example.test';
-const CODE = '123456';
+const CODE = '012345';
 const PASSWORD = 'correct horse';
 const TOTP = '654321';
 const RECOVERY = 'k7m2p-9xq4r';
@@ -35,6 +36,9 @@ type Service = {
   sendRetryAfter: number | null;
   factorRetryAfter: number | null;
   passkey: 'cancel' | 'ok';
+  /** What the Desktop's native answers for a wrong email code: Supabase's code passed through, or
+   *  its own `invalid_or_expired` for avibe.bot's 403 verification_invalid. */
+  wrongCode?: 'otp_expired' | 'invalid_or_expired';
 };
 const service = (overrides: Partial<Service> = {}): Service => ({
   twoFactor: false,
@@ -246,7 +250,7 @@ function createDesktopNative(
         // A newer generation retired this call: `useAccountClient` answers `null`.
         if (started !== generation) return null;
         // Supabase's answer for a wrong email code, passed through by native.
-        if (action.code !== CODE) return reply(false, 'otp_expired');
+        if (action.code !== CODE) return reply(false, account.wrongCode ?? 'otp_expired');
         firstFactor();
         return reply(true);
       case 'sign_in_password':
@@ -362,7 +366,7 @@ const HARNESSES: Harness[] = [
   },
   {
     name: 'Desktop',
-    back: en.desktopClient.previousStep,
+    back: en.desktopAccount.previousStep,
     mount: (account, options) => {
       const native = createDesktopNative(account, options);
       render(<I18nextProvider i18n={i18n}><DesktopHost native={native} /></I18nextProvider>);
@@ -385,14 +389,86 @@ const typeCode = async (value: string) => {
 describe.each(HARNESSES)('shared sign-in on $name', ({ name, back, mount }) => {
   const title = (behavior: string) => `AUTH-SETUP-182 ${name}: ${behavior}`;
   it(title('signs in with an email code on the same steps'), async () => {
+    const user = userEvent.setup();
+    const read = vi.spyOn(navigator.clipboard, 'readText').mockResolvedValue(CODE);
+    const invoke = vi.fn().mockResolvedValue(CODE);
+    vi.stubGlobal('__AVIBE_DESKTOP_CODE_PASTE__', true);
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
     mount(service());
     expect(screen.getByRole('button', { name: en.mobileApp.welcome.continueWithEmail })).toBeTruthy();
     startEmail();
     click(en.mobileApp.email.send);
     expect(await screen.findByText(en.mobileApp.code.title)).toBeTruthy();
     expect(screen.getByText(EMAIL)).toBeTruthy();
-    await typeCode(CODE);
+    expect(read).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: en.mobileApp.code.paste }));
     expect(await screen.findByText('signed in')).toBeTruthy();
+    if (name === 'Desktop') {
+      expect(invoke.mock.calls).toEqual([['desktop_read_paste_code']]);
+      expect(read).not.toHaveBeenCalled();
+    } else {
+      expect(invoke).not.toHaveBeenCalled();
+      expect(read).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it(title('preserves the edit when paste cannot supply a complete code'), async () => {
+    const user = userEvent.setup();
+    const read = vi.spyOn(navigator.clipboard, 'readText');
+    mount(service());
+    startEmail();
+    click(en.mobileApp.email.send);
+    const input = await screen.findByRole<HTMLInputElement>('textbox', { name: en.mobileApp.code.label });
+    await typeCode('07');
+    const paste = screen.getByRole('button', { name: en.mobileApp.code.paste });
+    read.mockRejectedValueOnce(new Error('denied'));
+    await user.click(paste);
+    expect(screen.getByRole('status').textContent).toContain(name === 'Desktop' ? 'Ctrl+V' : 'Press and hold');
+    for (const text of ['', '12', 'Use 012345', '0123456', '０１２３４５']) {
+      read.mockResolvedValueOnce(text);
+      await user.click(paste);
+      expect(input.value).toBe('07');
+    }
+    let finish!: (text: string) => void;
+    read.mockReturnValueOnce(new Promise<string>(resolve => { finish = resolve; }));
+    await user.click(paste);
+    await typeCode('074');
+    await act(async () => finish(CODE));
+    expect(input.value).toBe('074');
+    expect(screen.getByLabelText(en.mobileApp.code.label)).toBe(input);
+  });
+
+  it.skipIf(name !== 'Desktop')(title('preserves input and clears stale native paste feedback on retry'), async () => {
+    const user = userEvent.setup();
+    const webRead = vi.spyOn(navigator.clipboard, 'readText');
+    const invoke = vi.fn<() => Promise<string | null>>();
+    vi.stubGlobal('__AVIBE_DESKTOP_CODE_PASTE__', true);
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke });
+    mount(service());
+    startEmail();
+    click(en.mobileApp.email.send);
+    const input = await screen.findByRole<HTMLInputElement>('textbox', { name: en.mobileApp.code.label });
+    await typeCode('07');
+    const paste = screen.getByRole('button', { name: en.mobileApp.code.paste });
+    invoke.mockResolvedValueOnce(null);
+    await user.click(paste);
+    expect(screen.getByRole('status').textContent).toBe(en.mobileApp.code.pasteEmpty);
+    expect(input.value).toBe('07');
+
+    let finish!: (value: string) => void;
+    invoke.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await user.click(paste);
+    expect(screen.queryByRole('status')).toBeNull();
+    invoke.mockRejectedValueOnce(new Error('unavailable'));
+    await user.click(paste);
+    expect(screen.getByRole('status').textContent).toBe(en.mobileApp.code.pasteDesktopHint);
+    await act(async () => finish(CODE));
+    expect(input.value).toBe('07');
+    expect(screen.getByRole('status').textContent).toBe(en.mobileApp.code.pasteDesktopHint);
+    await typeCode('074');
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(webRead).not.toHaveBeenCalled();
   });
 
   it(title('says a wrong code is wrong, then takes the right one'), async () => {
@@ -402,6 +478,18 @@ describe.each(HARNESSES)('shared sign-in on $name', ({ name, back, mount }) => {
     await screen.findByText(en.mobileApp.code.title);
     await typeCode('111111');
     expect(await screen.findByText(en.mobileApp.code.invalid)).toBeTruthy();
+    await typeCode(CODE);
+    expect(await screen.findByText('signed in')).toBeTruthy();
+  });
+
+  it(title('says a wrong code is wrong when native answers invalid_or_expired'), async () => {
+    mount(service({ wrongCode: 'invalid_or_expired' }));
+    startEmail();
+    click(en.mobileApp.email.send);
+    await screen.findByText(en.mobileApp.code.title);
+    await typeCode('111111');
+    expect(await screen.findByText(en.mobileApp.code.invalid)).toBeTruthy();
+    expect(screen.queryByText(en.mobileApp.errors.network)).toBeNull();
     await typeCode(CODE);
     expect(await screen.findByText('signed in')).toBeTruthy();
   });

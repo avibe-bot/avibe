@@ -134,6 +134,8 @@ Backend aliases used by `/resume` and `/setup`:
 | `cc` | `claude` |
 | `claude-code` | `claude` |
 | `cx` | `codex` |
+| `ag` | `antigravity` |
+| `agy` | `antigravity` |
 
 ## 3. In-Chat Command Reference
 
@@ -292,6 +294,7 @@ Resume a recent native agent session from the current working directory.
 /resume latest oc
 /resume latest cc
 /resume latest cx
+/resume latest ag
 /resume <backend> <session_id>
 ```
 
@@ -305,6 +308,9 @@ Resume a recent native agent session from the current working directory.
 - `claude-code`
 - `cx`
 - `codex`
+- `ag`
+- `agy`
+- `antigravity`
 
 #### What it does by platform
 
@@ -363,10 +369,12 @@ Repair backend login or provider auth through the IM flow.
 /setup claude
 /setup codex
 /setup opencode
+/setup antigravity
 /setup vibey
 /setup cc
 /setup cx
 /setup oc
+/setup agy
 /setup code <value>
 /setup code <backend> <value>
 ```
@@ -374,7 +382,7 @@ Repair backend login or provider auth through the IM flow.
 #### What it does
 
 - resolves the backend for the current scope, unless an explicit backend is given
-- for Claude Code, Codex and OpenCode: starts a backend-specific auth recovery flow, sends browser links, device
+- for Claude Code, Codex, OpenCode and Antigravity: starts a backend-specific auth recovery flow, sends browser links, device
   codes, or follow-up prompts into chat, then waits for completion and verifies login status
 - for Vibey: starts no flow, because Vibey signs in to nothing; it replies where Vibey's models come from (see below)
 
@@ -406,6 +414,23 @@ Repair backend login or provider auth through the IM flow.
 ```text
 /setup code <value>
 ```
+
+##### Antigravity
+
+- uses the sign-in method saved in Web Settings › Backends › Antigravity; chat sign-in covers the Google account
+  and Gemini Enterprise methods
+- for a personal Google account, first sends a notice: Google allows this sign-in for work the user directs, and
+  says it does not cover unattended runs such as scheduled Tasks, Watches, or work passed between Agents; for
+  automation, use the Gemini API key or Agent Platform method instead
+- sends the Google sign-in link into chat; when the browser shows an authorization code, the user sends it back
+  directly or with:
+
+```text
+/setup code <value>
+```
+
+- the Gemini API key and Agent Platform methods are set in Web Settings; when their sign-in fails, the reply says
+  to replace the key or names the Google Cloud login command to run
 
 ##### Vibey
 
@@ -593,6 +618,7 @@ to the calling shell. See
 | `vibe upgrade` | Upgrade to latest version |
 | `vibe agent ...` | Manage Avibe Agents and run them directly |
 | `vibe runs ...` | Inspect and cancel Agent Run records |
+| `vibe who [--all \| --bot <handle> \| --session-id <id>] [--json]` | Who is doing what right now: Bots with their matters, Sessions with what they do and wait for. `vibe who set '<line>' \| --clear` writes this Session's own line. |
 | `vibe task ...` | Manage scheduled tasks |
 
 ### `vibe`
@@ -726,6 +752,12 @@ If you already have a pairing key:
 vibe remote pair vrp_abc123
 ```
 
+To bind a computer again, by hand in a terminal on that computer:
+
+```bash
+vibe remote rebind
+```
+
 ### `vibe screenshot`
 
 ```bash
@@ -779,7 +811,7 @@ commands accept `--arg delivery_mode=foreground` for one foreground action.
 Computer Use guidance is a built-in managed Skill named `computer-use`, loaded
 on demand. It tells Agents to treat screen and clipboard data as untrusted,
 observe the exact target before input, judge readiness from observable window
-state, confirm irreversible steps, and observe again before retrying an action. Backend-specific Computer Use MCP
+state, pause and ask the user in conversation before irreversible steps, and observe again before retrying an action. Backend-specific Computer Use MCP
 configuration is not part of this command surface.
 
 ### `vibe version`
@@ -856,13 +888,12 @@ Important options:
 - `--cwd <dir>`
 - `--timezone`
 
-A command task (`--shell` or a trailing `-- <argv>`) runs with no Agent turn and
-takes no session, scope, or agent flags unless `--on-failure agent` is set.
+A command runs without an Agent turn. By default a recurring command reports the second consecutive matching failure once, to its creating Session or explicit `--session-id`. If no maintainer is available, a failure notice takes its place. A successful Run clears the incident; a changed error starts a new pair. One-shot failures are reported immediately. Explicit `none` or `agent` reports every failure as before. Existing task policies are not rewritten.
 `--timeout` bounds each command run (default 21600 seconds, `0` = no timeout).
 `--cwd` is where the command runs; with `--on-failure agent` bound to an existing
 Session it means only that, and the escalation Session keeps its own working
 directory. With `--create-session` / `--create-session-per-run` it places that
-Session too. Without it, a Session-bound command follows that Session's directory
+Session too. Without it, an automatic recurring command bound to an existing maintainer keeps its invocation directory; an explicitly escalating Session-bound command follows that Session's directory
 — read live at fire time — and every other command records the directory you ran
 `vibe task add` from. See `docs/CLI.md` for the full rules.
 

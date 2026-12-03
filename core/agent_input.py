@@ -61,6 +61,15 @@ def _token(value: Any) -> str:
 
 
 #: How an input no person typed begins (``AgentInputMetadata.render``).
+def format_harness_time(current: datetime) -> str:
+    if current.tzinfo is None:
+        current = current.astimezone()
+    offset = current.strftime("%z")
+    if len(offset) == 5:
+        offset = f"{offset[:3]}:{offset[3:]}"
+    return f"{current.strftime('%Y-%m-%d %H:%M:%S')} UTC{offset}"
+
+
 HARNESS_MARKER = "[Harness:"
 #: The line a dictated input carries, after its time and sender lines (``AgentInputMetadata.render``).
 VOICE_INPUT_LINE = "[Input: voice dictation; may contain speech-recognition errors]"
@@ -108,7 +117,7 @@ def harness_source(spec: Mapping[str, Any]) -> str:
     # so it is named as the Bot.
     session = _token(spec.get("source_session_id")) or (_token(actor) if source_kind == "agent" else "")
     bot = _BOT_SESSION.fullmatch(session)
-    origin = f"from @<bot:{bot.group(1)}>" if bot else f"from #{session}" if session else ""
+    origin = f"from @<bot:{bot.group(1)}>" if bot else f"from #<{session}>" if session else ""
     if trigger == "watch":
         parts = ["Watch", definition, name]
     elif trigger == "scheduled":
@@ -148,7 +157,7 @@ def _address(session: str) -> tuple[str, str]:
     bot = _BOT_SESSION.fullmatch(session)
     if bot:
         return f"@<bot:{bot.group(1)}>", f"vibe agent run --bot {bot.group(1)} --message ..."
-    return f"#{session}", f"vibe agent run --session-id {session} --message ..."
+    return f"#<{session}>", f"vibe agent run --session-id {session} --message ..."
 
 
 def is_voice_input(metadata: Any) -> bool:
@@ -242,12 +251,7 @@ class AgentInputMetadata:
             lines.extend(f"[{hint}]" for hint in self.harness_hints)
         if getattr(config, "include_time_info", True):
             current = now or datetime.now().astimezone()
-            if current.tzinfo is None:
-                current = current.astimezone()
-            offset = current.strftime("%z")
-            if len(offset) == 5:
-                offset = f"{offset[:3]}:{offset[3:]}"
-            lines.append(f"[Now: {current.strftime('%Y-%m-%d %H:%M:%S')} UTC{offset}]")
+            lines.append(f"[Now: {format_harness_time(current)}]")
         # A person's input that begins like a Harness line names its sender even with the
         # identity switch off, so the marker the system prompt explains cannot be forged.
         forged = not self.harness_source and text.lstrip().startswith(HARNESS_MARKER)

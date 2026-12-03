@@ -195,6 +195,93 @@ def test_hmr_missing_workspace_never_contacts_runtime(page, public):
     assert not paths.get_show_page_dir("ses123").exists()
 
 
+@pytest.mark.parametrize(('change', 'direction'), [
+    ('rotate', 'client'), ('private', 'upstream'), ('offline', 'idle'),
+])
+def test_hmr_honors_current_share_at_each_handoff_and_at_idle(page, change, direction):
+    from core.show_pages import ShowPageStore
+
+    async def run():
+        release, entered = asyncio.Event(), asyncio.Event()
+        received = []
+
+        async def serve(request):
+            ws = web.WebSocketResponse(protocols=['vite-hmr'])
+            entered.set()
+            await ws.prepare(request)
+            if direction == 'upstream':
+                await release.wait()
+                await ws.send_str('later-update')
+            async for message in ws:
+                received.append(message.data)
+            return ws
+
+        async with upstream_server(serve) as url:
+            set_show_runtime_manager_for_tests(Runtime(url))
+            browser = Browser(f'/p/{page}/__vite_hmr')
+            task = asyncio.create_task(route(browser, page, True))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                assert (await browser.receive())['type'] == 'websocket.accept'
+                store = ShowPageStore()
+                try:
+                    if change == 'rotate':
+                        store.rotate_share('ses123')
+                    elif change == 'offline':
+                        store.set_offline('ses123', True)
+                    else:
+                        store.update_visibility('ses123', 'private')
+                finally:
+                    store.close()
+                if direction == 'client':
+                    browser.incoming.put_nowait({'type': 'websocket.receive', 'bytes': b'later-change'})
+                release.set()
+                assert await browser.receive() == {'type': 'websocket.close', 'code': 4403, 'reason': ''}
+                await asyncio.wait_for(task, 2)
+                assert received == []
+            finally:
+                release.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_hmr_share_lost_during_upstream_connect_refuses_client_upgrade(page):
+    from core.show_pages import ShowPageStore
+    from storage.models import show_pages
+    from starlette.websockets import WebSocketDisconnect
+
+    connected = asyncio.Event()
+
+    async def serve(request):
+        store = ShowPageStore()
+        try:
+            with store.engine.begin() as conn:
+                conn.execute(show_pages.delete().where(show_pages.c.session_id == 'ses123'))
+        finally:
+            store.close()
+        ws = web.WebSocketResponse(protocols=['vite-hmr'])
+        await ws.prepare(request)
+        connected.set()
+        await ws.receive()
+        return ws
+
+    def request_upgrade():
+        # A close before accept is an HTTP denial, not an on-wire 4403.
+        with pytest.raises(WebSocketDisconnect):
+            with ui_server.app.test_client().websocket_connect(
+                f'ws://127.0.0.1/p/{page}/__vite_hmr',
+                headers={'Origin': 'http://127.0.0.1'}, subprotocols=['vite-hmr'],
+            ):
+                pytest.fail('client upgrade accepted after the share was removed')
+
+    async with upstream_server(serve) as url:
+        set_show_runtime_manager_for_tests(Runtime(url))
+        await asyncio.wait_for(asyncio.to_thread(request_upgrade), 3)
+        assert connected.is_set()
+
+
 def test_hmr_target_never_starts_runtime(monkeypatch, tmp_path):
     manager = ShowRuntimeManager(workspace_root=tmp_path / "show", runtime_dir=tmp_path / "runtime")
     calls = []

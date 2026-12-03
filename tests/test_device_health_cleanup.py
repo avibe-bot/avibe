@@ -9,9 +9,36 @@ from storage import device_health_registry as registry
 from storage.db import get_cached_sqlite_engine
 from storage.mobile_store import MobileStore
 from storage.models import device_health_links as links, remote_device_sessions as sessions
-from tests.test_instance_device_registry import ORIGIN, client, install, listing, login, sign_out  # noqa: F401
+from tests.test_instance_device_registry import ORIGIN, client, install, listing, login, mock_device_access, sign_out  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import remote_access
+
+
+def pair_health_install(config, monkeypatch):
+    from types import SimpleNamespace
+    from storage.remote_access_authorization_service import reconcile_instance_binding
+    from vibe import permissions
+
+    # Model the production paired-instance endpoint, not the legacy email-only fixture.
+    monkeypatch.setattr(permissions, '_get_current_permissions', lambda cfg: SimpleNamespace(source='live', projection={
+        'instance': {'id': cfg.remote_access.vibe_cloud.instance_id},
+        'access': {'owner': {'user_id': 'owner', 'email': 'owner@test.invalid'}},
+    }))
+
+    mock_device_access(monkeypatch, {'owner': ('owner', 'owner')})
+    cloud = config.remote_access.vibe_cloud
+    cloud.instance_secret = 'fixture-runtime-credential'
+    cloud.instance_kind = 'personal'
+    config.save()
+    assert reconcile_instance_binding(instance_id=cloud.instance_id, instance_kind=cloud.instance_kind)['ready']
+
+
+def swept(store):
+    """What the service's Health maintenance does within a minute of starting: it asks the issuer
+    who owns the instance and moves a link made under an email to the owner's subject. A list
+    read no longer does that itself."""
+    from core.handlers import mobile_health
+    mobile_health.current_identity(store, retire=False)
 
 
 def phone(config, name):
@@ -22,9 +49,13 @@ def phone(config, name):
     return cookie, (row["binding"], row["subject"], True, sid), row["device_id"]
 
 
-def code_for(store, viewer):
+def code_for(store, viewer, *, legacy_initial=False):
     identity = {"id": "inst_123", "owner": "owner@test.invalid", "name": "Fixture"}
-    request, _ = store.create_request("health.connect", identity, names=["steps"])
+    if legacy_initial:
+        from tests.test_mobile_health import legacy_initial_request
+        request = legacy_initial_request(store, identity)
+    else:
+        request, _ = store.create_request("health.connect", identity, names=["steps"])
     code = registry.issue_pairing(store, request["id"], identity, viewer)["pairing_code"]
     return identity, {
         "pairing_code": code,
@@ -37,7 +68,8 @@ def code_for(store, viewer):
 
 
 @pytest.mark.parametrize("bulk", [False, True])
-def test_expired_cookie_pair_survives_signout_and_stays_individually_removable(install, bulk):
+def test_expired_cookie_pair_survives_signout_and_stays_individually_removable(install, bulk, monkeypatch):
+    pair_health_install(install, monkeypatch)
     store = MobileStore()
     _, viewer, target = phone(install, "old")
     identity, payload = code_for(store, viewer)
@@ -46,6 +78,7 @@ def test_expired_cookie_pair_survives_signout_and_stays_individually_removable(i
         conn.execute(
             sessions.update().where(sessions.c.session_id == viewer[3]).values(cookie_exp=int(time.time()) - 1)
         )
+    swept(store)
     owner = client(login(install, "owner", "owner"))
     assert [p["pairing_id"] for p in listing(owner)["unlinked_health"]] == [mid]
     response = sign_out(owner, "sign-out-others" if bulk else target + "/sign-out")
@@ -64,9 +97,15 @@ def test_loopback_signout_fences_without_purging_unverified_health(install, monk
     store = MobileStore()
     cookie, viewer, target = phone(install, "local-owner-phone")
     install.remote_access.vibe_cloud.instance_secret = "fixture-runtime-credential"
+    install.save()
     identity, payload = code_for(store, viewer)
     mid = registry.pair(store, payload, identity)["device_id"]
-    _, unused = code_for(store, viewer)
+    # A second request starts only after the first connection has finished.
+    with store.transaction() as mobile:
+        setup_id = mobile.execute("SELECT id FROM requests WHERE device_id=?", (mid,)).fetchone()[0]
+    store.cancel_request(setup_id)
+    # Preserve coverage of an unused initial code issued by a released version.
+    _, unused = code_for(store, viewer, legacy_initial=True)
     local, origin = ui_server.app.test_client(), "http://127.0.0.1:5123"
 
     with monkeypatch.context() as m:
@@ -122,6 +161,7 @@ def test_deferred_loopback_cleanup_does_not_retarget(install, monkeypatch, chang
         identity, payload = code_for(store, viewer)
         mid = registry.pair(store, payload, identity)['device_id']
     install.remote_access.vibe_cloud.instance_secret = 'test-device-secret'
+    install.save()
     def no_cloud(*_):
         pytest.fail('unexpected owner lookup')
     with monkeypatch.context() as m:
@@ -131,8 +171,8 @@ def test_deferred_loopback_cleanup_does_not_retarget(install, monkeypatch, chang
         monkeypatch.setattr(permissions, 'get_current_permissions', no_cloud)
     if change == 'binding':
         install.remote_access.vibe_cloud.instance_secret = 'replacement-device-secret'
-    elif change == 'new_login':
         install.save()
+    elif change == 'new_login':
         phone(install, 'phone')
     elif change in ('expired', 'different_link'):
         with get_cached_sqlite_engine().begin() as conn:
@@ -157,6 +197,7 @@ def test_deferred_private_store_failure_expires_without_erasure(install, monkeyp
     identity, payload = code_for(store, viewer)
     mid = registry.pair(store, payload, identity)['device_id']
     install.remote_access.vibe_cloud.instance_secret = 'test-device-secret'
+    install.save()
     local, origin = ui_server.app.test_client(), 'http://127.0.0.1:5123'
     assert sign_out(local, target + '/sign-out', origin).get_json()['health_cleanup_pending']
     def unavailable(*args, **kwargs):

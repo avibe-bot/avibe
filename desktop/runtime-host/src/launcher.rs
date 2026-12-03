@@ -65,12 +65,15 @@ const START_ARGS: [&str; 2] = ["start", "--no-open-browser"];
 const DESKTOP_START_ARGS: [&str; 3] = ["start", "--no-open-browser", "--desktop-receipt"];
 
 /// Only the bundled CLI shares this interface. The shell has already validated
-/// its environment override; Python consumes this attempt's explicit budget.
+/// its environment override; Python consumes this attempt's explicit budget and
+/// negotiated startup receipt version.
 pub(crate) fn desktop_start_arguments(ready_timeout: Duration) -> Vec<String> {
     DESKTOP_START_ARGS
         .iter()
         .map(|arg| (*arg).to_owned())
         .chain([
+            "--desktop-receipt-version".to_owned(),
+            crate::receipt::MAX_RECEIPT_SCHEMA_VERSION.to_string(),
             "--desktop-ready-timeout".to_owned(),
             ready_timeout.as_secs_f64().to_string(),
         ])
@@ -228,6 +231,12 @@ pub trait RuntimeLauncher: Send + Sync {
 /// spawned; readiness is decided by the presence probe.
 pub trait ResolvedRuntimeLauncher: Send + Sync {
     fn endpoint(&self) -> Result<LoopbackOrigin, LaunchError>;
+
+    /// Fixed private Desktop protocol, not a general command builder. An origin-only
+    /// launcher or an older implementation supplies no machine channel.
+    fn claim_helper(&self) -> Option<ClaimHelperCommand> {
+        None
+    }
     /// Work that must happen before `launch` and that must not hold the
     /// launch-state mutex: the login-shell `PATH` lookup, which can wait 10 s
     /// on a hanging startup file. The default is a no-op so a test launcher
@@ -604,6 +613,38 @@ impl ResolvedVibeExecutable {
 }
 
 impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
+    fn claim_helper(&self) -> Option<ClaimHelperCommand> {
+        let runtime = &self.command;
+        if !runtime.executable.is_absolute() {
+            return None; // Command::new must never perform another PATH lookup.
+        }
+        let mut command = Command::new(&runtime.executable);
+        #[cfg(windows)]
+        if !runtime
+            .executable
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        {
+            return None; // never a batch file or shell-mediated launcher
+        }
+        let inherited_path = match self.login_path.get() {
+            Some(LoginPath::Resolved(path)) => Some(path.as_os_str()),
+            _ => None,
+        };
+        runtime.apply(&mut command, inherited_path);
+        command
+            .arg("__desktop-claim-pipe")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        Some(ClaimHelperCommand(command))
+    }
+
     fn endpoint(&self) -> Result<LoopbackOrigin, LaunchError> {
         let endpoint = query_endpoint(&self.command, &self.log)?;
         self.wants_runtime_replaced
@@ -708,6 +749,10 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
         }
     }
 }
+
+/// Opaque even to the shell UI layer: only the private transport can spawn it.
+/// In particular this command must not go through BootstrapLog or receipt readers.
+pub struct ClaimHelperCommand(pub(crate) Command);
 
 #[derive(Debug)]
 struct RuntimeCommand {
@@ -1467,6 +1512,11 @@ mod tests {
                             LaunchExit::HandoverFailed => StartupReceiptReason::HandoverFailed,
                             _ => StartupReceiptReason::RuntimeNotReady,
                         }),
+                        pid: None,
+                        label: None,
+                        path: None,
+                        need_bytes: None,
+                        nothing_changed: None,
                     })],
                     "eof" => vec![ReceiptEvent::Eof],
                     // The reader lost its pipe before any verdict.
@@ -1610,6 +1660,8 @@ mod tests {
             DiskFullThenExit,
             /// Exits first; its final frame follows inside the exit drain.
             ExitThenFinalFrame,
+            /// Exits first; a v2 path refusal follows inside the exit drain and must keep its path.
+            ExitThenLinkTargetMissing,
         }
         let disk_full = |ready: bool| {
             ReceiptEvent::Receipt(StartupReceipt {
@@ -1621,6 +1673,25 @@ mod tests {
                 },
                 origin: "http://127.0.0.1:5123".to_owned(),
                 reason: (!ready).then_some(StartupReceiptReason::DatabaseDiskFull),
+                pid: None,
+                label: None,
+                path: None,
+                need_bytes: None,
+                nothing_changed: None,
+            })
+        };
+        let missing_link_path = "/Users/alex/.avibe/state/vibe.sqlite";
+        let missing_link = || {
+            ReceiptEvent::Receipt(StartupReceipt {
+                schema_version: 2,
+                outcome: StartupReceiptOutcome::Failed,
+                origin: "http://127.0.0.1:5123".to_owned(),
+                reason: Some(StartupReceiptReason::RegistryLinkTargetMissing),
+                pid: None,
+                label: None,
+                path: Some(missing_link_path.to_owned()),
+                need_bytes: None,
+                nothing_changed: None,
             })
         };
         for end in [
@@ -1628,6 +1699,7 @@ mod tests {
             End::DiskFullRunning,
             End::DiskFullThenExit,
             End::ExitThenFinalFrame,
+            End::ExitThenLinkTargetMissing,
         ] {
             let stream = StartupReceiptStream::from_events([]);
             let watch = LaunchWatch::with_receipt(stream.clone());
@@ -1670,10 +1742,27 @@ mod tests {
                     watch.record(LaunchExit::Failed);
                     stream.deliver(disk_full(false));
                 }
+                End::ExitThenLinkTargetMissing => {
+                    watch.record(LaunchExit::Failed);
+                    stream.deliver(missing_link());
+                }
             }
             let after = host.bootstrap(&DiscardStatus, BootstrapTrigger::Retry).await;
             match end {
                 End::Ready => assert_eq!(after.phase, BootstrapPhase::Ready),
+                End::ExitThenLinkTargetMissing => {
+                    assert_eq!(after.phase, BootstrapPhase::Failed, "{end:?}");
+                    assert_eq!(
+                        after.notice.code,
+                        BootstrapNoticeCode::RegistryLinkTargetMissing,
+                        "{end:?}: retained exit must keep the v2 refusal code"
+                    );
+                    assert_eq!(
+                        after.notice.path.as_deref(),
+                        Some(missing_link_path),
+                        "{end:?}: retained exit must keep the v2 refusal path"
+                    );
+                }
                 _ => assert_eq!(
                     (after.phase, after.notice.code),
                     (BootstrapPhase::Failed, BootstrapNoticeCode::DatabaseDiskFull),
@@ -2263,6 +2352,8 @@ mod tests {
                     "start",
                     "--no-open-browser",
                     "--desktop-receipt",
+                    "--desktop-receipt-version",
+                    "3",
                     "--desktop-ready-timeout",
                     "37",
                     "shell=1",
@@ -2275,6 +2366,8 @@ mod tests {
                     "start",
                     "--no-open-browser",
                     "--desktop-receipt",
+                    "--desktop-receipt-version",
+                    "3",
                     "--desktop-ready-timeout",
                     "37",
                     "--hand-over",
@@ -3079,5 +3172,44 @@ mod tests {
             path_override(&lifecycle_command(&runtime, &START_ARGS, Some(&login_path))),
             Some(Some(login_path))
         );
+    }
+
+    /// `--desktop-receipt-version` is passed only on the bundled path, and
+    /// `BundledVibeLauncher` resolves strictly to its embedded manifest's
+    /// pinned runtime identity (never an older extracted Runtime in
+    /// `install_root`).
+    #[test]
+    fn bundled_launcher_pins_runtime_identity_and_installed_launcher_never_negotiates_receipt() {
+        let root = scratch_dir("pinned-receipt-version");
+        let manifest = crate::private_runtime::tests::write_bundle(&root, None);
+        let bundle_dir = root.join("bundle");
+        let install_root = root.join("application-data").join("runtime");
+        let backend_root = root.join("application-data").join("backends");
+        // Seed an older Runtime tree in install_root to prove BundledVibeLauncher
+        // never resolves or launches a pre-existing older CLI.
+        let older_tree = install_root.join("2.9.0-old").join("0000000000000000");
+        std::fs::create_dir_all(&older_tree).expect("older runtime tree");
+        std::fs::write(older_tree.join(".avibe-runtime.json"), b"{\"archive_sha256\":\"0\"}").expect("older marker");
+
+        let bundled = BundledVibeLauncher::new(bundle_dir, install_root, backend_root, BootstrapLog::disabled());
+        let resolved = bundled.resolve().expect("pinned bundled runtime resolves");
+        assert_eq!(
+            resolved.expected_runtime_id(),
+            Some(manifest.archive_sha256.as_str()),
+            "bundled launcher must pin its own manifest runtime_id"
+        );
+        let bundled_args = desktop_start_arguments(Duration::from_secs(60));
+        assert!(
+            bundled_args
+                .windows(2)
+                .any(|pair| pair == ["--desktop-receipt-version", "3"]),
+            "bundled start arguments must negotiate receipt version 3: {bundled_args:?}"
+        );
+        assert!(
+            !START_ARGS.iter().any(|arg| arg.starts_with("--desktop-receipt")),
+            "installed/attached launcher must never pass --desktop-receipt* flags: {START_ARGS:?}"
+        );
+
+        std::fs::remove_dir_all(root).ok();
     }
 }

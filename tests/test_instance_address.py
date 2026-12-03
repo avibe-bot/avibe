@@ -6,8 +6,11 @@ side of it is the real code, config file and SQLite state.
 """
 
 import json
+import re
 import sqlite3
+import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from alembic import command
@@ -147,15 +150,15 @@ def address(monkeypatch):
     for name, value in (
         ("_authority", None), ("_quiet", set()), ("_quiet_loaded_for", None), ("_inflight", {}),
         ("_last_read_started", None), ("_retired_at_flip", {}), ("_confirmations", {}),
-        ("_BINDING_CACHE", None), ("_receipt_key_cache", None), ("_hooks", {}),
+        ("_BINDING_CACHE", None), ("_hooks", {}),
         ("_last_read_failed", None), ("_known_cleanup", None), ("_binding_failure_logged", None),
-        ("_read_refused", False), ("_standing_refusal", None), ("_read_refusal", None), ("_endpoint_absent", None),
+        ("_read_refused", False), ("_standing_refusal", None), ("_read_refusal", None), ("_endpoint_absent", None), ("_held_checked_at", None),
     ):
         monkeypatch.setattr(instance_address, name, value)
     instance_address._worker_read_requested.clear()
     for name, value in ():
         monkeypatch.setattr(instance_address, name, value)
-    monkeypatch.setattr(ui_server, "_start_instance_address", lambda: None)
+    monkeypatch.setattr(ui_server, "_start_instance_address", lambda **_: True)
     return plane, clocks
 
 
@@ -587,10 +590,14 @@ def test_invalid_prefixes_are_refused_locally(address, prefix):
 # --- B1, C1, C2, C4, F1-F3: the switch ---------------------------------------------------
 
 
-def health_pairing():
+def health_pairing(*, legacy_initial=False):
     store = MobileStore()
     identity = {"id": "inst_123", "owner": "owner@test.invalid", "name": "Fixture"}
-    request, _ = store.create_request("health.connect", identity, names=["steps"])
+    if legacy_initial:
+        from tests.test_mobile_health import legacy_initial_request
+        request = legacy_initial_request(store, identity)
+    else:
+        request, _ = store.create_request("health.connect", identity, names=["steps"])
     code = store.issue_pairing(request["id"], identity)["pairing_code"]
     return store.pair(
         {"pairing_code": code, "device_name": "Fixture", "platform": "ios", "app_version": "1",
@@ -712,7 +719,14 @@ def test_b1_a_pending_answer_repeats_the_same_request_and_a_refusal_changes_noth
     ((401, {"error": "invalid_device_secret"}), "pairing_invalid", 409),
     ((409, {"error": "remote_access_configuration_mismatch"}), "remote_access_configuration_mismatch", 409),
     ((409, {"error": "rebind_required"}), "rebind_required", 409),
-    ((404, {}), "unavailable", 503),
+    # Definitive refusals without an own word on the page: said as what they are, never as "unavailable".
+    ((400, {"error": "invalid_request"}), "invalid_request", 409),
+    ((405, {"error": "method_not_allowed"}), "method_not_allowed", 409),
+    ((415, {"error": "unsupported_media_type"}), "unsupported_media_type", 409),
+    ((400, {"error": "resource_acl_device_rejected"}), "rename_refused", 409),  # a body that was not JSON
+    ((400, {"error": "Not A Code!"}), "rename_refused", 409),
+    ((400, {}), "rename_refused", 409),
+    ((404, {}), "rename_ineligible", 409),
 ])
 def test_refusals_reach_the_page_as_stable_codes(address, monkeypatch, reply, code, status):
     plane, _ = address
@@ -735,8 +749,8 @@ def test_refusals_reach_the_page_as_stable_codes(address, monkeypatch, reply, co
 def test_a_tunnel_configuration_mismatch_settles_the_operation_and_is_never_sent_again(address):
     plane, _ = address
     _cookie, sid = sign_in()
-    # The refusal may also be the answer to a repeat of a request first answered "pending".
-    plane.pending_answers = 1
+    # The answer to the first sending. (To a repeat after "pending" it holds the
+    # journal instead: test_a_refused_repeat_after_pending_holds_the_change.)
     plane.refuse = (409, {"error": "remote_access_configuration_mismatch"})
     rename_to("new")
     run()
@@ -744,14 +758,14 @@ def test_a_tunnel_configuration_mismatch_settles_the_operation_and_is_never_sent
     def sent():
         return [call[2] for call in plane.calls if call[1] == "hostname-renames"]
 
-    assert len(sent()) == 2 and len({body["operation_id"] for body in sent()}) == 1
+    assert len(sent()) == 1
     # Settled: no journal, so nothing is left to send; the page reads the code.
     assert instance_address._journal(binding()) is None
     assert instance_address.describe()["operation"] == {
         "state": "failed", "hostname": NEW, "error": "remote_access_configuration_mismatch"}
     assert instance_address._advance_operation() <= 0
     run()
-    assert len(sent()) == 2
+    assert len(sent()) == 1
     # Nothing of the change happened: the address, its sessions, and no cleaning anywhere.
     assert binding().active_host == OLD and not is_cleaning(get(OLD)) and get(NEW).status_code == 503
     with get_cached_sqlite_engine().connect() as conn:
@@ -762,7 +776,7 @@ def test_a_tunnel_configuration_mismatch_settles_the_operation_and_is_never_sent
     rename_to("new")
     run()
     assert binding().active_host == NEW
-    assert len(sent()) == 3 and sent()[2]["operation_id"] != sent()[0]["operation_id"]
+    assert len(sent()) == 2 and sent()[1]["operation_id"] != sent()[0]["operation_id"]
 
 
 @pytest.mark.parametrize("no_answer", [
@@ -812,13 +826,12 @@ def test_a_rename_refused_for_more_than_one_pairing_is_settled_and_nothing_asks_
     run()
     assert is_cleaning(get(OLD))
     # A second pairing of this instance appears at avibe.bot; this computer's credential is still valid.
-    plane.pending_answers = 1
     plane.refuse = (409, {"error": "rebind_required"})
     rename_to("third")
     plane.fail = None
     reads = asked(plane, "hostname-state")
     run()
-    assert asked(plane, "hostname-renames") == 3  # the first change, then this one: pending, refused
+    assert asked(plane, "hostname-renames") == 2  # the first change, then this one, refused at once
     assert instance_address._journal(binding()) is None and binding().active_host == NEW
     told = instance_address.describe()
     assert told["operation"] == {"state": "failed", "hostname": THIRD, "error": "rebind_required"}
@@ -829,7 +842,7 @@ def test_a_rename_refused_for_more_than_one_pairing_is_settled_and_nothing_asks_
     run()
     clocks.advance(120)
     assert not is_cleaning(get(OLD)) and get(OLD).status_code == 503  # no permission is given, none is held
-    assert asked(plane, "hostname-renames") == 3 and asked(plane, "hostname-state") == reads
+    assert asked(plane, "hostname-renames") == 2 and asked(plane, "hostname-state") == reads
     with get_cached_sqlite_engine().connect() as conn:
         assert sid not in conn.execute(select(remote_device_sessions.c.session_id)).scalars().all()  # ended by the first change only
     # The way out: remote access bound again is another pairing, which is asked and answered.
@@ -940,7 +953,7 @@ def test_a_refusal_whose_code_is_not_a_string_names_nothing(address, status, err
     rename_to("third")
     run()
     assert instance_address._journal(binding()) is None and binding().active_host == OLD
-    expected = "pairing_invalid" if status == 401 else "unavailable"
+    expected = "pairing_invalid" if status == 401 else "rename_refused"  # a refusal, never "unavailable"
     assert instance_address.describe()["operation"]["error"] == expected
     assert instance_address._standing_refusal is None
 
@@ -1177,6 +1190,306 @@ def test_a_committed_change_waits_for_a_new_binding_without_asking(address):
     assert instance_address.describe()["state_error"] is None
 
 
+# avibe.bot's rule for a rename request, copied from avibe-bot-backend
+# lib/hostnames/wire.ts (``renameTuple``, at 8d805492): ``operation_id`` is
+# ``z.string().uuid()`` with zod 3.25.76, whose test is this expression
+# (node_modules/zod/v3/types.js:368); the other three fields as below; and
+# ``.strict()``: no other field.
+BACKEND_UUID = re.compile(r"^[0-9a-fA-F]{8}\b-[0-9a-fA-F]{4}\b-[0-9a-fA-F]{4}\b-[0-9a-fA-F]{4}\b-[0-9a-fA-F]{12}$", re.I)
+
+
+def renames_sent(plane):
+    return [call[2] for call in plane.calls if call[1] == "hostname-renames"]
+
+
+def test_the_rename_request_passes_avibe_bots_rule_and_a_repeat_sends_the_same_id(address, monkeypatch):
+    plane, _ = address
+    plane.pending_answers = 2
+    rename_to("new")
+    run()
+    sent = renames_sent(plane)
+    assert len(sent) == 3 and binding().active_host == NEW
+    for body in sent:
+        assert set(body) == {"operation_id", "expected_generation", "expected_hostname", "new_prefix"}
+        assert isinstance(body["operation_id"], str) and BACKEND_UUID.match(body["operation_id"])
+        generation = body["expected_generation"]
+        assert isinstance(generation, int) and not isinstance(generation, bool) and 0 <= generation <= 2**53 - 1
+        assert isinstance(body["expected_hostname"], str) and 1 <= len(body["expected_hostname"]) <= 253
+        assert isinstance(body["new_prefix"], str)
+    assert len({body["operation_id"] for body in sent}) == 1  # one intent, one id, however often it is sent
+    # Each new intent gets its own; across a restart a repeat keeps the one in the journal.
+    plane.pending_answers = 1
+    rename_to("third")
+    assert instance_address._advance_operation() > 0
+    for name, value in (("_authority", None), ("_BINDING_CACHE", None)):
+        monkeypatch.setattr(instance_address, name, value)
+    run()
+    later = renames_sent(plane)[3:]
+    assert len(later) == 2 and later[0]["operation_id"] == later[1]["operation_id"] != sent[0]["operation_id"]
+    assert BACKEND_UUID.match(later[0]["operation_id"]) and binding().active_host == THIRD
+
+
+def held_journal():
+    journal = instance_address._journal(binding())
+    assert journal is not None and journal["phase"] == "intent" and isinstance(journal.get("held"), dict)
+    return journal
+
+
+@pytest.mark.parametrize(("refusal", "said"), [
+    ((409, {"error": "binding_changed"}), "address_changed"),
+    ((409, {"error": "remote_access_configuration_mismatch"}), "remote_access_configuration_mismatch"),
+    ((409, {"error": "rebind_required"}), "rebind_required"),
+    ((403, {"error": "forbidden"}), "rename_ineligible"),
+])
+def test_a_refused_repeat_after_pending_holds_the_change_until_the_state_says_what_became_of_it(address, refusal, said):
+    """avibe.bot may answer a repeat of a request it took (202) with a 409 that does not cancel it."""
+
+    plane, clocks = address
+    _cookie, sid = sign_in()
+    phone = health_pairing()
+    plane.pending_answers = 1
+    plane.refuse = refusal
+    rename_to("new")
+    run()
+    sent = renames_sent(plane)
+    assert len(sent) == 2 and sent[0] == sent[1]
+    journal = held_journal()
+    assert journal["operation_id"] == sent[0]["operation_id"] and journal["origin"] == "local"
+    told = instance_address.describe()["operation"]
+    assert told == {"state": "pending", "hostname": NEW, "error": said, "unconfirmed": True}
+    # Not sent again, by the worker or anything else; nothing of the change has happened.
+    for _ in range(3):
+        assert instance_address._advance_operation() == 0.0
+        clocks.advance(60)
+    run()
+    assert len(renames_sent(plane)) == 2 and instance_address.describe()["operation"]["state"] == "pending"
+    assert binding().active_host == OLD
+    with get_cached_sqlite_engine().connect() as conn:
+        assert conn.execute(select(remote_device_sessions.c.session_id)).scalars().all() == [sid]
+    with pytest.raises(instance_address.AddressError) as busy:
+        instance_address.preview("third", ("loopback",))
+    assert busy.value.code in {"operation_in_progress", said}
+    # avibe.bot finishes the operation it took. The Owner looking at the page reads
+    # the state (also past a standing refusal), which names it: the address is ours.
+    plane.refuse = None
+    plane.move(NEW, journal["operation_id"])
+    clocks.advance(61)
+    instance_address.describe()
+    run()
+    assert binding().active_host == NEW and instance_address._journal(binding()) is None
+    assert len(renames_sent(plane)) == 2
+    with get_cached_sqlite_engine().connect() as conn:
+        assert conn.execute(select(remote_device_sessions.c.session_id)).scalars().all() == []
+    # Not the permission to delete Health data: the generation it was committed at is unknown.
+    assert phone in active_health_devices()
+
+
+def test_a_lost_receipt_then_a_refused_credential_stops_sending_and_the_state_settles_it(address, monkeypatch):
+    plane, clocks = address
+    answer = plane.rename
+
+    def committed_but_lost(body):
+        answer(body)  # avibe.bot commits it
+        raise TimeoutError("the answer was lost")
+
+    plane.rename = committed_but_lost
+    rename_to("new")
+    assert instance_address._advance_operation() > 0  # no answer: owed again
+    journal = instance_address._journal(binding())
+    assert journal["may_have_landed"] is True and binding().active_host == OLD
+
+    def credential_refused(_body):
+        raise remote_access.BackendRequestError(401, {"error": "invalid_device_secret"})
+
+    plane.rename = credential_refused
+    state = plane.state
+    plane.state = lambda: credential_refused(None)  # the state read is refused the same way
+    epoch = instance_address._authority_epoch
+    instance_address._advance_operation()
+    held = held_journal()
+    assert held["held"]["error"] == "pairing_invalid" and instance_address._authority_epoch > epoch
+    assert instance_address.describe()["operation"]["unconfirmed"] is True
+    for _ in range(3):
+        assert instance_address._advance_operation() == 0.0
+    assert sum(1 for call in plane.calls if call[1] == "hostname-renames") == 2
+    # The state, once read (here: the credential is accepted again), says the change was
+    # made by this very operation: it is applied as our own.
+    plane.state = state
+    clocks.advance(6)
+    assert instance_address.refresh_state(force=True)
+    run()
+    assert binding().active_host == NEW and instance_address._journal(binding()) is None
+
+
+def test_a_held_change_is_not_given_the_generation_of_a_later_operation(address):
+    """A→B committed at 8, its receipt lost; a later operation raises the generation to 9 while B stays."""
+
+    plane, clocks = address
+    phone = health_pairing()
+    answer = plane.rename
+
+    def committed_but_lost(body):
+        answer(body)
+        raise TimeoutError("the answer was lost")
+
+    plane.rename = committed_but_lost
+    rename_to("new")
+    assert instance_address._advance_operation() > 0
+    plane.rename = lambda _body: (_ for _ in ()).throw(remote_access.BackendRequestError(409, {"error": "binding_changed"}))
+    plane.state_answer = plane.state
+    plane.state = lambda: (_ for _ in ()).throw(TimeoutError("not now"))
+    instance_address._advance_operation()
+    held_journal()
+    plane.generation += 1  # another operation only prepared, the address unchanged
+    plane.state = plane.state_answer
+    clocks.advance(61)
+    instance_address.describe()
+    run()
+    assert binding().active_host == NEW and instance_address._journal(binding()) is None
+    assert phone in active_health_devices()
+
+
+def test_an_id_of_the_earlier_form_refused_by_the_wire_rule_never_landed_and_settles(address):
+    plane, _ = address
+    rename_to("new")
+    journal = instance_address._journal(binding())
+    old = {**journal, "operation_id": "x" * 43}  # as an earlier version made it
+    instance_address._set_journal(binding(), old)
+    plane.rename = lambda _body: (_ for _ in ()).throw(TimeoutError("no answer"))
+    assert instance_address._advance_operation() > 0
+    assert instance_address._journal(binding())["may_have_landed"] is True
+    plane.rename = lambda _body: (_ for _ in ()).throw(remote_access.BackendRequestError(400, {"error": "invalid_request"}))
+    instance_address._advance_operation()
+    assert instance_address._journal(binding()) is None
+    assert instance_address.describe()["operation"] == {"state": "failed", "hostname": NEW, "error": "invalid_request"}
+    # Only that: a UUID refused the same way after an uncertain sending is held.
+    plane.rename = lambda _body: (_ for _ in ()).throw(TimeoutError("no answer"))
+    rename_to("new")
+    assert instance_address._advance_operation() > 0
+    plane.rename = lambda _body: (_ for _ in ()).throw(remote_access.BackendRequestError(400, {"error": "invalid_request"}))
+    instance_address._advance_operation()
+    assert held_journal()["held"]["error"] == "invalid_request"
+
+
+def test_the_owner_can_check_a_held_change_past_a_standing_refusal_without_sending_it(address):
+    plane, clocks = address
+    plane.pending_answers = 1
+    plane.refuse = (409, {"error": "rebind_required"})
+    rename_to("new")
+    run()
+    journal = held_journal()
+    assert instance_address._standing_refusal is not None
+    reads, renames = asked(plane, "hostname-state"), len(renames_sent(plane))
+    # Nothing asks by itself.
+    clocks.advance(3600)
+    instance_address.note_generation_hint(plane.generation + 1)
+    run()
+    assert asked(plane, "hostname-state") == reads
+    # The Owner opens the page: one read; again within the minute: none.
+    instance_address.describe()
+    instance_address.describe()
+    assert asked(plane, "hostname-state") == reads + 1 and held_journal()
+    # The Owner asks for a change: one read, and the answer is that one is held.
+    with pytest.raises(instance_address.AddressError) as busy:
+        instance_address.preview("third", ("loopback",))
+    assert busy.value.code == "operation_in_progress" and asked(plane, "hostname-state") == reads + 2
+    # Once avibe.bot has settled it, that read finds it; nothing was ever sent again.
+    plane.refuse = None
+    plane.move(NEW, journal["operation_id"])
+    with pytest.raises(instance_address.AddressError):
+        instance_address.preview("third", ("loopback",))
+    run()
+    assert binding().active_host == NEW and len(renames_sent(plane)) == renames
+
+
+@pytest.mark.parametrize("read", ["old address", "fails"])
+def test_opening_the_page_reads_the_state_once_for_a_held_change(address, read):
+    plane, clocks = address
+    plane.pending_answers = 1
+    plane.refuse = (409, {"error": "binding_changed"})  # no standing refusal
+    rename_to("new")
+    run()
+    held_journal()
+    assert instance_address._standing_refusal is None
+    plane.refuse = None
+    if read == "fails":
+        plane.state = lambda: (_ for _ in ()).throw(TimeoutError("no answer"))
+    renames = len(renames_sent(plane))
+    clocks.advance(120)  # what was read is past the display interval
+    reads = asked(plane, "hostname-state")
+    instance_address.describe()
+    assert asked(plane, "hostname-state") == reads + 1
+    for _ in range(3):
+        clocks.advance(10)
+        instance_address.describe()
+    assert asked(plane, "hostname-state") == reads + 1  # within the minute, no more
+    clocks.advance(61)
+    instance_address.describe()
+    assert asked(plane, "hostname-state") == reads + 2
+    assert len(renames_sent(plane)) == renames and held_journal()
+
+
+def test_a_held_change_that_the_state_shows_went_another_way_is_adopted_as_made_elsewhere(address):
+    plane, clocks = address
+    plane.pending_answers = 1
+    plane.refuse = (409, {"error": "binding_changed"})
+    rename_to("new")
+    run()
+    held_journal()
+    plane.refuse = None
+    plane.move(THIRD, "an-operation-from-elsewhere")
+    clocks.advance(6)
+    instance_address.refresh_state(force=True)
+    run()
+    assert binding().active_host == THIRD and instance_address._journal(binding()) is None
+    assert len(renames_sent(plane)) == 2
+
+
+@pytest.mark.parametrize("before", ["nothing", "throttled"])
+def test_a_refusal_of_a_request_that_never_landed_still_settles(address, before):
+    plane, _ = address
+    if before == "throttled":
+        # Turned away before it was looked at: that sending did not land either.
+        plane.refuse = (429, {"error": "rate_limited", "retry_after_seconds": 1})
+        rename_to("new")
+        assert instance_address._advance_operation() > 0
+        assert instance_address._journal(binding())["may_have_landed"] is False
+        plane.refuse = (409, {"error": "taken"})
+    else:
+        plane.refuse = (409, {"error": "taken"})
+        rename_to("new")
+    run()
+    assert instance_address._journal(binding()) is None
+    assert instance_address.describe()["operation"] == {"state": "failed", "hostname": NEW, "error": "taken"}
+
+
+def test_a_crash_while_the_request_was_out_counts_as_not_knowing(address, monkeypatch):
+    plane, _ = address
+    rename_to("new")
+    answer = plane.rename
+
+    def crash(_body):
+        raise KeyboardInterrupt("process killed while the request was out")
+
+    plane.rename = crash
+    with pytest.raises(KeyboardInterrupt):
+        instance_address._advance_operation()
+    assert instance_address._journal(binding())["may_have_landed"] is True  # written before it left
+    plane.rename = answer
+    plane.refuse = (409, {"error": "binding_changed"})
+    instance_address._advance_operation()
+    assert held_journal()["held"]["error"] == "address_changed"
+
+
+@pytest.mark.parametrize("prefix", ["ab--cd", "xn--abc", "a1--"])
+def test_a_prefix_avibe_bot_refuses_is_refused_here_first(address, prefix):
+    # avibe-bot-backend lib/claims/prefix.ts: ``<prefix>-app`` must not have "--" at its third and fourth character.
+    with pytest.raises(instance_address.AddressError) as refused:
+        instance_address.preview(prefix, ("loopback",))
+    assert (refused.value.status, refused.value.code) == (400, "invalid_prefix")
+    assert not any(call[1] == "hostname-renames" for call in address[0].calls)
+
+
 def test_c4_a_phone_paired_on_the_new_address_before_the_health_step_is_kept(address):
     plane, _ = address
     old_phone = health_pairing()
@@ -1300,6 +1613,28 @@ def test_b1_a_journal_is_not_left_idle_while_the_pairing_is_unreadable(address):
     assert binding().active_host == NEW
 
 
+def test_rejected_committed_rename_retires_reconciliation_not_cloud_change(address, monkeypatch):
+    from vibe import binding_health
+
+    plane, _ = address
+    phone = health_pairing()
+    rename_to('new')
+    before_commit = plane.state()
+    monkeypatch.setattr(plane, 'state', lambda: before_commit)
+    assert instance_address._advance_operation() > 0
+    committed = instance_address._journal(binding())
+    assert committed['phase'] == 'committed' and plane.active == NEW
+    binding_health._set(settings_service.load_config(), rejected=True)
+    assert binding_health.rejected_at(settings_service.load_config()) is not None
+    calls = len(plane.calls)
+    assert instance_address._advance_operation() == 0
+    assert instance_address._journal(binding()) is None
+    last = instance_address._load_state(binding().instance_id)['last_operation']
+    assert last['state'] == 'interrupted' and last['operation_id'] == committed['operation_id']
+    assert binding().active_host == OLD and plane.active == NEW and len(plane.calls) == calls
+    assert phone and active_health_devices()
+
+
 def test_b5_the_state_from_before_our_own_commit_does_not_end_the_journal(address):
     plane, _ = address
     phone = health_pairing()
@@ -1375,13 +1710,17 @@ def test_c4_a_phone_paired_on_the_old_address_while_a_returning_name_settles_is_
     rename_to("new")
     run()
     before = health_pairing()
+    store = MobileStore()
+    with store.transaction() as mobile:
+        setup_id = mobile.execute("SELECT id FROM requests WHERE device_id=?", (before,)).fetchone()[0]
+    store.cancel_request(setup_id)  # The first connection finishes before another phone pairs.
     during, after = [], []
     settle = instance_address._sleep
 
     def pair_while_the_name_settles(seconds):
         # The address being left is still served during the settle; a phone can finish pairing there.
         if seconds == instance_address.REACTIVATION_SETTLE_SECONDS and not during:
-            during.append(health_pairing())
+            during.append(health_pairing(legacy_initial=True))
         settle(seconds)
 
     monkeypatch.setattr(instance_address, "_sleep", pair_while_the_name_settles)
@@ -1413,6 +1752,70 @@ def test_b4_a_definitive_refusal_of_the_state_read_is_told_apart_from_a_fault(ad
     assert instance_address._read_when_asked() is False and instance_address._read_refused is False
     plane.fail = remote_access.BackendRequestError(503, {})
     assert instance_address._read_when_asked() is False and instance_address._read_refused is False
+
+
+def test_service_retries_worker_start_and_wakes_an_already_running_address_reader(monkeypatch):
+    # Service-side sink only: no real connector, address daemon, service restart or HTTP.
+    events = []
+
+    class Worker:
+        def __init__(self, *, name, target, daemon):
+            assert name == "instance-address" and target is instance_address._worker_loop and daemon
+
+        def start(self):
+            events.append("start")
+            if events.count("start") == 1:
+                raise RuntimeError("fixture thread unavailable")
+
+    owed, wake = threading.Event(), threading.Event()
+    monkeypatch.setattr(instance_address, "threading", SimpleNamespace(Thread=Worker))
+    monkeypatch.setattr(instance_address, "_worker_started", False)
+    monkeypatch.setattr(instance_address, "_worker_read_requested", owed)
+    monkeypatch.setattr(instance_address, "_worker_wake", wake)
+    monkeypatch.setattr(instance_address, "_hooks", {})
+    def monitor(config):
+        events.append("monitors")
+        return True
+
+    monkeypatch.setattr(ui_server, "_start_remote_monitors", monitor)
+    monkeypatch.setattr(ui_server, "_UI_RUNTIME_ACTIVE", False)
+    assert not ui_server._on_claim_bound() and not events
+    monkeypatch.setattr(ui_server, "_UI_RUNTIME_ACTIVE", True)
+    assert not ui_server._on_claim_bound() and not owed.is_set()
+    assert ui_server._on_claim_bound() and owed.is_set() and wake.is_set()
+    owed.clear()
+    wake.clear()
+    assert ui_server._ensure_remote_access_monitoring() and not wake.is_set() and not owed.is_set()
+    assert ui_server._on_claim_bound() and wake.is_set() and owed.is_set()
+    assert events == ["monitors", "start", "monitors", "start", "monitors", "monitors"]
+    monkeypatch.setattr(ui_server, "_start_remote_monitors", lambda config: False)
+    assert not ui_server._on_claim_bound()  # monitor startup refusal cannot acknowledge both workers
+
+
+@pytest.mark.parametrize("old_read", ["unpaired", "finished"])
+def test_publication_during_an_older_address_read_is_still_owed(address, monkeypatch, old_read):
+    plane, _ = address
+
+    def overlapping():
+        instance_address._wake_worker(read_state=True)  # the newly committed binding became visible
+        return None
+
+    with monkeypatch.context() as old:
+        if old_read == "unpaired":
+            old.setattr(instance_address, "current_binding", overlapping)
+        else:
+            def completed(*, force):
+                assert force
+                instance_address._wake_worker(read_state=True)
+                return True
+            old.setattr(instance_address, "refresh_state", completed)
+        instance_address._wake_worker(read_state=True)
+        assert instance_address._read_when_asked()
+    assert instance_address._worker_read_requested.is_set()
+    plane.calls.clear()
+    assert instance_address._read_when_asked()
+    assert not instance_address._worker_read_requested.is_set()
+    assert plane.calls == [("POST", "hostname-state", {})]
 
 
 def test_b4_a_read_that_is_owed_survives_a_failed_request(address):
@@ -1614,6 +2017,65 @@ def test_b2_a_read_disowned_by_a_401_cannot_grant_cleaning_or_move_the_address(a
     assert is_cleaning(get(NEW))  # only a read made after the refusal grants it again
 
 
+def test_rename_intent_blocks_pairing_before_redeem_and_releases_after_apply(address, monkeypatch):
+    rename_to("new")
+    calls = []
+    monkeypatch.setattr(remote_access, "_normalize_pairing_backend_url", lambda value: calls.append(value) or (None, "test_boundary"))
+    assert remote_access.pair("fixture-key", "https://issuer.invalid")["error"] == "operation_in_progress"
+    assert not calls
+    run()
+    assert binding().active_host == NEW
+    assert remote_access.pair("fixture-key", "https://issuer.invalid")["error"] == "test_boundary"
+    assert calls == ["https://issuer.invalid"]
+
+
+def test_prepared_pairing_blocks_rename_without_consuming_confirmation(address):
+    from config.v2_config import V2Config
+
+    plane, _ = address
+    confirmation = instance_address.preview("new", ("loopback",))["confirmation_id"]
+    record = remote_access._new_pairing_claim(V2Config.load(), "https://issuer.invalid", "fixture", pairing_key="fixture-key")
+    remote_access._write_pending_pairing_record(record)
+    before = list(plane.calls)
+    with pytest.raises(instance_address.AddressError) as caught:
+        instance_address.change(confirmation, ("loopback",))
+    assert caught.value.code == "operation_in_progress" and plane.calls == before
+    assert remote_access._read_pending_pairing_record() == (record, None)
+    assert remote_access._retire_pending_pairing(operation_id=record["operation_id"])
+    assert instance_address.change(confirmation, ("loopback",))[0] == 202
+
+
+def test_rename_worker_retries_unreadable_binding_without_another_hint(address, monkeypatch):
+    plane, _ = address
+    rename_to("new")
+    read_binding = instance_address.current_binding
+    interrupted = False
+
+    def intermittent_read():
+        nonlocal interrupted
+        if plane.operations and not interrupted:
+            interrupted = True  # first guard after the issuer committed
+            return None
+        return read_binding()
+
+    monkeypatch.setattr(instance_address, "current_binding", intermittent_read)
+    waits = []
+
+    def wait(timeout):
+        if waits and timeout is None:
+            raise StopIteration  # no external wake arrives: worker would now stay idle
+        assert len(waits) < 10, "rename did not finish"
+        waits.append(timeout)
+
+    monkeypatch.setattr(instance_address._worker_wake, "wait", wait)
+    with pytest.raises(StopIteration):
+        instance_address._worker_loop()
+    assert interrupted and len(waits) > 1
+    assert binding().active_host == NEW
+    requests = [payload["operation_id"] for _, suffix, payload in plane.calls if suffix == "hostname-renames"]
+    assert len(requests) == 2 and requests[0] == requests[1]
+
+
 def test_e7_the_last_check_before_the_headers_never_waits_for_the_role_lock(address):
     import threading
 
@@ -1672,12 +2134,13 @@ def test_b8_a_settings_save_cannot_write_the_address_and_a_new_pairing_inherits_
         with pytest.raises(ValueError, match="not by a settings save"):
             api.save_config({"remote_access": {"vibe_cloud": {field: value}}}, generic_remote_access=True)
     assert binding().active_host == NEW
-    # Clearing a field and then setting it in a second save is the same write in two steps.
-    api.save_config({"remote_access": {"vibe_cloud": {"redirect_uri": ""}}}, generic_remote_access=True)
+    # AV-13 supersedes B8's empty-value exception: Off is not an unpair.
+    with pytest.raises(ValueError, match="binding is not changed by saving settings"):
+        api.save_config({"remote_access": {"vibe_cloud": {"redirect_uri": ""}}}, generic_remote_access=True)
     with pytest.raises(ValueError, match="not by a settings save"):
         api.save_config({"remote_access": {"vibe_cloud": {"redirect_uri": f"https://{OLD}/auth/callback"}}},
                         generic_remote_access=True)
-    update_config_fields(lambda config: setattr(config.remote_access.vibe_cloud, "redirect_uri", f"https://{NEW}/auth/callback"))
+    assert settings_service.load_config().remote_access.vibe_cloud.redirect_uri == f"https://{NEW}/auth/callback"
     # Turning remote access off through the same save still works.
     api.save_config({"remote_access": {"vibe_cloud": {"enabled": False}}}, generic_remote_access=True)
     assert settings_service.load_config().remote_access.vibe_cloud.enabled is False
@@ -1929,3 +2392,53 @@ def test_clearing_list_migration_round_trip_keeps_the_registry(tmp_path):
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT session_id FROM remote_device_sessions").fetchall() == [("old",)]
         assert db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'instance_address%'").fetchall() == []
+
+
+@pytest.mark.parametrize("hint,delay", [(48, 5.0), (2, 2.0), (None, 5.0)])
+def test_an_accepted_rename_says_applying_at_once_and_is_asked_again_within_seconds(address, monkeypatch, hint, delay):
+    plane, _ = address
+    monkeypatch.setattr(instance_address, "_FIRST_ANSWER_WAIT_SECONDS", 12.0)
+    answer = plane.rename
+    pending = [True]
+
+    def accepted_first(body):
+        if pending.pop() if pending else False:
+            return {"status": "pending", "operation_id": body["operation_id"],
+                    **({"retry_after_seconds": hint} if hint is not None else {})}
+        return answer(body)
+
+    plane.rename = accepted_first
+    confirmation = instance_address.preview("new", ("loopback",))["confirmation_id"]
+    steps = []
+
+    def one_worker_step(timeout=None):
+        # The worker sends once; the route must not wait for avibe.bot's commit.
+        steps.append(instance_address._advance_operation())
+
+    monkeypatch.setattr(instance_address._first_answer, "wait", one_worker_step)
+    status, body = instance_address.change(confirmation, ("loopback",))
+    assert (status, body) == (202, {"ok": True, "state": "applying"})
+    assert steps == [delay]  # answered after the first reply, not after 12 seconds
+    journal = instance_address._journal(binding())
+    assert journal["phase"] == "intent" and journal["accepted"] and journal["may_have_landed"]
+    assert instance_address.describe()["operation"] == {"state": "applying", "hostname": NEW, "error": None}
+    # A restart keeps the operation: the same request is sent again and its receipt applied.
+    monkeypatch.setattr(instance_address, "_BINDING_CACHE", None)
+    monkeypatch.setattr(instance_address, "_confirmations", {})
+    run()
+    sent = [call[2]["operation_id"] for call in plane.calls if call[1] == "hostname-renames"]
+    assert sent == [journal["operation_id"]] * 2
+    assert binding().active_host == NEW and instance_address._journal(binding()) is None
+
+
+def test_c4_kept_health_history_is_held_for_unbind_but_not_connected_for_a_rename(address):
+    phone = health_pairing()
+    assert instance_address.describe()["health"] == {"connected": True, "held": True, "cleanup": "none"}
+    with MobileStore().transaction() as conn:
+        conn.execute("INSERT INTO health_days VALUES(?,?,?,?,?)",
+                     (phone, "steps", "2026-11-18", '{"timezone":"UTC"}', "2026-11-18T00:00:00+00:00"))
+    rename_to("new")
+    run()
+    # The address change ended the link; the history stays, so only unbind still affects Health.
+    assert active_health_devices() == []
+    assert instance_address.describe()["health"] == {"connected": False, "held": True, "cleanup": "none"}

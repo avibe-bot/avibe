@@ -290,7 +290,9 @@ describe('MigrationDialog — the settings default', () => {
     const start = within(dialog).getByRole('button', { name: 'Start migration' });
     await user.click(start);
 
-    expect((await within(dialog).findByRole('alert')).textContent).toBe('Migration failed, please retry');
+    expect((await within(dialog).findByRole('alert')).textContent).toBe(
+      'Migration failed. Please retry. If a sign-in no longer works, sign in again from the provider in Model Hub.',
+    );
     expect(onClose).not.toHaveBeenCalled();
     expect((start as HTMLButtonElement).disabled).toBe(false);
 
@@ -357,8 +359,8 @@ describe('MigrationDialog — the settings default', () => {
   });
 
   it.each([
-    ['en', 'Authentication has expired. Sign in again in Model Hub.'],
-    ['zh', '认证已过期，请在模型网关中重新登录。'],
+    ['en', 'This sign-in is no longer valid. Sign in again from the provider in Model Hub.'],
+    ['zh', '登录已失效，请在模型网关的对应供应商里点「重新登录」。'],
   ] as const)('maps expired migration credentials to the %s Hub reauthentication action', async (language, message) => {
     await i18n.changeLanguage(language);
     vi.spyOn(modelsApi, 'scanMigration').mockResolvedValue({ items: [{ ...CODEX_KEY }] });
@@ -386,7 +388,7 @@ describe('MigrationDialog — the settings default', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Start migration' }));
 
     await waitFor(() => expect(showToast).toHaveBeenCalledWith(
-      'Authentication has expired. Sign in again in Model Hub.',
+      'This sign-in is no longer valid. Sign in again from the provider in Model Hub.',
       'error',
     ));
     expect(onApplied).toHaveBeenCalledWith(0);

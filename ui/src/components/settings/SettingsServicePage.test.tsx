@@ -1,7 +1,8 @@
 /* @vitest-environment jsdom */
+/* @vitest-environment-options {"url": "http://127.0.0.1:5123/settings/service"} */
 
 import { createInstance } from 'i18next';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter } from 'react-router-dom';
@@ -17,19 +18,25 @@ const statusContext = vi.hoisted(() => ({
 
 vi.mock('../../context/ApiContext', () => ({ useApi: () => api }));
 vi.mock('../../context/StatusContext', () => ({ useStatus: () => statusContext }));
+const authorization = vi.hoisted(() => ({ capabilities: { is_instance_owner: true } }));
+vi.mock('@/context/InstanceAuthorizationContext', () => ({ useInstanceAuthorization: () => authorization }));
+const apiFetch = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/apiFetch', () => ({ apiFetch }));
 vi.mock('./SettingsPageShell', () => ({
   SettingsPageShell: ({ children }: { children: React.ReactNode }) => children,
 }));
 
 import en from '../../i18n/en.json';
+import zh from '../../i18n/zh.json';
 import { SettingsServicePage } from './SettingsServicePage';
 
-const renderPage = () => {
+const renderPage = (lng: 'en' | 'zh' = 'en') => {
   const i18n = createInstance();
   void i18n.use(initReactI18next).init({
-    lng: 'en',
-    resources: { en: { translation: en } },
+    lng,
+    resources: { en: { translation: en }, zh: { translation: zh } },
     interpolation: { escapeValue: false },
+    initImmediate: false,
   });
   return render(
     <I18nextProvider i18n={i18n}>
@@ -43,6 +50,7 @@ const renderPage = () => {
 afterEach(() => {
   cleanup();
   statusContext.status = { state: 'running', service_pid: 4321 };
+  authorization.capabilities = { is_instance_owner: true };
   vi.clearAllMocks();
   vi.restoreAllMocks();
 });
@@ -84,5 +92,149 @@ describe('service control refused by the server', () => {
     expect(statusContext.control).toHaveBeenCalledWith('start');
     expect(await screen.findByText(en.settings.startRefused)).toBeTruthy();
     expect((start as HTMLButtonElement).disabled).toBe(false);
+  });
+});
+
+describe('the console server host on an Avibe bound to an account', () => {
+  it.each([
+    ['bound', { instance_id: 'fixture-instance' }, true],
+    ['not bound', { instance_id: '' }, false],
+  ])('%s: says whether a network address still lets other devices in', async (_label, vibe_cloud, said) => {
+    api.getConfig.mockResolvedValue({ ui: { setup_host: '192.168.1.20' }, remote_access: { vibe_cloud } });
+    renderPage();
+
+    expect(await screen.findByText(en.settings.consoleServerHint)).toBeTruthy();
+    expect(Boolean(screen.queryByText(en.settings.consoleServerBound))).toBe(said);
+  });
+});
+
+describe('saving the console server host', () => {
+  const saveHost = async (host: string) => {
+    api.getConfig.mockResolvedValue({
+      ui: { setup_host: '127.0.0.1', setup_port: 5123 },
+      remote_access: { vibe_cloud: { instance_id: 'fixture-instance' } },
+    });
+    api.mutateConfig.mockResolvedValue({});
+    renderPage();
+    const field = await screen.findByLabelText(en.dashboard.host);
+    // One edit: the field puts its default back when emptied, so it cannot be cleared and retyped.
+    fireEvent.change(field, { target: { value: host } });
+    await userEvent.click(screen.getByRole('button', { name: en.common.saveAndRestart }));
+  };
+  const hostsWritten = () => api.mutateConfig.mock.calls.map(([changes]) => changes[0].value);
+
+  it('writes nothing for an address the server cannot listen on, and says so', async () => {
+    await saveHost('192.168.1');
+
+    expect(await screen.findByText(en.settings.consoleServerInvalidHost)).toBeTruthy();
+    expect(api.mutateConfig).not.toHaveBeenCalled();
+    expect(apiFetch).not.toHaveBeenCalled();
+  });
+
+  it('takes the host back out of the configuration when the server refuses to listen there', async () => {
+    apiFetch.mockResolvedValue({ ok: false, status: 400 });
+    await saveHost('192.168.1.20');
+
+    expect(await screen.findByText(en.common.saveFailed)).toBeTruthy();
+    expect(hostsWritten()).toEqual(['192.168.1.20', '127.0.0.1']);
+  });
+
+  it('keeps a page on this computer where it is when the host becomes a network address', async () => {
+    apiFetch.mockResolvedValue({ ok: true, status: 200 });
+    await saveHost('192.168.1.20');
+
+    expect(await screen.findByText(en.dashboard.uiRestartMessage)).toBeTruthy();
+    expect(hostsWritten()).toEqual(['192.168.1.20']);
+    // The bound line stays beside the result: this is when it matters.
+    expect(screen.getByText(en.settings.consoleServerBound)).toBeTruthy();
+    expect(JSON.parse(apiFetch.mock.calls[0][1].body)).toEqual({ host: '192.168.1.20', port: 5123 });
+  });
+});
+
+describe('the console server address for someone who is not the owner', () => {
+  it('is shown, with nothing to edit and no save for it, and the rest of the page stays', async () => {
+    authorization.capabilities = { is_instance_owner: false };
+    api.getConfig.mockResolvedValue({ ui: { setup_host: 'fd00::4', setup_port: 6000 } });
+    renderPage();
+
+    expect(await screen.findByText('[fd00::4]:6000')).toBeTruthy();
+    expect(screen.getByText(en.settings.consoleServerOwnerOnly)).toBeTruthy();
+    expect(screen.queryByLabelText(en.dashboard.host)).toBeNull();
+    expect(screen.queryByLabelText(en.dashboard.port)).toBeNull();
+    expect(screen.queryByRole('button', { name: en.common.saveAndRestart })).toBeNull();
+    // Run control and the instance name are as before.
+    expect(screen.getByRole('button', { name: en.common.restart })).toBeTruthy();
+    expect(screen.getByRole('button', { name: en.common.save })).toBeTruthy();
+  });
+});
+
+describe('startup disk-space refusal in Settings > Service', () => {
+  const baseRefusal = {
+    kind: 'insufficient_disk_space' as const,
+    need_bytes: 2_100_000_001,
+    path: '/Volumes/Data/Avibe/state',
+    nothing_changed: true,
+  };
+
+  it('keeps bare PID - when stopped with no startup_refusal', async () => {
+    api.getConfig.mockResolvedValue({ ui: {} });
+    statusContext.status = { state: 'stopped' } as typeof statusContext.status;
+    const { container } = renderPage('en');
+
+    expect(await screen.findByText('PID -')).toBeTruthy();
+    expect(container.querySelector('[data-startup-refusal]')).toBeNull();
+    expect(container.querySelector('.bg-gold\\/\\[0\\.06\\]')).toBeNull();
+  });
+
+  it('replaces bare PID - with the exact English refusal sentence and keeps Start as retry', async () => {
+    api.getConfig.mockResolvedValue({ ui: {} });
+    statusContext.status = {
+      state: 'stopped',
+      startup_refusal: baseRefusal,
+    } as typeof statusContext.status;
+    statusContext.control.mockResolvedValue({});
+    renderPage('en');
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toBe(
+      "Not enough free disk space, so Avibe didn't start; nothing was changed. Free at least 2.2 GB on the disk that holds /Volumes/Data/Avibe/state, then choose Start.",
+    );
+    expect(screen.queryByText('PID -')).toBeNull();
+
+    const start = screen.getByRole('button', { name: en.common.start });
+    await userEvent.click(start);
+    expect(statusContext.control).toHaveBeenCalledWith('start');
+  });
+
+  it('drops the nothing-was-changed clause when nothing_changed is false in English and Chinese', async () => {
+    api.getConfig.mockResolvedValue({ ui: {} });
+    statusContext.status = {
+      state: 'stopped',
+      startup_refusal: { ...baseRefusal, nothing_changed: false },
+    } as typeof statusContext.status;
+    renderPage('en');
+
+    expect((await screen.findByRole('alert')).textContent).toBe(
+      "Not enough free disk space, so Avibe didn't start. Free at least 2.2 GB on the disk that holds /Volumes/Data/Avibe/state, then choose Start.",
+    );
+    cleanup();
+
+    renderPage('zh');
+    expect((await screen.findByRole('alert')).textContent).toBe(
+      '磁盘空间不够，Avibe 没有启动。请在 /Volumes/Data/Avibe/state 所在的磁盘上腾出至少 2.2 GB，然后点「启动」。',
+    );
+  });
+
+  it('renders the exact Chinese refusal sentence when nothing_changed is true', async () => {
+    api.getConfig.mockResolvedValue({ ui: {} });
+    statusContext.status = {
+      state: 'stopped',
+      startup_refusal: baseRefusal,
+    } as typeof statusContext.status;
+    renderPage('zh');
+
+    expect((await screen.findByRole('alert')).textContent).toBe(
+      '磁盘空间不够，Avibe 没有启动，数据没有改动。请在 /Volumes/Data/Avibe/state 所在的磁盘上腾出至少 2.2 GB，然后点「启动」。',
+    );
   });
 });

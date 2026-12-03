@@ -56,7 +56,7 @@ const api = vi.hoisted(() => ({
   getVaultRequests: async () => ({ ok: true, requests: [] }),
   connectWorkbenchEvents: () => () => {},
 }));
-const status = vi.hoisted(() => ({ state: 'ready' as const }));
+const status = vi.hoisted(() => ({ state: 'ready' as string, startup_refusal: undefined as Record<string, unknown> | undefined }));
 const inbox = vi.hoisted(() => ({ totalUnread: 0 }));
 /** One per test, not one per file: a language operation belongs to the i18n
  *  instance and outlives any render root, so a pick made in one test would
@@ -109,7 +109,8 @@ const instanceAuth = vi.hoisted(() => ({
 }));
 
 vi.mock('../context/ApiContext', () => ({ useApi: () => api }));
-vi.mock('../context/StatusContext', () => ({ useStatus: () => ({ status }) }));
+const statusControl = vi.hoisted(() => vi.fn());
+vi.mock('../context/StatusContext', () => ({ useStatus: () => ({ status, control: statusControl }) }));
 vi.mock('../context/WorkbenchInboxContext', () => ({ useWorkbenchInbox: () => inbox }));
 vi.mock('../context/InstanceAuthorizationContext', () => ({
   useInstanceAuthorization: () => instanceAuth,
@@ -1160,15 +1161,15 @@ describe('AppShell persistent Workbench chrome', () => {
     // one as a storage event. Without a subscriber the link keeps offering the
     // section the rail has left, for as long as nothing else rerenders here.
     act(() => {
-      window.localStorage.setItem(SETTINGS_LAST_SECTION_STORAGE_KEY, '/settings/replies');
+      window.localStorage.setItem(SETTINGS_LAST_SECTION_STORAGE_KEY, '/settings/messages');
       window.dispatchEvent(new StorageEvent('storage', {
         key: SETTINGS_LAST_SECTION_STORAGE_KEY,
-        newValue: '/settings/replies',
+        newValue: '/settings/messages',
       }));
     });
 
     expect(screen.getByRole('link', { name: 'appShell.openControlPanel' }).getAttribute('href'))
-      .toBe('/settings/replies');
+      .toBe('/settings/messages');
   });
 
   it('uses the Settings button to return to the route that opened Settings', async () => {
@@ -1577,4 +1578,37 @@ it('a divided footer draws its line between the tools and the bottom row', () =>
   expect(line.getAttribute('aria-hidden')).toBe('true');
   expect(line.previousElementSibling).toBe(footer.firstElementChild);
   expect(line.nextElementSibling?.textContent).toBe('Bottom row');
+});
+
+it('shows the startup disk-space refusal under Stopped in the Web sidebar and omits it when absent', async () => {
+  viewport.isDesktop = true;
+  status.state = 'stopped';
+  status.startup_refusal = undefined;
+  try {
+    render(<MemoryRouter><Routes><Route element={<AppShell />}><Route path="*" element={<div />} /></Route></Routes></MemoryRouter>);
+    await screen.findByTestId('version-badge');
+    const footer = document.querySelector('[data-sidebar-footer]')!;
+    expect(footer.querySelector('[data-startup-refusal]')).toBeNull();
+    expect(footer.querySelector('[data-sidebar-status-group]')).toBeNull();
+    cleanup();
+
+    status.startup_refusal = {
+      kind: 'insufficient_disk_space',
+      need_bytes: 2_100_000_001,
+      path: '/Volumes/Data/Avibe/state',
+      nothing_changed: true,
+    };
+    render(<MemoryRouter><Routes><Route element={<AppShell />}><Route path="*" element={<div />} /></Route></Routes></MemoryRouter>);
+    await screen.findByTestId('version-badge');
+    const notice = document.querySelector('[data-sidebar-footer] [data-startup-refusal]')!;
+    expect(notice.getAttribute('role')).toBe('alert');
+    expect(notice.querySelector('p')?.textContent).toBe('common.startupRefusal.insufficientDiskSpace');
+    const startButton = notice.querySelector('button')!;
+    expect(startButton.textContent).toContain('common.start');
+    await userEvent.click(startButton);
+    expect(statusControl).toHaveBeenCalledWith('start');
+  } finally {
+    status.state = 'ready';
+    status.startup_refusal = undefined;
+  }
 });

@@ -131,7 +131,7 @@ fn the_bootstrap_capability_is_scoped_to_the_shell_window() {
 }
 
 #[test]
-fn the_bootstrap_capability_grants_only_the_three_shell_commands() {
+fn the_bootstrap_capability_grants_only_the_four_shell_commands() {
     let capability = capability();
     let permissions: Vec<&str> = capability["permissions"]
         .as_array()
@@ -147,6 +147,7 @@ fn the_bootstrap_capability_grants_only_the_three_shell_commands() {
             "allow-bootstrap-status",
             "allow-bootstrap-retry",
             "allow-open-install-docs",
+            "allow-open-support-mail",
         ],
         "widening this list widens what a WebView can ask the shell to do"
     );
@@ -169,8 +170,10 @@ fn the_shell_enables_only_its_declared_capabilities() {
             "main-app-lock",
             "main-desktop-notifications",
             "main-instance-client",
+            "account-code-paste",
             "main-window-focus",
             "show-share",
+            "show-entry",
             "update-popover"
         ])
     );
@@ -198,8 +201,26 @@ fn the_shell_enables_only_its_declared_capabilities() {
     assert!(account.get("remote").is_none());
     assert_eq!(
         account["permissions"],
-        serde_json::json!(["allow-desktop-client-request"])
+        serde_json::json!([
+            "allow-desktop-client-request",
+            "allow-desktop-claim-review",
+            "allow-desktop-account-recovery"
+        ])
     );
+    let paste = read_json(crate_dir().join("capabilities/account-code-paste.json"));
+    assert_eq!(paste["platforms"], serde_json::json!(["macOS", "windows"]));
+    assert_eq!(paste["webviews"], account["webviews"]);
+    assert_eq!(paste["local"], true);
+    assert!(paste.get("windows").is_none() && paste.get("remote").is_none());
+    assert_eq!(
+        paste["permissions"],
+        serde_json::json!(["allow-desktop-read-paste-code"])
+    );
+    // IPC identifies a WebView, not a same-origin iframe. Bundled account
+    // documents must neither embed a child document nor be embedded in one.
+    let security = &config()["app"]["security"];
+    let policy: Vec<_> = security["csp"].as_str().unwrap().split(';').map(str::trim).collect();
+    assert!(policy.contains(&"frame-src 'none'") && policy.contains(&"frame-ancestors 'none'"));
 }
 
 #[test]
@@ -242,7 +263,7 @@ fn show_share_is_one_command_for_the_workbench_and_show_windows_on_loopback() {
     }
 }
 
-/// A Show app window may share its own Show (`show-share`) and do nothing else;
+/// A Show app window may share its own Show and install its macOS entry;
 /// every other native app window gets no IPC at all.
 #[test]
 fn no_capability_grants_ipc_to_native_app_windows() {
@@ -285,6 +306,7 @@ fn no_capability_grants_ipc_to_native_app_windows() {
                     "avibe-app-editor--new-3",
                     "avibe-app-preview",
                     "avibe-app-library",
+                    "avibe-app-models",
                 ] {
                     assert!(!reaches(label), "{command} must not grant IPC to {label}");
                 }
@@ -300,8 +322,16 @@ fn no_capability_grants_ipc_to_native_app_windows() {
         }
         assert_eq!(
             show_commands.into_iter().collect::<Vec<_>>(),
-            vec!["desktop_show_share".to_owned()],
-            "a Show window may only share its own Show"
+            if target == Target::MacOS {
+                vec![
+                    "desktop_show_install".to_owned(),
+                    "desktop_show_share".to_owned(),
+                    "desktop_show_status".to_owned(),
+                ]
+            } else {
+                vec!["desktop_show_share".to_owned()]
+            },
+            "a Show window may only share, install or read installation status for its own Show"
         );
     }
 }
@@ -547,7 +577,7 @@ fn macos_receives_original_event_text_before_any_url_parser_can_normalize_it() {
     let (_, macos_dependencies) = cargo
         .split_once("[target.'cfg(target_os = \"macos\")'.dependencies]")
         .unwrap();
-    assert!(macos_dependencies.contains("objc2 = \"0.6.4\""));
+    assert!(macos_dependencies.contains("objc2 = { version = \"0.6.4\""));
     assert!(macos_dependencies.contains("objc2-foundation = { version = \"0.3.2\""));
     assert!(!cargo.contains("objc2-core-services"));
 }
@@ -682,6 +712,7 @@ fn every_shell_command_is_declared_so_its_permission_exists() {
         "bootstrap_status",
         "bootstrap_retry",
         "open_install_docs",
+        "open_support_mail",
         "open_app_window",
         "computer_use_enable",
         "computer_use_disable",
@@ -694,6 +725,9 @@ fn every_shell_command_is_declared_so_its_permission_exists() {
         "desktop_update_prereleases_set",
         "desktop_update_auto_update_set",
         "desktop_client_request",
+        "desktop_claim_review",
+        "desktop_account_recovery",
+        "desktop_read_paste_code",
         "pet_settings",
         "pet_set_enabled",
         "pet_set_shortcut",
@@ -720,6 +754,8 @@ fn every_shell_command_is_declared_so_its_permission_exists() {
         "focus_main_window",
         "update_popover_fit",
         "desktop_show_share",
+        "desktop_show_install",
+        "desktop_show_status",
     ];
     let declared: Vec<&str> = commands
         .into_iter()
@@ -758,6 +794,23 @@ fn installation_help_is_a_fixed_bootstrap_only_destination() {
     assert!(
         source.contains("instance_client::is_current_runtime(window) && is_bootstrap_page_url(&url)"),
         "bootstrap commands must check both the invoking role and its bundled page"
+    );
+}
+
+#[test]
+fn support_mail_is_a_fixed_bootstrap_only_destination() {
+    let source = shipping_source("src/lib.rs");
+    assert!(
+        source.contains("\"mailto:support@avibe.bot\""),
+        "the support mail action must use the fixed product support address"
+    );
+    assert!(
+        source.contains("fn open_support_mail(window: Webview)"),
+        "the command must accept no URL or protocol argument from the WebView"
+    );
+    assert!(
+        source.contains("ensure_shell_ui(&window)?;"),
+        "bootstrap commands must enforce the shell UI gate"
     );
 }
 
@@ -1177,9 +1230,9 @@ fn native_lifecycle_controls_never_add_a_webview_permission() {
     ] {
         assert!(source.contains(required), "native lifecycle wiring missing {required}");
     }
-    // The three bootstrap commands, the native app window command, the
+    // The four bootstrap commands, the native app window command, the
     // three narrow Computer Use actions, and the update-panel readiness signal.
-    assert_eq!(source.matches("#[tauri::command]").count(), 8);
+    assert_eq!(source.matches("#[tauri::command]").count(), 9);
     for permission in capability()["permissions"].as_array().expect("capability permissions") {
         let permission = permission.as_str().expect("string permission");
         assert!(!permission.contains("autostart") && !permission.contains("tray") && !permission.contains("dialog"));
@@ -1921,4 +1974,29 @@ fn the_shell_asks_the_same_close_guard_key_the_app_pages_register() {
     let guard = read_to_string(&crate_dir().join("../../ui/src/apps/nativeWindowCloseGuard.ts"));
     assert!(windows.contains("window.__AVIBE_APP_WINDOW_CLOSE_GUARD__"));
     assert!(guard.contains("window.__AVIBE_APP_WINDOW_CLOSE_GUARD__ ="));
+}
+
+#[test]
+fn show_install_has_its_own_remote_capability_without_expanding_sharing() {
+    let grant = read_json(crate_dir().join("capabilities/show-entry.json"));
+    assert_eq!(grant["platforms"], serde_json::json!(["macOS"]));
+    assert!(grant.get("windows").is_none());
+    assert_eq!(
+        grant["webviews"],
+        serde_json::json!(["main", "main-runtime-*", "avibe-app-show-*"])
+    );
+    assert_eq!(
+        grant["permissions"],
+        serde_json::json!(["allow-desktop-show-install", "allow-desktop-show-status"])
+    );
+    let patterns = loopback_patterns(&grant);
+    for (url, allowed) in [
+        ("http://127.0.0.1:5123/", true),
+        ("https://studio.avibe.bot/", true),
+        ("http://studio.avibe.bot/", false),
+        ("tauri://localhost/account/", false),
+    ] {
+        let url = url::Url::parse(url).unwrap();
+        assert_eq!(patterns.iter().any(|pattern| pattern.test(&url)), allowed, "{url}");
+    }
 }

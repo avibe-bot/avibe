@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('react-i18next', () => ({
@@ -160,6 +160,35 @@ describe('ActivityCard display shortcut', () => {
   });
 });
 
+describe('ActivityChip close control', () => {
+  const group = {
+    id: 'completed-turn', anchorMessageId: 'reply', anchorPosition: 'before' as const,
+    open: false, status: 'done' as const, steps: 1, durationMs: 1000, rows: [],
+  };
+
+  it("offers the running card's close control on the opened panel, between the eye pill and the chevron", () => {
+    const onDisableActivity = vi.fn();
+    render(
+      <ActivityChip group={group} expanded loading={false} onToggle={vi.fn()} showToolCalls onToggleTools={vi.fn()} onDisableActivity={onDisableActivity} />,
+    );
+    const tools = screen.getByTitle('chat.agentActivity.hideTools');
+    const close = screen.getByRole('button', { name: 'chat.agentActivity.disable' });
+    expect(tools.nextElementSibling).toBe(close);
+    expect(close.nextElementSibling).toBe(screen.getByRole('button', { name: 'chat.agentActivity.collapse' }));
+    fireEvent.click(close);
+    expect(onDisableActivity).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the closed pill one control, and offers nothing where the switch is not offered', () => {
+    const { rerender } = render(
+      <ActivityChip group={group} expanded={false} loading={false} onToggle={vi.fn()} showToolCalls onToggleTools={vi.fn()} onDisableActivity={vi.fn()} />,
+    );
+    expect(screen.queryByRole('button', { name: 'chat.agentActivity.disable' })).toBeNull();
+    rerender(<ActivityChip group={group} expanded loading={false} onToggle={vi.fn()} showToolCalls onToggleTools={vi.fn()} />);
+    expect(screen.queryByRole('button', { name: 'chat.agentActivity.disable' })).toBeNull();
+  });
+});
+
 describe('ActivityChip completed duration', () => {
   it.each([
     ['collapsed', false],
@@ -188,5 +217,103 @@ describe('ActivityChip completed duration', () => {
     // Expanded, the inert copy of the pill that closing cross-fades into says it too; the reader sees one.
     const shown = screen.getAllByText(/1d 14:33:11/).filter((el) => !el.closest('[data-transcript-summary]'));
     expect(shown).toHaveLength(1);
+  });
+});
+
+describe('ActivityCard compact top fade mask', () => {
+  const sampleRows = [
+    { id: 'r1', kind: 'assistant' as const, text: 'Step one', created_at: '2026-11-30T00:00:00Z' },
+    { id: 'r2', kind: 'assistant' as const, text: 'Step two', created_at: '2026-11-30T00:00:01Z' },
+  ];
+
+  const renderCompactCard = () => {
+    const callbacks = new Set<ResizeObserverCallback>();
+    const observed = new Set<Element>();
+    class FakeResizeObserver implements ResizeObserver {
+      private readonly cb: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = cb;
+        callbacks.add(cb);
+      }
+      observe(target: Element) {
+        observed.add(target);
+      }
+      unobserve(target: Element) {
+        observed.delete(target);
+      }
+      disconnect() {
+        callbacks.delete(this.cb);
+      }
+    }
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+
+    const utils = render(
+      <ActivityCard
+        rows={sampleRows}
+        startedAtMs={Date.now()}
+        expanded={false}
+        onToggleExpanded={vi.fn()}
+        showToolCalls
+        onToggleTools={vi.fn()}
+      />,
+    );
+    const body = utils.container.querySelector<HTMLElement>('[data-transcript-key="activity-live"] > div > div:nth-child(2)')!;
+    const content = body.firstElementChild as HTMLElement;
+    const triggerResize = () => {
+      act(() => {
+        for (const cb of callbacks) cb([], {} as ResizeObserver);
+      });
+    };
+    return { ...utils, body, content, observed, triggerResize };
+  };
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('applies a non-repeating alpha fade mask only when content is actually clipped, with no opaque overlay div', () => {
+    const { body, content, observed, triggerResize } = renderCompactCard();
+    expect(observed.has(body)).toBe(true);
+    expect(observed.has(content)).toBe(true);
+
+    let clientHeight = 110;
+    let scrollHeight = 110;
+    let contentHeight = 98;
+    Object.defineProperty(body, 'offsetHeight', { configurable: true, get: () => clientHeight });
+    Object.defineProperty(body, 'clientHeight', { configurable: true, get: () => clientHeight });
+    Object.defineProperty(body, 'scrollHeight', { configurable: true, get: () => scrollHeight });
+    Object.defineProperty(content, 'offsetHeight', { configurable: true, get: () => contentHeight });
+    body.style.paddingTop = '6px';
+    body.style.paddingBottom = '6px';
+
+    // Exactly at COMPACT_CAP_PX without clipping: mask must stay off.
+    triggerResize();
+    expect(body.style.maskImage).toBe('');
+    expect(body.style.webkitMaskImage).toBe('');
+    expect(body.querySelector('.bg-gradient-to-b')).toBeNull();
+
+    // Clipped at the top under flex-col justify-end (even when scrollHeight === clientHeight):
+    // true alpha fade mask turns on with no-repeat and WebKit equivalents, and zero gradient overlay div.
+    contentHeight = 150;
+    triggerResize();
+    const expectedMask = /^linear-gradient\((to bottom,\s*)?transparent 0px,\s*black 28px\)$/;
+    expect(body.style.maskImage).toMatch(expectedMask);
+    expect(body.style.maskRepeat).toBe('no-repeat');
+    expect(body.style.webkitMaskImage).toMatch(expectedMask);
+    expect(body.style.webkitMaskRepeat).toBe('no-repeat');
+    expect(body.querySelector('.bg-gradient-to-b')).toBeNull();
+
+    // Also responds to scrollHeight > clientHeight + 1 when content shrinks back.
+    contentHeight = 80;
+    scrollHeight = 140;
+    triggerResize();
+    expect(body.style.maskImage).toMatch(expectedMask);
+
+    // Once content no longer overflows, the mask clears cleanly.
+    scrollHeight = 92;
+    clientHeight = 92;
+    triggerResize();
+    expect(body.style.maskImage).toBe('');
+    expect(body.style.webkitMaskImage).toBe('');
   });
 });

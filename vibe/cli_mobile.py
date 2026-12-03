@@ -10,7 +10,10 @@ import secrets
 import sys
 
 from core.handlers.mobile_health import (
-    current_identity, notify_phone, publish_request_card, wait_for_request,
+    current_identity, live_owner, owner_error_details, notify_phone, publish_request_card, wait_for_request,
+)
+from core.mobile_health_authority import (
+    HEALTH_AUTHORITY_REQUIRED, HEALTH_AUTHORITY_MESSAGE, HEALTH_AUTHORITY_NEXT,
 )
 from core.mobile_health_contract import METRICS, MobileError, metrics
 from storage.lock import MigrationFileLock, remove_unheld_lock
@@ -24,7 +27,7 @@ def add_mobile_parser(subparsers) -> None:
     commands = health.add_subparsers(dest="mobile_command", required=True)
     commands.add_parser("status", help="Show device connection and sync freshness")
     read = commands.add_parser("read", help="Read daily health data from this instance")
-    read.add_argument("--metric", default=",".join(METRICS), help="Comma-separated steps,activity,workouts,sleep")
+    read.add_argument("--metric", default=",".join(METRICS), help="Comma-separated health metrics")
     window = read.add_mutually_exclusive_group()
     window.add_argument("--period", choices=["today", "yesterday", "last7d", "last30d"])
     window.add_argument("--from", dest="from_day", metavar="YYYY-MM-DD")
@@ -110,6 +113,8 @@ def _request(store, operation, identity, args, *, names=METRICS, caller="local")
             operation, identity, names=names, caller=caller, callback_session=callback,
             waiter_id=waiter_id, wait_seconds=seconds,
         )
+        if request is None:
+            return None
         if created:
             try:
                 publish_request_card(request, os.environ.get("AVIBE_SESSION_ID"))
@@ -134,13 +139,63 @@ def _request(store, operation, identity, args, *, names=METRICS, caller="local")
             remove_unheld_lock(lock.lock_path)
 
 
+def _owner_diagnostic(error):
+    if error.code == HEALTH_AUTHORITY_REQUIRED:
+        return {"code": error.code, "error": HEALTH_AUTHORITY_MESSAGE, "next": HEALTH_AUTHORITY_NEXT}
+    details = owner_error_details(error, language="en")
+    if (error.code == "instance_eligibility_unavailable"
+            and (error.details or {}).get("reason") == "legacy_owner_unproven"):
+        details["next_action"] = "revoke_then_connect"
+    return details
+
+
+def _read_window(args, today):
+    names = metrics(args.metric.split(","))
+    start, end = _window(args, today=today)
+    max_age = _max_age(args.max_age)
+    if args.wait is not None and not args.refresh:
+        raise MobileError("invalid_period")
+    return names, start, end, max_age
+
+
 def execute(args) -> dict:
-    # A remotely initiated Agent still runs this local binary. All instance
-    # Agents may read; caller environment is audit identity, not an allowlist.
+    from core.mobile_health_authority import admitted_health_command, health_command_context
+
+    with admitted_health_command(health_command_context()):
+        return _execute(args)
+
+
+def _execute(args) -> dict:
     caller = os.environ.get("AVIBE_AGENT_NAME") or os.environ.get("AVIBE_CALLER_BACKEND") or "local"
     session_id = os.environ.get("AVIBE_SESSION_ID")
-    store = MobileStore()
     command = args.mobile_command
+    if args.mobile_group == 'health' and (command == 'status' or (command == 'read' and not args.refresh)):
+        from storage.mobile_read_proof import local_result
+
+        def snapshot(store, proof):
+            if command == 'status':
+                return {'read_allowed': True, **store.status(proof=proof)}
+            names = metrics(args.metric.split(','))
+            if args.wait is not None:
+                raise MobileError('invalid_period')
+            return store.read(names, None, None, caller=caller, session_id=session_id, max_age=_max_age(args.max_age),
+                              proof=proof, window=lambda today: _window(args, today=today))
+
+        result = local_result(snapshot)
+        if result is not None:
+            return {'kind': 'mobile_health', **result}
+    if args.mobile_group == "health" and command == "status":
+        try:
+            live_owner()  # Unresolved diagnostics must not create or open the private store.
+            store = MobileStore()
+            current_identity(store)
+        except MobileError as error:
+            if error.code != "instance_eligibility_unavailable":
+                raise
+            return {"kind": "mobile_health", "read_allowed": False, "sync_state": "unknown",
+                    "diagnostic": _owner_diagnostic(error)}
+        return {"kind": "mobile_health", "read_allowed": True, **store.status()}
+    store = MobileStore()
     if args.mobile_group == "requests":
         if command == "show":
             return {"kind": "mobile_request", "request": store.show_request(args.request_id)}
@@ -161,19 +216,12 @@ def execute(args) -> dict:
     if command == "revoke":
         return {"kind": "mobile_health", **store.revoke(caller=caller, session_id=session_id)}
     identity = current_identity(store)
-    if command == "status":
-        return {"kind": "mobile_health", **store.status()}
     if command == "connect":
-        if store.status()["connected"]:
+        request = _request(store, "health.connect", identity, args, caller=caller)
+        if request is None:
             return {"kind": "mobile_health", **store.status()}
-        return {"kind": "mobile_request", "request": _request(
-            store, "health.connect", identity, args, caller=caller,
-        )}
-    names = metrics(args.metric.split(","))
-    start, end = _window(args, today=store.calendar_today())
-    max_age = _max_age(args.max_age)
-    if args.wait is not None and not args.refresh:
-        raise MobileError("invalid_period")
+        return {"kind": "mobile_request", "request": request}
+    names, start, end, max_age = _read_window(args, store.calendar_today())
     existing = store.read(names, start, end, caller=caller, session_id=session_id, max_age=max_age)
     if args.refresh:
         args.wait = 20 if args.wait is None else args.wait
@@ -189,16 +237,33 @@ def execute(args) -> dict:
     return {"kind": "mobile_health", **existing}
 
 
+def dispatch_health_cli(argv: list[str]) -> int:
+    from core.mobile_health_authority import admitted_health_command, resolve_health_command_context
+    from vibe.cli import build_parser, cache_running_vibe_path
+
+    try:
+        with admitted_health_command(resolve_health_command_context()):
+            cache_running_vibe_path()
+            return cmd_mobile(build_parser().parse_args(argv))
+    except MobileError as error:
+        return _print_error(error)
+
+
+def _print_error(error: MobileError) -> int:
+    from vibe.cli import _json_text
+
+    payload = {"schema_version": 1, "ok": False, "kind": "error", **_owner_diagnostic(error)}
+    if error.details is not None:
+        payload["details"] = error.details
+    print(_json_text(payload, stream=sys.stdout))
+    return 1
+
+
 def cmd_mobile(args) -> int:
     from vibe.cli import _json_text
     try:
         result = execute(args)
-        payload = {"schema_version": 1, "ok": True, **result}
-        code = 0
     except MobileError as error:
-        payload = {"schema_version": 1, "ok": False, "kind": "error", "code": error.code, "error": error.code}
-        if error.details is not None:
-            payload["details"] = error.details
-        code = 1
-    print(_json_text(payload, stream=sys.stdout))
-    return code
+        return _print_error(error)
+    print(_json_text({"schema_version": 1, "ok": True, **result}, stream=sys.stdout))
+    return 0

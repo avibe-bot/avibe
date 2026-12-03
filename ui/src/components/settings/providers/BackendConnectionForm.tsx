@@ -14,6 +14,7 @@ import { surfaceBackendNotices } from '../shared/surfaceBackendNotices';
 import { useBackendOAuth, type OAuthBackend } from '../oauth/useBackendOAuth';
 import { BackendOAuthPanel } from '../BackendOAuthPanel';
 import { OAuthDeviceCodeRow, OAuthLinkRow } from '../oauth/OAuthFlowParts';
+import { AntigravityConnectionForm } from './AntigravityConnectionForm';
 import './connection.css';
 
 type Method = 'oauth' | 'api_key';
@@ -110,9 +111,38 @@ const settle = (submission: Submission, showing: { baseUrl: string; method: Meth
 type Editable = Credential | 'base_url' | 'method' | 'credential_type';
 
 /** Settings and onboarding share persistence, validation, effective readback and cancellation. */
-export function BackendConnectionForm({ backend, provider, initialMethod = 'oauth', compact = false,
-  onConnected, onCancel, onHeading, onBusyChange, onWriteState, connectionRevision = 0 }: {
+export function BackendConnectionForm({ backend, ...rest }: {
   backend: OAuthBackend;
+  provider?: OpencodeProvider;
+  initialMethod?: Method;
+  compact?: boolean;
+  /** Runtime mutation settlement: refresh observations without replacing input drafts. */
+  connectionRevision?: number;
+  onConnected?: () => void | Promise<void>;
+  onCancel?: () => void;
+  onHeading?: (heading: ConnectionHeading) => void;
+  onBusyChange?: (busy: boolean) => void;
+  onWriteState?: (pending: boolean) => void;
+}) {
+  if (backend === 'antigravity') {
+    return (
+      <AntigravityConnectionForm
+        initialMethod={rest.initialMethod}
+        compact={rest.compact}
+        connectionRevision={rest.connectionRevision}
+        onConnected={rest.onConnected}
+        onCancel={rest.onCancel}
+        onBusyChange={rest.onBusyChange}
+        onWriteState={rest.onWriteState}
+      />
+    );
+  }
+  return <StandardBackendConnectionForm backend={backend} {...rest} />;
+}
+
+function StandardBackendConnectionForm({ backend, provider, initialMethod = 'oauth', compact = false,
+  onConnected, onCancel, onHeading, onBusyChange, onWriteState, connectionRevision = 0 }: {
+  backend: Exclude<OAuthBackend, 'antigravity'>;
   provider?: OpencodeProvider;
   initialMethod?: Method;
   compact?: boolean;
@@ -476,8 +506,8 @@ export function BackendConnectionForm({ backend, provider, initialMethod = 'oaut
     {!loading && hubOwnedAuth && <HubOwnedAuthNotice onNavigate={compact ? onCancel : undefined} />}
     {!loading && !hubOwnedAuth && <>
     {backend === 'claude' ? <>
-      <p className="connection-notice">{t('onboarding.connection.claudeManagedAuth')}</p>
-      {native && 'oauth_store_state' in native && native.oauth_store_state && <p className="connection-notice">{t(`onboarding.connection.nativeStore.${native.oauth_store_state}`)}</p>}
+      {!compact && <p className="connection-notice">{t('onboarding.connection.claudeManagedAuth')}</p>}
+      {!compact && native && 'oauth_store_state' in native && native.oauth_store_state && <p className="connection-notice">{t(`onboarding.connection.nativeStore.${native.oauth_store_state}`)}</p>}
       {inventoryError && <p className="connection-notice">{inventoryError}</p>}
     </> : uncertain && <p className="connection-notice">{t('onboarding.connection.uncertain')}</p>}
     {native && 'file_store_active' in native && method === 'api_key' && !native.file_store_active && !uncertain && <p className="connection-notice">{t('settings.backends.codexCredentialsStoreKeyringWarn', { store: native.credentials_store })}</p>}
@@ -522,6 +552,14 @@ export function BackendConnectionForm({ backend, provider, initialMethod = 'oaut
         {!urlValid && <p className="connection-error">{t('onboarding.connection.invalidUrl')}</p>}
       </div>
     </>}
+    {compact && backend === 'claude' && (
+      <div className="connection-footnote">
+        <p>{t('onboarding.connection.claudeManagedAuth')}</p>
+        {native && 'oauth_store_state' in native && native.oauth_store_state && (
+          <p>{t(`onboarding.connection.nativeStore.${native.oauth_store_state}`)}</p>
+        )}
+      </div>
+    )}
     </>}
     </div>
     {(compact || (!hubOwnedAuth && method === 'api_key')) && <div className="connection-actions">

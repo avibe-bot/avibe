@@ -30,6 +30,7 @@ def main():
     parser.add_argument("--account-feedback", action="store_true")
     parser.add_argument("--update-consumers", action="store_true")
     parser.add_argument("--app-windows", action="store_true")
+    parser.add_argument("--show-diagnosis", action="store_true")
     parser.add_argument("--shell-fixture", type=Path)
     args = parser.parse_args()
     assert not args.app_windows or (args.account_feedback and args.shell_consumers and not args.update_consumers)
@@ -49,10 +50,15 @@ def main():
     assets.mkdir(exist_ok=True)
     with tarfile.open(fileobj=io.BytesIO(bundle)) as stream:
         # Complete Desktop archives retain their leading dist directory.
-        leading_dist = all(member.name == "dist" or member.name.startswith("dist/")
-                           for member in stream.getmembers())
-        stream.extractall(source / "desktop" if leading_dist else assets, filter="data")
+        # macOS tar also emits AppleDouble sidecars (even a top-level ._dist).
+        # They are not application assets or evidence of a different root.
+        members = [member for member in stream if not any(
+            part.startswith("._") for part in Path(member.name).parts
+        )]
+        leading_dist = all(member.name == "dist" or member.name.startswith("dist/") for member in members)
+        stream.extractall(source / "desktop" if leading_dist else assets, members=members, filter="data")
     if args.account_feedback:
+        assert (assets / "account/index.html").is_file(), "bundle is missing the native account entry"
         # This archive-only adapter invokes the same menu owner as production.
         # No public product seam, alternate admission or updater change is added.
         library = source / "desktop/src-tauri/src/lib.rs"
@@ -110,7 +116,7 @@ pub static FIXTURE_RETIRED_RELEASE: tokio::sync::Notify = tokio::sync::Notify::c
         # Read-only owner observations: assertions wait for actual dispatch or
         # replacement, never an arbitrary absence-of-navigation delay.
         text = native.read_text()
-        needle = "    fn guard_result(&mut self, attempt: &GuardAttempt, result: &str) {\n"
+        needle = "    fn guard_result(&mut self, attempt: &GuardAttempt, result: &str) -> bool {\n"
         assert text.count(needle) == 1
         text = text.replace(needle, needle + '''
         println!("{}", serde_json::json!({"event":"guard_result","token":attempt.token(),"view":attempt.intent.view,"result":result}));
@@ -207,14 +213,12 @@ pub fn fixture_presentation_snapshot(app: &AppHandle) {
             Err(failure("fixture retirement result"))
         } else { result };
 """))
-        needle = "                    view.set_focus().map_err(failure)?;\n                    epoch.check()"
+        needle = "                let result = reveal_view(&app, &view, &epoch, &bundle, &destination);"
         assert native.read_text().count(needle) == 1
-        native.write_text(native.read_text().replace(needle, """
-                view.set_focus().map_err(failure)?;
-                if crate::FIXTURE_SHOW_FAILURE.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                    return Err(failure("fixture terminal show result"));
-                }
-                epoch.check()"""))
+        native.write_text(native.read_text().replace(needle, needle + """
+                let result = if result.is_ok() && crate::FIXTURE_SHOW_FAILURE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    Err(failure("fixture terminal show result"))
+                } else { result };"""))
         needle = "    async fn signout_failed(&self, epoch: Epoch) -> Result<(), ClientError> {\n"
         if needle in native.read_text():
             native.write_text(native.read_text().replace(needle, needle + """
@@ -253,7 +257,7 @@ pub fn fixture_initial_account(app: &AppHandle) {
     let locale = match std::env::var("AVIBE_FIXTURE_LOCALE").as_deref() {
         Ok("zh") => "zh", _ => "en",
     };
-    present_owned(app, "account", owner, false, None, Some(locale), None);
+    present_owned(app, "account", owner, false, None, Some(locale), None, None);
 }
 """)
         text = example.read_text()
@@ -296,8 +300,42 @@ pub fn fixture_initial_account(app: &AppHandle) {
                             lifecycle.change(Some(origin));'''))
         update_adaptations = adapt_update_consumers(source) if args.update_consumers else {}
         app_adaptations = adapt_app_windows(source) if args.app_windows else {}
+        # Compile a synthetic reader into the disposable archive. The capability,
+        # document admission and producer/consumer use the shipping command.
+        text = native.read_text()
+        reader = "Arc::new(crate::paste_code::read)"
+        assert text.count(reader) == 1
+        native.write_text(text.replace(reader, r'Arc::new(|| Ok(Some(" 123456\n".into())))') + """
+pub fn fixture_invoke_code_paste(invoke: tauri::ipc::Invoke) -> bool {
+    let handler: Box<dyn Fn(tauri::ipc::Invoke) -> bool> = Box::new(tauri::generate_handler![desktop_read_paste_code]);
+    handler(invoke)
+}
+""")
+        text = example.read_text()
+        handler = "tauri::generate_handler![desktop_client_request]"
+        assert text.count(handler) == 1
+        text = guard_launch_policy(text, always_quiet=args.app_windows)
+        text = text.replace(handler, "fixture_account_handler").replace(
+            'if invoke.message.command() == "desktop_client_request"',
+            'if matches!(invoke.message.command(), "desktop_client_request" | "desktop_read_paste_code")',
+        )
+        example.write_text(text + """
+fn fixture_account_handler(invoke: tauri::ipc::Invoke) -> bool {
+    if invoke.message.command() == "desktop_read_paste_code" {
+        return instance_client::fixture_invoke_code_paste(invoke);
+    }
+    let handler: Box<dyn Fn(tauri::ipc::Invoke) -> bool> = Box::new(tauri::generate_handler![desktop_client_request]);
+    handler(invoke)
+}
+""")
+        diagnosis = {}
+        if args.show_diagnosis:
+            assert args.app_windows
+            from show_entry_diagnosis import observe_archive
+            diagnosis = observe_archive(source)
         build(args, source, "", {
             "head":args.head, "bundle_sha256":args.bundle_sha256, "mode":"account-feedback",
+            "show_diagnosis": diagnosis,
             "library_original_sha256":hashlib.sha256(original_library).hexdigest(),
             "library_fixture_sha256":hashlib.sha256(library.read_bytes()).hexdigest(),
             "native_original_sha256":hashlib.sha256(native_original).hexdigest(),
@@ -352,6 +390,37 @@ pub fn fixture_initial_account(app: &AppHandle) {
         "fixture_public_key": "desktop/runtime-host/tests/fixtures/updater/public-key.txt",
         "recorded_peripheral_calls": peripheral_calls, "shell_adaptations": shell_adaptations,
     })
+
+
+def guard_launch_policy(text, *, always_quiet):
+    """Prevent Tao from activating the process before the first offscreen window."""
+    quiet = "true" if always_quiet else 'std::env::var("AVIBE_FIXTURE_FOREGROUND").as_deref() != Ok("1")'
+    needle = "    let app = tauri::Builder::default()\n"
+    assert text.count(needle) == 1
+    text = text.replace(needle, f"""    let builder = tauri::Builder::default();
+    #[cfg(target_os="macos")]
+    let quiet_launch = {quiet};
+    #[cfg(target_os="macos")]
+    let builder = builder.activate_ignoring_other_apps(!quiet_launch);
+    let mut app = builder
+""")
+    needle = "    app.run(|app, event| {\n"
+    assert text.count(needle) == 1
+    # App (not AppHandle) sets the launch policy before Tao's launched callback.
+    text = text.replace(needle, """    #[cfg(target_os="macos")]
+    if quiet_launch { app.set_activation_policy(tauri::ActivationPolicy::Prohibited); }
+""" + needle)
+    needle = "        .setup(move |app| {\n"
+    assert text.count(needle) == 1
+    return text.replace(needle, needle + """            #[cfg(target_os="macos")]
+            if quiet_launch {
+                use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+                let native=NSApplication::sharedApplication(objc2::MainThreadMarker::new().unwrap());
+                assert_eq!(native.activationPolicy(),NSApplicationActivationPolicy::Prohibited);
+                assert!(!native.isActive());
+                emit(json!({"event":"fixture_launch_policy","prohibited":true,"active":false}));
+            }
+""")
 
 
 def adapt_update_consumers(source):
@@ -586,6 +655,11 @@ def adapt_shell(args, source):
     event_end = library_source.index("\n                })", event_start)
     events = library_source[event_start:event_end]
     shell_adaptations["shell_event_source_sha256"] = hashlib.sha256(events.encode()).hexdigest()
+    # This fixture has no App Lock owner or biometric/session observers. Keep
+    # it explicitly unlocked; test-owned documents still use normal admission.
+    events = events.replace("app_lock::sync_windows(app);", "")
+    events = events.replace("app_lock::ready(app);", "")
+    shell_adaptations["app_lock"] = "unlocked fixture; lock lifecycle/biometrics excluded"
     # Execute the actual main event handler for WindowEvent/Reopen only. Test
     # teardown owns process exit; it must not start the inert RuntimeHost.
     event_wrapper = "\npub fn fixture_main_event(app: &AppHandle, event: &RunEvent) {\nif matches!(event, RunEvent::ExitRequested{..}) { return; }\n" + events + "\n}\n"
@@ -663,11 +737,12 @@ def adapt_shell(args, source):
         assert notification_source.count(needle) == 1
         notification_source = notification_source.replace(needle, '''            println!("{}", serde_json::json!({"event":"notification_output","title":copy.title,"body":copy.body}));''')
     else:
-        needle = "native::show(&sink.app, &receipt, copy, sink.registry.clone())"
-        assert notification_source.count(needle) == 1
+        needle = "native::show(&sink.app, &receipt, copy, sink.registry.clone(), wanted)"
+        assert notification_source.count(needle) == 2
         notification_source = notification_source.replace(needle, '''{
+            let _ = wanted;
             println!("{}", serde_json::json!({"event":"notification_output","title":copy.title,"body":copy.body}));
-            Ok::<(), String>(())
+            Ok::<native::Posted, String>(native::Posted::Now)
         }''')
     needle = "let _ = window.set_badge_count(badge_count(total));"
     assert notification_source.count(needle) == 1
@@ -730,26 +805,42 @@ def adapt_app_windows(source):
     popup = source / "desktop/src-tauri/src/update_popover.rs"
     native = source / "desktop/src-tauri/src/instance_client.rs"
     support = source / "desktop/src-tauri/examples/support/fixture_shell.rs"
-    paths = (library, owner, example, store, popup, native, support)
+    entry = source / "desktop/src-tauri/src/show_entry.rs"
+    paths = (library, owner, example, store, popup, native, support, entry)
     before = {str(path.relative_to(source)): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
     library.write_text(library.read_text() + "\npub use app_windows::fixture as fixture_apps;\n")
     text = owner.read_text()
     text += '\n#[path = "../examples/support/fixture_app_windows.rs"]\npub mod fixture;\n'
     text = text.replace(".center()", ".position(-20000., -20000.)")
     text = text.replace("window.set_focus()", "crate::fixture_focus(|| window.set_focus())")
-    text = text.replace("window.unminimize()", 'fixture::physical(&window.as_ref().window(), "unminimize")')
+    needle = "    window\n        .unminimize()"
+    assert text.count(needle) == 1
+    text = text.replace(needle, '    fixture::physical(&window.as_ref().window(), "unminimize")')
     text = text.replace("window.show()", 'fixture::physical(&window.as_ref().window(), "show")')
     # The product's local store is an OS default store. Never access it in a
     # test: all fixture local/control stores are ephemeral, explicitly limiting
     # runtime evidence to separation of the test-owned stores.
     text = text.replace(".incognito(source.runtime.disposable)", ".incognito(true)")
-    needle = "    let status = launch_owned(source, request, protocol).await;"
+    needle = "    let status = launch_owned(source, request, protocol, None).await;"
     assert text.count(needle) == 1
     text = text.replace(needle, '    fixture::pause("launch").await;\n' + needle +
                         '\n    println!("{}",serde_json::json!({"event":"app_launch_finished","requestId":request.request_id,"status":status}));')
-    needle = "    let Some(source) = Source::capture(view) else {\n"
+    # The native acceptance fixture observes the effect decision while AppKit
+    # presentation is suppressed. This is deliberately not visible-window proof.
+    needle = "        && window.is_visible().unwrap_or(false)\n        && !window.is_minimized().unwrap_or(true)"
     assert text.count(needle) == 1
-    text = text.replace(needle, needle + '        println!("{}",serde_json::json!({"event":"app_source_rejected","label":view.label(),"requestId":id}));\n')
+    text = text.replace(needle, '        && fixture::hidden_activation(window)')
+    needle = "    let Some(effect) = client.coordinator.show_effect(receipt) else {\n        return Status::Stale;\n    };"
+    assert text.count(needle) == 1
+    text = text.replace(needle, '    fixture::pause("show-effect").await;\n' + needle)
+    needle = "    let Some(source) = Source::capture(view) else {\n"
+    # The strict system-entry consumer also captures a Source after rustfmt.
+    # Instrument only the existing protocol consumer which owns request `id`.
+    end = text.index("pub(crate) async fn open_system_entry(")
+    begin = text.index("pub(crate) fn navigation(")
+    before_consumer, consumer, after = text[:begin], text[begin:end], text[end:]
+    assert consumer.count(needle) == 1
+    text = before_consumer + consumer.replace(needle, needle + '        println!("{}",serde_json::json!({"event":"app_source_rejected","label":view.label(),"requestId":id}));\n') + after
     needle = "    let source_for_callback = source.clone();"
     assert text.count(needle) == 1
     text = text.replace(needle, '    println!("{}",serde_json::json!({"event":"app_source_captured","label":view.label(),"requestId":id}));\n' + needle)
@@ -775,14 +866,65 @@ def adapt_app_windows(source):
     assert text.count(needle) == 1
     text = text.replace(needle, '            if fixture::failure("projection") { return Err("fixture native projection".to_owned()); }\n' + needle)
     owner.write_text(text)
+    entry = source / "desktop/src-tauri/src/show_entry.rs"
+    entry_text = entry.read_text()
+    needle = '    let host = std::env::current_exe()\n'
+    assert entry_text.count(needle) == 1
+    # The hidden probe deliberately lives outside a bundle. Only its executable
+    # path is substituted; native admission, metadata, installer and receipts
+    # execute unchanged against the test-owned inert host.
+    entry_text = entry_text.replace(needle, '''    let host = std::env::var_os("AVIBE_FIXTURE_SHOW_HOST")
+        .map(PathBuf::from).ok_or(std::io::Error::other("fixture host absent"))
+''')
+    # Observe the actual reveal destination without opening Finder. The original
+    # arguments, installer, receipt lookup and result handling remain in place.
+    needle = '            let status = Command::new("/usr/bin/open")\n'
+    assert entry_text.count(needle) == 1
+    entry_text = entry_text.replace(needle, '''            println!("{}",serde_json::json!({"event":"show_entry_reveal","application":application}));
+            let status = Command::new("/usr/bin/true")
+''')
+    start = entry_text.index("fn fail(app:")
+    end = entry_text.index("\n/// Event-driven continuation", start)
+    entry_text = entry_text[:start] + '''fn fail(_app: &AppHandle, error: &str) {
+    println!("{}", serde_json::json!({"event":"show_entry_failed","error":error}));
+}
+''' + entry_text[end:]
+    needle = "            client.coordinator.finish_show(opened.receipt);"
+    assert entry_text.count(needle) == 1
+    entry_text = entry_text.replace(needle, needle + '\n            println!("{}",serde_json::json!({"event":"show_entry_opened","serial":serial}));')
+    entry_text += '''
+pub(crate) async fn fixture_receive(app: &AppHandle, entry: Entry) {
+    if app.try_state::<Entries>().is_none() { app.manage(Entries::default()); }
+    let client = app.state::<crate::instance_client::Client>();
+    let _ = client.coordinator.restore_account().await;
+    let directory = root(app).unwrap();
+    assert!(directory.starts_with(std::env::var("HOME").unwrap()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let key = entry.key();
+    std::fs::write(directory.join(format!("{key}.json")), serde_json::to_vec(&Installed {
+        entry, application: directory.join("Fixture.app"),
+    }).unwrap()).unwrap();
+    assert!(receive(app, &format!("avibe://show-entry/{key}")));
+    println!("{}",serde_json::json!({"event":"show_entry_received","key":key}));
+}
+pub(crate) async fn fixture_open_installed(app: &AppHandle, key: String) {
+    let client = app.state::<crate::instance_client::Client>();
+    let _ = client.coordinator.restore_account().await;
+    assert!(receive(app, &format!("avibe://show-entry/{key}")));
+    println!("{}",serde_json::json!({"event":"show_entry_received","key":key}));
+}
+'''
+    entry.write_text(entry_text)
     text = library.read_text()
     for effect in ("show", "unminimize"):
         needle = f"window.window().{effect}()"
         assert text.count(needle) == 1
         text = text.replace(needle, f'crate::fixture_apps::physical(&window.window(), "{effect}")')
-    needle = "                let _status = app_windows::open_show(launch).await;"
+    needle = "                if app_windows::open_show(launch).await == app_windows::Status::Stale {"
     assert text.count(needle) == 1
-    text = text.replace(needle, needle + '\n                println!("{}",serde_json::json!({"event":"show_launch_finished","status":_status}));')
+    text = text.replace(needle, '''                let status = app_windows::open_show(launch).await;
+                println!("{}",serde_json::json!({"event":"show_launch_finished","status":status}));
+                if status == app_windows::Status::Stale {''')
     text = text.replace(".incognito(disposable)", ".incognito(true)")
     needle = "    let window = builder.build().ok()?;"
     assert text.count(needle) == 1
@@ -798,31 +940,6 @@ def adapt_app_windows(source):
     # Initial main uses the product builder too; the archive's context already
     # supplies the private proxy. Account is always incognito in product source.
     text = example.read_text()
-    needle = "    let app = tauri::Builder::default()\n"
-    assert text.count(needle) == 1
-    text = text.replace(needle, """    let builder = tauri::Builder::default();
-    #[cfg(target_os="macos")]
-    let builder = builder.activate_ignoring_other_apps(false);
-    let mut app = builder
-""")
-    needle = "    app.run(|app, event| {\n"
-    assert text.count(needle) == 1
-    # App::set_activation_policy reaches the owned runtime before run(), rather
-    # than enqueueing an AppHandle policy change after Tao's launched callback.
-    text = text.replace(needle, """    #[cfg(target_os="macos")]
-    app.set_activation_policy(tauri::ActivationPolicy::Prohibited);
-""" + needle)
-    needle = "        .setup(move |app| {\n"
-    assert text.count(needle) == 1
-    text = text.replace(needle, needle + """            #[cfg(target_os="macos")]
-            {
-                use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-                let native=NSApplication::sharedApplication(objc2::MainThreadMarker::new().unwrap());
-                assert_eq!(native.activationPolicy(),NSApplicationActivationPolicy::Prohibited);
-                assert!(!native.isActive());
-                emit(json!({"event":"fixture_launch_policy","prohibited":true,"active":false}));
-            }
-""")
     needle = ".invoke_handler(tauri::generate_handler![desktop_client_request])"
     assert text.count(needle) == 1
     text = text.replace(needle, """.invoke_handler(|invoke| {
@@ -856,6 +973,13 @@ def adapt_app_windows(source):
                         'match command["label"].as_str() { Some(label)=>handle.get_webview(label), None=>instance_client::active_webview(&handle) }')
     example.write_text(text)
     text = store.read_text()
+    needle = 'pub(crate) fn destroy_completed(window: &Webview) -> Result<(), String> {\n'
+    assert text.count(needle) == 1
+    text = text.replace(needle, needle + '''    if window.label().starts_with("main-account-") && crate::fixture_apps::failure("account-destroy") {
+        println!("{}",serde_json::json!({"event":"account_destroy_failed","label":window.label()}));
+        return Err("fixture account destruction failure".into());
+    }
+''')
     needle = '    let app = window.app_handle();\n    let label = window.label();'
     assert text.count(needle) == 1
     text = text.replace(needle, '    if crate::fixture_apps::failure("destroy") { return Err("fixture native window destruction".into()); }\n' + needle)
@@ -879,7 +1003,9 @@ def adapt_app_windows(source):
                        "process activation prohibited before event-loop run",
                        "physical main/App hidden from creation; physical show/unminimize/focus suppressed",
                        "popup construction excluded before parent attachment",
+                       "optional one-shot Account destroy_completed failure before OS removal",
                        "no visibility/foreground/minimize acceptance; role WebView show remains real",
+                       "Show entry reveal records the exact path; /usr/bin/true substitutes only the Finder process",
                        "no product startup or system URL handler"]}
 
 

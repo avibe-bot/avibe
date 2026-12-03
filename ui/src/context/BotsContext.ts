@@ -50,6 +50,9 @@ export interface BotsState {
   /** Turn a Bot's "Hide details" on or off, optimistically; resolves false when
    *  the server refused it. Every device follows through `bots.changed`. */
   setHideDetails: (handle: string, hideDetails: boolean) => Promise<boolean>;
+  /** Turn a Bot's "Reply while working" on or off, optimistically; resolves false
+   *  when the server refused it. Every device follows through `bots.changed`. */
+  setReplyWhileWorking: (handle: string, replyWhileWorking: boolean) => Promise<boolean>;
   /** Open the one add/edit dialog: the strip's Add slot, a Bot's Edit profile, and
    *  the Agents page's "Set as Bot" all land here. */
   openProfile: (request: BotProfileRequest) => void;
@@ -75,6 +78,7 @@ const EMPTY: BotsState = {
   afterWrite: async () => undefined,
   holdOrder: () => () => undefined,
   setHideDetails: async () => false,
+  setReplyWhileWorking: async () => false,
   openProfile: () => undefined,
   profileRequest: null,
   closeProfile: () => undefined,

@@ -5,7 +5,7 @@ import json
 import time
 import uuid
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Literal
 
 from sqlalchemy import (
@@ -24,7 +24,9 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, CursorResult
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.sql.selectable import TextualSelect
 
 from core.agent_input import HARNESS_SOURCE_FIELDS, is_voice_input
 from core.input_source import source_label
@@ -249,6 +251,73 @@ def get_delivery_by_dedupe(conn: Connection, dedupe_key: str) -> dict[str, Any] 
     )
 
 
+def composer_delivery_key(
+    session_id: str, reader: str, client_id: object, *, text: str, content: dict | None,
+    answer_to: str | None, message_kind: str, voice: bool,
+) -> str | None:
+    if not isinstance(client_id, str) or not client_id.strip():
+        return None
+    # Older clients may recycle ids. Identify the actual input, not transient
+    # send metadata (e.g. a voice retry's capture timing). A media token, not
+    # its presentation URL or thumbnail dimensions, identifies an upload.
+    body = dict(content or {})
+    body["text"] = text
+    if isinstance(body.get("attachments"), list):
+        attachments = body.pop("attachments")
+        if attachments:
+            body["attachments"] = [
+                {"token": a["token"]} if isinstance(a, dict) and a.get("token") else a for a in attachments
+            ]
+    if isinstance(body.get("references"), list):
+        targets = {"session": "session_id", "bot": "handle", "agent": "name"}
+        refs = body.pop("references")
+        for ref in refs:
+            kind = ref.get("kind") if isinstance(ref, dict) else None
+            field = targets.get(kind) if isinstance(kind, str) else None
+            target = {"kind": kind, field: ref[field]} if field and ref.get(field) else ref
+            body.setdefault("references", []).append(target)
+    identity = json.dumps(
+        [session_id, reader, client_id, body, answer_to, message_kind, voice], sort_keys=True, separators=(",", ":"),
+    )
+    return f"composer:v1:{_sha256_text(identity)}"
+
+
+# How long a client message id names one input (`composer_delivery_key`): a
+# send repeated within it is the same Delivery. Told to the iOS App with the
+# voice status (`client_message_id_hours`), which then repeats a voice POST
+# whose answer it lost.
+COMPOSER_DEDUPE_HOURS = 24
+
+
+def existing_composer_delivery(conn: Connection, key: str) -> dict[str, Any] | None:
+    """Caller holds the write lock through admission. Only release this key on expiry."""
+    row = get_delivery_by_dedupe(conn, key)
+    if row is not None:
+        submitted = datetime.fromisoformat(row["submitted_at"].replace("Z", "+00:00"))
+        now = datetime.fromisoformat(utc_now_iso().replace("Z", "+00:00"))
+        if now < submitted + timedelta(hours=COMPOSER_DEDUPE_HOURS):
+            return row
+        conn.execute(update(message_deliveries).where(message_deliveries.c.id == row["id"]).values(dedupe_key=None))
+    return None
+
+
+def reserve_rejected_composer_delivery(conn: Connection, row: dict[str, Any]) -> dict[str, Any] | None:
+    """Retry only our definitive pre-acceptance rejection, not a cancellation or an unknown write."""
+    if row["state"] != "retired":
+        return None
+    events = _history(row["delivery_history_json"])["events"]
+    last = events[-1] if events else {}
+    reason = last.get("reason", "")
+    if last.get("kind") != "retire" or not (
+        reason == "internal_dispatch_unavailable" or reason.startswith("internal_dispatch_rejected_")
+    ):
+        return None
+    return cas_delivery(
+        conn, row["id"], expected_version=row["version"], expected_states=("retired",),
+        values={"state": "reserved", "retired_at": None}, history_event={"kind": "retry_dispatch"},
+    )
+
+
 def get_delivery_by_native_identity(
     conn: Connection,
     *,
@@ -417,22 +486,63 @@ def active_turn(conn: Connection, session_id: str) -> dict[str, Any] | None:
     )
 
 
-def _ordering_rows(session_id: str, *, include_claimable: bool = True) -> Select:
-    predicates = [message_deliveries.c.state.in_(FENCE_STATES)]
-    if include_claimable:
-        predicates.append(
-            and_(
-                message_deliveries.c.priority == "p3",
-                message_deliveries.c.state.in_(CLAIMABLE_QUEUE_STATES),
-            )
-        )
+_FIFO_INDEX = "ix_message_deliveries_session_order"
 
-    return (
-        select(message_deliveries)
-        .where(message_deliveries.c.session_id == session_id, text(DELIVERY_SESSION_ORDER_PREDICATE))
-        .where(or_(*predicates))
-        .order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)
-    )
+
+def _ordering_sql(*, include_claimable: bool, pinned: bool) -> TextualSelect:
+    states = ", ".join(f"'{state}'" for state in FENCE_STATES)
+    wanted = f"state IN ({states})"
+    if include_claimable:
+        claimable = ", ".join(f"'{state}'" for state in CLAIMABLE_QUEUE_STATES)
+        wanted += f" OR (priority = 'p3' AND state IN ({claimable}))"
+    columns = ", ".join(column.name for column in message_deliveries.c)
+    hint = f" INDEXED BY {_FIFO_INDEX}" if pinned else ""
+    return text(
+        f"SELECT {columns} FROM message_deliveries{hint} "
+        f"WHERE session_id = :session_id AND ({DELIVERY_SESSION_ORDER_PREDICATE}) AND ({wanted}) "
+        "ORDER BY submitted_at, id"
+    ).columns(*message_deliveries.c)
+
+
+# The released DDL, as written by the model and by migration 0044. Only this
+# index is session-bounded, FIFO-ordered and limited to live rows; a same-name
+# redefinition (other keys, or a predicate that keeps terminal rows) is not pinned.
+_FIFO_INDEX_DDL = frozenset({
+    f"CREATE INDEX {_FIFO_INDEX} ON message_deliveries (session_id, submitted_at, id) "
+    f"WHERE {DELIVERY_SESSION_ORDER_PREDICATE}",
+    f"CREATE INDEX {_FIFO_INDEX} ON message_deliveries (session_id, submitted_at, id) "
+    "WHERE state in ('reserved','queued','claimed','pending_steer','steering','reconciling_steer')",
+})
+_PIN_REFUSED = {f"no such index: {_FIFO_INDEX}", "no query solution"}
+
+
+def _fifo_index_is_released(conn: Connection) -> bool:
+    sql = conn.exec_driver_sql(
+        "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = ? AND tbl_name = 'message_deliveries'",
+        (_FIFO_INDEX,),
+    ).scalar()
+    return sql in _FIFO_INDEX_DDL
+
+
+def _ordering_rows(conn: Connection, session_id: str, *, include_claimable: bool = True) -> CursorResult[Any]:
+    """Live rows in FIFO order, streamed from the partial FIFO index.
+
+    Pinned because a planner (for example with statistics) can otherwise prefer
+    ix_message_deliveries_session_state for the IN terms and sort the whole live
+    set. The WHERE repeats the index predicate, which INDEXED BY needs for a
+    partial index. The pin is used only when the index has the released DDL; if
+    SQLite still refuses it while preparing (the index changed since the check),
+    nothing has been read and the same query runs unpinned. A missing or
+    redefined index costs a sort, never a wrong row.
+    """
+    params = {"session_id": session_id}
+    if _fifo_index_is_released(conn):
+        try:
+            return conn.execute(_ordering_sql(include_claimable=include_claimable, pinned=True), params)
+        except OperationalError as error:
+            if str(error.orig) not in _PIN_REFUSED:
+                raise
+    return conn.execute(_ordering_sql(include_claimable=include_claimable, pinned=False), params)
 
 
 def ordering_head(
@@ -444,7 +554,7 @@ def ordering_head(
     """Oldest runnable queued row or unresolved ordering fence."""
     # The index streams live work in FIFO order. Skip parked inputs, but never
     # skip a fence. Close the cursor even when returning the first row.
-    with conn.execute(_ordering_rows(session_id, include_claimable=include_claimable)) as rows:
+    with _ordering_rows(conn, session_id, include_claimable=include_claimable) as rows:
         for candidate in rows.mappings():
             row = dict(candidate)
             if row["state"] != "queued" or can_start_carried_batch(conn, session_id, [row]):
@@ -460,7 +570,7 @@ def claimable_fifo_head(conn: Connection, session_id: str) -> dict[str, Any] | N
 def claimable_fifo_prefix(conn: Connection, session_id: str) -> list[dict[str, Any]]:
     """Queued prefix before the first unresolved ordering fence."""
 
-    with conn.execute(_ordering_rows(session_id)) as rows:
+    with _ordering_rows(conn, session_id) as rows:
         prefix: list[dict[str, Any]] = []
         for row in rows.mappings():
             current = dict(row)
@@ -1695,6 +1805,7 @@ def materialize_start_acceptance(
                 "kind": "start",
                 "attempt_id": turn.get("start_attempt_id"),
                 **_carry_envelope(row),
+                **_batch_member(row, rows),
                 "turn_id": turn_id,
                 "outcome": "accepted",
                 "evidence": evidence,
@@ -1866,6 +1977,7 @@ def materialize_steer_acceptance(
             history_event={
                 "kind": "steer",
                 **_carry_envelope(row),
+                **_batch_member(row, rows),
                 "attempt_id": expected_attempt_id,
                 "turn_id": turn_id,
                 "outcome": "accepted",
@@ -2118,6 +2230,16 @@ TURN_CARRY_EXHAUSTED_NOTICE = (
     "These inputs were carried forward once and the next Turn failed too. They will not be "
     "retried automatically; send them again if they still matter: {inputs}"
 )
+
+
+def _batch_member(row: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
+    if len(rows) > 1:
+        payload = delivery_payload(row)
+        if payload['source'] == 'harness':
+            from storage.carry_members import member_record
+
+            return {'carry_member': member_record(payload)}
+    return {}
 
 
 def _carry_envelope(delivery: dict[str, Any]) -> dict[str, Any]:
@@ -3150,7 +3272,15 @@ def workspace_notice_source(conn: Connection, metadata: dict[str, Any]) -> tuple
     Session. Returns ``(session_id, turn_id)``; ``turn_id`` is set only when the
     failure is a Turn of that Session, which is what a retry continues.
     """
-    from storage.models import agent_runs
+    from storage.models import agent_runs, agent_sessions
+
+    if "workspace_creator_session_id" in metadata:
+        # Definition failures link to the Session that created the work, not a
+        # fresh per-run Session or a failed triage Turn. Never offer Retry here.
+        creator = str(metadata["workspace_creator_session_id"] or "").strip()
+        if not creator:
+            return None, None
+        return conn.execute(select(agent_sessions.c.id).where(agent_sessions.c.id == creator)).scalar_one_or_none(), None
 
     failure_id = str(metadata.get("failure_id") or "")
     if failure_id.startswith("turn:"):

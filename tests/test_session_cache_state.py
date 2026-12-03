@@ -27,7 +27,7 @@ from tests.test_transcript_store_contract import SESSION, _SQLite, _started
 async def backend(monkeypatch):
     # These are the released reader/inline-writer coexistence fixtures. Actual
     # activated writes are exercised independently in test_epoch3_writers.
-    monkeypatch.setattr("storage.compatibility.VERIFIED_PREDECESSOR_EPOCH", 2)
+    monkeypatch.setattr("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", 2)
     value = _SQLite(adapter=False)
     await _started(value)
     yield value
@@ -63,6 +63,48 @@ async def _restore(backend, session_id=SESSION):
     tracker = CacheTracker()
     tracker.restore((), (*runtime.cache_records, *await store.load_cache_attempts(session_id)))
     return tracker
+
+
+async def test_break_details_survive_compact_restart_and_the_cache_report(backend, monkeypatch):
+    from datetime import datetime, timezone
+
+    from config.paths import get_sqlite_state_path
+    from core.agent_core.ai.provider import HostedToolRoute
+    from core.agent_core.tools.base import ToolSpec
+    from core.handlers.cache_metrics import report
+    from vibe.authorization import instance_owner_context
+
+    monkeypatch.setattr("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", 3)
+    candidate, message, _ = _record()
+    marker = "PRIVATE_FIXTURE_PAYLOAD"
+    def tool(name):
+        return ToolSpec(name, marker, {"properties": {marker: {"type": "string"}}})
+
+    old = replace(candidate, tools=tuple(tool(name) for name in ("read", "search", "gone", "unchanged")),
+                  system=marker, endpoint=replace(candidate.endpoint, cache_ttl="5m", token=marker,
+                  request_headers={"X-Fixture": marker}, source_identity=marker, base_url="https://fixture.invalid/" + marker))
+    new = replace(old, tools=tuple(tool(name) for name in ("added", "search", "read", "unchanged")),
+                  reasoning_effort="high", endpoint=replace(old.endpoint, source_identity="next-" + marker,
+                  base_url=old.endpoint.base_url + "2", hosted_tools={"search": HostedToolRoute("native", False, {"type": marker})}))
+    for now, req in ((100, old), (400, old), (701, new)):
+        tracker = await _restore(backend)
+        cache = tracker.begin(req, (), now=now)
+        tracker.finish(cache, message)
+        assert marker not in json.dumps(cache)
+        entry = await backend.store.append_response(SESSION, message, final=True, cache=cache)
+        assert "unchanged" not in json.dumps(entry.payload["cache"])
+    result = report(since=datetime.fromtimestamp(0, timezone.utc), until=datetime.fromtimestamp(702, timezone.utc),
+                    model=None, session_id=SESSION, user_context=instance_owner_context(), db_path=get_sqlite_state_path())
+    assert marker not in json.dumps(result) and "unchanged" not in json.dumps(result)
+    route, = result["routes"]
+    assert route["route_dimensions"] == {"base_url": 1, "source_identity": 1, "reasoning_effort": 1}
+    assert route["tool_changes"] == {"added": {"added": 1}, "removed": {"gone": 1},
+                                     "declaration_changed": {"search": 1}, "reordered": {"search": 1, "read": 1}}
+    buckets = route["temperatures"]
+    assert {key: b["requests"] for key, b in buckets.items()} == {"unknown": 1, "warm": 1, "cold": 1}
+    assert sum(b["input_tokens"] for b in buckets.values()) == route["input_tokens"] == 300
+    assert buckets["cold"]["classes"]["active_break"]["missed_prefix_tokens"] == 100
+    assert set(buckets["cold"]["causes"]) == {"tools_changed", "route_changed"}
 
 
 async def test_latest_route_state_restores_new_history_and_yields_to_newer_legacy_writer(backend):
@@ -134,6 +176,26 @@ async def test_historical_fork_never_uses_parent_future_prefix_and_child_restore
                                         cache={key: value for key, value in first.items() if key != "prefix"})
     _state(backend, first, session_id="child")
     assert (await _restore(backend, "child")).begin(candidate, (), now=170)["expected_read"] == 100
+
+
+async def test_first_compact_receipt_only_audit_preserves_legacy_route_state(backend, monkeypatch):
+    from unittest.mock import AsyncMock
+    from tests.agent_core.agent.test_compaction import Model, make_agent
+
+    candidate, _, old = _record(now=100)
+    await backend.store.append_audit(SESSION, 'attempt', {'version': 1, 'cache_state': [old]})
+    agent = make_agent(Model(), store=backend.store)
+    agent.session_id = SESSION
+    agent._cache_tracker = await _restore(backend)
+    monkeypatch.setattr('storage.session_cache.permits_compact_writes', lambda _: True)
+    receipt = {'body_bytes': 120, 'source_id': None, 'source_kind': 'unknown'}
+    agent._unsettled_wire_facts[1] = {'version': 1, 'successful_wires': [receipt]}
+    await agent._finish(False, AsyncMock(), run_hooks=False)
+    recovered = (await _restore(backend)).begin(candidate, (), now=130)
+    assert (recovered['expected_read'], recovered['idle_s']) == (100, 30)
+    with backend.engine.connect() as conn:
+        counts = conn.execute(text("select json_array_length(content_json, '$.cache.successful_wires') from agent_events where event_type='model_attempt'"))
+        assert sum(n or 0 for n, in counts) == 1
 
 
 async def test_state_reader_merges_legacy_audits_and_ignores_damaged_or_misattributed_state(backend):

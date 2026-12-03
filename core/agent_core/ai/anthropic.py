@@ -241,7 +241,7 @@ class AnthropicAdapter(ProviderAdapter):
         if session:
             threads.remember(threads.claims, session, claim)
         route = threads.route_key(request.endpoint, self._gateway)
-        replay: str | None = None
+        plain_replay: str | None = None
         replacement = False
         attempt: threads.Attempt | None = None
         response_id: str | None = None
@@ -348,7 +348,7 @@ class AnthropicAdapter(ProviderAdapter):
                             yield terminal
                         return
                     if event.event is not None and event.event not in _KNOWN_STREAM_EVENTS:
-                        lossless = False
+                        lossless = shape.reject("unknown_event")
                         # Pi filters by the SSE event name before parsing its
                         # JSON payload, so unknown event names are ignored
                         # even when their data is malformed.
@@ -362,7 +362,7 @@ class AnthropicAdapter(ProviderAdapter):
                         # still ignored rather than misclassified as provider
                         # payload errors.
                         if event.event is None:
-                            lossless = False
+                            lossless = shape.reject("invalid_data_frame")
                             continue
                         terminal = assembler.terminal(
                             assembler.error("Provider returned invalid Anthropic JSON", kind="invalid_request")
@@ -384,7 +384,7 @@ class AnthropicAdapter(ProviderAdapter):
                             yield terminal
                         return
                     if event_type is None:
-                        lossless = False
+                        lossless = shape.reject("unknown_event")
                         continue
                     shape_error = validate_wire_shape(
                         chunk,
@@ -401,7 +401,7 @@ class AnthropicAdapter(ProviderAdapter):
                     if speculative and self._gateway and not served_as_pinned() and event_type != "message_start":
                         yield assembler.error("thread_origin_mismatch", kind="invalid_request")
                         return
-                    if (speculative or (attempt and attempt.capture_warm)) and lossless:
+                    if (speculative or (attempt and attempt.capture_witness)) and lossless:
                         lossless = shape.accepts(event_type, chunk)
                     if (
                         attempt
@@ -413,7 +413,7 @@ class AnthropicAdapter(ProviderAdapter):
                         return
                     if event_type == "message_start":
                         if message_started or message_stopped:
-                            lossless = False
+                            lossless = shape.reject("duplicate_message_start")
                         if message_started and attempt and attempt.mode == "continue":
                             yield assembler.error("thread_duplicate_start", kind="invalid_request")
                             return
@@ -461,8 +461,6 @@ class AnthropicAdapter(ProviderAdapter):
                         if speculative and self._gateway and not served_as_pinned():
                             yield assembler.error("thread_origin_mismatch", kind="invalid_request")
                             return
-                        if attempt and attempt.trial:
-                            await attempt.check_reads(route, response_usage.cache_read_tokens if response_usage else 0)
                         if attempt and attempt.mode == "continue":
                             total = (
                                 (
@@ -473,7 +471,8 @@ class AnthropicAdapter(ProviderAdapter):
                                 if response_usage
                                 else 0
                             )
-                            if attempt.prior is None or total * 100 < attempt.prior.tokens * threads.MIN_USAGE_PERCENT:
+                            if (attempt.prior is None or attempt.prior.tokens is None
+                                    or total * 100 < attempt.prior.tokens * threads.MIN_USAGE_PERCENT):
                                 yield assembler.error("thread_usage_mismatch", kind="invalid_request")
                                 return
                         start_usage = message.get("usage")
@@ -527,6 +526,10 @@ class AnthropicAdapter(ProviderAdapter):
                                     yield terminal
                                 return
                             continue
+                        # Either half is execution evidence. A result can arrive in a later HTTP response
+                        # without a new server_tool_use block, a search counter, or a replayable Source.
+                        if kind == "server_tool_use" or kind.endswith("_tool_result"):
+                            assembler.observe_hosted_call()
                         if kind == "server_tool_use":
                             hosted_call = block.get("name") in hosted and isinstance(block.get("id"), str) and block["id"]
                             if hosted_call and assembler.source_id is not None:
@@ -953,9 +956,13 @@ class AnthropicAdapter(ProviderAdapter):
                         gateway=self._gateway,
                         session=None if continuations else session,
                         parent=parent,
+                        carry_projection=observation.carry_projection,
                         repair=observation.ordinary_retry or bool(prepared.hosted_render_omitted),
-                        ordinary=replay,
+                        ordinary=plain_replay,
+                        create_only=replacement,
                     )
+                    if replacement and attempt.mode == "create":
+                        attempt.record["reason"] = "recovery_create"
                     wire = attempt.wire
 
                 def binding(reason: str) -> None:
@@ -985,6 +992,8 @@ class AnthropicAdapter(ProviderAdapter):
                 shape = threads.ReplayShape()
                 visible = False
                 failed = None
+                successful_wires = request.successful_wires
+                prior_receipts = len(successful_wires or ())
                 driver = drive_sse_stream(
                     self._client,
                     method="POST",
@@ -997,10 +1006,12 @@ class AnthropicAdapter(ProviderAdapter):
                     resolver=self._served_hop_resolver,
                     gateway=self._gateway,
                     translate=translate,
+                    successful_wires=request.successful_wires,
                     # The endpoint refused the lifetime before answering: sent again below, with nothing lost.
                     bound_pin_handback=speculative,
                     on_send=record_send if attempt else None,
-                    refused=_rejects_ttl if prefix_ttl is not None and not speculative else None,
+                    on_http_error=(lambda status, body: threads.record_http_error(attempt.record, status, body, hub=self._gateway)) if attempt else None,
+                    refused=_rejects_ttl if prefix_ttl is not None and (not speculative or replacement) else None,
                 )
                 rejected = continued = paused = message_started = message_stopped = False
                 unavailable: PinUnavailable | None = None
@@ -1009,8 +1020,11 @@ class AnthropicAdapter(ProviderAdapter):
                     async for event in driver:
                         if isinstance(event, PinUnavailable):
                             binding("pin_unavailable")
-                            if speculative:
+                            if speculative and not replacement:
                                 failed = "pin_unavailable"
+                                # A narrow hosted refusal still needs the ordinary handback path.
+                                if event.tool is not None:
+                                    plain_replay = failed
                                 break
                             unavailable = event
                             break
@@ -1026,6 +1040,7 @@ class AnthropicAdapter(ProviderAdapter):
                             binding("provider_error")
                             if (
                                 speculative
+                                and not replacement
                                 and not event.silence_exhausted
                                 and not cancel.cancelled
                                 and not (visible or assembler.streamed)
@@ -1046,6 +1061,16 @@ class AnthropicAdapter(ProviderAdapter):
                                     if event.status
                                     else event.kind
                                 )
+                                if prefix_ttl is not None and _rejects_ttl(event):
+                                    _remember_ttl_rejection(sending.endpoint, gateway=self._gateway)
+                                elif (
+                                    failed == "thread_origin_mismatch"
+                                    or event.refusal is not None
+                                    or (attempt.mode == "create" and event.status in (400, 404))
+                                ):
+                                    # Unverified provenance or a format refusal of a full create needs the
+                                    # ordinary path, not another pinned send with the same shape.
+                                    plain_replay = failed
                                 break
                             if event.status == 400:
                                 _log_refused_request_shape(sending, wire.body, continuations)
@@ -1058,25 +1083,28 @@ class AnthropicAdapter(ProviderAdapter):
                                 event = replace(event, retryable=False, continuable=False, after_thinking=False)
                         elif isinstance(event, Done):
                             message = event.message
-                            if attempt and attempt.trial:
-                                await attempt.check_reads(route, message.usage.cache_read_tokens if message.usage else 0)
-                            if attempt and (speculative or attempt.capture_warm) and session:
+                            if attempt and (speculative or attempt.capture_witness) and session:
                                 if speculative and not response_id:
                                     veto = "missing_or_invalid_message_id"
                                 elif not message_stopped:
                                     veto = "missing_message_stop"
                                 elif not lossless:
                                     veto = shape.veto
+                                    if (
+                                        veto == "stream_lifecycle"
+                                        and shape.veto_detail is not None
+                                        and attempt.mode == "create"
+                                        and successful_wires is not None
+                                        and len(successful_wires) > prior_receipts
+                                        and successful_wires[-1].get("source_kind") == "subscription"
+                                    ):
+                                        attempt.record["binding_detail"] = shape.veto_detail
                                 elif message.stop_reason not in ("stop", "tool_use"):
                                     veto = "ineligible_stop"
-                                elif not message.usage:
+                                elif speculative and message.usage is None:
                                     veto = "missing_usage"
                                 elif self._gateway and not served_as_pinned():
                                     veto = "unverified_origin"
-                                elif attempt.record.get("bootstrap_outcome") == "bootstrap_read_loss":
-                                    veto = "bootstrap_read_loss"
-                                elif attempt.capture_warm and not message.usage.cache_read_tokens:
-                                    veto = "cold_full"
                                 else:
                                     veto = None
                                 assistant_hash = None if veto else await asyncio.to_thread(_replayable_digest, message)
@@ -1085,28 +1113,11 @@ class AnthropicAdapter(ProviderAdapter):
                                     yield event
                                     continue
                                 u = message.usage
-                                if attempt.mode == "continue" and attempt.trial:
-                                    if 0 < attempt.record.get("body_bytes", 0) < attempt.record["full_bytes"]:
-                                        attempt.record["bootstrap_outcome"] = "retained_smaller"
-                                        trial = attempt.trial
-
-                                        async def accept_trial() -> None:
-                                            await asyncio.to_thread(threads.bootstrap.settle, route, trial, "bootstrap_proven")
-
-                                        observation.after_commit = accept_trial
-                                    else:
-                                        attempt.record["bootstrap_outcome"] = await asyncio.to_thread(
-                                            threads.bootstrap.settle, route, attempt.trial, "bootstrap_no_byte_saving"
-                                        )
                                 if threads.claims.get(session) is not claim:
                                     binding("superseded")
                                     yield event
                                     continue
-                                attempt.record["binding"] = "warm_full" if attempt.capture_warm else "bound"
-                                next_trial = None
-                                if attempt.mode == "create" and attempt.trial:
-                                    next_trial = replace(attempt.trial, reads=max(attempt.trial.reads, u.cache_read_tokens))
-                                    attempt.record["bootstrap_outcome"] = "awaiting_continuation"
+                                attempt.record["binding"] = "full_witness" if attempt.capture_witness else "bound"
                                 threads.remember(
                                     threads.parents,
                                     session,
@@ -1117,11 +1128,12 @@ class AnthropicAdapter(ProviderAdapter):
                                         attempt.history,
                                         assistant_hash,
                                         response_id if speculative else None,
-                                        u.input_tokens + u.cache_read_tokens + u.cache_write_tokens + u.output_tokens,
+                                        (u.input_tokens + u.cache_read_tokens + u.cache_write_tokens + u.output_tokens)
+                                        if speculative and u is not None else None,
                                         time.monotonic() + threads.PARENT_SECONDS,
-                                        u.cache_read_tokens,
-                                        next_trial,
                                         threads.terminal_mark(wire.body),
+                                        attempt.pinned_drop_block,
+                                        observation.carry_projection,
                                     ),
                                 )
                         else:
@@ -1130,8 +1142,7 @@ class AnthropicAdapter(ProviderAdapter):
                 finally:
                     await driver.aclose()
                 if failed is not None:
-                    threads.remember(threads.failed_routes, route, time.monotonic() + threads.COOLDOWN_SECONDS)
-                    attempt.record["failure"] = replay = failed
+                    attempt.record["failure"] = failed
                     replacement = True
                     if (
                         observation.settle_discard
@@ -1205,9 +1216,8 @@ class AnthropicAdapter(ProviderAdapter):
                     sending = replace(sending, messages=(*request.messages, so_far))
                 elif rejected:
                     # The endpoint refused the lifetime before answering, so nothing reached the consumer: the same
-                    # send once more with the default lifetime, which this route keeps from now on.
-                    # Later ordinary TTL/paused sends have their own ordinary baseline.
-                    replacement = False
+                    # send once more with the default lifetime, which this route keeps from now on. If this was a
+                    # replacement, its TTL retry is still a full-history send and cannot replay the thread again.
                     _remember_ttl_rejection(sending.endpoint, gateway=self._gateway)
                     continue
                 else:
@@ -1599,7 +1609,7 @@ def _error_event_shape_error(chunk: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _anthropic_usage(value: Any, *, current: Any = None) -> Any:
+def _anthropic_usage(value: Any, *, current: Usage | None = None) -> Usage | None:
     """Normalize start/delta with the field policy in conversion-tables.md.
 
     Tool request counts, tier and geography are not canonical token counters.
@@ -1608,54 +1618,34 @@ def _anthropic_usage(value: Any, *, current: Any = None) -> Any:
 
     if not isinstance(value, Mapping):
         return current
-    if current is None:
-        current = _usage()
     from core.agent_core.ai.cache_usage import write_ttls
 
-    total = _anthropic_cache_write_tokens(value, current.cache_write_tokens)
-    return _usage(
-        _pick(value, "input_tokens", current.input_tokens),
-        _pick(value, "output_tokens", current.output_tokens),
-        _pick(value, "cache_read_input_tokens", current.cache_read_tokens),
-        total,
-        _pick_nested(value, "output_tokens_details", "thinking_tokens", current.reasoning_tokens),
-        write_ttls(value.get("cache_creation"),
-                   {"ephemeral_5m_input_tokens": "5m", "ephemeral_1h_input_tokens": "1h"}, total,
-                   current=current.cache_writes_by_ttl),
-    )
-
-
-def _anthropic_cache_write_tokens(value: Mapping[str, Any], fallback: int = 0) -> int:
-    """Keep Anthropic's aggregate cache count, falling back only when absent."""
-
+    if current is None:
+        current = Usage(cache_write_total_reported=False)
     aggregate = value.get("cache_creation_input_tokens")
-    if "cache_creation_input_tokens" in value and aggregate is not None:
-        return _nonnegative(aggregate)
-    breakdown = value.get("cache_creation")
-    if isinstance(breakdown, Mapping):
-        counters = [
-            breakdown[key]
-            for key in ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")
-            if breakdown.get(key) is not None
-        ]
-        if counters:
-            return sum(_nonnegative(counter) for counter in counters)
-    return fallback
-
-
-def _usage(
-    input_tokens: int = 0, output_tokens: int = 0, cache_read: int = 0, cache_write: int = 0,
-    reasoning: int | None = None, writes_by_ttl: Mapping[str, int] | None = None,
-) -> Any:
-    from core.agent_core.messages import Usage
+    fresh = write_ttls(value.get("cache_creation"),
+                       {"ephemeral_5m_input_tokens": "5m", "ephemeral_1h_input_tokens": "1h"}, None)
+    detail = current.cache_writes_by_ttl
+    if fresh is not None:
+        detail = {**(detail or {}), **fresh}
+    if aggregate is not None:
+        total, reported = aggregate, True
+        if detail is not None and sum(detail.values()) > total:
+            # Inherited buckets may be stale. Prefer compatible evidence from this event alone.
+            detail = fresh if fresh is not None and sum(fresh.values()) <= total else None
+    elif fresh is not None:
+        total, reported = sum(detail.values()), False
+    else:
+        total, reported = current.cache_write_tokens, current.cache_write_total_reported
 
     return Usage(
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        cache_read_tokens=cache_read,
-        cache_write_tokens=cache_write,
-        reasoning_tokens=reasoning,
-        cache_writes_by_ttl=writes_by_ttl,
+        input_tokens=_pick(value, "input_tokens", current.input_tokens),
+        output_tokens=_pick(value, "output_tokens", current.output_tokens),
+        cache_read_tokens=_pick(value, "cache_read_input_tokens", current.cache_read_tokens),
+        cache_write_tokens=total,
+        reasoning_tokens=_pick_nested(value, "output_tokens_details", "thinking_tokens", current.reasoning_tokens),
+        cache_writes_by_ttl=detail,
+        cache_write_total_reported=reported,
     )
 
 

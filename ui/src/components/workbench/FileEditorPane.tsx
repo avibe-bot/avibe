@@ -126,7 +126,9 @@ export const FileEditorPane: React.FC<{
    * window-level ⌘S itself — scoped by this flag so only the foreground tab saves.
    */
   saveHotkey?: boolean;
-}> = ({ path, filename, mtime, readOnly = false, onPopOut, windowId, onOpenFile, headerActions, onDirtyChange, chromeless = false, forceDark = false, onCursor, onSaveAs, reveal, reloadNonce, saveHotkey = false }) => {
+  /** False for background tabs or when covered by a dialog so only the visible editor claims focus. */
+  active?: boolean;
+}> = ({ path, filename, mtime, readOnly = false, onPopOut, windowId, onOpenFile, headerActions, onDirtyChange, chromeless = false, forceDark = false, onCursor, onSaveAs, reveal, reloadNonce, saveHotkey = false, active = true }) => {
   const { t } = useTranslation();
   const { resolvedTheme } = useTheme();
   const [text, setText] = useState<string | null>(null);
@@ -494,6 +496,7 @@ export const FileEditorPane: React.FC<{
               onSave={() => void save()}
               onCursorChange={onCursor}
               reveal={reveal}
+              active={active && !comparing}
             />
           </Suspense>
         )}

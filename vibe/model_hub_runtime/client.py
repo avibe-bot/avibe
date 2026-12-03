@@ -29,14 +29,20 @@ from core.handlers.model_hub.adapter import (
     DiscoveredModel,
     ENGINE_TRANSPORT_TIMEOUT_SECONDS,
     InvokeCancelledError,
+    ProbeText,
     RawCallOutcome,
     RawOutcomeKind,
     RESPONSE_CORRELATION_HEADER_NAMES,
     UpstreamRejection,
     sanitize_response_correlation_ids,
 )
+from core.anthropic_thread_errors import thread_error_fields
 from core.handlers.model_hub.async_owner import run_owned_in_thread
-from core.handlers.model_hub.classification import UPSTREAM_MACHINE_ERROR_CODES
+from core.handlers.model_hub.classification import (
+    UPSTREAM_DIAGNOSTIC_CODES,
+    UPSTREAM_MACHINE_ERROR_CODES,
+    UPSTREAM_POLICY_CODES,
+)
 from core.handlers.model_hub.events import bounded_diagnostic_detail
 from core.handlers.model_hub.hosted_images import IMAGE_RESPONSE_MAX_BYTES
 from core.handlers.model_hub.json_wire import (
@@ -65,6 +71,8 @@ from vibe.model_hub_runtime.api_key_vendors import (
     official_api_key_base_urls,
     validate_api_key_auth_scheme,
 )
+from vibe.model_hub_runtime.probe_large import diagnostic_input
+from vibe.model_hub_runtime.probe_text import project_probe_text
 from vibe.model_hub_runtime.state import SourceRecord
 
 
@@ -77,7 +85,7 @@ _ENGINE_TRANSPORT_FAILURE = re.compile(
     r"connection refused|broken pipe|\bunexpected EOF\b|: EOF$|TLS handshake timeout|"
     r"Client\.Timeout exceeded|context deadline exceeded|timeout awaiting response headers|"
     r"http2: (?:client connection lost|server sent GOAWAY)|server closed idle connection|"
-    r"no such host|network is unreachable|proxyconnect"
+    r"no such host|network is unreachable|proxyconnect|x509: certificate signed by unknown authority"
 )
 # This threshold only selects memory or a temporary file; it never rejects or
 # truncates upstream response bytes.
@@ -456,6 +464,7 @@ class EngineInvokeHandle:
         self._stream_closed = False
         self.engine_release: str | None = None
         self._withdrawn = False
+        self.probe_display: Callable[[], Awaitable[ProbeText]] | None = None
 
     def withdraw(self) -> Awaitable[None]:
         """Publish the local terminal result BEFORE async stream cleanup.
@@ -496,6 +505,7 @@ class EngineInvokeHandle:
                 if self._stream_closer is not None:
                     await self._stream_closer()
                 self._stream_closed = True
+                self.probe_display = None
 
     async def outcome(self) -> RawCallOutcome:
         result = await asyncio.shield(self._outcome)
@@ -571,6 +581,13 @@ class EngineClient:
             timeout=timeout,
         )
 
+    def credential_inventory_v8(self) -> dict[str, Any]:
+        """A status read, separate from v0's frozen auth-files and OAuth flow fingerprints."""
+        return self._request_json(
+            "GET", "/v8/management/credentials",
+            headers={"X-Management-Key": self.connection.management_key}, timeout=2.0,
+        )
+
     def put_config_yaml(self, text: str, *, timeout: float | None = None) -> dict[str, Any]:
         """Replace the running engine config through its hot-reload endpoint."""
         return self._request_json_projection(
@@ -632,6 +649,7 @@ class EngineClient:
         request_headers: Mapping[str, str] | None = None,
         on_transport_done: Callable[[], None] | None = None,
         on_request_sent: Callable[[], None] | None = None,
+        probe_secrets: tuple[str, ...] | None = None,
         silence_bound_s: float | None = None,
     ) -> EngineInvokeHandle:
         """Send one request to the engine.
@@ -758,7 +776,7 @@ class EngineClient:
         # and then fails has already been billed for those input tokens.
         wire_state: ProtocolSSEState | None = None
 
-        def ended(outcome: RawCallOutcome) -> EngineInvokeHandle:
+        def ended(outcome: RawCallOutcome, spool: _StreamPrelude | None = None) -> EngineInvokeHandle:
             """Finish a call whose body never becomes the gateway's to forward.
 
             The sole exit for that population, so the tokens the wire reported are
@@ -781,7 +799,34 @@ class EngineClient:
                     response_received_at=response_received_at,
                     claude_rate_limit_headers=claude_rate_limit_headers,
                 )
-            return completed_handle(outcome)
+            nonlocal ownership_transferred
+            handle = completed_handle(outcome)
+            if spool is not None and probe_secrets is not None:
+                # The handle owns the spool; rendering is local settlement, not wire I/O.
+                async def show():
+                    if outcome.kind is RawOutcomeKind.NETWORK_ERROR and outcome.upstream_detail:
+                        reasons = _ENGINE_TRANSPORT_FAILURE.findall(outcome.upstream_detail)
+                        return ProbeText(error_message=reasons[-1] if reasons else None)
+                    async with handle._close_lock:
+                        if handle._stream_closed:
+                            return ProbeText()
+                        return await run_owned_in_thread(project, spool, outcome)
+
+                async def release():
+                    spool.close()
+
+                handle.probe_display = show
+                handle._stream_closer = release
+                ownership_transferred = True
+            return handle
+
+        def project(spool, outcome):
+            secrets = (*probe_secrets, self.connection.gateway_token, self.connection.management_key) if probe_secrets else ()
+            try:
+                payload, shortened = diagnostic_input(spool.reader(), spool.stored_bytes, secrets, outcome.model_id)
+                return project_probe_text(payload, request_protocol, outcome, secrets, shortened)
+            except (OSError, UnicodeError, ValueError, RecursionError, OverflowError):
+                return ProbeText()
 
         def cut(status: int) -> EngineInvokeHandle:
             # A local cut, like a transport failure: nothing past the bound was read or observed.
@@ -817,7 +862,8 @@ class EngineClient:
                     retry_after = None
                 if source.vendor == "anthropic":
                     claude_rate_limit_headers = _allowed_claude_rate_limit_headers(response.headers)
-                error_body = _StreamPrelude()
+                error_body = prelude = _StreamPrelude()
+                display_spool = None
                 try:
                     await asyncio.wait_for(
                         _read_response_into(response.content, error_body, max_bytes=bound),
@@ -827,10 +873,13 @@ class EngineClient:
                         observe_buffered_protocol_response,
                         request_protocol,
                         error_body,
-                        machine_error_codes=UPSTREAM_MACHINE_ERROR_CODES,
+                        machine_error_codes=UPSTREAM_DIAGNOSTIC_CODES,
                         deadline=time.monotonic() + _LOCAL_PROJECTION_TIMEOUT_SECONDS,
                     )
                     payload = await error_body.prefix_async(_ERROR_OBSERVATION_BYTES)
+                    # A partial scalar can be a credential prefix. Only a complete
+                    # read can transfer the spool to the display projection.
+                    display_spool = error_body
                 except (asyncio.TimeoutError, aiohttp.ClientError):
                     payload = b""
                     observed_payload = ProtocolObservation()
@@ -838,8 +887,6 @@ class EngineClient:
                     response.close()
                     await session.close()
                     return cut(response.status)
-                finally:
-                    error_body.close()
                 if retry_after is None:
                     retry_after = _upstream_reset_advice(
                         payload, observed_payload.error_envelope_paths or (("error",),),
@@ -893,7 +940,7 @@ class EngineClient:
                 assert outcome is not None
                 response.close()
                 await session.close()
-                return ended(outcome)
+                return ended(outcome, display_spool)
 
             first_read_timeout = (
                 None
@@ -923,15 +970,15 @@ class EngineClient:
                         response.content, buffered_body, max_bytes=None if bound is None else bound - len(first),
                     )
                 except _ResponseTooLarge:
-                    buffered_body.close()
                     response.close()
                     await session.close()
+                    buffered_body.close()
                     return cut(response.status)
                 observation = await _observe_buffered_protocol_response_async(
                     observe_buffered_protocol_response,
                     request_protocol,
                     buffered_body,
-                    machine_error_codes=UPSTREAM_MACHINE_ERROR_CODES,
+                    machine_error_codes=UPSTREAM_DIAGNOSTIC_CODES,
                     deadline=time.monotonic() + _LOCAL_PROJECTION_TIMEOUT_SECONDS,
                 )
                 outcome = _reduce_protocol_observation(
@@ -945,6 +992,8 @@ class EngineClient:
                 assert outcome is not None
                 response.close()
                 await session.close()
+                if probe_secrets is not None:
+                    return ended(outcome, buffered_body)
                 ownership_transferred = True
                 if outcome.kind != RawOutcomeKind.SUCCESS:
                     buffered_body.close()
@@ -2226,12 +2275,16 @@ def _reduce_protocol_observation(
             error_type=error_type,
             error_code=error_code,
             error_candidates=candidates,
+            upstream_policy_code=next(
+                (code for code in observation.error_code_candidates if code in UPSTREAM_POLICY_CODES), None
+            ),
             message=observation.message or "upstream returned a protocol error event",
             stream_started=stream_started,
             response_correlation_ids=response_correlation_ids,
             usage=observation.usage,
             recovery_verified=observation.recovery_verified,
             upstream_detail=upstream_detail,
+            thread_error_fields=tuple(thread_error_fields(http_status, observation.error_payload or b"").items()) if source.protocol == "anthropic" and not stream_started else (),
             rejection=_upstream_rejection(
                 http_status,
                 stream_started,
@@ -2339,6 +2392,7 @@ def _outcome(
     error_code: str | None = None,
     error_type: str | None = None,
     error_candidates: tuple[str, ...] = (),
+    upstream_policy_code: str | None = None,
     message: str | None = None,
     stream_started: bool = False,
     usage: ProtocolUsageReport | None = None,
@@ -2346,6 +2400,7 @@ def _outcome(
     response_correlation_ids: tuple[tuple[str, str], ...] = (),
     upstream_detail: str | None = None,
     os_errno: int | None = None,
+    thread_error_fields: tuple[tuple[str, str], ...] = (),
     rejection: UpstreamRejection | None = None,
     hosted_tools: frozenset[str] = frozenset(),
     served_tier: ServedTier | None = None,
@@ -2360,11 +2415,13 @@ def _outcome(
         source_id=source.source_id if source is not None else source_id or "unknown",
         error_type=error_type,
         error_candidates=error_candidates,
+        upstream_policy_code=upstream_policy_code,
         usage=usage,
         recovery_verified=recovery_verified,
         response_correlation_ids=response_correlation_ids,
         upstream_detail=upstream_detail,
         os_errno=os_errno,
+        thread_error_fields=thread_error_fields,
         rejection=rejection,
         hosted_tools=hosted_tools,
         served_tier=served_tier,

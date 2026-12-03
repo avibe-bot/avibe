@@ -10,9 +10,17 @@ import { useToast } from './ToastContext';
 import type { PickerAgentCatalog } from '../components/settings/models/types';
 import type { AgentBackendId, NativeCliBackend, WebOAuthBackend } from '../lib/agentBackends';
 import { apiFetch, recoverRemoteAuthFromSessionProbe, withApiDeadline } from '../lib/apiFetch';
+import { reprobeDeviceChannelOnStreamReconnect } from '../lib/deviceLink';
+import { invalidateInFlightGets } from '../lib/inFlightGets';
 import { accessDigestChanged, isAccessDigestChange, recordAccessDigest } from '../lib/accessDigest';
 import { isAuthorizationSensitiveReadPath } from '../lib/authorizationCache';
-import { clearLocalSnapshots, forgetLocalSnapshots } from '../lib/localSnapshots';
+import {
+  clearLocalSnapshots,
+  forgetLocalSnapshots,
+  subscribeLocalSnapshotForget,
+  subscribeLocalSnapshotPrincipal,
+} from '../lib/localSnapshots';
+import { SIGN_OUT_GENERATION_KEY } from '../lib/signOutGeneration';
 import {
   type LocalStorePageRequest,
   type LocalStoreTicket,
@@ -30,23 +38,29 @@ import { blockBootSessionRecording, settleSignOutBootSession } from '../lib/boot
 import { parseBot, parseBotLimit, type AgentBotSummary, type Bot, type BotEmojiAvatarInput, type BotLimit } from '../lib/bots';
 import { parseNotificationPreferences, type InboxCategory, type NotificationPreferences } from '../lib/notificationPreferences';
 import { mcpPath } from '../lib/mcpPath';
-import { parseHomePreferences, type HomePreferences } from '../lib/homePreferences';
+import { parseHomePreferences, type HomePreferences, type HomePreferencesPatch } from '../lib/homePreferences';
+import { clearLiveSessionTitles, setLiveSessionTitle } from '../lib/liveSessionTitles';
 import type { TurnActivityGroupWire } from '../lib/agentActivity';
 import type { AgentGraphParams, AgentGraphResult, AgentGraphVisibility } from '../lib/agentGraph';
 import {
   nativeDirectBaselineState,
   nativeDirectHandover,
   nativeDirectHandoverAvailable,
+  nativeDirectPageHidden,
   nativeDirectPathKind,
   nativeDirectPathReported,
   nativeDirectPreference,
   onNativeDirectClosure,
   onNativeDirectPreference,
+  reportNativeStreamReconnect,
   subscribeNativeDirectBaseline,
   type NativeDirectPathKind,
+  type NativeStreamReconnectReason,
 } from '../lib/native';
-import { holdPageRequests, installPageFetchCounting, pageConnectionsQuiet } from '../lib/pageConnections';
+import { holdPageRequests, installPageFetchCounting, pageConnectionsHeldBy, pageConnectionsQuiet } from '../lib/pageConnections';
+import { setPageWhyReader, type PageWhy } from '../lib/pageReport';
 import { onPageReactivated, type PageReactivationListener } from '../lib/pageActivity';
+import { createWorkbenchEventSource } from '../lib/workbenchEventSource';
 import type { ScopeKind, ScopeSettingsChange } from '../lib/scopeSettingsPatch';
 import type { ShowPagePayload } from '../lib/showPageLinks';
 import { visibilityActivityEvents } from '../lib/sessionVisibilityEvents';
@@ -64,15 +78,20 @@ import {
 import {
   WorkbenchEventReconnectLoop,
   WORKBENCH_EVENT_HEARTBEAT_FALLBACK_MS,
+  WORKBENCH_EVENT_WAKE_PROOF_MS,
+  WORKBENCH_EVENT_WAKE_PROOF_RETRY_MS,
   declaredWorkbenchHeartbeatInterval,
   isWorkbenchHeartbeatFresh,
   parseWorkbenchHeartbeatInterval,
+  pingWorkbenchEventSource,
   streamCoveredGap,
+  workbenchEventPingCooldownRemainingMs,
   workbenchEventStaleAfterMs,
+  workbenchEventWakeProofDelayMs,
   type WorkbenchControllerLegState,
   type WorkbenchEventConnectionState,
 } from '../lib/workbenchEventConnection';
-import { liveStreamVia, setLiveStreamVia } from '../lib/liveStreamVia';
+import { latestRequestVia, liveStreamVia, pageVia, setLiveStreamVia, subscribePageVia } from '../lib/liveStreamVia';
 import type { DockDoc } from './dockDoc';
 import { archivedConflictSessionId, selectApiErrorFields } from './apiErrorParse';
 import {
@@ -82,6 +101,7 @@ import {
   type SessionDraftWrite,
 } from '../lib/sessionDraftPersistence';
 import { sessionDraftAttachmentsCache } from '../lib/sessionDraftAttachmentsCache';
+import { forgetSessionUnacknowledgedSends } from '../lib/unacknowledgedSends';
 import { getExistingWebPushSubscription, getWebPushDeviceId } from '../lib/webPush';
 import { useLatestRef } from '../lib/useLatestRef';
 import { reportRemoteAuthorizationState, type RemoteAuthorizationState } from '../lib/remoteAuth';
@@ -95,14 +115,21 @@ import {
   configMutationsToPayload,
   type ConfigMutation,
 } from '../lib/configMutations';
+import type {
+  CustomAssistant,
+  TrialProgressEvent,
+  TrialResult,
+} from '../lib/customAssistants';
+
+export type { CustomAssistant, TrialProgressEvent, TrialResult };
 
 export type { InstanceCapabilities, SessionInfo };
 export type { ShowPageAccess };
 export type { ConfigMutation };
 
-// The workbench Dock API response shape ({ ok, dock }); the Dock document type
-// itself lives with the DockProvider that owns reconciliation.
-export type DockResponse = { ok: boolean; dock: DockDoc };
+// The workbench Dock API response shape ({ ok, dock, builtins? }); the Dock
+// document type itself lives with the DockProvider that owns reconciliation.
+export type DockResponse = { ok: boolean; dock: DockDoc; builtins?: string[] };
 export type ScopeSettingsPatchRequest = ScopeSettingsChange & {
   platform: string;
   scope: ScopeKind;
@@ -677,33 +704,62 @@ export type TunnelNetworkPath = {
 if (typeof window !== 'undefined' && nativeDirectHandoverAvailable()) installPageFetchCounting();
 
 /** The shell's connection runs straight to an address, not through the relay. */
+/**
+ * The page came in through the direct ingress, as far as the hand-over needs
+ * to know: its stream and its latest request both said so. With an instance
+ * that does not say how requests arrive (one from before `X-Avibe-Via`), the
+ * stream's word alone, as it was.
+ */
+function pageOnDirectPath(): boolean {
+  return pageVia() === 'direct' || (latestRequestVia() === null && liveStreamVia() === 'direct');
+}
+
 function isDirectAddressPath(path: NativeDirectPathKind | null): boolean {
   return path === 'ipv4' || path === 'ipv6';
 }
 
-/** At most one direct hand-over this often. */
+/**
+ * No two direct hand-overs closer than this. The short one is for the first
+ * hand-over after the shell arrives at a direct path, so a page follows a
+ * path that comes up within seconds, and for the one after a hand-over that
+ * was half met (it moved part of the page, or was the first to be refused
+ * because another document of the instance was open); the long one is for
+ * every other repeat on the path it is already on.
+ */
+const DIRECT_HANDOVER_ARRIVAL_SPACING_MS = 5_000;
 const DIRECT_HANDOVER_SPACING_MS = 30_000;
 /**
- * The bounds on hand-overs that come back by themselves, counted on one path
- * of the shell (they start again when its kind of path changes, or after
- * DIRECT_HANDOVER_BOUNDS_RESET_MS without a hand-over): at most this many in
- * all, and no more after this many in a row whose stream still came in
- * another way.
+ * The bounds on hand-overs: at most DIRECT_HANDOVER_MAX of them, whatever
+ * the shell's path does, until DIRECT_HANDOVER_BOUNDS_RESET_MS have passed
+ * without one; and no more after DIRECT_HANDOVER_MAX_FRUITLESS in a row whose
+ * stream still came in another way, until the shell's kind of path changes
+ * or the same time has passed.
  */
-const DIRECT_HANDOVER_MAX_PER_PATH = 6;
+const DIRECT_HANDOVER_MAX = 6;
 const DIRECT_HANDOVER_MAX_FRUITLESS = 3;
 const DIRECT_HANDOVER_BOUNDS_RESET_MS = 10 * 60_000;
-/** How long a hand-over waits for the page to be quiet before skipping. */
-const DIRECT_HANDOVER_QUIET_WAIT_MS = 10_000;
+/** How often a hand-over that waits for a quiet page looks again. */
 const DIRECT_HANDOVER_QUIET_POLL_MS = 250;
+const DIRECT_HANDOVER_QUIET_SLOW_POLL_MS = 1_000;
+const DIRECT_HANDOVER_QUIET_SLOW_AFTER_MS = 10_000;
 
-/** Resolves true once nothing of this page uses the network, false after `limitMs`. */
-async function waitForQuietPage(limitMs: number): Promise<boolean> {
-  const until = Date.now() + limitMs;
+/**
+ * Resolves true once nothing of this page uses the network, for as long as
+ * `wanted` says the hand-over is still wanted; false once it is not. It
+ * looks every DIRECT_HANDOVER_QUIET_POLL_MS at first and more slowly later,
+ * so the hand-over follows the end of the page's last request closely and a
+ * page that stays busy (an open terminal) costs little.
+ */
+async function waitForQuietPage(wanted: () => boolean): Promise<boolean> {
+  const started = Date.now();
   for (;;) {
+    if (!wanted()) return false;
     if (pageConnectionsQuiet()) return true;
-    if (Date.now() >= until) return false;
-    await new Promise((resolve) => window.setTimeout(resolve, DIRECT_HANDOVER_QUIET_POLL_MS));
+    const slow = Date.now() - started >= DIRECT_HANDOVER_QUIET_SLOW_AFTER_MS;
+    await new Promise((resolve) => window.setTimeout(
+      resolve,
+      slow ? DIRECT_HANDOVER_QUIET_SLOW_POLL_MS : DIRECT_HANDOVER_QUIET_POLL_MS,
+    ));
   }
 }
 
@@ -768,7 +824,7 @@ export interface McpServerSummary {
   name: string;
   description?: string;
   transport?: string;
-  source?: 'avibe' | 'claude' | 'codex' | 'opencode' | 'project';
+  source?: 'avibe' | 'claude' | 'codex' | 'opencode' | 'antigravity' | 'project';
   sourcePath?: string;
   /** `global`, or the project scope of a row from the project's `.mcp.json`. */
   scope?: string;
@@ -839,7 +895,7 @@ export type ApiContextType = {
   updateNotificationPreferences: (changes: Partial<NotificationPreferences>) => Promise<NotificationPreferences>;
   /** The account's home preferences; `setup_not_needed` in a change only adds items. */
   getHomePreferences: () => Promise<HomePreferences>;
-  updateHomePreferences: (changes: Partial<HomePreferences>) => Promise<HomePreferences>;
+  updateHomePreferences: (changes: HomePreferencesPatch) => Promise<HomePreferences>;
   getWebPushStatus: (payload?: WebPushStatusPayload) => Promise<WebPushStatus>;
   getWebPushVapidPublicKey: () => Promise<{ ok: boolean; public_key: string }>;
   subscribeWebPush: (
@@ -848,6 +904,7 @@ export type ApiContextType = {
     deviceId?: string,
     previousEndpoints?: string[],
     backgroundRotation?: boolean,
+    intent?: WebPushSubscribeIntent,
   ) => Promise<WebPushSubscriptionResult>;
   unsubscribeWebPush: (endpoint: string, deviceId?: string) => Promise<{ ok: boolean; disabled: boolean }>;
   sendWebPushTest: (payload?: { title?: string; body?: string; url?: string; endpoint?: string }) => Promise<WebPushTestResult>;
@@ -891,6 +948,11 @@ export type ApiContextType = {
   listDependencies: (options?: DependencyReadOptions) => Promise<DependenciesResult>;
   getMacOSLoginSessionStatus: () => Promise<MacOSLoginSessionStatus>;
   installDependency: (dep: string) => Promise<InstallResult>;
+  /** One request to the Model Hub engine's owner: start a check or an update, or read a receipt.
+   *  Answers with the body whatever the status, so a refusal is a result (`engineOperations.ts`). */
+  engineOperationRequest: (action: 'check' | 'update' | { job: string }) => Promise<EngineOperationReceipt>;
+  /** Turn the Model Hub engine's routine updates on or off. */
+  setEngineAutoUpdate: (enabled: boolean) => Promise<{ ok: boolean; auto_update?: boolean }>;
   getBackendConnection: (name: AgentBackendId) => Promise<BackendConnectionState>;
   getBackendRuntime: (name: string, cliPath?: string) => Promise<BackendRuntimeInfo>;
   restartBackend: (name: string) => Promise<BackendRestartResult>;
@@ -898,7 +960,9 @@ export type ApiContextType = {
   saveCodexAuth: (payload: CodexAuthPayload) => Promise<CodexAuthSaveResult>;
   getClaudeAuth: () => Promise<ClaudeAuthState>;
   saveClaudeAuth: (payload: ClaudeAuthPayload) => Promise<ClaudeAuthSaveResult>;
-  startOAuthWeb: (backend: 'claude' | 'codex', forceReset?: boolean) => Promise<OAuthWebStartResult>;
+  getAntigravityAuth: () => Promise<AntigravityAuthState>;
+  saveAntigravityAuth: (payload: AntigravityAuthPayload) => Promise<AntigravityAuthSaveResult>;
+  startOAuthWeb: (backend: 'claude' | 'codex' | 'antigravity', forceReset?: boolean, authMode?: string) => Promise<OAuthWebStartResult>;
   startOAuthWebForOpencodeProvider: (
     providerId: string,
     forceReset?: boolean,
@@ -916,15 +980,15 @@ export type ApiContextType = {
     backend: WebOAuthBackend,
     flowId: string,
   ) => Promise<OAuthWebMutationResult>;
-  removeBackendAuth: (backend: 'claude' | 'codex') => Promise<OAuthWebMutationResult>;
+  removeBackendAuth: (backend: 'claude' | 'codex' | 'antigravity') => Promise<OAuthWebMutationResult>;
   removeClaudeOAuthCredentials: () => Promise<OAuthWebMutationResult>;
   // Selectively clear just the stored API key — leave OAuth credentials
   // intact. Symmetric to OpenCode's per-provider DELETE: lets the user
   // drop a stale key without re-signing in. The backend runtime is
   // refreshed so cached sessions observe the change on the next request.
-  removeBackendApiKey: (backend: 'claude' | 'codex') => Promise<OAuthWebMutationResult>;
+  removeBackendApiKey: (backend: 'claude' | 'codex' | 'antigravity') => Promise<OAuthWebMutationResult>;
   testBackendAuth: (
-    backend: 'claude' | 'codex',
+    backend: 'claude' | 'codex' | 'antigravity',
     options?: { model?: string },
   ) => Promise<BackendAuthTestResult>;
   testOpencodeProvider: (
@@ -975,6 +1039,7 @@ export type ApiContextType = {
   claudeModels: () => Promise<{ ok: boolean; models?: string[]; reasoning_options?: Record<string, { value: string; label: string }[]>; model_labels?: Record<string, string>; catalog_refresh_pending?: boolean; error?: string }>;
   codexAgents: (cwd?: string) => Promise<{ ok: boolean; agents?: { id: string; name: string; path: string; source?: string; description?: string }[]; error?: string }>;
   codexModels: () => Promise<{ ok: boolean; models?: string[]; reasoning_options?: Record<string, { value: string; label: string }[]>; model_labels?: Record<string, string>; catalog_refresh_pending?: boolean; error?: string }>;
+  antigravityModels: () => Promise<{ ok: boolean; models?: string[]; reasoning_options?: Record<string, { value: string; label: string }[]>; model_labels?: Record<string, string>; catalog_refresh_pending?: boolean; error?: string }>;
   /** Picker-safe persisted catalog. Null tells pickers to use the native fallback. */
   readModelHubAgentCatalogForModelPicker: (
     backend: string,
@@ -985,7 +1050,8 @@ export type ApiContextType = {
     targetVersion: string,
     options?: { confirmInterrupt?: boolean },
   ) => Promise<DesktopRemoteUpdateResult>;
-  doUpgrade: (options?: { confirmInterrupt: boolean }) => Promise<UpgradeResult>;
+  /** `targetVersion`: the version the panel shows; the Runtime installs exactly that one. */
+  doUpgrade: (options?: { confirmInterrupt: boolean; targetVersion?: string }) => Promise<UpgradeResult>;
   /** Ask this host's updater to check now, or to change one of its settings. */
   requestUpdateControl: (action: UpdateControlRequest['action'], enabled?: boolean) => Promise<UpdateControlResult>;
   browseDirectory: (path: string, showHidden?: boolean) => Promise<{ ok: boolean; path?: string; parent?: string | null; dirs?: { name: string; path: string }[]; error?: string }>;
@@ -1061,6 +1127,11 @@ export type ApiContextType = {
    *  (bound tasks/watches + active runs) — drives the irreversible-confirm dialog. */
   getArchivePreview: (sessionId: string) => Promise<{ tasks: number; watches: number; runs: number; queued: number }>;
   listSessionMessages: (sessionId: string, params?: { afterId?: string; beforeId?: string; aroundId?: string; aroundNativeId?: string; aroundNativePlatform?: string; aroundTurnId?: string; aroundRunId?: string; limit?: number; tail?: boolean; cache?: boolean }) => Promise<{ messages: WorkbenchMessage[]; next_after_id: string | null; next_before_id?: string | null; anchor_id?: string | null }>;
+  findSessionMessages: (
+    sessionId: string,
+    q: string,
+    opts?: { includeHarness?: boolean; signal?: AbortSignal },
+  ) => Promise<{ matches: Array<{ message_id: string; count: number }>; total: number }>;
   // Chat Activity panel (GET /api/sessions/<id>/activity): summary of turn groups
   // for chips, and one group's rows for lazy expand. Only used when the
   // ``ui.show_agent_activity`` toggle is on (see lib/agentActivity).
@@ -1119,7 +1190,12 @@ export type ApiContextType = {
   setBot: (payload: { agent_name: string; display_name: string; avatar?: BotEmojiAvatarInput | null }) => Promise<Bot>;
   updateBot: (
     handle: string,
-    payload: { display_name?: string; avatar?: BotEmojiAvatarInput | null; hide_details?: boolean },
+    payload: {
+      display_name?: string;
+      avatar?: BotEmojiAvatarInput | null;
+      hide_details?: boolean;
+      reply_while_working?: boolean;
+    },
   ) => Promise<Bot>;
   removeBot: (handle: string) => Promise<void>;
   uploadBotAvatar: (handle: string, image: Blob) => Promise<Bot>;
@@ -1143,6 +1219,22 @@ export type ApiContextType = {
   updateVibeAgent: (name: string, payload: VibeAgentUpdatePayload) => Promise<{ ok: boolean; agent: VibeAgentFull }>;
   setDefaultVibeAgent: (name: string) => Promise<{ ok: boolean; default_agent_name: string; agent: VibeAgentBrief }>;
   removeVibeAgent: (name: string) => Promise<{ ok: boolean; code?: string; message?: string; references?: Record<string, number>; removed_agent?: string; archived_agent?: VibeAgentBrief; default_agent_name?: string | null }>;
+  listCustomAssistants: () => Promise<{ ok: boolean; assistants: CustomAssistant[] }>;
+  trialCustomAssistant: (
+    payload: { command: string; message: string },
+    options?: { onProgress?: (event: TrialProgressEvent) => void; signal?: AbortSignal },
+  ) => Promise<TrialResult>;
+  createCustomAssistant: (payload: {
+    name: string;
+    command: string;
+    trial_id: string;
+    enabled?: boolean;
+  }) => Promise<{ ok: boolean; assistant: CustomAssistant }>;
+  updateCustomAssistant: (
+    id: string,
+    payload: { name?: string; command?: string; trial_id?: string; enabled?: boolean },
+  ) => Promise<{ ok: boolean; assistant: CustomAssistant }>;
+  removeCustomAssistant: (id: string) => Promise<{ ok: boolean }>;
   listVaultSecrets: (opts?: { cache?: boolean }) => Promise<{ ok: boolean; secrets: VaultSecret[] }>;
   getVaultVmk: () => Promise<VaultVmkResult>;
   getVaultPubkey: () => Promise<{ ok: boolean; public_key: string; fingerprint: string }>;
@@ -1266,13 +1358,6 @@ export type ApiContextType = {
     pid?: number | null;
   }) => Promise<{ ok: boolean; unreachable?: boolean; error?: string; action?: string }>;
   remoteAccessStatus: () => Promise<RemoteAccessStatus>;
-  pairVibeCloudRemoteAccess: (payload: { backend_url: string; pairing_key: string; device_name?: string }) => Promise<any>;
-  startRemoteAccess: () => Promise<RemoteAccessStatus>;
-  stopRemoteAccess: () => Promise<RemoteAccessStatus>;
-  optimizeRemoteAccessRoute: () => Promise<RemoteAccessStatus>;
-  getRemoteAccessNetworkInterfaces: () => Promise<{ ok: boolean; interfaces: TunnelNetworkInterface[] }>;
-  saveRemoteAccessSettings: (settings: RemoteAccessSettings) => Promise<RemoteAccessStatus>;
-  diagnoseRemoteAccess: () => Promise<TunnelConnectivityDiagnostics>;
   getAuthSession: () => Promise<SessionInfo>;
   signOut: () => Promise<{ ok: boolean }>;
 };
@@ -1420,6 +1505,10 @@ export type VibeAgentBrief = {
   updated_at: string;
   /** The Bot this Agent is, if any (docs/plans/bots.md D1). Absent on older servers. */
   bot?: AgentBotSummary | null;
+  /** Saved display name for user-added ACP backends (preserves original casing). */
+  backend_display_name?: string | null;
+  /** Optional capability flags for user-added ACP backends. */
+  backend_capabilities?: { can_resume?: boolean; offers_models?: boolean } | null;
 };
 
 export type VibeAgentFull = VibeAgentBrief & {
@@ -1854,6 +1943,7 @@ function sessionDraftServerState(payload: unknown): SessionDraftServerState {
 
 const SESSION_DRAFT_WRITE_TIMEOUT_MS = 12_000;
 const SESSION_DRAFT_RECONCILE_TIMEOUT_MS = 5_000;
+const RESEAL_RECHECK_MIN_MS = 1000;
 
 // One row of the per-session ("Slack-like") inbox feed from ``GET /api/inbox``.
 // Aggregated per session at query time: ``preview_text`` is the session's latest
@@ -2296,6 +2386,7 @@ export type DesktopRemoteUpdateErrorCode =
   | 'not_desktop_managed'
   | 'no_update_available'
   | 'update_in_progress'
+  | 'update_held_by_cutover'
   | 'desktop_shell_unavailable'
   | 'confirmation_required';
 
@@ -2306,6 +2397,8 @@ export type DesktopRemoteUpdateResult =
       ok: false;
       error: Exclude<DesktopRemoteUpdateErrorCode, 'confirmation_required'>;
       message?: string;
+      update_hold?: UpdateSnapshot['update_hold'];
+      upgrade_result?: UpdateSnapshot['upgrade_result'];
     };
 
 export type UpdateInterruptionCounts = {
@@ -2328,6 +2421,7 @@ export type UpgradeResult = UpdateConfirmationRequired | {
   output: string | null;
   activation_notice?: string | null;
   restarting: boolean;
+  upgrade_result?: UpdateSnapshot['upgrade_result'];
   code?: string;
   error?: never;
 };
@@ -2378,7 +2472,42 @@ export type DependencyItem = {
   inspection_error?: { kind: string; message: string } | null;
   /** avault only: the binary cannot read the Vault key until the user authorizes it once. */
   authorization_required?: boolean;
+  /** Model Hub engine only: its own update channel (docs/plans/model-hub-engine-channel.md, section 5).
+   *  Releases are full build tags (`model-hub-engine-v8.0.63-2`). `latest_version` and `has_update`
+   *  above serve repair only; an update is offered from `available_release` and `update_state`. */
+  active_release?: string | null;
+  default_release?: string | null;
+  available_release?: string | null;
+  min_avibe_version?: string | null;
+  auto_update?: boolean;
+  update_state?: EngineUpdateState;
+  update_reason?: string | null;
+  last_checked_at?: string | null;
+  last_result?: string | null;
+  operation_id?: string | null;
 };
+
+/**
+ * The receipt of one engine check or update. A started operation is not an applied change: the
+ * outcome is the final `status` and `update_state`. `error` without a `job_id` means the request
+ * was refused before any work began (no controller, another operation running, a manifest override).
+ */
+export type EngineOperationReceipt = {
+  ok: boolean;
+  error?: string;
+  job_id?: string;
+  operation_id?: string;
+  kind?: 'check' | 'update';
+  status?: 'running' | 'succeeded' | 'failed';
+  update_state?: EngineUpdateState;
+  update_reason?: string | null;
+};
+
+export type EngineUpdateState =
+  | 'idle' | 'recovering' | 'checking' | 'up_to_date' | 'available' | 'requires_avibe_update'
+  | 'updating' | 'deferred' | 'applied' | 'rolling_back' | 'rolled_back' | 'withdrawing' | 'blocked'
+  | 'failed' | 'offline' | 'uncommissioned' | 'opted_out' | 'unavailable' | 'rejected'
+  | 'waiting_for_controller';
 
 /** avault's one-time macOS Keychain authorization (see vibe/avault_authorization.py). */
 export type AvaultAuthorizationAttempt = {
@@ -2420,7 +2549,7 @@ export type BackendConnectionState = {
   cli_status?: CliStatus | null;
   enabled: boolean;
   // external: launch capability only; the native backend owns authentication.
-  auth: 'subscription' | 'api_key' | 'external' | 'none' | 'unknown';
+  auth: 'subscription' | 'api_key' | 'agent_platform' | 'external' | 'none' | 'unknown';
   application: 'applied' | 'draining' | 'failed' | 'stopped' | 'unknown';
   ready: boolean;
   entry_eligible: boolean;
@@ -2445,7 +2574,8 @@ export type BackendRuntimeInfo = {
   ok: boolean;
   name?: string;
   enabled?: boolean;
-  auto_update?: boolean;
+  auto_update?: boolean | null;
+  auto_update_supported?: boolean;
   cli_path?: string;
   resolved_path?: string | null;
   installed?: boolean;
@@ -2595,6 +2725,50 @@ export type ClaudeAuthSaveResult = ClaudeAuthState & {
   reauth_channel?: 'hub';
 };
 
+export type AntigravityAuthMode =
+  | 'oauth-personal'
+  | 'oauth-business'
+  | 'gemini-api-key'
+  | 'agent-platform';
+
+export type AntigravityAuthState = {
+  ok: boolean;
+  auth_mode: AntigravityAuthMode | null;
+  active_auth_mode?: ActiveAuthMode | AntigravityAuthMode;
+  auth_mode_uncertain?: boolean;
+  authenticated: boolean;
+  credentials_present: boolean;
+  catalog_available: boolean;
+  cli_installed: boolean;
+  cli_version: string | null;
+  has_api_key: boolean;
+  api_key_masked: string | null;
+  base_url: string | null;
+  gcp_project: string | null;
+  gcp_location: string | null;
+  adc_present: boolean;
+  adc_command: string | null;
+  error?: string | null;
+  message?: string;
+};
+
+export type AntigravityAuthPayload = {
+  auth_mode: AntigravityAuthMode;
+  api_key?: string | null;
+  base_url?: string | null;
+  gcp_project?: string | null;
+  gcp_location?: string | null;
+};
+
+export type AntigravityAuthSaveResult = AntigravityAuthState & {
+  restart?: BackendRestartResult;
+  notices?: BackendNotice[];
+  partial?: boolean;
+  warning?: string;
+  detail?: string;
+  reauth_channel?: 'hub';
+};
+
 // One entry in the OpenCode provider grid. The full catalog is built
 // dynamically on the server by merging ``/provider`` + ``/provider/auth``
 // + ``/config/providers`` — there is **no** hard-coded list in the UI.
@@ -2619,6 +2793,8 @@ export type OAuthWebStartResult = {
   device_code?: string | null;
   awaiting_code?: boolean;
   callback_kind?: 'code' | 'device' | 'redirect' | null;
+  terminal_command?: string | null;
+  instructions?: string | null;
   error?: string;
   detail?: string;
   reauth_channel?: 'hub';
@@ -2634,6 +2810,8 @@ export type OAuthWebStatus = {
   device_code?: string | null;
   awaiting_code?: boolean;
   callback_kind?: 'code' | 'device' | 'redirect' | null;
+  terminal_command?: string | null;
+  instructions?: string | null;
   error?: string | null;
   reauth_channel?: 'hub';
 };
@@ -2663,6 +2841,10 @@ export type BackendAuthTestResult = {
   error?: string;
   detail?: string;
   reauth_channel?: 'hub';
+  authenticated?: boolean;
+  catalog_available?: boolean;
+  inference_verified?: boolean;
+  models?: string[];
 };
 
 export type OpencodeProvider = {
@@ -2781,8 +2963,22 @@ export type WebPushStatus = {
   subscription_count: number;
   current_subscription_enabled?: boolean;
   current_subscription_repairable?: boolean;
+  /**
+   * Binding this Avibe to an account stopped this subscription, and the page is open on the
+   * computer that runs it: it may be taken back with `binding_repair`. Not enabled, and not a
+   * choice of "off".
+   */
+  current_subscription_binding_retired?: boolean;
   normal_delivery?: WebPushNormalDelivery;
 };
+
+/**
+ * Why a subscription is posted, when it is more than keeping an existing one in step.
+ * `explicit_enable`: the person pressed the switch just now. `binding_repair`: the page, open in
+ * the foreground on the computer that runs Avibe, takes back the subscription binding stopped;
+ * never together with a background rotation. Neither on a retry whose origin is not known.
+ */
+export type WebPushSubscribeIntent = 'explicit_enable' | 'binding_repair';
 
 export type WebPushStatusPayload = {
   endpoint?: string;
@@ -2899,6 +3095,8 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // until the next return, which may never come while the tab stays open.
   const eventHeartbeatWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const eventConnectionStateRef = useRef<WorkbenchEventConnectionState>('reconnecting');
+  const eventStreamHasConnectedRef = useRef(false);
+  const eventStreamReconnectReasonRef = useRef<NativeStreamReconnectReason | null>(null);
   const eventReconnectLoopRef = useRef<WorkbenchEventReconnectLoop | null>(null);
   const resumeWorkbenchEventsRef = useRef<PageReactivationListener>(() => {});
   const rebuildWorkbenchEventsRef = useRef<() => void>(() => {});
@@ -2907,38 +3105,71 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const directHandoverRef = useRef({
     armed: true,
     running: false,
+    // The provider is gone: a hand-over still waiting for a quiet page ends.
+    disposed: false,
     lastAt: -Infinity,
-    // The shell's path is a direct address (not the relay), as last heard.
+    // The shell is on a path a page is handed over to, as last heard: a
+    // direct address, or, with a shell that names no path, direct at all.
     onDirectPath: false,
-    // In this usable stretch the shell was seen on the relay, or on a path
-    // it could not name: only then is reaching a direct address an upgrade.
-    sawOtherPath: false,
-    // The one re-arm for the relay-to-direct upgrade of this usable stretch
-    // was given; and the next hand-over is not held to the spacing.
-    upgradeUsed: false,
-    skipSpacingOnce: false,
-    // The bounds (DIRECT_HANDOVER_MAX_PER_PATH, DIRECT_HANDOVER_MAX_FRUITLESS):
-    // hand-overs made on the shell's current kind of path, and how many of
-    // the latest in a row were followed by a stream that still came in
-    // another way.
+    // The shell arrived there since the last hand-over: the next one is
+    // held to the short spacing only.
+    arrived: false,
+    // The last hand-over was half met: the next one is held to the short
+    // spacing only. And how many in a row the shell refused because another
+    // document of the instance was open: only the first of them is.
+    halfMet: false,
+    refusedForDocument: 0,
+    // The bounds (DIRECT_HANDOVER_MAX, DIRECT_HANDOVER_MAX_FRUITLESS):
+    // hand-overs made since the bounds last started again, and how many of
+    // the latest in a row, on the shell's current kind of path, were
+    // followed by a stream that still came in another way.
     boundsPath: null as NativeDirectPathKind | null,
-    onPathCount: 0,
+    count: 0,
     fruitless: 0,
     // A hand-over was made and its stream has not said yet how it came in.
     awaitingVerdict: false,
-    // The one pending retry, for when the spacing ends.
+    // The page has asked the shell and waits for its answer.
+    asking: false,
+    // The last hand-over closed nothing and kept nothing: the shell had no
+    // connection of this page's to close.
+    closedNothing: false,
+    // The one pending retry, and when it is due: for when the spacing ends,
+    // or sooner if something asks to look again before that.
     retryTimer: null as number | null,
+    retryAt: 0,
   });
   const attemptDirectHandoverRef = useRef<() => Promise<void>>(async () => {});
+  const askForDirectHandoverRef = useRef<() => void>(() => {});
   const openWorkbenchEventsRef = useRef<() => void>(() => {});
   const syncSessionDraftsRef = useRef<() => void>(() => {});
+  const recheckSealedReaderRef = useRef<() => void>(() => {});
   const stopWorkbenchEventsRef = useRef<() => void>(() => {});
+  const wakeBurstStateRef = useRef<{ announcedAt: number; timer: number | null }>({
+    announcedAt: -Infinity,
+    timer: null,
+  });
+  // Whether the active browser stream advertised opt-in WS `"ping"` support in
+  // its `connected` frame, the single in-flight wake-proof state (if any), and
+  // per-stream arrival/ping tracking (to stay outside the server's 1 s
+  // per-socket rate limit and reject stale pre-wake arrivals).
+  const eventPingSupportedRef = useRef(false);
+  const eventWakeProofRef = useRef<{
+    timer: ReturnType<typeof setTimeout> | null;
+    mode: 'ping' | 'fallback';
+    baselineHeartbeatSeq: number;
+    baselineFrameSeq: number;
+  } | null>(null);
+  const eventLastPingAtRef = useRef<number | null>(null);
+  const eventLastFrameAtRef = useRef<number | null>(null);
+  const eventHeartbeatSeqRef = useRef(0);
+  const eventFrameSeqRef = useRef(0);
   const sessionArchivedHandlersRef = useRef(new Set<(sessionId: string) => void>());
   const sessionDraftPersistence = useMemo(() => new SessionDraftPersistence(), []);
 
   const clearSessionDraftCaches = (sessionId: string) => {
     sessionDraftPersistence.clearSession(sessionId);
     sessionDraftAttachmentsCache.clear(sessionId);
+    forgetSessionUnacknowledgedSends(sessionId);
   };
 
   const convergeSessionArchived = (sessionId: string) => {
@@ -3110,6 +3341,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const clearReadCache = () => {
     readCacheRef.current.clear();
+    invalidateInFlightGets();
   };
 
   const clearReadCacheMatching = (predicate: (path: string) => boolean) => {
@@ -3118,6 +3350,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         readCacheRef.current.delete(path);
       }
     }
+    invalidateInFlightGets((path) => predicate(path));
   };
 
   const clearSessionReadCache = (sessionId: string) => {
@@ -3148,6 +3381,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     envelope?: WorkbenchEventEnvelope,
   ): Promise<void> => {
     clearReadCacheMatching(isAuthorizationSensitiveReadPath);
+    clearLiveSessionTitles();
     // Every local snapshot is an authorization-sensitive read too. Dropping them
     // here, not only overwriting them on the next read, keeps a document that
     // closes before that read from painting revoked rows on its next start.
@@ -3201,7 +3435,10 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // An answer, not a failed read: the session expired. Phase 1 cannot recheck
     // what this reader may still see once they sign back in, so the stored
     // history goes (docs/plans/local-sync-store.md decision D7).
-    if (session.remote && !session.authenticated) void wipeLocalStore();
+    if (session.remote && !session.authenticated) {
+      clearLiveSessionTitles();
+      void wipeLocalStore();
+    }
     void checkAccessDigest(session);
     return session;
   };
@@ -3209,11 +3446,18 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   /** The stream may have missed something. Tail claims end, a remote reader's
    *  access is checked again (an ``authorization.changed`` the stream missed
    *  would otherwise go unnoticed), and every surface catches up. */
-  const announceStreamGap = () => {
+  const announceStreamGap = ({ evictInFlight = true }: { evictInFlight?: boolean } = {}) => {
+    // Evict pre-gap / pre-handshake in-flight GETs before dispatching `onConnected`
+    // so catch-up readers never join a response started before the subscription
+    // or recovery, while still deduplicating simultaneous `onConnected` callers.
+    if (evictInFlight) invalidateInFlightGets();
     noteLocalStoreStreamGap();
+    clearLiveSessionTitles();
     if (remoteReaderRef.current) void readAuthSession({ quiet: true }).catch(() => undefined);
     // A voice answer changed while the stream was away (``voice.consent.updated``) is read again.
     void refreshVoiceConsent();
+    // An in-place instance update reconnects the stream: re-probe any unpinned device-channel state.
+    void reprobeDeviceChannelOnStreamReconnect(apiFetch);
     dispatchToWorkbenchHandlers((handlers) => handlers.onConnected?.());
   };
 
@@ -3229,6 +3473,79 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => window.removeEventListener('storage', onStorage);
   }, []);
 
+  // The reader was forgotten (sign-out, here or in another tab): what they typed
+  // and had not sent goes with them, from storage and from memory, and a request
+  // started for them answers into nothing. Another reader's drafts are accepted
+  // again once one is known. An ordinary network failure never comes here.
+  useEffect(() => {
+    let discards = 0;
+    // Sealed by another tab's sign-out and not yet confirmed gone: this tab asks
+    // again (see ``recheckReader``) until the instance names a reader or the
+    // tab is closed.
+    let sealedByOtherTab = false;
+    let checking = false;
+    let lastCheckAt = 0;
+    const discardDrafts = () => {
+      discards += 1;
+      sealedByOtherTab = false;
+      sessionDraftPersistence.discardAll();
+      sessionDraftAttachmentsCache.discardAll();
+      clearReadCache();
+    };
+    // A plain read of who the instance says the reader is. It must not go through
+    // ``readAuthSession``: that forgets a revoked reader, which tells every other
+    // tab to read again, and so on without end.
+    const recheckReader = () => {
+      if (!sealedByOtherTab || checking || Date.now() - lastCheckAt < RESEAL_RECHECK_MIN_MS) return;
+      checking = true;
+      lastCheckAt = Date.now();
+      const seen = discards;
+      void apiFetch('/api/session')
+        .then((res) => (res.ok ? res.json() : null))
+        .then((payload) => {
+          if (seen !== discards || !sealedByOtherTab || !payload) return;
+          const session = normalizeSessionInfo(payload);
+          if (session.remote && session.authenticated && session.authorization_state === 'current') {
+            sealedByOtherTab = false;
+            sessionDraftPersistence.reopen();
+            sessionDraftAttachmentsCache.reopen();
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => { checking = false; });
+    };
+    recheckSealedReaderRef.current = recheckReader;
+    const stopForget = subscribeLocalSnapshotForget(discardDrafts);
+    const stopPrincipal = subscribeLocalSnapshotPrincipal((next) => {
+      if (!next) return;
+      sessionDraftPersistence.reopen();
+      sessionDraftAttachmentsCache.reopen();
+    });
+    // Another tab signed out: it bumped the shared generation (or emptied the
+    // whole origin, which reads as a null key).
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== SIGN_OUT_GENERATION_KEY) return;
+      discardDrafts();
+      sealedByOtherTab = true;
+      // An answer still out belongs to the previous event and is ignored.
+      checking = false;
+      lastCheckAt = 0;
+      recheckReader();
+    };
+    // The person coming back to this tab may have signed in again elsewhere
+    // meanwhile, which no event announces.
+    const stopReactivation = onPageReactivated(() => recheckReader());
+    window.addEventListener('storage', onStorage);
+    return () => {
+      stopForget();
+      stopPrincipal();
+      stopReactivation();
+      recheckSealedReaderRef.current = () => {};
+      window.removeEventListener('storage', onStorage);
+    };
+    // eslint-disable-next-line react-hooks-js/exhaustive-deps
+  }, [sessionDraftPersistence]);
+
   // Feed a locally-synthesized session.activity event through the SAME handler
   // set + read-cache invalidation the SSE 'session.activity' listener uses, so a
   // client-originated change (e.g. a visibility PATCH) reconciles every workbench
@@ -3242,16 +3559,47 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const setWorkbenchEventConnectionState = (state: WorkbenchEventConnectionState) => {
     if (eventConnectionStateRef.current === state) return;
+    const previous = eventConnectionStateRef.current;
     eventConnectionStateRef.current = state;
+    if (state === 'connected') {
+      if (eventStreamHasConnectedRef.current && previous === 'reconnecting') {
+        reportNativeStreamReconnect(eventStreamReconnectReasonRef.current ?? 'other');
+        eventStreamReconnectReasonRef.current = null;
+      }
+      eventStreamHasConnectedRef.current = true;
+    }
     // Every path that loses the stream (an error, a failed heartbeat, a stop, a
     // controller leg going down) passes here; the local store must know at once.
     noteLocalStoreStreamState(state === 'connected');
     dispatchToWorkbenchHandlers((handlers) => handlers.onConnectionState?.(state));
   };
 
+  const clearWorkbenchWakeProof = () => {
+    const proof = eventWakeProofRef.current;
+    if (!proof) return;
+    if (proof.timer !== null) clearTimeout(proof.timer);
+    eventWakeProofRef.current = null;
+  };
+
+  const noteWorkbenchStreamFrame = (kind: 'heartbeat' | 'other') => {
+    eventLastFrameAtRef.current = Date.now();
+    eventFrameSeqRef.current += 1;
+    if (kind === 'heartbeat') eventHeartbeatSeqRef.current += 1;
+    const proof = eventWakeProofRef.current;
+    if (!proof) return;
+    // A ping proof is satisfied ONLY by a heartbeat frame arriving after the
+    // ping (a pre-suspension buffered event must not mask a dead socket). The
+    // no-ping fallback (older server / SSE) accepts any stream frame.
+    if (kind === 'heartbeat' || proof.mode === 'fallback') {
+      clearWorkbenchWakeProof();
+    }
+  };
+
   const parseWorkbenchEnvelope = <T,>(raw: string): WorkbenchEventEnvelope<T> | null => {
     try {
-      return JSON.parse(raw) as WorkbenchEventEnvelope<T>;
+      const parsed = JSON.parse(raw) as WorkbenchEventEnvelope<T>;
+      noteWorkbenchStreamFrame('other');
+      return parsed;
     } catch (err) {
       console.error('[workbench-events] parse failed', err, raw);
       return null;
@@ -3276,7 +3624,12 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // must earn its own, including the right to be watched on a timer.
     eventHeartbeatAtRef.current = null;
     eventHeartbeatClockAtRef.current = null;
+    eventPingSupportedRef.current = false;
+    eventLastPingAtRef.current = null;
+    eventLastFrameAtRef.current = null;
+    clearWorkbenchWakeProof();
     clearWorkbenchHeartbeatWatchdog();
+    invalidateInFlightGets();
   };
 
   /**
@@ -3312,14 +3665,18 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
    * timeouts. The handshake says a stream that is open can also reach handlers.
    * Neither survives suspension: a backgrounded tab can have its socket dropped
    * and be resumed with the connection still reported `OPEN` and no `error` ever
-   * delivered, so only a recent heartbeat distinguishes a quiet stream from that
-   * zombie.
+   * delivered, so only a fresh heartbeat — or, before the first heartbeat has
+   * come due, the server's freshly declared cadence clock (`eventHeartbeatClockAtRef`)
+   * with the watchdog armed — distinguishes a live socket from a zombie. Gap
+   * coverage (`streamCoveredGap`) still requires an actual heartbeat inside the
+   * gap (`eventHeartbeatAtRef`), so a brief return before the first heartbeat
+   * still catches consumers up once without force-recycling a healthy stream.
    */
   const isWorkbenchBrowserLegLive = () =>
     eventSourceRef.current?.readyState === EventSource.OPEN &&
     workbenchEventHandshake() !== null &&
     isWorkbenchHeartbeatFresh(
-      eventHeartbeatAtRef.current,
+      eventHeartbeatAtRef.current ?? eventHeartbeatClockAtRef.current,
       eventHeartbeatIntervalRef.current,
       Date.now(),
     );
@@ -3331,7 +3688,15 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
    * consumers recover through the reconnect's `connected`, so a path that
    * skipped any of these steps would strand them.
    */
-  const failWorkbenchEventStream = () => {
+  const noteStreamReconnectReason = (reason: NativeStreamReconnectReason, { overwrite = false } = {}) => {
+    if (!eventStreamHasConnectedRef.current) return;
+    if (overwrite || eventStreamReconnectReasonRef.current === null) {
+      eventStreamReconnectReasonRef.current = reason;
+    }
+  };
+
+  const failWorkbenchEventStream = (reason: NativeStreamReconnectReason = 'other') => {
+    noteStreamReconnectReason(reason, { overwrite: reason === 'link_ended' });
     closeActiveWorkbenchEventSource();
     setWorkbenchEventConnectionState('reconnecting');
     dispatchToWorkbenchHandlers((handlers) => handlers.onEventBridgeStatus?.({ connected: false }));
@@ -3366,7 +3731,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         armWorkbenchHeartbeatWatchdog();
         return;
       }
-      failWorkbenchEventStream();
+      failWorkbenchEventStream('liveness');
     }, Math.max(0, staleAt - Date.now()));
   };
 
@@ -3401,7 +3766,176 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     eventHeartbeatAtRef.current = now;
     eventHeartbeatClockAtRef.current = now;
     if (intervalMs !== undefined) eventHeartbeatIntervalRef.current = intervalMs;
+    noteWorkbenchStreamFrame('heartbeat');
     armWorkbenchHeartbeatWatchdog();
+  };
+
+  /**
+   * Make a kept stream prove itself after a foreground return so a zombie
+   * socket does not sit quiet for up to the 45 s watchdog.
+   *
+   * - On ping-enabled WS: sends one `"ping"`, retries ONCE at 3 s if no
+   *   heartbeat arrived yet (handling slow mobile radio wakes or a dropped
+   *   ping), and recycles at 5 s (yielding one macrotask first so already-queued
+   *   message tasks run before deciding). Only a heartbeat arriving after the
+   *   ping clears a ping proof.
+   * - On older servers / SSE: never sends `"ping"`; tightens recycle to one
+   *   missed heartbeat + 3 s grace, cleared by any incoming frame.
+   */
+  const armWorkbenchWakeProof = (source: EventSource, survivedTheGap: boolean) => {
+    if (
+      eventSourceRef.current !== source
+      || source.readyState !== EventSource.OPEN
+      || eventWakeProofRef.current !== null
+    ) return;
+    const now = Date.now();
+    const lastHeartbeatAt = eventHeartbeatAtRef.current;
+    const canPing = eventPingSupportedRef.current;
+    // If a heartbeat literally just landed (within 3 s) and covered the gap,
+    // the socket already proved itself right now; otherwise probe on WS, or on
+    // an older server / SSE tighten to one missed heartbeat + grace when the
+    // gap was not already covered by a heartbeat.
+    if (survivedTheGap && (!canPing || (lastHeartbeatAt !== null && now - lastHeartbeatAt < WORKBENCH_EVENT_WAKE_PROOF_MS))) {
+      return;
+    }
+
+    const hasProofArrival = (mode: 'ping' | 'fallback', baselineHeartbeatSeq: number, baselineFrameSeq: number) => (
+      mode === 'ping'
+        ? eventHeartbeatSeqRef.current > baselineHeartbeatSeq && eventHeartbeatAtRef.current !== null
+        : eventFrameSeqRef.current > baselineFrameSeq && eventLastFrameAtRef.current !== null
+    );
+
+    const scheduleFinalRecycle = (
+      mode: 'ping' | 'fallback',
+      baselineHeartbeatSeq: number,
+      baselineFrameSeq: number,
+      delayMs: number,
+    ) => {
+      const proof = {
+        timer: null as ReturnType<typeof setTimeout> | null,
+        mode,
+        baselineHeartbeatSeq,
+        baselineFrameSeq,
+      };
+      eventWakeProofRef.current = proof;
+      proof.timer = setTimeout(() => {
+        if (eventWakeProofRef.current !== proof) return;
+        // Yield one macrotask so any already-queued WebSocket/EventSource
+        // message task runs and stamps arrival before we recycle the socket.
+        proof.timer = setTimeout(() => {
+          if (eventWakeProofRef.current !== proof) return;
+          eventWakeProofRef.current = null;
+          if (
+            eventSourceRef.current !== source
+            || document.visibilityState !== 'visible'
+            || hasProofArrival(mode, baselineHeartbeatSeq, baselineFrameSeq)
+          ) return;
+          failWorkbenchEventStream('liveness');
+          getWorkbenchEventReconnectLoop().wake();
+        }, 0);
+      }, delayMs);
+    };
+
+    const scheduleFallback = (atNow: number) => {
+      const clockAt = eventHeartbeatAtRef.current ?? eventHeartbeatClockAtRef.current;
+      if (survivedTheGap || clockAt === null) return;
+      scheduleFinalRecycle(
+        'fallback',
+        eventHeartbeatSeqRef.current,
+        eventFrameSeqRef.current,
+        workbenchEventWakeProofDelayMs({
+          pingSent: false,
+          lastClockAt: clockAt,
+          intervalMs: eventHeartbeatIntervalRef.current,
+          now: atNow,
+        }),
+      );
+    };
+
+    const startPingProof = (atNow: number) => {
+      const baselineHeartbeatSeq = eventHeartbeatSeqRef.current;
+      const baselineFrameSeq = eventFrameSeqRef.current;
+      const pingSent = pingWorkbenchEventSource(source);
+      if (!pingSent) {
+        scheduleFallback(atNow);
+        return;
+      }
+      eventLastPingAtRef.current = atNow;
+      const proof = {
+        timer: null as ReturnType<typeof setTimeout> | null,
+        mode: 'ping' as const,
+        baselineHeartbeatSeq,
+        baselineFrameSeq,
+      };
+      eventWakeProofRef.current = proof;
+      // Retry ONCE at 3 s if no heartbeat arrived yet, then recycle at 5 s.
+      proof.timer = setTimeout(() => {
+        if (eventWakeProofRef.current !== proof) return;
+        if (
+          eventSourceRef.current !== source
+          || source.readyState !== EventSource.OPEN
+          || document.visibilityState !== 'visible'
+          || hasProofArrival('ping', baselineHeartbeatSeq, baselineFrameSeq)
+        ) {
+          eventWakeProofRef.current = null;
+          return;
+        }
+        const retryNow = Date.now();
+        if (
+          workbenchEventPingCooldownRemainingMs({
+            lastPingAt: eventLastPingAtRef.current,
+            lastHeartbeatAt: eventHeartbeatAtRef.current,
+            now: retryNow,
+          }) === 0
+        ) {
+          if (pingWorkbenchEventSource(source)) {
+            eventLastPingAtRef.current = retryNow;
+          }
+        }
+        scheduleFinalRecycle(
+          'ping',
+          baselineHeartbeatSeq,
+          baselineFrameSeq,
+          WORKBENCH_EVENT_WAKE_PROOF_RETRY_MS,
+        );
+      }, WORKBENCH_EVENT_WAKE_PROOF_MS);
+    };
+
+    if (canPing) {
+      const cooldownMs = workbenchEventPingCooldownRemainingMs({
+        lastPingAt: eventLastPingAtRef.current,
+        lastHeartbeatAt,
+        now,
+      });
+      if (cooldownMs > 0) {
+        // Stay outside the server's 1 s per-socket ping rate limit when a
+        // second wake (e.g. delayed `online`) arrives right after a ping reply.
+        // A heartbeat arriving during the cooldown cancels this timer cleanly.
+        const proof = {
+          timer: null as ReturnType<typeof setTimeout> | null,
+          mode: 'ping' as const,
+          baselineHeartbeatSeq: eventHeartbeatSeqRef.current,
+          baselineFrameSeq: eventFrameSeqRef.current,
+        };
+        eventWakeProofRef.current = proof;
+        proof.timer = setTimeout(() => {
+          if (eventWakeProofRef.current !== proof) return;
+          eventWakeProofRef.current = null;
+          if (
+            eventSourceRef.current !== source
+            || source.readyState !== EventSource.OPEN
+            || document.visibilityState !== 'visible'
+            || hasProofArrival('ping', proof.baselineHeartbeatSeq, proof.baselineFrameSeq)
+          ) return;
+          startPingProof(Date.now());
+        }, cooldownMs);
+        return;
+      }
+      startPingProof(now);
+      return;
+    }
+
+    scheduleFallback(now);
   };
 
   function reconnectWorkbenchEventSource(): void {
@@ -3439,8 +3973,9 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     let source: EventSource;
     try {
-      source = new EventSource('/api/events');
+      source = createWorkbenchEventSource('/api/events');
     } catch (err) {
+      noteStreamReconnectReason('error');
       setWorkbenchEventConnectionState('reconnecting');
       getWorkbenchEventReconnectLoop().failed();
       const event = err instanceof Event ? err : new Event('error');
@@ -3454,6 +3989,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     getWorkbenchEventReconnectLoop().attemptStarted();
     source.addEventListener('connected', (e: MessageEvent) => {
       if (eventSourceRef.current !== source) return;
+      noteWorkbenchStreamFrame('other');
       // Deliberately no stamp here. This frame proves the stream is alive now,
       // which is not the question: the question is whether it will still be
       // proving that in a minute, and only a heartbeat answers it. Seeding from
@@ -3471,38 +4007,38 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           sub_id?: number;
           interval_ms?: unknown;
           via?: unknown;
+          ping?: unknown;
           address_receipt?: unknown;
           type?: string;
           data?: unknown;
         };
         const sourceKind = typeof parsed.sub_id === 'number' ? 'browser' : 'controller';
-        if (sourceKind === 'browser') rememberAddressReceipt(parsed.address_receipt);
+        if (sourceKind === 'browser') {
+          eventPingSupportedRef.current = parsed.ping === true;
+          rememberAddressReceipt(parsed.address_receipt);
+        }
         // How this very stream reached the instance (ui/design: mobile-app/direct-tag).
         if (sourceKind === 'browser') {
           setLiveStreamVia(parsed.via === 'direct' || parsed.via === 'other' ? parsed.via : null);
           const handover = directHandoverRef.current;
-          if (parsed.via === 'direct') {
+          // The stream is a connection of its own: the verdict on a
+          // hand-over is the stream's word and the latest request's
+          // together. The stream's own reconnect begins with a request, so
+          // that request's word is the newer of the two.
+          // This handshake is the verdict on the hand-over before it,
+          // whatever it says: a stream that does not say how it came in
+          // must not leave the next hand-over waiting for one.
+          const judged = handover.awaitingVerdict;
+          handover.awaitingVerdict = false;
+          if (pageOnDirectPath()) {
             // The page is on the direct path: nothing more is handed over
-            // while its stream says so.
-            handover.awaitingVerdict = false;
+            // while both say so.
             handover.fruitless = 0;
-          } else if (parsed.via === 'other') {
-            if (handover.awaitingVerdict) {
-              // The hand-over before this stream did not move it.
-              handover.awaitingVerdict = false;
-              handover.fruitless += 1;
-            }
-            // A stream that says it did not come in directly while the App
-            // prefers direct (it opened on a pooled public connection, as on
-            // a first load, or fell back to one): hand it over, within the
-            // hand-over's own bounds. With a shell on a direct address this
-            // arms it again, so a page that fell back comes back by itself.
-            if (nativeDirectPreference() === 'direct') {
-              if (nativeDirectPathReported() && isDirectAddressPath(nativeDirectPathKind())) {
-                handover.armed = true;
-              }
-              void attemptDirectHandoverRef.current();
-            }
+            handover.halfMet = false;
+          } else if (pageVia() === 'other') {
+            // The hand-over before this stream did not move the page.
+            if (judged) handover.fruitless += 1;
+            askForDirectHandoverRef.current();
           }
         }
         eventConnectionRef.current = {
@@ -3581,6 +4117,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
     // This account's voice answer changed in another tab or on another device (lib/voiceConsent).
     source.addEventListener('voice.consent.updated', () => {
+      if (eventSourceRef.current === source) noteWorkbenchStreamFrame('other');
       void refreshVoiceConsent();
     });
     // The stream's own last frame when this address stops being this Avibe's:
@@ -3589,6 +4126,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       handleAddressRetiredFrame(e.data);
     });
     source.addEventListener('remote.authorization', (e: MessageEvent) => {
+      if (eventSourceRef.current === source) noteWorkbenchStreamFrame('other');
       try {
         const payload = JSON.parse(e.data) as { state?: RemoteAuthorizationState };
         if (payload.state) reportRemoteAuthorizationState(payload.state);
@@ -3625,6 +4163,9 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!envelope) return;
       if (envelope.data.session_id) {
         clearSessionReadCache(envelope.data.session_id);
+        if (envelope.data.event === 'updated' && 'title' in envelope.data) {
+          setLiveSessionTitle(envelope.data.session_id, envelope.data.title);
+        }
         if (envelope.data.event === 'archived') {
           clearSessionDraftCaches(envelope.data.session_id);
         }
@@ -3652,6 +4193,9 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const envelope = parseWorkbenchEnvelope<InboxSession>(e.data);
       if (!envelope) return;
       clearSessionReadCache(envelope.data.session_id);
+      if (envelope.data.session_id && 'title' in envelope.data) {
+        setLiveSessionTitle(envelope.data.session_id, envelope.data.title);
+      }
       dispatchToWorkbenchHandlers((handlers) => {
         handlers.onAny?.(envelope);
         handlers.onInboxSessionUpdated?.(envelope.data);
@@ -3770,13 +4314,21 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
     source.onerror = (err) => {
       if (eventSourceRef.current !== source) return;
-      failWorkbenchEventStream();
+      failWorkbenchEventStream('error');
       // EventSource does not expose a failed response's status or JSON body.
       // Probe through apiFetch, then inspect the successful /api/session form;
-      // both 401s and the 200 refresh payload enter the shared login recovery.
-      void apiFetch('/api/session', { cache: 'no-store' })
-        .then(recoverRemoteAuthFromSessionProbe)
-        .catch(() => undefined);
+      // both 401s and a 200 `authenticated: false` enter the shared login recovery.
+      //
+      // Not from a hidden page in a shell with a direct path
+      // (`nativeDirectPageHidden`): the request would take the page off that
+      // path. Nothing is lost by waiting: no stream opens while the page is
+      // hidden, and the one the return opens reads the session itself and
+      // fails into this probe.
+      if (!nativeDirectPageHidden()) {
+        void apiFetch('/api/session', { cache: 'no-store' })
+          .then(recoverRemoteAuthFromSessionProbe)
+          .catch(() => undefined);
+      }
       dispatchToWorkbenchHandlers((handlers) => handlers.onError?.(err));
     };
   }
@@ -3790,6 +4342,8 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     closeActiveWorkbenchEventSource();
     eventReconnectLoopRef.current?.stop();
     eventReconnectLoopRef.current = null;
+    eventStreamHasConnectedRef.current = false;
+    eventStreamReconnectReasonRef.current = null;
     setWorkbenchEventConnectionState('reconnecting');
   };
   stopWorkbenchEventsRef.current = stopWorkbenchEventSource;
@@ -3811,6 +4365,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
    */
   const wakeWorkbenchEvents: PageReactivationListener = (awaySince) => {
     if (eventHandlersRef.current.size === 0 || document.visibilityState !== 'visible') return;
+    const sourceBeforeWake = eventSourceRef.current;
     // Read before waking, because waking is what changes the answer.
     //
     // Two questions, asked separately because they have different subjects. The
@@ -3830,6 +4385,9 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // The indicator belongs to whoever opens a stream: openWorkbenchEventSource
     // marks it reconnecting on every attempt. Announcing it here instead made a
     // wake that keeps a live stream flash "reconnecting" over a healthy one.
+    if (!isWorkbenchBrowserLegLive()) {
+      noteStreamReconnectReason('liveness');
+    }
     getWorkbenchEventReconnectLoop().wake();
     // Timers are not trustworthy across a hidden period -- throttled, frozen,
     // or fired while hidden and declined -- so re-establish the watch on a
@@ -3837,6 +4395,9 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // Idempotent: it re-arms off the surviving clock, and declines for a stream
     // that was recycled or never declared a cadence.
     armWorkbenchHeartbeatWatchdog();
+    if (sourceBeforeWake && eventSourceRef.current === sourceBeforeWake) {
+      armWorkbenchWakeProof(sourceBeforeWake, survivedTheGap);
+    }
     // This edge owns its own catch-up. Deferring it to the replacement stream's
     // handshake would make recovery depend on the thing being recovered: a
     // server that is down, an offline network, or a backoff wait leaves the
@@ -3847,7 +4408,27 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // replacement's later `connected` is a second catch-up in exactly the case
     // that already paid for two.
     if (!survivedTheGap) {
-      announceStreamGap();
+      const burst = wakeBurstStateRef.current;
+      burst.announcedAt = Date.now();
+      if (burst.timer !== null) window.clearTimeout(burst.timer);
+      // Coalesce only signals from the same synchronous foreground-wake tick;
+      // a subsequent `online` event arriving in a later task (e.g. lid-open
+      // Wi-Fi reassociation without an `offline` event) always refreshes.
+      burst.timer = window.setTimeout(() => {
+        burst.timer = null;
+        burst.announcedAt = -Infinity;
+      }, 0);
+      if (awaySince !== null) {
+        // Evict reads started before the page left OR while the page was away
+        // (background reads during suspension), while keeping reads genuinely
+        // launched on this return by sibling `onPageReactivated` listeners.
+        invalidateInFlightGets((_path, startedAt, startedWhileActive) => (
+          !startedWhileActive || startedAt < awaySince
+        ));
+        announceStreamGap({ evictInFlight: false });
+      } else {
+        announceStreamGap();
+      }
     }
   };
   resumeWorkbenchEventsRef.current = wakeWorkbenchEvents;
@@ -3865,98 +4446,126 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
    * fails by itself and is never sent again. A change of the preferred path
    * alone does not come here.
    */
-  const rebuildWorkbenchEventsAfterClosure = () => {
+  const rebuildWorkbenchEventsAfterClosure = (reason: NativeStreamReconnectReason = 'link_ended') => {
     if (eventHandlersRef.current.size === 0) return;
-    failWorkbenchEventStream();
+    failWorkbenchEventStream(reason);
     getWorkbenchEventReconnectLoop().wake();
   };
-  rebuildWorkbenchEventsRef.current = rebuildWorkbenchEventsAfterClosure;
+  rebuildWorkbenchEventsRef.current = () => rebuildWorkbenchEventsAfterClosure('link_ended');
 
   /**
    * The App's direct path became usable while this page's live stream still
    * runs on the public connection it loaded on. WebKit keeps reusing a pooled
    * connection, so a rebuilt stream alone would stay on it
-   * (docs/plans/remote-direct-ios.md section 2). Once per usable stretch, and
-   * at most every DIRECT_HANDOVER_SPACING_MS: when nothing of this page is
-   * using the network (no request waiting for its answer, no WebSocket open),
-   * the stream is closed, the shell closes the public connections for this
-   * host that have gone quiet (`direct.handover`), and the stream is opened
-   * again, now over a new connection that takes the direct path. A page that
-   * is not quiet within DIRECT_HANDOVER_QUIET_WAIT_MS skips it; the next
-   * status read on a resume, or the next change, tries again. Nothing is
-   * replayed. Without `direct` version 2 nothing happens.
+   * (docs/plans/remote-direct-ios.md section 2). So the page moves itself:
+   * as soon as nothing of it is using the network (no request waiting for
+   * its answer, no WebSocket open, no same-origin frame), the stream is
+   * closed, the shell closes the public connections for this host that have
+   * gone quiet (`direct.handover`), and the stream is opened again, now over
+   * a new connection that takes the direct path. Nothing is replayed, and
+   * nothing that is in flight is touched: a busy page is waited for, for as
+   * long as the hand-over is still wanted, and handed over when its last
+   * request ends. Without `direct` version 2 nothing happens.
    *
-   * It comes back by itself: an attempt that the spacing or a busy page held
-   * off is made again when the spacing ends, but only while the live stream
-   * itself says it came in another way; and such a stream arms it again while
-   * the shell is on a direct address. That is bounded, so a page cannot flap:
-   * never sooner than the spacing; at most DIRECT_HANDOVER_MAX_PER_PATH
-   * hand-overs on one path of the shell; and none after
+   * It is wanted while the shell prefers direct, on a direct address if the
+   * shell names its path (never on the relay), and the live stream has not
+   * said it came in directly. One hand-over per usable stretch, and it comes
+   * back by itself: a stream that says it came in another way while the
+   * shell is on a direct address arms it again, and an attempt the spacing
+   * held off is made again when the spacing ends, but only while the live
+   * stream itself says it came in another way.
+   *
+   * That is bounded, so a page cannot flap. Never two hand-overs closer than
+   * DIRECT_HANDOVER_ARRIVAL_SPACING_MS, which is all that holds the first
+   * one after the shell arrives at a direct path; every repeat on the same
+   * path waits DIRECT_HANDOVER_SPACING_MS. At most DIRECT_HANDOVER_MAX in
+   * all, whatever the path does, and none after
    * DIRECT_HANDOVER_MAX_FRUITLESS in a row whose stream still came in another
-   * way. The counts start again when the shell's kind of path changes, or
-   * after DIRECT_HANDOVER_BOUNDS_RESET_MS without a hand-over. A stream that
-   * says it came in directly is never handed over.
+   * way, until the shell's kind of path changes; both start again after
+   * DIRECT_HANDOVER_BOUNDS_RESET_MS without a hand-over. A stream that says
+   * it came in directly is never handed over.
    */
   const scheduleDirectHandoverRetry = (delayMs: number) => {
     const state = directHandoverRef.current;
-    if (state.retryTimer !== null) return;
+    const delay = Math.max(0, delayMs);
+    const due = Date.now() + delay;
+    if (state.retryTimer !== null) {
+      // One retry at a time, at the earlier of the two moments.
+      if (state.retryAt <= due) return;
+      window.clearTimeout(state.retryTimer);
+    }
+    state.retryAt = due;
     state.retryTimer = window.setTimeout(() => {
       state.retryTimer = null;
-      // Only on the stream's own word. One that has not said how it came in
-      // (it is still opening, or the instance does not report it) is left
+      // Only on the instance's own word, the stream's or the latest
+      // request's. A page that has not been told how it came in (its stream
+      // is still opening, or the instance does not report it) is left
       // alone: unknown is not "not direct".
-      if (liveStreamVia() === 'other') void attemptDirectHandoverRef.current();
-    }, Math.max(0, delayMs));
+      if (pageVia() === 'other') void attemptDirectHandoverRef.current();
+    }, delay);
   };
   const attemptDirectHandover = async () => {
     const state = directHandoverRef.current;
-    if (!state.armed || state.running || !nativeDirectHandoverAvailable()) return;
-    // Only while the shell prefers direct. Its events come here with that
-    // preference; a retry set earlier can fire after it went to the public
-    // path, and a shell that does not report its path has no other gate.
-    if (nativeDirectPreference() !== 'direct') return;
-    // With a shell that reports its path: only onto a direct address, never
-    // while its connection runs through the relay. A stream moved there would
-    // race the public path over the relay and lose, and nothing would move it
-    // again when the direct address comes.
-    if (nativeDirectPathReported() && !isDirectAddressPath(nativeDirectPathKind())) return;
+    // Wanted: armed, and only while the shell prefers direct (its events
+    // come here with that preference; a retry set earlier can fire after it
+    // went to the public path, and a shell that does not report its path has
+    // no other gate). With a shell that reports its path, only onto a direct
+    // address, never while its connection runs through the relay: a stream
+    // moved there would race the public path over the relay and lose, and
+    // nothing would move it again when the direct address comes. And not a
+    // page that already came in through the direct ingress, by its stream
+    // and by its latest request.
+    // Asked now, again each time a busy page is looked at, and so once more
+    // before anything is closed: the wait can take long, and the shell's
+    // path may have gone back to the relay or to the public path meanwhile;
+    // a later return to a direct address tries again.
+    const wanted = () => (
+      state.armed
+      && !state.disposed
+      && nativeDirectPreference() === 'direct'
+      && (!nativeDirectPathReported() || isDirectAddressPath(nativeDirectPathKind()))
+      && !pageOnDirectPath()
+    );
+    if (state.running || !nativeDirectHandoverAvailable() || !wanted()) return;
+    // The last hand-over has no verdict yet (its stream has not opened
+    // again): the next one waits for it, so that each is judged by its own
+    // stream and a short retry cannot run ahead of the bound on fruitless
+    // ones. The handshake asks again. An arrival at a direct address does
+    // not wait: it is a new path.
+    if (state.awaitingVerdict && !state.arrived) return;
     const sinceLast = Date.now() - state.lastAt;
     if (sinceLast >= DIRECT_HANDOVER_BOUNDS_RESET_MS) {
-      state.onPathCount = 0;
+      state.count = 0;
       state.fruitless = 0;
     }
     if (
-      state.onPathCount >= DIRECT_HANDOVER_MAX_PER_PATH
+      state.count >= DIRECT_HANDOVER_MAX
       || state.fruitless >= DIRECT_HANDOVER_MAX_FRUITLESS
     ) return;
-    if (!state.skipSpacingOnce && sinceLast < DIRECT_HANDOVER_SPACING_MS) {
-      scheduleDirectHandoverRetry(DIRECT_HANDOVER_SPACING_MS - sinceLast);
+    const spacing = state.arrived || state.halfMet
+      ? DIRECT_HANDOVER_ARRIVAL_SPACING_MS
+      : DIRECT_HANDOVER_SPACING_MS;
+    if (sinceLast < spacing) {
+      scheduleDirectHandoverRetry(spacing - sinceLast);
       return;
     }
+    // Before the shell's first answer there is no stream to hand over: the
+    // one that opens with it says how it came in, and that is heard here.
     if (nativeDirectBaselineState() !== 'ready' || eventHandlersRef.current.size === 0) return;
-    // Already there: the live stream said it came in through the direct
-    // ingress.
-    if (liveStreamVia() === 'direct') return;
     state.running = true;
     try {
-      const quiet = await waitForQuietPage(DIRECT_HANDOVER_QUIET_WAIT_MS);
-      if (!quiet) {
-        // Nothing was closed. Tried again a spacing from now, if the stream
-        // still says it came in another way.
-        if (state.armed) scheduleDirectHandoverRetry(DIRECT_HANDOVER_SPACING_MS);
-        return;
-      }
-      if (!state.armed) return;
-      // The wait can take seconds: the shell's path may have gone back to
-      // the relay meanwhile. Checked again before the arm is spent and
-      // anything is closed; a later return to a direct address tries again.
-      if (nativeDirectPathReported() && !isDirectAddressPath(nativeDirectPathKind())) return;
-      if (liveStreamVia() === 'direct') return;
+      // Nothing is closed while the page uses the network. The arm is not
+      // spent by waiting.
+      if (!(await waitForQuietPage(wanted))) return;
       state.armed = false;
-      state.skipSpacingOnce = false;
+      state.arrived = false;
+      state.halfMet = false;
       state.lastAt = Date.now();
-      state.onPathCount += 1;
+      state.count += 1;
       state.awaitingVerdict = true;
+      state.closedNothing = false;
+      state.asking = true;
+      noteStreamReconnectReason('other');
       closeActiveWorkbenchEventSource();
       setWorkbenchEventConnectionState('reconnecting');
       // No new request may reuse a public connection while the shell decides
@@ -3966,28 +4575,111 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         result = await nativeDirectHandover();
       } finally {
+        state.asking = false;
         releaseRequests();
       }
+      state.closedNothing = result !== null && result.skipped === undefined && result.closed === 0 && result.kept === 0;
       // Opened again at once, and its handshake announces the gap, as after a
       // closure.
-      rebuildWorkbenchEventsAfterClosure();
+      rebuildWorkbenchEventsAfterClosure('other');
       // The shell could not move everything (it skipped, kept a busy
       // connection, or did not answer): the stream may have landed on a public
       // connection again. Armed for the next resume or change, still no sooner
       // than the spacing allows.
       if (!result || result.skipped !== undefined || result.kept > 0) state.armed = true;
+      // A goal half met is tried again as soon as the page is quiet and the
+      // short spacing has passed, not after the long one: the shell closed
+      // some connections and kept busy ones, so what is left is probably
+      // quiet by then; or another document of the instance was open, which
+      // is usually a hidden one that lives a second or two. Only the first
+      // refusal in a row: one that stays open for a minute must not spend
+      // every hand-over the bounds allow in half a minute. A hand-over that
+      // moved nothing at all, or that the shell could not make, waits the
+      // long spacing as before. The bounds on how many are unchanged.
+      const refused = result?.skipped === 'other_documents';
+      state.refusedForDocument = refused ? state.refusedForDocument + 1 : 0;
+      const movedPart = result !== null && result.skipped === undefined && result.closed > 0 && result.kept > 0;
+      if (movedPart || (refused && state.refusedForDocument === 1)) state.halfMet = true;
     } finally {
       state.running = false;
     }
   };
   attemptDirectHandoverRef.current = attemptDirectHandover;
+  // Why this page is not on the direct path now, for the instance's log
+  // (lib/pageReport): the first that applies of `attemptDirectHandover`'s
+  // gates, each by its word, and of what its last attempt found (`not_ours`,
+  // before the bounds and the spacing, so that it names the cause while they
+  // hold). `idle` is what is left when the page has been told it arrives
+  // another way, none of them holds, and no attempt is under way; an attempt
+  // that found no subscriber to the stream reads so too.
+  const directHandoverWhy = (): PageWhy | null => {
+    const state = directHandoverRef.current;
+    if (!nativeDirectHandoverAvailable() || state.disposed) return null;
+    if (nativeDirectBaselineState() !== 'ready') return 'not_ready';
+    if (
+      nativeDirectPreference() !== 'direct'
+      || (nativeDirectPathReported() && !isDirectAddressPath(nativeDirectPathKind()))
+    ) return 'no_path';
+    if (pageOnDirectPath()) return 'on_path';
+    if (state.asking) return 'asked';
+    // Waiting for a quiet page. When nothing is open at this instant, the
+    // write this word leaves with is the request that keeps it busy.
+    if (state.running) return `quiet_${pageConnectionsHeldBy() ?? 'request'}`;
+    if (state.awaitingVerdict && !state.arrived) return 'verdict';
+    // Not told yet how it arrives (its stream is still opening, or has not
+    // said): nothing acts until it is, whether or not a hand-over was made.
+    // Every page is here between its load and its stream's first word.
+    if (pageVia() === null) return 'verdict';
+    // The one hand-over of this stretch is spent, and the page arrives
+    // another way: held by the bound (a shell that names no path arms again
+    // only when its preference leaves the direct path).
+    if (!state.armed) return 'cap';
+    if (state.closedNothing && pageVia() === 'other') return 'not_ours';
+    const sinceLast = Date.now() - state.lastAt;
+    if (
+      sinceLast < DIRECT_HANDOVER_BOUNDS_RESET_MS
+      && (state.count >= DIRECT_HANDOVER_MAX || state.fruitless >= DIRECT_HANDOVER_MAX_FRUITLESS)
+    ) return 'cap';
+    if (sinceLast < (state.arrived || state.halfMet ? DIRECT_HANDOVER_ARRIVAL_SPACING_MS : DIRECT_HANDOVER_SPACING_MS)) {
+      return 'spacing';
+    }
+    return 'idle';
+  };
+  const directHandoverWhyRef = useRef(directHandoverWhy);
+  directHandoverWhyRef.current = directHandoverWhy;
+  // The page said it did not come in directly, by its stream or by a
+  // request, while the App prefers direct (it opened on a pooled public
+  // connection, as on a first load; or one of the two fell back to one, or
+  // was never moved): hand it over, within the hand-over's own bounds. With a
+  // shell on a direct address this arms it again, so a page that fell back
+  // comes back by itself.
+  askForDirectHandoverRef.current = () => {
+    if (pageVia() !== 'other' || nativeDirectPreference() !== 'direct') return;
+    if (nativeDirectPathReported() && isDirectAddressPath(nativeDirectPathKind())) {
+      directHandoverRef.current.armed = true;
+    }
+    void attemptDirectHandoverRef.current();
+  };
   openWorkbenchEventsRef.current = () => {
     if (nativeDirectBaselineState() === 'ready') ensureWorkbenchEventSource();
   };
 
   useEffect(() => {
+    const burst = wakeBurstStateRef.current;
+    const resetWakeCoalesce = () => {
+      if (burst.timer !== null) {
+        window.clearTimeout(burst.timer);
+        burst.timer = null;
+      }
+      burst.announcedAt = -Infinity;
+      invalidateInFlightGets();
+    };
     const wakeIfVisible: PageReactivationListener = (awaySince) => {
       if (document.visibilityState !== 'visible') return;
+      const sameWakeBurst =
+        burst.timer !== null
+        && (awaySince === null || awaySince < burst.announcedAt);
+      if (sameWakeBurst) return;
       resumeWorkbenchEventsRef.current(awaySince);
       syncSessionDraftsRef.current();
     };
@@ -3995,48 +4687,60 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // and an undated one: nothing here watched the connection drop, so no
     // heartbeat can be placed inside it.
     const wakeFromNetwork = () => wakeIfVisible(null);
+    const clearWakeProofOnHide = () => {
+      if (document.visibilityState !== 'hidden') return;
+      const proof = eventWakeProofRef.current;
+      if (!proof) return;
+      if (proof.timer !== null) clearTimeout(proof.timer);
+      eventWakeProofRef.current = null;
+    };
     const stopReactivation = onPageReactivated(wakeIfVisible);
+    document.addEventListener('visibilitychange', clearWakeProofOnHide);
     window.addEventListener('online', wakeFromNetwork);
+    window.addEventListener('offline', resetWakeCoalesce);
     const stopDirectClosures = onNativeDirectClosure(() => rebuildWorkbenchEventsRef.current());
     // One object for the provider's life; named here for the clean-up.
     const handover = directHandoverRef.current;
+    handover.disposed = false;
+    const stopPageWhy = setPageWhyReader(() => directHandoverWhyRef.current());
+    // A request that says it did not come in directly, between two streams:
+    // its connection fell back, or was never moved. Only on a change of the
+    // request's own word; the stream's is heard in its handshake.
+    let requestVia = latestRequestVia();
+    const stopRequestVia = subscribePageVia(() => {
+      const next = latestRequestVia();
+      if (next === requestVia) return;
+      requestVia = next;
+      if (next === 'other') askForDirectHandoverRef.current();
+    });
     const stopDirectPreference = onNativeDirectPreference((preferred, path) => {
       const state = handover;
       if (preferred === 'tunnel') {
         state.armed = true;
         state.onDirectPath = false;
-        state.sawOtherPath = false;
-        state.upgradeUsed = false;
-        state.skipSpacingOnce = false;
         // The bounds are kept: a preference that goes to the public path and
         // comes back on the same kind of path is not a new path.
         return;
       }
       // Another kind of path (the relay, IPv4, IPv6, or one the shell cannot
-      // name) is a new path: its hand-overs are counted from the start.
+      // name) may carry what the last one did not: the hand-overs in a row
+      // that moved nothing are counted from the start. The total is not: a
+      // path that flaps between two kinds must not hand over without end.
       if (path !== state.boundsPath) {
         state.boundsPath = path;
-        state.onPathCount = 0;
         state.fruitless = 0;
       }
-      const onDirectPath = isDirectAddressPath(path);
-      if (!onDirectPath) state.sawOtherPath = true;
-      // The shell's connection moved from the relay (or an unknown path) to a
-      // direct address within this usable stretch: armed once more, and that
-      // one hand-over is not held to the spacing. A stretch that starts on a
-      // direct address is no upgrade, and every later change keeps the
-      // spacing, so flaps between the public path and a direct address
-      // cannot hand over more often than it allows.
-      if (
-        nativeDirectPathReported()
-        && onDirectPath
-        && !state.onDirectPath
-        && state.sawOtherPath
-        && !state.upgradeUsed
-      ) {
-        state.upgradeUsed = true;
+      // A path a page is handed over to: a direct address, or, with a shell
+      // that names no path, direct at all.
+      const onDirectPath = !nativeDirectPathReported() || isDirectAddressPath(path);
+      // The shell arrived there, from the public path, from the relay, or
+      // from a path it could not name: armed, and that one hand-over waits
+      // only for the short spacing, so the page follows within seconds. A
+      // path that flaps arrives again and again; the short spacing and the
+      // total bound are what hold that.
+      if (onDirectPath && !state.onDirectPath) {
         state.armed = true;
-        state.skipSpacingOnce = true;
+        state.arrived = true;
       }
       state.onDirectPath = onDirectPath;
       void attemptDirectHandoverRef.current();
@@ -4046,11 +4750,21 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => {
       stopReactivation();
       stopDirectClosures();
+      stopRequestVia();
       stopDirectPreference();
       stopDirectBaseline();
+      stopPageWhy();
       if (handover.retryTimer !== null) window.clearTimeout(handover.retryTimer);
       handover.retryTimer = null;
+      handover.disposed = true;
+      document.removeEventListener('visibilitychange', clearWakeProofOnHide);
       window.removeEventListener('online', wakeFromNetwork);
+      window.removeEventListener('offline', resetWakeCoalesce);
+      if (burst.timer !== null) {
+        window.clearTimeout(burst.timer);
+        burst.timer = null;
+      }
+      burst.announcedAt = -Infinity;
       stopWorkbenchEventsRef.current();
     };
   }, []);
@@ -4425,13 +5139,15 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     getWebPushStatus: (payload) =>
       payload ? postJson('/api/web-push/status', payload) : getJson('/api/web-push/status'),
     getWebPushVapidPublicKey: () => getJson('/api/web-push/vapid-public-key'),
-    subscribeWebPush: (subscription, deviceLabel, deviceId, previousEndpoints, backgroundRotation) =>
+    subscribeWebPush: (subscription, deviceLabel, deviceId, previousEndpoints, backgroundRotation, intent) =>
       postJson('/api/web-push/subscriptions', {
         subscription,
         device_label: deviceLabel,
         device_id: deviceId,
         previous_endpoints: previousEndpoints,
         background_rotation: backgroundRotation,
+        ...(intent === 'explicit_enable' ? { explicit_enable: true } : {}),
+        ...(intent === 'binding_repair' ? { binding_repair: true } : {}),
       }),
     unsubscribeWebPush: (endpoint, deviceId) =>
       deleteJson('/api/web-push/subscriptions', { endpoint, device_id: deviceId }),
@@ -4535,6 +5251,10 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     },
     getMacOSLoginSessionStatus: () => getJson('/api/macos/login-session'),
     installDependency: (dep) => startAndPollDependencyInstall(dep),
+    engineOperationRequest: (action) => (typeof action === 'string'
+      ? postJson(`/api/dependencies/model-hub-engine/${action}`, {}, { handleError: false })
+      : getJson(`/api/dependencies/model-hub-engine/install/${encodeURIComponent(action.job)}`, { handleError: false })),
+    setEngineAutoUpdate: (enabled) => postJson('/api/dependencies/model-hub-engine/auto-update', { enabled }, { handleError: false }),
     getBackendConnection: (name) => getJson(`/api/backend/${encodeURIComponent(name)}/connection`),
     getBackendRuntime: (name, cliPath) => getJson(`/api/backend/${encodeURIComponent(name)}/runtime${cliPath === undefined ? '' : `?cli_path=${encodeURIComponent(cliPath)}`}`),
     restartBackend: (name) => postJson(`/api/backend/${encodeURIComponent(name)}/restart`, {}),
@@ -4542,9 +5262,12 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     saveCodexAuth: (payload) => postJson('/api/backend/codex/auth', payload),
     getClaudeAuth: () => getJson('/api/backend/claude/auth'),
     saveClaudeAuth: (payload) => postJson('/api/backend/claude/auth', payload),
-    startOAuthWeb: (backend, forceReset = true) =>
+    getAntigravityAuth: () => getJson('/api/backend/antigravity/auth'),
+    saveAntigravityAuth: (payload) => postJson('/api/backend/antigravity/auth', payload),
+    startOAuthWeb: (backend, forceReset = true, authMode) =>
       postJson(`/api/backend/${encodeURIComponent(backend)}/auth/oauth/start`, {
         force_reset: forceReset,
+        ...(authMode ? { auth_mode: authMode } : {}),
       }),
     startOAuthWebForOpencodeProvider: (providerId, forceReset = true) =>
       postJson(
@@ -4633,6 +5356,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     claudeModels: () => getJson('/api/claude/models'),
     codexAgents: (cwd) => cwd ? getJson(`/api/codex/agents?cwd=${encodeURIComponent(cwd)}`) : getJson('/api/codex/agents'),
     codexModels: () => getJson('/api/codex/models'),
+    antigravityModels: () => getJson('/api/antigravity/models'),
     // Direct mode, rolling upgrades, and a temporarily unreadable Hub catalog
     // all keep the existing native picker behavior without surfacing a toast.
     readModelHubAgentCatalogForModelPicker: (backend) =>
@@ -4670,7 +5394,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         { handleError: false },
       );
       if (!res.ok && !['not_desktop_managed', 'no_update_available', 'update_in_progress',
-        'desktop_shell_unavailable', 'confirmation_required'].includes(payloadJson?.error)) {
+        'update_held_by_cutover', 'desktop_shell_unavailable', 'confirmation_required'].includes(payloadJson?.error)) {
         throw new ApiError('Desktop update request failed', res.status, payloadJson?.error ?? null);
       }
       return payloadJson as DesktopRemoteUpdateResult;
@@ -4680,7 +5404,10 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const { res, payloadJson } = await requestJson('/api/upgrade', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ confirm_interrupt: options.confirmInterrupt }),
+        body: JSON.stringify({
+          confirm_interrupt: options.confirmInterrupt,
+          ...(options.targetVersion ? { target_version: options.targetVersion } : {}),
+        }),
       }, '/api/upgrade', { handleError: false });
       if (!res.ok && payloadJson?.error !== 'confirmation_required') {
         throw new ApiError('Upgrade request failed', res.status, payloadJson?.error ?? null);
@@ -4930,6 +5657,15 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (opts?.includeArchived) search.set('include_archived', '1');
       return getJson(`/api/search/messages?${search.toString()}`);
     },
+    findSessionMessages: (sessionId, q, opts) => {
+      const search = new URLSearchParams();
+      search.set('q', q);
+      if (opts?.includeHarness === false) search.set('include_harness', '0');
+      return getJson(
+        `/api/sessions/${encodeURIComponent(sessionId)}/messages/find?${search.toString()}`,
+        { handleError: false, signal: opts?.signal },
+      );
+    },
     sendSessionMessage: (sessionId, payload) =>
       postJson(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, payload),
     markSessionRead: (sessionId, untilMessageId, opts) =>
@@ -4986,7 +5722,12 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return res.json();
     },
     getCachedSessionDraft: (sessionId) => sessionDraftPersistence.peek(sessionId),
-    cacheSessionDraft: (sessionId, text) => sessionDraftPersistence.cache(sessionId, text),
+    cacheSessionDraft: (sessionId, text) => {
+      // An edit made while sealed by another tab's sign-out asks whether the
+      // reader is back (at most once a second, one at a time).
+      recheckSealedReaderRef.current();
+      sessionDraftPersistence.cache(sessionId, text);
+    },
     getSessionDraft: async (sessionId) => {
       const read = sessionDraftPersistence.beginRead(sessionId);
       try {
@@ -5114,6 +5855,73 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     },
     setDefaultVibeAgent: (name) => postJson('/api/agents/default', { name }),
     removeVibeAgent: (name) => deleteJson(`/api/agents/${encodeURIComponent(name)}`),
+    listCustomAssistants: async () => {
+      const res = await apiFetch('/api/settings/assistants');
+      if (
+        res.status === 404 ||
+        res.status === 405 ||
+        res.status === 501 ||
+        res.status === 401 ||
+        res.status === 403
+      ) {
+        return { ok: false, assistants: [] };
+      }
+      if (!res.ok) {
+        throw new ApiError(
+          `Request failed: /api/settings/assistants (${res.status})`,
+          res.status,
+          null,
+        );
+      }
+      const data = (await res.json()) as {
+        ok?: boolean;
+        assistants?: CustomAssistant[];
+      } | null;
+      const valid = data?.ok === true && Array.isArray(data.assistants);
+      return {
+        ok: valid,
+        assistants: valid ? data.assistants! : [],
+      };
+    },
+    trialCustomAssistant: async (payload, options) => {
+      const { streamAssistantTrial } = await import('../lib/customAssistants');
+      return streamAssistantTrial(payload, options);
+    },
+    createCustomAssistant: async (payload) => {
+      const { mutateCustomAssistantJson } = await import('../lib/customAssistants');
+      const res = await mutateCustomAssistantJson<{ ok: boolean; assistant: CustomAssistant }>(
+        '/api/settings/assistants',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+      );
+      clearReadCache();
+      return res;
+    },
+    updateCustomAssistant: async (id, payload) => {
+      const { mutateCustomAssistantJson } = await import('../lib/customAssistants');
+      const res = await mutateCustomAssistantJson<{ ok: boolean; assistant: CustomAssistant }>(
+        `/api/settings/assistants/${encodeURIComponent(id)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+      );
+      clearReadCache();
+      return res;
+    },
+    removeCustomAssistant: async (id) => {
+      const { mutateCustomAssistantJson } = await import('../lib/customAssistants');
+      const res = await mutateCustomAssistantJson<{ ok: boolean }>(
+        `/api/settings/assistants/${encodeURIComponent(id)}`,
+        { method: 'DELETE' },
+      );
+      clearReadCache();
+      return res;
+    },
     getVaultVmk: () => getCachedJson('/api/vault/vmk', 1500, { handleError: false }),
     listVaultSecrets: (opts) => getCachedJson('/api/vault/secrets', 1500, opts),
     getVaultPubkey: () => getCachedJson('/api/vault/pubkey', 1500),
@@ -5406,13 +6214,6 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return res.json().catch(() => ({ ok: res.ok }));
     },
     remoteAccessStatus: () => getJson('/api/remote-access/status'),
-    pairVibeCloudRemoteAccess: (payload) => postJson('/api/remote-access/vibe-cloud/pair', payload),
-    startRemoteAccess: () => postJson('/api/remote-access/start', {}),
-    stopRemoteAccess: () => postJson('/api/remote-access/stop', {}),
-    optimizeRemoteAccessRoute: () => postJson('/api/remote-access/optimize-route', {}, { handleError: false }),
-    getRemoteAccessNetworkInterfaces: () => getJson('/api/remote-access/network-interfaces'),
-    saveRemoteAccessSettings: (settings) => postJson('/api/remote-access/settings', settings),
-    diagnoseRemoteAccess: () => postJson('/api/remote-access/diagnostics', {}),
     getAuthSession: () => readAuthSession(),
     signOut: async () => {
       // Before the request, so a failed logout leaves nothing of this reader on

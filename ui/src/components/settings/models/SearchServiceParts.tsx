@@ -13,7 +13,7 @@ import { candidateEnabled, serviceSettings } from './searchServices';
 import { sourceStatePresentation } from './sourceStatePresentation';
 import { usageHasNoPrice, type ServiceMonth } from './usageProjection';
 import { VendorGlyph } from './vendorGlyph';
-import type { HostedExecutorCandidate, HostedSearchServiceVendor, HostedServiceListPrice, HostedToolPut, HostedWebSearchToolStatus, Source } from './types';
+import type { HostedExecutorCandidate, HostedSearchServicePrivacy, HostedSearchServiceVendor, HostedServiceListPrice, HostedToolPut, HostedWebSearchToolStatus, Source } from './types';
 
 /**
  * An order row's price: one line in the row's aligned price column. What it is (list price and its date, what is
@@ -93,6 +93,27 @@ export const SearchCandidateStatus: React.FC<{
     tone = 'model-hub-accent-pill--neutral';
   }
   return text ? <span className={cn('model-hub-pill border', tone)}>{text}</span> : null;
+};
+
+export const SearchVendorPrivacy: React.FC<{ privacy?: HostedSearchServicePrivacy }> = ({ privacy }) => {
+  const { t } = useTranslation();
+  if (!privacy || !privacy.provider.trim()) return null;
+  let href: string | null = null;
+  try {
+    const parsed = new URL(privacy.url);
+    if (parsed.protocol === 'https:') href = parsed.href;
+  } catch {
+    href = null;
+  }
+  if (!href) return null;
+  return (
+    <p className="model-hub-tool-note flex flex-wrap items-baseline gap-x-1">
+      <span>{t('settings.models.searchServices.privacyNote', { provider: privacy.provider })}</span>
+      <a href={href} target="_blank" rel="noopener noreferrer" className="underline underline-offset-2">
+        {t('settings.models.searchServices.privacyPolicy')}
+      </a>
+    </p>
+  );
 };
 
 export const SearchServiceNotes: React.FC<{ vendor?: HostedSearchServiceVendor }> = ({ vendor }) => {

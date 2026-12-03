@@ -33,6 +33,117 @@ final class HealthDataReaderTests: XCTestCase {
         XCTAssertGreaterThan(host.view.bounds.height, 0)
     }
 
+    /// Where the data may go next is said on the page itself, before Allow, not only behind
+    /// the details button (Product, 11-30; Guideline 5.1.2(i)): after who can read it, and
+    /// in both languages.
+    func testTheConsentPageSaysWhereTheDataMayGoBeforeAllow() throws {
+        XCTAssertEqual(HealthConsentView.disclosures, ["health.access_summary", "health.ai_services"])
+        for language in ["en", "zh-Hans"] {
+            let path = try XCTUnwrap(Bundle.main.path(forResource: language, ofType: "lproj"), language)
+            let bundle = try XCTUnwrap(Bundle(path: path))
+            for key in HealthConsentView.disclosures {
+                let text = bundle.localizedString(forKey: key, value: nil, table: nil)
+                XCTAssertNotEqual(text, key, "\(language) \(key)")
+                XCTAssertFalse(text.isEmpty, "\(language) \(key)")
+            }
+        }
+    }
+
+    /// The connect page and its privacy details claim nothing that is untrue on any instance
+    /// version a phone can connect to (Product, 11-30): Health connects to organization
+    /// instances too, and instances on 3.2.9 keep 30 days and delete the data when Health is
+    /// turned off on the Devices page. So no "personal" instance, no "kept until you clear
+    /// it", no "stays after you turn it off"; and the details still say it can be cleared.
+    func testTheConnectPageAndItsDetailsClaimNoRetentionOrInstanceKindThatIsNotAlwaysTrue() throws {
+        let keys = ["health.summary", "health.explanation", "health.explanation.history", "health.stop",
+                    "health.ai_disclosure", "health.single_instance"] + HealthConsentView.disclosures
+        let untrue = [
+            "en": ["personal", "until you choose", "keep it there", "already synced stays", "only you", "your own"],
+            "zh-Hans": ["个人实例", "直到你选择", "一直保留", "已同步的数据会保留", "只有你", "你自己的"],
+        ]
+        let clearable = ["en": "clear it at any time", "zh-Hans": "可随时清空"]
+        for language in ["en", "zh-Hans"] {
+            let path = try XCTUnwrap(Bundle.main.path(forResource: language, ofType: "lproj"), language)
+            let bundle = try XCTUnwrap(Bundle(path: path))
+            for key in keys {
+                let text = bundle.localizedString(forKey: key, value: nil, table: nil)
+                XCTAssertNotEqual(text, key, "\(language) \(key)")
+                for claim in untrue[language]! {
+                    XCTAssertFalse(text.localizedCaseInsensitiveContains(claim), "\(language) \(key): \(text)")
+                }
+            }
+            for key in ["health.explanation", "health.explanation.history"] {
+                let text = bundle.localizedString(forKey: key, value: nil, table: nil)
+                XCTAssertTrue(text.contains(clearable[language]!), "\(language) \(key): \(text)")
+            }
+            // The Health permission prompt iOS shows right after this page.
+            let prompt = bundle.localizedString(forKey: "NSHealthShareUsageDescription", value: nil, table: "InfoPlist")
+            XCTAssertNotEqual(prompt, "NSHealthShareUsageDescription", language)
+            for claim in untrue[language]! {
+                XCTAssertFalse(prompt.localizedCaseInsensitiveContains(claim), "\(language) prompt: \(prompt)")
+            }
+            let summary = bundle.localizedString(forKey: "health.summary", value: nil, table: nil)
+            XCTAssertTrue(String(format: summary, "Personal Workbench").contains("Personal Workbench"), "\(language) \(summary)")
+        }
+    }
+
+    @MainActor
+    func testHeartStatisticsQueryCombinesSourcesAndUsesTheLocalDSTCalendar() throws {
+        let aggregation = try window(days: 2, now: "2026-11-02T12:00:00-08:00", timezone: "America/Los_Angeles")
+        XCTAssertEqual(aggregation.days[0].end.timeIntervalSince(aggregation.days[0].start), 25 * 3600)
+        let heart = HealthDataReader.heartStatisticsQuery(.heartRate, aggregation: aggregation)
+        XCTAssertEqual(heart.options, [.discreteMin, .discreteAverage, .discreteMax])
+        XCTAssertFalse(heart.options.contains(.separateBySource), "Use combined readable sources, not source subtotals")
+        XCTAssertEqual(heart.intervalComponents.timeZone, aggregation.calendar.timeZone)
+        XCTAssertEqual(heart.intervalComponents.day, 1)
+        let hrv = HealthDataReader.heartStatisticsQuery(.heartRateVariabilitySDNN, aggregation: aggregation)
+        XCTAssertEqual(hrv.options, .discreteAverage)
+    }
+
+    func testHeartDailySummariesPreserveEmptyRealZeroAndSampleFreshness() throws {
+        let aggregation = try window(days: 2)
+        let latest = date("2026-11-18T07:00:00+08:00")
+        let values: [Date: HealthDayAggregation.HeartStatistics] = [aggregation.days[1].start:
+            .init(minimum: 50, average: 72.5, maximum: 140, latest: latest)]
+        let rows = aggregation.heart("heart_rate", statistics: values, queriedAt: aggregation.now)
+        XCTAssertEqual(rows[0]["availability"] as? String, "empty")
+        XCTAssertTrue(rows[0]["value"] is NSNull)
+        XCTAssertEqual(try value(rows[1])["average_bpm"] as? Double, 72.5)
+        XCTAssertEqual(Set(try value(rows[1]).keys), ["min_bpm", "average_bpm", "max_bpm"])
+        XCTAssertEqual(rows[1]["latest_sample_end_at"] as? String, HealthDayAggregation.timestamp(latest))
+        let hrv = aggregation.heart("hrv", statistics: [aggregation.days[1].start:
+            .init(minimum: nil, average: 0, maximum: nil, latest: latest)], queriedAt: aggregation.now)
+        XCTAssertEqual(try value(hrv[1])["sdnn_ms"] as? Double, 0)
+        XCTAssertEqual(hrv[1]["availability"] as? String, "ok")
+    }
+
+    func testHeartAverageIsClampedBeforeBuildingTheUploadPayload() throws {
+        let aggregation = try window(days: 1)
+        for average in [Double(72).nextUp, Double(72).nextDown] {
+            let rows = aggregation.heart("heart_rate", statistics: [aggregation.days[0].start:
+                .init(minimum: 72, average: average, maximum: 72, latest: aggregation.now)], queriedAt: aggregation.now)
+            XCTAssertEqual(try value(rows[0])["average_bpm"] as? Double, 72)
+            XCTAssertEqual(rows[0]["availability"] as? String, "ok")
+        }
+    }
+
+    func testRestingHeartRateUsesLatestDailyEstimateAndExcludesNextMidnight() throws {
+        let aggregation = try window(days: 2)
+        let type = HKQuantityType(.restingHeartRate)
+        let unit = HKUnit.count().unitDivided(by: .minute())
+        func sample(_ time: String, _ value: Double) -> HKQuantitySample {
+            HKQuantitySample(type: type, quantity: HKQuantity(unit: unit, doubleValue: value),
+                             start: date(time), end: date(time))
+        }
+        let samples = [sample("2026-11-17T09:00:00+08:00", 50), sample("2026-11-17T23:59:59+08:00", 55),
+                       sample("2026-11-18T00:00:00+08:00", 60), sample("2026-11-19T00:00:00+08:00", 99)]
+        let rows = aggregation.restingHeartRate(samples, queriedAt: aggregation.now)
+        XCTAssertEqual(try value(rows[0])["bpm"] as? Double, 55)
+        XCTAssertEqual(try value(rows[1])["bpm"] as? Double, 60)
+        let empty = aggregation.restingHeartRate([], queriedAt: aggregation.now)
+        XCTAssertTrue(empty.allSatisfy { $0["availability"] as? String == "empty" && $0["value"] is NSNull })
+    }
+
     func testWorkoutActivityNamesIncludeModernTypesAndUnknownFallback() {
         XCTAssertEqual(HealthDayAggregation.activityName(.highIntensityIntervalTraining), "high_intensity_interval_training")
         XCTAssertEqual(HealthDayAggregation.activityName(.pickleball), "pickleball")
@@ -351,5 +462,36 @@ final class HealthDataReaderTests: XCTestCase {
             HealthReadError.code(for: NSError(domain: "other", code: HKError.Code.errorDatabaseInaccessible.rawValue)),
             "internal", "an unrelated domain must not look like a locked HealthKit database"
         )
+    }
+
+    // Observable contract: a day's freshness counts samples that start before
+    // its end and end after its start, or an instant exactly at its start; a
+    // span ending exactly at midnight belongs to the day before. The limit-1
+    // HealthKit read uses this predicate instead of filtering every raw sample.
+    // Credible regression: an overlap predicate counts the previous night's
+    // span ending at 00:00, or a sample starting at the next midnight.
+    func testLatestSamplePredicateMatchesTheDayFreshnessRule() {
+        final class Span: NSObject {
+            @objc let startDate: Date
+            @objc let endDate: Date
+            init(_ start: Date, _ end: Date) { startDate = start; endDate = end }
+        }
+        let start = date("2026-11-18T00:00:00+08:00")
+        let end = date("2026-11-19T00:00:00+08:00")
+        let predicate = HealthDataReader.latestSamplePredicate(from: start, before: end)
+        let minute: TimeInterval = 60
+        let cases: [(String, Span, Bool)] = [
+            ("inside", Span(start + 10 * minute, start + 20 * minute), true),
+            ("instant at start", Span(start, start), true),
+            ("span ending at start", Span(start - 10 * minute, start), false),
+            ("span crossing start", Span(start - 10 * minute, start + minute), true),
+            ("instant at end", Span(end, end), false),
+            ("span starting at end", Span(end, end + minute), false),
+            ("span crossing end", Span(end - minute, end + minute), true),
+            ("before", Span(start - 20 * minute, start - 10 * minute), false),
+        ]
+        for (name, span, expected) in cases {
+            XCTAssertEqual(predicate.evaluate(with: span), expected, name)
+        }
     }
 }

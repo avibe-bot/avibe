@@ -75,8 +75,12 @@ struct DirectIrohBinding: DirectIrohEngine {
             )
         }
 
-        func closed() async {
-            _ = await connection.closed()
+        func closed() async -> String {
+            await connection.closed()
+        }
+
+        var closeReason: String? {
+            connection.closeReason()
         }
 
         func close() {
@@ -96,6 +100,23 @@ struct DirectIrohBinding: DirectIrohEngine {
                 isIp: path.isIp,
                 remoteAddress: path.remoteAddr,
                 rttMs: path.rttMs
+            )
+        }
+
+        var selectedPathRead: DirectSelectedPathRead? {
+            guard let path = connection.paths().first(where: \.isSelected) else {
+                return nil
+            }
+            return DirectSelectedPathRead(
+                // For a relay path the far address is the relay's URL, so
+                // another relay is another path, as another address is.
+                identity: "\(path.isRelay ? "relay" : "address") \(path.remoteAddr)",
+                labels: DirectSelectedPath(
+                    isRelay: path.isRelay,
+                    isIp: path.isIp,
+                    remoteAddress: path.remoteAddr,
+                    rttMs: path.rttMs
+                )
             )
         }
 

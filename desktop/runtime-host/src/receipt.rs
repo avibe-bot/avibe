@@ -14,6 +14,25 @@ use crate::bootstrap_log::BootstrapLog;
 
 pub const START_RECEIPT_PREFIX: &str = "@avibe-desktop-start:";
 pub const START_RECEIPT_MAX_BYTES: usize = 4096;
+pub const MAX_RECEIPT_SCHEMA_VERSION: u32 = 3;
+pub const MAX_RECEIPT_PATH_BYTES: usize = 1024;
+
+/// Closed vocabulary of namable blocker process labels emitted by
+/// `vibe/device_cutover_processes.py`. `"* command unreadable"` is deliberately
+/// excluded: per the display rule, a process is named only when both PID and a
+/// readable label are known.
+pub const VALID_BLOCKER_LABELS: [&str; 10] = [
+    "python main.py",
+    "python service_main.py",
+    "python module main",
+    "python module vibe.service_main",
+    "python page server",
+    "process main.py",
+    "process service_main.py",
+    "process module main",
+    "process module vibe.service_main",
+    "process page server",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -30,10 +49,56 @@ pub enum StartupReceiptReason {
     HandoverFailed,
     RuntimeClaimRefused,
     RuntimeNotReady,
+    InsufficientDiskSpace,
     /// The database update ran out of disk and rolled back (verified).
     DatabaseDiskFull,
     /// The database update ran out of disk; the rollback could not be verified.
     DatabaseDiskFullUnconfirmed,
+    /// The database path is a link whose target is missing (v2).
+    RegistryLinkTargetMissing,
+    /// The database could not be read (v2).
+    RegistryUnreadable,
+    /// The database is missing or empty while companion recovery files remain (v2).
+    RegistryRecoveryFilesPresent,
+    /// The database state could not be established (v2).
+    RegistryPhaseUnknown,
+    /// The database is in use by another program (v2).
+    RegistryBusy,
+    /// An update was interrupted half-way and no process can be named (v2).
+    PartialCutWaitingForRecovery,
+    /// An update was interrupted half-way and is waiting for a named process (v2).
+    PartialCutWaitingForProcess,
+    /// An update was interrupted half-way and process records conflict (v2).
+    PartialCutRecordConflict,
+    /// Avibe could not finish its device update (first run or resumed) (v2).
+    DeviceRecoveryFailed,
+    /// Avibe could not finish its device update because its data is in use (v2).
+    DeviceRecoveryBusy,
+}
+
+impl StartupReceiptReason {
+    pub fn is_v2_only(&self) -> bool {
+        matches!(
+            self,
+            Self::RegistryLinkTargetMissing
+                | Self::RegistryUnreadable
+                | Self::RegistryRecoveryFilesPresent
+                | Self::RegistryPhaseUnknown
+                | Self::RegistryBusy
+                | Self::PartialCutWaitingForRecovery
+                | Self::PartialCutWaitingForProcess
+                | Self::PartialCutRecordConflict
+                | Self::DeviceRecoveryFailed
+                | Self::DeviceRecoveryBusy
+        )
+    }
+
+    pub fn uses_path(&self) -> bool {
+        matches!(
+            self,
+            Self::RegistryLinkTargetMissing | Self::RegistryUnreadable | Self::RegistryRecoveryFilesPresent
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -44,6 +109,49 @@ pub struct StartupReceipt {
     pub origin: String,
     #[serde(default)]
     pub reason: Option<StartupReceiptReason>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub need_bytes: Option<u64>,
+    #[serde(default)]
+    pub nothing_changed: Option<bool>,
+}
+
+pub(crate) fn is_valid_blocker_label(label: &str) -> bool {
+    VALID_BLOCKER_LABELS.contains(&label)
+}
+
+fn is_absolute_receipt_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.starts_with(b"/") {
+        return true;
+    }
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/') {
+        return true;
+    }
+    if bytes.len() > 2 && bytes.starts_with(b"\\\\") && !matches!(bytes[2], b'\\' | b'/') {
+        return true;
+    }
+    false
+}
+
+fn is_forbidden_path_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+pub(crate) fn is_valid_receipt_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= MAX_RECEIPT_PATH_BYTES
+        && is_absolute_receipt_path(path)
+        && !path.chars().any(is_forbidden_path_char)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,13 +306,76 @@ fn parse_frame(frame: &[u8]) -> Result<StartupReceipt, ()> {
         return Err(());
     }
     let payload = &frame[START_RECEIPT_PREFIX.len()..frame.len() - 1];
-    let receipt: StartupReceipt = serde_json::from_slice(payload).map_err(|_| ())?;
-    if receipt.schema_version != 1 {
+    let mut receipt: StartupReceipt = serde_json::from_slice(payload).map_err(|_| ())?;
+    if receipt.schema_version == 3 {
+        return (receipt.outcome == StartupReceiptOutcome::Failed
+            && receipt.reason == Some(StartupReceiptReason::InsufficientDiskSpace)
+            && receipt.pid.is_none()
+            && receipt.label.is_none()
+            && receipt.path.as_deref().is_some_and(is_valid_receipt_path)
+            && receipt.need_bytes.is_some_and(|n| (1..=(1u64 << 53) - 1).contains(&n))
+            && receipt.nothing_changed.is_some())
+        .then_some(receipt)
+        .ok_or(());
+    }
+    if receipt.need_bytes.is_some()
+        || receipt.nothing_changed.is_some()
+        || receipt.reason == Some(StartupReceiptReason::InsufficientDiskSpace)
+    {
         return Err(());
     }
-    match (&receipt.outcome, &receipt.reason) {
-        (StartupReceiptOutcome::Ready, None) => Ok(receipt),
-        (StartupReceiptOutcome::Failed, Some(_)) => Ok(receipt),
+    match receipt.schema_version {
+        1 => {
+            if receipt.pid.is_some()
+                || receipt.label.is_some()
+                || receipt.path.is_some()
+                || receipt.reason.as_ref().is_some_and(StartupReceiptReason::is_v2_only)
+            {
+                return Err(());
+            }
+            match (&receipt.outcome, &receipt.reason) {
+                (StartupReceiptOutcome::Ready, None) => Ok(receipt),
+                (StartupReceiptOutcome::Failed, Some(_)) => Ok(receipt),
+                _ => Err(()),
+            }
+        }
+        2 => match (&receipt.outcome, receipt.reason.clone()) {
+            (StartupReceiptOutcome::Ready, None) => {
+                if receipt.pid.is_some() || receipt.label.is_some() || receipt.path.is_some() {
+                    return Err(());
+                }
+                Ok(receipt)
+            }
+            (StartupReceiptOutcome::Failed, Some(reason)) => {
+                if reason == StartupReceiptReason::PartialCutWaitingForProcess {
+                    let valid_process = match (receipt.pid, receipt.label.as_deref()) {
+                        (Some(pid), Some(label)) if pid > 0 && is_valid_blocker_label(label) => {
+                            Some((pid, label.to_owned()))
+                        }
+                        _ => None,
+                    };
+                    receipt.path = None;
+                    if let Some((pid, label)) = valid_process {
+                        receipt.pid = Some(pid);
+                        receipt.label = Some(label);
+                    } else {
+                        receipt.reason = Some(StartupReceiptReason::PartialCutWaitingForRecovery);
+                        receipt.pid = None;
+                        receipt.label = None;
+                    }
+                } else if reason.uses_path() {
+                    receipt.pid = None;
+                    receipt.label = None;
+                    receipt.path = receipt.path.filter(|path| is_valid_receipt_path(path));
+                } else {
+                    receipt.pid = None;
+                    receipt.label = None;
+                    receipt.path = None;
+                }
+                Ok(receipt)
+            }
+            _ => Err(()),
+        },
         _ => Err(()),
     }
 }
@@ -455,5 +626,214 @@ mod tests {
     #[test]
     fn real_stdout_reports_an_oversized_prefixed_frame_without_waiting_for_newline() {
         assert_invalid_on_open_stdout(&format!("{START_RECEIPT_PREFIX}{}", "x".repeat(4096)));
+    }
+
+    #[test]
+    fn v3_space_refusal_reaches_the_notice_only_when_negotiated_and_valid() {
+        let payload = serde_json::json!({"schema_version": 3, "outcome": "failed", "origin": "http://127.0.0.1:5123",
+            "reason": "insufficient_disk_space", "path": "/database", "need_bytes": 2100000001u64, "nothing_changed": false});
+        let parse = |v: &serde_json::Value| parse_frame(format!("{START_RECEIPT_PREFIX}{v}\n").as_bytes());
+        let receipt = parse(&payload).unwrap();
+        let notice = crate::bootstrap::receipt_failure_notice_from_receipt(&receipt);
+        assert_eq!(
+            serde_json::to_value(notice).unwrap(),
+            serde_json::json!({"code": "insufficient_disk_space",
+            "path": "/database", "need_bytes": 2100000001u64, "nothing_changed": false})
+        );
+        for (key, bad) in [
+            ("path", serde_json::json!("relative")),
+            ("need_bytes", serde_json::json!(0)),
+            ("nothing_changed", serde_json::Value::Null),
+            ("schema_version", serde_json::json!(2)),
+        ] {
+            let mut invalid = payload.clone();
+            invalid[key] = bad;
+            assert!(parse(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn v1_rejects_v2_reasons_and_v2_fields() {
+        for payload in [
+            r#"{"schema_version":1,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"registry_link_target_missing"}"#,
+            r#"{"schema_version":1,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"registry_unreadable"}"#,
+            r#"{"schema_version":1,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"registry_recovery_files_present"}"#,
+            r#"{"schema_version":1,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"registry_phase_unknown"}"#,
+            r#"{"schema_version":1,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"registry_busy"}"#,
+            r#"{"schema_version":1,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"partial_cut_waiting_for_recovery"}"#,
+            r#"{"schema_version":1,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"partial_cut_waiting_for_process"}"#,
+            r#"{"schema_version":1,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"partial_cut_record_conflict"}"#,
+            r#"{"schema_version":1,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"device_recovery_failed"}"#,
+            r#"{"schema_version":1,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"device_recovery_busy"}"#,
+            r#"{"schema_version":1,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"startup_failed","pid":123}"#,
+            r#"{"schema_version":1,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"startup_failed","label":"python main.py"}"#,
+            r#"{"schema_version":1,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"startup_failed","path":"/tmp/state.db"}"#,
+            r#"{"schema_version":2,"outcome":"ready","origin":"http://127.0.0.1:5123","path":"/tmp/state.db"}"#,
+            r#"{"schema_version":3,"outcome":"ready","origin":"http://127.0.0.1:5123"}"#,
+        ] {
+            let frame = format!("{START_RECEIPT_PREFIX}{payload}\n");
+            assert_eq!(parse_frame(frame.as_bytes()), Err(()), "must reject: {payload}");
+        }
+    }
+
+    #[test]
+    fn v2_accepts_and_validates_device_refusal_reasons_and_fields() {
+        let with_process = format!(
+            "{START_RECEIPT_PREFIX}{{\"schema_version\":2,\"outcome\":\"failed\",\"origin\":\"http://127.0.0.1:5123\",\"reason\":\"partial_cut_waiting_for_process\",\"pid\":4821,\"label\":\"python main.py\"}}\n"
+        );
+        let parsed = parse_frame(with_process.as_bytes()).expect("valid v2 process refusal");
+        assert_eq!(parsed.reason, Some(StartupReceiptReason::PartialCutWaitingForProcess));
+        assert_eq!(parsed.pid, Some(4821));
+        assert_eq!(parsed.label.as_deref(), Some("python main.py"));
+        let notice = crate::bootstrap::receipt_failure_notice_from_receipt(&parsed);
+        assert_eq!(
+            notice.code,
+            crate::status::BootstrapNoticeCode::PartialCutWaitingForProcess
+        );
+        assert_eq!(notice.pid, Some(4821));
+        assert_eq!(notice.label.as_deref(), Some("python main.py"));
+
+        // Invalid pid (0), unknown label, or "command unreadable" drops pid/label
+        // and downgrades to the no-process A1 notice.
+        for bad in [
+            r#"{"schema_version":2,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"partial_cut_waiting_for_process","pid":0,"label":"python main.py"}"#,
+            r#"{"schema_version":2,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"partial_cut_waiting_for_process","pid":4821,"label":"bash"}"#,
+            r#"{"schema_version":2,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"partial_cut_waiting_for_process","pid":4821,"label":"process command unreadable"}"#,
+            r#"{"schema_version":2,"outcome":"failed","origin":"http://127.0.0.1:5123","reason":"partial_cut_waiting_for_process","pid":4821,"label":"python command unreadable"}"#,
+        ] {
+            let frame = format!("{START_RECEIPT_PREFIX}{bad}\n");
+            let downgraded = parse_frame(frame.as_bytes()).expect("sanitized v2 frame");
+            assert_eq!(
+                downgraded.reason,
+                Some(StartupReceiptReason::PartialCutWaitingForRecovery),
+                "must downgrade: {bad}"
+            );
+            assert_eq!(downgraded.pid, None);
+            assert_eq!(downgraded.label, None);
+        }
+
+        // Record conflict never carries pid or label.
+        let conflict = format!(
+            "{START_RECEIPT_PREFIX}{{\"schema_version\":2,\"outcome\":\"failed\",\"origin\":\"http://127.0.0.1:5123\",\"reason\":\"partial_cut_record_conflict\",\"pid\":999,\"label\":\"python main.py\"}}\n"
+        );
+        let parsed = parse_frame(conflict.as_bytes()).expect("valid v2 conflict");
+        assert_eq!(parsed.reason, Some(StartupReceiptReason::PartialCutRecordConflict));
+        assert_eq!(parsed.pid, None);
+        assert_eq!(parsed.label, None);
+
+        // Path validation: accepts absolute POSIX and Windows paths; drops relative,
+        // control-char, or oversized paths.
+        for valid_path in ["/Users/alice/.avibe/state/state.db", "C:\\Users\\alice\\state.db"] {
+            let payload = serde_json::json!({
+                "schema_version": 2,
+                "outcome": "failed",
+                "origin": "http://127.0.0.1:5123",
+                "reason": "registry_link_target_missing",
+                "path": valid_path,
+            });
+            let frame = format!("{START_RECEIPT_PREFIX}{payload}\n");
+            let parsed = parse_frame(frame.as_bytes()).expect("valid v2 path refusal");
+            assert_eq!(parsed.path.as_deref(), Some(valid_path));
+        }
+
+        let long_path = format!("/{}", "a".repeat(MAX_RECEIPT_PATH_BYTES + 1));
+        for invalid_path in [
+            "relative/vibe.sqlite",
+            "/tmp/bad\npath",
+            "/tmp/bad\0path",
+            "/Users/a\u{202E}b/vibe.sqlite",
+            "/Users/a\u{2066}b/vibe.sqlite",
+            long_path.as_str(),
+        ] {
+            let payload = serde_json::json!({
+                "schema_version": 2,
+                "outcome": "failed",
+                "origin": "http://127.0.0.1:5123",
+                "reason": "registry_unreadable",
+                "path": invalid_path,
+            });
+            let frame = format!("{START_RECEIPT_PREFIX}{payload}\n");
+            let parsed = parse_frame(frame.as_bytes()).expect("sanitized v2 path frame");
+            assert_eq!(parsed.path, None, "must drop invalid path: {invalid_path:?}");
+        }
+
+        // Reason-only v2 device recovery refusals accept the reason and strip any detail fields.
+        for (reason_str, expected_reason, expected_code) in [
+            (
+                "device_recovery_failed",
+                StartupReceiptReason::DeviceRecoveryFailed,
+                crate::status::BootstrapNoticeCode::DeviceRecoveryFailed,
+            ),
+            (
+                "device_recovery_busy",
+                StartupReceiptReason::DeviceRecoveryBusy,
+                crate::status::BootstrapNoticeCode::DeviceRecoveryBusy,
+            ),
+        ] {
+            let payload = serde_json::json!({
+                "schema_version": 2,
+                "outcome": "failed",
+                "origin": "http://127.0.0.1:5123",
+                "reason": reason_str,
+                "pid": 4821,
+                "label": "python main.py",
+                "path": "/Users/alex/.avibe/state/vibe.sqlite",
+            });
+            let frame = format!("{START_RECEIPT_PREFIX}{payload}\n");
+            let parsed = parse_frame(frame.as_bytes()).expect("valid v2 recovery refusal");
+            assert_eq!(parsed.reason, Some(expected_reason));
+            assert_eq!(parsed.pid, None);
+            assert_eq!(parsed.label, None);
+            assert_eq!(parsed.path, None);
+            let notice = crate::bootstrap::receipt_failure_notice_from_receipt(&parsed);
+            assert_eq!(notice.code, expected_code);
+            assert_eq!(notice.pid, None);
+            assert_eq!(notice.label, None);
+            assert_eq!(notice.path, None);
+        }
+    }
+
+    #[test]
+    fn v2_receipt_path_and_process_fields_never_reach_bootstrap_log() {
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let log_path = scratch.path().join("bootstrap.log");
+        let log = BootstrapLog::at(log_path.clone());
+        let python = std::env::var_os("PYTHON").unwrap_or_else(|| "python3".into());
+        let frame = format!(
+            "{START_RECEIPT_PREFIX}{{\"schema_version\":2,\"outcome\":\"failed\",\"origin\":\"http://127.0.0.1:5123\",\"reason\":\"registry_link_target_missing\",\"path\":\"/Users/secret-account/.avibe/state/state.db\"}}\n"
+        );
+        let mut child = Command::new(&python)
+            .args([
+                "-c",
+                "import sys; sys.stdout.write(sys.argv[1]); sys.stdout.flush()",
+                &frame,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("python prints v2 frame");
+        let stream = StartupReceiptStream::spawn(child.stdout.take().unwrap(), log);
+        assert!(child.wait().expect("child exits").success());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut seen = None;
+        while Instant::now() < deadline {
+            if let Some(event) = stream.try_next() {
+                seen = Some(event);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(seen, Some(ReceiptEvent::Receipt(_))));
+        let log_contents = std::fs::read_to_string(&log_path).expect("bootstrap log written");
+        assert!(log_contents.contains("runtime.start.receipt"));
+        assert!(
+            !log_contents.contains("secret-account"),
+            "path must never be logged: {log_contents}"
+        );
+        assert!(
+            !log_contents.contains("state.db"),
+            "path must never be logged: {log_contents}"
+        );
     }
 }

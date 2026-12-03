@@ -21,6 +21,21 @@ on:
         required: false
         type: string
         default: "200"
+      unverified_job:
+        description: "RC only: the one full-backstop job that never got a runner (exact job name)"
+        required: false
+        type: string
+        default: ""
+      unverified_reason:
+        description: "RC only: why that job is accepted unverified"
+        required: false
+        type: string
+        default: ""
+      unverified_go:
+        description: "RC only: Product's go for this exception, quoted"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -38,6 +53,7 @@ jobs:
       source_sha: ${{ steps.verify.outputs.source_sha }}
       run_id: ${{ steps.verify.outputs.run_id }}
       run_attempt: ${{ steps.verify.outputs.run_attempt }}
+      unverified_line: ${{ steps.verify.outputs.unverified_line }}
     permissions:
       actions: read
       # An RC is proven from its pull request's check runs.
@@ -52,12 +68,15 @@ jobs:
           # dispatch/tag input through the API and never trusts a workflow
           # context SHA as the release source.
           ref: ${{ github.ref }}
-      - name: Require the full master backstop, or an RC's green pull request
+      - name: Require the full master backstop at the tag's exact SHA
         id: verify
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
-        run: python scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --rc-pull-request-gate
+          RELEASE_UNVERIFIED_JOB: ${{ github.event.inputs.unverified_job }}
+          RELEASE_UNVERIFIED_REASON: ${{ github.event.inputs.unverified_reason }}
+          RELEASE_UNVERIFIED_GO: ${{ github.event.inputs.unverified_go }}
+        run: python scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
 
   resolve-show-runtime-ref:
     needs: release-backstop
@@ -295,8 +314,12 @@ jobs:
             scripts/release_package_version.py
             scripts/release_workflow_artifacts.py
             scripts/verify_release_distributions.py
+            scripts/release_dist_manifest.py
             .github/actions/sqlite-predecessor-contract/action.yml
             tests/test_distribution_artifacts.py
+            tests/test_upgrade_flow.py
+            tests/test_install_script.py
+            tests/e2e/test_install_command.py
           sparse-checkout-cone-mode: false
 
       - name: Reuse the exact backstop UI artifact
@@ -402,6 +425,29 @@ jobs:
             python release-automation/scripts/verify_release_distributions.py \
               release-automation/tests/test_distribution_artifacts.py
 
+      - name: Run release install and upgrade regressions
+        # The same step a stable runs in publish.yml, on this RC's real package
+        # build, so a stable is never the first build that runs it.
+        run: |
+          set -euo pipefail
+          docker info
+          python release-automation/scripts/release_dist_manifest.py dist > "$RUNNER_TEMP/dist-before.sha256"
+          for test_file in \
+            tests/test_upgrade_flow.py \
+            tests/test_install_script.py \
+            tests/e2e/test_install_command.py; do
+            cp "release-automation/$test_file" "$test_file"
+          done
+          export VIBE_INSTALL_TEST_WHEEL="$(ls dist/avibe_os-*.whl)"
+          pytest \
+            tests/test_upgrade_flow.py \
+            tests/test_install_script.py \
+            tests/e2e/test_install_command.py \
+            -v
+          python release-automation/scripts/release_dist_manifest.py dist > "$RUNNER_TEMP/dist-after.sha256"
+          cmp "$RUNNER_TEMP/dist-before.sha256" "$RUNNER_TEMP/dist-after.sha256"
+          git checkout -- tests/test_upgrade_flow.py tests/test_install_script.py tests/e2e/test_install_command.py
+
       - name: Add Show Runtime release assets
         shell: bash
         run: |
@@ -421,7 +467,7 @@ jobs:
           path: dist/
 
   release:
-    needs: release-backstop
+    needs: [release-backstop, build-assets]
     permissions:
       actions: write
       contents: write
@@ -429,10 +475,12 @@ jobs:
     concurrency:
       group: avibe-gh-release-${{ github.event.inputs.tag || github.ref_name }}
       cancel-in-progress: false
-    # Prepare notes while the core builds; only the exact-attempt successful
-    # build below can unlock GitHub-only publication. Stable assets still
-    # belong to publish.yml and do not wait for this RC-only build.
-    if: ${{ needs.release-backstop.result == 'success' && !cancelled() }}
+    # GitHub holds this job without a runner while RC assets build. Stable
+    # release notes use publish.yml's assets; their Stage 1 build is skipped.
+    if: >-
+      ${{ !cancelled() && needs.release-backstop.result == 'success' &&
+          ((startsWith(github.event.inputs.tag || github.ref_name, 'gh-v') && needs.build-assets.result == 'success') ||
+           (!startsWith(github.event.inputs.tag || github.ref_name, 'gh-v') && needs.build-assets.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -714,6 +762,7 @@ jobs:
         env:
           TAG: ${{ steps.tag.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
+          UNVERIFIED_LINE: ${{ needs.release-backstop.outputs.unverified_line }}
         run: |
           set -euo pipefail
           SOURCE_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
@@ -743,7 +792,7 @@ jobs:
           if [ "$(git cat-file -t "$TAG_OBJECT")" = "tag" ]; then
             TAG_MSG="$(git cat-file tag "$TAG_OBJECT" | sed '1,/^$/d')"
           fi
-          if echo "$TAG_MSG" | grep -qE "$MARKER_RE"; then
+          if grep -qE "$MARKER_RE" <<<"$TAG_MSG"; then
             echo "Silent update marker found in tag annotation."
             has_marker="true"
           fi
@@ -756,10 +805,25 @@ jobs:
           # not an intent to go silent.
           if [ "$has_marker" != "true" ]; then
             EXISTING_BODY=$(gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" --json body --jq '.body' 2>/dev/null || true)
-            if echo "$EXISTING_BODY" | grep -qE "$MARKER_COMMENT_RE"; then
+            if grep -qE "$MARKER_COMMENT_RE" <<<"$EXISTING_BODY"; then
               echo "Silent update marker (HTML comment) found in the existing release body."
               has_marker="true"
             fi
+          fi
+
+          # Source 3: an RC is silent by default. A gh-v*rc* tag announces itself only
+          # when its annotation carries the explicit announce flag
+          # <!-- avibe:update-notification=default -->, which the release lane adds
+          # to the RCs it cuts. A colleague's RC tag still ships, but never offers
+          # itself to automatic updaters. Stable v* tags are unchanged.
+          # Only the exact comment on a line of its own counts; a here-string avoids a
+          # short-reading pipe under pipefail.
+          ANNOUNCE_FLAG='<!-- avibe:update-notification=default -->'
+          RC_TAG_RE='^gh-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)rc(0|[1-9][0-9]*)$'
+          if [ "$has_marker" != "true" ] && [[ "$TAG" =~ $RC_TAG_RE ]] \
+             && ! grep -qxF -- "$ANNOUNCE_FLAG" <<<"$TAG_MSG"; then
+            echo "RC tag without the explicit announce flag: publishing silent by default."
+            has_marker="true"
           fi
 
           # Prepend once (idempotent — never double-add if the notes already carry it).
@@ -767,9 +831,35 @@ jobs:
           # already-installed updaters, and a pre-rebrand client only understands
           # the legacy 'vibe-remote' marker — dropping it would notify exactly the
           # old-version users a silent release is meant not to disturb.
-          if [ "$has_marker" = "true" ] && ! grep -qE "$MARKER_COMMENT_RE" release.md; then
-            echo "Prepending silent-update markers (current + legacy) to the generated release notes."
-            { printf '<!-- avibe:update-notification=none -->\n<!-- vibe-remote:update-notification=none -->\n\n'; cat release.md; } > release.md.tmp
+          # Clients read the FIRST policy marker, so the silent pair must lead the body
+          # even when generated text quotes another marker. Prepend it unless the body
+          # already starts with it (idempotent); never edit the text below it.
+          SILENT_HEADER=$'<!-- avibe:update-notification=none -->\n<!-- vibe-remote:update-notification=none -->'
+          if [ "$has_marker" = "true" ] && [ "$(head -n 2 release.md)" != "$SILENT_HEADER" ]; then
+            echo "Leading the release notes with the silent-update markers (current + legacy)."
+            { printf '%s\n\n' "$SILENT_HEADER"; cat release.md; } > release.md.tmp
+            mv release.md.tmp release.md
+          fi
+
+          # The RC's one attested unverified job, as the release gate printed it, bound to
+          # this source by a marker Stage 2 checks. Only this step writes the marker.
+          # The ready marker is re-added below, so it always closes the notes.
+          grep -v -e '^<!-- avibe:rc-unverified ' -e '^<!-- avibe:release-notes=ready ' release.md > release.md.tmp || true
+          mv release.md.tmp release.md
+          if [ -n "${UNVERIFIED_LINE:-}" ]; then
+            grep -vxF -- "$UNVERIFIED_LINE" release.md > release.md.tmp || true
+            mv release.md.tmp release.md
+            LINE_SHA256="$(printf '%s' "$UNVERIFIED_LINE" | sha256sum | cut -d' ' -f1)"
+            # Its own paragraph ahead of the generated Markdown (after any leading silent-update
+            # markers), so an unclosed block in the generated body cannot hide or garble it.
+            UNVERIFIED_MARKER="<!-- avibe:rc-unverified source=${SOURCE_SHA} sha256=${LINE_SHA256} -->" \
+              awk 'BEGIN { done = 0 }
+                   !done && $0 != "<!-- avibe:update-notification=none -->" && $0 != "<!-- vibe-remote:update-notification=none -->" && $0 != "" {
+                     print ENVIRON["UNVERIFIED_LINE"]; print ENVIRON["UNVERIFIED_MARKER"]; print ""; done = 1
+                   }
+                   { print }
+                   END { if (!done) { print ENVIRON["UNVERIFIED_LINE"]; print ENVIRON["UNVERIFIED_MARKER"] } }' \
+              release.md > release.md.tmp
             mv release.md.tmp release.md
           fi
 
@@ -793,7 +883,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           WORKFLOW_SHA: ${{ github.sha }}
         run: |
-          python release-wait/scripts/release_workflow_artifacts.py wait-build \
+          python release-wait/scripts/release_workflow_artifacts.py fetch-build \
             --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" \
             --attempt "$GITHUB_RUN_ATTEMPT" --sha "$WORKFLOW_SHA" --destination dist
 
@@ -882,6 +972,8 @@ jobs:
             --title "$TAG" \
             --notes-file release.md
       - name: Dispatch desktop Stage 2
+        # For stable tags publish.yml owns the runtime assets; notes alone are not ready.
+        if: startsWith(steps.tag.outputs.tag, 'gh-v')
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.tag.outputs.tag }}
@@ -889,6 +981,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Stage 2 reads any override from this tag's published notes, never from inputs.
           if ! gh workflow run desktop-release.yml \
             --repo "$GITHUB_REPOSITORY" \
             --ref master \

@@ -1423,43 +1423,123 @@ final class DirectConnectListenerTests: XCTestCase {
     }
 
     /// Every failure of the current bind (a bind failure, a rejected
-    /// ownership check, a socket failure) is the same terminal state,
-    /// before a route or after one, and nothing leaves it.
-    func testEveryFailureIsTheOneTerminalStateBeforeOrAfterARoute() {
+    /// ownership check, a socket failure) is the same state, before a route
+    /// or after one, with its cause. While failed, nothing is confirmed,
+    /// admitted, published, granted, or closed; the next bind leaves it.
+    func testEveryFailureIsTheSameStateWithItsCauseAndTheNextBindLeavesIt() {
         for published in [false, true] {
             let bindFails = makeLifecycle(in: published ? "rebinding" : "binding", published: published)
             let g = published ? 2 : 1
-            XCTAssertTrue(bindFails.bindFailed(g))
+            let inUse = DirectListenerFailureCause(.bind, code: EADDRINUSE)
+            XCTAssertTrue(bindFails.bindFailed(g, inUse))
             XCTAssertEqual(bindFails.phase, .failed(generation: g))
+            XCTAssertEqual(bindFails.failure?.generation, g)
+            XCTAssertEqual(bindFails.failure?.cause, inUse)
 
             let rejected = makeLifecycle(in: published ? "rebinding" : "binding", published: published)
             XCTAssertTrue(rejected.ready(g))
-            XCTAssertTrue(rejected.reject(g))
+            XCTAssertTrue(rejected.reject(g, DirectListenerFailureCause(.ownership)))
             XCTAssertEqual(rejected.phase, .failed(generation: g))
+            XCTAssertEqual(rejected.failure?.cause, DirectListenerFailureCause(.ownership))
 
             let failsServing = makeLifecycle(in: "serving", published: published)
-            XCTAssertTrue(failsServing.socketFailed(1))
+            let aborted = DirectListenerFailureCause(.socket, code: ECONNABORTED)
+            XCTAssertTrue(failsServing.socketFailed(1, aborted))
             XCTAssertEqual(failsServing.phase, .failed(generation: 1))
+            XCTAssertEqual(failsServing.failure?.cause, aborted)
 
-            // Terminal: no bind, no confirmation, no admission, no
-            // publication, no grant, no close, and a stop leaves it failed.
             for failed in [bindFails, rejected, failsServing] {
+                guard case .failed(let at) = failed.phase else {
+                    XCTFail("Not failed: \(failed.phase)")
+                    continue
+                }
                 let id = UUID()
-                XCTAssertNil(failed.beginBind())
-                XCTAssertFalse(failed.ready(g))
-                XCTAssertFalse(failed.confirm(g))
-                XCTAssertEqual(failed.admit(g, relay: id), .refused)
-                XCTAssertFalse(failed.publish(g) { true })
+                XCTAssertFalse(failed.ready(at))
+                XCTAssertFalse(failed.confirm(at))
+                XCTAssertEqual(failed.admit(at, relay: id), .refused)
+                XCTAssertFalse(failed.publish(at) { true })
                 XCTAssertFalse(failed.grant(id, host: "instance.example", backend: .direct, generation: 0, claim: DirectRelayClaim()))
                 XCTAssertFalse(failed.beginClose())
                 failed.closeCompleted()
-                failed.stop()
-                if case .failed = failed.phase {
-                } else {
-                    XCTFail("A failed listener left the failed phase: \(failed.phase)")
-                }
+                XCTAssertEqual(failed.phase, .failed(generation: at))
+                XCTAssertEqual(failed.isPublished, published)
+
+                // The next bind of the same port leaves it, as a re-bind,
+                // and serves once confirmed: the failure is then gone.
+                let next = failed.beginBind()
+                XCTAssertEqual(next, at + 1)
+                XCTAssertEqual(failed.phase, .binding(generation: at + 1, rebind: true))
+                XCTAssertNil(failed.failure)
+                XCTAssertTrue(failed.ready(at + 1))
+                // The failed bind's own socket reports late: stale.
+                XCTAssertFalse(failed.socketFailed(at, aborted))
+                XCTAssertFalse(failed.reject(at, inUse))
+                XCTAssertTrue(failed.confirm(at + 1))
+                XCTAssertEqual(failed.phase, .serving(generation: at + 1))
+                XCTAssertNil(failed.failure)
+                XCTAssertEqual(failed.isPublished, published)
+                XCTAssertEqual(failed.admit(at + 1, relay: id), .relay)
             }
         }
+    }
+
+    /// A bind that fails again keeps failing as its own generation, with
+    /// its own cause: each failed attempt is one failure, named by the bind
+    /// that failed.
+    func testEachFailedAttemptIsItsOwnFailure() {
+        let lifecycle = makeLifecycle(in: "closed", published: true)
+        var seen: [Int] = []
+        for (step, code) in [
+            (DirectListenerFailure.Step.bind, EADDRINUSE),
+            (.waiting, ENETDOWN),
+            (.bind, EADDRINUSE),
+        ] {
+            guard let g = lifecycle.beginBind() else {
+                return XCTFail("A failed listener could not bind again: \(lifecycle.phase)")
+            }
+            let cause = DirectListenerFailureCause(step, code: code)
+            XCTAssertTrue(lifecycle.bindFailed(g, cause))
+            XCTAssertEqual(lifecycle.failure?.generation, g)
+            XCTAssertEqual(lifecycle.failure?.cause, cause)
+            seen.append(g)
+        }
+        XCTAssertEqual(seen, [2, 3, 4])
+        // The first cause recorded for one failure is the one it keeps.
+        XCTAssertFalse(lifecycle.failUnconfirmed(DirectListenerFailureCause(.deadline)))
+        XCTAssertEqual(lifecycle.failure?.cause, DirectListenerFailureCause(.bind, code: EADDRINUSE))
+        // A stop ends it, failed or not.
+        lifecycle.stop()
+        XCTAssertEqual(lifecycle.phase, .stopped)
+        XCTAssertNil(lifecycle.failure)
+        XCTAssertNil(lifecycle.beginBind())
+    }
+
+    /// What a cause says about the port: only a bind that found it in use
+    /// may mean someone else's. A closed or refusing port does not; and a
+    /// check that fails after this listener's own exclusive bind does not
+    /// either, because only this listener accepts on the port then.
+    func testOnlyABindThatFoundThePortInUseMayMeanSomeoneElses() {
+        XCTAssertTrue(DirectListenerFailureCause(.bind, code: EADDRINUSE).portMayBeForeign)
+        XCTAssertTrue(DirectListenerFailureCause(.waiting, code: EADDRINUSE).portMayBeForeign)
+        for cause in [
+            DirectListenerFailureCause(.bind),
+            DirectListenerFailureCause(.bind, code: EACCES),
+            DirectListenerFailureCause(.waiting, code: ENETDOWN),
+            DirectListenerFailureCause(.ownership),
+            DirectListenerFailureCause(.ownership, code: EADDRINUSE),
+            DirectListenerFailureCause(.deadline),
+            DirectListenerFailureCause(.socket, code: ECONNABORTED),
+            // In use is a bind's answer; a serving socket that fails with
+            // that number had the port.
+            DirectListenerFailureCause(.socket, code: EADDRINUSE),
+        ] {
+            XCTAssertFalse(cause.portMayBeForeign, "\(cause)")
+        }
+        // The number is Network's or POSIX's own; any other error has none.
+        XCTAssertEqual(DirectListenerFailureCause(.bind, NWError.posix(.EADDRINUSE)).code, EADDRINUSE)
+        XCTAssertEqual(DirectListenerFailureCause(.waiting, NWError.posix(.ENETDOWN)).code, ENETDOWN)
+        XCTAssertEqual(DirectListenerFailureCause(.bind, POSIXError(.EACCES)).code, EACCES)
+        XCTAssertNil(DirectListenerFailureCause(.bind, CancellationError()).code)
     }
 
     /// The transitions that must not happen: confirm after a failure, a
@@ -1542,10 +1622,10 @@ final class DirectConnectListenerTests: XCTestCase {
 
     // MARK: Retirement and an unconfirmed bind
 
-    /// Retirement is one decision against a failure, in both orders: a
-    /// failure recorded first wins and stays; a retirement that comes first
-    /// stops the listener, and nothing reported afterwards is a failure. A
-    /// listener a route was published to is never retired.
+    /// Retirement is one decision, whether or not the listener had failed:
+    /// a listener no route was published to stops, and nothing reported
+    /// afterwards is a failure. A listener a route was published to is
+    /// never retired, failed or not.
     func testRetirementAndAFailureAreDecidedOnceInEitherOrder() {
         for phase in ["binding", "verifying", "serving"] {
             let failureFirst = makeLifecycle(in: phase)
@@ -1555,8 +1635,11 @@ final class DirectConnectListenerTests: XCTestCase {
             default:
                 XCTAssertTrue(failureFirst.socketFailed(1), phase)
             }
-            XCTAssertEqual(failureFirst.retire(), .failed, phase)
             XCTAssertEqual(failureFirst.phase, .failed(generation: 1), phase)
+            XCTAssertEqual(failureFirst.retire(), .retired, phase)
+            XCTAssertEqual(failureFirst.phase, .stopped, phase)
+            XCTAssertNil(failureFirst.failure, phase)
+            XCTAssertNil(failureFirst.beginBind(), phase)
 
             let retirementFirst = makeLifecycle(in: phase)
             XCTAssertEqual(retirementFirst.retire(), .retired, phase)
@@ -1567,7 +1650,7 @@ final class DirectConnectListenerTests: XCTestCase {
             XCTAssertFalse(retirementFirst.failUnconfirmed(), phase)
             XCTAssertEqual(retirementFirst.phase, .stopped, phase)
         }
-        for phase in ["serving", "closing", "closed", "rebinding"] {
+        for phase in ["serving", "closing", "closed", "rebinding", "failed"] {
             let published = makeLifecycle(in: phase, published: true)
             let before = published.phase
             XCTAssertEqual(published.retire(), .published, phase)
@@ -1722,8 +1805,9 @@ final class DirectConnectListenerTests: XCTestCase {
 
     /// One deadline for a stay in the foreground. While it is ahead, the
     /// listener is left alone; once it has come, the listener has failed
-    /// for whoever asks next, whatever it was doing short of serving. A
-    /// listener that serves, has failed, or is stopped has no episode.
+    /// for whoever asks next, whatever it was doing short of serving, and
+    /// the next bind starts outside it. A listener that serves, has failed,
+    /// or is stopped has no episode.
     func testTheForegroundEpisodeFailsTheListenerOnceItsDeadlineHasComeAndNotBefore() {
         for phase in ["idle", "binding", "verifying", "closing", "closed", "rebinding"] {
             let ahead = makeLifecycle(in: phase)
@@ -1740,16 +1824,36 @@ final class DirectConnectListenerTests: XCTestCase {
                 XCTFail("\(phase) once the deadline has come: \(come.phase)")
             }
             XCTAssertNil(come.currentEpisode, phase)
-            // Terminal: no bind, no admission, no publication.
-            XCTAssertNil(come.beginBind(), phase)
+            // A failure like any other, for the deadline: no admission and
+            // no publication, until the next bind serves.
+            XCTAssertEqual(come.failure?.cause, DirectListenerFailureCause(.deadline), phase)
             XCTAssertEqual(come.admit(1, relay: UUID()), .refused, phase)
             XCTAssertFalse(come.publish(1) { true }, phase)
+            // The next bind is not under the deadline that has come: the
+            // episode ended with the failure.
+            let next = come.beginBind()
+            XCTAssertNotNil(next, phase)
+            XCTAssertNil(come.currentEpisode, phase)
+            if let next {
+                XCTAssertTrue(come.ready(next), phase)
+                XCTAssertTrue(come.confirm(next), phase)
+            }
         }
         for phase in ["serving", "failed", "stopped"] {
             let lifecycle = makeLifecycle(in: phase)
             let before = lifecycle.phase
             XCTAssertNil(lifecycle.beginEpisode(deadline: reached), phase)
             XCTAssertEqual(lifecycle.phase, before, phase)
+        }
+
+        // A bind that finds the deadline come does not start: the listener
+        // fails for the deadline there, and the bind after it starts.
+        for phase in ["idle", "closed"] {
+            let late = makeLifecycle(in: phase, published: phase == "closed")
+            XCTAssertNotNil(late.beginEpisode(deadline: reached), phase)
+            XCTAssertNil(late.beginBind(), phase)
+            XCTAssertEqual(late.failure?.cause, DirectListenerFailureCause(.deadline), phase)
+            XCTAssertNotNil(late.beginBind(), phase)
         }
     }
 
@@ -2200,6 +2304,103 @@ final class DirectConnectListenerTests: XCTestCase {
         try await eventually { first.isCancelled && second.isCancelled }
         XCTAssertEqual(plans.planCount, 2)
         XCTAssertEqual(lifecycle.grants, [:])
+        // Two races, one CONNECT, and it was refused: said once.
+        XCTAssertEqual(plans.races.count, 2)
+        XCTAssertEqual(plans.settlements, [nil])
+        client.close()
+    }
+
+    /// What became of a CONNECT is said once, whatever its races were: the
+    /// backend its relay was granted on, or nothing carried it. A race that
+    /// was won and then planned again is not said to have carried anything.
+    func testAConnectIsSettledOnceOnTheBackendItWasGrantedOrOnNone() async throws {
+        // Granted on the direct path.
+        var fixture = try await makeListener()
+        var client = LoopbackClient(port: fixture.port)
+        _ = try await establish(client, fixture)
+        XCTAssertEqual(fixture.plans.settlements, [.direct])
+        client.close()
+        await fixture.listener.stop()
+
+        // No direct candidate: granted on the public origin.
+        fixture = try await makeListener()
+        fixture.plans.set(direct: false)
+        client = LoopbackClient(port: fixture.port)
+        _ = try await establishPublic(client, fixture)
+        XCTAssertEqual(fixture.plans.settlements, [.publicOrigin])
+        client.close()
+        await fixture.listener.stop()
+
+        // Both candidates fail: refused, and nothing carried it.
+        fixture = try await makeListener(direct: .fail, publicOrigin: .fail)
+        client = LoopbackClient(port: fixture.port)
+        try await client.send(canonicalHead)
+        let refusal = try await client.receiveUntilClosed()
+        XCTAssertTrue(String(decoding: refusal, as: UTF8.self).hasPrefix("HTTP/1.1 502 "))
+        XCTAssertEqual(fixture.plans.settlements, [nil])
+        XCTAssertEqual(fixture.plans.races.count, 1)
+        client.close()
+        await fixture.listener.stop()
+
+        // The first plan's race is won on the direct path and fenced at the
+        // grant; the second plan's is granted. Two races, one connection.
+        fixture = try await makeListener()
+        let plans = fixture.plans
+        plans.atValidation(2) {
+            plans.set(current: false)
+        }
+        plans.atValidation(3) {
+            plans.set(current: true)
+        }
+        client = LoopbackClient(port: fixture.port)
+        try await client.send(canonicalHead)
+        let fenced = try await fixture.direct.waitForStream()
+        fenced.instanceSends(Data(established.utf8))
+        let granted = try await fixture.direct.waitForStream(count: 2)
+        // Nothing is said of the CONNECT while it is still being planned.
+        XCTAssertEqual(plans.settlements, [])
+        granted.instanceSends(Data(established.utf8))
+        let answer = try await client.receive(count: established.utf8.count)
+        XCTAssertEqual(String(decoding: answer, as: UTF8.self), established)
+        XCTAssertEqual(plans.races.count, 2)
+        XCTAssertEqual(plans.settlements, [.direct])
+        try await eventually { fenced.isCancelled }
+        client.close()
+    }
+
+    /// A strict CONNECT the listener gives up without an answer is settled
+    /// once on nothing: when its bound runs out while its direct candidate
+    /// is still being tried, and when its plans stop being strict.
+    func testAStrictConnectGivenUpIsSettledOnceOnNone() async throws {
+        // The direct candidate never opens: the bound runs out in the race.
+        var fixture = try await makeListener(direct: .hang)
+        fixture.plans.setStrict(0.5)
+        var client = LoopbackClient(port: fixture.port)
+        try await client.send(canonicalHead)
+        var answer = try await client.receiveUntilClosed()
+        XCTAssertEqual(answer, Data())
+        try await eventually { fixture.plans.settlements.count == 1 }
+        XCTAssertEqual(fixture.plans.settlements, [nil])
+        XCTAssertEqual(fixture.publicOrigin.attempts, 0)
+        client.close()
+        await fixture.listener.stop()
+
+        // The direct candidate fails and is planned again within the bound;
+        // then the plans are ordinary again, which is not for this CONNECT.
+        fixture = try await makeListener(direct: .fail)
+        let plans = fixture.plans
+        plans.setStrict(60)
+        client = LoopbackClient(port: fixture.port)
+        try await client.send(canonicalHead)
+        try await eventually { plans.races.count >= 2 }
+        // Failing races of a CONNECT that is still waiting settle nothing.
+        XCTAssertEqual(plans.settlements, [])
+        plans.setStrict(nil)
+        answer = try await client.receiveUntilClosed()
+        XCTAssertEqual(answer, Data())
+        try await eventually { plans.settlements.count == 1 }
+        XCTAssertEqual(plans.settlements, [nil])
+        XCTAssertEqual(fixture.publicOrigin.attempts, 0)
         client.close()
     }
 
@@ -2396,14 +2597,99 @@ final class DirectConnectListenerTests: XCTestCase {
 
         // A socket that accepts and never answers is not this listener.
         let control = try ControlListener(family: AF_INET, address: "127.0.0.1")
-        defer { control.close() }
         let silent = await DirectConnectListener.ownershipCheck(
             port: control.socket.port,
             nonce: nonce,
             within: 0.5
         )
         XCTAssertFalse(silent)
+
+        // Nor is a port nobody listens on; the check ends at its window.
+        let freed = control.socket.port
+        control.close()
+        let started = ContinuousClock.now
+        let nobody = await DirectConnectListener.ownershipCheck(
+            port: freed,
+            nonce: nonce,
+            within: 0.5
+        )
+        XCTAssertFalse(nobody)
+        XCTAssertLessThan(started.duration(to: ContinuousClock.now), .seconds(3))
         XCTAssertEqual(fixture.plans.planCount, 0)
+    }
+
+    /// What the recovery does after a failure, with the real socket: the
+    /// serving socket fails, nothing is admitted, and the same port is
+    /// closed, bound, checked, and confirmed again, by the same listener.
+    func testAListenerWhoseSocketFailedServesItsPortAgainAfterTheNextBind() async throws {
+        let failures = Recorder<Int>()
+        let fixture = try await makeListener(onListenerFailure: { failures.record(1) })
+        let lifecycle = await fixture.listener.lifecycle
+        let nonce = await fixture.listener.ownershipNonce
+        guard case .serving(let g) = lifecycle.phase else {
+            return XCTFail("Not serving: \(lifecycle.phase)")
+        }
+
+        // As Network's own failure handler does: recorded first, then told.
+        XCTAssertTrue(lifecycle.socketFailed(g, DirectListenerFailureCause(.socket, code: ECONNABORTED)))
+        await fixture.listener.socketDidFail()
+        XCTAssertEqual(failures.values.count, 1)
+        XCTAssertEqual(lifecycle.failure?.cause, DirectListenerFailureCause(.socket, code: ECONNABORTED))
+        let refused = LoopbackClient(port: fixture.port)
+        try? await refused.send(canonicalHead)
+        let nothing = try await refused.receiveUntilClosed()
+        XCTAssertEqual(nothing, Data())
+        XCTAssertEqual(fixture.plans.planCount, 0)
+
+        // One attempt: close, bind the same port, check, confirm.
+        await fixture.listener.closeListeningSocket()
+        XCTAssertEqual(lifecycle.phase, .failed(generation: g), "A close does not hide a failure.")
+        let binding = try await fixture.listener.bind(port: fixture.port.rawValue)
+        XCTAssertEqual(binding.port, fixture.port.rawValue)
+        XCTAssertEqual(lifecycle.phase, .verifying(generation: binding.generation, rebind: true))
+        let owned = await DirectConnectListener.ownershipCheck(
+            port: binding.port,
+            nonce: nonce,
+            within: 10
+        )
+        XCTAssertTrue(owned)
+        XCTAssertTrue(lifecycle.confirm(binding.generation))
+        XCTAssertNil(lifecycle.failure)
+
+        let client = LoopbackClient(port: fixture.port)
+        _ = try await establish(client, fixture)
+        client.close()
+        XCTAssertEqual(failures.values.count, 1)
+    }
+
+    /// A bind of a port someone else holds fails as in use, with Network's
+    /// own number, and the same bind succeeds once the port is free.
+    func testABindOfAPortInUseFailsAsInUseAndSucceedsOnceThePortIsFree() async throws {
+        let fixture = try await makeListener()
+        let lifecycle = await fixture.listener.lifecycle
+        await fixture.listener.closeListeningSocket()
+        let squatter = try ControlListener(
+            family: AF_INET,
+            address: "127.0.0.1",
+            port: fixture.port.rawValue,
+            reuseAddress: true
+        )
+
+        do {
+            _ = try await fixture.listener.bind(port: fixture.port.rawValue)
+            XCTFail("The bind of a port in use returned.")
+        } catch {}
+        let cause = try XCTUnwrap(lifecycle.failure?.cause)
+        XCTAssertEqual(cause.code, EADDRINUSE)
+        XCTAssertTrue(cause.portMayBeForeign)
+
+        squatter.close()
+        // The attempt after it, as the controller makes it.
+        await fixture.listener.closeListeningSocket()
+        let binding = try await fixture.listener.bind(port: fixture.port.rawValue)
+        XCTAssertEqual(binding.port, fixture.port.rawValue)
+        XCTAssertTrue(lifecycle.confirm(binding.generation))
+        XCTAssertNil(lifecycle.failure)
     }
 
     func testClosingTheListeningSocketKeepsCommittedRelays() async throws {
@@ -2590,6 +2876,34 @@ final class DirectConnectListenerTests: XCTestCase {
         )
     }
 
+    /// WebKit sends a route's proxy the parent domain of a routed host too
+    /// (measured). The head's rule stays exact: a parent is accepted only
+    /// when the controller allowed that very host, never for being a parent.
+    func testAParentDomainIsRefusedUnlessThatHostItselfIsAllowed() {
+        func parse(_ target: String, allowed: Set<String>) -> DirectConnectRequest {
+            DirectConnectRequest.parse(
+                Data("CONNECT \(target) HTTP/1.1\r\nHost: \(target)\r\n\r\n".utf8),
+                allowedHosts: allowed, limit: 4096
+            )
+        }
+        XCTAssertEqual(parse("avibe.bot:443", allowed: ["alex-app.avibe.bot"]), .refused(403))
+        XCTAssertEqual(
+            parse("avibe.bot:443", allowed: ["alex-app.avibe.bot", "avibe.bot"]),
+            .accepted(DirectAuthority(host: "avibe.bot")!, earlyData: Data())
+        )
+        XCTAssertEqual(parse("avibe.bot:8443", allowed: ["alex-app.avibe.bot", "avibe.bot"]), .refused(403))
+
+        // Exactly the parent: a host without its first label.
+        let routed: Set<String> = ["alex-app.avibe.bot", "desk.team.example.com"]
+        XCTAssertTrue(DirectAuthority.isParentDomain("avibe.bot", ofAny: routed))
+        XCTAssertTrue(DirectAuthority.isParentDomain("team.example.com", ofAny: routed))
+        for other in ["example.com", "bot", "com", "other.avibe.bot", "x.alex-app.avibe.bot",
+                      "notavibe.bot", "alex-app.avibe.bot"] {
+            XCTAssertFalse(DirectAuthority.isParentDomain(other, ofAny: routed), other)
+        }
+        XCTAssertFalse(DirectAuthority.isParentDomain("avibe.bot", ofAny: ["avibe.bot"]))
+    }
+
     func testTheInstanceAnswerIsReadAsAStatusOnly() {
         func parse(_ text: String) -> DirectConnectAnswer {
             DirectConnectAnswer.parse(Data(text.utf8), limit: 4096)
@@ -2688,7 +3002,8 @@ final class DirectConnectListenerTests: XCTestCase {
         limits: DirectConnectLimits = .patient,
         allowedHosts: Set<String>? = nil,
         direct: StandInStreamSource.Mode = .open,
-        publicOrigin: StandInStreamSource.Mode = .open
+        publicOrigin: StandInStreamSource.Mode = .open,
+        onListenerFailure: @escaping @Sendable () -> Void = {}
     ) async throws -> Fixture {
         let directStreams = StandInStreamSource(mode: direct)
         let publicStreams = StandInStreamSource(mode: publicOrigin)
@@ -2698,7 +3013,7 @@ final class DirectConnectListenerTests: XCTestCase {
             planner: { authority in
                 plans.plan(for: authority)
             },
-            onListenerFailure: {}
+            onListenerFailure: onListenerFailure
         )
         for allowed in allowedHosts ?? [host] {
             await listener.allowHost(allowed)
@@ -2813,6 +3128,8 @@ final class StandInPlans: @unchecked Sendable {
     private var isSticky = false
     private var path: DirectPathKind?
     private var storedRaces: [DirectRaceRecord] = []
+    private var storedSettlements: [DirectRelayBackend?] = []
+    private var strictSeconds: TimeInterval?
     private var misses = 0
 
     /// How many sticky attempts passed their bound without an answer.
@@ -2823,6 +3140,19 @@ final class StandInPlans: @unchecked Sendable {
     /// The races recorded so far, in order.
     var races: [DirectRaceRecord] {
         lock.withLock { storedRaces }
+    }
+
+    /// What the listener said became of each CONNECT, in order: the backend
+    /// it was granted on, or `nil` for one it refused after a race.
+    var settlements: [DirectRelayBackend?] {
+        lock.withLock { storedSettlements }
+    }
+
+    /// Makes the next plans strict, with this bound for the CONNECT: the
+    /// direct candidate only, no public origin. `nil` makes them ordinary
+    /// again.
+    func setStrict(_ seconds: TimeInterval?) {
+        lock.withLock { strictSeconds = seconds }
     }
 
     /// Makes the next plans sticky, as on a direct address.
@@ -2889,13 +3219,18 @@ final class StandInPlans: @unchecked Sendable {
                 try await direct.open()
             }
         }
+        let strict = lock.withLock { strictSeconds }
+        var openPublic: (@Sendable () async throws -> any DirectByteStream)?
+        if strict == nil {
+            openPublic = {
+                try await publicOrigin.open()
+            }
+        }
         var plan = DirectConnectPlan(
             scope: scope,
             generation: generation,
             openDirect: openDirect,
-            openPublic: {
-                try await publicOrigin.open()
-            },
+            openPublic: openPublic,
             isCurrent: { [weak self] in
                 self?.currentNow() ?? false
             },
@@ -2903,6 +3238,7 @@ final class StandInPlans: @unchecked Sendable {
                 self?.recordDirectFailure()
             }
         )
+        plan.strictWaitSeconds = strict
         let (sticky, path) = lock.withLock { (isSticky, self.path) }
         plan.sticky = sticky
         plan.path = path
@@ -2917,6 +3253,12 @@ final class StandInPlans: @unchecked Sendable {
                 return
             }
             self.lock.withLock { self.misses += 1 }
+        }
+        plan.connectionSettled = { [weak self] backend in
+            guard let self else {
+                return
+            }
+            self.lock.withLock { self.storedSettlements.append(backend) }
         }
         return plan
     }
@@ -2959,6 +3301,7 @@ struct DirectTestTimeout: Error {}
 /// asked for it, then throws.
 func eventually(
     timeout: Duration = .seconds(30),
+    diagnostic: (@MainActor @Sendable () -> String)? = nil,
     file: StaticString = #filePath,
     line: UInt = #line,
     _ condition: @escaping () async throws -> Bool
@@ -2971,8 +3314,14 @@ func eventually(
         }
         try await Task.sleep(for: .milliseconds(20))
     }
+    let detail: String
+    if let diagnostic {
+        detail = " (\(await diagnostic()))"
+    } else {
+        detail = ""
+    }
     XCTFail(
-        "The condition did not become true within \(timeout).",
+        "The condition did not become true within \(timeout).\(detail)",
         file: file,
         line: line
     )
@@ -3758,5 +4107,27 @@ final class ManualReceives: @unchecked Sendable {
     func complete(with data: Data?, isComplete: Bool = false, error: Error? = nil) {
         let completion = lock.withLock { completions.removeFirst() }
         completion(data, isComplete, error)
+    }
+}
+
+/// The failures of a test that is not about their cause.
+extension DirectListenerLifecycle {
+    @discardableResult
+    func bindFailed(_ g: Int) -> Bool {
+        bindFailed(g, DirectListenerFailureCause(.bind))
+    }
+
+    @discardableResult
+    func reject(_ g: Int) -> Bool {
+        reject(g, DirectListenerFailureCause(.ownership))
+    }
+
+    func socketFailed(_ g: Int) -> Bool {
+        socketFailed(g, DirectListenerFailureCause(.socket))
+    }
+
+    @discardableResult
+    func failUnconfirmed() -> Bool {
+        failUnconfirmed(DirectListenerFailureCause(.deadline))
     }
 }

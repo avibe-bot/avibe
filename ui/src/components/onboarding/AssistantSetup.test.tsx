@@ -122,6 +122,23 @@ describe('assistant installation presentation', () => {
     expect(row('Claude Code').queryByRole('button', { name: en.onboarding.setup.subscriptionConnected })).toBeNull();
     expect(row('Claude Code').getByText(en.onboarding.setup.externalConnectedHint)).toBeTruthy();
   });
+  it('renders verified Antigravity Agent Platform with its own truthful copy, distinct from Claude external auth', async () => {
+    const saved = data();
+    for (const agent of Object.values(saved.agents)) agent.status = 'ok';
+    saved.agents.antigravity = { enabled: true, cli_path: 'agy', status: 'ok' };
+    mock.api.getConfig.mockResolvedValue(saved);
+    mock.api.getBackendConnection.mockImplementation(async (backend) => ({
+      ok: true, backend, installed: true, enabled: true, supply_mode: 'direct',
+      auth: backend === 'claude' ? 'external' : backend === 'antigravity' ? 'agent_platform' : 'api_key',
+      application: 'applied', ready: true, entry_eligible: true,
+    }));
+    render(wrap(<AgentDetection data={saved} onNext={vi.fn()} />));
+    await row('Antigravity').findByRole('button', { name: en.onboarding.setup.agent_platformConnected });
+    expect(row('Antigravity').getByText(en.onboarding.setup.agent_platformConnectedHint)).toBeTruthy();
+    expect(row('Antigravity').queryByText(/Claude Code/)).toBeNull();
+    await row('Claude Code').findByRole('button', { name: en.onboarding.setup.externalConnected });
+    expect(row('Claude Code').getByText(en.onboarding.setup.externalConnectedHint)).toBeTruthy();
+  });
   it('enables a Hub assistant after a successful install', async () => {
     const saved = data();
     saved.agents.codex.enabled = false;
@@ -248,19 +265,33 @@ describe('assistant installation presentation', () => {
       ? new Promise((resolve) => { finishClaude = resolve; })
       : Promise.resolve({ ok: true, path: '/isolated/bin/codex' }));
     render(wrap(<AgentDetection data={data()} onNext={vi.fn()} />));
-    // Vibey first, and the CLI assistants folded behind it until asked for.
+    // Vibey featured on top, primary assistants (Claude Code, Codex, Antigravity)
+    // directly visible in order, and OpenCode folded under "More assistants".
     expect(screen.getAllByRole('heading', { level: 3 }).map((node) => node.textContent))
-      .toEqual(['Vibey', en.onboarding.setup.moreAssistants]);
+      .toEqual(['Vibey', 'Claude Code', 'Codex', 'Antigravity']);
+    expect(screen.queryByLabelText('OpenCode')).toBeNull();
+    // Screen readers still hear folded assistants and their state via aria-describedby.
+    const collapsedTrigger = screen.getByRole('button', { name: en.onboarding.setup.moreAssistantsShow });
+    const chipsId = collapsedTrigger.getAttribute('aria-describedby');
+    expect(chipsId).toBeTruthy();
+    expect(document.getElementById(chipsId!)?.textContent).toContain('OpenCode');
     unfold();
-    // The cards are the whole section: the design keeps each assistant's name at the top
-    // of its own card and gives the section no heading of its own. The built-in one
-    // stands first, with no switch: it is always on.
-    expect(screen.getAllByRole('heading', { level: 3 }).map((node) => node.textContent)).toEqual(['Vibey', 'Claude Code', 'Codex', 'OpenCode']);
+    expect(screen.getAllByRole('heading', { level: 3 }).map((node) => node.textContent))
+      .toEqual(['Vibey', 'Claude Code', 'Codex', 'Antigravity', 'OpenCode']);
+    const morePanel = document.querySelector('.onboarding-more-panel');
+    await waitFor(() => expect(morePanel?.getAttribute('data-open')).toBe('true'));
+    // Settled open panel allows OpenCode's lifecycle popover to escape without clipping.
+    await waitFor(() => expect(morePanel?.getAttribute('data-settled')).toBe('true'));
+    // Folding back collapses OpenCode cleanly out of the accessibility tree and re-enables transition clipping.
+    fireEvent.click(screen.getByRole('button', { name: en.onboarding.setup.moreAssistantsHide }));
+    expect(screen.getByRole('button', { name: en.onboarding.setup.moreAssistantsShow }).getAttribute('aria-expanded')).toBe('false');
+    expect(morePanel?.getAttribute('data-settled')).toBe('false');
+    unfold();
     expect(within(row('Vibey').getByRole('heading', { name: 'Vibey' }).closest('.onboarding-card-identity') as HTMLElement)
       .queryByRole('switch')).toBeNull();
     // "Connection state replaces roles with enable switches": the switch belongs to the
     // same identity header as the name, not to a separate strip.
-    for (const name of ['Claude Code', 'Codex', 'OpenCode']) {
+    for (const name of ['Claude Code', 'Codex', 'OpenCode', 'Antigravity']) {
       const identity = screen.getByRole('heading', { name }).closest('.onboarding-card-identity')!;
       expect(within(identity as HTMLElement).getByRole('switch', { name: `Enable ${name}` })).toBeTruthy();
     }
@@ -277,6 +308,48 @@ describe('assistant installation presentation', () => {
     await waitFor(() => expect(row('Claude Code').getByRole('button', { name: en.onboarding.setup.enabled })).toBeTruthy());
     expect(mock.api.detectCli).toHaveBeenCalledWith('/isolated/bin/claude', 'claude');
     expect(row('Codex').getByRole('button', { name: en.onboarding.setup.enabled })).toBeTruthy();
+    // Setup row lifecycle popovers align to the chip's left edge so they open inside the column without clipping.
+    fireEvent.click(row('Codex').getByRole('button', { name: en.onboarding.setup.enabled }));
+    const popover = row('Codex').getByText(en.backendLifecycle.title).closest('div.z-50');
+    expect(popover?.className).toContain('md:left-0');
+    expect(popover?.className).not.toContain('md:right-0');
+  });
+  it('preserves in-flight lifecycle busy state when collapsing and reopening More assistants', async () => {
+    const saved = data();
+    saved.agents.opencode.enabled = true;
+    saved.agents.opencode.status = 'ok';
+    const upgrade = pending<{ ok: boolean; path: string; message: string }>();
+    mock.api.detectCli.mockResolvedValue({ found: true, status: 'ok' as const, path: '/isolated/bin/opencode' });
+    mock.api.getBackendConnection.mockImplementation(async (backend) => ({
+      ok: true, backend, installed: true, enabled: true, auth: 'api_key', application: 'applied', ready: true, entry_eligible: true,
+    }));
+    mock.api.getBackendRuntime.mockResolvedValue({
+      ok: true, name: 'opencode', enabled: true, cli_path: saved.agents.opencode.cli_path, resolved_path: '/isolated/bin/opencode',
+      installed: true, status: 'ok', current_version: '1.0.0', latest_version: '1.1.0', has_update: true,
+      supports_restart: false, process_status: 'stopped',
+    });
+    mock.api.installAgent.mockReturnValue(upgrade.promise);
+    render(wrap(<AgentDetection data={saved} onNext={vi.fn()} />));
+    unfold();
+    const updateChip = await row('OpenCode').findByRole('button', { name: en.backendLifecycle.statusUpdateAvailable });
+    fireEvent.click(updateChip);
+    fireEvent.click(await row('OpenCode').findByRole('button', { name: en.backendLifecycle.upgradeNow }));
+    expect(mock.api.installAgent).toHaveBeenCalledTimes(1);
+
+    // Collapse while the upgrade is still running, then reopen: the remounted chip stays busy
+    // (externallyBusy from parent pendingWrites) so a duplicate upgrade cannot be started.
+    fireEvent.click(screen.getByRole('button', { name: en.onboarding.setup.moreAssistantsHide }));
+    await waitFor(() => expect(screen.queryByLabelText('OpenCode')).toBeNull());
+    unfold();
+    expect(await row('OpenCode').findByRole('button', { name: en.backendLifecycle.statusUpdating })).toBeTruthy();
+
+    mock.api.getBackendRuntime.mockResolvedValue({
+      ok: true, name: 'opencode', enabled: true, cli_path: 'opencode', resolved_path: '/isolated/bin/opencode',
+      installed: true, status: 'ok', current_version: '1.1.0', latest_version: '1.1.0', has_update: false,
+      supports_restart: false, process_status: 'stopped',
+    });
+    await act(async () => upgrade.resolve({ ok: true, path: '/isolated/bin/opencode', message: '' }));
+    await waitFor(() => expect(row('OpenCode').getByRole('button', { name: en.onboarding.setup.enabled })).toBeTruthy());
   });
   it('does not undo a newer disable when an install finishes', async () => {
     const saved = { ...data(), capabilities: { model_hub: { enabled: true } } };
@@ -468,10 +541,11 @@ describe('assistant installation presentation', () => {
   it('retains a detection error separately from missing installation', async () => {
     mock.api.detectCli.mockRejectedValue(new Error('Probe failed'));
     render(wrap(<AgentDetection data={{ ...data(), __onboardingDetected: false }} onNext={vi.fn()} />));
-    // Folded, each failed assistant still says so; the error itself is on its card.
-    await waitFor(() => expect(screen.getAllByText(en.onboarding.setup.moreAssistantsAttention)).toHaveLength(3));
-    unfold();
+    // Primary assistants report their errors inline; folded OpenCode shows an attention badge until unfolded.
     await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(3));
+    expect(screen.getAllByText(en.onboarding.setup.moreAssistantsAttention)).toHaveLength(1);
+    unfold();
+    await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(4));
     expect(row('Claude Code').queryByRole('button', { name: 'Install' })).toBeNull();
     expect(row('Claude Code').getByRole('button', { name: 'Retry' })).toBeTruthy();
   });
@@ -1188,7 +1262,7 @@ describe('Hub route refresh', () => {
     expect(await screen.findByRole('dialog')).toBeTruthy();
   });
 
-  it('shows a disabled builtin assistant its stored route without opening the editor', async () => {
+  it('keeps off rows calm and reveals the stored Hub route immediately when switched on', async () => {
     const saved = { ...data(), capabilities: { model_hub: { enabled: true } } };
     saved.agents.opencode.status = 'ok';
     saved.agents.opencode.enabled = false;
@@ -1220,17 +1294,15 @@ describe('Hub route refresh', () => {
     ] }) };
     render(wrap(<AgentDetection data={saved} onNext={vi.fn()} flowState={INITIAL_SETUP_FLOW_STATE}
       setFlowState={vi.fn()} onNavigate={vi.fn()} agentReads={reads} />));
-    const choice = await row('OpenCode').findByRole('button', { name: en.onboarding.setup.defaultModelNamed.replace('{{name}}', 'OpenCode') });
-    await waitFor(() => expect(row('OpenCode').getByText('GPT-5.6-Sol')).toBeTruthy());
-    expect(choice.textContent).toContain('1 backup');
-    expect(choice).toHaveProperty('disabled', true);
-    fireEvent.click(choice);
-    expect(screen.queryByRole('dialog')).toBeNull();
-    expect(mock.api.listVibeAgents).toHaveBeenCalledWith({ cache: false, includeDisabled: true });
+    await waitFor(() => expect(mock.api.listVibeAgents).toHaveBeenCalledWith({ cache: false, includeDisabled: true }));
+    expect(row('OpenCode').queryByRole('button', { name: en.onboarding.setup.defaultModelNamed.replace('{{name}}', 'OpenCode') })).toBeNull();
     fireEvent.click(row('OpenCode').getByRole('switch', { name: 'Enable OpenCode' }));
-    await waitFor(() => expect(row('OpenCode').getByRole('button', {
+    const choice = await row('OpenCode').findByRole('button', {
       name: en.onboarding.setup.defaultModelNamed.replace('{{name}}', 'OpenCode'),
-    })).toHaveProperty('disabled', false));
+    });
+    await waitFor(() => expect(choice).toHaveProperty('disabled', false));
+    expect(row('OpenCode').getByText('GPT-5.6-Sol')).toBeTruthy();
+    expect(choice.textContent).toContain('1 backup');
   });
 
   it('keeps an explicitly Direct assistant out of Hub routing', async () => {
@@ -1575,5 +1647,37 @@ describe('settled wizard enablement follows persistence and latest intent', () =
     await act(async () => config.resolve(data()));
     expect(checkedOf(checkbox)).toBe(false);
     expect(screen.getByRole('button', { name: 'Enter workspace' }).hasAttribute('disabled')).toBe(true);
+  });
+
+  it('shows healthy Direct-only Antigravity as connected and ready without requiring a Hub supply', async () => {
+    const saved = {
+      ...data(),
+      capabilities: { model_hub: { enabled: true } },
+      agents: {
+        ...data().agents,
+        claude: { enabled: false, cli_path: 'claude', status: 'missing' },
+        codex: { enabled: false, cli_path: 'codex', status: 'missing' },
+        opencode: { enabled: false, cli_path: 'opencode', status: 'missing' },
+        antigravity: { enabled: true, cli_path: 'agy', status: 'ok' },
+      },
+    };
+    mock.models.listSources.mockResolvedValue([setupSource]);
+    mock.api.getBackendConnection.mockImplementation(async (backend) => backend === 'antigravity'
+      ? { ok: true, backend, installed: true, enabled: true, auth: 'subscription', application: 'applied', ready: true, entry_eligible: true, supply_mode: 'direct' }
+      : { ok: true, backend, installed: false, enabled: false, auth: 'none', application: 'applied', ready: false, entry_eligible: false, supply_mode: 'hub' });
+    const emptyHubReads = {
+      ...hubReads,
+      read: async () => ({ kind: 'current' as const, value: [] }),
+      refresh: vi.fn(async () => { throw new Error('hub_down'); }),
+    };
+    const onNext = vi.fn();
+    render(wrap(<AgentDetection data={saved} onNext={onNext} onNavigate={vi.fn()} agentReads={emptyHubReads} />));
+
+    expect(await row('Antigravity').findByRole('button', { name: en.onboarding.setup.subscriptionConnected })).toBeTruthy();
+    expect(row('Antigravity').queryByText(en.settings.models.routeDialog.fail.reconcileRead)).toBeNull();
+    const enter = screen.getByRole<HTMLButtonElement>('button', { name: 'Enter workspace' });
+    await waitFor(() => expect(enter.disabled).toBe(false));
+    fireEvent.click(enter);
+    await waitFor(() => expect(onNext).toHaveBeenCalledWith(expect.objectContaining({ readyBackends: ['antigravity'] })));
   });
 });

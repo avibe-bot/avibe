@@ -8,6 +8,7 @@ import functools
 import json
 import logging
 import math
+import secrets
 import socket
 import tempfile
 from collections import deque
@@ -50,6 +51,7 @@ from .hosted_admission import PIN_MODEL_HEADER, PIN_SOURCE_HEADER, PIN_UNAVAILAB
 from .hosted_images import IMAGE_CALL_MAX_BYTES
 from .hosted_turn import IMAGE_TOOL, TurnHostedTools
 from .request import ModelHubRequest, forwarded_caller_headers
+from .native_gateway import GRANT_HEADER, NativeGateway
 from .retry import RECOVERY_EXHAUSTED_CODE, RECOVERY_EXHAUSTED_MESSAGE
 from .resolver import parse_model_hub_timestamp
 from .stream_wire import (
@@ -171,6 +173,35 @@ def _codex_request_metadata(raw: str | None) -> dict | None:
 # from ``HopResolution.request_headers``: its credential answers for a route
 # that the session's later turns reuse, so ownership is named, never inferred.
 VIBEY_TURN_HEADER: Final = "x-avibe-turn-id"
+# Process scopes of the per-run keys source filter hooks call models with (``hook_gateway_env``).
+HOOK_SCOPE_PREFIX: Final = "source-filter-hook:"
+
+
+async def _hook_request_refusal(request: web.Request) -> Optional[str]:
+    """Why a source filter hook's key may not make this request, or None: plain chat completions only.
+
+    A hook's model call must not search or fetch on its own (that would bypass the hooks, or recurse into them), so
+    it declares function tools at most, and carries no pin or turn header.
+    """
+
+    if request.match_info.get("endpoint", "").strip("/") != "chat/completions":
+        return "hook_endpoint_not_allowed"
+    if any(header in request.headers for header in (PIN_SOURCE_HEADER, PIN_MODEL_HEADER, VIBEY_TURN_HEADER)):
+        return "hook_request_not_allowed"
+    try:
+        raw = await request.read()
+        payload = await asyncio.to_thread(lambda: json.loads(raw.decode(request.charset or "utf-8")))
+    except (ValueError, UnicodeDecodeError, RecursionError, web.HTTPException):
+        # The usual request handling answers malformed bodies.
+        return None
+    if not isinstance(payload, dict):
+        return None
+    tools = payload.get("tools")
+    if "web_search_options" in payload or (
+        isinstance(tools, list) and any(not isinstance(tool, dict) or tool.get("type") != "function" for tool in tools)
+    ):
+        return "hook_tool_not_allowed"
+    return None
 
 
 def _request_metadata(backend: str, request: web.Request) -> dict | None:
@@ -216,6 +247,7 @@ class _TurnExecution:
     """Resources and settlement state owned by one gateway request boundary."""
 
     resolved: ResolvedInvocation | None = None
+    thread_receipt: bool = False
     # Set the moment this gateway takes the upstream body, which is also the
     # moment it takes the call's metering from the resolver. Assigned before
     # anything downstream can fail, so it outlives every ending after it.
@@ -467,10 +499,19 @@ class ModelHubTurnGateway:
         )
         self._start_lock = asyncio.Lock()
         self._runner: web.AppRunner | None = None
+        # Source filter hooks may call this gateway's models with a key minted for one run (``hook_gateway_env``).
+        hooks = getattr(service, "_source_filter_hooks", None)
+        if hooks is not None:
+            hooks.gateway = self.hook_gateway_env
         self._site: web.SockSite | None = None
         self._base_url: str | None = None
         self._turn_requests: dict[str, set[_OwnedGatewayRequest]] = {}
         self._turn_completions: dict[str, asyncio.Task[None]] = {}
+        self._native = NativeGateway(self)
+
+    async def admit_native_launch(self, launch, context, scope: str, turn: str) -> str | None:
+        """Offer the adapter a launch-only grant; an ordinary resolve or preview has no caller witness."""
+        return await self._native.admit(launch, context, scope, turn)
 
     @contextmanager
     def _own_turn_request(self, terminalizer: GatewayTurnTerminalizer, execution: _TurnExecution):
@@ -526,6 +567,7 @@ class ModelHubTurnGateway:
         if existing is not None:
             return existing
         self.correlation.close_turn_admission(turn_id, settled_by=settled_by)
+        self._native.finish(turn_id, canceled=settled_by != SETTLED_BY_TERMINAL_RESULT)
         if not self._turn_requests.get(turn_id):
             finish()
             return None
@@ -688,7 +730,26 @@ class ModelHubTurnGateway:
         assert self._base_url is not None
         return f"{self._base_url}/{backend}", token
 
+    @asynccontextmanager
+    async def hook_gateway_env(self) -> AsyncIterator[dict[str, str]]:
+        """A source filter hook's gateway address and a key that lives only while the hook runs.
+
+        The key is an untracked Vibey credential of its own process scope: it names a Vibey menu model on
+        ``chat/completions`` and nothing else (``_hook_request_refusal``); it owns no turn, so the hosted-tool
+        endpoint refuses it, and it is retired when the hook ends.
+        """
+
+        scope = f"{HOOK_SCOPE_PREFIX}{secrets.token_hex(8)}"
+        token = self.correlation.credentials("vibey", scope, None)
+        try:
+            await self._ensure_started()
+            assert self._base_url is not None
+            yield {"AVIBE_GATEWAY_URL": f"{self._base_url}/vibey/v1", "AVIBE_GATEWAY_KEY": token}
+        finally:
+            self.correlation.retire_scope("vibey", scope)
+
     async def close(self) -> None:
+        self._native.close()
         runner = self._runner
         self._runner = None
         self._site = None
@@ -727,6 +788,7 @@ class ModelHubTurnGateway:
                 client_max_size += 1
             app = web.Application(client_max_size=client_max_size)
             app.router.add_get("/{backend}/v1/models", self._handle_models)
+            app.router.add_post("/vibey/v1/responses/native", self._native.handle)
             # Before the catch-all model route, which would otherwise take it. A hop calls its hosted tools under
             # its own base URL (``vibey-hosted-tools.md`` §6): ``/v1``, or ``/v1beta`` on a ``google`` hop.
             for surface in ("v1", "v1beta"):
@@ -901,6 +963,16 @@ class ModelHubTurnGateway:
         token = self._authorized_token(request, backend)
         if token is None:
             return self._error_response(status=401, code="authentication_error")
+        if GRANT_HEADER in request.headers:
+            # A native capability on the ordinary path is never forwarded, even on an otherwise valid POST.
+            return self._error_response(status=400, code="invalid_request_error")
+        scope = self.correlation.credential_scope(backend, token) if backend == "vibey" else None
+        if scope is not None:
+            self._native.ordinary(scope)
+        if (scope or "").startswith(HOOK_SCOPE_PREFIX):
+            refusal = await _hook_request_refusal(request)
+            if refusal is not None:
+                return self._error_response(status=403, code=refusal)
         terminalizer = self.correlation.gateway_terminalizer(
             backend=backend,
             token=token,
@@ -1176,6 +1248,7 @@ class ModelHubTurnGateway:
                 turn_outcome=REQUEST_NONFALLBACK_TURN_OUTCOME,
             )
         thread_calls = frozenset()
+        execution.thread_receipt = bool(pin_source_id and endpoint == "messages" and thread_mode(payload) in ("create", "continue"))
         if pin_source_id and endpoint == "messages" and thread_mode(payload) == "continue":
             try:
                 thread_calls = read_thread_calls(request.headers.get(THREAD_CALLS_HEADER, ""))
@@ -1346,6 +1419,7 @@ class ModelHubTurnGateway:
                     status=exc.status,
                     code=exc.code,
                     turn_outcome=turn_outcome,
+                    thread_fields=exc.data.get("thread_error_fields"),
                 )
             response.headers.update(_response_origin_headers(exc))
             return await self._through_committed_stream(execution, protocol, response)
@@ -1518,7 +1592,7 @@ class ModelHubTurnGateway:
         if resolved.outcome is not None:
             # A call that reached the resolver's own hands has already been
             # metered there; its body never becomes this gateway's to forward.
-            response = self._outcome_response(resolved.outcome)
+            response = self._outcome_response(resolved.outcome, thread_receipt=execution.thread_receipt)
             response.headers.update(origin_headers)
             return response
         handle = resolved.handle
@@ -1622,6 +1696,7 @@ class ModelHubTurnGateway:
                 response = self._outcome_response(
                     outcome,
                     error_code=settlement.decision.error_code,
+                    thread_receipt=execution.thread_receipt,
                     status_override=settlement.decision.downstream_status,
                     rendered=rendered,
                 )
@@ -1951,6 +2026,7 @@ class ModelHubTurnGateway:
         status: int,
         code: str,
         turn_outcome: TurnOutcomeProjectionInput | None,
+        thread_fields: dict | None = None,
     ) -> web.Response:
         rendered = self._commit_and_render_turn_outcome(
             execution,
@@ -1965,6 +2041,7 @@ class ModelHubTurnGateway:
             status=status,
             code=code,
             rendered=rendered,
+            thread_fields=thread_fields,
             retry_after=math.ceil(delay) if delay is not None else None,
         )
 
@@ -2056,6 +2133,7 @@ class ModelHubTurnGateway:
         outcome: RawCallOutcome,
         *,
         error_code: Optional[str] = None,
+        thread_receipt: bool = False,
         status_override: int | None = None,
         rendered: _RenderedTurnOutcome | None = None,
     ) -> web.Response:
@@ -2067,6 +2145,7 @@ class ModelHubTurnGateway:
         return self._error_response(
             status=status,
             code=error_code or outcome.error_code or "api_error",
+            thread_fields=dict(outcome.thread_error_fields) if thread_receipt else None,
             rendered=rendered,
         )
 
@@ -2077,6 +2156,7 @@ class ModelHubTurnGateway:
         code: str,
         rendered: _RenderedTurnOutcome | None = None,
         retry_after: int | None = None,
+        thread_fields: dict | None = None,
     ) -> web.Response:
         language = self._language_provider() or "en"
         message = rendered.message if rendered is not None else None
@@ -2094,6 +2174,7 @@ class ModelHubTurnGateway:
                     "type": code,
                     "code": code,
                     "message": message,
+                    **({"details": {("upstream_error_type" if k == "error_type" else k): v for k, v in thread_fields.items()}} if thread_fields else {}),
                 }
             },
             status=status,

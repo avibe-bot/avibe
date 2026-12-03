@@ -1,4 +1,5 @@
 import type { AskTurnOffState } from '@/lib/useAskTurnOff';
+import type { TranslationKey } from '@/i18n/types';
 import type { InboxSession, InstanceCapabilities, WorkbenchMessage, WorkbenchProject, WorkbenchSession } from '@/context/ApiContext';
 import type { BotRuntimeStatus } from '@/context/BotsContext';
 import type { RuntimeStatus } from '@/context/StatusContext';
@@ -30,6 +31,8 @@ export interface WorkbenchFixtures {
   localSnapshotReader?: string;
   /** The service status the shell polls (`GET /status`), as the Status provider serves it. */
   status?: RuntimeStatus;
+  /** Active service control action in flight (e.g. 'start'), as StatusProvider exposes while a control call runs. */
+  statusControlPending?: string | null;
   projects?: WorkbenchProject[];
   /** The project list has not arrived yet (the tree's `projects` is null). */
   projectsLoading?: boolean;
@@ -52,18 +55,26 @@ export interface WorkbenchFixtures {
   inboxStates?: Record<string, { inboxSessions: InboxSession[]; unreadBySession: Record<string, number> }>;
   /** The Owner's Bots, served as `GET /api/bots` to the real Bots provider. */
   bots?: Bot[];
-  /** The places for custom Bots served beside them; by default the custom Bots in `bots` of five (`botLimitOf`). */
+  /** The places for custom Bots served beside them; by default the custom Bots in `bots` of eight (`botLimitOf`). */
   botLimit?: BotLimit;
   /** Agent status of Bot Sessions, by Session id (the running dot). */
   botStatus?: Record<string, BotRuntimeStatus>;
   /** The page is the Avibe desktop app's own window (`isDesktopShell()`), not a browser tab. */
   desktopShell?: boolean;
+  /** Design-only native notification preference; never reads or writes the host's settings. */
+  desktopNotifications?: {
+    enabled: boolean;
+    authorization: import('@/lib/desktopShell').DesktopNotificationAuthorization;
+    failSave?: boolean;
+  };
   /** The desktop shell answers Computer Use's native actions: turning it on, or on and off
    *  (`computerUseShellActions()`). Its calls never settle, so a frame shows a change in flight. */
   desktopComputerUse?: 'on' | 'on-off';
   /** The desktop app shares the Show this window displays (`__AVIBE_DESKTOP_SHOW_SHARE__`); with `desktopShell`.
    *  The design browser has no Tauri command channel, so a share does not start. */
   desktopShowShare?: boolean;
+  /** Native installation is simulated; no application or host state is written. */
+  desktopShowEntry?: boolean;
   /** The page is a native Show window the desktop app opened (`__AVIBE_NATIVE_APP_WINDOW__`), which
    *  shares its Show and exports it (`__AVIBE_DESKTOP_SHOW_EXPORT__`). */
   nativeShowWindow?: boolean;
@@ -88,6 +99,9 @@ export interface WorkbenchFixtures {
   sockets?: Record<string, DesignSocketMessage[]>;
   /** Events the page's event stream delivers, each `after` ms once the page opens it (a reply arriving, a turn ending). */
   stream?: DesignStreamEvent[];
+  /** Toasts on screen when the frame opens, as the App's toast draws them, by locale key: what the page
+   *  just said (「已退出…」). */
+  toasts?: { key: TranslationKey; values?: Record<string, string>; type?: 'success' | 'error' | 'warning' }[];
 }
 
 /** Everything the frame's providers fetch, as the network stub serves it. */
@@ -114,9 +128,11 @@ export const IOS_APP_CAPABILITIES = { accountPresentation: 2, app: 1, haptics: 1
 /** The owner's phone as a frame draws it: iPhone 17 Pro, 402×874pt, the Dynamic Island's 62pt above
  *  and the home indicator's 34pt below, the page drawn edge to edge (the phone app, a Home Screen web app). */
 export const IPHONE_17_PRO = { width: 402, height: 874, safeArea: { top: 62, bottom: 34 } };
+/** The App Store's 6.9-inch screenshot size in points (1320×2868 at 3×). */
+export const IPHONE_17_PRO_MAX = { width: 440, height: 956, safeArea: { top: 62, bottom: 34 } };
 
-/** What the server reports for these Bots (docs/plans/bots.md D12): every Bot but the main one takes one of five places. */
-export const botLimitOf = (bots: readonly Bot[]): BotLimit => ({ count: bots.filter((each) => !each.builtin).length, max: 5 });
+/** What the server reports for these Bots (docs/plans/bots.md D12): every Bot but the main one takes one of eight places. */
+export const botLimitOf = (bots: readonly Bot[]): BotLimit => ({ count: bots.filter((each) => !each.builtin).length, max: 8 });
 
 const at = (minutesAgo: number) => new Date(DESIGN_NOW - minutesAgo * 60_000).toISOString();
 
@@ -206,6 +222,7 @@ export const bot = (handle: string, displayName: string, role: string, avatar: B
   session_id: `ses_${handle}`,
   builtin: handle === 'main',
   hide_details: true,
+  reply_while_working: false,
 });
 
 /** The main Bot as a new install has it: the mascot, and the localized default name. */

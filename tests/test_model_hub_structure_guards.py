@@ -276,6 +276,11 @@ MACHINE_ERROR_FAMILY_FIXTURES = {
     "auth": (
         "authentication_error",
         "invalid_api_key",
+        "api_key_revoked",
+        "token_revoked",
+        "access_token_revoked",
+        "refresh_token_revoked",
+        "credential_revoked",
         "account_banned",
         "account_disabled",
         "account_suspended",
@@ -300,6 +305,7 @@ MACHINE_ERROR_FAMILY_FIXTURES = {
     "transient": (
         "rate_limit_error",
         "rate_limit_exceeded",
+        "quota_exhausted",
         "quota_exceeded",
         "insufficient_quota",
         "usage_limit_reached",
@@ -560,6 +566,8 @@ def test_settlement_generations_are_reserved_only_at_attempt_start() -> None:
         }
         assert owners == expected
         if path == SERVICE:
+            # Manual Tests order only other Tests at admission; a failed Test must
+            # never reserve a Source-wide verdict over a real in-flight call.
             admission = _functions(tree)["_invoke_admitted"]
             source = ast.get_source_segment(path.read_text(encoding="utf-8"), admission)
             assert source is not None
@@ -1274,7 +1282,7 @@ def test_machine_error_field_access_has_one_extractor() -> None:
         if path.name == "migration.py":
             continue  # its ``type`` field is an auth-record kind, not an error code
         tree = _tree(path)
-        # History, declared tools, MCP content blocks, billing periods and reset grants
+        # History, declared tools, MCP content blocks, billing periods, reset grants and hook request tools
         # discriminate payload items, not error envelopes. Exempt only these functions' type reads;
         # code reads and all other functions still have one extraction owner.
         type_readers = {
@@ -1283,6 +1291,8 @@ def test_machine_error_field_access_has_one_extractor() -> None:
             "service_diagnostics.py": ("_mcp_crawl_error_tag",),
             "quota.py": ("parse_grok_quota",),
             "reset_cards.py": ("claude_cards",),
+            # A source filter hook's request tools (function tools only), not an error envelope.
+            "turn_gateway.py": ("_hook_request_refusal",),
         }
         functions = _functions(tree) if path.name in type_readers else {}
         history_nodes = {

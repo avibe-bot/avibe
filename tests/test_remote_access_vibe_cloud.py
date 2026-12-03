@@ -13,6 +13,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from sqlalchemy import func, select
 
+import vibe
 from config import paths
 from config.v2_config import AgentsConfig, PlatformsConfig, RemoteAccessConfig, RuntimeConfig, SlackConfig, UiConfig, V2Config
 from storage.db import create_sqlite_engine
@@ -30,8 +31,8 @@ def test_direct_suspend_route_requires_local_cli_token(monkeypatch):
     monkeypatch.setattr(ui_server, "_is_direct_ingress_request", lambda: False)
     monkeypatch.setattr(
         direct_lifecycle,
-        "stop_for_pairing_change",
-        lambda timeout_seconds=10.0: stopped.append(timeout_seconds) or True,
+        "suspend_for_pairing_change",
+        lambda timeout_seconds=10.0: stopped.append(timeout_seconds) or "c" * 32,
     )
 
     response = ui_server.app.test_client().post(
@@ -44,7 +45,8 @@ def test_direct_suspend_route_requires_local_cli_token(monkeypatch):
     )
 
     assert response.status_code == 200
-    assert response.get_json() == {"ok": True, "stopped": True}
+    # The token lets only this stop's caller undo it after a refused unbind.
+    assert response.get_json() == {"ok": True, "stopped": True, "token": "c" * 32}
     assert stopped == [10.0]
 
 
@@ -925,7 +927,7 @@ def test_sign_out_that_cannot_be_recorded_reports_failure_and_clears_the_cookie(
     from storage import remote_access_authorization_service
 
     config = _config()
-    monkeypatch.setattr(ui_server, "_load_remote_access_config", lambda: config)
+    config.save()
     cookie = _session_cookie(config)
 
     def storage_unavailable(*_args, **_kwargs):
@@ -1220,6 +1222,7 @@ def test_pair_rejects_backend_hostname_that_resolves_private(monkeypatch) -> Non
 
 
 def test_pair_uses_validated_backend_address_for_request(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(vibe, "__version__", "3.2.10rc2")
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config = _config()
     config.remote_access.vibe_cloud.enabled = False
@@ -1231,6 +1234,7 @@ def test_pair_uses_validated_backend_address_for_request(monkeypatch, tmp_path) 
         captured["url"] = url
         captured["hostname"] = target.hostname
         captured["host_header"] = target.host_header
+        captured["local_version"] = payload["local_version"]
         captured["connect_host"] = target.connect_host
         return {
             "instance_id": "inst_123",
@@ -1257,6 +1261,7 @@ def test_pair_uses_validated_backend_address_for_request(monkeypatch, tmp_path) 
         "url": "https://backend.test/api/v1/pairing/redeem",
         "hostname": "backend.test",
         "host_header": "backend.test",
+        "local_version": "3.2.10rc2",
         "connect_host": "93.184.216.34",
     }
 
@@ -1759,10 +1764,23 @@ def test_observed_cloudflared_origin_service_uses_latest_mixed_log_format(monkey
     assert remote_access._observed_cloudflared_origin_service() == "http://127.0.0.1:5123"
 
 
-def test_report_runtime_status_posts_to_backend(monkeypatch, tmp_path) -> None:
+def test_prepared_redeem_request_records_installed_version(monkeypatch):
+    monkeypatch.setattr(vibe, "__version__", "3.2.10rc2")
+    monkeypatch.setattr(remote_access, "origin_service_for_pairing", lambda: "http://127.0.0.1:5123")
+    claim = remote_access._with_redeem_request({"session_secret": "fixture"}, "https://backend.test", "test", "key")
+    assert claim["redeem_request"]["local_version"] == "3.2.10rc2"
+
+
+@pytest.mark.parametrize(("installed", "reported"), [
+    ("3.2.10", "3.2.10"), ("3.2.10rc2", "3.2.10rc2"), (vibe.UNKNOWN_VERSION, "dev"),
+    ("1+" + "a" * 78, "1+" + "a" * 78), ("1+" + "a" * 79, "1+" + "a" * 75 + "..."),
+])
+def test_report_runtime_status_posts_to_backend(monkeypatch, tmp_path, installed, reported) -> None:
+    monkeypatch.setattr(vibe, "__version__", installed)
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config = _config()
     cloud = config.remote_access.vibe_cloud
+    cloud.set_path_choice("direct", False)
     cloud.backend_url = "https://backend.test"
     cloud.instance_secret = "instance-secret"
     config.save()
@@ -1786,12 +1804,13 @@ def test_report_runtime_status_posts_to_backend(monkeypatch, tmp_path) -> None:
             {
                 "instance_secret": "instance-secret",
                 "event": "stop",
-                "local_version": "dev",
+                "local_version": reported,
                 "ui_healthy": True,
                 "tunnel_running": False,
                 "cloudflared_found": True,
                 "expected_origin_service": "http://127.0.0.1:5123",
                 "direct_paths_enabled": False,
+                "direct_state": "off_by_user",
                 "observed_origin_service": "http://127.0.0.1:5123",
             },
             5.0,
@@ -2238,10 +2257,9 @@ def test_session_names_the_principal_this_browser_writes_chat_rows_as(
     tmp_path,
 ) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    config = _config()
-    config.remote_access.vibe_cloud.instance_kind = "organization"
-    config.ui.setup_host = "192.168.2.3"
-    config.save()
+    unbound = V2Config.default()
+    unbound.ui.setup_host = "192.168.2.3"
+    unbound.save()
 
     loopback = ui_server.app.test_client().get("/api/session", base_url="http://localhost")
     assert loopback.get_json()["author_id"] == "local"
@@ -2256,6 +2274,10 @@ def test_session_names_the_principal_this_browser_writes_chat_rows_as(
     assert lan.get_json()["remote"] is False
     assert lan.get_json()["author_id"] is None
 
+    config = _config()
+    config.remote_access.vibe_cloud.instance_kind = "organization"
+    config.ui.setup_host = unbound.ui.setup_host
+    config.save()
     remote = ui_server.app.test_client()
     remote.set_cookie(
         remote_access.SESSION_COOKIE_NAME,
@@ -2611,7 +2633,7 @@ def test_direct_suspend_route_cannot_bypass_remote_or_csrf_boundary(monkeypatch,
     _config().save()
     stopped = []
     monkeypatch.setattr(ui_server, "show_cli_event_token", lambda: "test-cli-token")
-    monkeypatch.setattr(direct_lifecycle, "stop_for_pairing_change", lambda **kw: stopped.append(True))
+    monkeypatch.setattr(direct_lifecycle, "suspend_for_pairing_change", lambda **kw: stopped.append(True))
     headers = {"X-Vibe-Show-Client": "cli", "X-Vibe-Show-Cli-Token": "test-cli-token"}
     with ui_server.app.test_request_context(
         "/api/remote-access/direct/suspend", method="POST", headers=headers, base_url="http://127.0.0.1",

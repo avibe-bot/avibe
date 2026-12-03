@@ -57,6 +57,7 @@ from storage.settings_service import SQLiteSettingsService, upsert_scope
 
 JSON_IMPORT_MARKER = "json_import_completed_at"
 BACKGROUND_IMPORT_MARKER = "background_json_import_completed_at"
+PROVISION_EXPIRY_MARKER = "migrations.vault_provision_expiry.v1"
 logger = logging.getLogger(__name__)
 
 
@@ -114,12 +115,16 @@ def _installed_schema_epoch() -> int:
     return declared_compatibility_epoch(script, set(script.get_heads()))
 
 
-def _valid_import_receipts(values: tuple) -> bool:
+def _valid_import_receipts(values: tuple, *, allow_missing_deferred: bool = False) -> bool:
     try:
         for value in values[:2]:
             timestamp = json.loads(value)
             if not isinstance(timestamp, str) or datetime.fromisoformat(timestamp).tzinfo is None:
                 return False
+        if values[3] != "true":
+            return False
+        if values[2] is None and allow_missing_deferred:
+            return True
         marker = json.loads(values[2])
         return (
             isinstance(marker, dict)
@@ -131,16 +136,19 @@ def _valid_import_receipts(values: tuple) -> bool:
         return False
 
 
-def completed_sqlite_imports(conn: sqlite3.Connection) -> bool:
-    """Existing importer receipts, read on the migration preflight's snapshot."""
-    from storage.resource_access_service import LEGACY_DEFERRED_CONTEXT_MIGRATION_KEY
+def completed_sqlite_imports(conn: sqlite3.Connection, *, additive_upgrade_db: Path | None = None) -> bool:
+    """Prove importer work is complete or this upgrade has nothing left to import."""
+    from storage.resource_access_service import LEGACY_DEFERRED_CONTEXT_MIGRATION_KEY, unpaired_deferred_import_is_noop
 
     row = conn.execute(
         "SELECT (SELECT value_json FROM state_meta WHERE key = ?), "
         "(SELECT value_json FROM state_meta WHERE key = ?), "
+        "(SELECT value_json FROM state_meta WHERE key = ?), "
         "(SELECT value_json FROM state_meta WHERE key = ?)",
-        (JSON_IMPORT_MARKER, BACKGROUND_IMPORT_MARKER, LEGACY_DEFERRED_CONTEXT_MIGRATION_KEY),
+        (JSON_IMPORT_MARKER, BACKGROUND_IMPORT_MARKER, LEGACY_DEFERRED_CONTEXT_MIGRATION_KEY, PROVISION_EXPIRY_MARKER),
     ).fetchone()
+    if additive_upgrade_db is not None and row[2] is None:
+        return _valid_import_receipts(row, allow_missing_deferred=True) and unpaired_deferred_import_is_noop(conn, additive_upgrade_db)
     return _valid_import_receipts(row)
 
 
@@ -163,21 +171,22 @@ def probe_current_sqlite_state(db_path: Path | None = None) -> bool:
                 "(SELECT value_json FROM state_meta WHERE key = ?), "
                 "(SELECT value_json FROM state_meta WHERE key = ?), "
                 "(SELECT value_json FROM state_meta WHERE key = ?), "
+                "(SELECT value_json FROM state_meta WHERE key = ?), "
                 "(SELECT value_json FROM state_meta WHERE key = ?) "
                 "FROM alembic_version LIMIT 2",
                 (JSON_IMPORT_MARKER, BACKGROUND_IMPORT_MARKER, LEGACY_DEFERRED_CONTEXT_MIGRATION_KEY,
-                 COMPATIBILITY_EPOCH_KEY, "storage.epoch3_backup_skipped"),
+                 PROVISION_EXPIRY_MARKER, COMPATIBILITY_EPOCH_KEY, "storage.epoch3_backup_skipped"),
             ).fetchall()
         expected_revision = _installed_schema_revision()
         if expected_revision is None or len(rows) != 1 or rows[0][0] != expected_revision:
             return False
-        epoch = parse_compatibility_epoch(rows[0][4])
+        epoch = parse_compatibility_epoch(rows[0][5])
         require_supported_compatibility_epoch(epoch)
         if epoch != _installed_schema_epoch():
             return False
         if expected_revision == "20261114_0089":
-            _epoch3_omission_recorded(rows[0][5])
-        return _valid_import_receipts(rows[0][1:4])
+            _epoch3_omission_recorded(rows[0][6])
+        return _valid_import_receipts(rows[0][1:5])
     except (OSError, sqlite3.Error, TypeError, ValueError):
         return False
 
@@ -247,8 +256,8 @@ def repair_sqlite_state(
             use_default_dirs=db_path is None and state_dir is None,
         )
         if decision.compatible_open or decision.skip_snapshot or (decision.backup_omitted and decision.imports_complete):
-            # Compatible-open belongs to the newer runtime. A no-copy batch has
-            # already proved its importer receipts complete. An omitted epoch-3
+            # Compatible-open belongs to the newer runtime. A no-copy batch
+            # proved there was no importer work on its preflight snapshot. An omitted epoch-3
             # copy may short-circuit ONLY with that independent completion proof.
             # Pending importer work below must still run exactly as before.
             report = MigrationImportReport(db_path=target_db, imported=False)
@@ -266,6 +275,7 @@ def repair_sqlite_state(
         try:
             backup_path: Path | None = None
             with engine.begin() as conn:
+                _retire_legacy_provisions_once(conn)
                 if _has_import_marker(conn):
                     imported_background = False
                     background_counts: dict[str, int] = {}
@@ -432,6 +442,20 @@ def _set_background_import_marker(conn: Connection) -> None:
             updated_at=now,
         )
     )
+
+
+def _retire_legacy_provisions_once(conn: Connection) -> None:
+    receipt = state_meta.c.key == PROVISION_EXPIRY_MARKER
+    if conn.execute(select(state_meta.c.value_json).where(receipt)).scalar_one_or_none() == "true":
+        return
+    from storage.vault_service import retire_legacy_provision_requests
+
+    # Called under the migration file lock, after schema upgrade; the receipt and
+    # all transitions commit together. Older binaries understand the terminal rows.
+    conn.execute(state_meta.insert().prefix_with("OR REPLACE").values(
+        key=PROVISION_EXPIRY_MARKER, value_json="true", updated_at=_utc_now_iso(),
+    ))
+    retire_legacy_provision_requests(conn)
 
 
 def _run_sqlite_data_migrations(conn: Connection) -> dict[str, int]:

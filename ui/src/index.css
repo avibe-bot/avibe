@@ -1,6 +1,11 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 
+/* Desktop Welcome only: full account-window height includes its 94px header.
+   ui/design: desktop/sign-in/start. Other steps and non-compact iOS do not use these. */
+@custom-variant welcome-short (@media (height < 780px));
+@custom-variant welcome-tall (@media (height >= 900px));
+
 /* iOS visual-viewport height (px), kept in sync by useViewportHeightVar. Consumed
    ONLY by the md+ chat (iPad / landscape), whose desktop layout can't use the
    mobile body-lock; the mobile shell + chat use the static --app-shell-h instead.
@@ -1244,6 +1249,15 @@ pre,
    out over the fold, exit. Where no summary copy cross-fades in (the running card's compact view), what
    stands for it closed comes in after the fold: it fades in and grows from `--motion-scale-enter-sm` at
    its top-left corner, enter. Reduced motion: it only fades. */
+/* Typed length custom property animated by src/lib/transcriptMotion.ts for rows below a disclosure,
+   applied through `translate: 0 var(--transcript-disclose-y, 0px)`. Animating the custom property keeps
+   row offsets on the same `document.timeline.currentTime` frame clock as `clip-path: inset(...)` in
+   WebKit so rising rows never run ahead of the folding clip edge. */
+@property --transcript-disclose-y {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
 .motion-disclose-leaving { pointer-events: none; }
 .motion-disclose-chrome-out {
   pointer-events: none;
@@ -1368,14 +1382,19 @@ pre,
 .motion-pop-in {
   animation: motion-grow-in var(--motion-duration-fast) var(--motion-ease-enter) backwards;
 }
+.motion-find-in {
+  animation: motion-drop-in var(--motion-duration-fast) var(--motion-ease-enter) backwards;
+}
 @media (prefers-reduced-motion: reduce) {
   .motion-rise-in,
   .motion-morph-in,
-  .motion-pop-in {
+  .motion-pop-in,
+  .motion-find-in {
     animation: motion-fade-in var(--motion-duration-fast) var(--motion-ease-enter) backwards;
   }
 }
 @keyframes motion-rise { from { translate: 0 var(--motion-offset); } }
+@keyframes motion-drop-in { from { opacity: 0; translate: 0 calc(var(--motion-offset-sm) * -1); } }
 @keyframes motion-morph { from { scale: var(--motion-scale-morph); } }
 
 /* On the individual `translate` and `scale` properties, so they add to whatever
@@ -1473,6 +1492,31 @@ pre,
 .vr-markdown a.vr-citation:focus-visible {
   color: var(--foreground);
 }
+/* Inline mention chips (Session, Bot, Agent) inside Markdown prose.
+   `vertical-align: middle` aligns the chip's margin box to the parent's
+   x-height midpoint (`0.5ex`), avoiding `inline-flex` + `overflow: hidden`
+   baseline synthesis and avatar-vs-text baseline drift. Mixed CJK and
+   titlecase/parenthesised Latin glyphs centre near half the cap height
+   (`0.5cap`); trimming `cap - ex` (resolved in the chip's own 11px font units,
+   ~1px optical lift) from the top margin raises the border box toward that
+   optical centre and pulls the bottom edge clear of the line-box descent so
+   paragraph line height does not jump across 12-20px chat fonts. Scoped to
+   `.vr-markdown` so flex-row headers (e.g. Harness bubble headers) keep their
+   own `items-center` alignment without any margin offset. */
+.vr-markdown .vr-mention-chip {
+  vertical-align: middle;
+}
+@supports (height: 1cap) {
+  .vr-markdown .vr-mention-chip {
+    margin-top: calc(1ex - 1cap);
+  }
+}
+.vr-markdown a.vr-mention-chip,
+.vr-markdown a.vr-mention-chip:hover,
+.vr-markdown a.vr-mention-chip:focus-visible {
+  color: var(--cyan-ink);
+  text-decoration: none;
+}
 .vr-markdown code {
   font-family: var(--font-mono);
   font-size: 0.88em;
@@ -1484,10 +1528,16 @@ pre,
 .vr-markdown pre {
   margin: 0 0 0.6em;
   padding: 12px 14px;
+  max-width: 100%;
   background: var(--surface-3);
   border: 1px solid var(--border);
   border-radius: 10px;
   overflow-x: auto;
+}
+.vr-markdown pre.is-wrapped {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-x: hidden;
 }
 .vr-markdown pre code {
   background: none;
@@ -1496,13 +1546,32 @@ pre,
   font-size: 12px;
   line-height: 1.5;
 }
-/* Copy button for fenced code blocks. The wrapper is the positioning context so
-   the button stays pinned top-right while the <pre> scrolls horizontally. */
-.vr-markdown .vr-code-block { position: relative; }
-.vr-code-copy {
+.vr-markdown pre.is-wrapped code {
+  white-space: inherit;
+  overflow-wrap: inherit;
+}
+/* Action toolbar (wrap toggle + copy) for fenced code blocks. The wrapper is the
+   positioning context so the buttons stay pinned top-right while an unwrapped
+   <pre> scrolls horizontally. Reserve space for the 60px toolbar (2x28px + 4px
+   gap at right: 8px) so wrapped line 1 is never covered by the buttons. */
+.vr-markdown .vr-code-block {
+  position: relative;
+  max-width: 100%;
+}
+.vr-markdown .vr-code-block pre {
+  padding-right: 76px;
+}
+.vr-code-actions {
   position: absolute;
   top: 8px;
   right: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.vr-code-action {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1514,16 +1583,27 @@ pre,
   background: var(--surface-2);
   color: var(--muted);
   cursor: pointer;
-  opacity: 0;
-  transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
+  transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
 }
-.vr-code-block:hover .vr-code-copy,
-.vr-code-copy:focus-visible { opacity: 1; }
-.vr-code-copy:hover { color: var(--foreground); background: var(--surface-3); }
-.vr-code-copy.is-copied { opacity: 1; color: var(--mint-ink); border-color: rgba(91, 255, 160, 0.4); }
-/* Touch devices have no hover — keep the button gently visible so it's tappable. */
+.vr-code-block:hover .vr-code-actions,
+.vr-code-block:focus-within .vr-code-actions,
+.vr-code-actions.is-copied { opacity: 1; }
+.vr-code-action:hover { color: var(--foreground); background: var(--surface-3); }
+.vr-code-wrap.is-active {
+  color: var(--foreground);
+  border-color: var(--border-strong);
+  background: var(--surface-3);
+}
+.vr-code-copy.is-copied { color: var(--mint-ink); border-color: rgba(91, 255, 160, 0.4); }
+/* Touch devices have no hover — keep the actions gently visible in a top strip
+   above the first line so mobile wrapped prose keeps full horizontal width
+   without ever overlapping the buttons. */
 @media (hover: none) {
-  .vr-code-copy { opacity: 0.6; }
+  .vr-markdown .vr-code-block pre {
+    padding-top: 42px;
+    padding-right: 14px;
+  }
+  .vr-code-actions { opacity: 0.6; }
 }
 .vr-markdown blockquote {
   margin: 0 0 0.6em;

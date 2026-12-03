@@ -1,4 +1,4 @@
-import { nativeDeviceDescribe, type NativeDeviceDescription } from './native';
+import { desktopDeviceDescription, nativeDeviceDescribe, type NativeDeviceDescription } from './native';
 
 /** What an older shell, or one that can't say, is called in push settings. */
 const FALLBACK_NATIVE_DEVICE_LABEL = 'iPhone App';
@@ -13,7 +13,7 @@ function parseNativeDeviceDescription(value: unknown): NativeDeviceDescription |
   if (!value || typeof value !== 'object') return null;
   const raw = value as Record<string, unknown>;
   if (
-    raw.kind !== 'iphone_app'
+    (raw.kind !== 'iphone_app' && raw.kind !== 'desktop_app')
     || !isText(raw.display_name, 120)
     || !isText(raw.app_version, 64)
     || !isText(raw.system_version, 64)
@@ -29,7 +29,7 @@ function parseNativeDeviceDescription(value: unknown): NativeDeviceDescription |
       : [];
   });
   return {
-    kind: 'iphone_app',
+    kind: raw.kind as NativeDeviceDescription['kind'],
     display_name: raw.display_name,
     ...(isText(raw.installation_id, 128) ? { installation_id: raw.installation_id } : {}),
     aliases,
@@ -39,7 +39,8 @@ function parseNativeDeviceDescription(value: unknown): NativeDeviceDescription |
 }
 
 /**
- * Per page: answers are kept for the shell's bridge object, which a new
+ * Per page: answers are kept for the shell's bridge object (the Desktop app's
+ * description, in its view of another computer's instance), which a new
  * document gets afresh. Only an answer is kept; a refusal (the App still
  * settling the account) is asked again next time.
  */
@@ -51,7 +52,10 @@ const pages = new WeakMap<object, PageState>();
 const NO_SHELL: PageState = {};
 
 function pageState(): PageState {
-  const native = typeof window === 'undefined' ? undefined : window.avibeNative;
+  const desktop = desktopDeviceDescription();
+  const native = typeof window === 'undefined'
+    ? undefined
+    : window.avibeNative ?? (desktop && typeof desktop === 'object' ? desktop : undefined);
   if (!native) return NO_SHELL;
   let state = pages.get(native);
   if (!state) {
@@ -91,10 +95,19 @@ const BINDING_TICKET = /^[A-Za-z0-9_-]{43}$/;
  * and never sent anywhere else. An App that can't attach one answers without
  * it; an older App that refuses the question is described as before.
  */
-async function describeForReport(state: PageState): Promise<{
+async function describeForReport(
+  state: PageState,
+  healthBinding: boolean,
+): Promise<{
   body: NativeDeviceDescription | null;
   ticket?: string;
 }> {
+  // The Desktop app describes itself up front, and binds no Health.
+  const desktop = parseNativeDeviceDescription(desktopDeviceDescription());
+  if (desktop) return { body: desktop };
+  if (!healthBinding) {
+    return { body: await nativeDeviceDescription() };
+  }
   const answer = await nativeDeviceDescribe({ health_binding: true }).catch(() => null);
   const body = parseNativeDeviceDescription(answer);
   if (!body) return { body: await nativeDeviceDescription() };
@@ -117,16 +130,20 @@ async function refusedTicket(response: Response): Promise<boolean> {
  * Tells the instance who this device is, once per page load. An instance
  * without a device list answers 404; nothing here may block or surface.
  * `post` is the API client, passed in so push code reading the label does not
- * load it. With a Health binding ticket, a refusal of the ticket sends the
- * same description once more without it; a refused ticket is never sent again.
+ * load it. When `healthBinding` is true (positive legacy instance probe only),
+ * requests a one-use Health binding ticket and on refusal sends the same
+ * description once more without it; a refused ticket is never sent again.
+ * When `healthBinding` is false, sends only the ordinary ticketless description.
  */
 export function reportNativeDevice(
   post: (input: string, init: RequestInit) => Promise<Response>,
+  options?: { healthBinding?: boolean },
 ): Promise<void> {
+  const healthBinding = options?.healthBinding ?? true;
   const state = pageState();
   if (state.reported) return state.reported;
   const pending: Promise<void> = (async () => {
-    const { body, ticket } = await describeForReport(state);
+    const { body, ticket } = await describeForReport(state, healthBinding);
     // The instance groups a device by its installation id and takes no
     // report without one; the App has it once push has set up after sign-in.
     if (!body?.installation_id) return false;
@@ -148,4 +165,71 @@ export function reportNativeDevice(
   });
   if (state !== NO_SHELL) state.reported = pending;
   return pending;
+}
+
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | null> {
+  if (!signal) return promise.catch(() => null);
+  if (signal.aborted) return Promise.resolve(null);
+  return new Promise<T | null>((resolve) => {
+    const onAbort = () => resolve(null);
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(signal.aborted ? null : value);
+      },
+      () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(null);
+      },
+    );
+  });
+}
+
+/**
+ * Device channel v1 installation description: reports `device.describe({})` with
+ * no legacy Health binding ticket and requires an actual same-origin, non-redirected
+ * HTTP 200 `{ ok: true }` answer before returning true. Never caches failure.
+ */
+export async function reportNativeDeviceV1(
+  post: (input: string, init: RequestInit) => Promise<Response>,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (signal?.aborted) return false;
+  const state = pageState();
+  const answer = await raceAbort(nativeDeviceDescribe(), signal);
+  if (signal?.aborted) return false;
+  const body = parseNativeDeviceDescription(answer);
+  if (!body || body.kind !== 'iphone_app' || !body.installation_id) return false;
+  if (state !== NO_SHELL && !state.description) {
+    state.description = Promise.resolve(body);
+  }
+  try {
+    const response = await post('/api/devices/self', {
+      method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      redirect: 'manual',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      ...(signal ? { signal } : {}),
+    });
+    if (
+      signal?.aborted
+      || response.status !== 200
+      || response.redirected
+      || response.type === 'opaque'
+      || response.type === 'opaqueredirect'
+      || response.type === 'error'
+    ) {
+      return false;
+    }
+    const payload = await response.json().catch(() => null);
+    if (signal?.aborted || !payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return false;
+    }
+    return (payload as Record<string, unknown>).ok === true;
+  } catch {
+    return false;
+  }
 }

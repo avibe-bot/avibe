@@ -11,7 +11,7 @@ from typing import Any
 from urllib.parse import quote
 
 from config import paths
-from storage.cache_metrics import CACHE_VIEWS, cache_observation
+from storage.cache_metrics import CACHE_VIEWS, cache_observation, upload_receipts
 from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
 from storage.models import MESSAGE_TURN_ID_SQL
 from storage.skill_catalogs import SKILL_EVENTS_VIEW, events_view, hydrate_content
@@ -26,7 +26,8 @@ DEFAULT_QUERY_STEP_LIMIT = 250_000
 # of a query result carry it); names/policy live behind the proper Vaults API/CLI.
 # Sibling vault tables (requests/links/grants/audit) stay queryable for inspection.
 # Normalized historical ACL evidence is internal to the authorized audit reader.
-_DENIED_TABLES = frozenset({"vault_secrets", "vault_audit_access_snapshots", "remote_account_refs",
+# Configured assistant commands are settings-only, not Agent-visible query data.
+_DENIED_TABLES = frozenset({"configured_assistants", "vault_secrets", "vault_audit_access_snapshots", "remote_account_refs",
                             "remote_account_revocations", "remote_account_pairings", "device_health_owner_checks",
                             "remote_signout_receipts", "remote_signout_items",
                             "remote_signout_receipt_roles",
@@ -230,6 +231,7 @@ def run_read_only_query(
         conn.create_function("excerpt", -1, reporting("excerpt", _excerpt), deterministic=True)
         conn.create_function("regexp", 2, reporting("regexp", _regexp), deterministic=True)
         conn.create_function("cache_observation", 8, reporting("cache_observation", cache_observation), deterministic=True)
+        conn.create_function("upload_receipts", 1, reporting("upload_receipts", upload_receipts), deterministic=True)
         price_table = None
 
         def cache_valuation(model, usage, writes, write_basis):

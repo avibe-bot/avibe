@@ -7,13 +7,16 @@
 // the whole sidebar, and neither 28 px button has a fill until the pointer is on
 // it (Max, 2026-11-22 12:51, 13:00). The instance's reads from the left: the
 // status dot, 10 px from the button's left, top and bottom edges (13:15), then the
-// name. Each frame is the complete window.
+// name. One click on it opens the Instances page (owner, 2026-11-28; the page:
+// ui/design: desktop/instances/instances-*, current-shared-*): no menu in between,
+// so no chevron either. Each frame is the complete window.
 import type { ReactNode } from 'react';
 import { Route, Routes } from 'react-router-dom';
 
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
 import { AppShell, AppShellFooter } from '@/components/AppShell';
+import type { RuntimeStatus } from '@/context/StatusContext';
 import { VersionBadge } from '@/components/VersionBadge';
 import { Workbench } from '@/components/Workbench';
 import { DesktopAccountRowView, type DesktopAccountRowViewProps } from '@/desktop/DesktopAccountRowView';
@@ -31,7 +34,19 @@ const REMOTE = 'Studio';
 const LONG = 'research-and-product-planning-workstation';
 
 const LONG_VERSION = '3.2.8-rc.14.w2.2';
-const fixturesFor = (lang: Lang, localUpdate = false, longVersion = false) => workbenchFixtures({
+const diskSpaceRefusal = {
+  kind: 'insufficient_disk_space' as const,
+  need_bytes: 2_100_000_001,
+  path: '/Volumes/Data/Avibe/state',
+  nothing_changed: true,
+};
+const fixturesFor = (
+  lang: Lang,
+  localUpdate = false,
+  longVersion = false,
+  status?: RuntimeStatus,
+  statusControlPending?: string | null,
+) => workbenchFixtures({
   ...agentsApi(),
   ...homeFactsApi({ model: true, push: true, computerUse: true, chatApps: true, paired: true }),
   '/api/session': { remote: false },
@@ -40,7 +55,11 @@ const fixturesFor = (lang: Lang, localUpdate = false, longVersion = false) => wo
     : localUpdate
       ? { current: '3.2.7', latest: '3.2.8', has_update: true, error: null }
       : { current: '3.2.7', latest: '3.2.7', has_update: false, error: null },
-}, { copy: copyFor(lang === 'en' ? en : zh) });
+}, {
+  copy: copyFor(lang === 'en' ? en : zh),
+  ...(status ? { status } : {}),
+  ...(statusControlPending !== undefined ? { statusControlPending } : {}),
+});
 
 type Link = 'connected' | 'offline' | 'switching';
 const STUDIO = { kind: 'remote', name: REMOTE, instance_id: 'studio', canonical_origin: 'https://studio.avibe.bot' } as const;
@@ -81,8 +100,37 @@ const shell = (row?: ReactNode) => () => (
   </Routes>
 );
 
-const shots: { name: string; title: string; render: () => ReactNode; hover?: string; localUpdate?: boolean; longVersion?: boolean; width?: number }[] = [
+const shots: {
+  name: string;
+  title: string;
+  render: () => ReactNode;
+  hover?: string;
+  localUpdate?: boolean;
+  longVersion?: boolean;
+  width?: number;
+  status?: RuntimeStatus;
+  statusControlPending?: string | null;
+}[] = [
   { name: 'web', title: '侧边栏底部 · Web（运行状态在左，版本号在右）', render: shell() },
+  {
+    name: 'web-disk-space-refusal',
+    title: '侧边栏底部 · Web · 磁盘空间不足未启动（含启动按钮）',
+    render: shell(),
+    status: { state: 'stopped', startup_refusal: diskSpaceRefusal },
+  },
+  {
+    name: 'web-disk-space-refusal-starting',
+    title: '侧边栏底部 · Web · 磁盘空间不足未启动 · 启动中',
+    render: shell(),
+    status: { state: 'stopped', startup_refusal: diskSpaceRefusal },
+    statusControlPending: 'start',
+  },
+  {
+    name: 'web-disk-space-refusal-unconfirmed',
+    title: '侧边栏底部 · Web · 磁盘空间不足未启动（崩溃恢复后）',
+    render: shell(),
+    status: { state: 'stopped', startup_refusal: { ...diskSpaceRefusal, nothing_changed: false } },
+  },
   {
     name: 'desktop-local', title: '侧边栏底部 · 桌面应用（本机实例 max，在线）',
     render: shell(<DesktopAccountRowView {...rowProps(false, false, 'connected', true, MAX)} localUpdater={updater} />),
@@ -133,6 +181,11 @@ const shots: { name: string; title: string; render: () => ReactNode; hover?: str
     render: shell(<DesktopAccountRowView {...rowProps(true)} localUpdater={null} />),
   },
   {
+    name: 'desktop-remote-hover', title: '侧边栏底部 · 桌面应用连接另一台电脑 · 指针悬停在实例按钮上（点一下直接进「实例」页）',
+    render: shell(<DesktopAccountRowView {...rowProps(true)} localUpdater={null} />),
+    hover: '[data-account-trigger]',
+  },
+  {
     name: 'desktop-long-name', title: '侧边栏底部 · 桌面应用 · 实例名过长时截断',
     render: shell(<DesktopAccountRowView {...rowProps(true, false, 'connected', true, { name: LONG })} localUpdater={null} />),
   },
@@ -158,7 +211,7 @@ const designFrames = frames(shots.flatMap((shot) => (['zh', 'en'] as const).map(
   height: 800,
   status: 'shipped',
   route: '/',
-  fixtures: fixturesFor(lang, shot.localUpdate, shot.longVersion),
+  fixtures: fixturesFor(lang, shot.localUpdate, shot.longVersion, shot.status, shot.statusControlPending),
   render: shot.render,
   ...(shot.hover ? { hover: shot.hover } : {}),
 }))));

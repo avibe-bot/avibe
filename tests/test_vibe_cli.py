@@ -9,16 +9,20 @@ import vibe.upgrade
 import asyncio
 import builtins
 import contextlib
+import errno
 import hashlib
+import io
 import json
 import os
 import pytest
 import re
 import signal
 import shlex
+import socket
 import sqlite3
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 from pathlib import Path
@@ -1076,11 +1080,14 @@ def test_stop_process_delegates_to_windows_terminator(tmp_path, monkeypatch):
     pid_path = tmp_path / "service.pid"
     pid_path.write_text("4321", encoding="utf-8")
 
-    monkeypatch.setattr(runtime.os, "name", "nt", raising=False)
+    # Only the runtime's termination dispatch is Windows here. The temporary
+    # pid files and their advisory lock still use the host filesystem.
+    monkeypatch.setattr(runtime, "os", SimpleNamespace(name="nt", fstat=os.fstat))
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 4321)
-    monkeypatch.setattr(runtime, "_terminate_process_windows", lambda pid, timeout=5: pid == 4321)
+    monkeypatch.setattr(runtime, "_runtime_stop_target", lambda *_: object())
+    monkeypatch.setattr(runtime, "_terminate_process_windows", lambda pid, **kwargs: pid == 4321)
 
-    assert runtime.stop_process(pid_path) is True
+    assert runtime.stop_process(pid_path, part="service") is True
     assert not pid_path.exists()
 
 
@@ -1089,7 +1096,8 @@ def test_stop_process_preserves_pidfile_when_stop_fails(tmp_path, monkeypatch):
     pid_path.write_text("12345", encoding="utf-8")
 
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 12345)
-    monkeypatch.setattr(runtime, "stop_pid", lambda pid, timeout=5: False)
+    monkeypatch.setattr(runtime, "_runtime_stop_target", lambda *_: object())
+    monkeypatch.setattr(runtime, "stop_pid", lambda pid, **kwargs: False)
 
     assert runtime.stop_process(pid_path) is False
     assert pid_path.exists()
@@ -1465,11 +1473,13 @@ def start_runtime(monkeypatch):
         hand_over(process)
         return process
 
-    def spawn_ui(args, pid_path, *logs, start_info=None, **kwargs):
+    def spawn_ui(args, pid_path, *logs, start_info=None, env=None, **kwargs):
         spawned.append("ui")
         pid_path.write_text("5678", encoding="utf-8")
         if start_info is not None:
             start_info.capture(5678, reused=False)
+        if env and (result_path := env.get("AVIBE_UI_BIND_RESULT_PATH")):
+            Path(result_path).write_text("listening", encoding="ascii")
         return 5678
 
     monkeypatch.setattr(cli, "_guard_cli_default_state_migration", lambda: None)
@@ -1524,8 +1534,90 @@ def test_cmd_start_reports_the_web_ui_whether_it_spawned_or_reused_the_runtime(
     output = capsys.readouterr().out
     assert start_runtime.spawned == ([] if reused else ["service", "ui"])
     assert bool(start_runtime.opened) == (open_browser is None)
-    assert "Web UI:\n  http://127.0.0.1:5123\n" in output
-    assert "Run: vibe remote" in output
+    assert output == (
+        "Web UI:\n  http://127.0.0.1:5123\n\n"
+        "Want to open this Web UI from another device or a remote server?\n"
+        "  Run: vibe remote\n"
+        "  Avibe will guide you through creating a private avibe.bot URL.\n\n"
+    )
+
+
+def test_cmd_start_refuses_occupied_ui_port_even_if_health_probe_would_succeed(
+    monkeypatch, capsys, start_runtime,
+):
+    from core.services import settings
+    from vibe import ui_server
+
+    def stop_service():
+        start_runtime.stopped.append("stop_service")
+        start_runtime.service_path.unlink()
+        return True
+
+    def stop_ui(*, stop_remote_access):
+        assert not stop_remote_access
+        start_runtime.stopped.append("stop_ui")
+        start_runtime.ui_path.unlink()
+        return True
+
+    def spawn_ui(args, pid_path, *logs, start_info, env, **kwargs):
+        pid_path.write_text("5678", encoding="utf-8")
+        start_info.capture(5678, reused=False)
+        # Run only the child entry's socket setup, synchronously in this
+        # test-owned home. No real service, workers, or ASGI server may start.
+        with monkeypatch.context() as child, contextlib.redirect_stdout(io.StringIO()):
+            if result_path := env.get("AVIBE_UI_BIND_RESULT_PATH"):
+                child.setenv("AVIBE_UI_BIND_RESULT_PATH", result_path)
+            child.setattr(time, "sleep", lambda _: None)
+            with pytest.raises(OSError) as bind_failure:
+                ui_server.run_ui_server(args[3], int(args[4]))
+            assert bind_failure.value.errno == errno.EADDRINUSE or (
+                getattr(bind_failure.value, "winerror", None) == 10048
+            )
+        return 5678
+
+    def no_server(*args):
+        pytest.fail("the occupied port must never reach the ASGI server")
+
+    statuses = []
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **kwargs: 1234)
+    monkeypatch.setattr(runtime, "write_status", lambda state, *args: statuses.append(state))
+    monkeypatch.setattr(runtime, "spawn_background", spawn_ui)
+    monkeypatch.setattr(runtime, "stop_ui", stop_ui)
+    monkeypatch.setattr(runtime, "stop_service", stop_service)
+    monkeypatch.setattr(runtime, "register_ui_start", lambda: None)
+    monkeypatch.setattr(ui_server, "_configure_ui_logging", lambda _: None)
+    monkeypatch.setattr(ui_server, "shutdown_service_logging", lambda: None)
+    monkeypatch.setattr(ui_server, "_start_remote_monitors", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ui_server, "_start_instance_address", lambda: None)
+    monkeypatch.setattr(ui_server, "_create_ui_server", no_server)
+    monkeypatch.setattr("vibe.process_limits.raise_open_file_limit", lambda: None)
+    monkeypatch.setattr(vibe.restart_supervisor, "outside_desktop_session", lambda: False)
+    with socket.socket() as first_home:
+        first_home.bind(("127.0.0.1", 0))
+        first_home.listen()
+        port = first_home.getsockname()[1]
+        config = SimpleNamespace(
+            has_configured_platform_credentials=lambda: True,
+            ui=SimpleNamespace(setup_host="127.0.0.1", setup_port=port, open_browser=True),
+        )
+        monkeypatch.setattr(cli, "_ensure_config", lambda: config)
+        monkeypatch.setattr(settings, "load_config", lambda: config)
+        assert cli.cmd_start() == 1
+        # A failed second start never closes the other home's listener.
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            pass
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        f"Avibe didn't start: port {port} is already used by another program or another Avibe instance. "
+        f"Open {paths.get_config_path()}, set ui.setup_port to a free port, then start again.\n"
+    )
+    assert not start_runtime.opened
+    assert "running" not in statuses
+    assert start_runtime.stopped == ["stop_ui", "stop_service"]
+    assert not start_runtime.ui_path.exists()
+    assert not start_runtime.service_path.exists()
 
 
 @pytest.mark.parametrize("reused", [False, True])
@@ -1761,13 +1853,15 @@ def test_cmd_start_reuses_independent_ui_or_recovers_only_unhealthy_ui(monkeypat
     monkeypatch.setattr(runtime, "process_create_time", lambda pid: 1789010100.0 + pid)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda *args: True)
     monkeypatch.setattr(runtime, "current_service_launcher", lambda: SimpleNamespace(python="test-owned-python"))
-    monkeypatch.setattr(runtime, "stop_pid", lambda pid: stopped.append(pid) or True)
+    monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda pid, *_: stopped.append(pid) or True)
 
-    def spawn(command, path, *args, start_info=None, **kwargs):
+    def spawn(command, path, *args, start_info=None, env=None, **kwargs):
         spawned.append(command)
         path.write_text("333")
         if start_info is not None:
             start_info.capture(333, reused=False)
+        if env and (result_path := env.get("AVIBE_UI_BIND_RESULT_PATH")):
+            Path(result_path).write_text("listening", encoding="ascii")
         return 333
 
     def no_full_stop(*args, **kwargs):
@@ -2400,6 +2494,9 @@ def test_cmd_start_rolls_back_a_real_ui_it_captured_through_its_record(monkeypat
     started = _ui_refuses_to_start(monkeypatch, reused=False, on_wait=KeyboardInterrupt())
     ui_pid_path = tmp_path / "vibe-ui.pid"
     children = _real_ui_children(monkeypatch, tmp_path, ui_pid_path)
+    # This test child is a sleeper: reach the post-launch interruption without
+    # asking it to emulate the separate listener-bind contract.
+    monkeypatch.setattr(runtime, "_wait_for_ui_bind", lambda *args: None)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda host, port: True)
 
     def stop_ui(**kwargs):
@@ -4788,6 +4885,7 @@ def test_remote_direct_install_is_explicit_and_never_loads_or_changes_pairing(mo
 
 def test_remote_direct_status_loads_persisted_choice(monkeypatch, capsys):
     config = v2_config.V2Config.default()
+    config.remote_access.vibe_cloud.set_path_choice("direct", False)
     config.save()
     loaded = []
     def status(config):
@@ -4798,6 +4896,107 @@ def test_remote_direct_status_loads_persisted_choice(monkeypatch, capsys):
     assert cli.cmd_remote_direct(SimpleNamespace(direct_command="status", json=True)) == 0
     assert loaded == [False]
     assert json.loads(capsys.readouterr().out)["direct"]["enabled"] is False
+
+
+@pytest.mark.parametrize("owner_available", [True, False])
+@pytest.mark.parametrize("json_output", [True, False])
+def test_remote_status_reports_direct_owner_when_available(monkeypatch, capsys, owner_available, json_output):
+    from vibe import direct_lifecycle, remote_rebind
+
+    config = v2_config.V2Config.default()
+    cloud = config.remote_access.vibe_cloud
+    cloud.set_path_choice("direct", True)
+    cloud.enabled, cloud.instance_id, cloud.instance_secret = True, "fixture", "fixture-only"
+    cloud.public_url = "https://fixture-app.avibe.bot"
+    config.save()
+    monkeypatch.setattr(remote_rebind, "read_state", lambda: ("bound", True, None))
+    monkeypatch.setattr(remote_access, "_read_pid", lambda: None)
+    monkeypatch.setattr(remote_access, "_resolve_binary", lambda config: None)
+    monkeypatch.setattr(remote_access, "tunnel_quality_snapshot", lambda: None)
+    monkeypatch.setattr(direct_lifecycle, "resolve_direct_transport_binary", lambda config: "/fixture/direct")
+    monkeypatch.setattr(runtime, "recorded_ui_is_gone", lambda: not owner_available)
+    direct = {"enabled": True, "state": "running", "reason": "published", "transport_running": True,
+              "certificate_not_after": "2030-01-01T00:00:00Z"}
+    requests = []
+
+    def get(client, url, **kwargs):
+        requests.append(url)
+        return SimpleNamespace(status_code=200, json=lambda: {"direct": direct, "running": True})
+
+    monkeypatch.setattr(remote_access.requests.Session, "get", get)
+    assert cli.cmd_remote_status(SimpleNamespace(json=json_output)) == 0
+    output = capsys.readouterr().out
+    if json_output:
+        payload = json.loads(output)
+        assert payload["running"] is False  # The owner response supplies only the direct block.
+        if owner_available:
+            assert payload["direct"] == direct
+        else:
+            assert payload["direct"]["reason"] == "owner_not_running"
+    else:
+        assert "Tunnel: stopped" in output
+        if owner_available:
+            assert "Direct state: running (published)" in output and "Direct transport: running" in output
+            assert direct["certificate_not_after"] in output
+        else:
+            assert "owner_not_running" in output and "Direct transport: stopped" in output
+    assert len(requests) == int(owner_available)
+
+
+@pytest.mark.parametrize("failure", ["request_error", "not_ok", "not_json", "other_setting", "probe_raises", "config_unreadable"])
+def test_remote_status_keeps_its_own_direct_block_when_the_owner_gives_no_usable_answer(monkeypatch, capsys, failure):
+    from vibe import direct_lifecycle, remote_rebind
+
+    config = v2_config.V2Config.default()
+    cloud = config.remote_access.vibe_cloud
+    cloud.set_path_choice("direct", True)
+    cloud.enabled, cloud.instance_id, cloud.instance_secret = True, "fixture", "fixture-only"
+    cloud.public_url = "https://fixture-app.avibe.bot"
+    config.save()
+    monkeypatch.setattr(remote_rebind, "read_state", lambda: ("bound", True, None))
+    monkeypatch.setattr(remote_access, "_read_pid", lambda: None)
+    monkeypatch.setattr(remote_access, "_resolve_binary", lambda config: None)
+    monkeypatch.setattr(remote_access, "tunnel_quality_snapshot", lambda: None)
+    monkeypatch.setattr(direct_lifecycle, "resolve_direct_transport_binary", lambda config: "/fixture/direct")
+    monkeypatch.setattr(runtime, "recorded_ui_is_gone", lambda: False)
+    requests = []
+
+    def get(client, url, **kwargs):
+        requests.append(kwargs)
+        if failure == "request_error":
+            raise remote_access.requests.ConnectionError("refused")
+        if failure == "not_ok":
+            return SimpleNamespace(status_code=503, json=lambda: {"direct": {"enabled": True, "state": "running"}})
+        if failure == "not_json":
+            def no_json():
+                raise ValueError("not json")
+            return SimpleNamespace(status_code=200, json=no_json)
+        # The owner still answers for the other value of the setting.
+        return SimpleNamespace(status_code=200, json=lambda: {"direct": {"enabled": False, "state": "disabled"}})
+
+    monkeypatch.setattr(remote_access.requests.Session, "get", get)
+    if failure == "probe_raises":
+        def broken():
+            raise OSError("state unreadable")
+        monkeypatch.setattr(runtime, "recorded_ui_is_gone", broken)
+    if failure == "config_unreadable":
+        def unreadable():
+            raise ValueError("config does not load")
+        monkeypatch.setattr(v2_config.V2Config, "load", unreadable)
+    assert cli.cmd_remote_status(SimpleNamespace(json=True)) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["running"] is False and "state" in payload["direct"]
+    assert payload["direct"].get("transport_running") is not True and payload["direct"]["state"] != "running"
+    if failure == "config_unreadable":
+        # Nothing names the owner's address without a config: it is not asked.
+        assert requests == [] and payload["enabled"] is False
+    elif failure == "probe_raises":
+        assert requests == []
+    else:
+        # One read, bounded, of this machine only.
+        assert len(requests) == 1 and requests[0]["timeout"] == (0.5, 1.0) and requests[0]["allow_redirects"] is False
+    if failure != "config_unreadable":
+        assert payload["direct"]["enabled"] is True and payload["direct"]["reason"] == "owner_not_running"
 
 
 def test_remote_parser_accepts_status_json():
@@ -4814,7 +5013,8 @@ def test_cmd_remote_direct_on_writes_setting_without_restart(monkeypatch, capsys
     import config.v2_config as v2_config
 
     saved = []
-    config = SimpleNamespace(remote_access=SimpleNamespace(vibe_cloud=SimpleNamespace(direct=False)))
+    config = v2_config.V2Config.default()
+    config.remote_access.vibe_cloud.set_path_choice("direct", False)
 
     def fake_update(mutator):
         mutator(config)
@@ -5016,7 +5216,7 @@ def test_cmd_remote_setup_shows_existing_pairing_without_prompt(monkeypatch, cap
     output = capsys.readouterr().out
     assert "Remote access is already configured." in output
     assert "https://alex.avibe.bot" in output
-    assert "vibe remote pair" in output
+    assert "vibe remote rebind" in output and "vibe remote pair" not in output
 
 
 def test_cmd_remote_pair_maps_invalid_key_to_user_action(monkeypatch, capsys):
@@ -5186,7 +5386,13 @@ def test_a_start_identifies_a_serving_ui_without_an_external_lookup_so_a_stop_en
 
     monkeypatch.setattr(paths, "get_vibe_remote_dir", lambda: tmp_path / ".vibe_remote")
     runtime.ensure_dirs()
-    ui = subprocess.Popen([sys.executable, "-c", _STUB_UI_SERVER], stdout=subprocess.PIPE, text=True)
+    stub = tmp_path / "vibe"
+    stub.mkdir()
+    (stub / "__init__.py").touch()
+    (stub / "ui_server.py").write_text("def run_ui_server(*args):\n" + textwrap.indent(_STUB_UI_SERVER, "    "))
+    ui = subprocess.Popen(
+        runtime.ui_server_argv(sys.executable, "127.0.0.1", 0), cwd=tmp_path, stdout=subprocess.PIPE, text=True
+    )
     try:
         port = int(ui.stdout.readline())
         paths.get_runtime_ui_pid_path().write_text(str(ui.pid), encoding="utf-8")
@@ -5299,11 +5505,12 @@ def test_start_ui_replaces_stale_live_pid_when_health_check_fails(tmp_path, monk
             else None
         ),
     )
-    monkeypatch.setattr(runtime, "stop_pid", lambda pid: stopped.append(pid) or True)
+    monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda pid, *_: stopped.append(pid) or True)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda host, port: True)
 
     def fake_spawn(args, pid_path, stdout_name, stderr_name, env=None):
-        assert args[-1] == "from vibe.ui_server import run_ui_server; run_ui_server('127.0.0.1', 5123)"
+        assert args[3:] == ['127.0.0.1', '5123'] and runtime._is_ui_server_argv(args)
+        assert '127.0.0.1' not in args[2]
         pid_path.write_text("67890", encoding="utf-8")
         return 67890
 

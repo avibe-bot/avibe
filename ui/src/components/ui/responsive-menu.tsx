@@ -43,6 +43,13 @@ export const ResponsiveMenu: React.FC<{
   /** Make the desktop popover a modal layer — required inside a modal Dialog,
    *  whose focus trap would otherwise leave the popover inert. */
   modal?: boolean;
+  /** Optional focus / Escape hooks forwarded to the desktop PopoverContent and
+   *  mobile DialogPrimitive.Content. */
+  onOpenAutoFocus?: (event: Event) => void;
+  onCloseAutoFocus?: (event: Event) => void;
+  onEscapeKeyDown?: (event: KeyboardEvent) => void;
+  /** Optional data attribute on the floating surface content. */
+  contentDataAttribute?: string;
   children: React.ReactNode;
 }> = ({
   open,
@@ -57,6 +64,10 @@ export const ResponsiveMenu: React.FC<{
   align = 'end',
   sideOffset = 6,
   modal,
+  onOpenAutoFocus,
+  onCloseAutoFocus,
+  onEscapeKeyDown,
+  contentDataAttribute,
   children,
 }) => {
   const { t } = useTranslation();
@@ -73,6 +84,8 @@ export const ResponsiveMenu: React.FC<{
   const dismiss = React.useCallback(() => closeRef.current?.click(), []);
   useSheetDrag(sheet, { enabled: isMobile, onDismiss: dismiss });
 
+  const contentAttrs = contentDataAttribute ? { [contentDataAttribute]: '' } : undefined;
+
   if (!isMobile) {
     return (
       <Popover open={open} onOpenChange={onOpenChange} modal={modal}>
@@ -80,7 +93,11 @@ export const ResponsiveMenu: React.FC<{
         <PopoverContent
           align={align}
           sideOffset={sideOffset}
+          onOpenAutoFocus={onOpenAutoFocus}
+          onCloseAutoFocus={onCloseAutoFocus}
+          onEscapeKeyDown={onEscapeKeyDown}
           className={cn('p-1.5 text-foreground', className)}
+          {...contentAttrs}
         >
           {children}
         </PopoverContent>
@@ -99,10 +116,17 @@ export const ResponsiveMenu: React.FC<{
           // 重命名 for someone who just tapped 「…」. Focus the panel itself
           // instead: no ring, and Tab / Escape / the focus trap still work.
           onOpenAutoFocus={(e) => {
+            if (onOpenAutoFocus) {
+              onOpenAutoFocus(e);
+              return;
+            }
             e.preventDefault();
             contentRef.current?.focus();
           }}
+          onCloseAutoFocus={onCloseAutoFocus}
+          onEscapeKeyDown={onEscapeKeyDown}
           tabIndex={-1}
+          {...contentAttrs}
           className={cn(
             // `motion-sheet` (index.css): rises on the sheet spring, leaves faster. It casts upward,
             // from the bottom edge (ui/design: system/overlays/menu-phone).

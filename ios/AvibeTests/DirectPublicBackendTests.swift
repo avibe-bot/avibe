@@ -10,7 +10,7 @@ final class DirectPublicBackendTests: XCTestCase {
 
     // MARK: The address policy
 
-    func testOnlyPublicUnicastIPv4AddressesAreAllowed() {
+    func testOnlyPublicUnicastAndFakeIPIPv4AddressesAreAllowed() {
         let allowed: [[UInt8]] = [
             [104, 16, 132, 229],
             [1, 1, 1, 1],
@@ -21,6 +21,10 @@ final class DirectPublicBackendTests: XCTestCase {
             [192, 169, 0, 1],
             [198, 20, 0, 1],
             [223, 255, 255, 255],
+            // Fake-IP VPNs' range (benchmarking, 198.18.0.0/15): the VPN
+            // carries the connection, and WebKit's TLS is end to end.
+            [198, 18, 0, 1],
+            [198, 19, 255, 255],
         ]
         let refused: [[UInt8]] = [
             [0, 0, 0, 0],
@@ -34,8 +38,6 @@ final class DirectPublicBackendTests: XCTestCase {
             [192, 168, 1, 20],
             [192, 0, 0, 1],
             [192, 0, 2, 1],
-            [198, 18, 0, 1],
-            [198, 19, 255, 255],
             [198, 51, 100, 1],
             [203, 0, 113, 1],
             [224, 0, 0, 1],
@@ -62,6 +64,8 @@ final class DirectPublicBackendTests: XCTestCase {
             "2a00:1450:4001::1",
             "::ffff:104.16.132.229",
             "64:ff9b::104.16.132.229",
+            // A fake-IP VPN's address, IPv4-mapped.
+            "::ffff:198.18.0.7",
         ]
         let refused = [
             "::",
@@ -77,6 +81,8 @@ final class DirectPublicBackendTests: XCTestCase {
             "::ffff:127.0.0.1",
             "64:ff9b::10.0.0.1",
             "64:ff9b::100.64.0.1",
+            // A translator drops a non-global address (RFC 6052 section 3.1).
+            "64:ff9b::198.18.0.7",
             "4000::1",
         ]
         for text in allowed {
@@ -123,6 +129,68 @@ final class DirectPublicBackendTests: XCTestCase {
             XCTAssertEqual(error as? DirectPublicError, .noPublicAddress)
         }
         XCTAssertEqual(dialer.dials, [])
+    }
+
+    /// Each failure of the public leg is counted by its cause, for the
+    /// rendezvous request's `public_faults`: what the refused addresses
+    /// were, a failed resolution, a dial that timed out or failed. A
+    /// success, or a cancellation, counts nothing.
+    func testEveryPublicFailureIsCountedByItsCause() async throws {
+        let faults = DirectPublicFaults()
+        func open(_ resolver: StandInResolver, _ dialer: DialSpy = DialSpy(), attempt: TimeInterval = 3) async {
+            let backend = DirectPublicBackend(
+                resolver: resolver, dialer: dialer, connectSeconds: 1, attemptSeconds: attempt, faults: faults
+            )
+            _ = try? await backend.open(authority)
+        }
+        // A fake-IP address is dialled as IPv4 or IPv4-mapped; only behind
+        // the NAT64 prefix is it refused, and counted as `address_benchmark`.
+        let fake = DirectResolvedAddress(ipv6: [0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0, 198, 18, 0, 7])!
+        let secondFake = DirectResolvedAddress(ipv6: [0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0, 198, 19, 1, 2])!
+        let lan = DirectResolvedAddress(ipv4: [192, 168, 1, 20])!
+        let documentation = DirectResolvedAddress(ipv4: [203, 0, 113, 9])!
+        let edge = DirectResolvedAddress(ipv4: [104, 16, 132, 229])!
+
+        await open(StandInResolver(.answer([fake, secondFake])))
+        await open(StandInResolver(.answer([fake, lan])))
+        await open(StandInResolver(.answer([documentation])))
+        await open(StandInResolver(.answer([])))
+        await open(StandInResolver(.answer([edge])), DialSpy(failing: [edge]))
+        await open(StandInResolver(.answer([edge])), DialSpy(hanging: [edge]))
+        await open(StandInResolver(.answer([edge])))
+        // Six causes once each: the five first in the instance's order.
+        let rows = faults.pending
+        XCTAssertEqual(rows.map(\.cause), [.addressBenchmark, .addressPrivate, .addressOther, .dnsFailed, .connectTimeout])
+        XCTAssertEqual(rows.map(\.count), [1, 1, 1, 1, 1])
+        XCTAssertEqual(rows.first?.json, #"{"cause":"address_benchmark","count":1}"#)
+        // Carried: those are done; the one left out comes next.
+        faults.answered(rows)
+        XCTAssertEqual(faults.pending.map(\.json), [#"{"cause":"connect_other","count":1}"#])
+        // A failure counted meanwhile stays after its row is answered, and
+        // two requests that carried the same counts mark them once.
+        let sent = faults.pending
+        await open(StandInResolver(.answer([edge])), DialSpy(failing: [edge]))
+        faults.answered(sent)
+        faults.answered(sent)
+        XCTAssertEqual(faults.pending.map(\.json), [#"{"cause":"connect_other","count":1}"#])
+    }
+
+    /// The App's going around its listener is counted by reason, once per
+    /// activation, until a request carried it.
+    func testRouteFallbacksAreCountedByReason() {
+        let fallbacks = DirectRouteFallbacks()
+        XCTAssertEqual(fallbacks.pending, [])
+        fallbacks.record(.retry)
+        fallbacks.record(.openFailed)
+        fallbacks.record(.openFailed)
+        let rows = fallbacks.pending
+        XCTAssertEqual(rows.map(\.json), [#"{"reason":"open_failed","count":2}"#, #"{"reason":"retry","count":1}"#])
+        // Overlapping requests carried the same rows; one more counted
+        // between their answers stays.
+        fallbacks.record(.retry)
+        fallbacks.answered(rows)
+        fallbacks.answered(rows)
+        XCTAssertEqual(fallbacks.pending.map(\.json), [#"{"reason":"retry","count":1}"#])
     }
 
     func testAFailedDialMovesOnToTheNextAllowedAddress() async throws {

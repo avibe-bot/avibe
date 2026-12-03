@@ -19,6 +19,7 @@ const RESTORABLE_EXACT_PATHS = new Set([
   '/apps/terminal',
   '/apps/editor',
   '/apps/library',
+  '/apps/models',
   '/settings',
   '/settings/general',
   '/settings/notifications',
@@ -30,14 +31,18 @@ const RESTORABLE_EXACT_PATHS = new Set([
   '/settings/platforms/groups',
   '/settings/platforms/users',
   '/settings/remote-access',
+  '/settings/remote-access/activity',
+  '/settings/remote-access/connection',
   '/settings/backends',
   ...AGENT_BACKENDS.map((backend) => backend.settingsRoute),
   '/settings/models',
   '/settings/dependencies',
-  '/settings/replies',
+  '/settings/messages',
   '/settings/diagnostics',
   '/settings/diagnostics/logs',
   '/settings/access',
+  '/settings/experimental',
+  '/settings/experimental/source-filter',
 ]);
 
 const RESTORABLE_DYNAMIC_PATHS = [/^\/chat\/[^/]+$/, /^\/apps\/show\/[^/]+$/];

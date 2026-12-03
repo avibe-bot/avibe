@@ -159,7 +159,7 @@ describe('ShowPageVoiceDictation', () => {
   it('records its capture in the same trace it reads its microphone from', async () => {
     const { stream } = fakeStream();
     let options: VoiceRecordingPipelineOptions | undefined;
-    const dictation = new ShowPageVoiceDictation({ before: '', after: '', entry: 'hold' }, {
+    const dictation = new ShowPageVoiceDictation({ before: '', after: '', entry: 'hold', holdStart: { ms: 100, source: 'status' }, holdSurface: 'composer' }, {
       getUserMedia: async () => stream,
       createRealtime: () => ({
         start: async () => undefined,
@@ -179,6 +179,7 @@ describe('ShowPageVoiceDictation', () => {
     options?.trace?.attempt('initial', stream);
     options?.trace?.observePcm(new Int16Array(2048).fill(8000));
     expect(options?.trace).toMatchObject({ entry: 'hold', dictationId: dictation.id });
+    expect(options?.trace?.toEvent('sent')).toMatchObject({ holdStartThresholdMs: 100, holdStartSource: 'status', holdSurface: 'composer' });
     expect(dictation.captureClass()).toBe('sound');
     dictation.abort();
   });
@@ -245,6 +246,53 @@ describe('ShowPageVoiceDictation', () => {
     // Live recognition is left once.
     expect(realtimeAbort).toHaveBeenCalledOnce();
     dictation.abort();
+  });
+
+  it('records on the microphone its press opened, asking for none of its own', async () => {
+    const { stream, stop } = fakeStream();
+    const getUserMedia = vi.fn(async () => fakeStream().stream);
+    let options: VoiceRecordingPipelineOptions | undefined;
+    const dictation = new ShowPageVoiceDictation({ before: '', after: '', entry: 'hold', stream: Promise.resolve(stream) }, {
+      getUserMedia,
+      createRealtime: () => ({
+        start: async () => undefined,
+        sendPcm: vi.fn(() => true),
+        finish: async () => ({ text: '', cleanup: 'success' as const }),
+        abort: vi.fn(),
+      }),
+      createPipeline: (pipelineOptions) => {
+        options = pipelineOptions;
+        return { start: async () => true, finish: vi.fn(), abort: vi.fn() };
+      },
+      createQueue: () => ({ enqueue: async () => undefined }),
+    });
+
+    await dictation.start();
+    expect(getUserMedia).not.toHaveBeenCalled();
+    expect(options?.stream).toBe(stream);
+    // Ready when the take began: the trace's wait for the microphone is about nothing.
+    expect(options?.trace?.toEvent('sent').micMs).toBeLessThan(50);
+    expect(stop).not.toHaveBeenCalled();
+    dictation.abort();
+  });
+
+  it('closes the microphone its press opened when the take ends before using it', async () => {
+    const { stream, stop } = fakeStream();
+    const getUserMedia = vi.fn(async () => fakeStream().stream);
+    const createPipeline = vi.fn();
+    const dictation = new ShowPageVoiceDictation({ before: '', after: '', entry: 'hold', stream: Promise.resolve(stream) }, {
+      getUserMedia,
+      createPipeline,
+      createQueue: () => ({ enqueue: async () => undefined }),
+    });
+
+    const starting = dictation.start();
+    dictation.abort();
+    await expect(starting).rejects.toMatchObject({ code: 'cancelled' });
+    await Promise.resolve();
+    expect(stop).toHaveBeenCalled();
+    expect(getUserMedia).not.toHaveBeenCalled();
+    expect(createPipeline).not.toHaveBeenCalled();
   });
 
   it('closes a microphone granted after the take was cancelled, and frees the capture', async () => {

@@ -46,6 +46,17 @@ export const interactiveBadgeTriggerClassName =
 export const inlineBadgeTriggerClassName =
   "relative cursor-pointer justify-center before:absolute before:inset-x-[-2px] before:inset-y-[-3px] before:content-[''] md:before:hidden";
 
+// Shared inline layout for Session, Bot, and Agent mention chips.
+// `align-middle` aligns the chip's vertical midpoint rather than synthesizing an
+// `inline-flex` + `overflow: hidden` baseline (which differs across browsers and
+// between text-only vs avatar chips). `leading-tight` (1.25 -> 13.75px at 11px)
+// avoids clipping descenders inside `truncate` while keeping total height (~18px
+// with `py-px` + 1px border) inside every prose line box (12px-20px & headings).
+// `.vr-markdown .vr-mention-chip` in `src/index.css` pairs this with cap-middle
+// optical centring against CJK and titlecase Latin glyphs.
+export const inlineMentionChipClassName =
+  'vr-mention-chip max-w-[min(16rem,100%)] py-px align-middle font-medium leading-tight';
+
 // Mobile badge popovers sit below shell headers and must reserve the notch area
 // in both their origin and their available height.
 export const mobileHeaderPopoverClassName =

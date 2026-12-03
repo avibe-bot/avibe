@@ -82,6 +82,7 @@ from tests.ui_server_test_helpers import csrf_headers, remote_session_cookie
 from vibe import remote_access, show_identity, ui_server
 from vibe.ui_compat import TEST_REMOTE_ADDR_HEADER
 from vibe.ui_server import app
+from vibe.show_live_authority import ShowFence
 from storage import message_deliveries
 
 
@@ -97,6 +98,27 @@ def _active_org_cookie(config, email="member@example.com", subject="member-1", *
         organization_role="member",
         group_ids=[],
     )
+
+
+def test_show_runtime_entry_injection_adds_only_native_install_metadata():
+    content = b"""<!doctype html>
+<html><head><title>Custom</title></head><body><div id="root"></div></body></html>"""
+
+    injected = ui_server._inject_show_system_entry(
+        content,
+        title="Q4 Roadmap",
+        icon_url="/p/limited-link/__show/icon?v=icon-v1",
+        base_path="/p/limited-link/",
+    ).decode("utf-8")
+
+    assert '<link rel="manifest" href="/p/limited-link/__show/manifest.webmanifest" crossorigin="use-credentials">' in injected
+    assert '<link rel="apple-touch-icon" href="/p/limited-link/__show/icon?v=icon-v1">' in injected
+    assert 'name="apple-mobile-web-app-title" content="Q4 Roadmap"' in injected
+    # Safari's own Share/File menus are the install path; Avibe injects no prompt.
+    assert "avibe-show-system-entry" not in injected
+    assert "system-entry.js" not in injected
+    assert injected.count("<script") == 0
+    assert "token" not in injected.lower()
 
 
 class _FakeShowRuntimeManager:
@@ -1479,6 +1501,16 @@ def test_limited_show_guest_is_rechecked_after_access_changes(
     set_show_runtime_manager_for_tests(manager)
     try:
         client = app.test_client()
+        # Metadata must not turn a missing guest identity into public access.
+        for installed_resource in ("__show/manifest.webmanifest", "__show/icon"):
+            anonymous = client.get(
+                f"/p/{share_id}/{installed_resource}",
+                base_url="https://alex.avibe.bot",
+                environ_base=_remote_peer(),
+                follow_redirects=False,
+            )
+            assert anonymous.status_code == 302
+            assert anonymous.headers["Cache-Control"] == "private, no-store"
         login = client.get(
             f"/p/{share_id}/",
             base_url="https://alex.avibe.bot",
@@ -1534,6 +1566,9 @@ def test_limited_show_guest_is_rechecked_after_access_changes(
         assert page.headers["Content-Security-Policy"] == "frame-ancestors 'none'"
         assert b'"authenticated":false' in page.content
         assert b"__show/annotation.js" not in page.content
+        # Limited recipients get Safari's native install metadata, never an Avibe prompt.
+        assert f'href="/p/{share_id}/__show/manifest.webmanifest"'.encode() in page.content
+        assert b"system-entry" not in page.content
 
         api_response = client.post(
             f"/p/{share_id}/api/data",
@@ -1554,6 +1589,18 @@ def test_limited_show_guest_is_rechecked_after_access_changes(
         )
         assert events.status_code == 404
 
+        # A non-member recipient can install this exact limited route; metadata
+        # has the same admission boundary as its content, never a management gate.
+        manifest = client.get(
+            f"/p/{share_id}/__show/manifest.webmanifest",
+            base_url="https://alex.avibe.bot",
+            environ_base=_remote_peer(),
+        )
+        assert manifest.status_code == 200
+        identity = json.loads(manifest.content)
+        assert identity["id"] == identity["start_url"] == identity["scope"] == f"/p/{share_id}/"
+        assert manifest.headers["Cache-Control"] == "private, no-store"
+
         store = ShowPageStore()
         try:
             access = store.get_access("ses123")
@@ -1568,6 +1615,15 @@ def test_limited_show_guest_is_rechecked_after_access_changes(
             assert removed.status == "applied"
         finally:
             store.close()
+
+        for installed_resource in ("__show/manifest.webmanifest", "__show/icon"):
+            denied = client.get(
+                f"/p/{share_id}/{installed_resource}",
+                base_url="https://alex.avibe.bot",
+                environ_base=_remote_peer(),
+            )
+            assert denied.status_code == 404
+            assert denied.headers["Cache-Control"] == "private, no-store"
 
         existing_asset = client.get(
             f"/p/{share_id}/app.js",
@@ -4203,6 +4259,38 @@ def test_show_live_035_public_show_page_injects_auth_aware_annotation_config(
 
 
 @pytest.mark.parametrize("surface", ["private", "public"])
+def test_show_document_keeps_native_install_metadata_without_injected_prompt(monkeypatch, tmp_path, surface):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    _save_config(tmp_path)
+    if surface == "private":
+        _create_show_page("ses123", "private")
+        base_path = "/show/ses123/"
+    else:
+        base_path = f"/p/{_create_show_page('ses123', 'public')}/"
+    manager = _FakeShowRuntimeManager(
+        body=b'<!doctype html><html><head></head><body><div id="root"></div></body></html>'
+    )
+    set_show_runtime_manager_for_tests(manager)
+    try:
+        response = app.test_client().get(
+            base_path,
+            base_url="http://127.0.0.1:5123",
+            headers={"Accept": "text/html"},
+        )
+    finally:
+        set_show_runtime_manager_for_tests(None)
+
+    assert response.status_code == 200
+    body = response.content.decode("utf-8")
+    # Safari's Share/File menus install the page from this metadata alone.
+    assert f'<link rel="manifest" href="{base_path}__show/manifest.webmanifest" crossorigin="use-credentials">' in body
+    assert '<link rel="apple-touch-icon"' in body
+    assert '<meta name="apple-mobile-web-app-capable" content="yes">' in body
+    assert "avibe-show-system-entry" not in body
+    assert "system-entry.js" not in body
+
+
+@pytest.mark.parametrize("surface", ["private", "public"])
 def test_show_annotation_bootstrap_asset_proxies_to_runtime(monkeypatch, tmp_path, surface):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     _save_config(tmp_path)
@@ -6718,7 +6806,7 @@ def test_public_show_page_clears_show_event_write_cookie(monkeypatch, tmp_path):
     assert "permissions-policy" not in response.headers
 
 
-def test_show_events_stream_replays_persisted_pages_with_batch_authorization_checks(
+def test_show_events_stream_replays_persisted_pages_with_one_admission(
     monkeypatch,
     tmp_path,
 ):
@@ -6731,19 +6819,11 @@ def test_show_events_stream_replays_persisted_pages_with_batch_authorization_che
     _create_agent_session("ses123")
     _create_show_page("ses123", "private")
     cookie = _active_org_cookie(config)
-    identity = remote_access.parse_session_identity(config, cookie)
-    assert identity is not None
-    authorization_checks = []
+    from unittest.mock import Mock
 
-    async def _authorization_state(*args, **kwargs):
-        authorization_checks.append((args, kwargs))
-        return "current"
-
-    monkeypatch.setattr(
-        ui_server,
-        "_remote_stream_authorization_state",
-        _authorization_state,
-    )
+    resolves = Mock(wraps=remote_access.resolve_current_authorization)
+    monkeypatch.setattr(remote_access, 'resolve_current_authorization', resolves)
+    fence = ShowFence.remote('ses123', cookie, 'alex.avibe.bot')
     store = ShowSessionEventStore()
     try:
         for index in range(501):
@@ -6766,11 +6846,7 @@ def test_show_events_stream_replays_persisted_pages_with_batch_authorization_che
         response = await _show_events_stream(
             "ses123",
             authorization_context=instance_owner_context(),
-            remote_session_identity=identity,
-            remote_session_payload=identity,
-            remote_session_cookie=cookie,
-            remote_request_host="alex.avibe.bot",
-            remote_config=config,
+            fence=fence,
         )
         iterator = response.body_iterator.__aiter__()
         chunks = []
@@ -6790,7 +6866,7 @@ def test_show_events_stream_replays_persisted_pages_with_batch_authorization_che
     assert "id: show_evt_500" in body
     assert '"id": "show_evt_000"' in body
     assert '"id": "show_evt_500"' in body
-    assert len(authorization_checks) == 3
+    assert resolves.call_count == 1
 
 
 def test_show_events_stream_forwards_live_dispatch_events(monkeypatch, tmp_path):
@@ -6831,31 +6907,6 @@ def test_show_events_stream_forwards_live_dispatch_events(monkeypatch, tmp_path)
 
     assert "event: show.dispatch" in body
     assert '"show_event_id": "show_evt_1"' in body
-
-
-def test_private_show_events_stream_ends_at_authorization_refresh_deadline(monkeypatch, tmp_path):
-    from vibe.ui_server import _show_events_stream
-
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    _save_config(tmp_path)
-    _create_agent_session("ses123")
-    _create_show_page("ses123", "private")
-
-    async def _collect_until_expired() -> list[str | bytes]:
-        response = await _show_events_stream(
-            "ses123",
-            authorization_refresh_at=ui_server.time.time(),
-        )
-        iterator = response.body_iterator.__aiter__()
-        try:
-            chunks = [await iterator.__anext__()]
-            with pytest.raises(StopAsyncIteration):
-                await asyncio.wait_for(iterator.__anext__(), timeout=1)
-        finally:
-            await iterator.aclose()
-        return chunks
-
-    assert len(asyncio.run(_collect_until_expired())) == 1
 
 
 def test_private_show_events_stream_ignores_project_access_revocation(monkeypatch, tmp_path):
@@ -6965,6 +7016,197 @@ def test_remote_org_show_events_stream_ignores_resource_acl_changes(
     assert body == ": show events connected\n\n"
 
 
+@pytest.mark.parametrize("change", ["offline", "private", "limited", "rotate", "rename", "archive", "delete"])
+@pytest.mark.parametrize("phase", ["replay", "live"])
+def test_public_show_events_stream_closes_when_binding_changes(monkeypatch, tmp_path, change, phase):
+    from core.show_session_events import ShowSessionEventStore
+    from sqlalchemy import delete
+    from storage.models import show_pages
+    from storage.workbench_sessions_service import archive_session
+    from vibe.sse_broker import broker
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    _save_config(tmp_path)
+    _create_agent_session("ses123")
+    share_id = _create_show_page("ses123", "public")
+    if phase == "replay":
+        event_store = ShowSessionEventStore()
+        try:
+            for index in range(2):
+                event_store.append(
+                    "ses123",
+                    {"type": "human.annotation.created", "annotation": {"comment": f"note {index}"}},
+                )
+        finally:
+            event_store.close()
+
+    async def exercise():
+        baseline = broker.subscriber_count()
+        response = await ui_server._show_events_stream(
+            "ses123", public=True, public_share_id=share_id,
+        )
+        iterator = response.body_iterator.__aiter__()
+        try:
+            assert await anext(iterator) == ": show events connected\n\n"
+            if phase == "replay":
+                assert "event: show.event" in await anext(iterator)
+            else:
+                # Finish replay and suspend inside queue.get before changing
+                # persisted state from a separate store, as a CLI caller does.
+                next_frame = asyncio.create_task(anext(iterator))
+                await asyncio.sleep(0)
+                assert not next_frame.done()
+            store = ShowPageStore()
+            try:
+                if change == "offline":
+                    store.set_offline("ses123", True)
+                elif change == "private":
+                    store.update_visibility("ses123", "private")
+                elif change == "limited":
+                    access = store.get_access("ses123")
+                    assert access is not None
+                    result = store.apply_access(
+                        "ses123",
+                        expected_revision=access.revision,
+                        target_access_mode="limited",
+                        target_share_id=share_id,
+                        target_emails=["viewer@example.com"],
+                    )
+                    assert result.status == "applied"
+                elif change == "rotate":
+                    store.rotate_share("ses123")
+                elif change == "rename":
+                    store.set_share_id("ses123", "replacement-link")
+                elif change == "archive":
+                    with store.engine.begin() as conn:
+                        archive_session(conn, "ses123")
+                elif change == "delete":
+                    with store.engine.begin() as conn:
+                        conn.execute(delete(show_pages).where(show_pages.c.session_id == "ses123"))
+            finally:
+                store.close()
+            broker.publish(
+                "show.dispatch",
+                {"session_id": "ses123", "event": "turn.chunk", "data": {"text": "later output"}},
+            )
+            frame = await asyncio.wait_for(
+                next_frame if phase == "live" else anext(iterator), timeout=1,
+            )
+            assert "event: remote.authorization" in frame
+            assert '"state":"revoked"' in frame
+            assert "later output" not in frame
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(anext(iterator), timeout=1)
+            assert broker.subscriber_count() == baseline
+        finally:
+            await iterator.aclose()
+
+    asyncio.run(exercise())
+
+
+def test_public_show_events_stream_closes_while_idle(monkeypatch, tmp_path):
+    from vibe.sse_broker import broker
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    _save_config(tmp_path)
+    _create_agent_session("ses123")
+    share_id = _create_show_page("ses123", "public")
+
+    async def exercise():
+        baseline = broker.subscriber_count()
+        response = await ui_server._show_events_stream(
+            "ses123", public=True, public_share_id=share_id,
+        )
+        iterator = response.body_iterator.__aiter__()
+        try:
+            assert await anext(iterator) == ": show events connected\n\n"
+            next_frame = asyncio.create_task(anext(iterator))
+            await asyncio.sleep(0)
+            assert not next_frame.done()
+            store = ShowPageStore()
+            try:
+                store.set_offline("ses123", True)
+            finally:
+                store.close()
+            # No broker publication: the existing heartbeat bounds the wait
+            # even when the mutation belongs to another process.
+            frame = await asyncio.wait_for(next_frame, timeout=16)
+            assert "event: remote.authorization" in frame
+            assert '"state":"revoked"' in frame
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(anext(iterator), timeout=1)
+            assert broker.subscriber_count() == baseline
+        finally:
+            await iterator.aclose()
+
+    asyncio.run(exercise())
+
+
+def test_public_show_events_http_response_finishes_after_binding_change(monkeypatch, tmp_path):
+    from vibe.sse_broker import broker
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    _save_config(tmp_path)
+    _create_agent_session("ses123")
+    share_id = _create_show_page("ses123", "public")
+
+    async def exercise():
+        baseline = broker.subscriber_count()
+        sent = []
+        connected = asyncio.Event()
+        request_delivered = False
+
+        async def receive():
+            nonlocal request_delivered
+            if not request_delivered:
+                request_delivered = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await asyncio.Event().wait()
+
+        async def send(message):
+            sent.append(message)
+            if b": show events connected" in message.get("body", b""):
+                connected.set()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": f"/p/{share_id}/__show/events",
+            "query_string": b"stream=1",
+            "headers": [(b"host", b"127.0.0.1:5123")],
+            "client": ("127.0.0.1", 12345),
+            "server": ("127.0.0.1", 5123),
+        }
+        task = asyncio.create_task(app(scope, receive, send))
+        try:
+            await asyncio.wait_for(connected.wait(), timeout=2)
+            store = ShowPageStore()
+            try:
+                store.set_offline("ses123", True)
+            finally:
+                store.close()
+            broker.publish(
+                "show.dispatch",
+                {"session_id": "ses123", "event": "turn.chunk", "data": {"text": "later output"}},
+            )
+            await asyncio.wait_for(task, timeout=2)
+            assert sent[0]["status"] == 200
+            body = b"".join(message.get("body", b"") for message in sent)
+            assert b"event: remote.authorization" in body
+            assert b"later output" not in body
+            assert sent[-1]["type"] == "http.response.body"
+            assert sent[-1].get("more_body", False) is False
+            assert broker.subscriber_count() == baseline
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
 def test_public_show_events_stream_redacts_nested_dispatch_ids(monkeypatch, tmp_path):
     from vibe.sse_broker import broker
     from vibe.ui_server import _show_events_stream
@@ -7060,7 +7302,7 @@ def test_public_show_events_stream_redacts_internal_ids(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     _save_config(tmp_path)
     _create_agent_session("ses123")
-    _create_show_page("ses123", "public")
+    share_id = _create_show_page("ses123", "public")
     store = ShowSessionEventStore()
     try:
         event = store.append(
@@ -7079,7 +7321,7 @@ def test_public_show_events_stream_redacts_internal_ids(monkeypatch, tmp_path):
         store.close()
 
     async def _collect_replay() -> str:
-        response = await _show_events_stream("ses123", public=True)
+        response = await _show_events_stream("ses123", public=True, public_share_id=share_id)
         iterator = response.body_iterator.__aiter__()
         chunks = []
         try:
@@ -7328,8 +7570,9 @@ def test_cli_show_prewarm_ingress_requires_cli_token(monkeypatch, tmp_path):
 
 def test_cli_show_event_ingress_allows_configured_host_with_cli_token(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    config = _save_config(tmp_path)
-    config.remote_access.vibe_cloud.enabled = False
+    from config.v2_config import V2Config
+
+    config = V2Config.default()  # Confirmed unbound, not a disabled or incomplete pairing.
     config.ui.setup_host = "10.1.2.3"
     config.save()
     _create_agent_session("ses123")
@@ -7354,8 +7597,9 @@ def test_cli_show_event_ingress_allows_configured_host_with_cli_token(monkeypatc
 
 def test_cli_show_event_ingress_rejects_configured_host_without_cli_token(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    config = _save_config(tmp_path)
-    config.remote_access.vibe_cloud.enabled = False
+    from config.v2_config import V2Config
+
+    config = V2Config.default()  # Confirmed unbound, not a disabled or incomplete pairing.
     config.ui.setup_host = "10.1.2.3"
     config.save()
     _create_agent_session("ses123")
@@ -9089,7 +9333,7 @@ def test_websocket_transport_failure_keeps_healthy_runtime_snapshot(monkeypatch,
     base_url = manager._base_url
 
     with pytest.raises(ClientConnectionError):
-        asyncio.run(ui_server._proxy_show_runtime_websocket(websocket, "ses123"))
+        asyncio.run(ui_server._proxy_show_runtime_websocket(websocket, "ses123", fence=ShowFence("ses123")))
 
     assert manager._base_url == base_url
 
@@ -9104,7 +9348,7 @@ def test_websocket_transport_failure_invalidates_unhealthy_runtime(monkeypatch, 
     websocket = SimpleNamespace(url=SimpleNamespace(query=""))
 
     with pytest.raises(ClientConnectionError):
-        asyncio.run(ui_server._proxy_show_runtime_websocket(websocket, "ses123"))
+        asyncio.run(ui_server._proxy_show_runtime_websocket(websocket, "ses123", fence=ShowFence("ses123")))
 
     assert manager._base_url is None
     assert "reason=hmr_connection_error" in caplog.text
@@ -9148,7 +9392,7 @@ def test_delayed_websocket_failure_does_not_invalidate_replacement_process(monke
     websocket = SimpleNamespace(url=SimpleNamespace(query=""))
 
     with pytest.raises(ClientConnectionError):
-        asyncio.run(ui_server._proxy_show_runtime_websocket(websocket, "ses123"))
+        asyncio.run(ui_server._proxy_show_runtime_websocket(websocket, "ses123", fence=ShowFence("ses123")))
 
     assert manager._process is replacement_process
     assert manager._base_url == base_url
@@ -9171,7 +9415,7 @@ def test_websocket_handshake_response_does_not_invalidate_runtime(monkeypatch, t
     websocket = SimpleNamespace(url=SimpleNamespace(query=""))
 
     with pytest.raises(WSServerHandshakeError):
-        asyncio.run(ui_server._proxy_show_runtime_websocket(websocket, "ses123"))
+        asyncio.run(ui_server._proxy_show_runtime_websocket(websocket, "ses123", fence=ShowFence("ses123")))
 
     assert manager._base_url == base_url
 
@@ -12980,194 +13224,11 @@ def test_private_show_page_hmr_websocket_accepts_remote_session(monkeypatch, tmp
         set_show_runtime_manager_for_tests(None)
 
 
-def test_private_show_page_hmr_websocket_closes_when_authorization_is_unavailable(
-    monkeypatch,
-    tmp_path,
-):
-    class RecordingWebSocket:
-        headers = {"host": "alex.avibe.bot"}
-
-        def __init__(self):
-            self.calls = []
-
-        async def accept(self, *, subprotocol=None):
-            self.calls.append(("accept", subprotocol))
-
-        async def close(self, code=1000):
-            self.calls.append(("close", code))
-
-    proxy_calls = []
-
-    async def blocking_proxy(websocket, session_id):
-        await websocket.accept(subprotocol="vite-hmr")
-        proxy_calls.append(("started", session_id))
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            proxy_calls.append(("cancelled", session_id))
-            raise
-
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    _save_config(tmp_path)
-    _create_show_page("ses123", "private")
-    monkeypatch.setattr(ui_server, "_show_runtime_hmr_origin_allowed", lambda websocket: True)
-    monkeypatch.setattr(ui_server, "_websocket_is_local_request", lambda *args: False)
-    monkeypatch.setattr(ui_server, "_show_runtime_websocket_authorized", lambda websocket, **kwargs: True)
-    monkeypatch.setattr(ui_server, "_project_session_access_allowed", lambda *args: True)
-    monkeypatch.setattr(
-        ui_server,
-        "_show_runtime_websocket_resource_context",
-        lambda websocket, **kwargs: resource_access_service.ResourceUserContext(
-            instance_role="editor",
-            subject="remote-member",
-            instance_access_source="organization_group",
-            organization_id="org-1",
-            organization_member_id="membership-1",
-            organization_role="member",
-            is_remote=True,
-        ),
-    )
-    remote_payload = {
-        "sub": "remote-member",
-        "vibe_instance_role": "editor",
-        "vibe_instance_access_source": "organization_group",
-        "vibe_organization_id": "org-1",
-        "vibe_organization_member_id": "membership-1",
-        "vibe_organization_role": "member",
-    }
-
-    async def authorize(*args, **kwargs):
-        return {"sub": "remote-member"}, remote_access.AuthorizationResolution(
-            "current",
-            payload=remote_payload,
-        )
-
-    async def authorization_loss(*args, **kwargs):
-        return "unavailable"
-
-    monkeypatch.setattr(ui_server, "_remote_access_websocket_authorization", authorize)
-    monkeypatch.setattr(
-        ui_server,
-        "_wait_for_remote_session_authorization_loss",
-        authorization_loss,
-    )
-    monkeypatch.setattr(ui_server, "_proxy_show_runtime_websocket", blocking_proxy)
-    websocket = RecordingWebSocket()
-
-    asyncio.run(ui_server.show_runtime_hmr_websocket(websocket, "ses123"))
-
-    assert websocket.calls == [
-        ("accept", "vite-hmr"),
-        ("close", ui_server._AUTHORIZATION_UNAVAILABLE_WEBSOCKET_CLOSE_CODE),
-    ]
-    assert proxy_calls == [("started", "ses123"), ("cancelled", "ses123")]
-
-
-def test_remote_org_show_page_hmr_ignores_resource_acl_changes(
-    monkeypatch,
-    tmp_path,
-):
-    from vibe.sse_broker import broker
-
-    class RecordingWebSocket:
-        headers = {"host": "alex.avibe.bot"}
-
-        def __init__(self):
-            self.calls = []
-
-        async def accept(self, *, subprotocol=None):
-            self.calls.append(("accept", subprotocol))
-
-        async def close(self, code=1000):
-            self.calls.append(("close", code))
-
-    proxy_started = asyncio.Event()
-    proxy_calls = []
-
-    async def blocking_proxy(websocket, session_id):
-        await websocket.accept(subprotocol="vite-hmr")
-        proxy_calls.append(("started", session_id))
-        proxy_started.set()
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            proxy_calls.append(("cancelled", session_id))
-            raise
-
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    _save_config(tmp_path)
-    _create_agent_session("ses123")
-    _create_show_page("ses123", "private")
-    monkeypatch.setattr(ui_server, "_show_runtime_hmr_origin_allowed", lambda websocket: True)
-    monkeypatch.setattr(ui_server, "_websocket_is_local_request", lambda *args: False)
-    monkeypatch.setattr(ui_server, "_show_runtime_websocket_authorized", lambda websocket, **kwargs: True)
-    remote_payload = {
-        "sub": "remote-editor",
-        "email": "alice@example.com",
-        "vibe_instance_role": "editor",
-        "vibe_instance_access_source": "organization_group",
-        "vibe_organization_id": "org-1",
-        "vibe_organization_member_id": "member-remote-editor",
-        "vibe_organization_role": "member",
-        "vibe_group_ids": ["group-engineering"],
-    }
-
-    async def authorize(*args, **kwargs):
-        return {"sub": "remote-editor"}, remote_access.AuthorizationResolution(
-            "current",
-            payload=remote_payload,
-        )
-
-    async def authorization_loss(*args, **kwargs):
-        await asyncio.Event().wait()
-
-    monkeypatch.setattr(ui_server, "_remote_access_websocket_authorization", authorize)
-    monkeypatch.setattr(
-        ui_server,
-        "_wait_for_remote_session_authorization_loss",
-        authorization_loss,
-    )
-    monkeypatch.setattr(
-        ui_server,
-        "_show_runtime_websocket_resource_context",
-        lambda websocket, **kwargs: resource_access_service.ResourceUserContext(
-            subject="remote-editor",
-            email="alice@example.com",
-            organization_id="org-1",
-            organization_member_id="member-remote-editor",
-            organization_role="member",
-            group_ids=frozenset({"group-engineering"}),
-            instance_role="editor",
-            instance_access_source="organization_group",
-            is_remote=True,
-        ),
-    )
-    monkeypatch.setattr(ui_server, "_proxy_show_runtime_websocket", blocking_proxy)
-    websocket = RecordingWebSocket()
-
-    async def _run_after_acl_change() -> None:
-        task = asyncio.create_task(ui_server.show_runtime_hmr_websocket(websocket, "ses123"))
-        await asyncio.wait_for(proxy_started.wait(), timeout=1)
-        # A Resource ACL change must not close the /show HMR socket: /show
-        # admission is instance-role only and no longer reads a page policy.
-        broker.publish(
-            "authorization.changed",
-            {"project_ids": [], "resource_kinds": ["agent"]},
-        )
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(task, timeout=0.2)
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-
-    asyncio.run(_run_after_acl_change())
-
-    assert websocket.calls == [("accept", "vite-hmr")]
-    assert proxy_calls == [("started", "ses123"), ("cancelled", "ses123")]
-
-
 def test_private_show_page_hmr_websocket_accepts_setup_host_local_peer(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    config = _save_config(tmp_path)
+    from config.v2_config import V2Config
+
+    config = V2Config.default()
     config.ui.setup_host = "192.168.2.3"
     config.save()
     _mock_interface(monkeypatch, "192.168.2.3", 24)
@@ -13210,7 +13271,9 @@ def test_shared_mode_show_page_hmr_websocket_accepts_local_peer(
     # runtime proxy with 1011 — not the 1008 visibility rejection an offline page
     # would get), keeping live HMR when the audience changes.
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    config = _save_config(tmp_path)
+    from config.v2_config import V2Config
+
+    config = V2Config.default()
     config.ui.setup_host = "192.168.2.3"
     config.save()
     _mock_interface(monkeypatch, "192.168.2.3", 24)
@@ -13238,12 +13301,12 @@ def test_shared_mode_show_page_hmr_websocket_accepts_local_peer(
 
 
 def test_private_show_page_hmr_websocket_accepts_trusted_public_origin(monkeypatch, tmp_path):
+    from config.v2_config import V2Config
+
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     monkeypatch.setenv(ui_server.TRUSTED_PROXY_IPS_ENV, "127.0.0.1")
     monkeypatch.setenv(ui_server.TRUSTED_PUBLIC_ORIGINS_ENV, "https://avibe.example.com")
-    config = _save_config(tmp_path)
-    config.remote_access.vibe_cloud.enabled = False
-    config.save()
+    V2Config.default().save()
     _create_show_page("ses123", "private")
     manager = _FakeShowRuntimeManager()
     set_show_runtime_manager_for_tests(manager)

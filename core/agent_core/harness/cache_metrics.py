@@ -10,11 +10,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from dataclasses import asdict
 from typing import Any, Mapping, Sequence
 
 from core.agent_core.ai._common import native_hosted_tools
 from core.agent_core.ai.provider import ModelRequest
+from core.agent_core.harness.cache_detail import MAX_TOOLS, ROUTE_DIMENSIONS, safe_tool_name
 from core.agent_core.harness.context import cache_ttl_s, message_tokens, request_tokens
 from core.agent_core.harness.store import ContextEntry
 from core.agent_core.messages import AssistantMessage, message_to_dict
@@ -28,7 +30,7 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()[:32]
 
 
-def prefix_fingerprint(request: ModelRequest) -> list[list[Any]]:
+def _prefix_and_tools(request: ModelRequest) -> tuple[list[list[Any]], list[list[str]] | None]:
     native = native_hosted_tools(request)
     definitions = [dict(native[tool.name].declaration or {}) if tool.name in native else asdict(tool) for tool in request.tools]
     parts = [(definitions, request_tokens("", request.tools, (), native)),
@@ -39,7 +41,11 @@ def prefix_fingerprint(request: ModelRequest) -> list[list[Any]]:
         digest = _digest([digest, part])
         tokens += size
         chain.append([digest, tokens, index])
-    return chain
+    names = [tool.name for tool in request.tools]
+    tools = None
+    if len(names) <= MAX_TOOLS and all(safe_tool_name(name) for name in names) and len(set(names)) == len(names):
+        tools = [[name, _digest(decl)] for name, decl in zip(names, definitions)]
+    return chain, tools
 
 
 def compact_prefix(prefix: list[list[Any]]) -> list[list[Any]]:
@@ -50,11 +56,63 @@ def compact_prefix(prefix: list[list[Any]]) -> list[list[Any]]:
     return [*prefix[:2], *prefix[2:-1:stride], prefix[-1]]
 
 
-def route_fingerprint(request: ModelRequest) -> str:
-    endpoint = request.endpoint
-    return _digest([endpoint.provider, endpoint.protocol, endpoint.model_id, endpoint.base_url,
-                    endpoint.cache_ttl, endpoint.cache_ttl_wire, endpoint.source_id,
-                    endpoint.source_identity, request.reasoning_effort])
+def _route(request: ModelRequest) -> list[Any]:
+    # Read only the named v1 inputs, in their original order. The endpoint as a
+    # whole is never serialized (it also owns non-diagnostic request material).
+    values = [getattr(request if label == "reasoning_effort" else request.endpoint, label) for label in ROUTE_DIMENSIONS]
+    if request.endpoint.via_hub:
+        # Transport to our local gateway, not the upstream endpoint. Keep v1 slot order.
+        values[ROUTE_DIMENSIONS.index("base_url")] = None
+    return values
+
+
+def _is_digest(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{32}", value) is not None
+
+
+def _route_detail(before: Any, after: list[str]) -> dict:
+    if not isinstance(before, list) or len(before) != len(after) or not all(map(_is_digest, before)):
+        return {}
+    changed = [label for label, a, b in zip(ROUTE_DIMENSIONS, before, after, strict=True) if a != b]
+    return {"dimensions": changed} if changed else {}
+
+
+def _compare_routes(old: Mapping[str, Any], new: dict[str, Any]) -> tuple[bool | None, dict]:
+    """Same route? A legacy aggregate alone can't distinguish a Hub restart from a change."""
+    if old['route'] == new['route']:
+        return True, {}
+    detail = _route_detail(old.get('route_hashes'), new['route_hashes'])
+    if new['via_hub'] and 'via_hub' not in old:
+        if 'dimensions' not in detail:
+            return None, {}
+        changed = [dim for dim in detail['dimensions'] if dim != 'base_url']
+        return not changed, {'dimensions': changed} if changed else {}
+    return False, detail
+
+
+def _tool_map(raw: Any) -> dict[str, str] | None:
+    if not isinstance(raw, list) or len(raw) > MAX_TOOLS:
+        return None
+    tools = {}
+    for item in raw:
+        if (not isinstance(item, list) or len(item) != 2 or not safe_tool_name(item[0])
+                or item[0] in tools or not _is_digest(item[1])):
+            return None
+        tools[item[0]] = item[1]
+    return tools
+
+
+def _tool_detail(before: Any, after: Any) -> dict:
+    old, new = _tool_map(before), _tool_map(after)
+    if old is None or new is None:
+        return {}
+    # Only inversions between surviving tools count; insertion/removal alone is not a reorder.
+    common = [name for name in old if name in new]
+    rank = {name: i for i, name in enumerate(new)}
+    moved = {name for i, a in enumerate(common) for b in common[i + 1:] if rank[a] > rank[b] for name in (a, b)}
+    changes = {"added": sorted(new.keys() - old), "removed": sorted(old.keys() - new),
+               "declaration_changed": sorted(name for name in common if old[name] != new[name]), "reordered": sorted(moved)}
+    return {"changes": {kind: names for kind, names in changes.items() if names}} if any(changes.values()) else {}
 
 
 def valid_record(value: Any) -> bool:
@@ -121,10 +179,13 @@ class CacheTracker:
         causes: Sequence[Mapping[str, Any]] = (), fork: bool = False,
     ) -> dict[str, Any]:
         endpoint = request.endpoint
+        route = _route(request)
+        prefix, tools = _prefix_and_tools(request)
         record = {
             "version": 1, "started_at": now, "provider": endpoint.provider,
             "protocol": endpoint.protocol, "model": endpoint.model_id, "source_id": endpoint.source_id,
-            "route": route_fingerprint(request), "prefix": prefix_fingerprint(request),
+            "via_hub": endpoint.via_hub, "route": _digest(route), "route_hashes": [_digest(value) for value in route], "prefix": prefix,
+            **({"tool_hashes": tools} if tools is not None else {}),
             "context_seq": max((row.context_seq for row in rows), default=0),
             "lifetime_s": cache_ttl_s(endpoint, request=request), "input_tokens": None,
             "causes": [dict(cause) for cause in causes], "writes_by_ttl": {}, "cache_write_basis": "unknown",
@@ -141,10 +202,12 @@ class CacheTracker:
         record["causes"] = [cause for cause in record["causes"] if cause.get("kind") not in computed]
         previous = self.latest.get((record["provider"], record["model"]))
         if previous is not None:
-            if record["route"] != previous["route"]:
-                record["causes"].append({"kind": "route_changed"})
+            same, detail = _compare_routes(previous, record)
+            if same is False:
+                record["causes"].append({"kind": "route_changed", **detail})
             if previous.get("prefix") and record["prefix"][0][0] != previous["prefix"][0][0]:
-                record["causes"].append({"kind": "tools_changed"})
+                detail = _tool_detail(previous.get("tool_hashes"), record.get("tool_hashes"))
+                record["causes"].append({"kind": "tools_changed", **detail})
             for kind, cause in (("context_edit", "tool_results_cleared"), ("compaction", "checkpoint")):
                 if self.change_seqs.get(kind, 0) > previous["context_seq"] or any(
                     row.kind == kind and row.context_seq > previous["context_seq"] for row in rows
@@ -166,7 +229,11 @@ class CacheTracker:
         shared = 0
         shared_static = 0
         complete = False
-        if old["route"] == record["route"]:
+        same, _ = _compare_routes(old, record)
+        if same is None:
+            record["expected_read_basis"] = "unknown"
+            return
+        if same:
             current = {part[2]: part for part in record["prefix"]}
             for before in old["prefix"]:
                 after = current.get(before[2])

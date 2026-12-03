@@ -200,33 +200,33 @@ def test_quota_windows_mark_exactly_the_labels_that_are_upstream_keys():
         return {window["label"]: window.get("label_is_key", False) for window in windows}
 
     # Claude top level: an unknown key is its own label; known keys carry product copy.
-    legacy = {**CLAUDE_LEGACY, "seven_day_cowork": {"utilization": 5, "resets_at": None}}
+    legacy = {**CLAUDE_LEGACY, "cowork": {"utilization": 5, "resets_at": None}}
     windows = parse_claude_quota(json.dumps(legacy))["windows"]
     _validate_windows({"windows": windows})
     assert flagged(windows) == {"five_hour": False, "seven_day": False, "Sonnet": False, "Fable": False,
-                                "seven_day_cowork": True}
+                                "cowork": True}
     # Claude `limits[]`: only the `kind` fallback is a key; model and surface display names are text.
     limits = {"limits": [
-        {"kind": "monthly_surface", "percent": 1, "scope": {"surface": {"display_name": "claude-code"}}},
-        {"kind": "monthly_model", "percent": 2, "scope": {"model": {"display_name": "Claude_Code"}}},
-        {"kind": "seven_day_cowork", "percent": 3, "scope": {}},
+        {"kind": "monthly_surface", "percent": 1, "scope": {"surface": {"display_name": "Claude Code"}}},
+        {"kind": "monthly_model", "percent": 2, "scope": {"model": {"display_name": "Claude Models"}}},
+        {"kind": "cowork", "percent": 3, "scope": {}},
     ]}
     windows = parse_claude_quota(json.dumps(limits))["windows"]
     _validate_windows({"windows": windows})
-    assert flagged(windows) == {"claude-code": False, "Claude_Code": False, "seven_day_cowork": True}
+    assert flagged(windows) == {"Claude Code": False, "Claude Models": False, "cowork": True}
     # Codex: `limit_name` is display text; a lone `metered_feature` is the feature's id.
     window = {"used_percent": 3, "limit_window_seconds": 3600, "reset_after_seconds": 10, "reset_at": 1790000100}
     weekly = {**window, "limit_window_seconds": 604800}
     report = {"additional_rate_limits": [
-        {"limit_name": "gpt_5_codex", "metered_feature": "x_feature", "rate_limit": {"primary_window": window}},
-        {"metered_feature": "future_feature", "rate_limit": {"primary_window": window, "secondary_window": weekly}},
+        {"limit_name": "GPT 5 Codex", "metered_feature": "x_feature", "rate_limit": {"primary_window": window}},
+        {"metered_feature": "future", "rate_limit": {"primary_window": window, "secondary_window": weekly}},
         {"metered_feature": "codex_bengalfox", "rate_limit": {"primary_window": weekly}},
     ]}
     windows = parse_codex_quota(json.dumps(report))["windows"]
     _validate_windows({"windows": windows})
-    assert flagged(windows) == {"gpt_5_codex · 1h": False, "future_feature · 1h": True, "future_feature": True,
+    assert flagged(windows) == {"GPT 5 Codex · 1h": False, "future · 1h": True, "future": True,
                                 "Spark": False}
-    assert next(w for w in windows if w["label"] == "future_feature")["scope_model"] == "future_feature"
+    assert next(w for w in windows if w["label"] == "future")["scope_model"] == "future"
 
 
 @pytest.mark.parametrize(
@@ -417,8 +417,7 @@ def test_quota_parsers_bound_values_from_a_hostile_body():
         "id": "five_hour", "kind": "session", "label": "five_hour", "used_pct": 100.0,
         "window_seconds": 18000, "resets_at": None,
     }
-    assert parsed["windows"][1]["used_pct"] == 0.0
-    assert len(parsed["windows"][1]["label"]) == 64
+    assert len(parsed["windows"]) == 1  # The opaque key is not public, even as an id.
     assert all(window["id"] != "seven_day" for window in parsed["windows"])
 
     # A composed label and an out-of-range timestamp stay inside the contract.
@@ -426,7 +425,7 @@ def test_quota_parsers_bound_values_from_a_hostile_body():
         "used_percent": 1, "limit_window_seconds": 3600, "reset_at": 10**12}}}]}
     parsed = parse_codex_quota(json.dumps(codex))
     _validate_windows(parsed)
-    assert len(parsed["windows"][0]["label"]) == 64
+    assert parsed["windows"] == []
     parsed = parse_claude_quota(json.dumps({"five_hour": {"utilization": 1, "resets_at": "9999-12-31T23:59:00-05:00"}}))
     assert parsed["windows"][0]["resets_at"] is None
 
@@ -455,8 +454,8 @@ def test_quota_parsers_bound_values_from_a_hostile_body():
     ]}]}
     parsed = parse_gemini_quota(json.dumps(hostile))
     _validate_windows(parsed)
-    assert [(w["id"], w["used_pct"], len(w["scope_model"])) for w in parsed["windows"]] == [
-        ("bucket:a", 100.0, 64), ("bucket:b", 0.0, 64)]
+    assert [(w["id"], w["used_pct"], w["scope_model"]) for w in parsed["windows"]] == [
+        ("bucket:a", 100.0, "a"), ("bucket:b", 0.0, "b")]
     # A Grok percent past 100 is spent, never more; an impossible date is no period.
     parsed = parse_grok_quota(json.dumps({"config": {"creditUsagePercent": 400,
                                                      "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY",
@@ -998,7 +997,7 @@ async def test_adapter_reads_gemini_and_grok_quota_as_the_engine_itself_would():
         "header": {
             "Content-Type": "application/json",
             "Authorization": "Bearer $TOKEN$",
-            "User-Agent": "antigravity/hub/2.29.0 (aidev_client; os_type=darwin; arch=arm64; cl=1013060670)",
+            "User-Agent": "antigravity/hub/2.34.0 (aidev_client; os_type=darwin; arch=arm64; cl=1026637980)",
         },
         "data": json.dumps({"project": _PROJECT_ID}, separators=(",", ":")),
     }

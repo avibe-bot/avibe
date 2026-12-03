@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import time
+from pathlib import Path
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -447,7 +449,7 @@ def _configured_show_page_instance() -> tuple[str, str] | None | object:
     try:
         from config.v2_config import V2Config
 
-        cloud = V2Config.load().remote_access.vibe_cloud
+        cloud = V2Config.read_network().remote_access.vibe_cloud
         credentials = cloud.runtime_credentials()
         if credentials is None:
             return None
@@ -469,7 +471,7 @@ def _configured_show_page_instance() -> tuple[str, str] | None | object:
     return instance_id, cloud.instance_kind
 
 
-def _configured_resource_state() -> ConfiguredResourceState:
+def _configured_resource_state(*, recover: bool = True) -> ConfiguredResourceState:
     """Return one typed, fail-closed read of the configured pairing state.
 
     ``UNAVAILABLE`` is intentionally distinct from a successfully read
@@ -480,7 +482,7 @@ def _configured_resource_state() -> ConfiguredResourceState:
     try:
         from config.v2_config import V2Config
 
-        loaded = V2Config.load(persist_migrations=False)
+        loaded = V2Config.read_network() if recover else V2Config.read_network(recover=False)
         # Only pairing/vibe_cloud recovery makes this reader UNAVAILABLE.
         # Unrelated-section warnings (e.g. Model Hub) must not block an
         # intact Vibe Cloud pairing or seal snapshots against it.
@@ -522,10 +524,10 @@ def _configured_resource_state() -> ConfiguredResourceState:
         )
         credentials = cloud.runtime_credentials()
     except FileNotFoundError:
-        # A missing config file is an authoritative unpaired install, not a
-        # transient read failure. pair() must be allowed to redeem.
+        # The writer treats missing config as an unpaired install so pair()
+        # can redeem. Admission requires a successful read before waiving a copy.
         return ConfiguredResourceState(
-            status=RESOURCE_BINDING_STATE_UNPAIRED,
+            status=RESOURCE_BINDING_STATE_UNPAIRED if recover else RESOURCE_BINDING_STATE_UNAVAILABLE,
             instance_id=None,
             instance_kind=None,
             runtime_ready=False,
@@ -677,63 +679,75 @@ def _metadata_snapshot_lacks_binding(metadata: Any) -> bool:
     return instance_id is None or kind not in {"personal", "organization"}
 
 
-def _has_unbound_deferred_snapshots(connection: Connection) -> bool:
-    """True when any released deferred record still lacks an instance binding.
+def _has_unbound_deferred_snapshots(connection: Connection | sqlite3.Connection) -> bool:
+    """True when deferred rows lack an instance binding, or preflight cannot rule it out.
 
-    A fresh install has nothing to protect: sealing or pinning a marker there
-    would only block the first real pairing. Only actual legacy snapshots make
-    the first migration opportunity meaningful.
+    The startup writer can process older schemas. The read-only admission
+    path requires the shipped indexes and bounds the number of candidate
+    payloads it inspects. The deferral predicates and payload checks are shared.
     """
+    preflight = isinstance(connection, sqlite3.Connection)
+    execute = connection.execute if preflight else connection.exec_driver_sql
+    from storage.delivery_states import DELIVERY_STATE_MATRIX
 
-    if _connection_has_table(connection, "run_definitions"):
-        definition_rows = connection.execute(
-            select(run_definitions.c.metadata_json).where(
-                run_definitions.c.definition_type.in_(("scheduled", "watch"))
-            )
+    # Bound both candidates and JSON work, even if a local row carries an
+    # oversized delivery snapshot. Exceeding either budget is not proof.
+    candidate_limit = 4096
+    remaining_payload_bytes = 4 * 1024 * 1024
+    candidates = (
+        ("run_definitions", "ix_run_definitions_type_enabled", "definition_type", "metadata_json", ("scheduled", "watch")),
+        ("agent_runs", "ix_agent_runs_status_created", "status", "metadata_json", ("pending", "queued", "processing", "running")),
+        ("message_deliveries", "ix_message_deliveries_recovery_owner", "state", "snapshot_json",
+         tuple(state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.ordering != "terminal")),
+    )
+    for table, index, column, payload, values in candidates:
+        if not preflight and not _connection_has_table(connection, table):
+            continue
+        indexed = f" INDEXED BY {index}" if preflight else ""
+        placeholders = ",".join("?" for _ in values)
+        # cap + 1 detects an unproved tail, rather than declaring it empty.
+        limit = f" LIMIT {candidate_limit + 1}" if preflight else ""
+        projection = (
+            f"CASE WHEN length(CAST({payload} AS BLOB)) > {remaining_payload_bytes} "
+            f"THEN 0 ELSE {payload} END" if preflight else payload
         )
-        for (metadata_json,) in definition_rows:
-            try:
-                metadata = json.loads(metadata_json or "{}")
-            except (TypeError, ValueError):
+        for i, (raw,) in enumerate(execute(
+            f"SELECT {projection} FROM {table}{indexed} WHERE {column} IN ({placeholders}){limit}", values,
+        )):
+            if preflight:
+                if i == candidate_limit or raw == 0:
+                    return True
+                if raw is not None:
+                    remaining_payload_bytes -= len(raw.encode("utf-8") if isinstance(raw, str) else raw)
+                    if remaining_payload_bytes < 0:
+                        return True
+            if raw is None:
                 continue
-            if _metadata_snapshot_lacks_binding(metadata):
-                return True
-    if _connection_has_table(connection, "agent_runs"):
-        run_rows = connection.execute(
-            select(agent_runs.c.metadata_json).where(
-                agent_runs.c.status.in_(("pending", "queued", "processing", "running"))
-            )
-        )
-        for (metadata_json,) in run_rows:
             try:
-                metadata = json.loads(metadata_json or "{}")
-            except (TypeError, ValueError):
-                continue
-            if _metadata_snapshot_lacks_binding(metadata):
-                return True
-    if _connection_has_table(connection, "message_deliveries"):
-        from storage.delivery_states import DELIVERY_STATE_MATRIX
-
-        executable_delivery_states = tuple(
-            state
-            for state, policy in DELIVERY_STATE_MATRIX.items()
-            if policy.ordering != "terminal"
-        )
-        delivery_rows = connection.execute(
-            select(message_deliveries.c.snapshot_json).where(
-                message_deliveries.c.snapshot_json.is_not(None),
-                message_deliveries.c.state.in_(executable_delivery_states),
-            )
-        )
-        for (snapshot_json,) in delivery_rows:
-            try:
-                snapshot = json.loads(snapshot_json or "{}")
-                metadata = json.loads(snapshot.get("metadata_json") or "{}")
+                metadata = json.loads(raw or "{}")
+                if table == "message_deliveries":
+                    metadata = json.loads(metadata.get("metadata_json") or "{}")
             except (AttributeError, TypeError, ValueError):
+                if preflight:
+                    return True  # A malformed candidate cannot waive the guarded path.
                 continue
             if _metadata_snapshot_lacks_binding(metadata):
                 return True
     return False
+
+
+def unpaired_deferred_import_is_noop(connection: sqlite3.Connection, db_path: Path) -> bool:
+    """An absent receipt is safe to leave absent for this startup, not a seal."""
+    from config import paths
+
+    try:
+        return (
+            db_path.resolve() == paths.get_sqlite_state_path().resolve()
+            and _configured_resource_state(recover=False).status == RESOURCE_BINDING_STATE_UNPAIRED
+            and not _has_unbound_deferred_snapshots(connection)
+        )
+    except Exception:
+        return False
 
 
 def _deferred_provenance_time(value: Any) -> datetime | None:

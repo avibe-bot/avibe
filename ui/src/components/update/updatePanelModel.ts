@@ -3,7 +3,7 @@
 // desktop-managed host), and a standalone Runtime's package check all map onto
 // this one model, so the same computer reads the same on every surface.
 import type { DesktopUpdateState } from '../../lib/desktopShell';
-import type { UpdateSnapshot as VersionInfo } from './types';
+import type { UpdateHold, UpdateSnapshot as VersionInfo, UpgradeOutcome } from './types';
 import { isPrereleaseVersion, normalizeVersion, releasePrecedes, remoteRequestSettled } from './versions';
 
 export { remoteRequestSettled };
@@ -31,6 +31,8 @@ export type UpdatePanelStatus =
   | { kind: 'downloading'; progress: number | null }
   | { kind: 'installing' }
   | { kind: 'restarting' }
+  | { kind: 'restart-blocked' }
+  | { kind: 'cutover-hold'; reason: string; pid?: number; label?: string }
   | { kind: 'verifying' }
   | { kind: 'updated'; version: string | null; restarting?: boolean }
   | { kind: 'update-failed'; reason?: UpdateFailure; retry?: boolean };
@@ -50,6 +52,24 @@ export type UpdatePanelModel = {
   status: UpdatePanelStatus | null;
 };
 
+
+const RECORD_CONFLICT_REASONS = new Set(['record_conflict', 'partial_cut_record_conflict']);
+
+function cutoverHoldStatus(hold?: UpdateHold | null): UpdatePanelStatus | null {
+  if (!hold || typeof hold.reason !== 'string' || !hold.reason.trim()) return null;
+  const reason = hold.reason.trim();
+  if (
+    !RECORD_CONFLICT_REASONS.has(reason)
+    && typeof hold.pid === 'number'
+    && Number.isInteger(hold.pid)
+    && hold.pid > 0
+    && typeof hold.label === 'string'
+    && hold.label.trim()
+  ) {
+    return { kind: 'cutover-hold', reason, pid: hold.pid, label: hold.label.trim() };
+  }
+  return { kind: 'cutover-hold', reason };
+}
 
 /** While running a pre-release with only an older stable on offer, that stable is "latest stable", not an update. */
 function awaitingStable(current: string | null, latest: string | null, hasUpdate: boolean): boolean {
@@ -78,24 +98,25 @@ export function modelFromDesktopState(state: DesktopUpdateState, {
   // An install a browser asked for carries its progress and outcome on the request.
   const remote = state.remoteRequest ?? null;
   const remoteFailed = remote?.phase === 'failed' && remote.errorCode !== 'check_failed';
+  const holdStatus = cutoverHoldStatus(state.updateHold);
   const status: UpdatePanelStatus = (() => {
     switch (state.phase) {
       case 'checking': return { kind: 'checking' };
-      case 'available': return hidden || !latest ? { kind: 'current' } : { kind: 'available', version: latest };
+      case 'available': return holdStatus ?? (hidden || !latest ? { kind: 'current' } : { kind: 'available', version: latest });
       case 'downloading':
         return { kind: 'downloading', progress: remote?.phase === 'downloading' ? remote.progress : null };
       case 'installing': return { kind: 'installing' };
       case 'installed': return { kind: 'updated', version: latest, restarting: true };
       case 'disabled': return { kind: 'disabled' };
       case 'error':
-        return installFailed || remoteFailed
+        return holdStatus ?? (installFailed || remoteFailed
           ? { kind: 'update-failed', reason: remote?.errorCode === 'requires_host' ? 'requires-host' : 'install' }
-          : { kind: 'check-failed' };
-      case 'current': return { kind: 'current' };
-      case 'idle': return { kind: 'not-checked' };
+          : { kind: 'check-failed' });
+      case 'current': return holdStatus ?? { kind: 'current' };
+      case 'idle': return holdStatus ?? { kind: 'not-checked' };
     }
   })();
-  const offered = ['available', 'downloading', 'installing', 'installed'].includes(status.kind) ? latest : null;
+  const offered = ['available', 'cutover-hold', 'downloading', 'installing', 'installed'].includes(status.kind) ? latest : null;
   return {
     subject,
     current: normalizeVersion(current),
@@ -116,6 +137,8 @@ export type RemoteRequestView = {
   error: string | null;
   timedOut: boolean;
   disconnected: boolean;
+  /** Following a host-reported `install` timed out after its bounded reconnect or follow window. */
+  installTimedOut?: boolean;
 };
 
 const REQUEST_ERRORS: Record<string, UpdateFailure> = {
@@ -189,10 +212,23 @@ export function modelFromDesktopRelay(
           ? control.error_code === 'desktop_shell_unavailable' ? { kind: 'check-failed', reason: 'unreachable' } : { kind: 'check-failed' }
           : { kind: 'update-failed', reason: control.error_code === 'desktop_shell_unavailable' ? 'unreachable' : 'setting' }
       : null;
+  // A host-started install (`install`) beats an old offer, terminal receipt, control error, or prior remote timeout.
+  const liveInstall = info.install ?? null;
+  const installTarget = liveInstall?.target ? normalizeVersion(liveInstall.target) : null;
+  const installStatus: UpdatePanelStatus | null = liveInstall
+    ? view.installTimedOut
+      ? { kind: 'update-failed', reason: 'timeout' }
+      : liveInstall.phase === 'restarting' || view.disconnected
+        ? { kind: 'restarting' }
+        : { kind: 'installing' }
+    : null;
   // The newer of an install request and a check or setting request speaks first.
+  const holdStatus = cutoverHoldStatus(info.update_hold);
   const controlFirst = Boolean(controlStatus && control
     && (!request || Date.parse(control.updated_at) >= Date.parse(request.updated_at)));
-  const status: UpdatePanelStatus = (controlFirst ? controlStatus : null)
+  const status: UpdatePanelStatus = installStatus
+    ?? (controlFirst ? controlStatus : null)
+    ?? holdStatus
     ?? (superseded && !view.requesting && !view.error ? null : remoteStatus(info, view))
     ?? controlStatus
     ?? (hasUpdate && latest ? { kind: 'available', version: latest }
@@ -212,7 +248,9 @@ export function modelFromDesktopRelay(
   const legacyHost = Boolean(info.phase)
     && !(['check', 'prereleases', 'auto_update'] as const).every((action) => info.host_actions?.includes(action));
   // The offered version, while it is still ahead: an installed update is named by its status.
-  const shown = ['current', 'unknown', 'check-failed', 'disabled', 'updated'].includes(status.kind) ? null : latest;
+  const shown = liveInstall
+    ? installTarget ?? latest
+    : ['current', 'unknown', 'check-failed', 'disabled', 'updated'].includes(status.kind) ? null : latest;
   return {
     subject,
     current: normalizeVersion(current),
@@ -234,7 +272,7 @@ export function modelFromRuntime(info: VersionInfo, {
   checking: boolean;
   installing: boolean;
   restarting: boolean;
-  result: { ok: boolean; target: string | null } | null;
+  result: { ok: boolean; target: string | null; outcome?: UpgradeOutcome | null } | null;
   prereleases: boolean | null;
   autoUpdate?: boolean | null;
   checkedAt: string | null;
@@ -244,16 +282,38 @@ export function modelFromRuntime(info: VersionInfo, {
   // An install the Runtime reports is running wherever it was started: another page, the CLI, the automatic update.
   const reported = info.install ?? null;
   const reportedTarget = reported?.target ? normalizeVersion(reported.target) : latest;
-  const status: UpdatePanelStatus = restarting ? { kind: 'updated', version: latest, restarting: true }
+  const serverOutcome = info.upgrade_result ?? null;
+  const localOutcome = result?.outcome ?? null;
+  const localBlockedSuperseded = localOutcome?.state === 'installed_restart_blocked' && (
+    serverOutcome?.state === 'installed_and_running'
+    || (localOutcome.installed_version !== null
+      && normalizeVersion(info.current) === normalizeVersion(localOutcome.installed_version))
+  );
+  const activeResult = localBlockedSuperseded ? null : result;
+  const outcome = serverOutcome?.state === 'installed_and_running'
+    ? serverOutcome
+    : (localBlockedSuperseded ? null : localOutcome) ?? serverOutcome;
+  const holdStatus = cutoverHoldStatus(
+    info.update_hold
+      ?? (outcome?.state === 'update_held_by_cutover'
+        ? { reason: outcome.reason ?? 'waiting_for_admission', pid: outcome.pid, label: outcome.label }
+        : null),
+  );
+  const status: UpdatePanelStatus = restarting
+    ? outcome?.state === 'installed_restart_blocked'
+      ? { kind: 'restarting' }
+      : { kind: 'updated', version: latest, restarting: true }
     : installing ? { kind: 'installing' }
       : reported?.phase === 'restarting' ? { kind: 'updated', version: reportedTarget, restarting: true }
       : reported ? { kind: 'installing' }
-      : result && !result.ok ? { kind: 'update-failed', reason: 'install', retry: true }
-        : result?.ok ? { kind: 'updated', version: result.target ? normalizeVersion(result.target) : null }
+      : holdStatus
+      ?? (outcome?.state === 'installed_restart_blocked' ? { kind: 'restart-blocked' }
+      : outcome?.state === 'install_failed' || (activeResult && !activeResult.ok) ? { kind: 'update-failed', reason: 'install', retry: true }
+        : activeResult?.ok ? { kind: 'updated', version: activeResult.target ? normalizeVersion(activeResult.target) : null }
           : checking ? { kind: 'checking' }
             : info.has_update && latest ? { kind: 'available', version: latest }
               : info.error ? { kind: 'check-failed' }
-                : { kind: 'current', awaitingStable: stable };
+                : { kind: 'current', awaitingStable: stable });
   return {
     subject: 'runtime',
     current: info.current,

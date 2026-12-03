@@ -150,6 +150,13 @@ the queue, not a row of either, so it is never stored in a snapshot, never a
 paging cursor, and no live window replaces it. The send carries
 `metadata.client_message_id`, which the server keeps on the Delivery the POST
 answers with, on its queue row, and on the Message the event stream publishes.
+For 24 hours from submission, resending the same input with that id as the same
+reader in the same session returns the existing Delivery without clearing a
+newer draft. A reservation still awaiting dispatch is not acknowledged as sent.
+A definitive pre-acceptance rejection can retry dispatch on the same Delivery;
+a timeout with unknown acceptance cannot start a second dispatch. A new id, or
+distinct message content sent by a client that recycles ids, starts a separate
+send. Omitting the id keeps the original one-Delivery-per-request behavior.
 The first server row with that id on screen, in the transcript or the queue,
 takes the pending row's place, keyed by that id so the row does not remount; one
 drawn in the queue that started a turn after all moves to the transcript in the

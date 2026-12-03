@@ -792,25 +792,31 @@ const PetSurface: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, [closeComposer, composing, detailOpen, setDraft, setPanel, voice, resetVoiceShortcut]);
 
-  useEffect(() => {
-    const node = inputRef.current;
-    if (!node) return;
-    node.style.height = 'auto';
-    node.style.height = `${Math.min(node.scrollHeight, 96)}px`;
-  }, [draft, composing]);
-
   useHitRegions(rootRef, epoch);
   // The input (or marquee) below an open history: its height leaves the
   // history less room in the fixed window.
+  const inputAreaNodeRef = useRef<HTMLDivElement | null>(null);
   const [inputHeight, setInputHeight] = useState(0);
   const inputAreaRef = useCallback((node: HTMLDivElement | null) => {
+    inputAreaNodeRef.current = node;
     if (!node) return undefined;
     const measure = () => setInputHeight(node.offsetHeight);
     measure();
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
     observer?.observe(node);
-    return () => observer?.disconnect();
+    return () => {
+      observer?.disconnect();
+      if (inputAreaNodeRef.current === node) inputAreaNodeRef.current = null;
+    };
   }, []);
+  useLayoutEffect(() => {
+    const node = inputRef.current;
+    if (!node) return;
+    node.style.height = 'auto';
+    node.style.height = `${Math.min(node.scrollHeight, 96)}px`;
+    const area = inputAreaNodeRef.current;
+    if (area) setInputHeight(area.offsetHeight);
+  }, [draft, composing]);
   const collapsedRef = useRef<HTMLDivElement>(null);
   const [collapsedHeight, setCollapsedHeight] = useState(0);
   // One card is always drawn in its full form (spec §3.3): there is no stack to
@@ -1760,6 +1766,7 @@ const MessageContent: React.FC<{ message: WorkbenchMessage }> = ({ message }) =>
       <Markdown
         content={message.text}
         references={(message.content as { references?: MentionReference[] })?.references}
+        agentMentions={message.author === 'agent'}
         softBreaks
       />
       {attachments.length > 0 && (

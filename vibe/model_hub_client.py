@@ -76,6 +76,29 @@ def _rpc_sync(operation: str, payload: Optional[dict[str, Any]] = None) -> Any:
     return _decode(response)
 
 
+def engine_control_sync(action: str, *, operation_id: str | None = None) -> dict:
+    """Local controller only, never direct install or restart on IPC failure."""
+    if action not in {"status", "check", "update", "job"}:
+        raise ValueError("Unknown engine operation")
+    # The new verb cannot accidentally run a legacy controller's update before
+    # we discover it lacks durable job polling. Keep its old verbs intact.
+    if action in {"check", "update"}:
+        operation, payload = "engine_control", {"action": action}
+    else:
+        operation, payload = "engine_" + action, {"operation_id": operation_id} if action == "job" else {}
+    try:
+        result = _rpc_sync(operation, payload)
+    except ModelHubError as exc:
+        if exc.status == 404 and exc.code != "job_not_found":
+            raise ModelHubError("incompatible_controller", status=503) from exc
+        raise
+    if not isinstance(result, dict) or (action == "status" and "update_state" not in result) or (
+        action in {"check", "update"} and not result.get("job_id")
+    ):
+        raise ModelHubError("incompatible_controller", status=503)
+    return result
+
+
 async def _rpc(operation: str, payload: Optional[dict[str, Any]] = None) -> Any:
     return await _post(_MODEL_HUB_RPC_PATH, {"operation": operation, "payload": payload or {}})
 
@@ -122,8 +145,8 @@ class ModelHubRemoteService:
     async def create_source(self, payload: dict) -> dict:
         return await _rpc("create_source", {"source": payload})
 
-    async def probe_source(self, source_id: str, payload: object) -> dict:
-        return await _rpc("probe_source", {"source_id": source_id, "probe": payload})
+    async def probe_source(self, source_id: str, payload: object, *, language: str = "en") -> dict:
+        return await _rpc("probe_source", {"source_id": source_id, "probe": payload, "language": language})
 
     async def patch_source(self, source_id: str, payload: dict) -> dict:
         return await _rpc("patch_source", {"source_id": source_id, "patch": payload})
@@ -378,6 +401,15 @@ class ModelHubRemoteService:
 
     async def hosted_tools_status(self) -> dict:
         return await _rpc("hosted_tools_status", {})
+
+    async def source_filter_status(self) -> dict:
+        return await _rpc("source_filter_status", {})
+
+    async def source_filter_sessions(self, payload: dict) -> dict:
+        return await _rpc("source_filter_sessions", payload)
+
+    async def set_source_filter(self, payload: dict) -> dict:
+        return await _rpc("set_source_filter", payload)
 
     async def set_hosted_tool(self, tool: str, setting: object) -> dict:
         return await _rpc("set_hosted_tool", {"tool": tool, "setting": setting})

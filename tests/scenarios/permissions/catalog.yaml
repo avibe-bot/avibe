@@ -188,7 +188,7 @@ scenarios:
     status: covered
     kind: authorization
     layer: scenario
-    test: ui/src/components/RemoteAccess.test.tsx::PERMISSIONS-018 keeps Member transport usable while pairing is disabled
+    test: ui/src/components/devices/DevicesPage.test.tsx::PERMISSIONS-018 keeps Member transport usable while pairing is disabled
     given: The existing component renders with actual Member or Owner capability providers
     when: Paired and unpaired users interact with pairing and transport controls
     then: Member cannot submit pairing but can operate transport while Owner pairing remains usable
@@ -291,6 +291,13 @@ scenarios:
     # Every case named for this row.
     test:
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_every_cli_command_declares_a_role_floor
+      - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_health_commands_answer_every_role_as_the_owner
+      - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_health_commands_refuse_an_unproven_caller_before_health_work
+      - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_health_revoke_still_erases_offline
+      - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_health_authority_failure_precedes_argparse
+      - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_health_explicit_context_matches_current_binding_kind
+      - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_health_admits_only_a_context_with_a_recognized_role
+      - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_kindless_organization_owner_without_binding_cannot_erase
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_authority_comes_from_the_caller_env
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_a_declared_remote_caller_without_provenance_fails_closed
       - tests/scenarios/permissions/test_cli_invocation_authority.py::test_permissions_026_a_personal_pairing_admits_a_snapshot_without_organization_claims

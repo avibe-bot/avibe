@@ -10,12 +10,13 @@ import random
 import re
 import secrets
 import threading
+import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Any, Awaitable, Callable, Literal, Mapping, Sequence, TypeVar
+from typing import Any, Awaitable, Callable, Literal, Mapping, Sequence, TypeVar, get_args
 
 import aiohttp
 import config.v2_config as model_hub_config
@@ -41,6 +42,8 @@ from core.handlers.model_hub.adapter import (
     RawOutcomeKind,
     RetainedMaterialDisposition,
     RuntimePlatformUnsupportedError,
+    RenewalProviderCode,
+    SignInRequired,
     SearchCredentialCheck,
     SearchResponse,
     MODEL_PROTOCOLS,
@@ -62,6 +65,7 @@ from core.handlers.model_hub.quota import (
 from core.handlers.model_hub.async_owner import run_owned_in_thread
 from core.os_errors import local_os_errno
 from vibe.model_hub_runtime import card_use
+from vibe.model_hub_runtime.controls import EngineJobs, auto_update_enabled, project
 from vibe.model_hub_runtime.admission import EngineAdmission, engine_operation
 from vibe.model_hub_runtime.client import (
     _OFFICIAL_BASE_URLS,
@@ -1440,7 +1444,7 @@ _SUBSCRIPTION_QUOTA_URLS: dict[str, tuple[str, ...]] = {
 # CLI chat proxy, at `helps.DefaultXAIFallbackClientVersion`
 # (`internal/runtime/executor/xai_executor_request.go`). `/api-call` sends the
 # headers it is given, so the read must name that identity itself.
-_ANTIGRAVITY_USER_AGENT = "antigravity/hub/2.29.0 (aidev_client; os_type=darwin; arch=arm64; cl=1013060670)"
+_ANTIGRAVITY_USER_AGENT = "antigravity/hub/2.34.0 (aidev_client; os_type=darwin; arch=arm64; cl=1026637980)"
 _GROK_CLI_VERSION = "1.0.46"
 _GROK_CLIENT_HEADERS = {
     "X-XAI-Token-Auth": "xai-grok-cli",
@@ -1678,9 +1682,10 @@ class CLIProxyEngineAdapter:
         self.supervisor = supervisor or get_engine_supervisor()
         self.state_store = state_store or self.supervisor.state_store
         self.lifecycle = getattr(self.supervisor, "lifecycle", None)
-        # PR4 can supply the policy through this shared internal provider; no
-        # new persisted switch or UI/CLI policy surface belongs to this change.
-        self._routine_adoption = routine_adoption or (lambda: True)
+        self._routine_adoption = routine_adoption or auto_update_enabled
+        self._engine_job: dict | None = None
+        self._request_lock = asyncio.Lock()
+        self._engine_jobs = EngineJobs(self.lifecycle.manager.runtime_dir) if self.lifecycle is not None else None
         self._engine_admission = EngineAdmission()
         self._lifecycle_recovery_lock = asyncio.Lock()
         self._engine_update_lock = asyncio.Lock()
@@ -1788,38 +1793,78 @@ class CLIProxyEngineAdapter:
 
     async def engine_status(self) -> dict[str, Any]:
         if self.lifecycle is None:
-            return {"state": "opted_out", "reason": "manifest_override"}
-        status = await run_owned_in_thread(self.lifecycle.status)
-        status["operation_id"] = self._engine_operation_id
-        return status
+            status = {"state": "opted_out", "reason": "manifest_override"}
+            return {**status, **project(status, default=None, automatic=await asyncio.to_thread(self._routine_adoption),
+                    participation="opted_out", live=True)}
+
+        def snapshot():
+            raw = self.lifecycle.status()
+            participation = self.lifecycle.channel.dependency_participation()
+            return {**raw, **project(raw, default=self.lifecycle.channel.bundled_release_tag(),
+                    automatic=self._routine_adoption(), participation=participation, live=True,
+                    operation=self._engine_job)}
+
+        return await run_owned_in_thread(snapshot)
+
+    async def engine_job(self, operation_id: str) -> dict:
+        if self._engine_job is not None and self._engine_job.get("status") == "running" and (
+            self._engine_operation_task is None or self._engine_operation_task.done()
+        ):
+            # Shutdown/terminal receipt failure: never advertise an orphan as running.
+            self._engine_job = None
+        if self._engine_job and self._engine_job["operation_id"] == operation_id:
+            return dict(self._engine_job)
+        if self.lifecycle is None:
+            from core.handlers.model_hub import ModelHubError
+            raise ModelHubError("job_not_found", status=404)
+        return await asyncio.to_thread(self._engine_jobs.get, operation_id)
 
     async def request_engine_operation(self, *, update: bool = False) -> dict[str, Any]:
+        from core.handlers.model_hub import ModelHubError
+
         if self.lifecycle is None:
-            return await self.engine_status()
-        if self._engine_operation_task is None or self._engine_operation_task.done():
-            self._engine_operation_id = uuid.uuid4().hex
+            raise ModelHubError("manifest_override", status=409, data={"update_state": "opted_out"})
+        async with self._request_lock:
+            if self._engine_operation_task and not self._engine_operation_task.done():
+                if update and self._engine_job["kind"] == "check":
+                    raise ModelHubError("operation_busy", status=409, data={"operation_id": self._engine_operation_id})
+                return dict(self._engine_job)
+            jobs = self._engine_jobs
+            operation_id = "engine-" + uuid.uuid4().hex
+            job = jobs.started(operation_id, update)
+            await run_owned_in_thread(jobs.store, job)
+            self._engine_operation_id, self._engine_job = operation_id, job
+            self._engine_operation_task = asyncio.create_task(self._perform_engine_operation(jobs, job, update))
+            return dict(job)
 
-            async def operation():
-                try:
-                    await self.recover_lifecycle()
-                    if update:
-                        await self._reconcile_engine(explicit=True)
-                    else:
-                        async with self._engine_update_lock:
-                            decision = await run_owned_in_thread(self.lifecycle.check)
-                        if self.lifecycle.withdrawn_current:
-                            await self._reconcile_engine(explicit=False, decision=decision)
-                except Exception as exc:
-                    logger.exception("Model Hub engine operation failed")
-                    # An operation failure is not proof that execution failed:
-                    # preserve a healthy rollback and its truthful last result.
-                    self.lifecycle._status["operation_error"] = type(exc).__name__
-                    if not self.lifecycle.recovered or not self.lifecycle._ready:
-                        self.lifecycle._status["state"] = "blocked"
-                    await run_owned_in_thread(self.lifecycle.publish_status)
-
-            self._engine_operation_task = asyncio.create_task(operation(), name="model-hub-engine-operation")
-        return await self.engine_status()
+    async def _perform_engine_operation(self, jobs: EngineJobs, job: dict, update: bool) -> None:
+        failed = False
+        try:
+            await self.recover_lifecycle()
+            if update:
+                await self._reconcile_engine(explicit=True)
+            else:
+                async with self._engine_update_lock:
+                    await run_owned_in_thread(self.lifecycle.check)
+                if self.lifecycle.withdrawn_current:
+                    await self._reconcile_engine(explicit=False, withdrawal_only=True)
+        except Exception:
+            failed = True
+            logger.exception("Model Hub engine operation failed")
+            if not self.lifecycle.recovered or not self.lifecycle._ready:
+                self.lifecycle._status["state"] = "blocked"
+            elif self.lifecycle._status.get("state") != "rolled_back":
+                self.lifecycle._status.update(state="failed", reason="engine_operation_failed")
+            await run_owned_in_thread(self.lifecycle.publish_status)
+        # Don't let the job's own running overlay obscure its terminal outcome.
+        job = {**job, "status": "succeeded"}
+        raw = await run_owned_in_thread(self.lifecycle.status)
+        terminal = project(raw, default=None, automatic=False, participation=None, live=True)
+        failed |= terminal["update_state"] in {"unavailable", "rejected", "blocked", "rolled_back", "failed"}
+        job.update(ok=not failed, status="failed" if failed else "succeeded", finished_at=time.time(),
+                   update_state=terminal["update_state"], update_reason=terminal["update_reason"])
+        self._engine_job = job
+        await run_owned_in_thread(jobs.store, job)
 
     async def _drain_engine(self, *, withdrawal: bool = False) -> bool:
         # Recovery/routine callers cannot downgrade an existing recall gate or
@@ -1908,7 +1953,7 @@ class CLIProxyEngineAdapter:
             changed = await self._select_staged(generation)
         return EngineEnsureResult(status=await self.status(), changed=changed)
 
-    async def _reconcile_engine(self, *, explicit: bool, decision=None) -> None:
+    async def _reconcile_engine(self, *, explicit: bool, decision=None, withdrawal_only: bool = False) -> None:
         from core.model_hub_engine_channel import ResolutionAction
 
         async with self._engine_update_lock:
@@ -1917,10 +1962,12 @@ class CLIProxyEngineAdapter:
             # stop, or fallback action; the committed generation is the
             # snapshot that makes the decision current.
             decision = await run_owned_in_thread(
-                self.lifecycle.check, retry=explicit, allow_adoption=explicit or self._routine_adoption(),
+                self.lifecycle.check, retry=explicit, allow_adoption=explicit or await asyncio.to_thread(self._routine_adoption),
             )
             self._gate_known_withdrawal()
             withdrawn = decision.action in {ResolutionAction.WITHDRAW, ResolutionAction.BLOCKED}
+            if withdrawal_only and not withdrawn:
+                return  # a metadata-only check must not adopt if its earlier recall is already settled
             if withdrawn:
                 self._engine_admission.close("engine_withdrawn")
                 if self._withdrawal_deadline is None:
@@ -2591,11 +2638,14 @@ class CLIProxyEngineAdapter:
             return SearchResponse(None, {}, None, "invalid_endpoint")
         auth = str(service.get("auth") or "bearer")
         headers = {"Accept": "application/json", "Content-Type": "application/json"}
-        if auth == "x-api-key" and key is not None:
+        if auth == "none":
+            if credential_ref is not None:
+                return SearchResponse(None, {}, None, "invalid_endpoint")
+        elif auth == "x-api-key" and key is not None:
             headers["x-api-key"] = key
-        elif auth != "none" and key is not None:
+        elif key is not None:
             headers["Authorization"] = f"Bearer {key}"
-        elif auth != "none":
+        else:
             return SearchResponse(None, {}, None, "invalid_endpoint")
         if isinstance(service.get("headers"), Mapping):
             headers.update({str(name): str(value) for name, value in service["headers"].items()})
@@ -2772,12 +2822,30 @@ class CLIProxyEngineAdapter:
             active_ids = {source.id for source in model_hub_config.model_hub_builtin_search_sources()}
             if source_id != entry.source_id or source_id not in active_ids or credential_ref is not None:
                 return SearchResponse(None, {}, None, "invalid_endpoint")
-            return await self._keyless_client(service).search(request, on_sent=on_sent)
+            if isinstance(service.get("mcp"), Mapping):
+                return await self._keyless_client(service).search(request, on_sent=on_sent)
+            catalog_headers = service.get("headers") if isinstance(service.get("headers"), Mapping) else {}
+            default_headers = (
+                None if any(name.lower() == "user-agent" for name in catalog_headers)
+                else {"User-Agent": f"Avibe/{AVIBE_VERSION}"}
+            )
+            attempt_seconds = float(service["limits"]["attempt_seconds"])
+            return await self._search_http(
+                catalog={"vendor": vendor, **service},
+                credential_ref=None,
+                method=str(service["request"].get("method") or "POST"),
+                endpoint=str(service.get("endpoint") or ""),
+                payload=request,
+                extra_headers=default_headers,
+                timeout_total=attempt_seconds,
+                connect_timeout=min(5.0, attempt_seconds),
+                on_sent=on_sent,
+            )
         catalog = {"vendor": vendor, **service}
         return await self._search_http(
             catalog=catalog,
             credential_ref=credential_ref,
-            method="POST",
+            method=str(service["request"].get("method") or "POST"),
             endpoint=str(service.get("endpoint") or ""),
             payload=request,
             on_sent=on_sent,
@@ -3769,6 +3837,78 @@ class CLIProxyEngineAdapter:
             credential_ref, source_id=source_id, vendor=vendor, auth_provider=endpoint[2],
         )
 
+    async def subscription_renewal_mark(
+        self, source_id: str, vendor: str, credential_ref: str, identity: str, *, confirm: bool = False,
+    ) -> bool:
+        return await run_owned_in_thread(
+            self.state_store.subscription_renewal_mark, credential_ref, source_id=source_id, vendor=vendor,
+            grant_identity=identity, confirm=confirm,
+        )
+
+    async def subscription_sign_in_required(
+        self, bindings: Mapping[str, tuple[str, str]],
+    ) -> dict[str, SignInRequired]:
+        # Don't let a passive status read enter lifecycle recovery. Only a running,
+        # already-admitted generation can have a current renewal report.
+        if self.lifecycle is not None and not self.lifecycle.recovered:
+            return {}
+        return await self._running_subscription_failures(bindings)
+
+    @engine_operation
+    async def _running_subscription_failures(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired]:
+        return await run_owned_in_thread(self._read_renewal_failures, bindings)
+
+    def _read_renewal_failures(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired]:
+        client = self.supervisor.client_if_running()
+        if client is None:
+            return {}
+        # Bind before observing. Account labels, provider alone, and v0 status/error text
+        # cannot distinguish a replaced grant (or even two Sources of one provider).
+        names = {}
+        for source_id, (vendor, ref) in bindings.items():
+            endpoint = _OAUTH_ENDPOINTS.get(vendor)
+            if endpoint:
+                name = self.state_store.bound_oauth_filename(
+                    ref, source_id=source_id, vendor=vendor, auth_provider=endpoint[2],
+                )
+                if name:
+                    names.setdefault((endpoint[2], name), []).append(source_id)
+        if not names:
+            return {}
+        files = client.credential_inventory_v8().get("files")
+        if not isinstance(files, list):
+            return {}
+        matched = {}
+        for row in files:
+            if not isinstance(row, dict):
+                continue
+            provider, name = row.get("provider"), row.get("name")
+            if isinstance(provider, str) and isinstance(name, str) and (provider, name) in names:
+                matched.setdefault((provider, name), []).append(row)
+        failures = {}
+        for key, rows in matched.items():
+            if len(rows) != 1 or len(names[key]) != 1 or rows[0].get("requires_sign_in") is not True:
+                continue
+            source_id = names[key][0]
+            vendor, ref = bindings[source_id]
+            provider, name = key
+            # A watcher can replace the file while the management GET is outstanding.
+            if self.state_store.bound_oauth_filename(ref, source_id=source_id, vendor=vendor, auth_provider=provider) != name:
+                continue
+            row = rows[0]
+            error, event = row.get("refresh_error"), row.get("renewal_event")
+            code = error.get("code") if isinstance(error, dict) else None
+            timestamp = event.get("occurred_at") if isinstance(event, dict) else None
+            try:
+                at = datetime.fromisoformat(timestamp.replace("Z", "+00:00")) if isinstance(timestamp, str) else None
+            except ValueError:
+                at = None
+            failures[source_id] = SignInRequired(
+                provider_code=code if code in get_args(RenewalProviderCode) else None,
+                occurred_at=at if at is not None and at.tzinfo is not None else None,
+            )
+        return failures
+
     @engine_operation
     async def subscription_quota(self, source_id: str, vendor: str, credential_ref: str) -> dict[str, Any]:
         """Read the bound grant's rate-limit windows without starting the engine."""
@@ -4040,6 +4180,9 @@ class CLIProxyEngineAdapter:
                 "claude": "anthropic",
                 "codex": "openai_responses",
             }.get(origin, getattr(request, "protocol", None) or source.protocol)
+            probe_args = {}
+            if getattr(request, "source_probe", False):
+                probe_args["probe_secrets"] = await run_owned_in_thread(self.state_store.probe_redactions, source)
             handle = await client.invoke(
                 source,
                 model_id,
@@ -4049,6 +4192,7 @@ class CLIProxyEngineAdapter:
                 request_headers=getattr(request, "headers", None),
                 on_transport_done=release,
                 on_request_sent=request_sent,
+                **probe_args,
                 # Vibey gives measured streams its larger caller-owned pre-response
                 # patience; the engine resumes the measured inter-byte bound once
                 # the first response byte arrives.

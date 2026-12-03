@@ -5,11 +5,14 @@ file lock. The operation id is a writer fence, never a browser capability.
 """
 from __future__ import annotations
 
+import hashlib
 import hmac
 import ipaddress
 import json
 import logging
+import re
 import secrets
+import stat
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -97,27 +100,51 @@ def enroll_from_host(config: V2Config) -> None:
 def adopt_host_enrollment() -> None:
     """First-start adoption only. A tombstone prevents guessing eligibility after re-pair."""
     with config_file_lock():
-        if not _relay_enrollment_path().exists():
-            config = V2Config.load()
+        config = V2Config.load()
+        if relay_enrollment_status(config) == 'absent':
             cloud = config.remote_access.vibe_cloud
             _record_enrollment(relay_pairing(config) if cloud.public_relay_trial is True else None)
 
 
-def relay_enrolled(config: V2Config) -> bool:
+def relay_enrollment_status(config: V2Config) -> str:
+    """Only absence and a valid nonmatching record prove there is no legacy opt-out."""
+    path = _relay_enrollment_path()
     try:
-        marker = json.loads(_relay_enrollment_path().read_text(encoding="utf-8"))
-        pairing = relay_pairing(config)
-        return (pairing is not None and isinstance(marker, dict) and marker.get("version") == 1
-                and marker.get("binding") == pairing)
-    except (OSError, UnicodeError, ValueError):
-        return False
+        info = path.lstat()
+    except FileNotFoundError:
+        return 'absent'
+    except OSError:
+        return 'unknown'
+    try:
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 1024:
+            return 'unknown'
+        pairs = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=tuple)
+        if not isinstance(pairs, tuple) or len(pairs) != 2:
+            return 'unknown'
+        marker = dict(pairs)
+        if (set(marker) != {'version', 'binding'}
+                or type(marker['version']) is not int or marker['version'] != 1):
+            return 'unknown'
+        bound = marker['binding']
+        if bound is None:
+            return 'nonmatch'  # the host's explicit first-start tombstone
+        if not isinstance(bound, str) or not re.fullmatch(r'[0-9a-f]{64}', bound):
+            return 'unknown'
+        return 'match' if bound == relay_pairing(config) else 'nonmatch'
+    except (OSError, UnicodeError, ValueError, RecursionError):
+        return 'unknown'
+
+
+def relay_enrolled(config: V2Config) -> bool:
+    return relay_enrollment_status(config) == 'match'
 
 
 def value(config: V2Config, key: str) -> str | bool:
     return getattr(config.remote_access.vibe_cloud, FIELDS[key])
 
 
-def _clock() -> float:
+def suspend_elapsed() -> float:
+    """Elapsed seconds including system suspend on the supported desktop platforms."""
     import sys
     if sys.platform.startswith("linux"):
         return time.clock_gettime(time.CLOCK_BOOTTIME)
@@ -136,7 +163,7 @@ def now() -> str:
 
 
 class PinFailureWindow:
-    def __init__(self, clock: Callable[[], float] = _clock):
+    def __init__(self, clock: Callable[[], float] = suspend_elapsed):
         self.clock = clock
         self.identity: tuple | None = None
         self.seconds = self.last_down = 0.0
@@ -173,7 +200,7 @@ def _valid_pin_route(route) -> bool:
 
 
 class Journal:
-    def __init__(self, clock: Callable[[], float] = _clock):
+    def __init__(self, clock: Callable[[], float] = suspend_elapsed):
         self.clock = clock
         self.boot = secrets.token_hex(16)
         self.warned_unavailable = False
@@ -220,6 +247,41 @@ class Journal:
         except (OSError, UnicodeError, ValueError, TypeError, KeyError) as exc:
             raise ConnectionError("connection_state_unavailable", 503) from exc
         return {"version": 1, "binding": relay_pairing(config), "operation": None, "outcome": None, "returnedToAutomatic": None}
+
+    def file_version(self) -> str | None:
+        # #4114 replaces the file atomically, under config_file_lock. lstat also
+        # identifies a truncated or unreadable file without trusting its contents.
+        try:
+            s = self.path.lstat()
+        except FileNotFoundError:
+            return None
+        return hashlib.sha256(f'{s.st_dev}:{s.st_ino}:{s.st_mode}:{s.st_size}:{s.st_ctime_ns}:{s.st_mtime_ns}'.encode()).hexdigest()
+
+    def for_binding_cutover(self, config):
+        """Under the config lock, select only corroborated, still-provisional pins."""
+        version = self.file_version()
+        if version is None or not relay_pairing(config) or self.path.is_symlink() or not self.path.is_file():
+            return version, {}
+        try:
+            state = self.load(config)  # returns an empty state for another credential
+            rollback = {}
+            for slot in ('operation', 'priorRepair', 'debt'):
+                op = state.get(slot)
+                if not op or op['setting'] not in AUTOMATIC or op.get('unverifiedSave'):
+                    continue  # a stopped connector saves immediately, with no verification
+                key = op['setting']
+                _, before = validated_change({'setting': key, 'to': op['from']})
+                _, candidate = validated_change({'setting': key, 'to': op['to']})
+                if value(config, key) == candidate:
+                    rollback.setdefault(FIELDS[key], before)
+        except (ConnectionError, RecursionError, TypeError, ValueError):
+            return version, {}  # unreadable evidence cannot select network settings
+        return version, rollback
+
+    def retire_version(self, version):
+        """Only after config publication, still under the same writer lock."""
+        if version is not None and self.file_version() == version:
+            self.path.unlink()
 
     def save(self, state: dict) -> None:
         write_atomic(self.path, json.dumps(state, separators=(",", ":")))

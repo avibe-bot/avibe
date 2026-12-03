@@ -95,6 +95,17 @@ def test_resolve_agent_for_context_uses_default_agent_not_router_default() -> No
     assert controller.resolve_agent_for_context(_context()) == "codex"
 
 
+def test_deleted_configured_session_target_never_routes_to_default():
+    backend = "assistant-1234567890abcdef"
+    controller = _StubController()
+    controller.agent_service = SimpleNamespace(default_agent="claude", agents={"claude": object()})
+    controller.vibe_agent_store = SimpleNamespace(get_default_agent=lambda: SimpleNamespace(backend="claude"))
+    ctx = _context()
+    ctx.platform = "avibe"
+    ctx.platform_specific["agent_session_target"] = {"agent_backend": backend}
+    assert controller.resolve_agent_for_context(ctx) == backend
+
+
 def test_resolve_agent_for_context_reports_unregistered_default_agent_backend() -> None:
     controller = _StubController()
     default_agent = SimpleNamespace(name="opencode", backend="opencode")

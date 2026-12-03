@@ -116,7 +116,10 @@ and Web resizing cannot both run.
 - Each phone account uses one persistent named `WKWebsiteDataStore`. The hidden
   account transport and runtime WebViews use that store at different lifecycle
   phases, so WebKit remains the only cookie owner and sessions survive app
-  launches without native cookie snapshots. Account transitions release the
+  launches without native cookie snapshots. (The App's hidden instance
+  client has a store of its own, in memory, and is given the instance's
+  session cookie from this store; nothing is kept or written back:
+  `InstanceSessionCopy`, under Talk to Main Bot.) Account transitions release the
   runtime primary and child WebViews plus the hidden transport before rotating.
   Every created identifier enters a persisted ownership ledger before WebKit
   creates the store. Launch and post-rotation sweeps remove only non-current
@@ -279,6 +282,7 @@ The native bridge method surface is fixed:
 | `accountPresentation: 2` | `app.setAccountActionAvailable({available})` | `null`; primary Workbench display hint used to suppress or restore the old-Web native fallback |
 | `app: 1` | `app.info()` | `{contract, platform, shellVersion, capabilities}` |
 | `app: 1` | `app.openExternal({url})` | `{opened}` for `http`/`https` URLs with a host and `mailto`/`tel` URLs with a target |
+| `showHomeScreen: 1` | `app.openShowInSafari({sessionId, url})` | `{opened}`; opens the server-authorized, credential-free HTTPS Show address in an in-app Safari view after isolated access reads |
 | `appLock: 1` | `appLock.status()`, `appLock.setPolicy({policy})` | The contract in `ui/src/lib/appLockContract.ts`: `{policy, available, biometry, biometryState}`, and for a change `{ok, reason?, status}`. A change is saved only after one `.deviceOwnerAuthentication`; see App Lock below |
 | `device: 1` | `device.describe()` | `{kind: "iphone_app", display_name, installation_id?, aliases, app_version, system_version}` for the selected instance's main frame only, else `forbidden`; the page sends it to that instance's `POST /api/devices/self` once per load. `display_name` is the model ("iPhone 16 Pro"; "iPhone" for one the App doesn't know yet); `installation_id` is HMAC-SHA256(push installation secret, `avibe-device:v1:` + instance id), 16 bytes hex, so it is new after a reinstall and can't be linked across instances; `aliases` are `{source: "health", id}` (only to the instance Health is paired with) and `{source: "schedule", id}`. Display and grouping only. `device.describe({health_binding: true})`, used by the page's report alone, also asks the paired instance for a one-use Health binding ticket (`POST /api/mobile/device/v1/binding-ticket`, at most 3 seconds, one every 30 seconds, only for a description with an installation id; after a 404, a 405 or an older tunnel's code-less 401 that instance is not asked again in this process) and adds it as `health_binding_ticket` only in front, on the current account, while Health is paired with this instance; otherwise, and on any failure, the property is left out. The ticket is kept nowhere, and no answer to that request changes the Health connection |
 | `haptics: 1` | `haptics.impact({style})` | `null`; styles are `light`, `medium`, `heavy`, `soft`, or `rigid` |
@@ -291,9 +295,11 @@ The native bridge method surface is fixed:
 | `push: 1` | `push.unsubscribe()` | `{revoked: boolean, revoke: "confirmed" | "pending" | "not_needed"}`; native confirms the concrete registration revoke, reports no scoped target, or retains a pending revoke for recovery |
 | `voice: 1` | `voice.permission()` | `{state: "granted" | "denied" | "prompt"}` without prompting |
 | `voiceCapture: 1` | `voice.capturePrepare()`, `voice.captureStart({take})`, `voice.captureStop({take})` | The in-App hold's microphone, instance document only (`NativeHoldCapture.swift`). Prepare sets the audio session's category and starts nothing; start activates it and answers `{sampleRate: 16000, activateMs, engineMs}` once the input runs, or fails `permission`, `busy` or with the step; `take` is 1–64 letters, digits, `-` or `_`. Audio arrives as `avibe:native:voice.capture` events `{take, pcm}` (base64 Int16 little-endian mono, the first at once, then about 100 ms each), and the take's end as `{take, ended: true, reason?}` after its last audio. The App ends a take itself when it goes to the background, its page goes, or the system interrupts or changes the input |
-| `voiceHold: 3` | `voice.holdSurfaces({surfaces, holdMs?})`, `voice.holdAdopt({take})`, `voice.holdReject({take})` | The App recognises a hold itself, so the cue never waits for the page or the microphone. The page names up to eight surfaces `{id, x, y, width, height, start?, startAfterMs?, prepare?}` (the WebView's own points) where a hold may record now, and its hold threshold `holdMs` (100–500, default 200; any other is `invalid_argument`); an empty list ends it. Only a consent-marked document (as for `voice.captureStart`) names a surface: another gets `failed` `consent`. Only the instance's own WebView is watched: a popup gets `failed` `unwatched`, and the page goes on recognising its holds itself. One WebView's list at a time, and its calls count in the order the page made them: a list overtaken by a later call, or by its document going, gets `failed` `superseded`. A passive recogniser sees each touch (it cancels and delays nothing). On a surface, at touch-down the App prepares the input off the main thread (session and engine, nothing started) and starts it at the later of "prepared" and `startAfterMs` (0 to 500 ms; 50 when the page names none), and only if the touch, asked on the main thread once every touch event that reached the App has been handled, is still down and within the slop: **a lift before the input starts never opens the microphone**, and a stalled main thread starts nothing (a hold made then records from when it is free). `start: "recognition"` (or `avibe-diagnostics://voice/hold-quiet?on=1`) starts it with the cue instead; `prepare: "start"` prepares nothing before the start; when other audio plays or the route is Bluetooth nothing is prepared before the hold is recognised. A list with any other key or value is `invalid_argument`, so a page sends the new keys only from version 3. At the threshold (10 pt slop), once it has handled every touch event that reached it (a lift it had not yet heard of ends the press as a tap, with no cue; the touch itself is asked, since UIKit does not report the lift of a press the page took for itself), it fires the haptic and dispatches `avibe:native:voice.hold` `{phase: "recognised", take, surface}`. When the input cannot start for a take no page has taken, the page gets `{phase: "failed", take, surface, step}` instead of audio: the App is not following that press, and the page goes on recognising it itself. The take's audio waits in memory until the page calls `voice.holdAdopt` (answer `{sampleRate, timings}`; the same consent-marked document), then arrives as `voice.capture` events, what was recorded since touch-down first; the page ends it with `voice.captureStop`, and gets `{phase: "timings", take, timings}`. The audio of a touch that ends as a tap or a scroll is dropped when the touch ends and never leaves the App's memory (a touch shorter than the threshold by its own timestamps is a tap, even if its end was handled late); so is a take the page rejects or does not adopt within 1 s of recognition (`end=unadopted` in its timings), or whose input has passed on 2 s of audio before the page adopted it (the input counts this itself, on the thread its audio arrives on, and stops there: the bound holds while the main thread is stalled), and one cut off by App Lock, the background, an Action Button take or a withdrawn surface. After recognition the finger's slides are the page's: it gives the cancel haptics and decides what a release does (the App is not told of moves on a surface whose page took the press for itself, so at the cue it also asks the touch where it is, and gives none to a finger past the slop). Each hold's timings (numbers only, with how long the touch took to reach the App and when the input was asked to start), and counts of the touches that were not holds by duration (25 ms steps), with how many had the microphone started (`open`) and how many would have with a `startAfterMs` of 50, 80, 100 and 120 ms (`w50`…), are kept for the next Action Button message's `capture_earlier`; the counts since installation also ride in each hold's `timings` event (`taps`). `avibe-diagnostics://voice/hold-quiet?on=1` (TestFlight and development builds) only prepares the input at touch-down and starts it at recognition. Version 1 (TestFlight 50.1 only) could give a tap the cue when the lift reached the App late; the page names surfaces from version 2. Version 2 (51.1) started the input at touch-down with no look at the finger, so a tap opened the microphone for a moment |
+| `voiceHold: 3` | `voice.holdSurfaces({surfaces, holdMs?})`, `voice.holdAdopt({take})`, `voice.holdReject({take})` | The App recognises a hold itself, so the cue never waits for the page or the microphone. The page names up to eight surfaces `{id, x, y, width, height, start?, startAfterMs?, prepare?}` (the WebView's own points) where a hold may record now, and its hold threshold `holdMs` (100–500, default 200; any other is `invalid_argument`); an empty list ends it. Only a consent-marked document (as for `voice.captureStart`) names a surface: another gets `failed` `consent`. Only the instance's own WebView is watched: a popup gets `failed` `unwatched`, and the page goes on recognising its holds itself. One WebView's list at a time, and its calls count in the order the page made them: a list overtaken by a later call, or by its document going, gets `failed` `superseded`. A passive recogniser sees each touch (it cancels and delays nothing). On a surface, at touch-down the App prepares the input off the main thread (session and engine, nothing started) and starts it at the later of "prepared" and `startAfterMs` (0 to 500 ms; 50 when the page names none), and only if the touch, asked on the main thread once every touch event that reached the App has been handled, is still down and within the slop: **a lift before the input starts never opens the microphone**, and a stalled main thread starts nothing (a hold made then records from when it is free). `start: "recognition"` (or `avibe-diagnostics://voice/hold-quiet?on=1`) starts it with the cue instead; `prepare: "start"` prepares nothing before the start; when other audio plays or the route is Bluetooth nothing is prepared before the hold is recognised. A list with any other key or value is `invalid_argument`, so a page sends the new keys only from version 3. At the threshold (10 pt slop), once it has handled every touch event that reached it (a lift it had not yet heard of ends the press as a tap, with no cue; the touch itself is asked, since UIKit does not report the lift of a press the page took for itself), it fires the haptic and dispatches `avibe:native:voice.hold` `{phase: "recognised", take, surface}`. When the input cannot start for a take no page has taken, the page gets `{phase: "failed", take, surface, step}` instead of audio: the App is not following that press, and the page goes on recognising it itself. The take's audio waits in memory until the page calls `voice.holdAdopt` (answer `{sampleRate, timings}`; the same consent-marked document), then arrives as `voice.capture` events, what was recorded since touch-down first; the page ends it with `voice.captureStop`, and gets `{phase: "timings", take, timings}`. A press whose surface the page takes back is counted as a tap when its touch, asked, has lifted (the tap that focuses the composer: the page takes it back before the App learns of the lift). When the touch is already gone by then (on a phone, once the keyboard is up), it is counted with the most it can have lasted instead of its length (`lost`, and per threshold `c…`: it surely ended before the input could start). Only a press taken back under a finger still down is kept as `withdrawn`. The audio of a touch that ends as a tap or a scroll is dropped when the touch ends and never leaves the App's memory (a touch shorter than the threshold by its own timestamps is a tap, even if its end was handled late); so is a take the page rejects or does not adopt within 1 s of recognition (`end=unadopted` in its timings), or whose input has passed on 2 s of audio before the page adopted it (the input counts this itself, on the thread its audio arrives on, and stops there: the bound holds while the main thread is stalled), and one cut off by App Lock, the background, an Action Button take or a withdrawn surface. After recognition the finger's slides are the page's: it gives the cancel haptics and decides what a release does (the App is not told of moves on a surface whose page took the press for itself, so at the cue it also asks the touch where it is, and gives none to a finger past the slop). Each hold's timings (numbers only, with how long the touch took to reach the App and when the input was asked to start), and counts of the touches that were not holds by duration (25 ms steps), with how many had the microphone started (`open`) and how many would have with a `startAfterMs` of 50, 80, 100 and 120 ms (`w50`…), are kept for the next Action Button message's `capture_earlier`; the counts since installation also ride in each hold's `timings` event (`taps`, in the form every page reads; `tapsLost` for the taps of unknown length). `avibe-diagnostics://voice/hold-quiet?on=1` (TestFlight and development builds) only prepares the input at touch-down and starts it at recognition. Version 1 (TestFlight 50.1 only) could give a tap the cue when the lift reached the App late; the page names surfaces from version 2. Version 2 (51.1) started the input at touch-down with no look at the finger, so a tap opened the microphone for a moment |
 | `viewport: 1` | `viewport.setOuterScrollLocked({locked})` | `null`; applies to the calling managed WebView |
 | `direct: 1` | `direct.status()` | `{preferred: "tunnel" \| "direct", sequence, closure}`; read-only, takes no parameters, and describes the instance the calling WebView was made for. Offered only when the App has a direct transport; this shell has none, so the capability is absent and the call answers `unsupported` |
+| `directPreference: 1` or `2` | `direct.preference()`, `direct.setPreference({mode})`, event `direct.preferenceChanged` | This device's path choice for the instance, per account: `{mode, reverted: {at, reason: "unreachable", from} \| null, pendingRelaunch}`. Version 1 takes `automatic` or `tunnel`; version 2 also `direct` (「仅直连和中继」), offered only when the path controller enforces it (`DirectOnlyControlling`). `from` is the mode the App set back to automatic (an entry stored before it existed reads `tunnel`); `pendingRelaunch` is true when `direct` takes effect only at the next launch. Offered only with a direct transport |
+| `directMeasure: 1` | `direct.measure()` | Takes no parameters; the path controller measures the direct or relay path in use and the tunnel (`DirectPathMeasuring`) and the App answers `{measuredAt, basis: "warm-https-health", samples: 5, current, tunnel}`, each leg `{kind, scope, relayRegion, ok, medianMs, maxMs, error}` or `null`. A second call while one runs is refused `busy`; the App answers `failed` if the controller has not answered in 35 s. Nothing is stored or sent off the device. Offered only when the controller can measure |
 
 After a validated notification tap, the native shell emits
 `push.opened({url})` to the selected instance's primary WebView. The event
@@ -388,8 +394,7 @@ the main Bot acts on the user's computer.
   and 30 s, then every minute, and when Avibe comes to the front; each send
   asks again first), its island saying 还没发出去，连上你的 Avibe 后会自动发送。
   with Retry and Discard (in front, where no island is drawn, a banner says
-  the line). A take that could not be turned into text, or one this process
-  cannot send until Avibe is opened again (`direct_fault`), waits for Retry
+  the line). A take that could not be turned into text waits for Retry
   instead.
 - Takes that are not sent yet are kept in order (`VoiceCaptureOutbox`): in
   `Application Support/VoiceOutbox`, excluded from backup, each a record
@@ -548,31 +553,45 @@ the main Bot acts on the user's computer.
   not in Settings and not discoverable: in a TestFlight or development build,
   opening `avibe-diagnostics://voice/end-after-background?on=1` (or `on=0`)
   sets it; an App Store build ignores the URL.
-- The hidden document loads through the App's local listener for the
-  instance, as the page does, so before its load it asks the same gate
-  (`DirectPathController.loadGate`, through `VoiceCaptureLoadGate`): in
-  front a held gate (the listener closed or being bound again, right after
-  Avibe comes forward) is waited for, up to 5 s, and a load that failed in
-  that window is made once more; a fault fails as `direct_fault`. The gate
-  is asked for the take's own store and host
-  (`DirectPathController.loadGate(forInstanceURL:)`), whatever instance is
-  shown, or none: a kept take of an instance that is no longer selected
-  still loads through the listener its host is routed to. In the background the gate stays
-  held for as long as Avibe is there, so nothing waits: a background take's
-  load rests on WebKit's own failover past the closed listener
-  (`allowFailover`), a safety net rather than a guarantee, so a failure
-  there stays retryable and is never `direct_fault`. Each request that does not reach the instance is kept as
-  which request, where it gave up (`loadp <domain> <code>`, `load …`,
-  `webcontent`, `nodoc`, `js …`, `fetch0 <error> <ms>/<deadline>`,
-  `http <status>`, `direct_fault`, `gate … after <ms>`) and when, for
-  `capture_earlier`. A take's transcription keeps one `dictation_id`
-  however often it is sent.
 - `VoiceCaptureInstanceClient` makes these requests as the signed-in user
-  without the runtime WebView: a hidden `WKWebView` on the account's own
-  named store (the selection and store identifier the account coordinator
-  persisted, read and never written) loads `/api/csrf-token` on the instance
-  origin and runs same-origin `fetch` there. WebKit stays the only owner of
-  the session cookie, `Origin`, and the CSRF pair, as for the Workbench.
+  without the runtime WebView: a hidden `WKWebView` loads `/api/csrf-token`
+  on the instance origin and runs same-origin `fetch` there, so `Origin` and
+  the CSRF pair are WebKit's. The selection and the store identifier the
+  account coordinator persisted are read and never written.
+- That hidden view is on a store of the client's own, in memory only
+  (`WKWebsiteDataStore.nonPersistent()`), not on the account's (2026-11-30).
+  On the account's store it shared WebKit's connection pool with the page:
+  a request made with the App's port closed left a connection there that
+  took the page at the return (the direct path's section below). Once its
+  document has loaded (`/api/csrf-token` needs no session) and before any
+  request, the store is given the instance's session cookie from the
+  account's named store (`InstanceSessionCopy`): that one
+  cookie (`__Host-vibe_remote_session`, for exactly that host, `Secure`,
+  `HttpOnly`, path `/`), through WebKit's cookie store. It is the only
+  native code handed that cookie; the cookie is not logged, kept in a
+  property or written to disk, and nothing is copied back (the instance
+  renews by sliding, and sign-out revokes the session by its id). The order
+  is deliberate: a process that has made no WebView yet (launched in the
+  background for a take) is answered "no cookies" at once by WebKit,
+  whatever the store holds, until something has been loaded. If the
+  instance answers a request 401 `remote_access_login_required`, the
+  session is copied again and that request made once more (a kept take
+  keeps its client, and the account may have signed in since). A cookie store that does not answer within
+  3 s at the load fails the request as unreachable (`session no_answer`),
+  never as signed out; at the second copy the instance's 401 stands (it
+  refused the request before doing anything with it, so a message POST is
+  not one that "may have arrived"). The store ends with the view; an account change waits for
+  the view as before.
+- The client's store has no route of the App, so its requests never pass
+  the App's local listener: they go by WebKit's ordinary path (the tunnel),
+  in front and in the background, under 「仅直连和中继」 too. Nothing waits
+  for the listener and nothing asks its port (the load gate, the
+  background's port check and `direct_fault` are gone with the route). Each
+  request that does not reach the instance is kept as which request, where
+  it gave up (`loadp <domain> <code>`, `load …`, `webcontent`, `nodoc`,
+  `js …`, `fetch0 <error> <ms>/<deadline>`, `http <status>`,
+  `session no_answer`) and when, for `capture_earlier`. A take's
+  transcription keeps one `dictation_id` however often it is sent.
 - The `AvibeLiveActivity` widget extension (`bot.avibe.ios.live-activity`)
   only draws. It has no entitlements, no App Group, and no network; the views
   and their `VoiceCapture.xcstrings` table are also compiled into the App,
@@ -591,8 +610,8 @@ public edge; the shell adds no trust override and sees only ciphertext.
 **Nothing in this shell implements a transport, and `AvibeApp` passes none.**
 Without one, `AppModel` creates no `DirectPathController`: no listener, no
 `proxyConfigurations` write (not even a clear), no `direct` capability,
-`direct.status()` answers `unsupported`, no event, no read or write of the
-listener-fault marker, and a runtime opens exactly as before. The tests hold this from outside the App's code: they count every
+`direct.status()` answers `unsupported`, no event, nothing of the listener's
+recovery, and a runtime opens exactly as before. The tests hold this from outside the App's code: they count every
 call of WebKit's `proxyConfigurations` setter in the process, on any store,
 from before the App exists, and scan the process's listening sockets on any
 address of either family, across launch, opening and switching instances,
@@ -652,14 +671,22 @@ With a transport:
   the background counts its closure before it tells the transport to stop
   (which closes its streams), and a relay whose stream had already failed is
   not counted by a later event.
+  A path is used only once the probation rule has adopted its link
+  (`DirectProbation.swift`, docs/plans/remote-direct-probation.md): after a
+  path died soon after it was taken into use, the next link waits 30 s,
+  then 600 s, before plans, the preference and `direct.status` speak of it,
+  and is probed once a minute meanwhile. The level is kept per account and
+  instance across launches and reported as `path_guard`; with
+  「仅直连和中继」 in effect a link is used at once.
   The background also closes the listening socket;
   the return re-binds the same port, publishes the closure, and only then
   answers a held `direct.status()`, and only for the runtime and store it was
   asked under: a runtime stop or an account change settles held answers as
   `failed`. Nothing is bound and no route is written in the background; a
   first bind under way there is retired (no route points at it), and a
-  return's re-bind that ends there is parked for the next return. That
-  re-bind of the same port is the only recovery in a process.
+  return's re-bind that ends there is parked for the next return. A bind of
+  that port, or its check, that fails is tried again (the listener's
+  recovery, below).
 - **One authority per listener** (`DirectListenerLifecycle`): the phase
   (`idle`, `binding`, `verifying`, `serving`, `closing`, `closed`, `failed`,
   `stopped`), one bind generation, a monotonic "a route was published" fact
@@ -694,43 +721,77 @@ With a transport:
   next stay has its own. The lifecycle applies the deadline at the start of
   every decision it makes, so a listener still neither serving nor failed
   at the deadline is failed for whoever asks next, a late confirmation
-  included; the controller's single wake-up only delivers that. It is a
+  included; the controller's single wake-up only delivers that. A failure
+  like any other: the recovery follows. It is a
   backstop for a process that is running: it does nothing while the App is
   suspended.
 - **The load gate** decides, synchronously and from the route table and
-  the phase alone, whether the shell may create or reload a runtime's
-  WebView: open with no route on the current store or a serving listener;
-  held while a routed listener is closed for the background or being bound
-  again; the fault once it failed. An open that meets a held gate stays on
-  the loading route in one slot owned by its runtime identity; Retry is
-  shown and acted on only while open; the WebView's own automatic loads
-  (its first load and the reload after its web content process ended) pass
-  the same gate where they are made, and one that meets a held gate is kept
-  as one pending bit, made once when the gate opens and dropped by the
-  fault or the controller's invalidation. The controller announces each
-  change that is not the fault (the background close, a settled return);
-  nothing waits on a timer.
-- **The listener fault** (accepted for the internal trial, 2026-11-12;
-  narrowed to one terminal failure, 2026-11-13). Any failure of the current
-  bind, of its ownership check, or of the listening socket, before or after
-  a route, is terminal for the process: direct is never authorized again,
-  no listener is made again, and nothing is re-bound or rewritten. A
-  deliberate close, a stale generation, or a replaced attempt is never a
-  failure, and an ordinary loss of the direct path is not one either: it
-  falls back to the public origin for new connections, without a relaunch.
-  Each runtime whose host is routed on the current store shows the existing
-  failure view with "Connection lost — reopen the app" (`zh-Hans`:
-  "连接中断，请重新打开 App") and no Retry; one opened under the fault gets no
-  WebView. Status reads for a routed host get the bridge error `failed` from
-  the moment the failure is recorded, and no event follows. A host with no
-  route keeps WebKit's normal path and is not interrupted. The fault writes
-  one marker in the App's preferences; the next launch with a transport
-  consumes it in `AppModel.init` and runs that whole launch without a path
-  controller, on the public origin. The launch after that uses the
-  transport again. The marker is written before the fault is shown, by
-  every path that delivers it; that a `mark()` call returned says nothing
-  about the disk. The cost: a single transient failure of the first bind
-  loses direct for that launch and the next one.
+  the listener's phase, whether the shell may create or reload a runtime's
+  WebView. Open: no route on the current store, a serving listener, or,
+  after a failed attempt, a port that is closed or refusing (WebKit then
+  leaves it for the public origin by itself; `allowFailover`). Held: a
+  routed listener closed for the background or on its return's first
+  attempt; in the foreground this is always bounded. Fault: something else
+  may hold the port (a bind found it in use), so WebKit would send the
+  host there. It is not terminal: the attempts go on, and
+  it ends when one serves or finds the port merely closed; it holds in the
+  background and across a return too. An open that meets a held or fault gate
+  stays on the loading route in one slot owned by its runtime identity;
+  Retry reloads only while open; the WebView's own automatic loads (its
+  first load and the reload after its web content process ended) pass the
+  same gate where they are made, and one that meets a held or fault gate
+  is kept as one pending bit, made once when the gate opens and dropped by
+  the controller's invalidation. The controller announces each change;
+  nothing in the gate waits on a timer.
+- **The listener's recovery** (2026-11-24, replacing the terminal listener
+  fault of 2026-11-12, which showed "Connection lost — reopen the app" and
+  ran the next launch without a listener). No failure of the listener is
+  terminal. When the bind of the listener's port, its ownership check, or
+  the listening socket fails for a listener a route points at, the
+  controller binds and checks the same port again, attempt after attempt
+  (0.25, 0.5, 1, 2 s apart, then every 5 s), for as long as the App is in
+  the foreground, and says so (`listenerRecovery`: since when in this stay,
+  the last failure, whether something else may hold the port).
+  `docs/plans/remote-direct-ios.md` section 9 has the listener's side.
+  What the shell does with it:
+  - **Nothing is rebuilt.** The runtime, its WebView and its page stay, so
+    what was typed and not sent is still there. A child window stays too.
+  - **Only a runtime whose loads the gate does not let through is
+    covered** (held or fault), so an unrouted host never is, and neither is
+    a routed one whose port is merely closed: its page already loads over
+    the public origin, and direct comes back when the listener serves.
+  - **While its loads wait after an attempt has failed,** or while
+    something else may hold the port: the thin progress line over the
+    page. An ordinary return's first attempt shows nothing; it is over in
+    well under a second. If
+    the page's web content process ended meanwhile, the skeleton stands in
+    for the blank WebView.
+  - **Past `listenerRecoveryPatience`** (10 s, counted from when this
+    stay's recovery began): the existing "can't reach" row over the page
+    (`runtime.open.cached_timeout.*`), or, with no page left, the existing
+    failure screen (`browser.error.*`), both with Retry. No new text. The
+    attempts go on underneath.
+  - **Retry** (`retryListenerRecovery`) asks for an attempt now, in place:
+    the line again while it runs, the message back as soon as it failed
+    too. Nothing asks the user to reopen the App, and no state needs it.
+  - **An open under way** has its own line, rows and failure screen; a
+    held open waits in its slot and goes on when the gate opens. Their
+    Retry is offered under the fault gate too: nothing is reloaded against
+    a port someone else may hold, but the tap binds the port again and the
+    request is kept for that open (`heldRuntimeRetry`, one slot), with the
+    line; it is made by itself as soon as the gate opens, so the user taps
+    once. A newer open, another runtime, or a selection that ended drops
+    it.
+  - **The one cause an attempt cannot cure** is a port someone else holds.
+    The App keeps trying and shows the message with Retry; it is cured
+    when the other holder lets go. The App does not move to another WebKit
+    store to load over the public origin meanwhile.
+  - **No marker.** Nothing is written for the next launch, and every launch
+    with a transport uses it. A launch with a transport removes the
+    earlier version's marker (`avibe.direct.listenerFault`) unread.
+  - Each failure is on record (step, error number, seconds in the
+    background before that stay) in `direct.status()` and on the next
+    rendezvous request, so the instance's log has it.
 - `DirectRouteOwner` is the only writer of `proxyConfigurations` on an
   account data store, which the runtime WebViews and the hidden account
   transport share. A store's route lists exact instance hosts (at most 16 per
@@ -743,6 +804,106 @@ With a transport:
   none.
 
 The time bounds above are proposals for source and tests, not measurements.
+
+### 「仅直连和中继」 and 「线路测速」
+
+The App's side is written against two protocols in `DirectPathSeams.swift`,
+`DirectOnlyControlling` and `DirectPathMeasuring`, which the path controller
+conforms to. Without a conforming controller the App offers neither:
+`directPreference` stays 1, `direct` is refused, and there is no
+`directMeasure`.
+
+- **Setting it.** `AppModel` calls `setDirectOnly` for the host before its
+  route is prepared at every open, and again at each change of the choice;
+  a change opens the instance again where the page was, unless the
+  controller says it takes effect only at the next launch
+  (`directOnlyNeedsRelaunch`, answered as `pendingRelaunch`). Opens under
+  `direct` use the direct path as automatic does. Each load of the
+  instance the view starts calls `noteInstanceLoad` first.
+- **The link.** A loaded page is not reloaded when it arrives. The
+  controller's cut-over waits, up to five seconds, until the host's tunnel
+  connections have carried nothing for a second, closes what is left, and
+  tells the page as a closure. The page opens its stream again and catches
+  up, on the link. Until 2026-11-28 the view was reloaded instead, at every
+  open and every return to the foreground. One reload remains: when the
+  cut-over closes a connection while the page's document is still loading
+  (a navigation of the view started and not finished, the first or a
+  later one, or its cached page still covered), the cut script, stylesheet
+  or first read would not be made again, so the view loads the page again,
+  on the link, and no closure is reported. Whether it was loading is asked
+  before the close.
+- **The control plane's host.** WebKit sends a route's proxy the parent
+  domain of a routed host too (`avibe.bot` for an instance under it;
+  measured 2026-11-28, and `excludedDomains` cannot keep it off without
+  taking the instance's host off the route). The listener refused it, which
+  only fail-over hid: under 「仅直连和中继」 the page's requests to avibe.bot
+  (voice) failed. Now the listener carries one host that has no route of
+  its own: the control plane's host, only while it is exactly the parent
+  domain of a routed host. It goes to that host itself, on port 443,
+  through the public opener and its address policy, under every choice,
+  never over the direct path, in no count of the instance's connections,
+  and fenced by the selection and account like any other plan. Once the
+  last host under it has left its route (the fallback above), it is refused
+  again. The parent of an instance on any other domain is refused as before.
+- **No fail-over while the App is in the background** (automatic hosts,
+  2026-11-29). At the background the App cuts the connections its direct
+  path carries, and WebKit sends a GET that was in flight on one of them
+  again by itself; with fail-over it went on a connection of WebKit's own,
+  which the returned page then rode and no hand-over could close. So the
+  route is written without fail-over first (`closeFailoverForTheBackground`,
+  then a 50 ms wait in place, a guess until a device shows it), and with it
+  again at the return, whatever becomes of the listener. A request the
+  account's own WebView makes to avibe.bot in the background tells the
+  direct path first (`DirectAppRequests.begin` → `beginAppRequest`), and
+  the routes get fail-over back for the rest of that stay; one that began
+  in front and is still under way when the App leaves keeps fail-over for
+  that stay. A return after such a request behaves as before this rule: the
+  connection that request left takes the page. The App's requests to an
+  instance (a voice take, the Lock Screen card's registration) are not of
+  this kind since 2026-11-30: their WebView has a store of its own, so they
+  ask for nothing here and leave nothing in the page's pool.
+- **The App's own requests to the instance under it.** A voice take and the
+  Lock Screen card's registration go by WebKit's ordinary path (the tunnel)
+  from their own store, in front and in the background: the choice is for
+  the page's traffic (Product, 2026-11-28). They no longer open the host's
+  route to fail-over, and no longer put the choice off to the next launch.
+- **Going back to automatic** (`DirectOnlyRevertRules`; `reverted.from` is
+  `direct`) happens only on evidence that this phone reached the instance,
+  counted per bootstrap (an open, a return to the foreground, a drop):
+  two rendezvous the instance answered without a link (a1); a fresh page of
+  the instance and no link within 20 s (a2); three drops within 10 minutes,
+  applied at the next evidence (b); the listener unable to serve in the
+  foreground for 60 s from its first failed attempt that counts, not a
+  first attempt, `waiting`, the background, or anything before a success
+  (c); an open that runs out of time while c's clock runs applies c then,
+  so the choice is never held for good. Rule b records nothing
+  (`reverted` stays null: the page shows automatic and no line); a1, a2
+  and c record when and from what. Not while the choice waits for the
+  next launch. The App then sets the host back with `setDirectOnly(false)`
+  and opens the instance again. Since 2026-11-28 also whenever a strict open
+  fails or runs out of time before its first load (B in "Never locked out").
+- **Never locked out** (Product, 2026-11-28). An open that fails or runs out
+  of time before its first load:
+  - under 「仅直连和中继」 goes back to automatic, with the dated line, and
+    opens again (B);
+  - for an automatic host whose every connection the listener gave up, with
+    none carried, takes the host off the store's route for the rest of the
+    process and opens again by WebKit's own path, as Safari does (C). The
+    next launch tries the listener again.
+  - 重试 on the failure screen tries one more way each press: the first goes
+    back to automatic for a strict instance, or through the listener again;
+    the second and later take the host off the route (C) and open by
+    WebKit's own path.
+- **A drop** (the controller counts one when a lost link has not come back
+  in 10 s) is news, not a fallback: the App opens the instance again once
+  through the route (stop, prepare, open), which is the one pass through
+  the tunnel that can bring the link back.
+- **A sign-in page in front** is never replaced: a2's 20 s do not run
+  while the view is away from the instance; a drop's reopen waits until
+  the view is back on the instance (or its way back fails); a revert is
+  made without the reopen.
+- **Measuring.** `DirectMeasureRunner` runs one measurement at a time and
+  bounds it at 35 s, just above the controller's own 30 s.
 
 ## Mobile account onboarding
 
@@ -938,7 +1099,17 @@ readiness deadline, which a cold WebContent or GPU process launch on a loaded
 simulator can exceed before the request is sent; it retries such an attempt
 within the fixture budget instead of counting it. `ios-shell` uploads any available
 `AvibeTests.xcresult` as `ios-shell-xcresult` after success or failure, including
-compile failures. Signed-in App fixtures require a settled bootstrap and the
+compile failures. The hosted simulator now and then stalls WebKit's processes
+for 30 s or more. A failed test runs once more alone only when its first
+failure is a wait that ran out and its own log lines before that failure show
+such a stall (a WebKit process launch of 20 s or more, a WebKit process
+reported unresponsive, or a fixture bootstrap of 60 s or more); that rerun's
+`AvibeTestsRerun.xcresult` joins the same artifact. An assertion failure, a
+crash, or more than three failed tests fails the job without a rerun
+(`ios/scripts/xctest_stall_retry.py`). A rerun is a warning on the run and a
+line in its job summary, and its matched log lines are kept for 90 days as the
+`ios-simulator-stall` artifact; `python3 ios/scripts/xctest_stall_retry.py
+count` prints how many workflow runs reran a test per week. Signed-in App fixtures require a settled bootstrap and the
 expected account and instance IDs: the picker route alone also occurs after a
 bootstrap error. Fixture request attachments contain elapsed time, method, path,
 and response status, not headers, query strings, or bodies. The password-error
@@ -1354,6 +1525,20 @@ process on the CI runtime can start without leaving account operations
 unbounded. Request and best-effort logout deadlines remain independently
 bounded.
 
+Under XCTest the App is only the unit tests' host (`LaunchServices`): it
+builds a model that starts nothing (no avibe.bot, keychain, notification,
+direct-path or lifecycle work), and no Health sync or App Lock. Every
+fixture shares the host's main thread, so live work there once held every
+fixture's WebView. From the first App fixture on, a test-only watchdog
+prints each main-thread hold over one second with the test it fell in, and keeps printing while it lasts
+(`[main-thread watchdog]` in the run log).
+
+The App calls the notification center only on one serial queue off the main
+thread (`NotificationCenterQueue`), in call order; the delegate and the
+authorization prompt are the exceptions. Some of its calls wait for the
+system's notification service, and one such call on the main thread held
+the CI simulator's App for 120 s.
+
 Runtime teardown has one ownership rule: once an account, instance, or logout
 transition invalidates a runtime controller, no callback may recreate or use
 its primary or child WebView. Delegate, bridge, KVO, observer, delayed-work,
@@ -1510,8 +1695,24 @@ build uses it), the deferred removal of fixture stores (it acts only on WebKit's
 ## TestFlight
 
 PR builds never sign or upload. `.github/workflows/ios-testflight.yml` is the
-only signing path, started by hand (`gh workflow run ios-testflight.yml`, or
-Actions → ios-testflight → Run workflow) and only from `master`. In one job it:
+only signing path, started by hand and only from `master`, with the exact
+commit to build:
+
+```sh
+gh workflow run ios-testflight.yml --ref master -f source_sha=<full 40-character master SHA>
+```
+
+(or Actions → ios-testflight → Run workflow, with `source_sha`). Its `source`
+job proves that commit before anything signs or uploads, and the build stops
+if it can't: the SHA must be full-length and on `master`, its own full master
+CI run must be green by the release backstop's rule
+(`scripts/ci_release_backstop.py`: a master `lint` run for exactly that SHA,
+`push` or `workflow_dispatch`, whose latest attempt succeeded; a cancelled or
+unfinished run never counts), and that run's `ios-shell / simulator` job must
+have succeeded. It prints the run and attempt it trusted
+(`scripts/testflight_source_gate.py`). A merge to `master` after the dispatch
+changes nothing: the build checks out the proven commit and confirms it. Then,
+in one job, it:
 
 1. runs `npm ci`, `npm run build:mobile`, the license notice generation, and
    the bundle verification;
@@ -1572,7 +1773,8 @@ Domains was enabled.
 
 The instance conversation and encrypted health-request notifications are the
 entry points. The configured instance main frame can call
-`health.connect({requestId, pairingCode})`; native consent names the destination,
+`health.connect({requestId, pairingCode, supportedMetrics, requestedMetrics, expansion})`;
+native consent names the destination,
 read-only data groups, automatic synchronization, Agent/model access, and how to
 stop. Its response contains only `state`. Every other `health.*` bridge method
 is unsupported, including on Show pages. Health data never returns through the
@@ -1597,14 +1799,28 @@ or restoration. The help names the manual path through Settings, Privacy &
 Security, Health, and Avibe. It offers no settings shortcut: the public
 App-settings URL did not expose a Health entry in the simulator inspection.
 
-The main app reads steps, activity, workouts and sleep. It backfills 30 days
-and refreshes the most recent eight calendar days on foreground activation and
+The main app reads steps, activity, workouts, sleep, heart rate, resting heart
+rate and heart rate variability (SDNN). It uploads only the instance-supported
+metrics the user has confirmed; missing capability metadata means the original
+four types. New connections backfill 30 days
+and refresh the most recent eight calendar days on foreground activation and
 HealthKit observer delivery. Sleep uses the local 18:00 boundary and interval
 unions. Empty results do not identify denied HealthKit read permission. Device
 credentials and the random installation identifier use private, nonsynchronizing
 ThisDeviceOnly Keychain items. Logout deletes the credential, stops observation,
 cancels uploads and removes local sync state; the non-authenticating installation
 identifier remains for repeat-pairing identification.
+
+Connect requests always cover all supported types not yet confirmed (all types
+for a first connection); agents select individual metrics only when reading.
+Adding metrics to an existing connection requires an explicit connect request,
+`health:2`, native confirmation of the added types, and HealthKit authorization.
+The approved intent is persisted before the shared convergence owner sends its
+manifest. A network failure or native reply timeout retains the committed device,
+upload sequence, outbox, and instance history; existing foreground retry or a
+later system wake/resume reconciles the intent. App launch never prompts for
+permission. Only newly confirmed types receive a 30-day backfill. Expansion preserves the
+existing pairing; the instance keeps the owner's history across pairings either way.
 
 The protected, backup-excluded outbox uses monotonic persisted sequence numbers
 and one background URLSession upload at a time. Payload and execution dependencies
@@ -1664,6 +1880,15 @@ Settings › General › App Lock (Off by default, Immediately, After 1 minute, 
   Face ID device, passcode fallback, and Touch ID iPhone remain device checks.
 
 ## Sharing a Show from the iPhone App
+
+**Add to Home Screen** opens the current Show in an in-app Safari view. On that
+page, tap Share, choose Add to Home Screen (scroll the actions if needed), then
+tap Add. Safari may ask you to sign in separately; Avibe does not copy its login
+into Safari. Owners open `/show/<session-id>/`; recipients keep the authorized
+`/p/<share-id>/` link. This creates no public access and changes no sharing
+permission. Without an available HTTPS address, the panel keeps the remote-access
+guidance. Older shells retain Open in browser and Copy link. The bridge contract
+and validation boundaries are in `docs/plans/ios-show-home-screen.md`.
 
 Open the Show, then its share control. **Share link** passes the existing private,
 restricted, or public address to the iOS system share sheet; sharing never changes
@@ -1754,7 +1979,17 @@ production instance is used.
 
 ## Turn Live Activities
 
-The shell always announces `lockScreenProgress: 1`: `liveActivity.setting`,
+`TurnActivityCoordinator.shipsLockScreenProgress` is the switch. **It is off
+again (11-28)** for the public build until the owner approves the card on his
+phone (off 11-26, on 11-27). Off, the shell does not announce
+`lockScreenProgress`, so no page shows the setting; the setting reads off (the
+user's stored choice is kept for a later switched-on build), nothing starts a card, and a card an earlier build left ends at launch and
+when the App comes to the front. Switching on again also means adding
+`lockScreenProgress: 1` to `NativeShellMetadata.capabilities`. The DEBUG Turn
+card fixture (`TurnActivityFixtureLaunch`) starts its card directly, so the
+layout UI test runs either way.
+
+When shipped, the shell announces `lockScreenProgress: 1`: `liveActivity.setting`,
 `setSetting`, `observe`, and `openSettings`. Version-1 `status`, `start`, and
 `stop` calls return `unsupported`. The shell never announces `liveActivities`,
 so older Web bundles do not activate the retired entry's bridge observers. The

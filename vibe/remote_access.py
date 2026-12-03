@@ -36,8 +36,9 @@ from jwt import PyJWKClient
 from config import paths
 from config.atomic_io import write_atomic
 from config.v2_config import CONFIG_LOCK, V2Config, config_file_lock, config_recovery_refusal
-from vibe import api, cloudflare_network, runtime
+from vibe import api, cloudflare_network, desktop_redeem_evidence, runtime
 from vibe import instance_address, tunnel_quality
+from vibe.binding_admission import pairing_operation, publication_operation, run_pairing_operation
 from vibe.shutdown_diagnostics import register_shutdown_hook
 
 logger = logging.getLogger(__name__)
@@ -206,6 +207,10 @@ class BackendRequestError(Exception):
         self.payload = payload
 
 
+class _CompletedInvalidBackendReply(RuntimeError):
+    """The pinned peer's whole response was read; its success body was not a JSON object."""
+
+
 class AuthorizationRevisionPairingChangedError(ValueError):
     """The caller's revision acknowledgement belongs to an older pairing."""
 
@@ -217,10 +222,34 @@ class AuthorizationResolution:
     policy: str | None = None
     refreshed: bool = False
     reason: str | None = None
+    refresh_pending: bool = False
+
+    def live_retry_deadline(self, *, decided_at: float) -> float | None:
+        """Revisit an unfinished refresh, never extend a positive grant."""
+        return decided_at + AUTHORIZATION_REFRESH_FAILURE_BACKOFF_SECONDS if self.refresh_pending else None
 
     @property
     def current(self) -> bool:
         return self.state == "current" and self.payload is not None
+
+    def live_deadline(self, config, identity, record, *, now):
+        """Next instant this decision may change without any storage change.
+
+        Revision freshness is sampled separately: an equal watermark can be
+        renewed without shortening or extending the signed identity lifetime.
+        """
+        deadlines = [_session_identity_deadline(config, identity)]
+        if record.get('scope_kind') is None:
+            deadlines.append(int(record['expires_at']))
+        if self.policy == 'organization' or (self.policy is None and _authorization_revision_sync_configured(config)):
+            due = session_authorization_refresh_deadline(self.payload or {})
+            if due is None:
+                raise ValueError('missing claims deadline')
+            if due > now:
+                deadlines.append(due)
+            if self.reason in {'authorization_grace', 'authorization_refresh_scheduled'}:
+                deadlines.append(_authorization_grace_end(record))
+        return min(deadlines)
 
 
 @dataclass(frozen=True)
@@ -954,11 +983,14 @@ def current_authorization_revision(
     """Return the current fresh device-synchronized authorization revision."""
 
     snapshot = _load_authorization_revision_snapshot(config)
+    return _fresh_authorization_revision(snapshot, now=time.time() if now is None else now)
+
+
+def _fresh_authorization_revision(snapshot: tuple[int, float] | None, *, now: float) -> int | None:
     if snapshot is None:
         return None
     revision, source_updated_at = snapshot
-    current = time.time() if now is None else now
-    age = current - source_updated_at
+    age = now - source_updated_at
     if age < 0 or age > AUTHORIZATION_REVISION_MAX_AGE_SECONDS:
         return None
     return revision
@@ -1824,19 +1856,31 @@ def _local_ui_healthy(config: V2Config) -> bool:
         return False
 
 
+def _reported_local_version() -> str:
+    from vibe import UNKNOWN_VERSION, __version__
+
+    if __version__ == UNKNOWN_VERSION:
+        return "dev"
+    # Runtime status accepts 80 characters. Mark a clipped version so its
+    # prefix cannot be mistaken for an exact release number. Package versions are ASCII.
+    return __version__ if len(__version__) <= 80 else __version__[:77] + "..."
+
+
 def runtime_status_payload(config: V2Config | None = None, event: str = "heartbeat", last_error: str | None = None) -> dict[str, Any]:
     config = config or V2Config.load()
     current = status(config)
     observed_origin_service = _observed_cloudflared_origin_service()
     payload = {
         "event": event,
-        "local_version": "dev",
+        "local_version": _reported_local_version(),
         "ui_healthy": _local_ui_healthy(config),
         "tunnel_running": bool(current.get("running")),
         "cloudflared_found": bool(current.get("binary_found")),
         "expected_origin_service": origin_service_for_pairing(config),
         "direct_paths_enabled": bool(config.remote_access.vibe_cloud.direct),
     }
+    if payload["direct_paths_enabled"] is False:
+        payload["direct_state"] = "off_by_user"
     if observed_origin_service:
         payload["observed_origin_service"] = observed_origin_service
     quality = current.get("tunnel_quality")
@@ -1875,14 +1919,27 @@ def report_runtime_status(config: V2Config | None = None, event: str = "heartbea
                 direct_lifecycle.runtime_status_request(config)
                 if payload.get("direct_paths_enabled") is True else None
             )
+            lifecycle = direct_lifecycle.active_lifecycle()
+            if runtime_status_ticket is not None and lifecycle is not None:
+                payload.update(lifecycle.report_fields(runtime_status_ticket))
         except Exception:
             direct_lifecycle = None
             runtime_status_ticket = None
-        result = _json_request(
-            f"{cloud.backend_url.rstrip('/')}/api/v1/instances/{request_instance_id}/runtime-status",
-            payload,
-            timeout=5.0,
-        )
+        try:
+            result = _json_request(
+                f"{cloud.backend_url.rstrip('/')}/api/v1/instances/{request_instance_id}/runtime-status",
+                payload,
+                timeout=5.0,
+            )
+        except BackendRequestError as exc:
+            # Only the credential verifier's exact status/code pairs are decisions.
+            # A timeout, proxy refusal or policy outage neither renews nor revokes.
+            definitive = {401: 'invalid_device_secret', 403: 'instance_credential_mismatch',
+                          404: 'instance_not_found', 409: 'instance_inactive'}
+            if (runtime_status_ticket is not None and exc.status in definitive
+                    and exc.payload.get('error') == definitive[exc.status]):
+                direct_lifecycle.accept_runtime_status_response(runtime_status_ticket, {'direct_access_allowed': False})
+            raise
         _clear_availability_cooldown(source="runtime_status")
         try:
             if direct_lifecycle is not None:
@@ -2332,17 +2389,37 @@ def _device_json_request(
 
 
 def sync_authorization_revision_once(
-    config: V2Config | None = None,
+    config: V2Config | None = None, *, monitor=None,
 ) -> dict[str, Any]:
     """Refresh the current paired-instance authorization watermark."""
 
     if not _AUTHORIZATION_REVISION_SYNC_LOCK.acquire(blocking=False):
         return {"ok": False, "error": "authorization_revision_sync_in_progress"}
+    observation = "unknown"
+    observe = False
+    fallback = False
     try:
         config = config or V2Config.load()
+        if monitor is not None and not monitor.due(config, time.monotonic()):
+            return {"ok": False, "error": "authorization_revision_deferred"}
         if not _authorization_revision_sync_configured(config):
             return {"ok": False, "error": "authorization_revision_sync_not_configured"}
-        result = _device_json_request(config, "GET", "authorization-revision")
+        if monitor is None:
+            result = _device_json_request(config, "GET", "authorization-revision")
+        else:
+            from vibe.binding_health import read_revision
+            observe = True
+            try:
+                result = read_revision(config)
+            except BackendRequestError:
+                # The validated reader raises this only for the exact device rejection.
+                raise
+            except (OSError, ValueError, RuntimeError, http.client.HTTPException):
+                # Split DNS and proxy virtual addresses may make pairing validation
+                # unavailable on a working installation. Keep its established,
+                # authenticated watermark transport; it never supplies a verdict.
+                fallback = True
+                result = _device_json_request(config, 'GET', 'authorization-revision')
         instance_address.note_generation_hint(result.get("hostname_generation"))
         revision = _replace_authorization_revision(
             config,
@@ -2358,14 +2435,20 @@ def sync_authorization_revision_once(
             )
         except Exception:
             logger.warning("Authorization revision context update failed", exc_info=True)
+        if not fallback:
+            observation = "accepted"
         return {"ok": True, "authorization_revision": revision}
     except BackendRequestError as exc:
         error = exc.payload.get("error")
+        if not fallback and exc.status == 401 and exc.payload == {"error": "invalid_device_secret"}:
+            observation = "rejected"
         return {
             "ok": False,
             "error": error if isinstance(error, str) and error else "authorization_revision_sync_failed",
         }
     except Exception as exc:
+        if monitor is not None and config is None:
+            monitor.reset()
         error = str(exc)
         if error not in {
             "authorization_revision_regressed",
@@ -2374,7 +2457,76 @@ def sync_authorization_revision_once(
             error = "authorization_revision_sync_failed"
         return {"ok": False, "error": error}
     finally:
-        _AUTHORIZATION_REVISION_SYNC_LOCK.release()
+        try:
+            if observe:
+                monitor.observe(config, observation, time.monotonic())
+        except Exception:
+            logger.warning("Binding health observation could not be recorded")
+        finally:
+            _AUTHORIZATION_REVISION_SYNC_LOCK.release()
+
+
+# Three normal 20-second redeem timeouts (four 15-second polling ticks).
+_DESKTOP_REPLAY_GRACE_SECONDS = 60
+
+
+def _desktop_replay_delay() -> int:
+    """Scheduling hint only: explicit Desktop retries do not wait for this."""
+    from vibe.binding_admission import OperationBusy, admitted
+
+    try:
+        # The current dispatch (including a renewed grant) atomically replaces
+        # this file. The operation's prepared_at may predate it by hours.
+        age = time.time() - _pending_pairing_path().stat().st_mtime
+        if 0 <= age < _DESKTOP_REPLAY_GRACE_SECONDS:
+            return max(1, int(_DESKTOP_REPLAY_GRACE_SECONDS - age))
+        # A slow live request can outlast the grace period. Only select work
+        # when no foreground lease is held. Release before network I/O so a
+        # returning Desktop can still prepare/retry; replay rechecks the exact
+        # record under its own shared admission. Clock rollback also uses this
+        # liveness check instead of indefinitely postponing abandoned work.
+        with admitted('pairing'):
+            return 0
+    except (OperationBusy, OSError):
+        return 15
+
+
+def _drive_pending_pairing() -> tuple[bool, int]:
+    """One scheduled recovery step; a journal always preempts probing the old key.
+
+    Never recreate a claim, fill missing evidence, or supply new redemption
+    inputs here. The two replay entry points acquire admission and recheck the
+    observed operation against protected storage before they do any work.
+    """
+    from vibe.binding_admission import reset_in_progress
+    if reset_in_progress():
+        from vibe import binding_reset
+        try:
+            binding_reset.resume()
+        except Exception:
+            # Leave unreadable, stale or interrupted intents fenced. Do not log
+            # journal contents or interpret a recovery error as a credential verdict.
+            return True, 60
+        return True, 1
+    record, error = _read_pending_pairing_record()
+    if error:
+        return True, 60
+    if record is None or _issuer_replay_refused(record):
+        return False, 0  # A terminal outcome remains readable, but owns no worker.
+    if record['phase'] == 'prepared' and record.get('redeem_request') and (
+        record.get('personal_claim') or record.get('desktop_enrollment')
+    ) and not record.get('desktop_failure'):
+        if record.get('desktop_enrollment') and (delay := _desktop_replay_delay()):
+            return True, delay
+        result = _retry_installation_pairing(record)
+    elif record['phase'] in ('redeemed', 'applied'):
+        result = _persist_pairing(None, device_name=record['device_name'], operation_id=record['operation_id'])
+    else:
+        return True, 60  # Legacy ambiguous / terminal / not yet authorized. No automatic dispatch.
+    if result.get('ok'):
+        return True, 1  # Reload the new generation on the next tick, including its Off choice.
+    retry = result.get('retry_after_seconds')
+    return True, min(60, max(1, retry)) if type(retry) is int else 0
 
 
 def start_authorization_revision_polling(
@@ -2389,9 +2541,35 @@ def start_authorization_revision_polling(
     global _AUTHORIZATION_REVISION_POLL_STARTED
 
     def loop() -> None:
+        from vibe.binding_health import RevisionMonitor
+        from vibe.binding_admission import reset_in_progress
+        monitor = RevisionMonitor()
+        retry_delay = 1
+        retry_at = 0.
         while True:
-            result = sync_authorization_revision_once()
+            pending = True
+            if time.monotonic() >= retry_at:
+                try:
+                    pending, delay = _drive_pending_pairing()
+                except Exception:
+                    pending, delay = True, 0
+                if pending:
+                    retry_at = time.monotonic() + max(retry_delay, delay)
+                    retry_delay = min(60, retry_delay * 2)
+                else:
+                    retry_delay = 1
+                    retry_at = 0.
+            if pending:
+                monitor.reset()
+                if not reset_in_progress():
+                    # Recovery owns the verdict, not the still-current session's
+                    # watermark. Reload config after the replay, even when it failed.
+                    sync_authorization_revision_once(monitor=None)
+                time.sleep(max(1, min(interval_seconds, retry_at - time.monotonic())))
+                continue
+            result = sync_authorization_revision_once(monitor=monitor)
             if not result.get("ok") and result.get("error") not in {
+                "authorization_revision_deferred",
                 "authorization_revision_sync_not_configured",
                 "authorization_revision_sync_in_progress",
             }:
@@ -3039,6 +3217,14 @@ def start_status_heartbeat(config: V2Config | None = None, interval_seconds: int
     def loop() -> None:
         while True:
             _report_runtime_status_async(None, event="heartbeat")
+            # The last minute of a session's traffic is logged here when no
+            # later request comes to log it (direct_path_use).
+            try:
+                from vibe import direct_path_use
+
+                direct_path_use.counts.flush()
+            except Exception:
+                pass
             time.sleep(interval_seconds)
 
     with _STATUS_HEARTBEAT_LOCK:
@@ -3169,6 +3355,9 @@ def _recovery_refusal_locked(*, manual: bool, emergency: bool, now: float) -> st
             return "route_optimization_debounce"
         return None
     next_attempt = _parse_timestamp(_RECOVERY_STATE.get("next_attempt_at"))
+    # Shared floor even after success, cooldown clearing, or a trigger change.
+    if last_attempt is not None and now < last_attempt + QUALITY_SAMPLE_SECONDS:
+        return "route_optimization_auto_wait"
     # An outage supersedes performance debt, but not the bounded outage retry.
     if emergency and _RECOVERY_STATE.get("last_trigger") != "availability":
         return None
@@ -3413,6 +3602,10 @@ def _fresh_active_comparison_snapshot(
 def _optimization_refused(current: dict[str, Any], error: str, now: float) -> dict[str, Any]:
     recovery = _recovery_payload()
     retry_at = recovery.get("next_attempt_at") if error == "route_optimization_auto_wait" else None
+    if error == "route_optimization_auto_wait":
+        last = _parse_timestamp(recovery.get("last_attempt_at"))
+        if last is not None and now < last + QUALITY_SAMPLE_SECONDS:
+            retry_at = tunnel_quality.utc_timestamp(max(last + QUALITY_SAMPLE_SECONDS, _parse_timestamp(retry_at) or 0))
     if error == "route_optimization_debounce":
         last = _parse_timestamp(recovery.get("last_attempt_at"))
         if last is not None:
@@ -3423,7 +3616,9 @@ def _optimization_refused(current: dict[str, Any], error: str, now: float) -> di
     }
 
 
-def optimize_route(config: V2Config | None = None, *, trigger: str = "manual") -> dict[str, Any]:
+def optimize_route(
+    config: V2Config | None = None, *, trigger: str = "manual", automatic_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Reserve one evaluation; never put manual intent behind automatic debt."""
 
     global _RECOVERY_THREAD
@@ -3440,7 +3635,7 @@ def optimize_route(config: V2Config | None = None, *, trigger: str = "manual") -
                 refusal = _recovery_refusal_locked(manual=manual, emergency=True, now=now)
             if refusal in {"route_optimization_evaluating", "remote_access_busy", "route_optimization_debounce"}:
                 return _optimization_refused(current, refusal, now)
-            previous = _fresh_active_comparison_snapshot(current, trigger=trigger, now=now)
+            previous = _fresh_active_comparison_snapshot(current, trigger=trigger, now=now) if manual else automatic_snapshot
             if previous is None:
                 return _optimization_refused(current, "route_optimization_evidence_unavailable", now)
             effective_trigger = trigger
@@ -3528,6 +3723,9 @@ def _start_candidate_connector(
     *,
     pin_attempt: str | None = None,
 ) -> tuple[int, str]:
+    from vibe.binding_health import connector_start_denial
+    if reason := connector_start_denial(config):
+        raise RuntimeError(reason)
     metrics_url = _allocate_metrics_url()
     candidate_pid = runtime.spawn_background(
         _connector_command(binary, metrics_url),
@@ -3583,6 +3781,9 @@ def _promote_candidate_connector(
     registered_only: bool = False,
 ) -> dict[str, Any]:
     with _connector_lifecycle(), _CONNECTOR_LOCK:
+        from vibe.binding_health import connector_start_denial
+        if reason := connector_start_denial(V2Config.load()):
+            raise RuntimeError(reason)
         state = _read_state() or {}
         active = state.get("active") if isinstance(state.get("active"), dict) else {"pid": _read_pid()}
         candidate = state.get("candidate")
@@ -3638,7 +3839,32 @@ def _drain_tracked_connector(connector: dict[str, Any]) -> bool:
 def _public_probe_session() -> requests.Session:
     """Use the host's effective proxy and CA environment for public probes."""
 
-    return requests.Session()
+    session = requests.Session()
+    session.mount('https://', tunnel_quality.HealthProbeAdapter())
+    return session
+
+
+class _OriginControlTarget:
+    """Worker-owned last observed ingress; log rotation isn't a configuration change."""
+
+    def __init__(self):
+        self.generation = self.observed = None
+
+    def resolve(self, generation, config, public_url, cover):
+        # Runs in the origin worker; even localhost family resolution may block.
+        if generation != self.generation:
+            self.generation, self.observed = generation, None
+        expected = origin_service_for_pairing(config)
+        self.observed = _observed_cloudflared_origin_service() or self.observed
+        if self.observed and self.observed.rstrip('/') != expected:
+            raise ValueError('Active connector has a different origin')
+        return expected + '/health', urllib.parse.urlsplit(public_url).netloc, cover
+
+
+def _origin_probe_session() -> requests.Session:
+    session = requests.Session()
+    session.trust_env = False  # Never use a proxy or netrc to reach the listener.
+    return session
 
 
 def _measure_promoted_route(
@@ -3712,6 +3938,8 @@ def _run_tail_protocol_recovery(
     config: V2Config,
     binary: str,
     previous: dict[str, Any],
+    *,
+    manual: bool = False,
 ) -> tuple[str, str, dict[str, Any] | None]:
     previous_path = previous.get("request_path")
     previous_protocol = str(previous.get("protocol") or "unknown")
@@ -3803,7 +4031,10 @@ def _run_tail_protocol_recovery(
 
     candidate_protocols = [previous_protocol]
     if configured_protocol == "auto":
-        candidate_protocols.append(_tail_candidate_protocol(config, previous_protocol))
+        alternate = _tail_candidate_protocol(config, previous_protocol)
+        # Automatic admission bought one matched trial, not a second switch
+        # using the first candidate's uncontrolled public measurement.
+        candidate_protocols = [previous_protocol, alternate] if manual else [alternate]
     for candidate_protocol in candidate_protocols:
         candidate_path, candidate_connector = activate_and_measure(candidate_protocol)
         candidate_snapshot = (
@@ -3941,6 +4172,7 @@ def _run_route_optimization(
                 loaded,
                 binary,
                 previous,
+                manual=manual,
             )
             _finish_recovery(
                 trigger=recovery_trigger,
@@ -4139,6 +4371,9 @@ def _exited_connector_requested(config: V2Config | None) -> bool:
     # A path that is not a regular file (one a stop could not remove) is no request.
     if not cloud.enabled or not cloud.tunnel_token or not _connector_requested_path().is_file():
         return False
+    from vibe.binding_health import connector_start_denial
+    if connector_start_denial(config):
+        return False
     return (
         _cloudflared_pid_state(_read_pid()) in {"dead", "other"}
         and _state_connector("candidate") is None
@@ -4213,6 +4448,9 @@ def _quality_monitor_loop(
     request_probe = tunnel_quality.BackgroundRequestPathProbe(
         _public_probe_session, attempts=REQUEST_PATH_PROBE_ATTEMPTS, timeout=REQUEST_PATH_PROBE_TIMEOUT_SECONDS,
     )
+    origin_probe = tunnel_quality.BackgroundOriginControl(_origin_probe_session, request_probe)
+    origin_target = _OriginControlTarget()
+    matched = tunnel_quality.MatchedRouteWindow()
     try:
         while quality_path == _quality_state_path() and quality_path.parent.exists():
             started_at = time.monotonic()
@@ -4243,22 +4481,8 @@ def _quality_monitor_loop(
                 loaded = V2Config.load()
             except Exception:
                 loaded = None
-            try:
-                connection_runtime.observe_pins(
-                    pin_window, loaded, active=active, pid_state=_cloudflared_pid_state(active_pid), sample=sample,
-                    interval_seconds=interval_seconds,
-                )
-            except _ConnectorLifecycleBusy:
-                pass
-            except Exception:
-                logger.warning("Could not evaluate tunnel pin recovery", exc_info=True)
             if sample is not None and sample.ready:
                 restart_schedule = _ConnectorRestartSchedule()
-            if _restart_exited_connector(loaded, restart_schedule, started_at):
-                # This tick's samples describe the exited connector. The next tick
-                # samples the new one and resets the request window for its pid.
-                time.sleep(max(0.1, interval_seconds - (time.monotonic() - started_at)))
-                continue
             configured_protocol = _configured_protocol(loaded) if loaded is not None else "auto"
             effective_protocol = _effective_protocol(active, sample)
             _normalize_recovery_schedule(legacy=False, now=time.time())
@@ -4272,10 +4496,37 @@ def _quality_monitor_loop(
                 and _pending_tail_rollback() is None
                 and recovery_state not in {"evaluating", "draining"}
             )
-            request_path_sample = request_probe.poll(
-                (active.get("pid"), active.get("started_at"), metrics_url, effective_protocol, public_health_url),
-                public_health_url if probe_allowed else None,
-            )
+            bind = (loaded.ui.setup_host, _effective_ui_port(loaded)) if loaded is not None else None
+            context = (active.get("pid"), active.get("started_at"), metrics_url, effective_protocol, public_health_url, bind)
+            tick = time.monotonic()
+            request_path_sample = request_probe.poll(context, public_health_url if probe_allowed else None, window_start=tick)
+            # On healthy routes one control suffices. Cover the full duration when a
+            # public window fails, slows, or the configured policy suspects the route.
+            suspect = (request_path_sample and (not all(request_path_sample.successes)
+                                               or max(request_path_sample.latency_ms, default=0) >= 250))
+            automatic = loaded is not None and loaded.remote_access.vibe_cloud.enabled and _automatic_recovery_enabled(loaded)
+            profile = _configured_optimization_profile(loaded) if automatic else 'balanced'
+            cover = bool(probe_allowed and automatic and (suspect or _QUALITY_EVALUATOR.recovery_trigger(profile=profile)))
+            def target(generation=context[:3], cfg=loaded, url=public_health_url, cover=cover):
+                return origin_target.resolve(generation, cfg, url, cover)
+            origin_sample = origin_probe.poll(context, target if probe_allowed else None, window_start=tick)
+            matched.observe(context, request_path_sample, origin_sample, now=time.monotonic())
+            try:
+                # Pin rescue times confirmed registration loss, even while another
+                # candidate owns the lane. Don't erase the timer's input on pause.
+                connection_runtime.observe_pins(
+                    pin_window, loaded, active=active, pid_state=_cloudflared_pid_state(active_pid),
+                    sample=sample, interval_seconds=interval_seconds,
+                    allow_trial=not running or tunnel_quality.fast_origin(origin_sample, time.monotonic()),
+                )
+            except _ConnectorLifecycleBusy:
+                pass
+            except Exception:
+                logger.warning("Could not evaluate tunnel pin recovery", exc_info=True)
+            if _restart_exited_connector(loaded, restart_schedule, started_at):
+                # Never evaluate the generation we just replaced.
+                time.sleep(max(0.1, interval_seconds - (time.monotonic() - started_at)))
+                continue
             # poll() returns the preceding window. Bound freshness by its start,
             # not collection time (a machine can sleep between the two ticks).
             connection_runtime.observe_public_path(loaded, active, probe_allowed, request_path_sample, previous_probe_tick)
@@ -4305,6 +4556,12 @@ def _quality_monitor_loop(
                             snapshot["recovery"] = _recovery_payload()
                         if not _persist_quality_snapshot(snapshot, expected_path=quality_path):
                             return
+                        if automatic and tunnel_quality.fast_origin(origin_sample, time.monotonic()):
+                            trigger, recovery_snapshot = _QUALITY_EVALUATOR.automatic_decision(snapshot, sample, matched, profile)
+                            if trigger:
+                                # Admission and generation check share this lifecycle lock. Don't
+                                # substitute status()'s unpaired display window at reservation.
+                                optimize_route(loaded, trigger=trigger, automatic_snapshot=recovery_snapshot)
             except _ConnectorLifecycleBusy:
                 pass
             except OSError:
@@ -4319,19 +4576,6 @@ def _quality_monitor_loop(
                 != (snapshot.get("state"), snapshot.get("grade"))
             ):
                 _report_runtime_status_async(event="tunnel_quality_changed")
-            optimization_profile = (
-                _configured_optimization_profile(loaded)
-                if loaded is not None
-                else "balanced"
-            )
-            trigger = _QUALITY_EVALUATOR.recovery_trigger(
-                snapshot,
-                profile=optimization_profile,
-            )
-            if running and not metrics_url:
-                trigger = "availability"
-            if trigger and loaded is not None and loaded.remote_access.vibe_cloud.enabled and _automatic_recovery_enabled(loaded):
-                optimize_route(trigger=trigger)
             now = time.monotonic()
             if now - last_report_at >= QUALITY_REPORT_SECONDS:
                 _report_runtime_status_async(event="tunnel_quality")
@@ -4339,6 +4583,7 @@ def _quality_monitor_loop(
             time.sleep(max(0.1, interval_seconds - (time.monotonic() - started_at)))
     finally:
         # Never join a resolver that outlives this monitor.
+        origin_probe.close()
         request_probe.close()
         with _QUALITY_MONITOR_LOCK:
             _QUALITY_MONITOR_STARTED = False
@@ -4640,11 +4885,11 @@ def _normalize_orphaned_recovery_state() -> None:
     _finish_reconciled_recovery("failed")
 
 
-def start_tunnel_quality_monitor(interval_seconds: float = QUALITY_SAMPLE_SECONDS) -> None:
+def start_tunnel_quality_monitor(interval_seconds: float = QUALITY_SAMPLE_SECONDS) -> bool:
     global _PREFERRED_PROTOCOL, _QUALITY_EVALUATOR, _QUALITY_MONITOR_STARTED, _QUALITY_CONTEXT
     with _QUALITY_MONITOR_LOCK:
         if _QUALITY_MONITOR_STARTED:
-            return
+            return True
         _QUALITY_EVALUATOR = tunnel_quality.QualityEvaluator()
         with _RECOVERY_LOCK:
             _RECOVERY_STATE.clear()
@@ -4688,19 +4933,21 @@ def start_tunnel_quality_monitor(interval_seconds: float = QUALITY_SAMPLE_SECOND
             thread.start()
         except Exception:
             _QUALITY_MONITOR_STARTED = False
-            return
+            return False
+        return True
 
 
-def start_runtime_monitoring(config: V2Config | None = None) -> None:
-    """Ensure all UI-owned remote-access workers are running."""
+def start_runtime_monitoring(config: V2Config | None = None) -> bool:
+    """Ensure UI-owned workers; report admission of the connector monitor, not connector health."""
 
-    start_tunnel_quality_monitor()
+    monitor_ready = start_tunnel_quality_monitor()
     start_status_heartbeat(config)
     start_authorization_revision_polling(config)
     from vibe.project_access_sync import start_project_access_sync
 
     start_project_access_sync(config)
     start_resource_acl_sync_polling(config)
+    return monitor_ready
 
 
 def _record_device_access_switch(config, enabled):
@@ -4746,8 +4993,11 @@ def _write_device_access_switch(config, enabled):
 def stop(config: V2Config | None = None) -> dict[str, Any]:
     """Stop the connector and withdraw the request that keeps one running."""
 
+    from vibe import binding_admission as gate
     try:
         with _connector_lifecycle():
+            if gate.reset_in_progress() and not gate.owns_reset_admission():
+                return {'ok': False, 'error': 'reset_in_progress', 'status': 409}
             requested = _connector_requested_path().is_file()
             try:
                 # A new-version Stop can arrive before the first UI startup.
@@ -4849,9 +5099,14 @@ def start(config: V2Config | None = None) -> dict[str, Any]:
         loaded = config or V2Config.load()
     except Exception:
         loaded = None
+    from vibe.binding_admission import reset_in_progress
+    if reset_in_progress():
+        return {'ok': False, 'error': 'reset_in_progress', 'status': 409}
     install_failure = _ensure_cloudflared_pin(loaded)
     try:
         with _connector_lifecycle():
+            if reset_in_progress():
+                return {'ok': False, 'error': 'reset_in_progress', 'status': 409}
             requested = _connector_requested_path().is_file()
             result = _start(loaded or config, record_request=True, install_failure=install_failure)
             if result.get('ok') and not requested and _connector_requested_path().is_file():
@@ -4869,8 +5124,12 @@ def _ensure_cloudflared_pin(config: V2Config | None) -> dict[str, Any] | None:
     _resolve_binary() finds, so a running tunnel keeps its binary.
     """
 
+    from vibe.binding_health import connector_start_denial
+
     cloud = config.remote_access.vibe_cloud if config is not None else None
-    if cloud is None or not cloud.enabled or not cloud.tunnel_token or not _cloudflared_pin_needed(config):
+    if cloud is None or not cloud.enabled or not cloud.tunnel_token or connector_start_denial(config):
+        return None
+    if not _cloudflared_pin_needed(config):
         return None
     # The installer writes one fixed temporary path, so concurrent starts share one download.
     with _CLOUDFLARED_DOWNLOAD_LOCK:
@@ -4911,6 +5170,9 @@ def _start(
             # Unreachable from the restart, whose request check requires a token.
             stop_result = halt(config)
             return {**stop_result, "ok": False, "error": "missing_tunnel_token"}
+        from vibe.binding_admission import reset_in_progress
+        if reset_in_progress():
+            return {'ok': False, 'error': 'reset_in_progress', 'started': False}
         if record_request:
             try:
                 _connector_requested_path().parent.mkdir(parents=True, exist_ok=True)
@@ -4922,6 +5184,9 @@ def _start(
                 # The connector still starts; without the request the monitor
                 # just does not restart it if it exits.
                 logger.warning("Could not record the tunnel connector request", exc_info=True)
+        from vibe.binding_health import rejected_at
+        if rejected_at(config) is not None:
+            return {"ok": False, "error": "binding_rejected", "started": False}
         binary = _resolve_binary(config)
         if not binary:
             # Callers download before taking the lifecycle lock; a request recorded
@@ -5151,11 +5416,11 @@ def _json_request_to_validated_backend(
             if response.status >= 400:
                 raise BackendRequestError(response.status, _backend_error_payload(response_body))
             try:
-                parsed_response = json.loads(response_body.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError) as exc:
-                raise RuntimeError(str(exc)) from exc
+                parsed_response = json.loads(response_body.decode("utf-8"), object_pairs_hook=_unique_pairing_object)
+            except (UnicodeDecodeError, ValueError, RecursionError):
+                raise _CompletedInvalidBackendReply("backend returned invalid JSON") from None
             if not isinstance(parsed_response, dict):
-                raise RuntimeError("backend returned non-object JSON")
+                raise _CompletedInvalidBackendReply("backend returned non-object JSON")
             return parsed_response
         except BackendRequestError:
             raise
@@ -5282,10 +5547,19 @@ def _proxy_tunnel_headers(proxy: urllib.parse.SplitResult) -> dict[str, str]:
     return headers
 
 
+def _unique_pairing_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("ambiguous pairing response")
+    return result
+
+
 def _backend_error_payload(response_body: bytes) -> dict[str, Any]:
     try:
-        parsed = json.loads(response_body.decode("utf-8")) if response_body else {}
-    except (UnicodeDecodeError, ValueError):
+        # Duplicate keys are not a definitive issuer error (in particular, not
+        # the exact expired/unconsumed proof used by a released Desktop).
+        parsed = json.loads(response_body.decode("utf-8"), object_pairs_hook=_unique_pairing_object) if response_body else {}
+    except (UnicodeDecodeError, ValueError, RecursionError):
         parsed = {}
     if not isinstance(parsed, dict):
         parsed = {}
@@ -5490,16 +5764,39 @@ class _PairingRevocationUnavailable(RuntimeError):
     """The pending pairing revocation fence could not be persisted."""
 
 
+# Only the admitted Desktop worker installs a guard. An ordinary CLI or service
+# replay owns its own admission; nothing from the caller or journal can set this.
+_pairing_worker = threading.local()
+
+
+@contextmanager
+def _with_pairing_home(check: Callable[[], None]):
+    previous = getattr(_pairing_worker, "check_home", None)
+    _pairing_worker.check_home = check
+    try:
+        yield
+    finally:
+        _pairing_worker.check_home = previous
+
+
+def _check_pairing_home() -> None:
+    check = getattr(_pairing_worker, "check_home", None)
+    if check is not None:
+        check()
+
+
 @contextmanager
 def _pairing_persist_lock():
     """Enter the existing config lock while preserving body exceptions."""
 
+    _check_pairing_home()
     lock = config_file_lock()
     try:
         lock.__enter__()
     except Exception as exc:
         raise _PairingLockUnavailable(str(exc)) from exc
     try:
+        _check_pairing_home()
         yield
     except BaseException as exc:
         if not lock.__exit__(type(exc), exc, exc.__traceback__):
@@ -5525,6 +5822,16 @@ _PAIRING_IDENTITY_FIELDS = (
     "instance_secret",
     "session_secret",
 )
+
+
+def pairing_identity_settings_changed(previous: V2Config | None, candidate: V2Config) -> bool:
+    """The settings API may toggle access, but not install or erase its identity."""
+    source = (previous or V2Config.default()).remote_access.vibe_cloud
+    target = candidate.remote_access.vibe_cloud
+    return any(
+        getattr(source, field) != getattr(target, field)
+        for field in _PAIRING_IDENTITY_FIELDS if field != "enabled"
+    )
 
 
 def _pending_pairing_dir(*, create: bool = False) -> Path:
@@ -5564,9 +5871,9 @@ def _pairing_identity_fingerprint(identity: Mapping[str, Any]) -> str:
     ).hexdigest()
 
 
-def _pairing_target_identity(result: Mapping[str, Any], session_secret: str) -> dict[str, Any]:
+def _pairing_target_identity(result: Mapping[str, Any], session_secret: str, *, enabled: bool = True) -> dict[str, Any]:
     values = {
-        "enabled": True,
+        "enabled": enabled,
         **{field: result.get(field, "") for field in _PAIRING_REQUIRED_FIELDS},
         **{field: result.get(field, "") for field in _PAIRING_SEAL_EXTRA_FIELDS},
         "session_secret": session_secret,
@@ -5589,7 +5896,9 @@ def _pairing_response_payload(result: Mapping[str, Any], session_secret: str) ->
     return {
         field: result.get(field)
         for field in (*_PAIRING_REQUIRED_FIELDS, *_PAIRING_SEAL_EXTRA_FIELDS)
-    } | {"session_secret": session_secret}
+    } | {"session_secret": session_secret} | (
+        {"binding_disposition": result["binding_disposition"]} if "binding_disposition" in result else {}
+    )
 
 
 def _validate_pairing_response(result: Any) -> tuple[dict[str, Any] | None, str | None]:
@@ -5615,6 +5924,11 @@ def _read_pending_pairing_record() -> tuple[dict[str, Any] | None, str | None]:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
         return None, f"pending pairing record is unreadable: {exc}"
+    return _validate_pending_pairing_record(payload)
+
+
+def _validate_pending_pairing_record(payload: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """The released reader's compatibility checks, independent of how bytes were read."""
     if not isinstance(payload, dict):
         return None, "pending pairing record must be an object"
     if payload.get("schema_version") != _PENDING_PAIRING_SCHEMA_VERSION:
@@ -5627,6 +5941,8 @@ def _read_pending_pairing_record() -> tuple[dict[str, Any] | None, str | None]:
     source_fingerprint = payload.get("source_fingerprint")
     if not isinstance(source_fingerprint, str) or len(source_fingerprint) != 64:
         return None, "pending pairing record source fingerprint is invalid"
+    if 'source_was_bound' in payload and type(payload['source_was_bound']) is not bool:
+        return None, 'pending pairing source binding flag is invalid'
     source_instance_id = payload.get("source_instance_id")
     if not isinstance(source_instance_id, str):
         return None, "pending pairing record source instance is invalid"
@@ -5664,6 +5980,18 @@ def _read_pending_pairing_record() -> tuple[dict[str, Any] | None, str | None]:
             or not _same_pairing_request(payload, payload.get("backend_url", ""), retry["pairing_key"])
         ):
             return None, "pending Desktop redemption request is invalid"
+        if personal:
+            from vibe.personal_claim_client import is_constrained_key
+
+            disposition = desktop.get("binding_disposition")
+            key = (retry or {}).get("pairing_key", "")
+            if "binding_disposition" in desktop or key.startswith("vrp2_"):
+                if disposition not in ("existing", "new") or not is_constrained_key(key) or not source_instance_id:
+                    return None, "invalid constrained claim request"
+                if phase in {"redeemed", "applied"} and (
+                    not isinstance(payload.get("pairing"), dict) or payload["pairing"].get("binding_disposition") != disposition
+                ):
+                    return None, "invalid constrained pairing receipt"
     if phase in {"redeemed", "applied"}:
         pairing = payload.get("pairing")
         target_identity = payload.get("target_identity")
@@ -5678,8 +6006,10 @@ def _read_pending_pairing_record() -> tuple[dict[str, Any] | None, str | None]:
             return None, "pending pairing record session_secret is invalid"
         if _pairing_identity_fingerprint(target_identity) != payload.get("target_fingerprint"):
             return None, "pending pairing record target fingerprint is invalid"
+        if type(target_identity.get("enabled")) is not bool:
+            return None, "pending pairing target preference is invalid"
         if _pairing_identity_fingerprint(
-            _pairing_target_identity(normalized, pairing["session_secret"])
+            _pairing_target_identity(normalized, pairing["session_secret"], enabled=target_identity["enabled"])
         ) != payload.get("target_fingerprint"):
             return None, "pending pairing record target identity is invalid"
     if phase == "retirement_pending":
@@ -5694,6 +6024,7 @@ def _read_pending_pairing_record() -> tuple[dict[str, Any] | None, str | None]:
 
 
 def _write_pending_pairing_record(record: Mapping[str, Any]) -> Path:
+    _check_pairing_home()
     path = _pending_pairing_path()
     _pending_pairing_dir(create=True)
     write_atomic(path, json.dumps(dict(record), ensure_ascii=False, indent=2, sort_keys=True))
@@ -5707,6 +6038,7 @@ def _retire_pending_pairing(*, operation_id: str) -> bool:
         return False
     if record is None or record.get("operation_id") != operation_id:
         return True
+    _check_pairing_home()
     path = _pending_pairing_path()
     try:
         path.unlink()
@@ -5759,37 +6091,41 @@ def _retire_prepared_pairing_claim(
         return False, False
 
 
+def _record_desktop_reply(
+    claim: Mapping[str, Any], result: dict[str, Any], kind: desktop_redeem_evidence.Disposition,
+    *, legacy_failure: str | None = None,
+) -> dict[str, Any]:
+    """Record only a completed reply to this prepared dispatch; never retire its reservation."""
+    try:
+        with _pairing_persist_lock():
+            current, error = _read_pending_pairing_record()
+            if error:
+                return {"ok": False, "error": "pairing_recovery_invalid"}
+            if (current is None or not desktop_redeem_evidence.same_request(current, claim)
+                    or not claim.get("desktop_dispatch") or (kind == "ended_unknown" and current != claim)):
+                return {"ok": False, "error": "pairing_superseded_after_redeem",
+                        "pairing": {"ok": False, "recoverable": False}}
+            # Exact expiry is a fact about this immutable key/request, even if
+            # a duplicate was sent meanwhile. Never attribute it to that sender.
+            saved = dict(current)
+            if legacy_failure is not None:
+                saved["desktop_failure"] = legacy_failure  # closed legacy display/renewal value only
+            saved["desktop_reply"] = desktop_redeem_evidence.receipt(saved, kind, claim["desktop_dispatch"])
+            _write_pending_pairing_record(saved)
+            return result
+    except (OSError, _PairingLockUnavailable):
+        return {"ok": False, "error": "pairing_retirement_failed", "pairing": {"ok": False, "recoverable": True}}
+
+
 def _pairing_failure_after_claim(
     claim: Mapping[str, Any],
     result: dict[str, Any],
 ) -> dict[str, Any]:
-    """Return a definitive failure after retiring its prepared claim."""
-
-    # Desktop's installation reservation survives a failed grant. A later grant
-    # for this same operation must not cause another cloud instance to be made.
-    if claim.get("desktop_enrollment"):
-        try:
-            with _pairing_persist_lock():
-                record, error = _read_pending_pairing_record()
-                if (
-                    not error and record and _same_pairing_claim_request(record, claim)
-                    and record.get("desktop_enrollment") and record["phase"] == "prepared"
-                ):
-                    _write_pending_pairing_record({
-                        **record, "desktop_failure": str(result.get("error") or "pairing_failed"),
-                    })
-                    return result
-                # Never fall through to retirement after a stale Desktop result,
-                # including when the replacement request is still prepared.
-                return {
-                    "ok": False, "error": "pairing_superseded_after_redeem",
-                    "pairing": {"ok": False, "recoverable": False},
-                }
-        except (OSError, _PairingLockUnavailable):
-            return {
-                "ok": False, "error": "pairing_retirement_failed",
-                "pairing": {"ok": False, "recoverable": True},
-            }
+    """For non-Desktop pairing: retire the prepared claim after a definitive failure."""
+    if "desktop_enrollment" in claim:
+        # Even an unclassified legacy result must never reach generic retirement.
+        return {"ok": False, "error": "pairing_redeem_indeterminate",
+                "pairing": {"ok": False, "recoverable": True}}
     retired, marker_persisted = _retire_prepared_pairing_claim(
         claim=claim,
         cause=str(result.get("error") or "pairing_failed"),
@@ -5858,15 +6194,18 @@ def _pairing_local_write_preflight() -> str | None:
         pass  # fresh install: save_config seeds defaults
     except Exception as exc:
         return f"config load failed: {exc}"
+    _check_pairing_home()
     config_path = paths.get_config_path()
     try:
         _probe_atomic_parent(config_path.parent)
+        _check_pairing_home()
         _probe_atomic_parent(_pending_pairing_dir())
         pending_path = _pending_pairing_path()
         if pending_path.exists() and not pending_path.is_file():
             return f"pending pairing record is not a regular file: {pending_path}"
     except Exception as exc:
         return f"local pairing state is not writable: {exc}"
+    _check_pairing_home()
     try:
         with config_file_lock():
             pass  # the save itself takes this lock; prove it is acquirable now
@@ -5943,6 +6282,7 @@ def _new_pairing_claim(
         "source_fingerprint": _pairing_identity_fingerprint(source_identity),
         "source_instance_id": str(source_identity.get("instance_id") or ""),
         "source_backend_url": str(source_identity.get("backend_url") or ""),
+        **({"source_registry_binding": device_binding(config)} if source_identity.get("instance_id") else {}),
         "backend_url": backend_url,
         "device_name": device_name,
         "session_secret": secrets.token_urlsafe(32),
@@ -5961,7 +6301,7 @@ def _config_for_pairing_record(record: Mapping[str, Any]) -> dict[str, Any]:
         "remote_access": {
             "provider": "vibe_cloud",
             "vibe_cloud": {
-                "enabled": True,
+                "enabled": record["target_identity"]["enabled"],
                 "backend_url": pairing["backend_url"],
                 "instance_id": pairing["instance_id"],
                 "instance_kind": pairing.get("instance_kind") or "",
@@ -5980,6 +6320,22 @@ def _config_for_pairing_record(record: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _continue_requested_after_pairing(config: V2Config) -> dict[str, Any] | None:
+    """Refresh a previously requested connector; never turn an existing installation On."""
+    if not _connector_requested_path().is_file():
+        return None
+    install_failure = _ensure_cloudflared_pin(config)
+    try:
+        with _connector_lifecycle():
+            # stop() serialized with this check wins even if the user switched
+            # Off after redeem or while the binary was being prepared.
+            if not _connector_requested_path().is_file():
+                return None
+            return _start(config, record_request=False, install_failure=install_failure)
+    except _ConnectorLifecycleBusy:
+        return {'ok': False, 'error': 'remote_access_busy', 'started': False}
+
+
 def _pairing_result_status(config: V2Config, *, start_result: dict[str, Any] | None = None) -> dict[str, Any]:
     result = {**status(config), "ok": True, "pairing": {"ok": True}}
     if start_result is not None:
@@ -5995,8 +6351,40 @@ def _pairing_identity_revoked(base_config: V2Config | None, candidate_config: V2
     return previous.is_runtime_paired() and not current.is_runtime_paired()
 
 
-def _stop_direct_lifecycle_before_pairing_discard(base_config: V2Config | None) -> None:
-    """Fence a previously opted-in UI owner before retiring its pairing keys."""
+def _release_direct_lifecycle_after_refused_change(base_config: V2Config | None, token: str | None) -> None:
+    """Best effort: reopen only the direct-path stop this refused unbind made. Never raises."""
+    if base_config is None or not base_config.remote_access.vibe_cloud.direct or not isinstance(token, str):
+        return
+    try:
+        from vibe import direct_lifecycle
+
+        if direct_lifecycle.active_lifecycle() is not None:
+            direct_lifecycle.release_pairing_suspension(token)
+            return
+        from vibe import runtime
+
+        if runtime.recorded_ui_is_gone():
+            return  # A UI that starts later begins unsuspended.
+        from core.show_pages import SHOW_CLI_EVENT_TOKEN_HEADER, show_cli_event_token
+
+        with requests.Session() as client:
+            client.trust_env = False
+            client.post(
+                f"{origin_service_for_pairing(base_config)}/api/remote-access/direct/release",
+                headers={"X-Vibe-Show-Client": "cli", SHOW_CLI_EVENT_TOKEN_HEADER: show_cli_event_token()},
+                json={"token": token},
+                timeout=(1.0, 5.0),
+                allow_redirects=False,
+            )
+    except Exception:
+        logger.warning("Could not reopen the direct path after a refused unbind", exc_info=True)
+
+
+def _stop_direct_lifecycle_before_pairing_discard(base_config: V2Config | None) -> str | None:
+    """Fence a previously opted-in UI owner before retiring its pairing keys.
+
+    Returns that stop's token when one was made, so only it can be undone.
+    """
 
     # Read the persisted/base choice, never the candidate: ON -> OFF can
     # still have a running owner, while OFF must retain the old pairing save
@@ -6010,11 +6398,12 @@ def _stop_direct_lifecycle_before_pairing_discard(base_config: V2Config | None) 
     except ImportError:
         return
     if lifecycle is not None:
-        if not direct_lifecycle.stop_for_pairing_change():
+        token = direct_lifecycle.suspend_for_pairing_change()
+        if token is False:
             raise _PairingRevocationUnavailable(
                 "direct access lifecycle could not stop before certificate retirement"
             )
-        return
+        return token
     if not base_config.remote_access.vibe_cloud.is_runtime_paired():
         return
     try:
@@ -6062,6 +6451,8 @@ def _stop_direct_lifecycle_before_pairing_discard(base_config: V2Config | None) 
         raise _PairingRevocationUnavailable(
             "UI direct access lifecycle did not confirm certificate retirement safety"
         )
+    token = payload.get("token")
+    return token if isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token) else None
 
 
 def prepare_pairing_revocation(
@@ -6142,32 +6533,60 @@ def complete_pairing_revocation(operation_id: str | None) -> bool:
     return True
 
 
+def _bound_http_pair_forbidden(config: V2Config, pending=None) -> bool:
+    # Off is a connection preference, not a release of the existing authority.
+    cloud = config.remote_access.vibe_cloud
+    return bool(config_recovery_refusal(config, "remote_access") or cloud.instance_id or cloud.instance_secret
+                or cloud.session_secret or cloud.client_id or cloud.tunnel_token
+                or (pending and pending.get("source_instance_id")))
+
+
 def pair(
     pairing_key: str, backend_url: str, device_name: str = "avibe", *,
-    desktop_enrollment: Any = None,
+    desktop_enrollment: Any = None, unbound_only: bool = False,
 ) -> dict[str, Any]:
     from vibe import desktop_local_instance
 
     pairing_key = (pairing_key or "").strip()
+    if pairing_key.startswith("vrp2_"):
+        return {"ok": False, "error": "invalid_pairing_key"}  # Requires the exact constrained journal.
     if desktop_enrollment is not None:
         try:
-            return _pair_desktop(pairing_key, backend_url, device_name, desktop_enrollment)
+            return run_pairing_operation('desktop', _pair_desktop, pairing_key, backend_url, device_name, desktop_enrollment)
         except desktop_local_instance.LocalInstanceError as exc:
             return {"ok": False, "error": exc.code, "status": exc.status}
         except (OSError, _PairingLockUnavailable):
             return {"ok": False, "error": "pairing_local_write_unavailable", "status": 503}
+    if not pairing_key and not unbound_only:
+        # The Desktop client retries without its key. This read selects only a
+        # candidate: _retry_installation_pairing checks the entire request under lock.
+        record, _ = _read_pending_pairing_record()
+        if record and record.get('desktop_enrollment') and record['phase'] == 'prepared' and record.get('redeem_request'):
+            return _resume_installation_request(record)
+    return _pair_key(pairing_key, backend_url, device_name, unbound_only=unbound_only)
+
+
+@pairing_operation
+def _pair_key(pairing_key, backend_url, device_name, *, unbound_only):
+    from vibe import desktop_local_instance
+
     if not pairing_key:
         # The existing recovery owner can resume a Desktop redemption after a
         # process restart, without requiring the UI to retain its pairing key.
         record, error = _read_pending_pairing_record()
-        if not error and record and record.get("redeem_request") and record["phase"] == "prepared":
+        if unbound_only:
             try:
-                return _retry_installation_pairing(record)
-            except desktop_local_instance.LocalInstanceError as exc:
-                return {"ok": False, "error": exc.code, "status": exc.status}
-            except (OSError, _PairingLockUnavailable):
+                with _pairing_persist_lock():
+                    record = desktop_local_instance._pending()
+                    if _bound_http_pair_forbidden(desktop_local_instance._config(), record):
+                        return {"ok": False, "error": "local_operator_required", "status": 403}
+            except (OSError, desktop_local_instance.LocalInstanceError, _PairingLockUnavailable):
                 return {"ok": False, "error": "pairing_recovery_unavailable", "status": 503}
-        return _persist_pairing(None, device_name=device_name)
+            if not record:
+                return {"ok": False, "error": "missing_pairing_key"}
+        if not error and record and record.get("redeem_request") and record["phase"] == "prepared":
+            return _resume_installation_request(record)
+        return _persist_pairing(None, device_name=device_name, operation_id=record["operation_id"] if unbound_only else None)
     backend, backend_url_error = _normalize_pairing_backend_url(backend_url)
     if backend_url_error or backend is None:
         return {"ok": False, "error": backend_url_error or "invalid_pairing_backend_url"}
@@ -6208,7 +6627,9 @@ def pair(
                 current_config = V2Config.load()
             except FileNotFoundError:
                 current_config = V2Config.default()
-            pending, _ = _read_pending_pairing_record()
+            pending, error = _read_pending_pairing_record()
+            if unbound_only and (error or _bound_http_pair_forbidden(current_config, pending)):
+                return {"ok": False, "error": "local_operator_required", "status": 403}
             if pending is not None and _same_pairing_request(pending, backend.base_url, pairing_key):
                 duplicate_operation_id = str(pending["operation_id"])
             else:
@@ -6233,7 +6654,7 @@ def pair(
     return _redeem_pairing_claim(claim, backend, {
         "pairing_key": pairing_key,
         "device_name": device_name,
-        "local_version": "dev",
+        "local_version": _reported_local_version(),
         "origin_service": origin_service,
     })
 
@@ -6244,18 +6665,22 @@ def _with_redeem_request(claim, backend_url: str, device_name: str, key: str) ->
         "request_fingerprint": _pairing_request_fingerprint(backend_url, key, claim["session_secret"]),
         "redeem_request": {
             "pairing_key": key, "redeem_request_id": secrets.token_urlsafe(32), "device_name": device_name,
-            "local_version": "dev", "origin_service": origin_service_for_pairing(),
+            "local_version": _reported_local_version(), "origin_service": origin_service_for_pairing(),
         },
     }
 
 
+@pairing_operation
 def pair_personal_claim(*, key: str, backend_url: str, device: str, revision: str, installation: str,
-                        subject: str, claim_id: str, instance_id: str, hostname: str) -> dict[str, Any]:
+                        subject: str, claim_id: str, instance_id: str, hostname: str,
+                        binding_disposition: str | None = None) -> dict[str, Any]:
     """Atomic handoff into the same request-bound pairing journal used by Desktop."""
     from vibe import desktop_local_instance as local
     from storage.importer import ensure_sqlite_state
 
+    _check_pairing_home()
     _run_pending_deferred_context_migration()
+    _check_pairing_home()
     ensure_sqlite_state()
     with _pairing_persist_lock():
         config, identity, pending = local._config(), local._installation_id(), local._pending()
@@ -6263,9 +6688,19 @@ def pair_personal_claim(*, key: str, backend_url: str, device: str, revision: st
             return {"ok": False, "error": "local_binding_changed"}
         if pending and (pending["phase"] != "prepared" or pending.get("desktop_enrollment")):
             return {"ok": False, "error": "local_instance_conflict"}
+        from vibe.personal_claim_client import is_constrained_key
+        if binding_disposition is not None:
+            if (pending and not _issuer_replay_refused(pending) or
+                    binding_disposition not in ("existing", "new") or not is_constrained_key(key)
+                    or not config.remote_access.vibe_cloud.instance_secret or not config.remote_access.vibe_cloud.instance_id):
+                return {"ok": False, "error": "local_binding_changed"}
+        elif key.startswith("vrp2_") or config.remote_access.vibe_cloud.instance_secret or config.remote_access.vibe_cloud.instance_id:
+            return {"ok": False, "error": "local_binding_changed"}
         claim = _with_redeem_request(_new_pairing_claim(config, backend_url, device), backend_url, device, key)
         claim["personal_claim"] = {"claim_id": claim_id, "installation_id": installation, "account_id": subject,
                                    "instance_id": instance_id, "public_url": "https://" + hostname}
+        if binding_disposition is not None:
+            claim["personal_claim"]["binding_disposition"] = binding_disposition
         _write_pending_pairing_record(claim)
     return _retry_installation_pairing(claim)
 
@@ -6292,26 +6727,53 @@ def _pair_desktop(
         if claim["phase"] == "prepared":
             if config.remote_access.vibe_cloud.instance_id:
                 raise desktop_local_instance.LocalInstanceError("local_binding_changed")
-            replace_expired_grant = (
-                claim.get("desktop_failure") == "pairing_key_expired"
-                and pairing_key
-                and not _same_pairing_request(claim, backend.base_url, pairing_key)
-            )
+            if not desktop_redeem_evidence.prepared(claim):
+                raise desktop_local_instance.LocalInstanceError("local_enrollment_unavailable", 503)
+            different_key = bool(pairing_key) and not _same_pairing_request(claim, backend.base_url, pairing_key)
+            replace_expired_grant = different_key and desktop_redeem_evidence.disposition(claim) == "expired_unconsumed"
             if claim.get("redeem_request") and not replace_expired_grant:
-                if pairing_key and not _same_pairing_request(claim, backend.base_url, pairing_key):
+                if different_key and not (
+                    claim.get("desktop_failure") == "pairing_key_expired" and "desktop_reply" not in claim
+                ):
                     raise desktop_local_instance.LocalInstanceError("local_instance_conflict")
+                # A historical display string cannot prove expiry. Replay *only*
+                # its saved request; no new key is installed on this invocation.
             else:
                 if not pairing_key or not isinstance(device_name, str) or not device_name.strip():
                     raise desktop_local_instance.LocalInstanceError("invalid_request", 400)
                 claim = _with_redeem_request(claim, backend.base_url, device_name, pairing_key)
                 claim.pop("desktop_failure", None)
+                claim.pop("desktop_reply", None)
+                claim.pop("desktop_dispatch", None)
                 _write_pending_pairing_record(claim)
     if claim["phase"] in {"redeemed", "applied"}:
         return _persist_pairing(None, device_name=device_name, operation_id=claim["operation_id"])
     return _retry_installation_pairing(claim)
 
 
+def _issuer_replay_refused(record):
+    return bool(record and record.get('phase') == 'prepared'
+                and (record.get('personal_claim') or {}).get('binding_disposition') in ('existing', 'new')
+                and record.get('replay_outcome') == 'issuer_replay_refused')
+
+
+def _resume_installation_request(record):
+    from vibe import desktop_local_instance
+
+    try:
+        return _retry_installation_pairing(record)
+    except desktop_local_instance.LocalInstanceError as exc:
+        return {'ok': False, 'error': exc.code, 'status': exc.status}
+    except (OSError, _PairingLockUnavailable):
+        return {'ok': False, 'error': 'pairing_recovery_unavailable', 'status': 503}
+
+
 def _retry_installation_pairing(claim: Mapping[str, Any]) -> dict[str, Any]:
+    kind = 'desktop' if claim.get('desktop_enrollment') else 'pairing'
+    return run_pairing_operation(kind, _retry_admitted_installation_pairing, claim)
+
+
+def _retry_admitted_installation_pairing(claim):
     from vibe import desktop_local_instance
 
     with _pairing_persist_lock():
@@ -6325,6 +6787,16 @@ def _retry_installation_pairing(claim: Mapping[str, Any]) -> dict[str, Any]:
             )) != claim["source_fingerprint"]
         ):
             return {"ok": False, "error": "local_binding_changed", "status": 409}
+        if _issuer_replay_refused(claim):
+            return {'ok': False, 'error': 'issuer_replay_refused', 'status': 409}
+        if claim.get("desktop_enrollment"):
+            # No wire change: keep the same redeem_request_id. Persist a new
+            # local dispatch generation *before* I/O, even for an exact replay.
+            # If resolution, transport or the process fails, there is no reply.
+            if not desktop_redeem_evidence.prepared(claim):
+                return {"ok": False, "error": "pairing_recovery_invalid"}
+            claim = desktop_redeem_evidence.begin(claim)
+            _write_pending_pairing_record(claim)
     backend, error = _normalize_pairing_backend_url(claim["backend_url"])
     if error or backend is None:
         return {"ok": False, "error": error or "invalid_pairing_backend_url"}
@@ -6336,6 +6808,7 @@ def _redeem_pairing_claim(
 ) -> dict[str, Any]:
     """Send only the exact request whose recovery inputs are already durable."""
     origin_service = request_payload["origin_service"]
+    _check_pairing_home()
     try:
         result = _json_request(
             f"{backend.base_url}/api/v1/pairing/redeem",
@@ -6343,6 +6816,7 @@ def _redeem_pairing_claim(
             connection_target=backend,
         )
     except BackendRequestError as exc:
+        _check_pairing_home()
         if claim.get("personal_claim"):
             # Recovery is also reachable from the existing pair route and CLI.
             # The raw upstream body/detail may contain the one-use key or credentials.
@@ -6351,7 +6825,7 @@ def _redeem_pairing_claim(
                 reason = "pairing_request_failed"
             failure = {"ok": False, "error": reason, "status": exc.status}
         else:
-            failure = {"ok": False, **exc.payload, "status": exc.status}
+            failure = {**exc.payload, "ok": False, "status": exc.status}
         retry_after = exc.payload.get("retry_after_seconds")
         if (
             claim.get("redeem_request") and exc.status == 409
@@ -6363,34 +6837,73 @@ def _redeem_pairing_claim(
                 "retry_after_seconds": retry_after,
                 "pairing": {"ok": False, "recoverable": True, "cause": "pairing_redeem_pending"},
             }
+        # This answer is about the exact constrained request. It says no
+        # more replay, NOT that the issuer never committed or rolled back.
+        code = exc.payload.get('error')
+        if (not claim.get('desktop_enrollment') and exc.status == 400 and code == 'pairing_key_expired'
+                and claim.get('redeem_request')):
+            # Non-Desktop: retire the unused key. Legacy Desktop instead seals
+            # dispatch-specific expiry below and retains its enrollment.
+            return _pairing_failure_after_claim(claim, failure)
+        if ((claim.get('personal_claim') or {}).get('binding_disposition') in ('existing', 'new')
+                and ((exc.status == 409 and code == 'registration_indeterminate') or
+                     (exc.status in (400, 401, 403, 404, 409, 410, 422)
+                      and isinstance(code, str) and code in _DEFINITIVE_PAIRING_REDEEM_ERRORS))):
+            with _pairing_persist_lock():
+                current, error = _read_pending_pairing_record()
+                if error or current != claim:
+                    return {'ok': False, 'error': 'local_binding_changed', 'status': 409}
+                _write_pending_pairing_record({**claim, 'replay_outcome': 'issuer_replay_refused'})
+            return {'ok': False, 'error': 'issuer_replay_refused', 'status': 409}
         # Legacy "invalid"/"used" errors collapse several histories. Only the
         # request-bound expired/unconsumed proof permits Desktop grant renewal.
         definitive = (
-            exc.status == 400 and exc.payload.get("error") == "pairing_key_expired"
+            (exc.status == 400 and exc.payload.get("error") == "pairing_key_expired"
+             and exc.payload.get("ok", False) is False)
             if claim.get("redeem_request")
             else _is_definitive_pairing_redeem_failure(exc)
         )
         if definitive:
+            if claim.get("desktop_enrollment"):
+                return _record_desktop_reply(claim, failure, "expired_unconsumed", legacy_failure="pairing_key_expired")
             return _pairing_failure_after_claim(claim, failure)
-        return {
+        outcome = {
             **failure,
             "error": "pairing_redeem_indeterminate",
             "pairing": {"ok": False, "recoverable": bool(claim.get("redeem_request")), "cause": failure.get("error")},
         }
+        if (claim.get("desktop_enrollment") and 300 <= exc.status < 500 and exc.status not in (408, 429)
+                and not (exc.status == 409 and exc.payload.get("error") == "pairing_redeem_pending")):
+            return _record_desktop_reply(claim, outcome, "ended_unknown")
+        return outcome
     except Exception as exc:
-        return {
+        outcome = {
             "ok": False,
             "error": "pairing_redeem_indeterminate",
             **({} if claim.get("personal_claim") else {"detail": str(exc)}),
             "pairing": {"ok": False, "recoverable": bool(claim.get("redeem_request")), "cause": "pairing_request_failed"},
         }
+        if claim.get("desktop_enrollment") and isinstance(exc, _CompletedInvalidBackendReply):
+            # Preserve the existing public recovery response. A completed body is
+            # distinct from a lost reply only in this protected record.
+            return _record_desktop_reply(claim, outcome, "ended_unknown")
+        return outcome
+    _check_pairing_home()
+    personal = claim.get("personal_claim") or {}
+    disposition = personal.get("binding_disposition")
+    if disposition is not None and (not isinstance(result, Mapping) or result.get("binding_disposition") != disposition):
+        # Network dispatch may already have committed. Preserve the exact replay journal;
+        # an unrecognized receipt neither permits local publication nor proves rollback.
+        return {"ok": False, "error": "pairing_redeem_indeterminate", "pairing": {"ok": False, "recoverable": True}}
     normalized_result, response_error = _validate_pairing_response(result)
+    if disposition is not None and (response_error or normalized_result["instance_id"] != personal["instance_id"]
+            or normalized_result["public_url"] != personal["public_url"]):
+        return {"ok": False, "error": "pairing_redeem_indeterminate", "pairing": {"ok": False, "recoverable": True}}
     if response_error:
-        return _pairing_failure_after_claim(claim, {
-            "ok": False,
-            "error": "invalid_pairing_response",
-            "detail": response_error,
-        })
+        failure = {"ok": False, "error": "invalid_pairing_response", "detail": response_error}
+        if claim.get("desktop_enrollment"):
+            return _record_desktop_reply(claim, failure, "ended_unknown", legacy_failure="invalid_pairing_response")
+        return _pairing_failure_after_claim(claim, failure)
     assert normalized_result is not None
     personal = claim.get("personal_claim")
     if personal and (normalized_result["instance_id"] != personal["instance_id"]
@@ -6401,6 +6914,10 @@ def _redeem_pairing_claim(
     instance_kind = _normalized_instance_kind(result.get("instance_kind"))
     origin_update = result.get("tunnel_origin_update")
     if isinstance(origin_update, dict) and origin_update.get("ok") is False:
+        if claim.get("desktop_enrollment"):
+            # An origin sub-result is not a redemption expiry, whatever text it carries.
+            return _record_desktop_reply(claim, {"ok": False, "error": "tunnel_origin_update_failed"},
+                                         "ended_unknown", legacy_failure="tunnel_origin_update_failed")
         return _pairing_failure_after_claim(claim, {
             "ok": False,
             "error": "tunnel_origin_update_failed" if personal else str(origin_update.get("error") or "tunnel_origin_update_failed"),
@@ -6429,6 +6946,7 @@ def _persist_pairing_impl(
     """Claim, apply, and retire one pending pairing under the config lock."""
     from storage.importer import ensure_sqlite_state
 
+    _check_pairing_home()
     try:
         ensure_sqlite_state()
     except Exception as exc:
@@ -6441,6 +6959,7 @@ def _persist_pairing_impl(
             }
         return {"ok": False, "error": "pairing_recovery_unavailable", "detail": str(exc)}
 
+    _check_pairing_home()
     try:
         with config_file_lock():
             pass
@@ -6499,6 +7018,8 @@ def _persist_pairing_impl(
                 or record.get("operation_id") != operation_id
                 or record.get("phase") != "prepared"
                 or (expected_claim is not None and not _same_pairing_claim_request(record, expected_claim))
+                or (expected_claim is not None and expected_claim.get("desktop_enrollment")
+                    and not desktop_redeem_evidence.same_request(record, expected_claim))
             ):
                 return {
                     "ok": False,
@@ -6526,10 +7047,16 @@ def _persist_pairing_impl(
                     "pairing": {"ok": False, "recoverable": False},
                 }
             session_secret = str(record.get("session_secret") or secrets.token_urlsafe(32))
-            target_identity = _pairing_target_identity(result, session_secret)
+            # First pair enables access. A prior complete pairing keeps its own preference,
+            # including Off. Seal that choice alongside the credentials for crash replay.
+            was_bound = bool(current_identity.get("instance_id") and current_identity.get("instance_secret"))
+            target_identity = _pairing_target_identity(
+                result, session_secret, enabled=bool(current_identity["enabled"]) if was_bound else True,
+            )
             record = {
                 **record,
                 "phase": "redeemed",
+                "source_was_bound": was_bound,
                 "pairing": _pairing_response_payload(result, session_secret),
                 "target_identity": target_identity,
                 "target_fingerprint": _pairing_identity_fingerprint(target_identity),
@@ -6598,8 +7125,34 @@ def _persist_pairing_impl(
                     "detail": "a different local identity now owns the pending operation",
                     "pairing": {"ok": False, "recoverable": False},
                 }
+            _check_pairing_home()
             try:
-                config = api.save_config(_config_for_pairing_record(record))
+                from vibe.instance_address import cleanup_publication_lock
+                # Try, never wait in reverse lock order: a #4114 worker may
+                # own the lifecycle lock while reconciling an old connector.
+                # The receipt is already sealed; retry publication when it drains.
+                with _connector_lifecycle(timeout=0), cleanup_publication_lock():
+                    _check_pairing_home()
+                    if current_identity.get("instance_id"):
+                        from storage import device_registry
+                        predecessor = device_binding(current_config)
+                        if record.get("source_registry_binding", predecessor) != predecessor:
+                            return {"ok": False, "error": "local_binding_changed", "status": 409}
+                        device_registry.retire_binding(predecessor, now=int(time.time()))
+                    from vibe import connection_settings as cs
+                    version, pins = cs.journal.for_binding_cutover(current_config)
+                    if version is not None or 'connection_file' in record:
+                        record = {**record, 'connection_file': version}
+                        _write_pending_pairing_record(record)  # before the single config publication
+                    if current_config.remote_access.vibe_cloud.public_relay_trial:
+                        _check_pairing_home()
+                        cs.adopt_host_enrollment()  # legacy adoption belongs only to the old credential
+                    payload = _config_for_pairing_record(record)
+                    payload['remote_access']['vibe_cloud'].update(pins)
+                    # #4114 can restore a previously saved outbound interface
+                    # even while it is offline. This is not a new network edit.
+                    _check_pairing_home()
+                    config = api.save_config(payload, validate_remote_access_network=False) if pins else api.save_config(payload)
             except Exception as exc:
                 logger.warning("pairing save failed after the redeem", exc_info=True)
                 return {
@@ -6628,7 +7181,15 @@ def _persist_pairing_impl(
                 "detail": detail,
                 "pairing": {"ok": False, "reconciling": True},
             }
+        if record.get('connection_file'):
+            from vibe import connection_settings as cs
+            try:
+                _check_pairing_home()
+                cs.journal.retire_version(record['connection_file'])
+            except OSError:
+                return {'ok': False, 'error': 'pairing_retirement_failed', 'pairing': {'recoverable': True}}
         instance_kind = _normalized_instance_kind(record["pairing"].get("instance_kind"))
+        _check_pairing_home()
         try:
             transition = _transition_instance_binding(
                 instance_id=str(record["pairing"]["instance_id"]),
@@ -6675,10 +7236,21 @@ def _persist_pairing_impl(
             # this claim to this exact credential generation. A failed write is resumable.
             from vibe.personal_claim_client import ClaimError
             from vibe.personal_claims import record_bound
+            _check_pairing_home()
             try:
-                record_bound(personal["claim_id"], persisted_identity)
+                record_bound(personal["claim_id"], persisted_identity, **(
+                    {"disposition": personal["binding_disposition"]} if "binding_disposition" in personal else {}
+                ))
             except (OSError, ClaimError):
                 return {"ok": False, "error": "pairing_retirement_failed", "pairing": {"recoverable": True}}
+        from vibe.binding_health import clear_after_publication
+        from vibe.binding_unbind import clear_result
+        _check_pairing_home()
+        try:
+            clear_after_publication()
+            clear_result()  # A later local-only reset must not revive the old unbind result.
+        except OSError:
+            return {"ok": False, "error": "pairing_retirement_failed", "pairing": {"recoverable": True}}
         if not _retire_pending_pairing(operation_id=str(record["operation_id"])):
             return {
                 **status(config),
@@ -6689,11 +7261,23 @@ def _persist_pairing_impl(
             }
 
     assert config is not None
-    start_result = start(config)
-    _report_runtime_status_async(config, event="pair", last_error=start_result.get("error"))
-    return _pairing_result_status(config, start_result=start_result)
+    _check_pairing_home()
+    start_result = None
+    if config.remote_access.vibe_cloud.enabled:
+        # Older sealed records have no source credential flag: preserve their
+        # conservative Off behavior when an instance ID was already present.
+        was_bound = record.get('source_was_bound', bool(record['source_instance_id']))
+        start_result = _continue_requested_after_pairing(config) if was_bound else start(config)
+        if start_result is not None:
+            _check_pairing_home()
+            _report_runtime_status_async(config, event="pair", last_error=start_result.get("error"))
+    result = _pairing_result_status(config, start_result=start_result)
+    if disposition := (record.get("personal_claim") or {}).get("binding_disposition"):
+        result["binding_disposition"] = disposition
+    return result
 
 
+@publication_operation
 def _persist_pairing(
     result: Mapping[str, Any] | None,
     *,
@@ -6961,7 +7545,11 @@ def make_session_cookie(
     device_headers: Mapping[str, str] | None = None,
     account_session_ref: str | None = None,
     account_enroll_before: int | None = None,
+    previous: Mapping[str, Any] | None = None,
+    owner_signed_out: Mapping[str, Any] | None = None,
 ) -> str:
+    """Issue a new session. ``previous`` (from :func:`same_browser_session`) is the session this
+    browser already holds; the new one takes over its device row and it is signed out."""
     cloud = config.remote_access.vibe_cloud
     if not cloud.session_secret:
         raise ValueError("Remote access session secret is not configured")
@@ -7009,7 +7597,8 @@ def make_session_cookie(
     }
     cookie = _encode_session_cookie(cloud.session_secret, payload)
     register_device_session(config, payload, validated_claims, device_headers or {}, fresh=True,
-                            account_session_ref=account_session_ref, account_enroll_before=account_enroll_before)
+                            account_session_ref=account_session_ref, account_enroll_before=account_enroll_before,
+                            previous=previous, owner_signed_out=owner_signed_out)
     return cookie
 
 
@@ -7020,17 +7609,73 @@ def device_binding(config: V2Config) -> str:
     return binding_key(cloud.instance_id, cloud.session_secret)
 
 
-def register_device_session(config, identity, claims, headers, *, fresh=False, account_session_ref=None, account_enroll_before=None):
+def register_device_session(config, identity, claims, headers, *, fresh=False, account_session_ref=None,
+                            account_enroll_before=None, previous=None, owner_signed_out=None):
     from vibe.account_session_revoke import pairing_epoch
-    from storage import device_registry
+    from storage import device_health_registry, device_registry
+    from storage.db import get_cached_sqlite_engine
     from vibe.device_metadata import describe
 
-    device_registry.record_session(
+    replaced = device_registry.record_session(
         device_binding(config), identity, claims['vibe_instance_role'], describe(headers),
         expires_at=identity['auth_time'] + SESSION_ABSOLUTE_TTL_SECONDS, now=int(time.time()), fresh=fresh,
         epoch=pairing_epoch(config) if account_session_ref else None, reference=account_session_ref,
-        account_enroll_before=account_enroll_before,
+        account_enroll_before=account_enroll_before, previous=previous if fresh else None,
+        owner_signed_out=owner_signed_out if fresh else None,
     )
+    if replaced == device_registry.ENDED:
+        from storage.device_account_signout import AccountSignInEnded
+        from vibe.account_signout_worker import notify_committed
+        notify_committed()
+        raise AccountSignInEnded('account_session_signed_out')
+    if replaced:
+        # Committed: close the replaced session's streams, then clear its unused Health codes.
+        old_sid, pending = replaced
+        publish_browser_session_revoked(old_sid)
+        device_health_registry.finish_pending(get_cached_sqlite_engine(), pending)
+
+
+def signed_out_session(config: V2Config, cookie_value: str | None) -> dict[str, Any] | None:
+    """The signed-out session this request's own cookie names, verified with this instance's
+    current secret: its id and the cookie's own deadline (its ``exp``, or ``iat`` + the
+    organization limit). Whether the owner ended it, and whether that is finished, is for
+    ``record_session`` to read under its lock."""
+    identity = parse_session_identity(config, cookie_value, allow_revoked=True)
+    sid = identity.get(_SESSION_BROWSER_ID_KEY) if identity is not None else None
+    if not isinstance(sid, str) or not _SESSION_BROWSER_ID_RE.fullmatch(sid):
+        return None
+    valid_until = int(identity["exp"])
+    if _normalized_instance_kind(config.remote_access.vibe_cloud.instance_kind) == "organization":
+        valid_until = min(valid_until, int(identity["iat"]) + ORGANIZATION_SESSION_TTL_SECONDS)
+    return {"sid": sid, "valid_until": valid_until}
+
+
+def same_browser_session(config: V2Config, cookie_value: str | None, subject: str) -> dict[str, Any] | None:
+    """The session this request's own cookie proves the browser holds, for the same account.
+
+    Only the cookie proves it: no name, user agent, address, device id, or sign-in link. A cookie
+    of another account, a revoked or expired one, or one signed before a re-pair is not a match.
+    """
+    identity = parse_session_identity(config, cookie_value)
+    if identity is None or identity.get("sub") != subject or not session_identity_is_current(identity):
+        return None
+    sid = identity.get(_SESSION_BROWSER_ID_KEY)
+    if not isinstance(sid, str) or not _SESSION_BROWSER_ID_RE.fullmatch(sid):
+        return None
+    issued_at, expires_at, auth_time = int(identity["iat"]), int(identity["exp"]), int(identity["auth_time"])
+    valid_until = expires_at
+    if _normalized_instance_kind(config.remote_access.vibe_cloud.instance_kind) == "organization":
+        # The request check refuses it from iat + the organization limit on, whatever its exp says.
+        valid_until = min(valid_until, issued_at + ORGANIZATION_SESSION_TTL_SECONDS)
+    return {
+        "sid": sid,
+        "binding": identity["_device_binding"],
+        "subject": subject,
+        "auth_time": auth_time,
+        "valid_until": valid_until,
+        # The latest exp any copy of this cookie can carry: what a sign-out tombstones it until.
+        "cap": max(expires_at, auth_time + SESSION_ABSOLUTE_TTL_SECONDS),
+    }
 
 
 def _session_idle_ttl_seconds(instance_kind: object) -> int:
@@ -7137,6 +7782,9 @@ def publish_browser_session_revoked(session_id: str) -> None:
 
 
 def _browser_session_is_revoked(payload: Mapping[str, Any], *, now: int) -> bool:
+    from vibe.binding_admission import reset_in_progress
+    if reset_in_progress():
+        return True
     session_id = payload.get(_SESSION_BROWSER_ID_KEY)
     if session_id is None:
         return False
@@ -7153,6 +7801,13 @@ def _browser_session_is_revoked(payload: Mapping[str, Any], *, now: int) -> bool
         # A sign-out that cannot be read is treated as present.
         logger.warning("browser session revocation lookup failed", exc_info=True)
         return True
+
+
+def _session_identity_deadline(config, payload):
+    expiry = int(payload['exp'])
+    if _normalized_instance_kind(config.remote_access.vibe_cloud.instance_kind) == 'organization':
+        expiry = min(expiry, int(payload['iat']) + ORGANIZATION_SESSION_TTL_SECONDS)
+    return expiry
 
 
 def parse_session_identity(
@@ -7201,10 +7856,7 @@ def parse_session_identity(
     # A cookie keeps the exp it was issued under. Once the instance is an
     # organization, one idle past the organization limit (a Personal cookie
     # from before a reclassification) is no longer accepted.
-    if (
-        _normalized_instance_kind(cloud.instance_kind) == "organization"
-        and current - issued_at >= ORGANIZATION_SESSION_TTL_SECONDS
-    ):
+    if current >= _session_identity_deadline(config, payload):
         return None
     if "auth_time" in payload:
         auth_time = _positive_int(payload.get("auth_time"))
@@ -7244,6 +7896,43 @@ def session_identity_is_current(payload: Mapping[str, Any], *, now: int | None =
     except (TypeError, ValueError):
         return False
     return expires_at > current and not _browser_session_is_revoked(payload, now=current)
+
+
+def _device_health_revision_matches(config: V2Config, payload: Mapping[str, Any]) -> bool:
+    """Read the persisted watermark under config_file_lock; never consult or update the session cache."""
+    try:
+        saved = _read_authorization_revision_payload(_authorization_revision_state_path())
+    except (OSError, RecursionError):
+        return False
+    if (not isinstance(saved, dict) or type(saved.get('schema_version')) is not int or saved['schema_version'] != 1
+            or saved.get('instance_id') != config.remote_access.vibe_cloud.instance_id):
+        return False
+    try:
+        revision = _normalize_authorization_revision(saved.get('authorization_revision'))
+    except ValueError:
+        return False
+    checked = saved.get('source_updated_at')
+    now = time.time()
+    return (type(checked) in (int, float) and now - AUTHORIZATION_REVISION_MAX_AGE_SECONDS <= checked <= now
+            and revision == _authorization_revision_from_claims(payload))
+
+
+def live_authorization_is_current(config: V2Config, payload: Mapping[str, Any], *, now: int) -> bool:
+    """Check the live answer under the pairing and registry write fences, without cloud I/O."""
+    from storage import remote_access_authorization_service
+
+    # Revision sync installs its watermark under the same config lock. It does not revoke
+    # every older subject row, so a still-current row alone cannot authorize this operation.
+    if not session_identity_is_current(payload, now=now) or not _device_health_revision_matches(config, payload):
+        return False
+    record = remote_access_authorization_service.load_reference_record(
+        reference=payload[_SESSION_AUTHORIZATION_REFERENCE_KEY], instance_id=payload['instance_id'],
+        subject=payload['sub'], now=now,
+    )
+    # A second request may have checked the same grant a second later. Compare authority, not timestamps.
+    return bool(record and record['authorization_state'] == 'current' and record['email'] == payload['email']
+                and all(record['claims'].get(key) == payload.get(key)
+                        for key in (*_SESSION_AUTHORIZATION_CLAIM_KEYS, 'vibe_instance_kind')))
 
 
 def _load_authorization_record(
@@ -7328,6 +8017,47 @@ def _load_authorization_record(
         }
 
 
+def _validated_authorization_claims(config, record, *, binding_gate):
+    if not binding_gate:
+        return None
+    if _known_kind_requires_runtime_pairing(config) and not _runtime_pairing_available(config):
+        return None
+    claims = record.get('claims')
+    if not isinstance(claims, Mapping):
+        return None
+    from vibe.authorization import instance_kind_is_unsupported
+
+    if instance_kind_is_unsupported(claims.get('vibe_instance_kind')):
+        return None
+    try:
+        return session_claims_from_oidc(config, claims)
+    except OAuthCodeExchangeError:
+        return None
+
+
+def _authorization_kind_needs_refresh(instance_kind, record):
+    if instance_kind is None or record is None:
+        return False
+    claims = record.get('claims')
+    stored = _normalized_instance_kind(claims.get('vibe_instance_kind')) if isinstance(claims, Mapping) else None
+    return stored != instance_kind if stored is not None else record.get('authorization_state') in ('stale', 'current')
+
+
+def accepted_link_account_context(config, record, *, binding_gate):
+    """Project accepted account evidence, not a browser session or a request to refresh it."""
+    from vibe.authorization import context_from_session_payload
+
+    kind = _normalized_instance_kind(config.remote_access.vibe_cloud.instance_kind)
+    if (not record or record['authorization_state'] != 'current' or kind is None
+            or _authorization_kind_needs_refresh(kind, record)):
+        return None
+    claims = _validated_authorization_claims(config, record, binding_gate=binding_gate)
+    if claims is None:
+        return None
+    return context_from_session_payload({**claims, 'sub': record['subject'], 'email': record['email'],
+                                         'vibe_instance_kind': kind, 'claims_issued_at': record['claims'].get('claims_issued_at')})
+
+
 def _validated_authorization_payload(
     config: V2Config,
     identity: Mapping[str, Any],
@@ -7339,46 +8069,27 @@ def _validated_authorization_payload(
     # Callers that already captured the gate pass it in; this function must
     # not trigger a second live read inside the same evaluation.
     gate = binding_is_ready(config, identity) if binding_gate is None else binding_gate
-    if not gate:
-        return None
-    if (
-        _known_kind_requires_runtime_pairing(config)
-        and not _runtime_pairing_available(config)
-    ):
-        return None
-    claims = record.get("claims")
-    if not isinstance(claims, Mapping):
-        return None
-    from vibe.authorization import instance_kind_is_unsupported
-
-    if instance_kind_is_unsupported(claims.get("vibe_instance_kind")):
-        # A present-but-unrecognized persisted kind (corruption or a newer
-        # release's artifact) is not a legacy no-kind row. Fail closed so the
-        # row revalidates instead of falling through to legacy-current.
+    if _validated_authorization_claims(config, record, binding_gate=gate) is None:
         return None
     payload = dict(identity)
-    payload.update(claims)
+    payload.update(record['claims'])
     reference = record.get("id")
     if isinstance(reference, str):
         payload[_SESSION_AUTHORIZATION_REFERENCE_KEY] = reference
-    try:
-        session_claims_from_oidc(config, claims)
-    except OAuthCodeExchangeError:
-        return None
     return payload
+
+
+def _authorization_grace_end(record: Mapping[str, Any]) -> int:
+    # The canonical decision uses integer time and includes the last second.
+    return int(record.get('last_checked_at') or record.get('created_at') or 0) + ORGANIZATION_AUTHORIZATION_OUTAGE_GRACE_SECONDS + 1
 
 
 def _authorization_within_grace(record: Mapping[str, Any], *, now: int) -> bool:
     try:
-        last_checked_at = int(
-            record.get("last_checked_at")
-            or record.get("created_at")
-            or 0
-        )
+        end = _authorization_grace_end(record)
     except (TypeError, ValueError):
         return False
-    age = now - last_checked_at
-    return 0 <= age <= ORGANIZATION_AUTHORIZATION_OUTAGE_GRACE_SECONDS
+    return end - ORGANIZATION_AUTHORIZATION_OUTAGE_GRACE_SECONDS - 1 <= now < end
 
 
 def _authorization_refresh_due(payload: Mapping[str, Any], *, now: int) -> bool:
@@ -7736,8 +8447,9 @@ def resolve_current_authorization(
     now: int | None = None,
     allow_refresh: bool = True,
     refresh_revoked: bool = False,
+    require_live: bool = False,
 ) -> AuthorizationResolution:
-    """Resolve current access without turning control-plane failure into logout."""
+    """Resolve instance access. require_live never admits from cache or outage grace."""
 
     revision_now = None if now is None else float(now)
     current = int(time.time()) if now is None else now
@@ -7759,6 +8471,13 @@ def resolve_current_authorization(
             "invalid_identity",
             reason="authorization_record_missing",
         )
+    if require_live:
+        if record is not None and record.get('authorization_state') == 'revoked':
+            return AuthorizationResolution('revoked', reason='access_denied')
+        if not allow_refresh or not _runtime_pairing_available(config):
+            return AuthorizationResolution('unavailable', reason='authorization_context_unavailable')
+        # No recent result, personal background refresh, or organization outage grace.
+        return _refresh_authorization_context(config, identity, record, now=current, force=True)
     if record is not None and record.get("authorization_state") == "revoked":
         claims = record.get("claims")
         record_revision = (
@@ -7824,32 +8543,7 @@ def resolve_current_authorization(
         if _authorization_revision_sync_configured(config)
         else None
     )
-    stored_kind = None
-    if record is not None:
-        stored_claims = record.get("claims")
-        if isinstance(stored_claims, Mapping):
-            stored_kind = _normalized_instance_kind(stored_claims.get("vibe_instance_kind"))
-    kindless_current_needs_refresh = (
-        instance_kind is not None
-        and stored_kind is None
-        and record is not None
-        and record.get("authorization_state") == "current"
-    )
-    kind_mismatch = (
-        (
-            instance_kind is not None
-            and stored_kind is not None
-            and stored_kind != instance_kind
-        )
-        or (
-            instance_kind is not None
-            and stored_kind is None
-            and record is not None
-            and record.get("authorization_state") == "stale"
-        )
-        or kindless_current_needs_refresh
-    )
-    if kind_mismatch:
+    if _authorization_kind_needs_refresh(instance_kind, record):
         # A row tagged with the previous kind (or invalidated by a
         # reclassification) must revalidate before EITHER kind-specific
         # policy runs — returning it as current under the new kind would let
@@ -7869,6 +8563,7 @@ def resolve_current_authorization(
             and allow_refresh
         ):
             _schedule_authorization_refresh(config, identity, record, now=current)
+            return AuthorizationResolution("current", payload=payload, policy="personal", refresh_pending=True)
         return AuthorizationResolution("current", payload=payload, policy="personal")
 
     if instance_kind == "organization":
@@ -7893,6 +8588,7 @@ def resolve_current_authorization(
                 payload=payload,
                 policy="organization",
                 reason="authorization_refresh_scheduled",
+                refresh_pending=True,
             )
         if (revision_changed or scheduled_refresh) and allow_refresh:
             refreshed = _refresh_authorization_context(config, identity, record, now=current)
@@ -7905,6 +8601,7 @@ def resolve_current_authorization(
                     payload=payload,
                     policy="organization",
                     reason="authorization_grace",
+                    refresh_pending=allow_refresh and (revision_changed or scheduled_refresh),
                 )
             return AuthorizationResolution(
                 "unavailable",

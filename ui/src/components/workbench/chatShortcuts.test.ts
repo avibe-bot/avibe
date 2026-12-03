@@ -2,9 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   archiveSessionShortcutLabel,
+  findInChatShortcutLabel,
   inForegroundSurface,
   isArchiveSessionChord,
   isArchiveSessionKeydown,
+  isConversationShortcutBlocked,
+  isFindInChatChord,
+  isFindInChatKeydown,
 } from './chatShortcuts';
 
 const chord = (over: Partial<Record<'altKey' | 'ctrlKey' | 'defaultPrevented' | 'metaKey' | 'shiftKey', boolean>> & { code?: string }) => ({
@@ -108,5 +112,81 @@ describe('archiveSessionShortcutLabel', () => {
   it('spells the modifiers out elsewhere', () => {
     vi.stubGlobal('navigator', { platform: 'Linux x86_64', userAgent: 'Mozilla/5.0 (X11; Linux x86_64)' });
     expect(archiveSessionShortcutLabel()).toBe('Ctrl+Shift+D');
+  });
+});
+
+describe('isConversationShortcutBlocked', () => {
+  it('returns false outside a browser document', () => {
+    expect(isConversationShortcutBlocked(null)).toBe(false);
+  });
+});
+
+const stubApple = () => vi.stubGlobal('navigator', { platform: 'MacIntel', userAgent: 'Mozilla/5.0 (Macintosh)' });
+const stubWindows = () => vi.stubGlobal('navigator', { platform: 'Win32', userAgent: 'Mozilla/5.0 (Windows NT 10.0)' });
+
+describe('isFindInChatChord', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('matches only ⌘F on Apple platforms, leaving Ctrl+F (caret forward) to the text field', () => {
+    stubApple();
+    expect(isFindInChatChord(chord({ code: 'KeyF', metaKey: true }))).toBe(true);
+    expect(isFindInChatChord(chord({ code: 'KeyF', ctrlKey: true }))).toBe(false);
+  });
+
+  it('matches only Ctrl+F on other platforms', () => {
+    stubWindows();
+    expect(isFindInChatChord(chord({ code: 'KeyF', ctrlKey: true }))).toBe(true);
+    expect(isFindInChatChord(chord({ code: 'KeyF', metaKey: true }))).toBe(false);
+  });
+
+  it.each([
+    ['Apple', stubApple, { metaKey: true }],
+    ['other', stubWindows, { ctrlKey: true }],
+  ] as const)('rejects Shift, Alt, both Ctrl and ⌘, bare F, and other keys on %s platforms', (_, stub, mod) => {
+    stub();
+    expect(isFindInChatChord(chord({ code: 'KeyF', ...mod, shiftKey: true }))).toBe(false);
+    expect(isFindInChatChord(chord({ code: 'KeyF', ...mod, altKey: true }))).toBe(false);
+    expect(isFindInChatChord(chord({ code: 'KeyF', metaKey: true, ctrlKey: true }))).toBe(false);
+    expect(isFindInChatChord(chord({ code: 'KeyF' }))).toBe(false);
+    expect(isFindInChatChord(chord({ code: 'KeyD', ...mod }))).toBe(false);
+  });
+});
+
+describe('isFindInChatKeydown', () => {
+  const findChord = chord({ code: 'KeyF', metaKey: true });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('fires when the chat surface owns focus', () => {
+    stubApple();
+    expect(isFindInChatKeydown(findChord, elWithClosest(() => false))).toBe(true);
+    expect(isFindInChatKeydown(findChord, null)).toBe(true);
+  });
+
+  it('yields to foreground dialogs, app windows, Show Page mode, or already-handled events', () => {
+    stubApple();
+    expect(isFindInChatKeydown(findChord, elWithClosest((s) => s.includes('[role="dialog"]')))).toBe(false);
+    expect(isFindInChatKeydown(findChord, elWithClosest((s) => s.includes('[role="alertdialog"]')))).toBe(false);
+    expect(isFindInChatKeydown(findChord, elWithClosest((s) => s.includes('[data-window-id]')))).toBe(false);
+    expect(isFindInChatKeydown(findChord, elWithClosest((s) => s.includes('[data-window-owner-id]')))).toBe(false);
+    expect(isFindInChatKeydown(findChord, null, { showPageActive: true })).toBe(false);
+    expect(isFindInChatKeydown({ ...findChord, defaultPrevented: true }, null)).toBe(false);
+  });
+});
+
+describe('findInChatShortcutLabel', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('uses ⌘F on Apple platforms and Ctrl+F elsewhere', () => {
+    stubApple();
+    expect(findInChatShortcutLabel()).toBe('⌘F');
+    stubWindows();
+    expect(findInChatShortcutLabel()).toBe('Ctrl+F');
   });
 });

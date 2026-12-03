@@ -107,6 +107,20 @@ OBSERVATION_OUTCOMES = (
 OBSERVATION_DISCOVERY_OUTCOMES = ("succeeded", "failed", "not_attempted")
 
 
+RenewalProviderCode = Literal[
+    "invalid_grant", "refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated",
+    "token_revoked", "invalid_client", "unauthorized", "refresh_outcome_unknown",
+]
+
+
+@dataclass(frozen=True)
+class SignInRequired:
+    """Only terminal renewal evidence crosses the engine boundary, never provider text."""
+
+    provider_code: RenewalProviderCode | None
+    occurred_at: datetime | None
+
+
 class EngineHealth(str, Enum):
     OK = "ok"
     DEGRADED = "degraded"
@@ -258,6 +272,20 @@ class UpstreamRejection:
     invalid_encrypted_content_block: str | None = None  # "Invalid encrypted_content in <kind> block"
 
 
+@dataclass(frozen=True, repr=False)
+class ProbeText:
+    """Display-only fields, released by the credential owner for an explicit Source test."""
+
+    error_type: str | None = None
+    error_message: str | None = None
+    reply_excerpt: str | None = None
+    body: str | None = None
+    body_format: Literal["json", "text"] | None = None
+    truncated: bool = False
+    # Closed engine-local admission evidence, independent of permission to display body strings.
+    credential_error: Literal["auth_not_found", "auth_unavailable", "session_auth_unavailable"] | None = None
+
+
 @dataclass(frozen=True)
 class RawCallOutcome:
     """Uninterpreted per-call result. Classification is L2's job, not L1's."""
@@ -314,8 +342,13 @@ class RawCallOutcome:
     # and provider ``request-id`` values cannot be conflated. The client and
     # provenance writer re-validate this tuple before persistence.
     response_correlation_ids: tuple[tuple[str, str], ...] = ()
+    # Closed diagnostic fields only. Not classification or retry inputs.
+    thread_error_fields: tuple[tuple[str, str], ...] = ()
     # Identity captured by the engine admission, not by a later evidence writer.
     engine_release: str | None = None
+    # Display-only structured upstream error.code; never an input to routing or retry.
+    upstream_policy_code: str | None = None
+    probe_text: ProbeText | None = field(default=None, repr=False)
 
 
 class ObservationOutcome(str, Enum):
@@ -861,6 +894,18 @@ class EngineAdapter(Protocol):
         No credential, account identity, card handle, vendor body or upstream
         error text crosses this boundary.
         """
+        ...
+
+    async def subscription_renewal_mark(
+        self, source_id: str, vendor: str, credential_ref: str, identity: str, *, confirm: bool = False,
+    ) -> bool:
+        """Check, or persist, v8 provenance on this grant's Avibe-owned metadata."""
+        ...
+
+    async def subscription_sign_in_required(
+        self, bindings: Mapping[str, tuple[str, str]],
+    ) -> dict[str, SignInRequired]:
+        """Read terminal renewal flags for the supplied Source → (vendor, grant ref) bindings without starting an engine."""
         ...
 
     async def subscription_quota(self, source_id: str, vendor: str, credential_ref: str) -> dict[str, Any]:

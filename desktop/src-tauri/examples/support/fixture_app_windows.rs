@@ -6,7 +6,7 @@ static FAIL: Mutex<Option<String>> = Mutex::new(None);
 
 /// Archive-only boundary: role/receipt owners execute normally, but physical
 /// presentation never reaches AppKit. Hidden WebViews still run real scripts.
-pub fn physical(window: &tauri::Window, effect: &str) -> tauri::Result<()> {
+pub fn physical<R: tauri::Runtime>(window: &tauri::Window<R>, effect: &str) -> tauri::Result<()> {
     let visible = window.is_visible()?;
     let focused = window.is_focused()?;
     println!(
@@ -18,6 +18,12 @@ pub fn physical(window: &tauri::Window, effect: &str) -> tauri::Result<()> {
         return Err(std::io::Error::other("fixture physical window escaped hidden policy").into());
     }
     Ok(())
+}
+
+pub fn hidden_activation(window: &WebviewWindow) -> bool {
+    assert!(!window.is_visible().unwrap() && !window.is_focused().unwrap());
+    println!("{}", serde_json::json!({"event":"show_activation_suppressed","label":window.label()}));
+    true
 }
 
 /// A native popup's parent attachment can order it visible during build.
@@ -55,6 +61,7 @@ pub async fn pause(phase: &str) {
     }
 }
 pub fn main(app: &AppHandle) {
+    app.manage(crate::show_entry::Entries::default());
     crate::build_main_window(app, None, false, None).expect("actual main builder");
 }
 pub fn navigation(view: &Webview, url: &Url) -> Option<bool> {
@@ -71,11 +78,39 @@ pub fn navigation(view: &Webview, url: &Url) -> Option<bool> {
 }
 pub fn invoke(invoke: tauri::ipc::Invoke) -> bool {
     let handler: Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync> =
-        Box::new(tauri::generate_handler![crate::open_app_window]);
+        Box::new(tauri::generate_handler![
+            crate::open_app_window,
+            crate::show_entry::desktop_show_install,
+            crate::show_entry::desktop_show_status
+        ]);
     handler(invoke)
 }
 pub fn control(app: &AppHandle, command: serde_json::Value) {
     match command["operation"].as_str().unwrap() {
+        "refresh-local" => {
+            let coordinator = app.state::<instance_client::Client>().coordinator.clone();
+            tauri::async_runtime::spawn(async move {
+                coordinator.refresh_local().await;
+                println!("{}", serde_json::json!({"event":"local_descriptor_refreshed"}));
+            });
+            return;
+        }
+        "open-installed-entry" => {
+            let app = app.clone();
+            let key = command["key"].as_str().unwrap().to_owned();
+            tauri::async_runtime::spawn(async move {
+                crate::show_entry::fixture_open_installed(&app, key).await;
+            });
+            return;
+        }
+        "show-entry" => {
+            let app = app.clone();
+            let entry = serde_json::from_value(command["entry"].clone()).unwrap();
+            tauri::async_runtime::spawn(async move {
+                crate::show_entry::fixture_receive(&app, entry).await;
+            });
+            return;
+        }
         "hold" => {
             *HOLD.lock().unwrap() = Some(command["phase"].as_str().unwrap().into());
         }

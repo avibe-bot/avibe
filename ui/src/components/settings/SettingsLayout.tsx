@@ -8,7 +8,8 @@ import {
   ChevronDown,
   ChevronLeft,
   Cpu,
-  Globe,
+  FlaskConical,
+  MonitorSmartphone,
   Hash,
   Keyboard,
   Layers,
@@ -76,12 +77,13 @@ const SETTINGS_GROUPS: SettingsGroup[] = [
     items: [
       { path: '/settings/backends', labelKey: 'settings.sections.backends', icon: Server, ownerOnly: true },
       { path: '/settings/models', labelKey: 'settings.sections.models', icon: Cpu, ownerOnly: true },
-      { path: '/settings/replies', labelKey: 'settings.sections.replies', icon: MessageSquare },
+      { path: '/settings/messages', labelKey: 'settings.sections.messages', icon: MessageSquare },
     ],
   },
   {
     labelKey: 'settings.groups.connections',
     items: [
+      { path: '/settings/remote-access', labelKey: 'settings.sections.remoteAccess', icon: MonitorSmartphone },
       {
         path: '/settings/platforms',
         labelKey: 'nav.messagingPlatforms',
@@ -104,7 +106,6 @@ const SETTINGS_GROUPS: SettingsGroup[] = [
           },
         ],
       },
-      { path: '/settings/remote-access', labelKey: 'settings.sections.remoteAccess', icon: Globe, ownerOnly: true },
     ],
   },
   {
@@ -122,6 +123,8 @@ const SETTINGS_GROUPS: SettingsGroup[] = [
       { path: '/settings/dependencies', labelKey: 'settings.sections.dependencies', icon: Package, ownerOnly: true },
       { path: '/settings/diagnostics', labelKey: 'settings.sections.diagnostics', icon: Stethoscope, ownerOnly: true },
       { path: '/settings/access', labelKey: 'settings.sections.access', icon: ShieldCheck },
+      // Experiments run the owner's local scripts (Source filter): owner-only, like Service.
+      { path: '/settings/experimental', labelKey: 'settings.sections.experimental', icon: FlaskConical, ownerOnly: true },
     ],
   },
 ];

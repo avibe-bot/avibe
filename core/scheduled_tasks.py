@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import hashlib
 import json
 import logging
 import os
@@ -119,8 +120,10 @@ from storage.background import (
     SKIP_REASON_SESSION_BUSY,
     SKIP_REASON_TRANSPORT_UNAVAILABLE,
     SQLiteBackgroundTaskStore,
+    TASK_PAUSED_AFTER_CONSUMPTION,
     TASK_RETIREMENT_SCHEDULE_CONSUMED,
     TASK_RETIREMENT_SCHEDULE_MISSED,
+    TaskScheduleRetired,
     TASK_SCHEDULE_CONSUMED_METADATA_KEY,
     TASK_LAST_RESULT_STATUS_METADATA_KEY,
     SweptRun,
@@ -128,10 +131,17 @@ from storage.background import (
     WATCH_HOOK_OUTCOME_EVENT,
     WATCH_HOOK_OUTCOME_METADATA_KEY,
     WATCH_HOOK_OUTCOME_WAITER_FAILURE,
+    definition_owner_session_id,
+    failure_owner_session_id,
+    TASK_FAILURE_OWNER_KEY,
+    snapshot_task_failure_owner,
+    is_watch_failure_report,
+    command_run_failure_policy,
     compute_next_run_at,
     notice_write_expectation,
     owed_notice_eligible,
     require_task_resumable,
+    task_resume_block,
     resolve_run_at,
     task_schedule_generation,
 )
@@ -146,6 +156,8 @@ logger = logging.getLogger(__name__)
 
 _MOBILE_PAIRED_JOB = "mobile-health-maintenance"
 _MOBILE_RECOVERY_JOB = "mobile-health-callback-recovery"
+_DEVICE_CHANNEL_WAKE = "device-channel-deadline"
+_LINK_OWNER_JOB = "device-link-owner-check"
 
 _TaskStoreResult = TypeVar("_TaskStoreResult")
 
@@ -818,6 +830,7 @@ def resolve_session_id_target(
     *,
     db_path: Optional[Path] = None,
     read_only: bool = False,
+    _serving_conn=None,
 ) -> ResolvedSessionIdTarget:
     """Resolve a stored Session target without changing its routing semantics.
 
@@ -829,12 +842,13 @@ def resolve_session_id_target(
     if not raw:
         raise ValueError("session id is required")
 
-    engine = create_sqlite_engine(
+    from contextlib import nullcontext
+    engine = None if _serving_conn is not None else create_sqlite_engine(
         db_path or paths.get_sqlite_state_path(),
         read_only=read_only,
     )
     try:
-        with engine.connect() as conn:
+        with (nullcontext(_serving_conn) if engine is None else engine.connect()) as conn:
             row = conn.execute(
                 select(
                     agent_sessions.c.id,
@@ -862,7 +876,8 @@ def resolve_session_id_target(
     except SQLAlchemyError as exc:
         raise ValueError(f"agent session id not found: {raw}") from exc
     finally:
-        engine.dispose()
+        if engine is not None:
+            engine.dispose()
 
     if row is None:
         raise UnresolvableSessionTarget(
@@ -991,6 +1006,7 @@ def enqueue_session_callback(
     parent_run_id: Optional[str] = None,
     metadata: Optional[dict[str, Any]] = None,
     run_id: Optional[str] = None,
+    serving_conn=None,
 ) -> Optional["TaskExecutionRequest"]:
     """Enqueue a callback turn into an existing agent session — the shared entry used by Agent
     Run / watch / scheduled-task callbacks and vault-request auto-resume. Resolves the session's
@@ -1002,7 +1018,8 @@ def enqueue_session_callback(
     session_id = (session_id or "").strip()
     if not session_id or not (message or "").strip():
         return None
-    target = resolve_session_id_target(session_id)
+    target = (resolve_session_id_target(session_id, _serving_conn=serving_conn) if serving_conn is not None
+              else resolve_session_id_target(session_id))
     from core.message_priority import delivery_intent_for_trigger
 
     callback_metadata = dict(metadata or {})
@@ -1029,6 +1046,7 @@ def enqueue_session_callback(
         },
         callback_parent_to_arm=parent_run_id,
         run_id=run_id,
+        **({'serving_conn': serving_conn} if serving_conn is not None else {}),
     )
 
 
@@ -1225,6 +1243,26 @@ class TaskExecutionRequest:
         payload.pop("observed_activation_identity", None)
         return payload
 
+    @property
+    def is_failure_report(self) -> bool:
+        return self.request_type == "task_escalation" or is_watch_failure_report(self.request_type, self.metadata)
+
+    def for_failure_owner(self) -> TaskExecutionRequest:
+        """A failure report never inherits the success hook's new Session or IM route.
+
+        Apply both at creation and when loading an outbox written before this rule,
+        so scheduling (including its per-Session lock) sees the same route as dispatch.
+        """
+        if self.delivery_id or not self.is_failure_report:
+            return self
+        return replace(
+            self, session_policy="existing", session_key="",
+            session_id=failure_owner_session_id(self.session_id, self.session_policy, self.metadata),
+            deliver_key=None, post_to=None,
+            metadata={key: value for key, value in self.metadata.items()
+                      if key not in (AGENT_RUN_CLOSE_AFTER_METADATA_KEY, "session_fork")},
+        )
+
     @classmethod
     def from_dict(cls, payload: Dict[str, Any]) -> "TaskExecutionRequest":
         return cls(
@@ -1252,7 +1290,7 @@ class TaskExecutionRequest:
             callback_status=payload.get("callback_status"),
             delivery_id=payload.get("delivery_id"),
             metadata=payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {},
-        )
+        ).for_failure_owner()
 
 
 def _agent_run_message_for_request(request: TaskExecutionRequest) -> str:
@@ -1581,6 +1619,7 @@ class ScheduledTaskStore:
         expect: DefinitionWriteExpectation,
         *,
         queued_run: Optional[dict[str, Any]] = None,
+        repeat_failure_key: Optional[str] = None,
         expected_uncanceled_run_id: Optional[str] = None,
         expected_enabled_agent_id: Optional[str] = None,
         expected_reference_agent_id: Optional[str] = None,
@@ -1619,7 +1658,7 @@ class ScheduledTaskStore:
                 self._publish(task)
                 _publish_task_definitions_updated()
                 return True
-            if queued_run is None:
+            if queued_run is None and repeat_failure_key is None:
                 landed = self._sqlite.upsert_scheduled_task(
                     task.to_dict(),
                     expect=expect,
@@ -1636,6 +1675,7 @@ class ScheduledTaskStore:
                     task.to_dict(),
                     expect=expect,
                     run_payload=queued_run,
+                    **({"repeat_failure_key": repeat_failure_key} if repeat_failure_key is not None else {}),
                     expected_uncanceled_run_id=expected_uncanceled_run_id,
                     expected_schedule_generation=expected_schedule_generation,
                     expected_terminal_run_id=expected_terminal_run_id,
@@ -1814,6 +1854,8 @@ class ScheduledTaskStore:
             )
         expect = self._read_state(task)
         task.enabled = enabled
+        if not enabled and task.retirement_reason == TASK_RETIREMENT_SCHEDULE_CONSUMED:
+            task.metadata[TASK_PAUSED_AFTER_CONSUMPTION] = "paused"
         task.updated_at = _utc_now_iso()
         if not self._write_task(task, expect):
             # A pause/resume that lost to a teardown must not be reported as applied:
@@ -1887,6 +1929,12 @@ class ScheduledTaskStore:
         # payload still belongs to the caller's original read, not this newer row.
         expect = expected_state or self._read_state(task)
         previous_schedule = (task.schedule_type, task.run_at, task.timezone)
+        consumed_only = (
+            task.schedule_type == "at" and not task.enabled and task.retired_at
+            and task.retirement_reason == TASK_RETIREMENT_SCHEDULE_CONSUMED
+            and not task.metadata.get(TASK_PAUSED_AFTER_CONSUMPTION)
+            and not task_resume_block(task.metadata, task.session_id)
+        )
         task.name = name
         task.session_key = session_key
         task.session_id = session_id
@@ -1905,7 +1953,26 @@ class ScheduledTaskStore:
         task.timezone = timezone_name
         # Changing a one-shot schedule creates a new lifecycle. The previous
         # terminal fact remains in Run history but cannot own the new instant.
-        if (schedule_type, run_at, timezone_name) != previous_schedule:
+        schedule_changed = (schedule_type, run_at, timezone_name) != previous_schedule
+        if schedule_changed and previous_schedule[0] == schedule_type == "at" and task.retired_at:
+            # A different display zone (or ISO spelling) is not a new fire.
+            try:
+                same_instant = (
+                    resolve_run_at(previous_schedule[1], previous_schedule[2]).timestamp()
+                    == resolve_run_at(run_at, timezone_name).timestamp()
+                )
+            except (ValueError, TypeError, KeyError):
+                pass  # Permit replacement of an invalid legacy schedule.
+            else:
+                if same_instant:
+                    # The consuming Run owns the original strings as well as the instant.
+                    # Do not invalidate its queued execution, terminal stamp, or history.
+                    raise TaskScheduleRetired(task.id)
+        if schedule_changed:
+            if consumed_only and (schedule_type, run_at) != previous_schedule[:2] and compute_next_run_at(
+                enabled=True, schedule_type=schedule_type, cron=cron, run_at=run_at, timezone_name=timezone_name,
+            ):
+                task.enabled = True
             task.retired_at = None
             task.retirement_reason = None
             task.last_run_id = None
@@ -1919,6 +1986,8 @@ class ScheduledTaskStore:
             metadata if metadata is not None else task.metadata,
             user_context,
         )
+        if schedule_changed:
+            task.metadata.pop(TASK_PAUSED_AFTER_CONSUMPTION, None)
         task.updated_at = _utc_now_iso()
         if not self._write_task(
             task,
@@ -2082,6 +2151,7 @@ class ScheduledTaskStore:
         exit_code: Optional[int] = None,
         records_command_outcome: bool = False,
         timed_out: bool = False,
+        repeat_failure_key: Optional[str] = None,
         result_status: Optional[str] = None,
         queued_run: Optional[dict[str, Any]] = None,
         expected_uncanceled_run_id: Optional[str] = None,
@@ -2227,7 +2297,7 @@ class ScheduledTaskStore:
         # the user replaces and resumes that schedule must not disable the new
         # lifecycle. The legacy file backend has no atomic enqueue boundary, so
         # it retains its result-time transition for compatibility.
-        if disable_one_shot and task.schedule_type == "at" and self._sqlite is None:
+        if disable_one_shot and task.enabled and task.schedule_type == "at" and self._sqlite is None:
             task.enabled = False
             if task.retired_at is None:
                 task.retired_at = _utc_now_iso()
@@ -2241,6 +2311,7 @@ class ScheduledTaskStore:
             task,
             expect,
             queued_run=queued_run,
+            repeat_failure_key=repeat_failure_key,
             expected_uncanceled_run_id=expected_uncanceled_run_id,
             expected_schedule_generation=expected_schedule_generation,
             expected_terminal_run_id=expected_terminal_run_id,
@@ -2257,6 +2328,8 @@ class ScheduledTaskStore:
             return False
         expect = self._read_state(task)
         task.enabled = False
+        if task.retirement_reason == TASK_RETIREMENT_SCHEDULE_CONSUMED:
+            task.metadata[TASK_PAUSED_AFTER_CONSUMPTION] = "paused"
         task.last_run_at = _utc_now_iso()
         task.last_error = error
         task.updated_at = _utc_now_iso()
@@ -2508,34 +2581,42 @@ class TaskExecutionStore:
             request_id, COMMAND_WORKER_METADATA_KEY, identity
         )
 
-    def record_command_snapshot(
-        self,
-        request_id: str,
-        snapshot: Optional[dict[str, Any]],
-    ) -> bool:
-        """Re-stamp what this in-flight fire is about to run.
+    def record_task_execution_snapshot(self, request: TaskExecutionRequest, task: ScheduledTask) -> bool:
+        """Pin the owner, authority and command policy of the definition actually dispatched.
 
-        See ``SQLiteBackgroundTaskStore.record_command_snapshot``.
+        Task execution reloads the definition; enqueue may have seen an older version
+        or, for a raw manual request, only its id. Write before any command or Turn
+        can run (and settle elsewhere). Watch requests never reload their definition.
         """
-
-        return self._merge_inflight_metadata(
-            request_id, COMMAND_SNAPSHOT_METADATA_KEY, snapshot
-        )
+        metadata = task.metadata or {}
+        owner = snapshot_task_failure_owner(metadata, task.session_id, task.session_policy, request.id)
+        facts = {
+            COMMAND_SNAPSHOT_METADATA_KEY: command_snapshot(task),
+            "on_failure": task.on_failure if task.has_command else None,
+            "created_by": metadata.get("created_by"),
+        }
+        prior = request.metadata or {}
+        changes = {key: value for key, value in facts.items() if prior.get(key) != value}
+        if prior.get(TASK_FAILURE_OWNER_KEY) == owner and not changes:
+            return True
+        return self._merge_inflight_metadata(request.id, TASK_FAILURE_OWNER_KEY, owner, also_set=changes)
 
     def _merge_inflight_metadata(
         self,
         request_id: str,
         key: str,
         value: Optional[dict[str, Any]],
+        *,
+        also_set: Optional[dict[str, Any]] = None,
     ) -> bool:
-        """Set (or drop) one metadata key on an in-flight fire.
+        """Set (or drop) a metadata key and its associated facts on an in-flight fire.
 
         The file backend keeps the same keys in the processing payload's ``metadata``
         so a store swapped in by a test observes the same contract as SQLite.
         """
 
         if self._sqlite is not None:
-            return self._sqlite.merge_running_run_metadata(request_id, key, value)
+            return self._sqlite.merge_running_run_metadata(request_id, key, value, also_set=also_set)
         processing_path = self._request_path(request_id, state="processing")
         try:
             payload = json.loads(processing_path.read_text(encoding="utf-8"))
@@ -2551,6 +2632,7 @@ class TaskExecutionStore:
             metadata.pop(key, None)
         else:
             metadata[key] = dict(value)
+        metadata.update(also_set or {})
         payload["metadata"] = metadata
         payload["updated_at"] = _utc_now_iso()
         write_atomic(processing_path, json.dumps(payload, indent=2))
@@ -2768,12 +2850,16 @@ class TaskExecutionStore:
         schedule_missed: bool = False,
     ) -> Optional[TaskExecutionRequest]:
         run_metadata = dict(metadata or {})
+        request_id = uuid4().hex[:12]
         if drop_definition_resource_context:
             from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 
+            run_metadata[TASK_FAILURE_OWNER_KEY] = snapshot_task_failure_owner(
+                run_metadata, session_id, session_policy, request_id
+            )
             run_metadata.pop(RESOURCE_USER_CONTEXT_METADATA_KEY, None)
         request = TaskExecutionRequest(
-            id=uuid4().hex[:12],
+            id=request_id,
             request_type=run_type,
             task_id=definition_id,
             session_key=session_key,
@@ -2914,7 +3000,7 @@ class TaskExecutionStore:
             agent_id=agent_id,
             session_policy=session_policy,
             metadata=dict(metadata or {}),
-        )
+        ).for_failure_owner()
 
     def enqueue_agent_run(
         self,
@@ -2940,6 +3026,7 @@ class TaskExecutionStore:
         expected_enabled_agent_id: Optional[str] = None,
         callback_parent_to_arm: Optional[str] = None,
         run_id: Optional[str] = None,
+        serving_conn=None,
     ) -> Optional[TaskExecutionRequest]:
         if not (message or "").strip():
             # Refuse at the door: a blank prompt never reaches an agent backend
@@ -2947,7 +3034,7 @@ class TaskExecutionStore:
             # by a terminal result. Every caller (CLI, callback, delivery) has a
             # real message; a blank one is a bug in the caller.
             raise ValueError("agent run requires a non-empty message")
-        if run_id:
+        if run_id and serving_conn is None:
             # The caller fixed this identity before enqueueing, so a repeat after an
             # interruption is the same Run, never a second one.
             existing = self.get_run(run_id)
@@ -2978,6 +3065,11 @@ class TaskExecutionStore:
             session_policy=session_policy,
             metadata=run_metadata,
         )
+        if serving_conn is not None:
+            if not run_id or self._sqlite is None or callback_parent_to_arm or source_kind != 'callback':
+                raise ValueError('invalid_transactional_callback')
+            self._sqlite.admit_callback_run(serving_conn, self.queued_run_payload(request))
+            return request
         normalized_callback_parent = str(callback_parent_to_arm or "").strip()
         if normalized_callback_parent and self._sqlite is not None:
             callback_run_id = self._sqlite.enqueue_callback_run(
@@ -3836,7 +3928,7 @@ class TaskExecutionStore:
 
         ``complete`` composes that payload from the caller's ``TaskExecutionRequest``,
         which is the copy taken at ENQUEUE: every in-flight write went to the processing
-        file and to nothing the caller holds. ``record_command_snapshot`` is one --
+        file and to nothing the caller holds. ``record_task_execution_snapshot`` is one --
         SCT-028's re-stamp of the command the executor really spawned, after its
         post-claim reload of the definition -- so starting from the request alone
         discarded it, and the completed run reported the definition as it stood BEFORE
@@ -4478,28 +4570,6 @@ class ScheduledTaskService:
                 "failed to clear command worker for %s", execution_id, exc_info=True
             )
 
-    def _record_executed_command(self, execution_id: str, task: ScheduledTask) -> None:
-        """Correct the run's command snapshot to the definition actually being run.
-
-        The enqueue stamped the definition as it stood THEN; this stamps it as it
-        stands at the moment of execution, which is the copy the fire will really
-        spawn (``_execute_claimed_request`` re-reads the definition after claiming).
-        An edit committed in that window otherwise left the notice, the escalation
-        prompt and the Workbench run detail naming a command that never ran.
-
-        Best-effort like the worker stamp: a store hiccup must degrade the record,
-        not fail a command that is about to run correctly.
-        """
-
-        try:
-            self.request_store.record_command_snapshot(
-                execution_id, command_snapshot(task)
-            )
-        except Exception:
-            logger.debug(
-                "failed to record executed command for %s", execution_id, exc_info=True
-            )
-
     def _reap_orphaned_command_workers(self) -> None:
         """Kill command workers this host left running when the service died.
 
@@ -5095,8 +5165,11 @@ class ScheduledTaskService:
 
             loop = asyncio.get_running_loop()
 
+            from core import device_channel_release
+
             def pairing_changed(event, data):
-                if event == DEFINITIONS_UPDATED_EVENT and data == {"definition_type": "mobile-health"}:
+                channel_changed = device_channel_release.SHIPS_V1 and data == {"definition_type": "device-channel"}
+                if event == DEFINITIONS_UPDATED_EVENT and (data == {"definition_type": "mobile-health"} or channel_changed):
                     # Every Health commit that may owe a continuation publishes this hint.
                     loop.call_soon_threadsafe(functools.partial(self._request_mobile_probe, deliver=True))
 
@@ -5145,6 +5218,9 @@ class ScheduledTaskService:
                 mode = await self._run_runtime_sync(mobile_job_mode)
                 if self._mobile_dirty:
                     continue  # A newer commit arrived during the read.
+                from core import device_channel_release
+                if device_channel_release.SHIPS_V1:
+                    await self._reconcile_device_channel()
                 for wanted, job_id, seconds in (
                     # Delivery follows commits; these sweeps only recover what no commit announces
                     # (time-based expiry, a crashed waiter, a lost hint) and run cleanup/eligibility.
@@ -5163,12 +5239,51 @@ class ScheduledTaskService:
                         )
                     elif mode != wanted and job is not None:
                         self.scheduler.remove_job(job_id)
+                from core import device_channel_release
+                if device_channel_release.SHIPS_V1:
+                    from storage.device_link_read_proof import has_witness
+                    # A paired Health sweep already performs the live GET. Without
+                    # one, schedule only while an eligible owner link exists.
+                    wanted_link = mode != 'paired' and await self._run_runtime_sync(has_witness)
+                    if self._mobile_dirty:
+                        continue
+                    job = self.scheduler.get_job(_LINK_OWNER_JOB)
+                    if wanted_link and job is None:
+                        self.scheduler.add_job(self._link_owner_sweep, 'interval', seconds=60, id=_LINK_OWNER_JOB, args=[],
+                                               replace_existing=True, coalesce=True, max_instances=1)
+                    elif not wanted_link and job is not None:
+                        self.scheduler.remove_job(_LINK_OWNER_JOB)
                 if self._mobile_deliver and not self._mobile_dirty:
                     self._mobile_deliver = False
                     if mode is not None:
                         await self._mobile_maintenance(callbacks_only=True)
         except Exception:
             logger.warning("mobile maintenance code=schedule_reconcile_failed", exc_info=True)
+
+    async def _reconcile_device_channel(self) -> None:
+        from core.handlers.device_schedule_recovery import recover
+
+        try:
+            due, delivered = await self._run_runtime_sync(recover, self.request_store)
+        except Exception:
+            # Do not break legacy Health reconciliation on a channel store/proof outage.
+            logger.warning('device channel recovery unavailable')
+            return  # The existing periodic reconciliation will retry without a new idle job.
+        if delivered:
+            self._wake_runtime_work(RuntimeWorkLane.REQUESTS)
+        if due is None:
+            if self.scheduler.get_job(_DEVICE_CHANNEL_WAKE) is not None:
+                self.scheduler.remove_job(_DEVICE_CHANNEL_WAKE)
+        else:
+            self.scheduler.add_job(self._device_channel_wake, 'date', run_date=datetime.fromtimestamp(due, timezone.utc),
+                                   id=_DEVICE_CHANNEL_WAKE, replace_existing=True, misfire_grace_time=None)
+
+    async def _device_channel_wake(self) -> None:
+        self._request_mobile_probe(deliver=True)
+
+    async def _link_owner_sweep(self) -> None:
+        from storage.mobile_read_proof import refresh_service_proof
+        await self._run_runtime_sync(refresh_service_proof, periodic=True)
 
     async def _mobile_maintenance(self, callbacks_only: bool = False) -> None:
         from core.handlers.mobile_health import maintenance_pass
@@ -6124,8 +6239,11 @@ class ScheduledTaskService:
                 )
             self._job_signatures[task.id] = signature
 
+        from core import device_channel_release
         for job in list(self.scheduler.get_jobs()):
-            if job.id not in desired_job_ids and job.id not in {_MOBILE_PAIRED_JOB, _MOBILE_RECOVERY_JOB}:
+            if device_channel_release.SHIPS_V1 and job.id == _DEVICE_CHANNEL_WAKE:
+                continue
+            if job.id not in desired_job_ids and job.id not in {_MOBILE_PAIRED_JOB, _MOBILE_RECOVERY_JOB, _LINK_OWNER_JOB}:
                 self.scheduler.remove_job(job.id)
                 self._one_shot_job_identities.pop(job.id, None)
         for task_id in set(self._job_ids) - desired_ids:
@@ -6666,6 +6784,29 @@ class ScheduledTaskService:
         # completed delivery. The expectation makes the loser a no-op instead.
         expect = notice_write_expectation(notice)
 
+        origin_id = notice.get("harness_failure_origin_run_id")
+        origin = None
+        if origin_id and origin_id != run_id:
+            origin = await self._run_runtime_sync(store.get_run, origin_id)
+        origin_run = origin or run
+        origin_kind = origin_run.get("run_type") or origin_run.get("request_type")
+        if (origin_run.get("delivery_id") and (
+            origin_kind == "task_escalation" or origin_run.get("source_kind") == "harness_failure_report"
+            or is_watch_failure_report(origin_kind, origin_run.get("metadata"))
+        ) and await self._run_runtime_sync(store.failure_report_accepted, origin_run["delivery_id"])):
+            # A failed subsequent Turn is not a failed handoff. The Agent already
+            # received this report; neither notify the user nor start another Turn.
+            await self._run_runtime_sync(store.update_owed_failure_notice, run_id, expect=expect,
+                                         state=NOTICE_SKIPPED, skip_reason="owner_accepted")
+            return
+        run_type = run.get("run_type") or run.get("request_type")
+        policy = command_run_failure_policy(run_type, run.get("metadata"))
+        if policy == "none":
+            # Also honor the snapshotted policy on notices owed by an older service.
+            await self._run_runtime_sync(store.update_owed_failure_notice, run_id, expect=expect,
+                                         state=NOTICE_SKIPPED, skip_reason="on_failure_none")
+            return
+
         streak_facts: Optional[dict[str, Any]] = None
         earlier_unsettled = None
         # ``bypasses_suppression``, not ``is_interruption``: a binding-change notice is
@@ -6674,7 +6815,11 @@ class ScheduledTaskService:
         # ``failure_streak_decision`` would sweep in the definition's surrounding
         # failures and defer the notice behind a canonical row it has nothing to do
         # with.
-        if definition_id and not failure_notices.bypasses_suppression(notice):
+        # The command stamp already chose whether to report this fire. A generic
+        # failure streak would suppress distinct repeat incidents and explicit
+        # per-fire reports, including a failed escalation's own fallback.
+        streak_definition_id = None if policy in {"agent", "auto"} or run_type == "task_escalation" else definition_id
+        if streak_definition_id and not failure_notices.bypasses_suppression(notice):
             earlier_unsettled = await self._run_runtime_sync(
                 store.earliest_unsettled_run_before,
                 definition_id,
@@ -6701,7 +6846,11 @@ class ScheduledTaskService:
         # read failure propagates to the drain loop's per-row handler and the row is
         # retried later, which errs toward one message rather than two.
         turn_id = failure_notices.notice_turn_id(notice)
-        if turn_id and hasattr(store, "turn_callback_state"):
+        if origin_id:
+            # A steered participant's callback answers its sender, not the owner
+            # of the automation that started the failed Turn.
+            callback_status = None
+        elif turn_id and hasattr(store, "turn_callback_state"):
             participant_run_ids = notice.get("turn_participant_run_ids")
             callback_status = await self._run_runtime_sync(
                 store.turn_callback_state,
@@ -6719,7 +6868,7 @@ class ScheduledTaskService:
             )
         decision = failure_notices.decide(
             run_id=run_id,
-            definition_id=definition_id,
+            definition_id=streak_definition_id,
             notice=notice,
             streak_facts=streak_facts,
             earlier_unsettled=earlier_unsettled,
@@ -6834,7 +6983,12 @@ class ScheduledTaskService:
         # nothing from the counter. ``attempt`` still governs everything BELOW — the
         # backoff instant, ``MAX_ATTEMPTS``, and the dead letter — because those are
         # properties of the row, not of the address.
-        emit = asyncio.ensure_future(self._emit_failure_notice(run, notice, evidence))
+        emitting_run = origin_run
+        if origin_id and origin_id != run_id and origin is None:
+            # The originating Run was removed. Never fall back to broadcasting an
+            # unrelated participant's private diagnostics to its delivery address.
+            emitting_run = {"id": origin_id, "run_type": "scheduled"}
+        emit = asyncio.ensure_future(self._emit_failure_notice(emitting_run, notice, evidence))
         try:
             delivered = await asyncio.wait_for(
                 emit, timeout=failure_notices.NOTICE_DELIVERY_TIMEOUT_SECONDS
@@ -6990,12 +7144,91 @@ class ScheduledTaskService:
         answers.
         """
 
+        # Definition failures are work for their owner, not outbound results. In
+        # particular a deliver_key is not authority to send failure diagnostics to IM.
+        kind = str(run.get("run_type") or run.get("request_type") or "")
+        is_report = run.get("source_kind") == "harness_failure_report"
+        definition_failure = kind in {"scheduled", "task_run", "task_escalation", "watch", "watch_runtime"} or is_report
+        if definition_failure and not failure_notices.is_binding_change(notice):
+            return await self._emit_definition_failure(run, notice, evidence)
         body = self._failure_notice_body(run, notice)
+        return await self._emit_notice_to_targets(run, notice, evidence, body, self._failure_notice_targets(run))
+
+    async def _emit_definition_failure(self, run, notice, evidence: DeliveryEvidence) -> bool:
+        metadata = run.get("metadata") or {}
+        kind = str(run.get("run_type") or run.get("request_type") or "")
+        is_report = run.get("source_kind") == "harness_failure_report"
+        if is_report:
+            # This Session refused or failed the handoff. Report the original work,
+            # never recursively start another Turn to handle a failed report.
+            original = await self._store_step(self.request_store.get_run, run.get("parent_run_id"))
+            if original:
+                run = original
+                metadata = run.get("metadata") or {}
+                kind = str(run.get("run_type") or run.get("request_type") or "")
+        definition_id = run.get("task_id") or run.get("definition_id")
+        name, _ = await self._store_step(self._definition_display_fields, definition_id)
+        from storage.resource_access_service import HARNESS_ACCESS_FORBIDDEN_CODE, RESOURCE_USER_CONTEXT_METADATA_KEY
+
+        if kind in {"scheduled", "task_run"}:
+            # No current definition can prove the authority of an earlier fire. A
+            # legacy Run without this snapshot therefore only owes a plain notice.
+            snapshot = metadata.get(TASK_FAILURE_OWNER_KEY)
+            owner = auth = None
+            if (isinstance(snapshot, dict) and snapshot.get("run_id") == run["id"]
+                    and RESOURCE_USER_CONTEXT_METADATA_KEY in snapshot):
+                auth = snapshot[RESOURCE_USER_CONTEXT_METADATA_KEY]
+                if (auth is None or isinstance(auth, dict)) and isinstance(snapshot.get("session_id"), str):
+                    owner = snapshot["session_id"]
+        else:
+            owner = failure_owner_session_id(run.get("session_id"), run.get("session_policy"), metadata)
+            auth = metadata.get(RESOURCE_USER_CONTEXT_METADATA_KEY)
+        if HARNESS_ACCESS_FORBIDDEN_CODE in (run.get("error"), metadata.get("failure_code")):
+            owner = None
+        if owner and not is_report and kind != "task_escalation" and not is_watch_failure_report(kind, metadata):
+            report_id = hashlib.sha256(f"harness-failure:{run['id']}".encode()).hexdigest()[:32]
+            # Recover a committed enqueue even if its Session was archived before
+            # the notice claim was acknowledged. Do not route both ways.
+            accepted = await self._store_step(self.request_store.get_run, report_id)
+            if not accepted:
+                try:
+                    target = await self._store_step(resolve_session_id_target, owner)
+                except UnresolvableSessionTarget:
+                    target = None
+                if target:
+                    accepted = await self._store_step(
+                        self.request_store.enqueue_agent_run,
+                        session_id=owner, session_key=target.session_key.to_key(), session_policy="existing",
+                        agent_name=target.agent_name, agent_id=target.agent_id,
+                        source_kind="harness_failure_report", parent_run_id=str(run["id"]), run_id=report_id,
+                        metadata={RESOURCE_USER_CONTEXT_METADATA_KEY: auth} if auth is not None else {},
+                        delivery_intent=AGENT_RUN_DELIVERY_QUEUE,
+                        message=(f"Handle this {'Watch' if kind.startswith('watch') else 'Task'} failure. "
+                                 "Involve the user only if you need their decision or permission.\n\n"
+                                 + await self._store_step(self._failure_notice_body, run, notice)),
+                    )
+            if accepted:
+                evidence.accepted_run_id = report_id
+                self._wake_runtime_work(RuntimeWorkLane.REQUESTS)
+                return True
+        body = self._t(
+            "harness.notice.watchFailedFallback" if kind.startswith("watch") else "harness.notice.taskFailedFallback",
+            name=" ".join(str(name or definition_id or run["id"]).split()),
+        )
+        target = ParsedSessionKey(platform="avibe", scope_type="project", scope_id=WORKSPACE_NOTICE_SESSION_ID)
+        return await self._emit_notice_to_targets(
+            run, notice, evidence, body, [(target, WORKSPACE_NOTICE_SESSION_ID)],
+            workspace_creator_session_id=definition_owner_session_id(metadata) or "",
+        )
+
+    async def _emit_notice_to_targets(
+        self, run, notice, evidence, body, targets, *, workspace_creator_session_id: Optional[str] = None,
+    ) -> bool:
         failure_id = str(notice.get("failure_id") or f"failure:{run['id']}")
         last_rung: Optional[DeliveryEvidence] = None
         first_raise: Optional[DeliveryEvidence] = None
         try:
-            for target, session_id in self._failure_notice_targets(run):
+            for target, session_id in targets:
                 if session_id == WORKSPACE_NOTICE_SESSION_ID:
                     # THE LAZY HALF of the reserved rung: resolve-or-create-or-heal now
                     # that the walk has reached it. ``resolve_workspace_notice_session``
@@ -7059,7 +7292,8 @@ class ScheduledTaskService:
                             if session_id and session_id == run.get("session_id")
                             else None
                         ),
-                        local_error_detail=notice.get("local_error_detail"),
+                        local_error_detail=notice.get("local_error_detail") if workspace_creator_session_id is None else None,
+                        **({"workspace_creator_session_id": workspace_creator_session_id} if workspace_creator_session_id is not None else {}),
                         delivery=rung,
                     )
                 except Exception as exc:
@@ -8456,6 +8690,10 @@ class ScheduledTaskService:
                 deliver_key = task.deliver_key or deliver_key
                 metadata = task.metadata or metadata
 
+        if not session_id and request.is_failure_report:
+            # No Turn to admit: even a disconnected success transport must not hold
+            # up settlement of the Run and its plain workspace notice.
+            return None
         if session_id:
             return resolve_session_id_target(session_id).session_key.platform
         if session_key:
@@ -8650,7 +8888,7 @@ class ScheduledTaskService:
         observed = request.observed_activation_identity
         if observed is not None:
             return _ClaimedRequestBackendResolution(True, observed.backend)
-        backend = str(request.agent_backend or "").strip()
+        backend = "" if request.is_failure_report else str(request.agent_backend or "").strip()
         if backend:
             return _ClaimedRequestBackendResolution(True, backend)
         session_id = str(request.session_id or "").strip()
@@ -8662,6 +8900,10 @@ class ScheduledTaskService:
             if backend:
                 return _ClaimedRequestBackendResolution(True, backend)
 
+        # A vanished owner (or no owner at all) owes a notice even when the
+        # unrelated success Agent recorded on the definition is offline.
+        if request.is_failure_report:
+            return _ClaimedRequestBackendResolution(True)
         agent_id = str(request.agent_id or "").strip()
         agent_name = str(request.agent_name or "").strip()
         if agent_id or agent_name:
@@ -8974,6 +9216,10 @@ class ScheduledTaskService:
                     or task.last_run_id != request.id
                 ):
                     raise ValueError(self._t("harness.task.scheduleReplaced"))
+                if not await self._store_step(self.request_store.record_task_execution_snapshot, request, task):
+                    # A different terminal owner already settled this Run.
+                    should_complete = False
+                    return
                 task_agent_id = (
                     request.agent_id
                     if task.agent_name and task.agent_name == request.agent_name
@@ -9020,6 +9266,14 @@ class ScheduledTaskService:
                     )
                     session_key = ""
                 elif not (request.session_id or request.session_key):
+                    if request.is_failure_report:
+                        # No turn is possible. Settle the durable outbox row rather
+                        # than create an Agent Session just to announce a failure.
+                        error = request.metadata.get("watch_failure_detail") or self._t(
+                            "harness.notice.watchFailedFallback" if request.request_type == "watch"
+                            else "harness.notice.taskFailedFallback", name=task_id or request.id,
+                        )
+                        return
                     raise ValueError("hook request requires session_id or session_key")
                 dispatch_result = await self._execute_request(
                     session_key=session_key,
@@ -9041,14 +9295,19 @@ class ScheduledTaskService:
                         if request.request_type in {"hook_send", "task_escalation"}
                         else request.request_type
                     ),
-                    agent_name=request.agent_name,
-                    # A composed hook / watch / webhook / escalation prompt is the one
-                    # case where the request itself knows which part a person wrote, so
-                    # its metadata must reach ``_build_context``.
-                    metadata=request.metadata if isinstance(request.metadata, dict) else None,
+                    # The owner Session supplies its own Agent and access check;
+                    # the success hook may name a different one.
+                    agent_name=None if request.is_failure_report else request.agent_name,
+                    # Preserve the Run's stored provenance; classify this dispatch
+                    # like a generic owner report before the hook trigger loses the
+                    # distinction between a command escalation and an ordinary hook.
+                    metadata=(
+                        {**request.metadata, "source_kind": "harness_failure_report"}
+                        if request.is_failure_report else request.metadata
+                    ),
                     user_context=user_context,
                     _capture_dispatch_result=True,
-                    **({"agent_id": request.agent_id} if request.agent_id else {}),
+                    **({"agent_id": request.agent_id} if request.agent_id and not request.is_failure_report else {}),
                 )
                 if isinstance(dispatch_result, TaskDispatchResult):
                     error = dispatch_result.error
@@ -9358,7 +9617,7 @@ class ScheduledTaskService:
             else:
                 outcome = dict(intent.outcome)
             queued_run = intent.definition_stamp.get("queued_run")
-            if stamped and queued_run:
+            if stamped and queued_run and intent.definition_stamp.get("repeat_failure_key") is None:
                 outcome["escalation_run_id"] = queued_run["id"]
             elif stamped is False and not outcome.get("error"):
                 outcome.update(ok=False, error=self._t(_TASK_RESULT_NOT_RECORDED_I18N_KEY))
@@ -9565,7 +9824,6 @@ class ScheduledTaskService:
             and task.retired_at is not None
             else None
         )
-        await self._store_step(self._record_executed_command, execution_id, task)
 
         spawn_cwd = (
             task.cwd
@@ -9697,10 +9955,12 @@ class ScheduledTaskService:
         # RAISES on a disabled one, and a failed ``at`` task is disabled by the very
         # stamp that authorises this turn.
         escalation_request = None
-        if error and task.on_failure == "agent":
+        repeat = task.on_failure == "auto" and task.schedule_type == "cron"
+        owner_id = failure_owner_session_id(task.session_id, task.session_policy, task.metadata)
+        if error and task.on_failure in {"auto", "agent"} and owner_id:
             escalation_request = self.request_store.build_hook_send(
-                session_key=task.session_key or "",
-                session_id=task.session_id,
+                session_key="",
+                session_id=owner_id,
                 prompt=self._escalation_prompt(
                     task,
                     run_id=execution_id,
@@ -9709,10 +9969,9 @@ class ScheduledTaskService:
                     stdout=stdout_value,
                     stderr=stderr_value,
                 ),
-                post_to=task.post_to,
-                deliver_key=task.deliver_key,
+                # Report inside the owner, never to a separate delivery override.
                 agent_name=task.agent_name,
-                session_policy=task.session_policy,
+                session_policy="existing",
                 run_type="task_escalation",
                 definition_id=task.id,
                 source_kind="scheduler",
@@ -9762,6 +10021,17 @@ class ScheduledTaskService:
             ),
             expected_non_owner_retired_one_shot=non_owner_retired_expectation,
         )
+        if repeat:
+            # Classify by stable machine outcome and the last captured diagnostic,
+            # never a Run id, translated prefix or stdout. No diagnostic text in the cursor.
+            detail = next((line.strip() for line in reversed((stderr_value or "").splitlines()) if line.strip()), "")
+            identity = [task.shell_command, task.command, timed_out, exit_code,
+                        "" if timed_out else detail or (error if exit_code is None else "")]
+            stamp_kwargs.update(
+                repeat_failure_key=hashlib.sha256(json.dumps(identity).encode()).hexdigest() if error else "",
+                expected_binding=(task.session_id, task.session_key, task.schedule_type),
+                expected_uncanceled_run_id=execution_id,
+            )
         stamped, projection_error, retry_stamp = await self._store_step(
             self._mark_command_result, task.id, **stamp_kwargs
         )
@@ -9770,7 +10040,7 @@ class ScheduledTaskService:
         # so claiming an escalation id here would suppress the failure notice in favour
         # of a turn that does not exist -- and the failure would be silent.
         escalation_run_id = (
-            escalation_request.id if escalation_request is not None and stamped else None
+            escalation_request.id if escalation_request is not None and stamped and not repeat else None
         )
         if stamped is False:
             # Same refusal as the message path (HFR-261/HFR-264): the definition was
@@ -9828,6 +10098,8 @@ class ScheduledTaskService:
         """
 
         lines: list[str] = []
+        if task.on_failure == "auto":
+            lines.append("Triage this command failure. Contact the user only if a decision or permission is needed.")
         stored_message = (task.prompt or "").strip()
         if stored_message:
             lines.append(stored_message)

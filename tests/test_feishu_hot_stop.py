@@ -28,7 +28,7 @@ class _Connection:
 def test_feishu_stop_ends_its_long_connection():
     bot = FeishuBot(LarkConfig(app_id="cli_a", app_secret="secret"))
     connection = _Connection(stops=True)
-    bot._sdk_connection = connection
+    bot._connection = connection
 
     bot.stop()
 
@@ -42,7 +42,7 @@ def test_feishu_long_connection_that_does_not_stop_fails_hot_remove():
     outer.start()
 
     bot = FeishuBot(LarkConfig(app_id="cli_a", app_secret="secret"))
-    bot._sdk_connection = _Connection(stops=False)
+    bot._connection = _Connection(stops=False)
     client = MultiIMClient({"lark": bot}, primary_platform="lark")
     client._threads["lark"] = outer
     stop = bot.stop

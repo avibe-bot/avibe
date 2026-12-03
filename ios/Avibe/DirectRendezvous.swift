@@ -370,9 +370,112 @@ enum DirectRendezvous {
     static let defaultRetryAfterSeconds = 60
     private static let maxGenerationBytes = 128
 
-    /// The request body: the protocol version and this launch's endpoint ID.
-    static func requestBody(clientEndpointID: DirectEndpointID) -> String {
-        "{\"version\":\(version),\"client_endpoint_id\":\"\(clientEndpointID.hex)\"}"
+    /// The most listener failures one request reports. The instance ignores
+    /// a longer list whole.
+    static let maxListenerFaults = DirectListenerFaultReport.limit
+
+    /// The request body: the protocol version and this launch's endpoint ID;
+    /// and, when the App's own listener failed since the last request that
+    /// was answered, `listener_faults`: the last few failures, oldest
+    /// first. Each entry has exactly `step`, `code` and
+    /// `background_seconds`, as the instance requires
+    /// (docs/plans/remote-direct-rendezvous.md section 2): a failure with
+    /// no error number is sent as `code` 0, and one with no background
+    /// before it as 0 seconds. One entry the instance does not accept makes
+    /// it ignore them all. No wall time, address, port or identifier. An
+    /// instance that does not know the field ignores it.
+    ///
+    /// `slow_store_removals_ms`, when there are any: how long the App's
+    /// recent WebKit store removals that took over a second took, in
+    /// milliseconds (`SlowStoreRemovals`), at most five non-negative
+    /// integers. An instance that does not know the field ignores it.
+    ///
+    /// `path_use`, when there are any: the App's account of which leg
+    /// carried its pages' connections, one entry for each finished minute
+    /// and direct path present in it, oldest first, at most ten
+    /// (`DirectPathUse`). Each entry has exactly the 22 keys the instance
+    /// requires; one it does not accept makes it ignore them all. An
+    /// instance that does not know the field ignores it.
+    ///
+    /// `startup`, when there are any: the App's cold starts of a restored
+    /// instance (`ColdStartTimings`), oldest first, at most five. Each entry
+    /// has exactly `bind_ms`, `visible_ms`, `late` and `visible`; one the
+    /// instance does not accept makes it ignore the list (and only the
+    /// list). No identifier, address or time of day.
+    ///
+    /// `handovers`, when there are any: the hand-overs this instance's page
+    /// asked the App for (`DirectPathUse.Handover`), oldest first, at most
+    /// eight. Each entry has exactly `age_s`, `ms`, `refused`, `other`,
+    /// `closed`, `kept` and `path`; one the instance does not accept makes
+    /// it ignore the list (and only the list). An instance that does not
+    /// know the field ignores it.
+    ///
+    /// `public_faults`, when there are any: why the listener's public leg
+    /// failed, by cause (`DirectPublicFaults`), at most five rows of exactly
+    /// `cause` and `count`. `route_fallbacks`, when there are any: how often
+    /// the App took a host it could not carry off its route, by reason
+    /// (`DirectRouteFallbacks`), at most five rows of exactly `reason` and
+    /// `count`. Either list the instance does not accept is ignored alone.
+    ///
+    /// `path_guard`, when there are any: the probation level of this
+    /// instance's link in the finished minutes that had one
+    /// (`DirectPathUse.GuardReport`), oldest first, at most ten rows of
+    /// exactly `client`, `age_min`, `path`, `guard_level_s`, `guard_rose`
+    /// and `held`. A sibling of `path_use`, never inside it: an instance
+    /// that does not accept it ignores it alone, and one that does not know
+    /// it still takes `path_use`.
+    static func requestBody(
+        clientEndpointID: DirectEndpointID,
+        listenerFaults: [DirectListenerFailure],
+        slowStoreRemovalsMs: [Int] = [],
+        pathUse: [DirectPathUse.Report] = [],
+        startup: [String] = [],
+        handovers: [String] = [],
+        publicFaults: [String] = [],
+        routeFallbacks: [String] = [],
+        pathGuard: [String] = []
+    ) -> String {
+        let head = "{\"version\":\(version),\"client_endpoint_id\":\"\(clientEndpointID.hex)\""
+        let faults = listenerFaults.suffix(maxListenerFaults).map { fault -> String in
+            // Written by hand, in a fixed order: a step is one of the enum's words,
+            // and the rest are integers within the instance's bounds.
+            let code = fault.code ?? 0
+            let seconds = min(max(fault.backgroundSeconds ?? 0, 0), DirectListenerFailure.maxBackgroundSeconds)
+            return "{\"step\":\"\(fault.step.rawValue)\",\"code\":\(code),\"background_seconds\":\(seconds)}"
+        }
+        var body = head
+        if !faults.isEmpty {
+            body += ",\"listener_faults\":[" + faults.joined(separator: ",") + "]"
+        }
+        let removals = slowStoreRemovalsMs.suffix(SlowStoreRemovals.limit).map { min(max($0, 0), Int(Int32.max)) }
+        if !removals.isEmpty {
+            body += ",\"slow_store_removals_ms\":[" + removals.map(String.init).joined(separator: ",") + "]"
+        }
+        let use = pathUse.prefix(DirectPathUse.reportLimit).map(\.json)
+        if !use.isEmpty {
+            body += ",\"path_use\":[" + use.joined(separator: ",") + "]"
+        }
+        let starts = startup.suffix(ColdStartTimings.limit)
+        if !starts.isEmpty {
+            body += ",\"startup\":[" + starts.joined(separator: ",") + "]"
+        }
+        let asked = handovers.suffix(DirectPathUse.handoverLimit)
+        if !asked.isEmpty {
+            body += ",\"handovers\":[" + asked.joined(separator: ",") + "]"
+        }
+        let refused = publicFaults.prefix(DirectPublicFaults.limit)
+        if !refused.isEmpty {
+            body += ",\"public_faults\":[" + refused.joined(separator: ",") + "]"
+        }
+        let bypassed = routeFallbacks.prefix(DirectRouteFallbacks.limit)
+        if !bypassed.isEmpty {
+            body += ",\"route_fallbacks\":[" + bypassed.joined(separator: ",") + "]"
+        }
+        let guarded = pathGuard.suffix(DirectPathUse.guardLimit)
+        if !guarded.isEmpty {
+            body += ",\"path_guard\":[" + guarded.joined(separator: ",") + "]"
+        }
+        return body + "}"
     }
 
     /// Reads the answer native code fetched for itself and checks it against
@@ -599,6 +702,36 @@ enum DirectRendezvous {
             case endpoint
             case client
             case retryAfterSeconds = "retry_after_seconds"
+        }
+    }
+}
+
+/// Which of the listener's failures the rendezvous requests still have to
+/// report: each failure goes to the instance once, with the first request
+/// that is answered after it. A request that fails reports them again.
+struct DirectListenerFaultReport {
+    /// The most one request carries.
+    static let limit = 5
+
+    /// When the newest failure an answered request carried happened.
+    private var reportedThrough: ContinuousClock.Instant?
+
+    /// The failures no answered request has carried yet, oldest first, at
+    /// most `limit` (the newest).
+    func pending(from failures: [DirectListenerFailure]) -> [DirectListenerFailure] {
+        let unreported = failures.filter { failure in
+            reportedThrough.map { failure.at > $0 } ?? true
+        }
+        return Array(unreported.suffix(Self.limit))
+    }
+
+    /// A request that carried `sent` was answered.
+    mutating func answered(_ sent: [DirectListenerFailure]) {
+        guard let newest = sent.map(\.at).max() else {
+            return
+        }
+        if reportedThrough.map({ newest > $0 }) ?? true {
+            reportedThrough = newest
         }
     }
 }

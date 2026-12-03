@@ -25,7 +25,7 @@ from modules.agents.catalog import (
     is_builtin_backend,
 )
 from storage.agent_session_rows import reserve_write_lock
-from storage.db import SqliteInvalidationProbe, create_sqlite_engine
+from storage.db import SqliteInvalidationProbe, create_sqlite_engine, get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
 from storage.migrations import guard_source_checkout_default_state_migration, run_migrations
 from storage.models import (
@@ -79,6 +79,7 @@ RECOMMENDED_AGENT_MODELS = {
     "claude": "claude-opus-5-5",
     "codex": "gpt-5.6-sol",
     "opencode": "openai/gpt-5.6-sol",
+    "antigravity": "gemini-4-neon",
 }
 _UNSET = object()
 
@@ -738,7 +739,7 @@ class AgentImportResult:
 
 
 class VibeAgentStore:
-    def __init__(self, db_path: Optional[Path] = None, *, read_only: bool = False):
+    def __init__(self, db_path: Optional[Path] = None, *, read_only: bool = False, track_changes: bool = True):
         self.db_path = db_path or paths.get_sqlite_state_path()
         # Read-only callers own readiness; opening a reader must never repair or
         # materialize legacy Agent models as a side effect of discovery.
@@ -749,23 +750,23 @@ class VibeAgentStore:
                 ensure_sqlite_state(primary_platform=resolve_primary_platform_from_config(paths.get_state_dir()))
             else:
                 run_migrations(self.db_path)
-        self.engine = (
-            create_sqlite_engine(self.db_path, read_only=True) if read_only else create_sqlite_engine(self.db_path)
-        )
+        factory = create_sqlite_engine if track_changes else get_cached_sqlite_engine
+        self.engine = factory(self.db_path, read_only=read_only)
         if not read_only:
             self.prefill_missing_models()
         try:
-            self._probe = SqliteInvalidationProbe(self.engine)
+            self._probe = SqliteInvalidationProbe(self.engine) if track_changes else None
         except BaseException:
             self.engine.dispose()
             raise
 
     def close(self) -> None:
-        self._probe.close()
-        self.engine.dispose()
+        if self._probe is not None:
+            self._probe.close()
+            self.engine.dispose()
 
     def maybe_reload(self) -> bool:
-        return self._probe.has_external_write()
+        return self._probe is None or self._probe.has_external_write()
 
     def prefill_missing_models(self) -> int:
         """Materialize release recommendations on legacy model-less Agents."""
@@ -2096,18 +2097,27 @@ def parse_agent_file(path: Path, *, backend: str) -> AgentImportCandidate:
     name = str(header.get("name") or path.stem).strip()
     description = header.get("description")
     model = header.get("model")
-    reasoning_effort = header.get("reasoning_effort") or header.get("reasoningEffort")
+    effort_keys = (
+        ("reasoning_effort", "reasoningEffort", "thought_level", "thoughtLevel")
+        if backend == "antigravity"
+        else ("reasoning_effort", "reasoningEffort")
+    )
+    reasoning_effort = next(
+        (cleaned for key in effort_keys if (cleaned := _clean_optional(header.get(key))) is not None),
+        None,
+    )
+    consumed_keys = {"name", "description", "model", *effort_keys}
     metadata = {
         key: value
         for key, value in header.items()
-        if key not in {"name", "description", "model", "reasoning_effort", "reasoningEffort"}
+        if key not in consumed_keys
     }
     return AgentImportCandidate(
         name=name,
         backend=backend,
         description=str(description).strip() if description else None,
         model=str(model).strip() if model else None,
-        reasoning_effort=str(reasoning_effort).strip() if reasoning_effort else None,
+        reasoning_effort=reasoning_effort,
         system_prompt=body or None,
         source="file",
         source_ref=str(path),
@@ -2127,8 +2137,8 @@ class _MainBotExists(Exception):
     """The main Bot's Agent was created by someone else while this one waited for the writer lock."""
 
 
-#: The main Bot's record fields the user sets, which restoring the record keeps: its name, avatar, and Hide details.
-MAIN_BOT_USER_FIELDS = ("display_name", "avatar", "hide_details")
+#: Restoring the main Bot's store-owned record keeps its user-editable profile and conversation settings.
+MAIN_BOT_USER_FIELDS = ("display_name", "avatar", "hide_details", "reply_while_working")
 
 
 def _main_bot_record() -> dict[str, Any]:
@@ -2221,7 +2231,13 @@ def iter_global_agent_files(source: str) -> list[tuple[Path, str]]:
             home / ".config" / "opencode" / "agents",
         ]
         return [(path, "opencode") for directory in search_dirs for path in sorted(directory.glob("*.md"))]
-    raise ValueError("--from must be one of: claude, codex, opencode")
+    if source_key == "antigravity":
+        search_dirs = [
+            home / ".gemini" / "config" / "agents",
+            home / ".agents" / "agents",
+        ]
+        return [(path, "antigravity") for directory in search_dirs for path in sorted(directory.glob("*.md"))]
+    raise ValueError("--from must be one of: claude, codex, opencode, antigravity")
 
 
 def _clean_optional(value: Any) -> Optional[str]:

@@ -118,6 +118,10 @@ class ModelEndpoint:
     #: True only when Model Hub confirmed that the provider-specific TTL can be
     #: sent on the wire (currently official OpenAI Responses GPT-5.6+).
     cache_ttl_wire: bool = False
+    #: True only when Model Hub confirmed that reusable system instructions
+    #: should travel as the leading Responses ``developer`` input message rather
+    #: than top-level ``instructions`` (official OpenAI API-key Responses GPT-6.2+).
+    developer_instructions_wire: bool = False
     #: The hop's Source (``HopResolution.source_id``): the pin of a request that carries native hosted content.
     source_id: Optional[str] = None
     #: That Source's credential-free identity (``HopResolution.source_identity``): the account a response's opaque
@@ -135,6 +139,8 @@ class ModelEndpoint:
     image_models: Optional[ImageModels] = None
     #: A Model Hub launch (including a read-only description); its gateway URL is not a provider route identity.
     via_hub: bool = False
+    # Live controller admission only. Never project into ordinary headers, previews or artifacts.
+    native_responses_grant: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -182,8 +188,7 @@ class ThreadObservation:
     attempts: list[dict[str, Any]] = field(default_factory=list)
     settle_discard: Callable[[dict[str, Any]], Awaitable[None]] | None = None
     ordinary_retry: bool = False
-    # A provider can propose a measured optimization; only a committed conversation response accepts it.
-    after_commit: Callable[[], Awaitable[None]] | None = None
+    carry_projection: str = ""
 
 
 @dataclass(frozen=True)
@@ -198,6 +203,8 @@ class ModelRequest:
     supports_images: bool = False
     """Resolved by the loop from ``ModelCapabilities``; an unknown capability counts as False."""
     thread_observation: ThreadObservation | None = field(default=None, compare=False, repr=False)
+    # One receipt per completed adapter POST, including completed pause_turn subrequests.
+    successful_wires: list[dict[str, Any]] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)

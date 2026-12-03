@@ -232,12 +232,74 @@ def test_update_notes_never_changes_publication_flags(
         notes_file=notes_file,
     )
 
+    assert notes_file.read_bytes() == (
+        b"<!-- avibe:update-notification=none -->\n<!-- vibe-remote:update-notification=none -->\n\nrelease notes"
+    )
     edit = next(call for call in calls if call[:2] == ["release", "edit"])
     assert "--draft=false" not in edit
     assert "--latest" not in edit
     assert "--latest=false" not in edit
     assert "--prerelease" not in edit
     assert "--prerelease=false" not in edit
+
+
+@pytest.mark.parametrize("case", ["complete", "missing-intel", "missing-core", "none", "legacy-none", "lightweight",
+                                  "draft", "prerelease", "rc", "moved", "quoted-silent", "starter", "empty"])
+def test_announce_only_complete_published_stable(monkeypatch, tmp_path, case):
+    tag = "gh-v3.0.14rc1" if case == "rc" else TAG
+    suffix = f"\n# Changes 发布\r\n\r\nDetails  \r\n<!-- avibe:release-notes=ready source={SOURCE_SHA} run=42 -->\n"
+    if case == "quoted-silent":
+        suffix += "\n`<!-- avibe:update-notification=none -->`\n"
+    silent = "<!-- avibe:update-notification=none -->\r\n<!-- vibe-remote:update-notification=none -->\r\n" + suffix
+    names = {"avibe_os-3.0.14-py3-none-any.whl", "avibe_os-3.0.14.tar.gz", "dependency-constraints.txt",
+             "show-runtime-manifest.json"}
+    for platform in ["linux", "darwin", "win32"]:
+        for arch in ["x64", "arm64"]:
+            names.add(f"vibe-show-runtime-node-{platform}-{arch}.tgz")
+    for target in ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-msvc"]:
+        exts = [".exe"] if "windows" in target else [".dmg", ".app.tar.gz"]
+        names.update(f"Avibe_3.0.14_{target}{ext}" for ext in [*exts, ".SIGNATURE", ".SHA256SUMS", ".SOURCE.json", ".runtime-manifest.json"])
+        names.update([f"desktop-update-{target}.json", f"desktop-update-{target}.json.sig"])
+    assert len(names) == 33
+    if case in {"missing-intel", "missing-core"}:
+        names.remove("Avibe_3.0.14_x86_64-apple-darwin.SOURCE.json" if case == "missing-intel" else "dependency-constraints.txt")
+        names.add("unrelated")  # The same count is not proof of completeness.
+    release = {**json.loads(_release_payload(draft=case == "draft", prerelease=case == "prerelease", body=silent)),
+               "tag_name": tag, "id": 123, "assets": [{"name": n, "size": 1, "state": "uploaded"} for n in names]}
+    if case == "starter":
+        release["assets"][0]["state"] = "starter"
+    elif case == "empty":
+        release["assets"][0]["size"] = 0
+    message = {"none": "<!-- avibe:update-notification=none -->", "legacy-none": "vibe-remote:update-notification = none"}.get(case, "Release")
+    patches = []
+
+    def gh(args, **kwargs):
+        if args == ["api", f"repos/{REPO}/releases/tags/{tag}"]:
+            result = release
+        elif args == ["api", f"repos/{REPO}/git/ref/tags/{tag}"]:
+            result = {"object": {"type": "commit", "sha": SOURCE_SHA} if case == "lightweight" else {"type": "tag", "sha": "a1"}}
+        elif args == ["api", f"repos/{REPO}/git/tags/a1"]:
+            result = {"message": message, "object": {"type": "commit", "sha": "b" * 40 if case == "moved" else SOURCE_SHA}}
+        else:
+            assert args[:-1] == ["api", "--method", "PATCH", f"repos/{REPO}/releases/123", "--input"]
+            assert json.loads(Path(args[-1]).read_bytes()) == {"body": suffix}
+            patches.append(args)
+            release["body"] = suffix
+            result = release
+        return _completed(args, stdout=json.dumps(result))
+
+    monkeypatch.setattr(github_release, "_run_gh", gh)
+    args = ["announce", "--repo", REPO, "--tag", tag, "--source-sha", SOURCE_SHA]
+    rejected = {"missing-intel", "missing-core", "draft", "prerelease", "rc", "moved", "quoted-silent", "empty", "starter"}
+    assert github_release.main(args) == int(case in rejected)
+    announced = case in {"complete", "lightweight"}
+    if announced:
+        assert github_release.main(args) == 0  # Stage 2 replay.
+        notes = tmp_path / "release.md"
+        notes.write_text(silent)
+        github_release.update_notes(repo=REPO, tag=tag, title=tag, notes_file=notes)  # Stage 1 replay.
+    assert len(patches) == int(announced)
+    assert release["body"] == (suffix if announced else silent)
 
 
 def test_wait_for_notes_requires_exact_source_success_and_ready_body(
@@ -601,3 +663,55 @@ def test_release_workflows_stage_then_finalize_once() -> None:
     assert 'elif [ "${{ github.event_name }}" = "push" ]' not in publish
     assert "<!-- avibe:update-notification=none -->" in notes
     assert "<!-- vibe-remote:update-notification=none -->" in notes
+
+
+MASTER_SHA = "b" * 40
+
+
+def _notes_run(**overrides):
+    run = {
+        "id": 44, "status": "completed", "conclusion": "success", "head_sha": SOURCE_SHA,
+        "head_branch": TAG, "event": "push", "path": ".github/workflows/release_ai.yml",
+        "html_url": "https://example.test/run/44",
+    }
+    run.update(overrides)
+    return run
+
+
+def _wait_as_master_dispatch(monkeypatch: pytest.MonkeyPatch, run: dict):
+    monkeypatch.setattr(
+        github_release,
+        "get_release",
+        lambda _repo, _tag: github_release.ReleaseState(
+            tag=TAG, draft=True, prerelease=False,
+            body=f"hand-written notes\n{github_release.notes_ready_marker(SOURCE_SHA, 44)}",
+            url="https://example.test/release",
+        ),
+    )
+    monkeypatch.setattr(github_release, "_get_workflow_run", lambda **_kwargs: run)
+    return github_release.wait_for_notes(
+        repo=REPO, tag=TAG, workflow="release_ai.yml", branch="master", run_sha=MASTER_SHA,
+        source_sha=SOURCE_SHA, event="workflow_dispatch", timeout=0, interval=0,
+    )
+
+
+def test_a_dispatched_recovery_accepts_the_tags_own_push_notes_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A publish re-dispatched from master for an existing tag reuses the notes its tag push wrote.
+    state = _wait_as_master_dispatch(monkeypatch, _notes_run())
+    assert state.body.startswith("hand-written notes")
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"head_branch": "v3.0.13"},
+        {"head_sha": "c" * 40},
+        {"event": "workflow_dispatch"},
+        {"conclusion": "failure"},
+        {"path": ".github/workflows/other.yml"},
+    ],
+    ids=["other-tag", "other-source", "not-a-push", "failed", "other-workflow"],
+)
+def test_a_dispatched_recovery_refuses_any_other_notes_run(monkeypatch: pytest.MonkeyPatch, overrides) -> None:
+    with pytest.raises(github_release.ReleaseError):
+        _wait_as_master_dispatch(monkeypatch, _notes_run(**overrides))

@@ -39,7 +39,7 @@ final class TurnActivityTests: XCTestCase {
             if let response { return try await response(target, method, path, body) }
             if path.contains("/turn?") { return .init(status: 200, json: ["turn": self.initial], redirected: false) }
             return .init(status: 200, json: ["activity": self.initial.merging(["status": "tracking"]) { _, new in new }], redirected: false)
-        }, mayRequest: mayRequest, isActive: active, beginBackgroundTask: background)
+        }, mayRequest: mayRequest, available: true, isActive: active, beginBackgroundTask: background)
         owner.selectTarget(target)
         return owner
     }
@@ -412,8 +412,123 @@ final class TurnActivityTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(cards.first).state, .active)
         calls.removeAll()
         await owner.reconcile(target: target)
-        XCTAssertEqual(calls.map { $0.0 }, ["PUT"])
+        // No answer at once is a lost connection: made once more, and no
+        // more than that.
+        XCTAssertEqual(calls.map { $0.0 }, ["PUT", "PUT"])
         await owner.endAll(reason: "logout")
+    }
+
+    /// The card's hidden WebView does not hold off the instance page's
+    /// direct hand-over, so a hand-over may close the connection one of its
+    /// requests was about to use. That request gets no answer at once and
+    /// is made once more; the card is registered by the second.
+    func testARequestThatGotNoAnswerAtOnceIsMadeOnceMore() async throws {
+        try await registersOnTheSecondRequest(afterTheFirst: { .init(status: 0, json: nil, redirected: false) })
+    }
+
+    func testARequestWhoseDocumentWasLostAtOnceIsMadeOnceMore() async throws {
+        try await registersOnTheSecondRequest(afterTheFirst: { throw VoiceCaptureInstanceClient.Failure.offline })
+    }
+
+    private func registersOnTheSecondRequest(
+        afterTheFirst lost: @escaping @MainActor () throws -> VoiceCaptureInstanceClient.Response
+    ) async throws {
+        var puts = 0
+        let owner = coordinator(response: { _, method, path, _ in
+            if path.contains("/turn?") { return .init(status: 200, json: ["turn": self.initial], redirected: false) }
+            if method == "PUT" {
+                puts += 1
+                if puts == 1 { return try lost() }
+            }
+            return .init(status: 200, json: ["activity": self.initial.merging(["status": "tracking"]) { _, new in new }], redirected: false)
+        })
+        await start(owner)
+        XCTAssertEqual(puts, 2)
+        // Registered: the next foreground reads the row, it does not
+        // register again.
+        calls.removeAll()
+        await owner.reconcile(target: target)
+        XCTAssertEqual(calls.map { $0.0 }, ["GET"])
+        await owner.endAll(reason: "logout")
+    }
+
+    /// A redirect (to sign-in, say) is not followed and so carries no
+    /// status either, but it is the instance's answer: not made again.
+    func testARedirectAtOnceIsAnAnswerAndIsNotMadeAgain() async throws {
+        var puts = 0
+        let owner = coordinator(response: { _, method, path, _ in
+            if path.contains("/turn?") { return .init(status: 200, json: ["turn": self.initial], redirected: false) }
+            guard method == "PUT" else { return .init(status: 200, json: nil, redirected: false) }
+            puts += 1
+            return .init(status: 0, json: nil, redirected: true)
+        })
+        await start(owner)
+        XCTAssertEqual(puts, 1)
+        await owner.endAll(reason: "logout")
+    }
+
+    /// A request that waited out its deadline is not made again: the
+    /// instance is not answering, and a second wait helps nobody.
+    func testARequestThatRanOutOfTimeWithNoAnswerIsNotMadeAgain() async throws {
+        try await registersOnce(whenEvery: { .init(status: 0, json: nil, redirected: false) })
+    }
+
+    func testARequestWhoseDocumentWasLostAfterItsWaitIsNotMadeAgain() async throws {
+        try await registersOnce(whenEvery: { throw VoiceCaptureInstanceClient.Failure.offline })
+    }
+
+    private func registersOnce(
+        whenEvery slow: @escaping @MainActor () throws -> VoiceCaptureInstanceClient.Response
+    ) async throws {
+        var clock = Date(timeIntervalSince1970: 1795001000)
+        var puts = 0
+        let owner = coordinator(now: { clock }, response: { _, method, path, _ in
+            if path.contains("/turn?") { return .init(status: 200, json: ["turn": self.initial], redirected: false) }
+            guard method == "PUT" else { return .init(status: 200, json: nil, redirected: false) }
+            puts += 1
+            // The request took as long as a lost connection never does.
+            clock += TurnActivityCoordinator.lostConnectionWithin
+            return try slow()
+        })
+        await start(owner)
+        XCTAssertEqual(puts, 1)
+        await owner.endAll(reason: "logout")
+    }
+
+    /// The App's hidden client has a store of its own, so it is no other
+    /// document of the page's store: neither a voice take's nor the card's
+    /// holds off the instance page's direct hand-over.
+    func testAHiddenClientIsNoOtherDocumentOfThePagesStore() async throws {
+        let store = UUID()
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = WKWebsiteDataStore(forIdentifier: store)
+        var page: WKWebView? = WKWebView(frame: .zero, configuration: configuration)
+        DirectWebViewRegistry.shared.register(try XCTUnwrap(page), as: .runtime)
+        var client: VoiceCaptureInstanceClient? = VoiceCaptureInstanceClient(
+            target: VoiceCaptureTarget(
+                accountID: "account-a", instanceID: "",
+                origin: try XCTUnwrap(WebOrigin.parseConfigured("https://one.invalid")),
+                storeIdentifier: store
+            )
+        )
+        // Nothing answers at that name: the load fails, and the client
+        // keeps its WebView until it is closed.
+        _ = try? await client?.request("GET", "/api/web-push/live-activities/turn")
+        XCTAssertNotNil(client?.releaseBarrier, "the client holds a WebView")
+        let answer = DirectWebViewRegistry.shared.otherDocument(than: try XCTUnwrap(page), host: "one.invalid")
+        XCTAssertEqual(answer, .sole, answer.rawValue)
+
+        // Both WebViews this case made are let go, and the named store is
+        // removed (or left to WebKit, which alone may still hold it).
+        client?.close()
+        let owners: [@MainActor () -> Bool] = [
+            { [weak page] in page != nil },
+            { [weak client] in client != nil },
+        ]
+        page = nil
+        client = nil
+        let failure = await FixtureStoreRemoval.remove(store) { owners.contains { $0() } }
+        XCTAssertNil(failure, String(describing: failure))
     }
 
     func testUnregisteredExpiresAfterEightHoursWithoutAdvancingStaleDate() async throws {
@@ -542,8 +657,10 @@ final class TurnActivityTests: XCTestCase {
     }
 
 
+    /// Switched off again (11-28): the shell announces neither capability, so
+    /// no page shows the setting; the methods stay recognized.
     func testLockScreenProgressCapabilityReplacesLegacyCapability() {
-        XCTAssertEqual(NativeShellMetadata.capabilities["lockScreenProgress"], 1)
+        XCTAssertNil(NativeShellMetadata.capabilities["lockScreenProgress"])
         XCTAssertNil(NativeShellMetadata.capabilities["liveActivities"])
         for method in ["setting", "setSetting", "observe", "openSettings", "status", "start", "stop"] {
             guard case .success(let request) = NativeBridgeRequest.parse(["method": "liveActivity." + method, "params": [:]]) else {
@@ -607,6 +724,111 @@ final class TurnActivityTests: XCTestCase {
         XCTAssertFalse(calls.contains { $0.0 == "DELETE" })
     }
 
+
+    /// The shipped coordinator is switched off (11-28): a setting an earlier
+    /// build stored on reads off (and is kept as stored), and nothing starts.
+    func testTheShippedCoordinatorRefusesEveryStart() async {
+        XCTAssertFalse(TurnActivityCoordinator.shipsLockScreenProgress)
+        defaults.set(true, forKey: "avibe.liveActivities.enabled")
+        let owner = shippedCoordinator()
+        XCTAssertFalse(owner.deviceEnabled)
+        XCTAssertEqual(owner.setting()["enabled"] as? Bool, false)
+        await owner.setSetting(true)
+        await observe(owner)
+        XCTAssertNil(owner.willDeactivate(registrationID: "registration-1"))
+        XCTAssertTrue(cards.isEmpty)
+        XCTAssertTrue(calls.isEmpty)
+    }
+
+    /// Switched on (`available: true`), the feature the switch restores: a
+    /// setting stored on stays on, and leaving the App while an observed Turn
+    /// runs starts its card.
+    func testSwitchedOnTheCoordinatorStartsACard() async {
+        defaults.set(true, forKey: "avibe.liveActivities.enabled")
+        let owner = shippedCoordinator(available: true)
+        XCTAssertTrue(owner.deviceEnabled)
+        XCTAssertTrue(defaults.bool(forKey: "avibe.liveActivities.enabled"))
+        XCTAssertEqual(owner.setting()["enabled"] as? Bool, true)
+        await observe(owner)
+        await owner.willDeactivate(registrationID: "registration-1")?.value
+        XCTAssertEqual(cards.count, 1)
+        XCTAssertEqual(cards.first?.state, .active)
+        XCTAssertTrue(calls.contains { $0.0 == "PUT" }, "The card is registered with the instance")
+    }
+
+    /// Switched off (`available: false`): a setting an earlier build stored on
+    /// reads off; turning it on, an observation and a departure start nothing
+    /// and send nothing.
+    func testSwitchedOffTheCoordinatorRefusesEveryStart() async {
+        defaults.set(true, forKey: "avibe.liveActivities.enabled")
+        let owner = shippedCoordinator(available: false)
+        XCTAssertFalse(owner.deviceEnabled)
+        await owner.setSetting(true)
+        XCTAssertEqual(owner.setting()["enabled"] as? Bool, false)
+        await observe(owner)
+        XCTAssertNil(owner.willDeactivate(registrationID: "registration-1"))
+        await owner.foreground(target: target)
+        await owner.reconcile(target: target)
+        XCTAssertTrue(cards.isEmpty)
+        XCTAssertTrue(calls.isEmpty)
+    }
+
+    /// A user who switched the setting on, then ran a switched-off build, then
+    /// a switched-on one, finds it on again: the switched-off build stores no
+    /// forced value (55.1 and 56.1 did).
+    func testASwitchedOffBuildKeepsTheUsersSettingForTheNextSwitchedOnBuild() async {
+        let before = shippedCoordinator(available: true)
+        await before.setSetting(true)
+        XCTAssertTrue(before.deviceEnabled)
+
+        let off = shippedCoordinator(available: false)
+        XCTAssertFalse(off.deviceEnabled)
+        XCTAssertEqual(off.setting()["enabled"] as? Bool, false)
+        await off.setSetting(true)
+        await off.foreground(target: target)
+        await off.endAllLocally()
+
+        let on = shippedCoordinator(available: true)
+        XCTAssertTrue(on.deviceEnabled)
+        XCTAssertEqual(on.setting()["enabled"] as? Bool, true)
+    }
+
+    /// Switched off: a card an earlier build started ends at launch (what the
+    /// App runs with the setting off) and, if one shows again, when the App
+    /// comes to the front.
+    func testSwitchedOffTheCoordinatorEndsRunningCardsAtLaunchAndInTheForeground() async {
+        let earlier = coordinator()
+        await start(earlier)
+        XCTAssertEqual(cards.count, 1)
+        XCTAssertEqual(cards.first?.state, .active)
+
+        let relaunched = shippedCoordinator(available: false)
+        XCTAssertFalse(relaunched.deviceEnabled)
+        await relaunched.endAllLocally()
+        XCTAssertEqual(cards.first?.state, .dismissed)
+
+        let later = FakeTurnActivity(attributes: cards[0].attributes, content: cards[0].content)
+        cards.append(later)
+        await relaunched.foreground(target: target)
+        XCTAssertNotEqual(later.state, .active)
+    }
+
+    /// The coordinator as the App builds it: no `available` argument, so it
+    /// follows `shipsLockScreenProgress`, unless a test passes one.
+    private func shippedCoordinator(available: Bool? = nil) -> TurnActivityCoordinator {
+        let owner = TurnActivityCoordinator(defaults: defaults, enabled: { true }, activities: { self.cards }, create: { attributes, state in
+            let card = FakeTurnActivity(attributes: attributes, content: state)
+            self.cards.append(card)
+            return card
+        }, request: { _, method, path, body in
+            self.calls.append((method, path, body))
+            if path.contains("/turn?") { return .init(status: 200, json: ["turn": self.initial], redirected: false) }
+            return .init(status: 200, json: ["activity": self.initial.merging(["status": "tracking"]) { _, new in new }], redirected: false)
+        }, mayRequest: { _ in true }, available: available ?? TurnActivityCoordinator.shipsLockScreenProgress,
+           isActive: { true }, beginBackgroundTask: { _ in {} })
+        owner.selectTarget(target)
+        return owner
+    }
 
     func testDeviceSettingDefaultsOffAndPersistsWithoutStartingAnything() async {
         let owner = coordinator()
@@ -900,13 +1122,17 @@ final class TurnActivityTests: XCTestCase {
             XCTAssertFalse(english.contains("turn."))
             XCTAssertFalse(chinese.contains("turn."))
             XCTAssertNotEqual(english, chinese)
-            if !phase.isRunning {
+            if phase == .failed {
+                // One line, no running time (Product, 11-27).
+                XCTAssertEqual(english, "Open Avibe to see why")
+                XCTAssertEqual(chinese, "打开 Avibe 查看原因")
+            } else if !phase.isRunning {
                 XCTAssertTrue(english.contains("10"))
                 XCTAssertTrue(chinese.contains("10"))
             }
         }
         let stale = TurnActivityShown(state: .init(phase: .working, startedAt: 1795000000, confirmedAt: 1795000600), isStale: true)
-        XCTAssertTrue(stale.detail(locale: Locale(identifier: "zh-Hans")).contains("最后确认"))
+        XCTAssertTrue(stale.detail(locale: Locale(identifier: "zh-Hans")).contains("后没有更新"))
     }
 
     func testCardRenderMatrix() throws {

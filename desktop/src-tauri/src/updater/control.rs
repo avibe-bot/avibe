@@ -70,10 +70,7 @@ fn write_status(app: &AppHandle, state: &State) -> bool {
     ) else {
         return false;
     };
-    let record = record
-        .with_remote(true, state.remote_request.clone())
-        .with_auto_update(Some(state.auto_update))
-        .with_control(state.control_request.clone());
+    let record = overlay_status(record, state);
     if let Err(error) = updater.status.write(&record) {
         eprintln!("desktop update control status: {error}");
         false
@@ -217,7 +214,8 @@ async fn run(app: AppHandle, path: PathBuf, request: ControlRequest) {
     let channel = app.state::<Updater>().state.lock().expect("updater state").channel;
     let outcome = tokio::time::timeout(
         Duration::from_secs(CONTROL_CHECK_TIMEOUT_SECONDS),
-        find_update(&app, channel),
+        // A manager's check is explicit, so it also finds a silent release.
+        find_update(&app, channel, Discovery::Explicit),
     )
     .await;
     if let Err(code) = revalidate(&path, &request, SystemTime::now()) {
@@ -226,7 +224,7 @@ async fn run(app: AppHandle, path: PathBuf, request: ControlRequest) {
         return;
     }
     match outcome {
-        Ok(Ok(Some((manifest, _)))) => {
+        Ok(Ok(Some(manifest))) => {
             set_available(&app, manifest);
             finish(&app, &request, ControlPhase::Completed, None);
         }
@@ -270,8 +268,10 @@ mod tests {
             availability_interactive: false,
             auto_update: false,
             remote_request: None,
+            install: None,
             active_request: None,
             control_request: None,
+            update_hold: None,
         }
     }
 

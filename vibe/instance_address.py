@@ -21,13 +21,15 @@ import re
 import secrets
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, IO, Mapping
 from urllib.parse import urlsplit
 
 from config import paths
+from vibe.binding_admission import OperationBusy, admitted
 from config.atomic_io import write_atomic
 
 logger = logging.getLogger(__name__)
@@ -47,6 +49,8 @@ CONFIRMATION_TTL_SECONDS = 600.0
 DISPLAY_REFRESH_SECONDS = 60.0
 _DRAIN_TIMEOUT_SECONDS = 15.0
 _FIRST_ANSWER_WAIT_SECONDS = 12.0
+# Longest wait before asking again about a rename avibe.bot has accepted ("pending").
+_PENDING_RETRY_MAX_SECONDS = 5.0
 _STATE_SCHEMA_VERSION = 1
 _RECEIPT_CONTEXT = b"avibe-address-receipt-v1\x00"
 
@@ -103,7 +107,14 @@ def hostname_for_prefix(prefix: str) -> str:
 
 
 def _valid_prefix(prefix: Any) -> bool:
-    return isinstance(prefix, str) and _PREFIX.fullmatch(prefix) is not None and is_managed_name(hostname_for_prefix(prefix))
+    # avibe.bot's rule for a new prefix (avibe-bot-backend lib/claims/prefix.ts):
+    # also, ``<prefix>-app`` must not read as an IDNA label (``xx--``).
+    return (
+        isinstance(prefix, str)
+        and _PREFIX.fullmatch(prefix) is not None
+        and f"{prefix}-app"[2:4] != "--"
+        and is_managed_name(hostname_for_prefix(prefix))
+    )
 
 
 # --- the local binding --------------------------------------------------------
@@ -115,14 +126,15 @@ class Binding:
 
     active_host: str
     instance_id: str
-    secret_digest: str
+    registry_binding: str
+    epoch: str | None
     paired: bool
     instance_kind: str
     backend_origin: str
 
     @property
     def pairing(self) -> tuple[str, str]:
-        return self.instance_id, self.secret_digest
+        return self.epoch or '', self.registry_binding
 
 
 _BINDING_CACHE: tuple[tuple[Any, ...], Binding | None] | None = None
@@ -130,6 +142,7 @@ _binding_failure_logged: tuple[Any, ...] | None = None
 
 
 def _binding_from_config(config: Any) -> Binding:
+    from vibe.account_session_revoke import pairing_epoch
     cloud = config.remote_access.vibe_cloud
     active = ""
     try:
@@ -145,11 +158,12 @@ def _binding_from_config(config: Any) -> Binding:
             backend = f"https://{parsed_backend.netloc.lower()}"
     except ValueError:
         backend = ""
-    secret = str(cloud.instance_secret or "")
+    from vibe.device_metadata import binding_key
     return Binding(
         active_host=active,
         instance_id=str(cloud.instance_id or "").strip(),
-        secret_digest=hashlib.sha256(secret.encode("utf-8")).hexdigest() if secret else "",
+        epoch=pairing_epoch(config),
+        registry_binding=binding_key(cloud.instance_id, cloud.session_secret),
         paired=bool(cloud.is_runtime_paired()),
         instance_kind=str(cloud.instance_kind or ""),
         backend_origin=backend,
@@ -260,7 +274,9 @@ class _PairingChanged(Exception):
 
 def _require_instance(instance_id: str) -> None:
     current = current_binding()
-    if current is None or current.instance_id != instance_id:
+    if current is None:
+        raise OSError("instance address: local pairing temporarily unreadable")
+    if current.instance_id != instance_id:
         raise _PairingChanged()
 
 
@@ -279,23 +295,9 @@ def _update_state(instance_id: str, mutate: Callable[[dict[str, Any]], None]) ->
 # --- receipts -----------------------------------------------------------------
 
 
-_receipt_key_cache: tuple[str, bytes] | None = None
-
-
 def _receipt_key() -> bytes:
-    global _receipt_key_cache
-
-    path = str(_state_path())
-    cached = _receipt_key_cache
-    if cached is not None and cached[0] == path:
-        return cached[1]
-    with _LOCK:
-        key = _stored_receipt_key()
-        _receipt_key_cache = (str(_state_path()), key)
-        return key
-
-
-def _stored_receipt_key() -> bytes:
+    # A reset in a separate process deletes this file. Do not retain its key
+    # across requests; a device snapshot reads it once before its DB transaction.
     with _LOCK:
         binding = current_binding()
         instance_id = binding.instance_id if binding else ""
@@ -317,7 +319,11 @@ def _stored_receipt_key() -> bytes:
 def receipt_for_session(session_id: str) -> str:
     """The keyed one-way value a browser posts back after clearing (rule F2)."""
 
-    digest = hmac.new(_receipt_key(), _RECEIPT_CONTEXT + session_id.encode("utf-8"), hashlib.sha256).digest()
+    return _receipt_with_key(_receipt_key(), session_id)
+
+
+def _receipt_with_key(key: bytes, session_id: str) -> str:
+    digest = hmac.new(key, _RECEIPT_CONTEXT + session_id.encode("utf-8"), hashlib.sha256).digest()
     return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
 
@@ -418,7 +424,7 @@ _authority: _Authority | None = None
 _authority_epoch = 0  # raised whenever authority is dropped; a late read cannot restore it
 _quiet: set[str] = set()
 _quiet_loaded_for: str | None = None
-_inflight: dict[str, int] = {}
+_inflight: dict[str, list[IO[str]]] = {}
 _last_read_started: float | None = None
 _last_read_failed: float | None = None
 _read_refused = False  # the last read got a definitive refusal from avibe.bot
@@ -491,6 +497,25 @@ def _drop_authority() -> None:
         _authority_epoch += 1
 
 
+def _cleanup_lease_path() -> Path:
+    from vibe.binding_admission import publication_lease_path
+    return publication_lease_path()
+
+
+def cleanup_publication_lock():
+    from storage.lock import MigrationFileLock
+    return MigrationFileLock(_cleanup_lease_path(), timeout_seconds=_DRAIN_TIMEOUT_SECONDS)
+
+
+def drain_for_reset() -> None:
+    """Called after sealing reset. No new cleaning headers may pass the fence."""
+    from vibe.binding_admission import reset_in_progress
+    if not reset_in_progress():
+        raise RuntimeError('reset intent required')
+    with cleanup_publication_lock():
+        pass  # marker remains durable after all earlier senders have finished
+
+
 def _note_standing_refusal(binding: Binding, code: str) -> None:
     """avibe.bot named a refusal that only a new binding of remote access ends."""
 
@@ -514,6 +539,9 @@ def _read_refusal_for(binding: Binding | None) -> tuple[int, str] | None:
 
 
 def _cleanup_allowed_locked(host: str, binding: Binding) -> bool:
+    from vibe.binding_admission import reset_in_progress
+    if reset_in_progress():
+        return False
     authority = _authority
     if authority is None or not binding.paired or authority.pairing != binding.pairing:
         return False
@@ -623,11 +651,24 @@ def begin_cleanup_response(raw_host: str | None) -> bool | None:
     try:
         if not _cleanup_allowed_locked(host, binding):
             return False
-        # Counted while the role lock is held: a name turned quiet after this
-        # sees the response in its drain; one turned quiet before is refused above.
-        with _DRAINED:
-            _inflight[host] = _inflight.get(host, 0) + 1
-        return True
+        # Register before the final generation/fence check. Once we release
+        # this lease a writer can publish, even if its process is not ours.
+        from storage.lock import try_shared_file_lease
+        from vibe import binding_health
+        lease = try_shared_file_lease(_cleanup_lease_path())
+        if lease is None:
+            return None
+        try:
+            if (binding != current_binding() or not _cleanup_allowed_locked(host, binding)
+                    or binding_health.rejected_at_epoch(binding.epoch) is not None):
+                return False
+            with _DRAINED:
+                _inflight.setdefault(host, []).append(lease)
+                lease = None
+            return True
+        finally:
+            if lease is not None:
+                lease.close()
     finally:
         _LOCK.release()
 
@@ -635,11 +676,11 @@ def begin_cleanup_response(raw_host: str | None) -> bool | None:
 def end_cleanup_response(raw_host: str | None) -> None:
     host = normalize_host(raw_host)
     with _DRAINED:
-        remaining = _inflight.get(host, 0) - 1
-        if remaining > 0:
-            _inflight[host] = remaining
-        else:
-            _inflight.pop(host, None)
+        leases = _inflight.get(host)
+        if leases:
+            leases.pop().close()
+            if not leases:
+                del _inflight[host]
         _DRAINED.notify_all()
 
 
@@ -652,7 +693,7 @@ def _quiet_and_drain(binding: Binding, journal: dict[str, Any]) -> dict[str, Any
         _set_journal(binding, journal)
     with _DRAINED:
         deadline = _monotonic() + _DRAIN_TIMEOUT_SECONDS
-        while _inflight.get(host, 0) > 0:
+        while _inflight.get(host):
             remaining = deadline - _monotonic()
             if remaining <= 0:
                 raise RuntimeError("cleanup responses did not drain")
@@ -732,7 +773,8 @@ def _read_is_stale_locked(read: _StateRead) -> bool:
     every point a read is applied, however long ago it was taken.
     """
 
-    if read.epoch != _authority_epoch:
+    from vibe.binding_health import rejected_at_epoch
+    if read.epoch != _authority_epoch or rejected_at_epoch(read.binding.epoch) is not None:
         return True
     current = current_binding()
     if current is None or current.pairing != read.binding.pairing:
@@ -843,6 +885,14 @@ def refresh_state(*, force: bool = False, wait: bool = True, again: bool = False
 
 
 def _apply_state(read: _StateRead) -> bool:
+    try:
+        with admitted('address'):
+            return _apply_admitted_state(read)
+    except OperationBusy:
+        return False
+
+
+def _apply_admitted_state(read: _StateRead) -> bool:
     global _authority
 
     global _known_cleanup
@@ -907,9 +957,35 @@ def _note_other_active_name(
 
     journal = stored.get("journal")
     if isinstance(journal, dict) and journal.get("origin") == "local" and journal.get("phase") == "intent":
-        # Our own request is still unanswered here; its replay settles it.
-        _wake_worker()
-        return
+        if not isinstance(journal.get("held"), dict):
+            # Our own request is still unanswered here; its replay settles it.
+            _wake_worker()
+            return
+        target = journal.get("target_hostname")
+        if state["active_hostname"] == target and state["last_rename_operation_id"] == journal.get("operation_id"):
+            # avibe.bot names this operation as the one that made the change: the
+            # address is ours to take. Not the permission to delete Health data:
+            # that needs the generation the operation was committed at (rule A5),
+            # which only its receipt carries, and the current one is no proof of
+            # it (a later operation may have raised it). Without it, nothing is
+            # deleted.
+            release = next((entry.get("release_at") for entry in state["cleanup"]
+                            if entry.get("hostname") == journal.get("previous_hostname")), None)
+            _set_journal(binding, {
+                **{key: value for key, value in journal.items() if key != "held"},
+                "phase": "committed",
+                "receipt": {
+                    "committed_generation": None,
+                    "previous_hostname": journal.get("previous_hostname"),
+                    "hostname": target,
+                    "previous_release_at": release if _parse_instant(release) is not None else None,
+                    "oidc_client_id": state.get("oidc_client_id"),
+                },
+            })
+        else:
+            # Another change: adopted as one made elsewhere, which deletes nothing.
+            _set_journal(binding, None)
+            journal = None
     if not isinstance(journal, dict):
         _update_state(
             binding.instance_id,
@@ -1013,6 +1089,12 @@ def _device_rows(binding: Binding) -> list[dict[str, Any]]:
     ]
 
 
+def _health_held() -> bool:
+    from storage.mobile_store import health_held
+
+    return health_held()
+
+
 def _health_connected() -> bool:
     try:
         from storage.mobile_store import MobileStore
@@ -1032,6 +1114,24 @@ def _hold_days(state: Mapping[str, Any]) -> int | None:
     return max(1, round(delay / 86400)) if isinstance(delay, int) and delay > 0 else None
 
 
+_held_checked_at: float | None = None
+
+
+def _check_held(binding: Binding, *, force: bool = False) -> bool:
+    """One read of the state for a held change, asked for by the Owner; past a
+    standing refusal, but at most once a minute unless ``force``. Whether it read."""
+
+    global _held_checked_at
+
+    now = _monotonic()
+    with _LOCK:
+        if not force and _held_checked_at is not None and now - _held_checked_at < DISPLAY_REFRESH_SECONDS:
+            return False
+        _held_checked_at = now
+    refresh_state(force=True, again=True)
+    return True
+
+
 def preview(prefix: Any, actor: tuple[str, ...]) -> dict[str, Any]:
     """First of the two requests: what a change to ``prefix`` would do (rule A2)."""
 
@@ -1047,7 +1147,14 @@ def preview(prefix: Any, actor: tuple[str, ...]) -> dict[str, Any]:
     target = hostname_for_prefix(prefix)
     if target == binding.active_host:
         raise AddressError(409, "same_address")
-    if isinstance(_load_state(binding.instance_id).get("journal"), dict):
+    journal = _load_state(binding.instance_id).get("journal")
+    if isinstance(journal, dict) and isinstance(journal.get("held"), dict):
+        # A held change: the Owner asking is one read of the state, also past a
+        # standing refusal, which may show what became of it. Read only: nothing
+        # is sent again and no refusal is set aside.
+        _check_held(binding, force=True)
+        journal = _load_state(binding.instance_id).get("journal")
+    if isinstance(journal, dict):
         raise AddressError(409, "operation_in_progress")
     # The Owner asks now: one read, also when avibe.bot's last word was a standing refusal.
     refresh_state(force=True, again=True)
@@ -1095,9 +1202,7 @@ def preview(prefix: Any, actor: tuple[str, ...]) -> dict[str, Any]:
     }
 
 
-def change(confirmation_id: Any, actor: tuple[str, ...]) -> tuple[int, dict[str, Any]]:
-    """Second request: write the intent, start the operation, wait briefly for avibe.bot."""
-
+def _admit_change(confirmation_id: Any, actor: tuple[str, ...]) -> tuple[Binding, str]:
     binding = current_binding()
     reason = _eligibility(binding)
     if reason is not None or binding is None:
@@ -1119,7 +1224,9 @@ def change(confirmation_id: Any, actor: tuple[str, ...]) -> tuple[int, dict[str,
             or entry["generation"] != state.get("generation")
         ):
             raise AddressError(409, "address_changed")
-        operation_id = secrets.token_urlsafe(32)
+        # avibe.bot accepts only a UUID here (its ``renameTuple``); a repeat sends
+        # this same id from the journal, so it is made once, with the intent.
+        operation_id = str(uuid.uuid4())
         journal = {
             "origin": "local",
             "phase": "intent",
@@ -1137,6 +1244,17 @@ def change(confirmation_id: Any, actor: tuple[str, ...]) -> tuple[int, dict[str,
         state["journal"] = journal
         state["last_operation"] = None
         _save_state(state)
+    return binding, operation_id
+
+
+def change(confirmation_id: Any, actor: tuple[str, ...]) -> tuple[int, dict[str, Any]]:
+    try:
+        with admitted('address'):
+            binding, operation_id = _admit_change(confirmation_id, actor)
+    except OperationBusy:
+        raise AddressError(409, 'operation_in_progress') from None
+    # The durable journal now owns admission. Release the OS lock before waking
+    # the worker or waiting for it: the worker needs that same lock to proceed.
     _wake_worker()
     deadline = _monotonic() + _FIRST_ANSWER_WAIT_SECONDS
     with _first_answer:
@@ -1149,7 +1267,8 @@ def change(confirmation_id: Any, actor: tuple[str, ...]) -> tuple[int, dict[str,
                     extra = {k: v for k, v in last.items() if k not in {"operation_id", "state", "error", "status"}}
                     raise AddressError(int(last.get("status") or 409), str(last.get("error") or "unavailable"), **extra)
                 return 200, {"ok": True, "state": "applied", "hostname": last.get("hostname"), "public_url": last.get("public_url")}
-            if isinstance(journal, dict) and journal.get("phase") == "committed":
+            if isinstance(journal, dict) and (journal.get("phase") == "committed" or _accepted(journal)):
+                # avibe.bot has this operation in hand ("pending"), or has committed it.
                 return 202, {"ok": True, "state": "applying"}
             _first_answer.wait(timeout=0.25)
     return 202, {"ok": True, "state": "pending"}
@@ -1163,10 +1282,15 @@ def describe() -> dict[str, Any]:
     if binding is None:
         return {"ok": True, "hostname": None, "public_url": None, "eligible": False, "ineligible_reason": reason,
                 "hold_days": None, "release_at_if_changed_now": None, "operation": None, "state_error": None,
-                "unrecognized_change": None, "cleanup": [], "health": {"connected": False, "cleanup": "none"}}
+                "unrecognized_change": None, "cleanup": [], "health": {"connected": False, "held": False, "cleanup": "none"}}
     state = _load_state(binding.instance_id)
     read_at = state.get("state_read_at")
-    if reason is None and (not isinstance(read_at, int) or _wall() - read_at > DISPLAY_REFRESH_SECONDS):
+    # One way to read per opening of the page, never two.
+    if isinstance(state.get("journal"), dict) and isinstance(state["journal"].get("held"), dict):
+        # The Owner looking at a held change checks it, at most once a minute.
+        if _check_held(binding):
+            state = _load_state(binding.instance_id)
+    elif reason is None and (not isinstance(read_at, int) or _wall() - read_at > DISPLAY_REFRESH_SECONDS):
         # Also while the state was never read: opening the page asks again (no
         # more often than the read interval), so the page follows avibe.bot
         # without a restart once it answers.
@@ -1178,10 +1302,15 @@ def describe() -> dict[str, Any]:
     operation = None
     if isinstance(journal, dict):
         operation = {
-            "state": "pending" if journal.get("phase") == "intent" else "applying",
+            "state": "pending" if journal.get("phase") == "intent" and not _accepted(journal) else "applying",
             "hostname": journal.get("target_hostname"),
             "error": None,
         }
+        held = journal.get("held")
+        if journal.get("phase") == "intent" and isinstance(held, dict):
+            # Refused after avibe.bot may already have taken the request: not
+            # failed, not sent again, waiting for the state to say what became of it.
+            operation.update({"error": held.get("error"), "unconfirmed": True})
     elif isinstance(state.get("last_operation"), dict) and state["last_operation"].get("state") == "failed":
         last = state["last_operation"]
         operation = {key: value for key, value in last.items() if key not in {"operation_id", "status"}}
@@ -1230,25 +1359,31 @@ def describe() -> dict[str, Any]:
         "state_error": _standing_refusal_for(binding),
         "unrecognized_change": state.get("unrecognized_change"),
         "cleanup": cleanup,
-        "health": {"connected": _health_connected(), "cleanup": "pending" if health_pending else "none"},
+        # connected: an address change ends a link; held: unbind (a full revoke) clears something.
+        "health": {"connected": _health_connected(), "held": _health_held(), "cleanup": "pending" if health_pending else "none"},
     }
 
 
 # --- the worker: asks avibe.bot, then applies ----------------------------------------
 
 
-def start(*, wake_pages: Callable[[], None], close_connections: Callable[[set[str]], None]) -> None:
-    """Start the worker once per process; it resumes an unfinished journal first."""
+def start(
+    *, wake_pages: Callable[[], None], close_connections: Callable[[set[str]], None], binding_changed: bool = False
+) -> None:
+    """Ensure the one service worker exists. A published binding also owes a fresh read."""
 
     global _worker_started
 
-    _hooks["wake_pages"] = wake_pages
-    _hooks["close_connections"] = close_connections
     with _worker_guard:
-        if _worker_started:
+        _hooks["wake_pages"] = wake_pages
+        _hooks["close_connections"] = close_connections
+        if not _worker_started:
+            # Don't latch success if the OS refused to start the thread. The next
+            # service reconciliation can retry without losing this generation.
+            threading.Thread(target=_worker_loop, name="instance-address", daemon=True).start()
+            _worker_started = True
+        elif not binding_changed:
             return
-        _worker_started = True
-    threading.Thread(target=_worker_loop, name="instance-address", daemon=True).start()
     _wake_worker(read_state=True)
 
 
@@ -1304,16 +1439,26 @@ def _read_when_asked() -> bool:
 
     if not _worker_read_requested.is_set():
         return True
-    binding = current_binding()
-    if _eligibility(binding) is not None and (binding is None or _journal(binding) is None):
-        # Not a personal, paired instance on a managed name: it has no former
-        # names and nothing to read for. A pairing or a hint asks again.
-        _worker_read_requested.clear()
-        return True
-    if refresh_state(force=True):
-        _worker_read_requested.clear()
-        return True
+    # Claim only the read that was already owed. A publication/hint arriving
+    # during eligibility or network I/O belongs to the next pass, even if this
+    # pass succeeds (or concluded that the *previous* root wasn't paired).
+    _worker_read_requested.clear()
+    try:
+        binding = current_binding()
+        if _eligibility(binding) is not None and (binding is None or _journal(binding) is None):
+            return True
+        if refresh_state(force=True):
+            return True
+    except Exception:
+        _worker_read_requested.set()
+        raise
+    _worker_read_requested.set()  # keep the worker's existing backoff; don't signal an immediate retry
     return False
+
+
+def _accepted(journal: dict[str, Any]) -> bool:
+    """avibe.bot answered "pending" to this operation and has not refused a repeat."""
+    return bool(journal.get("accepted")) and not isinstance(journal.get("held"), dict)
 
 
 def _journal(binding: Binding) -> dict[str, Any] | None:
@@ -1337,6 +1482,14 @@ def _set_journal(binding: Binding, journal: dict[str, Any] | None, *, last: dict
 
 
 def _advance_operation() -> float:
+    try:
+        with admitted('address'):
+            return _advance_admitted_operation()
+    except OperationBusy:
+        return 15.0 if _any_journal_stored() else 0.0
+
+
+def _advance_admitted_operation() -> float:
     """Run the journal as far as it can go now; return seconds until the next try (0 = idle)."""
 
     binding = current_binding()
@@ -1347,6 +1500,8 @@ def _advance_operation() -> float:
     if journal is None:
         return 0.0
     if journal.get("origin") == "local" and journal.get("phase") == "intent":
+        if isinstance(journal.get("held"), dict):
+            return 0.0  # not sent again; a state read that shows the outcome resolves it
         return _request_change(binding, journal)
     return _apply_committed(binding, journal)
 
@@ -1370,6 +1525,13 @@ _PAGE_ERRORS: dict[str, tuple[int, str]] = {
     "rebind_required": (409, "rebind_required"),
 }
 _LIMIT_FIELDS = ("limit", "held_count", "earliest_release_at")
+# A code avibe.bot sends that the page has no own word for is passed on as it is,
+# when it looks like one; the page says the change was not made, with the code.
+_WIRE_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+# The form avibe.bot's request rule takes for an operation id. An id made by an
+# earlier version (a 43-character token) is refused by that rule before the
+# rename is looked at, so such a refusal proves the request never landed.
+_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
 def _request_change(binding: Binding, journal: dict[str, Any]) -> float:
@@ -1387,15 +1549,40 @@ def _request_change(binding: Binding, journal: dict[str, Any]) -> float:
         "expected_hostname": journal["expected_hostname"],
         "new_prefix": journal["new_prefix"],
     }
+    # Whether an earlier sending of this request may have been taken by avibe.bot:
+    # it was answered "pending", or not answered for sure (no answer, a server
+    # fault, an answer this contract does not know, a crash while it was out).
+    # Recorded before the request leaves, so a crash counts as not knowing.
+    landed_before = bool(journal.get("may_have_landed"))
+    if not landed_before:
+        journal = {**journal, "may_have_landed": True}
+        _set_journal(binding, journal)
     try:
         reply = remote_access._device_json_request(_load_config(), "POST", "hostname-renames", body, timeout=20.0)
     except remote_access.BackendRequestError as exc:
         status, payload = exc.status, exc.payload if isinstance(exc.payload, dict) else {}
         if status == 429 or status >= 500:
+            if status == 429 and not landed_before:
+                # Turned away before it was looked at: this sending did not land.
+                journal = {**journal, "may_have_landed": False}
+                _set_journal(binding, journal)
             retry = payload.get("retry_after_seconds")
             return float(min(max(retry, 1), 600)) if isinstance(retry, (int, float)) else 30.0
         code = payload.get("error") if isinstance(payload.get("error"), str) else ""
-        page_status, page_code = _PAGE_ERRORS.get(code, (503, "unavailable"))
+        if code in _PAGE_ERRORS:
+            page_status, page_code = _PAGE_ERRORS[code]
+        elif status == 404:
+            # No such endpoint at avibe.bot: the address cannot be changed from here now.
+            page_status, page_code = 409, "rename_ineligible"
+        elif 400 <= status < 500:
+            # A definitive refusal: said as what it is, never as "unavailable",
+            # which means a fault that passes. The request is not sent again.
+            # ``resource_acl_device_rejected`` is the request helper's own word
+            # for a body that was not JSON, not a code avibe.bot sent.
+            named = _WIRE_CODE.fullmatch(code) and code != "resource_acl_device_rejected"
+            page_status, page_code = 409, code if named else "rename_refused"
+        else:
+            page_status, page_code = 503, "unavailable"
         if status == 401:
             # The binding is refused: no cleaning anywhere from this moment, and
             # no state read still on its way may bring it back, whatever the
@@ -1409,13 +1596,32 @@ def _request_change(binding: Binding, journal: dict[str, Any]) -> float:
                    "error": page_code, "status": page_status}
         if page_code == "name_holding_limit_reached":
             failure.update({field: payload.get(field) for field in _LIMIT_FIELDS})
+        old_id_refused = (
+            status == 400 and code == "invalid_request" and not _UUID.fullmatch(str(journal["operation_id"]))
+        )
+        if landed_before and not old_id_refused:
+            # This sending was refused, but an earlier one may have been taken and
+            # still be in avibe.bot's hands (a refusal of a repeat does not cancel
+            # it). Not a failure of the change: stop sending, keep the journal with
+            # its request and its local origin, and let a state read that shows the
+            # outcome settle it (``_note_other_active_name``).
+            held = {key: value for key, value in failure.items() if key not in {"operation_id", "state", "hostname"}}
+            _set_journal(binding, {**journal, "held": held})
+            refresh_state(force=True)
+            return 0.0
         _refuse_operation(binding, journal, failure)
         return 0.0
     except Exception:
         return 10.0  # no answer: the same request is sent again
     if reply.get("status") == "pending":
+        if reply.get("operation_id") == journal["operation_id"] and not journal.get("accepted"):
+            # Display only: the page says "changing" now. Recovery still follows
+            # may_have_landed; a later refusal of a repeat holds the journal as before.
+            _set_journal(binding, {**journal, "accepted": True})
+        # The owner is watching: ask again within seconds, not at avibe.bot's
+        # longer hint. The same operation_id is idempotent; 429 still backs off above.
         retry = reply.get("retry_after_seconds")
-        return float(min(max(retry, 1), 60)) if isinstance(retry, (int, float)) else 5.0
+        return float(min(max(retry, 1), _PENDING_RETRY_MAX_SECONDS)) if isinstance(retry, (int, float)) else _PENDING_RETRY_MAX_SECONDS
     receipt_host = normalize_host(reply.get("hostname")) if isinstance(reply.get("hostname"), str) else ""
     if (
         reply.get("status") != "committed"
@@ -1458,6 +1664,22 @@ def _refuse_operation(binding: Binding, journal: dict[str, Any], failure: dict[s
 def _apply_committed(binding: Binding, journal: dict[str, Any]) -> float:
     """Apply a committed change. Every step is recorded and safe to repeat."""
 
+    from vibe.binding_health import rejected_at
+
+    if rejected_at(_load_config()) is not None:
+        # The issuer may already have renamed this instance. Retire only local
+        # reconciliation; a receipt is not authority for more destructive work.
+        _drop_authority()
+        from storage.lock import MigrationLockTimeout
+        try:
+            with cleanup_publication_lock():
+                _set_journal(binding, None, last={
+                    'operation_id': journal.get('operation_id'), 'hostname': journal['target_hostname'],
+                    'state': 'interrupted', 'error': 'reconciliation_interrupted', 'status': 409,
+                })
+        except MigrationLockTimeout:
+            return 1.0
+        return 0.0
     steps = dict(journal.get("steps") or {})
     target = journal["target_hostname"]
     local = journal.get("origin") == "local"
@@ -1632,7 +1854,7 @@ def _flip(binding: Binding, journal: dict[str, Any], read: _StateRead, target: s
     def mutate(config: Any) -> None:
         cloud = config.remote_access.vibe_cloud
         current = _binding_from_config(config)
-        if (current.instance_id, current.active_host) != expected or current.secret_digest != binding.secret_digest:
+        if (current.instance_id, current.active_host) != expected or current.pairing != binding.pairing:
             raise RuntimeError("the pairing changed while the address was being switched")
         cloud.public_url = public_url
         cloud.redirect_uri = f"{public_url}/auth/callback"
@@ -1711,7 +1933,7 @@ def _snapshot_devices(binding: Binding, hostname: str) -> None:
     ensure_sqlite_state()
     _require_instance(binding.instance_id)
     registry_binding = remote_access.device_binding(_load_config())
-    _receipt_key()  # before the write transaction: the key's first read takes the role lock
+    key = _receipt_key()  # never take the role lock inside the DB write transaction
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql("BEGIN IMMEDIATE")
         instance_address_clearing.snapshot(
@@ -1720,7 +1942,7 @@ def _snapshot_devices(binding: Binding, hostname: str) -> None:
             hostname=hostname,
             binding=registry_binding,
             now=int(_wall()),
-            receipt_hash_for=lambda session_id: receipt_hash(receipt_for_session(session_id)),
+            receipt_hash_for=lambda session_id: receipt_hash(_receipt_with_key(key, session_id)),
         )
 
 
@@ -1739,7 +1961,7 @@ def _end_sessions(binding: Binding, previous: str) -> None:
     registry_binding = remote_access.device_binding(config)
     now = int(_wall())
     ensure_sqlite_state()
-    _receipt_key()  # before the write transaction: the key's first read takes the role lock
+    key = _receipt_key()  # never take the role lock inside the DB write transaction
 
     def snapshot(conn: Any) -> None:
         if previous:
@@ -1749,7 +1971,7 @@ def _end_sessions(binding: Binding, previous: str) -> None:
                 hostname=previous,
                 binding=registry_binding,
                 now=now,
-                receipt_hash_for=lambda session_id: receipt_hash(receipt_for_session(session_id)),
+                receipt_hash_for=lambda session_id: receipt_hash(_receipt_with_key(key, session_id)),
             )
 
     from vibe.account_session_revoke import pairing_epoch
@@ -1786,7 +2008,7 @@ def _health_store() -> Any:
 
 
 def _revoke_health(cutoff: Any) -> None:
-    """End the Health pairings made before ``cutoff`` with the existing revoke; delete their synced days."""
+    """End the Health pairings made before ``cutoff`` with the existing revoke; their synced history stays."""
 
     before = datetime.fromisoformat(cutoff) if isinstance(cutoff, str) and cutoff else None
     store = _health_store()

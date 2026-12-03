@@ -20,6 +20,8 @@ bundled-runtime = []
 computer-use-test-overrides = []
 # Hermetic App Lock peer used by desktop-client tests; forbidden in release builds.
 app-lock-e2e = []
+# Hermetic macOS Show-window launch probe for CI; forbidden in release builds.
+show-window-probe = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -32,7 +34,11 @@ cookie = "0.18"
 flate2 = "1"
 getrandom = "0.4"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-iroh = { version = "=1.4.1", default-features = false, features = ["tls-ring"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring"] }
+percent-encoding = "2"
 reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -55,6 +61,8 @@ tauri-plugin-single-instance = "=2.5.3"
 tauri-plugin-window-state = "2"
 tempfile = "3"
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
 url.workspace = true
 
 [dev-dependencies]
@@ -64,7 +72,7 @@ tauri = { version = "2", features = ["tray-icon", "macos-private-api", "test"] }
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_Networking_WindowsWebServices", "Win32_Foundation", "Data_Xml_Dom", "UI_Notifications"] }
+windows = { version = "0.62", features = ["Win32_Networking_WindowsWebServices", "Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Data_Xml_Dom", "UI_Notifications"] }
 keyring = { version = "3.6", features = ["windows-native"] }
 zeroize = "1"
 # Match Tauri's Known Folder lookup without initializing the GUI.
@@ -81,6 +89,10 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_JobObjects",
   "Win32_System_Pipes",
   "Win32_System_Threading",
+  # device.describe: the computer's name and the system's version.
+  "Wdk_System_SystemServices",
+  "Win32_Foundation",
+  "Win32_System_SystemInformation",
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
@@ -96,7 +108,7 @@ objc2-local-authentication = { version = "0.3.2", default-features = false, feat
 objc2-authentication-services = { version = "0.3.2", default-features = false, features = ["std", "ASFoundation", "ASPublicKeyCredential", "ASAuthorization", "ASAuthorizationController", "ASAuthorizationCredential", "ASAuthorizationProvider", "ASAuthorizationRequest", "ASAuthorizationPublicKeyCredentialAssertion", "ASAuthorizationPublicKeyCredentialAssertionRequest", "ASAuthorizationPublicKeyCredentialConstants", "ASAuthorizationPublicKeyCredentialDescriptor", "ASAuthorizationPlatformPublicKeyCredentialAssertion", "ASAuthorizationPlatformPublicKeyCredentialAssertionRequest", "ASAuthorizationPlatformPublicKeyCredentialDescriptor", "ASAuthorizationPlatformPublicKeyCredentialProvider"] }
 keyring = { version = "3.6", features = ["apple-native"] }
 block2 = "0.6.2"
-objc2 = "0.6.4"
+objc2 = { version = "0.6.4", features = ["exception"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
   "block2",
   "FoundationErrors",
@@ -215,3 +227,8 @@ objc2-security = { version = "0.3.2", default-features = false, features = ["std
 name = "app-lock-peer"
 path = "examples/app-lock-peer.rs"
 required-features = ["app-lock-e2e"]
+
+[[example]]
+name = "show_window_probe"
+path = "examples/show_window_probe.rs"
+required-features = ["show-window-probe"]

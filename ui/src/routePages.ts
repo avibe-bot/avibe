@@ -15,7 +15,9 @@ import { readLastPwaPath } from './lib/pwaRouteMemory';
 import { DeferredMentionEditor } from './components/workbench/deferredMentionEditor';
 import { DeferredInboxPreview } from './components/workbench/InboxHoverPopover';
 import { DeferredMarkdown } from './components/ui/deferredMarkdown';
+import { LazyImageViewerLightbox } from './components/ui/image-viewer-lightbox-lazy';
 import { LazyNewProjectDialog } from './components/workbench/LazyNewProjectDialog';
+import { withCopy } from './i18n/surfaceCopy';
 
 // The chat composer's editor arrives with the page, so the composer never waits on it.
 export const ChatPage = lazyPage(() => Promise.all([
@@ -24,16 +26,19 @@ export const ChatPage = lazyPage(() => Promise.all([
 ]).then(([m]) => m.ChatPage));
 export const InboxPage = lazyPage(() => import('./components/workbench/InboxPage').then((m) => m.InboxPage));
 export const ProjectsPage = lazyPage(() => import('./components/workbench/ProjectsPage').then((m) => m.ProjectsPage));
-export const AgentsPage = lazyPage(() => import('./components/workbench/AgentsPage').then((m) => m.AgentsPage));
-export const SkillsPage = lazyPage(() => import('./components/workbench/SkillsPage').then((m) => m.SkillsPage));
-export const HarnessPage = lazyPage(() => import('./components/workbench/HarnessPage').then((m) => m.HarnessPage));
-export const VaultsPage = lazyPage(() => import('./components/workbench/VaultsPage').then((m) => m.VaultsPage));
-export const Wizard = lazyPage(() => import('./components/Wizard').then((m) => m.Wizard));
+// A page whose copy is its own surface's loads with it (src/i18n/surfaceCopy.ts),
+// and draws once both are here.
+export const AgentsPage = lazyPage(() => withCopy('agents', () => import('./components/workbench/AgentsPage')).then((m) => m.AgentsPage));
+export const SkillsPage = lazyPage(() => withCopy('skills', () => import('./components/workbench/SkillsPage')).then((m) => m.SkillsPage));
+export const HarnessPage = lazyPage(() => withCopy('harness', () => import('./components/workbench/HarnessPage')).then((m) => m.HarnessPage));
+export const VaultsPage = lazyPage(() => withCopy('vaults', () => import('./components/workbench/VaultsPage')).then((m) => m.VaultsPage));
+export const Wizard = lazyPage(() => withCopy('setup', () => import('./components/Wizard')).then((m) => m.Wizard));
+export const SetupRemoteAccess = lazyPage(() => withCopy('setup', () => import('./components/onboarding/SetupRemoteAccess')).then((m) => m.SetupRemoteAccess));
 // The App routes' host: a native App window's body, or the page's own app route.
 export const StandaloneAppRoute = lazyPage(() => import('./components/apps/StandaloneAppRoute').then((m) => m.StandaloneAppRoute));
 
-// One chunk for all of Settings (settingsRoutePages.ts).
-const settings = () => import('./components/settings/settingsRoutePages');
+// One chunk for all of Settings (settingsRoutePages.ts), with its copy.
+const settings = () => withCopy('settings', () => import('./components/settings/settingsRoutePages'));
 
 export const SettingsLayout = lazyPage(() => settings().then((m) => m.SettingsLayout));
 export const SettingsGeneralPage = lazyPage(() => settings().then((m) => m.SettingsGeneralPage));
@@ -45,16 +50,20 @@ export const SettingsServicePage = lazyPage(() => settings().then((m) => m.Setti
 export const SettingsPlatformsPage = lazyPage(() => settings().then((m) => m.SettingsPlatformsPage));
 export const ChannelList = lazyPage(() => settings().then((m) => m.ChannelList));
 export const UserList = lazyPage(() => settings().then((m) => m.UserList));
-export const RemoteAccessPage = lazyPage(() => settings().then((m) => m.RemoteAccessPage));
+export const DevicesPage = lazyPage(() => settings().then((m) => m.DevicesPage));
+export const ConnectionPage = lazyPage(() => settings().then((m) => m.ConnectionPage));
 export const SettingsBackendsPage = lazyPage(() => settings().then((m) => m.SettingsBackendsPage));
 export const SettingsOpencodeProviderPage = lazyPage(() => settings().then((m) => m.SettingsOpencodeProviderPage));
 export const SettingsClaudeProviderPage = lazyPage(() => settings().then((m) => m.SettingsClaudeProviderPage));
 export const SettingsCodexProviderPage = lazyPage(() => settings().then((m) => m.SettingsCodexProviderPage));
+export const SettingsAntigravityProviderPage = lazyPage(() => settings().then((m) => m.SettingsAntigravityProviderPage));
 export const SettingsBackendPage = lazyPage(() => settings().then((m) => m.SettingsBackendPage));
 export const SettingsDependenciesPage = lazyPage(() => settings().then((m) => m.SettingsDependenciesPage));
 export const SettingsMessagingPage = lazyPage(() => settings().then((m) => m.SettingsMessagingPage));
 export const SettingsDiagnosticsPage = lazyPage(() => settings().then((m) => m.SettingsDiagnosticsPage));
 export const SettingsLogsPage = lazyPage(() => settings().then((m) => m.SettingsLogsPage));
+export const SettingsExperimentalPage = lazyPage(() => settings().then((m) => m.SettingsExperimentalPage));
+export const SettingsSourceFilterPage = lazyPage(() => settings().then((m) => m.SettingsSourceFilterPage));
 export const PermissionsPage = lazyPage(() => settings().then((m) => m.PermissionsPage));
 
 const EXACT_PAGES: Record<string, { preload: () => Promise<unknown> }> = {
@@ -65,6 +74,7 @@ const EXACT_PAGES: Record<string, { preload: () => Promise<unknown> }> = {
   '/harness': HarnessPage,
   '/vaults': VaultsPage,
   '/setup': Wizard,
+  '/setup/remote-access': SetupRemoteAccess,
 };
 
 function pageForPath(pathname: string): { preload: () => Promise<unknown> } | null {
@@ -100,6 +110,7 @@ export function preloadInitialRoute(): void {
 const PREFETCH_ORDER = [
   LazyNewProjectDialog,
   ChatPage,
+  LazyImageViewerLightbox,
   DeferredInboxPreview,
   DeferredMarkdown,
   InboxPage,

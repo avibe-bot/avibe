@@ -101,14 +101,14 @@ class BackendFailureTests(unittest.IsolatedAsyncioTestCase):
             },
         )
 
-    async def test_harness_turn_notifies_live_and_carries_delivery_evidence_to_settlement(
+    async def test_agent_run_notifies_live_and_carries_delivery_evidence_to_settlement(
         self,
     ) -> None:
         request = _request()
         request.context.platform_specific.update(
             {
-                "task_execution_id": "run-watch-1",
-                "task_trigger_kind": "watch",
+                "task_execution_id": "run-agent-1",
+                "task_trigger_kind": "agent_run",
             }
         )
         emissions = []
@@ -151,6 +151,39 @@ class BackendFailureTests(unittest.IsolatedAsyncioTestCase):
                 "delivered": True,
             },
         )
+
+    async def test_definition_failure_and_failed_report_settle_without_live_delivery(self) -> None:
+        for trigger, provenance in (
+            ("scheduled", {}),
+            ("watch", {}),
+            ("agent_run", {"source_kind": "harness_failure_report"}),
+            ("hook", {"task_definition_id": "command-task"}),
+        ):
+            with self.subTest(trigger=trigger):
+                request = _request()
+                request.context.platform_specific.update(
+                    task_execution_id="run-1", task_trigger_kind=trigger, **provenance,
+                )
+                auth = AsyncMock(return_value=True)
+                emit = AsyncMock()
+                controller = SimpleNamespace(
+                    agent_auth_service=SimpleNamespace(maybe_emit_auth_recovery_message=auth),
+                    emit_agent_message=emit,
+                )
+                await emit_backend_failure(controller, request.context, "claude", "401 Unauthorized", request=request)
+
+                auth.assert_not_awaited()
+                emit.assert_awaited_once()
+                self.assertEqual(emit.await_args.args, (request.context, "result", ""))
+                terminal = emit.await_args.kwargs
+                self.assertTrue(terminal["is_error"])
+                self.assertEqual(terminal["level"], "silent")
+                self.assertEqual(terminal["terminal_error"], "401 Unauthorized")
+                self.assertTrue(terminal["output"].settles_run)
+                self.assertEqual(terminal["output"].metadata["turn_failure_notification"], {
+                    "failure_id": "turn:turn-1", "ack_evidence": None, "delivered": False,
+                    "harness_failure_origin_run_id": "run-1",
+                })
 
     async def test_run_attached_to_an_existing_turn_keeps_harness_failure_ownership(
         self,
@@ -202,7 +235,7 @@ class BackendFailureTests(unittest.IsolatedAsyncioTestCase):
         request.context.platform_specific.update(
             {
                 "task_execution_id": "run-background-1",
-                "task_trigger_kind": "watch",
+                "task_trigger_kind": "agent_run",
                 "suppress_delivery": True,
             }
         )

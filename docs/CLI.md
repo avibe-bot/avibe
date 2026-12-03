@@ -122,6 +122,44 @@ page with its id; Watches and Tasks match the Workbench's "this Session" filter.
 `vibe harness status` keeps controller faults and any working-directory conflict
 that involves the Session.
 
+### Who is doing what: `vibe who`
+
+`vibe who` shows what is happening on this machine right now: each Bot with its
+open matters, and each live or recently active Session with what it is doing,
+what it waits for, and who started it. Sessions and Bots are written as
+`#<session-id>` and `@<bot:handle>`, which the Web and IM show as linked titles
+and names.
+
+```bash
+vibe who                      # Bots, then your Sessions, then other live ones (12 rows at most)
+vibe who --all                # Bots, then every other Session that is live or was active in the last 24 hours
+vibe who --bot product        # one Bot: its matters and the Sessions it dispatched
+vibe who --session-id ses3eqbd6mtfe   # one Session with every field
+vibe who --json               # the same rows as data
+vibe who set 'Waiting for review on PR 4539'   # this Session's own line
+vibe who set --clear
+```
+
+A Session's `doing` is its own line when it has set one recently. Otherwise it
+is the goal: the first line of the message that started the Session or last
+redirected it. An own line is current until the Session has done three more Turns
+or two more hours of activity. After that the goal is shown again and the line is
+marked `possibly stale`. `last` is the first sentence of the latest reply.
+`waits` lists the Session's armed Watches and Tasks and the Sessions it
+dispatched that are still open. Text from conversations is redacted as in the
+transcript, and nothing in a row comes from a model call. An unnamed message
+Task shows a short preview instead of its ID. A permanent Bot Session has no
+`from`: a message to a Bot does not start its Session.
+
+`--bot` also lists dispatched Sessions that have answered but are still live or
+were active in the last 6 hours (24 with `--all`). Matters come from the Bot’s
+open-matters index in `AGENTS.md`; one bullet can list several `name: target`
+entries separated by semicolons.
+
+`vibe who set` writes only the caller Session's own line; a line is what a Session
+says about itself. Like the other Bot commands, `vibe who` is available to the
+instance Owner.
+
 ### Changes run in the service
 
 `vibe agent run`, `vibe task add|update|pause|resume|run|remove`,
@@ -436,6 +474,7 @@ views described below; they do not create database tables:
 | `transcript` | `session_id`, `at`, `role`, `kind`, `text`, `turn_id`, `message_id` | Every message with text, in delivery time `at`. `role` is `user`, `agent`, or `harness` (input Avibe delivered: another Agent's brief, a callback, a Watch or Task); `kind` is the message type, such as `result` for an Agent's reply. |
 | `turns` | `session_id`, `turn_id`, `started_at`, `ended_at`, `outcome`, `input`, `reply` | One row per recorded Agent Turn: the text it was given and its final reply. Older history without Turn records is in `transcript`. |
 | `_cache_rows` | Internal source view for cache diagnostics | Response, attempt, and fork-turn rows normalized before `cache_requests`; use `cache_requests` for a stable public shape. |
+| `request_uploads` | `request_id`, `session_id`, `turn_id`, `at`, `purpose`, `successful_wires` | Completed Vibey adapter POSTs, including sessionless calls. Expand the JSON array for measured body bytes and serving Source; `NULL` means unknown. Receipt-only rows do not enter cache statistics. |
 | `cache_requests` | `request_id`, `session_id`, `turn_id`, `at`, `started_at`, `provider`, `protocol`, `model`, `purpose`, classification/facts, valuation | Per-request Vibey cache facts and a current-list cost valuation. Rows with no `cache` object are explicitly `timestamp_inferred`; `valuation` is JSON and may be a lower bound or have no USD value. |
 
 Two functions help with long text. `excerpt(text, 'term')` returns about 300
@@ -476,6 +515,16 @@ vibe data cache
 vibe data cache --since 30d --until 2026-10-31T00:00:00Z
 vibe data cache --session-id sesk8m4q2p7x --model claude-opus-5-5
 ```
+
+The default window is by request **start** and may read the full history. For a bounded report, count requests by the **creation** time of their response or audit row instead:
+
+```bash
+vibe data cache --creation-window --since 24h --lookback-hours 1
+window_sql=$(vibe data cache --creation-window --since 24h --print-sql)
+vibe data query --sql "SELECT temperature, count(*) AS requests FROM ($window_sql) GROUP BY temperature"
+```
+
+The creation window includes `--since` and excludes `--until`. A slow request belongs to the window where its row was written, not necessarily where it started. Idle, temperature and classification still use request-start facts. Legacy rows compare with the preceding request in the same Session/provider/model among rows created before the end of the window, including the lookback (default: one hour). Without a predecessor there, their classification is `unknown` and `missed_prefix_tokens` is NULL. `--print-sql` does not read the database. Filtering `cache_requests.at` in an outer query, even with `LIMIT`, does **not** bound its history comparison.
 
 The report groups request facts by served route and includes idle bands,
 active/passive/provider-miss/estimated-miss classes, causes, TTL write buckets, prompt freshness
@@ -706,6 +755,14 @@ vibe remote stop
 
 Use `--json` on these subcommands for the JSON envelope.
 
+To bind a computer again, run this by hand in a terminal on that computer (an SSH session works):
+
+```bash
+vibe remote rebind
+```
+
+It shows which Avibe the computer is bound to and what state the binding is in. Binding the same Avibe again is done in a browser at the computer's own address, on the Devices page; the command explains how, including SSH port forwarding for a server with no browser. The command itself offers "Bind as a new computer": it lists what is lost and kept, asks for a typed `yes`, deletes the computer's Avibe on avibe.bot (its name stays with the owning account for 30 days), then prints a link, waits for it to be approved on avibe.bot, and asks you to accept the account and the domain it shows. It does not run from an Agent, a Task, a script or a pipe. When `vibe remote status` prints a `Binding:` line, this is the command it points at.
+
 ### `vibe screenshot`
 
 Capture the local desktop as a PNG file.
@@ -790,7 +847,7 @@ any `notes`:
 - `applies_from: "next_request"` on a Vibey Session. A running Turn takes the
   change at its next model request, so there is no need to wait for the Turn
   or stop it. The Turn keeps its tool list and system prompt until it ends.
-- `applies_from: "next_turn"` on a Claude Code, Codex, or OpenCode Session. A
+- `applies_from: "next_turn"` on a Claude Code, Codex, OpenCode, or Antigravity Session. A
   running Turn keeps its settings, and so does a message that joins it, so
   send the next message with `vibe agent run --session-id <id> --queue`, or
   stop the Turn with `vibe runs cancel <run-id>` first.
@@ -888,12 +945,11 @@ target. Explicit `--session-id` and session creation flags still win. To target
 an IM channel or thread that has no Session yet, create one with
 `--create-session` (or `--create-session-per-run`) and `--scope-id`.
 
-A pure command task (`--on-failure none`, the default) skips that caller-session
-default and takes no session, scope, or agent flags. Successful runs are silent;
-a failed run records a durable failure notice naming the command and its exit
-code. With `--on-failure agent --message '<instructions>'` the failure instead
-starts one Agent turn carrying the failure report, and that turn replaces the
-notice for the run. `vibe task update` can change a command task's `--shell`,
+For a new recurring command, no failure flag is needed. The first failure stays in Run history. The second consecutive matching failure is handed to the creating Session, or the maintainer named by `--session-id`. With no maintainer, or if the handoff fails, Avibe uses a failure notice. Further matches do not repeat the report. Success resets the count; a different failure starts a new pair. One-shot commands notify immediately.
+
+Explicit `--on-failure none` sends a notice on every failure; `--on-failure agent` starts a turn on every failure. Existing tasks keep their stored policy. Older versions recorded `none` even when the flag was omitted.
+
+`vibe task update` can change a command task's `--shell`,
 argv, `--timeout`, or `--cwd`, but switching a task between message and command
 form, or changing `--on-failure`, is rejected — remove the task and recreate it.
 
@@ -910,7 +966,7 @@ definition also *creates* a Session:
   scope instead (`--same-scope` / `--scope-id`) and omit `--cwd` if you want the
   Session to inherit its directory.
 
-Without the flag, a Session-bound command follows that Session's directory —
+Without the flag, a recurring command using the default failure handling keeps its invocation directory when bound to an existing maintainer. With explicit `--on-failure agent`, a Session-bound command follows that Session's directory —
 read live at fire time, so `/setcwd` on that conversation relocates the job —
 and every other command records the directory you ran `vibe task add` from. For
 a message task `--cwd` still places the Session it creates, and is still refused
@@ -1044,11 +1100,11 @@ vibe bot remove cso
 - `remove` drops the Bot role and keeps the Agent, the Session, and the
   directory. The main Bot cannot be removed.
 
-A user can have at most five Bots besides the main Bot. `create` and `set` are
-refused with `bot_limit_reached` while five exist; `remove` one to free a place
+A user can have at most eight Bots besides the main Bot. `create` and `set` are
+refused with `bot_limit_reached` while eight exist; `remove` one to free a place
 (its conversation and memory are kept, and setting it again reconnects them).
 An install that already has more keeps them all; only adding waits until fewer
-than five remain.
+than eight remain.
 
 The handle never changes once the Bot exists: the Bot's Session is
 `ses_<handle>` and its directory is `~/.avibe/bots/<handle>/`. The main Bot's

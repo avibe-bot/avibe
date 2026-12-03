@@ -93,6 +93,9 @@ def management_http(tmp_path, monkeypatch):
 # This inventory describes retained effects independently of the policy rules.
 # A newly registered Owner-only management route must be consciously classified.
 _RETAINED_OWNER_ROUTES = {
+    ("POST", "/api/dependencies/model-hub-engine/check"),
+    ("POST", "/api/dependencies/model-hub-engine/update"),
+    ("POST", "/api/dependencies/model-hub-engine/auto-update"),
     # MCP Hub management runs arbitrary local commands: Owner-only (plan §7).
     ("POST", "/api/mcp"),
     ("POST", "/api/mcp/discover"),
@@ -101,6 +104,10 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/mcp/{name}/approve"),
     ("POST", "/api/mcp/{name}/configure"),
     ("DELETE", "/api/mcp/{name}"),
+    # The source filter runs the Owner's local hook scripts on every search and fetch: Owner-only.
+    ("GET", "/api/settings/experimental/source-filter"),
+    ("GET", "/api/settings/experimental/source-filter/sessions"),
+    ("PUT", "/api/settings/experimental/source-filter"),
     ("GET", "/api/mcp/{name}/oauth/start"),
     ("POST", "/api/mcp/{name}/oauth/complete"),
     ("POST", "/api/mcp/{name}/oauth/logout"),
@@ -109,15 +116,31 @@ _RETAINED_OWNER_ROUTES = {
     ("PUT", "/api/permissions/resources/{resource_kind}/{resource_id}/access"),
     ("GET", "/api/agent-onboarding"),
     ("POST", "/api/agent-onboarding"),
+    # An unbound setup Owner may restrict which devices can open this host.
+    ("POST", "/api/devices/host/network-access"),
     ("POST", "/api/remote-access/vibe-cloud/pair"),
+    ("GET", "/api/remote-access/rebind"),
+    ("POST", "/api/remote-access/rebind/claims"),
+    ("GET", "/api/remote-access/rebind/claims/{claim_id}"),
+    ("POST", "/api/remote-access/rebind/claims/{claim_id}/cancel"),
+    ("POST", "/api/remote-access/rebind/claims/{claim_id}/reset/preview"),
+    ("POST", "/api/remote-access/rebind/claims/{claim_id}/reset"),
+    ("POST", "/api/remote-access/rebind/claims/{claim_id}/reset/unbind/preview"),
+    ("POST", "/api/remote-access/rebind/claims/{claim_id}/reset/unbind"),
+    ("POST", "/api/remote-access/rebind/claims/{claim_id}/reset/local-after-refusal/preview"),
+    ("POST", "/api/remote-access/rebind/claims/{claim_id}/reset/local-after-refusal"),
+    ("POST", "/api/remote-access/unbind/preview"),
+    ("POST", "/api/remote-access/unbind/commit"),
     ("POST", "/api/remote-access/claims"),
     ("GET", "/api/remote-access/claims/{claim_id}"),
     ("POST", "/api/remote-access/claims/{claim_id}/cancel"),
     ("GET", "/api/desktop/local-instance"),
     ("POST", "/api/desktop/local-instance/prepare"),
+    ("POST", "/api/desktop/claim/v1/admit"),
     ("GET", "/api/devices/connection"),
     ("PATCH", "/api/devices/connection"),
     ("POST", "/api/remote-access/direct/suspend"),
+    ("POST", "/api/remote-access/direct/release"),
     ("POST", "/api/wechat/qr_login/start"),
     ("POST", "/api/wechat/qr_login/poll"),
     ("POST", "/api/users/{user_id}/admin"),
@@ -201,7 +224,37 @@ def test_complete_registered_api_management_inventory():
     # + 8 device function, activity and Health ticket methods.
     # + 2 Owner-only connection settings methods.
     # + 3 instance address methods (Owner; the handler also requires the current Owner or direct loopback).
-    assert len(endpoints) == 374
+    # + 1 private Desktop claim acknowledgement (Owner and direct-loopback-only).
+    # + 6 constrained local rebind/reset methods (Owner and local operator).
+    # + 1 host network restriction (Owner, separately limited to unbound installations).
+    # + 2 Antigravity auth status/config methods (Member, like Claude/Codex auth) and
+    #   1 Antigravity model catalog read (Editor, like Claude/Codex models).
+    # Three independent engine channel controls are owner-only, including metadata refresh.
+    # Two Owner unbind methods and four direct-loopback-only RB2 confirmation methods.
+    # + 3 Owner-only Settings › Experimental › Source filter methods (settings and Session candidates).
+    # + 2 Member Direct picker removal/restore methods (write and the read of what it hides).
+    # + 1 Viewer session transcript find method (GET /api/sessions/{session_id}/messages/find).
+    # + 1 clear-Health-data method (Viewer; the handler also requires live human instance access).
+    # + 1 assistant trial method (same authority as backend Settings writes).
+    # + 1 Bot conversation reset (Editor floor, with the same Session ACL as message send).
+    assert len(endpoints) == 404
+    assert ("POST", "/api/sessions/{session_id}/reset") in endpoints
+    trial = ("POST", "/api/settings/assistants/trial")
+    assert trial in endpoints
+    assert http_authorization_policy(*trial).minimum_role == "member"
+    assert ("POST", "/api/devices/health/clear") in endpoints
+    assert http_authorization_policy("POST", "/api/devices/health/clear").minimum_role == "viewer"
+    assert ("GET", "/api/sessions/{session_id}/messages/find") in endpoints
+    assert http_authorization_policy("GET", "/api/sessions/ses_1/messages/find").minimum_role == "viewer"
+    for method in ("GET", "POST"):
+        assert (method, "/api/backend/antigravity/auth") in endpoints
+        assert http_authorization_policy(method, "/api/backend/antigravity/auth").minimum_role == "member"
+    assert ("GET", "/api/antigravity/models") in endpoints
+    assert http_authorization_policy("GET", "/api/antigravity/models").minimum_role == "editor"
+    for action in ("check", "update", "auto-update"):
+        path = f"/api/dependencies/model-hub-engine/{action}"
+        assert ("POST", path) in endpoints
+        assert http_authorization_policy("POST", path).minimum_role == "owner"
     for method, path in (
         ("GET", "/api/web-push/live-activities/turn"),
         ("GET", "/api/web-push/live-activities/{activity_id}"),
@@ -219,6 +272,7 @@ def test_complete_registered_api_management_inventory():
     for method, path in (
         ("GET", "/api/desktop/local-instance"),
         ("POST", "/api/desktop/local-instance/prepare"),
+        ("POST", "/api/desktop/claim/v1/admit"),
     ):
         assert (method, path) in endpoints
         policy = http_authorization_policy(method, path)
@@ -270,7 +324,9 @@ def test_complete_registered_api_management_inventory():
         (Path(__file__).parent / "fixtures/member_management_existing_read_roles.json").read_text()
     )
     baseline_read_roles.update({
+        "GET /api/antigravity/models": "editor",
         "GET /api/devices/activity": "viewer",
+        "POST /api/devices/health/clear": "viewer",
         "GET /api/devices/example/health": "viewer",
         "GET /api/devices/example/health/reads": "viewer",
         "PUT /api/devices/example/notifications": "viewer",
@@ -279,6 +335,8 @@ def test_complete_registered_api_management_inventory():
         "GET /api/web-push/live-activities/example": "viewer",
         "PUT /api/web-push/live-activities/example": "viewer",
         "DELETE /api/web-push/live-activities/example": "viewer",
+        "GET /api/sessions/example/messages/find": "viewer",
+        "POST /api/sessions/example/reset": "editor",
     })
     actual_read_roles = {}
     owners = {
@@ -318,6 +376,7 @@ def test_desktop_local_enrollment_refuses_every_remote_role(management_http, rol
     for method, path in (
         ("GET", "/api/desktop/local-instance"),
         ("POST", "/api/desktop/local-instance/prepare"),
+        ("POST", "/api/desktop/claim/v1/admit"),
     ):
         response = request_http(method, path, payload={} if method == "POST" else None)
         assert response.status_code == 403
@@ -495,6 +554,104 @@ def test_manager_saves_config_credentials_and_reads_masked_result(management_htt
     switches = response.get_json()["remote_access"]["vibe_cloud"]
     assert ("direct" in switches) is (role == "owner")
     assert ("public_relay_trial" in switches) is (role == "owner")
+
+
+@pytest.mark.parametrize("role", ["owner", "member", "editor", "viewer"])
+@pytest.mark.parametrize("scope", ["selected", "all"])
+def test_generic_config_hides_cocoon_policy_without_resetting_persistence(management_http, role, scope):
+    """The generic config serializer must not bypass the dedicated Owner-only selection API."""
+    from config.v2_config import ModelHubHostedToolConfig, ModelHubSourceFilterPolicy
+
+    config = V2Config.load()
+    policy = ModelHubSourceFilterPolicy(True, scope, ("ses_private_bot",))
+    config.model_hub.hosted_tools["web_search"] = ModelHubHostedToolConfig(source_filter_policy=policy)
+    config.save()
+    request = management_http(role)
+    responses = [request("GET", "/api/config")]
+    if role != "viewer":
+        # An unrelated save uses the unredacted persistence base, not the HTTP
+        # projection; even a submitted Model Hub section is read-only here.
+        payload = {"show_duration": not config.show_duration}
+        if role in {"owner", "member"}:
+            payload["model_hub"] = {"hosted_tools": {"web_search": {"source_filter_policy": None}}}
+        responses.append(request("POST", "/api/config", payload=payload))
+    for response in responses:
+        assert response.status_code == 200, response.get_json()
+        body = response.get_json()
+        setting = body.get("model_hub", {}).get("hosted_tools", {}).get("web_search", {})
+        if role == "owner":
+            assert setting["source_filter_policy"] == policy.to_payload()
+        else:
+            assert "source_filter_policy" not in setting and "source_filter" not in setting
+            assert "ses_private_bot" not in json.dumps(body)
+    saved = V2Config.load().model_hub.hosted_tools["web_search"].to_payload()
+    assert saved["source_filter_policy"] == policy.to_payload()
+    assert saved.get("source_filter", False) is (scope == "all")
+
+
+@pytest.mark.parametrize(('role', 'patch', 'error'), [
+    ('owner', {'trusted_public_origins': ['https://workbench.example.test']}, 'proxy_origin_change_requires_direct_owner'),
+    ('member', {'setup_port': 16318}, 'listener_change_requires_owner'),
+    ('member', {'setup_host': 'localhost'}, 'listener_change_requires_owner'),
+])
+def test_network_authority_change_rejected_without_writing(management_http, role, patch, error):
+    request = management_http(role)
+    before = paths.get_config_path().read_bytes()
+    refused = request('POST', '/api/config', payload={'language': 'zh', 'ui': patch})
+    assert refused.status_code == 403 and refused.get_json()['error'] == error
+    assert paths.get_config_path().read_bytes() == before
+
+
+@pytest.mark.parametrize(('host', 'port', 'listeners', 'allowed'), [
+    ('127.0.0.1', 15131, [('127.0.0.1', 15131)], True),
+    ('127.0.0.1', 15132, [('127.0.0.1', 15131)], False),
+    ('127.0.0.2', 15131, [('127.0.0.1', 15131)], False),
+    ('127.0.0.1', 15131, [('127.0.0.1', 15132)], False),
+    ('127.0.0.1', 15131, [('0.0.0.0', 15131)], False),
+    ('127.0.0.1', 15131, [], False),
+])
+def test_member_reload_preserves_the_verified_live_endpoint(management_http, monkeypatch, host, port, listeners, allowed):
+    from types import SimpleNamespace
+    from tests.test_host_network_access import Acceptor
+    from tests.test_ui_server_reload import _ImmediateThread
+    from vibe import runtime
+
+    request = management_http('member')
+    config = V2Config.load()
+    config.ui.setup_host, config.ui.setup_port = '127.0.0.1', 15131
+    config.save()
+    server = SimpleNamespace(started=True, should_exit=False, servers=[Acceptor(h, p) for h, p in listeners])
+    calls = []
+    monkeypatch.setattr(ui_server, '_server', server)
+    monkeypatch.setattr(runtime, 'read_status', lambda: {})
+    monkeypatch.setattr(runtime, 'write_status', lambda *_: None)
+    monkeypatch.setattr(runtime, 'spawn_background', lambda argv, *_: calls.append(argv) or 123)
+    # Replace only this module's launcher; TestClient needs its real portal threads.
+    monkeypatch.setattr(ui_server, 'threading', SimpleNamespace(Thread=_ImmediateThread))
+    response = request('POST', '/api/ui/reload', payload={'host': host, 'port': port})
+    if allowed:
+        assert response.status_code == 200 and [argv[3:] for argv in calls] == [['127.0.0.1', '15131']]
+    else:
+        assert response.status_code == 403 and response.get_json()['error'] == 'listener_change_requires_owner'
+        assert calls == [] and not server.should_exit
+
+
+def test_network_authority_unchanged_round_trip_and_direct_owner_edit(management_http):
+    local = ui_server.app.test_client()
+    origins = ['https://workbench.example.test']
+    direct = local.post('/api/config', json={'ui': {'trusted_public_origins': origins}},
+                        headers=csrf_headers(local, 'http://127.0.0.1'))
+    assert direct.status_code == 200 and V2Config.load().ui.trusted_public_origins == origins
+    ui = V2Config.load().ui
+    echoed = management_http('member')('POST', '/api/config', payload={
+        'ui': {'trusted_public_origins': origins, 'setup_port': ui.setup_port, 'setup_host': ui.setup_host},
+        'runtime': {'log_level': 'DEBUG'},
+    })
+    assert echoed.status_code == 200 and V2Config.load().runtime.log_level == 'DEBUG'
+    remote = management_http('owner')
+    assert remote('POST', '/api/config', payload={'ui': {'setup_port': ui.setup_port + 1}}).status_code == 200
+    assert remote('POST', '/api/config', payload={'ui': {'trusted_public_origins': []}}).status_code == 403
+    assert V2Config.load().ui.trusted_public_origins == origins
 
 
 @pytest.mark.parametrize(

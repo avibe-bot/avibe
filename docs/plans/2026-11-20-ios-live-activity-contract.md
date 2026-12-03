@@ -127,9 +127,9 @@ This table is the whole lifecycle. Every event has one row; "end" removes the ac
 
 ### 2.4 What a card shows
 
-- Shown: the Avibe mark, `agentName`, `sessionTitle` (one line, tail-truncated), the phase, and time. A live card shows the elapsed time (`Text(timerInterval:)` from `startedAt`, counted on the phone); every ended card (done, failed, stopped) shows the total time, `endedAt - startedAt`.
+- Shown: the Avibe mark, `agentName`, `sessionTitle` (one line, tail-truncated), the phase, and time. A live card shows the elapsed time (`Text(timerInterval:)` from `startedAt`, counted on the phone); a done or stopped card shows the total time, `endedAt - startedAt`; a failed card says only to open Avibe for the reason. The status is one line in every state.
 - Never shown: message text, tools, files, or the instance name.
-- Stale (`context.isStale`) on a working or needsYou card: the timer stops, and the card reads "May be out of date. Last confirmed working at {confirmedAt}". No timer keeps running for a state nobody confirmed.
+- Stale (`context.isStale`) on a working or needsYou card: the timer stops, and the card says it may be out of date since `confirmedAt`. No timer keeps running for a state nobody confirmed.
 - The words are in the design frames. Lock Screen and island strings live in the extension's xcstrings (zh, en). The alert keys `AVIBE_LIVE_ACTIVITY_NEEDS_YOU_TITLE` and `AVIBE_LIVE_ACTIVITY_NEEDS_YOU_BODY` live in the App's `Localizable.xcstrings`.
 
 ## 3. Relay (avibe-backend)
@@ -232,7 +232,7 @@ Columns: `activity_id` (primary key), `owner_user_key`, `session_id`, `turn_id`,
 - **Phase:**
   - A Turn in `session_turns` that has reached `terminal` maps through `phase_map`.
   - A Turn still running is `needsYou` while that session's Turn is blocked on a pending owner decision that the person answers in the App. Otherwise it is `working`.
-  - The definition is this property, not a list of sources. Today the sources are: a pending `vault_requests` row whose requester or delivery `session_id` is the session; a pending agent question held by any registered agent question handler (`PendingQuestion`, keyed by its gate's `base_session_id`); and a pending Computer Use confirmation (`ComputerScriptInteractionManager`).
+  - The definition is this property, not a list of sources. Today the sources are: a pending `vault_requests` row whose requester or delivery `session_id` is the session; and a pending agent question held by any registered agent question handler (`PendingQuestion`, keyed by its gate's `base_session_id`).
   - The lane reads all of these through one chokepoint, so a source added later is covered by registering it there. A test seeds one pending request of every kind that exists and asserts `needsYou` for each.
 - **Sends:**
   - A phase change sends priority 10. Only entering `needsYou` adds `alert: "needsYou"`.

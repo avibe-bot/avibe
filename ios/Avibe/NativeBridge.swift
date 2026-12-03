@@ -6,7 +6,43 @@ import WebKit
 
 typealias LiveActivityAction = @MainActor (NativeBridgeRequest, WebOrigin) async throws -> [String: Any]
 
-typealias HealthConnectAction = @MainActor (String, String, WebOrigin) async -> String
+typealias HealthConnectAction = @MainActor (String, String, WebOrigin, HealthConnectionOptions) async -> String
+
+/// Why the primary WebView started a full load of the instance's page.
+/// Closed set; one load, one reason. Declared here so `AvibeSheetFixture`
+/// (which compiles `NativeBridge.swift` without `DirectPathUse.swift`) resolves
+/// the bridge types; `DirectPathUse` typealiases them.
+enum DirectPageLoadReason: String, CaseIterable, Sendable {
+    case first
+    case processEnded = "process_ended"
+    case cutWhileLoading = "cut_while_loading"
+    case staleReplacement = "stale_replacement"
+    case `return` = "return"
+    case user
+    case other
+}
+
+/// Why the page told the App it was about to reload or redirect itself.
+enum DirectPageReloadReason: String, CaseIterable, Sendable {
+    case upgradeReload = "upgrade_reload"
+    case loginRedirect = "login_redirect"
+    case errorReload = "error_reload"
+}
+
+/// Why the page's live `/api/events` stream completed a reconnect cycle.
+enum DirectStreamReconnectReason: String, CaseIterable, Sendable {
+    case linkEnded = "link_ended"
+    case error
+    case liveness
+    case other
+}
+
+/// Pure-observation bridge callbacks for page-initiated reloads and live stream
+/// reconnects (`pageDiagnostics` v1). Counts only; no URLs, hosts or ids.
+struct DirectPageDiagnosticsProvider {
+    let pageReloadReason: @MainActor (WebOrigin, DirectPageReloadReason) -> Void
+    let streamReconnect: @MainActor (WebOrigin, DirectStreamReconnectReason) -> Void
+}
 
 struct NativeBridgePolicy {
     let instanceOrigin: WebOrigin
@@ -24,16 +60,16 @@ struct NativeShellMetadata: Equatable {
     static let capabilities = [
         "accountPresentation": 2,
         "app": 1,
+        "showHomeScreen": 1,
         "appLock": 1,
         "badge": 1,
         "c1.share_draft": 1,
         "device": 1,
         "haptics": 1,
-        "health": 1,
+        "health": 2,
         "instancePresentation": 1,
         "keyboardResizesViewport": 1,
         "notifications": 1,
-        "lockScreenProgress": 1,
         "push": 1,
         "systemSchedule": 1,
         "viewport": 1,
@@ -57,32 +93,55 @@ struct NativeShellMetadata: Equatable {
     /// Whether it answers `direct.preference` and `direct.setPreference`:
     /// the `directPreference` capability.
     let directPreference: Bool
+    /// Whether that choice includes 「仅直连和中继」 (`direct`):
+    /// `directPreference` version 2.
+    let directOnly: Bool
+    /// Whether it answers `direct.measure()`: the `directMeasure` capability.
+    let directMeasure: Bool
+    /// Whether it answers `page.reloadReason` and `page.streamReconnect`: the
+    /// `pageDiagnostics` capability.
+    let pageDiagnostics: Bool
+    /// Whether it answers `device.linkChallenge` and `device.linkRedeem`: the
+    /// `deviceLink` capability (#4510).
+    var deviceLink = DeviceChannelRelease.shipsV1
 
     init(
         shellVersion: String,
         userAgentVersion: String,
         direct: Bool = false,
         directHandover: Bool = false,
-        directPreference: Bool = false
+        directPreference: Bool = false,
+        directOnly: Bool = false,
+        directMeasure: Bool = false,
+        pageDiagnostics: Bool = false
     ) {
         self.shellVersion = shellVersion
         self.userAgentVersion = userAgentVersion
         self.direct = direct
         self.directHandover = direct && directHandover
         self.directPreference = direct && directPreference
+        self.directOnly = direct && directPreference && directOnly
+        self.directMeasure = direct && directMeasure
+        self.pageDiagnostics = pageDiagnostics
     }
 
     func withDirect(
         _ direct: Bool,
         handover: Bool = false,
-        preference: Bool = false
+        preference: Bool = false,
+        directOnly: Bool = false,
+        measure: Bool = false,
+        pageDiagnostics: Bool = false
     ) -> NativeShellMetadata {
         NativeShellMetadata(
             shellVersion: shellVersion,
             userAgentVersion: userAgentVersion,
             direct: direct,
             directHandover: handover,
-            directPreference: preference
+            directPreference: preference,
+            directOnly: directOnly,
+            directMeasure: measure,
+            pageDiagnostics: pageDiagnostics
         )
     }
 
@@ -95,8 +154,26 @@ struct NativeShellMetadata: Equatable {
         }
         if directPreference {
             // This device's path choice for the instance: automatic, or the
-            // Cloudflare tunnel only.
-            capabilities["directPreference"] = 1
+            // Cloudflare tunnel only; version 2 adds 「仅直连和中继」 and
+            // `reverted.from` and `pendingRelaunch` in its answers.
+            capabilities["directPreference"] = directOnly ? 2 : 1
+        }
+        if directMeasure {
+            // `direct.measure()`: both paths measured on demand.
+            capabilities["directMeasure"] = 1
+        }
+        if pageDiagnostics {
+            // `page.reloadReason` and `page.streamReconnect`: pure observation
+            // counts added to the per-minute path-use report.
+            capabilities["pageDiagnostics"] = 1
+        }
+        if deviceLink {
+            // `device.linkChallenge` and `device.linkRedeem` (#4510).
+            capabilities["deviceLink"] = 1
+            // This App asks the page for Health's signed approval:
+            // `window.avibeDevice.healthApproval({id, metrics, display_id})`
+            // (#4510 D7, part b). The page exposes it only when this is set.
+            capabilities["deviceHealthApproval"] = 1
         }
         return capabilities
     }
@@ -222,21 +299,26 @@ enum PageColorScheme: String, Equatable {
     case dark
 }
 
+/// Single registration source for runtime bridge methods; contract invariants are guarded by `MobileOnboardingTests.testRuntimeBridgeKeepsCapabilityMethodsAndInternalHistorySignalClosed`.
 enum NativeBridgeMethod: String, CaseIterable {
     case appearanceColorSchemeChanged = "appearance.colorSchemeChanged"
     case appInfo = "app.info"
     case appLockStatus = "appLock.status"
     case appLockSetPolicy = "appLock.setPolicy"
     case appOpenExternal = "app.openExternal"
+    case appOpenShowInSafari = "app.openShowInSafari"
     case appSetAccountActionAvailable = "app.setAccountActionAvailable"
     case appShowAccount = "app.showAccount"
     case appShowInstances = "app.showInstances"
     case badgeSet = "badge.set"
     case deviceDescribe = "device.describe"
+    case deviceLinkChallenge = "device.linkChallenge"
+    case deviceLinkRedeem = "device.linkRedeem"
     case directStatus = "direct.status"
     case directHandover = "direct.handover"
     case directPreference = "direct.preference"
     case directSetPreference = "direct.setPreference"
+    case directMeasure = "direct.measure"
     case liveActivitySetting = "liveActivity.setting"
     case liveActivitySetSetting = "liveActivity.setSetting"
     case liveActivityObserve = "liveActivity.observe"
@@ -250,6 +332,8 @@ enum NativeBridgeMethod: String, CaseIterable {
     case hapticsSelection = "haptics.selection"
     case navigationHistoryChanged = "navigation.historyChanged"
     case notificationsReconcile = "notifications.reconcile"
+    case pageReloadReason = "page.reloadReason"
+    case pageStreamReconnect = "page.streamReconnect"
     case pushStatus = "push.status"
     case pushSubscribe = "push.subscribe"
     case pushUnsubscribe = "push.unsubscribe"
@@ -353,9 +437,13 @@ enum NativeBridgeError: Error, Equatable {
     case invalidRequest
     case unsupported
     case failed(String)
+    /// The same call is already running.
+    case busy
 
     var code: String {
         switch self {
+        case .busy:
+            return "busy"
         case .forbidden:
             return "forbidden"
         case .invalidArgument:
@@ -381,6 +469,8 @@ enum NativeBridgeError: Error, Equatable {
             return "The native bridge method is not supported by this shell."
         case .failed(let message):
             return message
+        case .busy:
+            return "The same call is already running."
         }
     }
 
@@ -414,8 +504,10 @@ enum NativeBridgeConfiguration {
         directStatus: DirectStatusProvider? = nil,
         directHandover: DirectHandoverProvider? = nil,
         directPreference: DirectPreferenceProvider? = nil,
+        directPageDiagnostics: DirectPageDiagnosticsProvider? = nil,
         liveActivity: @escaping LiveActivityAction = { _, _ in throw NativeBridgeError.unsupported },
-        healthConnect: @escaping HealthConnectAction = { _, _, _ in "failed" },
+        healthConnect: @escaping HealthConnectAction = { _, _, _, _ in "failed" },
+        openShowInSafari: @escaping (WKWebView, URL) -> Bool = { _, _ in false },
         showShare: ShowShareCoordinator? = nil,
         appLock: AppLockBridging? = nil,
         voiceCapture: NativeHoldCapture? = nil,
@@ -475,15 +567,21 @@ enum NativeBridgeConfiguration {
             SystemScheduleAdmission
         ) async -> [String: Any]? = { _, _, _ in
             nil
-        }
+        },
+        deviceLinkAdmission: @escaping @MainActor (WKWebView, WebOrigin) -> DeviceLinkAdmission? = { _, _ in nil },
+        deviceLinkEnabled: Bool = DeviceChannelRelease.shipsV1
     ) -> WKWebViewConfiguration {
         // `direct` exists only with a provider: a shell with no direct
         // transport neither advertises it nor answers `direct.status`.
-        let metadata = metadata.withDirect(
+        var metadata = metadata.withDirect(
             directStatus != nil,
             handover: directHandover != nil,
-            preference: directPreference != nil
+            preference: directPreference != nil,
+            directOnly: directPreference?.acceptsDirectOnly == true,
+            measure: directPreference?.measure != nil,
+            pageDiagnostics: directPageDiagnostics != nil
         )
+        metadata.deviceLink = deviceLinkEnabled
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = websiteDataStore
         let controller = WKUserContentController()
@@ -505,8 +603,10 @@ enum NativeBridgeConfiguration {
             directStatus: directStatus,
             directHandover: directHandover,
             directPreference: directPreference,
+            directPageDiagnostics: directPageDiagnostics,
             liveActivity: liveActivity,
             healthConnect: healthConnect,
+            openShowInSafari: openShowInSafari,
             showShare: showShare,
             appLock: appLock,
             voiceCapture: voiceCapture,
@@ -519,7 +619,8 @@ enum NativeBridgeConfiguration {
             systemScheduleAdmission: systemScheduleAdmission,
             systemScheduleCapabilities: systemScheduleCapabilities,
             systemScheduleRequest: systemScheduleRequest,
-            systemScheduleCancel: systemScheduleCancel
+            systemScheduleCancel: systemScheduleCancel,
+            deviceLinkAdmission: deviceLinkAdmission
         )
         controller.addScriptMessageHandler(
             handler,
@@ -788,6 +889,8 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
     private let directStatus: DirectStatusProvider?
     private let directHandover: DirectHandoverProvider?
     private let directPreference: DirectPreferenceProvider?
+    private let openShowInSafari: (WKWebView, URL) -> Bool
+    private let directPageDiagnostics: DirectPageDiagnosticsProvider?
     private let showShare: ShowShareCoordinator?
     private let appLock: AppLockBridging?
     private let voiceCapture: NativeHoldCapture?
@@ -830,6 +933,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
         SystemScheduleCancelRequest,
         SystemScheduleAdmission
     ) async -> [String: Any]?
+    private let deviceLinkAdmission: @MainActor (WKWebView, WebOrigin) -> DeviceLinkAdmission?
 
     init(
         policy: NativeBridgePolicy,
@@ -849,8 +953,10 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
         directStatus: DirectStatusProvider?,
         directHandover: DirectHandoverProvider?,
         directPreference: DirectPreferenceProvider?,
+        directPageDiagnostics: DirectPageDiagnosticsProvider? = nil,
         liveActivity: @escaping LiveActivityAction = { _, _ in throw NativeBridgeError.unsupported },
         healthConnect: @escaping HealthConnectAction,
+        openShowInSafari: @escaping (WKWebView, URL) -> Bool,
         showShare: ShowShareCoordinator?,
         appLock: AppLockBridging?,
         voiceCapture: NativeHoldCapture? = nil,
@@ -892,9 +998,11 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
             WKWebView,
             SystemScheduleCancelRequest,
             SystemScheduleAdmission
-        ) async -> [String: Any]?
+        ) async -> [String: Any]?,
+        deviceLinkAdmission: @escaping @MainActor (WKWebView, WebOrigin) -> DeviceLinkAdmission? = { _, _ in nil }
     ) {
         self.policy = policy
+        self.deviceLinkAdmission = deviceLinkAdmission
         self.metadata = metadata
         self.setOuterScrollLocked = setOuterScrollLocked
         self.setAccountActionAvailable = setAccountActionAvailable
@@ -911,8 +1019,10 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
         self.directStatus = directStatus
         self.directHandover = directHandover
         self.directPreference = directPreference
+        self.directPageDiagnostics = directPageDiagnostics
         self.liveActivity = liveActivity
         self.healthConnect = healthConnect
+        self.openShowInSafari = openShowInSafari
         self.showShare = showShare
         self.appLock = appLock
         self.voiceCapture = voiceCapture
@@ -956,6 +1066,15 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
             {
                 handlePush(
                     request,
+                    instanceOrigin: policy.instanceOrigin,
+                    replyHandler: replyHandler
+                )
+                return
+            }
+            if request.method == .deviceLinkChallenge || request.method == .deviceLinkRedeem {
+                handleDeviceLink(
+                    request,
+                    sourceWebView: message.webView,
                     instanceOrigin: policy.instanceOrigin,
                     replyHandler: replyHandler
                 )
@@ -1119,6 +1238,65 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
         }
     }
 
+    /// `device.linkChallenge` and `device.linkRedeem` (#4510): only the live
+    /// primary document of the selected instance, on the settled account,
+    /// in front (`DeviceLinkAdmission`); every outcome of the link itself is
+    /// a result, and the page shows none of them.
+    private func handleDeviceLink(
+        _ request: NativeBridgeRequest,
+        sourceWebView: WKWebView?,
+        instanceOrigin: WebOrigin,
+        replyHandler: @escaping (Any?, String?) -> Void
+    ) {
+        guard metadata.deviceLink else {
+            reply(replyHandler, error: .unsupported)
+            return
+        }
+        var redeem: (attempt: String, code: String)?
+        if request.method == .deviceLinkChallenge {
+            guard request.params.isEmpty else {
+                reply(replyHandler, error: .invalidArgument("device.linkChallenge does not accept parameters."))
+                return
+            }
+        } else {
+            guard
+                request.params.count == 2,
+                let attempt = request.params["attempt"] as? String,
+                let code = request.params["code"] as? String,
+                DeviceLinkEncoding.isBase64url(attempt, length: 22),
+                DeviceLinkEncoding.isBase64url(code, length: 43)
+            else {
+                reply(
+                    replyHandler,
+                    error: .invalidArgument("device.linkRedeem requires exactly attempt and code from the link answer.")
+                )
+                return
+            }
+            redeem = (attempt, code)
+        }
+        guard let sourceWebView, let admission = deviceLinkAdmission(sourceWebView, instanceOrigin) else {
+            reply(replyHandler, error: .forbidden)
+            return
+        }
+        Task { @MainActor [weak self] in
+            let outcome: DeviceLinkOutcome
+            if let redeem {
+                outcome = await admission.redeem(redeem.attempt, redeem.code)
+            } else {
+                outcome = await admission.challenge()
+            }
+            guard let self else {
+                replyHandler(nil, nil)
+                return
+            }
+            switch outcome {
+            case .answer(let answer): self.reply(replyHandler, result: answer)
+            case .forbidden: self.reply(replyHandler, error: .forbidden)
+            case .busy: self.reply(replyHandler, error: .busy)
+            }
+        }
+    }
+
     private func handleSystemSchedule(
         _ request: NativeBridgeRequest,
         sourceWebView: WKWebView?,
@@ -1241,11 +1419,23 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                 }
             }
         case .healthConnect:
-            guard request.params.count == 2,
+            guard Set(request.params.keys).isSubset(of: ["requestId", "pairingCode", "supportedMetrics", "requestedMetrics", "expansion"]),
                   let requestID = request.params["requestId"] as? String, !requestID.isEmpty, requestID.count <= 256,
                   let code = request.params["pairingCode"] as? String, !code.isEmpty, code.count <= 256 else {
                 reply(replyHandler, error: .invalidArgument("health.connect requires requestId and pairingCode."))
                 return
+            }
+            var options = HealthConnectionOptions()
+            if request.params["supportedMetrics"] != nil || request.params["requestedMetrics"] != nil || request.params["expansion"] != nil {
+                guard let supported = request.params["supportedMetrics"] as? [String],
+                      let requested = request.params["requestedMetrics"] as? [String],
+                      let expansion = request.params["expansion"] as? Bool,
+                      !supported.isEmpty, !requested.isEmpty,
+                      supported.count <= 32, requested.count <= 32 else {
+                    reply(replyHandler, error: .invalidArgument("Invalid Health metric capabilities."))
+                    return
+                }
+                options = .init(supportedMetrics: supported, requestedMetrics: requested, expansion: expansion)
             }
             let origin = policy.instanceOrigin
             Task { @MainActor [weak self, weak sourceWebView] in
@@ -1253,7 +1443,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                     replyHandler(["ok": false, "error": NativeBridgeError.forbidden.jsonObject], nil)
                     return
                 }
-                let state = await self.healthConnect(requestID, code, origin)
+                let state = await self.healthConnect(requestID, code, origin, options)
                 guard let replyURL = sourceWebView?.url, WebOrigin(url: replyURL, requiresHTTPS: false) == origin else {
                     self.reply(replyHandler, error: .forbidden)
                     return
@@ -1393,6 +1583,34 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                 }
                 if let ticket { fresh["health_binding_ticket"] = ticket }
                 self.reply(replyHandler, result: fresh)
+            }
+        case .appOpenShowInSafari:
+            guard let request = ShowHomeScreenRequest.parse(request.params), let sourceWebView else {
+                reply(replyHandler, error: .invalidArgument("A credential-free HTTPS Show URL and sessionId are required."))
+                return
+            }
+            let sourceURL = sourceWebView.url
+            Task { @MainActor [weak self, weak sourceWebView] in
+                guard let self, let sourceWebView else { replyHandler(nil, nil); return }
+                do {
+                    let raw = try await sourceWebView.callAsyncJavaScript(
+                        ShowShareCoordinator.inspectScript,
+                        arguments: ["sessionID": request.sessionID, "kind": "homeScreen",
+                                    "origin": self.policy.instanceOrigin.serialized, "operationID": ""],
+                        in: nil, contentWorld: .defaultClient
+                    )
+                    guard let state = raw as? [String: Any], state["allowed"] as? Bool == true,
+                          state["url"] as? String == request.url.absoluteString,
+                          sourceWebView.url == sourceURL,
+                          sourceURL.flatMap({ WebOrigin(url: $0, requiresHTTPS: false) }) == self.policy.instanceOrigin,
+                          sourceWebView.window != nil else {
+                        self.reply(replyHandler, error: .forbidden)
+                        return
+                    }
+                    self.reply(replyHandler, result: ["opened": self.openShowInSafari(sourceWebView, request.url)])
+                } catch {
+                    self.reply(replyHandler, error: .forbidden)
+                }
             }
         case .appOpenExternal:
             guard
@@ -1578,11 +1796,11 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                 // Relays of another document's connections are never closed
                 // for this one: only the sole live document of the store with
                 // this host loaded may hand over.
-                let sole = DirectWebViewRegistry.shared.isSoleDocument(
-                    sourceWebView,
+                let other = DirectWebViewRegistry.shared.otherDocument(
+                    than: sourceWebView,
                     host: instanceOrigin.host
                 )
-                directHandover(instanceOrigin, sole) { [weak self] outcome in
+                directHandover(instanceOrigin, other) { [weak self] outcome in
                     self?.reply(replyHandler, result: outcome.jsonObject)
                 }
             }
@@ -1614,12 +1832,16 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                 guard
                     request.params.count == 1,
                     let name = request.params["mode"] as? String,
-                    let mode = DirectPathPreference.Mode(name: name)
+                    let mode = DirectPathPreference.Mode(name: name),
+                    // 「仅直连和中继」 only where it is enforced.
+                    mode != .direct || directPreference.acceptsDirectOnly
                 else {
                     reply(
                         replyHandler,
                         error: .invalidArgument(
-                            "direct.setPreference requires mode automatic or tunnel."
+                            directPreference.acceptsDirectOnly
+                                ? "direct.setPreference requires mode automatic, tunnel or direct."
+                                : "direct.setPreference requires mode automatic or tunnel."
                         )
                     )
                     return
@@ -1634,9 +1856,97 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                 return
             }
             reply(replyHandler, result: preference.jsonObject)
+        case .directMeasure:
+            guard let measure = directPreference?.measure else {
+                reply(replyHandler, error: .unsupported)
+                return
+            }
+            guard request.params.isEmpty else {
+                reply(
+                    replyHandler,
+                    error: .invalidArgument("direct.measure does not accept parameters.")
+                )
+                return
+            }
+            guard
+                let sourceWebView,
+                let url = sourceWebView.url,
+                WebOrigin(url: url, requiresHTTPS: false) == policy.instanceOrigin
+            else {
+                reply(replyHandler, error: .failed("The page is no longer this instance's."))
+                return
+            }
+            let instanceOrigin = policy.instanceOrigin
+            Task { @MainActor [weak self] in
+                let answer = await measure(instanceOrigin)
+                guard let self else {
+                    replyHandler(nil, nil)
+                    return
+                }
+                switch answer {
+                case .measured(let measurement):
+                    self.reply(replyHandler, result: measurement.jsonObject)
+                case .busy:
+                    self.reply(replyHandler, error: .busy)
+                case .timedOut:
+                    self.reply(replyHandler, error: .failed("The measurement did not finish."))
+                }
+            }
+        case .pageReloadReason:
+            guard let directPageDiagnostics else {
+                reply(replyHandler, error: .unsupported)
+                return
+            }
+            guard
+                request.params.count == 1,
+                let rawReason = request.params["reason"] as? String,
+                let reason = DirectPageReloadReason(rawValue: rawReason)
+            else {
+                reply(
+                    replyHandler,
+                    error: .invalidArgument("page.reloadReason requires a valid reason.")
+                )
+                return
+            }
+            guard
+                let sourceWebView,
+                let url = sourceWebView.url,
+                WebOrigin(url: url, requiresHTTPS: false) == policy.instanceOrigin
+            else {
+                reply(replyHandler, error: .failed("The page is no longer this instance's."))
+                return
+            }
+            directPageDiagnostics.pageReloadReason(policy.instanceOrigin, reason)
+            reply(replyHandler, result: ["ok": true])
+        case .pageStreamReconnect:
+            guard let directPageDiagnostics else {
+                reply(replyHandler, error: .unsupported)
+                return
+            }
+            guard
+                request.params.count == 1,
+                let rawReason = request.params["reason"] as? String,
+                let reason = DirectStreamReconnectReason(rawValue: rawReason)
+            else {
+                reply(
+                    replyHandler,
+                    error: .invalidArgument("page.streamReconnect requires a valid reason.")
+                )
+                return
+            }
+            guard
+                let sourceWebView,
+                let url = sourceWebView.url,
+                WebOrigin(url: url, requiresHTTPS: false) == policy.instanceOrigin
+            else {
+                reply(replyHandler, error: .failed("The page is no longer this instance's."))
+                return
+            }
+            directPageDiagnostics.streamReconnect(policy.instanceOrigin, reason)
+            reply(replyHandler, result: ["ok": true])
         case .pushStatus, .pushSubscribe, .pushUnsubscribe, .pushOpenedAck,
              .systemScheduleCapabilities, .systemScheduleRequest,
-             .systemScheduleCancel:
+             .systemScheduleCancel, .deviceLinkChallenge, .deviceLinkRedeem:
             reply(replyHandler, error: .unsupported)
         case .hapticsImpact:
             guard

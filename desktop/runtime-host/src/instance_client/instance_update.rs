@@ -25,6 +25,10 @@ pub struct InstanceUpdate {
     /// For an install: a desktop-managed host's request id. Native only.
     #[serde(skip)]
     pub(crate) install_ref: Option<String>,
+    /// The snapshot a standalone Runtime answered the user's own check with.
+    /// Native only.
+    #[serde(skip)]
+    pub(crate) checked: Option<Value>,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -86,6 +90,7 @@ impl InstanceUpdate {
             fetched_at: None,
             request_seen: false,
             install_ref: None,
+            checked: None,
         }
     }
 
@@ -177,6 +182,111 @@ impl InstanceUpdate {
     }
 }
 
+/// A standalone Runtime's unprompted version reads leave silent releases out
+/// (docs/release.md); the user's own check finds them. That check's offer
+/// stands over later reads while the instance runs the same version on the
+/// same channel, unless a read offers a newer release; the next check replaces
+/// it. The Workbench's `keepCheckedOffer` does the same.
+pub(crate) fn keep_checked_offer(mut read: Value, checked: Option<&Value>) -> Value {
+    let Some(checked) = checked.filter(|checked| checked["has_update"] == true && checked["latest"].is_string()) else {
+        return read;
+    };
+    if !read["managed_by"].is_null()
+        || read["current"] != checked["current"]
+        || read.get("prereleases").unwrap_or(&Value::Null) != checked.get("prereleases").unwrap_or(&Value::Null)
+    {
+        return read;
+    }
+    if read["has_update"] == true {
+        let newer = match (checked["latest"].as_str(), read["latest"].as_str()) {
+            (Some(checked), Some(read)) => pep440_key(checked).zip(pep440_key(read)).is_some_and(|(c, r)| c > r),
+            _ => false,
+        };
+        if !newer {
+            return read;
+        }
+    }
+    read["latest"] = checked["latest"].clone();
+    read["has_update"] = json!(true);
+    read
+}
+
+/// PEP 440 ordering for the version forms a Runtime reports (`3.2.8`,
+/// `3.2.8rc4`, `3.2.8.post1`, `3.2.9.dev5`); `None` for anything else.
+fn pep440_key(value: &str) -> Option<(Vec<u64>, i8, u64, i64, u64)> {
+    let value = value.split('+').next()?;
+    let end = value
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(value.len());
+    let (release, mut rest) = value.split_at(end);
+    let mut parts = release
+        .trim_end_matches('.')
+        .split('.')
+        .map(|part| part.parse().ok())
+        .collect::<Option<Vec<u64>>>()?;
+    while parts.len() > 1 && parts.last() == Some(&0) {
+        parts.pop();
+    }
+    fn number(s: &str) -> Option<(u64, &str)> {
+        let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        Some((s[..end].parse().ok()?, &s[end..]))
+    }
+    let mut pre = None;
+    for (tag, rank) in [("rc", 2), ("a", 0), ("b", 1)] {
+        if let Some(after) = rest.strip_prefix(tag) {
+            let (n, after) = number(after)?;
+            pre = Some((rank, n));
+            rest = after;
+            break;
+        }
+    }
+    let mut post = -1;
+    if let Some(after) = rest.strip_prefix(".post").or_else(|| rest.strip_prefix("post")) {
+        let (n, after) = number(after)?;
+        post = i64::try_from(n).ok()?;
+        rest = after;
+    }
+    let mut dev = u64::MAX;
+    if let Some(after) = rest.strip_prefix(".dev").or_else(|| rest.strip_prefix("dev")) {
+        let (n, after) = number(after)?;
+        dev = n;
+        rest = after;
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    let (rank, pre_n) = match pre {
+        Some(pre) => pre,
+        None if dev != u64::MAX && post < 0 => (-1, 0),
+        None => (3, 0),
+    };
+    Some((parts, rank, pre_n, post, dev))
+}
+
+#[cfg(test)]
+mod checked_offer_tests {
+    use super::*;
+
+    #[test]
+    fn pep440_orders_the_forms_a_runtime_reports() {
+        let ordered = [
+            "3.2.8.dev1",
+            "3.2.8a1",
+            "3.2.8b2",
+            "3.2.8rc1",
+            "3.2.8rc10",
+            "3.2.8",
+            "3.2.8.post1",
+            "3.2.9",
+        ];
+        for pair in ordered.windows(2) {
+            assert!(pep440_key(pair[0]) < pep440_key(pair[1]), "{pair:?}");
+        }
+        assert_eq!(pep440_key("3.2"), pep440_key("3.2.0"));
+        assert_eq!(pep440_key("3.2.8-rc.4"), None);
+    }
+}
+
 /// The instance reports the accepted action still running.
 fn running(snapshot: &Value, action: Action) -> bool {
     match action {
@@ -221,6 +331,7 @@ const CODES: &[&str] = &[
     "requires_host",
     "target_mismatch",
     "update_check_failed",
+    "update_held_by_cutover",
     "update_in_progress",
 ];
 pub(crate) fn error_code(value: Option<&str>) -> String {
@@ -371,6 +482,35 @@ fn install(v: &Value) -> Result<Value, ClientError> {
         "started_at": field(v, "started_at", date)?,
     }))
 }
+fn update_hold(v: &Value) -> Value {
+    let Some(object) = v.as_object() else {
+        return Value::Null;
+    };
+    let Some(reason) = object
+        .get("reason")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty() && value.len() <= 128)
+    else {
+        return Value::Null;
+    };
+    let mut out = Map::new();
+    out.insert("reason".into(), json!(reason));
+    if let (Some(pid), Some(label)) = (
+        object
+            .get("pid")
+            .and_then(Value::as_u64)
+            .filter(|&pid| pid > 0 && pid <= u32::MAX as u64),
+        object
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty() && value.len() <= 128),
+    ) {
+        out.insert("pid".into(), json!(pid));
+        out.insert("label".into(), json!(label));
+    }
+    Value::Object(out)
+}
+
 /// Only the kind: a revision or a dirty tree is the instance's business.
 fn build(v: &Value) -> Result<Value, ClientError> {
     Ok(json!({"kind": field(v, "kind", |v| one(v, &["package", "source"]))?}))
@@ -415,6 +555,7 @@ pub fn snapshot(v: &Value) -> Result<Value, ClientError> {
             "remote_request" => remote_request(value)?,
             "control_request" => control_request(value)?,
             "install" => install(value)?,
+            "update_hold" => update_hold(value),
             "build" => build(value)?,
             _ => continue,
         };
@@ -541,6 +682,23 @@ mod tests {
             "3.2.8rc4x",
         ] {
             assert!(!is_version(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn malformed_update_hold_drops_only_that_field_and_hold_code_is_preserved() {
+        assert_eq!(error_code(Some("update_held_by_cutover")), "update_held_by_cutover");
+        for bad in [json!(123), json!({"reason": ""}), json!({"reason": "   "})] {
+            let parsed = snapshot(&json!({
+                "current": "3.2.10",
+                "latest": "3.2.11",
+                "has_update": true,
+                "error": null,
+                "update_hold": bad,
+            }))
+            .expect("malformed update_hold must not fail the whole snapshot");
+            assert_eq!(parsed["current"], "3.2.10");
+            assert_eq!(parsed["update_hold"], Value::Null);
         }
     }
 }

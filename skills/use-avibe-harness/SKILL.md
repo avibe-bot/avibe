@@ -2,7 +2,7 @@
 name: use-avibe-harness
 slug: use-avibe-harness
 description: Use Avibe Harness for durable Agent delegation, Sessions, scheduled Tasks, Watches, Runs, queues, and work that must continue beyond the current turn.
-version: 0.3.3
+version: 0.3.7
 ---
 
 # Use Avibe Harness
@@ -10,7 +10,7 @@ version: 0.3.3
 For system alarms and personal reminders, load `use-system-schedule` first;
 device unavailability does not authorize substituting a Task.
 
-Avibe Harness turns user intent into durable Agent work: work that should happen later, repeat, wait for a signal, continue in the background, or move to a Bot, an Agent, or another Session. Avibe Harness is the first-choice automation layer: use `vibe agent`, `vibe task`, and `vibe watch` before backend-native subagents, schedulers, hooks, or workflow tools, unless the user asks for native behavior or Harness cannot express the workflow and you say so. Backend-native work is process-local, so keep it synchronous within the turn and route anything that may outlive the turn through Harness. Never detach with `nohup` or a trailing `&` for work whose result must reach the user. Choose the object that owns the ongoing outcome, including its completion signal.
+Avibe Harness turns user intent into durable Agent work: scheduled, repeated, background, or delegated. Avibe Harness is the first-choice automation layer: use `vibe agent`, `vibe task`, and `vibe watch` before backend-native subagents, schedulers, hooks, or workflow tools, unless the user asks for native behavior or Harness cannot express the workflow and you say so. Backend-native work is process-local, so keep it synchronous within the turn and route anything that may outlive the turn through Harness. Never detach with `nohup` or a trailing `&` for work whose result must reach the user. Choose the object that owns the ongoing outcome, including its completion signal.
 
 ### Mental model
 | Object | Meaning |
@@ -27,8 +27,8 @@ A scope routes work, a Bot or Agent acts, a Session holds continuity, Tasks and 
 ### Choosing the shape
 | Need | Use |
 | --- | --- |
-| Work that needs a Bot's memory or judgment | `vibe agent run --bot <bot> --message ...` |
-| Self-contained or parallel work | `vibe agent run --agent <agent> --message ...` |
+| Talk with a Bot | `vibe agent run --bot <bot> --message ...` |
+| Bring a fresh Session in for a part of the work | `vibe agent run --agent <agent> --message ...` |
 | Continue an existing Session | `vibe agent run --session-id <id> --message ...` |
 | Branch from this Session's context | `vibe agent run --fork-self --message ...` |
 | Bring a Session to the user | `vibe session update --session-id <id> --visible` |
@@ -42,12 +42,13 @@ A scope routes work, a Bot or Agent acts, a Session holds continuity, Tasks and 
 To pick the Agent, model, and effort for new work, load the `choose-model` Skill.
 
 ### Reporting
-Dispatch inputs name how to report. A silent dispatched Turn gets one read receipt with its last reply once nothing is queued, despite any Task, Watch or delegate; repeat dispatches to one Session before it share one, quoting the later. Failures notify now. `--sync` waits inline; read results with `vibe runs show`.
+Dispatch inputs name how to report. A silent dispatched Turn gets one read receipt with its last reply once nothing is queued, despite any Task, Watch or delegate; repeat dispatches to one Session before it share one, quoting the later. Failures notify the sender or owning Session now. `--sync` waits inline; read results with `vibe runs show`.
 
-Add `--no-reply` to an existing `--session-id` or `--bot` message: the receiver sees `[No reply needed.]` and should not answer. It opens no delegation or receipt, does not re-arm a pair, and closes a reverse pair. It rejects `--sync` and forks/new Sessions; it does not change delivery. Agent Run callback flags are deprecated no-ops; Vault auto-resume is unchanged.
+Add `--no-reply` to an existing `--session-id` or `--bot` message: receiver sees `[No reply needed.]` and should not answer. It opens no delegation/receipt, does not re-arm a pair, closes a reverse pair, rejects `--sync` and forks/new Sessions, and keeps delivery. Callback flags are deprecated no-ops; Vault auto-resume is unchanged.
 
 ### Tasks and Watches
-Tasks and Watches created from an Agent shell report to this Session by default. Write cron weekdays as names (`0 9 * * mon-fri`); numeric weekdays are rejected. A command Task is silent on success and sends a failure notice naming the exit code; `--on-failure agent --message '...'` hands each failure to an Agent instead.
+`vibe task update <id> --at <future>` or `--cron` re-arms a consumed one-shot, not an explicit pause. Check `enabled` and `next_run_at`.
+Tasks and Watches default to this Session. Use named cron weekdays (`mon-fri`), not numbers. Failures go to `--session-id` or the creating Session for its Agent to handle; the user gets a plain notice only when no Session can. Recurring commands report the second matching failure once (success resets), one-shots the first. `--on-failure agent` reports every failure; `none` only records it.
 
 Watch waiter contract: exit `0` only for one new reportable event, a retry code (default `75`) while still waiting, and `64` with `avibe-watch: no-event` on stderr for a quiet cycle with no Agent Run, which retires a once Watch and re-arms a forever one. A forever Watch needs a durable cursor, state transition, or cooldown so a condition that persists is not reported again; Avibe pauses a Watch that reports six events within 60 seconds.
 
@@ -59,4 +60,4 @@ Use `vibe task <list|show|pause|resume|run|remove>`, `vibe watch <list|show|paus
 
 The running service applies these changes. `service_unavailable` or `unsupported_operation` with `execution: not_executed` means nothing changed: report it rather than starting, restarting, or updating the service. `execution_unknown` means the change may have landed: check with the matching `list` or `show` before trying again.
 
-The CLI has more options than this Skill lists. Before creating or changing Harness state, or when syntax or effects are uncertain, read `vibe <command> <subcommand> --help`.
+Before changing Harness state or if unsure, read `vibe <command> <subcommand> --help`.

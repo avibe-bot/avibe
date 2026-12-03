@@ -57,6 +57,7 @@ final class NativeHoldCaptureTests: XCTestCase {
     private var tapRecords: [NativeHoldCapture.Tap] = []
     /// The counts of touches that were not holds that a hold's timings carry.
     private var tapsTotal: String?
+    private var tapsLost: String?
     /// The earliest an input starts when the page names no time: its timer.
     private let startDelay = TimeInterval(NativeHoldCapture.defaultStartAfterMs) / 1000
     /// The App's default is to start at touch-down; these tests say which.
@@ -89,6 +90,7 @@ final class NativeHoldCaptureTests: XCTestCase {
                 tapRecords.append(tap)
             },
             tapsTotal: { [unowned self] in tapsTotal },
+            tapsLost: { [unowned self] in tapsLost },
             sendHoldEvent: { [unowned self] _, detail in holdEvents.append(detail) },
             sendCaptureEvent: { [unowned self] _, _, event in heard.append(event) }
         )
@@ -265,17 +267,24 @@ final class NativeHoldCaptureTests: XCTestCase {
         XCTAssertEqual(audio.calls, ["start", "stop", "start", "stop"])
     }
 
-    func testAudioForAPageThatWasDeallocatedEndsTheTake() throws {
+    /// A take whose audio goes to its page (`start` with no `deliver`) ends
+    /// when that page goes away: its WebView's controller says so
+    /// (`stop(webView:)`, at each teardown), the input stops, and audio
+    /// still on its way reaches nothing. Told directly: a test cannot make
+    /// WebKit free a WKWebView (in every simulator run on record it kept
+    /// it alive, and the earlier form of this test skipped itself).
+    func testAudioForAPageThatWentAwayEndsTheTake() throws {
         let audio = FakeAudio()
         let capture = makeCapture(audio)
-        weak var released: WKWebView?
-        try autoreleasepool {
-            let page = WKWebView()
-            released = page
-            _ = try capture.start(take: "one", webView: page).get()
-        }
-        guard released == nil else { throw XCTSkip("WebKit kept the WebView alive") }
+        let page = WKWebView()
+        _ = try capture.start(take: "one", webView: page).get()
+        XCTAssertEqual(capture.currentTake, "one")
+        capture.stop(webView: page)
+        XCTAssertNil(capture.currentTake)
+        XCTAssertEqual(audio.calls, ["start", "stop"])
+        // Late audio from the stopped input is dropped: no new take, no restart.
         audio.onPCM?(Data([1, 0]))
+        drain()
         XCTAssertNil(capture.currentTake)
         XCTAssertEqual(audio.calls, ["start", "stop"])
     }
@@ -1058,6 +1067,165 @@ final class NativeHoldCaptureTests: XCTestCase {
         XCTAssertEqual(timings["taps"] as? String, "75:1 moved=1 open=1 w50=1")
     }
 
+    // 11-28 15:07: a cold hold's engine took 658 ms to start, delivered
+    // zeros, then its configuration changed and the take ended.
+    func testAnEngineWhoseConfigurationChangesStartsAgainWhileAnInputRemains() {
+        let builtIn = NativeHoldInputState(port: "MicrophoneBuiltIn", rate: 48_000, channels: 1)
+        let settled = NativeHoldInputState(port: "MicrophoneBuiltIn", rate: 24_000, channels: 1)
+        let input = FakeRestartableInput(builtIn)
+        let recovery = NativeHoldEngineRecovery(input: builtIn)
+
+        input.state = settled
+        let change = recovery.changed(input)
+        XCTAssertTrue(change.restarted)
+        XCTAssertEqual(input.restarts, 1)
+        XCTAssertEqual(recovery.restarts, 1)
+        XCTAssertEqual(change.text, "BuiltIn:48000/1>BuiltIn:24000/1")
+
+        // The input gone (a headset unplugged with nothing else to record
+        // from): not started again, and the take ends as before.
+        input.state = nil
+        let gone = recovery.changed(input)
+        XCTAssertFalse(gone.restarted)
+        XCTAssertEqual(input.restarts, 1)
+        XCTAssertEqual(gone.text, "BuiltIn:24000/1>none!")
+
+        // One that has no format yet, or will not start, ends it too.
+        input.state = NativeHoldInputState(port: "BluetoothHFP", rate: 0, channels: 0)
+        XCTAssertFalse(recovery.changed(input).restarted)
+        input.state = settled
+        input.failure = NSError(domain: "engine", code: -10_868)
+        XCTAssertFalse(recovery.changed(input).restarted)
+        XCTAssertEqual(input.restarts, 1)
+
+        // An input that keeps changing ends the take after a few restarts.
+        input.failure = nil
+        for _ in 1..<NativeHoldEngineRecovery.maxRestarts {
+            XCTAssertTrue(recovery.changed(input).restarted)
+        }
+        XCTAssertFalse(recovery.changed(input).restarted)
+        XCTAssertEqual(input.restarts, NativeHoldEngineRecovery.maxRestarts)
+    }
+
+    /// An input stopped at the bound of a take no page took: a change of its
+    /// configuration already on its way (queued behind the stop) starts
+    /// nothing, the microphone stays off.
+    func testAChangeAfterTheInputStoppedForGoodStartsNothing() {
+        let builtIn = NativeHoldInputState(port: "MicrophoneBuiltIn", rate: 48_000, channels: 1)
+        let input = FakeRestartableInput(builtIn)
+        let recovery = NativeHoldEngineRecovery(input: builtIn)
+        recovery.stop()
+        XCTAssertTrue(recovery.stopped)
+        XCTAssertFalse(recovery.changed(input).restarted)
+        XCTAssertEqual(input.restarts, 0)
+    }
+
+    /// 11-29, TestFlight 61.1: AVFAudio raised an Objective-C exception in a
+    /// restart's `installTap` (a tap on a format the hardware input no longer
+    /// had), and the App ended. A tap AVFAudio refuses is now an error, which
+    /// ends the take (a restart that throws is not a restart, above). A
+    /// second tap on one bus is a refusal AVFAudio raises on every device.
+    func testATapAVFAudioRefusesIsAnErrorThatEndsTheTakeNotTheApp() throws {
+        let engine = AVAudioEngine()
+        let node = engine.mainMixerNode
+        let format = node.outputFormat(forBus: 0)
+        try AudioTapInstall.install(on: node, format: format) { _, _ in }
+        defer { node.removeTap(onBus: 0) }
+        XCTAssertThrowsError(try AudioTapInstall.install(on: node, format: format) { _, _ in }) { error in
+            XCTAssertNotNil(error as? AudioTapInstall.Refused, "\(error)")
+        }
+    }
+
+    /// A refit after a configuration change taps the output side's layout at
+    /// the hardware's present rate. With voice processing on (the Action
+    /// Button recorder) the hardware side is the raw microphones, several
+    /// channels; the tap sits on the processed mono.
+    func testARefitTapsTheOutputsLayoutAtTheHardwaresRate() throws {
+        func format(_ rate: Double, _ channels: AVAudioChannelCount) throws -> AVAudioFormat {
+            try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: rate, channels: channels))
+        }
+        // Voice processing: raw 2-channel hardware at 48 kHz, processed mono
+        // still at the old 24 kHz.
+        let refit = try XCTUnwrap(AudioTapInstall.tapFormat(hardware: format(48_000, 2), output: format(24_000, 1)))
+        XCTAssertEqual(refit.sampleRate, 48_000)
+        XCTAssertEqual(refit.channelCount, 1)
+        // Rates that already agree: the output side as it is.
+        let output = try format(48_000, 1)
+        let hardware = try format(48_000, 2)
+        XCTAssertTrue(AudioTapInstall.tapFormat(hardware: hardware, output: output) === output)
+    }
+
+    /// A take whose input started again goes on, and its timings name the
+    /// change; one whose input did not ends as before, naming it too.
+    func testAHoldsTakeGoesOnThroughARestartAndItsTimingsNameTheChange() throws {
+        let builtIn = NativeHoldInputState(port: "MicrophoneBuiltIn", rate: 48_000, channels: 1)
+        let settled = NativeHoldInputState(port: "MicrophoneBuiltIn", rate: 24_000, channels: 1)
+        let audio = FakeAudio()
+        let (capture, webView) = makeHoldCapture(audio)
+        let take = try hold(capture, in: webView)
+        _ = try capture.adopt(take: take, webView: webView).get()
+        audio.onPCM?(Data([1, 0]))
+        audio.onChange?(NativeHoldInputChange(from: builtIn, to: settled, restarted: true))
+        audio.onPCM?(Data([2, 0]))
+        drain()
+        XCTAssertFalse(heard.contains { if case .ended = $0 { true } else { false } }, "\(heard)")
+        capture.stop(take: take)
+        drain()
+        XCTAssertEqual(heard.last, .ended(reason: nil))
+        var timings = try XCTUnwrap(holdEvents.last { $0["phase"] as? String == "timings" }?["timings"] as? [String: Any])
+        XCTAssertEqual(timings["restarts"] as? Int, 1)
+        XCTAssertEqual(timings["cfgFrom"] as? String, "MicrophoneBuiltIn")
+        XCTAssertEqual(timings["cfgFromHz"] as? Int, 48_000)
+        XCTAssertEqual(timings["cfgTo"] as? String, "MicrophoneBuiltIn")
+        XCTAssertEqual(timings["cfgToHz"] as? Int, 24_000)
+        XCTAssertEqual(timings["cfgToCh"] as? Int, 1)
+        XCTAssertTrue(
+            try XCTUnwrap(notes.last).hasSuffix(" end=stopped rs=1 cfg=BuiltIn:48000/1>BuiltIn:24000/1"),
+            notes.last ?? ""
+        )
+        // A hold's full line, every time and this change named, keeps its
+        // end within what the phone keeps of a line (it cuts from the tail).
+        var full = NativeHoldCapture.HoldTimings()
+        full.route = "Speaker"
+        (full.startAfterMs, full.deliveryMs, full.categoryMs, full.activateMs, full.prepareMs) = (50, 29, 26, 54, 19)
+        (full.armedAt, full.beginAt, full.recognisedAt, full.hapticAt, full.startMs) = (107, 107, 217, 217, 658)
+        (full.liveAt, full.firstBufferAt, full.firstBufferBytes, full.adoptedAt, full.releasedAt) = (767, 858, 2720, 227, 1219)
+        full.end = "stopped"
+        full.restarts = 1
+        full.change = NativeHoldInputChange(from: builtIn, to: settled, restarted: true)
+        XCTAssertTrue(full.line.prefix(NativeHoldTimings.maximumLength).contains(" end=stopped"), full.line)
+
+        // No input left: the input says so, then ends the take.
+        heard = []
+        let next = try hold(capture, in: webView)
+        _ = try capture.adopt(take: next, webView: webView).get()
+        audio.onChange?(NativeHoldInputChange(from: builtIn, to: nil, restarted: false))
+        audio.onEnd?("route")
+        drain()
+        XCTAssertEqual(heard.last, .ended(reason: "route"))
+        timings = try XCTUnwrap(holdEvents.last { $0["phase"] as? String == "timings" }?["timings"] as? [String: Any])
+        XCTAssertNil(timings["restarts"])
+        XCTAssertEqual(timings["cfgFrom"] as? String, "MicrophoneBuiltIn")
+        XCTAssertEqual(timings["cfgTo"] as? String, "none")
+        XCTAssertNil(timings["cfgToHz"])
+        XCTAssertTrue(try XCTUnwrap(notes.last).hasSuffix(" end=route cfg=BuiltIn:48000/1>none!"), notes.last ?? "")
+    }
+
+    /// A take the page started keeps the change on the phone's line.
+    func testAPageStartedTakeNotesTheChangeOnThePhone() throws {
+        let audio = FakeAudio()
+        let capture = makeCapture(audio)
+        _ = try capture.start(take: "t1", webView: nil) { _ in }.get()
+        audio.onChange?(NativeHoldInputChange(
+            from: NativeHoldInputState(port: "MicrophoneBuiltIn", rate: 48_000, channels: 1),
+            to: NativeHoldInputState(port: "BluetoothHFP", rate: 16_000, channels: 1),
+            restarted: true
+        ))
+        XCTAssertEqual(notes.last, "hold page cfg=BuiltIn:48000/1>BluetoothHFP:16000/1")
+        capture.stop(take: "t1")
+        drain()
+    }
+
     /// How long the touch took to reach the App is kept with the hold.
     func testAHoldKeepsHowLongItsTouchTookToReachTheApp() throws {
         let audio = FakeAudio()
@@ -1399,6 +1567,189 @@ final class NativeHoldCaptureTests: XCTestCase {
         capture.touchDown(at: Self.onComposer, in: webView)
         XCTAssertTrue(capture.setSurfaces([], for: webView))
         XCTAssertFalse(capture.followsPress)
+    }
+
+    /// The tap that focuses the composer: the page takes the press for
+    /// itself, so the App is not told of the lift, and the page takes the
+    /// focused composer back from its list before the App learns the finger
+    /// has gone. Asked, the touch says it lifted: the press is counted as
+    /// the tap it was, with its own length, whether the microphone was
+    /// started for it, and what each judged time would have done.
+    func testATapThatFocusesTheComposerIsCountedAsATap() {
+        for early in [false, true] {
+            startsAtTouchDown = early
+            let audio = FakeAudio()
+            let (capture, webView) = makeHoldCapture(audio)
+            taps = []
+            tapRecords = []
+            notes = []
+            clock = 0
+            var lifted: TimeInterval?
+            capture.touchDown(
+                at: Self.onComposer, in: webView, timestamp: 50,
+                touch: { .init(liftedAt: lifted, point: Self.onComposer) }
+            )
+            // At 50 ms the finger is down: where the input may start then, it starts.
+            XCTAssertEqual(startEarly(), early, "\(early)")
+            // A 120 ms tap; nothing tells the App, and the page takes the surface back.
+            lifted = 50.12
+            clock = 160
+            XCTAssertTrue(capture.setSurfaces([], for: webView), "\(early)")
+            XCTAssertFalse(capture.followsPress, "\(early)")
+            XCTAssertNil(capture.currentTake, "\(early)")
+            XCTAssertEqual(audio.calls, early ? ["arm", "begin", "stop"] : ["arm", "disarm"], "\(early)")
+            XCTAssertEqual(taps, ["120"], "\(early)")
+            XCTAssertEqual(tapRecords.map(\.opened), [early], "\(early)")
+            // Prepared at once (the fake answers at touch-down): a 120 ms tap lasts as long as every judged time.
+            XCTAssertEqual(tapRecords.first?.wouldOpen, [50: true, 80: true, 100: true, 120: true], "\(early)")
+            XCTAssertTrue(notes.isEmpty, "\(early): \(notes)")
+            capture.stop(webView: webView)
+            drain()
+        }
+    }
+
+    /// The tap that focuses the composer on a phone: by the time the page
+    /// takes the composer back (the keyboard has come up), UIKit has let its
+    /// touch go. It lifted before now, at a time not known: it is counted as
+    /// a tap, with the most it can have lasted, whether the microphone was
+    /// started for it, and for which thresholds it surely ended first.
+    func testATapWhoseTouchWasGoneWhenItWasTakenBackIsCountedWithItsBound() {
+        for early in [false, true] {
+            startsAtTouchDown = early
+            let audio = FakeAudio()
+            let (capture, webView) = makeHoldCapture(audio)
+            taps = []
+            tapRecords = []
+            notes = []
+            clock = 0
+            var gone = false
+            capture.touchDown(
+                at: Self.onComposer, in: webView, timestamp: 50,
+                touch: { gone ? .init(liftedAt: 50.4, point: nil, gone: true) : .init(liftedAt: nil, point: Self.onComposer) }
+            )
+            // Prepared at once (the fake answers at touch-down); where it may, it starts at 50 ms.
+            XCTAssertEqual(startEarly(), early, "\(early)")
+            gone = true
+            clock = 90
+            XCTAssertTrue(capture.setSurfaces([], for: webView), "\(early)")
+            XCTAssertFalse(capture.followsPress, "\(early)")
+            XCTAssertNil(capture.currentTake, "\(early)")
+            XCTAssertEqual(audio.calls, early ? ["arm", "begin", "stop"] : ["arm", "disarm"], "\(early)")
+            XCTAssertTrue(notes.isEmpty, "\(early): \(notes)")
+            let tap = tapRecords.first
+            XCTAssertEqual(tapRecords.count, 1, "\(early)")
+            XCTAssertEqual(tap?.ms, 90, "\(early)")
+            XCTAssertEqual(tap?.lengthUnknown, true, "\(early)")
+            XCTAssertEqual(tap?.opened, early, "\(early)")
+            XCTAssertEqual(tap?.wouldOpen, [:], "\(early)")
+            // At most 90 ms down: it surely ended before 100 and 120, not surely before 50 or 80.
+            XCTAssertEqual(tap?.surelyClosed, [50: false, 80: false, 100: true, 120: true], "\(early)")
+            capture.stop(webView: webView)
+            drain()
+        }
+
+        // Preparing had not answered when it was taken back: no threshold could have opened it.
+        startsAtTouchDown = true
+        let audio = FakeAudio()
+        audio.holdsAnswers = true
+        let (capture, webView) = makeHoldCapture(audio)
+        tapRecords = []
+        clock = 0
+        capture.touchDown(
+            at: Self.onComposer, in: webView, timestamp: 50,
+            touch: { .init(liftedAt: 50.4, point: nil, gone: true) }
+        )
+        clock = 300
+        XCTAssertTrue(capture.setSurfaces([], for: webView))
+        XCTAssertEqual(tapRecords.first?.surelyClosed, [50: true, 80: true, 100: true, 120: true])
+        XCTAssertEqual(tapRecords.first?.opened, false)
+        capture.stop(webView: webView)
+        audio.answer()
+        drain()
+    }
+
+    /// The same when the start's look at the finger, or the cue's, finds its
+    /// touch already gone: counted with the bound of that moment, not as a
+    /// tap as long as the time of asking.
+    func testATapWhoseTouchWasGoneAtTheStartOrTheCueIsCountedWithItsBound() {
+        // At the start, 50 ms in.
+        startsAtTouchDown = true
+        var audio = FakeAudio()
+        var (capture, webView) = makeHoldCapture(audio)
+        tapRecords = []
+        clock = 0
+        capture.touchDown(at: Self.onComposer, in: webView, timestamp: 50, touch: { .init(liftedAt: 51, point: nil, gone: true) })
+        clock = 50
+        XCTAssertTrue(startEarly())
+        XCTAssertEqual(audio.calls, ["arm", "disarm"])
+        XCTAssertEqual(tapRecords.map(\.ms), [50])
+        XCTAssertEqual(tapRecords.first?.lengthUnknown, true)
+        XCTAssertEqual(tapRecords.first?.wouldOpen, [:])
+        XCTAssertEqual(tapRecords.first?.surelyClosed, [50: false, 80: true, 100: true, 120: true])
+        capture.stop(webView: webView)
+
+        // At the cue, 200 ms in: it may have been down long enough for any threshold.
+        startsAtTouchDown = false
+        audio = FakeAudio()
+        (capture, webView) = makeHoldCapture(audio)
+        tapRecords = []
+        clock = 0
+        capture.touchDown(at: Self.onComposer, in: webView, timestamp: 50, touch: { .init(liftedAt: 51, point: nil, gone: true) })
+        clock = 200
+        XCTAssertTrue(fire(NativeHoldCapture.defaultHoldSeconds))
+        XCTAssertTrue(holdEvents.isEmpty)
+        XCTAssertEqual(tapRecords.map(\.ms), [200])
+        XCTAssertEqual(tapRecords.first?.lengthUnknown, true)
+        XCTAssertEqual(tapRecords.first?.surelyClosed, [50: false, 80: false, 100: false, 120: false])
+        capture.stop(webView: webView)
+    }
+
+    /// Such taps are in their bound's bucket and in no `w…` count, counted
+    /// apart (`lost`, `c…`). The line a page reads leaves those names out: a
+    /// page from before them refuses a line with a name it does not know.
+    func testTapsOfUnknownLengthAreCountedApartAndOldPagesStillReadTheCounts() throws {
+        var lost = NativeHoldCapture.Tap(ms: 90, moved: false, opened: true, lengthUnknown: true)
+        lost.surelyClosed = [50: false, 80: false, 100: true, 120: true]
+        var counts = NativeHoldTaps.adding(lost, to: [:])
+        var known = NativeHoldCapture.Tap(ms: 60, moved: false)
+        known.wouldOpen = [50: true, 80: false, 100: false, 120: false]
+        counts = NativeHoldTaps.adding(known, to: counts)
+        let line = try XCTUnwrap(NativeHoldTaps.line(for: counts))
+        XCTAssertEqual(line, "hold taps 50:1 75:1 open=1 w50=1 lost=1 c100=1 c120=1")
+        XCTAssertEqual(NativeHoldTaps.counts(in: line), counts)
+        XCTAssertEqual(NativeHoldTaps.line(for: counts, lengths: false), "hold taps 50:1 75:1 open=1 w50=1")
+        XCTAssertEqual(NativeHoldTaps.lostLine(for: counts), "lost=1 c50=0 c80=0 c100=1 c120=1")
+        XCTAssertNil(NativeHoldTaps.lostLine(for: NativeHoldTaps.adding(known, to: [:])))
+
+        // A hold's timings carry both.
+        tapsTotal = "50:1 75:1 open=1 w50=1"
+        tapsLost = "lost=1 c50=0 c80=0 c100=1 c120=1"
+        let audio = FakeAudio()
+        let (capture, webView) = makeHoldCapture(audio)
+        let take = try hold(capture, in: webView)
+        _ = try capture.adopt(take: take, webView: webView).get()
+        capture.stop(take: take)
+        drain()
+        let timings = try XCTUnwrap(holdEvents.last { $0["phase"] as? String == "timings" }?["timings"] as? [String: Any])
+        XCTAssertEqual(timings["taps"] as? String, "50:1 75:1 open=1 w50=1")
+        XCTAssertEqual(timings["tapsLost"] as? String, "lost=1 c50=0 c80=0 c100=1 c120=1")
+    }
+
+    /// A press the page takes back while the finger is still down is not a
+    /// tap: it stays a line of its own, and counts nothing.
+    func testAPressWithdrawnWithTheFingerStillDownIsNotATap() throws {
+        let audio = FakeAudio()
+        let (capture, webView) = makeHoldCapture(audio)
+        capture.touchDown(
+            at: Self.onComposer, in: webView, timestamp: 50,
+            touch: { .init(liftedAt: nil, point: Self.onComposer) }
+        )
+        clock = 120
+        XCTAssertTrue(capture.setSurfaces([], for: webView))
+        XCTAssertFalse(capture.followsPress)
+        XCTAssertTrue(taps.isEmpty)
+        XCTAssertEqual(notes.count, 1)
+        XCTAssertTrue(try XCTUnwrap(notes.last).hasSuffix("end=withdrawn"), notes.last ?? "")
     }
 
     /// One WebView's surfaces at a time, and only for a WebView whose
@@ -2171,6 +2522,7 @@ private final class FakeAudio: NativeHoldCaptureAudio {
     var calls: [String] = []
     var onPCM: (@MainActor (Data) -> Void)?
     var onEnd: (@MainActor (String) -> Void)?
+    var onChange: (@MainActor (NativeHoldInputChange) -> Void)?
     var otherAudioPlaying = false
     var route = "Speaker"
     var routeIsBluetooth = false
@@ -2203,12 +2555,14 @@ private final class FakeAudio: NativeHoldCaptureAudio {
     func begin(
         onPCM: @escaping @MainActor (Data) -> Void,
         onEnd: @escaping @MainActor (String) -> Void,
+        onChange: @escaping @MainActor (NativeHoldInputChange) -> Void,
         completion: @escaping @MainActor (Result<NativeHoldCapture.BeginTimings, NativeHoldCapture.StartError>) -> Void
     ) {
         let armed = calls.last == "arm"
         calls.append("begin")
         self.onPCM = onPCM
         self.onEnd = onEnd
+        self.onChange = onChange
         let failure = beginFailure
         respond {
             if let failure {
@@ -2243,12 +2597,14 @@ private final class FakeAudio: NativeHoldCaptureAudio {
 
     func start(
         onPCM: @escaping @MainActor (Data) -> Void,
-        onEnd: @escaping @MainActor (String) -> Void
+        onEnd: @escaping @MainActor (String) -> Void,
+        onChange: @escaping @MainActor (NativeHoldInputChange) -> Void
     ) throws -> NativeHoldCapture.Timings {
         if let failure { throw failure }
         calls.append("start")
         self.onPCM = onPCM
         self.onEnd = onEnd
+        self.onChange = onChange
         return .init(activateMs: 12, engineMs: 34, categoryMs: 7)
     }
 
@@ -2265,6 +2621,25 @@ private final class FakeAudio: NativeHoldCaptureAudio {
     func stop(stopped: @escaping @MainActor () -> Void) {
         calls.append("stop")
         if holdsStop { stops.append(stopped) } else { stopped() }
+    }
+}
+
+/// An input `NativeHoldEngineRecovery` starts again: what the session says
+/// of it now, and whether its start fails.
+private final class FakeRestartableInput: NativeHoldRestartableInput {
+    var state: NativeHoldInputState?
+    var failure: Error?
+    private(set) var restarts = 0
+
+    init(_ state: NativeHoldInputState?) {
+        self.state = state
+    }
+
+    func current() -> NativeHoldInputState? { state }
+
+    func restart() throws {
+        if let failure { throw failure }
+        restarts += 1
     }
 }
 

@@ -189,10 +189,11 @@ def map_response(
         except (ValueError, UnicodeError, RecursionError):
             pass
     status = response.http_status
-    keyless = service.get("auth") == "none" and isinstance(service.get("mcp"), Mapping)
+    keyless = service.get("auth") == "none"
+    keyless_mcp = keyless and isinstance(service.get("mcp"), Mapping)
     mcp_result: Mapping[str, Any] | None = None
     mapping = service["result"]
-    if keyless and isinstance(body, Mapping):
+    if keyless_mcp and isinstance(body, Mapping):
         body, mcp_result = _keyless_mcp_content(body, mapping["results"])
     rows = _path(body, mapping["results"])
     sources: list[dict[str, str]] = []
@@ -212,7 +213,7 @@ def map_response(
                 value = _path(row, mapping[field])
                 if field == "snippet" and isinstance(value, list):
                     # Provider excerpts/highlights, in rank order, never full page text.
-                    value = ("\n\n" if keyless else "\n").join(
+                    value = ("\n\n" if keyless_mcp else "\n").join(
                         part[:bound] for part in value[:bound] if isinstance(part, str)
                     )
                 if isinstance(value, str):
@@ -228,16 +229,16 @@ def map_response(
         code = "service_balance"
     elif status in codes["limit"]:
         code = "service_limit"
-    elif keyless and _keyless_rate_limited(status, body if isinstance(body, Mapping) else None):
+    elif (keyless_mcp and _keyless_rate_limited(status, body if isinstance(body, Mapping) else None)) or (keyless and status == 429):
         code = "service_rate_limited"
-    elif keyless and _keyless_refused(body if isinstance(body, Mapping) else None):
+    elif keyless_mcp and _keyless_refused(body if isinstance(body, Mapping) else None):
         code = "service_refused"
-    elif keyless and (
+    elif keyless_mcp and (
         (isinstance(body, Mapping) and body.get("error") is not None)
         or (mcp_result is not None and mcp_result.get("isError") is True)
     ):
         code = "service_unavailable"
-    elif keyless and status in service["service_refused_statuses"]:
+    elif keyless_mcp and status in service["service_refused_statuses"]:
         # Exa's catalog status set is shared with credentialed Exa. For the
         # keyless path, only the explicit content-filter tags above are a
         # refusal; an unrecognized HTTP error is an unavailable service.

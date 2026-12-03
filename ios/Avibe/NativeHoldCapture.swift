@@ -72,6 +72,13 @@ final class NativeHoldCapture {
         /// finger was still down when the input could have started with
         /// it (prepared, and not before the threshold).
         var wouldOpen: [Int: Bool] = [:]
+        /// Its touch was gone when it was judged: it lifted at a time not
+        /// known, and `ms` is only the most it can have lasted (from the
+        /// App's handling of its touch-down). `wouldOpen` is then empty.
+        var lengthUnknown = false
+        /// For such a tap, for each threshold: it surely ended before the
+        /// input could have started with it.
+        var surelyClosed: [Int: Bool] = [:]
     }
 
     /// What preparing a hold took (`NativeHoldCaptureAudio.arm`), in ms.
@@ -134,6 +141,10 @@ final class NativeHoldCapture {
         /// How it ended: `tap`, `moved`, `rejected`, `unadopted`, `stopped`,
         /// a failed step, or the system's reason.
         var end: String?
+        /// How often the engine was started again after its configuration
+        /// changed under the take, and the last such change.
+        var restarts = 0
+        var change: NativeHoldInputChange?
 
         /// The cue to the first captured audio (negative: audio first).
         var cueToLive: Int? {
@@ -179,6 +190,8 @@ final class NativeHoldCapture {
             if bare { fields["bare"] = true }
             if let why { fields["why"] = why }
             if let end { fields["end"] = end }
+            if restarts > 0 { fields["restarts"] = restarts }
+            if let change { fields.merge(change.fields) { _, new in new } }
             return fields
         }
 
@@ -193,7 +206,10 @@ final class NativeHoldCapture {
                 + part("e", liveEarly) + part("q", liveQuiet)
                 + part("buf", firstBufferAt) + part("bytes", firstBufferBytes)
                 + part("adopt", adoptedAt) + part("up", releasedAt)
+                // The end before the change: a line past its length is cut
+                // from its tail (`NativeHoldTimings`).
                 + (end.map { " end=" + $0 } ?? "")
+                + (restarts > 0 ? " rs=\(restarts)" : "") + (change.map { " cfg=" + $0.text } ?? "")
         }
     }
 
@@ -203,6 +219,9 @@ final class NativeHoldCapture {
     struct TouchState {
         var liftedAt: TimeInterval?
         var point: CGPoint?
+        /// The touch is gone: it has lifted, but when is not known
+        /// (`liftedAt` is then the time of asking).
+        var gone = false
     }
 
     /// A press the App itself follows, from its touch-down until its take
@@ -222,6 +241,9 @@ final class NativeHoldCapture {
         var touch: (@MainActor () -> TouchState)?
         /// How long the touch lasted by its own times, when that made it a tap.
         var tapMs: Int?
+        /// A tap whose touch was gone when it was judged: its lift time is
+        /// not known, only that it came before then.
+        var lostTap = false
         var recognised = false
         /// The input was asked to start.
         var begun = false
@@ -339,6 +361,7 @@ final class NativeHoldCapture {
     private let noteTimings: (String) -> Void
     private let noteTap: (Tap) -> Void
     private let tapsTotal: () -> String?
+    private let tapsLost: () -> String?
     private let sendHoldEvent: @MainActor (WKWebView?, [String: Any]) -> Void
     private let sendCaptureEvent: @MainActor (WKWebView?, String, Event) -> Void
 
@@ -379,6 +402,7 @@ final class NativeHoldCapture {
         noteTimings: @escaping (String) -> Void = { NativeHoldTimings.add($0) },
         noteTap: @escaping (Tap) -> Void = { NativeHoldTaps.note($0) },
         tapsTotal: @escaping () -> String? = { NativeHoldTaps.total() },
+        tapsLost: @escaping () -> String? = { NativeHoldTaps.lostTotal() },
         sendHoldEvent: (@MainActor (WKWebView?, [String: Any]) -> Void)? = nil,
         sendCaptureEvent: (@MainActor (WKWebView?, String, Event) -> Void)? = nil
     ) {
@@ -393,6 +417,7 @@ final class NativeHoldCapture {
         self.noteTimings = noteTimings
         self.noteTap = noteTap
         self.tapsTotal = tapsTotal
+        self.tapsLost = tapsLost
         self.sendHoldEvent = sendHoldEvent ?? { webView, detail in NativeHoldCapture.dispatchHoldEvent(webView, detail) }
         self.sendCaptureEvent = sendCaptureEvent ?? { webView, take, event in
             webView?.evaluateJavaScript(NativeHoldCapture.eventScript(take: take, event: event))
@@ -549,7 +574,9 @@ final class NativeHoldCapture {
         running = take
         do {
             let other = audio.otherAudioPlaying
-            let timings = try audio.start(onPCM: receiver(for: take), onEnd: ender(for: take))
+            let timings = try audio.start(
+                onPCM: receiver(for: take), onEnd: ender(for: take), onChange: changer(for: take)
+            )
             // The page of an older Avibe drops these: kept on the phone too.
             noteTimings(
                 "hold page \(audio.route) cat=\(timings.categoryMs) act=\(timings.activateMs)"
@@ -596,6 +623,21 @@ final class NativeHoldCapture {
         }
     }
 
+    /// The engine's configuration changed under `take`: a hold's timings
+    /// keep it (the page's trace and the phone's line); a take the page
+    /// started has only the phone's line.
+    private func changer(for take: Take) -> @MainActor (NativeHoldInputChange) -> Void {
+        { [weak self, weak take] change in
+            guard let self, let take, self.running === take else { return }
+            if let hold = take.hold {
+                hold.timings.change = change
+                if change.restarted { hold.timings.restarts += 1 }
+            } else {
+                self.noteTimings("hold page cfg=\(change.text)")
+            }
+        }
+    }
+
     // MARK: A hold the App recognises itself
 
     /// `webView`'s touches reach this capture (its recogniser is attached).
@@ -636,7 +678,24 @@ final class NativeHoldCapture {
         // longer one: it is not followed any more.
         if let hold, !hold.recognised,
            !(hold.webView === webView && surfaces.contains { $0.id == hold.surface && $0.rect.contains(hold.origin) }) {
-            cancelHold(hold, why: "withdrawn")
+            // Most often the tap that focuses the composer: the page took the
+            // press for itself, so the App was not told of the lift, and the
+            // focused composer left the list before the App learnt of it.
+            // Asked, the touch says whether it lifted: then it was a tap, and
+            // is counted as one by its own length. A touch already gone (on a
+            // phone, by the time the keyboard has come up) lifted at a time
+            // not known, before now: still a tap, counted with that bound
+            // instead of its length (`NativeHoldTaps`, `lost`).
+            if let state = hold.touch?(), let lifted = state.liftedAt {
+                if state.gone {
+                    hold.lostTap = true
+                } else if let down = hold.downStamp {
+                    hold.tapMs = max(0, Int(((lifted - down) * 1000).rounded()))
+                }
+                cancelHold(hold, why: "tap")
+            } else {
+                cancelHold(hold, why: "withdrawn")
+            }
         }
         return true
     }
@@ -731,8 +790,10 @@ final class NativeHoldCapture {
                 // no moves, and the lift only when it resets it, which a tap
                 // that raises the keyboard delays past this moment.
                 let touch = hold.touch?()
-                if let lifted = touch?.liftedAt {
-                    if let down = hold.downStamp { hold.tapMs = max(0, Int(((lifted - down) * 1000).rounded())) }
+                if let touch, let lifted = touch.liftedAt {
+                    // A touch already gone lifted at a time not known: counted with its bound.
+                    if touch.gone { hold.lostTap = true }
+                    else if let down = hold.downStamp { hold.tapMs = max(0, Int(((lifted - down) * 1000).rounded())) }
                     self.cancelHold(hold, why: "tap")
                     return
                 }
@@ -823,8 +884,10 @@ final class NativeHoldCapture {
             guard let self, let hold, self.hold === hold, !hold.begun, !hold.recognised else { return }
             hold.cancelStart = nil
             let touch = hold.touch?()
-            if let lifted = touch?.liftedAt {
-                if let down = hold.downStamp { hold.tapMs = max(0, Int(((lifted - down) * 1000).rounded())) }
+            if let touch, let lifted = touch.liftedAt {
+                // A touch already gone lifted at a time not known: counted with its bound.
+                if touch.gone { hold.lostTap = true }
+                else if let down = hold.downStamp { hold.tapMs = max(0, Int(((lifted - down) * 1000).rounded())) }
                 self.cancelHold(hold, why: "tap")
                 return
             }
@@ -849,7 +912,9 @@ final class NativeHoldCapture {
         take.hold = hold
         take.adopted = false
         running = take
-        audio.begin(onPCM: receiver(for: take), onEnd: ender(for: take)) { [weak self, weak take, weak hold] result in
+        audio.begin(
+            onPCM: receiver(for: take), onEnd: ender(for: take), onChange: changer(for: take)
+        ) { [weak self, weak take, weak hold] result in
             guard let self, let take, let hold else { return }
             switch result {
             case .success(let begun):
@@ -928,7 +993,7 @@ final class NativeHoldCapture {
     /// by how long it lasted: they are many, and would push the holds out.
     private func note(_ hold: Hold) {
         switch hold.timings.end {
-        case "tap": noteTap(tap(hold, ms: hold.tapMs ?? since(hold), moved: false))
+        case "tap": noteTap(hold.lostTap ? lostTap(hold, atMost: since(hold)) : tap(hold, ms: hold.tapMs ?? since(hold), moved: false))
         case "moved": noteTap(tap(hold, ms: since(hold), moved: true))
         default: noteTimings(hold.timings.line)
         }
@@ -955,6 +1020,21 @@ final class NativeHoldCapture {
         let delivery = hold.tapMs != nil ? hold.timings.deliveryMs ?? 0 : 0
         for threshold in NativeHoldTaps.thresholds {
             tap.wouldOpen[threshold] = ready.map { ms >= delivery + max($0, threshold) } ?? false
+        }
+        return tap
+    }
+
+    /// A tap whose lift time is not known, only that it came within
+    /// `atMost` ms of the App's handling of its touch-down. It would have
+    /// opened the microphone at a threshold only if the finger was still
+    /// down once prepared and the threshold had passed: surely not when the
+    /// bound comes before that, or when preparing had not answered by then.
+    private func lostTap(_ hold: Hold, atMost: Int) -> Tap {
+        var tap = Tap(ms: atMost, moved: false, opened: hold.begun, lengthUnknown: true)
+        guard hold.timings.variant != "late" else { return tap }
+        let ready = hold.prepared ? hold.timings.armedAt : 0
+        for threshold in NativeHoldTaps.thresholds {
+            tap.surelyClosed[threshold] = ready.map { atMost < max($0, threshold) } ?? true
         }
         return tap
     }
@@ -1067,6 +1147,7 @@ final class NativeHoldCapture {
                 var timings = hold.timings.fields
                 // The touches that were not holds, as counted so far.
                 if let taps = tapsTotal() { timings["taps"] = taps }
+                if let lost = tapsLost() { timings["tapsLost"] = lost }
                 sendHoldEvent(take.webView, ["phase": "timings", "take": take.id, "timings": timings])
             }
         }
@@ -1204,7 +1285,13 @@ enum NativeHoldTaps {
     static let thresholds = [50, 80, 100, 120]
     private static let prefix = "hold taps"
 
+    /// Taps whose length is not known (`Tap.lengthUnknown`): they are in the
+    /// bucket of the most they can have lasted, and in no `w…` count.
+    static let lost = "lost"
+
     private static func would(_ threshold: Int) -> String { "w\(threshold)" }
+    /// Such taps that surely ended before the input could start at `threshold`.
+    private static func closed(_ threshold: Int) -> String { "c\(threshold)" }
 
     /// The bucket a touch of `ms` falls in: its lower edge, capped at 975.
     static func bucket(ms: Int) -> String {
@@ -1220,19 +1307,24 @@ enum NativeHoldTaps {
         counts[tap.moved ? Self.moved : bucket(ms: tap.ms), default: 0] += 1
         if tap.opened { counts[opened, default: 0] += 1 }
         for (threshold, open) in tap.wouldOpen where open { counts[would(threshold), default: 0] += 1 }
+        if tap.lengthUnknown { counts[lost, default: 0] += 1 }
+        for (threshold, shut) in tap.surelyClosed where shut { counts[closed(threshold), default: 0] += 1 }
         return counts
     }
 
-    /// `hold taps 50:3 75:12 100:4 moved=2 open=1 w50=9 w80=4`, or nil with
-    /// nothing counted. `open` and the `w…` counts are left out at zero.
-    static func line(for counts: [String: Int]) -> String? {
+    /// `hold taps 50:3 75:12 100:4 moved=2 open=1 w50=9 w80=4 lost=2 c50=1`,
+    /// or nil with nothing counted. The named counts are left out at zero.
+    /// `lengths: false` leaves out `lost` and the `c…` counts: the line a
+    /// page from before them reads, refusing any name it does not know.
+    static func line(for counts: [String: Int], lengths: Bool = true) -> String? {
         let buckets = counts.filter { Int($0.key) != nil && $0.value > 0 }
             .sorted { (Int($0.key) ?? 0) < (Int($1.key) ?? 0) }
             .map { " \($0.key):\($0.value)" }
             .joined()
         let movedCount = counts[moved] ?? 0
         guard !buckets.isEmpty || movedCount > 0 else { return nil }
-        let named = ([moved, opened] + thresholds.map(would))
+        let names = [moved, opened] + thresholds.map(would) + (lengths ? [lost] + thresholds.map(closed) : [])
+        let named = names
             .compactMap { name in (counts[name] ?? 0) > 0 ? " \(name)=\(counts[name] ?? 0)" : nil }
             .joined()
         return prefix + buckets + named
@@ -1274,11 +1366,27 @@ enum NativeHoldTaps {
         line(for: stored)
     }
 
+    private static var storedTotal: [String: Int] {
+        UserDefaults.standard.dictionary(forKey: totalKey) as? [String: Int] ?? [:]
+    }
+
     /// The counts since the App was installed, without the line's prefix
-    /// (`50:3 75:12 moved=2 open=1 w50=9`); nil with nothing counted.
+    /// (`50:3 75:12 moved=2 open=1 w50=9`), as every page reads them; nil
+    /// with nothing counted.
     static func total() -> String? {
-        line(for: UserDefaults.standard.dictionary(forKey: totalKey) as? [String: Int] ?? [:])
-            .map { String($0.dropFirst(prefix.count + 1)) }
+        line(for: storedTotal, lengths: false).map { String($0.dropFirst(prefix.count + 1)) }
+    }
+
+    /// Of those, the taps whose length is not known, and how many of them
+    /// surely did not reach each threshold (`lost=3 c50=1 c80=2 c100=2
+    /// c120=3`); nil with none.
+    static func lostTotal() -> String? {
+        lostLine(for: storedTotal)
+    }
+
+    static func lostLine(for counts: [String: Int]) -> String? {
+        guard (counts[lost] ?? 0) > 0 else { return nil }
+        return ([lost] + thresholds.map(closed)).map { "\($0)=\(counts[$0] ?? 0)" }.joined(separator: " ")
     }
 
     static func drop(line: String) {
@@ -1300,9 +1408,13 @@ protocol NativeHoldCaptureAudio: AnyObject {
     /// without starting it: no audio is captured. `completion` on the main actor.
     func arm(completion: @escaping @MainActor (Result<NativeHoldCapture.ArmTimings, NativeHoldCapture.StartError>) -> Void)
     /// Starts the prepared input (preparing it first when nothing is).
+    /// `onChange` hears each change of the engine's configuration under the
+    /// take, with whether the input started again; one it did not is
+    /// followed by `onEnd("route")`.
     func begin(
         onPCM: @escaping @MainActor (Data) -> Void,
         onEnd: @escaping @MainActor (String) -> Void,
+        onChange: @escaping @MainActor (NativeHoldInputChange) -> Void,
         completion: @escaping @MainActor (Result<NativeHoldCapture.BeginTimings, NativeHoldCapture.StartError>) -> Void
     )
     /// Takes down what `arm` prepared; nothing was captured.
@@ -1319,10 +1431,11 @@ protocol NativeHoldCaptureAudio: AnyObject {
     func prepare()
     /// Activates the session and starts the input. `onPCM` gets 16 kHz mono
     /// little-endian Int16 audio and `onEnd` the system's reason for ending
-    /// the input, both on the main actor.
+    /// the input, both on the main actor; `onChange` as for `begin`.
     func start(
         onPCM: @escaping @MainActor (Data) -> Void,
-        onEnd: @escaping @MainActor (String) -> Void
+        onEnd: @escaping @MainActor (String) -> Void,
+        onChange: @escaping @MainActor (NativeHoldInputChange) -> Void
     ) throws -> NativeHoldCapture.Timings
     /// Stops the input. `stopped` runs on the main actor once it has
     /// stopped and can send no more audio: at once for an input stopped
@@ -1384,6 +1497,50 @@ final class NativeHoldPCMConverter {
             return nil
         }
         return Data(bytes: samples[0], count: Int(output.frameLength) * MemoryLayout<Int16>.size)
+    }
+}
+
+/// A take's `AVAudioEngine` as `NativeHoldEngineRecovery` restarts it.
+final class NativeHoldEngineInput: NativeHoldRestartableInput, @unchecked Sendable {
+    private let engine: AVAudioEngine
+    /// The tap for a converter fitted to the input's format.
+    private let tap: (NativeHoldPCMConverter) -> AVAudioNodeTapBlock
+
+    init(engine: AVAudioEngine, tap: @escaping (NativeHoldPCMConverter) -> AVAudioNodeTapBlock) {
+        self.engine = engine
+        self.tap = tap
+    }
+
+    static func state(of engine: AVAudioEngine) -> NativeHoldInputState? {
+        let session = AVAudioSession.sharedInstance()
+        guard session.isInputAvailable else { return nil }
+        // What a restart would tap: the node's output format can lag a change.
+        let format = AudioTapInstall.tapFormat(of: engine.inputNode)
+        return .init(
+            port: session.currentRoute.inputs.first?.portType.rawValue ?? "none",
+            rate: format.map { Int($0.sampleRate) } ?? 0,
+            channels: format.map { Int($0.channelCount) } ?? 0
+        )
+    }
+
+    func current() -> NativeHoldInputState? {
+        Self.state(of: engine)
+    }
+
+    /// Stopped first; the tap on the format the hardware has now. Any
+    /// refusal throws, and the take ends (`NativeHoldEngineRecovery`).
+    func restart() throws {
+        engine.stop()
+        let input = engine.inputNode
+        input.removeTap(onBus: 0)
+        guard let format = AudioTapInstall.tapFormat(of: input),
+              let converter = NativeHoldPCMConverter(input: format)
+        else {
+            throw AudioTapInstall.Refused(reason: "format")
+        }
+        try AudioTapInstall.install(on: input, format: format, block: tap(converter))
+        engine.prepare()
+        try engine.start()
     }
 }
 
@@ -1463,6 +1620,9 @@ private final class NativeHoldHeldInput: @unchecked Sendable {
 
     private var engine: AVAudioEngine?
     private var observers: [NSObjectProtocol] = []
+    /// What starts the present engine again after a change of its
+    /// configuration; stopped with it at the bound of an untaken take.
+    private var recovery: NativeHoldEngineRecovery?
     private var armed: NativeHoldCapture.ArmTimings?
     private let lock = NSLock()
     private var sink: NativeHoldSink?
@@ -1521,9 +1681,14 @@ private final class NativeHoldHeldInput: @unchecked Sendable {
             return .failure(.failed("format:\(Int(format.sampleRate))"))
         }
         let sink = NativeHoldSink()
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            guard let data = converter.convert(buffer) else { return }
-            sink.send(data)
+        do {
+            try AudioTapInstall.install(on: input, format: format) { buffer, _ in
+                guard let data = converter.convert(buffer) else { return }
+                sink.send(data)
+            }
+        } catch {
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            return .failure(.failed("tap"))
         }
         // Allocates what the start needs; the hardware starts with `start()`.
         engine.prepare()
@@ -1540,7 +1705,8 @@ private final class NativeHoldHeldInput: @unchecked Sendable {
     func begin(
         _ ticket: Int,
         onPCM: @escaping (Data) -> Void,
-        onEnd: @escaping (String) -> Void
+        onEnd: @escaping (String) -> Void,
+        onChange: @escaping (NativeHoldInputChange) -> Void
     ) -> Result<NativeHoldCapture.BeginTimings, NativeHoldCapture.StartError> {
         guard isCurrent(ticket) else { return .failure(.failed("cancelled")) }
         var armedNow: NativeHoldCapture.ArmTimings?
@@ -1569,6 +1735,14 @@ private final class NativeHoldHeldInput: @unchecked Sendable {
             return .failure(.failed("engine:\((error as NSError).code)"))
         }
         let startMs = SystemNativeHoldCaptureAudio.ms(since: start)
+        let recovery = NativeHoldEngineRecovery(input: NativeHoldEngineInput.state(of: engine))
+        self.recovery = recovery
+        let restartable = NativeHoldEngineInput(engine: engine) { converter in
+            { buffer, _ in
+                guard let data = converter.convert(buffer) else { return }
+                sink.send(data)
+            }
+        }
         let center = NotificationCenter.default
         observers = [
             center.addObserver(
@@ -1581,8 +1755,19 @@ private final class NativeHoldHeldInput: @unchecked Sendable {
                 guard type == .began else { return }
                 onEnd("interrupted")
             },
-            center.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { _ in
-                onEnd("route")
+            center.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) {
+                [weak self, queue, engineID = ObjectIdentifier(engine)] _ in
+                // On this input's queue, as everything else it does.
+                queue.async {
+                    // An input already taken down, or stopped at the bound,
+                    // ended its take another way.
+                    guard let self, self.engine.map(ObjectIdentifier.init) == engineID,
+                          !recovery.stopped
+                    else { return }
+                    let change = recovery.changed(restartable)
+                    onChange(change)
+                    if !change.restarted { onEnd("route") }
+                }
             },
         ]
         return .success(.init(armed: armedNow, startMs: startMs))
@@ -1599,6 +1784,11 @@ private final class NativeHoldHeldInput: @unchecked Sendable {
     /// input.
     private func stopAtTheBound(_ stopping: AVAudioEngine) -> Bool {
         guard engine === stopping else { return false }
+        // Nothing starts it again: a change of its configuration now finds
+        // no one listening, and one already queued finds it stopped here.
+        recovery?.stop()
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers = []
         stopping.inputNode.removeTap(onBus: 0)
         stopping.stop()
         return true
@@ -1609,6 +1799,8 @@ private final class NativeHoldHeldInput: @unchecked Sendable {
     func takeDown(deactivate: Bool, stopped: (() -> Void)? = nil) {
         observers.forEach(NotificationCenter.default.removeObserver)
         observers = []
+        recovery?.stop()
+        recovery = nil
         armed = nil
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
@@ -1670,6 +1862,7 @@ final class SystemNativeHoldCaptureAudio: NativeHoldCaptureAudio {
     func begin(
         onPCM: @escaping @MainActor (Data) -> Void,
         onEnd: @escaping @MainActor (String) -> Void,
+        onChange: @escaping @MainActor (NativeHoldInputChange) -> Void,
         completion: @escaping @MainActor (Result<NativeHoldCapture.BeginTimings, NativeHoldCapture.StartError>) -> Void
     ) {
         heldInUse = true
@@ -1678,7 +1871,8 @@ final class SystemNativeHoldCaptureAudio: NativeHoldCaptureAudio {
             let result = held.begin(
                 ticket,
                 onPCM: { data in DispatchQueue.main.async { MainActor.assumeIsolated { onPCM(data) } } },
-                onEnd: { reason in DispatchQueue.main.async { MainActor.assumeIsolated { onEnd(reason) } } }
+                onEnd: { reason in DispatchQueue.main.async { MainActor.assumeIsolated { onEnd(reason) } } },
+                onChange: { change in DispatchQueue.main.async { MainActor.assumeIsolated { onChange(change) } } }
             )
             DispatchQueue.main.async { MainActor.assumeIsolated { completion(result) } }
         }
@@ -1736,7 +1930,8 @@ final class SystemNativeHoldCaptureAudio: NativeHoldCaptureAudio {
 
     func start(
         onPCM: @escaping @MainActor (Data) -> Void,
-        onEnd: @escaping @MainActor (String) -> Void
+        onEnd: @escaping @MainActor (String) -> Void,
+        onChange: @escaping @MainActor (NativeHoldInputChange) -> Void
     ) throws -> NativeHoldCapture.Timings {
         let session = AVAudioSession.sharedInstance()
         let categoryStart = DispatchTime.now()
@@ -1764,12 +1959,12 @@ final class SystemNativeHoldCaptureAudio: NativeHoldCaptureAudio {
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
             throw NativeHoldCapture.StartError.failed("format:\(Int(format.sampleRate))")
         }
-        input.installTap(
-            onBus: 0,
-            bufferSize: 1024,
-            format: format,
-            block: Self.tap(converter: converter, onPCM: onPCM)
-        )
+        do {
+            try AudioTapInstall.install(on: input, format: format, block: Self.tap(converter: converter, onPCM: onPCM))
+        } catch {
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            throw NativeHoldCapture.StartError.failed("tap")
+        }
         engine.prepare()
         do {
             try engine.start()
@@ -1779,6 +1974,10 @@ final class SystemNativeHoldCaptureAudio: NativeHoldCaptureAudio {
             throw NativeHoldCapture.StartError.failed("engine:\((error as NSError).code)")
         }
         self.engine = engine
+        let recovery = NativeHoldEngineRecovery(input: NativeHoldEngineInput.state(of: engine))
+        let restartable = NativeHoldEngineInput(engine: engine) { converter in
+            Self.tap(converter: converter, onPCM: onPCM)
+        }
         let center = NotificationCenter.default
         observers = [
             center.addObserver(
@@ -1795,10 +1994,16 @@ final class SystemNativeHoldCaptureAudio: NativeHoldCaptureAudio {
                 forName: .AVAudioEngineConfigurationChange,
                 object: engine,
                 queue: .main
-            ) { _ in
-                // The input changed under the take (a headset came or went):
-                // it stopped; what was recorded goes on to be sent.
-                MainActor.assumeIsolated { onEnd("route") }
+            ) { [weak self, engineID = ObjectIdentifier(engine)] _ in
+                // The input changed under the take: it stopped. While an
+                // input remains it starts again; with none, what was
+                // recorded goes on to be sent.
+                MainActor.assumeIsolated {
+                    guard let self, self.engine.map(ObjectIdentifier.init) == engineID else { return }
+                    let change = recovery.changed(restartable)
+                    onChange(change)
+                    if !change.restarted { onEnd("route") }
+                }
             },
         ]
         return .init(activateMs: activateMs, engineMs: Self.ms(since: engineStart), categoryMs: categoryMs)
@@ -1873,7 +2078,7 @@ final class NativeHoldTouchObserver: UIGestureRecognizer, UIGestureRecognizerDel
     /// while the finger is down), and where it is. A touch that is gone has
     /// lifted.
     private static func state(of touch: UITouch?, in webView: WKWebView?) -> NativeHoldCapture.TouchState {
-        guard let touch else { return .init(liftedAt: ProcessInfo.processInfo.systemUptime, point: nil) }
+        guard let touch else { return .init(liftedAt: ProcessInfo.processInfo.systemUptime, point: nil, gone: true) }
         let lifted = touch.phase == .ended || touch.phase == .cancelled
         return .init(liftedAt: lifted ? touch.timestamp : nil, point: webView.map { touch.location(in: $0) })
     }

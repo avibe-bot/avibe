@@ -8,6 +8,7 @@ import { BotsContext, type BotsState } from '../../../context/BotsContext';
 import type { Bot } from '../../../lib/bots';
 import { BotHoldProvider } from './BotHold';
 import { holdOwnsTouch, useBotHold } from './BotHoldContext';
+import { MOUSE_HOLD_GESTURE } from '../../voice/useHoldToTalk';
 
 // The hold's own path is useHoldToTalk's test, and the gesture on the strip is the browser's
 // (e2e/voice-shortcut/strip.spec.ts). Here: the one hold every avatar shares stays usable when the
@@ -15,12 +16,16 @@ import { holdOwnsTouch, useBotHold } from './BotHoldContext';
 const hold = vi.hoisted(() => ({
   phase: 'idle' as string,
   discard: vi.fn(),
-  options: null as null | { context?: () => unknown },
+  options: null as null | {
+    context?: () => unknown;
+    gesture?: ((pointerType: string) => unknown) | unknown;
+    holdSurface?: string;
+  },
   listSessionMessages: vi.fn(),
 }));
 vi.mock('../../voice/useHoldToTalk', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../voice/useHoldToTalk')>()),
-  useHoldToTalk: (options: { context?: () => unknown }) => ({
+  useHoldToTalk: (options: NonNullable<typeof hold.options>) => ({
     ...((hold.options = options), {}),
     phase: hold.phase, interruptReason: 'send-failed', text: 'heard', stash: '', seconds: 3, progress: 0, outcome: null,
     available: true, holdable: hold.phase !== 'interrupted', canRetry: false,
@@ -40,7 +45,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 const bot = (handle: string): Bot => ({
-  handle, display_name: handle, avatar: null, role: '', agent_name: handle, session_id: `ses_${handle}`, builtin: false, hide_details: true,
+  handle, display_name: handle, avatar: null, role: '', agent_name: handle, session_id: `ses_${handle}`, builtin: false, hide_details: true, reply_while_working: false,
 });
 const pm = bot('pm');
 const cso = bot('cso');
@@ -61,6 +66,7 @@ const state = (bots: Bot[]): BotsState => ({
   afterWrite: async () => undefined,
   holdOrder: () => () => undefined,
   setHideDetails: async () => true,
+  setReplyWhileWorking: async () => true,
   openProfile: () => undefined,
   profileRequest: null,
   closeProfile: () => undefined,
@@ -132,5 +138,13 @@ describe('the hold every Bot avatar shares', () => {
     // The PM is removed from Bots (its menu is still there): the take has nowhere to go.
     rerender(view([cso]));
     expect(hold.discard).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses MOUSE_HOLD_GESTURE for mouse and tags its clicks and holds under bot_avatar', () => {
+    render(view([pm, cso]));
+    expect(hold.options?.holdSurface).toBe('bot_avatar');
+    const gesture = hold.options?.gesture as (pointerType: string) => unknown;
+    expect(gesture('mouse')).toEqual(MOUSE_HOLD_GESTURE);
+    expect(gesture('touch')).toEqual({});
   });
 });

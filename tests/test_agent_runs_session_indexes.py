@@ -46,6 +46,8 @@ def test_session_run_page_seeks_all_ownership_arms(tmp_path: Path, sqlite_db_fac
     store = SQLiteBackgroundTaskStore(path, read_only=True)
     event.listen(store.engine, "before_cursor_execute", record)
     try:
+        global_page = store.list_runs_page(page_request=PageRequest(page=1, limit=3))
+        assert len(global_page.items) == 3 and global_page.has_more
         page = store.list_runs_page(session_id="target", page_request=PageRequest(page=1, limit=3))
         assert [row["id"] for row in page.items] == ["match-4", "match-3", "match-2"]
         assert page.has_more
@@ -55,9 +57,13 @@ def test_session_run_page_seeks_all_ownership_arms(tmp_path: Path, sqlite_db_fac
     finally:
         event.remove(store.engine, "before_cursor_execute", record)
         store.close()
-    assert len(statements) == 2
+    assert len(statements) == 3
     with sqlite3.connect(path) as conn:
-        for statement, parameters in statements:
+        statement, parameters = statements[0]
+        global_plan = [row[-1] for row in conn.execute("EXPLAIN QUERY PLAN " + statement, parameters)]
+        assert any("ix_agent_runs_created_id" in detail for detail in global_plan), global_plan
+        assert not any("TEMP B-TREE" in detail for detail in global_plan), global_plan
+        for statement, parameters in statements[1:]:
             plan = [row[-1] for row in conn.execute("EXPLAIN QUERY PLAN " + statement, parameters)]
             assert not any("SCAN agent_runs" in detail for detail in plan), plan
             for keys in ("session_id=?", "callback_session_id=?", "source_kind=? AND source_actor=?"):

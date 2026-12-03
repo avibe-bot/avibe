@@ -43,6 +43,20 @@ behave as before. A CI budget keeps it that way.
   keys, which `src/i18n/keyCoverage.test.ts` checks per locale with
   `fallbackLng: false`. The design canvas, the bundled mobile onboarding and the
   tests keep the synchronous two-language instance (`src/i18n/index.ts`).
+  Each language is split by surface (`ui/scripts/localeSurfaces.ts`): copy
+  only one surface's lazy pages or dialogs draw (Settings with the Model Hub,
+  Agents, Skills, Harness, Vaults, the setup wizard, the desktop pet), copy
+  shared solely by Settings and the setup wizard (`settingsSetup`), and
+  standalone non-Web-UI roots (`otherApps`: mobile onboarding, desktop
+  bootstrap, sign-in) each live in their own chunk, loaded together with their
+  pages or dialogs (`withCopy` in `src/i18n/surfaceCopy.ts`), so no surface
+  draws before its copy and the idle prefetch fetches both.
+  `src/i18n/surfaces.json` lists the moved subtrees (`npm run i18n:surfaces`
+  derives it from the built module graph); every build fails if a loader loads
+  a surface without its copy, or if a module that can run without a surface's
+  copy names one of its keys. Copy unrelated surfaces share, keys the code
+  assembles at run time, and server-chosen keys stay with the first screen.
+  The catalogs themselves (`en.json`, `zh.json`) are unchanged.
 - **Routed pages** (`src/routePages.ts`, `src/lib/lazyPage.ts`): Chat, Inbox,
   Projects, Agents, Skills, Harness, Vaults, the setup wizard, and all of
   Settings (one chunk). The page the app opens on starts loading with the entry
@@ -55,8 +69,10 @@ behave as before. A CI budget keeps it that way.
   whose reload recovers it.
 - **Deferred parts of the shell**: the chat composer's Lexical editor loads with
   the chat page (`deferredMentionEditor.ts`); the sidebar Inbox peek's Markdown
-  preview and an editor's preview tab load the Markdown pipeline (and with it
-  the Vault cryptography) on demand.
+  preview and an editor's preview tab load the Markdown pipeline on demand;
+  chat modals not drawn on first paint load on demand (`LazyVaultSecretDialog`,
+  `LazyVaultApprovalDialog` with protected-vault cryptography, and
+  `LazyImageViewerLightbox` with `react-zoom-pan-pinch`).
 - **Libraries of lazy chunks** go into `lib-*` chunks grouped by which pages use
   them, so a release that changes only app code leaves Lexical, Markdown,
   Monaco, xterm and pdf.js cached.
@@ -72,10 +88,16 @@ them imports `modelHubSurface.css` itself.
 `build-linux-artifacts` job (`npm run check:first-load`). It measures, gzip level
 6 as the UI server sends it, the JavaScript `index.html` loads plus the larger
 locale (home), and that plus a conversation's preloads (chat). Budgets: 600 KiB
-home (608 for a few hours on 2026-11-20, back to 600 once the Ask Vibey receiver
-and the new-project dialog moved off the first screen; both reasons are in the
-script), 900 KiB chat. Raise one only in the change that needs it, with the reason;
+home and 900 KiB chat (temporarily up to 610 and 906 until 2026-11-27, when the
+locale was split by surface; the history is in the script). Raise one only in the change that needs it, with the reason;
 first move what the first screen does not draw off it.
+
+Every run prints each route's remaining room. A route within 10 KiB of its
+budget (home 590, chat 890 today; the margin follows the budget) still passes,
+with a warning: in the log, and in CI as a warning annotation on the run and a
+line in the job summary. Crossing that line means the next locale slice, or
+another move off the first screen, gets scheduled; it is not a reason to delete
+copy or to raise a budget.
 
 ## 5. Brotli
 

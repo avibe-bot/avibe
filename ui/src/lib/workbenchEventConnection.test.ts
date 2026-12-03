@@ -4,12 +4,18 @@ import {
   WorkbenchEventReconnectLoop,
   WORKBENCH_EVENT_HEARTBEAT_FALLBACK_MS,
   WORKBENCH_EVENT_OPEN_TIMEOUT_MS,
+  WORKBENCH_EVENT_PING_COOLDOWN_MS,
+  WORKBENCH_EVENT_STABLE_MS,
+  WORKBENCH_EVENT_WAKE_PROOF_MS,
   declaredWorkbenchHeartbeatInterval,
   heartbeatCoversGap,
   isWorkbenchHeartbeatFresh,
   parseWorkbenchHeartbeatInterval,
+  pingWorkbenchEventSource,
   streamCoveredGap,
+  workbenchEventPingCooldownRemainingMs,
   workbenchEventStaleAfterMs,
+  workbenchEventWakeProofDelayMs,
   type WorkbenchControllerLegState,
 } from './workbenchEventConnection';
 
@@ -36,7 +42,21 @@ describe('WorkbenchEventReconnectLoop', () => {
       reconnect.mockClear();
     }
 
+    // A handshake alone is not a recovery: a stream ended right after it keeps the backoff.
     loop.streamOpened();
+    vi.advanceTimersByTime(500);
+    loop.failed();
+    vi.advanceTimersByTime(14_999);
+    expect(reconnect).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(reconnect).toHaveBeenCalledTimes(1);
+    reconnect.mockClear();
+
+    // One that stayed up has recovered, however many frames reported it open.
+    loop.streamOpened();
+    vi.advanceTimersByTime(WORKBENCH_EVENT_STABLE_MS - 1);
+    loop.streamOpened();
+    vi.advanceTimersByTime(1);
     loop.failed();
     vi.advanceTimersByTime(999);
     expect(reconnect).not.toHaveBeenCalled();
@@ -300,5 +320,68 @@ describe('streamCoveredGap', () => {
     // And no report is not a report of health: a leg nobody has spoken about
     // cannot vouch for an interval either.
     expect(streamCoveredGap({ ...provenBrowserLeg, controllerLeg: 'unknown' })).toBe(false);
+  });
+
+  it('bounds wake proof to ~3s when pinged and one missed heartbeat + grace on fallback', () => {
+    expect(
+      workbenchEventWakeProofDelayMs({
+        pingSent: true,
+        lastClockAt: now - 1_000,
+        intervalMs: 15_000,
+        now,
+      }),
+    ).toBe(WORKBENCH_EVENT_WAKE_PROOF_MS);
+
+    // Without ping (older server or SSE): wait until lastClockAt + interval + 3s grace.
+    expect(
+      workbenchEventWakeProofDelayMs({
+        pingSent: false,
+        lastClockAt: now - 5_000,
+        intervalMs: 15_000,
+        now,
+      }),
+    ).toBe(10_000 + WORKBENCH_EVENT_WAKE_PROOF_MS);
+
+    // Already past one missed heartbeat: still allow the 3s grace floor.
+    expect(
+      workbenchEventWakeProofDelayMs({
+        pingSent: false,
+        lastClockAt: now - 20_000,
+        intervalMs: 15_000,
+        now,
+      }),
+    ).toBe(WORKBENCH_EVENT_WAKE_PROOF_MS);
+
+    expect(pingWorkbenchEventSource(null)).toBe(false);
+    expect(pingWorkbenchEventSource({} as EventSource)).toBe(false);
+    const ping = vi.fn(() => true);
+    expect(pingWorkbenchEventSource({ ping } as unknown as EventSource)).toBe(true);
+    expect(ping).toHaveBeenCalledOnce();
+
+    // Ping cooldown anchors on the later of send and reply so back-to-back
+    // wakes stay strictly outside the server's 1s per-socket rate limit.
+    expect(workbenchEventPingCooldownRemainingMs({ lastPingAt: null, lastHeartbeatAt: null, now })).toBe(0);
+    expect(
+      workbenchEventPingCooldownRemainingMs({
+        lastPingAt: now - 50,
+        lastHeartbeatAt: now - 30,
+        now,
+      }),
+    ).toBe(WORKBENCH_EVENT_PING_COOLDOWN_MS - 30);
+    expect(
+      workbenchEventPingCooldownRemainingMs({
+        lastPingAt: now - WORKBENCH_EVENT_PING_COOLDOWN_MS,
+        lastHeartbeatAt: now - WORKBENCH_EVENT_PING_COOLDOWN_MS,
+        now,
+      }),
+    ).toBe(0);
+    // Clock moving backwards holds the full cooldown instead of firing early.
+    expect(
+      workbenchEventPingCooldownRemainingMs({
+        lastPingAt: now + 50,
+        lastHeartbeatAt: null,
+        now,
+      }),
+    ).toBe(WORKBENCH_EVENT_PING_COOLDOWN_MS);
   });
 });

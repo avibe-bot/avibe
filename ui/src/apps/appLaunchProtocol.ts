@@ -1,7 +1,8 @@
+import { showPageLinkPath } from './showPageAvatar';
 import type { AppId } from './registry';
 import type { AppLaunchIntent } from './appLaunch';
 
-export type AppLaunchSource = 'dock' | 'apps-launcher' | 'library' | 'command-palette' | 'dock-shortcut' | 'show-control' | 'show-route' | 'file-browser' | 'chat-attachment' | 'deep-link';
+export type AppLaunchSource = 'dock' | 'apps-launcher' | 'library' | 'command-palette' | 'dock-shortcut' | 'show-control' | 'show-route' | 'file-browser' | 'chat-attachment' | 'deep-link' | 'show-link';
 export interface AppLaunchParams {
   path?: string;
   cwd?: string;
@@ -123,9 +124,10 @@ const TARGET_FIELDS: Record<AppId, readonly string[]> = {
   editor: ['path', 'filename', 'mtime', 'newFileDir', 'rootDir', 'line', 'column', 'endColumn'],
   preview: ['path', 'name', 'mime', 'mtime'],
   library: ['initialTab'],
-  showpage: [],
+  models: [],
+  showpage: ['path'],
 };
-const SOURCES: readonly string[] = ['dock', 'apps-launcher', 'library', 'command-palette', 'dock-shortcut', 'show-control', 'show-route', 'file-browser', 'chat-attachment', 'deep-link'];
+const SOURCES: readonly string[] = ['dock', 'apps-launcher', 'library', 'command-palette', 'dock-shortcut', 'show-control', 'show-route', 'file-browser', 'chat-attachment', 'deep-link', 'show-link'];
 const byteLength = (value: string) => new TextEncoder().encode(value).length;
 const boundedString = (value: unknown, limit: number): value is string => typeof value === 'string' && !value.includes('\0') && byteLength(value) <= limit;
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -150,6 +152,7 @@ export function validAppLaunchTarget(value: unknown): value is AppLaunchTarget {
       if (field !== 'apps' && field !== 'showpages') return false;
     } else if (!boundedString(field, ['path', 'cwd', 'newFileDir', 'rootDir'].includes(key) ? 4096 : key === 'mime' ? 256 : 512)) return false;
   }
+  if (value.appId === 'showpage' && value.params.path !== undefined && !showPageLinkPath(value.sessionId as string, value.params.path)) return false;
   if (typeof value.params.endColumn === 'number' && value.params.endColumn < (typeof value.params.column === 'number' ? value.params.column : 0)) return false;
   return true;
 }

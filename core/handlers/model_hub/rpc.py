@@ -1,11 +1,12 @@
 """Allowlisted RPC surface for the controller-owned Model Hub service."""
 
 from __future__ import annotations
-from modules.agents.catalog import NATIVE_CLI_BACKENDS
 
 import asyncio
 from typing import Any
 from weakref import WeakKeyDictionary
+
+from config.v2_config import MODEL_HUB_NATIVE_BACKENDS
 
 from .service import BackendName, ModelHubError, ModelHubService
 from .usage import USAGE_DEFAULT_WINDOW_DAYS
@@ -67,7 +68,7 @@ async def _refresh_payload_backend(
     service: ModelHubService,
     backend: object,
 ) -> None:
-    if backend in NATIVE_CLI_BACKENDS:
+    if backend in MODEL_HUB_NATIVE_BACKENDS:
         await _refresh_agent_presence(service, (backend,))
 
 
@@ -77,14 +78,15 @@ async def dispatch_model_hub_rpc(
     payload: dict[str, Any],
 ) -> Any:
     if operation == "list_sources":
-        service.request_inventory_refresh()
-        return service.list_sources()
+        return await service.read_sources()
     if operation == "observe_source":
         return await service.observe_source(payload.get("observation"))
     if operation == "create_source":
         return await service.create_source(payload.get("source"))
     if operation == "probe_source":
-        return await service.probe_source(payload.get("source_id"), payload.get("probe"))
+        return await service.probe_source(
+            payload.get("source_id"), payload.get("probe"), language="zh" if payload.get("language") == "zh" else "en",
+        )
     if operation == "patch_source":
         return await service.patch_source(payload.get("source_id"), payload.get("patch"))
     if operation == "replace_credential":
@@ -126,7 +128,7 @@ async def dispatch_model_hub_rpc(
     if operation == "agent_model_candidates":
         service.request_inventory_refresh()
         backend = payload.get("backend")
-        if backend in NATIVE_CLI_BACKENDS:
+        if backend in MODEL_HUB_NATIVE_BACKENDS:
             await _refresh_agent_presence(service, (backend,))
             if backend != "opencode":
                 await service.reconcile_builtin_models((backend,))
@@ -221,6 +223,12 @@ async def dispatch_model_hub_rpc(
         return await service.quota_summary(force=payload.get("force") is True)
     if operation == "hosted_tools_status":
         return await asyncio.to_thread(service.hosted_tools_status)
+    if operation == "source_filter_status":
+        return await asyncio.to_thread(service.source_filter_status)
+    if operation == "source_filter_sessions":
+        return await asyncio.to_thread(service.source_filter_sessions, payload)
+    if operation == "set_source_filter":
+        return await service.set_source_filter(payload)
     if operation == "set_hosted_tool":
         return await service.set_hosted_tool(payload.get("tool"), payload.get("setting"))
     if operation == "clear_hosted_refusals":
@@ -261,6 +269,8 @@ async def dispatch_model_hub_rpc(
         return await service.migration_apply(
             payload.get("item_ids"), payload.get("clean_api_keys", False),
         )
+    if operation == "engine_job":
+        return await service.adapter.engine_job(payload.get("operation_id"))
     if operation == "engine_status":
         return await service.engine_status()
     if operation in {"engine_check", "engine_update"}:

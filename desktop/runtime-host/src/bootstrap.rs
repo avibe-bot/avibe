@@ -42,6 +42,92 @@ pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const READY_TIMEOUT_CEILING_SECONDS: u64 = 600;
 
+/// How long a start may wait in all while its service updates its database.
+///
+/// Matches `SERVICE_MIGRATION_TIMEOUT_SECONDS` in the Python service, which
+/// pauses its own startup budget for the same phase under the same cap.
+pub const MIGRATION_CEILING: Duration = Duration::from_secs(30 * 60);
+
+/// How often a start waiting on a startup receipt asks whether the service is
+/// updating its database. That wait does not poll `/ready` otherwise. Each
+/// question is bounded by the probe timeout.
+const MIGRATION_PROBE_INTERVAL: Duration = Duration::from_secs(2);
+
+/// The readiness budget of one wait.
+///
+/// Time the service is seen updating its database is given back to the budget,
+/// as the Python start does: an interval is charged to the phase observed at its
+/// start. The wait ends when the service is not updating and the budget is
+/// spent, or at the ceiling. Without that signal this is the plain deadline.
+struct ReadyBudget {
+    deadline: Instant,
+    ceiling: Instant,
+    observed_at: Instant,
+    migrating: bool,
+    ready_timeout: Duration,
+}
+
+impl ReadyBudget {
+    fn new(ready_timeout: Duration) -> Self {
+        let now = Instant::now();
+        Self {
+            deadline: now + ready_timeout,
+            ceiling: now + ready_timeout.max(MIGRATION_CEILING),
+            observed_at: now,
+            migrating: false,
+            ready_timeout,
+        }
+    }
+
+    /// Records one observation of the phase. Returns whether it changed.
+    fn observe(&mut self, migrating: bool) -> bool {
+        let now = Instant::now();
+        if self.migrating {
+            self.deadline = (self.deadline + now.saturating_duration_since(self.observed_at)).min(self.ceiling);
+        }
+        self.observed_at = now;
+        std::mem::replace(&mut self.migrating, migrating) != migrating
+    }
+
+    fn expired(&self) -> bool {
+        let now = Instant::now();
+        now >= self.ceiling || (!self.migrating && now >= self.deadline)
+    }
+
+    /// When the wait must next decide whether it is over.
+    fn next_check(&self) -> Instant {
+        if self.migrating {
+            self.ceiling
+        } else {
+            self.deadline
+        }
+    }
+
+    fn starting(&self, origin: &LoopbackOrigin, attempt: u32) -> BootstrapStatus {
+        if self.migrating {
+            BootstrapStatus::migrating(origin, attempt)
+        } else {
+            BootstrapStatus::starting(origin, attempt)
+        }
+    }
+
+    /// The timeout as the window states it: that the database update outlasted
+    /// the ceiling, the whole wait once the ceiling ended it otherwise, or the
+    /// ordinary budget.
+    fn timeout_notice(&self) -> BootstrapNotice {
+        let at_ceiling = Instant::now() >= self.ceiling;
+        if at_ceiling && self.migrating {
+            return BootstrapNotice::new(BootstrapNoticeCode::DatabaseMigrationTimeout);
+        }
+        let seconds = if at_ceiling {
+            self.ready_timeout.max(MIGRATION_CEILING)
+        } else {
+            self.ready_timeout
+        };
+        BootstrapNotice::timeout(seconds.as_secs())
+    }
+}
+
 /// Where bootstrap progress goes. The Tauri layer implements this by storing the
 /// latest status and emitting it to the bootstrap window; tests record it.
 pub trait StatusSink: Send + Sync {
@@ -163,6 +249,8 @@ pub struct RuntimeHost {
 /// What the last successful bootstrap run adopted: the monitor's baseline.
 #[derive(Clone)]
 struct Adoption {
+    origin: LoopbackOrigin,
+    claim_live: tokio::sync::watch::Sender<bool>,
     presence: Presence,
     launcher: Option<Arc<dyn ResolvedRuntimeLauncher>>,
 }
@@ -193,12 +281,15 @@ impl LaunchState {
         if self.stopping || self.epoch != epoch {
             return;
         }
+        if self.adoption.as_ref().is_some_and(|a| a.presence != *presence) {
+            self.retire_claim();
+        }
         match presence {
             Presence::Mine { .. } => {
                 self.owner = launcher.cloned();
                 self.runtime_may_be_running = true;
             }
-            Presence::Unknown => {}
+            Presence::Unknown | Presence::Migrating => {}
             Presence::Foreign { .. } | Presence::Unmanaged | Presence::Absent => self.owner = None,
         }
     }
@@ -207,9 +298,17 @@ impl LaunchState {
         self.attempt.as_ref().is_some_and(|attempt| attempt.watch.pending())
     }
 
+    // Revocation also reaches clones taken by an outstanding readiness probe.
+    fn retire_claim(&self) {
+        if let Some(adoption) = &self.adoption {
+            adoption.claim_live.send_replace(false);
+        }
+    }
+
     /// Starts a bootstrap run: the last adoption no longer stands, and no probe
     /// sent before now may record what it saw. Returns the run's epoch.
     fn begin_run(&mut self) -> u64 {
+        self.retire_claim();
         self.adoption = None;
         self.epoch += 1;
         self.epoch
@@ -219,6 +318,7 @@ impl LaunchState {
     /// the caller finishes, and the epoch is kept so no earlier probe can
     /// match it again.
     fn forget(&mut self) {
+        self.retire_claim();
         *self = LaunchState {
             stopping: self.stopping,
             epoch: self.epoch,
@@ -258,6 +358,79 @@ impl RuntimeHost {
         &self.settings
     }
 
+    /// A claim uses the executable and literal origin from one successful adoption.
+    /// This never resolves a command or probes a port, and override-only hosts have no channel.
+    pub(crate) fn claim_source(&self) -> Option<crate::instance_client::machine::ClaimSource> {
+        let adoption = {
+            let state = self.launched_runtime();
+            if state.stopping {
+                return None;
+            }
+            state.adoption.clone()?
+        };
+        let live = adoption.claim_live.subscribe();
+        if !*live.borrow() {
+            return None;
+        }
+        Some(crate::instance_client::machine::ClaimSource {
+            command: adoption.launcher?.claim_helper()?,
+            origin: adoption.origin,
+            live,
+        })
+    }
+
+    /// Arms the claim channel of the current adoption again after a presence
+    /// change retired it, once a fresh probe of the same origin sees the
+    /// presence it was adopted with. A Runtime restart shorter than the
+    /// shell's readiness-loss threshold (such as an upgrade's) retires the
+    /// channel on its first missed probe, and no recovery bootstrap follows.
+    /// Claims retired with the old channel stay retired. The claim pipe's own
+    /// admission, not this adoption, establishes which root answers the port.
+    pub(crate) async fn rearm_claim(&self) -> bool {
+        let (adoption, epoch) = {
+            let state = self.launched_runtime();
+            let Some(adoption) = state.adoption.clone().filter(|_| !state.stopping) else {
+                return false;
+            };
+            if *adoption.claim_live.borrow() {
+                return true;
+            }
+            (adoption, state.epoch)
+        };
+        let presence = self
+            .observe_presence(epoch, &adoption.origin, adoption.launcher.as_ref())
+            .await;
+        if presence != adoption.presence {
+            return false;
+        }
+        let mut state = self.launched_runtime();
+        if state.stopping || state.epoch != epoch {
+            return false;
+        }
+        match state.adoption.as_mut() {
+            Some(current) if current.origin == adoption.origin && current.presence == presence => {
+                if !*current.claim_live.borrow() {
+                    current.claim_live = tokio::sync::watch::channel(true).0;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The claim source, arming the adoption's channel again first when a
+    /// short restart retired it (`rearm_claim`). Every claim entry uses this.
+    pub(crate) async fn live_claim_source(&self) -> Option<crate::instance_client::machine::ClaimSource> {
+        if let Some(source) = self.claim_source() {
+            return Some(source);
+        }
+        if self.rearm_claim().await {
+            self.claim_source()
+        } else {
+            None
+        }
+    }
+
     /// Whether this host retains a launch attempt for launch deduplication.
     pub fn has_launched(&self) -> bool {
         self.launched_runtime().attempt.is_some()
@@ -290,6 +463,7 @@ impl RuntimeHost {
                     part: "launch_pending".to_owned(),
                 };
             }
+            state.retire_claim();
             state.stopping = true;
             (owner, runtime_id)
         };
@@ -338,6 +512,7 @@ impl RuntimeHost {
     /// stopping state or clears the liveness fence.
     pub fn release_after_readiness_loss(&self) {
         let mut state = self.launched_runtime();
+        state.retire_claim();
         if state.stopping {
             return;
         }
@@ -466,11 +641,8 @@ impl RuntimeHost {
         // A launcher may report its non-zero exit after an earlier bootstrap
         // timed out. Re-check the retained watch before deciding this run is
         // already waiting on a viable launch, reading its last verdict first.
-        if let Some(code) = self.retained_exit_failure(&origin).await {
-            return publish(
-                sink,
-                BootstrapStatus::failed(&origin, attempt, BootstrapNotice::new(code), true),
-            );
+        if let Some(notice) = self.retained_exit_failure(&origin).await {
+            return publish(sink, BootstrapStatus::failed(&origin, attempt, notice, true));
         }
         // A development override points at another local Runtime and is treated
         // as externally managed. The shell must not start a differently
@@ -529,14 +701,15 @@ impl RuntimeHost {
                 .await;
         }
 
-        let deadline = Instant::now() + self.settings.ready_timeout;
-        while Instant::now() < deadline {
+        let mut budget = ReadyBudget::new(self.settings.ready_timeout);
+        while !budget.expired() {
             sleep(self.settings.poll_interval).await;
             attempt += 1;
             // Read before the probe, so a predecessor judged below was seen
             // after this app's helper had exited.
             let settled = !self.launched_runtime().launch_pending();
             let presence = self.observe_presence(run, &origin, Some(&launcher)).await;
+            budget.observe(presence == Presence::Migrating);
             match presence {
                 // While the helper runs, this app's Runtime may be the one it
                 // is replacing. Once it has exited, the one serving is the
@@ -594,7 +767,7 @@ impl RuntimeHost {
             if identified && settled && matches!(presence, Presence::Foreign { .. }) {
                 return publish(sink, ownership_lost(&origin, attempt));
             }
-            publish(sink, BootstrapStatus::starting(&origin, attempt));
+            publish(sink, budget.starting(&origin, attempt));
         }
 
         // Do not retain a completed zero-exit helper forever when the Runtime
@@ -603,12 +776,7 @@ impl RuntimeHost {
         self.clear_successful_launch();
         publish(
             sink,
-            BootstrapStatus::failed(
-                &origin,
-                attempt,
-                BootstrapNotice::timeout(self.settings.ready_timeout.as_secs()),
-                true,
-            ),
+            BootstrapStatus::failed(&origin, attempt, budget.timeout_notice(), true),
         )
     }
 
@@ -622,24 +790,31 @@ impl RuntimeHost {
         watch: crate::launcher::LaunchWatch,
     ) -> BootstrapStatus {
         let identified = launcher.expected_runtime_id().is_some();
-        let deadline = Instant::now() + self.settings.ready_timeout;
+        let mut budget = ReadyBudget::new(self.settings.ready_timeout);
+        let mut next_probe = Instant::now() + MIGRATION_PROBE_INTERVAL;
         loop {
             if !self.receipt_run_current(run) {
                 return publish(sink, receipt_invalid(&origin, attempt));
             }
-            if Instant::now() >= deadline {
+            // Whether the service is updating its database: asked at an
+            // interval, and once more before the budget may end the wait.
+            if budget.expired() || Instant::now() >= next_probe {
+                if let Some(migrating) = self.probe_migrating(&origin, &launcher, &watch).await {
+                    if budget.observe(migrating) {
+                        publish(sink, budget.starting(&origin, attempt));
+                    }
+                }
+                next_probe = Instant::now() + MIGRATION_PROBE_INTERVAL;
+            }
+            if budget.expired() {
                 // The timeout ends this wait, not the helper or its receipt. A
-                // helper still running (a long database update) is retained, and
-                // the next Retry waits on the same receipt for its real outcome.
+                // helper still running (a database update past the ceiling) is
+                // retained, and the next Retry waits on the same receipt for its
+                // real outcome.
                 self.clear_successful_launch();
                 return publish(
                     sink,
-                    BootstrapStatus::failed(
-                        &origin,
-                        attempt,
-                        BootstrapNotice::timeout(self.settings.ready_timeout.as_secs()),
-                        true,
-                    ),
+                    BootstrapStatus::failed(&origin, attempt, budget.timeout_notice(), true),
                 );
             }
             let receipt = match watch.receipt_event() {
@@ -662,12 +837,7 @@ impl RuntimeHost {
                 if receipt.outcome == StartupReceiptOutcome::Failed {
                     let status = publish(
                         sink,
-                        BootstrapStatus::failed(
-                            &origin,
-                            attempt,
-                            BootstrapNotice::new(receipt_failure_notice(receipt.reason)),
-                            true,
-                        ),
+                        BootstrapStatus::failed(&origin, attempt, receipt_failure_notice_from_receipt(&receipt), true),
                     );
                     // Keep the live helper's retry slot, but do not display the
                     // same terminal failure again when its exit is reaped.
@@ -686,6 +856,7 @@ impl RuntimeHost {
                 // events observed after this point belong to the monitor.
                 launcher.record_bootstrap_event("runtime.start.receipt.accepted");
                 attempt += 1;
+                let deadline = budget.next_check();
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let presence =
                     match tokio::time::timeout(remaining, self.observe_presence(run, &origin, Some(&launcher))).await {
@@ -734,14 +905,36 @@ impl RuntimeHost {
                     _ => publish(sink, receipt_invalid(&origin, attempt)),
                 };
             }
-            if let Some(code) = self.retained_exit_failure(&origin).await {
-                return publish(
-                    sink,
-                    BootstrapStatus::failed(&origin, attempt, BootstrapNotice::new(code), true),
-                );
+            if let Some(notice) = self.retained_exit_failure(&origin).await {
+                return publish(sink, BootstrapStatus::failed(&origin, attempt, notice, true));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = budget
+                .next_check()
+                .min(next_probe)
+                .saturating_duration_since(Instant::now());
             let _ = tokio::time::timeout(remaining, watch.receipt_changed(remaining)).await;
+        }
+    }
+
+    /// Whether the origin says its service is updating its database, or `None`
+    /// when the receipt changed first. An answer that does not come within the
+    /// probe timeout is "not updating": a service in that phase answers before
+    /// it reaches its Controller, and a hung Controller is what the ordinary
+    /// budget bounds. The answer is not recorded: it proves nothing about who
+    /// owns the origin.
+    async fn probe_migrating(
+        &self,
+        origin: &LoopbackOrigin,
+        launcher: &Arc<dyn ResolvedRuntimeLauncher>,
+        watch: &crate::launcher::LaunchWatch,
+    ) -> Option<bool> {
+        let timeout = self.settings.probe_timeout;
+        let probe = tokio::time::timeout(timeout, self.probe.presence(origin, launcher.expected_runtime_id()));
+        tokio::select! {
+            biased;
+            presence = probe => Some(presence.is_ok_and(|presence| presence == Presence::Migrating)),
+            // Outlasts the probe, so only a receipt event ends the probe early.
+            () = watch.receipt_changed(timeout + Duration::from_secs(1)) => None,
         }
     }
 
@@ -804,6 +997,8 @@ impl RuntimeHost {
                 return publish(sink, receipt_invalid(origin, attempt));
             }
             state.adoption = Some(Adoption {
+                origin: origin.clone(),
+                claim_live: tokio::sync::watch::channel(true).0,
                 presence,
                 launcher: launcher.cloned(),
             });
@@ -817,6 +1012,7 @@ impl RuntimeHost {
         if state.stopping || state.launch_pending() {
             return false;
         }
+        state.retire_claim();
         state.stopping = true;
         true
     }
@@ -956,7 +1152,7 @@ impl RuntimeHost {
     /// wait for it, bounded, then present a failure verdict it carries (such as
     /// `database_disk_full`) ahead of the generic exit code. A verdict already
     /// presented is not shown again; the exit then only releases the retry slot.
-    async fn retained_exit_failure(&self, origin: &LoopbackOrigin) -> Option<BootstrapNoticeCode> {
+    async fn retained_exit_failure(&self, origin: &LoopbackOrigin) -> Option<BootstrapNotice> {
         let watch = self
             .launched_runtime()
             .attempt
@@ -981,11 +1177,11 @@ impl RuntimeHost {
                 {
                     watch.acknowledge_receipt_failure();
                     let _ = self.clear_failed_launch();
-                    return Some(receipt_failure_notice(receipt.reason));
+                    return Some(receipt_failure_notice_from_receipt(&receipt));
                 }
             }
         }
-        self.clear_failed_launch()
+        self.clear_failed_launch().map(BootstrapNotice::new)
     }
 
     /// Readiness timeout releases only a completed helper, never the liveness
@@ -1038,10 +1234,52 @@ pub(crate) fn receipt_failure_notice(reason: Option<StartupReceiptReason>) -> Bo
             BootstrapNoticeCode::RuntimeOwnershipLost
         }
         Some(StartupReceiptReason::HandoverFailed) => BootstrapNoticeCode::RuntimeStopFailed,
+        Some(StartupReceiptReason::InsufficientDiskSpace) => BootstrapNoticeCode::InsufficientDiskSpace,
         Some(StartupReceiptReason::RuntimeNotReady) => BootstrapNoticeCode::RuntimeDiscoveryFailed,
         Some(StartupReceiptReason::DatabaseDiskFull) => BootstrapNoticeCode::DatabaseDiskFull,
         Some(StartupReceiptReason::DatabaseDiskFullUnconfirmed) => BootstrapNoticeCode::DatabaseDiskFullUnconfirmed,
+        Some(StartupReceiptReason::RegistryLinkTargetMissing) => BootstrapNoticeCode::RegistryLinkTargetMissing,
+        Some(StartupReceiptReason::RegistryUnreadable) => BootstrapNoticeCode::RegistryUnreadable,
+        Some(StartupReceiptReason::RegistryRecoveryFilesPresent) => BootstrapNoticeCode::RegistryRecoveryFilesPresent,
+        Some(StartupReceiptReason::RegistryPhaseUnknown) => BootstrapNoticeCode::RegistryPhaseUnknown,
+        Some(StartupReceiptReason::RegistryBusy) => BootstrapNoticeCode::RegistryBusy,
+        Some(StartupReceiptReason::PartialCutWaitingForRecovery) => BootstrapNoticeCode::PartialCutWaitingForRecovery,
+        Some(StartupReceiptReason::PartialCutWaitingForProcess) => BootstrapNoticeCode::PartialCutWaitingForProcess,
+        Some(StartupReceiptReason::PartialCutRecordConflict) => BootstrapNoticeCode::PartialCutRecordConflict,
+        Some(StartupReceiptReason::DeviceRecoveryFailed) => BootstrapNoticeCode::DeviceRecoveryFailed,
+        Some(StartupReceiptReason::DeviceRecoveryBusy) => BootstrapNoticeCode::DeviceRecoveryBusy,
         Some(StartupReceiptReason::StartupFailed) | None => BootstrapNoticeCode::RuntimeSpawnFailed,
+    }
+}
+
+pub(crate) fn receipt_failure_notice_from_receipt(receipt: &crate::receipt::StartupReceipt) -> BootstrapNotice {
+    match &receipt.reason {
+        Some(StartupReceiptReason::InsufficientDiskSpace) => BootstrapNotice {
+            need_bytes: receipt.need_bytes,
+            nothing_changed: receipt.nothing_changed,
+            path: receipt.path.clone(),
+            ..BootstrapNotice::new(BootstrapNoticeCode::InsufficientDiskSpace)
+        },
+        Some(StartupReceiptReason::PartialCutWaitingForProcess) => match (receipt.pid, receipt.label.as_deref()) {
+            (Some(pid), Some(label)) if pid > 0 && crate::receipt::is_valid_blocker_label(label) => {
+                BootstrapNotice::with_process(BootstrapNoticeCode::PartialCutWaitingForProcess, pid, label.to_owned())
+            }
+            _ => BootstrapNotice::new(BootstrapNoticeCode::PartialCutWaitingForRecovery),
+        },
+        Some(
+            reason @ (StartupReceiptReason::RegistryLinkTargetMissing
+            | StartupReceiptReason::RegistryUnreadable
+            | StartupReceiptReason::RegistryRecoveryFilesPresent),
+        ) => {
+            let code = receipt_failure_notice(Some(reason.clone()));
+            match receipt.path.as_deref() {
+                Some(path) if crate::receipt::is_valid_receipt_path(path) => {
+                    BootstrapNotice::with_path(code, path.to_owned())
+                }
+                _ => BootstrapNotice::new(code),
+            }
+        }
+        other => BootstrapNotice::new(receipt_failure_notice(other.clone())),
     }
 }
 
@@ -1242,6 +1480,11 @@ mod tests {
             outcome: StartupReceiptOutcome::Ready,
             origin: origin.to_owned(),
             reason: None,
+            pid: None,
+            label: None,
+            path: None,
+            need_bytes: None,
+            nothing_changed: None,
         })
     }
 
@@ -1678,7 +1921,9 @@ mod tests {
         assert_eq!(legacy_status.notice.code, BootstrapNoticeCode::ReadyTimeout);
         let receipt_calls = receipt_probe.calls.load(Ordering::SeqCst);
         let legacy_calls = legacy_probe.calls.load(Ordering::SeqCst);
-        assert_eq!(receipt_calls, 1, "receipt waiting does not poll /ready");
+        // The first probe, and one question before the deadline ends the wait
+        // (is the service updating its database?). Nothing at the poll interval.
+        assert_eq!(receipt_calls, 2, "receipt waiting does not poll /ready");
         assert!(
             legacy_calls > receipt_calls,
             "legacy Rust polling should exceed the receipt path"
@@ -1780,6 +2025,270 @@ mod tests {
         host.launch_if_needed(resolved, false, true)
             .expect("a prepared run launches");
         assert_eq!(counting.launches.load(Ordering::SeqCst), 1);
+    }
+
+    /// Records every status a run publishes.
+    #[derive(Default)]
+    struct Recorded(Mutex<Vec<BootstrapStatus>>);
+
+    impl StatusSink for Recorded {
+        fn publish(&self, status: BootstrapStatus) {
+            self.0.lock().expect("recorded statuses").push(status);
+        }
+    }
+
+    impl Recorded {
+        fn codes(&self) -> Vec<BootstrapNoticeCode> {
+            self.0
+                .lock()
+                .expect("recorded statuses")
+                .iter()
+                .map(|s| s.notice.code)
+                .collect()
+        }
+    }
+
+    /// What the origin answers, by virtual time since the test began: each
+    /// `(until, presence)` holds before `until`, the last one after that.
+    struct Timeline {
+        started: Instant,
+        phases: Vec<(Duration, Presence)>,
+    }
+
+    impl Timeline {
+        fn new(phases: impl IntoIterator<Item = (Duration, Presence)>) -> Arc<Self> {
+            Arc::new(Self {
+                started: Instant::now(),
+                phases: phases.into_iter().collect(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HealthProbe for Timeline {
+        async fn presence(&self, _origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+            let elapsed = self.started.elapsed();
+            self.phases
+                .iter()
+                .find(|(until, _)| elapsed < *until)
+                .or(self.phases.last())
+                .map(|(_, presence)| presence.clone())
+                .expect("a timeline has phases")
+        }
+    }
+
+    /// One helper for the whole test: every launch hands back the same
+    /// receipt, as a retained helper does.
+    #[derive(Clone)]
+    struct OneHelper {
+        watch: LaunchWatch,
+        launches: Arc<AtomicUsize>,
+        runtime_id: Arc<String>,
+    }
+
+    impl OneHelper {
+        fn new() -> (Self, StartupReceiptStream) {
+            let stream = StartupReceiptStream::from_events([]);
+            let helper = Self {
+                watch: LaunchWatch::with_receipt(stream.clone()),
+                launches: Arc::new(AtomicUsize::new(0)),
+                runtime_id: Arc::new("b".repeat(64)),
+            };
+            (helper, stream)
+        }
+    }
+
+    impl RuntimeLauncher for OneHelper {
+        fn resolve(&self) -> Result<Arc<dyn ResolvedRuntimeLauncher>, LaunchError> {
+            Ok(Arc::new(self.clone()))
+        }
+    }
+
+    impl ResolvedRuntimeLauncher for OneHelper {
+        fn endpoint(&self) -> Result<LoopbackOrigin, LaunchError> {
+            Ok(LoopbackOrigin::parse(ORIGIN).expect("test origin"))
+        }
+
+        fn launch(&self, _hand_over: bool) -> Result<LaunchedRuntime, LaunchError> {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            Ok(LaunchedRuntime {
+                pid: 4242,
+                watch: self.watch.clone(),
+            })
+        }
+
+        fn expected_runtime_id(&self) -> Option<&str> {
+            Some(&self.runtime_id)
+        }
+    }
+
+    fn mine() -> Presence {
+        Presence::Mine { ready: true }
+    }
+
+    fn secs(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
+
+    /// A start whose service is still updating its database at 120 s is not
+    /// a failure: the window says so, and the start completes when it is done.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_still_migrating_at_the_deadline_keeps_waiting() {
+        let (helper, stream) = OneHelper::new();
+        let probe = Timeline::new([
+            (secs(300), Presence::Migrating),
+            (secs(301), Presence::Unknown),
+            (secs(1), mine()),
+        ]);
+        let host = RuntimeHost::new(probe, Arc::new(helper.clone()), RuntimeHostSettings::default());
+        let receipt = stream.clone();
+        tokio::spawn(async move {
+            sleep(secs(305)).await;
+            receipt.deliver(ready_receipt(ORIGIN));
+        });
+        let statuses = Recorded::default();
+        let started = Instant::now();
+
+        let status = host.bootstrap(&statuses, BootstrapTrigger::Launch).await;
+
+        assert_eq!(status.phase, BootstrapPhase::Ready);
+        assert!(started.elapsed() >= secs(305));
+        let codes = statuses.codes();
+        assert!(codes.contains(&BootstrapNoticeCode::DatabaseMigrating), "{codes:?}");
+        assert!(!codes.contains(&BootstrapNoticeCode::ReadyTimeout), "{codes:?}");
+        // Back to the plain line once the update is over.
+        let last_migrating = codes
+            .iter()
+            .rposition(|c| *c == BootstrapNoticeCode::DatabaseMigrating)
+            .unwrap();
+        assert_eq!(codes[last_migrating + 1], BootstrapNoticeCode::Starting);
+    }
+
+    /// The ceiling ends the wait with the existing failure, stating the whole
+    /// wait. The helper is kept: Try again waits on it with a fresh budget and
+    /// follows the update again.
+    #[tokio::test(start_paused = true)]
+    async fn the_ceiling_ends_a_migrating_wait_and_try_again_waits_on_the_same_helper() {
+        let (helper, stream) = OneHelper::new();
+        let finished = MIGRATION_CEILING + secs(600);
+        let probe = Timeline::new([(finished, Presence::Migrating), (secs(1), mine())]);
+        let host = RuntimeHost::new(probe, Arc::new(helper.clone()), RuntimeHostSettings::default());
+        let started = Instant::now();
+
+        let first = host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
+
+        assert_eq!(first.phase, BootstrapPhase::Failed);
+        assert!(first.retryable);
+        assert_eq!(
+            first.notice,
+            BootstrapNotice::new(BootstrapNoticeCode::DatabaseMigrationTimeout)
+        );
+        let waited = started.elapsed();
+        assert!(
+            waited >= MIGRATION_CEILING && waited < MIGRATION_CEILING + secs(5),
+            "{waited:?}"
+        );
+
+        let receipt = stream.clone();
+        tokio::spawn(async move {
+            sleep(finished - MIGRATION_CEILING + secs(2)).await;
+            receipt.deliver(ready_receipt(ORIGIN));
+        });
+        let retry = host.bootstrap(&DiscardStatus, BootstrapTrigger::Retry).await;
+
+        assert_eq!(retry.phase, BootstrapPhase::Ready, "{retry:?}");
+        assert_eq!(
+            helper.launches.load(Ordering::SeqCst),
+            1,
+            "Try again starts nothing new"
+        );
+    }
+
+    /// Once the service stops saying it is migrating (it died, and the lock
+    /// went with it), the ordinary budget that is left applies and the wait
+    /// ends as it does today.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_migration_signal_ends_the_wait_as_today() {
+        /// Says it is migrating until `lost_at`; after that answers nothing,
+        /// as a hung Controller behind `/ready` or a slow refused connect does.
+        struct Hangs(Arc<Timeline>);
+        #[async_trait::async_trait]
+        impl HealthProbe for Hangs {
+            async fn presence(&self, origin: &LoopbackOrigin, expected: Option<&str>) -> Presence {
+                let presence = self.0.presence(origin, expected).await;
+                if presence != Presence::Migrating {
+                    sleep(secs(10)).await;
+                }
+                presence
+            }
+        }
+        for (lost_at, ends_by, hangs) in [
+            (secs(60), secs(185), false),
+            (secs(500), secs(625), false),
+            (secs(60), secs(190), true),
+        ] {
+            let (helper, _stream) = OneHelper::new();
+            let timeline = Timeline::new([(lost_at, Presence::Migrating), (secs(1), Presence::Absent)]);
+            let probe: Arc<dyn HealthProbe> = if hangs { Arc::new(Hangs(timeline)) } else { timeline };
+            let host = RuntimeHost::new(probe, Arc::new(helper), RuntimeHostSettings::default());
+            let started = Instant::now();
+
+            let status = host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
+
+            assert_eq!(status.phase, BootstrapPhase::Failed);
+            assert_eq!(status.notice, BootstrapNotice::timeout(120));
+            let waited = started.elapsed();
+            assert!(
+                waited > lost_at + secs(110) && waited < ends_by,
+                "{lost_at:?} hangs={hangs}: {waited:?}"
+            );
+        }
+    }
+
+    /// Without the signal (an older service, or a start with no database
+    /// work) the wait and what it publishes are what they were.
+    #[tokio::test(start_paused = true)]
+    async fn without_the_migration_signal_the_wait_is_unchanged() {
+        let (helper, _stream) = OneHelper::new();
+        let host = RuntimeHost::new(
+            Timeline::new([(secs(1), Presence::Unknown)]),
+            Arc::new(helper),
+            RuntimeHostSettings::default(),
+        );
+        let statuses = Recorded::default();
+        let started = Instant::now();
+
+        let status = host.bootstrap(&statuses, BootstrapTrigger::Launch).await;
+
+        assert_eq!(started.elapsed(), DEFAULT_READY_TIMEOUT);
+        assert_eq!(status.notice, BootstrapNotice::timeout(120));
+        assert_eq!(
+            statuses.codes(),
+            [
+                BootstrapNoticeCode::Preparing,
+                BootstrapNoticeCode::Probing,
+                BootstrapNoticeCode::Starting,
+                BootstrapNoticeCode::ReadyTimeout,
+            ]
+        );
+    }
+
+    /// The wait without a receipt (an installed `vibe`) follows the same signal.
+    #[tokio::test(start_paused = true)]
+    async fn a_legacy_start_still_migrating_at_the_deadline_keeps_waiting() {
+        let counting = Arc::new(CountingLauncher::default());
+        let probe = Timeline::new([(secs(300), Presence::Migrating), (secs(1), Presence::Unmanaged)]);
+        let host = RuntimeHost::new(
+            probe,
+            Arc::new(PreparingLauncher { inner: counting }),
+            RuntimeHostSettings::default(),
+        );
+        let statuses = Recorded::default();
+
+        let status = host.bootstrap(&statuses, BootstrapTrigger::Launch).await;
+
+        assert_eq!(status.phase, BootstrapPhase::Ready, "{status:?}");
+        assert!(statuses.codes().contains(&BootstrapNoticeCode::DatabaseMigrating));
     }
 
     #[test]

@@ -37,6 +37,7 @@ export type BackendUiMeta = {
 };
 
 const VibeyMark = brandMarkIcon(BACKEND_BRAND_MARKS.vibey, 'VibeyMark');
+const AntigravityMark = brandMarkIcon(BACKEND_BRAND_MARKS.antigravity, 'AntigravityMark');
 
 // Presentation only. Membership, defaults and capabilities come from Python.
 const BACKEND_VISUALS = {
@@ -76,8 +77,20 @@ const BACKEND_VISUALS = {
     tileCls: 'bg-gold',
     iconCls: 'text-gold-foreground',
   },
-  vibey: {
+  antigravity: {
     nativeOrder: 3,
+    publisher: 'Google',
+    accent: 'cyan',
+    Icon: AntigravityMark,
+    Avatar: Bot,
+    initials: 'AG',
+    blockCls: 'border-cyan/40 bg-cyan/[0.10] text-cyan-ink',
+    glyphCls: 'text-cyan-ink',
+    tileCls: 'bg-cyan-soft',
+    iconCls: 'text-cyan-ink',
+  },
+  vibey: {
+    nativeOrder: 4,
     publisher: 'Avibe',
     accent: 'mint',
     Icon: VibeyMark,
@@ -150,6 +163,10 @@ export const DEFAULT_AGENT_STATE = Object.fromEntries(
 export const DEFAULT_NATIVE_AGENT_STATE = Object.fromEntries(
   NATIVE_CLI_BACKENDS.map((id) => [id, DEFAULT_AGENT_STATE[id]]),
 );
+
+export function defaultCliForBackend(id: string): string {
+  return getBackendUiMeta(id).defaultCli || id;
+}
 
 export function getBackendUiMeta(id: AgentBackendId): (typeof AGENT_BACKENDS)[number];
 export function getBackendUiMeta(id: string): BackendUiMeta;

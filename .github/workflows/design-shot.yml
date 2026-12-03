@@ -1,0 +1,245 @@
+name: Design frame screenshots
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref (branch, tag, or commit SHA) to render"
+        required: false
+        default: ""
+        type: string
+      prefix:
+        description: "Design frame id prefix (e.g. update/panel/restart-blocked)"
+        required: true
+        type: string
+      langs:
+        description: "Comma-separated locales to render (zh, en, or zh,en)"
+        required: false
+        default: "zh,en"
+        type: string
+      theme:
+        description: "Theme to render (light, dark, or both)"
+        required: false
+        default: "light"
+        type: choice
+        options:
+          - light
+          - dark
+          - both
+
+permissions:
+  contents: read
+
+jobs:
+  design-shot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "22.23.4"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci
+      - name: Install and verify design fonts
+        run: |
+          set -euo pipefail
+          # mcr.microsoft.com/playwright:*-noble is built on minimal ubuntu:noble
+          # without DejaVu, Inter, JetBrains Mono, or Noto CJK weights, causing
+          # fontconfig to fall back to regular-only fonts so medium/semibold/bold
+          # collapse to regular. Install the CSS font stack's families and full
+          # CJK weights so hosted renders preserve visual hierarchy.
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            fontconfig \
+            fonts-dejavu-core \
+            fonts-inter \
+            fonts-jetbrains-mono \
+            fonts-noto-cjk \
+            fonts-noto-cjk-extra
+          # `--font-sans` puts `Inter` first (covering Latin at 400/500/600/700)
+          # and falls back to `system-ui` / `sans-serif`. Putting `Noto Sans CJK SC`
+          # first for `sans-serif` and `system-ui` lets Chromium resolve CJK through
+          # the CSS family list (preserving Medium 500 as well as 600/700) instead of
+          # per-glyph fallback (which only passes boolean bold >= 600 on Linux).
+          cat <<'EOF' > /etc/fonts/local.conf
+          <?xml version="1.0"?>
+          <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+          <fontconfig>
+            <alias>
+              <family>sans-serif</family>
+              <prefer>
+                <family>Noto Sans CJK SC</family>
+                <family>Inter</family>
+                <family>DejaVu Sans</family>
+              </prefer>
+            </alias>
+            <alias>
+              <family>system-ui</family>
+              <prefer>
+                <family>Noto Sans CJK SC</family>
+                <family>Inter</family>
+                <family>DejaVu Sans</family>
+              </prefer>
+            </alias>
+            <alias>
+              <family>monospace</family>
+              <prefer>
+                <family>JetBrains Mono</family>
+                <family>DejaVu Sans Mono</family>
+                <family>Noto Sans CJK SC</family>
+              </prefer>
+            </alias>
+          </fontconfig>
+          EOF
+          fc-cache -f
+
+          for pattern in \
+            'Inter:weight=regular' \
+            'Inter:weight=medium' \
+            'Inter:weight=semibold' \
+            'Inter:weight=bold' \
+            'sans-serif:weight=regular' \
+            'sans-serif:weight=medium' \
+            'sans-serif:weight=bold' \
+            'sans-serif:charset=7248:weight=medium' \
+            'sans-serif:charset=7248:weight=bold' \
+            'monospace:weight=regular' \
+            'monospace:weight=medium' \
+            'monospace:weight=bold'; do
+            printf '%-40s -> %s\n' "$pattern" "$(fc-match -f '%{family} | %{style} | weight=%{weight} | %{file}' "$pattern")"
+          done
+
+          # Verify directly in Chromium so older checked-out refs (inputs.ref) also
+          # fail fast if medium/semibold/bold weights are unavailable.
+          node --input-type=module <<'JS'
+          import { chromium } from '@playwright/test';
+
+          const sans = 'Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
+          const mono = '"JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace';
+          const cases = [
+            { label: 'Latin sans', family: sans, text: 'Hamburgefonts 0123', weights: [500, 600, 700] },
+            { label: 'CJK sans', family: sans, text: '版本与更新设备后端', weights: [500, 600, 700] },
+            { label: 'Mono', family: mono, text: '3.2.10 max-app.avibe.bot', weights: [500, 600, 700] },
+          ];
+
+          const browser = await chromium.launch({ headless: true });
+          try {
+            const page = await browser.newPage();
+            await page.setContent('<!doctype html><html lang="en"><body></body></html>');
+            const results = await page.evaluate(async (cases) => {
+              await document.fonts.ready;
+              const canvas = document.createElement('canvas');
+              canvas.width = 640;
+              canvas.height = 80;
+              const ctx = canvas.getContext('2d', { willReadFrequently: true });
+              const measureInk = (weight, family, text) => {
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+                ctx.fillStyle = '#000000';
+                ctx.textBaseline = 'alphabetic';
+                ctx.font = `${weight} 32px ${family}`;
+                ctx.fillText(text, 8, 52);
+                const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                let sum = 0;
+                for (let i = 3; i < data.length; i += 4) sum += data[i];
+                return sum;
+              };
+              return cases.map((c) => {
+                const checks = {};
+                const ink = {};
+                for (const w of [400, ...c.weights]) {
+                  checks[w] = document.fonts.check(`${w} 16px ${c.family}`, c.text);
+                  ink[w] = measureInk(w, c.family, c.text);
+                }
+                return { ...c, checks, ink };
+              });
+            }, cases);
+
+            const failures = [];
+            for (const r of results) {
+              const base = r.ink[400];
+              const ratios = Object.fromEntries(r.weights.map((w) => [w, Number((r.ink[w] / base).toFixed(3))]));
+              console.log(`FONT_CHECK ${r.label}: ink400=${base} ratios=${JSON.stringify(ratios)} checks=${JSON.stringify(r.checks)}`);
+              if (!(base > 0)) {
+                failures.push(`${r.label}: regular weight 400 rendered empty`);
+                continue;
+              }
+              for (const w of [400, ...r.weights]) {
+                if (!r.checks[w]) failures.push(`${r.label}: document.fonts.check failed for weight ${w}`);
+              }
+              for (const w of r.weights) {
+                if (!(r.ink[w] > base * 1.05)) {
+                  failures.push(`${r.label}: weight ${w} ink ${r.ink[w]} did not exceed regular ${base} (ratio=${ratios[w]})`);
+                }
+              }
+            }
+            if (failures.length) {
+              throw new Error(`Chromium font weight check failed:\n- ${failures.join('\n- ')}`);
+            }
+          } finally {
+            await browser.close();
+          }
+          JS
+      - name: Render design frames
+        env:
+          SHOT_PREFIX: ${{ inputs.prefix }}
+          SHOT_LANGS: ${{ inputs.langs }}
+          SHOT_THEME: ${{ inputs.theme }}
+        run: |
+          set -euo pipefail
+          prefix="${SHOT_PREFIX#"${SHOT_PREFIX%%[![:space:]]*}"}"
+          prefix="${prefix%"${prefix##*[![:space:]]}"}"
+          if [[ -z "$prefix" || "$prefix" == -* ]]; then
+            echo "Invalid frame prefix: '$SHOT_PREFIX'" >&2
+            exit 1
+          fi
+
+          rm -rf design/.shots
+          IFS=',' read -r -a raw_langs <<< "$SHOT_LANGS"
+          rendered_any=0
+          for raw_lang in "${raw_langs[@]}"; do
+            lang="${raw_lang#"${raw_lang%%[![:space:]]*}"}"
+            lang="${lang%"${lang##*[![:space:]]}"}"
+            [[ -z "$lang" ]] && continue
+            if [[ "$lang" != "zh" && "$lang" != "en" ]]; then
+              echo "Unsupported locale '$lang' (expected zh or en)" >&2
+              exit 1
+            fi
+            out_dir="design/.shots/$lang"
+            args=(--lang "$lang" --out "$out_dir")
+            if [[ "$SHOT_THEME" == "light" || "$SHOT_THEME" == "dark" ]]; then
+              args+=(--theme "$SHOT_THEME")
+            fi
+            npm run design:shot -- "${args[@]}" "$prefix"
+            png_count="$(find "$out_dir" -type f -name '*.png' 2>/dev/null | wc -l | tr -d ' ')"
+            if [[ "$png_count" -eq 0 ]]; then
+              echo "Prefix '$prefix' matched no design frames for locale '$lang'" >&2
+              exit 1
+            fi
+            rendered_any=1
+          done
+
+          if [[ "$rendered_any" -eq 0 ]]; then
+            echo "No valid locales specified in '$SHOT_LANGS'" >&2
+            exit 1
+          fi
+      - name: Upload design frame screenshots
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: design-shots-${{ github.run_id }}
+          path: ui/design/.shots
+          if-no-files-found: error
+          retention-days: 7
+          include-hidden-files: true

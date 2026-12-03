@@ -39,6 +39,8 @@ from storage.migration_policy import classify_migration, declared_migration_epoc
 from storage.lock import MigrationFileLock, migration_lock_path_for
 
 
+_SOURCE_ROOT = Path(__file__).resolve().parents[1]
+
 logger = logging.getLogger(__name__)
 
 # Alembic's EnvironmentContext installs module-level proxies while an upgrade
@@ -145,6 +147,7 @@ class MigrationPreflight:
 
 
 HEAD_TABLES = INITIAL_TABLES | {
+    "command_failure_incidents",
     "live_activity_trackings",
     "run_definitions",
     "agent_runs",
@@ -159,6 +162,8 @@ HEAD_TABLES = INITIAL_TABLES | {
     "session_turn_replies",
     "session_delegations",
     "agent_events",
+    "session_who_lines",
+    "configured_assistants",
     "session_digests",
     "session_cache_state",
     "skill_usage_daily",
@@ -166,6 +171,10 @@ HEAD_TABLES = INITIAL_TABLES | {
     "system_schedule_operations",
     "system_schedule_attempts",
     "message_answer_operations",
+    "device_channel_codes",
+    "device_channel_digests",
+    "device_channel_links",
+    "device_channel_observations",
     "device_health_links",
     "device_activity_events",
     "device_function_settings",
@@ -683,11 +692,12 @@ def preflight_database(
                 epoch is not None and epoch == VERIFIED_PREDECESSOR_EPOCH
                 and is_proven_additive_successor(current_revisions, target_revisions, epoch, script=script)
             ):
-                # Incomplete importer work is unclassified, not an additive DDL
-                # batch. Observe its existing receipts on this same snapshot.
+                # Incomplete importer work normally needs a rollback copy.
+                # For the selected home only, also prove the intentional
+                # missing receipt of an unpaired home with no legacy work.
                 from storage.importer import completed_sqlite_imports
 
-                skip_snapshot = completed_sqlite_imports(conn)
+                skip_snapshot = completed_sqlite_imports(conn, additive_upgrade_db=db_path if read_only else None)
             if (
                 epoch == 2 and VERIFIED_PREDECESSOR_EPOCH == 3
                 and current_revisions == {"20261112_0088"}
@@ -819,19 +829,20 @@ def ensure_background_indexes(db_path: Path | None = None) -> None:
             conn.commit()
 
 
-def guard_source_checkout_default_state_migration(db_path: Path) -> None:
+def guard_source_checkout_default_state_migration(db_path: Path | None = None) -> None:
     if _env_flag_enabled(ALLOW_DEV_STATE_MIGRATION_ENV):
         return
     if not _running_from_source_checkout():
         return
+    if db_path is None:
+        db_path = paths.get_sqlite_state_path()
     if not _is_default_user_state_db(db_path):
         return
 
-    source_root = Path(__file__).resolve().parents[1]
     raise UnsafeDefaultStateMigrationError(
         "Refusing to run SQLite migrations from an Avibe source checkout "
         f"against the default user state DB at {db_path.expanduser().resolve()}. "
-        f"Source root: {source_root}. "
+        f"Source root: {_SOURCE_ROOT}. "
         "Set AVIBE_HOME to an isolated development directory before running "
         "worktree/source CLI commands. If you intentionally need to migrate the "
         f"default local state from source, set {ALLOW_DEV_STATE_MIGRATION_ENV}=1."
@@ -839,12 +850,11 @@ def guard_source_checkout_default_state_migration(db_path: Path) -> None:
 
 
 def guard_source_checkout_default_state_bootstrap() -> None:
-    guard_source_checkout_default_state_migration(paths.get_sqlite_state_path())
+    guard_source_checkout_default_state_migration()
 
 
 def _running_from_source_checkout() -> bool:
-    source_root = Path(__file__).resolve().parents[1]
-    return (source_root / "pyproject.toml").exists() and (source_root / "storage" / "migrations.py").exists()
+    return (_SOURCE_ROOT / "pyproject.toml").exists() and (_SOURCE_ROOT / "storage" / "migrations.py").exists()
 
 
 def _is_default_user_state_db(db_path: Path) -> bool:

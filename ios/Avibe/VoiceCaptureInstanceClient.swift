@@ -1,34 +1,9 @@
 import Foundation
 import OSLog
-import UIKit
 import WebKit
 
-/// The direct path's load gate for an instance origin on a WebKit store
-/// (`DirectPathController.loadGate`), set by the App's model; `nil` without
-/// a direct transport.
-@MainActor
-enum VoiceCaptureLoadGate {
-    static var provider: ((WebOrigin, UUID) -> DirectLoadGate)?
-
-    /// The gate for a take's load to `origin` on `store`. On the model's
-    /// current store it is the direct path's answer for that host
-    /// (`DirectPathController.loadGate(forInstanceURL:)`): a host that was
-    /// routed stays routed, so this holds whatever instance is shown now,
-    /// or none. Any other store (an account or store change since the take
-    /// began) has no route of ours: open.
-    static func gate(
-        for origin: WebOrigin,
-        store: UUID,
-        currentStore: UUID,
-        direct: (URL) -> DirectLoadGate
-    ) -> DirectLoadGate {
-        guard store == currentStore else { return .open }
-        return direct(origin.url)
-    }
-}
-
-/// Where a background voice take goes: the selected instance, through the
-/// current account's WebKit store.
+/// Where a background voice take goes: the selected instance, as the
+/// account whose WebKit store holds its session.
 ///
 /// Read-only: it reads the selection and the store identifier the account
 /// coordinator persisted, and never writes either (the coordinator owns
@@ -87,11 +62,20 @@ struct VoiceCaptureTarget: Equatable {
 /// Calls the selected instance's API from the background, as the signed-in
 /// user, without the runtime WebView.
 ///
-/// WebKit stays the only owner of the instance session: a hidden WKWebView on
-/// the account's own store loads an instance document (`/api/csrf-token`,
-/// which needs no session) and runs same-origin `fetch` calls in it, so the
-/// session cookie, `Origin`, and the CSRF pair are WebKit's, exactly as for
-/// the Workbench. `MobileAuthTransport` uses the same pattern for avibe.bot.
+/// A hidden WKWebView loads an instance document (`/api/csrf-token`, which
+/// needs no session) and runs same-origin `fetch` calls in it, so `Origin`
+/// and the CSRF pair are WebKit's, as for the Workbench.
+///
+/// That view is on a store of this client's own, in memory only, not on the
+/// account's: there its connection would be in the page's pool, and a
+/// request made with the App's port closed would leave one that takes the
+/// page at the return (`InstanceSessionCopy`). The store is given the
+/// instance's session cookie from the account's store once its document
+/// has loaded and before any request, and again for a request the instance
+/// answers "no session"; it has no route of the App, so these requests
+/// never pass the App's local listener and go by WebKit's ordinary path,
+/// in front and in the background, whatever the connection choice is. The
+/// store ends with the view.
 @MainActor
 final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
     enum Failure: Error, Equatable {
@@ -112,12 +96,13 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
         case forbidden
         /// Anything else the instance answered.
         case server(Int, String?)
-        /// The App's local listener for this instance failed
-        /// (`DirectLoadGate.fault`): nothing is loaded against it.
-        case directFault
         /// The client was closed before this request was made (its take is
         /// over): provably nothing was sent.
         case closed
+        /// The instance could not be reached, and the message POST was
+        /// provably never made: its document could not be loaded for it.
+        /// Only `postMessage` says so; every other request says `offline`.
+        case notSent
     }
 
     struct Status: Equatable {
@@ -129,6 +114,10 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
 
         let available: Bool
         let consent: Consent
+        /// How long the instance takes a repeated `client_message_id` for
+        /// the same send (`client_message_id_hours`); nil for an instance
+        /// that does not say, which may deliver a repeat twice.
+        var dedupeWindow: TimeInterval?
     }
 
     private static let logger = Logger(
@@ -138,8 +127,9 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
     static let mainSessionID = "ses_main"
 
     let target: VoiceCaptureTarget
-    /// One id per take for its transcription: sending the take again
-    /// repeats it, so the service can tell the same take from a new one.
+    /// One id per take for its transcription (`dictation_id`) and message POST
+    /// (`metadata.client_message_id`): sending the take again repeats it, so
+    /// the service can tell the same take from a new one.
     let dictationID: String
     private var webView: WKWebView?
     private var loadContinuation: CheckedContinuation<Void, Error>?
@@ -154,69 +144,19 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
     /// The request the document is being loaded for.
     private var loadingFor = "-"
 
-    /// The direct path's load gate for this instance, whether Avibe is in
-    /// front, and a wait (tests replace them).
-    private let gate: () -> DirectLoadGate
-    private let isActive: () -> Bool
-    private let sleep: (Duration) async -> Void
+    /// The account's session being copied once more after the instance said
+    /// there is none: one copy at a time, shared by the requests whose
+    /// refusal overlaps it.
+    private var sessionCopyingAgain: Task<InstanceSessionCopy.Outcome, Never>?
+    /// How often this client's page process has ended.
+    private var contentProcessEnds = 0
 
     init(
         target: VoiceCaptureTarget,
-        dictationID: String = "ios-action-\(UUID().uuidString.lowercased())",
-        gate: (() -> DirectLoadGate)? = nil,
-        isActive: @escaping () -> Bool = { UIApplication.shared.applicationState == .active },
-        sleep: @escaping (Duration) async -> Void = { try? await Task.sleep(for: $0) }
+        dictationID: String = "ios-action-\(UUID().uuidString.lowercased())"
     ) {
         self.target = target
         self.dictationID = dictationID
-        let origin = target.origin
-        let store = target.storeIdentifier
-        self.gate = gate ?? { VoiceCaptureLoadGate.provider?(origin, store) ?? .open }
-        self.isActive = isActive
-        self.sleep = sleep
-    }
-
-    /// How long a load waits for the listener's return to settle.
-    static let gateWait: Duration = .seconds(5)
-    static let gateStep: Duration = .milliseconds(50)
-
-    /// The gate a load may go by. This document loads through the App's
-    /// local listener for the instance, as the page does. Right after
-    /// Avibe comes to the front that listener is closed or being bound
-    /// again (`held`), and a load issued then fails at once (39.1, 00:44Z:
-    /// a take recorded in front, "can't reach your Avibe", nothing reached
-    /// the instance); so in front a held gate is waited for, up to
-    /// `gateWait` by the clock. In the background the gate stays held for
-    /// as long as Avibe is there, so a wait could never end: the load goes
-    /// at once and rests on WebKit's own failover past the closed listener
-    /// (`allowFailover`; every background take so far got through, but it
-    /// is a safety net, not a guarantee, so a failure there stays
-    /// retryable and is never a `direct_fault`).
-    ///
-    /// Between Avibe entering the foreground (the re-bind starts) and
-    /// becoming active it reads as not active, so a load issued then does
-    /// not wait; the listener refuses it at once, and `makeReady`'s second
-    /// pass, by then in front, waits. That retry is what covers this window.
-    static func settledGate(
-        gate: () -> DirectLoadGate,
-        isActive: () -> Bool,
-        sleep: (Duration) async -> Void,
-        now: () -> ContinuousClock.Instant = { ContinuousClock.now },
-        limit: Duration = gateWait,
-        step: Duration = gateStep
-    ) async -> DirectLoadGate {
-        let deadline = now() + limit
-        while isActive(), gate() == .held, now() < deadline, !Task.isCancelled {
-            await sleep(step)
-        }
-        return gate()
-    }
-
-    /// Whether a load that failed is made once more: only the first, only
-    /// in front, only when the gate was held around it, and never for a
-    /// client that was closed meanwhile.
-    static func loadsAgain(attempt: Int, closed: Bool, active: Bool, heldBefore: Bool, heldAfter: Bool) -> Bool {
-        attempt == 0 && !closed && active && (heldBefore || heldAfter)
     }
 
     private func gaveUp(_ request: String, _ cause: String) {
@@ -252,8 +192,13 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
     /// `GET /api/asr/status`. An instance without the `consent` field
     /// predates the consent question and is refused (`olderAvibe`).
     func status() async throws -> Status {
-        try Self.parseStatus(try await request("GET", "/api/asr/status"))
+        let status = try Self.parseStatus(try await request("GET", "/api/asr/status"))
+        dedupeWindow = status.dedupeWindow
+        return status
     }
+
+    /// What the last `status()` said of repeated sends (`Status.dedupeWindow`).
+    private(set) var dedupeWindow: TimeInterval?
 
     static func parseStatus(_ response: Response) throws -> Status {
         try check(response)
@@ -269,7 +214,15 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
         case "declined": consent = .declined
         default: consent = .notAsked
         }
-        return Status(available: body["available"] as? Bool == true, consent: consent)
+        // Whole hours, 1 to 168; anything else says nothing.
+        let hours = (body["client_message_id_hours"] as? NSNumber).flatMap { number -> Int? in
+            guard CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue == Double(number.intValue) else { return nil }
+            return number.intValue
+        }
+        return Status(
+            available: body["available"] as? Bool == true, consent: consent,
+            dedupeWindow: hours.flatMap { (1...168).contains($0) ? TimeInterval($0) * 3600 : nil }
+        )
     }
 
     /// `POST /api/asr/transcribe` with the whole take; the instance relays
@@ -308,6 +261,24 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
                 ?? Self.mainSessionID)
     }
 
+    /// JSON body for `POST /api/sessions/<id>/messages`. Carries `dictationID`
+    /// as `metadata.client_message_id` so retries of the same take share one
+    /// idempotency key.
+    func messagePayload(
+        _ text: String, capture: String? = nil, timing: String? = nil, earlier: String? = nil,
+        spokenAt: String? = nil
+    ) -> [String: Any] {
+        var metadata: [String: Any] = [
+            "input": "voice",
+            "client_message_id": dictationID,
+        ]
+        if let capture { metadata["capture_attempt"] = capture }
+        if let timing { metadata["capture_timing"] = timing }
+        if let earlier { metadata["capture_earlier"] = earlier }
+        if let spokenAt { metadata["spoken_at"] = spokenAt }
+        return ["text": text, "metadata": metadata]
+    }
+
     /// Posts the words as a spoken message. The reply arrives over the
     /// instance's usual notifications.
     ///
@@ -322,11 +293,10 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
         let draft = (before?.status == 200 ? before?.json?["text"] as? String : nil) ?? ""
         let response = try await request(
             "POST", sessionPath + "/messages",
-            json: ["text": text, "metadata": ["input": "voice"]
-                .merging(capture.map { ["capture_attempt": $0] } ?? [:], uniquingKeysWith: { $1 })
-                .merging(timing.map { ["capture_timing": $0] } ?? [:], uniquingKeysWith: { $1 })
-                .merging(earlier.map { ["capture_earlier": $0] } ?? [:], uniquingKeysWith: { $1 })
-                .merging(spokenAt.map { ["spoken_at": $0] } ?? [:], uniquingKeysWith: { $1 })]
+            json: messagePayload(
+                text, capture: capture, timing: timing, earlier: earlier, spokenAt: spokenAt
+            ),
+            unsent: .notSent
         )
         try Self.check(response)
         guard !draft.isEmpty else { return }
@@ -343,7 +313,8 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
         )
     }
 
-    /// The WebView a store transition must wait for.
+    /// The WebView an account change must wait for: its store holds the
+    /// copy of the account's session, and ends with it.
     var releaseBarrier: WebsiteDataStoreReleaseBarrier? {
         webView.map { WebsiteDataStoreReleaseBarrier(webViews: [$0]) }
     }
@@ -406,14 +377,97 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
         _ method: String,
         _ path: String,
         json: [String: Any]? = nil,
-        deadline: TimeInterval = 15
+        deadline: TimeInterval = 15,
+        unsent: Failure? = nil
     ) async throws -> Response {
         let label = "\(method) \(path)"
         guard !closed else {
             gaveUp(label, "closed")
             throw Failure.closed
         }
-        try await ensureReady(for: label)
+        // `unsent`: what is thrown where the request was provably never
+        // made (no document to make it in), instead of `offline`.
+        do {
+            try await ensureReady(for: label)
+        } catch let failure as Failure where failure != .closed {
+            throw unsent ?? failure
+        }
+        var bodyString: Any = NSNull()
+        if let json {
+            let data = try JSONSerialization.data(withJSONObject: json)
+            bodyString = String(decoding: data, as: UTF8.self)
+        }
+        let response = try await fetch(label, method, path, bodyString, deadline, unsent: unsent)
+        // The instance says there is no session: the copy may be older than
+        // the account's. A take that is kept keeps its client, and the user
+        // may have signed in since it was copied. So the session is copied
+        // again and the request made once more: once for each request (the
+        // instance refused the first before doing anything with it), and
+        // into the store of the document that is current by then (one
+        // whose process ended meanwhile is loaded again, with its own copy).
+        //
+        // From here the request's fate is known, refused, until it is made
+        // again: whatever keeps it from being made again leaves the
+        // instance's answer standing, and is never thrown as unreachable (a
+        // message POST would then count as one that may have arrived).
+        guard Self.asksForTheSessionAgain(response), !closed else {
+            return response
+        }
+        guard try await readyAgain(for: label) else {
+            return response
+        }
+        guard !closed, let webView else {
+            gaveUp(label, "closed")
+            throw Failure.closed
+        }
+        let copied = await copySessionAgain(into: webView)
+        guard !closed else {
+            gaveUp(label, "closed")
+            throw Failure.closed
+        }
+        switch copied {
+        case .copied:
+            guard try await readyAgain(for: label) else {
+                return response
+            }
+            // The first was refused: if this one is not made either,
+            // nothing arrived.
+            return try await fetch(label, method, path, bodyString, deadline, unsent: unsent)
+        case .none:
+            // The account has no session either: the instance's answer stands.
+            return response
+        case .noAnswer:
+            // Whether the account has a newer session could not be read.
+            gaveUp(label, "session no_answer after 401")
+            return response
+        }
+    }
+
+    /// Whether the document is ready for a request that is to be made
+    /// again. `false` when it could not be made ready (its process ended
+    /// and the load failed); a closed client still says so.
+    private func readyAgain(for label: String) async throws -> Bool {
+        do {
+            try await ensureReady(for: label)
+            return true
+        } catch Failure.closed {
+            throw Failure.closed
+        } catch {
+            return false
+        }
+    }
+
+    /// The instance's answer to a request with no session, or with one it
+    /// no longer takes (`vibe/ui_server.py`).
+    private static func asksForTheSessionAgain(_ response: Response) -> Bool {
+        response.status == 401 && response.errorCode == "remote_access_login_required"
+    }
+
+    /// One fetch in the instance document.
+    private func fetch(
+        _ label: String, _ method: String, _ path: String, _ bodyString: Any, _ deadline: TimeInterval,
+        unsent: Failure? = nil
+    ) async throws -> Response {
         guard !closed else {
             gaveUp(label, "closed")
             throw Failure.closed
@@ -424,14 +478,9 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
             WebOrigin(url: current, requiresHTTPS: false) == target.origin
         else {
             gaveUp(label, "nodoc")
-            throw Failure.offline
+            throw unsent ?? Failure.offline
         }
         let startedAt = Date()
-        var bodyString: Any = NSNull()
-        if let json {
-            let data = try JSONSerialization.data(withJSONObject: json)
-            bodyString = String(decoding: data, as: UTF8.self)
-        }
         let raw: Any?
         do {
             raw = try await webView.callAsyncJavaScript(
@@ -472,6 +521,34 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
             gaveUp(label, cause)
         }
         return Response(status: status, json: body, redirected: redirected)
+    }
+
+    /// The account's session, copied into `store` (`InstanceSessionCopy`).
+    private func copySession(into store: WKWebsiteDataStore) async -> InstanceSessionCopy.Outcome {
+        await InstanceSessionCopy.copy(
+            from: WKWebsiteDataStore(forIdentifier: target.storeIdentifier),
+            to: store,
+            host: target.origin.host
+        )
+    }
+
+    /// The copy after the instance's "no session": one at a time, shared by
+    /// the requests whose refusal overlaps it. A closed client reads
+    /// nothing of the account's store.
+    private func copySessionAgain(into webView: WKWebView) async -> InstanceSessionCopy.Outcome {
+        if let sessionCopyingAgain {
+            return await sessionCopyingAgain.value
+        }
+        let store = webView.configuration.websiteDataStore
+        let copy = Task { @MainActor in
+            self.closed ? .noAnswer : await self.copySession(into: store)
+        }
+        sessionCopyingAgain = copy
+        let outcome = await copy.value
+        if sessionCopyingAgain == copy {
+            sessionCopyingAgain = nil
+        }
+        return outcome
     }
 
     /// Same-origin fetch from the instance document. A mutating request
@@ -530,47 +607,24 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
 
     private func makeReady(for label: String) async throws {
         loadingFor = label
-        // In front, a load that failed while the listener was held (it was
-        // issued, or it ended, in the return's window) is made once more
-        // after the gate settles; both waits share one `gateWait`. In the
-        // background the gate is always held and nothing is made twice.
-        let deadline = ContinuousClock.now + Self.gateWait
-        for attempt in 0..<2 {
-            let waitedFrom = Date()
-            let settled = await Self.settledGate(
-                gate: gate, isActive: isActive, sleep: sleep,
-                limit: max(deadline - ContinuousClock.now, .zero)
-            )
-            let waited = Int(Date().timeIntervalSince(waitedFrom) * 1000)
-            guard !closed else {
-                gaveUp(label, "closed")
-                throw Failure.closed
-            }
-            if settled == .fault {
-                gaveUp(label, "direct_fault")
-                throw Failure.directFault
-            }
-            if waited >= 50 { gaveUp(label, "gate \(settled == .held ? "held" : "open") after \(waited)ms") }
-            do {
-                try await load()
-                ready = true
-                return
-            } catch Failure.offline where Self.loadsAgain(
-                attempt: attempt, closed: closed, active: isActive(),
-                heldBefore: settled == .held, heldAfter: gate() == .held
-            ) {
-                continue
-            }
+        let ends = contentProcessEnds
+        try await load()
+        // The page's process ended while the session was being copied (the
+        // load itself had finished): not ready over a dead page. The next
+        // request loads again.
+        guard contentProcessEnds == ends else {
+            gaveUp(label, "webcontent")
+            throw Failure.offline
         }
+        ready = true
     }
 
     private func load() async throws {
+        // A store of this client's own, in memory, with no route of the App.
+        let store = WKWebsiteDataStore.nonPersistent()
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = WKWebsiteDataStore(
-            forIdentifier: target.storeIdentifier
-        )
+        configuration.websiteDataStore = store
         let webView = WKWebView(frame: .zero, configuration: configuration)
-        DirectWebViewRegistry.shared.register(webView)
         webView.navigationDelegate = self
         self.webView?.navigationDelegate = nil
         self.webView = webView
@@ -582,6 +636,32 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
                 cachePolicy: .reloadIgnoringLocalCacheData,
                 timeoutInterval: 10
             ))
+        }
+        // The document first (it needs no session), the session after it,
+        // and only then a request. The order matters: in a process that has
+        // made no WebView yet (launched in the background for a take),
+        // WebKit answers a read of the account's cookies at once with none,
+        // and with what the store holds only once something has been loaded
+        // (measured 2026-11-30, docs/plans/remote-direct-ios.md section 8).
+        // Copied before the load, a signed-in account read as signed out.
+        //
+        // A client closed since the load finished (a sign-out, an account
+        // change) reads nothing of the account's store.
+        guard !closed else {
+            gaveUp(loadingFor, "closed")
+            throw Failure.closed
+        }
+        let copied = await copySession(into: store)
+        guard !closed else {
+            gaveUp(loadingFor, "closed")
+            throw Failure.closed
+        }
+        // Nothing is known of the session and nothing has been asked yet,
+        // so nothing is asked without it: a 401 here would read as signed
+        // out. (Once the instance has answered 401, that answer stands.)
+        if copied == .noAnswer {
+            gaveUp(loadingFor, "session no_answer")
+            throw Failure.offline
         }
     }
 
@@ -629,6 +709,7 @@ final class VoiceCaptureInstanceClient: NSObject, WKNavigationDelegate {
     nonisolated func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         Task { @MainActor in
             ready = false
+            contentProcessEnds += 1
             gaveUp(loadingFor, "webcontent")
             finishLoad(.failure(Failure.offline))
         }

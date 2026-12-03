@@ -101,6 +101,31 @@ Task 归属于创建它的 Session（创建方未知或已不存在时归属于�
 Show Page 按 Session id 归属；Watch 和 Task 的归属与 Workbench 的“只看本会话”一致。
 `vibe harness status` 会保留控制器故障，以及涉及该 Session 的工作目录冲突。
 
+### 谁在做什么：`vibe who`
+
+`vibe who` 显示这台机器上此刻的情况：每个伙伴和它手上的事；每个正在运行或最近活跃的
+Session 在做什么、在等什么、是谁开的。Session 写成 `#<session-id>`，伙伴写成
+`@<bot:handle>`，在 Web 和 IM 上显示为可点开的标题和名字。
+
+```bash
+vibe who                      # 伙伴，然后是你的 Session，再是其他正在运行的（最多 12 行）
+vibe who --all                # 伙伴，以及其他所有正在运行或最近 24 小时活跃过的 Session
+vibe who --bot product        # 一个伙伴：它手上的事和它派出的 Session
+vibe who --session-id ses3eqbd6mtfe   # 一个 Session 的全部字段
+vibe who --json               # 同样的内容，数据格式
+vibe who set 'Waiting for review on PR 4539'   # 这个 Session 自己的一行
+vibe who set --clear
+```
+
+`doing` 是 Session 最近自己写的那一行；没写过，或者已经过时，就显示目标：开启或者最近改变
+这个 Session 方向的那条消息的第一行。自己写的一行在之后三个 Turn 内、或者两小时的活动内
+算有效；超出后改回显示目标，原来那行标为 `possibly stale`。`last` 是最近一条回复的第一句。
+`waits` 列出它挂着的 Watch、Task，以及它派出、还没结束的 Session。取自对话的文字按对话记录
+的方式脱敏，任何一行都不调用模型生成。
+
+`vibe who set` 只能写调用者自己那个 Session 的一行：这一行是 Session 对自己的说明。和其他
+伙伴命令一样，`vibe who` 只对实例的 Owner 开放。
+
 ### 由服务执行的变更
 
 `vibe agent run`、`vibe task add|update|pause|resume|run|remove`、
@@ -345,6 +370,7 @@ vibe data query --sql-file query.sql --limit 50
 | `transcript` | `session_id`、`at`、`role`、`kind`、`text`、`turn_id`、`message_id` | 所有有正文的消息，`at` 是送达时间。`role` 为 `user`、`agent` 或 `harness`（Avibe 投递的输入：其他 Agent 的任务说明、回调、Watch 或 Task）；`kind` 是消息类型，例如 Agent 的回复是 `result`。 |
 | `turns` | `session_id`、`turn_id`、`started_at`、`ended_at`、`outcome`、`input`、`reply` | 每个有记录的 Agent 回合一行：它收到的原文和最终回复。没有回合记录的更早历史在 `transcript` 里。 |
 | `_cache_rows` | 内部来源视图 | 把响应、attempt 和 fork-turn 行规范化；稳定的对外查询应使用 `cache_requests`。 |
+| `request_uploads` | `request_id`、`session_id`、`turn_id`、`at`、`purpose`、`successful_wires` | Vibey 适配器已完成的 HTTP POST，包括没有会话的调用。展开 JSON 数组可按实际服务 Source 汇总请求体字节数；`NULL` 表示未知。仅含上传回执的记录不参与缓存统计。 |
 | `cache_requests` | `request_id`、`session_id`、`turn_id`、`at`、`started_at`、`provider`、`protocol`、`model`、`purpose`、分类/事实、估值 | 每个 Vibey 请求的缓存事实和当前价目表估值。缺少 `cache` 对象的旧行会明确标为 `timestamp_inferred`；`valuation` 是 JSON，可能是下限或没有 USD 值。 |
 
 两个函数用来处理长文本。`excerpt(text, 'term')` 返回 `text` 中第一个匹配 `term`
@@ -377,6 +403,16 @@ vibe data cache
 vibe data cache --since 30d --until 2026-10-31T00:00:00Z
 vibe data cache --session-id sesk8m4q2p7x --model claude-opus-5-5
 ```
+
+默认时间范围按请求**开始**时间计算，可能读取全部历史。若要限制读取范围，改用响应或审计行的**创建**时间：
+
+```bash
+vibe data cache --creation-window --since 24h --lookback-hours 1
+window_sql=$(vibe data cache --creation-window --since 24h --print-sql)
+vibe data query --sql "SELECT temperature, count(*) AS requests FROM ($window_sql) GROUP BY temperature"
+```
+
+创建时间范围含 `--since`、不含 `--until`。长请求按写入时间归入窗口；空闲时间、温度和分类仍依据请求开始时的事实。旧记录与同一 Session、provider、model 在窗口结束前写入的上一条请求比较，默认额外向前查一小时。找不到上一条时分类为 `unknown`，`missed_prefix_tokens` 为 NULL。`--print-sql` 不读取数据库。只在外层过滤 `cache_requests.at`，即使加 `LIMIT`，也不能限制历史比较范围。
 
 报告按服务路由汇总请求事实，包含空闲区间、active/passive/provider-miss/estimated-miss 分类、原因、
 TTL 写入桶、按 tier 的提示词新鲜度，以及支持指定 lifetime 的 what-if 估算。费用使用
@@ -581,6 +617,14 @@ vibe remote stop
 
 这些子命令加 `--json` 时输出 JSON 信封。
 
+要重新绑定一台电脑，请在那台电脑的终端里手动运行（SSH 登录也可以）：
+
+```bash
+vibe remote rebind
+```
+
+它会显示这台电脑绑定的是哪个 Avibe、绑定处于什么状态。继续绑定同一个 Avibe 要在浏览器里完成：用浏览器打开这台电脑本机地址上的 Avibe，进入「设备」页；命令会说明做法，包括没有浏览器的服务器如何用 SSH 端口转发。命令本身提供的是「作为一台新电脑重新绑定」：先列出会失去和会保留的东西，要求输入 `yes`，在 avibe.bot 上删除这台电脑的 Avibe（名字为拥有它的账号保留 30 天），然后给出一个链接，等你在 avibe.bot 上确认，再请你在终端里确认它显示的账号和域名。它不能由 Agent、定时任务、脚本或管道运行。`vibe remote status` 出现 `Binding:` 一行时，指的就是这条命令。命令的提示是英文。
+
 ### `vibe screenshot`
 
 截取本机桌面并保存为 PNG 文件。
@@ -687,11 +731,11 @@ vibe task remove <task-id>
 IM 频道或话题，请用 `--create-session`（或 `--create-session-per-run`）配合
 `--scope-id` 创建。
 
-纯命令任务（`--on-failure none`，即默认值）不会套用上面这条调用方 Session 默认，
-也不接受 session、scope 或 agent 相关参数。执行成功时完全静默；执行失败会记录一条
-持久化的失败通知，并在通知中写明命令与退出码。若使用
-`--on-failure agent --message '<处理说明>'`，失败会改为触发一次携带失败报告的 Agent
-turn，并由该 turn 取代这次执行的失败通知。`vibe task update` 可以修改命令任务的
+新建周期命令不需要传失败处理参数。第一次失败只记入运行历史；同一错误连续出现第二次，Avibe 会交给创建任务的会话，也可以用 `--session-id` 指定维护会话。没有维护会话或交接失败时，改发失败通知。之后同错不重复报告；运行成功后清除记录，换一种错误则重新计数。一次性命令失败立即通知。
+
+显式指定 `--on-failure none` 仍然每次失败都发通知；`--on-failure agent` 仍然每次都启动 Agent。已有任务保留原策略：旧版本没有区分省略参数和显式指定 `none`。
+
+`vibe task update` 可以修改命令任务的
 `--shell`、argv、`--timeout` 或 `--cwd`，但在 message 形态与 command 形态之间切换、
 或修改 `--on-failure`，都会被拒绝——请删除任务后重新创建。
 
@@ -706,7 +750,7 @@ Session：
   同时决定这个 Session 的目录，也就是升级 turn 会和命令跑在同一个目录。如果希望
   Session 继承目录，请改用 `--same-scope` / `--scope-id` 指定 scope 并省略 `--cwd`。
 
-不传该参数时，绑定了 Session 的命令会跟随那个 Session 的目录（该目录在触发时实时
+不传该参数时，采用默认失败策略且绑定已有维护会话的周期命令保留创建时的目录。显式选 `agent` 并绑定已有会话的命令会跟随该会话的目录（该目录在触发时实时
 读取，因此在那个会话里执行 `/setcwd` 会让任务换个地方运行），其他命令则记录你执行
 `vibe task add` 时所在的目录。对 message 任务，`--cwd` 仍然用于放置它创建的
 Session，且在目标 Session 已存在时仍然会被拒绝。
@@ -811,9 +855,9 @@ vibe bot remove cso
   角色、模型或指令用 `vibe agent update` 修改。
 - `remove` 移出伙伴，保留 Agent、Session 和目录。主伙伴不能移出。
 
-除主伙伴外，最多 5 位伙伴。已有 5 位时，`create` 和 `set` 会以 `bot_limit_reached`
+除主伙伴外，最多 8 位伙伴。已有 8 位时，`create` 和 `set` 会以 `bot_limit_reached`
 拒绝；用 `remove` 移出一位即可空出位置（它的对话和记忆都会保留，重新设为伙伴后接上）。
-已经超过 5 位的安装会保留所有伙伴，只是要等少于 5 位后才能再添加。
+已经超过 8 位的安装会保留所有伙伴，只是要等少于 8 位后才能再添加。
 
 伙伴创建后代号不再改变：它的 Session 是 `ses_<handle>`，目录是
 `~/.avibe/bots/<handle>/`。主伙伴的 Session 是 `ses_main`。Agent 作为伙伴期间保持

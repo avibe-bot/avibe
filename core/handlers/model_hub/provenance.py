@@ -30,6 +30,7 @@ from vibe.i18n import t as i18n_t
 from .adapter import RawCallOutcome, sanitize_response_correlation_ids
 from .classification import (
     UPSTREAM_MACHINE_ERROR_CODES,
+    UPSTREAM_POLICY_CODES,
     ResolutionDecision,
     ResolutionReason,
     machine_error_codes,
@@ -81,6 +82,25 @@ class HopOrigin:
     # from the snapshot the origin came from. In memory only: never in
     # ``payload()``, the served-hop header, or persisted provenance.
     identity: str = field(default="", compare=False, repr=False)
+    source_kind: str = field(default="unknown", compare=False)
+
+    @staticmethod
+    def classify_source(kind: str, vendor: str, base_url: str | None) -> str:
+        """Classify the selected Source, never its display name, credential or the gateway URL."""
+        if kind == "subscription":
+            return "subscription"
+        if kind != "api_key":
+            return "unknown"
+        from vibe.model_hub_runtime.api_key_vendors import is_official_api_key_endpoint, official_api_key_base_url
+
+        try:
+            official = official_api_key_base_url(vendor)
+            if official and (not base_url or is_official_api_key_endpoint(vendor, base_url)):
+                return "official_api_key"
+            return "relay_key" if base_url else "unknown"
+        except (OSError, ValueError):
+            # A missing or unreadable catalog must not turn diagnostics into a routing failure.
+            return "unknown"
 
     def payload(self) -> dict[str, str]:
         return {"provider": self.provider, "api": self.api, "model": self.model}
@@ -95,7 +115,7 @@ class HopOrigin:
         # ensure_ascii makes character count equal to wire byte count.
         if len(value) > SERVED_HOP_HEADER_MAX_BYTES:
             raise ServedHopHeaderTooLarge("Served-hop header exceeds its transport bound")
-        return {SERVED_HOP_HEADER: value}
+        return {SERVED_HOP_HEADER: value, "x-avibe-source-kind": self.source_kind}
 
 
 # The user ended the turn: a Stop, or turning its backend off. Its outcome is
@@ -261,6 +281,14 @@ TURN_OUTCOME_RENDERING_AUTHORITY: dict[str, TurnOutcomeRenderingRule] = {
         connection_failure_key="modelHub.launch.last_connection_failure",
         passthrough_model_key="modelHub.launch.passthrough_model_unlisted",
     ),
+    "turn.refused": TurnOutcomeRenderingRule(
+        outcome="exhausted", discriminator="request_refused",
+        copy_keys=(("default", "modelHub.launch.request_refused"),),
+    ),
+    "turn.streamed_refusal": TurnOutcomeRenderingRule(
+        outcome="failed_terminal", discriminator="request_refused",
+        copy_keys=(("default", "modelHub.launch.request_refused"),),
+    ),
     "turn.request_nonfallback": TurnOutcomeRenderingRule(
         outcome="failed_terminal",
         discriminator="request_nonfallback",
@@ -341,6 +369,7 @@ class TurnOutcomeProjectionInput:
     last_upstream_failure: TurnUpstreamFailure | None = None
     # Display-only inventory context; never a verdict about why upstream failed.
     passthrough_model: str | None = None
+    refused_sources: tuple[str, ...] = ()
 
 
 def turn_outcome_failing_source_id(projection: TurnOutcomeProjectionInput) -> str | None:
@@ -418,6 +447,7 @@ def produce_turn_outcome(
     stream_started: bool = False,
     source_transition_persisted: bool | None = None,
     upstream_detail: str | None = None,
+    refused_sources: tuple[str, ...] = (),
     last_upstream_failure: TurnUpstreamFailure | None = None,
 ) -> TurnOutcomeProjectionInput:
     """Produce complete terminal facts from one authoritative matrix row."""
@@ -490,8 +520,9 @@ def produce_turn_outcome(
             if "upstream_detail" in variants and upstream_detail
             else None
         ),
+        refused_sources=refused_sources,
         last_upstream_failure=(
-            last_upstream_failure if rule.upstream_failure_key is not None else None
+            last_upstream_failure if rule.upstream_failure_key is not None or refused_sources else None
         ),
         # Names the hop that failed last, so a mapped target or a later fallback
         # hop is attributed exactly; a connection failure is no upstream answer.
@@ -704,17 +735,20 @@ def render_turn_outcome_copy(
         # safe upstream text remain in provenance for the existing failure details.
         return i18n_t(rule.passthrough_model_key, language, model=projection.passthrough_model)
     params = dict(copy.params)
+    if projection.refused_sources:
+        params["source"] = i18n_t("modelHub.hostedTools.listSeparator", language).join(projection.refused_sources)
     blockers = params.get("blockers", ())
     if isinstance(blockers, tuple):
+        blocker_separator = i18n_t("modelHub.blockerSeparator", language)
         rendered = []
         for blocker in blockers:
             if not isinstance(blocker, TurnSupplyBlocker):
                 continue
             label = event_reason_label(blocker.reason, language)
             rendered.append(
-                f"{blocker.source}: {label}" if blocker.source else label
+                f"{blocker.source}{blocker_separator}{label}" if blocker.source else label
             )
-        params["blockers"] = ", ".join(rendered)
+        params["blockers"] = i18n_t("modelHub.blockerJoiner", language).join(rendered)
     if params.get("backend"):
         params["backend"] = display_name_for_backend(params["backend"])
     text = i18n_t(copy.key, language, **params)
@@ -1379,6 +1413,13 @@ class TurnCorrelationRegistry:
                     matches and credential.scope_key[0] == backend
                 )
             return authorized
+
+    def credential_scope(self, backend: str, token: str) -> Optional[str]:
+        """The process scope a token was minted for, or None when it answers for nothing."""
+
+        with self._lock:
+            credential = self._credential(backend, token)
+            return credential.scope_key[1] if credential is not None else None
 
     def _credential(self, backend: str, token: str) -> Optional[GatewayCredential]:
         """Resolve a token to what it answers for; call under `_lock`."""
@@ -2681,6 +2722,12 @@ class TurnCorrelationRegistry:
                 "upstream_detail": outcome.upstream_detail
             } if outcome.upstream_detail else {}
             detail.update(_response_correlation_payload(outcome.response_correlation_ids))
+            if outcome.upstream_policy_code in UPSTREAM_POLICY_CODES:
+                # Preserve the exact refusal even when routing classified the attempt by
+                # its generic envelope type (or by HTTP status when the type was absent).
+                detail["upstream_error_code"] = outcome.upstream_policy_code
+                if outcome.error_type in UPSTREAM_MACHINE_ERROR_CODES:
+                    detail["upstream_error_type"] = outcome.error_type
             logger.warning(
                 "Model Hub attempt failed turn=%s source=%s model=%s http_status=%s reason=%s "
                 "stream_started=%s detail=%s",
@@ -2697,12 +2744,13 @@ class TurnCorrelationRegistry:
                 )
                 return
             if decision.action == "surface":
-                observed_codes = machine_error_codes(outcome)
-                diagnostic_code = (
-                    "model_not_found"
-                    if decision.error_code == "upstream_request_invalid" and "model_not_found" in observed_codes
-                    else next((code for code in observed_codes if code in UPSTREAM_MACHINE_ERROR_CODES), None)
-                )
+                if "upstream_error_code" not in detail:
+                    observed_codes = machine_error_codes(outcome)
+                    detail["upstream_error_code"] = (
+                        "model_not_found"
+                        if decision.error_code == "upstream_request_invalid" and "model_not_found" in observed_codes
+                        else next((code for code in observed_codes if code in UPSTREAM_MACHINE_ERROR_CODES), None)
+                    )
                 trace.terminal_error = {
                     **identity.payload(),
                     "reason": _terminal_reason(decision),
@@ -2712,7 +2760,6 @@ class TurnCorrelationRegistry:
                         if type(outcome.http_status) is int and 100 <= outcome.http_status <= 599
                         else None
                     ),
-                    "upstream_error_code": diagnostic_code,
                     **detail,
                 }
                 trace.terminal_error_by = (request_id, trace.terminal_error)

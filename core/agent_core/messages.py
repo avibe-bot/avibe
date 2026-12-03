@@ -103,6 +103,9 @@ HOSTED_ERROR_CODES: tuple[str, ...] = (
     "fetch_refused",
     "fetch_unavailable",
     "fetch_sources_blocked",
+    # Settings › Experimental › Source filter (core/handlers/model_hub/source_filter.py).
+    "source_filter_blocked",
+    "source_filter_failed",
 )
 COST_BASES: tuple[str, ...] = ("reported", "list", "included")
 SOURCE_BILLINGS: tuple[str, ...] = ("monthly", "metered")
@@ -819,8 +822,8 @@ class Usage:
     # Transient provider diagnostics: only ModelResponse.cache persists these.
     # Keeping the canonical Usage shape unchanged permits older releases to read the transcript.
     cache_writes_by_ttl: Optional[Mapping[str, int]] = field(default=None, compare=False, repr=False)
-    # False when a provider exposed TTL detail but omitted the aggregate write total; the
-    # detail may be retained for diagnostics but must not be treated as complete billing input.
+    # False when the provider did not explicitly report the aggregate. TTL buckets, when
+    # present, are evidence for those buckets only, not a complete billing measurement.
     cache_write_total_reported: bool = field(default=True, compare=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -879,6 +882,8 @@ class AssistantMessage:
     hosted_render_omitted: tuple[str, ...] = field(default=(), compare=False, repr=False)
     #: Store-owned identity, stable across reload and shared fork ancestry; never serialized as canonical content.
     transcript_row_id: Optional[str] = field(default=None, compare=False, repr=False)
+    #: C-9 row metadata: the provider executed a tool whose opaque block could not be retained for replay.
+    hosted_call_unretained: bool = field(default=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         _require_blocks(self.content, (TextBlock, ThinkingBlock, ToolCallBlock, HostedToolBlock), "assistant message")
@@ -951,18 +956,16 @@ def text(value: str) -> TextBlock:
     return TextBlock(text=value)
 
 
-def has_reply(message: AssistantMessage, *, generated_images: bool = False) -> bool:
-    """Whether a turn's final response gives the user something: non-blank text, or, when it ended normally, the images
-    the turn's calls generated (``generated_images``), which are delivered with it. A refusal, safety or length stop
-    without text stays a failure, whatever the turn generated.
+def has_reply(message: AssistantMessage, *, generated_images: bool = False, reply_sent: bool = False) -> bool:
+    """Whether a Turn has replied: non-blank response text, or a normal stop after a tool delivered a reply or
+    generated images that will be delivered with the final. Neither tool effect excuses a failed stop.
 
-    The one rule for "the model replied". The loop decides it once for each response it commits, and the store's row
-    type and live settlement take that decision. A generated image is an ``image_generate`` tool result, never part of
-    the response itself, so only the turn knows of it.
+    The loop decides for each response; the store's row type and live settlement take the same decision.
+    Only the Turn knows its tool results; without those, the response stands for itself.
     """
     if any(isinstance(block, TextBlock) and block.text and block.text.strip() for block in message.content):
         return True
-    return generated_images and message.stop_reason == "stop"
+    return message.stop_reason == "stop" and (generated_images or reply_sent)
 
 
 # --- persisted form ---------------------------------------------------------
@@ -1420,6 +1423,7 @@ def message_from_dict(data: Mapping[str, Any]) -> Message:
             usage=usage_from_dict(f["usage"]) if "usage" in f else None,
             error_message=f.get("error_message"),
             hosted_summary=summary,
+            hosted_call_unretained=bool(unknown_hosted_tools) and summary is None,
             source_identity=f.get("source_identity"),
         )
     if role == "tool_result":

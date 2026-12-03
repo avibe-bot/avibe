@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 concurrency:
-  # One running full backstop finishes; only the newest pending master waits.
+  # Batch pending full master runs; an RC still needs its exact SHA green.
   group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && 'push' || github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -30,7 +30,17 @@ jobs:
     permissions:
       contents: read
     outputs:
+      native_path_receipt: ${{ steps.scope.outputs.native_path_receipt }}
+      advisory_ios: ${{ steps.scope.outputs.advisory_ios }}
+      desktop_bootstrap: ${{ steps.scope.outputs.desktop_bootstrap }}
+      portfolio: ${{ steps.scope.outputs.portfolio }}
+      sensitive: ${{ steps.scope.outputs.sensitive }}
+      unit_shards: ${{ steps.scope.outputs.unit_shards }}
+      unit_total: ${{ steps.scope.outputs.unit_total }}
+      dispatch_jobs: ${{ steps.scope.outputs.dispatch_jobs }}
+      unit_python: ${{ steps.scope.outputs.unit_python }}
       mode: ${{ steps.scope.outputs.mode }}
+      docs_only: ${{ steps.scope.outputs.docs_only }}
       plan: ${{ steps.scope.outputs.plan }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -39,6 +49,8 @@ jobs:
           fetch-depth: 2
       - name: Classify the complete change
         id: scope
+        env:
+          FAST_PR_ENABLED: ${{ vars.FAST_PR_ENABLED }}
         run: python3 scripts/ci_scope.py
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         if: steps.scope.outputs.docs_only == 'true'
@@ -52,19 +64,30 @@ jobs:
           python -m pip install --disable-pip-version-check pytest==9.0.3
           python -m pytest --noconftest -p no:cacheprovider -c /dev/null -q tests/test_repository_guidance.py
 
+  advisory-ios:
+    needs: changes
+    if: needs.changes.outputs.advisory_ios == 'run'
+    uses: ./.github/workflows/ios-shell.yml
+
   ios-shell:
     needs: changes
-    if: fromJSON(needs.changes.outputs.plan).jobs['ios-shell'] == 'run'
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['ios-shell'] == 'run'
     uses: ./.github/workflows/ios-shell.yml
+    with:
+      native-path-receipt: ${{ needs.changes.outputs.native_path_receipt }}
+      fast-native: ${{ github.event_name == 'pull_request' && needs.changes.outputs.portfolio == 'true' }}
 
   desktop-shell:
     needs: changes
-    if: fromJSON(needs.changes.outputs.plan).jobs['desktop-shell'] == 'run'
+    permissions:
+      contents: read
+      actions: read  # post-merge cache inventory; no cache-management writes
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['desktop-shell'] == 'run'
     uses: ./.github/workflows/desktop-shell.yml
 
   manifest-consistency:
     needs: changes
-    if: fromJSON(needs.changes.outputs.plan).jobs['manifest-consistency'] == 'run'
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['manifest-consistency'] == 'run'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -114,7 +137,7 @@ jobs:
 
   python-smoke:
     needs: changes
-    if: fromJSON(needs.changes.outputs.plan).jobs['python-smoke'] == 'run'
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['python-smoke'] == 'run'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -135,10 +158,62 @@ jobs:
       - name: Collect Python tests without running the unit suite
         run: bash scripts/ci_loopback_only.sh .venv/bin/python -m pytest --collect-only -q -m 'not integration' --ignore=tests/e2e tests
 
+  fast-gate:
+    needs: [changes, ruff, unit-test-shards, ui-checks, ui-tests, show-router-integration, npm-wrapper, migration-release-guard, build-linux-artifacts]
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: python3 scripts/ci_scope.py --portfolio-gate fast-gate
+
+  sensitive-proof:
+    permissions: {contents: read, actions: read}
+    needs: [changes, model-hub-hosted-wire, ui-browser-checks, windows-control-ipc, windows-model-hub, windows-agent, install-upgrade-shards, windows-install-smoke-runners, desktop-shell, ios-shell, manifest-consistency, unit-tests, install-upgrade-regression, windows-install-smoke]
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && (needs.changes.outputs.portfolio != 'true' || needs.changes.outputs.sensitive == 'true')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: python3 scripts/ci_scope.py --portfolio-gate sensitive-proof
+      - name: Identify a proposed channel manifest (including deletion)
+        id: engine
+        env:
+          EVENT_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          git fetch --no-tags --depth=2 origin "$GITHUB_SHA"
+          base="${EVENT_BASE:-$GITHUB_SHA^1}"
+          git rev-parse "$base^{commit}" >> /dev/null
+          if git diff --quiet "$base" "$GITHUB_SHA" -- patches/model-hub-engine-channel.json; then exit 0; else test "$?" = 1; fi
+          echo 'changed=true' >> "$GITHUB_OUTPUT"
+          echo "base=$(git rev-parse "$base")" >> "$GITHUB_OUTPUT"
+      - name: Use the trusted base validator, not code from the proposed manifest tree
+        if: steps.engine.outputs.changed == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.engine.outputs.base }}
+          path: trusted-validator
+          persist-credentials: false
+      - name: Check out the fixed producer as data
+        if: steps.engine.outputs.changed == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 275e150316765a3b5f1e467b249ccdca08327832
+          path: frozen-producer
+          persist-credentials: false
+      - name: Validate designated rehearsal and installable assets before merge
+        if: steps.engine.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ steps.engine.outputs.base }}
+        run: python3 -I trusted-validator/scripts/model_hub_engine_manifest_publish.py preflight --repo . --base "$BASE" --harness frozen-producer
+
   master-full-backstop:
     runs-on: ubuntu-latest
     if: always() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    needs: [changes, ruff, memory-insight-contract, show-router-integration, build-linux-artifacts, migration-release-guard, npm-wrapper, ui-checks, manifest-consistency, python-smoke, model-hub-hosted-wire, model-hub-lifecycle-native, unit-test-shards, ui-tests, scenario-evidence, ui-browser-checks, ios-shell, desktop-shell, install-upgrade-shards, web-fetch-runtime, web-fetch-macos, windows-install-smoke-runners, windows-agent, windows-model-hub, windows-control-ipc, unit-tests, install-upgrade-regression, windows-install-smoke]
+    needs: [changes, ruff, show-router-integration, build-linux-artifacts, migration-release-guard, npm-wrapper, ui-checks, manifest-consistency, python-smoke, model-hub-hosted-wire, model-hub-lifecycle-native, unit-test-shards, ui-tests, scenario-evidence, ui-browser-checks, ios-shell, desktop-shell, install-upgrade-shards, web-fetch-runtime, web-fetch-macos, windows-install-smoke-runners, windows-agent, windows-model-hub, windows-control-ipc, unit-tests, install-upgrade-regression, windows-install-smoke]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Certify this exact SHA only after every full-scope job succeeded
@@ -146,53 +221,9 @@ jobs:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: python3 scripts/ci_scope.py --gate master-full-backstop
 
-  memory-insight-contract:
-    needs: changes
-    if: fromJSON(needs.changes.outputs.plan).jobs['memory-insight-contract'] == 'run'
-    # Repository branch protection still requires this historical context name.
-    # An administrator can rename that requirement after this compatibility job
-    # has landed; the job itself is a substantive removal contract, not a shim.
-    runs-on: ubuntu-latest
-    # Every pytest run in this job writes its junit report here (tests/conftest.py).
-    env:
-      AVIBE_CI_JUNIT_DIR: ${{ github.workspace }}/ci-junit
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - name: Prepare hermetic UI asset placeholder
-        run: |
-          mkdir -p ui/dist
-          printf '%s\n' '<!doctype html><html><body></body></html>' > ui/dist/index.html
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: "3.12"
-      - name: Install pinned uv
-        run: |
-          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: ~/.cache/uv
-          key: ${{ runner.os }}-${{ runner.arch }}-ci-uv-0.13.7-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
-      - name: Install package and test dependencies
-        run: uv pip install --system -e . --group dev
-      - name: Validate removed-feature compatibility contract
-        run: |
-          pytest -q tests/test_memory_removal.py tests/test_admin_notifications.py \
-            tests/test_message_facts_generic.py
-
-      # Read by scenario-evidence, which proves each covered scenario row's
-      # evidence ran (scripts/ci_scenario_evidence.py).
-      - name: Upload junit reports
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: junit-${{ github.job }}-${{ strategy.job-index }}
-          path: ci-junit/
-          if-no-files-found: ignore
-          retention-days: 7
-
   ruff:
     needs: changes
-    if: fromJSON(needs.changes.outputs.plan).jobs['ruff'] == 'run'
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['ruff'] == 'run'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -210,7 +241,7 @@ jobs:
 
   web-fetch-runtime:
     needs: [changes, build-linux-artifacts]
-    if: fromJSON(needs.changes.outputs.plan).jobs['web-fetch-runtime'] == 'run'
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['web-fetch-runtime'] == 'run'
     uses: ./.github/workflows/web-fetch-runtime.yml
     with:
       platforms: >-
@@ -220,7 +251,7 @@ jobs:
 
   web-fetch-macos:
     needs: [changes, build-linux-artifacts]
-    if: fromJSON(needs.changes.outputs.plan).jobs['web-fetch-macos'] == 'run'
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['web-fetch-macos'] == 'run'
     uses: ./.github/workflows/web-fetch-runtime.yml
     with:
       platforms: >-
@@ -229,7 +260,7 @@ jobs:
 
   ui-checks:
     needs: changes
-    if: fromJSON(needs.changes.outputs.plan).jobs['ui-checks'] == 'run'
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['ui-checks'] == 'run'
     name: ui-checks (static)
     runs-on: ubuntu-latest
     steps:
@@ -238,7 +269,9 @@ jobs:
         with:
           node-version: "26.13.1"
           cache: "npm"
-          cache-dependency-path: ui/package-lock.json
+          cache-dependency-path: |
+            ui/package-lock.json
+            desktop/package-lock.json
       - name: Validate UI types and static contracts
         working-directory: ui
         run: |
@@ -248,12 +281,23 @@ jobs:
           npm run typecheck:tests
           npm run typecheck:design
           npm run typecheck:e2e
+          npm run test:dev-event-proxy
+      - name: Validate desktop bootstrap build
+        if: needs.changes.outputs.desktop_bootstrap == 'run'
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run build
 
   ui-tests:
     needs: changes
-    if: fromJSON(needs.changes.outputs.plan).jobs['ui-tests'] == 'run'
-    name: ui-checks (tests)
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['ui-tests'] == 'run'
+    name: ui-checks (tests ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
@@ -265,11 +309,11 @@ jobs:
         working-directory: ui
         run: |
           npm ci
-          npm test
+          npm test -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}
 
   ui-browser-checks:
     needs: changes
-    if: fromJSON(needs.changes.outputs.plan).jobs['ui-browser-checks'] == 'run'
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['ui-browser-checks'] == 'run'
     # Browser interactions do not depend on lint, Vitest, or the production
     # bundle. Run alongside UI validation; the required unit-tests gate waits
     # for every lane, including failure/cancellation. Design captures stay manual.
@@ -287,47 +331,40 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Keep each suite's workers, server and type check unchanged. Four
-        # independent runners balance measured command wall times; see
-        # docs/plans/ci-browser-parallelism.md for the coverage contract.
+        # Keep each suite's workers, server and type check unchanged. Five
+        # independent runners hold the PR/master browser behavior & security
+        # gate (zero skips); layout, secondary-engine alignment, and pet-mini
+        # suites run on the scheduled nightly workflow instead.
+        # See docs/plans/ci-browser-parallelism.md for the coverage contract.
         include:
           - lane: 1
             suites: |
               # Chromium and WebKit (the macOS shell's engine).
               npm run test:safe-browser
-              npm run test:pet-mini
-              npm run test:chat-interactions
-              npm run test:inbox-return
+              npm run test:show-system-entry
+              # Rendering/previewing citations must issue zero requests to cited sites.
+              npm run test:citations -- --project=desktop citations-egress.spec.ts
           - lane: 2
             suites: |
-              npm run test:workbench-general -- sidebar-floating.spec.ts desktop-window-chrome.spec.ts composer-route-trigger.spec.ts skills-dialog.spec.ts bots.spec.ts project-expansion-return.spec.ts
-              # Against the built app: StrictMode's dev double-mount drops the picker's first open.
-              npm run test:workbench-general-build -- composer-mention-picker.spec.ts
-              npm run test:project-order
-              # Paging older history through the retained-window cap (Chromium, desktop and phone).
-              npm run test:chat-paging
-              npm run test:model-provider
-              npm run test:web-fetch
-              npm run test:voice-shortcut
+              # U1 update-check contract + unacknowledged-send data-loss and cross-reader proofs.
+              npm run test:workbench-general -- --project=chromium version-update-check.spec.ts unacknowledged-send.spec.ts
+              # Update-panel permission and host-installing guards.
+              npm run test:badge-triggers -- --project=desktop update-popover.spec.ts
           - lane: 3
             suites: |
-              npm run test:onboarding-fidelity -- hub-ownership.spec.ts provider-gate.spec.ts lineup.spec.ts mobile-otp.spec.ts
-              npm run test:home-media
-              npm run test:pdf-preview
-              # Motion of the shared surfaces: sheets, popovers, toasts (Chromium and WebKit).
-              npm run test:motion
-              npm run test:citations
-              npm run test:session-dot
-              npm run test:vault-integrity
+              # Vault Sandbox SRI/CSP integrity (19) and entry/Save-blur data proofs (12) on Chromium.
+              npm run test:vault-integrity -- --project=chromium integrity.spec.ts entry.spec.ts
           - lane: 4
             suites: |
-              # The Workbench shell measured in a browser (sidebar, Settings frame, phone home).
-              npm run test:workbench-general -- geometry.spec.ts native-keyboard.spec.ts
-              npm run test:badge-triggers
-              # What a real browser does with a retired address's answer (Chromium and WebKit).
+              # Setup Hub take-over, provider gate, mobile OTP lock, home-media data-loss proofs,
+              # and retired-address clearing (5 Chromium + 3 WebKit, zero skips).
+              npm run test:onboarding-fidelity -- --project=chromium hub-ownership.spec.ts provider-gate.spec.ts mobile-otp.spec.ts
+              npm run test:home-media -- media.spec.ts sheet-suspension.spec.ts
               npm run test:address-retired
-              npm run test:chat-selection
-              npm run test:chat-scroll
+          - lane: 5
+            suites: |
+              # Vault Sandbox SRI/CSP integrity (19) on WebKit (product-required second-engine proof).
+              npm run test:vault-integrity -- --project=webkit integrity.spec.ts
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -338,6 +375,7 @@ jobs:
           # to BROWSER_CHECKOUT in scripts/ci_docs_only.py.
           sparse-checkout: |
             /ui/
+            /vibe/ui_server.py
             /vibe/message_types.json
             /vibe/data/
             /assets/mascot/cloud-tuanzi-v2.png
@@ -368,9 +406,9 @@ jobs:
           JS
 
       - name: Test browser interactions
-        # The Model Hub catalog regression (about ten minutes) runs on the
-        # scheduled/manual model-hub-ui-regression workflow instead of blocking
-        # every PR. Its provider suite runs here, in lane 2.
+        # The Model Hub catalog regression, pet-mini shards, and non-gating
+        # layout/secondary-engine browser suites run on the scheduled/manual
+        # model-hub-ui-regression nightly workflow instead of blocking PRs/master.
         working-directory: ui
         run: |
           # Time the entire npm command (including built-app preparation), not
@@ -399,7 +437,7 @@ jobs:
 
   show-router-integration:
     needs: changes
-    if: fromJSON(needs.changes.outputs.plan).jobs['show-router-integration'] == 'run'
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['show-router-integration'] == 'run'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -438,7 +476,7 @@ jobs:
 
   build-linux-artifacts:
     needs: changes
-    if: fromJSON(needs.changes.outputs.plan).jobs['build-linux-artifacts'] == 'run'
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['build-linux-artifacts'] == 'run'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -515,18 +553,21 @@ jobs:
 
   unit-test-shards:
     needs: changes
-    if: fromJSON(needs.changes.outputs.plan).jobs['unit-test-shards'] == 'run'
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['unit-test-shards'] == 'run'
     name: unit-tests (Python ${{ matrix.python }}, ${{ matrix.shard }}/${{ matrix.shard-total }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        # Each Python version runs the full suite over 16 timing-balanced lanes,
-        # two per runner, under the same 20-minute job deadline.
-        python: ['3.12', '3.15']
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
-        shard-total: [8]
+        # Each Python version runs the full suite over two timing-balanced lanes
+        # per runner: 12 shards per Python on master (3.12 + 3.15 = 24 runners,
+        # 24 lanes/Python) and 15 shards on PRs (release-default 3.12 = 15
+        # runners, 30 lanes), under the same 20-minute job deadline.
+        # Forward compatibility runs on master, not PRs.
+        python: ${{ fromJSON(needs.changes.outputs.unit_python) }}
+        shard: ${{ fromJSON(needs.changes.outputs.unit_shards) }}
+        shard-total: ${{ fromJSON(needs.changes.outputs.unit_total) }}
     # Every pytest run in this job writes its junit report here (tests/conftest.py).
     env:
       AVIBE_CI_JUNIT_DIR: ${{ github.workspace }}/ci-junit
@@ -560,13 +601,15 @@ jobs:
         # jsonschema) cannot drift from pyproject.
         # Release dependency tests build/rebuild tiny wheel/sdist fixtures;
         # install their build frontends so those acceptance cases cannot skip.
-        run: uv pip install --system -e . --group dev hatchling hatch-vcs tomlkit editables
+        run: uv pip install --system --only-binary lxml -e . --group dev hatchling hatch-vcs tomlkit editables
 
       # Only the tests run with loopback alone, so no process a test starts can
       # reach past it; installing dependencies above still needs the network.
       # The single-threaded per-file suite left three of the runner's four vCPUs
       # idle; two planned lanes keep two file processes in flight per runner.
       - name: Run unit tests shard ${{ matrix.shard }}/${{ matrix.shard-total }}
+        env:
+          CI_PR_SHARD_WEIGHTS: ${{ needs.changes.outputs.mode == 'PR' }}
         run: bash scripts/ci_loopback_only.sh python scripts/ci_unit_test_lanes.py "${{ matrix.shard }}" "${{ matrix.shard-total }}" 2
 
       # Read by scenario-evidence, which proves each covered scenario row's
@@ -577,12 +620,12 @@ jobs:
         with:
           name: junit-${{ github.job }}-${{ strategy.job-index }}
           path: ci-junit/
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 7
 
   model-hub-hosted-wire:
     needs: changes
-    if: fromJSON(needs.changes.outputs.plan).jobs['model-hub-hosted-wire'] == 'run'
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['model-hub-hosted-wire'] == 'run'
     # A pull request that replaces the engine must not change how it passes
     # hosted tools through, unless labeled engine-hosted-wire-change
     # (docs/plans/model-hub-cpa-dependency.md). Any other change passes after
@@ -634,7 +677,7 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-ci-uv-0.13.7-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
       - name: Install package and test dependencies
         if: steps.manifest.outputs.changed == 'true'
-        run: uv pip install --system -e . --group dev
+        run: uv pip install --system --only-binary lxml -e . --group dev
       - name: Compare the hosted passthrough of both engines
         if: steps.manifest.outputs.changed == 'true'
         env:
@@ -657,7 +700,7 @@ jobs:
   model-hub-lifecycle-native:
     name: model-hub-lifecycle-native (${{ matrix.runner }})
     needs: changes
-    if: fromJSON(needs.changes.outputs.plan).jobs['model-hub-lifecycle-native'] == 'run'
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['model-hub-lifecycle-native'] == 'run'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     strategy:
@@ -744,8 +787,8 @@ jobs:
 
   unit-tests:
     runs-on: ubuntu-latest
-    needs: [changes, unit-test-shards, scenario-evidence, ui-checks, ui-tests, ui-browser-checks, model-hub-hosted-wire, model-hub-lifecycle-native, manifest-consistency, python-smoke, ios-shell, desktop-shell, ruff, memory-insight-contract, show-router-integration, build-linux-artifacts, migration-release-guard, npm-wrapper]
-    if: always()
+    needs: [changes, unit-test-shards, scenario-evidence, ui-checks, ui-tests, ui-browser-checks, model-hub-hosted-wire, model-hub-lifecycle-native, manifest-consistency, python-smoke, ios-shell, desktop-shell, ruff, show-router-integration, build-linux-artifacts, migration-release-guard, npm-wrapper]
+    if: always() && needs.changes.outputs.portfolio != 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Require exactly the results declared by this CI mode
@@ -761,13 +804,12 @@ jobs:
       - changes
       - model-hub-lifecycle-native
       - unit-test-shards
-      - memory-insight-contract
       - migration-release-guard
       - install-upgrade-shards
       - windows-model-hub
       - windows-control-ipc
       - windows-agent
-    if: always() && needs.changes.result == 'success' && fromJSON(needs.changes.outputs.plan).jobs['scenario-evidence'] == 'run'
+    if: always() && needs.changes.result == 'success' && fromJSON(needs.changes.outputs.dispatch_jobs)['scenario-evidence'] == 'run'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -793,7 +835,7 @@ jobs:
 
       # Deciding what a workflow's pytest command selects collects test modules.
       - name: Install package and test deps
-        run: uv pip install --system -e . --group dev
+        run: uv pip install --system --only-binary lxml -e . --group dev
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
@@ -807,7 +849,7 @@ jobs:
 
   migration-release-guard:
     needs: changes
-    if: fromJSON(needs.changes.outputs.plan).jobs['migration-release-guard'] == 'run'
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['migration-release-guard'] == 'run'
     runs-on: ubuntu-latest
     # Every pytest run in this job writes its junit report here (tests/conftest.py).
     env:
@@ -841,13 +883,15 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-ci-uv-0.13.7-py3.12-${{ hashFiles('pyproject.toml', 'uv.lock') }}
 
       - name: Install package and test deps
-        run: uv pip install --system -e . --group dev
+        run: uv pip install --system --only-binary lxml -e . --group dev
 
       - name: Guard the migration graph against every released version
         run: |
           set -o pipefail
           output="$RUNNER_TEMP/migration-release-guard.log"
-          python -m pytest tests/test_migration_release_guard.py tests/test_github_read_retry.py -ra | tee "$output"
+          python -m pytest tests/test_migration_release_guard.py tests/test_github_read_retry.py \
+            tests/test_device_health_release_compat.py tests/test_device_cutover_released.py \
+            tests/test_mobile_health_history.py::test_actual_4509_store_roundtrip_when_release_source_is_available -ra | tee "$output"
           # The release-history properties skip themselves when no tags are reachable so
           # the sharded unit job stays green on its shallow checkout. This job is the one
           # that supplies the history, so here a skip means the guard proved nothing.
@@ -874,7 +918,7 @@ jobs:
 
   npm-wrapper:
     needs: changes
-    if: fromJSON(needs.changes.outputs.plan).jobs['npm-wrapper'] == 'run'
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['npm-wrapper'] == 'run'
     # Fork PR code must never execute on a persistent self-hosted machine.
     runs-on: ubuntu-latest
     steps:
@@ -896,7 +940,7 @@ jobs:
     name: install-upgrade-regression (${{ matrix.suite }}, ${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     needs: [changes, build-linux-artifacts]
-    if: fromJSON(needs.changes.outputs.plan).jobs['install-upgrade-shards'] == 'run'
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['install-upgrade-shards'] == 'run'
     strategy:
       fail-fast: false
       matrix:
@@ -939,7 +983,7 @@ jobs:
 
       - name: Install package and test dependencies
         run: |
-          uv pip install --system dist/*.whl pytest
+          uv pip install --system ${{ runner.os == 'Linux' && '--only-binary lxml' || '' }} dist/*.whl pytest
 
       - name: Prepare Show Runtime manifest for fixture wheels
         if: runner.os == 'Linux'
@@ -977,6 +1021,10 @@ jobs:
       # Every matrix member must leave real test evidence for scenario-evidence.
       # Linux already runs the full installer suite; Mac owns the harness-safety
       # tests as well as the live 3.15 acceptance below.
+      - name: Verify the native UI listener lifecycle on macOS
+        if: runner.os == 'macOS'
+        run: python -m pytest -q tests/test_ui_listener_lifecycle.py
+
       - name: Verify Python 3.15 acceptance harness isolation on macOS
         if: runner.os == 'macOS'
         run: python -m pytest -q tests/test_python315_install_regression.py
@@ -1006,7 +1054,7 @@ jobs:
   install-upgrade-regression:
     runs-on: ubuntu-latest
     needs: [changes, install-upgrade-shards]
-    if: always()
+    if: always() && needs.changes.outputs.portfolio != 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Require exactly the results declared by this CI mode
@@ -1018,7 +1066,7 @@ jobs:
     name: windows-install-smoke (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     needs: [changes, build-linux-artifacts]
-    if: fromJSON(needs.changes.outputs.plan).jobs['windows-install-smoke-runners'] == 'run'
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['windows-install-smoke-runners'] == 'run'
     # Relevant PRs and full master both cover x64 and ARM; MG_THIN skips both.
     strategy:
       fail-fast: false
@@ -1222,7 +1270,7 @@ jobs:
   windows-install-smoke:
     runs-on: ubuntu-latest
     needs: [changes, windows-install-smoke-runners, web-fetch-runtime, web-fetch-macos, windows-agent, windows-model-hub, windows-control-ipc]
-    if: always()
+    if: always() && needs.changes.outputs.portfolio != 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Require exactly the results declared by this CI mode
@@ -1238,7 +1286,7 @@ jobs:
     name: windows-model-hub (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     needs: [changes, build-linux-artifacts]
-    if: fromJSON(needs.changes.outputs.plan).jobs['windows-model-hub'] == 'run'
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['windows-model-hub'] == 'run'
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -1343,7 +1391,7 @@ jobs:
   windows-control-ipc:
     runs-on: windows-latest
     needs: [changes, build-linux-artifacts]
-    if: fromJSON(needs.changes.outputs.plan).jobs['windows-control-ipc'] == 'run'
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['windows-control-ipc'] == 'run'
     # Every pytest run in this job writes its junit report here (tests/conftest.py).
     env:
       AVIBE_CI_JUNIT_DIR: ${{ github.workspace }}/ci-junit
@@ -1376,6 +1424,9 @@ jobs:
         with:
           node-version: "26.13.1"
 
+      - name: Verify the native UI listener lifecycle on Windows
+        run: python -m pytest -q tests/test_ui_listener_lifecycle.py
+
       - name: Verify Windows Computer Use process ownership and kernel pipes
         timeout-minutes: 5
         shell: pwsh
@@ -1401,6 +1452,13 @@ jobs:
       # the files the engine writes itself all depend on it.
       - name: Verify owner-private Model Hub state
         run: python -m pytest tests/test_private_fs.py tests/test_model_hub_state_private.py -q -ra
+
+      - name: Verify shared publication leases on native Windows
+        shell: pwsh
+        run: |
+          python -m pytest -q tests/test_binding_reset.py::test_two_senders_share_publication_lease --junitxml=ci-junit/publication-lease.xml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import xml.etree.ElementTree as E; cases=list(E.parse('ci-junit/publication-lease.xml').iter('testcase')); assert len(cases)==1 and cases[0].get('name')=='test_two_senders_share_publication_lease' and cases[0].find('skipped') is None, 'Native Windows publication lease case missing or skipped'"
 
       # Windows byte-range locks are mandatory and per-handle, so a lock taken
       # over the bytes of a record makes that record unreadable to every other
@@ -1500,7 +1558,7 @@ jobs:
     name: windows-agent (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     needs: changes
-    if: fromJSON(needs.changes.outputs.plan).jobs['windows-agent'] == 'run'
+    if: fromJSON(needs.changes.outputs.dispatch_jobs)['windows-agent'] == 'run'
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -1565,7 +1623,8 @@ jobs:
           -k "not without_walking_it and not bounded_by_lines and not stays_linear and not nfkc_expansion"
           tests/agent_core/tools/test_read.py tests/agent_core/tools/test_write_edit.py
           tests/agent_core/tools/test_file_kinds.py tests/agent_core/tools/test_normalize.py
-          tests/agent_core/tools/test_args.py
+          tests/agent_core/tools/test_args.py tests/agent_core/tools/test_database_file_reads.py
+          tests/test_file_browser_backend.py::test_entry_ops_handle_cyclic_symlink
 
       - name: Verify Vibey's tool lines
         run: python -m pytest -q -ra tests/test_vibey_agent.py -k relative_tool_path
@@ -1573,7 +1632,9 @@ jobs:
       # The job host's Windows backend: a job object instead of a process
       # group, and job files replaced and read in a way that cannot collide.
       - name: Verify the job host
-        run: python -m pytest -q -ra tests/agent_core/tools/test_jobs_windows.py
+        run: >-
+          python -m pytest -q -ra tests/agent_core/tools/test_jobs_windows.py
+          tests/agent_core/tools/test_jobs_retention.py
 
       # The command tool on Windows, under PowerShell 7 and under Windows
       # PowerShell 5.1, which every Windows has.

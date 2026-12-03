@@ -599,8 +599,8 @@ test.describe('phone surfaces under the status bar', () => {
         return { top: box.top, height: box.height, brandCenter: brand.top + brand.height / 2 };
       });
       expect(geometry.top, 'the header still starts at the top').toBeCloseTo(0, 1);
-      expect(geometry.height - top, 'the header keeps its 82px below the inset').toBeCloseTo(82, 1);
-      expect(geometry.brandCenter - top, 'the brand stays centred in those 82px').toBeCloseTo(41, 1);
+      expect(geometry.height - top, 'the header keeps its 74px below the inset').toBeCloseTo(74, 1);
+      expect(geometry.brandCenter - top, 'the brand stays centred in those 74px').toBeCloseTo(37, 1);
       expect(denied).toEqual([]);
     });
 

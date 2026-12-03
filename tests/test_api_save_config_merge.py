@@ -68,8 +68,6 @@ def _full_config_payload() -> dict:
                 "default_agent": None,
                 "default_model": None,
                 "default_reasoning_effort": None,
-                "error_retry_limit": 1,
-                "active_turn_timeout_seconds": 7200,
             },
             "claude": {
                 "enabled": True,
@@ -410,6 +408,25 @@ def test_generic_config_save_rejects_connector_control_changes(
     assert V2Config.load().remote_access.vibe_cloud.transport_protocol == "auto"
 
 
+@pytest.mark.parametrize("update", [
+    {"session_secret": ""}, {"instance_id": "other-instance"},
+    {"instance_secret": ""}, {"backend_url": "https://other.example"},
+    {"tunnel_token": "different-token"}, {"issuer": "https://other.example"},
+])
+def test_generic_settings_cannot_replace_or_clear_pairing(tmp_path, monkeypatch, update):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    payload = _full_config_payload()
+    payload["remote_access"] = {"vibe_cloud": {
+        "enabled": False, "instance_id": "original", "instance_secret": "test-secret",
+        "session_secret": "test-session-secret", "tunnel_token": "test-tunnel",
+    }}
+    V2Config.from_payload(payload).save()
+    with pytest.raises(ValueError, match="binding is not changed by saving settings"):
+        api.save_config({"remote_access": {"vibe_cloud": update}}, generic_remote_access=True)
+    saved = V2Config.load().remote_access.vibe_cloud
+    assert (saved.instance_id, saved.instance_secret, saved.enabled) == ("original", "test-secret", False)
+
+
 def test_generic_runtime_save_validates_an_unchanged_stale_bind_address(
     monkeypatch,
     tmp_path,
@@ -535,6 +552,20 @@ def test_save_config_merges_audio_asr_settings(monkeypatch, tmp_path, sqlite_sch
     for wrong in ("eighty", True, 80.5):
         with pytest.raises(ValueError):
             api.save_config({"audio_asr": {"app_hold_start_ms": wrong}})
+
+    # Separate mouse hold start on browser/Desktop: same schema and validation as app_hold_start_ms.
+    assert updated.audio_asr.mouse_hold_start_ms is None
+    mouse_timed = api.save_config({"audio_asr": {"mouse_hold_start_ms": 180}})
+    assert mouse_timed.audio_asr.mouse_hold_start_ms == 180
+    assert api.config_to_payload(mouse_timed)["audio_asr"]["mouse_hold_start_ms"] == 180
+    kept = api.save_config({"audio_asr": {"app_hold_start_ms": 100}})
+    assert kept.audio_asr.mouse_hold_start_ms == 180
+    assert kept.audio_asr.app_hold_start_ms == 100
+    assert api.save_config({"audio_asr": {"mouse_hold_start_ms": None}}).audio_asr.mouse_hold_start_ms is None
+    assert api.save_config({"audio_asr": {"mouse_hold_start_ms": "200"}}).audio_asr.mouse_hold_start_ms == 200
+    for wrong in ("two-hundred", True, 180.5):
+        with pytest.raises(ValueError):
+            api.save_config({"audio_asr": {"mouse_hold_start_ms": wrong}})
 
 
 def test_save_config_marks_explicit_audio_asr_disable_patch(monkeypatch, tmp_path, sqlite_schema_db_factory):
@@ -1326,7 +1357,8 @@ def test_full_config_serializers_cover_every_config_field(monkeypatch, tmp_path,
             f"{label} runtime missing: {runtime_field_names - set(payload['runtime'])}"
         )
         assert agents <= set(payload["agents"]), f"{label} agents missing: {agents - set(payload['agents'])}"
-        assert payload["agents"]["opencode"]["active_turn_timeout_seconds"] == 7200
+        assert "active_turn_timeout_seconds" not in payload["agents"]["opencode"]
+        assert "error_retry_limit" not in payload["agents"]["opencode"]
 
     _assert_complete("config_to_payload", api.config_to_payload(config))
 

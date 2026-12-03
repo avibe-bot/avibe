@@ -20,6 +20,9 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Callable
+from urllib.parse import quote
+
+from vibe.connection_settings import suspend_elapsed
 
 logger = logging.getLogger(__name__)
 # Publication reasons may originate in sidecar messages. Never log an arbitrary string.
@@ -46,6 +49,308 @@ _SOCKET_ADDRESS_RE = re.compile(r"(?:\[(?P<v6>[0-9A-Fa-f:.]+)\]|(?P<v4>[0-9.]+))
 _LAN_NETWORKS_V4 = tuple(ipaddress.ip_network(value) for value in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 _UNIQUE_LOCAL_V6 = ipaddress.ip_network("fc00::/7")
 _KIND_ORDER = {"lan": 0, "ipv6": 1}
+
+
+def log_listener_faults(faults: Any) -> None:
+    """Log a valid batch after the shared decoder has accepted the request body.
+
+    Listener faults obey the same body limits as every other field. Bodies the
+    decoder rejects are still rejected; a malformed or over-five batch in a
+    decoded request is ignored in full and does not change the offer.
+
+    ``late`` is not a failure: the listener's first bind was confirmed after
+    the page's first load had gone ahead without a route, and ``code`` is how
+    long that bind took, in milliseconds (never negative).
+    """
+    if not isinstance(faults, list) or len(faults) > 5:
+        return
+    for fault in faults:
+        if (
+            not isinstance(fault, dict)
+            or fault.keys() != {"step", "code", "background_seconds"}
+            or fault["step"] not in ("bind", "waiting", "ownership", "deadline", "foreign", "socket", "late")
+            or type(fault["code"]) is not int
+            or not -(2**31) <= fault["code"] < 2**31
+            or (fault["step"] == "late" and fault["code"] < 0)
+            or type(fault["background_seconds"]) is not int
+            or not 0 <= fault["background_seconds"] < 2**31
+        ):
+            return
+    for fault in faults:
+        logger.info(
+            "direct rendezvous listener_fault step=%s code=%d background_seconds=%d",
+            fault["step"], fault["code"], fault["background_seconds"],
+        )
+
+
+# What a desktop client may say of a direct leg that did not end in a working
+# stream. Fixed words only: nothing a client sends is logged as it came. They
+# are the desktop transport's own classification (`Stage` and `FaultCode` in
+# desktop/src-tauri/src/direct/transport.rs), in snake case.
+_LEG_FAULT_STAGES = ("rendezvous", "dial", "open", "connect", "tls", "health", "handover", "revert")
+_LEG_FAULT_CODES = (
+    "timeout", "refused", "unreachable", "denied", "status", "closed_by_page", "closed_by_peer",
+    "lost_race", "proxy_auth", "expired", "other", "invalid_offer", "no_permitted_path",
+    "listener_closed", "superseded", "not_ready", "connection_ended", "invalid_head",
+    # The instance itself answered that it has nothing to dial, by the family
+    # of the reason it gave.
+    "not_ready_certificate", "not_ready_owner_required", "not_ready_not_running", "not_ready_permission",
+    "not_ready_transport", "not_ready_disabled", "not_ready_no_address", "not_ready_other",
+    # What `no_permitted_path` used to cover, told apart: the connection had
+    # no selected path at all, or its selected path's address was one the
+    # offer does not permit, by the class of that address (`AddressClass` in
+    # desktop/src-tauri/src/direct/path.rs). A class, never an address.
+    "path_unselected",
+    "path_refused_relay", "path_refused_private", "path_refused_cgnat", "path_refused_ula",
+    "path_refused_linklocal", "path_refused_loopback", "path_refused_public", "path_refused_global",
+    "path_refused_nat64", "path_refused_mapped", "path_refused_other",
+)
+_LEG_FAULT_PATHS = ("lan", "punched", "relay", "none")
+
+
+def log_leg_faults(faults: Any) -> None:
+    """Log a desktop client's last failed direct legs and strict-mode reverts.
+
+    ``leg_faults`` is at most five entries, each with exactly ``stage``,
+    ``code`` and ``path`` (one of the fixed words above), ``strict`` (a
+    Boolean: the leg ran with only the direct path and the relay allowed),
+    ``ms`` (how long the stage ran) and ``count`` (how many equal entries in a
+    row this one stands for). A malformed, empty or over-five batch is ignored
+    in full. Like ``listener_faults`` it changes neither the answer nor the
+    admission, and nothing of it is kept.
+    """
+    if not isinstance(faults, list) or not 0 < len(faults) <= 5:
+        return
+    for fault in faults:
+        if (
+            not isinstance(fault, dict)
+            or fault.keys() != {"stage", "code", "path", "strict", "ms", "count"}
+            or not isinstance(fault["stage"], str) or fault["stage"] not in _LEG_FAULT_STAGES
+            or not isinstance(fault["code"], str) or fault["code"] not in _LEG_FAULT_CODES
+            or not isinstance(fault["path"], str) or fault["path"] not in _LEG_FAULT_PATHS
+            or type(fault["strict"]) is not bool
+            or type(fault["ms"]) is not int
+            or not 0 <= fault["ms"] < 2**31
+            or type(fault["count"]) is not int
+            or not 1 <= fault["count"] < 2**31
+        ):
+            return
+    for fault in faults:
+        logger.info(
+            "direct rendezvous leg_fault stage=%s code=%s path=%s strict=%s ms=%d count=%d",
+            fault["stage"], fault["code"], fault["path"], "yes" if fault["strict"] else "no",
+            fault["ms"], fault["count"],
+        )
+
+
+# What a client may say of how its page's connections were carried, per minute
+# and per direct path present. Fixed words and bounded integers only.
+_PATH_USE_CLIENTS = ("ios", "desktop")
+_PATH_USE_COUNTS = (
+    # Connections each leg carried.
+    "direct", "tunnel",
+    # The race, and why there was none.
+    "raced", "direct_won", "tunnel_won", "no_direct", "sticky", "strict", "tunnel_only",
+    "direct_failed", "direct_timed_out",
+    # Hand-overs, and links withdrawn.
+    "handover_asked", "handover_done", "handover_refused", "retired",
+)
+# Optional page-load and live-stream reconnect counts (iOS diagnostics).
+# Kept optional so desktop and older iOS builds pass unchanged, and quiet
+# minutes omit zero fields. Unknown fields still drop the batch.
+_PATH_USE_PAGE_COUNTS = (
+    "page_loads", "load_fg", "load_bg",
+    "load_first_fg", "load_first_bg",
+    "load_process_ended_fg", "load_process_ended_bg",
+    "load_cut_while_loading_fg", "load_cut_while_loading_bg",
+    "load_stale_replacement_fg", "load_stale_replacement_bg",
+    "load_return_fg", "load_return_bg",
+    "load_user_fg", "load_user_bg",
+    "load_other_fg", "load_other_bg",
+    "page_upgrade_reload", "page_login_redirect", "page_error_reload",
+    "stream_reconnects",
+    "stream_link_ended", "stream_error", "stream_liveness", "stream_other",
+)
+# The winner's median time to ready, in milliseconds. A loser is cancelled
+# when the other wins, so its own time, and a margin, are not known.
+_PATH_USE_MILLISECONDS = ("direct_ms", "tunnel_ms")
+_PATH_USE_HANDOVER_RULES = ("none", "not_usable", "other_documents", "relay_path", "spacing", "cap", "fruitless")
+# Why most links of the minute were withdrawn: a client's own rule, or the
+# desktop transport's code for it.
+_PATH_USE_RETIRED_RULES = (
+    "none", "path_monitor", "lease", "revocation", "strict_revert", "idle", "background", "network_change",
+) + _LEG_FAULT_CODES
+_APP_BUILD = re.compile(r"[\x20-\x7e]{1,32}")
+_PATH_USE_KEYS = frozenset(
+    ("client", "age_min", "path", "handover_rule", "retired_rule") + _PATH_USE_COUNTS + _PATH_USE_MILLISECONDS
+)
+_PATH_USE_OPTIONAL_KEYS = frozenset(("app",) + _PATH_USE_PAGE_COUNTS)
+
+
+def log_path_use(entries: Any) -> None:
+    """Log a client's per-minute account of which leg carried its page's connections.
+
+    ``path_use`` is at most ten entries, one for a minute and a direct path
+    present in it (``path``: none, lan, punched or relay). Each has exactly:
+    ``client`` (ios or desktop); ``age_min`` (minutes before the report);
+    ``path``; the counts and milliseconds named above; ``handover_rule`` (the
+    rule that refused most hand-overs, or none) and ``retired_rule`` (why most
+    links were withdrawn, or none). Optional ``app`` is a self-reported build,
+    1–32 printable ASCII bytes; optional ``_PATH_USE_PAGE_COUNTS`` carry
+    bounded integer page-load and live-stream reconnect counts. A malformed,
+    empty or over-ten batch is ignored in full. It changes neither the answer
+    nor the admission, and nothing of it is kept. The unit is a connection the
+    page opened through the client's own listener, not a request: what never
+    reached that listener is not in it (see ``direct_path_use`` for the
+    instance's own count of requests).
+    """
+    if not isinstance(entries, list) or not 0 < len(entries) <= 10:
+        return
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.keys() - _PATH_USE_OPTIONAL_KEYS != _PATH_USE_KEYS:
+            return
+        if "app" in entry and (not isinstance(entry["app"], str) or not _APP_BUILD.fullmatch(entry["app"])):
+            return
+        for key, words in (
+            ("client", _PATH_USE_CLIENTS), ("path", _LEG_FAULT_PATHS),
+            ("handover_rule", _PATH_USE_HANDOVER_RULES), ("retired_rule", _PATH_USE_RETIRED_RULES),
+        ):
+            if not isinstance(entry[key], str) or entry[key] not in words:
+                return
+        if type(entry["age_min"]) is not int or not 0 <= entry["age_min"] <= 1440:
+            return
+        for key in _PATH_USE_COUNTS + _PATH_USE_MILLISECONDS:
+            if type(entry[key]) is not int or not 0 <= entry[key] < 2**31:
+                return
+        for key in _PATH_USE_PAGE_COUNTS:
+            if key in entry and (type(entry[key]) is not int or not 0 <= entry[key] < 2**31):
+                return
+    for entry in entries:
+        page_suffix = "".join(f" {key}={entry[key]}" for key in _PATH_USE_PAGE_COUNTS if key in entry)
+        logger.info(
+            "direct rendezvous path_use client=%s age_min=%d path=%s"
+            " direct=%d tunnel=%d raced=%d direct_won=%d tunnel_won=%d direct_ms=%d tunnel_ms=%d"
+            " no_direct=%d sticky=%d strict=%d tunnel_only=%d direct_failed=%d direct_timed_out=%d"
+            " handover_asked=%d handover_done=%d handover_refused=%d handover_rule=%s"
+            " retired=%d retired_rule=%s%s%s",
+            entry["client"], entry["age_min"], entry["path"],
+            entry["direct"], entry["tunnel"], entry["raced"], entry["direct_won"], entry["tunnel_won"],
+            entry["direct_ms"], entry["tunnel_ms"],
+            entry["no_direct"], entry["sticky"], entry["strict"], entry["tunnel_only"],
+            entry["direct_failed"], entry["direct_timed_out"],
+            entry["handover_asked"], entry["handover_done"], entry["handover_refused"], entry["handover_rule"],
+            entry["retired"], entry["retired_rule"],
+            " app=" + quote(entry["app"], safe="+") if "app" in entry else "",
+            page_suffix,
+        )
+
+
+_PUBLIC_FAULT_CAUSES = (
+    "address_benchmark", "address_private", "address_other", "dns_failed",
+    "connect_timeout", "connect_refused", "connect_other",
+)
+_ROUTE_FALLBACK_REASONS = ("open_failed", "open_timed_out", "retry")
+
+
+def _log_counts(entries: Any, name: str, key: str, allowed: tuple[str, ...], *, unique: bool) -> None:
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 5:
+        return
+    seen: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.keys() != {key, "count"}:
+            return
+        word, count = entry[key], entry["count"]
+        if not isinstance(word, str) or word not in allowed or type(count) is not int or not 1 <= count < 2**31:
+            return
+        if unique and word in seen:
+            return
+        seen.add(word)
+    for entry in entries:
+        logger.info("direct rendezvous %s %s=%s count=%d", name, key, entry[key], entry["count"])
+
+
+def log_public_faults(entries: Any) -> None:
+    _log_counts(entries, "public_fault", "cause", _PUBLIC_FAULT_CAUSES, unique=True)
+
+
+def log_route_fallbacks(entries: Any) -> None:
+    _log_counts(entries, "route_fallback", "reason", _ROUTE_FALLBACK_REASONS, unique=False)
+
+
+def log_path_guard(entries: Any) -> None:
+    """A separate optional batch: never invalidate a legacy path_use report."""
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 10:
+        return
+    for row in entries:
+        if not isinstance(row, dict) or row.keys() != {"client", "age_min", "path", "guard_level_s", "guard_rose", "held"}:
+            return
+        level, rose = row["guard_level_s"], row["guard_rose"]
+        if (row["client"] not in _PATH_USE_CLIENTS or row["path"] not in _LEG_FAULT_PATHS
+                or type(level) is not int or level not in (0, 30, 600)
+                or rose not in ("none", "adopted", "probation") or (level == 0) != (rose == "none")):
+            return
+        if type(row["age_min"]) is not int or not 0 <= row["age_min"] <= 1440:
+            return
+        if type(row["held"]) is not int or not 0 <= row["held"] < 2**31:
+            return
+    for row in entries:
+        logger.info(
+            "direct rendezvous path_guard client=%s age_min=%d path=%s guard_level_s=%d guard_rose=%s held=%d",
+            row["client"], row["age_min"], row["path"], row["guard_level_s"], row["guard_rose"], row["held"],
+        )
+
+
+def log_handovers(entries: Any) -> None:
+    """Log the client's bounded per-ask observations without changing rendezvous state."""
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 8:
+        return
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.keys() != {"age_s", "ms", "refused", "other", "closed", "kept", "path"}:
+            return
+        if (entry["refused"] not in ("none", "not_usable", "other_documents")
+                or entry["other"] not in ("none", "voice", "child", "runtime", "unloaded", "unknown")
+                or (entry["refused"] == "other_documents") != (entry["other"] != "none")
+                or entry["path"] not in _LEG_FAULT_PATHS):
+            return
+        for key, maximum in (("age_s", 86400), ("ms", 2**31 - 1), ("closed", 2**31 - 1), ("kept", 2**31 - 1)):
+            if type(entry[key]) is not int or not 0 <= entry[key] <= maximum:
+                return
+    for entry in entries:
+        logger.info(
+            "direct rendezvous handover age_s=%d ms=%d refused=%s other=%s closed=%d kept=%d path=%s",
+            entry["age_s"], entry["ms"], entry["refused"], entry["other"], entry["closed"], entry["kept"], entry["path"],
+        )
+
+
+def log_startup(entries: Any) -> None:
+    """One bounded observation per restored cold start with both measurements."""
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 5:
+        return
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.keys() != {"bind_ms", "visible_ms", "late", "visible"}:
+            return
+        if type(entry["late"]) is not bool or entry["visible"] not in ("cached", "live"):
+            return
+        for key in ("bind_ms", "visible_ms"):
+            if type(entry[key]) is not int or not 0 <= entry[key] < 2**31:
+                return
+    for entry in entries:
+        logger.info("direct rendezvous startup bind_ms=%d visible_ms=%d late=%s visible=%s",
+                    entry["bind_ms"], entry["visible_ms"], "yes" if entry["late"] else "no", entry["visible"])
+
+
+def log_slow_store_removals(durations: Any) -> None:
+    """Log how long the iPhone App's slow WebKit store removals took.
+
+    ``slow_store_removals_ms`` is at most five non-negative integers, in
+    milliseconds. Anything else is ignored in full and changes nothing.
+    """
+    if not isinstance(durations, list) or not 0 < len(durations) <= 5:
+        return
+    if any(type(value) is not int or not 0 <= value < 2**31 for value in durations):
+        return
+    for value in durations:
+        logger.info("direct rendezvous slow_store_removal ms=%d", value)
 
 
 def is_endpoint_id(value: Any) -> bool:
@@ -113,7 +418,13 @@ class _Admission:
     until: int
     session: tuple[str, str] | None  # (pairing binding, authenticated browser session)
     epoch: int  # zero disables attribution, not transport admission
+    client: str  # coarse kind only; never part of admission identity
     connections: dict[int, tuple[float, dict | None]] = field(default_factory=dict)
+
+
+def key_limited_ttl(retire_at: float | None, ttl: int) -> int:
+    """Whole seconds safe to offer on this process's suspend-inclusive clock."""
+    return ttl if retire_at is None else max(0, min(ttl, int(retire_at - suspend_elapsed())))
 
 
 class DirectRendezvous:
@@ -126,7 +437,8 @@ class DirectRendezvous:
 
     def __init__(self, clock: Callable[[], float] = time.time) -> None:
         self._clock = clock
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._publisher: object | None = None
         # Key by authenticated caller, never by its freely replaceable endpoint key.
         self._log_callers: OrderedDict[str, tuple[tuple, float, int]] = OrderedDict()
         # Distinguishes this process's generations from any earlier process's.
@@ -134,13 +446,22 @@ class DirectRendezvous:
         self._revision = 0
         self._next_epoch = 1
         self._endpoint: DirectEndpoint | None = None
+        self._retire_at: float | None = None
         self._candidates: tuple[dict[str, str], ...] = ()
         self._unavailable_reason = "not_running"
         # client endpoint ID -> (subject, admitted_until), oldest first.
         self._admissions: dict[str, _Admission] = {}
         self._admission_listener: AdmissionListener | None = None
 
-    def set_admission_listener(self, listener: AdmissionListener | None) -> None:
+    def claim_publisher(self) -> object:
+        """Transfer publication to one lifecycle, atomically with offer and cleanup."""
+        with self._lock:
+            self.publish(None, reason="not_running", publisher=self._publisher)
+            self._admission_listener = None
+            self._publisher = object()
+            return self._publisher
+
+    def set_admission_listener(self, listener: AdmissionListener | None, *, publisher: object | None = None) -> None:
         """Set the optional non-blocking hook for admission notices.
 
         The hook is called after the in-memory admission change and before
@@ -151,9 +472,11 @@ class DirectRendezvous:
         """
 
         with self._lock:
-            self._admission_listener = listener
+            if publisher is self._publisher:
+                self._admission_listener = listener
 
-    def publish(self, endpoint: DirectEndpoint | None, *, reason: str = "not_running") -> None:
+    def publish(self, endpoint: DirectEndpoint | None, *, reason: str = "not_running", retire_at: float | None = None,
+                publisher: object | None = None) -> None:
         """Replace the published endpoint; ``None`` withdraws it for ``reason``.
 
         A change of endpoint ID or of the address set starts a new generation.
@@ -175,6 +498,8 @@ class DirectRendezvous:
             ordered = sorted(seen.values(), key=lambda item: (_KIND_ORDER[item["kind"]], item["address"]))
             candidates = tuple(ordered[:_MAX_ADDRESSES])
         with self._lock:
+            if publisher is not self._publisher:
+                return
             previous_id = self._endpoint.endpoint_id if self._endpoint is not None else None
             current_id = endpoint.endpoint_id if endpoint is not None else None
             previous_policy = self._endpoint.relay_policy if self._endpoint else None
@@ -191,6 +516,7 @@ class DirectRendezvous:
             if previous_id != current_id or candidates != self._candidates or previous_origin != current_origin or previous_policy != current_policy:
                 self._revision += 1
             self._endpoint = endpoint
+            self._retire_at = retire_at if endpoint is not None else None
             self._candidates = candidates
             self._unavailable_reason = reason
 
@@ -203,6 +529,7 @@ class DirectRendezvous:
         client_endpoint_id: str,
         is_owner: bool = False,
         session: tuple[str, str] | None = None,
+        session_kind: str | None = None,
     ) -> dict[str, Any]:
         """Describe the endpoint to one authenticated session and admit its client."""
 
@@ -210,7 +537,7 @@ class DirectRendezvous:
         base = {"version": RENDEZVOUS_VERSION, "instance_id": instance_id, "hostname": hostname}
         with self._lock:
             generation = f"{self._boot}:{self._revision}"
-            response = self._offer_locked(base, generation, now, subject, client_endpoint_id, is_owner, session)
+            response = self._offer_locked(base, generation, now, subject, client_endpoint_id, is_owner, session, session_kind)
             summary = self._log_summary(response, generation)
             tick = time.monotonic()
             previous = self._log_callers.pop(subject, None)
@@ -238,7 +565,7 @@ class DirectRendezvous:
             "offered" if offered else "refused", "none" if offered else reason if reason in _LOG_REFUSALS else "unavailable",
         )
 
-    def _offer_locked(self, base, generation, now, subject, client_endpoint_id, is_owner, session):
+    def _offer_locked(self, base, generation, now, subject, client_endpoint_id, is_owner, session, session_kind):
         endpoint = self._endpoint
         relay = None
         if endpoint and endpoint.relay_policy == PUBLIC_TRIAL:
@@ -249,8 +576,11 @@ class DirectRendezvous:
         if endpoint is None or (not self._candidates and relay is None):
             reason = self._unavailable_reason if endpoint is None else "no_reachable_address"
             return unavailable(instance_id=base["instance_id"], hostname=base["hostname"], reason=reason)
-        expires_at = now + RENDEZVOUS_TTL_SECONDS
-        notifications = self._admit(client_endpoint_id, subject, expires_at, now, session)
+        ttl = key_limited_ttl(self._retire_at, RENDEZVOUS_TTL_SECONDS)
+        if not ttl:
+            return unavailable(instance_id=base['instance_id'], hostname=base['hostname'], reason='not_running')
+        expires_at = now + ttl
+        notifications = self._admit(client_endpoint_id, subject, expires_at, now, session, session_kind)
         if self._admission_listener is not None:
             # Schedule on the loop in mutation order while holding the lock.
             for endpoint_id, ttl_seconds in notifications:
@@ -266,7 +596,8 @@ class DirectRendezvous:
     def relay_connected(self) -> bool:
         """Actual validated publication, not the policy selection or an offer/admission."""
         with self._lock:
-            return bool(self._endpoint and self._endpoint.relay_policy == PUBLIC_TRIAL and self._endpoint.relay_origin)
+            return bool(self._endpoint and key_limited_ttl(self._retire_at, 1)
+                        and self._endpoint.relay_policy == PUBLIC_TRIAL and self._endpoint.relay_origin)
 
     def is_admitted(self, client_endpoint_id: str) -> bool:
         """Whether a transport peer with this endpoint ID may open streams now."""
@@ -274,29 +605,43 @@ class DirectRendezvous:
         now = int(self._clock())
         with self._lock:
             admission = self._admissions.get(client_endpoint_id)
-            return admission is not None and admission.until > now
+            return admission is not None and admission.until > now and bool(key_limited_ttl(self._retire_at, 1))
 
-    def clear_paths(self) -> None:
+    def limit_admission_ttl(self, ttl: int, *, publisher: object | None = None) -> int:
         with self._lock:
+            return key_limited_ttl(self._retire_at, ttl) if self._endpoint and publisher is self._publisher else 0
+
+    def clear_paths(self, *, publisher: object | None = None) -> None:
+        with self._lock:
+            if publisher is not self._publisher:
+                return
             for admission in self._admissions.values():
                 admission.connections.clear()
 
-    def observe_path(self, peer: str, epoch: int, ordinal: int, phase: str, path: dict | None) -> None:
+    def observe_path(self, peer: str, epoch: int, ordinal: int, phase: str, path: dict | None, *,
+                     publisher: object | None = None) -> str:
+        """Project the observation and label it from the same live admission."""
         with self._lock:
+            if publisher is not self._publisher:
+                return "unknown"
             admission = self._admissions.get(peer)
-            if not admission or not admission.session or not epoch or admission.epoch != epoch or admission.until <= self._clock():
-                return
+            if (not admission or not admission.session or not epoch or admission.epoch != epoch
+                    or admission.until <= self._clock() or not key_limited_ttl(self._retire_at, 1)):
+                return "unknown"
             connections = admission.connections
             if phase == "close":
                 connections.pop(ordinal, None)
             elif (phase == "open" and len(connections) < 32) or ordinal in connections:
                 connections[ordinal] = (time.monotonic(), path)
+            return admission.client
 
     def session_paths(self, binding: str) -> dict[tuple[str, str], dict]:
         """Snapshot for the registry's already-visible rows, never a list of devices."""
         latest = {}
         with self._lock:
             now = self._clock()
+            if not key_limited_ttl(self._retire_at, 1):
+                return latest
             cutoff = time.monotonic() - _PATH_MAX_AGE
             for admission in self._admissions.values():
                 session = admission.session
@@ -315,7 +660,10 @@ class DirectRendezvous:
         admitted_until: int,
         now: int,
         session: tuple[str, str] | None,
+        session_kind: str | None,
     ) -> list[tuple[str, int]]:
+        client = {"iphone_app": "ios", "desktop_app": "desktop", "browser": "browser",
+                  "home_screen_app": "browser"}.get(session_kind, "unknown")
         admissions = self._admissions
         notifications: list[tuple[str, int]] = []
         for endpoint_id in [key for key, grant in admissions.items() if grant.until <= now]:
@@ -334,6 +682,7 @@ class DirectRendezvous:
         if previous and previous.subject == subject and previous.session == session:
             # A renewal preserves the epoch, including zero for a conflict.
             previous.until = admitted_until
+            previous.client = client
             admissions[client_endpoint_id] = previous
         else:
             # Only a fresh admission can start attribution. Replacing a live
@@ -342,7 +691,7 @@ class DirectRendezvous:
             if previous is None and session:
                 epoch = self._next_epoch
                 self._next_epoch += 1
-            admissions[client_endpoint_id] = _Admission(subject, admitted_until, session, epoch)
+            admissions[client_endpoint_id] = _Admission(subject, admitted_until, session, epoch, client)
         notifications.append((client_endpoint_id, max(0, min(RENDEZVOUS_TTL_SECONDS, admitted_until - now))))
         return notifications
 

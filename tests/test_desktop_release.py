@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -20,6 +21,13 @@ ROOT = Path(__file__).resolve().parents[1]
 TAG = "gh-v3.1.2rc1"
 VERSION = "3.1.2-rc.1"
 SOURCE = "a" * 40
+INNER_TAG = "gh-v3.2.11rc1"
+WINDOWS_TARGET = "x86_64-pc-windows-msvc"
+INNER_LAYERS = (
+    "installer-certum-authenticode-timestamped\n"
+    "shell-certum-authenticode-timestamped\n"
+    "driver-certum-authenticode-timestamped\n"
+)
 
 
 def workflow(name):
@@ -73,7 +81,18 @@ def driver_provenance_payload(target, prepared_binary_sha256):
     return payload
 
 
-def assemble_assets(root, source=SOURCE, *, tag=TAG):
+def driver_pe_pair():
+    """Format-only PE pair for the preservation check; not a signature or an executable."""
+    before = bytearray(windows_pe_bytes())
+    optional = 64 + 24
+    struct.pack_into("<H", before, 64 + 20, 240)  # PE32+ optional header, 16 directories
+    struct.pack_into("<I", before, optional + 108, 16)
+    after = before.copy()
+    struct.pack_into("<II", after, optional + 112 + 32, len(before), 16)
+    return before, after + struct.pack("<IHH8s", 16, 0x200, 2, b"fixture!")
+
+
+def assemble_assets(root, source=SOURCE, *, tag=TAG, inner_signed=False):
     """Use the real Runtime archive writer and desktop producer, then merge downloads."""
     version = release.desktop_version_from_tag(tag)
     directory = root / "desktop-dist"
@@ -132,18 +151,31 @@ def assemble_assets(root, source=SOURCE, *, tag=TAG):
                 "driver": driver,
                 "driver_provenance_path": provenance,
             }
+        signing = release.RELEASE_SIGNING_PROFILE[system]
+        if system == "windows" and inner_signed:
+            prepared_bytes, packaged_bytes = driver_pe_pair()
+            prepared_driver.write_bytes(prepared_bytes)
+            driver.write_bytes(packaged_bytes)
+            provenance.write_text(json.dumps(driver_provenance_payload(target, release.digest(prepared_driver))))
+            receipt = work / "inner-receipt.json"
+            receipt.write_text(json.dumps({
+                "source_sha": source, "target": target,
+                "installed_sha256": {"avibe-desktop.exe": "b" * 64, "computer-use/cua-driver.exe": release.digest(driver)},
+            }))
+            signing = "certum-authenticode-inner"
+            driver_args["inner_receipt"] = receipt
         release.record(version=version, target=target, tag=tag, source_sha=source,
                        installer=installer, runtime=runtime, output=output,
-                       signing=release.RELEASE_SIGNING_PROFILE[system], **driver_args)
+                       signing=signing, **driver_args)
         for path in output.iterdir():
             shutil.copyfile(path, directory / path.name)
     return directory
 
 
-def rewrite_record(directory, target, *, source=None, signature=None):
+def rewrite_record(directory, target, *, source=None, signature=None, version=VERSION):
     """Replace a target's source record and/or SIGNATURE and re-hash, so only
     the semantic checks can tell."""
-    names = release.asset_names(VERSION, target)
+    names = release.asset_names(version, target)
     if source is not None:
         (directory / names[2]).write_text(json.dumps(source, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if signature is not None:
@@ -171,7 +203,7 @@ def test_real_tag_resolution_and_prepare_pin_runtime_before_build(tmp_path, monk
         git(tmp_path, "tag", TAG)
     monkeypatch.chdir(tmp_path)
     assert release.resolve(TAG) == {"tag": TAG, "source_sha": source, "version": VERSION,
-                                    "package_version": "3.1.2rc1",
+                                    "package_version": "3.1.2rc1", "inner_signing": "false",
                                     "targets": '["aarch64-apple-darwin","x86_64-pc-windows-msvc"]'}
     config, environment = tmp_path / "config.json", tmp_path / "env"
     release.prepare(VERSION, TAG, source, config, environment)
@@ -189,6 +221,32 @@ def test_real_tag_resolution_and_prepare_pin_runtime_before_build(tmp_path, monk
         release.prepare(VERSION, TAG, source, config, environment)
     with pytest.raises(ValueError, match="source SHA"):
         release.resolve(TAG, "b" * 40)
+
+
+@pytest.mark.parametrize(("tag", "expected"), [("gh-v3.2.10rc999", "false"), ("v3.2.10", "false"),
+                                             ("gh-v3.2.11rc0", "false"), (INNER_TAG, "true"),
+                                             ("v3.2.11", "true"), ("gh-v4.0.0rc1", "true")])
+def test_resolver_exports_numeric_windows_inner_signing_boundary(tmp_path, monkeypatch, tag, expected):
+    output = tmp_path / "github-output"
+    monkeypatch.setattr(release, "git_output", lambda *_: SOURCE)
+    monkeypatch.setattr(sys, "argv", ["desktop_release", "resolve", "--tag", tag, "--output", str(output)])
+    release.main()
+    assert f"inner_signing={expected}" in output.read_text().splitlines()
+
+
+@pytest.mark.parametrize(("tag", "expected"), [
+    ("gh-v3.2.10rc999", "false"), ("v3.2.10", "false"), ("gh-v3.2.11rc0", "false"),
+    (INNER_TAG, "true"), ("v3.2.11", "true"), ("gh-v4.0.0rc1", "true"),
+    ("gh-v3.2.11rc01", None), ("v3.2.11rc1", None), ("refs/tags/v3.2.11", None), ("", None),
+])
+def test_windows_signing_policy_cli_does_not_need_a_tag_checkout(tmp_path, tag, expected):
+    result = subprocess.run([sys.executable, str(ROOT / "scripts/desktop_release.py"),
+                             "windows-signing-policy", "--tag", tag], cwd=tmp_path,
+                            capture_output=True, text=True)
+    if expected is None:
+        assert result.returncode != 0 and not result.stdout and "canonical" in result.stderr
+    else:
+        assert result.returncode == 0 and result.stdout == expected + "\n"
 
 
 @pytest.mark.parametrize("tag", [TAG, "v3.1.2"])
@@ -210,7 +268,9 @@ def test_resolver_cli_enforces_backstop_sha_before_writing_outputs(tmp_path, tag
         assert result.returncode == 0, result.stderr
         fields = dict(line.split("=", 1) for line in output.read_text().splitlines())
         assert fields["source_sha"] == source and fields["tag"] == tag
+        assert (fields.get("deferred_announcement") == "true") == tag.startswith("v")
         assert json.loads(fields["targets"]) == list(release.release_targets(tag))
+        assert fields["inner_signing"] == "false"
         assert fields["enabled"] == "true" and fields["updater_enabled"] == "false"
     else:
         assert result.returncode != 0 and "exact source SHA" in result.stderr
@@ -348,6 +408,220 @@ def test_rc_intel_producers_fail_before_build_or_signing(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="not published"):
         desktop_updater.produce(tmp_path, TAG, SOURCE, target, None)
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(("tag", "source_sha", "installer_hashes"), [
+    ("v3.2.7", "af7d0fb9ceebf7c961bdd21afa36e2bf6898f84b", {
+        "aarch64-apple-darwin": "5eecefe71e1ea5f9fb2385fef0e1a8d6c08c2621bd68dabfe72c3dab63b1c3e5",
+        "x86_64-apple-darwin": "f369db14850b0cc2f29ba59b638a86abc893ddf8e476fdef3c51d61522202b9c",
+        WINDOWS_TARGET: "b3b8f545ab1aa6cb61a10361393a1232b858a855c10b9d7d645051de75eaf02b",
+    }),
+    ("v3.2.8", "643075b3fa441939e4aa476e53cff747703e22a3", {
+        "aarch64-apple-darwin": "926a1754e9b7a98f45678eaf2a038d4245479604ab96fcd874c54bd115ffab4d",
+        "x86_64-apple-darwin": "b61ac6ec27802af15c28598f7e0babc031f1f9f11fab67467c27501f514deade",
+        WINDOWS_TARGET: "743ae3e20e250b432a91fb4665033e15464acf80e9a97dcf76b578854ee43300",
+    }),
+    ("gh-v3.2.10rc1", "56e006ebd89c50d55ce5bbbbd57e8568ce3b98e4", {
+        "aarch64-apple-darwin": "e0e31ce04527de795781d8e0dd4a2edd07ed5988bc72f589bdd7311c9cc9f5f2",
+        WINDOWS_TARGET: "819d4821632f07b006e1410a66e4e76dd543fe02efeb4841ba9d3a3adc4eb610",
+    }),
+])
+def test_public_release_metadata_remains_verifiable(tmp_path, tag, source_sha, installer_hashes):
+    """All published sidecars, not synthetic provenance. This proves metadata compatibility,
+    not installer authenticity or update acceptance. Only the large installer is substituted.
+    Inputs: github.com/avibe-bot/avibe/releases/download/{tag}/{name}; expected installer
+    digests independently transcribed from GitHub's releases/expanded_assets/{tag} listing.
+    """
+    directory = tmp_path / tag
+    shutil.copytree(ROOT / "tests/fixtures/desktop_release" / tag, directory)
+    for target, public_digest in installer_hashes.items():
+        names = release.asset_names(release.desktop_version_from_tag(tag), target)
+        installer = directory / names[0]
+        installer.write_bytes(b"small installer stand-in")
+        sums = directory / names[4]
+        original = sums.read_bytes()
+        published = f"{public_digest}  {installer.name}".encode()
+        assert original.splitlines().count(published) == 1
+        sums.write_bytes(original.replace(published, f"{release.digest(installer)}  {installer.name}".encode()))
+    assert len(release.verify(directory, tag, source_sha)) == 5 * len(installer_hashes)
+
+
+@pytest.mark.parametrize("tag", [INNER_TAG, "v3.2.11"])
+def test_new_windows_release_round_trip(tmp_path, tag):
+    directory = assemble_assets(tmp_path, tag=tag, inner_signed=True)
+    assert len(release.verify(directory, tag, SOURCE)) == 5 * len(release.release_targets(tag))
+    work = tmp_path / WINDOWS_TARGET
+    source = json.loads(next(directory.glob("*windows-msvc.SOURCE.json")).read_bytes())
+    assert source["schema_version"] == 5
+    driver = source["computer_use_driver"]
+    packaged = driver.pop("packaged_sha256")
+    assert driver == json.loads((work / "driver-provenance.json").read_text())
+    assert packaged != driver["prepared_binary_sha256"] == release.digest(work / "prepared-cua-driver")
+    assert source["installed_sha256"] == {"avibe-desktop.exe": "b" * 64, "computer-use/cua-driver.exe": packaged}
+    assert packaged == release.digest(work / "cua-driver")
+    assert next(directory.glob("*windows-msvc.SIGNATURE")).read_text() == INNER_LAYERS
+
+
+@pytest.mark.parametrize(("tag", "target"), [("v3.2.10", WINDOWS_TARGET), (INNER_TAG, "aarch64-apple-darwin")])
+def test_schema_five_is_only_valid_for_windows_from_cutoff(tmp_path, tag, target):
+    directory = assemble_assets(tmp_path, tag=tag, inner_signed=(tag == INNER_TAG))
+    version = release.desktop_version_from_tag(tag)
+    names = release.asset_names(version, target)
+    source = json.loads((directory / names[2]).read_text())
+    source.update(schema_version=5, installed_sha256={"avibe-desktop.exe": "b" * 64,
+                                                      "computer-use/cua-driver.exe": "c" * 64})
+    rewrite_record(directory, target, source=source, signature=INNER_LAYERS, version=version)
+    with pytest.raises(ValueError, match="schema mismatch"):
+        release.verify(directory, tag, SOURCE)
+
+
+@pytest.mark.parametrize("mutation", ["schema1", "schema2", "schema3", "schema4", "no-shell-layer",
+                                      "no-driver-layer", "vendor-layer", "swapped-layers", "vendor-hash",
+                                      "no-shell-hash", "bad-shell-hash", "wrong-driver-hash", "unsigned-driver",
+                                      "wrong-patch-chain", "wrong-patch-order"])
+def test_schema_five_semantic_checks_survive_rehashed_sidecars(tmp_path, mutation):
+    directory = assemble_assets(tmp_path, tag=INNER_TAG, inner_signed=True)
+    source = json.loads(next(directory.glob("*windows-msvc.SOURCE.json")).read_text())
+    driver = source["computer_use_driver"]
+    hashes = source["installed_sha256"]
+    layers = INNER_LAYERS.splitlines(keepends=True)
+    if mutation.startswith("schema"):
+        # Strip all new evidence and supply a self-consistent *legacy* record.
+        schema = source["schema_version"] = int(mutation[-1])
+        del source["installed_sha256"]
+        driver["packaged_sha256"] = driver["prepared_binary_sha256"]
+        if schema <= 3:
+            del source["computer_use_driver"]
+        layers = layers[:1] if schema >= 3 else ["installer-unsigned\n"]
+    elif mutation == "no-shell-layer":
+        del layers[1]
+    elif mutation == "no-driver-layer":
+        del layers[2]
+    elif mutation == "swapped-layers":
+        layers[1:] = reversed(layers[1:])
+    elif mutation == "vendor-layer":
+        layers.append("runtime-certum-authenticode-timestamped\n")
+    elif mutation == "vendor-hash":
+        hashes["runtime/python.exe"] = "d" * 64
+    elif mutation == "no-shell-hash":
+        del hashes["avibe-desktop.exe"]
+    elif mutation == "bad-shell-hash":
+        hashes["avibe-desktop.exe"] = 1
+    elif mutation == "wrong-driver-hash":
+        hashes["computer-use/cua-driver.exe"] = "d" * 64
+    elif mutation == "unsigned-driver":
+        hashes["computer-use/cua-driver.exe"] = driver["packaged_sha256"] = driver["prepared_binary_sha256"]
+    elif mutation == "wrong-patch-chain":
+        driver["patch_chain"][0]["sha256"] = "0" * 64
+    elif mutation == "wrong-patch-order":
+        driver["patch_order"].reverse()
+    rewrite_record(directory, WINDOWS_TARGET, source=source, signature="".join(layers), version="3.2.11-rc.1")
+    with pytest.raises(ValueError, match="schema mismatch|signature policy|payload hashes|Cua Driver provenance"):
+        release.verify(directory, INNER_TAG, SOURCE)
+
+
+@pytest.mark.parametrize(("mutation", "error"), [
+    (None, None), ("missing", "inner receipt"), ("stale", "receipt identity"), ("target", "receipt identity"),
+    ("duplicate", "Duplicate desktop evidence"), ("wrong-digest", "payload hashes"), ("extra", "payload hashes"),
+    ("old-profile", "inner signing profile"), ("unsigned-intermediate", "inner signing profile"),
+    ("changed-payload", "changed installer payload"), ("old-tag", "inner receipt"), ("manual", "inner receipt"),
+])
+def test_record_cli_requires_bound_extraction_receipt_and_preserved_driver(tmp_path, mutation, error):
+    assemble_assets(tmp_path, tag=INNER_TAG, inner_signed=True)
+    work = tmp_path / WINDOWS_TARGET
+    receipt = work / "inner-receipt.json"
+    evidence = json.loads(receipt.read_text())
+    driver = work / "cua-driver"
+    tag = INNER_TAG
+    profile = "certum-authenticode-inner"
+    args = []
+    if mutation == "stale":
+        evidence["source_sha"] = "c" * 40
+    elif mutation == "target":
+        evidence["target"] = "aarch64-apple-darwin"
+    elif mutation == "wrong-digest":
+        evidence["installed_sha256"]["computer-use/cua-driver.exe"] = "d" * 64
+    elif mutation == "extra":
+        evidence["installed_sha256"]["vendor/node.exe"] = "d" * 64
+    elif mutation == "changed-payload":
+        damaged = bytearray(driver.read_bytes())
+        damaged[400] ^= 1
+        driver.write_bytes(damaged)
+        # Matching both receipt and digest must not excuse unrelated built bytes.
+        evidence["installed_sha256"]["computer-use/cua-driver.exe"] = release.digest(driver)
+    elif mutation == "old-profile":
+        profile = "certum-authenticode"
+    elif mutation == "unsigned-intermediate":
+        args.append("--intermediate")
+        profile = "unsigned"
+    elif mutation == "old-tag":
+        tag = "v3.2.10"
+    elif mutation == "manual":
+        tag = ""
+    serialized = json.dumps(evidence)
+    if mutation == "duplicate":
+        serialized = serialized.replace('"avibe-desktop.exe":', '"avibe-desktop.exe":"shadowed", "avibe-desktop.exe":')
+    receipt.write_text(serialized)
+    if mutation != "missing":
+        args.extend(["--inner-receipt", str(receipt)])
+    output = work / "cli-output"
+    result = subprocess.run([
+        sys.executable, str(ROOT / "scripts/desktop_release.py"), "record", "--tag", tag,
+        "--version", "3.2.11-rc.1", "--source-sha", SOURCE, "--target", WINDOWS_TARGET,
+        "--installer", str(work / "native installer.exe"), "--runtime", str(work / "runtime"),
+        "--prepared-driver", str(work / "prepared-cua-driver"), "--driver", str(driver),
+        "--driver-provenance-path", str(work / "driver-provenance.json"),
+        "--output", str(output), "--signing", profile, *args,
+    ], capture_output=True, text=True)
+    if error:
+        assert result.returncode != 0 and error in result.stderr
+        assert not output.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert next(output.glob("*.SIGNATURE")).read_text() == INNER_LAYERS
+
+
+@pytest.mark.parametrize(("tag", "target", "schema"), [
+    (TAG, WINDOWS_TARGET, 1), (TAG, WINDOWS_TARGET, 2), (TAG, WINDOWS_TARGET, 3),
+    (TAG, WINDOWS_TARGET, 4), (INNER_TAG, "aarch64-apple-darwin", 3),
+])
+def test_historical_source_parser_keeps_its_published_json_rules(tmp_path, tag, target, schema):
+    # A new Windows policy must not change the legacy decoder, even for macOS on that tag.
+    directory = assemble_assets(tmp_path, tag=tag, inner_signed=(tag == INNER_TAG))
+    version = release.desktop_version_from_tag(tag)
+    names = release.asset_names(version, target)
+    path = directory / names[2]
+    source = json.loads(path.read_text())
+    source["schema_version"] = float(schema)
+    if target == WINDOWS_TARGET and schema < 4:
+        del source["computer_use_driver"]
+    old_signature = "installer-unsigned\n" if schema < 3 else None
+    # Last schema field wins. Historically JSON 4.0 compares equal to schema 4, etc.
+    raw = json.dumps(source).replace('"schema_version": ' + str(float(schema)),
+                                     '"schema_version": 5, "schema_version": ' + str(float(schema)))
+    path.write_text(raw, encoding="utf-8")
+    rewrite_record(directory, target, signature=old_signature, version=version)
+    assert len(release.verify(directory, tag, SOURCE)) == 10
+    # Conversely, Python's original UTF-8 (not UTF-8-SIG) decoder rejects a BOM.
+    path.write_text(raw, encoding="utf-8-sig")
+    rewrite_record(directory, target, version=version)
+    with pytest.raises(json.JSONDecodeError):
+        release.verify(directory, tag, SOURCE)
+
+
+@pytest.mark.parametrize(("schema_fields", "error"), [
+    ('"schema_version": 5.0', "schema mismatch"),
+    ('"schema_version": 4, "schema_version": 5', "Duplicate desktop evidence"),
+    ('"schema_version": 5, "schema_version": 4', "Duplicate desktop evidence"),
+])
+def test_schema_five_decoder_cannot_be_selected_by_record_fields(tmp_path, schema_fields, error):
+    directory = assemble_assets(tmp_path, tag=INNER_TAG, inner_signed=True)
+    path = next(directory.glob("*windows-msvc.SOURCE.json"))
+    raw = path.read_text().replace('"schema_version": 5', schema_fields)
+    path.write_text(raw, encoding="utf-8")
+    rewrite_record(directory, WINDOWS_TARGET, version=release.desktop_version_from_tag(INNER_TAG))
+    with pytest.raises(ValueError, match=error):
+        release.verify(directory, INNER_TAG, SOURCE)
 
 
 @pytest.mark.parametrize("schema", [1, 2])
@@ -934,6 +1208,30 @@ def test_macos_desktop_builds_pin_xcode_and_check_link_metadata():
     assert "Contents/Helpers/cua-driver=13.0" in package_check["run"]
 
 
+@pytest.mark.parametrize("tag", [TAG, "v3.1.2", ""])
+def test_desktop_workflow_builds_with_the_matching_release_manifest(tmp_path, tag):
+    # RC, stable, and unsigned warm-up all enter the same reusable package job.
+    prepare = step("Prepare Show Runtime manifest")
+    assert prepare["env"]["RELEASE_TAG"] == "${{ inputs.release_tag }}"
+    runtime = step("Build verified private Runtime")
+    # Run the actual workflow commands, intercepting just the two external programs.
+    programs = ["scripts/prepare_local_show_runtime_manifest.py", "desktop/scripts/build-runtime-bundle.py"]
+    for i, program in enumerate(programs):
+        path = tmp_path / program
+        path.parent.mkdir(parents=True)
+        path.write_text(f"import json, sys\nfrom pathlib import Path\nPath('args{i}').write_text(json.dumps(sys.argv[1:]))")
+    # Exercise both steps without assuming the developer's Python is named 'python'.
+    env = {**os.environ, "RELEASE_TAG": tag, "RUNNER_TEMP": str(tmp_path / "runner temp"), "TEST_PYTHON": sys.executable}
+    for command in (prepare["run"], runtime["run"].replace("${{ matrix.target }}", "aarch64-apple-darwin")):
+        subprocess.run(["bash", "-ec", 'python() { "$TEST_PYTHON" "$@"; }; ' + command], cwd=tmp_path, env=env, check=True)
+    source = json.loads((tmp_path / "args0").read_text())
+    package = json.loads((tmp_path / "args1").read_text())
+    manifest = runtime["env"]["AVIBE_DESKTOP_SHOW_MANIFEST"].replace("${{ runner.temp }}", env["RUNNER_TEMP"])
+    assert source == (["--release-tag", tag] if tag else []) + ["--output", manifest]
+    # Historical tags replay with their own builder; keep its CLI unchanged.
+    assert package == ["--target", "aarch64-apple-darwin"]
+
+
 def test_workflow_signs_every_macos_layer_before_recording():
     package = workflow("desktop-package.yml")
     triggers = package.get("on", package.get(True))
@@ -1055,6 +1353,8 @@ def test_workflow_signs_every_macos_layer_before_recording():
     assert "2.5.29.37" in certum_verify["run"]
     assert "1.3.6.1.5.5.7.3.3" in certum_verify["run"]
     assert "Oid.Value -eq '1.3.6.1.5.5.7.3.3'" not in certum_verify["run"]
+    verifier = (ROOT / "scripts/verify-certum.ps1").read_text()
+    assert "2.5.29.37" in verifier and "1.3.6.1.5.5.7.3.3" in verifier
     # The desktop upload stays on the repository's one maintained, full-SHA upload-artifact pin.
     upload_pins = {
         item["uses"]
@@ -1222,7 +1522,7 @@ def test_signpath_test_signing_is_a_dispatch_only_isolated_lane():
     submit, upload = sign["steps"]
     assert all("run" not in item for item in sign["steps"])
     assert submit["uses"] == (
-        "signpath/github-action-submit-signing-request@f6d04783b4569d051e0c80105fe66e82819d0092"
+        "signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b"
     )
     assert submit["with"] == {
         "api-token": "${{ secrets.SIGNPATH_TEST_API_TOKEN }}",
@@ -1260,7 +1560,8 @@ def test_signpath_test_signing_is_a_dispatch_only_isolated_lane():
 @pytest.mark.parametrize("state", ["draft-partial", "published-identical", "published-legacy",
                                   "changed-desktop", "upload-corrupt", "missing-local"])
 def test_real_publication_shell_checks_assets_before_finalize(tmp_path, state):
-    directory = assemble_assets(tmp_path)
+    tag = "v3.1.2" if state == "upload-corrupt" else TAG
+    directory = assemble_assets(tmp_path, tag=tag)
     dist = tmp_path / "dist"
     dist.mkdir()
     for name in ("vibe-show-runtime-node-darwin-arm64.tgz", "show-runtime-manifest.json",
@@ -1339,7 +1640,8 @@ elif args[1] == 'upload':
         assert not (remote / path.name).exists()
         shutil.copyfile(path, remote / path.name)
         if (root / 'corrupt').exists() and path.suffix == '.dmg':
-            (remote / path.name).write_bytes(b'corrupt uploaded file')
+            data = (remote / path.name).read_bytes()
+            (remote / path.name).write_bytes(bytes([data[0] ^ 1]) + data[1:])  # same name and size, wrong digest
 else:
     raise AssertionError(args)
 if state:
@@ -1348,7 +1650,7 @@ if state:
     gh.chmod(0o755)
     if state != "new":
         (tmp_path / "state.json").write_text(json.dumps({
-            "tag_name": TAG, "draft": not state.startswith("published"), "prerelease": True,
+            "tag_name": tag, "draft": not state.startswith("published") and tag == TAG, "prerelease": tag == TAG,
             "body": "prior notes", "html_url": "https://example.invalid/release",
         }))
     if state == "upload-corrupt":
@@ -1358,7 +1660,7 @@ if state:
     command = command.replace("${{ needs.resolve-desktop-release.outputs.source_sha }}", SOURCE)
     result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", command], cwd=tmp_path,
                             env={**os.environ, "PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}",
-                                 "SOURCE_SHA": SOURCE, "RELEASE_TAG": TAG,
+                                 "SOURCE_SHA": SOURCE, "RELEASE_TAG": tag,
                                  "GITHUB_REPOSITORY": "avibe-bot/avibe",
                                  "UPDATER_ENABLED": "false"},
                             capture_output=True, text=True, timeout=30)
@@ -1373,6 +1675,7 @@ if state:
         if state == "published-identical":
             assert not any(args[:2] == ["release", "upload"] for args in events)
     elif state == "upload-corrupt":
+        assert "Uploaded desktop asset differs" in result.stderr
         assert any(args[:2] == ["release", "upload"] for args in events)
     else:
         assert not any(args[:2] == ["release", "upload"] for args in events)

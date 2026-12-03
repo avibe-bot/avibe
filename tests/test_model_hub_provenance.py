@@ -11,9 +11,15 @@ import pytest
 
 from config.v2_config import ModelHubRouteConfig, ModelHubRouteHopConfig
 from core.handlers.model_hub.adapter import RawCallOutcome, RawOutcomeKind
-from core.handlers.model_hub.classification import UPSTREAM_MACHINE_ERROR_CODES, ResolutionDecision, classify_outcome
+from core.handlers.model_hub.classification import UPSTREAM_DIAGNOSTIC_CODES, ResolutionDecision, classify_outcome
 from core.handlers.model_hub.provenance import (
-    BoundedProvenanceStore, TurnCorrelationRegistry, produce_turn_outcome, render_turn_outcome_copy,
+    BoundedProvenanceStore,
+    TurnCorrelationRegistry,
+    TurnOutcomeProjectionInput,
+    TurnSupplyBlocker,
+    TurnSupplyFacts,
+    produce_turn_outcome,
+    render_turn_outcome_copy,
 )
 from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
 from core.handlers.model_hub.service import ModelHubError
@@ -116,7 +122,7 @@ def test_provider_auth_refusal_copy_does_not_assert_revocation(tmp_path, languag
     source = _source('src_auth0001', (MODEL,))
     service, _store, adapter = _service(tmp_path, _loaded_catalog_config('claude', MODEL, source))
     adapter.outcomes.append(RawCallOutcome(
-        kind=RawOutcomeKind.HTTP_ERROR, http_status=status, error_code=None,
+        kind=RawOutcomeKind.HTTP_ERROR, http_status=status, error_code='api_key_revoked' if status == 403 else None,
         redacted_message=None, stream_started=False, model_id=MODEL, source_id=source.id,
     ))
     with pytest.raises(ModelHubError) as raised:
@@ -124,6 +130,55 @@ def test_provider_auth_refusal_copy_does_not_assert_revocation(tmp_path, languag
     text = render_turn_outcome_copy(raised.value.turn_outcome, language)
     assert phrase in text
     assert 'revoked' not in text and '撤销' not in text and '吊销' not in text
+
+
+@pytest.mark.parametrize(
+    ('language', 'blockers', 'expected'),
+    [
+        (
+            'en',
+            (TurnSupplyBlocker(source='Anthropic AA', reason='credential_expired'),),
+            'Model claude-sonnet-5-5 is unavailable: Anthropic AA: credential expired. Open Models to resolve it.',
+        ),
+        (
+            'zh',
+            (TurnSupplyBlocker(source='Anthropic AA', reason='credential_expired'),),
+            '模型 claude-sonnet-5-5 当前不可用：Anthropic AA：凭证已过期。请前往「模型」页处理。',
+        ),
+        (
+            'en',
+            (
+                TurnSupplyBlocker(source='Anthropic AA', reason='credential_expired'),
+                TurnSupplyBlocker(source='Anthropic BB', reason='balance_exhausted'),
+            ),
+            'Model claude-sonnet-5-5 is unavailable: Anthropic AA: credential expired, Anthropic BB: balance exhausted. Open Models to resolve it.',
+        ),
+        (
+            'zh',
+            (
+                TurnSupplyBlocker(source='Anthropic AA', reason='credential_expired'),
+                TurnSupplyBlocker(source='Anthropic BB', reason='balance_exhausted'),
+            ),
+            '模型 claude-sonnet-5-5 当前不可用：Anthropic AA：凭证已过期；Anthropic BB：余额不足。请前往「模型」页处理。',
+        ),
+    ],
+)
+def test_interrupted_blocker_uses_locale_separator(
+    language: str,
+    blockers: tuple[TurnSupplyBlocker, ...],
+    expected: str,
+) -> None:
+    projection = TurnOutcomeProjectionInput(
+        outcome='no_candidate',
+        discriminator='blocked_supply_state',
+        supply_facts=TurnSupplyFacts(
+            backend='claude',
+            model='claude-sonnet-5-5',
+            supply_state='interrupted',
+            blockers=blockers,
+        ),
+    )
+    assert render_turn_outcome_copy(projection, language) == expected
 
 
 def _live_registry(tmp_path, callback=None):
@@ -723,7 +778,7 @@ def test_terminal_diagnostic_schema_uses_the_production_machine_code_authority()
     enum = schema["properties"]["terminal_error"]["properties"]["upstream_error_code"]["enum"]
     # Each code is listed once; the set comparison below would collapse a duplicate.
     assert len(enum) == len(set(enum))
-    assert set(enum) - {None} == UPSTREAM_MACHINE_ERROR_CODES
+    assert set(enum) - {None} == UPSTREAM_DIAGNOSTIC_CODES
     assert "engine_down" not in enum
 
 

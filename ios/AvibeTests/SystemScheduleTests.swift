@@ -7,6 +7,394 @@ import XCTest
 final class SystemScheduleTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
+    // MARK: Claimed removals and their deadline (#4510)
+
+    private func claimedContext(owner: SystemScheduleManagementOwner) -> SystemScheduleContext {
+        SystemScheduleContext(owner: owner, link: DeviceLinkUse(
+            accountID: "account-1", instanceID: "instance-1", origin: "https://instance-one.example",
+            bearer: "bearer", deviceID: "dev_1", linkEpoch: testEpoch(3), generation: 0
+        ))
+    }
+
+    /// A set alarm, through the given coordinator.
+    @MainActor
+    private func scheduled(_ coordinator: SystemScheduleCoordinator, context: SystemScheduleContext) async {
+        let receipt = await coordinator.schedule(makeRequest(requestID: "create"), context: context,
+            creationFence: { nil }, postWriteFence: { nil })
+        XCTAssertEqual(receipt.state, .scheduled)
+    }
+
+    /// A late claimed cancel starts nothing: a reservation still being
+    /// confirmed and a set item stay as they are.
+    @MainActor
+    func testALateClaimedCancelStartsNothing() async throws {
+        let (directory, store) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let owner = try XCTUnwrap(store.managementOwner(accountID: "account-1"))
+        let platform = SystemSchedulePlatformSpy()
+        let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { self.now })
+        let context = claimedContext(owner: owner)
+        func lifecycle() -> StoredSystemSchedule.Lifecycle? {
+            store.record(operationID: "operation-1", instanceID: "instance-1", owner: owner)?.lifecycle
+        }
+        var admitted = 0
+        XCTAssertNil(coordinator.prepare(makeRequest(requestID: "create"), context: context))
+        let early = await coordinator.cancel(makeCancelRequest(requestID: "cancel-0"), context: context,
+            deadline: now, onAdmitted: { admitted += 1 }, stillCurrent: { true })
+        XCTAssertEqual(early.state, .expired)
+        XCTAssertEqual(early.error?.code, "expired")
+        XCTAssertEqual(lifecycle(), .reserved)
+
+        await scheduled(coordinator, context: context)
+        let late = await coordinator.cancel(makeCancelRequest(), context: context, deadline: now,
+            onAdmitted: { admitted += 1 }, stillCurrent: { true })
+        XCTAssertEqual(late.state, .expired)
+        XCTAssertEqual(lifecycle(), .managedScheduled)
+        XCTAssertEqual(platform.cancelCalls, 0)
+        XCTAssertEqual(admitted, 0, "nothing admitted")
+    }
+
+    /// In time, the decision is the durable write: the caller hears it was
+    /// admitted once that write is made.
+    @MainActor
+    func testAClaimedCancelInTimeIsAdmittedAtItsLedgerWrite() async throws {
+        let (directory, store) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let owner = try XCTUnwrap(store.managementOwner(accountID: "account-1"))
+        let platform = SystemSchedulePlatformSpy()
+        let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { self.now })
+        let context = claimedContext(owner: owner)
+        XCTAssertNil(coordinator.prepare(makeRequest(requestID: "create"), context: context))
+        var lifecycleWhenAdmitted: StoredSystemSchedule.Lifecycle?
+        let cancel = await coordinator.cancel(makeCancelRequest(), context: context, deadline: now.addingTimeInterval(1),
+            onAdmitted: {
+                lifecycleWhenAdmitted = store.record(operationID: "operation-1", instanceID: "instance-1",
+                                                     owner: owner)?.lifecycle
+            }, stillCurrent: { true })
+        XCTAssertEqual(cancel.state, .cancelled)
+        XCTAssertEqual(lifecycleWhenAdmitted, .closedNoItem)
+    }
+
+    /// A removal admitted in time is the device's to finish: stopped before
+    /// the OS, recovery after a restart completes it, and so does a late
+    /// claim for it.
+    @MainActor
+    func testAnAdmittedClaimedRemovalIsCompletedAfterItsDeadline() async throws {
+        for byRecovery in [true, false] {
+            let (directory, store) = try makeStore()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let owner = try XCTUnwrap(store.managementOwner(accountID: "account-1"))
+            let platform = SystemSchedulePlatformSpy()
+            let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { self.now })
+            let context = claimedContext(owner: owner)
+            await scheduled(coordinator, context: context)
+            var current = true
+            platform.onBeforeCancelWrite = { current = false }
+            let stopped = await coordinator.cancel(makeCancelRequest(), context: context, stillCurrent: { current })
+            XCTAssertEqual(stopped.state, .staleContext)
+            XCTAssertEqual(platform.cancelWriteCalls, 0)
+            platform.onBeforeCancelWrite = nil
+            let restartedStore = FileSystemSystemScheduleStore(fileURL: directory.appendingPathComponent("ledger.json"))
+            let restarted = SystemScheduleCoordinator(platform: platform, store: restartedStore, now: { self.now })
+            if byRecovery {
+                await restarted.retryPendingCleanup()
+            } else {
+                let late = await restarted.cancel(makeCancelRequest(requestID: "cancel-2"), context: context,
+                    deadline: now, stillCurrent: { true })
+                XCTAssertEqual(late.state, .cancelled)
+            }
+            XCTAssertEqual(platform.cancelWriteCalls, 1, "byRecovery: \(byRecovery)")
+            XCTAssertEqual(restartedStore.record(operationID: "operation-1", instanceID: "instance-1", owner: owner)?.lifecycle,
+                           .closedRemoved, "byRecovery: \(byRecovery)")
+        }
+    }
+
+    /// A claimed cancel's first decision whose write fails is not admitted:
+    /// no later retry of the ledger makes it, so recovery past the deadline
+    /// removes nothing and a reservation stays one.
+    @MainActor
+    func testAFailedAdmissionWriteIsNeverPromotedLater() async throws {
+        for reservation in [false, true] {
+            let (directory, initial) = try makeStore()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let owner = try XCTUnwrap(initial.managementOwner(accountID: "account-1"))
+            var failCommits = false
+            let store = FileSystemSystemScheduleStore(fileURL: directory.appendingPathComponent("ledger.json"),
+                fileIO: FaultingSystemScheduleFileIO(beforeRename: { if failCommits { throw CocoaError(.fileWriteUnknown) } }))
+            var clock = now
+            let platform = SystemSchedulePlatformSpy()
+            let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { clock })
+            let context = claimedContext(owner: owner)
+            if reservation {
+                XCTAssertNil(coordinator.prepare(makeRequest(requestID: "create"), context: context))
+            } else {
+                await scheduled(coordinator, context: context)
+            }
+            let before = store.record(operationID: "operation-1", instanceID: "instance-1", owner: owner)?.lifecycle
+            failCommits = true
+            var admitted = 0
+            let failed = await coordinator.cancel(makeCancelRequest(), context: context,
+                deadline: now.addingTimeInterval(10), onAdmitted: { admitted += 1 }, stillCurrent: { true })
+            XCTAssertEqual(failed.error?.code, "local_state_write_failed", "reservation: \(reservation)")
+            XCTAssertEqual(admitted, 0)
+            failCommits = false
+            clock = now.addingTimeInterval(20)
+            await coordinator.retryPendingCleanup()
+            XCTAssertTrue(store.retryCommit())
+            XCTAssertEqual(platform.cancelWriteCalls, 0, "reservation: \(reservation)")
+            let reread = FileSystemSystemScheduleStore(fileURL: directory.appendingPathComponent("ledger.json"))
+            XCTAssertEqual(reread.record(operationID: "operation-1", instanceID: "instance-1", owner: owner)?.lifecycle,
+                           before, "reservation: \(reservation)")
+        }
+    }
+
+    /// A late claimed cancel that finds a create still being confirmed
+    /// leaves nothing a confirmed create could join: the create goes on.
+    @MainActor
+    func testALateClaimedCancelLeavesNoSlotForAConfirmedCreateToJoin() async throws {
+        let (directory, store) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let owner = try XCTUnwrap(store.managementOwner(accountID: "account-1"))
+        let platform = SystemSchedulePlatformSpy()
+        let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { self.now })
+        let context = claimedContext(owner: owner)
+        XCTAssertNil(coordinator.prepare(makeRequest(requestID: "create"), context: context))
+        let cancel = Task { @MainActor in
+            await coordinator.cancel(self.makeCancelRequest(), context: context, deadline: self.now,
+                stillCurrent: { true })
+        }
+        await Task.yield()
+        // The person confirms now.
+        let created = await coordinator.schedule(makeRequest(requestID: "create"), context: context,
+            creationFence: { nil }, postWriteFence: { nil })
+        let cancelled = await cancel.value
+        XCTAssertEqual(cancelled.state, .expired)
+        XCTAssertEqual(created.state, .scheduled)
+        XCTAssertEqual(platform.scheduleCalls, 1)
+    }
+
+    /// A claimed cancel decided in time is not undone by the clock passing
+    /// before its driver runs: a create confirmed meanwhile joins a cancel
+    /// that was admitted, and both answer `cancelled`.
+    @MainActor
+    func testAClaimedCancelIsDecidedWhenItsSlotIsInstalled() async throws {
+        let (directory, store) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let owner = try XCTUnwrap(store.managementOwner(accountID: "account-1"))
+        var clock = now
+        let platform = SystemSchedulePlatformSpy()
+        let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { clock })
+        let context = claimedContext(owner: owner)
+        XCTAssertNil(coordinator.prepare(makeRequest(requestID: "create"), context: context))
+        let cancel = Task { @MainActor in
+            await coordinator.cancel(self.makeCancelRequest(), context: context,
+                deadline: self.now.addingTimeInterval(1), stillCurrent: { true })
+        }
+        await Task.yield()
+        clock = now.addingTimeInterval(2)
+        let created = await coordinator.schedule(makeRequest(requestID: "create"), context: context,
+            creationFence: { nil }, postWriteFence: { nil })
+        let cancelled = await cancel.value
+        XCTAssertEqual(cancelled.state, .cancelled)
+        XCTAssertEqual(created.state, .cancelled)
+        XCTAssertEqual(platform.scheduleCalls, 0)
+    }
+
+    /// A claimed cancel's decision and its first ledger write are one step:
+    /// the obligation is durable before anything is queued.
+    @MainActor
+    func testAClaimedRemovalIsDurableInTheTurnItIsDecided() async throws {
+        let (directory, store) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let owner = try XCTUnwrap(store.managementOwner(accountID: "account-1"))
+        var clock = now
+        let platform = SystemSchedulePlatformSpy()
+        let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { clock })
+        let context = claimedContext(owner: owner)
+        await scheduled(coordinator, context: context)
+        var admitted = 0
+        let cancel = Task { @MainActor in
+            await coordinator.cancel(self.makeCancelRequest(), context: context,
+                deadline: self.now.addingTimeInterval(1), onAdmitted: { admitted += 1 }, stillCurrent: { true })
+        }
+        await Task.yield()
+        let reader = FileSystemSystemScheduleStore(fileURL: directory.appendingPathComponent("ledger.json"))
+        XCTAssertEqual(reader.record(operationID: "operation-1", instanceID: "instance-1", owner: owner)?.lifecycle,
+                       .managedCleanupPending, "durable before its cleanup is queued")
+        XCTAssertEqual(admitted, 1)
+        clock = now.addingTimeInterval(2)
+        let receipt = await cancel.value
+        XCTAssertEqual(receipt.state, .cancelled)
+        XCTAssertEqual(platform.cancelWriteCalls, 1)
+    }
+
+    /// The deadline is read after the cancel's checks and ledger read: a
+    /// cutoff passing during them leaves nothing admitted.
+    @MainActor
+    func testAClaimedCancelReadsTheClockAfterItsChecks() async throws {
+        let (directory, initial) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let owner = try XCTUnwrap(initial.managementOwner(accountID: "account-1"))
+        let io = FaultingSystemScheduleFileIO()
+        let store = FileSystemSystemScheduleStore(fileURL: directory.appendingPathComponent("ledger.json"), fileIO: io)
+        var clock = now
+        let platform = SystemSchedulePlatformSpy()
+        let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { clock })
+        let context = claimedContext(owner: owner)
+        await scheduled(coordinator, context: context)
+        // The cancel's own commit barrier reads first; the cutoff passes
+        // during admission's re-read, inside its checks.
+        var reads = 0
+        io.onRead = {
+            reads += 1
+            if reads == 2 { clock = self.now.addingTimeInterval(2) }
+        }
+        var admitted = 0
+        let receipt = await coordinator.cancel(makeCancelRequest(), context: context,
+            deadline: now.addingTimeInterval(1), onAdmitted: { admitted += 1 }, stillCurrent: { true })
+        XCTAssertEqual(receipt.state, .expired)
+        XCTAssertEqual(admitted, 0)
+        XCTAssertEqual(platform.cancelWriteCalls, 0)
+        XCTAssertEqual(store.record(operationID: "operation-1", instanceID: "instance-1", owner: owner)?.lifecycle,
+                       .managedScheduled)
+        XCTAssertGreaterThanOrEqual(reads, 2, "the admission re-read the ledger")
+    }
+
+    /// An admission write that failed after its rename is written back at
+    /// once: a reopened ledger holds the record as it was, so recovery
+    /// removes nothing.
+    @MainActor
+    func testAnAdmissionThatFailedAfterItsRenameIsWrittenBack() async throws {
+        let (directory, initial) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let owner = try XCTUnwrap(initial.managementOwner(accountID: "account-1"))
+        var failNextDirectorySync = false
+        let store = FileSystemSystemScheduleStore(fileURL: directory.appendingPathComponent("ledger.json"),
+            fileIO: FaultingSystemScheduleFileIO(checkpoint: { point in
+                if point == .beforeDirectorySync, failNextDirectorySync {
+                    failNextDirectorySync = false
+                    throw CocoaError(.fileWriteUnknown)
+                }
+            }))
+        var clock = now
+        let platform = SystemSchedulePlatformSpy()
+        let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { clock })
+        let context = claimedContext(owner: owner)
+        await scheduled(coordinator, context: context)
+        failNextDirectorySync = true
+        let failed = await coordinator.cancel(makeCancelRequest(), context: context,
+            deadline: now.addingTimeInterval(10), stillCurrent: { true })
+        XCTAssertEqual(failed.error?.code, "local_state_write_failed")
+        // The process ends here; a new one reads the file.
+        clock = now.addingTimeInterval(20)
+        let reopened = FileSystemSystemScheduleStore(fileURL: directory.appendingPathComponent("ledger.json"))
+        XCTAssertEqual(reopened.record(operationID: "operation-1", instanceID: "instance-1", owner: owner)?.lifecycle,
+                       .managedScheduled)
+        await SystemScheduleCoordinator(platform: platform, store: reopened, now: { clock }).retryPendingCleanup()
+        XCTAssertEqual(platform.cancelWriteCalls, 0)
+    }
+
+    /// A claimed cancel that finds a create whose driver has not run yet
+    /// makes its decision durable at once, in time: the create then starts
+    /// nothing.
+    @MainActor
+    func testAClaimedCancelFencesAQueuedCreateDurablyAtOnce() async throws {
+        let (directory, store) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let owner = try XCTUnwrap(store.managementOwner(accountID: "account-1"))
+        let platform = SystemSchedulePlatformSpy()
+        let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { self.now })
+        let context = claimedContext(owner: owner)
+        let create = Task { @MainActor in
+            await coordinator.schedule(self.makeRequest(requestID: "create"), context: context,
+                creationFence: { nil }, postWriteFence: { nil })
+        }
+        await Task.yield()
+        XCTAssertEqual(store.record(operationID: "operation-1", instanceID: "instance-1", owner: owner)?.lifecycle,
+                       .reserved, "the driver has not run")
+        var fenced: StoredSystemSchedule.Lifecycle?
+        // Called from this task, before the queued driver gets a turn.
+        let cancelled = await coordinator.cancel(makeCancelRequest(), context: context,
+            deadline: now.addingTimeInterval(10),
+            onAdmitted: {
+                fenced = FileSystemSystemScheduleStore(fileURL: directory.appendingPathComponent("ledger.json"))
+                    .record(operationID: "operation-1", instanceID: "instance-1", owner: owner)?.lifecycle
+            }, stillCurrent: { true })
+        let created = await create.value
+        XCTAssertEqual(fenced, .closedNoItem, "durable before it counted as admitted")
+        XCTAssertEqual(created.state, .cancelled)
+        XCTAssertEqual(cancelled.state, .cancelled)
+        XCTAssertEqual(platform.scheduleCalls, 0)
+        XCTAssertEqual(platform.cancelCalls, 0, "nothing was created, so nothing is removed")
+        XCTAssertEqual(FileSystemSystemScheduleStore(fileURL: directory.appendingPathComponent("ledger.json"))
+            .record(operationID: "operation-1", instanceID: "instance-1", owner: owner)?.lifecycle, .closedNoItem)
+    }
+
+    /// A late claimed cancel while a create is with the OS revokes nothing:
+    /// the create finishes as set and nothing is removed.
+    @MainActor
+    func testALateClaimedCancelLeavesAnOutstandingCreateAlone() async throws {
+        let (directory, store) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let owner = try XCTUnwrap(store.managementOwner(accountID: "account-1"))
+        let platform = SystemSchedulePlatformSpy()
+        platform.suspendScheduleAfterWrite = true
+        let created = expectation(description: "create issued")
+        platform.onScheduleSuspended = { created.fulfill() }
+        let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { self.now })
+        let context = claimedContext(owner: owner)
+        let create = Task { @MainActor in
+            await coordinator.schedule(self.makeRequest(requestID: "create"), context: context,
+                creationFence: { nil }, postWriteFence: { nil })
+        }
+        await fulfillment(of: [created], timeout: 3)
+        let cancel = await coordinator.cancel(makeCancelRequest(), context: context, deadline: now, stillCurrent: { true })
+        XCTAssertEqual(cancel.state, .expired)
+        platform.resumeSchedule()
+        let receipt = await create.value
+        XCTAssertEqual(receipt.state, .scheduled)
+        XCTAssertEqual(platform.cancelCalls, 0)
+        XCTAssertEqual(store.record(operationID: "operation-1", instanceID: "instance-1", owner: owner)?.lifecycle,
+                       .managedScheduled)
+    }
+
+    /// A create stopped by a lapse before any effect may be asked again,
+    /// unless a cancel answered meanwhile in time: that fence holds across a
+    /// restart. A late cancel fences nothing.
+    @MainActor
+    func testACancelAfterALapseFencesTheCreateAcrossARestart() async throws {
+        for (cancelled, lateCancel) in [(false, false), (true, false), (false, true)] {
+            let (directory, store) = try makeStore()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let owner = try XCTUnwrap(store.managementOwner(accountID: "account-1"))
+            let platform = SystemSchedulePlatformSpy()
+            let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { self.now })
+            let context = claimedContext(owner: owner)
+            let request = makeRequest(requestID: "create")
+            XCTAssertNil(coordinator.prepare(request, context: context))
+            let lapsed = coordinator.finishWithoutEffect(request, context: context, state: .staleContext,
+                                                         code: "stale_context", message: nil)
+            XCTAssertEqual(lapsed.state, .staleContext)
+            if cancelled {
+                let cancel = await coordinator.cancel(makeCancelRequest(), context: context, stillCurrent: { true })
+                XCTAssertEqual(cancel.state, .cancelled)
+            }
+            if lateCancel {
+                let cancel = await coordinator.cancel(makeCancelRequest(), context: context, deadline: now, stillCurrent: { true })
+                XCTAssertEqual(cancel.state, .expired)
+            }
+            let restartedStore = FileSystemSystemScheduleStore(fileURL: directory.appendingPathComponent("ledger.json"))
+            let restarted = SystemScheduleCoordinator(platform: platform, store: restartedStore, now: { self.now })
+            let again = restarted.prepare(request, context: context)
+            if cancelled {
+                XCTAssertEqual(again?.state, .cancelled, "fenced")
+            } else {
+                XCTAssertNil(again, "asked again")
+            }
+            XCTAssertEqual(platform.scheduleCalls, 0)
+        }
+    }
+
     func testRequestParserRequiresTheClosedVersionOneShape() throws {
         let request = try XCTUnwrap(SystemScheduleRequest.parse(validParams()))
         XCTAssertEqual(request.requestID, "request-1")
@@ -2498,12 +2886,9 @@ final class SystemScheduleTests: XCTestCase {
     }
 
     private func contractVectors() throws -> [String: Any] {
-        let repositoryRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let url = repositoryRoot
-            .appendingPathComponent("tests/fixtures/system_schedule_contract_vectors.json")
+        let url = try XCTUnwrap(
+            Bundle(for: Self.self).url(forResource: "system_schedule_contract_vectors", withExtension: "json")
+        )
         return try XCTUnwrap(
             JSONSerialization.jsonObject(with: Data(contentsOf: url))
                 as? [String: Any]
@@ -3017,6 +3402,8 @@ final class FaultingSystemScheduleFileIO: SystemScheduleFileIO {
 
     private let checkpoint: ((Checkpoint) throws -> Void)?
     private let beforeRename: (() throws -> Void)?
+    /// Runs as the ledger is read (the commit barrier's re-read included).
+    var onRead: (() -> Void)?
     private var awaitingFinalDirectorySync = false
 
     init(
@@ -3032,6 +3419,11 @@ final class FaultingSystemScheduleFileIO: SystemScheduleFileIO {
     override func ensureDurableDirectory(_ directory: URL) throws {
         awaitingFinalDirectorySync = false
         try super.ensureDurableDirectory(directory)
+    }
+
+    override func readData(at url: URL) throws -> Data {
+        onRead?()
+        return try super.readData(at: url)
     }
 
     override func syncFile(_ descriptor: Int32) throws {

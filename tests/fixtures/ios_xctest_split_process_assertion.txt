@@ -1,0 +1,20 @@
+Test Suite 'Selected tests' started at 2026-11-30 04:06:08.616.
+Test Suite 'AvibeTests.xctest' started at 2026-11-30 04:06:08.616.
+Test Suite 'DeviceDescriptionTests' started at 2026-11-30 04:06:08.617.
+Test Case '-[AvibeTests.DeviceDescriptionTests testTheAppDescribesItselfOnlyToTheSelectedInstance]' started.
+2026-11-30 04:06:12.766301+0000 Avibe[7636:30054] [ProcessSuspension] 0x1141d0540 - ProcessAssertion::acquireSync Failed to acquire RBS assertion 'XPCConnectionTerminationWatchdog' for process with PID=9015, error: (null)
+[iOS fixture] stage=bootstrap settled, elapsed=121.254646375 seconds, route=onboarding(Avibe.MobileOnboardingStartScreen.instances), account=nil, instances=[]; requests=[10.962457417 seconds GET /api/config/auth -> 200]
+ios/AvibeTests/DeviceDescriptionTests.swift:94: error: -[AvibeTests.DeviceDescriptionTests testTheAppDescribesItselfOnlyToTheSelectedInstance] : failed - The signed-in fixture settled on another state: stage=bootstrap settled, elapsed=121.254646375 seconds, route=onboarding(Avibe.MobileOnboardingStartScreen.instances), account=nil, instances=[]; requests=[10.962457417 seconds GET /api/config/auth -> 200]; expected account=account-1, instances=["instance-1", "instance-2"]
+<unknown>:0: error: -[AvibeTests.DeviceDescriptionTests testTheAppDescribesItselfOnlyToTheSelectedInstance] : failed: caught error: "InvalidTransition"
+Test Case '-[AvibeTests.DeviceDescriptionTests testTheAppDescribesItselfOnlyToTheSelectedInstance]' failed (125.125 seconds).
+Test Suite 'DeviceDescriptionTests' failed at 2026-11-30 04:08:17.872.
+Test Suite 'DirectPathAppTests' started at 2026-11-30 04:16:50.000.
+Test Case '-[AvibeTests.DirectPathAppTests testLaterPassingCase]' started.
+2026-11-30 04:17:04.473422+0000 Avibe[7636:58695] [ProcessSuspension] 0x1141d1080 - ProcessAssertion::acquireSync Failed to acquire RBS assertion 'XPCConnectionTerminationWatchdog' for process with PID=17934, 2026-11-30 04:17:04.478480+0000 Avibe[7636:28653] [cfprefsd] WebContent[17935] Couldn't open /Library/Managed Preferences/mobile/com.apple.Accessibility.plist due to No such file or directory
+error: (null)
+2026-11-30 04:18:03.587904+0000 Avibe[7636:60724] [ProcessSuspension] 0x1141d0d80 - ProcessAssertion::acquireSync Failed to acquire RBS assertion 'XPCConnectionTerminationWatchdog' for process with PID=19601, 2026-11-30 04:18:03.596530+0000 Avibe[7636:28653] [cfprefsd] WebContent[19603] Couldn't open /Library/Managed Preferences/mobile/com.apple.Accessibility.plist due to No such file or directory
+error: (null)
+Test Case '-[AvibeTests.DirectPathAppTests testLaterPassingCase]' passed (90.000 seconds).
+Test Suite 'DirectPathAppTests' passed at 2026-11-30 04:18:20.000.
+Test Suite 'Selected tests' failed at 2026-11-30 04:43:22.451.
+** TEST EXECUTE FAILED **

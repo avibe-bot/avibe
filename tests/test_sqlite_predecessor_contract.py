@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import runpy
+import shutil
 import sqlite3
 import sys
 
@@ -17,6 +18,12 @@ from scripts import sqlite_predecessor_contract as contract
 from tests.migration_helpers import latest_migration_revision
 
 pytestmark = pytest.mark.no_sqlite_template
+
+
+@pytest.fixture(autouse=True)
+def isolate_ci_summary(monkeypatch):
+    # A deliberately incompatible test wheel must never warn in a real job summary.
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
 
 
 def _release(tag, at, **kwargs):
@@ -52,19 +59,25 @@ def test_probe_environment_has_no_caller_credentials_routing_or_real_home(tmp_pa
         assert Path(env[key]).is_dir()
 
 
-def test_activation_only_fills_the_build_literal_and_can_disable_it(tmp_path, monkeypatch):
+def test_activation_fills_both_literals_independently_or_changes_neither(tmp_path, monkeypatch):
     path = tmp_path / "storage" / "compatibility.py"
     path.parent.mkdir()
-    path.write_text("VERIFIED_PREDECESSOR_EPOCH: int | None = None\nother = 7\n")
+    names = ("VERIFIED_PREDECESSOR_EPOCH", "VERIFIED_COMPACT_WRITER_EPOCH")
+    lines = [f"{name}: int | None = 3\n" for name in names]
+    path.write_text("".join(lines) + "other = 7\n")
     monkeypatch.setattr(contract, "ROOT", tmp_path)
-    for epoch in (1, 2, 3, None):
-        contract.activate_build(epoch)
+    for proofs in ((3, 3), (None, 3), (2, None), (None, None)):
+        contract.activate_build(contract.BuildCapabilities(*proofs))
         loaded = runpy.run_path(str(path))
-        assert loaded["VERIFIED_PREDECESSOR_EPOCH"] == epoch
+        assert tuple(loaded[name] for name in names) == proofs
         assert loaded["other"] == 7
-    path.write_text("other = 7\n")
-    with pytest.raises(RuntimeError, match="Missing/ambiguous"):
-        contract.activate_build(1)
+    for index in (0, 1):
+        for copies in (0, 2):
+            malformed = lines[1 - index] + copies * lines[index]
+            path.write_text(malformed)
+            with pytest.raises(RuntimeError, match=f"Missing/ambiguous.*{names[index]}"):
+                contract.activate_build(contract.BuildCapabilities(None, None))
+            assert path.read_text() == malformed
 
 
 def test_projection_contract_ignores_presentation_copy_but_not_identity_or_outcome():
@@ -83,6 +96,18 @@ def test_refusal_control_cannot_activate_a_build():
         contract.main(["--require-refusal", "--activate"])
 
 
+def test_disabling_compact_writes_is_not_a_passing_head_refusal(tmp_path, monkeypatch):
+    # The migration fixture was admitted at 3. A compact failure could clear
+    # both build literals, but cannot satisfy the negative floor control.
+    python = tmp_path / "venv/bin/python"
+    identity = {"version": "fixture", "storage": str(python.parent.parent / "storage"), "supported_epochs": [3]}
+    monkeypatch.setattr(contract, "run_probe", lambda *_args: identity)
+    monkeypatch.setattr(contract, "_verify_migration", lambda *_args: 3)
+    monkeypatch.setattr(contract, "_verify_compact_writers", lambda *_args: None)
+    with pytest.raises(RuntimeError, match="unexpectedly admitted"):
+        contract.verify_predecessor(python, tmp_path, expected_version="fixture", require_refusal=True)
+
+
 def test_wrong_previous_binary_is_rejected_before_any_store_write(tmp_path, monkeypatch):
     monkeypatch.setattr(contract, "run_probe", lambda *args: {"version": "wrong", "storage": str(tmp_path / "storage.py")})
     with pytest.raises(RuntimeError, match="wrong predecessor"):
@@ -90,28 +115,35 @@ def test_wrong_previous_binary_is_rejected_before_any_store_write(tmp_path, monk
     assert not (tmp_path / "state").exists()
 
 
-@pytest.mark.parametrize("loss", [None, "replacement", "json", "projection", "cache", "vault", "catalog"])
-def test_source_fixture_exercises_probe_and_detects_reader_write_loss(tmp_path, monkeypatch, loss):
+@pytest.mark.parametrize("loss", [None, "replacement", "json", "projection", "cache", "vault", "catalog", "missing-catalog", "bad-output"])
+def test_source_fixture_exercises_probe_and_detects_reader_write_loss(tmp_path, monkeypatch, capsys, loss):
     real_probe = contract.run_probe
+    summary = tmp_path / "job-summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
 
     def source_fixture(python, action, home, *, current=False):
-        if not current and action == "epoch3-read" and loss in {"cache", "vault", "catalog"}:
+        result = real_probe(Path(sys.executable), action, home, current=True)
+        if action == "epoch3-read" and loss == "bad-output":
+            # Even a clean subprocess exit is not a defined reader verdict.
+            return {**result, "verdict": "unknown", "version": "source-fixture"}
+        if current and action == "epoch3-seed" and loss in {"cache", "vault", "catalog", "missing-catalog"}:
             with sqlite3.connect(home / "state/vibe.sqlite") as conn:
                 if loss == "cache":
                     conn.execute("DELETE FROM session_cache_state")
                 elif loss == "vault":
                     conn.execute("DELETE FROM vault_audit_access_snapshots")
-                else:
+                elif loss == "missing-catalog":
                     conn.execute("DELETE FROM skill_catalogs")
-        if not current and action == "projection-read" and loss == "projection":
+                else:
+                    conn.execute("UPDATE agent_events SET content_json='{}' WHERE event_type='skill.catalog_result'")
+        if current and action == "projection-seed" and loss == "projection":
             with sqlite3.connect(home / "state/vibe.sqlite") as conn:
                 conn.execute("UPDATE messages SET metadata_json=json_set(metadata_json, '$.tool_projection.version', 99) "
                              "WHERE json_extract(metadata_json, '$.tool_projection.version')=1")
-        result = real_probe(Path(sys.executable), action, home, current=True)
-        if action == "identity":
+        if not current:
             # Name this explicitly as a source fixture, never a published result.
             result["version"] = "source-fixture"
-        if not current and action == "exercise" and loss:
+        if not current and action == "exercise" and loss in {"replacement", "json"}:
             with sqlite3.connect(home / "state/vibe.sqlite") as conn:
                 if conn.execute("SELECT version_num FROM alembic_version").fetchone() == (contract.FUTURE_REVISION,):
                     if loss == "replacement":
@@ -130,11 +162,23 @@ def test_source_fixture_exercises_probe_and_detects_reader_write_loss(tmp_path, 
     # This fixture's identity check names its actual source root; no published
     # wheel/version is impersonated, and activate_build is never invoked.
     fixture_python = contract.ROOT / "bin/python"
-    if loss is None:
-        assert contract.verify_predecessor(fixture_python, tmp_path, expected_version="source-fixture") == 3
-    else:
-        with pytest.raises((AssertionError, RuntimeError), match="lost new values|verify probe failed|projection-read probe failed|epoch3-read probe failed"):
+    if loss in {"replacement", "json"}:
+        with pytest.raises((AssertionError, RuntimeError), match="lost new values|verify probe failed"):
             contract.verify_predecessor(fixture_python, tmp_path, expected_version="source-fixture")
+    elif loss in {"missing-catalog", "bad-output"}:
+        # A product exception (even one caused by corrupted fixture data) or
+        # malformed result must stop verification. Neither is a reader verdict.
+        with pytest.raises(RuntimeError, match="CatalogReferenceError|Unexpected epoch3-read probe result"):
+            contract.verify_predecessor(fixture_python, tmp_path, expected_version="source-fixture")
+        assert not summary.exists()
+    else:
+        proofs = contract.verify_predecessor(fixture_python, tmp_path, expected_version="source-fixture")
+        assert proofs == ((3, 3) if loss is None else (None, None))
+        if loss is not None:
+            failed_action = "projection-read" if loss == "projection" else "epoch3-read"
+            reason = f"Released SQLite reader failed {failed_action} ({loss}); withholding both"
+            assert f"WARNING: {reason}" in capsys.readouterr().err
+            assert reason in summary.read_text()
 
 
 def test_source_fixture_proves_trace_only_reader_refusal_is_not_a_capability_pass(tmp_path, monkeypatch):
@@ -151,4 +195,55 @@ def test_source_fixture_proves_trace_only_reader_refusal_is_not_a_capability_pas
         return result
 
     monkeypatch.setattr(contract, "run_probe", unsupported_reader)
-    assert contract.verify_predecessor(contract.ROOT / "bin/python", tmp_path, expected_version="source-fixture") is None
+    assert contract.verify_predecessor(contract.ROOT / "bin/python", tmp_path, expected_version="source-fixture") == (None, None)
+
+
+@pytest.mark.parametrize("case", ["passing-reader", "cache-loss", "deferred-head", "admitted-head-pass", "admitted-head-cache-loss"])
+def test_newer_graph_distinguishes_head_refusal_from_epoch3_writer_proof(tmp_path, monkeypatch, case):
+    # An actual breaking migration in a test-only candidate graph.
+    # Only the prospective later RC predecessor cases admit epoch 4.
+    from storage import compatibility, importer, migrations
+
+    parent = latest_migration_revision()
+    graph = tmp_path / "candidate-graph"
+    shutil.copytree(migrations.alembic_dir(), graph, ignore=shutil.ignore_patterns("__pycache__"))
+    (graph / "versions" / "fixture_cut.py").write_text(
+        'from alembic import op\nfrom storage.compatibility import advance_compatibility_epoch\n'
+        f'revision = "20991130_9001"\ndown_revision = "{parent}"\n'
+        'MIGRATION_COMPATIBILITY = "breaking"\nCOMPATIBILITY_EPOCH = 4\n'
+        'def upgrade():\n    advance_compatibility_epoch(op.get_bind(), 4)\n'
+    )
+    real_probe = contract.run_probe
+    monkeypatch.setattr(migrations, "alembic_dir", lambda: graph)
+    monkeypatch.setattr(compatibility, "SUPPORTED_COMPATIBILITY_EPOCHS", frozenset({1, 2, 3, 4}))
+
+    admitted_head = case.startswith("admitted-head-")
+
+    def source_fixture(python, action, home, *, current=False):
+        if current or admitted_head:
+            with monkeypatch.context() as env:
+                for key, value in contract._probe_env(home).items():
+                    env.setenv(key, value)
+                result = contract._probe(action, home)
+        else:
+            result = real_probe(Path(sys.executable), action, home, current=True)
+        if current and action == "epoch3-seed" and case.endswith("cache-loss"):
+            with sqlite3.connect(home / "state/vibe.sqlite") as conn:
+                conn.execute("DELETE FROM session_cache_state")
+        if not current:
+            result.update(version="source-fixture")
+        return result
+
+    monkeypatch.setattr(contract, "run_probe", source_fixture)
+    home = tmp_path / "fixtures"
+    if case == "deferred-head":
+        # A normal opener could defer the cut. It must never be mistaken for
+        # successful head verification (or an actual refusal of that head).
+        monkeypatch.setattr(importer, "run_migrations", lambda db, **kw: migrations.run_migrations(db, revision=parent, **kw))
+        with pytest.raises(RuntimeError, match="Expected fixture at 20991130_9001 epoch 4"):
+            contract.verify_predecessor(contract.ROOT / "bin/python", home, expected_version="source-fixture")
+        return
+    expected = {"passing-reader": (None, 3), "admitted-head-pass": (4, 3)}.get(case, (None, None))
+    assert contract.verify_predecessor(contract.ROOT / "bin/python", home, expected_version="source-fixture") == expected
+    if not admitted_head:
+        contract._require_position(home / "state/vibe.sqlite", "20991130_9001", 4)

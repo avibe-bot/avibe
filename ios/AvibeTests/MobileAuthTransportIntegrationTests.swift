@@ -5,6 +5,28 @@ import XCTest
 
 @MainActor
 final class MobileAuthTransportIntegrationTests: XCTestCase {
+    /// The transport's hidden WebView shares the account's store with the
+    /// instance page and only ever holds avibe.bot. It is no other document
+    /// of an instance for the page's direct hand-over: neither once it has
+    /// loaded, nor before, when it has no address to tell by (it then
+    /// refused every hand-over until the account was next asked something).
+    func testTheTransportsWebViewIsNoOtherDocumentOfAnInstance() throws {
+        let store = WKWebsiteDataStore.nonPersistent()
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = store
+        let page = WKWebView(frame: .zero, configuration: configuration)
+        DirectWebViewRegistry.shared.register(page, as: .runtime)
+        XCTAssertEqual(DirectWebViewRegistry.shared.otherDocument(than: page, host: "instance-one.example"), .sole)
+
+        // Made, and not yet asked anything: its WebView has no address.
+        let transport = MobileAuthTransport(
+            controlPlaneURL: try XCTUnwrap(URL(string: "https://avibe.example")),
+            websiteDataStore: store
+        )
+        XCTAssertEqual(DirectWebViewRegistry.shared.otherDocument(than: page, host: "instance-one.example"), .sole)
+        _ = transport.invalidate()
+    }
+
     /// Each fixture event here (a request reaching the fixture server, a
     /// navigation finishing, an account operation ending) comes after WebKit
     /// launches a web content process for a new WebView, so it is bounded by
@@ -427,10 +449,12 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         addTeardownBlock {
             server.stop()
         }
+        // About the tokens once the control-plane document is ready, not the
+        // readiness deadline: on the iOS 27.2 simulator a new page takes 4-5 s.
         let transport = MobileAuthTransport(
             controlPlaneURL: baseURL,
             websiteDataStore: .nonPersistent(),
-            deadlines: MobileAuthTransportDeadlines.testing(5_000)
+            deadlines: Self.readyAfterWebContentLaunch
         )
         defer {
             _ = transport.invalidate()
@@ -454,6 +478,59 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
             )
             XCTAssertEqual(generation.int64Value, value, raw)
         }
+    }
+
+    /// Each operation tells the direct path first, before its document is
+    /// asked for or its request leaves, and again once it has its answer
+    /// (`DirectAppRequests`): in the
+    /// background the account store's routes have no fail-over until it
+    /// does, and avibe.bot is sent to an instance's route when it is that
+    /// instance's parent domain.
+    func testAnOperationTellsTheDirectPathBeforeAnythingReachesTheControlPlane() async throws {
+        let state = HTTPFixtureState()
+        let server = try LocalHTTPServer { request in
+            state.record(request)
+            switch request.path {
+            case "/api/config/auth":
+                return .json("{}")
+            case "/api/push/test":
+                return .json("{}")
+            default:
+                return .status(404)
+            }
+        }
+        let baseURL = try await server.start()
+        addTeardownBlock {
+            server.stop()
+        }
+        let transport = MobileAuthTransport(
+            controlPlaneURL: baseURL,
+            websiteDataStore: .nonPersistent(),
+            deadlines: Self.readyAfterWebContentLaunch
+        )
+        defer {
+            _ = transport.invalidate()
+        }
+        // How many requests the control plane had seen each time it was told.
+        var seenWhenTold: [Int] = []
+        var ended = 0
+        let previous = DirectAppRequests.begin
+        DirectAppRequests.begin = { _ in
+            seenWhenTold.append(state.requests().count)
+            return { ended += 1 }
+        }
+        defer { DirectAppRequests.begin = previous }
+
+        let request = PushManagementRequest(method: "GET", path: "/api/push/test", headers: [:], body: nil)
+        _ = try await transport.pushManagementRequest(request)
+        XCTAssertEqual(seenWhenTold, [0])
+        XCTAssertEqual(ended, 1)
+        let afterFirst = state.requests().count
+        XCTAssertGreaterThan(afterFirst, 0)
+        _ = try await transport.pushManagementRequest(request)
+        XCTAssertEqual(seenWhenTold.count, 2)
+        XCTAssertGreaterThanOrEqual(seenWhenTold[1], afterFirst)
+        XCTAssertEqual(ended, 2)
     }
 
     func testHangingSessionReadTimesOut() async throws {
@@ -1902,7 +1979,8 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
 
         oldWebView?.stopLoading()
         oldWebView = nil
-        await accountStore.rotate()
+        // With its sweep: the store's removal must not outlive the test.
+        await accountStore.rotate()?.value
         releaseResponse.signal()
         await fulfillment(
             of: [lateResponseSent.expectation],
@@ -1917,16 +1995,23 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
     }
 
     func testNamedStoreLedgerNeverRemovesAnUnownedLiveIdentifier() async throws {
-        let before = await fetchAllNamedDataStoreIdentifiers()
+        // Without what an earlier test left to WebKit: WebKit may remove
+        // those while this test runs (`FixtureStoreRemoval`). Read first:
+        // a late answer handled during the fetch would drop one from it.
+        let leftToWebKit = FixtureStoreRemoval.leftToWebKit
+        let before = await fetchAllNamedDataStoreIdentifiers().subtracting(leftToWebKit)
         let defaults = makeDefaults()
         let registry = RealNamedDataStoreRegistry()
         var accountStore: AccountWebsiteDataStore? = AccountWebsiteDataStore(
             defaults: defaults,
             operations: registry.operations
         )
+        if let accountStore {
+            registry.own(accountStore)
+        }
         let unownedIdentifier = UUID()
         addTeardownBlock {
-            let remaining = await registry.removeCreatedIdentifiers()
+            let remaining = await registry.removeCreatedIdentifiers(leavingWebKitHolds: true)
             XCTAssertTrue(remaining.isEmpty)
         }
         // Someone else's store, alive and on disk, with no network session.
@@ -1998,13 +2083,15 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
     ) -> AccountWebsiteDataStore {
         let registry = RealNamedDataStoreRegistry()
         addTeardownBlock {
-            let remaining = await registry.removeCreatedIdentifiers()
+            let remaining = await registry.removeCreatedIdentifiers(leavingWebKitHolds: true)
             XCTAssertTrue(remaining.isEmpty)
         }
-        return AccountWebsiteDataStore(
+        let store = AccountWebsiteDataStore(
             defaults: defaults,
             operations: registry.operations
         )
+        registry.own(store)
+        return store
     }
 
     private func waitUntilListed(
@@ -2099,6 +2186,13 @@ private final class RealNamedDataStoreRegistry {
 
     private(set) var createdIdentifiers = Set<UUID>()
     private var stores: [WeakStore] = []
+    /// What of the test holds the stores made here (the account stores
+    /// over them), weakly.
+    private var owners: [@MainActor () -> Bool] = []
+
+    func own(_ object: AnyObject) {
+        owners.append { [weak object] in object != nil }
+    }
 
     var operations: AccountWebsiteDataStoreOperations {
         AccountWebsiteDataStoreOperations(
@@ -2134,11 +2228,29 @@ private final class RealNamedDataStoreRegistry {
     /// Removes every store made here, once WebKit has let go of it: WebKit
     /// finishes creating a new store's directories after it is returned, and
     /// a store removed before that has its directories made again afterwards.
-    func removeCreatedIdentifiers() async -> Set<UUID> {
+    /// `leavingWebKitHolds`: for a teardown, where a store WebKit alone still
+    /// holds (nothing of the test alive) is left to later removals
+    /// (`FixtureStoreRemoval`) instead of reported. A test that checks the
+    /// removal itself keeps the strict default.
+    func removeCreatedIdentifiers(leavingWebKitHolds: Bool = false) async -> Set<UUID> {
         let clock = ContinuousClock()
         let released = clock.now.advanced(by: .seconds(5))
         while stores.contains(where: { $0.store != nil }), clock.now < released {
             try? await Task.sleep(for: .milliseconds(10))
+        }
+        if leavingWebKitHolds {
+            let owners = owners
+            for identifier in createdIdentifiers.sorted(by: {
+                $0.uuidString < $1.uuidString
+            }) {
+                let failure = await FixtureStoreRemoval.remove(identifier) {
+                    owners.contains { $0() }
+                }
+                if failure == nil {
+                    createdIdentifiers.remove(identifier)
+                }
+            }
+            return createdIdentifiers
         }
         for attempt in 0..<50 {
             for identifier in createdIdentifiers.sorted(by: {

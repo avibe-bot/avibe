@@ -8,7 +8,7 @@ contract, so a ``/api/dock`` route can never be an unauthenticated native endpoi
 
 import pytest
 
-from core.dock_store import BUILTIN_DOCK_IDS, DockError
+from core.dock_store import BUILTIN_DOCK_IDS, DEFAULT_DOCK_IDS, DockError
 from core.show_pages import ShowPageError, ShowPageStore, ensure_show_page_dir
 from tests.ui_server_test_helpers import _remote_peer, _save_config
 from vibe import api, ui_server
@@ -62,15 +62,17 @@ def _show(session_id: str) -> str:
     return f"show:{session_id}"
 
 
-def test_dock_default_is_builtins_only(monkeypatch, tmp_path):
+def test_dock_default_is_default_docked_builtins_only(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     _save_config(tmp_path)
 
     result = api.get_dock()
 
-    assert BUILTIN_DOCK_IDS == ("files", "terminal", "editor", "library")
+    assert DEFAULT_DOCK_IDS == ("files", "terminal", "editor", "library")
+    assert BUILTIN_DOCK_IDS == ("files", "terminal", "editor", "library", "models")
     assert result["ok"] is True
-    assert result["dock"]["order"] == list(BUILTIN_DOCK_IDS)
+    assert result["dock"]["order"] == list(DEFAULT_DOCK_IDS)
+    assert "models" not in result["dock"]["order"]
     assert result["dock"]["pins"] == []
 
 
@@ -82,7 +84,7 @@ def test_pin_appends_and_captures_title(monkeypatch, tmp_path):
 
     dock = api.pin_dock_show_page("ses_pin")["dock"]
 
-    assert dock["order"] == [*BUILTIN_DOCK_IDS, _show("ses_pin")]
+    assert dock["order"] == [*DEFAULT_DOCK_IDS, _show("ses_pin")]
     assert len(dock["pins"]) == 1
     pin = dock["pins"][0]
     assert pin["session_id"] == "ses_pin"
@@ -130,7 +132,7 @@ def test_pin_multiple_sessions_all_survive(monkeypatch, tmp_path):
         api.pin_dock_show_page(sid)
 
     dock = api.get_dock()["dock"]
-    assert dock["order"] == [*BUILTIN_DOCK_IDS, _show("ses_a"), _show("ses_b"), _show("ses_c")]
+    assert dock["order"] == [*DEFAULT_DOCK_IDS, _show("ses_a"), _show("ses_b"), _show("ses_c")]
     assert [pin["session_id"] for pin in dock["pins"]] == ["ses_a", "ses_b", "ses_c"]
 
 
@@ -254,7 +256,7 @@ def test_unpin_removes_and_is_idempotent(monkeypatch, tmp_path):
     api.pin_dock_show_page("ses_u")
 
     dock = api.unpin_dock_show_page("ses_u")["dock"]
-    assert dock["order"] == list(BUILTIN_DOCK_IDS)
+    assert dock["order"] == list(DEFAULT_DOCK_IDS)
     assert dock["pins"] == []
 
     # Unpinning again is a harmless no-op (never 404).
@@ -360,7 +362,7 @@ def test_set_order_with_matching_known_allows_intentional_undock(monkeypatch, tm
     api.pin_dock_show_page("ses_k")
 
     known = [*BUILTIN_DOCK_IDS, _show("ses_k")]
-    dock = api.set_dock_order(list(BUILTIN_DOCK_IDS), known=known)["dock"]  # undock ses_k
+    dock = api.set_dock_order(list(DEFAULT_DOCK_IDS), known=known)["dock"]  # undock ses_k
     assert _show("ses_k") not in dock["order"]
     assert [pin["session_id"] for pin in dock["pins"]] == ["ses_k"]  # still installed
 
@@ -406,7 +408,7 @@ def test_delete_pin_cascades_out_of_order(monkeypatch, tmp_path):
     dock = api.unpin_dock_show_page("ses_del")["dock"]
     assert _show("ses_del") not in dock["order"]
     assert dock["pins"] == []
-    assert dock["order"] == list(BUILTIN_DOCK_IDS)  # built-ins untouched
+    assert dock["order"] == list(DEFAULT_DOCK_IDS)  # built-ins untouched
 
 
 def test_set_order_rejects_duplicates(monkeypatch, tmp_path):
@@ -436,7 +438,78 @@ def test_dock_route_round_trip_via_client(monkeypatch, tmp_path):
     assert response.status_code == 200
     body = response.get_json()
     assert body["ok"] is True
-    assert body["dock"]["order"] == list(BUILTIN_DOCK_IDS)
+    assert body["dock"]["order"] == list(DEFAULT_DOCK_IDS)
+
+
+def test_models_builtin_can_be_docked_undocked_and_is_downgrade_safe(monkeypatch, tmp_path):
+    from core.dock_store import _reconcile
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    _save_config(tmp_path)
+
+    # Fresh default excludes models.
+    assert api.get_dock()["dock"]["order"] == ["files", "terminal", "editor", "library"]
+
+    # Owner can pin models to the Dock and reorder it.
+    docked = api.set_dock_order(
+        ["files", "models", "terminal", "editor", "library"],
+        known=list(BUILTIN_DOCK_IDS),
+    )["dock"]
+    assert docked["order"] == ["files", "models", "terminal", "editor", "library"]
+    assert api.get_dock()["dock"]["order"] == ["files", "models", "terminal", "editor", "library"]
+
+    # Downgrade safety: an older release that only knows DEFAULT_DOCK_IDS drops
+    # ``models`` cleanly on read without failing or losing other tiles/pins.
+    downgraded = _reconcile(
+        docked["order"],
+        [{"session_id": "ses_keep", "title_snapshot": "Keep", "pinned_at": "2026-01-01T00:00:00+00:00"}],
+        builtin_ids=DEFAULT_DOCK_IDS,
+    )
+    assert downgraded["order"] == ["files", "terminal", "editor", "library"]
+    assert [pin["session_id"] for pin in downgraded["pins"]] == ["ses_keep"]
+
+    # Owner can unpin models again; it stays undocked across reloads.
+    undocked = api.set_dock_order(
+        ["files", "terminal", "editor", "library"],
+        known=list(BUILTIN_DOCK_IDS),
+    )["dock"]
+    assert undocked["order"] == ["files", "terminal", "editor", "library"]
+    assert api.get_dock()["dock"]["order"] == ["files", "terminal", "editor", "library"]
+
+
+def test_models_builtin_hidden_when_model_hub_disabled_and_preserved_on_reorder(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    _save_config(tmp_path)
+
+    # Pin models while Model Hub is enabled.
+    api.set_dock_order(
+        ["files", "models", "terminal", "editor", "library"],
+        known=list(BUILTIN_DOCK_IDS),
+    )
+
+    # Disable Model Hub: models is hidden from GET and rejected from PUT, while
+    # reordering visible tiles preserves models in the persisted order.
+    monkeypatch.setenv("VIBE_MODEL_HUB_ENABLED", "0")
+    disabled_res = api.get_dock()
+    assert disabled_res["dock"]["order"] == ["files", "terminal", "editor", "library"]
+    assert disabled_res["builtins"] == list(DEFAULT_DOCK_IDS)
+
+    with pytest.raises(DockError) as excinfo:
+        api.set_dock_order(["files", "models"], known=list(DEFAULT_DOCK_IDS))
+    assert excinfo.value.code == "invalid_order"
+
+    reordered = api.set_dock_order(
+        ["terminal", "files", "editor", "library"],
+        known=list(DEFAULT_DOCK_IDS),
+    )
+    assert reordered["dock"]["order"] == ["terminal", "files", "editor", "library"]
+    assert reordered["builtins"] == list(DEFAULT_DOCK_IDS)
+
+    # Re-enabling Model Hub restores models in its preserved slot.
+    monkeypatch.setenv("VIBE_MODEL_HUB_ENABLED", "1")
+    restored = api.get_dock()
+    assert restored["dock"]["order"] == ["terminal", "models", "files", "editor", "library"]
+    assert restored["builtins"] == list(BUILTIN_DOCK_IDS)
 
 
 def test_dock_route_blocked_for_remote_without_session(monkeypatch, tmp_path):

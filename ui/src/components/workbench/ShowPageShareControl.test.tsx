@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import en from '../../i18n/en.json';
 import { showDockId } from '../../context/dockDoc';
+import { openNativeExternal, openNativeShowInSafari } from '../../lib/native';
 import type { ShowPageAccess } from '../../lib/showPageAccess';
 import { ShowPageShareControl } from './ShowPageShareControl';
 import { ShowPageAnnotationHost } from './ShowPageAnnotationHost';
@@ -18,7 +19,7 @@ const permissionsApi = vi.hoisted(() => ({
   getResourceAccess: vi.fn(),
   updateResourceAccess: vi.fn(),
 }));
-const native = vi.hoisted(() => ({ shell: false }));
+const native = vi.hoisted(() => ({ shell: false, homeScreen: false }));
 const platform = vi.hoisted(() => ({
   ios: false,
   safari: false,
@@ -28,11 +29,15 @@ const platform = vi.hoisted(() => ({
 vi.mock('../../lib/native', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../lib/native')>()),
   isNativeShell: () => native.shell,
+  hasNativeShowHomeScreen: () => native.homeScreen,
+  openNativeShowInSafari: vi.fn(async () => true),
+  openNativeExternal: vi.fn(async () => true),
 }));
 vi.mock('../../lib/platform', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../lib/platform')>()),
   isIosDevice: () => platform.ios,
-  isRealMobileSafari: () => platform.safari,
+  isRealMobileSafari: () => platform.ios && platform.safari,
+  isRealSafari: () => platform.safari,
   isStandalonePwa: () => platform.standalone,
 }));
 
@@ -98,6 +103,8 @@ beforeEach(() => {
   dock.isDocked.mockReturnValue(false);
   dock.isPinned.mockReturnValue(false);
   native.shell = false;
+  native.homeScreen = false;
+  vi.mocked(openNativeShowInSafari).mockResolvedValue(true);
   platform.ios = false;
   platform.safari = false;
   platform.standalone = false;
@@ -105,6 +112,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  delete (window as unknown as Record<string, unknown>).__AVIBE_DESKTOP_SHOW_ENTRY__;
+  delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
   vi.clearAllMocks();
 });
 
@@ -190,16 +199,78 @@ describe('ShowPageShareControl installation guidance', () => {
     await screen.findByDisplayValue(/\/show\/ses-1\//);
   };
 
-  it('hides Add to Home Screen guidance in the native shell', async () => {
+  it('keeps the system-entry guidance in the native shell and offers Safari handoff', async () => {
     platform.ios = true;
     platform.safari = true;
     await renderOpenControl();
-    expect(screen.getByText('Add to Home Screen')).toBeTruthy();
+    expect(await screen.findByText('Add to Home Screen')).toBeTruthy();
     cleanup();
 
     native.shell = true;
     await renderOpenControl();
-    expect(screen.queryByText('Add to Home Screen')).toBeNull();
+    expect(await screen.findByText('Add to Home Screen or Dock')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Open in browser' })).toBeTruthy();
+    expect(screen.getAllByRole('button', { name: 'Copy link' })).toHaveLength(2);
+    expect(screen.getByText(/default browser.*not Safari/i)).toBeTruthy();
+    const showUrl = (screen.getByDisplayValue(/\/show\/ses-1\//) as HTMLInputElement).value;
+    fireEvent.click(screen.getByRole('button', { name: 'Open in browser' }));
+    expect(openNativeExternal).toHaveBeenCalledWith(showUrl);
+  });
+
+  it.each(['limited', 'public'])('keeps the %s recipient Safari guide identical with native capability present', async (visibility) => {
+    platform.safari = true;
+    const shareUrl = 'https://alice.avibe.bot/p/original-share/';
+    const invoke = vi.fn();
+    const received = { ...payload, visibility, share_id: 'original-share', active_url: shareUrl, public_url: shareUrl };
+    api.getShowPage.mockResolvedValue(received);
+    // Even management access must not change the route being offered.
+    api.getShowPageAccess.mockResolvedValue(showPageAccess({ can_manage: true }));
+    const renderRecipient = async () => {
+      render(<I18nextProvider i18n={i18n}>
+        <ShowPageShareControl sessionId="ses-1" showRoute="/p/original-share/" />
+      </I18nextProvider>);
+      fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+      await screen.findByDisplayValue(shareUrl);
+      expect(screen.queryByRole('button', { name: 'Install as App' })).toBeNull();
+      expect(screen.getByRole('link', { name: 'Open Show Page' }).getAttribute('href')).toBe(shareUrl);
+      return screen.getByText('Add to Dock').parentElement!.outerHTML;
+    };
+    const previousGuide = await renderRecipient();
+    cleanup();
+    Object.assign(window, { __AVIBE_DESKTOP_SHOW_ENTRY__: 1, __TAURI_INTERNALS__: { invoke } });
+    expect(await renderRecipient()).toBe(previousGuide);
+    expect(invoke).not.toHaveBeenCalled();
+    expect(api.ensureShowPage).not.toHaveBeenCalled();
+    expect(api.applyShowAccess).not.toHaveBeenCalled();
+  });
+
+  it('keeps an unbound native recipient on the original browser handoff', async () => {
+    native.shell = true;
+    const invoke = vi.fn();
+    Object.assign(window, { __AVIBE_DESKTOP_SHOW_ENTRY__: 1, __TAURI_INTERNALS__: { invoke } });
+    const shareUrl = 'https://alice.avibe.bot/p/limited-recipient/';
+    api.getShowPage.mockResolvedValue({ ...payload, visibility: 'limited', share_id: 'limited-recipient', active_url: null, public_url: shareUrl });
+    api.getShowPageAccess.mockResolvedValue(showPageAccess());
+    render(<I18nextProvider i18n={i18n}><ShowPageShareControl sessionId="ses-1" /></I18nextProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    await screen.findByDisplayValue(shareUrl);
+    expect(screen.queryByRole('button', { name: 'Install as App' })).toBeNull();
+    expect(screen.getByText(/default browser.*not Safari/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Open in browser' }));
+    expect(openNativeExternal).toHaveBeenCalledWith(shareUrl);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('shows macOS Safari Dock guidance without using the Avibe Dock pin control', async () => {
+    platform.ios = false;
+    platform.safari = true;
+    await renderOpenControl();
+
+    expect(await screen.findByText('Add to Dock')).toBeTruthy();
+    expect(screen.getByText(/Open this Show Page.*Share.*File.*Add to Dock/)).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Open Show Page' }).getAttribute('href')).toContain('/show/ses-1/');
+    expect(screen.getByRole('link', { name: 'Open Show Page' }).getAttribute('target')).toBe('_blank');
+    expect(screen.queryByRole('switch', { name: 'Pin to Dock' })).toBeNull();
   });
 });
 
@@ -425,6 +496,85 @@ describe('ShowPageShareControl payload sequencing without prior access', () => {
       true,
     );
     expect(screen.queryByDisplayValue(/\/p\/stable-link\/$/)).toBeNull();
+  });
+
+  it('restores the installed Mac entry when the normal share panel is reopened', async () => {
+    let installed = false;
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'desktop_show_install') installed = true;
+      return { installed };
+    });
+    Object.assign(window, { __AVIBE_DESKTOP_SHOW_ENTRY__: 1, __TAURI_INTERNALS__: { invoke } });
+    api.getShowPageAccess.mockResolvedValue(showPageAccess());
+    api.getShowPage.mockResolvedValue({
+      session_id: 'ses-1', visibility: 'private', offline: false,
+      active_url: null, public_url: null, url_available: false, title: 'Private Show',
+    });
+    const content = <I18nextProvider i18n={i18n}>
+      <ShowPageShareControl sessionId="ses-1" showRoute="/show/ses-1/" />
+    </I18nextProvider>;
+    const view = render(content);
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    const install = await screen.findByRole('button', { name: 'Install as App' });
+    await waitFor(() => expect((install as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(install);
+    await screen.findByText('Installed');
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    await waitFor(() => expect(screen.queryByText('Installed')).toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    await screen.findByText('Installed');
+    expect(screen.getByRole('button', { name: 'Show in Finder' })).toBeTruthy();
+    expect(invoke.mock.calls.filter(([command]) => command === 'desktop_show_install')).toHaveLength(1);
+    // A fresh page/component has no in-memory installation state.
+    view.unmount();
+    render(content);
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    await screen.findByText('Installed');
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    installed = false; // The native receipt's application was removed in Finder.
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    await screen.findByRole('button', { name: 'Install as App' });
+    expect(screen.queryByText('Installed')).toBeNull();
+    expect(invoke.mock.calls.filter(([command]) => command === 'desktop_show_install')).toHaveLength(1);
+  });
+
+  it('offers Mac installation without a public sharing URL', async () => {
+    const invoke = vi.fn(async (command: string) => ({ installed: command === 'desktop_show_install' }));
+    Object.assign(window, { __AVIBE_DESKTOP_SHOW_ENTRY__: 1, __TAURI_INTERNALS__: { invoke } });
+    api.getShowPageAccess.mockResolvedValue(showPageAccess({
+      can_use: true,
+      can_manage: false,
+      can_publish_public: false,
+    }));
+    api.getShowPage.mockResolvedValue({
+      session_id: 'ses-1',
+      visibility: 'limited',
+      active_url: null,
+      public_url: null,
+      share_id: 'stable-link',
+      url_available: false,
+      offline: false,
+      title: null,
+    });
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <ShowPageShareControl sessionId="ses-1" showRoute="/show/ses-1/" />
+      </I18nextProvider>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+
+    await waitFor(() => expect(api.getShowPage).toHaveBeenCalledWith('ses-1'));
+    expect((screen.getByRole('button', { name: 'Open' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Copy link' }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect(screen.queryByDisplayValue(/\/p\/stable-link\/$/)).toBeNull();
+    fireEvent.click(await screen.findByRole('button', { name: 'Install as App' }));
+    await screen.findByText('Installed');
+    expect(invoke).toHaveBeenCalledWith('desktop_show_install', {
+      request: { sessionId: 'ses-1', reveal: false },
+    });
   });
 
   it('shares an Organization page through the same Limited audience as any other', async () => {
@@ -917,12 +1067,12 @@ describe('ShowPageShareControl native share and export', () => {
   const presentCalls = (call: ReturnType<typeof installShell>) =>
     call.mock.calls.filter(([method]) => method === 'share.present');
 
-  const openControl = async () => {
+  const openControl = async (onOpenChange?: (open: boolean) => void) => {
     api.getShowPage.mockResolvedValue(payload);
     api.getShowPageAccess.mockResolvedValue(showPageAccess());
     render(
       <I18nextProvider i18n={i18n}>
-        <ShowPageShareControl sessionId="ses-1" initialAccess={showPageAccess()} />
+        <ShowPageShareControl sessionId="ses-1" initialAccess={showPageAccess()} onOpenChange={onOpenChange} />
       </I18nextProvider>,
     );
     fireEvent.click(screen.getByRole('button', { name: 'Share' }));
@@ -1069,6 +1219,18 @@ describe('ShowPageShareControl native share and export', () => {
     expect(screen.queryByRole('button', { name: 'Share PDF' })).toBeNull();
   });
 
+  it('retains the pre-open visibility sample when the host shields pointer events', async () => {
+    installShell();
+    const frame = mountShowFrame();
+    await openControl((open) => {
+      // Hosts apply this during their React render, after the open callback.
+      queueMicrotask(() => { frame.style.pointerEvents = open ? 'none' : 'auto'; });
+    });
+    await waitFor(() => expect(frame.style.pointerEvents).toBe('none'));
+    expect(screen.getByRole('button', { name: 'Share PDF' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Share image' })).toBeTruthy();
+  });
+
   it('explains the update in an App that can only share links, without exporting', async () => {
     const call = installShell({ shareDraft: false });
     mountShowFrame();
@@ -1111,6 +1273,25 @@ describe('ShowPageShareControl native share and export', () => {
       return invoke;
     };
     afterEach(() => DESKTOP.forEach((name) => Reflect.deleteProperty(window, name)));
+
+    it('offers export when the Show frame becomes visible after the popover opens', async () => {
+      const invoke = installDesktop('show-window');
+      await openControl();
+      expect(screen.queryByRole('button', { name: 'Share PDF' })).toBeNull();
+
+      const frame = mountShowFrame();
+      // The loading body mounts before it becomes eligible for capture.
+      frame.style.pointerEvents = 'none';
+      await act(async () => { fireEvent.load(frame); });
+      expect(screen.queryByRole('button', { name: 'Share PDF' })).toBeNull();
+      frame.style.pointerEvents = 'auto';
+
+      expect(await screen.findByRole('button', { name: 'Share PDF' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Share image' })).toBeTruthy();
+      expect(screen.getByText('Share this Show Page')).toBeTruthy();
+      expect(invoke).not.toHaveBeenCalled();
+      expectNoWrites();
+    });
 
     it('shares only the link from the Workbench', async () => {
       const invoke = installDesktop('workbench');
@@ -1217,5 +1398,51 @@ describe('the native Show window share entry', () => {
     pressTitleBarButton();
     expect(await screen.findByDisplayValue(/\/show\/ses-1\//)).toBeTruthy();
     expect(api.getShowPage).toHaveBeenCalledWith('ses-1');
+  });
+});
+
+
+describe('iOS native Home Screen entry', () => {
+  const page = { session_id: 'ses-1', visibility: 'private', active_url: 'https://instance.example/show/ses-1/',
+    public_url: 'https://instance.example/show/ses-1/', share_id: null, url_available: true, offline: false };
+  async function openControl(payload = page, access = showPageAccess()) {
+    native.shell = true;
+    native.homeScreen = true;
+    api.getShowPage.mockResolvedValue(payload);
+    api.getShowPageAccess.mockResolvedValue(access);
+    render(<I18nextProvider i18n={i18n}><ShowPageShareControl sessionId="ses-1" initialAccess={access} /></I18nextProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    await screen.findByDisplayValue(/instance.example/);
+  }
+  it('opens the current Show in embedded Safari without external-browser handoff', async () => {
+    await openControl();
+    fireEvent.click(await screen.findByRole('button', { name: 'Add to Home Screen' }));
+    await waitFor(() => expect(openNativeShowInSafari).toHaveBeenCalledWith('ses-1', page.active_url));
+    expect(openNativeExternal).not.toHaveBeenCalled();
+    expect(screen.queryByText('Add to Home Screen or Dock')).toBeNull();
+  });
+  it('uses the authorized recipient route, while a manager keeps the author route', async () => {
+    const shared = { ...page, visibility: 'limited', share_id: 'shared-show', public_url: 'https://instance.example/p/shared-show/', active_url: 'https://instance.example/p/shared-show/' };
+    await openControl(shared as typeof page);
+    fireEvent.click(await screen.findByRole('button', { name: 'Add to Home Screen' }));
+    await waitFor(() => expect(openNativeShowInSafari).toHaveBeenLastCalledWith('ses-1', shared.public_url));
+    cleanup();
+    await openControl(shared as typeof page, showPageAccess({ can_manage: true }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Add to Home Screen' }));
+    await waitFor(() => expect(openNativeShowInSafari).toHaveBeenLastCalledWith('ses-1', page.active_url));
+  });
+  it.each(['http://instance.example/show/ses-1/', 'https://token@instance.example/show/ses-1/',
+    'https://instance.example/show/ses-1/?token=secret', 'https://instance.example/show/ses-1/#secret'])('does not offer installation for unusable address %s', async (url) => {
+    await openControl({ ...page, public_url: url, active_url: url });
+    expect(screen.queryByRole('button', { name: 'Add to Home Screen' })).toBeNull();
+    expect(screen.getByText(en.chat.showPage.systemEntryUnavailableBody)).toBeTruthy();
+    expect(openNativeShowInSafari).not.toHaveBeenCalled();
+  });
+  it('reports presentation failure and restores existing actionable fallback', async () => {
+    vi.mocked(openNativeShowInSafari).mockResolvedValue(false);
+    await openControl();
+    fireEvent.click(await screen.findByRole('button', { name: 'Add to Home Screen' }));
+    expect(await screen.findByRole('button', { name: 'Open in browser' })).toBeTruthy();
+    expect(toast).toHaveBeenCalledWith(en.chat.showPage.homeScreenOpenFailed, 'error');
   });
 });

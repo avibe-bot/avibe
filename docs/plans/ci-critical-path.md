@@ -144,9 +144,8 @@ compared install methods on a single runner, so runner speed was not a factor.
 
 Each runner compiles a dependency once, on the first import. Precompiling
 everything costs as much as it saves, and the differences are within run noise.
-lark_oapi is the exception. Its first import takes about 8 s cold and about
-2.7 s compiled. It is imported only by the Feishu files, which all run on one
-shard, and the shards are not on the critical path. Compiling repository
+lark_oapi was the exception (about 8 s cold and about 2.7 s compiled on its
+first import) until the Feishu adapter dropped it. Compiling repository
 sources adds 1.8 s. The only measurable gain came from pytest's own rewrite
 cache, about 1.4 s for the contract job, and compileall does not produce that
 cache.

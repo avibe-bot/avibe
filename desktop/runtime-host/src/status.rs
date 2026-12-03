@@ -36,20 +36,36 @@ pub enum BootstrapNoticeCode {
     Probing,
     Adopted,
     Starting,
+    /// Still starting: the service is updating its database.
+    DatabaseMigrating,
     Ready,
     InvalidOrigin,
     RuntimeNotFound,
     RuntimeInstallFailed,
     RuntimeDiscoveryFailed,
+    InsufficientDiskSpace,
     RuntimeSpawnFailed,
     RuntimeStopped,
     RuntimeOwnershipLost,
     RuntimeStopFailed,
     LauncherExited,
     ReadyTimeout,
+    /// The wait reached its ceiling while the service was still updating its
+    /// database.
+    DatabaseMigrationTimeout,
     WorkbenchNavigationFailed,
     DatabaseDiskFull,
     DatabaseDiskFullUnconfirmed,
+    RegistryLinkTargetMissing,
+    RegistryUnreadable,
+    RegistryRecoveryFilesPresent,
+    RegistryPhaseUnknown,
+    RegistryBusy,
+    PartialCutWaitingForRecovery,
+    PartialCutWaitingForProcess,
+    PartialCutRecordConflict,
+    DeviceRecoveryFailed,
+    DeviceRecoveryBusy,
 }
 
 /// Typed, bounded arguments for one localized bootstrap notice.
@@ -59,17 +75,64 @@ pub struct BootstrapNotice {
     pub code: BootstrapNoticeCode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub need_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nothing_changed: Option<bool>,
 }
 
 impl BootstrapNotice {
     pub const fn new(code: BootstrapNoticeCode) -> Self {
-        Self { code, seconds: None }
+        Self {
+            code,
+            seconds: None,
+            pid: None,
+            label: None,
+            path: None,
+            need_bytes: None,
+            nothing_changed: None,
+        }
     }
 
     pub const fn timeout(seconds: u64) -> Self {
         Self {
             code: BootstrapNoticeCode::ReadyTimeout,
             seconds: Some(seconds),
+            pid: None,
+            label: None,
+            path: None,
+            need_bytes: None,
+            nothing_changed: None,
+        }
+    }
+
+    pub fn with_process(code: BootstrapNoticeCode, pid: u32, label: String) -> Self {
+        Self {
+            code,
+            seconds: None,
+            pid: Some(pid),
+            label: Some(label),
+            path: None,
+            need_bytes: None,
+            nothing_changed: None,
+        }
+    }
+
+    pub fn with_path(code: BootstrapNoticeCode, path: String) -> Self {
+        Self {
+            code,
+            seconds: None,
+            pid: None,
+            label: None,
+            path: Some(path),
+            need_bytes: None,
+            nothing_changed: None,
         }
     }
 }
@@ -77,7 +140,10 @@ impl BootstrapNotice {
 /// One observation of the bootstrap state machine.
 ///
 /// `notice` contains no display prose, command string, environment variable,
-/// path, or Runtime process output.
+/// or raw Runtime process output. For v2 startup refusals, it may carry the
+/// typed, validated `pid` and closed-vocabulary `label` of a blocking process
+/// or the validated `path` of the database, strictly for text-only display in
+/// the bootstrap window — never for logs, diagnostics, or other sinks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapStatus {
     pub phase: BootstrapPhase,
@@ -120,6 +186,14 @@ impl BootstrapStatus {
             attempt,
             notice: BootstrapNotice::new(BootstrapNoticeCode::Starting),
             retryable: false,
+        }
+    }
+
+    /// Still starting, while the service updates its database.
+    pub fn migrating(origin: &LoopbackOrigin, attempt: u32) -> Self {
+        Self {
+            notice: BootstrapNotice::new(BootstrapNoticeCode::DatabaseMigrating),
+            ..Self::starting(origin, attempt)
         }
     }
 
@@ -236,6 +310,7 @@ mod tests {
             (BootstrapNoticeCode::Probing, "probing"),
             (BootstrapNoticeCode::Adopted, "adopted"),
             (BootstrapNoticeCode::Starting, "starting"),
+            (BootstrapNoticeCode::DatabaseMigrating, "database_migrating"),
             (BootstrapNoticeCode::Ready, "ready"),
             (BootstrapNoticeCode::InvalidOrigin, "invalid_origin"),
             (BootstrapNoticeCode::RuntimeNotFound, "runtime_not_found"),
@@ -248,6 +323,10 @@ mod tests {
             (BootstrapNoticeCode::LauncherExited, "launcher_exited"),
             (BootstrapNoticeCode::ReadyTimeout, "ready_timeout"),
             (
+                BootstrapNoticeCode::DatabaseMigrationTimeout,
+                "database_migration_timeout",
+            ),
+            (
                 BootstrapNoticeCode::WorkbenchNavigationFailed,
                 "workbench_navigation_failed",
             ),
@@ -256,6 +335,31 @@ mod tests {
                 BootstrapNoticeCode::DatabaseDiskFullUnconfirmed,
                 "database_disk_full_unconfirmed",
             ),
+            (
+                BootstrapNoticeCode::RegistryLinkTargetMissing,
+                "registry_link_target_missing",
+            ),
+            (BootstrapNoticeCode::RegistryUnreadable, "registry_unreadable"),
+            (
+                BootstrapNoticeCode::RegistryRecoveryFilesPresent,
+                "registry_recovery_files_present",
+            ),
+            (BootstrapNoticeCode::RegistryPhaseUnknown, "registry_phase_unknown"),
+            (BootstrapNoticeCode::RegistryBusy, "registry_busy"),
+            (
+                BootstrapNoticeCode::PartialCutWaitingForRecovery,
+                "partial_cut_waiting_for_recovery",
+            ),
+            (
+                BootstrapNoticeCode::PartialCutWaitingForProcess,
+                "partial_cut_waiting_for_process",
+            ),
+            (
+                BootstrapNoticeCode::PartialCutRecordConflict,
+                "partial_cut_record_conflict",
+            ),
+            (BootstrapNoticeCode::DeviceRecoveryFailed, "device_recovery_failed"),
+            (BootstrapNoticeCode::DeviceRecoveryBusy, "device_recovery_busy"),
         ];
         for (code, expected) in cases {
             assert_eq!(serde_json::to_value(code).expect("code serializes"), expected);

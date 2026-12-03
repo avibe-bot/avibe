@@ -8,12 +8,68 @@ const remoteAuth = vi.hoisted(() => ({
 
 vi.mock('./remoteAuth', () => remoteAuth);
 
+import { setPageWhyReader } from './pageReport';
 import {
   apiFetch,
   isApiFetchDeadlineAbort,
   recoverRemoteAuthFromSessionProbe,
   withApiDeadline,
 } from './apiFetch';
+
+describe('apiFetch and the page report', () => {
+  let stopReport: () => void = () => {};
+  const sent = () => {
+    const [, init] = vi.mocked(fetch).mock.calls.at(-1) as [unknown, RequestInit];
+    return { word: new Headers(init.headers).get('X-Avibe-Page'), mode: init.mode };
+  };
+
+  beforeEach(() => {
+    vi.stubGlobal('window', {
+      location: { href: 'https://instance.example/chat', origin: 'https://instance.example', pathname: '/chat', search: '' },
+    });
+    vi.stubGlobal('document', { cookie: 'vibe_csrf_token=token' });
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ok: true })));
+  });
+
+  afterEach(() => {
+    stopReport();
+    vi.unstubAllGlobals();
+    vi.clearAllMocks();
+  });
+
+  it('sends the word on the page\'s own session read, which it makes same-origin', async () => {
+    stopReport = setPageWhyReader(() => 'quiet_request');
+    await apiFetch('/api/session');
+    expect(sent()).toEqual({ word: 'quiet_request', mode: 'same-origin' });
+    // Not due again: the read goes as it always did.
+    await apiFetch(new URL('https://instance.example/api/session'), { cache: 'no-store' });
+    expect(sent()).toEqual({ word: null, mode: undefined });
+  });
+
+  it('sends it on no other request', async () => {
+    stopReport = setPageWhyReader(() => 'idle');
+    // Another read, a write beside the CSRF header, another origin's session
+    // read, a Request object, and a session read whose mode the caller chose.
+    await apiFetch('/api/inbox');
+    expect(sent()).toEqual({ word: null, mode: undefined });
+    await apiFetch('/api/sessions/s1/mark-read', { method: 'POST' });
+    expect(sent()).toEqual({ word: null, mode: undefined });
+    await apiFetch('/api/session', { method: 'POST' });
+    expect(sent()).toEqual({ word: null, mode: undefined });
+    await apiFetch('https://elsewhere.example/api/session');
+    expect(sent()).toEqual({ word: null, mode: undefined });
+    await apiFetch('/api/session', { mode: 'cors' });
+    expect(sent()).toEqual({ word: null, mode: 'cors' });
+    // The word was not spent on any of them.
+    await apiFetch('/api/session?fresh=1');
+    expect(sent()).toEqual({ word: 'idle', mode: 'same-origin' });
+  });
+
+  it('changes nothing on a page that has no word', async () => {
+    await apiFetch('/api/session');
+    expect(sent()).toEqual({ word: null, mode: undefined });
+  });
+});
 
 describe('apiFetch remote auth recovery', () => {
   beforeEach(() => {
@@ -294,6 +350,37 @@ describe('apiFetch remote auth recovery', () => {
     expect(isApiFetchDeadlineAbort(callerReason)).toBe(false);
   });
 
+  it.each([false, true])('recognizes WebKit abort copies with caller signal=%s', async (withCaller) => {
+    vi.useFakeTimers();
+    const failure = new DOMException('Fetch is aborted', 'AbortError');
+    const operation = withApiDeadline(100, withCaller ? new AbortController().signal : undefined,
+      (signal) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(failure))));
+    const caught = operation.catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await caught).toBe(failure);
+    expect(isApiFetchDeadlineAbort(failure)).toBe(true);
+  });
+
+  it('does not misclassify caller cancellation or an unrelated failure after the deadline', async () => {
+    vi.useFakeTimers();
+    const caller = new AbortController();
+    const cancelled = new DOMException('Fetch is aborted', 'AbortError');
+    const pending = withApiDeadline(100, caller.signal,
+      (signal) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(cancelled))));
+    const caught = pending.catch((error: unknown) => error);
+    caller.abort(new DOMException('caller timed out', 'TimeoutError'));
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await caught).toBe(cancelled);
+    expect(isApiFetchDeadlineAbort(cancelled)).toBe(false);
+    const unrelated = new Error('parse failed');
+    const late = withApiDeadline(100, undefined,
+      () => new Promise((_, reject) => setTimeout(() => reject(unrelated), 200)));
+    const lateCaught = late.catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await lateCaught).toBe(unrelated);
+    expect(isApiFetchDeadlineAbort(unrelated)).toBe(false);
+  });
+
   it('fires the deadline while a shared CSRF fetch is in flight', async () => {
     vi.useFakeTimers();
     const fetchMock = vi.fn()
@@ -382,11 +469,11 @@ describe('apiFetch remote auth recovery', () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
-  it('recovers from a successful session probe that requires authorization refresh', async () => {
+  it('sends a session probe answering an ended session to sign-in', async () => {
+    // What vibe/ui_server.py api_session answers for a missing or expired session.
     await recoverRemoteAuthFromSessionProbe(Response.json({
       remote: true,
       authenticated: false,
-      authorization_refresh_required: true,
     }));
 
     expect(remoteAuth.reportRemoteAuthorizationState).toHaveBeenCalledWith('login_required');
@@ -480,5 +567,321 @@ describe('message terminal hint at the HTTP boundary', () => {
     expect(init.body).toBe(body);
     await apiFetch('/api/settings', { method: 'POST', body: '{}' });
     expect(new Headers((fetch.mock.calls[1] as unknown as [string, RequestInit])[1].headers).has('X-Avibe-Input-Source')).toBe(false);
+  });
+});
+
+describe('apiFetch single-flight in-flight GET de-duplication', () => {
+  beforeEach(() => {
+    vi.stubGlobal('window', {
+      location: {
+        href: 'https://instance.example/chat/ses_1',
+        origin: 'https://instance.example',
+        pathname: '/chat/ses_1',
+        search: '',
+      },
+    });
+    vi.stubGlobal('document', { cookie: 'vibe_csrf_token=token' });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.clearAllMocks();
+  });
+
+  it('collapses N simultaneous identical GETs into one fetch and resolves every caller with an independent readable body', async () => {
+    let resolveFetch!: (response: Response) => void;
+    const fetchMock = vi.fn(
+      () => new Promise<Response>((resolve) => {
+        resolveFetch = resolve;
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const requests = [
+      apiFetch('/api/inbox?platform=avibe&limit=30'),
+      apiFetch('/api/inbox?platform=avibe&limit=30'),
+      apiFetch('https://instance.example/api/inbox?platform=avibe&limit=30'),
+      apiFetch('/api/inbox?platform=avibe&limit=30', { credentials: 'same-origin' }),
+    ];
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    resolveFetch(Response.json({ sessions: ['s1'], unread: 2 }));
+    const responses = await Promise.all(requests);
+    const payloads = await Promise.all(responses.map((res) => res.json()));
+
+    expect(payloads).toEqual([
+      { sessions: ['s1'], unread: 2 },
+      { sessions: ['s1'], unread: 2 },
+      { sessions: ['s1'], unread: 2 },
+      { sessions: ['s1'], unread: 2 },
+    ]);
+  });
+
+  it('propagates a fetch failure to every joined GET caller', async () => {
+    let rejectFetch!: (error: unknown) => void;
+    const fetchMock = vi.fn(
+      () => new Promise<Response>((_, reject) => {
+        rejectFetch = reject;
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const r1 = apiFetch('/api/vault/requests?status=pending');
+    const r2 = apiFetch('/api/vault/requests?status=pending');
+    const r3 = apiFetch('/api/vault/requests?status=pending');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const networkError = new TypeError('Failed to fetch');
+    rejectFetch(networkError);
+
+    await expect(r1).rejects.toBe(networkError);
+    await expect(r2).rejects.toBe(networkError);
+    await expect(r3).rejects.toBe(networkError);
+  });
+
+  it('fetches again after the first GET settles (no caching beyond in-flight)', async () => {
+    let seq = 0;
+    const fetchMock = vi.fn(async () => {
+      seq += 1;
+      if (seq === 2) throw new TypeError('transient failure');
+      return Response.json({ seq });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const first = await (await apiFetch('/api/bots')).json();
+    const secondError = apiFetch('/api/bots');
+    await expect(secondError).rejects.toThrow('transient failure');
+    const third = await (await apiFetch('/api/bots')).json();
+
+    expect(first).toEqual({ seq: 1 });
+    expect(third).toEqual({ seq: 3 });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('isolates in-flight GETs across credentials, query strings, cache modes, and custom headers, and bypasses no-store/reload', async () => {
+    const resolvers: Array<(response: Response) => void> = [];
+    const fetchMock = vi.fn(
+      () => new Promise<Response>((resolve) => {
+        resolvers.push(resolve);
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pending = [
+      apiFetch('/api/inbox?limit=1'),
+      apiFetch('/api/inbox?limit=30'),
+      apiFetch('/api/inbox?limit=1', { credentials: 'omit' }),
+      apiFetch('/api/inbox?limit=1', { credentials: 'include' }),
+      apiFetch('/api/inbox?limit=1', { cache: 'no-store' }),
+      apiFetch('/api/inbox?limit=1', { cache: 'no-store' }),
+      apiFetch('/api/inbox?limit=1', { cache: 'reload' }),
+      apiFetch('/api/inbox?limit=1', { cache: 'reload' }),
+      apiFetch('/api/inbox?limit=1', { headers: { 'X-Avibe-Background-Push': '1' } }),
+    ];
+
+    expect(fetchMock).toHaveBeenCalledTimes(9);
+
+    for (const resolve of resolvers) resolve(Response.json({ ok: true }));
+    await Promise.all(pending);
+  });
+
+  it('never de-duplicates mutations and evicts pre-mutation in-flight GETs so post-mutation reads fetch fresh state', async () => {
+    const resolvers: Array<(response: Response) => void> = [];
+    const fetchMock = vi.fn(
+      () => new Promise<Response>((resolve) => {
+        resolvers.push(resolve);
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Simultaneous identical POSTs are never coalesced.
+    const post1 = apiFetch('/api/sessions/s1/messages', { method: 'POST', body: '{"text":"a"}' });
+    const post2 = apiFetch('/api/sessions/s1/messages', { method: 'POST', body: '{"text":"a"}' });
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    resolvers.splice(0).forEach((resolve) => resolve(Response.json({ ok: true })));
+    await Promise.all([post1, post2]);
+
+    // A GET launched before a mutation must not be joined by a GET launched after it.
+    let resolvePreGet!: (response: Response) => void;
+    let resolveMutation!: (response: Response) => void;
+    let resolvePostGet!: (response: Response) => void;
+    let callIndex = 0;
+    fetchMock.mockImplementation(() => new Promise<Response>((resolve) => {
+      callIndex += 1;
+      if (callIndex === 1) resolvePreGet = resolve;
+      else if (callIndex === 2) resolveMutation = resolve;
+      else resolvePostGet = resolve;
+    }));
+
+    const preGet = apiFetch('/api/sessions/s1');
+    const mutation = apiFetch('/api/sessions/s1', { method: 'PATCH', body: '{"title":"New"}' });
+    const postGet = apiFetch('/api/sessions/s1');
+
+    await vi.waitFor(() => expect(callIndex).toBe(3));
+
+    resolvePreGet(Response.json({ title: 'Old' }));
+    resolveMutation(Response.json({ title: 'New' }));
+    resolvePostGet(Response.json({ title: 'New' }));
+
+    expect(await (await preGet).json()).toEqual({ title: 'Old' });
+    expect(await (await mutation).json()).toEqual({ title: 'New' });
+    expect(await (await postGet).json()).toEqual({ title: 'New' });
+  });
+
+  it('keeps the shared GET alive when one joiner aborts and aborts only when every waiter aborts', async () => {
+    const issuedSignals: Array<AbortSignal | undefined> = [];
+    const resolvers: Array<(response: Response) => void> = [];
+    const fetchMock = vi.fn(
+      (_input: RequestInfo | URL, init?: RequestInit) => new Promise<Response>((resolve, reject) => {
+        issuedSignals.push(init?.signal ?? undefined);
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+        resolvers.push(resolve);
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    // One caller with a signal aborts while a second joiner stays waiting.
+    const c1 = new AbortController();
+    const p1 = apiFetch('/api/sessions/s1/turn-state', { signal: c1.signal });
+    const p2 = apiFetch('/api/sessions/s1/turn-state');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const abortReason = new DOMException('cancelled', 'AbortError');
+    c1.abort(abortReason);
+    await expect(p1).rejects.toBe(abortReason);
+    expect(issuedSignals[0]?.aborted).toBe(false);
+
+    resolvers[0](Response.json({ in_flight: false }));
+    expect(await (await p2).json()).toEqual({ in_flight: false });
+
+    // Every waiter aborts -> underlying fetch is aborted and next GET starts fresh.
+    const c2 = new AbortController();
+    const p3 = apiFetch('/api/sessions/s1/turn-state', { signal: c2.signal });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    c2.abort(abortReason);
+    await expect(p3).rejects.toBe(abortReason);
+    expect(issuedSignals[1]?.aborted).toBe(true);
+
+    const p4 = apiFetch('/api/sessions/s1/turn-state');
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    resolvers[2](Response.json({ in_flight: true }));
+    expect(await (await p4).json()).toEqual({ in_flight: true });
+  });
+
+  it('preserves caller cancellation through response body reads for both single and joined callers', async () => {
+    const encoder = new TextEncoder();
+    const issuedSignals: Array<AbortSignal | undefined> = [];
+    let bodyControllers: Array<ReadableStreamDefaultController<Uint8Array>> = [];
+    const fetchMock = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+      issuedSignals.push(init?.signal ?? undefined);
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          bodyControllers.push(controller);
+          controller.enqueue(encoder.encode('{"part":'));
+          init?.signal?.addEventListener('abort', () => {
+            try {
+              controller.error(init.signal?.reason);
+            } catch {
+              // Already closed or errored.
+            }
+          }, { once: true });
+        },
+      });
+      return Promise.resolve(new Response(body, { headers: { 'Content-Type': 'application/json' } }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Single caller: headers arrive, body stalls -> deadline abort rejects body read and aborts upstream.
+    const singleController = new AbortController();
+    const singleResponse = await apiFetch('/api/slow-body', { signal: singleController.signal });
+    const singleRead = singleResponse.text();
+    const singleTimeout = new DOMException('deadline', 'TimeoutError');
+    singleController.abort(singleTimeout);
+    await expect(singleRead).rejects.toBe(singleTimeout);
+    expect(issuedSignals[0]?.aborted).toBe(true);
+
+    // Two joined callers: caller 1 aborts during body read -> caller 1 rejects, caller 2 completes.
+    bodyControllers = [];
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const [r1, r2] = await Promise.all([
+      apiFetch('/api/slow-body-shared', { signal: c1.signal }),
+      apiFetch('/api/slow-body-shared', { signal: c2.signal }),
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    const read1 = r1.text();
+    const read2 = r2.text();
+    const c1Abort = new DOMException('caller 1 cancelled', 'TimeoutError');
+    c1.abort(c1Abort);
+    await expect(read1).rejects.toBe(c1Abort);
+    expect(issuedSignals[1]?.aborted).toBe(false);
+
+    bodyControllers[0].enqueue(encoder.encode('"done"}'));
+    bodyControllers[0].close();
+    expect(await read2).toBe('{"part":"done"}');
+  });
+
+  it('evicts in-flight GETs even when a mutation fails or aborts', async () => {
+    let resolvePreGet!: (response: Response) => void;
+    let resolvePostGet!: (response: Response) => void;
+    let callIndex = 0;
+    const fetchMock = vi.fn(() => {
+      callIndex += 1;
+      if (callIndex === 1) {
+        return new Promise<Response>((resolve) => {
+          resolvePreGet = resolve;
+        });
+      }
+      if (callIndex === 2) {
+        return Promise.reject(new TypeError('network reset'));
+      }
+      return new Promise<Response>((resolve) => {
+        resolvePostGet = resolve;
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const preGet = apiFetch('/api/sessions/s2');
+    const failedPost = apiFetch('/api/sessions/s2/messages', { method: 'POST', body: '{}' });
+    await expect(failedPost).rejects.toThrow('network reset');
+
+    // A GET launched after a failed mutation must not join a pre-mutation GET.
+    const postGet = apiFetch('/api/sessions/s2');
+    expect(callIndex).toBe(3);
+
+    resolvePreGet(Response.json({ seq: 1 }));
+    resolvePostGet(Response.json({ seq: 2 }));
+    expect(await (await preGet).json()).toEqual({ seq: 1 });
+    expect(await (await postGet).json()).toEqual({ seq: 2 });
+  });
+
+  it('does not join a hung no-deadline GET older than the max join age', async () => {
+    vi.useFakeTimers();
+    try {
+      const resolvers: Array<(response: Response) => void> = [];
+      const fetchMock = vi.fn(
+        () => new Promise<Response>((resolve) => {
+          resolvers.push(resolve);
+        }),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const hung = apiFetch('/api/bots');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      vi.advanceTimersByTime(10_000);
+      const fresh = apiFetch('/api/bots');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      resolvers[1](Response.json({ bots: ['fresh'] }));
+      expect(await (await fresh).json()).toEqual({ bots: ['fresh'] });
+
+      resolvers[0](Response.json({ bots: ['old'] }));
+      expect(await (await hung).json()).toEqual({ bots: ['old'] });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

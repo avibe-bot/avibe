@@ -723,6 +723,39 @@ def test_desktop_readiness_waits_out_a_database_update(monkeypatch, migrating_fo
 
 
 @pytest.mark.parametrize(
+    ("initially_migrating", "setup_seconds", "expected"),
+    [(True, 60, 1234), (False, 60, None), (True, runtime.SERVICE_MIGRATION_TIMEOUT_SECONDS + 1, None)],
+)
+def test_desktop_readiness_accounts_for_client_setup(monkeypatch, initially_migrating, setup_seconds, expected):
+    """The update can finish while the HTTP client is opening, before its first poll."""
+    import httpx
+    import time
+
+    offset = 0
+    requests = []
+
+    def ready(request):
+        requests.append(request.url.path)
+        return httpx.Response(200, stream=httpx.ByteStream(b'{"schema_version":1,"product":"avibe","ready":true}'))
+
+    class Client(httpx.AsyncClient):
+        async def __aenter__(self):
+            nonlocal offset
+            offset = setup_seconds
+            return await super().__aenter__()
+
+    # Advance only the startup wait's clock, not asyncio's request deadline.
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + offset))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: Client(transport=httpx.MockTransport(ready), **kw))
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **kw: 1234)
+    monkeypatch.setattr(runtime, "service_instance_migrating", lambda pid: initially_migrating and offset == 0)
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: True)
+    result = runtime.wait_for_desktop_startup_ready(1234, "127.0.0.1", 5123, timeout=10)
+    assert result == expected
+    assert requests == (["/ready"] if expected is not None else [])
+
+
+@pytest.mark.parametrize(
     "response_kind", ["drip", "oversized", "oversized-stream", "starting", "utf16", "compressed", "malformed"],
 )
 def test_desktop_ready_request_body_has_one_deadline_and_size_bound(monkeypatch, response_kind):
@@ -779,13 +812,16 @@ def test_desktop_ready_request_body_has_one_deadline_and_size_bound(monkeypatch,
     try:
         monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **kwargs: 1234)
         monkeypatch.setattr(runtime, "pid_alive", lambda _pid: True)
+        # A retry cycle takes ~130 ms, plus cold client setup on loaded runners.
+        timeout = 1.0 if response_kind == "starting" else 0.2
+        wall_bound = 1.5 if response_kind == "starting" else 0.5
         started = time.monotonic()
         assert runtime.wait_for_desktop_startup_ready(
-            1234, "127.0.0.1", server.server_address[1], timeout=0.2,
+            1234, "127.0.0.1", server.server_address[1], timeout=timeout,
         ) is None
-        assert time.monotonic() - started < 0.5
+        assert time.monotonic() - started < wall_bound
         if response_kind == "starting":
-            assert len(requests) >= 2, "retries consume the original total deadline"
+            assert 2 <= len(requests) <= 12, "retries consume the original total deadline and stop"
         assert completed.wait(2)
     finally:
         server.shutdown()
@@ -1171,7 +1207,7 @@ def test_start_ui_replaces_a_ui_with_an_invalid_runtime_identity(tmp_path, monke
         if pid == 12345
         else None,
     )
-    monkeypatch.setattr(runtime, "stop_pid", lambda pid: stopped.append(pid) or True)
+    monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda pid, *_: stopped.append(pid) or True)
     monkeypatch.setattr(runtime, "spawn_background", fake_spawn)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda _host, _port: True)
 
@@ -1220,7 +1256,7 @@ def test_start_ui_restarts_old_specific_bind_without_desktop_listener(tmp_path, 
         if pid == 12345
         else None,
     )
-    monkeypatch.setattr(runtime, "stop_pid", lambda pid: stopped.append(pid) or True)
+    monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda pid, *_: stopped.append(pid) or True)
     monkeypatch.setattr(runtime, "spawn_background", fake_spawn)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda _host, _port: True)
 
@@ -1296,11 +1332,13 @@ def test_start_ui_normalizes_numeric_string_port_before_spawning(tmp_path, monke
     monkeypatch.setattr(runtime, "spawn_background", fake_spawn)
 
     assert runtime.start_ui("127.0.0.1", "05123", wait_for_ready=False) == 67890
-    assert spawned[0][0] == [
-        runtime.sys.executable,
-        "-c",
-        "from vibe.ui_server import run_ui_server; run_ui_server('127.0.0.1', 5123)",
-    ]
+    executable, flag, code, *arguments = spawned[0][0]
+    assert (executable, flag) == (runtime.sys.executable, "-c")
+    # The host and the normalized port travel as their own arguments. The code
+    # that reads them is fixed: nothing of the address is ever part of it.
+    assert arguments == ["127.0.0.1", "5123"]
+    assert code == "from vibe.ui_server import run_ui_server; import sys; run_ui_server(sys.argv[1], int(sys.argv[2]))"
+    assert "127.0.0.1" not in code and "5123" not in code
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "0.0.0.0"])
@@ -1344,7 +1382,7 @@ def test_start_ui_restarts_old_default_or_wildcard_ui_without_ready_identity(tmp
         if pid == 12345
         else None,
     )
-    monkeypatch.setattr(runtime, "stop_pid", lambda pid: stopped.append(pid) or True)
+    monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda pid, *_: stopped.append(pid) or True)
     monkeypatch.setattr(runtime, "spawn_background", fake_spawn)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda _host, _port: True)
 
@@ -1391,7 +1429,7 @@ def test_start_ui_refuses_to_replace_a_stale_ui_that_will_not_stop(tmp_path, mon
         if pid == 12345
         else None,
     )
-    monkeypatch.setattr(runtime, "stop_pid", lambda pid: stop_attempts.append(pid) or False)
+    monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda pid, *_: stop_attempts.append(pid) or False)
     monkeypatch.setattr(
         runtime,
         "spawn_background",
@@ -1676,6 +1714,7 @@ def _ready_response(
     controller_ready,
     controller_runtime_id=None,
     ui_runtime_id=None,
+    migrating=False,
 ):
     if ui_runtime_id is None:
         monkeypatch.delenv("AVIBE_DESKTOP_RUNTIME_ID", raising=False)
@@ -1695,6 +1734,7 @@ def _ready_response(
         return identity
 
     monkeypatch.setattr(runtime, "resolve_service_owner_pid", resolve_owner)
+    monkeypatch.setattr(runtime, "service_instance_migrating", lambda pid: migrating and pid == 1234)
     monkeypatch.setattr("vibe.internal_client.health_identity", health_identity)
     return app.test_client().get("/ready", base_url="http://127.0.0.1:5123")
 
@@ -1729,6 +1769,19 @@ def test_ready_reports_controller_unavailable(monkeypatch):
         "product": "avibe",
         "ready": False,
         "code": "controller_unavailable",
+    }
+
+
+def test_ready_reports_a_live_owner_updating_its_database(monkeypatch):
+    # The desktop shell keeps waiting on exactly this answer instead of
+    # timing out a start whose service is still migrating.
+    response = _ready_response(monkeypatch, [1234], controller_ready=True, migrating=True)
+    assert response.status_code == 503
+    assert response.get_json() == {
+        "schema_version": 1,
+        "product": "avibe",
+        "ready": False,
+        "code": "database_migrating",
     }
 
 
@@ -1913,6 +1966,9 @@ def test_cmd_start_reused_controller_starts_missing_ui_and_emits_untagged_ready(
         return 5678
 
     monkeypatch.setattr(vibe.runtime, "spawn_background", spawn_ui)
+    # This fake child exercises Controller adoption and /ready, not the
+    # listener bind handshake (covered by the CLI socket regression).
+    monkeypatch.setattr(vibe.runtime, "_wait_for_ui_bind", lambda *args: None)
 
     def wait_for_ui(host, port):
         response = app.test_client().get("/ready", base_url=f"http://{host}:{port}")
@@ -1974,6 +2030,7 @@ def test_ready_preserves_schema_when_owner_probe_fails(monkeypatch, owners, cont
 def test_ready_offloads_all_service_owner_probes(monkeypatch):
     owner_iter = iter([1234, 1234, None, 5678])
     owner_calls = []
+    phase_calls = []
     offloaded_calls = []
     original_to_thread = asyncio.to_thread
 
@@ -1981,16 +2038,21 @@ def test_ready_offloads_all_service_owner_probes(monkeypatch):
         owner_calls.append((include_starting, threading.get_ident()))
         return next(owner_iter)
 
+    def migrating(pid):
+        phase_calls.append((pid, threading.get_ident()))
+        return False
+
     async def health_identity():
         return {"ok": True, "service": "vibe-remote-internal", "version": 1}
 
     async def track_to_thread(func, *args, **kwargs):
         event_loop_thread = threading.get_ident()
         result = await original_to_thread(func, *args, **kwargs)
-        offloaded_calls.append((func, kwargs, event_loop_thread))
+        offloaded_calls.append((func, args, kwargs, event_loop_thread))
         return result
 
     monkeypatch.setattr(runtime, "resolve_service_owner_pid", resolve_owner)
+    monkeypatch.setattr(runtime, "service_instance_migrating", migrating)
     monkeypatch.setattr("vibe.internal_client.health_identity", health_identity)
     monkeypatch.setattr("vibe.ui_server.asyncio.to_thread", track_to_thread)
 
@@ -2006,17 +2068,21 @@ def test_ready_offloads_all_service_owner_probes(monkeypatch):
         False,
         True,
     ]
-    assert [kwargs["include_starting"] for _func, kwargs, _thread in offloaded_calls] == [
-        False,
-        False,
-        False,
-        True,
+    assert [pid for pid, _thread in phase_calls] == [1234]
+    assert [
+        (func, args, kwargs) for func, args, kwargs, _thread in offloaded_calls
+    ] == [
+        (resolve_owner, (), {"include_starting": False}),
+        (migrating, (1234,), {}),
+        (resolve_owner, (), {"include_starting": False}),
+        (resolve_owner, (), {"include_starting": False}),
+        (resolve_owner, (), {"include_starting": True}),
     ]
-    assert all(func is resolve_owner for func, _kwargs, _thread in offloaded_calls)
+    probe_threads = [owner_calls[0][1], phase_calls[0][1], *(thread for _flag, thread in owner_calls[1:])]
     assert all(
         worker_thread != event_loop_thread
-        for (_include_starting, worker_thread), (_func, _kwargs, event_loop_thread) in zip(
-            owner_calls,
+        for worker_thread, (_func, _args, _kwargs, event_loop_thread) in zip(
+            probe_threads,
             offloaded_calls,
             strict=True,
         )

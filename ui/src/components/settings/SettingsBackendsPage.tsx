@@ -11,11 +11,14 @@ import { SettingsPageShell } from './SettingsPageShell';
 import { hubSupplyBlocks, type HubSupplyBlock } from './models/featureFlags';
 import { modelsApi } from './models/modelsApi';
 import { agentsWithoutModel } from './models/supply';
-import { useApi, type CliStatus, type BackendRuntimeInfo } from '@/context/ApiContext';
+import { useApi, type CliStatus, type BackendRuntimeInfo, type CustomAssistant } from '@/context/ApiContext';
 import { useToast } from '@/context/ToastContext';
-import { AGENT_BACKENDS, DEFAULT_AGENT_STATE, getBackendUiMeta } from '@/lib/agentBackends';
+import { AGENT_BACKENDS, DEFAULT_AGENT_STATE, defaultCliForBackend, getBackendUiMeta } from '@/lib/agentBackends';
 import { configChanges } from '@/lib/configMutations';
 import { errorMessage } from '@/lib/errorMessage';
+import { AddAssistantDialog } from './assistants/AddAssistantDialog';
+import { AddAssistantEntryRow } from './assistants/AddAssistantEntryRow';
+import { CustomAssistantRow } from './assistants/CustomAssistantRow';
 
 // ui/design: models/backends/list — one horizontal card per backend,
 // in shared display order: built-in first, then native setup order. Each card
@@ -58,6 +61,12 @@ export const SettingsBackendsPage: React.FC = () => {
 
   const [loaded, setLoaded] = useState(false);
   const [agents, setAgents] = useState<Record<string, AgentState>>(DEFAULT_AGENTS);
+  const [customAssistantsSupported, setCustomAssistantsSupported] = useState(false);
+  const [customAssistants, setCustomAssistants] = useState<CustomAssistant[]>([]);
+  const [assistantDialog, setAssistantDialog] = useState<{
+    open: boolean;
+    assistant: CustomAssistant | null;
+  }>({ open: false, assistant: null });
   const [supplyBlocks, setSupplyBlocks] = useState<ReadonlyMap<string, HubSupplyBlock>>(() => new Map());
   // Backends with an enabled Agent whose next turn fails for want of a model (the Models page's reading).
   const [withoutModel, setWithoutModel] = useState<ReadonlySet<string>>(() => new Set());
@@ -87,6 +96,17 @@ export const SettingsBackendsPage: React.FC = () => {
       .catch(() => {
         if (!cancelled) setLoaded(true);
       });
+    api
+      .listCustomAssistants?.()
+      .then((res) => {
+        if (cancelled) return;
+        const supported = res?.ok === true;
+        setCustomAssistantsSupported(supported);
+        setCustomAssistants(supported && Array.isArray(res.assistants) ? res.assistants : []);
+      })
+      .catch(() => {
+        if (!cancelled) setCustomAssistantsSupported(false);
+      });
     return () => {
       cancelled = true;
     };
@@ -101,7 +121,7 @@ export const SettingsBackendsPage: React.FC = () => {
       const results = await Promise.all(
         Object.entries(agents).filter(([name]) => getBackendUiMeta(name).capabilities.supports_cli).map(async ([name, agent]) => {
           try {
-            const result = await api.detectCli(agent.cli_path || name, name);
+            const result = await api.detectCli(agent.cli_path || defaultCliForBackend(name), name);
             return [name, result] as const;
           } catch {
             return [name, null] as const;
@@ -149,9 +169,42 @@ export const SettingsBackendsPage: React.FC = () => {
     await refreshModelAttention();
   };
 
+  const handleToggleCustom = async (assistant: CustomAssistant, enabled: boolean) => {
+    setCustomAssistants((prev) =>
+      prev.map((item) => (item.id === assistant.id ? { ...item, enabled } : item)),
+    );
+    try {
+      const res = await api.updateCustomAssistant(assistant.id, { enabled });
+      if (res?.assistant) {
+        setCustomAssistants((prev) =>
+          prev.map((item) => (item.id === assistant.id ? res.assistant : item)),
+        );
+      }
+      showToast(t('common.saved'), 'success');
+    } catch {
+      setCustomAssistants((prev) =>
+        prev.map((item) => (item.id === assistant.id ? assistant : item)),
+      );
+      showToast(t('common.saveFailed'), 'error');
+    }
+  };
+
+  const handleSavedCustom = (saved: CustomAssistant) => {
+    setCustomAssistants((prev) => {
+      const exists = prev.some((item) => item.id === saved.id);
+      return exists
+        ? prev.map((item) => (item.id === saved.id ? saved : item))
+        : [...prev, saved];
+    });
+  };
+
+  const handleRemovedCustom = (id: string) => {
+    setCustomAssistants((prev) => prev.filter((item) => item.id !== id));
+  };
+
   const refreshDetectionFor = async (name: string, cli_path?: string) => {
     try {
-      const result = await api.detectCli(cli_path || name, name);
+      const result = await api.detectCli(cli_path || defaultCliForBackend(name), name);
       setAgents((prev) => ({
         ...prev,
         [name]: {
@@ -212,7 +265,7 @@ export const SettingsBackendsPage: React.FC = () => {
                       onChanged={async (info) => {
                         const observed = info?.observation;
                         if (observed) {
-                          setAgents((prev) => observed.cli_path === (prev[meta.id].cli_path || meta.id)
+                          setAgents((prev) => observed.cli_path === (prev[meta.id].cli_path || defaultCliForBackend(meta.id))
                             ? { ...prev, [meta.id]: { ...prev[meta.id], cli_path: observed.resolved_path || prev[meta.id].cli_path,
                               status: observed.status || 'unknown', detectedRuntime: observed } } : prev);
                           return;
@@ -247,7 +300,35 @@ export const SettingsBackendsPage: React.FC = () => {
               />
             );
           })}
+
+          {customAssistantsSupported && (
+            <>
+              {customAssistants.map((assistant) => (
+                <CustomAssistantRow
+                  key={assistant.id}
+                  assistant={assistant}
+                  onToggle={(target, enabled) => void handleToggleCustom(target, enabled)}
+                  onConfigure={(target) => setAssistantDialog({ open: true, assistant: target })}
+                />
+              ))}
+
+              <AddAssistantEntryRow
+                surface="settings"
+                onAdd={() => setAssistantDialog({ open: true, assistant: null })}
+              />
+            </>
+          )}
         </div>
+      )}
+
+      {customAssistantsSupported && (
+        <AddAssistantDialog
+          open={assistantDialog.open}
+          assistant={assistantDialog.assistant}
+          onClose={() => setAssistantDialog((prev) => ({ ...prev, open: false }))}
+          onSaved={handleSavedCustom}
+          onRemoved={handleRemovedCustom}
+        />
       )}
     </SettingsPageShell>
   );

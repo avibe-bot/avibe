@@ -6,8 +6,10 @@ import signal
 import sys
 import logging
 import time
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
+from core import device_channel_release
 from core.warm_gc_baseline import observe_service_startup
 from config.paths import ensure_data_dirs, get_logs_dir
 from vibe.logging_config import (
@@ -88,18 +90,37 @@ def prepare_sqlite_state(config: Any):
         return repair_sqlite_state(primary_platform=config.platform, include_counts=False)
 
 
+@contextmanager
+def _shipping_preparation():
+    from vibe.device_cutover_handoff import PartialCutDeferred, RegistryUnknown, storage_start
+
+    with storage_start() as outcome:
+        # Even config/bootstrap must not start DB-backed work on a refused home.
+        if isinstance(outcome, (PartialCutDeferred, RegistryUnknown)):
+            outcome.before_preparation()
+
+        def prepare(config):
+            outcome.before_preparation()
+            return prepare_sqlite_state(config)
+        yield prepare
+
+
 def _record_database_disk_full(exc: BaseException, logger: logging.Logger) -> None:
     """Leave the user-facing reason behind when the database update ran out of disk."""
 
     try:
+        from storage.migration_space import InsufficientMigrationSpaceError
         from storage.migrations import DatabaseDiskFullError
 
-        if not isinstance(exc, DatabaseDiskFullError):
+        if isinstance(exc, InsufficientMigrationSpaceError):
+            record_service_start_failure(exc.startup_refusal["kind"], startup_refusal=exc.startup_refusal)
+        elif isinstance(exc, DatabaseDiskFullError):
+            record_service_start_failure(
+                SERVICE_START_FAILURE_DATABASE_DISK_FULL,
+                rollback_confirmed=exc.rollback_confirmed is True,
+            )
+        else:
             return
-        record_service_start_failure(
-            SERVICE_START_FAILURE_DATABASE_DISK_FULL,
-            rollback_confirmed=exc.rollback_confirmed is True,
-        )
         failure = service_start_failure(os.getpid())
         if failure:
             logger.error(failure["detail"])
@@ -189,49 +210,51 @@ def main():
     try:
         # Before anything opens files, and inherited by every Agent and worker.
         raise_open_file_limit()
-        acquire_service_instance_lock()
+        if device_channel_release.SHIPS_V1:
+            storage_start = _shipping_preparation()
+        else:
+            acquire_service_instance_lock()
+            storage_start = nullcontext(prepare_sqlite_state)
+        # Final release is a no-op if the shipping acquisition was refused.
         lock_acquired = True
-        # Only this start's own failure may be reported for it.
-        clear_service_start_failure()
+        with storage_start as prepare:
+            clear_service_start_failure()
+            config = load_config()
+            setup_logging(config.runtime.log_level)
+            logger = logging.getLogger(__name__)
 
-        # Load configuration
-        config = load_config()
+            from core.managed_skills import (
+                BUILTIN_SKILLS_ROOT_ENV,
+                BUILTIN_SKILLS_SNAPSHOT_ENV,
+                prepare_builtin_skills,
+            )
 
-        # Setup logging
-        setup_logging(config.runtime.log_level)
-        logger = logging.getLogger(__name__)
+            try:
+                prepare_builtin_skills()
+            except Exception:
+                os.environ.pop(BUILTIN_SKILLS_SNAPSHOT_ENV, None)
+                os.environ[BUILTIN_SKILLS_ROOT_ENV] = ""
+                logger.warning("Avibe built-in Skills are unavailable", exc_info=True)
 
-        from core.managed_skills import (
-            BUILTIN_SKILLS_ROOT_ENV,
-            BUILTIN_SKILLS_SNAPSHOT_ENV,
-            prepare_builtin_skills,
-        )
+            logger.info("Starting vibe-remote service...")
+            logger.info(f"Working directory: {config.runtime.default_cwd}")
+            logger.info(
+                "Shutdown intent diagnostics enabled=%s env=%s",
+                shutdown_intent_required(),
+                os.environ.get("VIBE_REQUIRE_SHUTDOWN_INTENT"),
+            )
+            macos_session_diagnostics = start_macos_session_diagnostics(logger)
+            if sys.platform != "darwin":
+                from core.process_diagnostics import log_process_snapshot
 
-        try:
-            prepare_builtin_skills()
-        except Exception:
-            os.environ.pop(BUILTIN_SKILLS_SNAPSHOT_ENV, None)
-            os.environ[BUILTIN_SKILLS_ROOT_ENV] = ""
-            logger.warning("Avibe built-in Skills are unavailable", exc_info=True)
-
-        logger.info("Starting vibe-remote service...")
-        logger.info(f"Working directory: {config.runtime.default_cwd}")
-        logger.info(
-            "Shutdown intent diagnostics enabled=%s env=%s",
-            shutdown_intent_required(),
-            os.environ.get("VIBE_REQUIRE_SHUTDOWN_INTENT"),
-        )
-        macos_session_diagnostics = start_macos_session_diagnostics(logger)
-        if sys.platform != "darwin":
-            from core.process_diagnostics import log_process_snapshot
-
-            log_process_snapshot(logger, "service-start")
-        sqlite_started_at = time.monotonic()
-        try:
-            report = prepare_sqlite_state(config)
-        except Exception as exc:
-            _record_database_disk_full(exc, logger)
-            raise
+                log_process_snapshot(logger, "service-start")
+            sqlite_started_at = time.monotonic()
+            try:
+                report = prepare(config)
+                # The controller never attests proxy policy from its own launch environment.
+            except Exception as exc:
+                _record_database_disk_full(exc, logger)
+                raise
         logger.info(
             "SQLite state ready: imported=%s db_path=%s backup_path=%s",
             report.imported,
@@ -316,7 +339,10 @@ def main():
                         or getattr(controller, "service_lock_safe_to_release", True)
                     )
                     if lock_acquired and lock_safe:
-                        release_service_instance_lock()
+                        if device_channel_release.SHIPS_V1:
+                            release_service_instance_lock(verify_owner=True)
+                        else:
+                            release_service_instance_lock()
                 finally:
                     # This is main's exit boundary, not process-exit evidence:
                     # Python may still be joining workers. Keep diagnostics armed.

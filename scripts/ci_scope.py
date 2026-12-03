@@ -16,11 +16,12 @@ import sys
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from scripts.ci_desktop_bootstrap_paths import desktop_bootstrap_route
 from scripts.ci_docs_only import Scope, classify, narrative_path, well_formed
 
 MODES = ("PR", "MG_THIN", "MASTER_FULL")
 FAST_JOBS = (
-    "ruff", "memory-insight-contract", "show-router-integration",
+    "ruff", "show-router-integration",
     "build-linux-artifacts", "migration-release-guard", "npm-wrapper",
     "ui-checks", "manifest-consistency", "python-smoke",
 )
@@ -36,7 +37,7 @@ GATES = {
         "unit-test-shards", "scenario-evidence", "ui-checks", "ui-tests",
         "ui-browser-checks", "model-hub-hosted-wire", "model-hub-lifecycle-native", "manifest-consistency",
         "python-smoke", "ios-shell", "desktop-shell",
-        "ruff", "memory-insight-contract", "show-router-integration",
+        "ruff", "show-router-integration",
         "build-linux-artifacts", "migration-release-guard", "npm-wrapper",
     ),
     "install-upgrade-regression": ("install-upgrade-shards",),
@@ -64,10 +65,13 @@ COMPOSER_CARET = (
 DESKTOP_CONTRACTS = ("desktop/", "ui/src/i18n/", *NATIVE_UI, *COMPOSER_CARET)
 INSTALL_INPUTS = (
     "vibe/runtime", "vibe/install", "vibe/bootstrap", "vibe/upgrade",
+    "vibe/restart_supervisor.py", "vibe/restart_state.py",
+    "core/install_integrity.py", "core/update_checker.py",
     "vibe/cli.py", "vibe/commands/", "vibe/paths.py", "vibe/model_hub_runtime/",
     "vibe/show_runtime", "vibe/tmux_runtime", "vibe/git_runtime", "vibe/ripgrep_runtime",
     "vibe/cloudflared_runtime", "tests/test_install", "tests/test_upgrade",
     "tests/test_distribution", "tests/e2e/test_install", "tests/test_runtime",
+    "tests/test_restart_supervisor.py", "tests/test_python315_install_regression.py",
     "desktop/", "skills/",
 )
 MAC_FETCH_INPUTS = (
@@ -89,8 +93,22 @@ def common_input(path: str) -> bool:
     )
 
 
+def presentation_only(path: str) -> bool:
+    """Design sources are still checked on Linux; they are not shipped native inputs."""
+    return well_formed(path) and (
+        narrative_path(path) or path.startswith(("design/", "frames/"))
+        # Playwright imports the design shell and shared frame fixtures, but
+        # not the frame entry points rendered only by the design canvas.
+        or (path.startswith("ui/design/frames/") and path.endswith(".design.tsx"))
+        or (path.startswith(("shots/", "assets/screenshots/")) and path.lower().endswith((".png", ".jpg", ".jpeg", ".webp")))
+    )
+
+
 def heavy_routes(scope: Scope) -> dict[str, str]:
     if scope.docs_only and scope.routable and scope.paths:
+        return dict.fromkeys(HEAVY_JOBS, "skip")
+    if (scope.routable and scope.paths and not scope.platform_reason.startswith("added name ")
+            and all(presentation_only(p) for p in scope.paths)):
         return dict.fromkeys(HEAVY_JOBS, "skip")
     if (not scope.paths or not scope.routable or any(common_input(p) for p in scope.paths)
             or scope.platform_reason.startswith("added name ")):
@@ -107,8 +125,9 @@ def heavy_routes(scope: Scope) -> dict[str, str]:
     return {
         "ui-browser-checks": scope.browser,
         "ios-shell": affected(IOS_CONTRACTS),
-        "desktop-shell": affected(DESKTOP_CONTRACTS),
-        "install-upgrade-shards": installer,
+        "desktop-shell": ("run" if "tests/test_windows_driver_source_harness.py" in scope.paths
+                          else affected(DESKTOP_CONTRACTS)),
+        "install-upgrade-shards": affected((*INSTALL_INPUTS, "vibe/ui_network_access.py", "tests/test_ui_listener_lifecycle.py")),
         "web-fetch-runtime": scope.platform,
         "web-fetch-macos": affected(MAC_FETCH_INPUTS),
         "windows-install-smoke-runners": installer,
@@ -158,9 +177,78 @@ def validate_plan(plan: object) -> dict:
             raise ValueError("Narrative-only PR must explicitly skip every producer")
     elif any(jobs[job] != "run" for job in (*FAST_JOBS, *PR_TEST_JOBS)):
         raise ValueError("Non-narrative PR must run every cheap Linux check")
-    if plan["mode"] == "PR" and jobs["ios-shell"] != "skip":
-        raise ValueError("PR iOS belongs to its separate advisory workflow until #3418 is fixed")
+    if plan['mode'] == 'PR' and jobs['ios-shell'] != 'skip':
+        raise ValueError('The PR simulator is advisory; master requires the real result')
     return plan
+
+
+# Two-lane Linux unit shards per Python version:
+# - MASTER_FULL runs both 3.12 and 3.15 at 12 shards each (24 runners, 24 lanes/Python).
+# - PR runs the single release-default Python 3.12 at 15 shards (15 runners, 30 lanes),
+#   the minimum runner-minute shard count that keeps every shard under the 600s
+#   acquisition-to-completion budget across 10-run LOO replay and observed slow-host variance.
+MASTER_UNIT_SHARD_COUNT = 12
+PR_UNIT_SHARD_COUNT = 15
+
+
+def unit_shards(portfolio: bool = False, *, mode: str | None = None) -> list[int]:
+    if mode is not None:
+        if mode not in MODES:
+            raise ValueError(f"Unsupported matrix mode: {mode}")
+        return list(range(MASTER_UNIT_SHARD_COUNT if mode == "MASTER_FULL" else PR_UNIT_SHARD_COUNT))
+    return list(range(PR_UNIT_SHARD_COUNT if portfolio else MASTER_UNIT_SHARD_COUNT))
+
+
+def unit_python_versions(mode: str) -> list[str]:
+    if mode not in MODES:
+        raise ValueError(f"Unsupported matrix mode: {mode}")
+    # 3.12 is the shipped release-default Python (desktop/runtime-sources.json,
+    # Dockerfile, Windows-on-Arm installer policy, and release workflows);
+    # forward-compatibility 3.15 runs on the full master backstop.
+    return ["3.12", "3.15"] if mode == "MASTER_FULL" else ["3.12"]
+
+
+def validate_unit_matrix(outputs: dict, *, mode: str, portfolio: bool = False) -> list[str]:
+    """Reject missing, duplicate, or miscounted unit shard/Python matrix outputs."""
+    problems: list[str] = []
+    if mode != "PR" and portfolio:
+        problems.append(f"portfolio unit matrix is only valid for PR, not {mode}")
+    expected_shards = unit_shards(portfolio if mode == "PR" else False, mode=mode)
+    expected_python = unit_python_versions(mode)
+    try:
+        shards = json.loads(outputs.get("unit_shards", ""))
+    except (TypeError, ValueError):
+        problems.append("unit_shards output is missing or invalid JSON")
+    else:
+        if not isinstance(shards, list) or any(type(item) is not int for item in shards):
+            problems.append(f"unit_shards is invalid: {shards!r}")
+        else:
+            duplicates = sorted({item for item in shards if shards.count(item) > 1})
+            missing = sorted(set(expected_shards) - set(shards))
+            extra = sorted(set(shards) - set(expected_shards))
+            if duplicates:
+                problems.append(f"unit_shards contains duplicate shard(s): {duplicates}")
+            if missing:
+                problems.append(f"unit_shards is missing shard(s): {missing}")
+            if extra:
+                problems.append(f"unit_shards contains unexpected shard(s): {extra}")
+            if not (duplicates or missing or extra) and shards != expected_shards:
+                problems.append(f"unit_shards order mismatch: {shards!r}; expected {expected_shards!r}")
+    try:
+        total = json.loads(outputs.get("unit_total", ""))
+    except (TypeError, ValueError):
+        problems.append("unit_total output is missing or invalid JSON")
+    else:
+        if total != [len(expected_shards)]:
+            problems.append(f"unit_total is {total!r}; expected {[len(expected_shards)]!r}")
+    try:
+        pythons = json.loads(outputs.get("unit_python", ""))
+    except (TypeError, ValueError):
+        problems.append("unit_python output is missing or invalid JSON")
+    else:
+        if pythons != expected_python:
+            problems.append(f"unit_python is {pythons!r}; expected {expected_python!r}")
+    return problems
 
 
 def mode_for_event(event_name: str, ref: str) -> str:
@@ -208,17 +296,32 @@ def check_gate(gate: str, needs: dict, *, event_name: str, ref: str) -> list[str
         jobs = GATES[gate]
     if set(needs) != {"changes", *jobs}:
         raise ValueError("Gate dependencies are missing or unknown")
-    return check_results(plan, needs, jobs)
+    problems = check_results(plan, needs, jobs)
+    if "unit-test-shards" in jobs and plan["jobs"]["unit-test-shards"] == "run":
+        outputs = needs["changes"].get("outputs", {})
+        problems.extend(
+            validate_unit_matrix(
+                outputs,
+                mode=plan["mode"],
+                portfolio=outputs.get("portfolio") == "true",
+            )
+        )
+    return problems
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_mutually_exclusive_group()
+    commands.add_argument('--portfolio-gate', choices=['fast-gate', 'sensitive-proof'])
     commands.add_argument("--gate", choices=[*GATES, "master-full-backstop"])
     commands.add_argument("--optional-ios", action="store_true", help="Route the standalone advisory PR iOS check")
     args = parser.parse_args()
     event_name, ref = os.environ.get("GITHUB_EVENT_NAME", ""), os.environ.get("GITHUB_REF", "")
     try:
+        if args.portfolio_gate:
+            from scripts.ci_fast_pr import verify
+            verify(args.portfolio_gate, json.loads(os.environ['NEEDS_JSON']))
+            return 0
         if args.gate:
             needs = json.loads(os.environ.get("NEEDS_JSON", ""))
             problems = check_gate(args.gate, needs, event_name=event_name, ref=ref)
@@ -245,11 +348,44 @@ def main() -> int:
             print(f"Advisory PR iOS: {route}. {scope.reason}")
             return 0
         plan = make_plan(mode, scope)
+        portfolio = mode == 'PR' and os.environ.get('FAST_PR_ENABLED') == 'true'
+        advisory_ios = heavy_routes(scope)['ios-shell'] if mode == 'PR' else 'skip'
+        dispatch = plan['jobs']
+        groups = set()
+        native_receipt = ''
+        if portfolio and not plan['docs_only']:
+            from scripts.ci_fast_pr import native_path_receipt, selected
+            groups, chosen = selected(scope)
+            if 'ios-shell' in chosen:
+                if scope.verified_checkout != os.environ.get('GITHUB_SHA'):
+                    raise ValueError('Native path receipt requires the classified checkout to match the run SHA')
+                native_receipt = native_path_receipt(scope.verified_checkout, scope.verified_paths)
+            dispatch = {job: 'run' if job in chosen else 'skip' for job in PRODUCERS}
+            advisory_ios = 'skip'  # selected native PR paths call the real required job instead
+        desktop_bootstrap = desktop_bootstrap_route(
+            mode, scope, desktop_shell_dispatched=dispatch['desktop-shell'],
+        )
+        shards = unit_shards(portfolio, mode=mode)
         serialized = json.dumps(plan, separators=(",", ":"))
         if output := os.environ.get("GITHUB_OUTPUT"):
             with Path(output).open("a", encoding="utf-8") as stream:
+                stream.write(f"native_path_receipt={native_receipt}\n")
+                stream.write(f"advisory_ios={advisory_ios}\n")
+                stream.write(f"desktop_bootstrap={desktop_bootstrap}\n")
+                stream.write(f"portfolio={str(portfolio).lower()}\nsensitive={str(bool(groups)).lower()}\n")
+                stream.write(f"unit_shards={json.dumps(shards)}\nunit_total=[{len(shards)}]\n")
+                stream.write(f"dispatch_jobs={json.dumps(dispatch)}\n")
+                stream.write(f"unit_python={json.dumps(unit_python_versions(mode))}\n")
                 stream.write(f"mode={mode}\ndocs_only={str(plan['docs_only']).lower()}\nplan={serialized}\n")
-        summary = f"## CI scope: {mode}\n\n" + "\n".join(f"- `{job}`: **{route}**" for job, route in plan["jobs"].items()) + "\n"
+        scope_label = (
+            'docs-only' if plan['docs_only']
+            else (', '.join(sorted(groups)) or ('ordinary' if portfolio else 'legacy'))
+        )
+        summary = (
+            f"## CI scope: {mode} ({scope_label})\n\n"
+            + "\n".join(f"- `{job}`: **{route}**" for job, route in dispatch.items())
+            + f"\n- `desktop_bootstrap` (Linux static): **{desktop_bootstrap}**\n"
+        )
         if scope:
             summary += f"\n{scope.reason}\n"
         print(summary)

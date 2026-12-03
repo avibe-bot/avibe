@@ -31,7 +31,11 @@ struct WebViewContainer: UIViewControllerRepresentable {
     let directStatus: DirectStatusProvider?
     let directHandover: DirectHandoverProvider?
     let directPreference: DirectPreferenceProvider?
+    let directPageDiagnostics: DirectPageDiagnosticsProvider?
+    let initialLoadReason: () -> DirectPathUse.PageLoadReason
+    let onInstancePageLoad: ((DirectPathUse.PageLoadReason, Bool) -> Void)?
     let directLoadGate: DirectLoadGateProvider?
+    let directInstanceLoad: DirectInstanceLoadNote?
     let pushOpenedAck: (String, WebOrigin) -> Bool
     let setBadgeCount: (Int, WebOrigin) -> Bool
     let reconcileNotifications: (NotificationReconcile, WebOrigin) -> Bool
@@ -45,6 +49,8 @@ struct WebViewContainer: UIViewControllerRepresentable {
         SystemScheduleCancelRequest,
         SystemScheduleAdmission
     ) async -> [String: Any]?
+    let deviceLinkAdmission: (WebOrigin) -> DeviceLinkAdmission?
+    let deviceLinkEnabled: Bool
     let accountFallbackVisibilityChanged: (Bool) -> Void
     let pageColorSchemeChanged: (PageColorScheme?) -> Void
     let runtimeNavigationChanged: (RuntimeNavigationEvent) -> Void
@@ -76,9 +82,13 @@ struct WebViewContainer: UIViewControllerRepresentable {
         directStatus: DirectStatusProvider? = nil,
         directHandover: DirectHandoverProvider? = nil,
         directPreference: DirectPreferenceProvider? = nil,
+        directPageDiagnostics: DirectPageDiagnosticsProvider? = nil,
+        initialLoadReason: @escaping () -> DirectPathUse.PageLoadReason = { .first },
+        onInstancePageLoad: ((DirectPathUse.PageLoadReason, Bool) -> Void)? = nil,
         liveActivity: @escaping LiveActivityAction = { _, _ in throw NativeBridgeError.unsupported },
-        healthConnect: @escaping HealthConnectAction = { _, _, _ in "failed" },
+        healthConnect: @escaping HealthConnectAction = { _, _, _, _ in "failed" },
         directLoadGate: DirectLoadGateProvider? = nil,
+        directInstanceLoad: DirectInstanceLoadNote? = nil,
         pushOpenedAck: @escaping (String, WebOrigin) -> Bool = { _, _ in false },
         setBadgeCount: @escaping (Int, WebOrigin) -> Bool = { _, _ in false },
         reconcileNotifications: @escaping (NotificationReconcile, WebOrigin) -> Bool = { _, _ in false },
@@ -94,6 +104,8 @@ struct WebViewContainer: UIViewControllerRepresentable {
             SystemScheduleCancelRequest,
             SystemScheduleAdmission
         ) async -> [String: Any]? = { _, _ in nil },
+        deviceLinkAdmission: @escaping (WebOrigin) -> DeviceLinkAdmission? = { _ in nil },
+        deviceLinkEnabled: Bool = DeviceChannelRelease.shipsV1,
         accountFallbackVisibilityChanged: @escaping (Bool) -> Void,
         pageColorSchemeChanged: @escaping (PageColorScheme?) -> Void,
         runtimeNavigationChanged: @escaping (RuntimeNavigationEvent) -> Void = { _ in },
@@ -122,9 +134,13 @@ struct WebViewContainer: UIViewControllerRepresentable {
         self.directStatus = directStatus
         self.directHandover = directHandover
         self.directPreference = directPreference
+        self.directPageDiagnostics = directPageDiagnostics
+        self.initialLoadReason = initialLoadReason
+        self.onInstancePageLoad = onInstancePageLoad
         self.liveActivity = liveActivity
         self.healthConnect = healthConnect
         self.directLoadGate = directLoadGate
+        self.directInstanceLoad = directInstanceLoad
         self.pushOpenedAck = pushOpenedAck
         self.setBadgeCount = setBadgeCount
         self.reconcileNotifications = reconcileNotifications
@@ -132,6 +148,8 @@ struct WebViewContainer: UIViewControllerRepresentable {
         self.systemScheduleCapabilities = systemScheduleCapabilities
         self.systemScheduleRequest = systemScheduleRequest
         self.systemScheduleCancel = systemScheduleCancel
+        self.deviceLinkAdmission = deviceLinkAdmission
+        self.deviceLinkEnabled = deviceLinkEnabled
         self.accountFallbackVisibilityChanged =
             accountFallbackVisibilityChanged
         self.pageColorSchemeChanged = pageColorSchemeChanged
@@ -168,9 +186,13 @@ struct WebViewContainer: UIViewControllerRepresentable {
             directStatus: directStatus,
             directHandover: directHandover,
             directPreference: directPreference,
+            directPageDiagnostics: directPageDiagnostics,
+            initialLoadReason: initialLoadReason,
+            onInstancePageLoad: onInstancePageLoad,
             liveActivity: liveActivity,
             healthConnect: healthConnect,
             directLoadGate: directLoadGate,
+            directInstanceLoad: directInstanceLoad,
             pushOpenedAck: pushOpenedAck,
             setBadgeCount: setBadgeCount,
             reconcileNotifications: reconcileNotifications,
@@ -178,6 +200,8 @@ struct WebViewContainer: UIViewControllerRepresentable {
             systemScheduleCapabilities: systemScheduleCapabilities,
             systemScheduleRequest: systemScheduleRequest,
             systemScheduleCancel: systemScheduleCancel,
+            deviceLinkAdmission: deviceLinkAdmission,
+            deviceLinkEnabled: deviceLinkEnabled,
             accountFallbackVisibilityChanged:
                 accountFallbackVisibilityChanged,
             pageColorSchemeChanged: pageColorSchemeChanged,

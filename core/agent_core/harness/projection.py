@@ -25,6 +25,7 @@ from core.agent_core.messages import (
     ToolCallBlock,
     ToolResultMessage,
     UserMessage,
+    has_reply,
     origin_from_dict,
     require_json_value,
     text,
@@ -89,6 +90,9 @@ class ContextView:
     #: Row ids of tool results a ``context_edit`` replaced, cleared or cut to fit: their projection no longer holds
     #: their whole original content.
     edited: frozenset[str] = frozenset()
+    #: The most recent reset and whether an admitted response answered it.
+    reset: Optional[ContextEntry] = None
+    reset_answered: bool = False
 
     @property
     def messages(self) -> tuple[Message, ...]:
@@ -206,7 +210,7 @@ def _count(value: Any) -> bool:
 
 
 #: ``ModelResponse.request``: what C-9 records about the request a response answered.
-_REQUEST_FACTS = _object({"tokens": _count})
+_REQUEST_FACTS = _object({"tokens": _count}, {"carry_projection": _string})
 _PAYLOAD_SHAPES: dict[str, Check] = {
     "compaction": _object(
         {
@@ -230,6 +234,7 @@ _PAYLOAD_SHAPES: dict[str, Check] = {
             "kept_inputs": _list(lambda value: _integer(value) and value > 0),
         },
         {
+            "carry_projection": _string,
             "previous_compaction_id": _nullable(_string),
             "summarizer": _nullable(
                 _object({"origin": _reads(origin_from_dict), "prompt_version": _string, "rounds": _count})
@@ -273,6 +278,14 @@ _PAYLOAD_SHAPES: dict[str, Check] = {
 }
 
 
+def is_conversation_reset(row: ContextEntry) -> bool:
+    """A full, silent drop. Its existing v1 payload remains readable on rollback."""
+    return (
+        row.kind == "compaction" and row.payload["mode"] == "dropped"
+        and row.payload["first_kept_seq"] == row.context_seq and not row.payload["summary"]
+    )
+
+
 def _index_results(
     rows: Sequence[ContextEntry],
 ) -> tuple[dict[tuple[int, str], ContextEntry], dict[str, tuple[ContextEntry, ToolCallBlock]]]:
@@ -282,6 +295,9 @@ def _index_results(
     seen: set[str] = set()
 
     for row in rows:
+        if is_conversation_reset(row):
+            pending.clear()
+            seen.clear()
         message = row.message
         if isinstance(message, ToolResultMessage):
             owner = pending.pop(message.tool_call_id, None)
@@ -333,6 +349,8 @@ def _borrowed_context_view(entries: Sequence[ContextEntry], *, fork_point: Optio
     rows_by_id = {row.row_id: row for row in rows}
     state: Mapping[str, Any] = {}
     compaction: Optional[ContextEntry] = None
+    reset: Optional[ContextEntry] = None
+    reset_answered = False
     edits: dict[str, str] = {}
     reasons: dict[str, str] = {}
     refused: set[tuple[Optional[str], str]] = set()
@@ -345,6 +363,13 @@ def _borrowed_context_view(entries: Sequence[ContextEntry], *, fork_point: Optio
             refused.update((row.payload["source_identity"], payload) for payload in row.payload["payloads"])
         elif row.kind == "compaction":
             compaction = row
+            if is_conversation_reset(row):
+                state = {}
+                reset, reset_answered = row, False
+        elif row.kind == "response" and reset is not None and not reset_answered:
+            message = row.message
+            if isinstance(message, AssistantMessage) and message.stop_reason not in {"error", "aborted"}:
+                reset_answered = message.stop_reason == "tool_use" or bool(message.tool_calls) or has_reply(message)
         elif row.kind == "context_edit":
             target = rows_by_id.get(row.payload["target_event_id"])
             if target is None or target.kind != "tool_result" or target.context_seq >= row.context_seq:
@@ -379,7 +404,7 @@ def _borrowed_context_view(entries: Sequence[ContextEntry], *, fork_point: Optio
             raise ProjectionError(f"compaction row {compaction.row_id} keeps inputs it cannot place: {kept}")
         units[:0] = [Unit(seq, ((inputs[seq], inputs[seq].message),)) for seq in kept]
     checkpoint = None
-    if compaction is not None:
+    if compaction is not None and not is_conversation_reset(compaction):
         checkpoint = UserMessage(
             (text(compaction.payload["summary"]), *(text(item) for item in compaction.payload["state"]))
         )
@@ -393,6 +418,8 @@ def _borrowed_context_view(entries: Sequence[ContextEntry], *, fork_point: Optio
         pinned=len(kept),
         opaque_refused=frozenset(refused),
         edited=frozenset(reasons),
+        reset=reset,
+        reset_answered=reset_answered,
     )
 
 

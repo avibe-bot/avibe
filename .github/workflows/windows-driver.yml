@@ -1,0 +1,115 @@
+name: windows-driver
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Windows driver (${{ matrix.leg }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [debug, release]
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - &python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned driver validation dependency
+        run: >-
+          python -m pip install --disable-pip-version-check --only-binary=:all: "PyYAML==6.0.3"
+
+      - name: Install locked Runtime dependencies for native transport verification
+        if: matrix.leg == 'release'
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv sync --frozen --no-install-project --no-dev
+
+      - name: Run guarded ordinary-user cases
+        if: matrix.leg == 'debug'
+        working-directory: desktop
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_PROFILE_TEST_INCREMENTAL: "false"
+        shell: pwsh
+        run: ./scripts/test-windows-driver-source.ps1
+
+      - name: Build candidate release driver and verify capture and native refusal on it
+        if: matrix.leg == 'release'
+        working-directory: desktop
+        shell: pwsh
+        run: ./scripts/test-windows-driver-source.ps1 -SourceReleaseOnly
+
+      - name: Seal successful evidence from this candidate and attempt
+        run: python desktop/scripts/windows_driver_evidence.py ${{ matrix.leg }}
+
+      # Partial logs remain diagnostic only; no public candidate index unless
+      # both legs passed. Never upload source-work, accounts or fixture dirs.
+      - name: Upload native leg evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: windows-driver-leg-${{ matrix.leg }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/avibe-windows-driver-security-*/leg.json
+            ${{ runner.temp }}/avibe-windows-driver-security-*/provenance.json
+            ${{ runner.temp }}/avibe-windows-driver-security-*/junit-*.xml
+            ${{ runner.temp }}/avibe-windows-driver-security-*/logs/**
+            ${{ runner.temp }}/avibe-windows-driver-security-*/production/**
+          if-no-files-found: error
+          retention-days: 1
+
+  verify:
+    name: Windows ordinary-user driver
+    needs: native
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require both native legs
+        env:
+          RESULT: ${{ needs.native.result }}
+        run: test "$RESULT" = success
+      - *checkout
+      - *python
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: windows-driver-leg-debug-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/incoming/debug
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: windows-driver-leg-release-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/incoming/release
+      - name: Bind production binary and test receipts to the candidate
+        run: python desktop/scripts/windows_driver_evidence.py bind
+
+      - name: Upload Windows Cua Driver security evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: windows-cua-driver-security-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/avibe-windows-driver-security-*/candidate.json
+            ${{ runner.temp }}/avibe-windows-driver-security-*/provenance.json
+            ${{ runner.temp }}/avibe-windows-driver-security-*/junit-*.xml
+            ${{ runner.temp }}/avibe-windows-driver-security-*/logs/**
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Windows Cua Driver production metadata and binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: windows-cua-driver-production-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/avibe-windows-driver-security-*/production/**
+          if-no-files-found: error
+          retention-days: 14

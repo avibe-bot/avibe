@@ -38,7 +38,7 @@ jobs:
         run: npx playwright install --with-deps chromium
 
       # Only suites no pull request lane runs (lint.yml ui-browser-checks):
-      # the provider suite runs in lane 2 on every pull request.
+      # the provider suite runs in browser-nightly below.
       - name: Run Model Catalog browser regression
         working-directory: ui
         run: npm run test:model-catalog
@@ -51,3 +51,182 @@ jobs:
           path: ui/e2e/.artifacts
           if-no-files-found: ignore
           retention-days: 14
+
+  pet-mini:
+    name: pet-mini (${{ matrix.project }} ${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Browsers and their OS libraries are baked in: no runtime apt/mirror
+    # dependency. Keep this version equal to ui/package-lock.json (tested).
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - project: chromium
+            shard: "1/2"
+            shard_id: "1-of-2"
+          - project: chromium
+            shard: "2/2"
+            shard_id: "2-of-2"
+          - project: webkit
+            shard: "1/2"
+            shard_id: "1-of-2"
+          - project: webkit
+            shard: "2/2"
+            shard_id: "2-of-2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+
+      - name: Verify preinstalled browsers
+        timeout-minutes: 10
+        working-directory: ui
+        run: |
+          # Launch both engines to fail early on missing binaries/libraries.
+          # Do not install here: the matching image already supplies them.
+          node --input-type=module <<'JS'
+          import { chromium, webkit } from 'playwright';
+          for (const engine of [chromium, webkit]) {
+            const browser = await engine.launch();
+            console.log(`${engine.name()}: ${browser.version()}`);
+            await browser.close();
+          }
+          JS
+
+      - name: Run pet-mini (${{ matrix.project }} ${{ matrix.shard }})
+        working-directory: ui
+        run: |
+          # Preserve ui/playwright.pet-mini.config.ts workers/retries and fail-fast exit status.
+          npm() {
+            local started=$SECONDS result=0
+            command npm "$@" || result=$?
+            echo "CI_BROWSER_SUITE seconds=$((SECONDS - started)) exit=$result command=npm $*"
+            return "$result"
+          }
+          npm run test:pet-mini -- --project=${{ matrix.project }} --shard=${{ matrix.shard }}
+
+      - name: Upload pet-mini failure artifacts
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: pet-mini-${{ matrix.project }}-${{ matrix.shard_id }}-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ui/e2e/.artifacts
+          if-no-files-found: ignore
+          retention-days: 14
+          include-hidden-files: true
+
+  browser-nightly:
+    name: browser-nightly (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Browsers and their OS libraries are baked in: no runtime apt/mirror
+    # dependency. Keep this version equal to ui/package-lock.json (tested).
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: chat-scroll-and-selection
+            suites: |
+              npm run test:chat-scroll
+              npm run test:chat-selection
+          - shard: chat-and-inbox
+            suites: |
+              npm run test:chat-interactions
+              npm run test:inbox-return
+              npm run test:chat-paging
+              npm run test:project-order
+          - shard: workbench-and-settings
+            suites: |
+              npm run test:workbench-general -- sidebar-floating.spec.ts desktop-window-chrome.spec.ts show-controls-cleanup.spec.ts composer-route-trigger.spec.ts skills-dialog.spec.ts bots.spec.ts project-expansion-return.spec.ts cocoon-script-editor.spec.ts geometry.spec.ts native-keyboard.spec.ts
+              # Against the built app: StrictMode's dev double-mount drops the picker's first open.
+              npm run test:workbench-general-build -- composer-mention-picker.spec.ts inbox-skeleton-loading.spec.ts
+              npm run test:model-provider
+              npm run test:web-fetch
+          - shard: voice-media-and-onboarding
+            suites: |
+              npm run test:voice-shortcut
+              npm run test:home-media -- media-nightly.spec.ts sheet-suspension-nightly.spec.ts
+              npm run test:onboarding-fidelity -- --project=chromium hub-ownership-narrow.spec.ts provider-gate-nightly.spec.ts lineup.spec.ts
+              npm run test:onboarding-fidelity -- --project=webkit-narrow mobile-otp.spec.ts
+          - shard: media-badges-and-vault
+            suites: |
+              npm run test:pdf-preview
+              npm run test:motion
+              npm run test:citations -- --project=mobile --project=mobile-webkit citations-egress.spec.ts
+              npm run test:citations -- citations.spec.ts
+              npm run test:session-dot
+              npm run test:badge-triggers -- --project=mobile --project=mobile-webkit update-popover.spec.ts
+              npm run test:badge-triggers -- badges.spec.ts badges-zh-webkit.spec.ts
+              npm run test:vault-integrity -- --project=webkit entry.spec.ts
+              npm run test:vault-integrity -- --project=chromium entry-save-layout.spec.ts
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+
+      - name: Verify preinstalled browsers
+        timeout-minutes: 10
+        working-directory: ui
+        run: |
+          # Launch both engines to fail early on missing binaries/libraries.
+          # Do not install here: the matching image already supplies them.
+          node --input-type=module <<'JS'
+          import { chromium, webkit } from 'playwright';
+          for (const engine of [chromium, webkit]) {
+            const browser = await engine.launch();
+            console.log(`${engine.name()}: ${browser.version()}`);
+            await browser.close();
+          }
+          JS
+
+      - name: Run nightly browser suites (${{ matrix.shard }})
+        working-directory: ui
+        run: |
+          # Time the entire npm command (including built-app preparation), not
+          # just Playwright. Preserve its exit status under GitHub's bash -e.
+          npm() {
+            local started=$SECONDS result=0
+            command npm "$@" || result=$?
+            echo "CI_BROWSER_SUITE seconds=$((SECONDS - started)) exit=$result command=npm $*"
+            return "$result"
+          }
+          ${{ matrix.suites }}
+
+      - name: Upload browser-nightly failure artifacts
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: browser-nightly-${{ matrix.shard }}-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ui/e2e/.artifacts
+          if-no-files-found: ignore
+          retention-days: 14
+          include-hidden-files: true

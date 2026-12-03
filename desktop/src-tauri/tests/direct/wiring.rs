@@ -1,5 +1,5 @@
 use super::{
-    choices::{Choices, Mode},
+    choices::{Choices, Mode, Reason, Reverted},
     shell::{remote_instance_permission, window_arguments, WRY_DEFAULT_ARGUMENTS},
     wiring::{Effect, Material, Pace, Published, Routing, Target, Wiring},
     RefreshOutcome,
@@ -39,8 +39,7 @@ fn away(origin: &str, runtime: &str) -> Published {
 fn material(port: u16) -> Material {
     Material {
         proxy: format!("127.0.0.1:{port}").parse().unwrap(),
-        username: "avibe".to_owned(),
-        password: "listener-credential".to_owned(),
+        exclusive: false,
     }
 }
 
@@ -489,6 +488,11 @@ fn an_instance_the_direct_path_cannot_name_gets_no_session() {
         );
         // And nothing to keep looking for.
         assert!(!wiring.awaits(Some(&published)), "{account:?} {origin:?} {instance:?}");
+        // Nor a client before its view is created.
+        assert!(
+            !wiring.starts_at_creation(&published.target),
+            "{account:?} {origin:?} {instance:?}"
+        );
     }
 }
 
@@ -496,11 +500,13 @@ fn an_instance_the_direct_path_cannot_name_gets_no_session() {
 fn choices_read_what_they_can_and_treat_the_rest_as_automatic() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("direct-paths.json");
-    // A later build's mode, an entry of another shape, and one this build reads.
+    // A later build's mode, an entry of another shape, one this build reads,
+    // and one whose record of a reversion this build cannot read (the phone
+    // App's, which names no `from`).
     std::fs::write(
         &path,
         format!(
-            r#"{{"version":1,"choices":{{"{ACCOUNT} {ONE}":{{"mode":"relay","reverted":null}},"{ACCOUNT} {TWO}":7,"account-2 {ONE}":{{"mode":"tunnel","reverted":{{"at":1,"reason":"unreachable"}}}}}},"reached":["{ACCOUNT} {TWO}"]}}"#
+            r#"{{"version":1,"choices":{{"{ACCOUNT} {ONE}":{{"mode":"relay","reverted":null}},"{ACCOUNT} {TWO}":7,"account-2 {ONE}":{{"mode":"tunnel","reverted":null}},"account-2 {TWO}":{{"mode":"tunnel","reverted":{{"at":1,"reason":"unreachable"}}}},"account-3 {ONE}":{{"mode":"direct"}}}},"reached":["{ACCOUNT} {TWO}"]}}"#
         ),
     )
     .unwrap();
@@ -508,6 +514,10 @@ fn choices_read_what_they_can_and_treat_the_rest_as_automatic() {
     assert_eq!(choices.mode(ACCOUNT, ONE), Mode::Automatic);
     assert_eq!(choices.mode(ACCOUNT, TWO), Mode::Automatic);
     assert_eq!(choices.mode("account-2", ONE), Mode::Tunnel);
+    // Unreadable as a whole: automatic, and set back by nobody.
+    assert_eq!(choices.mode("account-2", TWO), Mode::Automatic);
+    assert_eq!(choices.reverted("account-2", TWO), None);
+    assert_eq!(choices.mode("account-3", ONE), Mode::Direct);
     assert!(choices.reached(ACCOUNT, TWO));
     assert!(!choices.reached(ACCOUNT, ONE));
 
@@ -535,6 +545,53 @@ fn choices_read_what_they_can_and_treat_the_rest_as_automatic() {
     let mut choices = Choices::load(nested.clone());
     choices.set(ACCOUNT, ONE, Mode::Tunnel);
     assert_eq!(Choices::load(nested).mode(ACCOUNT, ONE), Mode::Tunnel);
+}
+
+/// "The direct path and the relay only" is kept like any choice. When the
+/// app sets it back to automatic itself, that is kept with it, with when
+/// and from which choice, until the next choice someone makes.
+#[test]
+fn the_direct_only_choice_is_kept_and_a_reversion_stands_until_the_next_choice() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("direct-paths.json");
+    let mut choices = Choices::load(path.clone());
+    choices.set(ACCOUNT, ONE, Mode::Direct);
+    assert_eq!(Choices::load(path.clone()).mode(ACCOUNT, ONE), Mode::Direct);
+    assert_eq!(choices.reverted(ACCOUNT, ONE), None);
+    assert!(std::fs::read_to_string(&path).unwrap().contains(r#""mode":"direct""#));
+
+    let reverted = Reverted {
+        at: 1_795_000_000_000,
+        reason: Reason::Unreachable,
+        from: Mode::Direct,
+    };
+    choices.revert(ACCOUNT, ONE, reverted);
+    for choices in [&choices, &Choices::load(path.clone())] {
+        assert_eq!(choices.mode(ACCOUNT, ONE), Mode::Automatic);
+        assert_eq!(choices.reverted(ACCOUNT, ONE), Some(reverted));
+        // Another instance, and another account's same instance, have none.
+        assert_eq!(choices.reverted(ACCOUNT, TWO), None);
+        assert_eq!(choices.reverted("account-2", ONE), None);
+    }
+    // On disk in the phone App's words, with the choice it came from.
+    let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        kept["choices"][format!("{ACCOUNT} {ONE}")],
+        serde_json::json!({
+            "mode": "automatic",
+            "reverted": { "at": 1_795_000_000_000u64, "reason": "unreachable", "from": "direct" },
+        })
+    );
+
+    // Chosen again, whatever is chosen: the reversion is forgotten, and an
+    // automatic entry with nothing to say is not kept at all.
+    choices.set(ACCOUNT, ONE, Mode::Automatic);
+    assert_eq!(choices.reverted(ACCOUNT, ONE), None);
+    assert!(!std::fs::read_to_string(&path).unwrap().contains(ONE));
+    choices.revert(ACCOUNT, ONE, reverted);
+    choices.set(ACCOUNT, ONE, Mode::Tunnel);
+    assert_eq!(choices.mode(ACCOUNT, ONE), Mode::Tunnel);
+    assert_eq!(Choices::load(path).reverted(ACCOUNT, ONE), None);
 }
 
 /// A Windows window of another computer's instance refuses notifications,
@@ -630,7 +687,7 @@ fn a_view_between_two_documents_keeps_its_session_for_a_while() {
 }
 
 /// A routed window gets back every argument `wry` gives an unrouted one, so
-/// the two differ in the route alone. The constant is `wry` 0.57.0's own
+/// the two differ in the route alone. The constant is `wry` 0.57.4's own
 /// composition (`src/webview2/mod.rs`: its `--disable-features` line, and
 /// `--autoplay-policy=no-user-gesture-required` because its `autoplay` is on
 /// by default and Tauri leaves it on). A change of the `wry` version fails
@@ -655,7 +712,7 @@ fn a_routed_window_keeps_the_arguments_wry_gives_every_window() {
     );
     assert_eq!(
         lines.next().map(str::trim),
-        Some(r#"version = "0.57.0""#),
+        Some(r#"version = "0.57.4""#),
         "wry changed: read its default browser arguments again (src/webview2/mod.rs) and update WRY_DEFAULT_ARGUMENTS"
     );
 }
@@ -722,6 +779,23 @@ fn the_next_rendezvous_comes_before_a_kept_admission_runs_out() {
         [(); 6].map(|()| after(&mut pace, retained(5_000))),
         [5_000, 5_000, 5_000, 5_000, 5_000, 5_000]
     );
+    // A monitor withdrawal is not a refresh result or a network-change
+    // notification. The previous successful answer still has 239 s to run.
+    let mut async_loss = Pace::default();
+    let renewal = async_loss.next(&RefreshOutcome::Renewed, now);
+    let lost_at = now + Duration::from_secs(1);
+    let retry = async_loss.lost(lost_at, renewal);
+    assert_eq!(retry, lost_at + Duration::from_secs(5));
+    assert_eq!(async_loss.lost(lost_at + Duration::from_secs(1), retry), retry);
+    assert_eq!(
+        async_loss.next(&RefreshOutcome::Retired, retry),
+        retry + Duration::from_secs(15)
+    );
+    assert_eq!(
+        async_loss.next(&RefreshOutcome::Renewed, retry),
+        retry + Duration::from_secs(240)
+    );
+
     // The ladder where it is the sooner of the two.
     let mut fresh = Pace::default();
     assert_eq!(after(&mut fresh, retained(60_000)), 5_000);
@@ -946,34 +1020,79 @@ fn a_window_does_not_join_a_session_that_is_about_to_end() {
 }
 
 #[test]
-fn a_page_closes_shared_connections_only_from_the_sole_routed_window() {
+fn every_routed_window_of_a_session_is_on_its_route_by_its_own_label() {
     let now = Instant::now();
     let mut wiring = live();
     let session = opened(&mut wiring, ONE, "main-runtime-1", now);
     wiring.app_window_created("show-1", ACCOUNT, ONE, None);
     // Before the first answer no window has the route: none is on it.
     assert_eq!(wiring.routed_by("main-runtime-1"), None);
-    assert!(!wiring.sole(session, "main-runtime-1", |_| true));
 
     wiring.probed(session, true);
+    // The instance view and an app window are each on the session's route:
+    // each is registered with its listener for itself, and neither's page
+    // waits for the other before it hands over.
     assert_eq!(wiring.routed_by("main-runtime-1"), Some(session));
     assert_eq!(wiring.routed_by("show-1"), Some(session));
     assert_eq!(wiring.routed_by("editor-9"), None);
-    // The instance view and an app window share the listener: neither is alone.
-    assert!(!wiring.sole(session, "main-runtime-1", |_| true));
-    assert!(!wiring.sole(session, "show-1", |_| true));
-    // The app window has closed, whether or not the wiring has heard: the view is.
-    assert!(wiring.sole(session, "main-runtime-1", |window| window != "show-1"));
-    // An app window whose instance view is gone is alone too.
-    assert!(wiring.sole(session, "show-1", |window| window == "show-1"));
-    // Never a window without the route, or another session's.
-    assert!(!wiring.sole(session, "editor-9", |_| false));
-    assert!(!wiring.sole(session + 1, "main-runtime-1", |_| false));
+    assert!(wiring.routes(session, "show-1") && !wiring.routes(session + 1, "show-1"));
+    // A window that closed is not routed any more, so its registration goes.
+    wiring.reconcile(Some(&shown(ONE, "main-runtime-1")), |window| window != "show-1", now);
+    assert!(!wiring.routes(session, "show-1"));
+    assert!(wiring.routes(session, "main-runtime-1"));
 
     // The choice of the tunnel ends the session: no window is on a route.
     wiring.choose(ACCOUNT, ONE, Mode::Tunnel);
     assert_eq!(wiring.routed_by("main-runtime-1"), None);
-    assert!(!wiring.sole(session, "main-runtime-1", |_| false));
+}
+
+#[test]
+fn an_app_window_joins_the_published_session_or_else_the_newest_early_one_with_a_window() {
+    let now = Instant::now();
+    let mut choices = Choices::unsaved();
+    choices.remember(ACCOUNT, ONE);
+    let mut wiring = Wiring::new(Routing::Live, false, choices);
+    // An early session whose view was never made, an older one with its
+    // view, and the newest with its view: the newest that has a window.
+    let older = wiring.open(target(ONE), material(4100), None, now);
+    wiring.window_created(older, "main-runtime-1");
+    let newest = wiring.open(target(ONE), material(4200), None, now);
+    wiring.window_created(newest, "main-runtime-2");
+    let unmade = wiring.open(target(ONE), material(4300), None, now);
+    assert_eq!(wiring.shared(ACCOUNT, ONE), Some(newest));
+    assert_eq!(
+        wiring.app_window_created("show-1", ACCOUNT, ONE, None),
+        [install(newest, "show-1")]
+    );
+    // Its window gone, an early session is nobody's to join.
+    wiring.reconcile(None, |window| window != "main-runtime-2" && window != "show-1", now);
+    assert_eq!(wiring.shared(ACCOUNT, ONE), Some(older));
+    // Once a view is published, its session is the one, whichever is newer.
+    assert_eq!(wiring.reconcile(Some(&shown(ONE, "main-runtime-1")), |_| true, now), []);
+    assert_eq!(wiring.asks_through(older), Some("main-runtime-1"));
+    assert_eq!(wiring.shared(ACCOUNT, ONE), Some(older));
+    let later = wiring.open(target(ONE), material(4400), None, now);
+    wiring.window_created(later, "main-runtime-3");
+    assert_eq!(wiring.shared(ACCOUNT, ONE), Some(older));
+    // Never another instance's or account's, and never one with no window.
+    assert_eq!(wiring.shared(ACCOUNT, TWO), None);
+    assert_eq!(wiring.shared("account-2", ONE), None);
+    let _ = unmade;
+}
+
+#[test]
+fn a_choice_is_read_with_its_place_among_the_choices_made() {
+    let mut wiring = live();
+    assert_eq!(wiring.choice(ACCOUNT, ONE), (Mode::Automatic, None, 0));
+    wiring.choose(ACCOUNT, ONE, Mode::Tunnel);
+    assert_eq!(wiring.choice(ACCOUNT, ONE), (Mode::Tunnel, None, 1));
+    // Any choice moves the order on, so a reading made before it is older
+    // for every page, also one of another instance.
+    wiring.choose(ACCOUNT, TWO, Mode::Tunnel);
+    assert_eq!(wiring.choice(ACCOUNT, ONE), (Mode::Tunnel, None, 2));
+    wiring.choose(ACCOUNT, ONE, Mode::Automatic);
+    assert_eq!(wiring.choice(ACCOUNT, ONE), (Mode::Automatic, None, 3));
+    assert_eq!(wiring.choice(ACCOUNT, TWO), (Mode::Tunnel, None, 3));
 }
 
 #[test]
@@ -995,31 +1114,22 @@ fn only_an_instance_that_could_be_routed_is_one_whose_page_gets_a_bridge() {
     assert!(Wiring::new(Routing::AtCreation, false, Choices::unsaved()).routable(ONE));
 }
 
+/// Where a window is routed live, every instance that may have a session is
+/// routed before its view first loads, whether or not it has answered
+/// before: WebKit never moves a view that connected by itself onto a route
+/// that came later, so only a view that starts on the listener can be handed
+/// over once a direct link is up.
 #[test]
-fn an_instance_that_answered_before_is_routed_before_its_view_first_loads() {
+fn a_view_is_routed_before_its_first_load_whether_or_not_its_instance_has_answered() {
     let now = Instant::now();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("direct-paths.json");
     let mut wiring = Wiring::new(Routing::Live, false, Choices::load(path.clone()));
 
-    // Never answered: the view is created as it always was, asked once it
-    // is shown, and routed with the first answer. WebKit already has its
-    // connection by then, so that view keeps the tunnel while it lives.
-    assert!(!wiring.starts_at_creation(&target(ONE)));
-    let first = opened(&mut wiring, ONE, "main-runtime-1", now);
-    assert_eq!(wiring.window_created(first, "show-1"), []);
-    assert_eq!(
-        wiring.probed(first, true),
-        [install(first, "main-runtime-1"), install(first, "show-1")]
-    );
-    assert_eq!(wiring.reconcile(None, |_| false, now), [retire(first, &[])]);
-
-    // From then on, also after a restart, its client starts before its view
-    // is created, and the view is routed as it is made: before its first
-    // load, without waiting for an answer.
-    let mut wiring = Wiring::new(Routing::Live, false, Choices::load(path));
+    // Never answered: its client still starts before its view is created,
+    // and the view is routed as it is made, without waiting for an answer.
     assert!(wiring.starts_at_creation(&target(ONE)));
-    assert!(!wiring.starts_at_creation(&target(TWO)));
+    assert!(wiring.starts_at_creation(&target(TWO)));
     let session = wiring.open(target(ONE), material(4300), None, now);
     assert_eq!(
         wiring.window_created(session, "main-runtime-2"),
@@ -1044,13 +1154,23 @@ fn an_instance_that_answered_before_is_routed_before_its_view_first_loads() {
     let published = shown(ONE, "main-runtime-2");
     assert_eq!(wiring.reconcile(Some(&published), |_| true, now), []);
     assert_eq!(wiring.asks_through(session), Some("main-runtime-2"));
-    // The first answer routes nothing twice.
-    assert_eq!(wiring.probed(session, true), []);
-    // An app window opened from the view joins it and is routed as it is made.
+    // An instance that does not answer yet (it offers no direct path, or
+    // this computer's permission is still to be given) keeps its session
+    // and its route: the listener carries its windows on the tunnel, and
+    // the windows made meanwhile are routed too.
+    assert_eq!(wiring.probed(session, false), []);
+    assert_eq!(
+        wiring.reconcile(Some(&published), |_| true, now + Duration::from_secs(600)),
+        []
+    );
+    assert!(wiring.routes(session, "main-runtime-2") && wiring.routes(session, "show-1"));
     assert_eq!(
         wiring.app_window_created("show-2", ACCOUNT, ONE, None),
         [install(session, "show-2")]
     );
+    // The first answer routes nothing twice, and is remembered as before.
+    assert_eq!(wiring.probed(session, true), []);
+    assert!(Choices::load(path.clone()).reached(ACCOUNT, ONE));
     // It ends as any session does, and its route comes off every window.
     assert_eq!(
         wiring.choose(ACCOUNT, ONE, Mode::Tunnel),
@@ -1069,6 +1189,89 @@ fn an_instance_that_answered_before_is_routed_before_its_view_first_loads() {
         choices.remember(ACCOUNT, ONE);
         assert!(!Wiring::new(routing, proxy_configured, choices).starts_at_creation(&target(ONE)));
     }
+    // Where a route is given only at creation, a first open still only
+    // asks: nothing here changes that.
+    assert!(!Wiring::new(Routing::AtCreation, false, Choices::unsaved()).starts_at_creation(&target(ONE)));
+}
+
+/// A view that was made without a route all the same (no client could be
+/// started for it, or its instance was not in the account's list yet) is
+/// not left out: it is asked from once it is open and routed with the first
+/// answer, as every first view was before. WebKit already has its
+/// connection by then, so that view keeps the tunnel while it lives.
+#[test]
+fn a_view_made_without_a_route_is_asked_once_open_and_routed_with_the_first_answer() {
+    let now = Instant::now();
+    let mut wiring = live();
+    assert!(wiring.starts_at_creation(&target(ONE)));
+    // No client came of it: the view is on show with no session.
+    let first = opened(&mut wiring, ONE, "main-runtime-1", now);
+    assert_eq!(wiring.window_created(first, "show-1"), []);
+    assert!(!wiring.routes(first, "main-runtime-1"));
+    assert_eq!(
+        wiring.probed(first, true),
+        [install(first, "main-runtime-1"), install(first, "show-1")]
+    );
+    // No client could be started once it was open either: asked again only
+    // after a pause, and then as before.
+    let mut wiring = live();
+    let published = shown(ONE, "main-runtime-1");
+    assert_eq!(
+        wiring.reconcile(Some(&published), |_| true, now),
+        [open("main-runtime-1")]
+    );
+    wiring.declined("main-runtime-1", now);
+    assert_eq!(
+        wiring.reconcile(Some(&published), |_| true, now + Duration::from_secs(59)),
+        []
+    );
+    assert_eq!(
+        wiring.reconcile(Some(&published), |_| true, now + Duration::from_secs(60)),
+        [open("main-runtime-1")]
+    );
+}
+
+/// The window's browsing data says whether it took the route. One that did
+/// not is not a routed window: its page is not told "direct", nothing is
+/// taken off it when the session ends, and the session's next answer puts
+/// the route on it again.
+#[test]
+fn a_window_that_did_not_take_its_route_is_not_a_routed_one() {
+    let now = Instant::now();
+    let mut wiring = live();
+    let session = wiring.open(target(ONE), material(4300), None, now);
+    assert_eq!(
+        wiring.window_created(session, "main-runtime-1"),
+        [install(session, "main-runtime-1")]
+    );
+    assert_eq!(
+        wiring.app_window_created("show-1", ACCOUNT, ONE, None),
+        [install(session, "show-1")]
+    );
+    assert_eq!(wiring.routed_by("main-runtime-1"), Some(session));
+    wiring.route_refused(session, "main-runtime-1");
+    assert!(!wiring.routes(session, "main-runtime-1"));
+    assert_eq!(wiring.routed_by("main-runtime-1"), None);
+    assert!(wiring.unrouted("main-runtime-1"));
+    // The other window keeps its route; another session's, or a window
+    // that is not this session's, is not touched.
+    wiring.route_refused(session + 1, "show-1");
+    wiring.route_refused(session, "show-9");
+    assert!(wiring.routes(session, "show-1"));
+    // It is still the session's instance view: published, asked through,
+    // and routed again with the next answer, the others not twice.
+    let published = shown(ONE, "main-runtime-1");
+    assert_eq!(wiring.reconcile(Some(&published), |_| true, now), []);
+    assert_eq!(wiring.asks_through(session), Some("main-runtime-1"));
+    assert_eq!(wiring.probed(session, false), []);
+    assert_eq!(wiring.probed(session, true), [install(session, "main-runtime-1")]);
+    assert!(wiring.routes(session, "main-runtime-1"));
+    // Refused again: the session ends with nothing to take off it.
+    wiring.route_refused(session, "main-runtime-1");
+    assert_eq!(
+        wiring.choose(ACCOUNT, ONE, Mode::Tunnel),
+        [retire(session, &["show-1"])]
+    );
 }
 
 #[test]

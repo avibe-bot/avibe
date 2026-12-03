@@ -28,6 +28,10 @@ struct Http {
     replies: Mutex<VecDeque<(&'static str, Reply)>>,
     calls: Mutex<Vec<String>>,
     cookies: Mutex<Vec<String>>,
+    /// Each instance sign-out: its method, `Origin`, CSRF header and cookies.
+    logouts: Mutex<Vec<[String; 4]>>,
+    /// Instance sign-outs find no network.
+    offline: AtomicBool,
 }
 #[async_trait]
 impl Transport for Http {
@@ -58,7 +62,9 @@ impl Transport for Http {
             assert!(!cookies.contains("private-account"));
             let expected = match path.as_str() {
                 "/api/update/check" => json!({}),
-                "/api/upgrade" => json!({"confirm_interrupt": true}),
+                // Both owners install exactly the version on screen: a standalone
+                // Runtime reports PEP 440, a desktop app SemVer.
+                "/api/upgrade" => json!({"target_version":"3.2.8rc4","confirm_interrupt":true}),
                 "/api/desktop/update/request" => json!({"target_version":"3.2.8-rc.4","confirm_interrupt":true}),
                 _ => json!({"enabled":true}),
             };
@@ -66,6 +72,25 @@ impl Transport for Http {
         }
         if request.method == reqwest::Method::DELETE {
             return Ok(response(200, json!({}), None));
+        }
+        if path == "/auth/logout" {
+            let header = |name: &str| {
+                request
+                    .headers
+                    .get(name)
+                    .map(|value| value.to_str().unwrap().to_owned())
+                    .unwrap_or_default()
+            };
+            self.logouts.lock().unwrap().push([
+                request.method.to_string(),
+                header("origin"),
+                header("x-vibe-csrf-token"),
+                header("cookie"),
+            ]);
+            if self.offline.load(Ordering::SeqCst) {
+                return Err(ClientError::new("network_unavailable"));
+            }
+            return Ok(response(200, json!({"ok": true}), None));
         }
         let (expected, reply) = self
             .replies
@@ -137,18 +162,37 @@ impl Credentials for Private {
 }
 #[derive(Default)]
 struct View {
+    settlement_failure: AtomicBool,
+    settlement: Mutex<Option<(Arc<Notify>, oneshot::Receiver<()>)>>,
+    signout_reached_view: Notify,
     states: Mutex<Vec<ClientState>>,
     committed: Mutex<Vec<ClientTarget>>,
     restored: Mutex<Vec<ClientTarget>>,
+    destinations: Mutex<Vec<RestoreDestination>>,
     update_calls: Mutex<Vec<(ClientAction, Epoch)>>,
     update_failure: Mutex<Option<String>>,
     retirement_failure: AtomicBool,
     instance_cookies: Mutex<Option<Vec<cookie::Cookie<'static>>>>,
     cookie_reads: std::sync::atomic::AtomicUsize,
     invalidation: Mutex<Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    /// The instance's view cannot be shown, after the one before it was
+    /// already retired: the opening fails past the point of going back.
+    open_failure: AtomicBool,
 }
 #[async_trait]
 impl ClientView for View {
+    async fn settle_retired(&self) -> Result<(), ClientError> {
+        let held = self.settlement.lock().unwrap().take();
+        if let Some((entered, release)) = held {
+            entered.notify_one();
+            release.await.unwrap();
+        }
+        if self.settlement_failure.load(Ordering::SeqCst) {
+            Err(ClientError::new("entry_retirement_failed"))
+        } else {
+            Ok(())
+        }
+    }
     fn desktop_update(&self, action: ClientAction, epoch: Epoch) -> Result<(), ClientError> {
         epoch.check()?;
         self.update_calls.lock().unwrap().push((action, epoch));
@@ -173,6 +217,9 @@ impl ClientView for View {
             release.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         }
     }
+    fn terminal_commit(&self, _: &Epoch) -> bool {
+        self.open_failure.load(Ordering::SeqCst)
+    }
     async fn commit(
         &self,
         epoch: Epoch,
@@ -180,14 +227,24 @@ impl ClientView for View {
         _: Vec<cookie::Cookie<'static>>,
     ) -> Result<(), ClientError> {
         epoch.check()?;
+        if self.open_failure.load(Ordering::SeqCst) {
+            return Err(ClientError::new("window_unavailable"));
+        }
         self.committed.lock().unwrap().push(target);
         Ok(())
     }
-    async fn restore(&self, _: Epoch, target: ClientTarget, _: bool) -> Result<(), ClientError> {
+    async fn restore(
+        &self,
+        _: Epoch,
+        target: ClientTarget,
+        destination: RestoreDestination,
+    ) -> Result<(), ClientError> {
         self.restored.lock().unwrap().push(target);
+        self.destinations.lock().unwrap().push(destination);
         Ok(())
     }
     async fn signed_out(&self, _: Epoch, _: ClientTarget, _: bool) -> Result<(), ClientError> {
+        self.signout_reached_view.notify_one();
         if self.retirement_failure.load(Ordering::SeqCst) {
             Err(ClientError::new("window_unavailable"))
         } else {
@@ -222,6 +279,8 @@ fn fixture_in(root: tempfile::TempDir, replies: Vec<(&'static str, Reply)>) -> F
         replies: Mutex::new(replies.into()),
         calls: Mutex::new(vec![]),
         cookies: Mutex::new(vec![]),
+        logouts: Mutex::new(vec![]),
+        offline: AtomicBool::new(false),
     });
     let private = Arc::new(Private::default());
     let view = Arc::new(View::default());
@@ -252,6 +311,170 @@ async fn action(client: &Coordinator, action: ClientAction) -> ClientReply {
             action,
         })
         .await
+}
+
+#[test]
+fn document_claim_receipts_retire_on_real_coordinator_epochs_and_do_not_revive_on_label_reuse() {
+    let f = fixture(vec![]);
+    let first = f.client.claim_document(f.client.state().generation).unwrap();
+    let old = first.caller().unwrap();
+    f.client.local_origin(Some(
+        avibe_runtime_host::LoopbackOrigin::parse("http://127.0.0.1:1984").unwrap(),
+    ));
+    assert!(old.check().is_err());
+    let second = f.client.claim_document(f.client.state().generation).unwrap();
+    let current = second.caller().unwrap();
+    drop(first);
+    old.retire();
+    assert!(current.check().is_ok());
+    f.client.window_destroyed();
+    assert!(current.check().is_err());
+    assert!(f.http.calls.lock().unwrap().is_empty());
+}
+
+// The real coordinator (signed in through the synthetic transport), but an
+// unadopted Runtime. No probe, helper, keychain or service is allowed here.
+#[tokio::test]
+async fn open_returns_only_a_revocable_receipt_and_cancel_does_not_queue_behind_account_io() {
+    use avibe_runtime_host::instance_client::coordinator::claims::{
+        ClaimAction, ClaimCaller, ClaimReply, ClaimRequest,
+    };
+    use avibe_runtime_host::{
+        HealthProbe, LaunchError, LoopbackOrigin, Presence, ResolvedRuntimeLauncher, RuntimeHost, RuntimeHostSettings,
+        RuntimeLauncher,
+    };
+    struct NoRuntime;
+    #[async_trait]
+    impl HealthProbe for NoRuntime {
+        async fn presence(&self, _: &LoopbackOrigin, _: Option<&str>) -> Presence {
+            panic!("unexpected probe")
+        }
+    }
+    impl RuntimeLauncher for NoRuntime {
+        fn resolve(&self) -> Result<Arc<dyn ResolvedRuntimeLauncher>, LaunchError> {
+            panic!("unexpected resolution")
+        }
+    }
+    async fn send<'a>(
+        f: &'a Fixture,
+        host: &RuntimeHost,
+        caller: &ClaimCaller,
+        action: ClaimAction,
+    ) -> Result<ClaimReply<'a>, ClientError> {
+        f.client
+            .claim_review(
+                host,
+                caller,
+                "en",
+                ClaimRequest {
+                    expected_generation: f.client.state().generation,
+                    action,
+                },
+            )
+            .await
+    }
+    let host = RuntimeHost::new(Arc::new(NoRuntime), Arc::new(NoRuntime), RuntimeHostSettings::default());
+    let f = fixture(vec![]);
+    let doc = f.client.claim_document(f.client.state().generation).unwrap();
+    let caller = doc.caller().unwrap();
+    assert_eq!(
+        send(&f, &host, &caller, ClaimAction::Open {}).await.err().unwrap().code,
+        "authentication_required"
+    );
+    sign_in(&f, catalog("account-a", &["one"])).await;
+    let before = f.http.calls.lock().unwrap().len();
+    let doc = f.client.claim_document(f.client.state().generation).unwrap();
+    let caller = doc.caller().unwrap();
+    let open = send(&f, &host, &caller, ClaimAction::Open {})
+        .await
+        .unwrap()
+        .deliver()
+        .unwrap()
+        .unwrap();
+    assert_eq!(open.as_object().unwrap().len(), 1);
+    let receipt = open["receipt"].as_str().unwrap().to_owned();
+    assert!(uuid::Uuid::parse_str(&receipt).is_ok());
+    assert_eq!(before, f.http.calls.lock().unwrap().len());
+    assert!(f.client.claim_document(f.client.state().generation).is_err());
+    assert!(!serde_json::to_string(&f.client.state()).unwrap().contains(&receipt));
+    let entered = Arc::new(Notify::new());
+    let (release, wait) = oneshot::channel();
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/mobile/session", Reply::Held(wait, entered.clone())));
+    let client = f.client.clone();
+    let blocked = tokio::spawn(async move { action(&client, ClientAction::RefreshInstances).await });
+    entered.notified().await;
+    let cancel = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        send(
+            &f,
+            &host,
+            &caller,
+            ClaimAction::Cancel {
+                receipt: receipt.clone(),
+            },
+        ),
+    )
+    .await
+    .expect("cancel waited for HTTP");
+    // The admitted ordinary transaction retired this receipt before its GET.
+    assert_eq!(cancel.err().unwrap().code, "stale_generation");
+    assert!(send(
+        &f,
+        &host,
+        &caller,
+        ClaimAction::Read {
+            receipt: receipt.clone()
+        }
+    )
+    .await
+    .is_err());
+    release
+        .send(response(200, catalog("account-a", &["one"]), None))
+        .ok()
+        .unwrap();
+    assert!(blocked.await.unwrap().ok);
+    let next = f.client.claim_document(f.client.state().generation).unwrap();
+    let current = next.caller().unwrap();
+    let open = send(&f, &host, &current, ClaimAction::Open {})
+        .await
+        .unwrap()
+        .deliver()
+        .unwrap()
+        .unwrap();
+    let new = open["receipt"].as_str().unwrap().to_owned();
+    assert_ne!(new, receipt);
+    // A delayed message from the same still-loaded page may be admitted with
+    // today's caller, not the caller originally paired with its old receipt.
+    assert!(send(
+        &f,
+        &host,
+        &current,
+        ClaimAction::Cancel {
+            receipt: receipt.clone()
+        }
+    )
+    .await
+    .is_err());
+    assert!(send(&f, &host, &current, ClaimAction::Read { receipt }).await.is_err());
+    assert!(current.monitoring());
+    let failed = send(&f, &host, &current, ClaimAction::Read { receipt: new.clone() })
+        .await
+        .unwrap();
+    // There is no adopted Runtime. The refusal is private, and the ticket remains
+    // single-use while the shell rechecks its caller before delivering the error.
+    assert!(send(&f, &host, &current, ClaimAction::Read { receipt: new })
+        .await
+        .is_err());
+    assert_eq!(
+        serde_json::to_value(failed.deliver().unwrap_err()).unwrap(),
+        json!({"code":"local_runtime_upgrade_required"})
+    );
+    assert!(!current.monitoring());
+    assert_eq!(f.http.calls.lock().unwrap().len(), before + 1);
 }
 
 // A4 requires current local proof, including failure after a successful read.
@@ -537,6 +760,26 @@ async fn update_actions_cannot_overtake_an_account_operation_and_escape_fences_c
     assert_eq!(epoch.check().unwrap_err().code, "stale_generation");
 }
 
+fn code_start() -> (&'static str, Reply) {
+    (
+        "/api/auth/first-party/start",
+        Reply::Ready(response(
+            200,
+            json!({"transaction":"t".repeat(43)}),
+            Some("__Host-avibe-sign-in-start=fixture; Secure; HttpOnly; Path=/; SameSite=Lax; Max-Age=600"),
+        )),
+    )
+}
+fn code_bound() -> (&'static str, Reply) {
+    (
+        "/api/auth/first-party/email-code",
+        Reply::Ready(response(
+            200,
+            json!({"bound":true}),
+            Some("avibe_session=bound; Secure; HttpOnly; Path=/"),
+        )),
+    )
+}
 fn first_factor() -> Vec<(&'static str, Reply)> {
     vec![
         (
@@ -544,10 +787,8 @@ fn first_factor() -> Vec<(&'static str, Reply)> {
             ok(json!({"supabase_url":"https://fixture.supabase.test","supabase_anon_key":"public-fixture"})),
         ),
         ("/auth/v1/otp", ok(json!({}))),
-        (
-            "/auth/v1/verify",
-            ok(json!({"access_token":"private-provider","refresh_token":"private-refresh"})),
-        ),
+        code_start(),
+        code_bound(),
     ]
 }
 fn signed_in() -> Value {
@@ -741,7 +982,7 @@ async fn startup_restore_continues_only_after_local_lifecycle_invalidation() {
         ] {
             let mut replies = first_factor();
             replies.push((
-                "/api/desktop/session",
+                "/api/mobile/session",
                 Reply::Ready(response(
                     200,
                     signed_in(),
@@ -753,7 +994,7 @@ async fn startup_restore_continues_only_after_local_lifecycle_invalidation() {
                 action(
                     &f.client,
                     ClientAction::RequestOtp {
-                        email: "saved@example.test".into()
+                        email: "xiaoming@example.test".into()
                     }
                 )
                 .await
@@ -854,7 +1095,7 @@ async fn signout_during_session_establishment_discards_late_cookie_and_stops_enr
     let (release, held) = oneshot::channel();
     let entered = Arc::new(Notify::new());
     let mut replies = first_factor();
-    replies.push(("/api/desktop/session", Reply::Held(held, entered.clone())));
+    replies.push(("/api/mobile/session", Reply::Held(held, entered.clone())));
     let f = fixture(replies);
     assert!(
         action(
@@ -901,7 +1142,7 @@ async fn cancel_during_catalog_refresh_never_sends_remote_authorization() {
     let mut replies = first_factor();
     replies.extend([
         (
-            "/api/desktop/session",
+            "/api/mobile/session",
             Reply::Ready(response(
                 200,
                 signed_in(),
@@ -951,7 +1192,7 @@ async fn cancel_during_catalog_refresh_never_sends_remote_authorization() {
 async fn second_factor_blocks_enrollment_and_direct_totp_material_never_broadcasts() {
     let mut replies = first_factor();
     replies.extend([
-        ("/api/desktop/session",Reply::Ready(response(403,json!({
+        ("/api/mobile/session",Reply::Ready(response(403,json!({
             "error":"two_factor_required","email":"xiaoming@example.test","gate":"enroll","methods":["totp"]
         }),Some("avibe_session=first-factor-private; Secure; HttpOnly; Path=/")))),
         ("/api/two-factor/totp/setup",ok(json!({"token":"private-enrollment-token","uri":"otpauth://fixture","qrSvg":"<svg/>","secret":"private-seed"}))),
@@ -996,49 +1237,65 @@ async fn second_factor_blocks_enrollment_and_direct_totp_material_never_broadcas
 // logout must erase that key even when it captured no committed account ID.
 #[tokio::test]
 async fn signout_owns_and_erases_a_first_credential_write_before_public_commit() {
-    let mut replies = first_factor();
-    replies.push((
-        "/api/desktop/session",
-        Reply::Ready(response(
-            200,
-            signed_in(),
-            Some("avibe_session=private-account; Secure; HttpOnly; Path=/"),
-        )),
-    ));
-    let f = fixture(replies);
-    assert!(
-        action(
-            &f.client,
-            ClientAction::RequestOtp {
-                email: "xiaoming@example.test".into()
+    for drop_logout_waiter in [false, true] {
+        let mut replies = first_factor();
+        replies.push((
+            "/api/mobile/session",
+            Reply::Ready(response(
+                200,
+                signed_in(),
+                Some("avibe_session=private-account; Secure; HttpOnly; Path=/"),
+            )),
+        ));
+        let f = fixture(replies);
+        assert!(
+            action(
+                &f.client,
+                ClientAction::RequestOtp {
+                    email: "xiaoming@example.test".into()
+                }
+            )
+            .await
+            .ok
+        );
+        let (entered, writing) = oneshot::channel();
+        let (release, receiver) = std::sync::mpsc::channel();
+        *f.private.1.lock().unwrap() = Some((entered, receiver));
+        let client = f.client.clone();
+        let verification =
+            tokio::spawn(async move { action(&client, ClientAction::VerifyOtp { code: "123456".into() }).await });
+        writing.await.unwrap();
+        assert!(f.client.state().account.identity.is_none());
+        assert!(!f.private.0.lock().unwrap().is_empty());
+        let client = f.client.clone();
+        let logout = tokio::spawn(async move { action(&client, ClientAction::SignOut { intent_id: None }).await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while f.client.state().account.status != AccountStatus::SignedOut {
+                tokio::task::yield_now().await;
             }
-        )
+        })
         .await
-        .ok
-    );
-    let (entered, writing) = oneshot::channel();
-    let (release, receiver) = std::sync::mpsc::channel();
-    *f.private.1.lock().unwrap() = Some((entered, receiver));
-    let client = f.client.clone();
-    let verification =
-        tokio::spawn(async move { action(&client, ClientAction::VerifyOtp { code: "123456".into() }).await });
-    writing.await.unwrap();
-    assert!(f.client.state().account.identity.is_none());
-    assert!(!f.private.0.lock().unwrap().is_empty());
-    let client = f.client.clone();
-    let logout = tokio::spawn(async move { action(&client, ClientAction::SignOut { intent_id: None }).await });
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while f.client.state().account.status != AccountStatus::SignedOut {
-            tokio::task::yield_now().await;
+        .unwrap();
+        if drop_logout_waiter {
+            // Sign-out has fenced the account but the credential writer is still
+            // blocked. Its eventual erasure AND native store retirement are owed.
+            logout.abort();
+            assert!(logout.await.unwrap_err().is_cancelled());
+            release.send(()).unwrap();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                f.view.signout_reached_view.notified(),
+            )
+            .await
+            .unwrap();
+        } else {
+            release.send(()).unwrap();
+            assert!(logout.await.unwrap().ok);
         }
-    })
-    .await
-    .unwrap();
-    release.send(()).unwrap();
-    assert_eq!(verification.await.unwrap().error.unwrap().code, "stale_generation");
-    assert!(logout.await.unwrap().ok);
-    assert!(f.private.0.lock().unwrap().is_empty());
-    assert!(f.store.load("unused").unwrap().account_id.is_none());
+        assert_eq!(verification.await.unwrap().error.unwrap().code, "stale_generation");
+        assert!(f.private.0.lock().unwrap().is_empty());
+        assert!(f.store.load("unused").unwrap().account_id.is_none());
+    }
 }
 
 #[tokio::test]
@@ -1066,7 +1323,7 @@ async fn local_escape_reaches_its_view_owner_after_lifecycle_during_credential_i
     for superseded in [false, true] {
         let mut replies = first_factor();
         replies.push((
-            "/api/desktop/session",
+            "/api/mobile/session",
             Reply::Ready(response(
                 200,
                 signed_in(),
@@ -1078,7 +1335,7 @@ async fn local_escape_reaches_its_view_owner_after_lifecycle_during_credential_i
             action(
                 &f.client,
                 ClientAction::RequestOtp {
-                    email: "held@example.test".into()
+                    email: "xiaoming@example.test".into()
                 }
             )
             .await
@@ -1202,10 +1459,15 @@ async fn local_escape_reaches_its_view_owner_after_lifecycle_during_credential_i
 // race the same way. Neither may leave credentials from an uncommitted epoch.
 #[tokio::test]
 async fn cancellation_rolls_back_unpublished_credential_writes() {
-    for (refresh_existing, erase_failure) in [(false, false), (true, false), (false, true)] {
+    for (refresh_existing, erase_failure, drop_waiter) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, false, true),
+    ] {
         let mut replies = first_factor();
         replies.push((
-            "/api/desktop/session",
+            "/api/mobile/session",
             Reply::Ready(response(
                 200,
                 signed_in(),
@@ -1269,15 +1531,23 @@ async fn cancellation_rolls_back_unpublished_credential_writes() {
         })
         .await
         .unwrap();
-        release.send(()).unwrap();
-        assert_eq!(
-            verification.await.unwrap().error.unwrap().code,
-            if erase_failure {
-                "credentials_unavailable"
-            } else {
-                "stale_generation"
-            }
-        );
+        // Cancelling the invoke is different from an epoch change. The actual
+        // OS writer must still own rollback and exclude the escaped account.
+        if drop_waiter {
+            verification.abort();
+            assert!(verification.await.unwrap_err().is_cancelled());
+            release.send(()).unwrap();
+        } else {
+            release.send(()).unwrap();
+            assert_eq!(
+                verification.await.unwrap().error.unwrap().code,
+                if erase_failure {
+                    "credentials_unavailable"
+                } else {
+                    "stale_generation"
+                }
+            );
+        }
         let cancelled = cancel.await.unwrap();
         if erase_failure {
             assert_eq!(cancelled.error.unwrap().code, "credentials_unavailable");
@@ -1307,7 +1577,7 @@ async fn restore_rejects_expired_or_different_account_and_erases_owned_credentia
     ] {
         let mut replies = first_factor();
         replies.push((
-            "/api/desktop/session",
+            "/api/mobile/session",
             Reply::Ready(response(
                 200,
                 signed_in(),
@@ -1405,26 +1675,16 @@ async fn restore_rejects_expired_or_different_account_and_erases_owned_credentia
     }
 }
 
-// A second catalog fetch follows successful registration. Its failure must not
-// consume the only recovery-code response after TOTP enrollment succeeded.
+// TOTP recovery codes are one-time account material. Even with a reachable local Runtime,
+// finishing authentication is not permission to prepare, allocate a hostname or start a claim.
 #[tokio::test]
-async fn recovery_codes_survive_catalog_failure_after_local_registration() {
+async fn totp_completion_returns_codes_without_registering_this_computer() {
     let mut replies = first_factor();
-    let descriptor = json!({"schema_version":1,"installation_id":"installation","device_name":"小明的 Mac",
-        "binding_revision":"revision","pairing":{"instance_id":"local-1","backend_url":"https://avibe.bot","public_url":"https://local.avibe.bot"},
-        "remote_access":{"configured_enabled":false,"requested":false,"running":false},"enrollment":null});
     replies.extend([
-        ("/api/desktop/session", Reply::Ready(response(403,json!({"error":"two_factor_required","email":"xiaoming@example.test","gate":"enroll","methods":["totp"]}),None))),
+        ("/api/mobile/session", Reply::Ready(response(403,json!({"error":"two_factor_required","email":"xiaoming@example.test","gate":"enroll","methods":["totp"]}),None))),
         ("/api/two-factor/totp/setup",ok(json!({"token":"private-token","uri":"otpauth://fixture","qrSvg":"<svg/>","secret":"private-seed"}))),
         ("/api/two-factor/totp",ok(json!({"method":{"id":"totp-1","kind":"totp","name":"Authenticator","createdAt":"2026-11-13","lastUsedAt":null},"recoveryCodes":["one-time-code"]}))),
         ("/api/mobile/session",ok(signed_in())),
-        ("/api/mobile/session",ok(signed_in())),
-        ("/api/desktop/local-instance",ok(descriptor.clone())),
-        ("/api/csrf-token",Reply::Ready(response(200,json!({"csrf_token":"csrf"}),Some("vibe_csrf_token=csrf; Path=/")))),
-        ("/api/desktop/local-instance/prepare",ok(json!({"local":descriptor,"operation_id":"operation"}))),
-        ("/api/desktop/instances/ensure-local",ok(json!({"outcome":"already_paired","owner_match":true,"instance_id":"local-1"}))),
-        ("/api/desktop/local-instance",ok(descriptor)),
-        ("/api/mobile/session",Reply::Ready(response(503,json!({"error":"unavailable"}),None))),
     ]);
     let f = fixture(replies);
     f.client.local_origin(Some(
@@ -1457,6 +1717,16 @@ async fn recovery_codes_survive_catalog_failure_after_local_registration() {
     assert!(!serde_json::to_string(&*f.view.states.lock().unwrap())
         .unwrap()
         .contains("one-time-code"));
+    assert!(f.http.replies.lock().unwrap().is_empty());
+    assert_eq!(f.client.state().account.status, AccountStatus::SignedIn);
+    let count = f.http.calls.lock().unwrap().len();
+    assert!(!action(&f.client, ClientAction::RetryEnrollment).await.ok);
+    let calls = f.http.calls.lock().unwrap();
+    assert_eq!(calls.len(), count);
+    assert!(!calls.iter().any(|path| path.contains("local-instance")
+        || path.contains("ensure-local")
+        || path.contains("/claims")
+        || path.contains("/pair")));
 }
 
 fn catalog(account: &str, ids: &[&str]) -> Value {
@@ -1481,18 +1751,17 @@ fn order(client: &Coordinator) -> Vec<String> {
         .collect()
 }
 async fn sign_in(f: &Fixture, session: Value) {
+    let email = session["account"]["email"].as_str().unwrap().to_owned();
     f.http.replies.lock().unwrap().extend(first_factor());
     f.http.replies.lock().unwrap().push_back((
-        "/api/desktop/session",
+        "/api/mobile/session",
         Reply::Ready(response(
             200,
             session,
             Some("avibe_session=private-account; Secure; HttpOnly; Path=/"),
         )),
     ));
-    let email = ClientAction::RequestOtp {
-        email: "order@example.test".into(),
-    };
+    let email = ClientAction::RequestOtp { email };
     assert!(action(&f.client, email).await.ok);
     assert!(
         action(&f.client, ClientAction::VerifyOtp { code: "123456".into() })
@@ -1502,6 +1771,11 @@ async fn sign_in(f: &Fixture, session: Value) {
 }
 /// Replies for one remote selection up to its readiness read, which is last.
 fn selection(session: &Value, id: &str, ready: Reply) -> Vec<(&'static str, Reply)> {
+    selection_at(session, id, ready)
+}
+/// The same, for an instance at `https://{host}.avibe.bot`.
+fn selection_at(session: &Value, host: &str, ready: Reply) -> Vec<(&'static str, Reply)> {
+    let id = host;
     let mut redirect = response(302, json!({}), None);
     redirect.headers.insert(
         LOCATION,
@@ -1584,7 +1858,7 @@ fn update_reads(f: &Fixture, can_manage: bool, snapshot: Value) {
 }
 fn offer() -> Value {
     json!({
-        "current": "3.2.7rc1", "latest": "3.2.8-rc.4", "has_update": true,
+        "current": "3.2.7rc1", "latest": "3.2.8rc4", "has_update": true,
         "error": null, "package_spec": "https://mirror.example/private.whl",
         "prereleases": true, "auto_update": false, "build": {"kind": "package"},
         "host_actions": ["check", "install", "prereleases", "auto_update", "unlisted"],
@@ -1648,11 +1922,13 @@ async fn instance_update_uses_the_instance_sign_in_and_never_persists_it() {
     );
     for managed in [false, true] {
         let mut data = offer();
+        let target = if managed { "3.2.8-rc.4" } else { "3.2.8rc4" };
         if managed {
             // The standalone install above has ended: the instance restarted
             // on another version (now a desktop-managed host).
             data["managed_by"] = json!("desktop");
             data["current"] = json!("3.2.7rc2");
+            data["latest"] = json!(target);
         }
         update_reads(&f, true, data);
         let reply = refresh(&f).await;
@@ -1688,7 +1964,7 @@ async fn instance_update_uses_the_instance_sign_in_and_never_persists_it() {
                 ClientAction::InstanceUpdateSetAutoUpdate { enabled: true },
                 "/api/update/auto-update",
             ),
-            (install("3.2.8-rc.4"), path),
+            (install(target), path),
         ] {
             f.http
                 .replies
@@ -1709,10 +1985,10 @@ async fn instance_update_uses_the_instance_sign_in_and_never_persists_it() {
                 if install { json!(from) } else { Value::Null }
             );
         }
-        assert_eq!(update(&f)["request"]["target"], "3.2.8-rc.4");
+        assert_eq!(update(&f)["request"]["target"], target);
         // A second install of the same target while the first runs is refused.
         assert_eq!(
-            action(&f.client, install("3.2.8-rc.4")).await.error.unwrap().code,
+            action(&f.client, install(target)).await.error.unwrap().code,
             "update_in_progress"
         );
     }
@@ -1725,6 +2001,70 @@ async fn instance_update_uses_the_instance_sign_in_and_never_persists_it() {
         .contains("rotated-by-instance"));
     // The local updater was never involved.
     assert!(f.view.update_calls.lock().unwrap().is_empty());
+}
+
+// A silent release (docs/release.md): a standalone instance's unprompted
+// version reads leave it out, the user's own check finds it, later reads keep
+// that offer while the instance runs the same version, and the install names it.
+#[tokio::test]
+async fn instance_update_keeps_the_offer_the_users_check_found() {
+    let f = selected_for_update().await;
+    let mut announced = offer();
+    announced["latest"] = json!("3.2.7rc1");
+    announced["has_update"] = json!(false);
+    update_reads(&f, true, announced.clone());
+    assert!(refresh(&f).await.ok);
+    assert_eq!(update(&f)["snapshot"]["has_update"], false);
+
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/update/check", ok(json!({"ok": true, "snapshot": offer()}))));
+    let reply = action(&f.client, ClientAction::InstanceUpdateCheck {}).await;
+    assert!(reply.ok, "{:?}", reply.error);
+    update_reads(&f, true, announced.clone());
+    assert!(refresh(&f).await.ok);
+    let snapshot = update(&f)["snapshot"].clone();
+    assert_eq!(
+        (&snapshot["latest"], &snapshot["has_update"]),
+        (&json!("3.2.8rc4"), &json!(true))
+    );
+    // A newer announced release a later read offers wins over the kept one...
+    let mut newer = announced.clone();
+    newer["latest"] = json!("3.2.9");
+    newer["has_update"] = json!(true);
+    update_reads(&f, true, newer);
+    assert!(refresh(&f).await.ok);
+    assert_eq!(update(&f)["snapshot"]["latest"], "3.2.9");
+    // ...and on another channel the kept release candidate no longer applies.
+    let mut stable = announced.clone();
+    stable["prereleases"] = json!(false);
+    update_reads(&f, true, stable);
+    assert!(refresh(&f).await.ok);
+    assert_eq!(update(&f)["snapshot"]["has_update"], false);
+    update_reads(&f, true, announced.clone());
+    assert!(refresh(&f).await.ok);
+    assert_eq!(update(&f)["snapshot"]["latest"], "3.2.8rc4");
+
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/upgrade", ok(json!({"ok": true}))));
+    let install = ClientAction::InstanceUpdateInstall {
+        target_version: "3.2.8rc4".into(),
+    };
+    let reply = action(&f.client, install).await;
+    assert!(reply.ok, "{:?}", reply.error);
+
+    // Running another version, the instance's own reads decide again.
+    let mut moved = announced;
+    moved["current"] = json!("3.2.8rc4");
+    moved["latest"] = json!("3.2.8rc4");
+    update_reads(&f, true, moved);
+    assert!(refresh(&f).await.ok);
+    assert_eq!(update(&f)["snapshot"]["has_update"], false);
 }
 
 // B1 display data: a known field that does not validate makes the answer
@@ -1765,7 +2105,7 @@ async fn instance_update_snapshot_is_display_data_only() {
     let reply = action(
         &f.client,
         ClientAction::InstanceUpdateInstall {
-            target_version: "3.2.8-rc.4".into(),
+            target_version: "3.2.8rc4".into(),
         },
     )
     .await;
@@ -1834,7 +2174,7 @@ async fn a_held_install_allows_reads_and_its_late_reply_changes_nothing() {
         action(
             &client,
             ClientAction::InstanceUpdateInstall {
-                target_version: "3.2.8-rc.4".into(),
+                target_version: "3.2.8rc4".into(),
             },
         )
         .await
@@ -1858,21 +2198,15 @@ async fn a_held_install_allows_reads_and_its_late_reply_changes_nothing() {
             .code,
         "busy"
     );
-    // The user leaves and opens the same instance again: a new sign-in, a new
-    // section. The old reply then arrives.
+    // The user leaves and opens the same instance again: its sign-in goes on
+    // (`kept.rs`), in a new section. The old reply then arrives.
     let old_generation = f.client.state().generation;
     assert!(action(&f.client, ClientAction::ReturnLocal).await.ok);
     assert!(f.client.state().instance_update.is_none());
-    let mut ready = ready("account-a", "one");
-    ready.headers.append(
-        SET_COOKIE,
-        "vibe_csrf_token=csrf-from-instance; Secure; Path=/".parse().unwrap(),
-    );
-    f.http
-        .replies
-        .lock()
-        .unwrap()
-        .extend(selection(&catalog("account-a", &["one"]), "one", Reply::Ready(ready)));
+    f.http.replies.lock().unwrap().extend([
+        ("/api/mobile/session", ok(catalog("account-a", &["one"]))),
+        ("/api/session", ok(identity(true))),
+    ]);
     assert!(select(&f, "one").await.ok);
     let fresh = update(&f);
     let revision = f.client.state().revision;
@@ -1918,7 +2252,7 @@ async fn an_interrupted_receipt_settles_without_resending() {
         action(
             &client,
             ClientAction::InstanceUpdateInstall {
-                target_version: "3.2.8-rc.4".into(),
+                target_version: "3.2.8rc4".into(),
             },
         )
         .await
@@ -1972,7 +2306,7 @@ async fn an_accepted_install_is_followed_past_the_pre_restart_read() {
     let reply = action(
         &f.client,
         ClientAction::InstanceUpdateInstall {
-            target_version: "3.2.8-rc.4".into(),
+            target_version: "3.2.8rc4".into(),
         },
     )
     .await;
@@ -2033,7 +2367,7 @@ async fn an_install_request_is_dropped_when_its_generation_ends() {
         action(
             &client,
             ClientAction::InstanceUpdateInstall {
-                target_version: "3.2.8-rc.4".into(),
+                target_version: "3.2.8rc4".into(),
             },
         )
         .await
@@ -2243,8 +2577,8 @@ async fn rejected_password_keeps_the_previous_first_factor_usable() {
         replies.truncate(2);
         if factor {
             replies.extend([
-                ("/auth/v1/verify", ok(json!({"access_token":"a","refresh_token":"r"}))),
-                ("/api/desktop/session", Reply::Ready(response(403,json!({"error":"two_factor_required","email":"old@example.test","gate":"challenge","methods":["totp"]}),Some("old_factor=private; Path=/; Secure; HttpOnly")))),
+                code_start(), code_bound(),
+                ("/api/mobile/session", Reply::Ready(response(403,json!({"error":"two_factor_required","email":"xiaoming@example.test","gate":"challenge","methods":["totp"]}),Some("old_factor=private; Path=/; Secure; HttpOnly")))),
             ]);
         }
         replies.extend([
@@ -2259,9 +2593,10 @@ async fn rejected_password_keeps_the_previous_first_factor_usable() {
             ]);
         } else {
             replies.extend([
-                ("/auth/v1/verify", ok(json!({"access_token":"a","refresh_token":"r"}))),
+                code_start(),
+                code_bound(),
                 (
-                    "/api/desktop/session",
+                    "/api/mobile/session",
                     Reply::Ready(response(
                         200,
                         signed_in(),
@@ -2275,7 +2610,7 @@ async fn rejected_password_keeps_the_previous_first_factor_usable() {
             action(
                 &f.client,
                 ClientAction::RequestOtp {
-                    email: "old@example.test".into()
+                    email: "xiaoming@example.test".into()
                 }
             )
             .await
@@ -2354,13 +2689,14 @@ async fn a_refused_resend_keeps_the_code_already_sent() {
             ("/auth/v1/otp", ok(json!({}))),
             ("/api/config/auth", auth_config()),
             ("/auth/v1/otp", refusal),
-            ("/auth/v1/verify", ok(json!({"access_token":"a","refresh_token":"r"}))),
-            ("/api/desktop/session", account_session()),
+            code_start(),
+            code_bound(),
+            ("/api/mobile/session", account_session()),
         ]);
-        assert!(action(&f.client, email("old@example.test")).await.ok);
+        assert!(action(&f.client, email("xiaoming@example.test")).await.ok);
         let before = f.client.state();
         let seen = f.view.states.lock().unwrap().len();
-        let resend = action(&f.client, email("old@example.test")).await;
+        let resend = action(&f.client, email("xiaoming@example.test")).await;
         assert!(!resend.ok);
         assert_eq!(
             serde_json::to_value(&resend.state.account).unwrap(),
@@ -2532,4 +2868,973 @@ async fn failed_selection_persistence_never_publishes_success_or_recency() {
     );
     assert!(!f._root.path().join("instance-recency.json").exists());
     assert_eq!(order(&f.client), ["one", "two"]);
+}
+
+/// The requests made since `from`, and the cookies each sent. Instance
+/// sign-outs are sent without waiting, so they can land anywhere in this
+/// order; they are read from `Http::logouts` instead.
+fn since(f: &Fixture, from: usize) -> (Vec<String>, Vec<String>) {
+    let calls = f.http.calls.lock().unwrap()[from..].to_vec();
+    let cookies = f.http.cookies.lock().unwrap()[from..].to_vec();
+    calls
+        .into_iter()
+        .zip(cookies)
+        .filter(|(path, _)| path != "/auth/logout")
+        .unzip()
+}
+
+/// Opening an instance again in the same run (from the list, back from this
+/// computer, or when the path choice opens it again) goes on with the sign-in
+/// it has: the instance is asked again before anything is shown, and no new
+/// sign-in is made, so the instance lists no new device. A cookie the
+/// instance sets meanwhile is the one sent next time.
+#[tokio::test]
+async fn opening_an_instance_again_in_one_run_goes_on_with_its_sign_in() {
+    let f = selected_for_update().await;
+    for (leave_first, sent) in [(false, "instance-only"), (true, "rotated-by-instance")] {
+        if leave_first {
+            assert!(action(&f.client, ClientAction::ReturnLocal).await.ok);
+        }
+        let from = f.http.calls.lock().unwrap().len();
+        let committed = f.view.committed.lock().unwrap().len();
+        let mut again = ready("account-a", "one");
+        again.headers.append(
+            SET_COOKIE,
+            "__Host-vibe_remote_session=rotated-by-instance; Secure; HttpOnly; Path=/"
+                .parse()
+                .unwrap(),
+        );
+        f.http.replies.lock().unwrap().extend([
+            ("/api/mobile/session", ok(catalog("account-a", &["one"]))),
+            ("/api/session", Reply::Ready(again)),
+        ]);
+        let reply = select(&f, "one").await;
+        assert!(reply.ok, "{:?}", reply.error);
+        let (calls, cookies) = since(&f, from);
+        assert_eq!(
+            calls,
+            ["/api/mobile/session", "/api/session"],
+            "leave first: {leave_first}"
+        );
+        assert!(
+            cookies[1].contains(&format!("__Host-vibe_remote_session={sent}")),
+            "{cookies:?}"
+        );
+        assert_eq!(f.view.committed.lock().unwrap().len(), committed + 1);
+        assert!(matches!(
+            &f.client.state().connection.committed,
+            ClientTarget::Remote { instance_id, .. } if instance_id == "one"
+        ));
+    }
+    assert!(f.http.replies.lock().unwrap().is_empty());
+}
+
+/// A kept sign-in the instance no longer takes as this account's there (it
+/// expired or was signed out, the instance was bound again, or it answers for
+/// another account or instance) is let go, and the opening signs in anew;
+/// that new sign-in is then the one kept.
+#[tokio::test]
+async fn a_kept_sign_in_the_instance_no_longer_takes_is_replaced_by_a_new_one() {
+    let refusals: Vec<(&str, Response)> = vec![
+        (
+            "expired or signed out",
+            response(200, json!({"remote": true, "authenticated": false}), None),
+        ),
+        (
+            "refused",
+            response(401, json!({"error": "authentication_required"}), None),
+        ),
+        ("another account", ready("account-b", "one")),
+        ("bound again", ready("account-a", "another-binding")),
+    ];
+    for (case, refusal) in refusals {
+        let f = selected_for_update().await;
+        let session = catalog("account-a", &["one"]);
+        let from = f.http.calls.lock().unwrap().len();
+        let reads = f.view.cookie_reads.load(Ordering::SeqCst);
+        let mut replies = vec![
+            ("/api/mobile/session", ok(session.clone())),
+            ("/api/session", Reply::Ready(refusal)),
+        ];
+        replies.extend(
+            selection(&session, "one", Reply::Ready(ready("account-a", "one")))
+                .into_iter()
+                .skip(1),
+        );
+        f.http.replies.lock().unwrap().extend(replies);
+        let reply = select(&f, "one").await;
+        assert!(reply.ok, "{case}: {:?}", reply.error);
+        let (calls, _) = since(&f, from);
+        assert_eq!(
+            calls,
+            [
+                "/api/mobile/session",
+                "/api/session",
+                "/auth/login",
+                "/api/desktop/instance-authorization",
+                "/auth/callback",
+                "/api/session"
+            ],
+            "{case}"
+        );
+        // The instance's page was asked once for a newer cookie; it had none.
+        assert_eq!(f.view.cookie_reads.load(Ordering::SeqCst), reads + 1, "{case}");
+        // The refused sign-in is signed out of the instance once.
+        let logouts = logouts(&f, 1).await;
+        assert_eq!(logouts.len(), 1, "{case}: {logouts:?}");
+        assert_eq!(logouts[0][1], "https://one.avibe.bot", "{case}");
+        assert!(
+            logouts[0][3].contains("__Host-vibe_remote_session=instance-only"),
+            "{case}"
+        );
+        // The new sign-in is kept.
+        let from = f.http.calls.lock().unwrap().len();
+        f.http.replies.lock().unwrap().extend([
+            ("/api/mobile/session", ok(session.clone())),
+            ("/api/session", Reply::Ready(ready("account-a", "one"))),
+        ]);
+        assert!(select(&f, "one").await.ok, "{case}");
+        assert_eq!(since(&f, from).0, ["/api/mobile/session", "/api/session"], "{case}");
+    }
+}
+
+/// The instance sign-outs attempted so far, once there are at least `count`.
+async fn logouts(f: &Fixture, count: usize) -> Vec<[String; 4]> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while f.http.logouts.lock().unwrap().len() < count {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the instance sign-out was attempted");
+    // Anything more would come from the same turn of the runtime.
+    tokio::task::yield_now().await;
+    f.http.logouts.lock().unwrap().clone()
+}
+
+/// When the instance gives no answer about a kept sign-in (unreachable, a
+/// server error, or it cannot check the account with avibe.bot just now),
+/// the sign-in is kept: the opening fails, nothing is signed out, and no new
+/// sign-in is made. The next opening goes on with it.
+#[tokio::test]
+async fn a_kept_sign_in_survives_an_instance_that_cannot_answer() {
+    let unanswered: Vec<(&str, Reply)> = vec![
+        ("unreachable", Reply::Failure),
+        (
+            "server error",
+            Reply::Ready(response(503, json!({"error": "unavailable"}), None)),
+        ),
+        (
+            "account check unavailable",
+            Reply::Ready(response(
+                200,
+                json!({"remote": true, "authenticated": true, "authorization_state": "unavailable"}),
+                None,
+            )),
+        ),
+    ];
+    for (case, answer) in unanswered {
+        let f = selected_for_update().await;
+        let session = catalog("account-a", &["one"]);
+        let from = f.http.calls.lock().unwrap().len();
+        let reads = f.view.cookie_reads.load(Ordering::SeqCst);
+        f.http
+            .replies
+            .lock()
+            .unwrap()
+            .extend([("/api/mobile/session", ok(session.clone())), ("/api/session", answer)]);
+        let reply = select(&f, "one").await;
+        assert!(!reply.ok, "{case}");
+        assert_eq!(since(&f, from).0, ["/api/mobile/session", "/api/session"], "{case}");
+        assert_eq!(f.view.cookie_reads.load(Ordering::SeqCst), reads, "{case}");
+        tokio::task::yield_now().await;
+        assert!(f.http.logouts.lock().unwrap().is_empty(), "{case}");
+
+        let from = f.http.calls.lock().unwrap().len();
+        f.http.replies.lock().unwrap().extend([
+            ("/api/mobile/session", ok(session.clone())),
+            ("/api/session", Reply::Ready(ready("account-a", "one"))),
+        ]);
+        let reply = select(&f, "one").await;
+        assert!(reply.ok, "{case}: {:?}", reply.error);
+        let (calls, cookies) = since(&f, from);
+        assert_eq!(calls, ["/api/mobile/session", "/api/session"], "{case}");
+        assert!(
+            cookies[1].contains("__Host-vibe_remote_session=instance-only"),
+            "{case}"
+        );
+    }
+}
+
+/// An instance renamed meanwhile opens at its new origin with a sign-in of
+/// its own; the one kept at the old origin is signed out there.
+#[tokio::test]
+async fn a_renamed_instance_signs_in_at_its_new_origin_and_ends_the_old_sign_in() {
+    let f = selected_for_update().await;
+    let mut renamed = catalog("account-a", &["one"]);
+    renamed["instances"][0]["host"] = json!("one-renamed.avibe.bot");
+    renamed["instances"][0]["url"] = json!("https://one-renamed.avibe.bot");
+    let from = f.http.calls.lock().unwrap().len();
+    let mut replies = vec![("/api/mobile/session", ok(renamed.clone()))];
+    replies.extend(
+        selection_at(&renamed, "one-renamed", Reply::Ready(ready("account-a", "one")))
+            .into_iter()
+            .skip(1),
+    );
+    f.http.replies.lock().unwrap().extend(replies);
+    let reply = select(&f, "one").await;
+    assert!(reply.ok, "{:?}", reply.error);
+    assert!(since(&f, from).0.contains(&"/auth/callback".to_owned()));
+    assert!(matches!(
+        &f.client.state().connection.committed,
+        ClientTarget::Remote { canonical_origin, .. } if canonical_origin == "https://one-renamed.avibe.bot"
+    ));
+    let logouts = logouts(&f, 1).await;
+    assert_eq!(logouts.len(), 1, "{logouts:?}");
+    assert_eq!(logouts[0][1], "https://one.avibe.bot");
+    assert!(logouts[0][3].contains("__Host-vibe_remote_session=instance-only"));
+
+    // The new origin's sign-in is the one kept.
+    let from = f.http.calls.lock().unwrap().len();
+    f.http.replies.lock().unwrap().extend([
+        ("/api/mobile/session", ok(renamed.clone())),
+        ("/api/session", Reply::Ready(ready("account-a", "one"))),
+    ]);
+    assert!(select(&f, "one").await.ok);
+    assert_eq!(since(&f, from).0, ["/api/mobile/session", "/api/session"]);
+}
+
+/// Signing out signs each instance sign-in of this run out of its instance,
+/// as its page would (`Origin`, CSRF), and keeps none of them, whether or not
+/// the instance can be reached. The next account opens the instance with a
+/// sign-in of its own.
+#[tokio::test]
+async fn signing_out_ends_the_kept_sign_ins_even_offline() {
+    for offline in [false, true] {
+        let f = selected_for_update().await;
+        f.http.offline.store(offline, Ordering::SeqCst);
+        assert!(action(&f.client, ClientAction::SignOut { intent_id: None }).await.ok);
+        assert_eq!(f.client.state().account.status, AccountStatus::SignedOut);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while f.http.logouts.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the instance sign-out was attempted");
+        let logouts = f.http.logouts.lock().unwrap().clone();
+        assert_eq!(logouts.len(), 1, "{logouts:?}");
+        let [method, origin, csrf, cookies] = &logouts[0];
+        assert_eq!(
+            (method.as_str(), origin.as_str(), csrf.as_str()),
+            ("POST", "https://one.avibe.bot", "csrf-from-instance")
+        );
+        assert!(
+            cookies.contains("__Host-vibe_remote_session=instance-only"),
+            "{cookies}"
+        );
+        assert!(!cookies.contains("private-account"), "{cookies}");
+
+        let other = catalog("account-b", &["one"]);
+        sign_in(&f, other.clone()).await;
+        let from = f.http.calls.lock().unwrap().len();
+        f.http
+            .replies
+            .lock()
+            .unwrap()
+            .extend(selection(&other, "one", Reply::Ready(ready("account-b", "one"))));
+        let reply = select(&f, "one").await;
+        assert!(reply.ok, "offline {offline}: {:?}", reply.error);
+        assert!(
+            since(&f, from).0.contains(&"/auth/callback".to_owned()),
+            "offline {offline}"
+        );
+    }
+}
+
+// Returning after a completed login preserves the selected instance and account.
+// Ordinary cancel still restores the document; stale or unfinished logins cannot navigate.
+#[tokio::test]
+async fn completed_sign_in_returns_home_without_changing_account_or_instance() {
+    let f = fixture(vec![]);
+    assert!(!action(&f.client, ClientAction::ReturnHome).await.ok);
+    assert!(f.view.restored.lock().unwrap().is_empty());
+    sign_in(&f, catalog("account-a", &["one"])).await;
+    let before = f.client.state();
+    let calls = f.http.calls.lock().unwrap().len();
+    assert!(action(&f.client, ClientAction::ReturnHome).await.ok);
+    assert_eq!(*f.view.destinations.lock().unwrap(), vec![RestoreDestination::Home]);
+    assert_eq!(
+        f.client.state().account.identity.unwrap().id,
+        before.account.identity.unwrap().id
+    );
+    assert_eq!(f.client.state().connection.committed, before.connection.committed);
+    assert_eq!(f.http.calls.lock().unwrap().len(), calls);
+    let stale = f
+        .client
+        .request(ClientRequest {
+            version: 1,
+            request_id: "stale-home".into(),
+            expected_generation: before.generation,
+            action: ClientAction::ReturnHome,
+        })
+        .await;
+    assert!(!stale.ok);
+    assert_eq!(stale.error.unwrap().code, "stale_generation");
+    assert_eq!(f.view.restored.lock().unwrap().len(), 1);
+    assert!(action(&f.client, ClientAction::Cancel).await.ok);
+    assert_eq!(
+        *f.view.destinations.lock().unwrap(),
+        vec![RestoreDestination::Home, RestoreDestination::Document]
+    );
+}
+
+#[tokio::test]
+async fn completed_sign_in_returns_to_the_committed_remote_home() {
+    let f = selected_for_update().await;
+    let before = f.client.state();
+    assert!(!before.connection.committed.is_local());
+    let calls = f.http.calls.lock().unwrap().len();
+    assert!(action(&f.client, ClientAction::ReturnHome).await.ok);
+    assert_eq!(
+        *f.view.restored.lock().unwrap(),
+        vec![before.connection.committed.clone()]
+    );
+    assert_eq!(*f.view.destinations.lock().unwrap(), vec![RestoreDestination::Home]);
+    assert_eq!(f.client.state().connection.committed, before.connection.committed);
+    assert_eq!(f.http.calls.lock().unwrap().len(), calls);
+    assert_eq!(f.client.state().account.status, AccountStatus::SignedIn);
+}
+
+#[tokio::test]
+async fn newer_cancel_or_return_local_supersedes_a_queued_sign_in_home() {
+    for cancel in [true, false] {
+        let f = selected_for_update().await;
+        let remote = f.client.state().connection.committed;
+        let (entered, reached) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *f.view.invalidation.lock().unwrap() = Some((entered, released));
+        let client = f.client.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let home = tokio::task::spawn_blocking(move || runtime.block_on(action(&client, ClientAction::ReturnHome)));
+        reached.await.unwrap();
+        let newer = if cancel {
+            ClientAction::Cancel
+        } else {
+            ClientAction::ReturnLocal
+        };
+        assert!(action(&f.client, newer).await.ok);
+        let accepted = f.client.state();
+        release.send(()).unwrap();
+        let reply = home.await.unwrap();
+        assert!(!reply.ok);
+        assert_eq!(reply.error.unwrap().code, "stale_generation");
+        assert_eq!(f.client.state().generation, accepted.generation);
+        assert_eq!(f.client.state().connection.committed, accepted.connection.committed);
+        if cancel {
+            assert_eq!(accepted.connection.committed, remote);
+        } else {
+            assert!(accepted.connection.committed.is_local());
+        }
+        assert_eq!(
+            *f.view.destinations.lock().unwrap(),
+            vec![if cancel {
+                RestoreDestination::Document
+            } else {
+                RestoreDestination::Local
+            }]
+        );
+    }
+}
+
+#[tokio::test]
+async fn terminal_home_owner_survives_local_lifecycle_but_not_a_new_escape() {
+    for remote in [false, true] {
+        let f = if remote {
+            selected_for_update().await
+        } else {
+            let f = fixture(vec![]);
+            sign_in(&f, catalog("account-a", &["one"])).await;
+            f
+        };
+        assert!(action(&f.client, ClientAction::ReturnHome).await.ok);
+        let target = f.client.state().connection.committed;
+        let owner = f.client.presentation_owner();
+        let terminal = f.client.presentation_owner_epoch(owner).unwrap();
+        let lifecycle = f.client.presentation_epoch(owner).unwrap();
+        f.client.local_origin(Some(
+            avibe_runtime_host::LoopbackOrigin::parse("http://127.0.0.1:4999").unwrap(),
+        ));
+        assert!(lifecycle.check().is_err());
+        assert!(terminal.check().is_ok());
+        assert_eq!(f.client.presentation_owner(), owner);
+        assert_eq!(f.client.state().connection.committed, target);
+        assert!(f.client.presentation_epoch(owner).unwrap().value > lifecycle.value);
+        assert!(action(&f.client, ClientAction::Cancel).await.ok);
+        assert!(terminal.check().is_err());
+        assert!(f.client.presentation_owner_epoch(owner).is_err());
+    }
+}
+
+/// A relaunch of the same Desktop: a new coordinator over the record, the
+/// credentials and the network the last one left.
+fn relaunched(f: &Fixture) -> Arc<Coordinator> {
+    Arc::new(Coordinator::new(
+        ClientState::new("小明的 Mac".into(), "0.1.0".into(), json!({})),
+        f.store.load("unused").unwrap(),
+        f.store.clone(),
+        f.http.clone(),
+        f.private.clone(),
+        Arc::new(NoPasskeys),
+        f.view.clone(),
+    ))
+}
+/// The instance the next launch opens, as the record on disk has it.
+fn remembered(f: &Fixture) -> Option<String> {
+    match f.store.load("unused").unwrap().last_committed {
+        ClientTarget::Remote { instance_id, .. } => Some(instance_id),
+        ClientTarget::Local { .. } => None,
+    }
+}
+/// A Desktop signed in to `account-a` with instance `one` open, as a quit
+/// leaves it for the next launch.
+async fn quit_on_instance_one(session: &Value) -> Fixture {
+    let f = fixture(vec![]);
+    sign_in(&f, session.clone()).await;
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .extend(selection(session, "one", Reply::Ready(ready("account-a", "one"))));
+    let reply = select(&f, "one").await;
+    assert!(reply.ok, "{:?}", reply.error);
+    assert_eq!(remembered(&f).as_deref(), Some("one"));
+    f
+}
+/// One launch: its account read, then whatever opening the instance asks.
+async fn launch(
+    f: &Fixture,
+    account: Reply,
+    opening: Vec<(&'static str, Reply)>,
+) -> (Arc<Coordinator>, Result<(), ClientError>) {
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/mobile/session", account));
+    f.http.replies.lock().unwrap().extend(opening);
+    let client = relaunched(f);
+    let result = client.restore_account().await;
+    (client, result)
+}
+fn on_instance(client: &Coordinator, id: &str) -> bool {
+    matches!(&client.state().connection.committed, ClientTarget::Remote { instance_id, .. } if instance_id == id)
+}
+
+/// AUTH-SETUP-176. A launch restores the account first and opens the
+/// remembered instance after it. The Desktop can end in between (it is quit again, or dies): the
+/// instance is then still the one the next launch opens. It used to be
+/// replaced by this computer as soon as the account was restored, so one
+/// launch that was cut short left every later one on this computer.
+#[tokio::test]
+async fn a_launch_cut_short_before_its_instance_opens_still_remembers_it() {
+    let session = catalog("account-a", &["one"]);
+    let f = quit_on_instance_one(&session).await;
+
+    // The account is restored and the opening has started: its first read
+    // of the account's list is on its way.
+    let (_never, held) = oneshot::channel();
+    let entered = Arc::new(Notify::new());
+    f.http.replies.lock().unwrap().extend([
+        ("/api/mobile/session", ok(session.clone())),
+        ("/api/mobile/session", Reply::Held(held, entered.clone())),
+    ]);
+    let cut_short = relaunched(&f);
+    let launching = {
+        let client = cut_short.clone();
+        tokio::spawn(async move { client.restore_account().await })
+    };
+    entered.notified().await;
+    assert_eq!(cut_short.state().account.status, AccountStatus::SignedIn);
+    assert!(cut_short.state().connection.committed.is_local());
+    assert_eq!(
+        remembered(&f).as_deref(),
+        Some("one"),
+        "the restored account forgot the instance"
+    );
+    // The Desktop ends here.
+    launching.abort();
+    let _ = launching.await;
+    drop(cut_short);
+    assert_eq!(remembered(&f).as_deref(), Some("one"));
+
+    // The next launch opens it.
+    let opening = selection(&session, "one", Reply::Ready(ready("account-a", "one")));
+    let (next, result) = launch(&f, ok(session.clone()), opening).await;
+    result.unwrap();
+    assert!(on_instance(&next, "one"));
+    assert_eq!(remembered(&f).as_deref(), Some("one"));
+    assert!(f.http.replies.lock().unwrap().is_empty());
+}
+
+/// AUTH-SETUP-176. An instance that does not open at a launch (it cannot be
+/// reached, or its view cannot be shown) leaves this launch on this computer
+/// and stays the one the next launch opens. Opening it later in the same run
+/// is an ordinary opening.
+#[tokio::test]
+async fn an_instance_that_does_not_open_at_a_launch_is_opened_at_the_next() {
+    let session = catalog("account-a", &["one"]);
+    for past_going_back in [false, true] {
+        let f = quit_on_instance_one(&session).await;
+        let opening = if past_going_back {
+            // Everything answers, and the view cannot be shown.
+            f.view.open_failure.store(true, Ordering::SeqCst);
+            selection(&session, "one", Reply::Ready(ready("account-a", "one")))
+        } else {
+            // The instance does not answer its sign-in.
+            vec![
+                ("/api/mobile/session", ok(session.clone())),
+                ("/auth/login", Reply::Failure),
+            ]
+        };
+        let (failed, result) = launch(&f, ok(session.clone()), opening).await;
+        let code = result.unwrap_err().code;
+        assert_eq!(
+            code,
+            if past_going_back {
+                "window_unavailable"
+            } else {
+                "network_unavailable"
+            }
+        );
+        assert!(failed.state().connection.committed.is_local(), "{code}");
+        assert_eq!(failed.state().account.status, AccountStatus::SignedIn, "{code}");
+        assert_eq!(remembered(&f).as_deref(), Some("one"), "{code}");
+        f.view.open_failure.store(false, Ordering::SeqCst);
+
+        // What does not leave the instance does not forget it either: the
+        // account's list read again, a step back, the way home.
+        f.http
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(("/api/mobile/session", ok(session.clone())));
+        for stays in [
+            ClientAction::RefreshInstances,
+            ClientAction::Cancel,
+            ClientAction::ReturnHome,
+        ] {
+            let reply = action(&failed, stays.clone()).await;
+            assert!(reply.ok, "{stays:?}: {:?}", reply.error);
+            assert_eq!(remembered(&f).as_deref(), Some("one"), "{stays:?}");
+        }
+
+        // Later in the same run it opens as any instance does.
+        f.http
+            .replies
+            .lock()
+            .unwrap()
+            .extend(selection(&session, "one", Reply::Ready(ready("account-a", "one"))));
+        let reply = action(
+            &failed,
+            ClientAction::SelectInstance {
+                instance_id: "one".into(),
+            },
+        )
+        .await;
+        assert!(reply.ok, "{:?}", reply.error);
+        assert!(on_instance(&failed, "one"));
+        assert!(f.http.replies.lock().unwrap().is_empty(), "{code}");
+    }
+
+    // Or at the next launch, by itself.
+    let f = quit_on_instance_one(&session).await;
+    let opening = vec![
+        ("/api/mobile/session", ok(session.clone())),
+        ("/auth/login", Reply::Failure),
+    ];
+    let (_, result) = launch(&f, ok(session.clone()), opening).await;
+    assert!(result.is_err());
+    let opening = selection(&session, "one", Reply::Ready(ready("account-a", "one")));
+    let (next, result) = launch(&f, ok(session.clone()), opening).await;
+    result.unwrap();
+    assert!(on_instance(&next, "one"));
+}
+
+/// AUTH-SETUP-176. What forgets the remembered instance, after a launch that
+/// could not open it as much as at any other time: someone going back to
+/// this computer or signing out, another account, and the account's list no
+/// longer having it at that address.
+#[tokio::test]
+async fn only_leaving_an_instance_or_losing_it_forgets_it() {
+    let session = catalog("account-a", &["one"]);
+    // An opening the instance does not answer.
+    let unopened = || {
+        vec![
+            ("/api/mobile/session", ok(session.clone())),
+            ("/auth/login", Reply::Failure),
+        ]
+    };
+
+    // Back to this computer, and signing out.
+    for leaves in [ClientAction::ReturnLocal, ClientAction::SignOut { intent_id: None }] {
+        let f = quit_on_instance_one(&session).await;
+        let (failed, result) = launch(&f, ok(session.clone()), unopened()).await;
+        assert!(result.is_err());
+        assert_eq!(remembered(&f).as_deref(), Some("one"));
+        let reply = action(&failed, leaves.clone()).await;
+        assert!(reply.ok, "{leaves:?}: {:?}", reply.error);
+        assert_eq!(remembered(&f), None, "{leaves:?}");
+        // The next launch stays on this computer and asks the instance nothing.
+        let signed_out = matches!(leaves, ClientAction::SignOut { .. });
+        let next = relaunched(&f);
+        if !signed_out {
+            f.http
+                .replies
+                .lock()
+                .unwrap()
+                .push_back(("/api/mobile/session", ok(session.clone())));
+        }
+        next.restore_account().await.unwrap();
+        assert!(next.state().connection.committed.is_local(), "{leaves:?}");
+        assert!(f.http.replies.lock().unwrap().is_empty(), "{leaves:?}");
+    }
+
+    // The account's list no longer has it, or has it at another address:
+    // forgotten at the launch that reads the list, with nothing asked of it.
+    let mut moved = catalog("account-a", &["one"]);
+    moved["instances"][0]["host"] = json!("renamed.avibe.bot");
+    moved["instances"][0]["url"] = json!("https://renamed.avibe.bot");
+    for listed in [catalog("account-a", &["two"]), catalog("account-a", &[]), moved] {
+        let f = quit_on_instance_one(&session).await;
+        let (next, result) = launch(&f, ok(listed.clone()), vec![]).await;
+        result.unwrap();
+        assert!(next.state().connection.committed.is_local());
+        assert_eq!(remembered(&f), None, "{listed}");
+    }
+    // The same when the list is read again in a run that could not open it.
+    let f = quit_on_instance_one(&session).await;
+    let (failed, result) = launch(&f, ok(session.clone()), unopened()).await;
+    assert!(result.is_err());
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/mobile/session", ok(catalog("account-a", &["two"]))));
+    assert!(action(&failed, ClientAction::RefreshInstances).await.ok);
+    assert_eq!(remembered(&f), None);
+
+    // Another account answers for the kept sign-in: signed out, and forgotten.
+    let f = quit_on_instance_one(&session).await;
+    let (next, result) = launch(&f, ok(catalog("account-b", &["one"])), vec![]).await;
+    assert_eq!(result.unwrap_err().code, "account_changed");
+    assert_eq!(next.state().account.status, AccountStatus::SignedOut);
+    assert_eq!(remembered(&f), None);
+    assert_eq!(f.store.load("unused").unwrap().account_id, None);
+
+    // An account that owes its second factor at the launch has opened
+    // nothing yet and keeps its instance; using a different account instead
+    // forgets the account and the instance with it.
+    let f = quit_on_instance_one(&session).await;
+    let owed = Reply::Ready(response(
+        403,
+        json!({"error":"two_factor_required","email":"account-a@example.test","gate":"challenge","methods":["totp"]}),
+        None,
+    ));
+    let (owing, result) = launch(&f, owed, vec![]).await;
+    result.unwrap();
+    assert_eq!(owing.state().account.status, AccountStatus::SecondFactorRequired);
+    assert_eq!(remembered(&f).as_deref(), Some("one"));
+    assert!(action(&owing, ClientAction::AbortSignIn).await.ok);
+    // (The forgetting is written without being waited for.)
+    for _ in 0..200 {
+        if f.store.load("unused").unwrap().account_id.is_none() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(f.store.load("unused").unwrap().account_id, None);
+    assert_eq!(remembered(&f), None);
+}
+
+fn show_intent_entry(id: &str) -> avibe_runtime_host::show_entry::Entry {
+    use avibe_runtime_host::show_entry::{Entry, Instance, Show};
+    Entry {
+        version: 1,
+        instance: Instance::Local { instance_id: None },
+        session_id: id.into(),
+        show: Show::Owner { session_id: id.into() },
+        title: "Same Show".into(),
+    }
+}
+
+#[tokio::test]
+async fn show_intent_startup_and_effect_serialize_latest_click_without_new_runtime_epoch() {
+    let f = fixture(vec![]);
+    let first = f.client.receive_show(show_intent_entry("a")).unwrap();
+    assert!(f.client.accept_show().unwrap().is_none());
+    f.client.restore_account().await.unwrap();
+    let a = f.client.accept_show().unwrap().unwrap();
+    assert_eq!(a.receipt.serial, first);
+    let generation = f.client.state().generation;
+    let effect = f.client.show_effect(a.receipt).unwrap();
+    f.client.receive_show(show_intent_entry("b")).unwrap();
+    let last = f.client.receive_show(show_intent_entry("c")).unwrap();
+    assert!(f.client.accept_show().unwrap().is_none());
+    assert!(
+        effect.current(),
+        "a received click cannot undo an already granted effect"
+    );
+    drop(effect);
+    let c = f.client.accept_show().unwrap().unwrap();
+    assert_eq!(c.receipt.serial, last);
+    assert_eq!(c.entry.session_id, "c");
+    assert!(f.client.show_effect(a.receipt).is_none());
+    assert_eq!(
+        f.client.state().generation,
+        generation,
+        "click acceptance cannot retire Runtime documents"
+    );
+}
+
+#[tokio::test]
+async fn show_intent_waits_for_network_and_retirement_then_accepts_only_latest() {
+    let (release, waiting) = oneshot::channel();
+    let entered = Arc::new(Notify::new());
+    let f = fixture(vec![
+        (
+            "/api/config/auth",
+            ok(json!({"supabase_url":"https://provider.test","supabase_anon_key":"fixture"})),
+        ),
+        ("/auth/v1/token", Reply::Held(waiting, entered.clone())),
+    ]);
+    f.client.restore_account().await.unwrap();
+    let client = f.client.clone();
+    let request = tokio::spawn(async move {
+        action(
+            &client,
+            ClientAction::SignInPassword {
+                email: "fixture@example.test".into(),
+                password: "synthetic".into(),
+            },
+        )
+        .await
+    });
+    entered.notified().await;
+    f.client.receive_show(show_intent_entry("b")).unwrap();
+    let latest = f.client.receive_show(show_intent_entry("c")).unwrap();
+    assert!(f.client.accept_show().unwrap().is_none());
+    let settled = Arc::new(Notify::new());
+    let (finish, cleanup) = oneshot::channel();
+    *f.view.settlement.lock().unwrap() = Some((settled.clone(), cleanup));
+    release
+        .send(response(400, json!({"error":"invalid_credentials"}), None))
+        .ok()
+        .unwrap();
+    settled.notified().await;
+    assert!(
+        f.client.accept_show().unwrap().is_none(),
+        "mutex release alone is not resource settlement"
+    );
+    finish.send(()).unwrap();
+    assert!(!request.await.unwrap().ok);
+    assert_eq!(f.client.accept_show().unwrap().unwrap().receipt.serial, latest);
+}
+
+#[tokio::test]
+async fn show_intent_cleanup_failure_cannot_be_reported_as_ready() {
+    let f = fixture(vec![]);
+    f.view.settlement_failure.store(true, Ordering::SeqCst);
+    f.client.receive_show(show_intent_entry("a")).unwrap();
+    f.client.restore_account().await.unwrap();
+    assert_eq!(f.client.accept_show().err().unwrap().code, "entry_retirement_failed");
+}
+
+#[tokio::test]
+async fn show_intent_unrelated_startup_account_error_does_not_reject_a_local_entry() {
+    let f = fixture(vec![]);
+    let mut record = f.store.load("fixture").unwrap();
+    record.account_id = Some("missing-fixture-credential".into());
+    let client = Coordinator::new(
+        ClientState::new("Fixture".into(), "0.1".into(), json!({})),
+        record,
+        f.store.clone(),
+        f.http.clone(),
+        f.private.clone(),
+        Arc::new(NoPasskeys),
+        f.view.clone(),
+    );
+    client.receive_show(show_intent_entry("a")).unwrap();
+    assert_eq!(
+        client.restore_account().await.unwrap_err().code,
+        "credentials_unavailable"
+    );
+    assert_eq!(client.accept_show().unwrap().unwrap().entry.session_id, "a");
+}
+
+#[tokio::test]
+async fn show_intent_bound_auth_handoff_is_one_use_and_keeps_same_runtime_owner() {
+    for interruption in ["none", "cancel", "replacement"] {
+        let mut replies = first_factor();
+        replies.push(("/api/mobile/session", ok(signed_in())));
+        let f = fixture(replies);
+        f.client.restore_account().await.unwrap();
+        f.client.receive_show(show_intent_entry("a")).unwrap();
+        let initial = f.client.accept_show().unwrap().unwrap().receipt;
+        let send = |action| ClientRequest {
+            version: 1,
+            request_id: "bound-account".into(),
+            expected_generation: f.client.state().generation,
+            action,
+        };
+        let (otp, receipt) = f
+            .client
+            .request_from_show_account(
+                initial,
+                send(ClientAction::RequestOtp {
+                    email: "xiaoming@example.test".into(),
+                }),
+            )
+            .await;
+        assert!(otp.ok);
+        let receipt = receipt.unwrap();
+        let (verified, receipt) = f
+            .client
+            .request_from_show_account(receipt, send(ClientAction::VerifyOtp { code: "123456".into() }))
+            .await;
+        assert!(verified.ok, "{:?}", verified.error);
+        assert_eq!(verified.state.account.status, AccountStatus::SignedIn);
+        let receipt = receipt.unwrap();
+        if interruption != "none" {
+            if interruption == "cancel" {
+                assert!(action(&f.client, ClientAction::Cancel).await.ok);
+            } else {
+                f.client.receive_show(show_intent_entry("replacement")).unwrap();
+            }
+            assert!(!f.client.complete_show_login(receipt, send(ClientAction::ReturnHome)).ok);
+            if interruption == "replacement" {
+                assert_eq!(f.client.accept_show().unwrap().unwrap().entry.session_id, "replacement");
+            } else {
+                assert!(!f.client.show_pending());
+            }
+            continue;
+        }
+        assert!(matches!(
+            f.client.prepare_show().await.unwrap(),
+            avibe_runtime_host::instance_client::coordinator::ShowReady::Waiting
+        ));
+        let generation = f.client.state().generation;
+        let mut stale = send(ClientAction::ReturnHome);
+        stale.expected_generation = generation - 1;
+        assert_eq!(
+            f.client.complete_show_login(receipt, stale).error.unwrap().code,
+            "stale_generation"
+        );
+        assert!(f.client.complete_show_login(receipt, send(ClientAction::ReturnHome)).ok);
+        assert!(!f.client.complete_show_login(receipt, send(ClientAction::ReturnHome)).ok);
+        assert_eq!(f.client.state().generation, generation);
+        assert!(
+            f.view.restored.lock().unwrap().is_empty(),
+            "automatic handoff must not call escape/restore"
+        );
+        f.client.receive_show(show_intent_entry("b")).unwrap();
+        assert!(!f.client.complete_show_login(receipt, send(ClientAction::ReturnHome)).ok);
+        assert_eq!(f.client.accept_show().unwrap().unwrap().entry.session_id, "b");
+    }
+}
+
+#[tokio::test]
+async fn show_intent_mfa_enrollment_keeps_codes_until_account_acknowledges() {
+    let mut replies = first_factor();
+    replies.extend([
+        ("/api/mobile/session", Reply::Ready(response(403, json!({"error":"two_factor_required","email":"xiaoming@example.test","gate":"enroll","methods":["totp"]}), None))),
+        ("/api/two-factor/totp/setup", ok(json!({"token":"fixture-token","uri":"otpauth://fixture","qrSvg":"<svg/>","secret":"fixture-secret"}))),
+        ("/api/two-factor/totp", ok(json!({"method":{"id":"fixture-factor","kind":"totp","name":"Authenticator","createdAt":"2026-11-30","lastUsedAt":null},"recoveryCodes":["fixture-recovery"]}))),
+        ("/api/mobile/session", ok(signed_in())),
+    ]);
+    let f = fixture(replies);
+    f.client.restore_account().await.unwrap();
+    f.client.receive_show(show_intent_entry("recovery")).unwrap();
+    let mut receipt = f.client.accept_show().unwrap().unwrap().receipt;
+    for action in [
+        ClientAction::RequestOtp {
+            email: "xiaoming@example.test".into(),
+        },
+        ClientAction::VerifyOtp { code: "123456".into() },
+        ClientAction::BeginTotpEnrollment,
+        ClientAction::FinishTotpEnrollment { code: "123456".into() },
+    ] {
+        let request = ClientRequest {
+            version: 1,
+            request_id: "bound-enrollment".into(),
+            expected_generation: f.client.state().generation,
+            action,
+        };
+        let (reply, next) = f.client.request_from_show_account(receipt, request).await;
+        assert!(reply.ok, "{:?}", reply.error);
+        receipt = next.expect("MFA must keep the native association");
+    }
+    assert!(matches!(
+        f.client.prepare_show().await.unwrap(),
+        avibe_runtime_host::instance_client::coordinator::ShowReady::Waiting
+    ));
+    let request = ClientRequest {
+        version: 1,
+        request_id: "codes-saved".into(),
+        expected_generation: f.client.state().generation,
+        action: ClientAction::ReturnHome,
+    };
+    assert!(f.client.complete_show_login(receipt, request).ok);
+    assert!(f.view.restored.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn show_intent_joins_complete_remote_startup_instead_of_competing_after_signed_in() {
+    use avibe_runtime_host::{instance_client::coordinator::ShowReady, show_entry::Instance};
+    let session = catalog("account-a", &["one"]);
+    let f = quit_on_instance_one(&session).await;
+    let entered = Arc::new(Notify::new());
+    let (release, held) = oneshot::channel();
+    let mut opening = selection(&session, "one", Reply::Ready(ready("account-a", "one")));
+    opening[0] = ("/api/mobile/session", Reply::Held(held, entered.clone()));
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/mobile/session", ok(session.clone())));
+    f.http.replies.lock().unwrap().extend(opening);
+    let client = relaunched(&f);
+    let mut entry = show_intent_entry("first");
+    entry.instance = Instance::from_target(&f.client.state().connection.committed);
+    client.receive_show(entry.clone()).unwrap();
+    let restore = {
+        let client = client.clone();
+        tokio::spawn(async move { client.restore_account().await })
+    };
+    entered.notified().await;
+    assert_eq!(client.state().account.status, AccountStatus::SignedIn);
+    assert!(client.state().connection.committed.is_local());
+    assert!(matches!(client.prepare_show().await.unwrap(), ShowReady::Waiting));
+    entry.session_id = "last".into();
+    entry.show = avibe_runtime_host::show_entry::Show::Owner {
+        session_id: "last".into(),
+    };
+    client.receive_show(entry).unwrap();
+    let settled = Arc::new(Notify::new());
+    let (finish, cleanup) = oneshot::channel();
+    *f.view.settlement.lock().unwrap() = Some((settled.clone(), cleanup));
+    release.send(response(200, session, None)).ok().unwrap();
+    settled.notified().await;
+    assert!(on_instance(&client, "one"));
+    assert!(matches!(client.prepare_show().await.unwrap(), ShowReady::Waiting));
+    finish.send(()).unwrap();
+    restore.await.unwrap().unwrap();
+    let ShowReady::Runtime(delivery) = client.prepare_show().await.unwrap() else {
+        panic!("target not ready")
+    };
+    assert_eq!(delivery.entry.session_id, "last");
+    assert!(
+        f.http.replies.lock().unwrap().is_empty(),
+        "startup made exactly one selection"
+    );
 }

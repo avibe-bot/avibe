@@ -114,6 +114,8 @@ const useQuotaText = (now: number) => {
     const model = upstreamName(window.scope_model ?? window.label, Boolean(window.label_is_key));
     if (window.kind === 'model_session') return t('settings.models.quota.window.modelSession', { model }) as string;
     if (window.kind === 'model_weekly') return t('settings.models.quota.window.model', { model }) as string;
+    if (window.label === 'primary_window') return t('settings.models.quota.window.primary') as string;
+    if (window.label === 'secondary_window') return t('settings.models.quota.window.secondary') as string;
     return upstreamName(window.label, Boolean(window.label_is_key));
   }, [t, upstreamName]);
   const windowHint = React.useCallback((window: QuotaWindow) => {

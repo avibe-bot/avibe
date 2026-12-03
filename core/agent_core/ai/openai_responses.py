@@ -1286,6 +1286,22 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                 terminal = assembler.terminal(assembler.incomplete())
                 if terminal is not None:
                     yield terminal
+            observation = request.thread_observation
+            if self._gateway and observation and observation.session_id:
+                from core.agent_core.ai import responses_native
+                if responses_native.admitted(request, wire):
+                    driver = responses_native.drive(self._client, request, wire, cancel, assembler, translate,
+                        lambda m: _message_to_response(m, request.supports_images, loaded_images), self._served_hop_resolver)
+                    try:
+                        async for event in driver:
+                            yield event
+                    finally:
+                        await driver.aclose()
+                    return
+                responses_native.forget(observation.session_id)
+            def full_http_sent(n: int) -> None:
+                observation.attempts.append({"mode":"direct_full", "reason":"no_admission" if not request.endpoint.native_responses_grant else "ineligible_request", "input_items":len(wire.body["input"]), "client_body_bytes":n, "engine_create_bytes":None})
+
             driver = drive_sse_stream(
                 self._client,
                 method="POST",
@@ -1298,6 +1314,8 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                 resolver=self._served_hop_resolver,
                 gateway=self._gateway,
                 translate=translate,
+                successful_wires=request.successful_wires,
+                on_send=full_http_sent if observation and observation.session_id else None,
             )
             try:
                 async for event in driver:
@@ -1323,18 +1341,31 @@ def build_responses_payload(
     *,
     loaded_images: Mapping[str, LoadedImage] | None = None,
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "model": request.endpoint.model_id,
-        "instructions": request.system,
-        "input": [
-            item
-            for message in messages
-            for item in _message_to_response(message, request.supports_images, loaded_images)
-        ],
-        "max_output_tokens": request.max_tokens,
-        "stream": True,
-        "store": False,
-    }
+    input_items = [
+        item
+        for message in messages
+        for item in _message_to_response(message, request.supports_images, loaded_images)
+    ]
+    payload: dict[str, Any] = {"model": request.endpoint.model_id}
+    if request.endpoint.developer_instructions_wire:
+        if request.system:
+            input_items.insert(
+                0,
+                {
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": request.system}],
+                },
+            )
+    else:
+        payload["instructions"] = request.system
+    payload.update(
+        {
+            "input": input_items,
+            "max_output_tokens": request.max_tokens,
+            "stream": True,
+            "store": False,
+        }
+    )
     if request.endpoint.cache_ttl_wire and request.endpoint.cache_ttl in {"30m", "12h"}:
         payload["prompt_cache_options"] = {"ttl": request.endpoint.cache_ttl}
     # A hosted tool this hop runs natively is sent as the provider's declaration in its spec's place (§4.1).
@@ -1569,7 +1600,10 @@ def _add_hosted_call(
     """
 
     tool = responses_hosted_tool(item)
-    if tool is None or tool not in hosted or assembler.source_id is None:
+    if tool is None:
+        return
+    source_id = assembler.observe_hosted_call()
+    if tool not in hosted or source_id is None:
         return
     current = assembler.hosted_block_at(output_index)
     if backfill and current is not None and current.record.status != "pending":
@@ -1577,7 +1611,7 @@ def _add_hosted_call(
     assembler.hosted_block(
         output_index,
         responses_hosted_block(
-            item, source_id=assembler.source_id, call_id=f"hosted_{output_index}", finished=finished
+            item, source_id=source_id, call_id=f"hosted_{output_index}", finished=finished
         ),
     )
 

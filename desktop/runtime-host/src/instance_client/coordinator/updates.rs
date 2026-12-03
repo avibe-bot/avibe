@@ -53,7 +53,27 @@ impl CommittedUpdate {
     fn origin(&self) -> Url {
         self.jar.lock().expect("instance jar").1.origin.clone()
     }
-    fn adopt(&self, cookies: Vec<cookie::Cookie<'static>>) -> bool {
+    /// The jar as it is now, for a new opening of its instance to check.
+    pub(super) fn session(&self) -> NativeSession {
+        self.jar.lock().expect("instance jar").1.clone()
+    }
+    /// Signs this session out of its instance, as its own page would, as far
+    /// as the instance can be reached. Nothing waits on it.
+    pub(super) async fn sign_out(&self) {
+        let mut session = self.session();
+        session.unfenced();
+        let mut headers = HeaderMap::new();
+        if let Some(token) = session
+            .cookie_value("vibe_csrf_token")
+            .and_then(|token| HeaderValue::from_str(&token).ok())
+        {
+            headers.insert("x-vibe-csrf-token", token);
+        }
+        let _ = session
+            .request_with_headers(Method::POST, "/auth/logout", Some(json!({})), headers)
+            .await;
+    }
+    pub(super) fn adopt(&self, cookies: Vec<cookie::Cookie<'static>>) -> bool {
         let mut jar = self.jar.lock().expect("instance jar");
         let origin = jar.1.origin.clone();
         let cookies: Vec<_> = cookies
@@ -294,7 +314,10 @@ impl Coordinator {
             match &result {
                 Ok((snapshot, can_manage)) => {
                     update.status = Status::Ready;
-                    update.snapshot = Some(snapshot.clone());
+                    update.snapshot = Some(instance_update::keep_checked_offer(
+                        snapshot.clone(),
+                        update.checked.as_ref(),
+                    ));
                     update.can_manage = *can_manage;
                     update.fetched_at = Some(instance_update::now());
                 }
@@ -383,9 +406,12 @@ impl Coordinator {
                 if snapshot["has_update"] != true || snapshot["latest"].as_str() != Some(target.as_str()) {
                     return Err(ClientError::new("target_mismatch"));
                 }
+                // Both owners install exactly this version: a standalone Runtime
+                // refuses one it does not publish; one that predates the field
+                // installs the offer its own version read shows.
+                body["target_version"] = json!(target);
                 if snapshot["managed_by"] == "desktop" {
                     path = "/api/desktop/update/request";
-                    body["target_version"] = json!(target);
                 }
             }
             update.request_seen = false;
@@ -442,6 +468,14 @@ impl Coordinator {
             receipt.updated_at = instance_update::now();
             if let Ok(Outcome::Ok(reply)) = &outcome {
                 update.install_ref = reply["request_id"].as_str().map(str::to_owned);
+                // A standalone Runtime answers a check (or a channel switch) at once.
+                // Its offer may be a silent release that its unprompted version
+                // reads leave out; later reads keep it (`keep_checked_offer`).
+                if matches!(kind, Action::Check | Action::Prereleases) {
+                    if let Ok(checked) = instance_update::snapshot(&reply["snapshot"]) {
+                        update.checked = Some(checked);
+                    }
+                }
             }
             if failure.as_deref() == Some("instance_unauthorized") {
                 update.status = Status::Unauthorized;

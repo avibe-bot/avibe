@@ -57,8 +57,11 @@ from tests.scenario_harness.auth_setup import AuthSetupScenarioHarness, CliComma
 from tests.scenario_harness.core import ScenarioExpect, ScenarioRunner, ScenarioStep
 from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_session_cookie
 from tests.test_desktop_local_instance import desktop_host as desktop_host
-from tests.test_personal_claims import claim_peer as claim_peer, owner_browser as owner_browser
+from tests.test_personal_claims import claim_peer as claim_peer, owner_browser as owner_browser, service_adoptions as service_adoptions
 from tests.test_pairing_recovery import pairing_host as pairing_host
+from tests.test_claim_wire_rebind import issuer as issuer
+from tests.test_rebind_routes import machine as rebind_machine
+from tests.test_remote_rebind_cli import bound_terminal as bound_terminal, terminal as terminal
 from storage import remote_access_authorization_service
 from tests.scenario_harness.model_hub_native_oauth import (
     CustodiedNativeOAuthScenarioHarness,
@@ -111,7 +114,7 @@ def _guard_native_auth_boundaries(monkeypatch, _isolate_vibe_remote_home):
     CliCommandObservations().bind(monkeypatch)
 
 
-def test_personal_claim_redirect_through_pairing_journal(claim_peer, owner_browser, monkeypatch):
+def test_personal_claim_redirect_through_pairing_journal(claim_peer, owner_browser, service_adoptions):
     """AUTH-SETUP-914: browser return, subject acceptance, key redemption and local publication.
 
     The owner's browser may be on this machine or another computer on an admitted home network."""
@@ -119,11 +122,9 @@ def test_personal_claim_redirect_through_pairing_journal(claim_peer, owner_brows
     import base64
     import time
     from tests.test_personal_claims import _assert_bad_return, _start, callback_proof
-    from vibe import remote_access, ui_server
+    from vibe import remote_access
     from config.v2_config import V2Config
 
-    monitored = []
-    monkeypatch.setattr(ui_server, "_ensure_remote_access_monitoring", lambda: monitored.append(V2Config.load().remote_access.vibe_cloud.instance_id))
     origin, environ = owner_browser
     client = app.test_client()
     start = _start(client, origin, environ)
@@ -142,15 +143,25 @@ def test_personal_claim_redirect_through_pairing_journal(claim_peer, owner_brows
     callback = client.get(url, base_url=origin, environ_base=environ)
     assert callback.status_code == 303 and callback.headers["Location"] == "/settings/remote-access"
     assert callback.headers["Referrer-Policy"] == "no-referrer"
-    _assert_bad_return(client.get(url, base_url=origin, environ_base=environ))
+    # Wait for publication and completion on the computer, not by disclosing
+    # the result to the now-retired private origin. A replay is checked below
+    # only after publication, so worker scheduling cannot change its meaning.
     end = time.monotonic() + 8
     while time.monotonic() < end:
-        outcome = client.get("/api/remote-access/claims/" + ident, base_url=origin, environ_base=environ).get_json()
-        if outcome["state"] in ("error", "bound"):
+        outcome = client.get('/api/remote-access/claims/' + ident, base_url='http://localhost').get_json()
+        if outcome['state'] in ('error', 'bound'):
             break
         time.sleep(.02)
-    assert outcome["state"] == "bound", outcome
-    assert monitored == ["inst_A"]
+    assert outcome['state'] == 'bound', outcome
+    replay = client.get(url, base_url=origin, environ_base=environ)
+    if environ:
+        poll = client.get('/api/remote-access/claims/' + ident, base_url=origin, environ_base=environ)
+        assert poll.status_code == replay.status_code == 503
+        assert poll.get_json() == replay.get_json() == {'ok': False, 'error': 'remote_access_host_mismatch'}
+        assert 'Location' not in replay.headers
+    else:
+        _assert_bad_return(replay)
+    assert service_adoptions == ["inst_A"]
     assert outcome["account"] == {"email": "actual@fixture.test"} and outcome["hostname"] == "fixture.avibe.bot"
     assert claim_peer.decisions == ["owner-id"]
     cloud = V2Config.load().remote_access.vibe_cloud
@@ -160,16 +171,170 @@ def test_personal_claim_redirect_through_pairing_journal(claim_peer, owner_brows
     assert all(s not in str(outcome) for s in (state, claim_peer.key, claim_peer.calls[-1][1]["code_verifier"], cloud.session_secret))
 
 
+def _constrained_browser_return(peer):
+    from tests.test_personal_claims import callback_proof
+    from tests.test_rebind_routes import ROOT as claims_path, ORIGIN
+
+    client = app.test_client()
+    headers = csrf_headers(client, base_url=ORIGIN)
+    start = client.post(claims_path, base_url=ORIGIN, headers=headers, json={})
+    assert start.status_code == 201
+    body = start.get_json()
+    assert peer.calls[0][1]['predecessor']['instance_id'] == 'inst_A'
+    returned = client.get('/remote/claim/callback', base_url=ORIGIN, params={
+        'claim_id': body['claim_id'], 'state': callback_proof(body), 'callback_token': 'A' * 43})
+    assert returned.status_code == 303 and returned.headers['Location'] == '/settings/remote-access'
+    path = claims_path + '/' + body['claim_id']
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        response = client.get(path, base_url=ORIGIN)
+        assert response.status_code == 200
+        view = response.get_json()
+        if view['state'] in ('error', 'bound'):
+            return client, headers, path, view
+        time.sleep(.02)
+    pytest.fail('constrained claim did not reach a terminal state')
+
+
+def test_constrained_browser_rebind_publishes_replacement(rebind_machine):
+    """AUTH-SETUP-213: the initiating local browser completes a predecessor-constrained rebind."""
+    peer, redeems = rebind_machine
+    before = V2Config.load().remote_access.vibe_cloud
+    client, _, _, outcome = _constrained_browser_return(peer)
+    assert outcome['state'] == 'bound' and outcome['binding_disposition'] == 'existing'
+    after = V2Config.load().remote_access.vibe_cloud
+    assert after.instance_id == before.instance_id and after.instance_secret != before.instance_secret
+    assert not before.enabled and not after.enabled
+    assert len(redeems) == 1 and redeems[0]['redeem_request_id']
+    assert client.get('/api/remote-access/rebind').get_json()['binding_state'] == 'bound'
+    assert remote_access._read_pending_pairing_record() == (None, None)
+
+
+def test_constrained_browser_refusal_then_confirmed_reset(rebind_machine, monkeypatch):
+    """AUTH-SETUP-214: a qualified refusal offers reset; preview alone never detaches the machine."""
+    from tests.test_rebind_routes import ORIGIN
+    from vibe import binding_admission, desktop_local_instance, direct_certificates
+
+    peer, redeems = rebind_machine
+    before = V2Config.load().remote_access.vibe_cloud
+    peer.outcomes.append((409, {'error': 'installation_unverified', 'recovery': 'reset_as_new',
+                                'reason': 'predecessor_unrecoverable'}, None))
+    monkeypatch.setattr(remote_access, 'stop', lambda _: {'ok': True})
+    monkeypatch.setattr(remote_access, '_stop_direct_lifecycle_before_pairing_discard', lambda _: None)
+    monkeypatch.setattr(direct_certificates, 'discard_direct_certificates', lambda: None)
+    from vibe import binding_unbind
+    sends = []
+    monkeypatch.setattr(binding_unbind, 'send_original', lambda cfg, op, **kw: sends.append(op) or 'unbound')
+    client, headers, path, outcome = _constrained_browser_return(peer)
+    assert outcome['state'] == 'error' and outcome['reason_code'] == 'predecessor_unrecoverable'
+    status = '/api/remote-access/rebind'
+    assert client.get(status, base_url=ORIGIN).get_json()['next_action'] == 'confirm_as_new'
+    reset = path + '/reset/unbind'  # Bind as a new computer deletes on avibe.bot first.
+    preview = client.post(reset + '/preview', base_url=ORIGIN, headers=headers, json={})
+    assert preview.status_code == 200
+    assert V2Config.load().remote_access.vibe_cloud == before and desktop_local_instance._installation_id()
+    assert not binding_admission.reset_in_progress()
+    proof = {'confirmation_id': preview.get_json()['confirmation_id']}
+    response = client.post(reset, base_url=ORIGIN, headers=headers, json=proof)
+    assert response.status_code == 202 and response.get_json() == {'state': 'unbinding'} and not sends
+    remote_access._drive_pending_pairing()
+    assert len(sends) == 1
+    assert client.get(status, base_url=ORIGIN).get_json()['binding_state'] == 'unpaired'
+    assert not desktop_local_instance._installation_id() and not V2Config.load().remote_access.vibe_cloud.instance_secret
+    assert client.post(reset, base_url=ORIGIN, headers=headers, json=proof).status_code == 409
+    assert not redeems and not binding_admission.reset_in_progress()
+
+
+def test_cancel_at_avibe_bot_returns_the_initiating_browser_to_a_declined_rebind(rebind_machine):
+    """AUTH-SETUP-215: cancelled on avibe.bot, the initiating browser comes back to a declined attempt."""
+    from tests.test_personal_claims import callback_proof
+    from tests.test_rebind_routes import ROOT as claims_path, ORIGIN
+
+    peer, redeems = rebind_machine
+    before = V2Config.load().remote_access.vibe_cloud
+    client = app.test_client()
+    headers = csrf_headers(client, base_url=ORIGIN)
+    body = client.post(claims_path, base_url=ORIGIN, headers=headers, json={}).get_json()
+    sent = len(peer.calls)
+    back = client.get('/remote/claim/callback', base_url=ORIGIN, params={
+        'claim_id': body['claim_id'], 'state': callback_proof(body), 'outcome': 'declined'})
+    assert back.status_code == 303 and back.headers['Location'] == '/settings/remote-access'
+    path = claims_path + '/' + body['claim_id']
+    deadline = time.monotonic() + 5
+    while (view := client.get(path, base_url=ORIGIN).get_json())['state'] not in ('declined', 'error', 'bound'):
+        assert time.monotonic() < deadline
+        time.sleep(.02)
+    assert (view['state'], view['code']) == ('declined', 'declined')
+    # Declined there already: nothing more asked of avibe.bot, nothing redeemed, the binding untouched.
+    assert len(peer.calls) == sent and not redeems
+    assert V2Config.load().remote_access.vibe_cloud == before
+    status = client.get('/api/remote-access/rebind', base_url=ORIGIN).get_json()
+    assert status['binding_state'] == 'bound' and status['can_start']
+    assert remote_access._read_pending_pairing_record() == (None, None)
+
+
+def test_terminal_rebind_resets_on_a_typed_yes_then_binds_the_accepted_account(bound_terminal, monkeypatch, capsys):
+    """AUTH-SETUP-212: the command as typed, through the parser, admission and dispatch.
+
+    Real reset, link claim, guarded redemption and publication in an isolated data
+    root; only avibe.bot and the connector are peers. Two answers are typed: the
+    word that discards the binding, then the acceptance of the account and domain
+    avibe.bot reported. Read back through `vibe remote status`."""
+    from config.v2_config import V2Config
+    from vibe import binding_admission, cli, desktop_local_instance, remote_access
+
+    def vibe(*argv):
+        monkeypatch.setattr(sys, "argv", ["vibe", *argv])
+        with pytest.raises(SystemExit) as stopped:
+            cli.main()
+        return stopped.value.code, capsys.readouterr()
+
+    before = V2Config.load().remote_access.vibe_cloud
+    old_identity, old_session = desktop_local_instance._installation_id(), before.session_secret
+    code, shown = vibe("remote", "status")
+    assert code == 0 and "Paired: yes" in shown.out and "Binding:" not in shown.out
+
+    # Declining first: the same command, nothing discarded, no request to avibe.bot.
+    bound_terminal.answers = [""]
+    code, shown = vibe("remote", "rebind")
+    assert code == 0 and shown.out.rstrip().endswith("This computer's binding is as it was.")
+    assert desktop_local_instance._installation_id() == old_identity and not bound_terminal.peer.calls
+
+    bound_terminal.answers = ["yes", "y"]
+    code, shown = vibe("remote", "rebind")
+    assert code == 0 and not shown.err
+    out = shown.out
+    assert out.index("You lose:") < out.index("Type yes to bind as a new computer.") < out.index("no longer bound to any Avibe")
+    assert out.index("https://avibe.bot/connect/ABCD234567") < out.index("Account: actual@fixture.test") < out.index("Bound.")
+    assert [prompt[:8] for prompt in bound_terminal.prompts] == ["Type yes", "Type yes", "Bind thi"]
+    assert bound_terminal.peer.decisions == ["owner-id"]
+
+    # A new computer to avibe.bot: a new identity and new session authority, the same workspace root.
+    cloud = V2Config.load().remote_access.vibe_cloud
+    assert cloud.instance_id == "inst_A" and cloud.is_runtime_paired() and cloud.session_secret != old_session
+    new_identity = desktop_local_instance._installation_id()
+    assert new_identity and new_identity != old_identity
+    assert bound_terminal.peer.calls[0][1]["installation_id"] == new_identity
+    assert remote_access._read_pending_pairing_record() == (None, None) and not binding_admission.reset_in_progress()
+    code, shown = vibe("remote", "status", "--json")
+    assert code == 0 and json.loads(shown.out)["paired"] is True and "binding_state" not in shown.out
+    assert all(secret not in out for secret in (old_identity, new_identity, cloud.session_secret, cloud.instance_secret,
+                                                 bound_terminal.peer.key, bound_terminal.peer.calls[-1][1]["code_verifier"]))
+
+
 @pytest.mark.parametrize("instance_kind", ["personal", "organization"])
-def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(monkeypatch, tmp_path, instance_kind):
+@pytest.mark.parametrize("stable_owner", [False, True], ids=["email-cloud", "subject-cloud"])
+def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(monkeypatch, tmp_path, instance_kind, stable_owner):
     """AUTH-SETUP-186: real producers/consumers; fake phone, policy and push only.
 
     Personal and shared organization instances follow the same closed loop: who may reach
     the instance is the owner's own access setting, not a Health eligibility rule."""
     from sqlalchemy import select
     from core import web_push
+    from core.caller_context import caller_env_for_platform_payload
     from core.handlers import mobile_health
-    from storage import mobile_store, web_push_service
+    from modules.im import MessageContext
+    from storage import mobile_store, resource_access_service, web_push_service
     from storage.db import get_cached_sqlite_engine
     from storage.models import agent_sessions, messages
     from storage.settings_service import upsert_scope
@@ -181,6 +346,12 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(monkeypat
     config = _save_config(tmp_path, paired=True, instance_kind=instance_kind)
     config.language = "zh"
     config.save()
+    transition = remote_access_authorization_service.begin_instance_binding_transition(
+        instance_id=IDENTITY['id'], instance_kind=instance_kind,
+    )
+    assert remote_access_authorization_service.complete_instance_binding_transition(
+        instance_id=IDENTITY['id'], instance_kind=instance_kind, generation=transition['generation'],
+    )
     organization = instance_kind == "organization"
     projection = {
         "instance": {"id": IDENTITY["id"], "name": IDENTITY["name"], "access_mode": "allowlist",
@@ -189,6 +360,8 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(monkeypat
             {"kind": "email", "value": "colleague@example.test", "role": "member"},
         ] if organization else []},
     }
+    if stable_owner:
+        projection["access"]["owner"] = {"user_id": "synthetic-owner", "email": None}
     monkeypatch.setattr(permissions, "get_current_permissions", lambda *_a: SimpleNamespace(
         source="live", projection=projection,
     ))
@@ -217,8 +390,20 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(monkeypat
         )
     sent = []
     monkeypatch.setattr(web_push, "send_web_push", lambda **kwargs: sent.append(kwargs["payload"]))
-    monkeypatch.setenv("AVIBE_SESSION_ID", session_id)
-    monkeypatch.setenv("AVIBE_CALLER_REMOTE", "1")
+    # The Agent represents the signed-in Workbench owner; the Session label and
+    # a remote flag alone carry no account. Use the same snapshot/env producers as Chat.
+    cookie = remote_session_cookie(config, IDENTITY['owner'], 'synthetic-owner')
+    signed = remote_access.parse_session_cookie(config, cookie)
+    assert signed is not None and signed['sub'] == 'synthetic-owner'
+    actor = resource_access_service.current_resource_context(signed, is_remote=True)
+    env = caller_env_for_platform_payload(
+        {'agent_session_id': session_id,
+         'message_metadata': resource_access_service.metadata_with_resource_user_context({}, actor)},
+        message=MessageContext(platform='avibe', channel_id=session_id, user_id=f'remote:{actor.subject}'),
+    )
+    assert env['AVIBE_CALLER_REMOTE'] == '1' and 'AVIBE_CALLER_RESOURCE_CONTEXT' in env
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
     monkeypatch.setenv("AVIBE_AGENT_NAME", "伙伴")
     store = mobile_store.MobileStore()
     client = app.test_client()
@@ -283,6 +468,50 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(monkeypat
         assert response.status_code == 200
         status = client.get(f"/api/mobile/requests/{h.request['id']}").get_json()
         assert status["state"] == "succeeded" and "987654321" not in json.dumps(status)
+        if stable_owner:
+            projection["access"]["owner"]["email"] = "changed@example.test"
+            assert cli_mobile.execute(cli.build_parser().parse_args(["mobile", "health", "status"]))["read_allowed"]
+
+    def confirm_heart_metrics_without_replacing_device(h):
+        # AUTH-SETUP-186: CLI -> owner card/code -> authenticated manifest ->
+        # upload/receipt -> local CLI. The original credential and values survive.
+        from core.mobile_health_contract import METRICS
+        from tests.test_mobile_health import heart_manifest
+        names = ["heart_rate", "resting_heart_rate", "hrv"]
+        args = cli.build_parser().parse_args([
+            "mobile", "health", "connect", "--no-callback",
+        ])
+        request = cli_mobile.execute(args)["request"]
+        assert request["minimum_health_version"] == 2
+        pairing = client.post("/api/mobile/pairings", json={"request_id": request["id"]},
+                              headers=csrf_headers(client)).get_json()
+        assert pairing["supported_metrics"] == list(METRICS) and pairing["expansion"]
+        response = client.put("/api/mobile/device/v1/manifest", headers=h.auth,
+            json=heart_manifest(list(METRICS),
+                                pairing_code=pairing["pairing_code"], request_id=request["id"]))
+        assert response.status_code == 200
+        claim = client.post("/api/mobile/device/v1/requests/claim", headers=h.auth,
+            json={"wait_seconds": 0, "max": 1, "request_id": request["id"]}).get_json()["requests"][0]
+        additions = [m for m in METRICS if m not in ["steps", "sleep"]]
+        assert request["metrics"] == additions
+        payload = upload_payload(seq=2, names=tuple(additions), empty=True)
+        values = dict(zip(names, [
+            {"min_bpm": 50, "average_bpm": 72.5, "max_bpm": 140}, {"bpm": 55}, {"sdnn_ms": 42.5},
+        ]))
+        for item in payload["items"]:
+            if item["metric"] in values:
+                item.update(value=values[item["metric"]], availability="ok",
+                            latest_sample_end_at="2026-11-18T07:00:00+08:00")
+        assert client.put("/api/mobile/device/v1/health/days", headers=h.auth, json=payload).status_code == 200
+        result = client.post(f"/api/mobile/device/v1/requests/{request['id']}/result", headers=h.auth,
+            json={"claim_token": claim["claim_token"], "outcome": "succeeded",
+                  "result": {"metrics": {name: "ok" if name in names else "empty" for name in additions}}})
+        assert result.status_code == 200
+        data = cli_mobile.execute(cli.build_parser().parse_args([
+            "mobile", "health", "read", "--metric", ",".join(names), "--period", "today",
+        ]))["metrics"]
+        assert data["hrv"]["items"][0]["value"] == {"sdnn_ms": 42.5}
+        assert not data["hrv"]["confirmation_required"]
 
     def read_and_revoke(h):
         args = cli.build_parser().parse_args([
@@ -307,11 +536,12 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(monkeypat
         ScenarioStep("abandon-native-before-pair", abandon_before_pair),
         ScenarioStep("pair-and-claim-same-request", pair),
         ScenarioStep("upload-before-status-result", upload_and_complete),
+        ScenarioStep("expand-heart-metrics-in-place", confirm_heart_metrics_without_replacing_device),
         ScenarioStep("local-agent-read-and-revoke", read_and_revoke),
     ))
     ScenarioExpect.step_history(runner, [
         "connect-and-persist-card", "abandon-native-before-pair", "pair-and-claim-same-request",
-        "upload-before-status-result", "local-agent-read-and-revoke",
+        "upload-before-status-result", "expand-heart-metrics-in-place", "local-agent-read-and-revoke",
     ])
 
 
@@ -1864,8 +2094,25 @@ def test_organization_remote_session_idles_out_renews_daily_and_ends_at_the_cap(
     _remote_session_lifetime_scenario(monkeypatch, tmp_path, "organization", 7 * 24 * 60 * 60)
 
 
+@pytest.fixture
+def device_owner_permissions(monkeypatch):
+    """The Devices list now contacts the paired issuer, as well as the sign-in endpoints."""
+    from vibe import permissions
+    monkeypatch.setattr(permissions, '_get_current_permissions', lambda cfg: SimpleNamespace(
+        source='live', projection={'instance': {'id': cfg.remote_access.vibe_cloud.instance_id},
+                                   'access': {'owner': {'user_id': 'owner-1'}}}))
+    grants = dict(_REMOTE_SESSION_OWNER_CLAIMS)
+
+    def device_request(cfg, method, suffix, payload, **_):
+        assert (method, suffix, payload['sub']) == ('POST', 'authorization-context', grants.get('sub', 'owner-1'))
+        return {**grants, **payload, 'instance_kind': 'personal'}
+
+    monkeypatch.setattr(remote_access, '_device_json_request', device_request)
+    return grants
+
+
 @pytest.mark.parametrize('caller_source', ['owner', 'email'])
-def test_device_account_signout_from_verified_exchange(monkeypatch, tmp_path, caller_source):
+def test_device_account_signout_from_verified_exchange(monkeypatch, tmp_path, caller_source, device_owner_permissions):
     """Scenario: AUTH-SETUP-915. The exchange, nonce, enrollment, routes and worker are real."""
     import jwt
     from cryptography.hazmat.primitives.asymmetric import rsa
@@ -1899,6 +2146,7 @@ def test_device_account_signout_from_verified_exchange(monkeypatch, tmp_path, ca
     for client, ref in ((a, ref_a), (b, ref_b)):
         response = callback(client, ref, source=caller_source if client is b else 'owner')
         assert response.status_code == 302 and ref not in _remote_session_set_cookie(response)[0]
+    device_owner_permissions['vibe_instance_access_source'] = caller_source
     def view():
         return b.get('/api/devices', base_url=origin).get_json()
     target = next(row['id'] for row in view()['mine'] if row['kind'] != 'host' and not row['current'])
@@ -1941,6 +2189,190 @@ def test_device_account_signout_from_verified_exchange(monkeypatch, tmp_path, ca
     history, = view()['recent_sign_outs']
     assert history['operation_id'] == receipt['operation_id'] and history['account_results'][0]['status'] == 'accepted'
     assert b.get('/api/session', base_url=origin).get_json()['authenticated'] is True
+
+
+
+@pytest.mark.parametrize('role', ['viewer', 'editor', 'member', 'owner'])
+def test_signed_account_reports_iphone_and_enrolls_then_withdraws_channel(monkeypatch, tmp_path, device_owner_permissions, role):
+    """Scenario: AUTH-SETUP-935. The cookie, installation report and channel registry are real."""
+    import base64
+    import hashlib
+    import secrets
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from tests.device_channel_fixture import enable_channel
+    from vibe import ui_device_channel_routes as routes
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    enable_channel(monkeypatch)
+    cfg = _save_remote_session_authorization_config('personal')
+    cloud = cfg.remote_access.vibe_cloud
+    cloud.issuer = 'https://issuer.invalid'
+    cloud.token_endpoint = cloud.issuer + '/token'
+    cloud.jwks_uri = cloud.issuer + '/keys'
+    cfg.save()
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    monkeypatch.setattr(remote_access, 'PyJWKClient', lambda _: SimpleNamespace(
+        get_signing_key_from_jwt=lambda _: SimpleNamespace(key=key.public_key())))
+    page, native = app.test_client(), app.test_client()
+    origin = cloud.public_url
+    authorize = httpx.URL(page.get('/auth/login?next=/inbox', base_url=origin).headers['Location'])
+    subject = 'owner-1' if role == 'owner' else 'phone-account'
+    device_owner_permissions.update(sub=subject, vibe_instance_role=role,
+                                    vibe_instance_access_source='owner' if role == 'owner' else 'email')
+    claims = {**device_owner_permissions, 'iss': cloud.issuer, 'aud': cloud.client_id,
+              'email': 'phone@example.invalid', 'email_verified': True,
+              'nonce': authorize.params['nonce'], 'exp': int(time.time()) + 300}
+    signed = jwt.encode(claims, key, algorithm='RS256')
+    monkeypatch.setattr(remote_access.requests, 'post', lambda *a, **kw: SimpleNamespace(
+        raise_for_status=lambda: None, json=lambda: {'id_token': signed}))
+    callback = page.get('/auth/callback', base_url=origin,
+                        params={'state': authorize.params['state'], 'code': 'fixture'})
+    assert callback.status_code == 302 and _remote_session_set_cookie(callback)
+    assert page.get('/api/session', base_url=origin).get_json()['authenticated'] is True
+
+    def signed_post(path, data):
+        return page.post(path, base_url=origin, headers=csrf_headers(page, origin), json=data)
+
+    report = signed_post('/api/devices/self', {'kind': 'iphone_app', 'display_name': 'Scenario iPhone',
+                         'installation_id': 'scenario-phone', 'aliases': [], 'app_version': '1.0 (42)',
+                         'system_version': 'iOS 26.1'})
+    assert report.status_code == 200, report.text
+    current, = [row for row in page.get('/api/devices', base_url=origin).get_json()['mine']
+                if row['kind'] == 'iphone_app' and row['current']]
+    credential = secrets.token_urlsafe(32)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(credential.encode()).digest()).decode().rstrip('=')
+    issued = signed_post(routes.SIGNED_LINK_PATH, {'challenge': challenge})
+    assert issued.status_code == 200, issued.text
+    redeemed = native.post(routes.REDEEM_PATH, base_url=origin,
+                           json={'code': issued.get_json()['code'], 'credential': credential})
+    assert redeemed.status_code == 200, redeemed.text
+    assert redeemed.get_json()['device_id'] == current['id']
+    auth = {'Authorization': 'Bearer ' + credential}
+    manifest = {'contract': 1, 'app_version': '1', 'os_version': '1', 'timezone': 'UTC',
+                'capabilities': {'alarm': 'authorized'}}
+    from core.handlers import devices
+    monkeypatch.setattr(devices, '_existing_store', lambda: pytest.fail('manifest opened private Health storage'))
+    live = native.put(routes.MANIFEST_PATH, base_url=origin, headers=auth, json=manifest)
+    assert live.status_code == 200, live.text
+    recovered = live.get_json()
+    assert (recovered['device_id'], recovered['link_epoch']) == (current['id'], redeemed.get_json()['link_epoch'])
+    assert 'grant_id' not in recovered and 'history' not in recovered
+    closed = native.delete(routes.LINK_PATH, base_url=origin, headers=auth)
+    assert closed.status_code == 204 and not closed.content
+    ended = native.put(routes.MANIFEST_PATH, base_url=origin, headers=auth, json=manifest)
+    assert ended.status_code == 403 and ended.get_json()['code'] == 'link_revoked'
+
+
+def test_the_same_browser_signing_in_again_keeps_one_device_row(monkeypatch, tmp_path, device_owner_permissions):
+    """Scenario: AUTH-SETUP-917. The handshake, id_token verification, registry and routes are real."""
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from tests.test_device_relogin import set_authorization
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    cfg = _save_remote_session_authorization_config('personal')
+    cloud = cfg.remote_access.vibe_cloud
+    cloud.issuer, cloud.token_endpoint, cloud.jwks_uri = 'https://issuer.invalid', 'https://issuer.invalid/token', 'https://issuer.invalid/keys'
+    cfg.save()
+    with ui_server._auth_ratelimit_lock:
+        ui_server._auth_ratelimit.clear()
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    monkeypatch.setattr(remote_access, 'PyJWKClient', lambda _: SimpleNamespace(
+        get_signing_key_from_jwt=lambda _: SimpleNamespace(key=key.public_key())))
+    published = []
+    monkeypatch.setattr(remote_access, 'publish_browser_session_revoked', published.append)
+    origin = cloud.public_url
+
+    def begin(client):
+        return httpx.URL(client.get('/auth/login?next=/inbox', base_url=origin).headers['Location'])
+
+    def complete(client, authorize):
+        claims = {**_REMOTE_SESSION_OWNER_CLAIMS, 'iss': cloud.issuer, 'aud': cloud.client_id, 'sub': 'owner-1',
+                  'email': 'owner@example.com', 'email_verified': True, 'nonce': authorize.params['nonce'],
+                  'exp': int(time.time()) + 300}
+        token = jwt.encode(claims, key, algorithm='RS256')
+        monkeypatch.setattr(remote_access.requests, 'post', lambda *args, **kwargs: SimpleNamespace(
+            raise_for_status=lambda: None, json=lambda: {'id_token': token}))
+        response = client.get('/auth/callback', base_url=origin, params={'code': 'fixture', 'state': authorize.params['state']})
+        assert response.status_code == 302
+        return _remote_session_set_cookie(response)[0]
+
+    def rows(client):
+        return sorted(row['id'] for row in client.get('/api/devices', base_url=origin).get_json()['mine'] if row['kind'] != 'host')
+
+    def signed_in(cookie):
+        probe = app.test_client()
+        probe.set_cookie(remote_access.SESSION_COOKIE_NAME, cookie, domain=httpx.URL(origin).host)
+        return probe.get('/api/session', base_url=origin).get_json()['authenticated']
+
+    browser, laptop = app.test_client(), app.test_client()
+    old = complete(browser, begin(browser))
+    complete(laptop, begin(laptop))
+    before = rows(laptop)
+    assert len(before) == 2
+    # The browser's authorization stops being current, so /auth/login starts OAuth with its cookie on.
+    set_authorization(cfg, old, lapsed=True)
+    authorize = begin(browser)
+    set_authorization(cfg, old, lapsed=False)
+    new = complete(browser, authorize)
+    assert new != old and rows(laptop) == before and rows(browser) == before
+    assert signed_in(new) is True and signed_in(old) is False
+    assert published == [remote_access.parse_session_identity(cfg, old, allow_revoked=True)['browser_session_id']]
+
+
+
+def test_an_owner_sign_out_without_a_reference_is_finished_at_the_next_owner_sign_in(monkeypatch, tmp_path, device_owner_permissions):
+    """Scenario: AUTH-SETUP-918. The handshake, id_token verification, registry, routes and worker are real;
+    only avibe.bot's token, keys, permissions and revoke endpoints are fixtures."""
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from tests.test_device_account_signout import fake_issuer
+    from vibe import account_signout_worker
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    cfg = _save_remote_session_authorization_config('personal')
+    cloud = cfg.remote_access.vibe_cloud
+    cloud.issuer, cloud.token_endpoint, cloud.jwks_uri = 'https://issuer.invalid', 'https://issuer.invalid/token', 'https://issuer.invalid/keys'
+    cfg.save()
+    with ui_server._auth_ratelimit_lock:
+        ui_server._auth_ratelimit.clear()
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    monkeypatch.setattr(remote_access, 'PyJWKClient', lambda _: SimpleNamespace(
+        get_signing_key_from_jwt=lambda _: SimpleNamespace(key=key.public_key())))
+    monkeypatch.setattr(remote_access, 'publish_browser_session_revoked', lambda _sid: None)
+    origin = cloud.public_url
+    old_ref, kept_ref, new_ref = 'asr1_' + 'o' * 43, 'asr1_' + 'k' * 43, 'asr1_' + 'n' * 43
+
+    def callback(client, ref):
+        authorize = httpx.URL(client.get('/auth/login?next=/inbox', base_url=origin).headers['Location'])
+        claims = {**_REMOTE_SESSION_OWNER_CLAIMS, 'iss': cloud.issuer, 'aud': cloud.client_id, 'sub': 'owner-1',
+                  'email': 'owner@example.com', 'email_verified': True, 'nonce': authorize.params['nonce'],
+                  'exp': int(time.time()) + 300, **({'avibe_account_session_ref': ref} if ref else {})}
+        token = jwt.encode(claims, key, algorithm='RS256')
+        monkeypatch.setattr(remote_access.requests, 'post', lambda *args, **kwargs: SimpleNamespace(
+            raise_for_status=lambda: None, json=lambda: {'id_token': token}))
+        return client.get('/auth/callback', base_url=origin, params={'code': 'fixture', 'state': authorize.params['state']})
+
+    old_browser, laptop = app.test_client(), app.test_client()
+    # Signed in before this instance recorded account references (as from 3.2.7): no reference.
+    assert callback(old_browser, None).status_code == 302
+    assert callback(laptop, kept_ref).status_code == 302
+    target = next(row['id'] for row in laptop.get('/api/devices', base_url=origin).get_json()['mine']
+                  if row['kind'] != 'host' and not row['current'])
+    result = laptop.post('/api/devices/' + target + '/sign-out', base_url=origin,
+                         headers=csrf_headers(laptop, origin), json={}).get_json()
+    assert result['sign_out_results'][0]['account_results'][0]['reason'] == 'no_reference'
+    # The signed-out browser comes back; avibe.bot signs its account session in silently.
+    ended = callback(old_browser, old_ref)
+    # Refused, and the old cookie is cleared: no session is issued.
+    assert ended.status_code == 403 and _remote_session_set_cookie(ended) == ('', 0)
+    calls = fake_issuer(monkeypatch, 204)
+    assert account_signout_worker.run_once(V2Config.load)
+    assert [call[2] for call in calls] == [{'account_session_ref': old_ref}]
+    # That account session is refused here from now on; a new one (signed in again) is not ended.
+    assert callback(old_browser, old_ref).status_code == 403
+    assert callback(old_browser, new_ref).status_code == 302
+    assert not account_signout_worker.run_once(V2Config.load) and len(calls) == 1
+    assert laptop.get('/api/session', base_url=origin).get_json()['authenticated'] is True
 
 
 def _remote_session_lifetime_scenario(monkeypatch, tmp_path, instance_kind, idle_seconds):
@@ -3486,6 +3918,7 @@ class AgentAuthSetupScenarioTests(unittest.IsolatedAsyncioTestCase):
         web_flow = await harness.service.start_web_setup(
             "codex",
             force_reset=False,
+            owner_ref="protected-source",
         )
         self.addAsyncCleanup(harness.service.cancel_web_flow, web_flow.flow_id)
         await harness.service.start_setup(
@@ -6559,3 +6992,436 @@ def test_desktop_enrollment_recovery_and_relogin_closed_loop(desktop_host, monke
     assert relogin["local"]["remote_access"]["requested"] is False
     assert V2Config.load().remote_access == before
     assert starts == ["唯一实例"]
+
+
+def test_antigravity_auth_settings_and_passive_status_closed_loop(monkeypatch, tmp_path):
+    """Scenario: AUTH-SETUP-932 — Antigravity HTTP settings save, passive status, ADC check, and API-key removal."""
+    from core import agent_auth_service
+    from core.command_runner import SupervisedCommandResult
+    from vibe import api, cli_health, internal_client
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+
+    selected = tmp_path / "bin" / "agy"
+    selected.parent.mkdir(parents=True, exist_ok=True)
+    selected.write_text("#!/bin/sh\necho 1.5.16\n", encoding="utf-8")
+    selected.chmod(0o755)
+
+    async def fake_cli_probe(*, command, **_kwargs):
+        assert command == [str(selected), "--version"]
+        return SupervisedCommandResult(stdout="1.5.16\n", stderr="", exit_code=0, timed_out=False)
+
+    monkeypatch.setattr(cli_health, "run_supervised_command", fake_cli_probe)
+
+    config = V2Config.default()
+    config.agents.antigravity.enabled = True
+    config.agents.antigravity.cli_path = str(selected)
+    config.agents.antigravity.auth_mode = "oauth-personal"
+    config.save()
+
+    probe_state = {"authenticated": False, "calls": []}
+
+    async def fake_passive_probe(binary, *, config=None, auth_mode=None, **_kwargs):
+        probe_state["calls"].append(
+            {
+                "binary": binary,
+                "auth_mode": auth_mode,
+                "api_key": getattr(config, "api_key", None),
+                "base_url": getattr(config, "base_url", None),
+                "gcp_project": getattr(config, "gcp_project", None),
+            }
+        )
+        return {
+            "ok": True,
+            "authenticated": probe_state["authenticated"],
+            "credentials_present": probe_state["authenticated"],
+            "catalog_available": False,
+            "inference_verified": False,
+            "uncertain": False,
+            "auth_methods": list(agent_auth_service.ANTIGRAVITY_AUTH_MODES),
+            "supports_logout": True,
+            "error": None if probe_state["authenticated"] else "not_logged_in",
+        }
+
+    monkeypatch.setattr(agent_auth_service, "probe_antigravity_passive_status", fake_passive_probe)
+    monkeypatch.setattr(api, "restart_backend", lambda *_args, **_kwargs: {"ok": True})
+    monkeypatch.setattr(
+        internal_client,
+        "backend_application",
+        AsyncMock(return_value={"status_code": 200, "body": {"ok": True, "state": "applied", "controller_pid": 99}}),
+    )
+    monkeypatch.setattr(api, "_backend_apply_receipts", {})
+
+    client = app.test_client()
+    headers = csrf_headers(client)
+    runner = ScenarioRunner(SimpleNamespace())
+
+    def initial_passive_unauthenticated(_h):
+        auth = client.get("/api/backend/antigravity/auth").get_json()
+        assert auth["ok"] is True
+        assert auth["authenticated"] is False
+        assert auth["catalog_available"] is False
+        assert auth["inference_verified"] is False
+        conn = client.get("/api/backend/antigravity/connection").get_json()
+        assert conn["auth"] == "none" and conn["ready"] is False
+
+    def save_api_key_and_read_back(_h):
+        saved = client.post(
+            "/api/backend/antigravity/auth",
+            json={
+                "auth_mode": "gemini-api-key",
+                "api_key": "AIza-scenario-key-5678",
+                "base_url": "https://relay.scenario.test/v1",
+            },
+            headers=headers,
+        ).get_json()
+        assert saved["ok"] is True
+        assert saved["auth_mode"] == "gemini-api-key"
+        assert saved["has_api_key"] is True
+        assert saved["base_url"] == "https://relay.scenario.test/v1"
+        assert "AIza-scenario-key-5678" not in json.dumps(saved)
+        assert not (fake_home / ".gemini").exists()
+
+        probe_state["authenticated"] = True
+        auth = client.get("/api/backend/antigravity/auth").get_json()
+        assert auth["authenticated"] is True
+        assert auth["active_auth_mode"] == "gemini-api-key"
+        assert auth["catalog_available"] is False
+        assert auth["inference_verified"] is False
+        conn = client.get("/api/backend/antigravity/connection").get_json()
+        assert conn["auth"] == "api_key" and conn["ready"] is True
+
+    def save_agent_platform_and_detect_adc(_h):
+        saved = client.post(
+            "/api/backend/antigravity/auth",
+            json={
+                "auth_mode": "agent-platform",
+                "gcp_project": "proj-scenario",
+                "gcp_location": "us-central1",
+            },
+            headers=headers,
+        ).get_json()
+        assert saved["ok"] is True
+        assert saved["adc_present"] is False
+        assert saved["adc_command"] == agent_auth_service.ANTIGRAVITY_ADC_LOGIN_COMMAND
+
+        adc_path = fake_home / ".config" / "gcloud" / "application_default_credentials.json"
+        adc_path.parent.mkdir(parents=True, exist_ok=True)
+        adc_path.write_text('{"type":"authorized_user"}', encoding="utf-8")
+        auth = client.get("/api/backend/antigravity/auth").get_json()
+        assert auth["cli_installed"] is True
+        assert auth["cli_version"] == "1.5.16"
+        assert auth["adc_present"] is True
+        assert auth["adc_command"] is None
+        assert auth["gcp_project"] == "proj-scenario"
+
+    def remove_api_key_resets_fields(_h):
+        removed = client.post(
+            "/api/backend/antigravity/auth/api-key/remove",
+            json={},
+            headers=headers,
+        ).get_json()
+        assert removed["ok"] is True
+        persisted = V2Config.load().agents.antigravity
+        assert persisted.api_key is None
+        assert persisted.base_url is None
+
+    steps = [
+        ("initial-passive", initial_passive_unauthenticated),
+        ("save-api-key", save_api_key_and_read_back),
+        ("save-agent-platform", save_agent_platform_and_detect_adc),
+        ("remove-api-key", remove_api_key_resets_fields),
+    ]
+    asyncio.run(runner.run(*(ScenarioStep(name, fn) for name, fn in steps)))
+    ScenarioExpect.step_history(runner, [name for name, _ in steps])
+
+
+def test_antigravity_auth_error_recovery_and_explicit_probe_closed_loop(monkeypatch, tmp_path):
+    """Scenario: AUTH-SETUP-931 — recovery, probe, manual-link Web re-login, callback URL and catalog cutover."""
+    from tests.helpers.antigravity_harness import FakeAgyAuthFixture
+    from modules.im import MessageContext
+    import httpx
+    from vibe import api
+
+    fake_agy = FakeAgyAuthFixture(tmp_path)
+    config = V2Config.default()
+    config.agents.antigravity.enabled = True
+    config.agents.antigravity.cli_path = str(fake_agy.binary)
+    config.agents.antigravity.auth_mode = "oauth-personal"
+    config.save()
+
+    sent_buttons = []
+
+    class _ImStub:
+        async def send_message(self, _ctx, _text):
+            return "m-plain"
+
+        async def send_message_with_buttons(self, _ctx, text, keyboard):
+            sent_buttons.append((text, keyboard.buttons[0][0].callback_data))
+            return "m-btn"
+
+    controller = SimpleNamespace(
+        config=config,
+        im_client=_ImStub(),
+        emit_agent_message=AsyncMock(),
+        agent_service=None,
+        session_handler=None,
+    )
+    service = AgentAuthService(controller)
+    service._post_web_success_hook = lambda _backend: None
+    monkeypatch.setattr(api, "_get_oauth_service", lambda: service)
+
+    from modules.agents import acp
+    from tests.helpers.acp_probe_stub import make_probe_client
+
+    # This suite forbids child processes. Reuse the agy fixture's state and
+    # protocol script through the existing in-process transport boundary.
+    Client, observed = make_probe_client(
+        options=[{"id": "model", "category": "model", "currentValue": "gemini-4-neon", "options": [{"value": "gemini-4-neon"}]}],
+        chunks=[("sess-probe-1", "echo:Hi")],
+        authenticated=lambda: json.loads(fake_agy.state_file.read_text())["authenticated"],
+    )
+    class LoginProbeClient(Client):
+        auth_methods = [{"id": "oauth-personal"}]
+        supports_logout = False
+        supports_list = True
+        agent_info = {"version": "fixture"}
+
+        async def session_list(self):
+            if not json.loads(fake_agy.state_file.read_text())["authenticated"]:
+                raise acp.AcpRpcError(acp.ACP_AUTH_REQUIRED, "Authentication required")
+            return {"sessions": []}
+
+    monkeypatch.setattr(acp, "AcpClient", LoginProbeClient)
+    ctx = MessageContext(user_id="u1", channel_id="c1", platform="slack")
+
+    async def _run():
+        recovered = await service.maybe_emit_auth_recovery_message(
+            ctx,
+            "antigravity",
+            "ACP RPC error -32000: Authentication required",
+        )
+        assert recovered is True
+        assert sent_buttons and sent_buttons[-1][1] == "auth_setup:antigravity"
+
+        fake_agy.set_state(authenticated=False)
+        r_auth = await service.test_web_auth("antigravity", model="gemini-4-neon")
+        assert r_auth["ok"] is False
+        assert r_auth["authenticated"] is False
+        assert r_auth["catalog_available"] is False
+        assert r_auth["inference_verified"] is False
+
+        fake_agy.set_state(authenticated=True)
+        r_bad_model = await service.test_web_auth("antigravity", model="unknown-model")
+        assert r_bad_model["ok"] is False
+        assert r_bad_model["authenticated"] is True
+        assert r_bad_model["catalog_available"] is True
+        assert r_bad_model["inference_verified"] is False
+
+        r_ok = await service.test_web_auth("antigravity", model="gemini-4-neon")
+        assert r_ok["ok"] is True
+        assert r_ok["authenticated"] is True
+        assert r_ok["catalog_available"] is True
+        assert r_ok["inference_verified"] is True
+        assert "echo:Hi" in r_ok["excerpt"]
+
+        from modules.agents.antigravity.models import read_antigravity_live_models
+
+        assert read_antigravity_live_models(config) is None  # The live probe succeeded, but OAuth has no account key.
+        # Exercise the Web wire contract with valid credentials: the HTTP
+        # start must publish the CLI URL and accept code before committing.
+        process = FakeProcess()
+        login_url = "https://accounts.google.com/o/oauth2/auth?state=scenario-relogin"
+        process.stdout = SimpleNamespace(readline=AsyncMock(side_effect=[
+            f"Open URL: {login_url}\nPaste code: ".encode(), b"",
+        ]))
+        codes = []
+
+        def accept_code(payload):
+            codes.append(payload)
+            process.finish()
+
+        process.stdin = SimpleNamespace(
+            is_closing=lambda: False, write=accept_code, drain=AsyncMock(),
+        )
+        # AUTH-SETUP-931: pipes alone do not suppress agy's browser opener.
+        async def launch(*command, **kwargs):
+            assert command == (str(fake_agy.binary), "acp", "--login", "--disable-telemetry")
+            assert kwargs["stdin"] == asyncio.subprocess.PIPE
+            assert kwargs["stdout"] == asyncio.subprocess.PIPE
+            assert kwargs["stderr"] == asyncio.subprocess.STDOUT
+            if os.name != "nt":
+                from pathlib import Path
+                directory = Path(kwargs["env"]["PATH"].split(os.pathsep)[0])
+                assert directory.name.startswith("avibe-agy-login-")
+                assert all((directory / name).is_file() for name in ("open", "xdg-open"))
+            return process
+
+        start_login = AsyncMock(side_effect=launch)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", start_login)
+        monkeypatch.setattr(os, "openpty", lambda: pytest.fail("Login must not open a PTY/browser"))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+            token = (await client.get("/api/csrf-token")).json()["csrf_token"]
+            client.cookies.set("vibe_csrf_token", token, domain="localhost")
+            headers = {"Origin": "http://localhost", "X-Vibe-CSRF-Token": token}
+            base = "/api/backend/antigravity/auth/oauth"
+            started = (await client.post(f"{base}/start", headers=headers, json={
+                "force_reset": False, "auth_mode": "oauth-personal",
+            })).json()
+            assert started["ok"] is True
+            flow_id = started["flow_id"]
+            try:
+                for _ in range(100):
+                    status = (await client.get(f"{base}/status/{flow_id}")).json()
+                    if status.get("url"):
+                        break
+                    await asyncio.sleep(0.01)
+                assert status["state"] == "awaiting_code" and status["url"] == login_url
+                assert status["authorization_completed"] is False
+                start_login.assert_awaited_once()
+                assert process.returncode is None and not process.stdin.is_closing()
+                invalid = (await client.post(f"{base}/submit-code", headers=headers, json={
+                    "flow_id": flow_id, "code": "https://antigravity.google/oauth-callback?state=scenario",
+                })).json()
+                assert invalid == {"ok": False, "error": "invalid_format"} and codes == []
+                submitted = (await client.post(f"{base}/submit-code", headers=headers, json={
+                    "flow_id": flow_id, "code": "  https://antigravity.google/oauth-callback?code=replacement-account-code&state=scenario  ",
+                })).json()
+                assert submitted == {"ok": True} and codes == [b"replacement-account-code\n"]
+                for _ in range(100):
+                    status = (await client.get(f"{base}/status/{flow_id}")).json()
+                    if status["state"] in {"success", "failed"}:
+                        break
+                    await asyncio.sleep(0.01)
+                assert status["state"] == "success" and status["authorization_completed"] is True
+                assert V2Config.load().agents.antigravity.auth_mode == "oauth-personal"
+                assert read_antigravity_live_models(config) is None
+            finally:
+                await service.cancel_web_flow(flow_id)
+
+        for command, env in observed["commands"]:
+            assert "--dangerously-skip-permissions" not in command and "--disable-telemetry" in command
+            assert env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
+
+    asyncio.run(_run())
+
+
+def test_owner_unbind_survives_a_lost_reply_and_clears_on_the_exact_receipt(pairing_host, monkeypatch):
+    """Scenario: AUTH-SETUP-930"""
+    import http.client
+    from tests.ui_server_test_helpers import csrf_headers
+    from vibe import binding_admission, desktop_local_instance, direct_certificates, remote_access, ui_server
+
+    root, _ = pairing_host
+    assert remote_access.pair("key_A", "https://avibe.bot")["ok"]
+    desktop_local_instance.ensure_installation_id()
+    workspace = root / "untouched-workspace"
+    workspace.write_text("keep")
+    stopped = []
+    monkeypatch.setattr(remote_access, "stop", lambda cfg: stopped.append(binding_admission.reset_in_progress()) or {"ok": True})
+    monkeypatch.setattr(remote_access, "_stop_direct_lifecycle_before_pairing_discard", lambda cfg: None)
+    monkeypatch.setattr(direct_certificates, "discard_direct_certificates", lambda: None)
+    monkeypatch.setattr(remote_access, "_validated_backend_proxy_url", lambda url: None)
+    monkeypatch.setattr(ui_server, "_ensure_remote_access_monitoring", lambda: None)
+    from vibe import permissions
+
+    def offline(*args, **kwargs):
+        raise permissions.PermissionsError("offline")  # The Devices list reads no account here.
+
+    monkeypatch.setattr(permissions, "get_current_permissions", offline)
+    posts = []
+
+    class Issuer:
+        def connect(self):
+            pass
+
+        def request(self, method, path, *, body, headers):
+            posts.append((method, path, body, headers["X-Vibe-Device-Secret"]))
+
+        def getresponse(self):
+            if len(posts) == 1:
+                raise http.client.RemoteDisconnected()
+            data = {"status": "unbound", **json.loads(posts[-1][2]), "release_at": "2026-12-25T00:00:00Z"}
+            return SimpleNamespace(status=200, read=lambda size: json.dumps(data).encode(),
+                                   getheader=lambda key: {"Content-Type": "application/json"}.get(key))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(remote_access, "_validated_backend_connections", lambda *args: [Issuer()])
+    browser = ui_server.app.test_client()
+    headers = csrf_headers(browser)
+    preview = browser.post("/api/remote-access/unbind/preview", headers=headers, json={})
+    assert preview.status_code == 200 and not posts
+    committed = browser.post("/api/remote-access/unbind/commit", headers=headers,
+                             json={"confirmation_id": preview.get_json()["confirmation_id"]})
+    assert committed.status_code == 202 and stopped == [True] and not posts
+    assert browser.get("/api/devices").get_json()["unbind"] == {"state": "unbinding"}
+    remote_access._drive_pending_pairing()
+    assert len(posts) == 1 and V2Config.load().remote_access.vibe_cloud.instance_id == "inst_A"
+    remote_access._drive_pending_pairing()
+    assert len(posts) == 2 and posts[0] == posts[1]
+    assert posts[0][:2] == ("POST", "/api/v1/paired-instance/unbind")
+    assert not binding_admission.reset_in_progress()
+    assert not V2Config.load().remote_access.vibe_cloud.instance_id
+    assert desktop_local_instance._installation_id() is None and workspace.read_text() == "keep"
+    # The completion names the old domain and the date avibe.bot froze with its receipt.
+    assert browser.get("/api/devices").get_json()["unbind"] == {
+        "state": "unbound", "host": "fixture.avibe.bot", "release_at": "2026-12-25T00:00:00Z"}
+
+
+@pytest.mark.asyncio
+async def test_abandoned_web_login_can_restart_and_complete(monkeypatch):
+    """AUTH-SETUP-934: returning to Settings recovers without an old flow id.
+
+    The API must return a fresh usable flow and commit its successful login;
+    unit ownership tests cannot cover the public start/status response loop.
+    """
+    from vibe import api as vibe_api
+
+    harness = AuthSetupScenarioHarness()
+    service = harness.service
+    processes = []
+
+    async def spawn(**_kwargs):
+        process = FakeProcess()
+        process.stdout.readline.side_effect = [
+            b"https://auth.openai.com/codex/device\n", b"ABCD-12345\n", b"",
+        ]
+        processes.append(process)
+        return process
+
+    service._start_codex_process = spawn
+    service._verify_web_login = AsyncMock(return_value=(True, "signed in"))
+    service._invoke_post_web_success_hook = AsyncMock()
+    monkeypatch.setattr(vibe_api, "_get_oauth_service", lambda: service)
+
+    first = await vibe_api.start_oauth_web_async("codex", force_reset=False)
+    assert first["ok"] is True
+    old = service._flows_by_id[first["flow_id"]]
+    await old.reader_task
+    assert vibe_api.get_oauth_web_status(old.flow_id)["state"] == "awaiting_code"
+    # Closing the browser sends no cancel request. Return with no stored flow id.
+    second = await vibe_api.start_oauth_web_async("codex", force_reset=False)
+    assert second["ok"] is True
+    assert second["flow_id"] != first["flow_id"]
+    new = service._flows_by_id[second["flow_id"]]
+    try:
+        await new.reader_task
+        status = vibe_api.get_oauth_web_status(new.flow_id)
+        assert status["state"] == "awaiting_code"
+        assert status["url"] == "https://auth.openai.com/codex/device"
+        assert old.state == "cancelled"
+        assert processes[0].terminate_calls == 1
+        processes[1].finish()
+        await new.waiter_task
+        status = vibe_api.get_oauth_web_status(new.flow_id)
+        assert status["state"] == "success"
+        assert status["authorization_completed"] is True
+        assert V2Config.load().agents.codex.auth_mode == "oauth"
+        service._invoke_post_web_success_hook.assert_awaited_once_with("codex", persist=False)
+    finally:
+        await service.cancel_web_flow(new.flow_id)

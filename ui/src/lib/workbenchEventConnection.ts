@@ -3,6 +3,26 @@ export type WorkbenchEventConnectionState = 'connected' | 'reconnecting';
 export const WORKBENCH_EVENT_RETRY_INITIAL_MS = 1_000;
 export const WORKBENCH_EVENT_RETRY_MAX_MS = 15_000;
 export const WORKBENCH_EVENT_OPEN_TIMEOUT_MS = 20_000;
+/** A stream that stayed open this long has recovered: its next failure starts the backoff over. */
+export const WORKBENCH_EVENT_STABLE_MS = 30_000;
+/**
+ * First wake-liveness ping window (send ONE retry ping at 3 s if no heartbeat
+ * arrived yet) and grace past the next scheduled heartbeat on the no-ping
+ * fallback.
+ */
+export const WORKBENCH_EVENT_WAKE_PROOF_MS = 3_000;
+/** Extra wait after the 3 s retry ping before recycling a silent WS (5 s total). */
+export const WORKBENCH_EVENT_WAKE_PROOF_RETRY_MS = 2_000;
+/** Total wake-liveness deadline for a pinged WS (3 s retry + 2 s = 5 s). */
+export const WORKBENCH_EVENT_WAKE_PROOF_TOTAL_MS =
+  WORKBENCH_EVENT_WAKE_PROOF_MS + WORKBENCH_EVENT_WAKE_PROOF_RETRY_MS;
+/**
+ * Minimum spacing after the last sent wake ping (or its reply) before sending
+ * another `"ping"`, kept safely above the server's 1 s per-socket rate limit so
+ * back-to-back wakes (e.g. a delayed `online` after a ping reply) are never
+ * silently dropped by the server.
+ */
+export const WORKBENCH_EVENT_PING_COOLDOWN_MS = 1_200;
 
 /**
  * Heartbeat cadence to assume when the server has not declared a usable one.
@@ -55,6 +75,64 @@ export function workbenchEventStaleAfterMs(intervalMs: number): number {
     WORKBENCH_EVENT_HEARTBEAT_STALE_FLOOR_MS,
     intervalMs * WORKBENCH_EVENT_HEARTBEAT_MISSES,
   );
+}
+
+/**
+ * How long a kept stream has after a foreground return to deliver a frame
+ * (ping reply, heartbeat, or event) before it is recycled as a zombie socket.
+ *
+ * - When a wake `"ping"` was sent over WebSocket, any silence past
+ *   `WORKBENCH_EVENT_WAKE_PROOF_MS` (~3 s) proves the socket is dead.
+ * - Otherwise (an older server that did not advertise `ping: true`, or legacy
+ *   SSE where the client cannot send frames), wait for the next scheduled
+ *   heartbeat plus `WORKBENCH_EVENT_WAKE_PROOF_MS` grace (one missed heartbeat
+ *   instead of the 3-miss 45 s watchdog), floored at `WORKBENCH_EVENT_WAKE_PROOF_MS`.
+ */
+export function workbenchEventWakeProofDelayMs({
+  pingSent,
+  lastClockAt,
+  intervalMs,
+  now,
+}: {
+  pingSent: boolean;
+  lastClockAt: number | null;
+  intervalMs: number;
+  now: number;
+}): number {
+  if (pingSent || lastClockAt === null) return WORKBENCH_EVENT_WAKE_PROOF_MS;
+  const fallbackDeadline = lastClockAt + intervalMs + WORKBENCH_EVENT_WAKE_PROOF_MS;
+  return Math.max(WORKBENCH_EVENT_WAKE_PROOF_MS, fallbackDeadline - now);
+}
+
+/**
+ * Remaining wait before sending another WS `"ping"` so the server's 1 s
+ * per-socket rate limit cannot silently drop it. Anchoring on the later of
+ * `lastPingAt` and a subsequent heartbeat reply guarantees > 1 s has elapsed
+ * on the server regardless of one-way latency.
+ */
+export function workbenchEventPingCooldownRemainingMs({
+  lastPingAt,
+  lastHeartbeatAt,
+  now,
+}: {
+  lastPingAt: number | null;
+  lastHeartbeatAt: number | null;
+  now: number;
+}): number {
+  if (lastPingAt === null) return 0;
+  const anchor = lastHeartbeatAt !== null && lastHeartbeatAt >= lastPingAt
+    ? lastHeartbeatAt
+    : lastPingAt;
+  const elapsed = now - anchor;
+  if (elapsed >= WORKBENCH_EVENT_PING_COOLDOWN_MS) return 0;
+  return elapsed < 0 ? WORKBENCH_EVENT_PING_COOLDOWN_MS : WORKBENCH_EVENT_PING_COOLDOWN_MS - elapsed;
+}
+
+/** Send one wake-liveness ping if `source` supports WebSocket ping probing. */
+export function pingWorkbenchEventSource(source: EventSource | null): boolean {
+  if (!source) return false;
+  const probeable = source as unknown as { ping?: () => boolean };
+  return typeof probeable.ping === 'function' && probeable.ping();
 }
 
 /**
@@ -202,6 +280,7 @@ export class WorkbenchEventReconnectLoop {
   private retryTimer: TimerHandle | null = null;
   private openTimer: TimerHandle | null = null;
   private retryAttempt = 0;
+  private openedAt: number | null = null;
   private stopped = false;
 
   constructor(options: WorkbenchEventReconnectLoopOptions) {
@@ -212,6 +291,7 @@ export class WorkbenchEventReconnectLoop {
 
   attemptStarted(): void {
     if (this.stopped) return;
+    this.openedAt = null;
     this.clearOpenTimer();
     this.openTimer = setTimeout(() => {
       this.openTimer = null;
@@ -221,7 +301,10 @@ export class WorkbenchEventReconnectLoop {
 
   streamOpened(): void {
     if (this.stopped) return;
-    this.retryAttempt = 0;
+    // A handshake is not yet a recovery. A stream that completes it and is ended
+    // a moment later, every time, would otherwise reconnect at the first delay
+    // without end; the backoff is dropped once the stream has stayed up.
+    if (this.openedAt === null) this.openedAt = Date.now();
     this.clearRetryTimer();
     this.clearOpenTimer();
   }
@@ -229,6 +312,8 @@ export class WorkbenchEventReconnectLoop {
   failed(): void {
     if (this.stopped) return;
     this.clearOpenTimer();
+    if (this.openedAt !== null && Date.now() - this.openedAt >= WORKBENCH_EVENT_STABLE_MS) this.retryAttempt = 0;
+    this.openedAt = null;
     if (this.retryTimer !== null || !this.isVisible()) return;
     const delayMs = Math.min(
       WORKBENCH_EVENT_RETRY_INITIAL_MS * (2 ** this.retryAttempt),

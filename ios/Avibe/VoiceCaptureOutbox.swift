@@ -28,12 +28,30 @@ struct VoiceOutboxEntry: Codable, Equatable {
     /// Its words, once transcribed: sending again does not transcribe again.
     var text: String?
     /// The message POST was begun. Its outcome may be unknown (a lost
-    /// answer, the App ending meanwhile), so it is never made again.
+    /// answer, the App ending meanwhile), so it is never made again, unless
+    /// the instance takes a repeat for the same send (`resendUntil`).
     var posted = false
+    /// The POST as it was made: the message word for word, its Session, and
+    /// its `spoken_at`. The instance knows a repeat by the take's
+    /// `client_message_id` and these words, so a repeat sends exactly these.
+    var postedMessage: String?
+    var postedPath: String?
+    var postedSpokenAt: String?
+    /// Until when a repeat of that POST is the same send to the instance
+    /// (its `client_message_id_hours`, an hour short); nil for an instance
+    /// that did not say, which a repeat could reach twice.
+    var resendUntil: Date?
     /// Sends tried after the first.
     var retries = 0
     /// Why it is kept (`offline`, `transcriptionFailed`, `signIn`).
     var reason: String?
+
+    /// The POST was begun and may be made again now, word for word: the
+    /// instance will not deliver it twice.
+    func resendable(at now: Date) -> Bool {
+        guard posted, postedMessage != nil, postedPath != nil, let resendUntil else { return false }
+        return now < resendUntil
+    }
 
     var target: VoiceCaptureTarget? {
         WebOrigin.parseConfigured(origin).map {

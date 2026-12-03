@@ -227,6 +227,7 @@ final class DirectIrohFakeConnection: DirectIrohConnection, @unchecked Sendable 
     private let remote: DirectEndpointID?
     private var answers: [Data]
     private var storedStreams: [DirectIrohFakeStream] = []
+    private var storedCloseText: String?
     private var storedGate: DirectIrohPending<Void>?
     private var storedPath: DirectPathKind?
 
@@ -246,6 +247,29 @@ final class DirectIrohFakeConnection: DirectIrohConnection, @unchecked Sendable 
         set { lock.withLock { storedDetail = newValue } }
     }
 
+    private var storedIdentity: String?
+
+    /// Which path is selected, as the binding tells one from another: by
+    /// its kind alone until a test names it.
+    var selectedPathIdentity: String? {
+        get { lock.withLock { storedIdentity ?? storedPath?.rawValue } }
+        set { lock.withLock { storedIdentity = newValue } }
+    }
+
+    /// One read of what is selected now: its name and its labels together.
+    var selectedPathRead: DirectSelectedPathRead? {
+        lock.withLock {
+            guard let kind = storedPath else {
+                return nil
+            }
+            let detail = storedDetail.flatMap { $0.kind == kind ? $0 : nil }
+            return DirectSelectedPathRead(
+                identity: storedIdentity ?? kind.rawValue,
+                labels: detail ?? DirectSelectedPath(kind: kind, local: nil, rttMs: nil)
+            )
+        }
+    }
+
     private var pathWatcher: (@Sendable (DirectPathKind?) -> Void)?
 
     func watchSelectedPath(
@@ -262,12 +286,29 @@ final class DirectIrohFakeConnection: DirectIrohConnection, @unchecked Sendable 
         }
     }
 
-    /// The connection's paths changed: the selected one is now `kind`.
-    func movePath(to kind: DirectPathKind?) {
+    /// The connection's paths changed: the selected one is now `kind`,
+    /// named `identity`, or by its kind alone when none is given. The watch
+    /// reports it.
+    func movePath(to kind: DirectPathKind?, identity: String? = nil) {
         let watcher: (@Sendable (DirectPathKind?) -> Void)? = lock.withLock {
             storedPath = kind
+            storedIdentity = identity
             return pathWatcher
         }
+        watcher?(kind)
+    }
+
+    /// The watch reports and the selected path is the one it was: another
+    /// path was opened, or closed.
+    func reportOtherPaths() {
+        let (watcher, kind) = lock.withLock { (pathWatcher, storedPath) }
+        watcher?(kind)
+    }
+
+    /// The watch delivers a report it made earlier, when the selected path
+    /// was of `kind`: what is selected now is not touched.
+    func deliverEarlierReport(of kind: DirectPathKind?) {
+        let watcher = lock.withLock { pathWatcher }
         watcher?(kind)
     }
 
@@ -318,17 +359,44 @@ final class DirectIrohFakeConnection: DirectIrohConnection, @unchecked Sendable 
         return stream.halves
     }
 
-    func closed() async {
+    func closed() async -> String {
         _ = try? await closedSignal.wait()
+        return closeReason ?? "closed"
+    }
+
+    var closeReason: String? {
+        lock.withLock { storedCloseText }
     }
 
     func close() {
         log.add("connection.close")
-        closedSignal.resolve(())
+        end("closed")
     }
 
-    /// The connection ends by itself: the peer closed it, or it timed out.
-    func drop() {
+    /// The connection ends by itself, with the text the binding would give
+    /// for it: it timed out idle unless the test says otherwise (a close
+    /// the peer sent reads "closed by peer: … (code n)").
+    func drop(_ text: String = "timed out") {
+        end(text)
+    }
+
+    /// The connection has ended and says why, before whoever waits on
+    /// `closed()` has been told: what a probe that fails just then reads.
+    func endUnannounced(_ text: String) {
+        lock.withLock {
+            if storedCloseText == nil {
+                storedCloseText = text
+            }
+        }
+    }
+
+    /// The first end is the connection's; a later one changes nothing.
+    private func end(_ text: String) {
+        lock.withLock {
+            if storedCloseText == nil {
+                storedCloseText = text
+            }
+        }
         closedSignal.resolve(())
     }
 }
@@ -577,6 +645,12 @@ final class DirectIrohFakeNetwork: DirectIrohNetworkMonitoring {
     private var onChange: (@MainActor () -> Void)?
     /// What the stand-in says the monitor ignored so far.
     var ignoredUpdates = 0
+    /// Which network the stand-in says this is.
+    var networkIdentity: Data? = Data([1])
+
+    func identity() -> Data? {
+        networkIdentity
+    }
 
     var isWatching: Bool {
         onChange != nil

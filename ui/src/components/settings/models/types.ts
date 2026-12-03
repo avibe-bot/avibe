@@ -176,9 +176,10 @@ export type Source = {
 // per-backend subset, carried by `AgentSupply.sources` below.
 
 // ── agent-supply.schema.json ────────────────────────────────────────────
-import type { AgentBackendId, NativeCliBackend } from '@/lib/agentBackends';
-export type { NativeCliBackend } from '@/lib/agentBackends';
-export type AgentBackend = AgentBackendId;
+import type { AgentBackendId, NativeCliBackend as AllNativeCliBackend } from '@/lib/agentBackends';
+export type AgentBackend = Exclude<AgentBackendId, 'antigravity'>;
+export type NativeCliBackend = Exclude<AllNativeCliBackend, 'antigravity'>;
+export const isModelHubBackend = (backend: AgentBackendId): backend is AgentBackend => backend !== 'antigravity';
 export type AgentMode = 'hub' | 'direct';
 export type MenuKind = 'fixed' | 'open';
 
@@ -354,6 +355,10 @@ export type BackendModelCandidates = {
   builtin: ModelCandidate[];
   providers: ModelCandidate[];
   in_list: ModelCandidate[];
+  /** Vibey-only: provider candidates newly listed by the user's Sources since
+   *  the baseline, already suppressed for this owner after 3 views or a dismiss.
+   *  Absent on older servers and other backends. */
+  new_model_ids?: string[];
 };
 
 /** One normalized models.dev candidate. Metadata only: choosing it fills the
@@ -570,6 +575,7 @@ export type ResolutionReason =
   | 'manual'
   // Non-self-healing causes mirror the source-state detail vocabulary.
   | 'credential_expired'
+  | 'request_refused'
   | 'credential_revoked'
   | 'balance_exhausted'
   | 'account_banned'
@@ -725,7 +731,8 @@ export type TurnProvenance = {
 export type ProbeErrorKey =
   | SourceDetailKey
   | 'models.source.backoff.connection_failed'
-  | 'models.probe.native_cli_unavailable';
+  | 'models.probe.native_cli_unavailable'
+  | 'models.probe.request_refused';
 
 /** POST /api/models/agents/<backend>/probe — hub mode only, same reason as the
  *  chain route: there is no `src_*` identity to report in direct mode. */
@@ -1269,6 +1276,12 @@ export type HostedServiceExecutorCandidate = {
 };
 export type HostedExecutorCandidate = HostedModelExecutorCandidate | HostedServiceExecutorCandidate;
 
+/** Optional catalog-declared data-policy provider name and policy link. */
+export type HostedSearchServicePrivacy = {
+  provider: string;
+  url: string;
+};
+
 export type HostedSearchServiceVendor = {
   id: string;
   name: string;
@@ -1282,6 +1295,8 @@ export type HostedSearchServiceVendor = {
   };
   /** Host a keyless built-in sends queries to; always sent for built-ins. */
   endpoint?: string;
+  /** Optional catalog-declared data-policy disclosure rendered quietly beside the vendor. */
+  privacy?: HostedSearchServicePrivacy;
   results_max: number;
   /** Includes opted-out Sources, so a disabled DeepSeek still reads as already added. */
   source_ids: string[];
@@ -1423,6 +1438,34 @@ export type ApiKeySourceObservation = {
   protocol?: ModelProtocol;
 };
 
+export type SourceProbeStage = 'success' | 'credential' | 'network' | 'timeout' | 'provider' | 'parse' | 'engine';
+
+export type SourceProbeBodyFormat = 'json' | 'text';
+
+export type SourceProbeProviderResponse = {
+  /** Whether an upstream model HTTP response was observed (not the legacy `reachable` pass flag). */
+  reached: boolean;
+  /** Observed upstream HTTP status, or null when no provider response was observed. */
+  http_status: number | null;
+  stage: SourceProbeStage;
+  /** Bounded, sanitized provider error type, or null. */
+  error_type: string | null;
+  /** Bounded, sanitized provider error message, or null. */
+  error_message: string | null;
+  /** Bounded first line of visible reply on success, or null. */
+  reply_excerpt: string | null;
+  /** Safe low-level diagnostic when no provider result is available, or null. */
+  local_error: string | null;
+  elapsed_ms: number;
+  /** Redacted, backend-pretty-printed response body (capped at 256 KiB), or null when not reached / absent. */
+  body?: string | null;
+  body_format?: SourceProbeBodyFormat | null;
+  /** True only if the backend's 256 KiB runaway safety cap was hit. */
+  truncated?: boolean;
+};
+
+export type ResponsesContinuationState = 'ws_verified' | 'http_full_history' | 'not_verified';
+
 export type SourceProbeResult = {
   source_id: string;
   model_id: string;
@@ -1430,6 +1473,10 @@ export type SourceProbeResult = {
   reachable: boolean;
   latency_ms: number;
   error: string | null;
+  /** Additive provider-response block; absent on older servers. */
+  provider_response?: SourceProbeProviderResponse | null;
+  /** Additive OpenAI Responses continuation verdict; absent on older servers and non-Responses Sources. */
+  responses_continuation?: ResponsesContinuationState | null;
 };
 
 /** POST /api/models/sources — the UI always uses save-first configuration. */

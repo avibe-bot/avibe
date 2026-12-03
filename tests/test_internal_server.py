@@ -664,7 +664,7 @@ def test_model_hub_rpc_uses_controller_owned_service(monkeypatch, env_value):
         monkeypatch.setenv("VIBE_MODEL_HUB_ENABLED", env_value)
     controller = _build_controller_double()
     controller.model_hub_service = MagicMock()
-    controller.model_hub_service.list_sources.return_value = [{"id": "src_owned"}]
+    controller.model_hub_service.read_sources = AsyncMock(return_value=[{"id": "src_owned"}])
     app = internal_server.create_app(controller)
 
     async def _go():
@@ -679,7 +679,7 @@ def test_model_hub_rpc_uses_controller_owned_service(monkeypatch, env_value):
 
     assert response.status_code == 200
     assert response.json() == {"ok": True, "result": [{"id": "src_owned"}]}
-    controller.model_hub_service.list_sources.assert_called_once_with()
+    controller.model_hub_service.read_sources.assert_awaited_once_with()
 
 
 def test_model_hub_rpc_is_stably_disabled_without_touching_service(monkeypatch):
@@ -1009,6 +1009,39 @@ def test_reconcile_agent_backends_endpoint_calls_controller():
         "opencode": "restarted",
     }
     assert calls == [["codex", "opencode"]]
+
+
+def test_configured_reconcile_deadline_does_not_acknowledge_or_wait_for_late_cleanup(monkeypatch):
+    from core import configured_backend_runtime as configured
+
+    async def run():
+        controller = _build_controller_double()
+        controller.agent_service = controller.backend_restart_coordinator = SimpleNamespace()
+        release, cleaning, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def reconcile(_):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await release.wait()
+                finished.set()
+
+        controller.reconcile_agent_backends = reconcile
+        monkeypatch.setattr(configured, "RECONCILE_SECONDS", 0.05)
+        transport = httpx.ASGITransport(app=internal_server.create_app(controller))
+        try:
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                response = await asyncio.wait_for(client.post("/internal/reconcile-agent-backends",
+                    json={"backends": ["assistant-1234567890abcdef"]}), 3)
+            assert response.status_code == 502 and response.json()["error"] == "backend_reconcile_unacknowledged"
+            await asyncio.wait_for(cleaning.wait(), 3)
+            assert not finished.is_set()
+        finally:
+            release.set()
+        await asyncio.wait_for(finished.wait(), 3)
+
+    asyncio.run(run())
 
 
 def test_reconcile_agent_backends_endpoint_rejects_invalid_shape():
@@ -1538,26 +1571,11 @@ def test_dispatch_async_enqueues_during_busy_turn(monkeypatch, tmp_path):
     assert transcript["messages"] == []
 
 
-@pytest.mark.parametrize(
-    ("case", "message_kind", "metadata"),
-    [
-        ("answer", "original", None),
-        ("invalidated", "original", None),
-        ("quick_reply", "quick_reply", {"quick_reply_for": "msg_older_prompt"}),
-        ("forwarded", "forwarded", None),
-    ],
-)
-def test_dispatch_async_answers_a_pending_script_confirm_before_queuing(
-    monkeypatch, tmp_path, case, message_kind, metadata
+@pytest.mark.parametrize("reply_text", ["yes", "好的"])
+def test_dispatch_async_queues_short_affirmative_replies_during_script_turn(
+    monkeypatch, tmp_path, reply_text
 ):
-    """A direct Web reply during the script's own Turn reaches ``avibe.confirm``.
-
-    The script blocks the running Turn, so an answer that queued behind it
-    would deadlock until the script deadline. A "yes" that is not a direct
-    original reply (a quick reply to another prompt, a forward), or any reply
-    after the confirm is gone, is an ordinary send-while-busy message.
-    """
-    from core.computer_script_interactions import ComputerScriptInteractionError
+    """Ordinary Web replies ("yes", "好的") during a script Turn queue normally."""
     from core.services import sessions as sessions_service
     from storage import messages_service
     from storage.db import create_sqlite_engine
@@ -1569,7 +1587,7 @@ def test_dispatch_async_answers_a_pending_script_confirm_before_queuing(
     engine = create_sqlite_engine()
     with engine.begin() as conn:
         scope_id = upsert_scope(
-            conn, platform="avibe", scope_type="project", native_id="proj_confirm", now="2026-05-31T00:00:00Z"
+            conn, platform="avibe", scope_type="project", native_id="proj_script_reply", now="2026-05-31T00:00:00Z"
         )
         _seed_project_workdir(conn, scope_id, tmp_path)
         session = sessions_service.create_session(
@@ -1591,21 +1609,14 @@ def test_dispatch_async_answers_a_pending_script_confirm_before_queuing(
             conn,
             scope_id=scope_id,
             session_id=session["id"],
-            text="yes",
+            text=reply_text,
             author_id="owner",
-            message_kind=message_kind,
-            metadata=metadata,
+            message_kind="original",
+            metadata=None,
         )
     session_id = session["id"]
 
     controller = _build_controller_double()
-    notices: list[str] = []
-
-    async def emit_agent_message(_context, _message_type, text, **_kwargs):
-        notices.append(text)
-        return f"notice-{len(notices)}"
-
-    controller.emit_agent_message = emit_agent_message
     app = internal_server.create_app(controller)
     transport = httpx.ASGITransport(app=app)
 
@@ -1621,55 +1632,32 @@ def test_dispatch_async_answers_a_pending_script_confirm_before_queuing(
             ),
             logical_turn_id=owner_turn_id,
         )
-        token = controller.computer_script_sessions.open(session_id, 30)["connection_token"]
-        confirm = asyncio.create_task(
-            controller.computer_script_interactions.confirm(token, "Send it?")
-        )
-        await asyncio.sleep(0)
-        if case == "invalidated":
-            controller.computer_script_interactions.invalidate_token(token, "script_turn_ended")
+        controller.computer_script_sessions.open(session_id, 30)
         try:
             async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-                resp = await asyncio.wait_for(
+                return await asyncio.wait_for(
                     client.post(
                         "/internal/dispatch_async",
-                        json={"session_id": session_id, "text": "yes", "user_message_id": reply["id"]},
+                        json={"session_id": session_id, "text": reply_text, "user_message_id": reply["id"]},
                     ),
                     timeout=5,
                 )
-            if case in {"quick_reply", "forwarded"}:
-                await asyncio.sleep(0)
-                assert not confirm.done()
-                confirm.cancel()
-            outcome = await asyncio.wait_for(asyncio.gather(confirm, return_exceptions=True), 5)
         finally:
             controller.computer_script_sessions.close_all()
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        return resp, outcome[0]
 
-    resp, outcome = asyncio.run(_go())
+    resp = asyncio.run(_go())
     assert resp.status_code == 202
+    assert resp.json()["queued"] is True
     controller.message_handler.handle_user_message.assert_not_awaited()
     with engine.connect() as conn:
         queued = [q["text"] for q in message_deliveries.list_queued(conn, session_id)]
         delivery = message_deliveries.get_delivery(conn, reply["id"])
         transcript = messages_service.list_session_messages(conn, session_id=session_id, types=("user",))
     assert transcript["messages"] == []
-    if case == "answer":
-        assert outcome["effect"] == "confirmed"
-        assert resp.json()["queued"] is False
-        assert delivery["state"] == "retired"
-        assert queued == []
-        assert notices[-1] == "computer.cli.confirm.approved"
-    else:
-        if case == "invalidated":
-            assert isinstance(outcome, ComputerScriptInteractionError)
-            assert outcome.code == "script_turn_ended"
-        else:
-            assert isinstance(outcome, asyncio.CancelledError)
-        assert resp.json()["queued"] is True
-        assert queued == ["yes"]
+    assert delivery["state"] == "queued"
+    assert queued == [reply_text]
 
 
 def test_dispatch_async_replay_of_queued_delivery_is_idempotent(monkeypatch, tmp_path):
@@ -8312,22 +8300,22 @@ def test_flush_suppressed_segment_claims_each_delivery_id_in_one_turn(tmp_path, 
     [
         pytest.param(
             "agent_run", {"source_kind": "agent", "source_actor": "sescaller01"},
-            "[Harness: agent run run-1 from #sescaller01; agent run run-2 from #sescaller01]",
+            "[Harness: agent run run-1 from #<sescaller01>; agent run run-2 from #<sescaller01>]",
             # Where the result goes, once per distinct target (docs/plans/bots.md D4).
             ["[Write back when the work is done, when you need a decision, or when a problem changes the plan; "
-             "not for progress. Open with which of the three it is. Report to #sescaller01 with "
+             "not for progress. Open with which of the three it is. Report to #<sescaller01> with "
              "`vibe agent run --session-id sescaller01 --message ...`.]"],
             id="agent-runs-from-one-caller",
         ),
         pytest.param(
             "agent_run", {"source_kind": "agent", "source_actor": "sescaller01", "no_reply": True},
-            "[Harness: agent run run-1 from #sescaller01; agent run run-2 from #sescaller01]",
+            "[Harness: agent run run-1 from #<sescaller01>; agent run run-2 from #<sescaller01>]",
             ["[No reply needed.]"],
             id="informational-runs-from-one-caller",
         ),
         pytest.param(
             "agent_run", {"source_kind": "callback", "source_session_id": "seschild01"},
-            "[Harness: callback of run run-1 from #seschild01; callback of run run-2 from #seschild01]",
+            "[Harness: callback of run run-1 from #<seschild01>; callback of run run-2 from #<seschild01>]",
             [],
             id="callbacks-from-one-session",
         ),

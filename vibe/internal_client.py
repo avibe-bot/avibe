@@ -862,7 +862,12 @@ async def reconcile_agent_backends(
     socket_path: Optional[Path] = None,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
-    """Ask the controller to hot-apply persisted Agent backend config."""
+    """Hot-apply saved definitions; configured states are restarted, disabled or absent.
+
+    A 200/absent receipt confirms retirement after deletion. An unreachable
+    controller is not an absent backend. A lost reply after connecting proves
+    neither success nor that it is safe to start another controller.
+    """
 
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
@@ -878,7 +883,13 @@ async def reconcile_agent_backends(
                 json={"backends": backends},
             )
             _validate_response(resp, endpoint)
-    except _SOCKET_ERRORS as exc:
+    except _SOCKET_CONNECT_ERRORS as exc:
+        raise InternalServerUnavailable(str(exc)) from exc
+    except httpx.TransportError as exc:
+        from storage.configured_assistants import configured_id
+
+        if any(configured_id(backend) for backend in backends):
+            return {"status_code": 502, "body": {"ok": False, "error": "backend_reconcile_unacknowledged"}}
         raise InternalServerUnavailable(str(exc)) from exc
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
 
@@ -1003,6 +1014,25 @@ def notify_vault_request_created_sync(
     except _SOCKET_ERRORS as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
+
+
+async def reset_bot_conversation(
+    session_id: str, *, language: str, socket_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Call the live Session owner after the Workbench authorization checks."""
+    endpoint = await _resolve_endpoint_async(socket_path)
+    try:
+        async with httpx.AsyncClient(
+            transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
+            timeout=httpx.Timeout(30.0, connect=1.0),
+        ) as client:
+            response = await client.post(
+                f"/internal/bots/reset-conversation/{session_id}", params={"language": language},
+            )
+            _validate_response(response, endpoint)
+    except _SOCKET_ERRORS as exc:
+        raise InternalServerUnavailable(str(exc)) from exc
+    return {"status_code": response.status_code, "body": response.json()}
 
 
 async def cancel_dispatch(
@@ -1406,6 +1436,19 @@ async def desktop_capabilities(
         raise InternalServerTimeout(str(exc)) from exc
     except _SOCKET_ERRORS as exc:
         raise InternalServerUnavailable(str(exc)) from exc
+
+
+def prepare_schedule_proof_sync(socket_path: Optional[Path] = None) -> bool:
+    """No data or proof is transported: ask the owner service to refresh once."""
+    try:
+        endpoint = _resolve_endpoint(socket_path)
+        with httpx.Client(transport=_sync_transport(endpoint), base_url=endpoint.base_url,
+                          headers=endpoint.headers, timeout=httpx.Timeout(20.0, connect=1.0)) as client:
+            response = client.post('/internal/device-owner-proof/refresh')
+            _validate_response(response, endpoint)
+            return response.status_code == 200 and response.json() == {'ready': True}
+    except (httpx.TransportError, OSError, ValueError, InternalServerUnavailable):
+        return False
 
 
 def health_identity_sync(socket_path: Optional[Path] = None) -> dict[str, Any] | None:

@@ -22,6 +22,7 @@ _VERSION_PATTERNS = {
     "claude": rf"(?:({_VERSION})\s+\(Claude Code\)|(?:Claude Code|claude)\s+({_VERSION}))",
     "codex": rf"(?:codex-cli|codex)\s+({_VERSION})(?:\s+\(build [^\r\n]+\))?",
     "opencode": rf"(?:opencode\s+)?({_VERSION}|dev|local)",
+    "antigravity": rf"({_VERSION})",
 }
 
 
@@ -76,6 +77,8 @@ async def probe_cli(
         env = desktop_backend_subprocess_environment(backend, path, env) or env
     except DesktopBackendError:
         return CliHealth(True, path, "broken", reason="invalid_installation")
+    if backend == "antigravity":
+        env = {**env, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
     try:
         result = await run_supervised_command(
             command=[path, "--version"],

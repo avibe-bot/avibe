@@ -23,16 +23,21 @@ use std::time::Duration;
 
 pub mod app_lock;
 mod app_windows;
+mod device_description;
 pub mod direct;
 pub mod instance_client;
 mod instance_credentials;
 mod instance_downloads;
 mod instance_passkeys;
 pub mod instance_store;
+mod mic_authorization;
 mod native_frame;
 mod notifications;
+mod paste_code;
 mod pet;
 mod pet_native;
+mod show_entry;
+mod show_links;
 mod show_share;
 mod show_window_title;
 mod update_install;
@@ -52,6 +57,10 @@ mod computer_use;
 mod computer_use_process;
 #[cfg(target_os = "macos")]
 mod macos_deep_link;
+#[cfg(target_os = "macos")]
+mod macos_edit_history;
+#[cfg(target_os = "macos")]
+pub mod macos_first_responder;
 #[cfg(target_os = "macos")]
 mod macos_new_context;
 #[cfg(target_os = "macos")]
@@ -95,6 +104,9 @@ const STATUS_EVENT: &str = "bootstrap-status";
 
 /// Fixed destination for the bootstrap's missing-Runtime help action.
 const INSTALL_DOCS_URL: &str = "https://docs.avibe.bot/get-started/install";
+
+/// Fixed destination for the bootstrap's support mail link.
+const SUPPORT_MAIL_URL: &str = "mailto:support@avibe.bot";
 
 /// How often the shell checks a Runtime after handing the window to it.
 const MONITOR_INTERVAL: Duration = Duration::from_secs(2);
@@ -227,11 +239,7 @@ pub(crate) fn ask_vibey_notice(notice: AskVibeyNotice) -> String {
 }
 
 /// The browser's last page after a Google, GitHub or Apple sign-in.
-#[derive(Clone, Deserialize)]
-struct NativeProviderCallbackCatalog {
-    done: String,
-    failed: String,
-}
+type NativeProviderCallbackCatalog = avibe_runtime_host::instance_client::loopback::CallbackCopy;
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1129,6 +1137,7 @@ fn claim_exit_cleanup_flag(started: &AtomicBool) -> bool {
 
 /// Everything the shell does before it ends, however the end is carried out.
 fn authorize_exit(app: &AppHandle) {
+    instance_client::retire_claim_presentation(app);
     notifications::stop(app);
     app_windows::close_all(app);
     app.state::<Shell>().exit_authorized.store(true, Ordering::SeqCst);
@@ -1625,6 +1634,17 @@ fn open_install_docs(window: Webview) -> Result<(), String> {
         .map_err(|_| "Installation help could not be opened.".to_owned())
 }
 
+/// Opens the fixed Avibe support address in the system mail client.
+///
+/// The address is deliberately not an argument: even the privileged bootstrap
+/// page cannot turn this into an arbitrary `mailto:` or protocol opener.
+#[tauri::command]
+fn open_support_mail(window: Webview) -> Result<(), String> {
+    ensure_shell_ui(&window)?;
+    tauri_plugin_opener::open_url(SUPPORT_MAIL_URL, None::<&str>)
+        .map_err(|_| "Support mail could not be opened.".to_owned())
+}
+
 /// The Computer Use guide's "Turn on": the tray toggle's on half.
 #[tauri::command]
 fn computer_use_enable(window: Webview) -> Result<(), String> {
@@ -2066,8 +2086,10 @@ fn build_main_window(
         .initialization_script(pet::DESKTOP_PET_SETTINGS_MARKER)
         .initialization_script(DESKTOP_NOTIFICATIONS_MARKER)
         .initialization_script(show_share::marker())
+        .initialization_script(show_entry::marker())
         .initialization_script(app_lock::MARKER)
         .initialization_script(app_lock::VOICE_MARKER)
+        .initialization_script(mic_authorization::marker_script())
         .initialization_script(window_return::DESKTOP_FOCUS_MARKER)
         .initialization_script(format!(
             "if (window.self === window.top) Object.defineProperty(window, '__AVIBE_DESKTOP_VERSION__', {{ value: {} }});",
@@ -2158,8 +2180,10 @@ fn build_main_child(
             .initialization_script(pet::DESKTOP_PET_SETTINGS_MARKER)
             .initialization_script(DESKTOP_NOTIFICATIONS_MARKER)
             .initialization_script(show_share::marker())
+            .initialization_script(show_entry::marker())
             .initialization_script(app_lock::MARKER)
             .initialization_script(app_lock::VOICE_MARKER)
+            .initialization_script(mic_authorization::marker_script())
             .initialization_script(window_return::DESKTOP_FOCUS_MARKER)
             .initialization_script(format!(
         "if (window.self === window.top) Object.defineProperty(window, '__AVIBE_DESKTOP_VERSION__', {{ value: {} }});",
@@ -2195,9 +2219,11 @@ fn build_main_child(
     if disposable && cfg!(windows) {
         builder = builder.on_permission_request(|_, kind| direct::shell::remote_instance_permission(kind));
     }
-    // Another computer's instance that has answered on the direct path
-    // before: its client starts now, so that the view's route is in place
-    // before its first load. Never beside a configured proxy.
+    // Another computer's instance that gets a route (on macOS every one
+    // that may have a direct session, on Windows one that has answered on
+    // the direct path before): its client starts now, so that the view's
+    // route is in place before its first load. Never beside a configured
+    // proxy.
     let direct_route = if disposable {
         direct::shell::instance_view_route(app, destination)
     } else {
@@ -2241,7 +2267,14 @@ fn build_main_child(
     }
     #[cfg(target_os = "macos")]
     {
+        // Another computer's page draws the same drag strip from its own origin.
+        if disposable {
+            macos_title_bar::grant_remote_drag(app, label, destination);
+        }
         macos_new_context::install(&view);
+        // wry keeps Command chords from a child's page; Undo and Redo hand
+        // it theirs.
+        macos_edit_history::adopt(&view);
         // A Workbench in a replacement web view opens the Vault sandbox's
         // window as the first one does.
         macos_vault_window::install(&view);
@@ -2467,13 +2500,19 @@ fn startup_arguments(mut arguments: Vec<String>, resume: bool) -> Vec<String> {
 
 fn receive_startup_arguments(app: &AppHandle, arguments: Vec<String>) {
     let pending = arguments.clone();
-    let has_link = arguments
-        .iter()
-        .any(|a| a == updater::OPEN_URL || avibe_runtime_host::deep_link::parse_deep_link(a).is_some());
+    let has_link = arguments.iter().any(|a| {
+        a == updater::OPEN_URL
+            || avibe_runtime_host::deep_link::parse_deep_link(a).is_some()
+            || avibe_runtime_host::show_entry::parse_link(a).is_some()
+    });
     if !has_link || !app_lock::queue_if_locked(app, move |app| receive_native_deep_link(app, pending)) {
         if arguments.iter().any(|a| a == updater::OPEN_URL) {
             request_desktop_updates(app);
         }
+        let arguments = arguments
+            .into_iter()
+            .filter(|a| !show_entry::receive(app, a))
+            .collect::<Vec<_>>();
         if let Ok(mut links) = app.state::<Mutex<DeepLinks>>().lock() {
             links.receive(arguments.into_iter().filter(|a| a != updater::OPEN_URL));
         }
@@ -2484,7 +2523,9 @@ fn receive_native_deep_link(app: &AppHandle, arguments: impl IntoIterator<Item =
     let arguments: Vec<String> = arguments.into_iter().map(|a| a.as_ref().to_owned()).collect();
     let deferred = arguments.clone();
     let kind = if arguments.iter().any(|argument| {
-        argument == updater::OPEN_URL || avibe_runtime_host::deep_link::parse_deep_link(argument).is_some()
+        argument == updater::OPEN_URL
+            || avibe_runtime_host::deep_link::parse_deep_link(argument).is_some()
+            || avibe_runtime_host::show_entry::parse_link(argument).is_some()
     }) {
         app_lock::EntryKind::Navigation
     } else {
@@ -2493,13 +2534,25 @@ fn receive_native_deep_link(app: &AppHandle, arguments: impl IntoIterator<Item =
     if app_lock::defer_kind(app, kind, move |app| receive_native_deep_link(app, deferred)) {
         return;
     }
+    // Result pages only restore the existing account surface; they cannot navigate it.
+    if arguments.iter().all(|argument| argument == "avibe://open") && !arguments.is_empty() {
+        if app.try_state::<Shell>().is_some() {
+            focus_or_restore_main_window(app);
+        }
+        return;
+    }
     let mut updates_requested = false;
     let mut workbench_arguments = Vec::new();
     for argument in arguments {
         let argument: &str = argument.as_ref();
-        if argument == updater::OPEN_URL {
+        if show_entry::receive(app, argument) {
+            continue;
+        } else if argument == updater::OPEN_URL {
             updates_requested = true;
         } else {
+            if avibe_runtime_host::deep_link::parse_deep_link(argument).is_some() {
+                show_entry::clear(app);
+            }
             workbench_arguments.push(argument.to_owned());
         }
     }
@@ -2530,6 +2583,7 @@ fn apply_pending_deep_link_on_main(app: &AppHandle) {
     if app_lock::is_locked(app) {
         return;
     }
+    show_entry::wake(app);
     if !app.try_state::<Mutex<DeepLinks>>().is_some_and(|links| {
         links
             .lock()
@@ -2686,6 +2740,8 @@ fn application_menu<R: Runtime>(app: &AppHandle<R>, quit: &MenuItem<R>) -> tauri
         }
         submenu.append(quit)?;
     }
+    #[cfg(target_os = "macos")]
+    macos_edit_history::replace_items(app, &menu)?;
     Ok(menu)
 }
 
@@ -2961,6 +3017,14 @@ fn render_saved_checkmarks(app: &AppHandle) {
 mod checkmark_peer;
 
 fn handle_menu(app: &AppHandle, id: &str) {
+    // An edit command acts on the keyboard holder of the moment and is never
+    // kept for later. While the app is locked that is the lock's cover, which
+    // gets the system's action as before, never a page's key press.
+    #[cfg(target_os = "macos")]
+    if let Some(redo) = macos_edit_history::command(id) {
+        macos_edit_history::perform(app, redo, !app_lock::is_locked(app));
+        return;
+    }
     if id != QUIT_MENU_ID {
         let pending = id.to_owned();
         let kind = if id == OPEN_MENU_ID {
@@ -3008,6 +3072,14 @@ fn handle_menu(app: &AppHandle, id: &str) {
     }
 }
 
+#[cfg(all(feature = "show-window-probe", not(debug_assertions)))]
+compile_error!("show-window-probe must never ship in release builds");
+
+#[cfg(all(target_os = "macos", feature = "show-window-probe"))]
+pub fn run_show_window_probe() {
+    app_windows::run_probe();
+}
+
 fn desktop_context() -> tauri::Context<tauri::Wry> {
     tauri::generate_context!()
 }
@@ -3015,6 +3087,7 @@ fn desktop_context() -> tauri::Context<tauri::Wry> {
 pub fn run() {
     let builder = tauri::Builder::default()
         .manage(Mutex::new(DeepLinks::default()))
+        .manage(show_entry::Entries::default())
         .manage(PendingDesktopUpdateOpen::default())
         // Registered first, as the plugin documents: a second launch is handed to
         // the running shell instead of starting a competing Runtime.
@@ -3129,7 +3202,9 @@ pub fn run() {
                         if label == MAIN_WINDOW {
                             api.prevent_close();
                             if let Some(window) = app.get_window(MAIN_WINDOW) {
+                                instance_client::retire_claim_presentation(app);
                                 let _ = window.hide();
+                                instance_client::retire_claim_presentation(app);
                             }
                         }
                         if label == pet::PET_WINDOW {
@@ -3175,10 +3250,14 @@ pub fn run() {
             app_lock::app_lock_status,
             app_lock::app_lock_set_policy,
             instance_client::desktop_client_request,
+            instance_client::desktop_claim_review,
+            instance_client::desktop_account_recovery,
+            instance_client::desktop_read_paste_code,
             update_popover::update_popover_fit,
             bootstrap_status,
             bootstrap_retry,
             open_install_docs,
+            open_support_mail,
             open_app_window,
             computer_use_enable,
             computer_use_disable,
@@ -3214,7 +3293,9 @@ pub fn run() {
             pet::pet_unbind,
             pet::pet_open,
             window_return::focus_main_window,
-            show_share::desktop_show_share
+            show_share::desktop_show_share,
+            show_entry::desktop_show_install,
+            show_entry::desktop_show_status
         ])
         .setup(|app| {
             #[cfg(feature = "bundled-runtime")]

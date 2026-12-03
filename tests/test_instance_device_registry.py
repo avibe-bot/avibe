@@ -17,14 +17,36 @@ from vibe import remote_access, ui_server
 ORIGIN = "https://alex.avibe.bot"
 
 
+def mock_device_access(monkeypatch, grants):
+    """Fixture issuer: serve only explicit subjects, independently of the browser's cached claims."""
+    other_request = remote_access._device_json_request
+    calls = []
+
+    def request(config, method, suffix, payload=None, **kwargs):
+        if suffix != 'authorization-context':
+            return other_request(config, method, suffix, payload, **kwargs)
+        assert method == 'POST'
+        calls.append(payload.copy())
+        grant = grants.get(payload['sub'])
+        if grant is None:
+            raise remote_access.BackendRequestError(403, {'error': 'access_denied'})
+        role, source = grant
+        return {**_session_claims(config, role=role), **payload, 'instance_kind': config.remote_access.vibe_cloud.instance_kind or 'personal',
+                'vibe_instance_access_source': source}
+
+    monkeypatch.setattr(remote_access, '_device_json_request', request)
+    return calls
+
+
 @pytest.fixture
 def install(monkeypatch):
     config = _config()
     from vibe import permissions
     from types import SimpleNamespace
-    monkeypatch.setattr(permissions,'get_current_permissions',lambda *_: SimpleNamespace(source='live',
+    monkeypatch.setattr(permissions,'_get_current_permissions',lambda *_: SimpleNamespace(source='live',
         projection={'instance':{'id':config.remote_access.vibe_cloud.instance_id},'access':{'owner':{'email':'owner@test.invalid'}}}))
-    monkeypatch.setattr(ui_server, "_load_remote_access_config", lambda: config)
+    # Ingress and route handlers must see the same persisted installation.
+    config.save()
     return config
 
 
@@ -141,8 +163,8 @@ def test_conflicting_sessions_are_unattributed_and_old_epochs_cannot_rebind(inst
     assert path_for(first) == path
     now[0] += 60
     assert nominate(second) == 0 and rv.is_admitted(peer)
-    rv.observe_path(peer, old, 2, 'open', path)
-    rv.observe_path(peer, 0, 3, 'open', path)
+    assert rv.observe_path(peer, old, 2, 'open', path) == 'unknown'
+    assert rv.observe_path(peer, 0, 3, 'open', path) == 'unknown'
     assert path_for(first) is None and path_for(second) is None
     # The second session renews while the key is still admitted, after the
     # first session's original deadline. A fresh connection gets that renewal's
@@ -156,7 +178,7 @@ def test_conflicting_sessions_are_unattributed_and_old_epochs_cannot_rebind(inst
     assert not rv.is_admitted(peer)
     new = nominate(second)
     assert new and new != old
-    rv.observe_path(peer, old, 4, 'open', path)
+    assert rv.observe_path(peer, old, 4, 'open', path) == 'unknown'
     assert path_for(second) is None
     rv.observe_path(peer, new, 5, 'open', path)
     assert path_for(first) is None and path_for(second) == path
@@ -205,6 +227,25 @@ def _pre_registry_cookie(config, issued_cookie):
     return remote_access._encode_session_cookie(config.remote_access.vibe_cloud.session_secret, payload)
 
 
+def test_desktop_sign_ins_that_describe_themselves_list_as_one_computer(install):
+    # Each opening of an instance in the Desktop app signs in afresh, with the app's User-Agent on
+    # the callback; its view of the instance then reports the computer (device_description.rs).
+    def sign_in():
+        return client(remote_access.make_session_cookie(
+            install, "member@test.invalid", "member", session_claims=_session_claims(install, role="member"),
+            device_headers={"User-Agent": "AvibeDesktop/0.4.2"},
+        ))
+
+    first, second = sign_in(), sign_in()
+    rows = listing(first)["mine"]
+    assert [(row["kind"], row["display_name"]) for row in rows] == [("desktop_app", "Avibe Desktop")] * 2
+    computer = dict(kind="desktop_app", display_name="Studio Mac", app_version="0.4.2", system_version="macOS 26.1")
+    for each in (first, second):
+        assert report(each, "3f" * 32, **computer).get_json() == {"ok": True}
+    (row,) = listing(first)["mine"]
+    assert {key: row[key] for key in computer} == computer
+
+
 def test_bulk_fence_covers_unseen_and_racing_legacy_cookie_preserves_caller(install):
     caller = login(install, "member", "member")
     known = login(install, "member", "member")
@@ -224,6 +265,7 @@ def test_bulk_fence_covers_unseen_and_racing_legacy_cookie_preserves_caller(inst
         assert remote_access.parse_session_identity(install, cookie)
     unseen = _pre_registry_cookie(install, login(install, "guest", "viewer"))
     install.remote_access.vibe_cloud.instance_secret = "fixture-runtime-credential"
+    install.save()
     local = ui_server.app.test_client()
     local_origin = "http://127.0.0.1:5123"
     view = listing(local, local_origin)
@@ -277,8 +319,9 @@ def test_push_identity_survives_login_and_capability_follows_subscription(instal
         assert count_enabled(conn, user_key="remote:member") == 0
 
 
+@pytest.mark.parametrize('boundary', ['device-sign-out', 'binding-retirement'])
 @pytest.mark.parametrize("path", ["/api/web-push/status", "/api/web-push/subscriptions"])
-def test_inflight_push_registration_cannot_restore_signed_out_delivery(install, monkeypatch, path):
+def test_inflight_push_registration_cannot_restore_signed_out_delivery(install, monkeypatch, path, boundary):
     from storage import device_registry, web_push_service
 
     c = client(login(install, "subject", "member"))
@@ -300,6 +343,9 @@ def test_inflight_push_registration_cannot_restore_signed_out_delivery(install, 
     def revoke_before_transaction(conn, identity, *, now):
         # Force the ordering: HTTP authorization succeeded, then sign-out committed,
         # then the registration handler tries to mutate the subscription.
+        if boundary == 'binding-retirement':
+            device_registry.retire_binding(identity['_device_binding'], now=now)
+            return original(conn, identity, now=now)
         _, count, _, _ = device_registry.sign_out(
             identity["_device_binding"],
             "subject",
@@ -383,13 +429,59 @@ def test_local_device_administration_needs_pairing_and_direct_loopback(install, 
     loop = "http://127.0.0.1:5123"
     assert listing(local, loop)["bulk_action"] is None
     assert sign_out(local, "sign-out-others", loop).status_code == 403
-    install.ui.setup_host = "192.168.2.12"
+    from config.v2_config import V2Config
+
+    unbound = V2Config.default()
+    unbound.ui.setup_host = install.ui.setup_host = "192.168.2.12"
+    unbound.save()
     lan = dict(base_url="http://192.168.2.12:5123", environ_base={"REMOTE_ADDR": "192.168.2.50"})
     assert local.get("/api/devices", **lan).get_json()["bulk_action"] is None
     install.remote_access.vibe_cloud.instance_secret = "paired-test-instance"
-    assert local.get("/api/devices", **lan).status_code == 403
+    install.save()
+    refused = local.get("/api/devices", **lan)
+    assert refused.status_code == 503 and refused.get_json()['error'] == 'remote_access_host_mismatch'
     for headers in ({"X-Forwarded-For": "192.168.2.50"}, {"CF-Connecting-IP": "192.168.2.50"}):
         assert local.get("/api/devices", base_url=loop, headers=headers).status_code in (403, 503)
+
+
+def test_declared_proxy_is_an_owner_disclosure_not_a_device_or_device_viewer(install, monkeypatch):
+    install.remote_access.vibe_cloud.instance_secret = 'paired-fixture'
+    install.remote_access.vibe_cloud.backend_url = 'https://backend.test'
+    install.ui.trusted_public_origins = [ORIGIN, 'https://desk.example.test:8443']
+    install.save()
+    remote_access._replace_authorization_revision(install, 1)
+    monkeypatch.setenv(ui_server.TRUSTED_PROXY_IPS_ENV, '192.0.2.0/28')
+    monkeypatch.delenv(ui_server.TRUSTED_PUBLIC_ORIGINS_ENV, raising=False)
+    monkeypatch.setattr(ui_server, '_desktop_computer_use_supported', lambda: False)
+    checks = mock_device_access(monkeypatch, {'owner': ('owner', 'owner'), 'member': ('member', 'email')})
+    field = 'unauthenticated_proxy_access'
+    facts = {'origins': ['https://desk.example.test:8443'], 'peer_scope': 'range'}
+    local = ui_server.app.test_client()
+    loop = 'http://127.0.0.1:5123'
+    owner, member = client(login(install, 'owner', 'owner')), client(login(install, 'member', 'member'))
+    before = listing(owner)
+    assert before[field] == listing(local, loop)[field] == facts
+    assert field not in listing(member)
+
+    def rows(payload):
+        return {(group, row['id']) for group in ('mine', 'others', 'unattributed') for row in payload[group]}
+
+    # A normal visit through the operator's declared ingress has Workbench
+    # access, but does not create an account session or a device-list principal.
+    before_visit = list(checks)
+    visit = dict(base_url=loop, environ_base={'REMOTE_ADDR': '192.0.2.10'},
+                 headers={'X-Forwarded-Host': 'desk.example.test:8443', 'X-Forwarded-Proto': 'https'})
+    assert local.get('/api/session', **visit).status_code == 200
+    denied = local.get('/api/devices', **visit)
+    assert denied.status_code == 403 and denied.get_json() == {'error': 'device_access_forbidden'}
+    direct_only = local.get('/api/desktop/local-instance', **visit)
+    assert direct_only.status_code == 403 and direct_only.get_json()['error'] == 'direct_loopback_required'
+    assert checks == before_visit  # The declared proxy was never a signed-in device-list principal.
+    after = listing(owner)
+    assert rows(after) == rows(before)
+    assert not any(field in row for group in ('mine', 'others', 'unattributed') for row in after[group])
+    assert '192.0.2.' not in json.dumps(after)
+    assert checks == []  # Listing devices asks the issuer nothing, for anyone.
 
 
 def test_demotion_is_not_overridden_by_registry_login_role(install):
@@ -461,9 +553,11 @@ def test_enabled_push_outlives_cookie_and_only_proven_subject_can_manage_it(inst
     assert proven["group"] == "mine" and proven["account"]["login_role"] == "owner"
     assert listing(current)["unattributed"] == []
     install.remote_access.vibe_cloud.instance_secret = "paired-test-instance"
+    install.save()
     loop_view = listing(ui_server.app.test_client(), "http://127.0.0.1:5123")
     assert [r["id"] for r in loop_view["mine"] if r["push_only"]] == [proven["id"]]
     install.remote_access.vibe_cloud.instance_secret = ""
+    install.save()
     (legacy, local) = listing(owner)["unattributed"]
     for row in [legacy, local]:
         assert row["group"] == "unattributed" and row["push_only"]
@@ -559,6 +653,7 @@ def test_a_sign_out_receipt_says_whose_device_it_was_for_each_viewer(install):
         assert set(row) == {"operation_id", "device_id", "kind", "display_name", "group", "local_status", "account_results"}
     # A viewer on this computer itself has no account: by the role the device signed in with.
     install.remote_access.vibe_cloud.instance_secret = "paired-test-instance"
+    install.save()
     local = ui_server.app.test_client()
     assert answered(sign_out(local, partner + "/sign-out", loop)) == "mine"
     assert answered(sign_out(local, member_desk + "/sign-out", loop)) == "others"
@@ -586,6 +681,7 @@ def test_a_receipt_takes_the_role_the_list_showed_when_no_cookie_is_live(install
     clock["now"] = max(remote_access.parse_session_identity(install, cookie)["exp"] for cookie in (first, second))
     # Both cookies have idled out, neither has reached its absolute end: the list shows the notification registration.
     install.remote_access.vibe_cloud.instance_secret = "paired-test-instance"
+    install.save()
     local = ui_server.app.test_client()
     view = listing(local, loop)
     (row,) = [r for r in view["mine"] + view["others"] if r["push_only"]]

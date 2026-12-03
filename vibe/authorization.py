@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import re
 from typing import Any, Iterator, Mapping
 
+from core import device_channel_release
 from core.inbox_events import (
     DEFINITIONS_UPDATED_EVENT,
     RUNS_UPDATED_EVENT,
@@ -463,7 +464,7 @@ _VIEWER_HTTP_RULES = tuple(
         r"^/api/workbench/projects-bootstrap$",
         r"^/api/sessions$",
         r"^/api/sessions/[^/]+$",
-        r"^/api/sessions/[^/]+/(?:bootstrap|messages|activity|turn-state)$",
+        r"^/api/sessions/[^/]+/(?:bootstrap|messages(?:/find)?|activity|turn-state)$",
         r"^/api/search/messages$",
         r"^/api/events$",
         r"^/api/inbox$",
@@ -497,6 +498,7 @@ _VIEWER_HTTP_NAMESPACES = (
 )
 _VIEWER_HTTP_MUTATION_RULES = (
     ("PUT", re.compile(r"^/api/devices/[^/]+/(?:notifications|schedule)$")),
+    ("POST", re.compile(r"^/api/devices/health/clear$")),
     ("POST", re.compile(r"^/api/devices/(?:self|sign-out-others|[^/]+/sign-out)$")),
     ("PUT", re.compile(r"^/api/notifications/preferences$")),
     ("PUT", re.compile(r"^/api/home/preferences$")),
@@ -529,6 +531,8 @@ _REMOTE_ACCESS_MEMBER_HTTP_RULES = tuple(
 _MEMBER_HTTP_RULES = tuple(
     (method, re.compile(pattern))
     for method, pattern in (
+        # Same authority as non-preference backend settings writes.
+        ("POST", r"^/api/settings/assistants/trial$"),
         # Agent CRUD and instance-wide default selection.
         ("POST", r"^/api/agents$"),
         ("PATCH", r"^/api/agents/[^/]+$"),
@@ -560,6 +564,9 @@ _MEMBER_HTTP_RULES = tuple(
         ("PUT", r"^/api/models/agents/[^/]+/sources$"),
         ("GET", r"^/api/models/agents/[^/]+/models/candidates$"),
         ("PUT", r"^/api/models/agents/[^/]+/models$"),
+        # A Direct menu's removals: whoever edits a Hub menu above removes and restores Direct rows.
+        ("GET", r"^/api/backend/[^/]+/models/visibility$"),
+        ("PUT", r"^/api/backend/[^/]+/models/visibility$"),
         ("GET", r"^/api/models/catalog/models-dev$"),
         ("PATCH", r"^/api/models/agents/[^/]+/mode$"),
         ("POST", r"^/api/models/agents/[^/]+/chains/reorder$"),
@@ -636,6 +643,8 @@ _MEMBER_HTTP_RULES = tuple(
         ("POST", r"^/api/backend/codex/auth$"),
         ("GET", r"^/api/backend/claude/auth$"),
         ("POST", r"^/api/backend/claude/auth$"),
+        ("GET", r"^/api/backend/antigravity/auth$"),
+        ("POST", r"^/api/backend/antigravity/auth$"),
         ("POST", r"^/api/backend/[^/]+/auth/oauth/start$"),
         ("GET", r"^/api/backend/[^/]+/auth/oauth/status/[^/]+$"),
         ("POST", r"^/api/backend/[^/]+/auth/oauth/submit-code$"),
@@ -692,6 +701,7 @@ _EDITOR_HTTP_RULES = tuple(
         ("GET", r"^/api/models/agents/[^/]+/models$"),
         ("GET", r"^/api/claude/models$"),
         ("GET", r"^/api/codex/models$"),
+        ("GET", r"^/api/antigravity/models$"),
         ("GET", r"^/api/running-agents$"),
         ("POST", r"^/api/running-agents/end$"),
         # Files favorites live under /api/browse, not /api/files. Admit only this
@@ -708,7 +718,7 @@ _EDITOR_HTTP_RULES = tuple(
         ("POST", r"^/api/sessions/[^/]+/fork$"),
         ("PATCH", r"^/api/sessions/[^/]+$"),
         ("DELETE", r"^/api/sessions/[^/]+$"),
-        ("POST", r"^/api/sessions/[^/]+/(?:messages|attachments|cancel)$"),
+        ("POST", r"^/api/sessions/[^/]+/(?:messages|attachments|cancel|reset)$"),
         ("DELETE", r"^/api/sessions/[^/]+/queue/[^/]+$"),
         ("POST", r"^/api/sessions/[^/]+/queue/[^/]+/send-now$"),
         ("PUT", r"^/api/sessions/[^/]+/draft$"),
@@ -749,10 +759,14 @@ def http_authorization_policy(
         return HttpAuthorizationPolicy(None)
     if not path.startswith("/api/"):
         return HttpAuthorizationPolicy(None)
-    if path in {"/api/desktop/local-instance", "/api/desktop/local-instance/prepare"}:
+    if (path in {"/api/desktop/local-instance", "/api/desktop/local-instance/prepare", "/api/desktop/claim/v1/admit"}
+            or _path_in_namespaces(path, ("/api/remote-access/rebind",))):
         # Owner policy alone is insufficient: the handlers additionally enforce
         # direct loopback, and prepare requires exact Origin plus shared CSRF.
         return HttpAuthorizationPolicy("owner", direct_loopback_only=True)
+    if (normalized_method == 'POST' and device_channel_release.SHIPS_V1
+            and path in {'/api/devices/self/link', '/api/devices/self/health-approval'}):
+        return HttpAuthorizationPolicy('viewer')  # Signed SID/installation checked by the handler.
     if _path_in_namespaces(path, _VIEWER_HTTP_NAMESPACES):
         return HttpAuthorizationPolicy("viewer")
     if any(

@@ -9,6 +9,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from modules.agents.catalog import NATIVE_CLI_BACKENDS
 from modules.im import MessageContext
 from modules.im.base import FileAttachment
 from core.agent_input import AgentInputMetadata
@@ -485,12 +486,21 @@ class BaseAgent(ABC):
         async def _run(delay: float | None = None) -> None:
             if delay:
                 await asyncio.sleep(delay)
-            updated = self._backfill_session_title_once(
-                agent_session_id=agent_session_id,
-                native_session_id=str(native_session_id),
-                working_path=working_path,
-                fallback_first_user_message=request.user_message,
-            )
+            if self.name in NATIVE_CLI_BACKENDS:
+                updated = await asyncio.to_thread(
+                    self._backfill_session_title_once,
+                    agent_session_id=agent_session_id,
+                    native_session_id=str(native_session_id),
+                    working_path=working_path,
+                    fallback_first_user_message=request.user_message,
+                )
+            else:
+                updated = self._backfill_session_title_once(
+                    agent_session_id=agent_session_id,
+                    native_session_id=str(native_session_id),
+                    working_path=working_path,
+                    fallback_first_user_message=request.user_message,
+                )
             if updated is None and delay is None and retry_delay_seconds:
                 asyncio.create_task(_run(retry_delay_seconds))
 
@@ -626,6 +636,7 @@ class BaseAgent(ABC):
         request: Optional[AgentRequest] = None,
         output: MessageOutput | None = None,
         citations: Optional[CitationBundle] = None,
+        terminal_error: Optional[str] = None,
     ) -> DeliveryReceipt:
         """Emit a backend's result: the Turn's end, or detached work's reply.
 
@@ -663,7 +674,9 @@ class BaseAgent(ABC):
             receipt = await emit_output(
                 self.controller,
                 context,
-                self._result_event("", parse_mode=parse_mode, failed=is_error, output=output),
+                self._result_event(
+                    "", parse_mode=parse_mode, failed=is_error, output=output, terminal_error=terminal_error
+                ),
             )
             if request and settles_request:
                 await self._remove_ack_reaction(request)
@@ -721,6 +734,7 @@ class BaseAgent(ABC):
                 footer=result_footer,
                 # The sidecar rides only with a body to carry it.
                 citations=citations if body else None,
+                terminal_error=terminal_error,
             ),
         )
 
@@ -738,6 +752,7 @@ class BaseAgent(ABC):
         output: MessageOutput,
         footer: Optional[str] = None,
         citations: Optional[CitationBundle] = None,
+        terminal_error: Optional[str] = None,
     ) -> Reply | TurnEnd:
         """A result's event: the Turn's end when its output ends the Turn, else a reply.
 
@@ -752,6 +767,7 @@ class BaseAgent(ABC):
                 parse_mode=parse_mode,
                 citations=citations,
                 footer=footer,
+                terminal_error=terminal_error if failed else None,
                 output=output,
             )
         return Reply(

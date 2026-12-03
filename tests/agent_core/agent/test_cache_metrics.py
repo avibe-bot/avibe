@@ -86,6 +86,62 @@ def test_fingerprints_and_context_facts_explain_active_changes(change, cause):
     assert all("fixed instructions" not in part[0] for part in after["prefix"])
 
 
+@pytest.mark.parametrize('baseline,hub,change_source,expected_dimension,basis', [
+    ('current', True, False, None, 'reported_input'),
+    ('current', True, True, 'source_id', 'estimated_prefix'),
+    ('current', False, False, 'base_url', 'estimated_prefix'),
+    ('legacy', True, False, None, 'reported_input'),
+    ('legacy', True, True, 'source_id', 'estimated_prefix'),
+    ('legacy-aggregate', True, False, None, 'unknown'),
+])
+def test_listener_restart_and_real_route_change_have_distinct_cache_facts(baseline, hub, change_source, expected_dimension, basis):
+    original = request()
+    # Before the upgrade all endpoints used the direct URL-inclusive fingerprint.
+    first_ep = replace(original.endpoint, via_hub=hub and baseline == 'current', base_url='http://127.0.0.1:41000/v1', source_id='a')
+    writer = CacheTracker()
+    first = writer.begin(replace(original, endpoint=first_ep), (), now=10)
+    writer.finish(first, replace(assistant(), usage=Usage(input_tokens=100)))
+    if baseline != 'current':
+        del first['via_hub']
+        if baseline == 'legacy-aggregate':
+            del first['route_hashes']
+    restored = CacheTracker()
+    restored.restore((), [first])
+    next_ep = replace(first_ep, via_hub=hub, base_url='http://127.0.0.1:42000/v1', source_id='b' if change_source else 'a')
+    after = restored.begin(replace(original, endpoint=next_ep), (), now=11)
+    assert after['causes'] == ([{'kind': 'route_changed', 'dimensions': [expected_dimension]}] if expected_dimension else [])
+    assert (after['expected_read_basis'], after['expected_read']) == (basis, 100 if basis == 'reported_input' else 0)
+
+
+@pytest.mark.parametrize("baseline", ["legacy", "damaged", "too_many", "unsafe_name", "duplicate"])
+def test_unavailable_baseline_detail_never_suppresses_or_invents_causes(baseline):
+    tracker = CacheTracker()
+    original = request()
+    if baseline == "too_many":
+        original = replace(original, tools=tuple(ToolSpec(f"t{i}", "", {}) for i in range(65)))
+    elif baseline == "unsafe_name":
+        original = replace(original, tools=(ToolSpec("https://unsafe.invalid/", "", {}),))
+    elif baseline == "duplicate":
+        original = replace(original, tools=original.tools * 2)
+    first = tracker.begin(original, (), now=1)
+    tracker.finish(first, replace(assistant(), usage=Usage(input_tokens=20)))
+    if baseline == "damaged":
+        first.update(route_hashes=[{}], tool_hashes=[[{}, []]])
+    elif baseline == "legacy":
+        del first["tool_hashes"], first["route_hashes"]
+    else:
+        assert "tool_hashes" not in first
+    restored = CacheTracker()
+    restored.restore((), (first,))
+    next_request = replace(original, tools=(), reasoning_effort="high")
+    after = restored.begin(next_request, (), now=2)
+    route = {"kind": "route_changed"}
+    if baseline not in ("legacy", "damaged"):
+        route["dimensions"] = ["reasoning_effort"]
+    assert after["causes"] == [route, {"kind": "tools_changed"}]
+    assert after["idle_s"] == 1
+
+
 def test_ttl_details_are_transient_usage_metadata_and_have_one_persisted_source_of_truth():
     initial = _anthropic_usage({"input_tokens": 10, "cache_creation_input_tokens": 15,
                                 "cache_creation": {"ephemeral_5m_input_tokens": 5, "ephemeral_1h_input_tokens": 10}})
@@ -196,14 +252,16 @@ async def test_usage_less_retry_preserves_expiry_and_prompt_cause_until_a_billed
 
 async def test_discarded_thread_usage_is_durable_before_stop_during_full_replay():
     import asyncio
-    import json
     import httpx
     from core.agent_core.ai.anthropic import AnthropicAdapter
 
+    first_sent = False
     replay_started = asyncio.Event()
 
     async def reply(wire):
-        if "thread" in json.loads(wire.content):
+        nonlocal first_sent
+        if not first_sent:
+            first_sent = True
             return httpx.Response(
                 200,
                 text=(

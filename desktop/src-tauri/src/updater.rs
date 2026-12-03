@@ -7,7 +7,7 @@ use avibe_runtime_host::{
     download::{self, Length},
     update::{self, Channel, Manifest, Release, REPOSITORY},
     update_status::{
-        read_desktop_update_request, DesktopUpdateRequest, DesktopUpdateRequestError, RemoteRequestPhase,
+        read_desktop_update_request, DesktopUpdateRequest, DesktopUpdateRequestError, LocalInstall, RemoteRequestPhase,
         RemoteRequestStatus, UpdateStatusPhase, UpdateStatusRecord, UpdateStatusStore, DESKTOP_UPDATE_REQUEST_FILE,
         UPDATE_STATUS_FILE,
     },
@@ -153,10 +153,13 @@ struct State {
     manifest: Option<Manifest>,
     availability_interactive: bool,
     auto_update: bool,
+    install: Option<LocalInstall>,
     remote_request: Option<RemoteRequestStatus>,
     /// The accepted request owns its deadline even if the mailbox is replaced.
     active_request: Option<DesktopUpdateRequest>,
     control_request: Option<ControlStatus>,
+    /// Display-only mirror of the local Runtime's cutover hold; never blocks a later install.
+    update_hold: Option<activity::UpdateHold>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -175,6 +178,8 @@ pub struct DesktopUpdateState {
     skipped_version: Option<String>,
     interactive: bool,
     remote_request: Option<DesktopRemoteRequestState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    update_hold: Option<activity::UpdateHold>,
 }
 pub struct Updater {
     state: Mutex<State>,
@@ -218,7 +223,27 @@ fn status_for_publish(
     previous: Option<UpdateStatusRecord>,
     checked_at: SystemTime,
 ) -> Option<UpdateStatusRecord> {
-    check_record(state, current, checked_at).or(previous)
+    // A local install is an overlay on the last check, including while an
+    // error/deferral is settling. Neither edge performed a new check.
+    if state.install.is_some() {
+        return previous;
+    }
+    check_record(state, current, checked_at).or_else(|| {
+        previous.map(|mut record| {
+            // On startup the running app itself confirms its old offer was installed.
+            // Keep the original check time; a rollback still has that offer.
+            if record.install.as_ref().is_some_and(|install| {
+                install.restarting_at.is_some()
+                    && install.target == current
+                    && record.latest.as_deref() == Some(current)
+            }) {
+                record.current = current.to_owned();
+                record.has_update = false;
+                record.phase = UpdateStatusPhase::Current;
+            }
+            record
+        })
+    })
 }
 
 fn base_status(app: &AppHandle, state: &State) -> Option<UpdateStatusRecord> {
@@ -231,6 +256,14 @@ fn base_status(app: &AppHandle, state: &State) -> Option<UpdateStatusRecord> {
     )
 }
 
+fn overlay_status(mut record: UpdateStatusRecord, state: &State) -> UpdateStatusRecord {
+    record.install = state.install.clone();
+    record
+        .with_remote(true, state.remote_request.clone())
+        .with_auto_update(Some(state.auto_update))
+        .with_control(state.control_request.clone())
+}
+
 fn publish_status(app: &AppHandle) {
     let updater = app.state::<Updater>();
     let state = updater.state.lock().expect("updater state");
@@ -239,10 +272,7 @@ fn publish_status(app: &AppHandle) {
         // invent a current result or checked_at timestamp.
         return;
     };
-    let record = record
-        .with_remote(true, state.remote_request.clone())
-        .with_auto_update(Some(state.auto_update))
-        .with_control(state.control_request.clone());
+    let record = overlay_status(record, &state);
     if let Err(error) = updater.status.write(&record) {
         eprintln!("desktop update status: {error}");
     }
@@ -254,10 +284,7 @@ fn publish_check(app: &AppHandle) {
     let Some(record) = check_record(&state, &app.package_info().version.to_string(), SystemTime::now()) else {
         return;
     };
-    let record = record
-        .with_remote(true, state.remote_request.clone())
-        .with_auto_update(Some(state.auto_update))
-        .with_control(state.control_request.clone());
+    let record = overlay_status(record, &state);
     if let Err(error) = updater.status.write(&record) {
         eprintln!("desktop update status: {error}");
     }
@@ -303,6 +330,14 @@ fn settle(
     outcome: Settlement,
     now: SystemTime,
 ) -> bool {
+    // A committed local replacement keeps the gate until the new process.
+    if state
+        .install
+        .as_ref()
+        .is_some_and(|install| install.restarting_at.is_some())
+    {
+        return false;
+    }
     if let Some(context) = context {
         if !remote_request_can_transition(state.remote_request.as_ref(), &context.request_id, &context.target) {
             return false;
@@ -338,6 +373,7 @@ fn settle(
     {
         return false;
     }
+    state.install = None;
     finish(busy);
     true
 }
@@ -355,10 +391,7 @@ fn settle_update(app: &AppHandle, context: Option<&RemoteInstallContext>, outcom
         let settled = settle(&mut state, &updater.busy, context, outcome, SystemTime::now());
         if settled {
             if let Some(record) = record {
-                let record = record
-                    .with_remote(true, state.remote_request.clone())
-                    .with_auto_update(Some(state.auto_update))
-                    .with_control(state.control_request.clone());
+                let record = overlay_status(record, &state);
                 if let Err(error) = updater.status.write(&record) {
                     eprintln!("desktop update status: {error}");
                 }
@@ -605,9 +638,11 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
             manifest: None,
             availability_interactive: false,
             auto_update,
+            install: None,
             remote_request,
             active_request: None,
             control_request,
+            update_hold: None,
         }),
         busy: AtomicBool::new(remote_busy),
         source: AtomicUsize::new(0),
@@ -681,8 +716,8 @@ async fn auto_update_tick(app: &AppHandle, offered: &mut Option<String>) {
     }
     let channel = updater.state.lock().expect("updater state").channel;
     set_state(app, Phase::Checking, None);
-    match find_update(app, channel).await {
-        Ok(Some((manifest, _silent))) => {
+    match find_update(app, channel, Discovery::Automatic).await {
+        Ok(Some(manifest)) => {
             let version = manifest.version.clone();
             set_available(app, manifest.clone());
             publish_status(app);
@@ -735,6 +770,16 @@ fn set_state(app: &AppHandle, phase: Phase, latest: Option<String>) {
     emit_state(app);
 }
 
+fn set_update_hold(app: &AppHandle, hold: Option<activity::UpdateHold>) -> bool {
+    let updater = app.state::<Updater>();
+    let mut state = updater.state.lock().expect("updater state");
+    if state.update_hold == hold {
+        return false;
+    }
+    state.update_hold = hold;
+    true
+}
+
 fn state_snapshot(app: &AppHandle) -> DesktopUpdateState {
     let updater = app.state::<Updater>();
     let state = updater.state.lock().expect("updater state");
@@ -756,6 +801,7 @@ fn state_snapshot(app: &AppHandle) -> DesktopUpdateState {
         skipped_version: skipped_version(&updater),
         interactive: state.availability_interactive,
         remote_request: state.remote_request.as_ref().map(DesktopRemoteRequestState::from),
+        update_hold: state.update_hold.clone(),
     }
 }
 
@@ -852,7 +898,9 @@ pub(crate) fn e2e_menu(app: &AppHandle, path: &Path) -> bool {
                 auto_update: false,
                 remote_request: None,
                 active_request: None,
+                install: None,
                 control_request: None,
+                update_hold: None,
             }),
             busy: AtomicBool::new(false),
             source: AtomicUsize::new(0),
@@ -1060,10 +1108,51 @@ async fn releases(client: &reqwest::Client) -> Result<Vec<Release>, String> {
     }
     Err("release history exceeds discovery bound".into())
 }
-/// The newer release in `channel`, verified, and whether it asked not to be announced.
-async fn find_update(app: &AppHandle, channel: Channel) -> Result<Option<(Manifest, bool)>, String> {
+/// Who started a check. A silent release (`update-notification=none`,
+/// docs/release.md) is not announced: automatic checks (startup and the
+/// auto-update tick) never see it, so they neither offer nor install it, and
+/// still find the newest announced release. An explicit check (the user's own
+/// check or channel switch, or a manager's check) sees every release. A
+/// manager's install request sees a silent release only when it names it, so
+/// it resolves to whichever offer the manager was shown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Discovery<'a> {
+    Automatic,
+    Explicit,
+    Requested(&'a str),
+}
+
+impl Discovery<'_> {
+    fn of(interactive: bool) -> Discovery<'static> {
+        if interactive {
+            Discovery::Explicit
+        } else {
+            Discovery::Automatic
+        }
+    }
+    /// The releases this check may select from.
+    fn candidates(self, releases: Vec<Release>) -> Vec<Release> {
+        releases
+            .into_iter()
+            .filter(|release| match self {
+                Self::Automatic => !release.silent,
+                Self::Explicit => true,
+                Self::Requested(target) => {
+                    !release.silent
+                        || Channel::of(release.prerelease)
+                            .version(&release.tag)
+                            .is_ok_and(|version| version.to_string() == target)
+                }
+            })
+            .collect()
+    }
+}
+
+/// The newer release in `channel` that this check may see, verified.
+async fn find_update(app: &AppHandle, channel: Channel, discovery: Discovery<'_>) -> Result<Option<Manifest>, String> {
     let client = client()?;
-    let Some((version, release)) = channel.latest_for_target(releases(&client).await?, TARGET) else {
+    let Some((version, release)) = channel.latest_for_target(discovery.candidates(releases(&client).await?), TARGET)
+    else {
         // A release can be visible before this target's signed set is attached.
         // Treat that normal two-stage window as "no update", not a check error.
         return Ok(None);
@@ -1116,7 +1205,7 @@ async fn find_update(app: &AppHandle, channel: Channel) -> Result<Option<(Manife
     {
         return Err("updater artifact missing".into());
     }
-    Ok(Some((manifest, release.silent)))
+    Ok(Some(manifest))
 }
 
 fn should_show_current_dialog(interactive: bool, presentation: CheckPresentation, workbench_ready: bool) -> bool {
@@ -1159,24 +1248,16 @@ fn decision_current(app: &AppHandle, presentation: CheckPresentation) -> bool {
         _ => true,
     }
 }
+fn run_check_with_background_hold<H, F>(hold_refresh: H, check: F)
+where
+    H: std::future::Future<Output = ()> + Send + 'static,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    tauri::async_runtime::spawn(hold_refresh);
+    tauri::async_runtime::spawn(check);
+}
+
 fn check_with_presentation(app: AppHandle, interactive: bool, presentation: CheckPresentation) -> Result<(), String> {
-    // Install progress and outcomes stay in memory: a failed install keeps
-    // the last `Available`, and the new app's startup check publishes
-    // `Current` after a successful hand-over.
-    fn publish_check(app: &AppHandle) {
-        let updater = app.state::<Updater>();
-        let state = updater.state.lock().expect("updater state");
-        let Some(record) = check_record(&state, &app.package_info().version.to_string(), SystemTime::now()) else {
-            return;
-        };
-        let record = record
-            .with_remote(true, state.remote_request.clone())
-            .with_auto_update(Some(state.auto_update))
-            .with_control(state.control_request.clone());
-        if let Err(error) = updater.status.write(&record) {
-            eprintln!("desktop update status: {error}");
-        }
-    }
     let updater = app.state::<Updater>();
     if updater.busy.swap(true, Ordering::SeqCst) {
         if interactive && !matches!(presentation, CheckPresentation::TrustedPanel(_)) {
@@ -1197,47 +1278,66 @@ fn check_with_presentation(app: AppHandle, interactive: bool, presentation: Chec
     let channel = updater.state.lock().expect("updater state").channel;
     updater.state.lock().expect("updater state").availability_interactive = interactive;
     set_state(&app, Phase::Checking, None);
-    tauri::async_runtime::spawn(async move {
-        match find_update(&app, channel).await {
-            Ok(Some((manifest, _silent))) => settle_discovered_update(&app, manifest),
-            Ok(None) => {
-                set_state(&app, Phase::Current, None);
-                publish_check(&app);
-                settle_update(&app, None, Settlement::Completed);
-                if decision_current(&app, presentation)
-                    && should_show_current_dialog(interactive, presentation, workbench_ready(&app))
-                {
-                    let latest = app
-                        .state::<Updater>()
-                        .state
-                        .lock()
-                        .expect("updater state")
-                        .latest
-                        .clone();
-                    show(&app, &catalog().up_to_date, latest.as_deref());
+    let hold_app = app.clone();
+    run_check_with_background_hold(
+        async move {
+            let hold = activity::update_hold(&hold_app).await;
+            if set_update_hold(&hold_app, hold) {
+                emit_state(&hold_app);
+            }
+        },
+        async move {
+            match find_update(&app, channel, Discovery::of(interactive)).await {
+                Ok(Some(manifest)) => settle_discovered_update(&app, manifest),
+                Ok(None) => {
+                    set_state(&app, Phase::Current, None);
+                    publish_check(&app);
+                    settle_update(&app, None, Settlement::Completed);
+                    if decision_current(&app, presentation)
+                        && should_show_current_dialog(interactive, presentation, workbench_ready(&app))
+                    {
+                        let latest = app
+                            .state::<Updater>()
+                            .state
+                            .lock()
+                            .expect("updater state")
+                            .latest
+                            .clone();
+                        show(&app, &catalog().up_to_date, latest.as_deref());
+                    }
+                }
+                Err(error) => {
+                    eprintln!("desktop update check: {error}");
+                    set_state(&app, Phase::Error, None);
+                    publish_check(&app);
+                    settle_update(&app, None, Settlement::Failed("check_failed"));
+                    if interactive
+                        && decision_current(&app, presentation)
+                        && !matches!(presentation, CheckPresentation::TrustedPanel(_))
+                    {
+                        show(&app, &catalog().check_failed, None);
+                    }
                 }
             }
-            Err(error) => {
-                eprintln!("desktop update check: {error}");
-                set_state(&app, Phase::Error, None);
-                publish_check(&app);
-                settle_update(&app, None, Settlement::Failed("check_failed"));
-                if interactive
-                    && decision_current(&app, presentation)
-                    && !matches!(presentation, CheckPresentation::TrustedPanel(_))
-                {
-                    show(&app, &catalog().check_failed, None);
-                }
-            }
-        }
-    });
+        },
+    );
     Ok(())
 }
 
 #[tauri::command]
 pub fn desktop_update_state(window: Webview, app: AppHandle) -> Result<DesktopUpdateState, String> {
     ensure_workbench(&window)?;
-    Ok(state_snapshot(&app))
+    let snapshot = state_snapshot(&app);
+    if snapshot.update_hold.is_some() {
+        let refresh_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let hold = activity::update_hold(&refresh_app).await;
+            if set_update_hold(&refresh_app, hold) {
+                emit_state(&refresh_app);
+            }
+        });
+    }
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -1494,9 +1594,9 @@ async fn process_remote_update_request(app: AppHandle, request: DesktopUpdateReq
         None,
     );
     let channel = app.state::<Updater>().state.lock().expect("updater state").channel;
-    // A remote request asked for this update, so a silent release is offered too.
-    match find_update(&app, channel).await {
-        Ok(Some((manifest, _silent))) => {
+    // A remote request names its target, so a silent release it names is found too.
+    match find_update(&app, channel, Discovery::Requested(&request.target)).await {
+        Ok(Some(manifest)) => {
             app.state::<Updater>()
                 .state
                 .lock()
@@ -1596,6 +1696,12 @@ fn install_edge_current(
     if automatic {
         tauri::async_runtime::block_on(activity::ready(app))?;
         automatic_target_current(app, version)?;
+    } else {
+        let hold = tauri::async_runtime::block_on(activity::update_hold(app));
+        set_update_hold(app, hold.clone());
+        if hold.is_some() {
+            return Err("update_held_by_cutover".into());
+        }
     }
     install_generation_current(app, generation)?;
     if let Some(remote) = remote {
@@ -1648,6 +1754,11 @@ fn install_in_generation(
             return;
         }
         publish_status(&app);
+    } else {
+        let updater = app.state::<Updater>();
+        updater.state.lock().expect("updater state").install =
+            Some(LocalInstall::start(manifest.version.clone(), SystemTime::now()));
+        publish_status(&app);
     }
     set_state(&app, Phase::Downloading, None);
     tauri::async_runtime::spawn(async move {
@@ -1656,6 +1767,12 @@ fn install_in_generation(
             if automatic {
                 activity::ready(&app).await?;
                 automatic_target_current(&app, &manifest.version)?;
+            } else {
+                let hold = activity::update_hold(&app).await;
+                set_update_hold(&app, hold.clone());
+                if hold.is_some() {
+                    return Err("update_held_by_cutover".into());
+                }
             }
             let artifact = manifest
                 .validate(manifest.channel, &manifest.tag, &manifest.source_sha, TARGET)?
@@ -1744,6 +1861,12 @@ fn install_in_generation(
                                     None,
                                     None,
                                 );
+                            } else {
+                                let updater = before_exit_app.state::<Updater>();
+                                if let Some(install) = &mut updater.state.lock().expect("updater state").install {
+                                    install.handoff(SystemTime::now());
+                                }
+                                publish_status(&before_exit_app);
                             }
                         },
                     )
@@ -1766,8 +1889,9 @@ fn install_in_generation(
                         None,
                     );
                 } else {
+                    // Replacement has committed. The next shell reconciles the
+                    // handoff; never admit another worker before this one exits.
                     set_state(&app, Phase::Installed, None);
-                    settle_update(&app, None, Settlement::Completed);
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -1776,6 +1900,15 @@ fn install_in_generation(
             }
             Err(error) => {
                 eprintln!("desktop update install: {error}");
+                if error == "update_held_by_cutover" {
+                    set_state(&app, Phase::Available, None);
+                    if let Some(remote) = &remote {
+                        settle_update(&app, Some(remote), Settlement::Failed("update_held_by_cutover"));
+                    } else {
+                        settle_update(&app, None, Settlement::Completed);
+                    }
+                    return;
+                }
                 if matches!(
                     error.as_str(),
                     "auto_update_disabled" | "auto_update_skipped" | "runtime_not_idle"
@@ -1825,8 +1958,10 @@ mod tests {
 
     fn state_with_manifest() -> State {
         State {
+            install: None,
             control_request: None,
             active_request: None,
+            update_hold: None,
             phase: Phase::Available,
             latest: Some("3.1.2".to_owned()),
             channel: Channel::Stable,
@@ -1897,8 +2032,10 @@ mod tests {
 
     fn state_with_remote_request(request_id: &str, target: &str, phase: RemoteRequestPhase) -> State {
         State {
+            install: None,
             control_request: None,
             active_request: None,
+            update_hold: None,
             phase: Phase::Available,
             latest: Some(target.to_owned()),
             channel: Channel::Stable,
@@ -1935,8 +2072,10 @@ mod tests {
         for auto_update in [false, true] {
             for availability_interactive in [false, true] {
                 let mut state = State {
+                    install: None,
                     control_request: None,
                     active_request: None,
+                    update_hold: None,
                     phase: Phase::Checking,
                     latest: None,
                     channel: Channel::Stable,
@@ -1973,8 +2112,10 @@ mod tests {
     #[test]
     fn current_result_uses_native_feedback_only_without_a_usable_workbench_owner() {
         let mut state = State {
+            install: None,
             control_request: None,
             active_request: None,
+            update_hold: None,
             phase: Phase::Current,
             latest: None,
             channel: Channel::Stable,
@@ -2010,6 +2151,60 @@ mod tests {
             CheckPresentation::TrustedPanel(7),
             false
         ));
+    }
+
+    #[test]
+    fn automatic_checks_skip_a_silent_release_that_an_explicit_check_finds() {
+        let target = "aarch64-apple-darwin";
+        let signed = |tag: &str, prerelease: bool, version: &str, silent: bool| Release {
+            tag: tag.into(),
+            prerelease,
+            commit: None,
+            assets: vec![
+                update::manifest_name(target),
+                format!("{}.sig", update::manifest_name(target)),
+                update::artifact_name(version, target).unwrap(),
+            ],
+            silent,
+        };
+        let silent_rc = signed("gh-v3.2.8rc1", true, "3.2.8-rc.1", true);
+        let announced = signed("v3.2.7", false, "3.2.7", false);
+        let latest = |discovery: Discovery<'_>, releases: &[Release]| {
+            Channel::Test
+                .latest_for_target(discovery.candidates(releases.to_vec()), target)
+                .map(|(_, release)| release.tag)
+        };
+        // The startup check and the auto-update tick are automatic; every
+        // user or manager request is explicit.
+        assert_eq!(Discovery::of(false), Discovery::Automatic);
+        assert_eq!(Discovery::of(true), Discovery::Explicit);
+        // Automatic checks never see a silent release, so there is nothing to
+        // offer or install, and an announced release below it is still found.
+        assert_eq!(latest(Discovery::Automatic, std::slice::from_ref(&silent_rc)), None);
+        assert_eq!(
+            latest(Discovery::Automatic, &[silent_rc.clone(), announced.clone()]).as_deref(),
+            Some("v3.2.7")
+        );
+        // An explicit check finds the silent release.
+        assert_eq!(
+            latest(Discovery::Explicit, &[silent_rc.clone(), announced.clone()]).as_deref(),
+            Some("gh-v3.2.8rc1")
+        );
+        // A remote install request resolves to the offer the manager saw: the
+        // announced release an automatic check published, or the silent one
+        // an explicit check found. A newer announced release still wins, so a
+        // stale target fails the exact-target check.
+        let both = [silent_rc.clone(), announced.clone()];
+        assert_eq!(latest(Discovery::Requested("3.2.7"), &both).as_deref(), Some("v3.2.7"));
+        assert_eq!(
+            latest(Discovery::Requested("3.2.8-rc.1"), &both).as_deref(),
+            Some("gh-v3.2.8rc1")
+        );
+        let newer = signed("v3.2.9", false, "3.2.9", false);
+        assert_eq!(
+            latest(Discovery::Requested("3.2.7"), &[silent_rc, announced, newer]).as_deref(),
+            Some("v3.2.9")
+        );
     }
 
     #[test]
@@ -2087,6 +2282,7 @@ mod tests {
             skipped_version: Some("3.2.3".to_owned()),
             interactive: true,
             remote_request: None,
+            update_hold: None,
         };
         assert_eq!(
             serde_json::to_value(state).unwrap(),
@@ -2106,6 +2302,46 @@ mod tests {
     }
 
     #[test]
+    fn local_handoff_owns_gate_until_relaunch_and_only_the_target_consumes_the_offer() {
+        let now = SystemTime::now();
+        let mut state = state_with_manifest();
+        let offer = check_record(&state, "3.1.1", now).unwrap();
+        state.install = Some(LocalInstall::start("3.1.2".into(), now));
+        state.phase = Phase::Error;
+        let busy = AtomicBool::new(true);
+        // Aborting a local attempt keeps the completed check verbatim.
+        let before = status_for_publish(&state, "3.1.1", Some(offer.clone()), now).unwrap();
+        assert!(settle(
+            &mut state,
+            &busy,
+            None,
+            Settlement::Failed("install_failed"),
+            now
+        ));
+        assert_eq!(overlay_status(before, &state).phase, UpdateStatusPhase::Available);
+        assert!(state.install.is_none());
+        let mut install = LocalInstall::start("3.1.2".into(), now);
+        install.handoff(now);
+        state.install = Some(install);
+        busy.store(true, Ordering::SeqCst);
+        assert!(!settle(&mut state, &busy, None, Settlement::Completed, now));
+        assert!(busy.load(Ordering::SeqCst));
+        let handoff = overlay_status(offer, &state);
+        state.install = None;
+        state.phase = Phase::Idle;
+        for (version, still_offered) in [("3.1.2", false), ("3.1.1", true)] {
+            let record = overlay_status(
+                status_for_publish(&state, version, Some(handoff.clone()), now).unwrap(),
+                &state,
+            );
+            assert_eq!(record.current, version);
+            assert_eq!(record.has_update, still_offered);
+            assert_eq!(record.checked_at, handoff.checked_at);
+            assert!(record.install.is_none());
+        }
+    }
+
+    #[test]
     fn check_results_produce_their_record_and_other_phases_publish_nothing() {
         for phase in [
             Phase::Idle,
@@ -2119,8 +2355,10 @@ mod tests {
             Phase::Error,
         ] {
             let state = State {
+                install: None,
                 control_request: None,
                 active_request: None,
+                update_hold: None,
                 phase,
                 latest: Some("3.2.3".to_owned()),
                 channel: Channel::Test,
@@ -2147,8 +2385,10 @@ mod tests {
     #[test]
     fn policy_changes_without_a_completed_check_do_not_fabricate_status() {
         let state = State {
+            install: None,
             control_request: None,
             active_request: None,
+            update_hold: None,
             phase: Phase::Idle,
             latest: None,
             channel: Channel::Stable,
@@ -2178,8 +2418,10 @@ mod tests {
             SystemTime::UNIX_EPOCH,
         );
         let mut state = State {
+            install: None,
             control_request: None,
             active_request: None,
+            update_hold: None,
             phase: Phase::Error,
             latest: Some("3.2.4".to_owned()),
             channel: Channel::Stable,
@@ -2265,8 +2507,10 @@ mod tests {
         )
         .unwrap();
         let mut state = State {
+            install: None,
             control_request: None,
             active_request: None,
+            update_hold: None,
             phase: Phase::Idle,
             latest: None,
             channel: Channel::Stable,
@@ -2834,5 +3078,17 @@ mod tests {
                 assert!(!label(phase, &c).is_empty());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn check_discovery_completes_while_hold_probe_stays_pending() {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        run_check_with_background_hold(std::future::pending::<()>(), async move {
+            let _ = done_tx.send(());
+        });
+        tokio::time::timeout(Duration::from_millis(500), done_rx)
+            .await
+            .expect("discovery must not wait on a pending hold probe")
+            .expect("discovery task dropped");
     }
 }

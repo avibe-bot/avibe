@@ -3384,6 +3384,34 @@ a.model-hub-order-price:hover { text-decoration: underline; }
   }
 }
 
+/* In-page workbench windows can be resized narrower than the browser viewport.
+   Respond to the window's own width so narrowing the Model Hub window stacks
+   the overview cleanly instead of overflowing the fixed desktop tracks. */
+.model-hub-window-body {
+  container-type: inline-size;
+  container-name: model-hub-window;
+}
+
+@container model-hub-window (max-width: 880px) {
+  .model-hub-overview-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .model-hub-overview-grid > svg,
+  .model-hub-overview-grid > [aria-hidden="true"] {
+    display: none;
+  }
+  .model-hub-upstream-card {
+    position: static;
+  }
+}
+
+@container model-hub-window (max-width: 639px) {
+  .model-hub-shell-identity { flex-basis: 100%; }
+  .model-hub-shell-actions { width: 100%; }
+}
+
 .model-hub-wire {
   fill: none;
   opacity: 0.24;

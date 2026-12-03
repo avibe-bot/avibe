@@ -1,0 +1,6 @@
+2026-11-30 21:46:30,100 - vibe.direct_transport - INFO - [direct_transport.py:647] - handle - direct path connection=2 phase=change selected=ipv4 scope=local partial=False suppressed=0 client=desktop relay.ok=0 ipv4.ok=1
+2026-11-30 21:46:34,900 - vibe.direct_transport - INFO - [direct_transport.py:647] - handle - direct path connection=2 phase=close selected=ipv4 scope=local partial=False suppressed=0 client=desktop relay.ok=0 ipv4.ok=1
+2026-11-30 21:46:35,200 - vibe.direct_rendezvous - INFO - [direct_rendezvous.py:527] - offer - direct rendezvous generation=1:2 public_trial_v1=no lan=0 ipv6=0 outcome=refused reason=setting_off suppressed=0
+2026-11-30 21:46:38,400 - vibe.direct_rendezvous - INFO - [direct_rendezvous.py:527] - offer - direct rendezvous generation=1:3 public_trial_v1=no lan=1 ipv6=0 outcome=offered reason=none suppressed=0
+2026-11-30 21:46:39,000 - vibe.direct_transport - INFO - [direct_transport.py:647] - handle - direct path connection=3 phase=open selected=relay scope=none partial=False suppressed=0 client=desktop relay.ok=1 ipv4.ok=0
+2026-11-30 21:46:41,100 - vibe.direct_transport - INFO - [direct_transport.py:647] - handle - direct path connection=3 phase=change selected=ipv4 scope=local partial=False suppressed=0 client=desktop relay.ok=1 ipv4.ok=1

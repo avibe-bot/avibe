@@ -13,8 +13,16 @@ export default defineConfig({
     url: 'http://127.0.0.1:5227/e2e/chat-interactions/fixture.html',
   },
   projects: [
-    { name: 'chromium-touch', use: { ...devices['iPhone 13'], browserName: 'chromium' } },
-    { name: 'webkit-touch', use: { ...devices['iPhone 13'], browserName: 'webkit' } },
+    {
+      name: 'chromium-touch',
+      testIgnore: ['**/browserTest.spec.ts', '**/layout-interactions.spec.ts'],
+      use: { ...devices['iPhone 13'], browserName: 'chromium' },
+    },
+    {
+      name: 'webkit-touch',
+      testIgnore: ['**/browserTest.spec.ts'],
+      use: { ...devices['iPhone 13'], browserName: 'webkit' },
+    },
     { name: 'desktop', use: { ...devices['Desktop Chrome'] } },
   ],
 });

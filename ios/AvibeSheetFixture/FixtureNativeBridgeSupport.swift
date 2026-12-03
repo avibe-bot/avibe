@@ -40,9 +40,14 @@ enum DirectHandoverOutcome: Equatable, Sendable {
     }
 }
 
+enum DirectOtherDocument: String, Equatable, Sendable {
+    case sole = "none"
+    case unknown
+}
+
 typealias DirectHandoverProvider = @MainActor (
     WebOrigin,
-    _ soleDocument: Bool?,
+    _ other: DirectOtherDocument,
     @escaping @MainActor (DirectHandoverOutcome) -> Void
 ) -> Void
 
@@ -51,11 +56,17 @@ typealias DirectHandoverProvider = @MainActor (
 final class DirectWebViewRegistry {
     static let shared = DirectWebViewRegistry()
 
-    func register(_ webView: WKWebView) {}
-
-    func isSoleDocument(_ webView: WKWebView, host: String) -> Bool? {
-        nil
+    func otherDocument(than webView: WKWebView, host: String) -> DirectOtherDocument {
+        .unknown
     }
+}
+
+/// The production bridge parses `health.connect` into these options
+/// (HealthSyncCoordinator.swift); the fixture never connects Health.
+struct HealthConnectionOptions {
+    var supportedMetrics: [String] = []
+    var requestedMetrics: [String] = []
+    var expansion = false
 }
 
 enum NativePushError: Error, Equatable {
@@ -142,4 +153,10 @@ struct NotificationReconcile: Equatable {
 /// never records.
 enum VoiceCaptureAudioState {
     nonisolated(unsafe) static var active = false
+}
+
+/// The device link's source (DeviceLink.swift) reads a Retry-After header
+/// with the Health client's parser; the fixture never sends channel traffic.
+enum HealthDeviceClient {
+    static func retryDelay(_ value: String?, now: Date = Date()) -> TimeInterval? { nil }
 }

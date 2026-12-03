@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import Literal, Mapping
+from typing import Collection, Literal, Mapping
 
 from config.v2_config import (
     MODEL_HUB_BACKENDS,
@@ -70,6 +70,10 @@ class ExactHopInspection:
     cooldown: bool = False
     cooldown_reason: str | None = None
 
+    def excluded_by(self, sources: Collection[str], hops: Collection[tuple[str, str]]) -> bool:
+        """A Source refusal covers the Source; a local incompatibility covers only its exact model."""
+        return self.source_id in sources or (self.source_id, self.model_id) in hops
+
     @property
     def temporary_blocker(self) -> bool:
         return (
@@ -95,6 +99,7 @@ class ModelHubTurnResolution:
     route_origin: RouteOrigin | None = None
     cache_ttl: CacheTtl | None = None
     cache_ttl_wire: bool = False
+    developer_instructions_wire: bool = False
     matching_sources: tuple[ModelHubSourceConfig, ...] = ()
     candidates: tuple[ModelHubSourceConfig, ...] = ()
     candidate_hops: tuple[ExactHopInspection, ...] = ()
@@ -322,6 +327,40 @@ def is_official_openai_responses_route(
     return True
 
 
+def uses_developer_instructions_wire(
+    config: ModelHubConfig,
+    backend: BackendName,
+    route: ModelHubRouteConfig,
+) -> bool:
+    """Whether every hop is an official OpenAI API-key Responses GPT-6.2+ route.
+
+    Starting with GPT-6.2, OpenAI's Responses API appends top-level
+    ``instructions`` after ``input`` and bills them uncached; reusable system
+    instructions must go in the leading ``developer`` message of ``input``.
+    Subscription (ChatGPT Codex OAuth) and custom-relay hops stay on top-level
+    ``instructions`` so fallback across heterogeneous hops never breaks.
+    """
+
+    if backend != "vibey" or not route.hops:
+        return False
+    sources = {source.id: source for source in config.sources}
+    for hop in route.hops:
+        source = sources.get(hop.source_id)
+        match = _GPT_MODEL.fullmatch(hop.model_id)
+        if (
+            source is None
+            or source.kind != "api_key"
+            or source.supply_channel != "hub"
+            or source.vendor != "openai"
+            or source.protocol != "openai_responses"
+            or source.base_url is not None
+            or match is None
+            or (int(match.group("major")), int(match.group("minor") or 0)) < (6, 2)
+        ):
+            return False
+    return True
+
+
 def validate_cache_ttl_override(
     config: ModelHubConfig,
     backend: BackendName,
@@ -539,13 +578,15 @@ def resolve_model_hub_turn(
     now: datetime | None = None,
     unavailable_source_ids: frozenset[str] = frozenset(),
     supply_channel: Literal["hub"] | None = None,
+    excluded_runnable_sources: frozenset[str] = frozenset(),
+    excluded_runnable_hops: frozenset[tuple[str, str]] = frozenset(),
     live_recovery: Mapping[str, SourceRecoveryAnnotation] | None = None,
 ) -> ModelHubTurnResolution:
     """Annotate the effective route without changing its membership or tier."""
 
     requested_model = str(requested_model or "").strip()
-    agent = config.agents[backend]
-    if agent.mode == "direct":
+    agent = config.agents.get(backend)
+    if agent is None or agent.mode == "direct":
         return ModelHubTurnResolution(
             backend=backend,
             channel="direct",
@@ -580,6 +621,13 @@ def resolve_model_hub_turn(
         )
         for hop in route.hops
     )
+    # Exclude only otherwise runnable hops ruled out for this request. A real
+    # blocker is still material, even on a hop previously refused or skipped.
+    if excluded_runnable_sources or excluded_runnable_hops:
+        inspected_hops = tuple(
+            hop for hop in inspected_hops
+            if not (hop.runnable and hop.excluded_by(excluded_runnable_sources, excluded_runnable_hops))
+        )
     route_reason = (
         inspect_exact_hop(
             config,
@@ -673,6 +721,7 @@ def resolve_model_hub_turn(
             cache_ttl in {"30m", "12h"}
             and is_official_openai_responses_route(config, backend, route)
         ),
+        developer_instructions_wire=uses_developer_instructions_wire(config, backend, route),
         matching_sources=matching_sources,
         candidates=candidates,
         candidate_hops=runnable_inspections,

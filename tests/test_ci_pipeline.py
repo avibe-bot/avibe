@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import shlex
 import subprocess
@@ -54,6 +55,16 @@ def _run_isolated_unit_files(
              "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""},
         capture_output=True, text=True, timeout=40,
     )
+
+
+@pytest.mark.parametrize('planner', ['raise SystemExit(7)', 'pass', "print('tests/a.py\\t15\\t1'); raise SystemExit(2)"])
+def test_unit_file_planner_errors_cannot_turn_into_empty_green(tmp_path: Path, planner: str) -> None:
+    (tmp_path / 'scripts').mkdir()
+    (tmp_path / 'scripts/ci_unit_test_shards.py').write_text(planner)
+    result = subprocess.run(['bash', str(ROOT / 'scripts/ci_unit_tests.sh'), '0', '32'],
+                            cwd=tmp_path, env={**os.environ, 'PYTHON': sys.executable}, capture_output=True, text=True)
+    assert result.returncode != 0 and 'All unit test files passed' not in result.stdout
+    assert 'Starting tests/' not in result.stdout
 
 
 def test_unit_shard_has_an_outer_deadline_without_weakening_failure_propagation() -> None:
@@ -192,7 +203,9 @@ def test_unit_shard_lanes_run_planned_files_concurrently_and_fail_closed(tmp_pat
     assert {line.split()[1] for line in finished} == {"0]", "1]"}
     assert result.stdout.count("test_meets_the_other_lane PASSED") == 2
     assert "test_sigint_keeps_python_default PASSED" in result.stdout
-    assert "FAILED files:\n[lane 0]   tests/test_fails.py" in result.stdout
+    # The relay preserves order within a lane, not between lanes.
+    lane_zero = [line for line in result.stdout.splitlines() if line.startswith("[lane 0] ")]
+    assert lane_zero[-2:] == ["[lane 0] FAILED files:", "[lane 0]   tests/test_fails.py"]
     assert "Failed lane(s): [0]." in result.stdout
 
 
@@ -421,7 +434,7 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     assert set(jobs["unit-tests"]["needs"]) == {
         "changes", "unit-test-shards", "scenario-evidence", "ui-checks", "ui-tests",
         "ui-browser-checks", "model-hub-hosted-wire", "model-hub-lifecycle-native", "manifest-consistency", "python-smoke",
-        "ios-shell", "desktop-shell", "ruff", "memory-insight-contract",
+        "ios-shell", "desktop-shell", "ruff",
         "show-router-integration", "build-linux-artifacts", "migration-release-guard", "npm-wrapper",
     }
     # Captures are an explicit design-review command, not routine CI work.
@@ -433,17 +446,31 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     assert browsers.get("needs") == "changes"
 
     check_steps = [step for step in checks["steps"] if "run" in step]
+    ui_check_steps = [step for step in check_steps if step.get("working-directory") == "ui"]
+    desktop_check_steps = [step for step in check_steps if step.get("working-directory") == "desktop"]
     build_steps = [step for step in build["steps"] if step.get("working-directory") == "ui"]
-    assert all(step.get("working-directory") == "ui" for step in check_steps)
+    assert len(ui_check_steps) + len(desktop_check_steps) == len(check_steps)
+    assert len(desktop_check_steps) == 1
+    desktop_step = desktop_check_steps[0]
+    assert desktop_step["if"] == "needs.changes.outputs.desktop_bootstrap == 'run'"
+    assert not desktop_step.get("continue-on-error")
+    assert desktop_step["run"].splitlines() == ["npm ci", "npm run build"]
+    assert checks["steps"].index(desktop_step) > checks["steps"].index(ui_check_steps[0])
     # Static checks and Vitest run independently. Only the former is in MG_THIN.
-    shared = "\n".join(step["run"] for step in check_steps).splitlines()
+    shared = "\n".join(step["run"] for step in ui_check_steps).splitlines()
     assert "npm ci" in shared
-    test_commands = [line for step in jobs["ui-tests"]["steps"] for line in step.get("run", "").splitlines()]
+    vitest = jobs["ui-tests"]
+    shards = vitest["strategy"]["matrix"]["shard"]
+    assert shards == list(range(1, len(shards) + 1)) and len(shards) == 3
+    assert not vitest["strategy"]["fail-fast"] and not vitest.get("continue-on-error")
+    assert "ui-tests" in jobs["fast-gate"]["needs"]
+    assert all(not step.get("if") and not step.get("continue-on-error") for step in vitest["steps"])
+    test_commands = [line for step in vitest["steps"] for line in step.get("run", "").splitlines()]
     check_commands = shared + test_commands
     build_commands = "\n".join(step["run"] for step in build_steps).splitlines()
     for command in (
         "npm run validate:theme", "npm run lint", "npm run typecheck:tests",
-        "npm run typecheck:design", "npm run typecheck:e2e", "npm test",
+        "npm run typecheck:design", "npm run typecheck:e2e", "npm test -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}",
     ):
         assert check_commands.count(command) == 1
         assert command not in build_commands
@@ -453,10 +480,15 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     assert build_commands.count("npm run build") == 1
     assert "npm ci" in build_commands
     for name, job in (("ui-checks", checks), ("build-linux-artifacts", build)):
-        assert job["if"] == f"fromJSON(needs.changes.outputs.plan).jobs['{name}'] == 'run'"
+        assert job["if"] == f"fromJSON(needs.changes.outputs.dispatch_jobs)['{name}'] == 'run'"
         assert not job.get("continue-on-error")
-        assert all(not step.get("if") and not step.get("continue-on-error") for step in job["steps"])
-    assert browsers["if"] == "fromJSON(needs.changes.outputs.plan).jobs['ui-browser-checks'] == 'run'"
+        assert all(not step.get("continue-on-error") for step in job["steps"])
+        assert all(
+            not step.get("if")
+            for step in job["steps"]
+            if not (name == "ui-checks" and step is desktop_step)
+        )
+    assert browsers["if"] == "fromJSON(needs.changes.outputs.dispatch_jobs)['ui-browser-checks'] == 'run'"
     assert not browsers.get("continue-on-error")
     assert all(not step.get("continue-on-error") for step in browsers["steps"])
     browser_artifacts = [
@@ -476,7 +508,7 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
         "include-hidden-files": True,
     }
     assert browsers["steps"][-1] is artifact
-    assert {leg["lane"] for leg in browsers["strategy"]["matrix"]["include"]} == {1, 2, 3, 4}
+    assert {leg["lane"] for leg in browsers["strategy"]["matrix"]["include"]} == {1, 2, 3, 4, 5}
     assert jobs["install-upgrade-shards"]["needs"] == ["changes", "build-linux-artifacts"]
     assert jobs["windows-install-smoke-runners"]["needs"] == ["changes", "build-linux-artifacts"]
 
@@ -566,7 +598,16 @@ def test_ios_shell_builds_the_mobile_bundle_before_every_app_build() -> None:
     workflow = yaml.safe_load(
         (ROOT / ".github/workflows/ios-shell.yml").read_text(encoding="utf-8")
     )
-    assert workflow[True] == {"workflow_call": None, "pull_request": None}
+    assert set(workflow[True]) == {"workflow_call"}
+    inputs = workflow[True]["workflow_call"]["inputs"]
+    assert set(inputs) == {"fast-native", "native-path-receipt"}
+    assert inputs['native-path-receipt']['type'] == 'string'
+    assert _jobs()['changes']['outputs']['native_path_receipt'] == '${{ steps.scope.outputs.native_path_receipt }}'
+    assert _jobs()['ios-shell']['with']['native-path-receipt'] == '${{ needs.changes.outputs.native_path_receipt }}'
+    assert inputs["fast-native"]["type"] == "boolean" and inputs["fast-native"]["default"] is False
+    assert _jobs()["ios-shell"]["with"]["fast-native"] == (
+        "${{ github.event_name == 'pull_request' && needs.changes.outputs.portfolio == 'true' }}"
+    )
 
     steps = workflow["jobs"]["simulator"]["steps"]
     setup_node, = [
@@ -613,6 +654,29 @@ def test_ios_shell_builds_the_mobile_bundle_before_every_app_build() -> None:
         index for index, step in enumerate(steps)
         if "-project ios/Avibe.xcodeproj" in step.get("run", "")
     ]
+    py_step, prepare_selector, early_boot, fast_step = [step for step in steps if step.get('if') == 'inputs.fast-native']
+    assert py_step['uses'].startswith('actions/setup-python@')
+    assert py_step['with']['python-version'] == '3.13' and str(py_step['with']['update-environment']).lower() == 'false'
+    assert prepare_selector['env']['SELECTOR_PYTHON'] == '${{ steps.' + py_step['id'] + '.outputs.python-path }}'
+    assert '"$SELECTOR_PYTHON" -m venv "$RUNNER_TEMP/native-pr-python"' in prepare_selector['run']
+    assert '--only-binary=:all: tree-sitter==0.25.2 tree-sitter-swift==0.7.4' in prepare_selector['run']
+    assert steps.index(prepare_selector) < steps.index(early_boot) < prepare_index
+    assert 'xcrun simctl boot "$SIMULATOR_ID"' in early_boot['run']
+    fast_script = fast_step['run']
+    assert 'source "$RUNNER_TEMP/native-pr-python/bin/activate"' in fast_script
+    assert fast_step['env']['NATIVE_PATH_RECEIPT'] == '${{ inputs.native-path-receipt }}'
+    assert fast_step['name'] == 'Compile the app and run the native PR contracts'
+    assert not fast_step.get('continue-on-error') and 'set -euo pipefail' in fast_script
+    assert 'python3 -m scripts.ci_native_pr_tests' in fast_script
+    assert fast_script.index('scripts.ci_native_pr_tests') < fast_script.index('verify_iroh_app_product.sh')
+    assert 'Avibe.app/Avibe.debug.dylib" YES' in fast_script
+    assert steps.index(fast_step) > verify_index
+    assert {s['name'] for s in steps if s.get('if') == '${{ !inputs.fast-native }}'} == {
+        'Build for the iOS Simulator SDK', 'Verify linked iroh binary in the simulator product',
+        'Build the sheet gesture XCUITest fixture', 'Run XCTest on iPhone Simulator',
+    }
+    # The full branch still performs the original four builds/tests.
+    app_builds = [i for i in app_builds if steps[i] is not fast_step]
     assert len(app_builds) == 4
     assert all(verify_index < index for index in app_builds)
     simulator_build = steps[app_builds[0]]["run"]
@@ -642,7 +706,12 @@ def test_ios_shell_builds_the_mobile_bundle_before_every_app_build() -> None:
     )
     assert artifact["with"] == {
         "name": "ios-shell-xcresult",
-        "path": "${{ runner.temp }}/AvibeTests.xcresult",
+        "path": (
+            "${{ runner.temp }}/AvibeTests.xcresult\n"
+            "${{ runner.temp }}/AvibeTestsRerun.xcresult\n"
+            "${{ runner.temp }}/*TestsRerun[1-3].xcresult\n"
+            "${{ runner.temp }}/native-enumeration-retry.txt\n"
+        ),
         "if-no-files-found": "ignore",
         "retention-days": 7,
     }
@@ -663,8 +732,18 @@ def test_ios_shell_builds_the_mobile_bundle_before_every_app_build() -> None:
         if step.get("name") == "Run sheet gesture XCUITest fixture"
     )
     assert fixture_step["if"] == (
-        "${{ always() && !cancelled() && steps.sheet-fixture-build.outcome == 'success' }}"
+        "${{ always() && !cancelled() && steps.sheet-fixture-build.outcome == 'success'"
+        " && steps.fixture-microphone.outcome == 'success' }}"
     )
+    # The simulator is booted again before the grant, and a missing grant
+    # stops the fixture run instead of every hold test meeting the alert.
+    boot_index = next(i for i, step in enumerate(steps) if step.get("name") == "Boot the simulator for the fixture")
+    grant_index, grant = next(
+        (i, step) for i, step in enumerate(steps) if step.get("id") == "fixture-microphone"
+    )
+    assert fixture_build_index < boot_index < grant_index < fixture_index
+    assert 'bootstatus "$SIMULATOR_ID" -b' in steps[boot_index]["run"]
+    assert "grant microphone bot.avibe.ios.sheet-fixture" in grant["run"] and "exit 1" in grant["run"]
     assert not workflow["jobs"]["simulator"].get("continue-on-error")
     assert not any(step.get("continue-on-error") for step in [test_step, fixture_build, fixture_step])
     assert fixture_index == app_builds[-1]
@@ -700,10 +779,18 @@ def test_ios_shell_selects_only_the_pinned_simulator(tmp_path: Path, inventory: 
         (index, step) for index, step in enumerate(steps)
         if step.get("name") == "Select the pinned iPhone 18 Pro / iOS 27.2 simulator"
     )
-    boot = steps[selection_index + 1]
+    assert steps[selection_index + 1]['name'] == 'Request early simulator boot for native PR contracts'
+    boot_index = next(i for i, step in enumerate(steps) if step.get('name') == 'Boot the pinned simulator')
+    boot = steps[boot_index]
+    assert 'if' not in boot and not boot.get('continue-on-error')
     assert boot["run"] == 'xcrun simctl bootstatus "$SIMULATOR_ID" -b'
-    assert steps[selection_index + 2]["name"] == "Build the sheet gesture XCUITest fixture"
-    assert steps[selection_index + 3]["name"] == "Run XCTest on iPhone Simulator"
+    after_boot = steps[boot_index + 1:]
+    assert after_boot[0]['name'] == 'Compile the app and run the native PR contracts'
+    assert after_boot[0]['if'] == 'inputs.fast-native'
+    assert [(step['name'], step['if']) for step in after_boot[1:3]] == [
+        ('Build the sheet gesture XCUITest fixture', '${{ !inputs.fast-native }}'),
+        ('Run XCTest on iPhone Simulator', '${{ !inputs.fast-native }}'),
+    ]
     shell = selection["run"]
     subprocess.run(["bash", "-n"], input=shell, text=True, check=True)
     # Execute the actual workflow selector, not a copied implementation.
@@ -899,33 +986,50 @@ def test_ios_app_builds_carry_their_webcredentials_domains() -> None:
         assert "CODE_SIGN_ENTITLEMENTS = Avibe/Avibe.entitlements;" in block.split("name = ", 1)[0]
 
 
-# The PR browser selection before parallelization: preserve these exact callers,
-# including spec filters, rather than deriving expected coverage from the matrix.
+# The PR browser coverage contract: preserve these exact callers, including
+# project and spec filters, rather than deriving expected coverage from the
+# matrix. New consumers join this inventory together with their workflow command.
 _BROWSER_COMMANDS = (
-    "run test:onboarding-fidelity -- hub-ownership.spec.ts provider-gate.spec.ts lineup.spec.ts mobile-otp.spec.ts",
-    "run test:home-media",
-    "run test:voice-shortcut",
-    "run test:vault-integrity",
-    "run test:chat-selection",
-    "run test:badge-triggers",
-    "run test:address-retired",
-    "run test:workbench-general-build -- composer-mention-picker.spec.ts",
-    "run test:workbench-general -- geometry.spec.ts native-keyboard.spec.ts",
     "run test:safe-browser",
-    "run test:pet-mini",
-    "run test:project-order",
-    "run test:inbox-return",
-    "run test:workbench-general -- sidebar-floating.spec.ts desktop-window-chrome.spec.ts "
-    "composer-route-trigger.spec.ts skills-dialog.spec.ts bots.spec.ts project-expansion-return.spec.ts",
-    "run test:chat-interactions",
-    "run test:pdf-preview",
-    "run test:motion",
+    "run test:show-system-entry",
+    "run test:citations -- --project=desktop citations-egress.spec.ts",
+    "run test:workbench-general -- --project=chromium version-update-check.spec.ts unacknowledged-send.spec.ts",
+    "run test:badge-triggers -- --project=desktop update-popover.spec.ts",
+    "run test:vault-integrity -- --project=chromium integrity.spec.ts entry.spec.ts",
+    "run test:onboarding-fidelity -- --project=chromium hub-ownership.spec.ts provider-gate.spec.ts mobile-otp.spec.ts",
+    "run test:home-media -- media.spec.ts sheet-suspension.spec.ts",
+    "run test:address-retired",
+    "run test:vault-integrity -- --project=webkit integrity.spec.ts",
+)
+
+# Scheduled nightly browser coverage (non-gating layout, settings detail, and
+# secondary-engine alignment suites moved out of PR/master lanes).
+_NIGHTLY_BROWSER_COMMANDS = (
     "run test:chat-scroll",
+    "run test:chat-selection",
+    "run test:chat-interactions",
+    "run test:inbox-return",
     "run test:chat-paging",
+    "run test:project-order",
+    "run test:workbench-general -- sidebar-floating.spec.ts desktop-window-chrome.spec.ts "
+    "show-controls-cleanup.spec.ts composer-route-trigger.spec.ts skills-dialog.spec.ts bots.spec.ts "
+    "project-expansion-return.spec.ts cocoon-script-editor.spec.ts geometry.spec.ts native-keyboard.spec.ts",
+    "run test:workbench-general-build -- composer-mention-picker.spec.ts inbox-skeleton-loading.spec.ts",
     "run test:model-provider",
     "run test:web-fetch",
-    "run test:citations",
+    "run test:voice-shortcut",
+    "run test:home-media -- media-nightly.spec.ts sheet-suspension-nightly.spec.ts",
+    "run test:onboarding-fidelity -- --project=chromium hub-ownership-narrow.spec.ts provider-gate-nightly.spec.ts lineup.spec.ts",
+    "run test:onboarding-fidelity -- --project=webkit-narrow mobile-otp.spec.ts",
+    "run test:pdf-preview",
+    "run test:motion",
+    "run test:citations -- --project=mobile --project=mobile-webkit citations-egress.spec.ts",
+    "run test:citations -- citations.spec.ts",
     "run test:session-dot",
+    "run test:badge-triggers -- --project=mobile --project=mobile-webkit update-popover.spec.ts",
+    "run test:badge-triggers -- badges.spec.ts badges-zh-webkit.spec.ts",
+    "run test:vault-integrity -- --project=webkit entry.spec.ts",
+    "run test:vault-integrity -- --project=chromium entry-save-layout.spec.ts",
 )
 
 
@@ -933,19 +1037,148 @@ def _npm_suites(script: str) -> set[str]:
     return {line.split()[2] for line in script.splitlines() if line.strip().startswith("npm run test:")}
 
 
-def test_nightly_model_hub_regression_runs_only_suites_no_browser_lane_runs() -> None:
-    """A suite a pull request lane runs needs no nightly run; the nightly keeps what pull requests leave out."""
+def _parse_playwright_slice(command: tuple[str, ...]) -> tuple[str, frozenset[str], frozenset[str]]:
+    """Return (suite, projects, specs) for disjointness checks between gate and nightly."""
+    assert command[:1] == ("run",)
+    suite = command[1]
+    extra = command[3:] if len(command) > 2 and command[2] == "--" else ()
+    projects = frozenset(arg.split("=", 1)[1] for arg in extra if arg.startswith("--project="))
+    specs = frozenset(arg for arg in extra if arg.endswith(".spec.ts"))
+    return suite, projects, specs
+
+
+def _slices_overlap(
+    left: tuple[str, frozenset[str], frozenset[str]],
+    right: tuple[str, frozenset[str], frozenset[str]],
+) -> bool:
+    l_suite, l_projects, l_specs = left
+    r_suite, r_projects, r_specs = right
+    if l_suite != r_suite:
+        return False
+    projects_overlap = not l_projects or not r_projects or bool(l_projects & r_projects)
+    specs_overlap = not l_specs or not r_specs or bool(l_specs & r_specs)
+    return projects_overlap and specs_overlap
+
+
+def test_nightly_model_hub_regression_runs_only_suites_no_browser_lane_runs(tmp_path: Path) -> None:
+    """Nightly runs every moved non-gating browser slice with zero overlap against PR/master lanes."""
     nightly = yaml.safe_load(
         (ROOT / ".github/workflows/model-hub-ui-regression.yml").read_text(encoding="utf-8")
     )
-    nightly_suites = set().union(*(
-        _npm_suites(step.get("run", "")) for job in nightly["jobs"].values() for step in job["steps"]
+    triggers = nightly.get(True) or nightly.get("on") or {}
+    assert any(isinstance(item, dict) and item.get("cron") for item in triggers.get("schedule", []))
+    assert "workflow_dispatch" in triggers
+
+    catalog_suites = set().union(*(
+        _npm_suites(step.get("run", "")) for step in nightly["jobs"]["model-hub-ui"]["steps"]
     ))
-    legs = _jobs()["ui-browser-checks"]["strategy"]["matrix"]["include"]
-    lane_suites = set().union(*(_npm_suites(leg["suites"]) for leg in legs))
-    assert "test:model-provider" in lane_suites
-    assert not nightly_suites & lane_suites
-    assert nightly_suites == {"test:model-catalog"}
+    assert catalog_suites == {"test:model-catalog"}
+
+    job = nightly["jobs"]["browser-nightly"]
+    assert job["runs-on"] == "ubuntu-latest"
+    assert job["timeout-minutes"] == 45
+    assert job["defaults"]["run"]["shell"] == "bash"
+    assert not job.get("if") and not job.get("continue-on-error")
+    assert job["strategy"]["fail-fast"] is False
+
+    lock = json.loads((ROOT / "ui/package-lock.json").read_text(encoding="utf-8"))
+    version = lock["packages"]["node_modules/@playwright/test"]["version"]
+    assert job["container"] == {
+        "image": f"mcr.microsoft.com/playwright:v{version}-noble",
+        "options": "--init --ipc=host",
+    }
+
+    steps = job["steps"]
+    assert all(not step.get("continue-on-error") for step in steps)
+    verify, = [step for step in steps if step.get("name") == "Verify preinstalled browsers"]
+    assert not verify.get("if")
+    assert "import { chromium, webkit } from 'playwright';" in verify["run"]
+    assert "for (const engine of [chromium, webkit])" in verify["run"]
+    all_step_runs = "\n".join(step.get("run", "") for step in steps)
+    for forbidden in ("apt-get", "apt install", "playwright install", "playwright-apt"):
+        assert forbidden not in all_step_runs
+
+    run_step, = [step for step in steps if "${{ matrix.suites }}" in step.get("run", "")]
+    assert run_step["working-directory"] == "ui"
+    assert not run_step.get("if") and not run_step.get("continue-on-error")
+    assert steps.index(verify) < steps.index(run_step)
+
+    artifact = steps[-1]
+    assert artifact["name"] == "Upload browser-nightly failure artifacts"
+    assert artifact["if"] == "${{ failure() }}"
+    assert artifact["with"]["path"] == "ui/e2e/.artifacts"
+    assert "${{ matrix.shard }}" in artifact["with"]["name"]
+
+    legs = job["strategy"]["matrix"]["include"]
+    assert len({leg["shard"] for leg in legs}) == len(legs) == 5
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    calls = tmp_path / "calls.jsonl"
+    npm = binary / "npm"
+    npm.write_text(
+        f"#!{sys.executable}\nimport json, os, sys\n"
+        "with open(os.environ['NPM_CALLS'], 'a') as stream: stream.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "sys.exit(17 if sys.argv[1:] == json.loads(os.environ['FAIL_COMMAND']) else 0)\n",
+        encoding="utf-8",
+    )
+    npm.chmod(0o755)
+
+    def run_script(script: str, failing: tuple = ()):
+        calls.write_text("", encoding="utf-8")
+        result = subprocess.run(
+            ["bash", "-e", "-c", script], cwd=tmp_path,
+            env={
+                **os.environ,
+                "PATH": f"{binary}{os.pathsep}{os.environ['PATH']}",
+                "NPM_CALLS": str(calls),
+                "FAIL_COMMAND": json.dumps(failing),
+            },
+            capture_output=True, text=True, timeout=10,
+        )
+        return result, [tuple(json.loads(line)) for line in calls.read_text().splitlines()]
+
+    observed_nightly: list[tuple[str, ...]] = []
+    for leg in legs:
+        rendered = run_step["run"].replace("${{ matrix.suites }}", leg["suites"])
+        ok, commands = run_script(rendered)
+        assert ok.returncode == 0, (leg["shard"], ok.stdout, ok.stderr)
+        assert commands, f"nightly shard {leg['shard']} must not be empty"
+        observed_nightly.extend(commands)
+        for command in commands:
+            failed, _ = run_script(rendered, command)
+            assert failed.returncode == 17, (leg["shard"], command, failed.stdout, failed.stderr)
+            assert "exit=17 command=npm " + " ".join(command) in failed.stdout
+
+    expected_nightly = [tuple(shlex.split(command)) for command in _NIGHTLY_BROWSER_COMMANDS]
+    assert Counter(observed_nightly) == Counter(expected_nightly)
+
+    gate_commands = [tuple(shlex.split(command)) for command in _BROWSER_COMMANDS]
+    gate_slices = [_parse_playwright_slice(command) for command in gate_commands]
+    nightly_slices = [_parse_playwright_slice(command) for command in observed_nightly]
+    gate_suites = {suite for suite, _, _ in gate_slices}
+    nightly_browser_suites = {suite for suite, _, _ in nightly_slices}
+    for dedicated in ("test:model-catalog", "test:pet-mini"):
+        assert dedicated not in gate_suites
+        assert dedicated not in nightly_browser_suites
+    for g_cmd, g_slice in zip(gate_commands, gate_slices, strict=True):
+        for n_cmd, n_slice in zip(observed_nightly, nightly_slices, strict=True):
+            assert not _slices_overlap(g_slice, n_slice), (g_cmd, n_cmd)
+
+    # Named gate invariants: Vault integrity WebKit (19), retired-address WebKit (3, 0 skip),
+    # Chromium citation zero-egress, and U1 update-check contract stay gated.
+    assert "run test:vault-integrity -- --project=webkit integrity.spec.ts" in _BROWSER_COMMANDS
+    assert "run test:address-retired" in _BROWSER_COMMANDS
+    assert "run test:citations -- --project=desktop citations-egress.spec.ts" in _BROWSER_COMMANDS
+    assert "test.skip" not in (ROOT / "ui/e2e/address-retired/retired.spec.ts").read_text(encoding="utf-8")
+    assert "retired.chromium-headers.spec.ts" in (
+        ROOT / "ui/playwright.address-retired.config.ts"
+    ).read_text(encoding="utf-8")
+
+    smoke = yaml.safe_load(
+        (ROOT / ".github/workflows/ui-browser-main-flow-smoke.yml").read_text(encoding="utf-8")
+    )
+    u1_steps = "\n".join(step.get("run", "") for step in smoke["jobs"]["update-check-contract-u1"]["steps"])
+    assert "npm run test:workbench-general -- --project=chromium version-update-check.spec.ts" in u1_steps
 
 
 def test_browser_matrix_runs_complete_disjoint_commands_and_propagates_each_failure(tmp_path: Path) -> None:
@@ -957,7 +1190,7 @@ def test_browser_matrix_runs_complete_disjoint_commands_and_propagates_each_fail
     job = _jobs()["ui-browser-checks"]
     assert job["strategy"]["fail-fast"] is False
     legs = job["strategy"]["matrix"]["include"]
-    assert len({leg["lane"] for leg in legs}) == len(legs) == 4
+    assert len({leg["lane"] for leg in legs}) == len(legs) == 5
     step, = [step for step in job["steps"] if "${{ matrix.suites }}" in step.get("run", "")]
     scripts = [step["run"].replace("${{ matrix.suites }}", leg["suites"]) for leg in legs]
     expected = [tuple(shlex.split(command)) for command in _BROWSER_COMMANDS]
@@ -998,12 +1231,143 @@ def test_browser_matrix_runs_complete_disjoint_commands_and_propagates_each_fail
     assert Counter(observed) == Counter(expected)
 
 
+def test_pet_mini_runs_full_engine_shard_matrix_on_nightly_only(tmp_path: Path) -> None:
+    """PR/master browser gate runs zero pet-mini; scheduled nightly runs all 4 project/shard legs with failure visibility."""
+    config_text = (ROOT / "ui/playwright.pet-mini.config.ts").read_text(encoding="utf-8")
+    assert re.search(r"\bfullyParallel:\s*true\b", config_text)
+    assert re.search(r"\bworkers:\s*1\b", config_text)
+    assert re.search(r"\bretries:\s*0\b", config_text)
+    projects_block = re.search(r"projects:\s*\[(?P<body>.*?)\]", config_text, re.DOTALL)
+    assert projects_block is not None
+    declared_projects = re.findall(r"name:\s*['\"]([^'\"]+)['\"]", projects_block.group("body"))
+    assert declared_projects == ["chromium", "webkit"]
+
+    # PR/master browser gate has zero pet-mini commands, and no other workflow duplicates it.
+    pr_legs = _jobs()["ui-browser-checks"]["strategy"]["matrix"]["include"]
+    for leg in pr_legs:
+        commands = [
+            line.strip() for line in leg["suites"].splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        assert commands, f"lane {leg['lane']} must not be empty"
+        assert all("test:pet-mini" not in command for command in commands), (leg["lane"], commands)
+    workflows_with_pet_mini = [
+        path.name
+        for path in sorted((ROOT / ".github/workflows").iterdir())
+        if path.suffix in {".yml", ".yaml"} and "test:pet-mini" in path.read_text(encoding="utf-8")
+    ]
+    assert workflows_with_pet_mini == ["model-hub-ui-regression.yml"]
+
+    nightly = yaml.safe_load(
+        (ROOT / ".github/workflows/model-hub-ui-regression.yml").read_text(encoding="utf-8")
+    )
+    triggers = nightly.get(True) or nightly.get("on") or {}
+    assert any(isinstance(item, dict) and item.get("cron") for item in triggers.get("schedule", []))
+    assert "workflow_dispatch" in triggers
+
+    job = nightly["jobs"]["pet-mini"]
+    assert job["runs-on"] == "ubuntu-latest"
+    assert job["timeout-minutes"] == 45
+    assert job["defaults"]["run"]["shell"] == "bash"
+    assert not job.get("if") and not job.get("continue-on-error")
+    assert job["strategy"]["fail-fast"] is False
+
+    lock = json.loads((ROOT / "ui/package-lock.json").read_text(encoding="utf-8"))
+    version = lock["packages"]["node_modules/@playwright/test"]["version"]
+    assert job["container"] == {
+        "image": f"mcr.microsoft.com/playwright:v{version}-noble",
+        "options": "--init --ipc=host",
+    }
+
+    steps = job["steps"]
+    assert all(not step.get("continue-on-error") for step in steps)
+    verify, = [step for step in steps if step.get("name") == "Verify preinstalled browsers"]
+    assert not verify.get("if")
+    assert "import { chromium, webkit } from 'playwright';" in verify["run"]
+    assert "for (const engine of [chromium, webkit])" in verify["run"]
+    all_step_runs = "\n".join(step.get("run", "") for step in steps)
+    for forbidden in ("apt-get", "apt install", "playwright install", "playwright-apt"):
+        assert forbidden not in all_step_runs
+
+    run_step, = [step for step in steps if "npm run test:pet-mini" in step.get("run", "")]
+    assert run_step["working-directory"] == "ui"
+    assert not run_step.get("if") and not run_step.get("continue-on-error")
+    assert steps.index(verify) < steps.index(run_step)
+
+    artifact = steps[-1]
+    assert artifact["name"] == "Upload pet-mini failure artifacts"
+    assert artifact["if"] == "${{ failure() }}"
+    assert artifact["with"]["path"] == "ui/e2e/.artifacts"
+    assert "${{ matrix.project }}" in artifact["with"]["name"]
+    assert "${{ matrix.shard_id }}" in artifact["with"]["name"]
+
+    legs = job["strategy"]["matrix"]["include"]
+    assert len(legs) == 4
+    shards_by_project: dict[str, list[tuple[int, int]]] = {project: [] for project in declared_projects}
+    artifact_keys: set[tuple[str, str]] = set()
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    calls = tmp_path / "calls.jsonl"
+    npm = binary / "npm"
+    npm.write_text(
+        f"#!{sys.executable}\nimport json, os, sys\n"
+        "with open(os.environ['NPM_CALLS'], 'a') as stream: stream.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "sys.exit(17 if os.environ.get('FAIL') == '1' else 0)\n",
+        encoding="utf-8",
+    )
+    npm.chmod(0o755)
+
+    for leg in legs:
+        project = leg["project"]
+        shard = leg["shard"]
+        shard_id = leg["shard_id"]
+        assert project in shards_by_project
+        assert "/" not in shard_id
+        artifact_keys.add((project, shard_id))
+        match = re.fullmatch(r"(\d+)/(\d+)", shard)
+        assert match is not None, shard
+        shards_by_project[project].append((int(match.group(1)), int(match.group(2))))
+
+        rendered = (
+            run_step["run"]
+            .replace("${{ matrix.project }}", project)
+            .replace("${{ matrix.shard }}", shard)
+        )
+        expected_cmd = ("run", "test:pet-mini", "--", f"--project={project}", f"--shard={shard}")
+        calls.write_text("", encoding="utf-8")
+        ok = subprocess.run(
+            ["bash", "-e", "-c", rendered], cwd=tmp_path,
+            env={**os.environ, "PATH": f"{binary}{os.pathsep}{os.environ['PATH']}", "NPM_CALLS": str(calls)},
+            capture_output=True, text=True, timeout=10,
+        )
+        assert ok.returncode == 0, ok.stdout + ok.stderr
+        recorded = [tuple(json.loads(line)) for line in calls.read_text().splitlines()]
+        assert recorded == [expected_cmd]
+
+        failed = subprocess.run(
+            ["bash", "-e", "-c", rendered], cwd=tmp_path,
+            env={
+                **os.environ,
+                "PATH": f"{binary}{os.pathsep}{os.environ['PATH']}",
+                "NPM_CALLS": str(calls),
+                "FAIL": "1",
+            },
+            capture_output=True, text=True, timeout=10,
+        )
+        assert failed.returncode == 17, (leg, failed.stdout, failed.stderr)
+        assert "exit=17 command=npm " + " ".join(expected_cmd) in failed.stdout
+
+    assert len(artifact_keys) == 4
+    for project, shards in shards_by_project.items():
+        assert sorted(shards) == [(1, 2), (2, 2)], (project, shards)
+
+
 def test_windows_platform_checks_route_prs_and_always_run_on_master() -> None:
     jobs = _jobs()
     assert jobs["windows-model-hub"]["needs"] == ["changes", "build-linux-artifacts"]
-    assert jobs["windows-model-hub"]["if"] == "fromJSON(needs.changes.outputs.plan).jobs['windows-model-hub'] == 'run'"
+    assert jobs["windows-model-hub"]["if"] == "fromJSON(needs.changes.outputs.dispatch_jobs)['windows-model-hub'] == 'run'"
     assert jobs["windows-control-ipc"]["needs"] == ["changes", "build-linux-artifacts"]
-    assert jobs["windows-control-ipc"]["if"] == "fromJSON(needs.changes.outputs.plan).jobs['windows-control-ipc'] == 'run'"
+    assert jobs["windows-control-ipc"]["if"] == "fromJSON(needs.changes.outputs.dispatch_jobs)['windows-control-ipc'] == 'run'"
     skill_step = next(
         step for step in jobs["windows-control-ipc"]["steps"]
         if step.get("name") == "Verify Skill discovery keeps real directory identities"
@@ -1022,7 +1386,7 @@ def test_windows_platform_checks_route_prs_and_always_run_on_master() -> None:
     assert node["with"]["node-version"] == "26.13.1"
     install = next(step for step in ipc_steps if step.get("name") == "Install package and focused test dependency")
     assert "pytest-asyncio" in install["run"]
-    assert jobs["windows-agent"]["if"] == "fromJSON(needs.changes.outputs.plan).jobs['windows-agent'] == 'run'"
+    assert jobs["windows-agent"]["if"] == "fromJSON(needs.changes.outputs.dispatch_jobs)['windows-agent'] == 'run'"
 
     smoke = jobs["windows-install-smoke-runners"]
     assert smoke["strategy"]["matrix"]["runner"] == ["windows-latest", "windows-11-arm"]
@@ -1032,7 +1396,7 @@ def test_windows_platform_checks_route_prs_and_always_run_on_master() -> None:
         "changes", "windows-install-smoke-runners", "web-fetch-runtime", "web-fetch-macos",
         "windows-agent", "windows-model-hub", "windows-control-ipc",
     ]
-    assert jobs["windows-install-smoke"]["if"] == "always()"
+    assert jobs["windows-install-smoke"]["if"] == "always() && needs.changes.outputs.portfolio != 'true'"
 
 
 def test_install_suites_run_independently_without_losing_checks() -> None:
@@ -1041,7 +1405,7 @@ def test_install_suites_run_independently_without_losing_checks() -> None:
     assert shards["strategy"]["fail-fast"] is False
     suites = shards["strategy"]["matrix"]["suite"]
     assert len(suites) == len(set(suites)) == 1
-    assert shards["if"] == "fromJSON(needs.changes.outputs.plan).jobs['install-upgrade-shards'] == 'run'"
+    assert shards["if"] == "fromJSON(needs.changes.outputs.dispatch_jobs)['install-upgrade-shards'] == 'run'"
     assert not shards.get("continue-on-error")
     assert all(not step.get("continue-on-error") for step in shards["steps"])
     steps = {step["name"]: step for step in shards["steps"] if "name" in step}
@@ -1134,7 +1498,7 @@ def test_distribution_contracts_consume_same_run_artifacts_without_fencing_other
         "changes", "windows-install-smoke-runners", "web-fetch-runtime", "web-fetch-macos",
         "windows-agent", "windows-model-hub", "windows-control-ipc",
     ]
-    assert jobs["windows-install-smoke"]["if"] == "always()"
+    assert jobs["windows-install-smoke"]["if"] == "always() && needs.changes.outputs.portfolio != 'true'"
 
 
 @pytest.mark.parametrize(("pytest_exit", "summary"), [(0, "21 passed"), (1, "1 failed"), (0, "14 passed, 7 skipped")])
@@ -1523,3 +1887,13 @@ def test_web_fetch_runtime_verifies_every_python_in_its_own_interpreter(tmp_path
         assert named == (version in failing)
     if failing:
         assert "web-fetch-runtime failed on Python: 3.11 3.13" in result.stdout
+
+
+def test_iroh_apple_gate_pr_paths_exclude_unrelated_release_backstop() -> None:
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/iroh-apple-gate.yml").read_text(encoding="utf-8")
+    )
+    paths = workflow[True]["pull_request"]["paths"]
+    assert "packaging/iroh-apple/**" in paths
+    assert "scripts/cargo_notices.py" in paths
+    assert "scripts/ci_release_backstop.py" not in paths

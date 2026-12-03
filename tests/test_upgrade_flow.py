@@ -63,14 +63,17 @@ def _tree_is_not_an_installed_distribution(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _no_latest_release_lookup(monkeypatch):
-    """``do_upgrade`` asks PyPI for the latest release before it builds its plan.
+    """``do_upgrade`` installs exactly the offer a version read shows.
 
-    The tests here drive the upgrade, not that lookup, so they see what an offline
-    machine sees; a test that needs a target names one, and the lookup's own tests
-    call ``get_latest_version_info`` directly.
+    The tests here drive the upgrade, not that lookup, so they see one offer
+    and install it by the package name; a test that needs a target names one,
+    and the lookup's own tests call ``get_latest_version_info`` directly.
     """
 
-    monkeypatch.setattr(api, "get_version_info", lambda: {"latest": None})
+    monkeypatch.setattr(
+        api, "get_version_info", lambda: {"current": "1.0", "latest": "99.0", "has_update": True, "error": None}
+    )
+    monkeypatch.setattr(api, "exact_release_spec", lambda _version: vibe_upgrade.PACKAGE_NAME)
 
 
 def test_build_upgrade_plan_stages_custom_legacy_uv_launcher(monkeypatch):
@@ -1222,11 +1225,15 @@ def test_do_upgrade_keeps_active_launcher_when_staged_install_fails(monkeypatch,
     result = api.do_upgrade(auto_restart=False)
 
     assert result["ok"] is False
+    assert result["upgrade_result"] == {
+        "state": "install_failed", "installed_version": None, "running_version": vibe.__version__,
+    }
+    assert not result["restarting"] and result["output"]
     assert launcher.resolve() == old.resolve()
 
 
 def test_cmd_upgrade_reports_peer_activation_failures(monkeypatch, tmp_path, capsys):
-    expected = "Upgrade activated the new version"
+    expected = "Update activated the new version"
     launcher = tmp_path / "activated home 空格" / "vibe"
     peer = tmp_path / "peer home 空格" / "稳定-vibe"
     outcome = vibe_upgrade.ActivationOutcome(
@@ -1302,7 +1309,27 @@ def test_cmd_upgrade_prepares_show_runtime_before_activation_notice(monkeypatch,
     assert events == ["activate", "prepare", "notice"]
 
 
+PACKAGE_UNDER_TEST = "2.0.0"
+
+
+def test_package_build_refuses_an_offer_that_is_not_newer(monkeypatch):
+    # The path a stable release build takes: a package build at 3.2.8 offered an older release.
+    monkeypatch.setattr("vibe.__version__", "3.2.8")
+    monkeypatch.setattr(api, "get_build_identity", lambda: SimpleNamespace(kind="package"))
+    monkeypatch.setattr(api, "is_desktop_managed_runtime", lambda: False)
+    monkeypatch.setattr(api, "get_running_vibe_path", lambda: "/custom/bin/vibe")
+    monkeypatch.setattr(api, "get_version_info", lambda **_kwargs: {"latest": "3.0.15rc1", "has_update": True})
+
+    result = api.do_upgrade(auto_restart=False)
+
+    assert result["ok"] is False
+    assert result["code"] == "no_update"
+
+
 def test_do_upgrade_includes_peer_activation_failures_in_output(monkeypatch, tmp_path):
+    # The package under test is older than every release these tests offer, whatever version this
+    # checkout carries: a stable release build stamps its real version before these run.
+    monkeypatch.setattr("vibe.__version__", PACKAGE_UNDER_TEST)
     launcher = tmp_path / "activated-vibe"
     peer = tmp_path / "peer-vibe"
     outcome = vibe_upgrade.ActivationOutcome(
@@ -1315,7 +1342,7 @@ def test_do_upgrade_includes_peer_activation_failures_in_output(monkeypatch, tmp
         method="uv",
         activation=AtomicActivation(launcher, tmp_path / "candidate" / "vibe"),
     )
-    monkeypatch.setattr(api, "get_version_info", lambda: {"latest": "2.2.0"})
+    monkeypatch.setattr(api, "get_version_info", lambda: {"latest": "2.2.0", "has_update": True})
     monkeypatch.setattr(api, "get_running_vibe_path", lambda: str(launcher))
     monkeypatch.setattr(api, "build_upgrade_plan", lambda **_kwargs: plan)
     monkeypatch.setattr(api, "_runtime_process_was_running", lambda: False)
@@ -1336,7 +1363,7 @@ def test_do_upgrade_includes_peer_activation_failures_in_output(monkeypatch, tmp
     result = api.do_upgrade(auto_restart=False)
 
     assert result["ok"] is True
-    assert "升级已激活新版本" in result["output"]
+    assert "更新已激活新版本" in result["output"]
     assert str(peer) in result["output"]
     assert "transient I/O failure" in result["output"]
     assert "doctor repair stable-launchers" in result["output"]
@@ -1415,6 +1442,9 @@ def test_windows_activation_notices_label_powershell_for_each_failure(
 
 
 def test_do_upgrade_surfaces_deferred_activation_log(monkeypatch, tmp_path):
+    # The package under test is older than every release these tests offer, whatever version this
+    # checkout carries: a stable release build stamps its real version before these run.
+    monkeypatch.setattr("vibe.__version__", PACKAGE_UNDER_TEST)
     launcher = tmp_path / "bin" / "vibe.exe"
     candidate = tmp_path / "generation" / "bin" / "vibe.exe"
     log_path = tmp_path / "logs" / "upgrade-activation-test.log"
@@ -1433,7 +1463,7 @@ def test_do_upgrade_surfaces_deferred_activation_log(monkeypatch, tmp_path):
 
     monkeypatch.setattr(api, "os", WindowsOsProxy())
     monkeypatch.setattr(api, "build_upgrade_plan", lambda **_kwargs: plan)
-    monkeypatch.setattr(api, "get_version_info", lambda: {"latest": "2.2.0"})
+    monkeypatch.setattr(api, "get_version_info", lambda: {"latest": "2.2.0", "has_update": True})
     monkeypatch.setattr(api, "get_running_vibe_path", lambda: str(launcher))
     monkeypatch.setattr(api, "_runtime_process_was_running", lambda: False)
     monkeypatch.setattr(api, "_configured_backend_language", lambda: "en")
@@ -1547,6 +1577,9 @@ def test_an_exact_plan_never_asks_for_an_upgrade_and_always_forces_the_install(m
 
 
 def test_do_upgrade_uses_upgrade_plan_env_and_restarts(monkeypatch):
+    # The package under test is older than every release these tests offer, whatever version this
+    # checkout carries: a stable release build stamps its real version before these run.
+    monkeypatch.setattr("vibe.__version__", PACKAGE_UNDER_TEST)
     plan = UpgradePlan(
         command=["/usr/local/bin/uv", "tool", "install", "avibe-os", "--upgrade"],
         env={"UV_TOOL_BIN_DIR": "/custom/bin"},
@@ -1555,7 +1588,9 @@ def test_do_upgrade_uses_upgrade_plan_env_and_restarts(monkeypatch):
     calls: dict[str, Any] = {}
 
     rc_spec = "avibe-os @ https://dl.avibe.bot/releases/gh-v3.0.15rc1/avibe_os-3.0.15rc1-py3-none-any.whl#sha256=" + "a" * 64
-    monkeypatch.setattr(api, "get_version_info", lambda: {"latest": "3.0.15rc1", "package_spec": rc_spec})
+    monkeypatch.setattr(api, "get_version_info", lambda: {"latest": "3.0.15rc1", "has_update": True})
+    # A release candidate installs its own mirrored wheel.
+    monkeypatch.setattr(api, "exact_release_spec", lambda version: rc_spec if version == "3.0.15rc1" else None)
     monkeypatch.setattr(
         api,
         "build_upgrade_plan",
@@ -1694,6 +1729,9 @@ def test_do_upgrade_reports_restart_scheduling_failure_as_partial_success(monkey
 
     assert result["ok"] is True
     assert result["restarting"] is False
+    assert result["upgrade_result"] == {
+        "state": "installed_restart_blocked", "installed_version": "99.0", "running_version": vibe.__version__,
+    }
     assert result["message"] == "Upgrade successful, but restart scheduling failed. Please restart vibe."
     assert "Restart scheduling failed" in result["output"]
     assert "bad launcher" in result["output"]
@@ -1779,7 +1817,8 @@ def test_do_upgrade_keeps_runtime_stopped_when_it_was_not_running(monkeypatch):
     assert calls["runtime_prepare_cmd"] == ["/custom/bin/vibe", "runtime", "prepare", "--strict"]
 
 
-def test_cmd_upgrade_uses_upgrade_plan_env(monkeypatch):
+@pytest.mark.parametrize("refused", [False, True])
+def test_cmd_upgrade_uses_upgrade_plan_env(monkeypatch, capsys, refused):
     plan = UpgradePlan(
         command=["/usr/local/bin/uv", "tool", "install", "avibe-os", "--upgrade"],
         env={"UV_TOOL_BIN_DIR": "/custom/bin"},
@@ -1798,6 +1837,11 @@ def test_cmd_upgrade_uses_upgrade_plan_env(monkeypatch):
 
     def fake_schedule_restart(**kwargs):
         calls["restart_kwargs"] = kwargs
+        if refused:
+            vibe.restart_supervisor._write_status({
+                "ok": False, "job_id": "restart", "state": "failed",
+                "error": "Not enough free disk space. Free at least 2.2 GB on the disk that holds /database, then retry.",
+            })
         return {"job_id": "restart"}
 
     monkeypatch.setattr(vibe.restart_supervisor, "schedule_restart", fake_schedule_restart)
@@ -1814,7 +1858,12 @@ def test_cmd_upgrade_uses_upgrade_plan_env(monkeypatch):
 
     result = cli.cmd_upgrade()
 
-    assert result == 0
+    assert result == (2 if refused else 0)
+    output = capsys.readouterr().out
+    assert 'successful' not in output.lower()  # neither a pending nor a refused start is success
+    if refused:
+        assert 'installed but not started' in output
+        assert 'Free at least 2.2 GB on the disk that holds /database' in output
     assert calls["cmd"] == plan.command
     assert calls["kwargs"]["capture_output"] is True
     assert calls["kwargs"]["text"] is True
@@ -1958,12 +2007,80 @@ def test_cmd_upgrade_reports_restart_scheduling_failure_as_partial_success(monke
     )
 
     assert cli.cmd_upgrade() == 2
-    output = capsys.readouterr().out
-    assert "Upgrade installed, but restart scheduling failed." in output
-    assert "Restart error: bad launcher" in output
-    assert "Run `vibe restart` to use the new version." in output
+    captured = capsys.readouterr()
+    output = captured.out
+    assert (
+        "The new version is installed, but Avibe couldn't restart by itself. "
+        "Restart Avibe to finish the update."
+    ) in output
+    assert "Upgrade successful!" not in output
     assert "Upgrade failed" not in output
+    assert "Traceback" not in output
+    assert "Traceback" not in captured.err
+    assert captured.err == ""
     assert prepared == []
+
+
+def test_cmd_upgrade_reports_prior_blocked_restart_with_approved_sentence(monkeypatch, capsys):
+    monkeypatch.setattr(vibe.upgrade, "is_desktop_managed_runtime", lambda: False)
+    monkeypatch.setattr(
+        vibe.upgrade,
+        "blocked_upgrade_for_cli",
+        lambda version: {
+            "state": "installed_restart_blocked",
+            "installed_version": version,
+            "running_version": "3.2.10",
+        },
+    )
+
+    assert cli.cmd_upgrade() == 2
+    captured = capsys.readouterr()
+    assert (
+        "The new version is installed, but Avibe couldn't restart by itself. "
+        "Restart Avibe to finish the update."
+    ) in captured.out
+    assert "Traceback" not in captured.out
+    assert "Traceback" not in captured.err
+
+
+def test_cmd_start_and_restart_report_maintenance_lock_refusal_without_traceback(monkeypatch, capsys):
+    from vibe import runtime
+
+    expected = (
+        "Avibe can't start yet: a maintenance operation (restore or compaction) "
+        "is using its data. It starts normally once that has finished."
+    )
+    monkeypatch.setattr(cli, "_guard_cli_default_state_migration", lambda: None)
+    monkeypatch.setattr(runtime, "offline_maintenance_holds_service_lock", lambda: True)
+
+    assert cli.cmd_start() == 1
+    captured = capsys.readouterr()
+    assert captured.err.strip() == expected
+    assert "Traceback" not in captured.err
+
+    assert cli._cmd_restart_with_delay(0.0) == 1
+    captured = capsys.readouterr()
+    assert captured.err.strip() == expected
+    assert "Traceback" not in captured.err
+
+    # Also cover the ServiceAlreadyRunningError race during start.
+    calls = iter([False, True])
+    monkeypatch.setattr(runtime, "offline_maintenance_holds_service_lock", lambda: next(calls))
+    monkeypatch.setattr(cli.paths, "ensure_data_dirs", lambda: None)
+    monkeypatch.setattr(cli, "_ensure_config", lambda: SimpleNamespace(has_configured_platform_credentials=lambda: True))
+    monkeypatch.setattr(cli, "_handover_superseded_desktop_runtime", lambda **kwargs: 0)
+    monkeypatch.setattr(runtime, "claim_desktop_runtime_start", lambda: None)
+    monkeypatch.setattr(cli, "_write_status", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        runtime,
+        "start_service",
+        lambda **kwargs: (_ for _ in ()).throw(runtime.ServiceAlreadyRunningError(lock_path=Path("/tmp/service.lock"))),
+    )
+
+    assert cli.cmd_start() == 1
+    captured = capsys.readouterr()
+    assert captured.err.strip() == expected
+    assert "Traceback" not in captured.err
 
 
 @pytest.mark.parametrize("sink", ["cp1252", "closed-pipe"])
@@ -2012,7 +2129,7 @@ def test_cmd_upgrade_preserves_restart_failure_when_advisory_output_fails(
                 self.parts: list[str] = []
 
             def write(self, text):
-                if "Restart error:" in text:
+                if "Restart Avibe to finish the update." in text:
                     raise BrokenPipeError("closed pipe")
                 self.parts.append(text)
                 return len(text)
@@ -2026,7 +2143,10 @@ def test_cmd_upgrade_preserves_restart_failure_when_advisory_output_fails(
 
     assert cli.cmd_upgrade() == 2
     if sink == "cp1252":
-        assert r"\u6743\u9650" in stream.getvalue()
+        assert (
+            "The new version is installed, but Avibe couldn't restart by itself. "
+            "Restart Avibe to finish the update."
+        ) in stream.getvalue()
 
 
 def test_cmd_upgrade_keeps_runtime_stopped_when_it_was_not_running(monkeypatch):
@@ -2087,7 +2207,7 @@ def test_cmd_upgrade_metadata_failure_keeps_core_only_fallback(monkeypatch, caps
     monkeypatch.setattr(vibe.upgrade, "execute_upgrade_plan", execute)
 
     assert cli.cmd_upgrade() == 0
-    assert "Attempting upgrade anyway..." in capsys.readouterr().out
+    assert "Attempting update anyway..." in capsys.readouterr().out
     assert calls["plan"].command[-1] == "avibe-os"
 
 
@@ -2306,8 +2426,20 @@ def test_get_latest_version_info_uses_override_metadata_url(monkeypatch, tmp_pat
 _RC_SHA = "c" * 64
 
 
-def _write_release_feeds(tmp_path, monkeypatch, *, stable: list[str], candidates: list[str]) -> None:
-    """PyPI metadata with the stable releases, and the mirror index with the GitHub-only candidates."""
+def _write_release_feeds(
+    tmp_path,
+    monkeypatch,
+    *,
+    stable: list[str],
+    candidates: list[str],
+    silent: tuple[str, ...] = (),
+    indexed: tuple[str, ...] = (),
+) -> None:
+    """PyPI metadata with the stable releases, and the mirror index with the GitHub-only candidates.
+
+    The index marks every version in ``silent`` ``update_notification: "none"``,
+    and also lists the stable releases in ``indexed`` as announced.
+    """
 
     pypi = tmp_path / "pypi.json"
     pypi.write_text(json.dumps({"releases": {version: [{}] for version in stable}}), encoding="utf-8")
@@ -2323,8 +2455,18 @@ def _write_release_feeds(tmp_path, monkeypatch, *, stable: list[str], candidates
                 {"name": f"avibe_memory-{version}-py3-none-any.whl", "sha256": "d" * 64},
                 {"name": f"avibe_os-{version}-py3-none-any.whl", "sha256": _RC_SHA},
             ],
+            **({"update_notification": "none"} if version in silent else {}),
         }
         for version in candidates
+    ]
+    releases += [
+        {"tag": f"v{version}", "prerelease": False, "commit": "0" * 40, "assets": [], "update_notification": "none"}
+        for version in stable
+        if version in silent
+    ]
+    releases += [
+        {"tag": f"v{version}", "prerelease": False, "commit": "0" * 40, "assets": []}
+        for version in indexed
     ]
     # Neither a candidate without its core wheel digest nor a full release under a gh-v tag is offered.
     releases += [
@@ -2366,6 +2508,183 @@ def test_get_latest_version_info_offers_release_candidates_only_when_opted_in(
         assert info["package_spec"] == f"avibe-os @ {wheel}#sha256={_RC_SHA}"
     else:
         assert "package_spec" not in info
+
+
+@pytest.mark.parametrize(
+    ("announced_only", "stable", "candidates", "silent", "latest", "announced"),
+    [
+        # Automatic discovery skips a silent candidate and offers the announced one below it...
+        (True, ["3.2.7"], ["3.2.8rc1", "3.2.8rc2"], ("3.2.8rc2",), "3.2.8rc1", True),
+        # ...or the stable release when every newer candidate is silent. The index does not
+        # list 3.2.7 yet, so it is not known to be announced: the caller reads its notes.
+        (True, ["3.2.7"], ["3.2.8rc1"], ("3.2.8rc1",), "3.2.7", False),
+        # A silent stable release: the one below it.
+        (True, ["3.2.6", "3.2.7"], [], ("3.2.7",), "3.2.6", False),
+        # No marker: the newest, as before.
+        (True, ["3.2.6", "3.2.7"], ["3.2.8rc1"], (), "3.2.8rc1", True),
+        # Explicit discovery sees every release and does not classify.
+        (False, ["3.2.7"], ["3.2.8rc1"], ("3.2.8rc1",), "3.2.8rc1", None),
+        (False, ["3.2.6", "3.2.7"], [], ("3.2.7",), "3.2.7", None),
+    ],
+)
+def test_get_latest_version_info_offers_silent_releases_only_to_explicit_discovery(
+    monkeypatch, tmp_path, announced_only, stable, candidates, silent, latest, announced
+):
+    _write_release_feeds(tmp_path, monkeypatch, stable=stable, candidates=candidates, silent=silent)
+
+    info = get_latest_version_info("3.2.5", prereleases=True, announced_only=announced_only)
+
+    assert (info["latest"], info["has_update"], info["error"]) == (latest, True, None)
+    assert info.get("announced") == announced
+
+
+@pytest.mark.parametrize(
+    ("indexed", "silent", "index_available", "latest"),
+    [
+        # An unprompted read offers only what the release index lists as announced:
+        # 3.2.7 is on the package index but not listed yet (it may still turn out silent)...
+        (("3.2.6",), (), True, "3.2.6"),
+        (("3.2.6",), ("3.2.7",), True, "3.2.6"),
+        # ...and is offered once listed.
+        (("3.2.6", "3.2.7"), (), True, "3.2.7"),
+        # With the release index unreachable nothing is offered unprompted; a check still finds it.
+        ((), (), False, ""),
+    ],
+)
+def test_unprompted_version_read_offers_only_releases_the_index_announces(
+    monkeypatch, tmp_path, indexed, silent, index_available, latest
+):
+    _write_release_feeds(tmp_path, monkeypatch, stable=["3.2.6", "3.2.7"], candidates=[], silent=silent, indexed=indexed)
+    if not index_available:
+        monkeypatch.setenv("AVIBE_RELEASE_INDEX_URL", (tmp_path / "missing.json").as_uri())
+
+    info = get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
+
+    assert (info["latest"], info["has_update"], info["error"]) == (latest, bool(latest), None)
+
+
+@pytest.mark.parametrize(
+    ("target", "index_available", "spec", "code"),
+    [
+        # Exactly the named stable release, pinned below a newer silent one.
+        ("3.2.6", True, "avibe-os==3.2.6", None),
+        # The pin needs no index, so a transient index miss cannot let the newest through.
+        ("3.2.6", False, "avibe-os==3.2.6", None),
+        # A candidate installs its own mirrored wheel.
+        ("3.2.8rc1", True, "wheel", None),
+        ("3.2.8rc1", False, None, "update_check_failed"),
+        # Not newer than the running release: nothing is installed.
+        ("3.2.5", True, None, "no_update"),
+        # Yanked, unpublished, or not a version: a pin would install it anyway, so nothing is.
+        ("3.2.9", True, None, "no_update"),
+        ("3.3.0", True, None, "no_update"),
+        ("9.9.9 ; python_version<'3'", True, None, "no_update"),
+    ],
+)
+def test_do_upgrade_installs_exactly_the_named_release(monkeypatch, tmp_path, target, index_available, spec, code):
+    monkeypatch.setattr(api, "exact_release_spec", vibe_upgrade.exact_release_spec)
+    _write_release_feeds(tmp_path, monkeypatch, stable=["3.2.6", "3.2.7"], candidates=["3.2.8rc1"], silent=("3.2.7",))
+    pypi = tmp_path / "pypi.json"
+    metadata = json.loads(pypi.read_text(encoding="utf-8"))
+    metadata["releases"]["3.2.9"] = [{"yanked": True}]
+    pypi.write_text(json.dumps(metadata), encoding="utf-8")
+    if not index_available:
+        monkeypatch.setenv("AVIBE_RELEASE_INDEX_URL", (tmp_path / "missing.json").as_uri())
+    monkeypatch.setattr("vibe.__version__", "3.2.5", raising=False)
+    monkeypatch.setattr(api, "get_build_identity", lambda: SimpleNamespace(kind="package"))
+    monkeypatch.setattr(api, "is_desktop_managed_runtime", lambda: False)
+    monkeypatch.setattr(api, "get_running_vibe_path", lambda: "/tmp/vibe")
+    monkeypatch.delenv("AVIBE_UPGRADE_PACKAGE_SPEC", raising=False)
+    monkeypatch.delenv("VIBE_UPGRADE_PACKAGE_SPEC", raising=False)
+    plans = []
+
+    def capture_plan(**kwargs):
+        plans.append(kwargs)
+        raise ValueError("stop after planning")
+
+    monkeypatch.setattr(api, "build_upgrade_plan", capture_plan)
+
+    result = api.do_upgrade(auto_restart=False, target_version=target)
+
+    assert result["ok"] is False
+    assert result.get("code") == code
+    if spec == "wheel":
+        wheel = (tmp_path / "releases" / f"gh-v{target}" / f"avibe_os-{target}-py3-none-any.whl").as_uri()
+        spec = f"avibe-os @ {wheel}#sha256={_RC_SHA}"
+    assert [plan["package_spec"] for plan in plans] == ([spec] if spec else [])
+
+
+@pytest.mark.parametrize(
+    ("read", "plans_expected", "code"),
+    [
+        ({"current": "3.2.5", "latest": "3.2.6", "has_update": True, "error": None}, [("3.2.6", "avibe-os==3.2.6")], None),
+        # No unprompted offer (only a silent release is newer): an unpinned upgrade would take it, so nothing runs.
+        ({"current": "3.2.5", "latest": None, "has_update": False, "error": None}, [], "no_update"),
+        ({"current": "3.2.5", "latest": None, "has_update": False, "error": "offline"}, [], "update_check_failed"),
+    ],
+)
+def test_do_upgrade_without_a_version_installs_exactly_the_unprompted_offer(
+    monkeypatch, tmp_path, read, plans_expected, code
+):
+    """An older page or Desktop names no version: it gets the offer it was shown, never a newer silent one."""
+    monkeypatch.setattr(api, "exact_release_spec", vibe_upgrade.exact_release_spec)
+    _write_release_feeds(tmp_path, monkeypatch, stable=["3.2.6", "3.2.7"], candidates=[], silent=("3.2.7",))
+    monkeypatch.setattr("vibe.__version__", "3.2.5", raising=False)
+    monkeypatch.setattr(api, "get_build_identity", lambda: SimpleNamespace(kind="package"))
+    monkeypatch.setattr(api, "is_desktop_managed_runtime", lambda: False)
+    monkeypatch.setattr(api, "get_running_vibe_path", lambda: "/tmp/vibe")
+    monkeypatch.setattr(api, "get_version_info", lambda: read)
+    monkeypatch.delenv("AVIBE_UPGRADE_PACKAGE_SPEC", raising=False)
+    monkeypatch.delenv("VIBE_UPGRADE_PACKAGE_SPEC", raising=False)
+    plans = []
+
+    def capture_plan(**kwargs):
+        plans.append(kwargs)
+        raise ValueError("stop after planning")
+
+    monkeypatch.setattr(api, "build_upgrade_plan", capture_plan)
+
+    result = api.do_upgrade(auto_restart=False)
+
+    assert result.get("code") == code
+    assert [(plan["target_version"], plan["package_spec"]) for plan in plans] == plans_expected
+
+
+def test_source_build_upgrade_ignores_a_named_version(monkeypatch):
+    """A source checkout has no published release to pin; a named one must not break it."""
+    monkeypatch.setattr(api, "get_build_identity", lambda: SimpleNamespace(kind="source"))
+    monkeypatch.setattr(api, "is_desktop_managed_runtime", lambda: False)
+    monkeypatch.setattr(api, "get_running_vibe_path", lambda: "/tmp/vibe")
+    plans = []
+
+    def capture_plan(**kwargs):
+        plans.append(kwargs)
+        raise ValueError("stop after planning")
+
+    monkeypatch.setattr(api, "build_upgrade_plan", capture_plan)
+
+    assert api.do_upgrade(auto_restart=False, target_version="3.2.6")["ok"] is False
+    assert len(plans) == 1
+
+
+def test_pinned_stable_release_plans_keep_the_pin(monkeypatch):
+    """The pin reaches both installers, so neither can drift to a newer (silent) release."""
+    monkeypatch.setattr("vibe.upgrade.os.path.exists", lambda path: True)
+    monkeypatch.setattr("vibe.upgrade.os.access", lambda path, mode: True)
+    monkeypatch.setattr("vibe.upgrade.installed_metadata_describes_running_code", lambda: True, raising=False)
+
+    uv = build_upgrade_plan(
+        python_executable="/tmp/.local/share/uv/tools/avibe-os/bin/python",
+        uv_path="/usr/local/bin/uv",
+        vibe_path="/custom/bin/vibe",
+        base_env={"PATH": "/usr/bin"},
+        package_spec="avibe-os==3.2.6",
+    )
+    pip = build_upgrade_plan(python_executable="/usr/bin/python3", uv_path="", package_spec="avibe-os==3.2.6")
+
+    assert uv.command[3] == "avibe-os==3.2.6"
+    assert "avibe-os" not in uv.command[4:]
+    assert pip.command[-1] == "avibe-os==3.2.6"
 
 
 def test_get_latest_version_info_keeps_stable_offer_when_prerelease_index_fails(monkeypatch, tmp_path):

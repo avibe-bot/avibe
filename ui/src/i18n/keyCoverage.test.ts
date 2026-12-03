@@ -218,6 +218,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { desktopEn as en, desktopZh as zh } from './desktop';
 
 import { createInstance, type i18n as I18n } from 'i18next';
 import { API, type Checker, type Type } from 'typescript/unstable/sync';
@@ -248,8 +249,6 @@ import {
 } from 'typescript/unstable/ast';
 import { describe, expect, it } from 'vitest';
 
-import en from './en.json';
-import zh from './zh.json';
 import { parseSource } from '../../scripts/typescriptSource.mjs';
 
 const APP_SOURCE = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -922,6 +921,7 @@ const NON_KEY_LITERALS = [
   'app.dismiss',
   'app.openExternal',
   'app.openPage',
+  'app.openShowInSafari',
   'app.returnToInstance',
   'app.setAccountActionAvailable',
   'app.showAccount',
@@ -940,7 +940,12 @@ const NON_KEY_LITERALS = [
   // A native capability key; the shell advertises it beside the method names.
   'c1.share_draft',
   'device.describe',
+  'device.linkChallenge',
+  'device.linkRedeem',
   'direct.handover',
+  'direct.measure',
+  'direct.preference',
+  'direct.setPreference',
   'direct.status',
   'direct.transportChanged',
   'haptics.impact',
@@ -951,6 +956,8 @@ const NON_KEY_LITERALS = [
   'liveActivity.setting',
   'liveActivity.setSetting',
   'notifications.reconcile',
+  'page.reloadReason',
+  'page.streamReconnect',
   'session.bootstrap',
   'session.logout',
   'session.refresh',
@@ -993,6 +1000,7 @@ const NON_KEY_LITERALS = [
 
   // Storage keys. Namespaced on purpose, which is also why they read like keys.
   'avibe.agents.tab.v1',
+  'avibe.devices.claim',
   'avibe.editor.fontSize.v1',
   'avibe.editor.recents.v1',
   'avibe.pet.activityExpiry.v1',
@@ -1003,6 +1011,7 @@ const NON_KEY_LITERALS = [
   'avibe.vault.addTier',
   'avibe.vault.crypto',
   'avibe.vault.hdAddressCheckFailed',
+  'avibe.voice.desktopMicOpened',
   'avibe.voiceInput.deviceId',
   'avibe.workbench.windows.v1',
   'vibe.nativePush.pendingRegistration',
@@ -1013,8 +1022,6 @@ const NON_KEY_LITERALS = [
   'vibe.webPush.endpoints',
 
   // Config field paths, addressed against the V2 config rather than a bundle.
-  'agents.opencode.active_turn_timeout_seconds',
-  'agents.opencode.error_retry_limit',
   'platforms.enabled',
 
   // The Vault entry allowlist compares this hostname; it is not displayed copy.
@@ -1341,8 +1348,8 @@ describe('app i18n key coverage', () => {
     expect(files.some((file) => !file.startsWith(`${MODEL_HUB}${sep}`))).toBe(true);
     // The raw key that opened the lane, on the source remove flow.
     expect(referenced).toContainEqual({ key: 'settings.models.sourceDetail.gone', counted: false, listed: false, demand: 'exact' });
-    // The `<Trans>` prop carrying the Avibe Cloud link.
-    expect(referenced).toContainEqual({ key: 'remoteAccess.flowStep1', counted: false, listed: false, demand: 'exact' });
+    // A `<Trans>` prop: the line under a generated Vault secret.
+    expect(referenced).toContainEqual({ key: 'vaults.generatedBy.line', counted: false, listed: false, demand: 'exact' });
     // Both branches of the permissions dialog title, and the inner branch of its
     // nested conflict ternary.
     expect(referenced).toContainEqual({ key: 'permissions.access.addTitle', counted: false, listed: false, demand: 'exact' });
@@ -1779,7 +1786,7 @@ describe('app i18n key coverage', () => {
         'card.total',
         'editor.background',
         'projects.changed',
-        'agents.opencode.error_retry_limit',
+        'agents.opencode.default_provider',
         'avibe.editor.fontSize.v1',
       ],
       [

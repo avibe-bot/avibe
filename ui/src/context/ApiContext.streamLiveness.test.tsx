@@ -5,6 +5,7 @@ import { useEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const apiFetch = vi.hoisted(() => vi.fn());
+const recoverRemoteAuthFromSessionProbe = vi.hoisted(() => vi.fn(async () => {}));
 const showToast = vi.hoisted(() => vi.fn());
 
 // The local message store only learns about the stream through these two calls;
@@ -21,7 +22,13 @@ const localStore = vi.hoisted(() => ({
   wipeLocalStore: vi.fn(async () => {}),
 }));
 
-vi.mock('../lib/apiFetch', () => ({ apiFetch }));
+vi.mock('../lib/workbenchEventSource', () => ({
+  // This suite exercises ApiContext's reconnect/catch-up owner. Transport
+  // negotiation and real sockets are covered by the adapter/browser suites.
+  createWorkbenchEventSource: (url: string) => new EventSource(url),
+}));
+
+vi.mock('../lib/apiFetch', () => ({ apiFetch, recoverRemoteAuthFromSessionProbe }));
 vi.mock('../lib/localStore', () => localStore);
 vi.mock('./ToastContext', () => ({ useToast: () => ({ showToast }) }));
 vi.mock('react-i18next', () => ({
@@ -31,6 +38,8 @@ vi.mock('react-i18next', () => ({
 import {
   WORKBENCH_EVENT_HEARTBEAT_FALLBACK_MS,
   WORKBENCH_EVENT_RETRY_INITIAL_MS,
+  WORKBENCH_EVENT_WAKE_PROOF_MS,
+  WORKBENCH_EVENT_WAKE_PROOF_RETRY_MS,
   workbenchEventStaleAfterMs,
 } from '../lib/workbenchEventConnection';
 import { liveStreamVia, setLiveStreamVia } from '../lib/liveStreamVia';
@@ -500,6 +509,8 @@ describe('ApiProvider workbench stream liveness', () => {
     mountConnectedStream();
     expect(localStore.noteLocalStoreStreamState).toHaveBeenLastCalledWith(true);
     awayAndBack({ awayMs: 5_000 });
+    // Separate later network return (outside the current foreground-wake tick).
+    vi.advanceTimersByTime(1);
     networkBack();
     emitControllerLeg(false);
     expect(localStore.noteLocalStoreStreamState).toHaveBeenLastCalledWith(false);
@@ -636,6 +647,57 @@ describe('ApiProvider workbench stream liveness', () => {
     expect(declared.closed).toBe(true);
   });
 
+  const sessionProbes = () => apiFetch.mock.calls.filter(([path]) => path === '/api/session').length;
+
+  it('asks the session why a stream failed, at once, in a browser, hidden or not', () => {
+    mountConnectedStream();
+    apiFetch.mockClear();
+    FakeEventSource.latest().onerror?.(new Event('error'));
+    expect(apiFetch).toHaveBeenCalledWith('/api/session', { cache: 'no-store' });
+    expect(sessionProbes()).toBe(1);
+
+    vi.advanceTimersByTime(WORKBENCH_EVENT_RETRY_INITIAL_MS);
+    emitHandshake(2);
+    apiFetch.mockClear();
+    setVisibility('hidden');
+    FakeEventSource.latest().onerror?.(new Event('error'));
+    expect(sessionProbes()).toBe(1);
+  });
+
+  it('in a shell with a direct path, sends nothing for a stream that fails while the page is hidden', async () => {
+    const shell = installDirectShell({ direct: 3 });
+    await mountDirectPage();
+    await shell.answer(0, 0);
+    emitHandshakeVia(1, 'direct');
+    emitControllerLeg(true);
+    emitHeartbeat();
+    const first = FakeEventSource.latest();
+
+    // The App goes to the background and closes its port: the stream's
+    // socket ends while the page is hidden. A request sent now would leave by
+    // a connection of WebKit's own, and the page would stay on it.
+    setVisibility('hidden');
+    apiFetch.mockClear();
+    first.onerror?.(new Event('error'));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(apiFetch).not.toHaveBeenCalled();
+    expect(first.closed).toBe(true);
+    expect(FakeEventSource.instances).toHaveLength(1);
+
+    // The return opens the stream again, as it always did for a stream that
+    // died while the page was away.
+    setVisibility('visible');
+    await shell.answer(1, 0);
+    expect(FakeEventSource.instances).toHaveLength(2);
+    expect(FakeEventSource.latest().closed).toBe(false);
+
+    // Shown, a failed stream is asked about as before.
+    emitHandshakeVia(2, 'direct');
+    apiFetch.mockClear();
+    FakeEventSource.latest().onerror?.(new Event('error'));
+    expect(sessionProbes()).toBe(1);
+  });
+
   it('opens the first stream only after the direct baseline, and at once without the capability', async () => {
     const shell = installDirectShell();
     await mountDirectPage();
@@ -731,23 +793,25 @@ describe('ApiProvider workbench stream liveness', () => {
     expect(shell.handovers()).toBe(1);
 
     // Back to the public path and direct again at once: re-armed, but not
-    // sooner than the spacing allows, so flips cause no storm.
+    // sooner than the short spacing allows, so flips cause no storm.
     for (let sequence = 3; sequence < 13; sequence += 2) {
       shell.emit({ preferred: 'tunnel', sequence, closure: 0 });
       shell.emit({ preferred: 'direct', sequence: sequence + 1, closure: 0 });
       await vi.advanceTimersByTimeAsync(0);
     }
+    await vi.advanceTimersByTimeAsync(4_000);
     expect(shell.handovers()).toBe(1);
     expect(FakeEventSource.instances).toHaveLength(2);
 
-    await vi.advanceTimersByTimeAsync(30_000);
+    // Direct again once the short spacing has passed: followed at once.
+    await vi.advanceTimersByTimeAsync(1_000);
     shell.emit({ preferred: 'tunnel', sequence: 13, closure: 0 });
     shell.emit({ preferred: 'direct', sequence: 14, closure: 0 });
     await vi.advanceTimersByTimeAsync(0);
     expect(shell.handovers()).toBe(2);
   });
 
-  it('skips the hand-over while the page uses the network, and tries again on a resume', async () => {
+  it('waits while the page uses the network, however long, and hands over when its last request ends', async () => {
     const shell = await handoverShell();
     const first = FakeEventSource.latest();
     const { beginPageRequest } = await import('../lib/pageConnections');
@@ -755,19 +819,41 @@ describe('ApiProvider workbench stream liveness', () => {
 
     shell.emit({ preferred: 'direct', sequence: 1, closure: 0 });
     await vi.advanceTimersByTimeAsync(10_000);
-    // A request still waiting for its answer: nothing is closed.
+    // A request still waiting for its answer: nothing is closed, and the
+    // hand-over is not given up.
     expect(shell.handovers()).toBe(0);
     expect(first.closed).toBe(false);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(shell.handovers()).toBe(0);
+    expect(first.closed).toBe(false);
+
+    // The request ends: handed over the next time the page is looked at
+    // (once a second by now), with no event of the shell, no resume and no
+    // spacing in between.
     done();
     await vi.advanceTimersByTimeAsync(1_000);
-    expect(shell.handovers()).toBe(0);
-
-    // The next resume reads the status, still direct, and the page is quiet.
-    setVisibility('hidden');
-    setVisibility('visible');
-    await shell.answer(1, 0, 1, 'direct');
     expect(shell.handovers()).toBe(1);
     expect(first.closed).toBe(true);
+  });
+
+  it('gives up a hand-over it was waiting for once the shell prefers the public path', async () => {
+    const shell = await handoverShell();
+    const first = FakeEventSource.latest();
+    const { beginPageRequest } = await import('../lib/pageConnections');
+    const done = beginPageRequest();
+    shell.emit({ preferred: 'direct', sequence: 1, closure: 0 });
+    await vi.advanceTimersByTimeAsync(2_000);
+    shell.emit({ preferred: 'tunnel', sequence: 2, closure: 0 });
+    done();
+    await vi.advanceTimersByTimeAsync(5_000);
+    // No longer wanted when the page went quiet: nothing was closed.
+    expect(shell.handovers()).toBe(0);
+    expect(first.closed).toBe(false);
+
+    // Direct again: the arm was not spent by waiting.
+    shell.emit({ preferred: 'direct', sequence: 3, closure: 0 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shell.handovers()).toBe(1);
   });
 
   it('goes public, direct, lost, public, then direct again', async () => {
@@ -973,19 +1059,21 @@ describe('ApiProvider workbench stream liveness', () => {
     expect(FakeEventSource.instances).toHaveLength(2);
   });
 
-  it('keeps the spacing when the path flaps between the public one and a direct address', async () => {
+  it('keeps the short spacing when the path flaps between the public one and a direct address', async () => {
     const shell = await pathShell();
     shell.emit({ preferred: 'direct', sequence: 1, closure: 0, path: 'ipv4' });
     await vi.advanceTimersByTimeAsync(0);
     expect(shell.handovers()).toBe(1);
-    // Each stretch starts on a direct address: no upgrade, so the spacing holds.
+    // Each flap arrives at the direct address again: none is followed
+    // sooner than the short spacing after the last hand-over.
     for (let sequence = 2; sequence < 12; sequence += 2) {
       shell.emit({ preferred: 'tunnel', sequence, closure: 0 });
       shell.emit({ preferred: 'direct', sequence: sequence + 1, closure: 0, path: 'ipv4' });
       await vi.advanceTimersByTimeAsync(0);
     }
+    await vi.advanceTimersByTimeAsync(4_000);
     expect(shell.handovers()).toBe(1);
-    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(1_000);
     shell.emit({ preferred: 'tunnel', sequence: 12, closure: 0 });
     shell.emit({ preferred: 'direct', sequence: 13, closure: 0, path: 'ipv4' });
     await vi.advanceTimersByTimeAsync(0);
@@ -1011,7 +1099,7 @@ describe('ApiProvider workbench stream liveness', () => {
     expect(shell.handovers()).toBe(1);
   });
 
-  it('re-arms once for the upgrade without the spacing, and keeps the spacing after that', async () => {
+  it('follows each arrival at a direct address after the short spacing, and repeats on it only after the long one', async () => {
     const shell = await pathShell();
     // The shell keeps a busy connection every time, so each hand-over arms again.
     shell.call.mockImplementation((method: string) =>
@@ -1021,34 +1109,245 @@ describe('ApiProvider workbench stream liveness', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(shell.handovers()).toBe(1);
 
-    // Lost and back, first over the relay: nothing. Then the direct address,
-    // seconds after the last hand-over: once more, not held to the spacing.
+    // Lost and back, first over the relay: nothing. Then a direct address,
+    // a second after the last hand-over: not yet.
     shell.emit({ preferred: 'tunnel', sequence: 2, closure: 1 });
     await vi.advanceTimersByTimeAsync(0);
     shell.emit({ preferred: 'direct', sequence: 3, closure: 1, path: 'relay' });
     await vi.advanceTimersByTimeAsync(1_000);
-    expect(shell.handovers()).toBe(1);
     shell.emit({ preferred: 'direct', sequence: 4, closure: 1, path: 'ipv4' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shell.handovers()).toBe(1);
+    // From the relay to the address again, once the short spacing has
+    // passed: followed at once, whatever went before in this stretch.
+    await vi.advanceTimersByTimeAsync(4_000);
+    shell.emit({ preferred: 'direct', sequence: 5, closure: 1, path: 'relay' });
+    shell.emit({ preferred: 'direct', sequence: 6, closure: 1, path: 'ipv4' });
     await vi.advanceTimersByTimeAsync(0);
     expect(shell.handovers()).toBe(2);
 
-    // Flapping between the relay and the address in the same stretch: armed
-    // (the shell kept a connection), but held to the spacing.
-    for (let sequence = 5; sequence < 15; sequence += 2) {
-      shell.emit({ preferred: 'direct', sequence, closure: 1, path: 'relay' });
-      shell.emit({ preferred: 'direct', sequence: sequence + 1, closure: 1, path: 'ipv4' });
-      await vi.advanceTimersByTimeAsync(0);
-    }
+    // On the same address, a stream that still came in another way: armed,
+    // and held to the long spacing.
+    emitHandshakeVia(9, 'other');
+    await vi.advanceTimersByTimeAsync(29_000);
     expect(shell.handovers()).toBe(2);
-    await vi.advanceTimersByTimeAsync(30_000);
-    shell.emit({ preferred: 'direct', sequence: 15, closure: 1, path: 'relay' });
-    shell.emit({ preferred: 'direct', sequence: 16, closure: 1, path: 'ipv4' });
-    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(1_000);
     expect(shell.handovers()).toBe(3);
   });
 
+  it('follows an arrival after the short spacing though a retry was already set for later', async () => {
+    const shell = await pathShell();
+    shell.emit({ preferred: 'direct', sequence: 1, closure: 0, path: 'ipv4' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shell.handovers()).toBe(1);
+    // The stream still came in another way: a repeat, set for the long spacing.
+    emitHandshakeVia(2, 'other');
+    await vi.advanceTimersByTimeAsync(1_000);
+    // The shell goes to the relay and arrives at the address again.
+    shell.emit({ preferred: 'direct', sequence: 2, closure: 0, path: 'relay' });
+    shell.emit({ preferred: 'direct', sequence: 3, closure: 0, path: 'ipv4' });
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(shell.handovers()).toBe(1);
+    // By itself when the short spacing ends, not when the long one would.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(shell.handovers()).toBe(2);
+  });
+
+  it('follows the path again after a return from the background, when the shell could not move it before', async () => {
+    const shell = await pathShell();
+    // Another page of the instance was open: the shell moved nothing.
+    shell.call.mockImplementation((method: string) =>
+      Promise.resolve(method === 'direct.handover' ? { closed: 0, kept: 0, skipped: 'other_documents' } : null),
+    );
+    shell.emit({ preferred: 'direct', sequence: 1, closure: 0, path: 'ipv6' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shell.handovers()).toBe(1);
+    emitHandshakeVia(2, 'other');
+    emitControllerLeg(true);
+    // The first refusal is tried again after the short spacing; the other
+    // page is still open, and from then on a repeat waits the long one.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(shell.handovers()).toBe(2);
+    emitHandshakeVia(3, 'other');
+    emitControllerLeg(true);
+
+    // The App goes to the background and comes back: its listener closes and
+    // binds again, so its preference goes to the public path and returns to
+    // the same address. The page is told on the return, by the status it
+    // reads and by the events that follow.
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(shell.handovers()).toBe(2);
+    shell.call.mockImplementation((method: string) =>
+      Promise.resolve(method === 'direct.handover' ? { closed: 1, kept: 0 } : null),
+    );
+    setVisibility('hidden');
+    setVisibility('visible');
+    shell.emit({ preferred: 'tunnel', sequence: 2, closure: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    emitHandshakeVia(4, 'other');
+    emitControllerLeg(true);
+    shell.emit({ preferred: 'direct', sequence: 3, closure: 1, path: 'ipv6' });
+    await vi.advanceTimersByTimeAsync(0);
+    // An arrival: followed at once, 15 s after the last hand-over, and not
+    // held to the 30 s a repeat on the same address waits.
+    expect(shell.handovers()).toBe(3);
+    emitHandshakeVia(5, 'direct');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(shell.handovers()).toBe(3);
+  });
+
+  // A goal half met is tried again as soon as the short spacing has passed.
+  const shellAnswers = (shell: { call: { mockImplementation: (f: (method: string) => Promise<unknown>) => void } }, answer: unknown) => {
+    shell.call.mockImplementation((method: string) =>
+      Promise.resolve(method === 'direct.handover' ? answer : null),
+    );
+  };
+
+  it('tries again after the short spacing when a hand-over moved part of the page', async () => {
+    const shell = await pathShell();
+    // The shell closed one quiet connection and kept a busy one.
+    shellAnswers(shell, { closed: 1, kept: 1 });
+    shell.emit({ preferred: 'direct', sequence: 1, closure: 0, path: 'ipv6' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shell.handovers()).toBe(1);
+    // The reopened stream landed on the kept connection.
+    emitHandshakeVia(2, 'other');
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(shell.handovers()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(shell.handovers()).toBe(2);
+    // Again part, and again soon: each one is half met in its own right.
+    emitHandshakeVia(3, 'other');
+    shellAnswers(shell, { closed: 1, kept: 0 });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(shell.handovers()).toBe(3);
+    // Now all of it moved: the page is on the path, and stays.
+    emitHandshakeVia(4, 'direct');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(shell.handovers()).toBe(3);
+  });
+
+  it('waits for the verdict of the last hand-over before the next, whatever the stream then says', async () => {
+    const shell = await pathShell();
+    shellAnswers(shell, { closed: 1, kept: 1 });
+    shell.emit({ preferred: 'direct', sequence: 1, closure: 0, path: 'ipv6' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shell.handovers()).toBe(1);
+    // The reopened stream is slow. A request already says it came in the
+    // other way: that asks, and the ask waits for the stream's verdict.
+    await requestSaid('other');
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(shell.handovers()).toBe(1);
+    // The verdict, late: the next hand-over is this one's own, at once.
+    emitHandshakeVia(2, 'direct');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shell.handovers()).toBe(2);
+    // A stream that does not say how it came in is a verdict too: it must
+    // not leave every later hand-over waiting. (Nothing says "other" at
+    // that moment, so only the handshake itself can end the wait.)
+    await requestSaid('direct');
+    emitHandshake(3);
+    await requestSaid('other');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(shell.handovers()).toBe(3);
+  });
+
+  it('does not wait for a verdict when the shell arrives at a direct address', async () => {
+    const shell = await pathShell();
+    shellAnswers(shell, { closed: 1, kept: 1 });
+    shell.emit({ preferred: 'direct', sequence: 1, closure: 0, path: 'ipv6' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shell.handovers()).toBe(1);
+    // No stream has answered. The path is lost and comes back: a new path.
+    await vi.advanceTimersByTimeAsync(5_000);
+    shell.emit({ preferred: 'tunnel', sequence: 2, closure: 1 });
+    shell.emit({ preferred: 'direct', sequence: 3, closure: 1, path: 'ipv6' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shell.handovers()).toBe(2);
+  });
+
+  it('waits the long spacing after a hand-over that moved nothing, or that the shell could not make', async () => {
+    for (const answer of [{ closed: 0, kept: 1 }, { closed: 0, kept: 0, skipped: 'not_usable' }, null]) {
+      cleanup();
+      const shell = await pathShell();
+      shellAnswers(shell, answer);
+      shell.emit({ preferred: 'direct', sequence: 1, closure: 0, path: 'ipv6' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(shell.handovers()).toBe(1);
+      emitHandshakeVia(2, 'other');
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(shell.handovers()).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(shell.handovers()).toBe(2);
+    }
+  });
+
+  it('tries again soon only after the first refusal for another document, and stays within three that moved nothing', async () => {
+    const shell = await pathShell();
+    // Another document of the instance is open, and stays open.
+    shellAnswers(shell, { closed: 0, kept: 0, skipped: 'other_documents' });
+    shell.emit({ preferred: 'direct', sequence: 1, closure: 0, path: 'ipv6' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shell.handovers()).toBe(1);
+    emitHandshakeVia(2, 'other');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(shell.handovers()).toBe(2);
+    // The second refusal in a row waits the long spacing.
+    emitHandshakeVia(3, 'other');
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(shell.handovers()).toBe(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(shell.handovers()).toBe(3);
+    // Three in a row moved nothing: no more, however long it stays open.
+    emitHandshakeVia(4, 'other');
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(shell.handovers()).toBe(3);
+  });
+
+  it('counts a refusal as the first again once the shell made a hand-over in between', async () => {
+    const shell = await pathShell();
+    shellAnswers(shell, { closed: 0, kept: 0, skipped: 'other_documents' });
+    shell.emit({ preferred: 'direct', sequence: 1, closure: 0, path: 'ipv6' });
+    await vi.advanceTimersByTimeAsync(0);
+    emitHandshakeVia(2, 'other');
+    // The hidden document is gone five seconds later: the shell moves all of it.
+    shellAnswers(shell, { closed: 1, kept: 0 });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(shell.handovers()).toBe(2);
+    emitHandshakeVia(3, 'direct');
+    // Much later the page falls back, and another document is open again.
+    await vi.advanceTimersByTimeAsync(60_000);
+    emitHeartbeat();
+    shellAnswers(shell, { closed: 0, kept: 0, skipped: 'other_documents' });
+    emitHandshakeVia(4, 'other');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shell.handovers()).toBe(3);
+    emitHandshakeVia(5, 'other');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(shell.handovers()).toBe(4);
+  });
+
+  it('makes at most six hand-overs however the path flaps between kinds, until ten minutes pass without one', async () => {
+    const shell = await pathShell();
+    let sequence = 0;
+    const arrive = async (path: 'ipv4' | 'ipv6') => {
+      shell.emit({ preferred: 'direct', sequence: sequence += 1, closure: 0, path: 'relay' });
+      shell.emit({ preferred: 'direct', sequence: sequence += 1, closure: 0, path });
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    for (let round = 1; round <= 9; round += 1) {
+      await arrive(round % 2 === 0 ? 'ipv6' : 'ipv4');
+      // A new kind of path each time: the total holds all the same.
+      expect(shell.handovers()).toBe(Math.min(round, 6));
+      await vi.advanceTimersByTimeAsync(5_000);
+    }
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    await arrive('ipv4');
+    expect(shell.handovers()).toBe(7);
+  });
+
   // The hand-over comes back by itself, within bounds (ui/src/context/ApiContext.tsx,
-  // DIRECT_HANDOVER_MAX_PER_PATH and DIRECT_HANDOVER_MAX_FRUITLESS).
+  // DIRECT_HANDOVER_MAX and DIRECT_HANDOVER_MAX_FRUITLESS).
 
   it('comes back when the spacing ends, while the stream still says it came in another way', async () => {
     const shell = await pathShell();
@@ -1080,6 +1379,287 @@ describe('ApiProvider workbench stream liveness', () => {
     }
     expect(shell.handovers()).toBe(1);
     expect(FakeEventSource.instances).toHaveLength(2);
+  });
+
+  // The live stream is a connection of its own (a WebSocket), so the stream's
+  // word does not speak for the page's requests. The instance says on each
+  // answer how that request arrived (`X-Avibe-Via`), and the page follows both.
+  const requestSaid = async (word: 'direct' | 'other') => {
+    const page = await import('../lib/liveStreamVia');
+    page.noteRequestVia(page.beginRequestVia(), word);
+  };
+
+  // Why the page has not moved, in the instance's words (lib/pageReport):
+  // each gate of the hand-over by its own word, read as the next report
+  // would send it.
+  const why = async () => (await import('../lib/pageReport')).takePageReport();
+
+  // In the background the phone App closes the port its listener serves. A
+  // request sent on the return before the port is open again goes by a
+  // connection of WebKit's own, and WebKit keeps the page on it: so the page
+  // holds its requests until the shell's answer says the port is open.
+  const returnWith = async (shellPlatform: 'ios' | 'desktop' = 'ios') => {
+    const original = vi.fn(async () => new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', original);
+    // A listener of the document that is older than the page's own, and
+    // sends a request the moment the page is shown again.
+    const sendOnReturn = () => {
+      if (document.visibilityState === 'visible') void window.fetch('/api/version');
+    };
+    document.addEventListener('visibilitychange', sendOnReturn);
+    const shell = installDirectShell({ direct: 3 }, shellPlatform);
+    await mountDirectPage();
+    await shell.answer(0, 0);
+    emitHandshake(1);
+    emitControllerLeg(true);
+    setVisibility('hidden');
+    await vi.advanceTimersByTimeAsync(5_000);
+    setVisibility('visible');
+    document.removeEventListener('visibilitychange', sendOnReturn);
+    return { shell, original };
+  };
+
+  it('holds a return\'s requests until the shell answers that its port is open, and says how long that was', async () => {
+    const { shell, original } = await returnWith();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(original).not.toHaveBeenCalled();
+    await shell.answer(1, 0);
+    expect(original).toHaveBeenCalledTimes(1);
+    // Once, with the page's word, on its next report; then the word alone.
+    expect(await why()).toBe('no_path;hold=300');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await why()).toBe('no_path');
+  });
+
+  it('lets a return\'s requests go after a second when the shell has not answered', async () => {
+    const { original } = await returnWith();
+    await vi.advanceTimersByTimeAsync(999);
+    expect(original).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(original).toHaveBeenCalledTimes(1);
+    expect(await why()).toBe('no_path;hold=1000');
+  });
+
+  it('holds nothing in the desktop app, whose listener keeps its port', async () => {
+    const { original } = await returnWith('desktop');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(original).toHaveBeenCalledTimes(1);
+    expect(await why()).toBe('no_path');
+  });
+
+  it('says why it has not moved: no answer yet, no path, the verdict, on the path, the spacing', async () => {
+    const shell = installDirectShell({ direct: 3 });
+    await mountDirectPage();
+    expect(await why()).toBe('not_ready');
+    await shell.answer(0, 0);
+    emitHandshake(1);
+    emitControllerLeg(true);
+    // The shell prefers the public path, then the relay: no path to move to.
+    expect(await why()).toBe('no_path');
+    shell.emit({ preferred: 'direct', sequence: 1, closure: 0, path: 'relay' });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await why()).toBe('no_path');
+
+    // A direct address: handed over at once, and its stream has not spoken.
+    shell.emit({ preferred: 'direct', sequence: 2, closure: 0, path: 'ipv4' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shell.handovers()).toBe(1);
+    expect(await why()).toBe('verdict');
+    emitHandshakeVia(2, 'direct');
+    expect(await why()).toBe('on_path');
+
+    // A request that still arrives another way: wanted again, and held to
+    // the spacing after the last hand-over.
+    await requestSaid('other');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await why()).toBe('spacing');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(shell.handovers()).toBe(2);
+  });
+
+  it('says what keeps a page that waits to be quiet, and when the shell had nothing of its to close', async () => {
+    const shell = await pathShell();
+    shellAnswers(shell, { closed: 0, kept: 0 });
+    const frame = document.createElement('iframe');
+    frame.setAttribute('src', '/show/s1/');
+    document.body.appendChild(frame);
+    shell.emit({ preferred: 'direct', sequence: 1, closure: 0, path: 'ipv6' });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(shell.handovers()).toBe(0);
+    expect(await why()).toBe('quiet_frame');
+
+    frame.remove();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(shell.handovers()).toBe(1);
+    // The shell closed nothing and kept nothing, and the page still arrives
+    // another way: its connections are not the shell's to close.
+    emitHandshakeVia(2, 'other');
+    emitControllerLeg(true);
+    expect(await why()).toBe('not_ours');
+  });
+
+  it('says when it has asked the shell, and when it waits for that hand-over\'s stream', async () => {
+    const shell = await pathShell();
+    let answer: (value: unknown) => void = () => {};
+    shell.call.mockImplementation((method: string) =>
+      method === 'direct.handover' ? new Promise((resolve) => { answer = resolve; }) : Promise.resolve(null),
+    );
+    shell.emit({ preferred: 'direct', sequence: 1, closure: 0, path: 'ipv4' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await why()).toBe('asked');
+    // The shell kept a busy connection, so the page is armed again: it is
+    // the missing verdict that holds the next hand-over, not the spacing.
+    answer({ closed: 0, kept: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await why()).toBe('verdict');
+    emitHandshakeVia(2, 'other');
+    emitControllerLeg(true);
+    expect(await why()).toBe('spacing');
+  });
+
+  it('says the one hand-over of a stretch is spent, for a shell that names no path', async () => {
+    const shell = installDirectShell({ direct: 2 });
+    await mountDirectPage();
+    await shell.answer(0, 0);
+    emitHandshake(1);
+    emitControllerLeg(true);
+    shell.emit({ preferred: 'direct', sequence: 1, closure: 0 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shell.handovers()).toBe(1);
+    // Its stream does not say how it came in: the page is left alone until
+    // one does.
+    emitHandshake(2);
+    emitControllerLeg(true);
+    expect(await why()).toBe('verdict');
+    // It came in another way, and this shell arms the page again only when
+    // its preference leaves the direct path.
+    emitHandshakeVia(3, 'other');
+    emitControllerLeg(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shell.handovers()).toBe(1);
+    expect(await why()).toBe('cap');
+  });
+
+  it('says when the bounds hold it', async () => {
+    const shell = await pathShell();
+    shell.emit({ preferred: 'direct', sequence: 1, closure: 0, path: 'ipv4' });
+    await vi.advanceTimersByTimeAsync(0);
+    // Three hand-overs in a row whose stream still came in another way.
+    for (let n = 2; n <= 4; n += 1) {
+      emitHandshakeVia(n, 'other');
+      emitControllerLeg(true);
+      await vi.advanceTimersByTimeAsync(30_000);
+    }
+    expect(shell.handovers()).toBe(3);
+    emitHandshakeVia(5, 'other');
+    emitControllerLeg(true);
+    expect(await why()).toBe('cap');
+  });
+
+  it('says a page that has not been told how it arrives waits for that, as every page does at its load', async () => {
+    const shell = installDirectShell({ direct: 3 });
+    await mountDirectPage();
+    // The shell arrives at a direct address before it has answered the
+    // page's first question: that arrival starts no hand-over, and a stream
+    // that does not say how it came in asks for none. Nothing is wrong.
+    shell.emit({ preferred: 'direct', sequence: 1, closure: 0, path: 'ipv4' });
+    await shell.answer(0, 0);
+    emitHandshake(1);
+    emitControllerLeg(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shell.handovers()).toBe(0);
+    expect(await why()).toBe('verdict');
+  });
+
+  it('names the state that should not last: told it arrives another way, held by nothing, and no attempt under way', async () => {
+    const shell = installDirectShell({ direct: 3 });
+    // A page whose stream nobody subscribes to: the hand-over finds nothing
+    // to hand over and makes no attempt.
+    vi.resetModules();
+    const fresh = await import('./ApiContext');
+    render(<fresh.ApiProvider><div /></fresh.ApiProvider>);
+    await shell.answer(0, 0);
+    shell.emit({ preferred: 'direct', sequence: 1, closure: 0, path: 'ipv4' });
+    await requestSaid('other');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shell.handovers()).toBe(0);
+    expect(await why()).toBe('idle');
+  });
+
+  it('keeps going while the requests are not on the path, though the stream came in directly', async () => {
+    const shell = await pathShell();
+    shell.emit({ preferred: 'direct', sequence: 1, closure: 0, path: 'ipv4' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shell.handovers()).toBe(1);
+    // The shell kept the busy request connection; the stream opened a new
+    // one, which took the path. The stream's own reconnect begins with a
+    // request, and that one still came in the other way.
+    await requestSaid('other');
+    emitHandshakeVia(2, 'direct');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(shell.handovers()).toBe(2);
+    // Now both came in directly: the page is on the path, and stays.
+    await requestSaid('direct');
+    emitHandshakeVia(3, 'direct');
+    for (let sequence = 2; sequence < 12; sequence += 2) {
+      shell.emit({ preferred: 'tunnel', sequence, closure: 0 });
+      shell.emit({ preferred: 'direct', sequence: sequence + 1, closure: 0, path: 'ipv4' });
+      await vi.advanceTimersByTimeAsync(31_000);
+      emitHeartbeat();
+    }
+    expect(shell.handovers()).toBe(2);
+  });
+
+  it('asks again when a request falls back to another way between two streams', async () => {
+    const shell = await pathShell();
+    shell.emit({ preferred: 'direct', sequence: 1, closure: 0, path: 'ipv4' });
+    await vi.advanceTimersByTimeAsync(0);
+    await requestSaid('direct');
+    emitHandshakeVia(2, 'direct');
+    await vi.advanceTimersByTimeAsync(31_000);
+    emitHeartbeat();
+    expect(shell.handovers()).toBe(1);
+    // The request connection was lost and came back on the public leg. No
+    // stream says so: the request's own answer does.
+    await requestSaid('other');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shell.handovers()).toBe(2);
+    // The same word again is not a change, and asks nothing.
+    await requestSaid('other');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shell.handovers()).toBe(2);
+  });
+
+  it('stops after three hand-overs that did not move the requests, though each stream came in directly', async () => {
+    // Requests on a connection the shell cannot close (it was made before
+    // the route existed): every new stream takes the path, the requests never.
+    const shell = await pathShell();
+    await requestSaid('other');
+    shell.emit({ preferred: 'direct', sequence: 1, closure: 0, path: 'ipv4' });
+    await vi.advanceTimersByTimeAsync(0);
+    for (let round = 1; round <= 3; round += 1) {
+      expect(shell.handovers()).toBe(round);
+      emitHandshakeVia(round + 1, 'direct');
+      await vi.advanceTimersByTimeAsync(30_000);
+    }
+    expect(shell.handovers()).toBe(3);
+    for (let round = 0; round < 5; round += 1) {
+      emitHandshakeVia(10 + round, 'direct');
+      await vi.advanceTimersByTimeAsync(40_000);
+    }
+    expect(shell.handovers()).toBe(3);
+  });
+
+  it('moves nothing on the relay, whichever of the stream and the requests came in through it', async () => {
+    const shell = await pathShell();
+    shell.emit({ preferred: 'direct', sequence: 1, closure: 0, path: 'relay' });
+    await requestSaid('other');
+    emitHandshakeVia(2, 'direct');
+    await vi.advanceTimersByTimeAsync(61_000);
+    await requestSaid('direct');
+    await requestSaid('other');
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(shell.handovers()).toBe(0);
   });
 
   it('stops after three hand-overs in a row that did not move the stream, until the path changes', async () => {
@@ -1138,20 +1718,20 @@ describe('ApiProvider workbench stream liveness', () => {
     expect(shell.handovers()).toBe(7);
   });
 
-  it('tries a busy page again after the spacing, and closes nothing meanwhile', async () => {
+  it('hands a busy page over when it goes quiet, and closes nothing meanwhile', async () => {
     const shell = await pathShell();
     const first = FakeEventSource.latest();
     emitHandshakeVia(1, 'other');
     const { beginPageRequest } = await import('../lib/pageConnections');
     const done = beginPageRequest();
     shell.emit({ preferred: 'direct', sequence: 1, closure: 0, path: 'ipv4' });
-    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(9_000);
     expect(shell.handovers()).toBe(0);
     expect(first.closed).toBe(false);
+    // Within a quarter of a second of the request ending, in the first
+    // seconds of the wait.
     done();
-    await vi.advanceTimersByTimeAsync(29_000);
-    expect(shell.handovers()).toBe(0);
-    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(250);
     expect(shell.handovers()).toBe(1);
     expect(first.closed).toBe(true);
   });
@@ -1182,9 +1762,9 @@ describe('ApiProvider workbench stream liveness', () => {
     emitHandshakeVia(2, 'other');
     shell.emit({ preferred: 'tunnel', sequence: 2, closure: 0 });
     shell.emit({ preferred: 'direct', sequence: 3, closure: 0 });
-    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(4_000);
     expect(shell.handovers()).toBe(1);
-    // The preference goes to the public path before the spacing ends.
+    // The preference goes to the public path before the short spacing ends.
     shell.emit({ preferred: 'tunnel', sequence: 4, closure: 0 });
     for (let waited = 0; waited < 60_000; waited += 20_000) {
       await vi.advanceTimersByTimeAsync(20_000);
@@ -1194,7 +1774,7 @@ describe('ApiProvider workbench stream liveness', () => {
     expect(shell.handovers()).toBe(1);
     expect(FakeEventSource.instances).toHaveLength(2);
 
-    // Direct again: handed over, as the spacing has long passed.
+    // Direct again: handed over, as the short spacing has long passed.
     shell.emit({ preferred: 'direct', sequence: 5, closure: 0 });
     await vi.advanceTimersByTimeAsync(0);
     expect(shell.handovers()).toBe(2);
@@ -1260,5 +1840,93 @@ describe('ApiProvider workbench stream liveness', () => {
 
     setVisibility('visible');
     expect(FakeEventSource.instances).toHaveLength(2);
+  });
+
+  it('reports each live stream reconnect cycle with its reason when pageDiagnostics is available', async () => {
+    const shell = installDirectShell({ direct: 2, pageDiagnostics: 1 });
+    await mountDirectPage();
+    await shell.answer(0, 0);
+    emitHandshake(1);
+    emitControllerLeg(true);
+    emitHeartbeat();
+
+    const reconnectCalls = () =>
+      shell.call.mock.calls
+        .filter(([method]) => method === 'page.streamReconnect')
+        .map(([, params]) => params);
+
+    // Initial connect is not a reconnect.
+    expect(reconnectCalls()).toEqual([]);
+
+    // 1) Error -> reconnecting -> connected
+    FakeEventSource.latest().onerror?.(new Event('error'));
+    await vi.advanceTimersByTimeAsync(WORKBENCH_EVENT_RETRY_INITIAL_MS);
+    emitHandshake(2);
+    emitControllerLeg(true);
+    emitHeartbeat();
+    expect(reconnectCalls()).toEqual([{ reason: 'error' }]);
+
+    // 2) Heartbeat liveness timeout -> reconnecting -> connected
+    await vi.advanceTimersByTimeAsync(STALE_AFTER_MS);
+    await vi.advanceTimersByTimeAsync(WORKBENCH_EVENT_RETRY_INITIAL_MS);
+    emitHandshake(3);
+    emitControllerLeg(true);
+    emitHeartbeat();
+    expect(reconnectCalls()).toEqual([{ reason: 'error' }, { reason: 'liveness' }]);
+
+    // 3) Native shell closure (link_ended) -> reconnecting -> connected
+    shell.emit({ preferred: 'tunnel', sequence: 1, closure: 1 });
+    emitHandshake(4);
+    emitControllerLeg(true);
+    emitHeartbeat();
+    expect(reconnectCalls()).toEqual([
+      { reason: 'error' },
+      { reason: 'liveness' },
+      { reason: 'link_ended' },
+    ]);
+
+    // 4) Controller leg drop/recovery -> other
+    emitControllerLeg(false);
+    emitControllerLeg(true);
+    expect(reconnectCalls()).toEqual([
+      { reason: 'error' },
+      { reason: 'liveness' },
+      { reason: 'link_ended' },
+      { reason: 'other' },
+    ]);
+  });
+
+  it('reports wake-proof liveness recycles with reason "liveness"', async () => {
+    const shell = installDirectShell({ direct: 2, pageDiagnostics: 1 });
+    await mountDirectPage();
+    await shell.answer(0, 0);
+    const first = FakeEventSource.latest();
+    Object.assign(first, { ping: () => true });
+    first.emit('connected', {
+      sub_id: 1,
+      interval_ms: WORKBENCH_EVENT_HEARTBEAT_FALLBACK_MS,
+      ping: true,
+    });
+    emitControllerLeg(true);
+    emitHeartbeat();
+
+    const reconnectCalls = () =>
+      shell.call.mock.calls
+        .filter(([method]) => method === 'page.streamReconnect')
+        .map(([, params]) => params);
+
+    setVisibility('hidden');
+    vi.advanceTimersByTime(5_000);
+    setVisibility('visible');
+
+    vi.advanceTimersByTime(WORKBENCH_EVENT_WAKE_PROOF_MS);
+    vi.advanceTimersByTime(WORKBENCH_EVENT_WAKE_PROOF_RETRY_MS);
+    vi.advanceTimersToNextTimer();
+    expect(first.closed).toBe(true);
+    expect(FakeEventSource.instances).toHaveLength(2);
+
+    emitHandshake(2);
+    emitControllerLeg(true);
+    expect(reconnectCalls()).toEqual([{ reason: 'liveness' }]);
   });
 });

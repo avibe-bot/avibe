@@ -73,8 +73,12 @@ _STABLE_PACKAGE_VERSION_RE = re.compile(r"^\d+(?:\.\d+)*(?:[.-]?post\d+)?$")
 _PRERELEASE_VERSION_RE = re.compile(r"\d+\.\d+\.\d+rc\d+")
 
 
-def _fetch_pypi_version_sync() -> Dict[str, Any]:
-    """Synchronous PyPI version fetch (to be run in thread)."""
+def _fetch_pypi_version_sync(announced_only: bool = True) -> Dict[str, Any]:
+    """Synchronous PyPI version fetch (to be run in thread).
+
+    The periodic check is automatic, so by default it skips silent releases;
+    an admin's own update action sees every release.
+    """
     from vibe import __version__
 
     current = __version__
@@ -83,7 +87,7 @@ def _fetch_pypi_version_sync() -> Dict[str, Any]:
         return result
 
     # The same offer as the version dialog: pre-releases follow `update.prereleases`.
-    return get_latest_version_info(current, prereleases=prerelease_updates_enabled())
+    return get_latest_version_info(current, prereleases=prerelease_updates_enabled(), announced_only=announced_only)
 
 
 def _github_release_url(version: str) -> str:
@@ -445,45 +449,53 @@ class UpdateChecker:
             latest = version_info["latest"]
             current = version_info["current"]
             logger.info(f"Update available: {current} -> {latest}")
-            release_notifications_enabled: Optional[bool] = None
+            from vibe.device_update_hold import update_hold_async
+
+            if await update_hold_async() is not None:
+                logger.info(
+                    "Deferring update notification and auto-update for %s while device cutover is pending",
+                    latest,
+                )
+                return
+            notify = self.config.notify_admins and self.state.notified_version != latest
+            if not (notify or self.config.auto_update):
+                return
+            # A silent release is neither announced nor installed automatically.
+            if not await self._release_announced(latest, listed=version_info.get("announced") is True):
+                return
             unattended_supported, unattended_reason = self._supports_unattended_self_update(current)
 
             # Notification flow — failure must not block auto-update
-            if self.config.notify_admins and self.state.notified_version != latest:
-                release_notifications_enabled = await self._should_send_release_notifications(
-                    latest,
-                    cached=release_notifications_enabled,
-                )
-                if release_notifications_enabled:
-                    configured_admin_ids = self._get_admin_user_ids()
-                    admin_ids = self._active_admin_ids(configured_admin_ids)
-                    platform = getattr(self.controller.config, "platform", "slack")
-                    if admin_ids:
-                        waiting_for_transport = self._notification_targets_waiting_for_transport(admin_ids, platform)
-                    elif configured_admin_ids:
-                        waiting_for_transport = False
-                    else:
-                        waiting_for_transport = self._notification_targets_waiting_for_transport([], platform)
-                    if waiting_for_transport:
-                        logger.info(
-                            "Deferring update notification and auto-update for %s until an admin transport is ready",
-                            latest,
-                        )
-                        return
-                    delivered = False
-                    try:
-                        delivered = await self._send_update_notification(current, latest)
-                    except Exception as e:
-                        logger.error(f"Failed to send update notification: {e}", exc_info=True)
-                    if delivered:
-                        self.state.notified_version = latest
-                        self.state.notified_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                    else:
-                        logger.warning(
-                            "Update notification for %s was not delivered; skipping grace period",
-                            latest,
-                        )
-                    self.state.save()
+            if notify:
+                configured_admin_ids = self._get_admin_user_ids()
+                admin_ids = self._active_admin_ids(configured_admin_ids)
+                platform = getattr(self.controller.config, "platform", "slack")
+                if admin_ids:
+                    waiting_for_transport = self._notification_targets_waiting_for_transport(admin_ids, platform)
+                elif configured_admin_ids:
+                    waiting_for_transport = False
+                else:
+                    waiting_for_transport = self._notification_targets_waiting_for_transport([], platform)
+                if waiting_for_transport:
+                    logger.info(
+                        "Deferring update notification and auto-update for %s until an admin transport is ready",
+                        latest,
+                    )
+                    return
+                delivered = False
+                try:
+                    delivered = await self._send_update_notification(current, latest)
+                except Exception as e:
+                    logger.error(f"Failed to send update notification: {e}", exc_info=True)
+                if delivered:
+                    self.state.notified_version = latest
+                    self.state.notified_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                else:
+                    logger.warning(
+                        "Update notification for %s was not delivered; skipping grace period",
+                        latest,
+                    )
+                self.state.save()
 
             # Auto-update flow — respect a grace period after successful notification
             # so the admin has time to read the notification before auto-update kicks in.
@@ -499,18 +511,11 @@ class UpdateChecker:
                 if not unattended_supported:
                     logger.warning("Skipping unattended self-update for %s: %s", latest, unattended_reason)
                     return
-                release_notifications = await self._should_send_release_notifications(
-                    latest,
-                    cached=release_notifications_enabled,
-                )
-                if release_notifications and self._within_notification_grace_period(latest):
+                if self._within_notification_grace_period(latest):
                     logger.info("Within notification grace period, deferring auto-update")
                 else:
                     logger.info("System is idle, performing auto-update...")
-                    update_kwargs = {}
-                    if not release_notifications:
-                        update_kwargs["suppress_post_update_notification"] = True
-                    result = await self._perform_update(latest, **update_kwargs)
+                    result = await self._perform_update(latest)
                     if not result.get("ok"):
                         logger.warning(
                             "Auto-update to %s failed and will be retried on a later check: %s",
@@ -571,6 +576,7 @@ class UpdateChecker:
                 if not (
                     runtime.get("ok")
                     and runtime.get("enabled")
+                    and runtime.get("auto_update_supported", True)
                     and runtime.get("auto_update")
                     and runtime.get("installed")
                     and (broken or runtime.get("has_update"))
@@ -603,7 +609,7 @@ class UpdateChecker:
                     count = attempt["count"] + 1 if attempt and attempt["version"] == release else 1
                     self.state.backend_auto_update_attempts[name] = {"version": release, "count": count}
                     self.state.save()
-                    if previous:
+                    if previous and result.get("code") != "pinned_version_unsupported" and result.get("restore") != "restored":
                         result = {**result, "restore": await self._restore_backend(name, previous)}
                     return result
 
@@ -646,35 +652,59 @@ class UpdateChecker:
             logger.warning("Backend %s restore after a failed upgrade raised: %s", name, exc)
             return "failed"
         if restored.get("ok"):
-            logger.warning("Backend %s upgrade left it unable to start; restored %s", name, previous)
-            return "restored"
+            try:
+                after = await asyncio.to_thread(api.get_backend_runtime, name)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Backend %s post-restore readback raised: %s", name, exc)
+                return "failed"
+            observed_status = after.get("status")
+            observed_version = str(after.get("current_version") or "").strip()
+            expected = previous.strip().lstrip("vV")
+            if observed_status == "ok" and observed_version.lstrip("vV") == expected:
+                logger.warning("Backend %s upgrade left it unable to start; restored %s", name, previous)
+                return "restored"
+            logger.error(
+                "Backend %s restore verification failed: requested %s, observed version=%r status=%r",
+                name,
+                previous,
+                observed_version or None,
+                observed_status,
+            )
+            return "failed"
         logger.error("Backend %s upgrade left it unable to start, and restoring %s failed: %s",
                      name, previous, restored.get("message"))
         return "failed"
 
     async def _get_version_info_async(self) -> Dict[str, Any]:
-        """Get version info asynchronously."""
-        return await asyncio.to_thread(_fetch_pypi_version_sync)
+        """Version info for an admin's own update action, which also sees silent releases."""
+        return await asyncio.to_thread(_fetch_pypi_version_sync, announced_only=False)
 
-    async def _should_send_release_notifications(self, latest: str, cached: Optional[bool] = None) -> bool:
-        """Return whether update notifications should be sent for the release."""
-        if cached is not None:
-            return cached
+    async def _release_announced(self, latest: str, *, listed: bool) -> bool:
+        """Whether automatic paths may announce or install the release.
+
+        Discovery already skips releases the release index marks silent. A
+        release the index lists without the marker is announced; one it does
+        not list yet (it is indexed once its assets are mirrored) is announced
+        only when its notes were read and carry no marker. An unreadable one
+        waits for a later check.
+        """
+        if listed:
+            return True
 
         policy_info = await asyncio.to_thread(_fetch_update_notification_policy_sync, latest)
         if policy_info.get("error"):
             logger.warning(
-                "Failed to check update notification policy for %s: %s",
+                "Deferring update %s: its notification policy could not be read: %s",
                 latest,
                 policy_info["error"],
             )
-            return True
+            return False
 
         policy = policy_info.get("policy") or UPDATE_NOTIFICATION_POLICY_DEFAULT
-        enabled = policy != UPDATE_NOTIFICATION_POLICY_NONE
-        if not enabled:
-            logger.info("Update notifications suppressed by release metadata for %s", latest)
-        return enabled
+        if policy == UPDATE_NOTIFICATION_POLICY_NONE:
+            logger.info("Update %s is silent: no notification or automatic update", latest)
+            return False
+        return True
 
     def _is_idle(self) -> bool:
         """Check if the system is idle (no active sessions and no recent activity)."""
@@ -1031,7 +1061,9 @@ class UpdateChecker:
                 if result:
                     delivered = True
                     logger.info(f"Sent update notification to admin {uid}")
-                else:
+                elif user_platform != "wechat":
+                    # WeChat logs the reason on every None return. Repeating it here
+                    # would also attach the scoped recipient to a redacted refusal.
                     logger.warning(f"Failed to send update notification to admin {uid}: send_dm returned None")
             except Exception as e:
                 logger.error(f"Failed to send update notification to admin {uid}: {e}")
@@ -1042,7 +1074,8 @@ class UpdateChecker:
         return platform not in {"wechat", "unknown"}
 
     def _build_update_keyboard(self, latest: str) -> InlineKeyboard:
-        return InlineKeyboard(buttons=[[InlineButton(text=self._t("update.actionUpdateNow"), callback_data=f"vibe_update_now:{latest}")]])
+        callback_data = f"vibe_update_now:{latest}" if latest else UPDATE_BUTTON_ACTION_ID
+        return InlineKeyboard(buttons=[[InlineButton(text=self._t("update.actionUpdateNow"), callback_data=callback_data)]])
 
     def _format_update_notification_text(self, current: str, latest: str, platform: str) -> str:
         latest_link = _format_release_version_link(
@@ -1158,6 +1191,16 @@ class UpdateChecker:
                 text=self._t("update.alreadyInProgress"),
             )
             return
+        from vibe.device_update_hold import format_panel_hold_message, update_hold_async
+
+        if (hold := await update_hold_async()) is not None:
+            await im_client.edit_message(
+                context,
+                message_id,
+                text=format_panel_hold_message(hold, self._lang()),
+                keyboard=self._build_update_keyboard(target_version or ""),
+            )
+            return
 
         if not target_version:
             version_info = await self._get_version_info_async()
@@ -1183,7 +1226,19 @@ class UpdateChecker:
             platform=platform,
         )
         if not result.get("ok"):
-            await im_client.edit_message(context, message_id, text=self._t("update.upgradeFailed"))
+            if result.get("code") == "update_held_by_cutover" and isinstance(result.get("update_hold"), dict):
+                await im_client.edit_message(
+                    context,
+                    message_id,
+                    text=format_panel_hold_message(result["update_hold"], self._lang()),
+                    keyboard=self._build_update_keyboard(target_version or ""),
+                )
+                return
+            # A button for a release that is already installed, or one that cannot be looked up.
+            failure = {"no_update": "update.alreadyUpToDate", "update_check_failed": "update.checkFailed"}
+            await im_client.edit_message(
+                context, message_id, text=self._t(failure.get(result.get("code"), "update.upgradeFailed"))
+            )
         elif not result.get("restarting"):
             await im_client.edit_message(context, message_id, text=self._t("update.restartRequired"))
 
@@ -1193,9 +1248,12 @@ class UpdateChecker:
         channel_id: Optional[str] = None,
         message_id: Optional[str] = None,
         platform: Optional[str] = None,
-        suppress_post_update_notification: bool = False,
     ) -> Dict[str, Any]:
-        """Perform the actual update and restart. Returns do_upgrade result dict."""
+        """Install ``target_version`` and restart. Returns do_upgrade result dict.
+
+        The install resolves the target it was given rather than whatever is
+        newest, so an automatic update never installs a silent release.
+        """
         # Prevent concurrent upgrades
         if self._upgrade_lock.locked():
             logger.warning("Upgrade already in progress, skipping")
@@ -1212,20 +1270,17 @@ class UpdateChecker:
             # Run upgrade in thread to avoid blocking event loop
             from vibe.api import do_upgrade
 
-            result = await asyncio.to_thread(do_upgrade, True)
+            result = await asyncio.to_thread(do_upgrade, True, target_version=target_version)
 
             if result["ok"]:
                 logger.info(f"Upgrade successful: {result['message']}")
                 if result.get("restarting"):
                     # Write marker only if restart is scheduled
-                    if suppress_post_update_notification:
-                        logger.info("Post-update notification suppressed for %s", target_version)
                     self._write_update_marker(
                         target_version,
                         channel_id=channel_id,
                         message_id=message_id,
                         platform=platform,
-                        suppress_success_notification=suppress_post_update_notification,
                     )
                 else:
                     logger.warning("Upgrade completed without restart; manual restart required")
@@ -1243,7 +1298,6 @@ class UpdateChecker:
         channel_id: Optional[str] = None,
         message_id: Optional[str] = None,
         platform: Optional[str] = None,
-        suppress_success_notification: bool = False,
     ) -> None:
         """Write a marker file to trigger post-update notification."""
         try:
@@ -1251,8 +1305,6 @@ class UpdateChecker:
                 "version": version,
                 "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }
-            if suppress_success_notification:
-                data["suppress_success_notification"] = True
             # Store message coordinates for updating the original message after restart
             if channel_id and message_id:
                 data["channel_id"] = channel_id
@@ -1496,6 +1548,27 @@ class UpdateChecker:
             return False
 
 
+def _slack_hold_blocks(hold_text: str, lang: str, target_version: Optional[str] = None) -> list[dict[str, Any]]:
+    button: dict[str, Any] = {
+        "type": "button",
+        "text": {"type": "plain_text", "text": i18n_t("update.actionUpdateNow", lang), "emoji": True},
+        "style": "primary",
+        "action_id": UPDATE_BUTTON_ACTION_ID,
+    }
+    if target_version:
+        button["value"] = target_version
+    return [
+        {
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": hold_text},
+        },
+        {
+            "type": "actions",
+            "elements": [button],
+        },
+    ]
+
+
 async def handle_update_button_click(controller: "Controller", payload: Dict[str, Any]) -> None:
     """Handle the 'Update Now' button click from Slack.
 
@@ -1524,6 +1597,23 @@ async def handle_update_button_click(controller: "Controller", payload: Dict[str
                         "text": {"type": "mrkdwn", "text": i18n_t("update.alreadyInProgressWarning", lang)},
                     }
                 ],
+            )
+        except Exception as e:
+            logger.error(f"Failed to update message: {e}")
+        return
+
+    from vibe.device_update_hold import format_panel_hold_message, update_hold_async
+
+    if (hold := await update_hold_async()) is not None:
+        hold_text = format_panel_hold_message(hold, lang)
+        actions = payload.get("actions") or []
+        target_version = actions[0].get("value") if actions and isinstance(actions[0], dict) else None
+        try:
+            await im_client.web_client.chat_update(
+                channel=channel_id,
+                ts=message_id,
+                text=hold_text,
+                blocks=_slack_hold_blocks(hold_text, lang, target_version),
             )
         except Exception as e:
             logger.error(f"Failed to update message: {e}")
@@ -1579,6 +1669,17 @@ async def _do_update_from_button(controller: "Controller", channel_id: str, mess
                 platform="slack",
             )
             if not result.get("ok"):
+                if result.get("code") == "update_held_by_cutover" and isinstance(result.get("update_hold"), dict):
+                    from vibe.device_update_hold import format_panel_hold_message
+
+                    hold_text = format_panel_hold_message(result["update_hold"], lang)
+                    await im_client.web_client.chat_update(
+                        channel=channel_id,
+                        ts=message_id,
+                        text=hold_text,
+                        blocks=_slack_hold_blocks(hold_text, lang, version_info.get("latest")),
+                    )
+                    return
                 # Update failed, show error
                 await im_client.web_client.chat_update(
                     channel=channel_id,

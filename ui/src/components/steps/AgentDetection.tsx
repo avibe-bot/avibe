@@ -7,6 +7,7 @@ import {
   ExternalLink,
   RefreshCw,
   Sliders,
+  Terminal,
 } from 'lucide-react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
@@ -18,19 +19,22 @@ import { AssistantRow } from '../onboarding/AssistantRow';
 import { BuiltinAssistantRow } from '../onboarding/BuiltinAssistantRow';
 import { MoreAssistantsCard } from '../onboarding/MoreAssistantsCard';
 import { useSetupModelChoice } from '../onboarding/useSetupModelChoice';
-import { ASSISTANT_ORDER, SETUP_LINEUP } from '../onboarding/collaborationTimeline';
+import { ASSISTANT_ORDER, FOLDED_ASSISTANTS, PRIMARY_ASSISTANTS, SETUP_LINEUP, type AssistantId } from '../onboarding/collaborationTimeline';
 import '../onboarding/onboarding.css';
 import type { BackendId } from '../visual';
 import { BackendLifecycleChip, type BackendLifecycleVisual } from '../settings/BackendLifecycleChip';
 import { ToggleSwitch } from '../settings/SettingsPrimitives';
 import { BackendConnectionDialog } from '../onboarding/BackendConnectionDialog';
-import type { BackendConnectionState, BackendRuntimeInfo, CliStatus } from '@/context/ApiContext';
+import type { BackendConnectionState, BackendRuntimeInfo, CliStatus, CustomAssistant } from '@/context/ApiContext';
+import { Badge } from '../ui/badge';
+import { AddAssistantDialog } from '../settings/assistants/AddAssistantDialog';
+import { AddAssistantEntryRow } from '../settings/assistants/AddAssistantEntryRow';
 import { setConfigField } from '@/lib/configMutations';
 import { OpencodePermissionSetup } from '../settings/shared/OpencodePermissionSetup';
 import { hubSupplyBlocks, modelHubEnabledFromConfig } from '../settings/models/featureFlags';
 import type { SetupAction, SetupFlowState, SetupScreenHandle, SetupScreenId } from '../onboarding/setupFlow';
 import {
-  BUILTIN_BACKENDS, isBuiltinBackend, isNativeCliBackend, type AgentBackendId, type BuiltinBackend, type NativeCliBackend as RuntimeBackendId,
+  BUILTIN_BACKENDS, defaultCliForBackend, isBuiltinBackend, isNativeCliBackend, type AgentBackendId, type BuiltinBackend, type NativeCliBackend as RuntimeBackendId,
 } from '@/lib/agentBackends';
 import { useOpencodePermission } from '../settings/shared/useOpencodePermission';
 import { Button } from '../ui/button';
@@ -38,7 +42,7 @@ import { DEFAULT_NATIVE_AGENT_STATE, NATIVE_CLI_BACKENDS, getBackendUiMeta } fro
 import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
 import { MODEL_HUB_SETTINGS_PATH } from '../settings/models/modelHubRoutes';
 import type { CollectionReadAuthority } from '../settings/models/collectionReadAuthority';
-import type { AgentChain, AgentSupply, ModelCandidate, Source } from '../settings/models/types';
+import { isModelHubBackend, type AgentChain, type AgentSupply, type ModelCandidate, type Source } from '../settings/models/types';
 import { BackendModelPickerDialog } from '../settings/models/BackendModelPickerDialog';
 import { chosenCandidate } from '../settings/models/backendCatalog';
 import { routeRunnable } from '../onboarding/entryGate';
@@ -134,10 +138,54 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
   const routeSurfaceActive = useRouteSurfaceActive();
   const modelHubEnabled = modelHubEnabledFromConfig(data);
   const [visited, setVisited] = useState(active);
-  // The CLI assistants start folded behind Vibey: the one thing this screen has to
-  // settle for a new user is an assistant with a model. Unfolding is one-way, like a
-  // 「show more」: someone who asked to see them is choosing among them now.
+  // Less-used CLI assistants (OpenCode; future ACP slot) start folded in a reversible
+  // disclosure at the bottom of the grouped "Other assistants" container, while
+  // primary assistants (Claude Code, Codex, Antigravity) stay immediately visible.
   const [moreShown, setMoreShown] = useState(false);
+  const [customAssistantsSupported, setCustomAssistantsSupported] = useState(false);
+  const [customAssistants, setCustomAssistants] = useState<CustomAssistant[]>([]);
+  const [customDialog, setCustomDialog] = useState<{
+    open: boolean;
+    assistant: CustomAssistant | null;
+  }>({ open: false, assistant: null });
+
+  useEffect(() => {
+    if (!active) return;
+    let cancelled = false;
+    api
+      .listCustomAssistants?.()
+      .then((res) => {
+        if (cancelled) return;
+        const supported = res?.ok === true;
+        setCustomAssistantsSupported(supported);
+        setCustomAssistants(supported && Array.isArray(res.assistants) ? res.assistants : []);
+      })
+      .catch(() => {
+        if (!cancelled) setCustomAssistantsSupported(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [active, api]);
+
+  const handleToggleCustomAssistant = async (assistant: CustomAssistant, enabled: boolean) => {
+    setCustomAssistants((prev) =>
+      prev.map((item) => (item.id === assistant.id ? { ...item, enabled } : item)),
+    );
+    try {
+      const res = await api.updateCustomAssistant(assistant.id, { enabled });
+      if (res?.assistant) {
+        setCustomAssistants((prev) =>
+          prev.map((item) => (item.id === assistant.id ? res.assistant : item)),
+        );
+      }
+    } catch {
+      setCustomAssistants((prev) =>
+        prev.map((item) => (item.id === assistant.id ? assistant : item)),
+      );
+      showToast(t('common.saveFailed') as string, 'error');
+    }
+  };
   const activation = useRef(0);
   const activeRef = useRef(active);
   useLayoutEffect(() => { activeRef.current = active; activation.current += 1; }, [active]);
@@ -204,6 +252,7 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
       setRouteRead({ done: true, failed: false, confirmed: { epoch, token }, failure: null,
         chains: {}, models: {}, targets: {}, backendReads: {}, sources: listed, supplies });
       const backendPromises = SETUP_LINEUP.map(async (backend) => {
+        if (!isModelHubBackend(backend)) return true;
         try {
           const candidates = vibeAgents.agents.filter((row) => !row.archived && row.backend === backend)
             .sort((left, right) => {
@@ -225,7 +274,7 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
           const model = selected?.model ?? null;
           const supply = supplies.find((row) => row.backend === backend);
           let chain: AgentChain | null = null;
-          if (supply?.mode === 'hub' && model) {
+          if (isModelHubBackend(backend) && supply?.mode === 'hub' && model) {
             const backendChains = await modelsApi.getAgentChains(backend);
             chain = backendChains.find((row) => row.model_id === model) ?? null;
           }
@@ -264,7 +313,7 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
     return model?.display_name?.trim() || hop.model_id;
   };
   const routeViewFor = (backend: AgentBackendId): AssistantRouteView => {
-    if (!canEditSetupRoute || !modelHubEnabled) return { kind: 'unavailable' };
+    if (!canEditSetupRoute || !modelHubEnabled || !isModelHubBackend(backend)) return { kind: 'unavailable' };
     if (!routeTargetReady(backend)) return { kind: routeFailureCurrent(backend) ? 'failed' : 'pending' };
     if (!routeRead.models[backend]) return { kind: 'no-agent-model' };
     const chain = routeRead.chains[backend];
@@ -294,7 +343,7 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
     const confirmed = connectionConfirmed[backend];
     if (!active || !activeRef.current || connections[backend]?.ok !== true || connectionPending[backend]
       || confirmed?.epoch !== activation.current || confirmed.token !== connectionTokens.current[backend]) return undefined;
-    return connections[backend]?.supply_mode ?? (!modelHubEnabled ? 'direct' : undefined);
+    return connections[backend]?.supply_mode ?? (!modelHubEnabled || !isModelHubBackend(backend) ? 'direct' : undefined);
   };
   const confirmedSupplyMode = (backend: AgentBackendId) => sharedRouteReady()
     ? routeRead.supplies.find((row) => row.backend === backend)?.mode
@@ -415,7 +464,7 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
     setAgents((prev) => ({ ...prev, [name]: { ...prev[name], status: 'unknown', detectedRuntime: undefined } }));
     setDetectionErrors((prev) => ({ ...prev, [name]: '' }));
     try {
-      const result = await api.detectCli(binary || name, name);
+      const result = await api.detectCli(binary || defaultCliForBackend(name), name);
       if (epoch !== activation.current || detectionTokens.current[name] !== token) return;
       if (result.status === 'ok') {
         setInstallResults((prev) => {
@@ -447,7 +496,7 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
   const adoptObservation = (name: string, observation: BackendRuntimeInfo) => {
     if (!activeRef.current) return;
     setAgents((prev) => {
-      if (observation.cli_path !== (prev[name].cli_path || name)) return prev;
+      if (observation.cli_path !== (prev[name].cli_path || defaultCliForBackend(name))) return prev;
       return { ...prev, [name]: { ...prev[name], cli_path: observation.resolved_path || prev[name].cli_path,
         status: observation.status || 'unknown', detectedRuntime: observation } };
     });
@@ -536,12 +585,14 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
       // onto a continuation that never runs and the person's next enable silently does
       // nothing. Its failure is reported where this screen already reports a read that
       // failed, and it does not bury what the write had to say.
-      try {
-        await agentReads?.refresh();
-        if (modelHubEnabled && canEditSetupRoute) await readCardRoutes();
-      } catch (error) {
-        if (enableIntent.current[backend] !== intent) return;
-        setConnectionErrors((current) => ({ ...current, [backend]: current[backend] || String(error) }));
+      if (isModelHubBackend(backend)) {
+        try {
+          await agentReads?.refresh();
+          if (modelHubEnabled && canEditSetupRoute) await readCardRoutes();
+        } catch (error) {
+          if (enableIntent.current[backend] !== intent) return;
+          setConnectionErrors((current) => ({ ...current, [backend]: current[backend] || String(error) }));
+        }
       }
     });
   };
@@ -581,7 +632,7 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
       // Failed or not, the attempt may have replaced or removed the CLI:
       // the chip re-probes it and the card re-detects the file.
       setChipRefresh((current) => ({ ...current, [name]: (current[name] || 0) + 1 }));
-      await detect(name, installedPath || agents[name]?.cli_path || name);
+      await detect(name, installedPath || agents[name]?.cli_path || defaultCliForBackend(name));
       // Detection retires a failed install once it finds the CLI; a failed upgrade
       // of a CLI that is still there stays on the card.
       if (failure) setInstallResults((prev) => ({ ...prev, [name]: failure }));
@@ -613,7 +664,7 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
             [name]: { ...prev[name], cli_path: installedPath },
           }));
         }
-        await detect(name, installedPath || agents[name]?.cli_path || name);
+        await detect(name, installedPath || agents[name]?.cli_path || defaultCliForBackend(name));
         if (!isPage && hubAtClick && !agents[name]?.enabled
           && enableIntent.current[backend] === installEnableIntent) {
           try {
@@ -624,7 +675,7 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
             // The connection refresh below reports an unreadable post-install state.
           }
         }
-        await agentReads?.refresh();
+        if (isModelHubBackend(backend)) await agentReads?.refresh();
       }
     } catch (e) {
       setInstallResults((prev) => ({
@@ -955,141 +1006,246 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
     );
   }
 
+  const renderAssistantRow = (name: AssistantId) => {
+    const agent = agents[name];
+    const result = installResults[name];
+    const error = detectionErrors[name] ? { message: detectionErrors[name] }
+      : result && !result.ok && result.message ? result : undefined;
+    const connectionMode = confirmedConnectionMode(name);
+    const supplyMode = confirmedSupplyMode(name);
+    const ownershipConflict = !!connectionMode && !!supplyMode && connectionMode !== supplyMode;
+    const mode = agent.status === 'missing' ? installMode(name)
+      : ownershipConflict ? undefined
+        : connectionMode ?? supplyMode;
+    const hubRoute = mode === 'hub';
+    return (
+      <AssistantRow
+        key={name}
+        backend={name}
+        status={agent.status || 'unknown'}
+        installing={!!installingAgents[name]}
+        detecting={!!detectingAgents[name]}
+        error={error}
+        onInstall={() => void installAgent(name, mode === 'hub' && agent.status === 'missing')}
+        onDetect={() => void detect(name, agent.cli_path)}
+        onConfigure={() => {
+          if (!mode) return;
+          if (hubRoute) {
+            if (canEditSetupRoute) { openPicker(name); return; }
+            navigate(MODEL_HUB_SETTINGS_PATH);
+            return;
+          }
+          setProviderModal({ backend: name, method: 'oauth' });
+        }}
+        onAddKey={() => {
+          // Offered only off Model Hub; a Hub row's one action is its model.
+          if (mode && !hubRoute) setProviderModal({ backend: name, method: 'api_key' });
+        }}
+        connection={hubRoute
+          ? 'hub'
+          : mode === 'direct' && !connectionErrors[name] && connections[name]?.ready
+            ? (connections[name]?.auth === 'external'
+              ? 'external'
+              : connections[name]?.auth === 'agent_platform'
+                ? 'agent_platform'
+                : connections[name]?.auth === 'subscription'
+                  ? 'subscription'
+                  : 'api_key')
+            : undefined}
+        hubManaged={hubRoute}
+        enabled={agent.enabled}
+        route={routeViewFor(name)}
+        permission={name === 'opencode' ? opencodePermission : undefined}
+        connectionPending={connectionPending[name] || !!choice.picking(name)}
+        connectionError={connectionErrors[name] || connections[name]?.message}
+        onRefreshConnection={() => void refreshConnection(name, { acknowledge: true })}
+        routeError={canEditSetupRoute && modelHubEnabled && isModelHubBackend(name) && routeFailureCurrent(name)
+          ? t('settings.models.routeDialog.fail.reconcileRead')
+          : ownershipConflict ? t('onboarding.setup.ownershipChanged') : choiceError(name)}
+        onRetryRoute={() => {
+          if (ownershipConflict) void refreshRouteOwnership(name);
+          else if (choice.failure(name)?.kind === 'failed') choice.retry(name);
+          else void readCardRoutes(name);
+        }}
+        configuringDisabled={!mode || syncing || pendingWrites[name] || !!refreshingAgents[name] || !!connectionPending[name]
+          || (hubRoute && canEditSetupRoute && (!routeTargetReady(name) || supplyMode !== 'hub'))
+          || (hubRoute
+            ? agent.status !== 'ok'
+            : !agent.enabled || agent.status !== 'ok')}
+        enabledControl={
+          <ToggleSwitch
+            variant="onboarding"
+            enabled={agent.enabled}
+            label={t('onboarding.setup.enableNamed', { name: getBackendUiMeta(name).label })}
+            onClick={() => toggle(name, !agent.enabled)}
+          />
+        }
+        lifecycle={
+          <BackendLifecycleChip
+            name={name}
+            enabled={agent.enabled}
+            cliStatus={active ? agent.status || 'unknown' : 'unknown'}
+            cliPath={agent.cli_path}
+            detectedRuntime={active ? agent.detectedRuntime : undefined}
+            readyLabel={t('onboarding.setup.enabled')}
+            disabledLabel={t('onboarding.setup.notEnabled')}
+            refreshKey={chipRefresh[name]}
+            externallyBusy={!!refreshingAgents[name] || !!pendingWrites[name]}
+            popoverAlign="left"
+            onVisual={(visual) => setVisuals((current) => (current[name] === visual ? current : { ...current, [name]: visual }))}
+            onOperationChange={(pending) => {
+              setPendingWrites((current) => ({ ...current, [name]: pending }));
+              if (!pending) void refreshConnection(name);
+            }}
+            onChanged={async (info) => {
+              if (info?.observation) { adoptObservation(name, info.observation); return; }
+              clearInstallResult(name);
+              const installedPath = info?.installedPath || agent.cli_path;
+              setAgents((previous) => ({ ...previous, [name]: { ...previous[name], cli_path: installedPath } }));
+              await detect(name, installedPath);
+            }}
+          />
+        }
+        upgrade={agent.status === 'ok' && (visuals[name] === 'update' || visuals[name] === 'updating' || refreshingAgents[name]) ? (
+          <Button
+            type="button"
+            variant="secondary"
+            className="onboarding-row-action onboarding-life-action"
+            onClick={() => void upgradeAgent(name)}
+            disabled={refreshingAgents[name] || visuals[name] === 'updating' || !!installingAgents[name]}
+          >
+            {refreshingAgents[name] || visuals[name] === 'updating'
+              ? <RefreshCw size={13} className="motion-safe:animate-spin" />
+              : <ArrowUpToLine size={13} />}
+            <span>
+              {t(refreshingAgents[name] || visuals[name] === 'updating'
+                ? 'backendLifecycle.upgrading'
+                : 'backendLifecycle.upgradeNow')}
+            </span>
+          </Button>
+        ) : undefined}
+      />
+    );
+  };
+
+  const foldedAssistantState = (name: AssistantId) => {
+    const result = installResults[name];
+    return detectionErrors[name] || (result && !result.ok) || (agents[name].enabled && (connectionErrors[name] || connections[name]?.message))
+      ? 'attention'
+      : agents[name].enabled
+        ? 'enabled'
+        : 'notEnabled';
+  };
+
   return (
     <div className="onboarding-setup">
       <header className="onboarding-heading">
-        <h1 tabIndex={-1}>{t('onboarding.setup.title')}</h1>
-        <p>{t('onboarding.setup.subtitle')}</p>
+        <h1 tabIndex={-1} className="text-balance">{t('onboarding.setup.title')}</h1>
+        <p className="text-balance">{t('onboarding.setup.subtitle')}</p>
       </header>
-      {/* The stage both steps share, so the action below lands on the same
-          coordinates as the intro's — see `.onboarding-stage` in onboarding.css. */}
       <div className="onboarding-stage">
-      <div className="onboarding-assistants">
-        {/* No section bar above the cards: the page heading already names them, and a
-            second title here pushed them below the line the intro left them on.
-            Rescanning moved to the footer hint, which is where a person looks once the
-            cards have not told them what they expected. */}
-        {/* The intro's tracks, reused rather than restated — see
-            `.onboarding-assistants-list` in onboarding.css — in the lineup's order:
-            the built-in assistant first, then the CLI assistants. */}
-        <div className="onboarding-assistants-list">
-        {BUILTIN_BACKENDS.map((name) => (
-          <BuiltinAssistantRow key={name} backend={name} route={routeViewFor(name)}
-            block={supplyBlocks.get(name)} offer={choice.offer(name)}
-            picking={choice.picking(name)} failure={choice.failure(name)} onRetryChoice={() => choice.retry(name)}
-            connectionPending={connectionPending[name]}
-            connectionError={connectionErrors[name] || connections[name]?.message}
-            onRefreshConnection={() => void refreshConnection(name, { acknowledge: true })}
-            routeError={canEditSetupRoute && modelHubEnabled && routeFailureCurrent(name)
-              ? t('settings.models.routeDialog.fail.reconcileRead') : undefined}
-            onRetryRoute={() => void readCardRoutes(name)}
-            configuringDisabled={syncing || !canEditSetupRoute || !routeTargetReady(name)}
-            onConfigure={() => openPicker(name)}
-            onPick={(candidate: ModelCandidate) => void choice.choose(name, chosenCandidate(candidate))}
-            onAllModels={() => setPickerFor(name)}
-            onRetryOffer={() => void readOffer(name)} />
-        ))}
-        {!moreShown && <MoreAssistantsCard backends={ASSISTANT_ORDER} onShow={() => setMoreShown(true)}
-          state={(name) => {
-            const result = installResults[name];
-            return detectionErrors[name] || (result && !result.ok) || (agents[name].enabled && (connectionErrors[name] || connections[name]?.message))
-              ? 'attention' : agents[name].enabled ? 'enabled' : 'notEnabled';
-          }} />}
-        {moreShown && ASSISTANT_ORDER.map((name) => {
-          const agent = agents[name];
-          const result = installResults[name];
-          const error = detectionErrors[name] ? { message: detectionErrors[name] }
-            : result && !result.ok && result.message ? result : undefined;
-          const connectionMode = confirmedConnectionMode(name);
-          const supplyMode = confirmedSupplyMode(name);
-          const ownershipConflict = !!connectionMode && !!supplyMode && connectionMode !== supplyMode;
-          const mode = agent.status === 'missing' ? installMode(name)
-            : ownershipConflict ? undefined
-              : connectionMode ?? supplyMode;
-          const hubRoute = mode === 'hub';
-          return <AssistantRow key={name} backend={name} status={agent.status || 'unknown'}
-            installing={!!installingAgents[name]} detecting={!!detectingAgents[name]} error={error}
-            onInstall={() => void installAgent(name, mode === 'hub' && agent.status === 'missing')} onDetect={() => void detect(name, agent.cli_path)}
-            onConfigure={() => {
-              if (!mode) return;
-              if (hubRoute) {
-                if (canEditSetupRoute) { openPicker(name); return; }
-                navigate(MODEL_HUB_SETTINGS_PATH);
-                return;
-              }
-              setProviderModal({ backend: name, method: 'oauth' });
-            }}
-            onAddKey={() => {
-              // Offered only off Model Hub; a Hub card's one action is its model.
-              if (mode && !hubRoute) setProviderModal({ backend: name, method: 'api_key' });
-            }}
-            connection={hubRoute
-              ? 'hub'
-              : mode === 'direct' && !connectionErrors[name] && connections[name]?.ready
-                ? (connections[name]?.auth === 'external' ? 'external' : connections[name]?.auth === 'subscription' ? 'subscription' : 'api_key')
-                : undefined}
-            hubManaged={hubRoute}
-            enabled={agent.enabled}
-            route={routeViewFor(name)}
-            permission={name === 'opencode' ? opencodePermission : undefined}
-            connectionPending={connectionPending[name] || !!choice.picking(name)}
-            connectionError={connectionErrors[name] || connections[name]?.message}
-            onRefreshConnection={() => void refreshConnection(name, { acknowledge: true })}
-            routeError={canEditSetupRoute && modelHubEnabled && routeFailureCurrent(name)
-              ? t('settings.models.routeDialog.fail.reconcileRead')
-              : ownershipConflict ? t('onboarding.setup.ownershipChanged') : choiceError(name)}
-            onRetryRoute={() => {
-              if (ownershipConflict) void refreshRouteOwnership(name);
-              else if (choice.failure(name)?.kind === 'failed') choice.retry(name);
-              else void readCardRoutes(name);
-            }}
-            configuringDisabled={!mode || syncing || pendingWrites[name] || !!refreshingAgents[name] || !!connectionPending[name]
-              || (hubRoute && canEditSetupRoute && (!routeTargetReady(name) || supplyMode !== 'hub'))
-              || (hubRoute
-                ? agent.status !== 'ok'
-                : !agent.enabled || agent.status !== 'ok')}
-            enabledControl={<ToggleSwitch variant="onboarding" enabled={agent.enabled}
-              label={t('onboarding.setup.enableNamed', { name: getBackendUiMeta(name).label })}
-              onClick={() => toggle(name, !agent.enabled)} />}
-            lifecycle={<BackendLifecycleChip name={name} enabled={agent.enabled} cliStatus={active ? agent.status || 'unknown' : 'unknown'}
-              cliPath={agent.cli_path}
-                    detectedRuntime={active ? agent.detectedRuntime : undefined}
-              readyLabel={t('onboarding.setup.enabled')}
-              disabledLabel={t('onboarding.setup.notEnabled')}
-              refreshKey={chipRefresh[name]}
-              externallyBusy={!!refreshingAgents[name]}
-              onVisual={(visual) => setVisuals((current) => (current[name] === visual ? current : { ...current, [name]: visual }))}
-              onOperationChange={(pending) => {
-                setPendingWrites((current) => ({ ...current, [name]: pending }));
-                if (!pending) void refreshConnection(name);
-              }}
-              onChanged={async (info) => {
-                if (info?.observation) { adoptObservation(name, info.observation); return; }
-                clearInstallResult(name);
-                const installedPath = info?.installedPath || agent.cli_path;
-                setAgents((previous) => ({ ...previous, [name]: { ...previous[name], cli_path: installedPath } }));
-                await detect(name, installedPath);
-              }} />}
-            upgrade={agent.status === 'ok' && (visuals[name] === 'update' || visuals[name] === 'updating' || refreshingAgents[name]) ? (
-              <Button type="button" variant="secondary" className="onboarding-life-action"
-                onClick={() => void upgradeAgent(name)}
-                disabled={refreshingAgents[name] || visuals[name] === 'updating' || !!installingAgents[name]}>
-                {refreshingAgents[name] || visuals[name] === 'updating'
-                  ? <RefreshCw size={14} className="motion-safe:animate-spin" />
-                  : <ArrowUpToLine size={14} />}
-                {t(refreshingAgents[name] || visuals[name] === 'updating'
-                  ? 'backendLifecycle.upgrading'
-                  : 'backendLifecycle.upgradeNow')}
-              </Button>
-            ) : undefined}
-          />;
-        })}
-        {asideRow}
+        <div className="onboarding-assistants">
+          <div className="onboarding-assistants-list">
+            {BUILTIN_BACKENDS.map((name) => (
+              <BuiltinAssistantRow
+                key={name}
+                backend={name}
+                route={routeViewFor(name)}
+                block={supplyBlocks.get(name)}
+                offer={choice.offer(name)}
+                picking={choice.picking(name)}
+                failure={choice.failure(name)}
+                onRetryChoice={() => choice.retry(name)}
+                connectionPending={connectionPending[name]}
+                connectionError={connectionErrors[name] || connections[name]?.message}
+                onRefreshConnection={() => void refreshConnection(name, { acknowledge: true })}
+                routeError={canEditSetupRoute && modelHubEnabled && routeFailureCurrent(name)
+                  ? t('settings.models.routeDialog.fail.reconcileRead') : undefined}
+                onRetryRoute={() => void readCardRoutes(name)}
+                configuringDisabled={syncing || !canEditSetupRoute || !routeTargetReady(name)}
+                onConfigure={() => openPicker(name)}
+                onPick={(candidate: ModelCandidate) => void choice.choose(name, chosenCandidate(candidate))}
+                onAllModels={() => setPickerFor(name)}
+                onRetryOffer={() => void readOffer(name)}
+              />
+            ))}
+
+            <div className="onboarding-assistants-section">
+              <div className="onboarding-assistants-section-head">
+                <span>{t('onboarding.setup.otherAssistantsHeading')}</span>
+              </div>
+              <div className="onboarding-assistants-group">
+                {PRIMARY_ASSISTANTS.map(renderAssistantRow)}
+                {FOLDED_ASSISTANTS.length > 0 && (
+                  <MoreAssistantsCard
+                    backends={FOLDED_ASSISTANTS}
+                    expanded={moreShown}
+                    onToggle={() => setMoreShown((open) => !open)}
+                    state={foldedAssistantState}
+                  >
+                    {FOLDED_ASSISTANTS.map(renderAssistantRow)}
+                    {customAssistantsSupported && (
+                      <>
+                        {customAssistants.map((assistant) => (
+                          <div
+                            key={assistant.id}
+                            className="onboarding-assistant onboarding-assistant-row"
+                            data-custom-assistant={assistant.id}
+                            data-enabled={assistant.enabled}
+                          >
+                            <div className="onboarding-card-identity onboarding-row-main">
+                              <span
+                                className="onboarding-card-logo inline-flex items-center justify-center rounded-md bg-cyan-soft text-cyan-ink"
+                                aria-hidden="true"
+                              >
+                                <Terminal size={15} />
+                              </span>
+                              <div className="onboarding-row-meta">
+                                <div className="onboarding-assistant-headline">
+                                  <h3 className="onboarding-card-name">{assistant.name}</h3>
+                                  <span className="onboarding-assistant-state">
+                                    <Badge variant={assistant.enabled ? 'success' : 'secondary'}>
+                                      <span
+                                        className={
+                                          assistant.enabled
+                                            ? 'size-1.5 rounded-full bg-mint'
+                                            : 'size-1.5 rounded-full bg-muted/60'
+                                        }
+                                      />
+                                      {t(assistant.enabled ? 'onboarding.setup.enabled' : 'onboarding.setup.notEnabled')}
+                                    </Badge>
+                                  </span>
+                                </div>
+                                <p className="onboarding-assistant-note font-mono">{assistant.command}</p>
+                              </div>
+                              <div className="onboarding-assistant-enable">
+                                <ToggleSwitch
+                                  variant="onboarding"
+                                  enabled={assistant.enabled}
+                                  label={t('onboarding.setup.enableNamed', { name: assistant.name }) as string}
+                                  onClick={() => void handleToggleCustomAssistant(assistant, !assistant.enabled)}
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                        <AddAssistantEntryRow
+                          surface="setup"
+                          onAdd={() => setCustomDialog({ open: true, assistant: null })}
+                        />
+                      </>
+                    )}
+                  </MoreAssistantsCard>
+                )}
+              </div>
+            </div>
+
+            {asideRow}
+          </div>
         </div>
       </div>
-      </div>
       {providerDialog}
-      {pickerFor && (
+      {pickerFor && isModelHubBackend(pickerFor) && (
         <BackendModelPickerDialog open backend={pickerFor} listedIds={NOTHING_LISTED} choose="one" suppliedOnly
           onCancel={() => setPickerFor(null)}
           onAdd={(chosen) => {
@@ -1097,6 +1253,24 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
             setPickerFor(null);
             if (chosen[0]) void choice.choose(backend, chosen[0]);
           }} />
+      )}
+      {customAssistantsSupported && (
+        <AddAssistantDialog
+          open={customDialog.open}
+          assistant={customDialog.assistant}
+          onClose={() => setCustomDialog((prev) => ({ ...prev, open: false }))}
+          onSaved={(saved) => {
+            setCustomAssistants((prev) => {
+              const exists = prev.some((item) => item.id === saved.id);
+              return exists
+                ? prev.map((item) => (item.id === saved.id ? saved : item))
+                : [...prev, saved];
+            });
+          }}
+          onRemoved={(id) => {
+            setCustomAssistants((prev) => prev.filter((item) => item.id !== id));
+          }}
+        />
       )}
       {asideNode}
     </div>

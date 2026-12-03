@@ -94,6 +94,33 @@ class _StubController:
 
 
 class MessageDispatcherScheduledTests(unittest.IsolatedAsyncioTestCase):
+    async def test_definition_terminal_error_result_does_not_send_or_acknowledge_its_diagnosis(self):
+        from storage.background import SQLiteBackgroundTaskStore
+
+        store = SQLiteBackgroundTaskStore()
+        self.addCleanup(store.close)
+        # The elected reporter can be a delegated Run steered into the Watch
+        # Turn. It inherits the Watch's routing identity, not just its error.
+        for run_id, run_type in (("watch-run", "watch"), ("attached-run", "agent_run")):
+            store.enqueue_run({
+                "id": run_id, "request_type": run_type, "status": "running", "created_at": "2026-08-01T00:00:01Z",
+            })
+        controller = _StubController()
+        dispatcher = ConsolidatedMessageDispatcher(controller)
+        context = MessageContext(user_id="scheduled", channel_id="C123", platform="slack", platform_specific={
+            "task_trigger_kind": "watch", "task_execution_id": "watch-run", "turn_token": "watch-turn",
+            "accepted_agent_run_ids": ["attached-run"],
+        })
+        await dispatcher.emit_agent_message(context, "result", "model refusal", is_error=True)
+        self.assertEqual(controller.im_client.sent, [])
+        self.assertEqual(store.get_run("watch-run")["status"], "failed")
+        self.assertEqual(store.get_run("watch-run")["error"], "model refusal")
+        notice = store.owed_failure_notice("attached-run")
+        self.assertEqual(notice["turn_fallback_run_id"], "attached-run")
+        self.assertEqual(notice["harness_failure_origin_run_id"], "watch-run")
+        self.assertEqual(notice["state"], "pending")
+        self.assertFalse(notice["turn_notification_delivered"])
+
     async def test_nonterminal_agent_output_records_run_activity(self):
         controller = _StubController()
         dispatcher = ConsolidatedMessageDispatcher(controller)

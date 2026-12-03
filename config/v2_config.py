@@ -8,7 +8,9 @@ import re
 import shutil
 import tempfile
 import threading
+from collections import OrderedDict
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime
 from pathlib import Path
@@ -21,6 +23,7 @@ from typing import (
     List,
     Literal,
     Mapping,
+    NamedTuple,
     Optional,
     TypeVar,
     Union,
@@ -170,25 +173,15 @@ DEFAULT_CODEX_STUCK_ACTIVE_IDLE_EVICTION_FLOOR_SECONDS = 1800
 # Claude uses the same ownership-first policy for its receiver's active flag.
 DEFAULT_STUCK_ACTIVE_IDLE_EVICTION_MULTIPLIER = 3
 DEFAULT_STUCK_ACTIVE_IDLE_EVICTION_FLOOR_SECONDS = 1800
-DEFAULT_OPENCODE_ERROR_RETRY_LIMIT = 1
-# OpenCode >= 1.18.x bounds its own provider retries (RETRY_MAX_RETRIES = 5) and
-# writes the exhausted error onto the assistant message, which the poll loop's
-# error-driven settlement already turns into a failed terminal result. The
-# historical wall-clock cap from #1197 therefore default-offs here: a positive
-# value is an explicit opt-in for operators who still want a hard bound.
-DEFAULT_OPENCODE_ACTIVE_TURN_TIMEOUT_SECONDS = 0
-# The shipped default before the opt-in change. A settings save materializes the
-# whole ``agents.opencode`` section, so a persisted value equal to this constant
-# is the old default's echo rather than an operator's choice; load-time
-# migration neutralizes exactly that value. Any other value is an explicit
-# choice and survives the migration.
-LEGACY_DEFAULT_OPENCODE_ACTIVE_TURN_TIMEOUT_SECONDS = 90 * 60
 DEFAULT_CHAT_MESSAGE_FONT_SIZE_PX = 14
 MIN_CHAT_MESSAGE_FONT_SIZE_PX = 12
 MAX_CHAT_MESSAGE_FONT_SIZE_PX = 20
 DEFAULT_AGENT_PROGRESS_STYLE = "off"
 MODEL_HUB_ENABLED_ENV = "VIBE_MODEL_HUB_ENABLED"
-MODEL_HUB_BACKENDS = AGENT_BACKENDS
+MODEL_HUB_BACKENDS = tuple(backend for backend in AGENT_BACKENDS if backend != "antigravity")
+MODEL_HUB_NATIVE_BACKENDS = tuple(
+    backend for backend in NATIVE_CLI_BACKENDS if backend in MODEL_HUB_BACKENDS
+)
 MODEL_HUB_LEGACY_CREATED_AT = "1970-01-01T00:00:00Z"
 _LEGACY_CLAUDE_FAMILY_ALIASES = {
     "fable": "fable",
@@ -279,17 +272,37 @@ def _migrate_gemini_native_sources(payload: dict) -> dict:
     return {**payload, "model_hub": migrated_hub}
 
 
+@dataclass
+class _MenuInputs:
+    # Legacy menus derive from the shipped catalog. Track whether a parse
+    # actually needed it and whether that read succeeded before caching.
+    catalog: dict | None = None
+    complete: bool = True
+
+
+_MENU_INPUTS: ContextVar[_MenuInputs | None] = ContextVar("config_menu_inputs", default=None)
+
+
+def _bundled_menu_entries(backend: str) -> list[dict]:
+    from vibe.backend_model_catalog import backend_model_entries, load_bundled_catalog
+
+    inputs = _MENU_INPUTS.get()
+    if inputs is None:
+        return backend_model_entries(backend, load_bundled_catalog())
+    if inputs.catalog is None:
+        inputs.catalog = load_bundled_catalog()
+    entries = backend_model_entries(backend, inputs.catalog)
+    if not entries:
+        inputs.complete = False  # This required fixed menu was missing or unreadable.
+    return entries
+
+
 def model_hub_fixed_menu_ids(backend: str) -> tuple[str, ...]:
     """Return the bundled fixed-menu ids used by persisted Hub routes."""
 
     if backend not in {"claude", "codex"}:
         return ()
-    from vibe.backend_model_catalog import backend_model_entries, load_bundled_catalog
-
-    return tuple(
-        entry["id"]
-        for entry in backend_model_entries(backend, load_bundled_catalog())
-    )
+    return tuple(entry["id"] for entry in _bundled_menu_entries(backend))
 
 
 def _legacy_source_eligible_for_backend(source: object, backend: str) -> bool:
@@ -806,50 +819,11 @@ def _migrate_legacy_opencode_catalog(payload: dict) -> tuple[dict, bool, tuple[s
     return migrated, True, ()
 
 
-def _migrate_opencode_active_turn_timeout_on_load(payload: dict) -> dict:
-    """Neutralize the legacy wall-clock default echo on reload, once.
-
-    Configs saved while the cap shipped carry
-    ``agents.opencode.active_turn_timeout_seconds: 5400`` because a settings
-    save materializes the whole section. That value names the old default, not
-    an operator's choice, so exactly that value rewrites to the disabled
-    default. ``legacy_turn_timeout_neutralized`` is the provenance marker: a
-    config written under the opt-in semantics carries it, so a deliberate
-    5400-second choice saved afterwards survives every later load. Idempotent:
-    once rewritten (or never eligible) the pattern never matches again.
-    """
-
-    agents = payload.get("agents")
-    if not isinstance(agents, dict):
-        return payload
-    opencode = agents.get("opencode")
-    if not isinstance(opencode, dict):
-        return payload
-    if "legacy_turn_timeout_neutralized" in opencode:
-        return payload
-    if (
-        opencode.get("active_turn_timeout_seconds")
-        != LEGACY_DEFAULT_OPENCODE_ACTIVE_TURN_TIMEOUT_SECONDS
-    ):
-        return payload
-    migrated = dict(payload)
-    migrated_agents = dict(agents)
-    migrated_opencode = dict(opencode)
-    migrated_opencode["active_turn_timeout_seconds"] = (
-        DEFAULT_OPENCODE_ACTIVE_TURN_TIMEOUT_SECONDS
-    )
-    migrated_opencode["legacy_turn_timeout_neutralized"] = True
-    migrated_agents["opencode"] = migrated_opencode
-    migrated["agents"] = migrated_agents
-    return migrated
-
-
 def _migrate_config_payload_on_load(payload: dict) -> tuple[dict, bool, tuple[str, ...]]:
     migrated, changed, warnings = _migrate_legacy_model_hub_payload(payload)
     migrated, catalog_changed, catalog_warnings = _migrate_legacy_opencode_catalog(migrated)
     migrated = _migrate_gemini_native_sources(migrated)
     model_hub_changed = changed or catalog_changed or migrated.get("model_hub") != payload.get("model_hub")
-    migrated = _migrate_opencode_active_turn_timeout_on_load(migrated)
     return migrated, model_hub_changed, (*warnings, *catalog_warnings)
 
 
@@ -1031,7 +1005,7 @@ def _recovery_section_for_error(error: BaseException) -> Optional[str]:
             return "platforms"
         if path.startswith("agents."):
             backend = path.split(".", 2)[1]
-            if backend in MODEL_HUB_BACKENDS or backend == "avault":
+            if backend in AGENT_BACKENDS or backend == "avault":
                 return f"agents.{backend}"
         return path.split(".", 1)[0]
 
@@ -1214,6 +1188,7 @@ def _reset_recoverable_config_section(
             "opencode": dict(defaults.opencode.__dict__),
             "claude": dict(defaults.claude.__dict__),
             "codex": dict(defaults.codex.__dict__),
+            "antigravity": dict(defaults.antigravity.__dict__),
             "avault": dict(defaults.avault.__dict__),
         }
         return True
@@ -1373,8 +1348,7 @@ def _recovered_write_regions(
     return tuple((path, tuple(sorted(causes))) for path, causes in sorted(merged.items()))
 
 
-@dataclass(frozen=True)
-class _RecoveredSectionGuard:
+class _RecoveredSectionGuard(NamedTuple):
     """Write fence for a config whose sections were recovered at load (#2079).
 
     Recovery keeps strict parsing and substitutes safe defaults in memory. Those
@@ -1541,13 +1515,26 @@ def _backup_config_file(
     return backup
 
 
-def _config_file_lock(path: Path):
+def _config_file_lock(path: Path, *, timeout_seconds: float | None = None):
     """The shared cross-process lock guarding one config file."""
 
     return _path_file_lock(
         path.with_name(f".{path.name}.lock"),
-        timeout_seconds=CONFIG_FILE_LOCK_TIMEOUT_SECONDS,
+        timeout_seconds=CONFIG_FILE_LOCK_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds,
     )
+
+
+@contextmanager
+def try_config_file_lock(config_path: Optional[Path] = None) -> Iterator[None]:
+    """The same two reentrant locks as config_file_lock, without waiting for either."""
+    if not CONFIG_LOCK.acquire(blocking=False):
+        raise TimeoutError('config is busy')
+    try:
+        path = config_path or paths.get_config_path()
+        with _config_file_lock(path, timeout_seconds=0):
+            yield
+    finally:
+        CONFIG_LOCK.release()
 
 
 @contextmanager
@@ -1683,6 +1670,8 @@ def hub_supply_block(backend: str, hub: Optional["ModelHubConfig"]) -> Optional[
     turned the gateway off in Models. Without a Hub config only the switch can be read.
     """
 
+    if backend not in MODEL_HUB_BACKENDS:
+        return None
     if not is_model_hub_enabled():
         return None if backend in NATIVE_CLI_BACKENDS else "hub_disabled"
     if hub is None:
@@ -1866,16 +1855,6 @@ class LarkConfig(BaseIMConfig):
     # Global default for the per-channel require_bind gate (allowed users).
     require_bind: bool = False
     domain: str = "feishu"  # "feishu" for domestic (open.feishu.cn), "lark" for international (open.larksuite.com)
-    # Which client holds the long connection that delivers events, while our own
-    # replaces lark-oapi's (docs/plans/feishu-own-client.md):
-    #   "sdk"       lark-oapi's client, as before
-    #   "listen"    lark-oapi's client, with ours checking its frames and handling nothing
-    #   "parallel"  both connected; Feishu gives each event to one of them
-    #   "own"       ours alone
-    # Temporary: the field goes away with the SDK, and an older or newer release
-    # that does not know it ignores it. A value that is none of these means "sdk":
-    # a slip in this field must not take Feishu down with a config error.
-    long_connection: str = "sdk"
 
     def validate(self) -> None:
         if self.domain not in ("feishu", "lark"):
@@ -1953,6 +1932,13 @@ class AudioAsrConfig:
     # never opens it. None leaves the App's own default (50 ms). Read and
     # applied as ``app_hold`` is.
     app_hold_start_ms: Optional[int] = None
+    # In the browser and Desktop App, how long after mouse press-down the
+    # microphone may open before hold recognition (0 to 500 ms). The microphone
+    # opens at the configured delay or that surface's hold recognition (e.g.
+    # 350 ms on the composer and Bot avatars), whichever comes first. None
+    # falls back to ``app_hold_start_ms`` (or the default 50 ms). Read and
+    # applied per request by ``/api/asr/status``.
+    mouse_hold_start_ms: Optional[int] = None
     # Whether the App may activate its audio session at touch-down, before the
     # microphone starts. False: nothing is activated before the start (if
     # activating alone shows the microphone indicator), at the cost of the
@@ -2059,13 +2045,6 @@ class OpenCodeConfig:
     auto_update: bool = True
     default_agent: Optional[str] = None
     default_reasoning_effort: Optional[str] = None
-    error_retry_limit: int = DEFAULT_OPENCODE_ERROR_RETRY_LIMIT  # Max retries on LLM stream errors (0 = no retry)
-    active_turn_timeout_seconds: int = DEFAULT_OPENCODE_ACTIVE_TURN_TIMEOUT_SECONDS
-    # Provenance for the legacy-default neutralization: once this config has
-    # been written (or migrated) under the opt-in semantics the key is present,
-    # and a deliberate ``active_turn_timeout_seconds == 5400`` saved afterwards
-    # is an explicit operator choice the load migration must preserve.
-    legacy_turn_timeout_neutralized: bool = True
     # Provider the user picked in Settings → Backends → OpenCode. The provider
     # catalog itself lives in ~/.config/opencode/opencode.json (OpenCode's own
     # state file). Stays ``None`` until the user explicitly chooses so legacy
@@ -2127,6 +2106,19 @@ class CodexConfig:
 
 
 @dataclass
+class AntigravityConfig:
+    enabled: bool = False
+    cli_path: str = "agy"
+    auto_update: bool = True  # See ``OpenCodeConfig.auto_update``.
+    idle_timeout_seconds: int = DEFAULT_AGENT_IDLE_TIMEOUT_SECONDS
+    auth_mode: Literal["oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"] = "oauth-personal"
+    api_key: Optional[str] = None
+    base_url: Optional[str] = None
+    gcp_project: Optional[str] = None
+    gcp_location: Optional[str] = None
+
+
+@dataclass
 class AVaultConfig:
     cli_path: str = "avault"
 
@@ -2137,6 +2129,7 @@ class AgentsConfig:
     opencode: OpenCodeConfig = field(default_factory=OpenCodeConfig)
     claude: ClaudeConfig = field(default_factory=ClaudeConfig)
     codex: CodexConfig = field(default_factory=CodexConfig)
+    antigravity: AntigravityConfig = field(default_factory=AntigravityConfig)
     avault: AVaultConfig = field(default_factory=AVaultConfig)
 
 
@@ -2459,6 +2452,7 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
     # marker: the Source's identity follows it, so an identity never returns to one an earlier credential had, even
     # when OAuth reauthentication keeps the credential's handle. Absent until the first such change.
     credential_generation: Optional[str] = None
+    manual_test_identity: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.credential_generation is None and self.verification_pending:
@@ -2490,6 +2484,7 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             "masked_credential",
             "verification_pending",
             "credential_generation",
+            "manual_test_identity",
         }
         if set(payload) - allowed_fields:
             raise ValueError("Config 'model_hub.sources' contains unknown fields")
@@ -2546,6 +2541,13 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             or re.fullmatch(r"vp_[0-9a-f]{32}", verification_pending) is None
         ):
             raise ValueError("Config 'model_hub.sources.verification_pending' must be a verification marker")
+        manual_test_identity = payload.get("manual_test_identity")
+        if manual_test_identity is not None and (
+            not isinstance(manual_test_identity, str)
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", manual_test_identity) is None
+            or supply_channel != "hub" or protocol == "search"
+        ):
+            raise ValueError("Config 'model_hub.sources.manual_test_identity' is invalid")
         credential_generation = payload.get("credential_generation")
         if credential_generation is not None and (
             not isinstance(credential_generation, str)
@@ -2612,6 +2614,7 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             masked_credential=masked_credential,
             verification_pending=verification_pending,
             credential_generation=credential_generation,
+            manual_test_identity=manual_test_identity,
         )
 
     def to_payload(self) -> dict:
@@ -2636,6 +2639,8 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             payload["client_nonce"] = self.client_nonce
         if self.verification_pending:
             payload["verification_pending"] = self.verification_pending
+        if self.manual_test_identity is not None:
+            payload["manual_test_identity"] = self.manual_test_identity
         if self.credential_generation:
             payload["credential_generation"] = self.credential_generation
         if self.usage is not None:
@@ -2943,8 +2948,6 @@ def normalize_storable_backend_model_text(
 def _default_backend_models(backend: str) -> list[ModelHubBackendModelConfig]:
     if backend not in {"claude", "codex"}:
         return []
-    from vibe.backend_model_catalog import backend_model_entries, load_bundled_catalog
-
     return [
         ModelHubBackendModelConfig(
             id=entry["id"],
@@ -2952,7 +2955,7 @@ def _default_backend_models(backend: str) -> list[ModelHubBackendModelConfig]:
             display_name=entry.get("label"),
             reasoning_efforts=list(entry.get("reasoning_efforts") or ()),
         )
-        for entry in backend_model_entries(backend, load_bundled_catalog())
+        for entry in _bundled_menu_entries(backend)
     ]
 
 
@@ -3516,6 +3519,34 @@ def _executor_order_kinds_from_payload(
 
 
 @dataclass(frozen=True)
+class ModelHubSourceFilterPolicy:
+    """Turn-scoped experiment settings; the legacy boolean is only a downgrade shadow."""
+
+    enabled: bool = False
+    scope: str = "selected"
+    session_ids: tuple[str, ...] = ()
+
+    @classmethod
+    def from_payload(cls, payload: object) -> "ModelHubSourceFilterPolicy":
+        if not isinstance(payload, dict) or set(payload) != {"enabled", "scope", "session_ids"}:
+            raise ValueError("source_filter_policy must contain enabled, scope and session_ids")
+        if not isinstance(payload["enabled"], bool) or payload["scope"] not in ("selected", "all"):
+            raise ValueError("invalid source_filter_policy enabled or scope")
+        ids = payload["session_ids"]
+        if not isinstance(ids, list) or len(ids) > 1000 or any(
+            not isinstance(value, str) or not re.fullmatch(r"ses[A-Za-z0-9_-]{1,124}", value) for value in ids
+        ):
+            raise ValueError("invalid source_filter_policy session_ids")
+        return cls(payload["enabled"], payload["scope"], tuple(dict.fromkeys(ids)))
+
+    def to_payload(self) -> dict:
+        return {"enabled": self.enabled, "scope": self.scope, "session_ids": list(self.session_ids)}
+
+    def includes(self, session_id: str | None) -> bool:
+        return bool(self.enabled and session_id and (self.scope == "all" or session_id in self.session_ids))
+
+
+@dataclass(frozen=True)
 class ModelHubHostedToolConfig:
     """One hosted tool's user settings (``vibey-hosted-tools.md`` §3.3).
 
@@ -3534,6 +3565,17 @@ class ModelHubHostedToolConfig:
     executor_order_kinds: Optional[Mapping[str, str]] = None
     # ``web_search`` only: model executor Sources the user turned off (§6), by Source id.
     executors: Mapping[str, ModelHubExecutorSettings] = field(default_factory=dict)
+    # ``web_search`` only: Settings › Experimental › Source filter (``vibey-source-filter-hooks.md``). It covers
+    # ``web_fetch`` too; it is kept on this entry because a release before it ignores an unknown field here (and
+    # drops it on its next save, which turns the experiment off), while an unknown ``model_hub`` key fails the load.
+    source_filter: bool = False
+    source_filter_policy: Optional[ModelHubSourceFilterPolicy] = None
+
+    @property
+    def effective_source_filter(self) -> ModelHubSourceFilterPolicy:
+        return self.source_filter_policy or ModelHubSourceFilterPolicy(
+            enabled=self.source_filter, scope="all" if self.source_filter else "selected",
+        )
 
     @classmethod
     def from_payload(
@@ -3547,7 +3589,10 @@ class ModelHubHostedToolConfig:
         if tool == "web_fetch":
             known |= {"executor_order", "services", "executor_order_kinds"}
         elif tool == "web_search":
-            known |= {"executor_order", "service_order", "prefer_native", "services", "executor_order_kinds", "executors"}
+            known |= {
+                "executor_order", "service_order", "prefer_native", "services", "executor_order_kinds", "executors",
+                "source_filter", "source_filter_policy",
+            }
         elif tool in MODEL_HUB_SEARCH_TOOLS:
             known.add("executor_order")
         else:
@@ -3561,6 +3606,20 @@ class ModelHubHostedToolConfig:
         prefer_native = payload.get("prefer_native", True) if tool == "web_search" else True
         if not isinstance(prefer_native, bool):
             raise ValueError("Config 'model_hub.hosted_tools.web_search.prefer_native' must be a boolean")
+        source_filter = payload.get("source_filter", False) if tool == "web_search" else False
+        if not isinstance(source_filter, bool):
+            # An experiment that rewrites what the model reads stays off when its value is damaged.
+            logger.warning("Config 'model_hub.hosted_tools.web_search.source_filter' is not a boolean; it is off")
+            source_filter = False
+        policy = None
+        if tool == "web_search" and "source_filter_policy" in payload:
+            try:
+                policy = ModelHubSourceFilterPolicy.from_payload(payload["source_filter_policy"])
+            except ValueError:
+                # Never widen a damaged selected policy via the released all-session boolean.
+                logger.warning("Config 'model_hub.hosted_tools.web_search.source_filter_policy' is damaged; it is off")
+                policy = ModelHubSourceFilterPolicy()
+            source_filter = policy.enabled and policy.scope == "all"
         # Only the fields this tool knows are read; another tool's field was ignored above. A field is decided by its
         # presence: the writer omits an unset one, so a present null is damage and goes through the grammar.
         has_order = "executor_order" in known and "executor_order" in payload
@@ -3572,6 +3631,8 @@ class ModelHubHostedToolConfig:
             executor_order=order,
             service_order=model_hub_service_order(payload["service_order"], tool=tool) if has_service_order else None,
             prefer_native=prefer_native,
+            source_filter=source_filter,
+            source_filter_policy=policy,
             services=(
                 _fetch_service_settings_from_payload(payload["services"], sources)
                 if tool == "web_fetch" and "services" in payload else
@@ -3601,6 +3662,12 @@ class ModelHubHostedToolConfig:
             out["default_model"] = self.default_image.to_payload()
         if not self.prefer_native:
             out["prefer_native"] = False
+        policy = self.effective_source_filter
+        if policy.enabled and policy.scope == "all":
+            out["source_filter"] = True
+        if self.source_filter_policy is not None:
+            # Older releases ignore the policy. Selected scope must NEVER leave a global true shadow.
+            out["source_filter_policy"] = policy.to_payload()
         if self.services:
             out["services"] = {source_id: saved.to_payload() for source_id, saved in self.services.items()}
         if self.executor_order_kinds is not None:
@@ -3825,6 +3892,19 @@ class ModelHubConfig(ModelHubSnapshotNode):
                         )
         return config
 
+    def document_fields(self, *, private: bool = True) -> dict:
+        """Keep the released model_hub shape; older readers ignore extra document-root fields."""
+        hub = self.to_payload()
+        proofs = {}
+        for source in hub["sources"]:
+            proof = source.pop("manual_test_identity", None)
+            if proof is not None:
+                proofs[source["id"]] = proof
+        fields = {"model_hub": hub}
+        if private and proofs:
+            fields["model_hub_manual_test_proofs"] = proofs
+        return fields
+
     def to_payload(self) -> dict:
         unseeded = self.vibey_supply_pending and self.agents["vibey"] == ModelHubAgentSupplyConfig.default(
             "vibey", mode="hub"
@@ -3913,11 +3993,28 @@ class VibeCloudRemoteAccessConfig:
     edge_ip_version: str = "4"
     edge_bind_address: str = ""
     dev_login_hint: str = ""
-    # Optional direct iOS path. Additive and intentionally off by default;
-    # this is configuration/CLI state until the later settings-page change.
-    direct: bool = False
-    # Operator-local consent; generic Web saves cannot change this field.
+    # Ordinary direct still requires fresh authenticated instance permission.
+    direct: bool = True
     public_relay_trial: bool = False
+    direct_choice: str = "default"
+    public_relay_choice: str = "default"
+
+    def set_path_choice(self, key: str, enabled: bool) -> bool:
+        """Record explicit intent even when it matches the default; return whether it changed."""
+        marker = {"direct": "direct_choice", "public_relay_trial": "public_relay_choice"}[key]
+        choice = "on" if enabled else "off"
+        changed = getattr(self, key) != enabled or getattr(self, marker) != choice
+        setattr(self, key, enabled)
+        setattr(self, marker, choice)
+        return changed
+
+    def persisted_fields(self) -> dict:
+        data = self.__dict__.copy()
+        for key, marker, default in (("direct", "direct_choice", True), ("public_relay_trial", "public_relay_choice", False)):
+            enabled = data[key]
+            if enabled != default or data[marker] != "default":
+                data[marker] = "on" if enabled else "off"
+        return data
 
     def __post_init__(self) -> None:
         """Refuse a value that is not the kind this class declares.
@@ -3949,6 +4046,9 @@ class VibeCloudRemoteAccessConfig:
         if self.instance_kind not in ("personal", "organization"):
             self.instance_kind = ""
         _refuse_values_naming_nothing("remote_access.vibe_cloud", self)
+        for key in ("direct_choice", "public_relay_choice"):
+            if getattr(self, key) not in {"default", "on", "off"}:
+                raise ValueError(f"Config 'remote_access.vibe_cloud.{key}' must be default, on or off")
 
     def runtime_credentials(self) -> tuple[str, str, str] | None:
         """Return ``(backend_url, instance_id, instance_secret)``, or ``None``.
@@ -3991,6 +4091,7 @@ class UpdateConfig:
     idle_minutes: int = 30  # Minutes of inactivity before auto-update
     notify_admins: bool = True  # Send update notification to admins when update is available
     prereleases: bool = False  # Also offer GitHub-only release candidates (gh-vX.Y.ZrcN)
+    model_hub_engine_auto_update: bool = True  # Routine adoption only; withdrawals always apply.
 
 
 @dataclass
@@ -4043,6 +4144,108 @@ class PlatformsConfig:
             # resurrect a removed platform by forcing itself back into the list.
             self.primary = normalized[0]
         self.enabled = normalized
+
+
+class _NetworkCloud(NamedTuple):
+    enabled: bool
+    backend_url: str
+    public_url: str
+    instance_id: str
+    instance_kind: str
+    instance_secret: str
+    session_secret: str
+    tunnel_token: str
+    client_id: str
+    credentials: tuple[str, str, str] | None
+
+    def runtime_credentials(self) -> tuple[str, str, str] | None:
+        return self.credentials
+
+
+class _NetworkRemoteAccess(NamedTuple):
+    vibe_cloud: _NetworkCloud
+
+
+class _NetworkUi(NamedTuple):
+    setup_host: str
+    setup_port: int
+    trusted_public_origins: tuple[str, ...] | str | int | float | None
+
+
+class NetworkConfigSnapshot(NamedTuple):
+    """Immutable file inputs for network-position and pairing readers, not an admission decision."""
+
+    ui: _NetworkUi
+    remote_access: _NetworkRemoteAccess
+    load_warnings: tuple[str, ...]
+    recovery_guard: _RecoveredSectionGuard | None
+
+    @property
+    def _recovery_guard(self) -> _RecoveredSectionGuard | None:
+        return self.recovery_guard
+
+    def recovered_network_input(self) -> bool:
+        if self.recovery_guard is None:
+            return bool(self.load_warnings)
+        # Recovery's regions fence entire sections or individual fields. The
+        # UI writer's broader refusal must not penalize a healthy network read
+        # when only a display preference was repaired.
+        return any(
+            region[0] == "remote_access" or
+            (region[0] == "ui" and (len(region) == 1 or region[1] in _NetworkUi._fields))
+            for region, _ in self.recovery_guard.regions
+        )
+
+    @classmethod
+    def from_config(cls, config: "V2Config") -> "NetworkConfigSnapshot":
+        cloud = config.remote_access.vibe_cloud
+        origins = config.ui.trusted_public_origins
+        # origin_entries accepts comma-separated strings and iterables (only
+        # string entries count). Preserve even an invalid non-iterable scalar:
+        # replacing it with an empty list would change admission on a bad file.
+        if isinstance(origins, (list, dict)):
+            origins = tuple(entry for entry in origins if isinstance(entry, str))
+        return cls(
+            _NetworkUi(config.ui.setup_host, config.ui.setup_port, origins),
+            _NetworkRemoteAccess(_NetworkCloud(
+                cloud.enabled, cloud.backend_url, cloud.public_url, cloud.instance_id, cloud.instance_kind,
+                cloud.instance_secret, cloud.session_secret, cloud.tunnel_token, cloud.client_id,
+                cloud.runtime_credentials(),
+            )),
+            config.load_warnings, config._recovery_guard,
+        )
+
+
+class _ConfigRevision(NamedTuple):
+    template: "V2Config"  # Private: only detached copies may escape.
+    network: NetworkConfigSnapshot
+    windows_bytes: bytes | None
+
+
+def _file_revision(info: os.stat_result, fd: int | None = None) -> tuple[int, ...]:
+    changed = info.st_ctime_ns
+    if os.name == "nt":
+        from core.agent_core.tools.windows_files import change_time_ns
+
+        assert fd is not None  # Windows checks read access on the same handle.
+        changed = change_time_ns(fd)  # Older Windows Pythons report birth time in st_ctime.
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, changed
+
+
+# A process usually serves one home. Bound retention even for tools inspecting
+# arbitrary explicit paths. Never acquire CONFIG_LOCK or a database lock here.
+_READ_LOCK = threading.Lock()
+_READ_REVISIONS: OrderedDict[tuple, _ConfigRevision] = OrderedDict()
+
+
+def _readable_without_open(path: Path) -> bool:
+    # Windows access(R_OK) does not check the DACL. Use a delete-sharing
+    # handle there, and where the OS can't check this process's effective IDs.
+    if os.name != "posix":
+        return False
+    if os.access in os.supports_effective_ids:
+        return os.access(path, os.R_OK, effective_ids=True)
+    return os.getuid() == os.geteuid() and os.getgid() == os.getegid() and os.access(path, os.R_OK)
 
 
 @dataclass
@@ -4113,6 +4316,10 @@ class V2Config:
                 opencode=OpenCodeConfig(enabled=default_enabled_for_backend("opencode"), cli_path="opencode"),
                 claude=ClaudeConfig(enabled=default_enabled_for_backend("claude"), cli_path="claude"),
                 codex=CodexConfig(enabled=default_enabled_for_backend("codex"), cli_path="codex"),
+                antigravity=AntigravityConfig(
+                    enabled=default_enabled_for_backend("antigravity"),
+                    cli_path="agy",
+                ),
             ),
             model_hub=ModelHubConfig(),
             platform=WORKBENCH_PLATFORM_ID,
@@ -4135,7 +4342,93 @@ class V2Config:
         persist_migrations: bool = False,
         _migration_reload_depth: int = 0,
     ) -> "V2Config":
-        """Read/project config without implicitly upgrading the shared file.
+        """Load a detached, mutable config. Edits are private until a successful save.
+
+        Delayed writers must still use config_write_transaction to read the
+        current file under its writer lock. A cache hit is not a write fence.
+        """
+        if not persist_migrations:
+            return copy.deepcopy(cls._read_revision(config_path).template)
+        paths.ensure_data_dirs()
+        path = config_path or paths.get_config_path()
+        return cls._parse_bytes(path, read_snapshot(path), True, _migration_reload_depth)
+
+    @classmethod
+    def read_network(cls, config_path: Optional[Path] = None, *, recover: bool = True) -> NetworkConfigSnapshot:
+        """Read pairing fields. With recover=False, reject invalid input without writing evidence."""
+        return cls._read_revision(config_path, network_only=True, recover=recover).network
+
+    @classmethod
+    def _read_revision(
+        cls, config_path: Optional[Path], *, network_only: bool = False, recover: bool = True,
+    ) -> _ConfigRevision:
+        from storage.migrations import guard_source_checkout_default_state_bootstrap
+
+        guard_source_checkout_default_state_bootstrap()
+        path = (config_path or paths.get_config_path()).absolute()
+
+        def cached(stamp: tuple[int, ...]) -> _ConfigRevision | None:
+            with _READ_LOCK:
+                revision = _READ_REVISIONS.get((cls, path, stamp))
+            return revision if revision and ((network_only and recover) or not revision.template.load_warnings) else None
+
+        try:
+            if os.name == "posix":
+                revision = cached(_file_revision(path.stat()))
+                if revision is not None and _readable_without_open(path):
+                    return revision
+            with open_snapshot(path) as source:
+                fd = source.fileno()
+                before = _file_revision(os.fstat(fd), fd)
+                revision = cached(before)
+                if revision is not None and os.name != "nt":
+                    return revision
+                raw = source.read()
+                # On Windows even ChangeTime can match after an immediate in-place edit.
+                if revision is not None and raw == revision.windows_bytes:
+                    return revision
+                after = _file_revision(os.fstat(fd), fd)
+        except FileNotFoundError:
+            raise FileNotFoundError(f"Config not found: {path}") from None
+
+        inputs = _MenuInputs()
+        token = _MENU_INPUTS.set(inputs)
+        try:
+            config = cls._parse_bytes(path, raw, False, 0, recover=recover)
+        finally:
+            _MENU_INPUTS.reset(token)
+        revision = _ConfigRevision(config, NetworkConfigSnapshot.from_config(config), raw if os.name == "nt" else None)
+        guard = _active_recovery_guard(config)
+        # If only an unrelated section was recovered and evidence is secured,
+        # these network fields still come from a successful read. Mutable loads
+        # always retry recovery instead of reusing a fallback.
+        intact_network = guard and guard.backup and not revision.network.recovered_network_input()
+        if (not config.load_warnings or intact_network) and inputs.complete and before == after and before[1]:
+            # The key belongs to the descriptor, never to a later replacement.
+            key = (cls, path, before)
+            with _READ_LOCK:
+                _READ_REVISIONS[key] = revision
+                if len(_READ_REVISIONS) > 4:
+                    _READ_REVISIONS.popitem(last=False)
+        return revision
+
+    @classmethod
+    def load_if_changed(cls, path: Path, previous: bytes | None) -> tuple[bytes, Optional["V2Config"]]:
+        """Read-only config projection, skipped when the observed file bytes are unchanged."""
+        from hashlib import sha256
+        from storage.migrations import guard_source_checkout_default_state_bootstrap
+
+        guard_source_checkout_default_state_bootstrap()
+        raw = read_snapshot(path)
+        digest = sha256(raw).digest()
+        return digest, None if previous == digest else cls._parse_bytes(path, raw, False, 0)
+
+    @classmethod
+    def _parse_bytes(
+        cls, path: Path, raw_bytes: bytes, persist_migrations: bool, _migration_reload_depth: int,
+        *, recover: bool = True,
+    ) -> "V2Config":
+        """Project a complete file without implicitly upgrading the shared file.
 
         A newly installed CLI can coexist with a still-running older service.
         Only the replacement service's lock-owning startup opts into migration
@@ -4143,25 +4436,21 @@ class V2Config:
         Explicit saves remain writes, and recovery keeps its backup evidence.
 
         A plain load (``persist_migrations=False``) never writes config.json and
-        takes no config lock. Its only disk effects are data-dir bootstrap and
-        uniquely named, append-only evidence backups, both outside the config
-        lock. Every writer publishes the file with an atomic replace, so the read
-        sees one whole snapshot: the old file or the new one. The read takes no
+        takes no config lock. Startup and explicit writes own home bootstrap;
+        a plain read's only disk effect is a recovery evidence backup. Every
+        writer publishes the file with an atomic replace, so the read sees one
+        whole snapshot: the old file or the new one. The read takes no
         lock in either mode: migration persistence re-reads the file under the
         config lock and replaces it only if it still holds these bytes. A lock
         here would also invert the canonical order (config lock, then SQLite
         writer) for every caller that reads config inside an open SQLite write
         transaction, while a config writer waits for that SQLite writer.
         """
-        paths.ensure_data_dirs()
-        path = config_path or paths.get_config_path()
-        if not path.exists():
-            raise FileNotFoundError(f"Config not found: {path}")
-        raw_bytes = b""
         try:
-            raw_bytes = read_snapshot(path)
             raw = raw_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
+            if not recover:
+                raise
             backup = _backup_config_file(path, "invalid-encoding", content=raw_bytes)
             warning = f"Config is not valid UTF-8; using recovery defaults: {exc.reason}"
             logger.error("%s (backup=%s)", warning, backup)
@@ -4174,6 +4463,8 @@ class V2Config:
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError as exc:
+            if not recover:
+                raise
             backup = _backup_config_file(path, "invalid-json", content=raw_bytes)
             warning = f"Config JSON could not be parsed; using recovery defaults: {exc.msg}"
             logger.error("%s (backup=%s)", warning, backup)
@@ -4184,6 +4475,8 @@ class V2Config:
             return config
 
         if not isinstance(payload, dict):
+            if not recover:
+                raise ValueError("Config root is not an object")
             backup = _backup_config_file(path, "invalid-root", content=raw_bytes)
             warning = "Config root is not an object; using recovery defaults"
             logger.error("%s (backup=%s)", warning, backup)
@@ -4233,6 +4526,8 @@ class V2Config:
                 # performed.
                 config.model_hub.runtime_default_applied = False
         all_warnings = tuple(dict.fromkeys((*migration_warnings, *recovery_warnings)))
+        if all_warnings and not recover:
+            raise ValueError("Config requires recovery")
         if (
             persist_migrations
             and (migrated or "memory" in payload)
@@ -4242,7 +4537,8 @@ class V2Config:
             persisted_payload = copy.deepcopy(payload)
             persisted_payload.pop("memory", None)
             if migrated:
-                persisted_payload["model_hub"] = config.model_hub.to_payload()
+                persisted_payload.pop("model_hub_manual_test_proofs", None)
+                persisted_payload.update(config.model_hub.document_fields())
             try:
                 backup, persistence_warning = _persist_migrated_config_payload(
                     path,
@@ -4290,6 +4586,18 @@ class V2Config:
     @classmethod
     def _recover_payload(cls, candidate: dict) -> "V2Config":
         """Parse stored data with recovery defaults, without file IO or locks."""
+        # Released snapshots included the default false even after unrelated
+        # saves. Apply this migration only to disk, not to deliberate API input.
+        remote = candidate.get("remote_access")
+        cloud = remote.get("vibe_cloud") if isinstance(remote, dict) else None
+        if isinstance(cloud, dict):
+            for key, marker, default in (("direct", "direct_choice", True), ("public_relay_trial", "public_relay_choice", False)):
+                if marker not in cloud and cloud.get(key) is False:
+                    cloud[key] = default
+                elif marker not in cloud and cloud.get(key) is True:
+                    cloud[marker] = "on"
+                elif cloud.get(marker) in ("default", "on", "off"):
+                    cloud[key] = default if cloud[marker] == "default" else cloud[marker] == "on"
         recovery_warnings: list[str] = []
         recovered_sections: set[str] = set()
         rewritten: dict[tuple[str, ...], set[str]] = {}
@@ -4460,6 +4768,10 @@ class V2Config:
         if not isinstance(codex_payload, dict):
             raise ValueError("Config 'agents.codex' must be an object")
 
+        antigravity_payload = agents_payload.get("antigravity") or {}
+        if not isinstance(antigravity_payload, dict):
+            raise ValueError("Config 'agents.antigravity' must be an object")
+
         avault_payload = agents_payload.get("avault") or {}
         if not isinstance(avault_payload, dict):
             raise ValueError("Config 'agents.avault' must be an object")
@@ -4467,7 +4779,13 @@ class V2Config:
         opencode = OpenCodeConfig(**_filter_dataclass_fields(OpenCodeConfig, opencode_payload))
         claude = ClaudeConfig(**_filter_dataclass_fields(ClaudeConfig, claude_payload))
         codex = CodexConfig(**_filter_dataclass_fields(CodexConfig, codex_payload))
-        for backend_name, backend_config in (("opencode", opencode), ("claude", claude), ("codex", codex)):
+        antigravity = AntigravityConfig(**_filter_dataclass_fields(AntigravityConfig, antigravity_payload))
+        for backend_name, backend_config in (
+            ("opencode", opencode),
+            ("claude", claude),
+            ("codex", codex),
+            ("antigravity", antigravity),
+        ):
             # Unattended upgrades run on this switch, so ``"false"`` must read as off.
             backend_config.auto_update = _named_bool(
                 f"agents.{backend_name}.auto_update", backend_config.auto_update
@@ -4478,6 +4796,7 @@ class V2Config:
             opencode=opencode,
             claude=claude,
             codex=codex,
+            antigravity=antigravity,
             avault=avault,
         )
 
@@ -4496,6 +4815,15 @@ class V2Config:
             # API drops ``model_hub`` from what the client sends, so the payload
             # under this key is always what was last read off disk.
             model_hub = ModelHubConfig.from_payload(model_hub_payload, repairing=True)
+        # This optional index shares the atomic config replacement with Source health.
+        # An absent/malformed entry grants no authority, and cannot hide other Sources.
+        proofs = payload.get("model_hub_manual_test_proofs")
+        for source in model_hub.sources:
+            proof = proofs.get(source.id) if isinstance(proofs, dict) else None
+            source.manual_test_identity = (
+                proof if source.supply_channel == "hub" and source.protocol != "search"
+                and isinstance(proof, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", proof) else None
+            )
 
         ui_payload = payload.get("ui") or {}
         if not isinstance(ui_payload, dict):
@@ -4788,14 +5116,15 @@ class V2Config:
                 "opencode": self.agents.opencode.__dict__,
                 "claude": self.agents.claude.__dict__,
                 "codex": self.agents.codex.__dict__,
+                "antigravity": self.agents.antigravity.__dict__,
                 "avault": self.agents.avault.__dict__,
             },
-            "model_hub": self.model_hub.to_payload(),
+            **self.model_hub.document_fields(),
             "gateway": self.gateway.__dict__ if self.gateway else None,
             "ui": self.ui.__dict__,
             "remote_access": {
                 "provider": self.remote_access.provider,
-                "vibe_cloud": self.remote_access.vibe_cloud.__dict__,
+                "vibe_cloud": self.remote_access.vibe_cloud.persisted_fields(),
             },
             "audio_asr": self.audio_asr.__dict__,
             "update": self.update.__dict__,

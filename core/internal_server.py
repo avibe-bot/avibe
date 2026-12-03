@@ -229,9 +229,6 @@ def create_app(
             computer_script_sessions,
         )
         controller.computer_script_interactions = computer_script_interactions
-    computer_script_sessions.add_invalidation_listener(
-        computer_script_interactions.invalidate_token,
-    )
     from core.computer_js_kernels import MAX_CODE_BYTES, ComputerJsKernelManager
 
     computer_js_kernels = getattr(controller, "computer_js_kernels", None)
@@ -841,6 +838,11 @@ def create_app(
         armed = watchdog.arm_warm_census(controller)
         return {"armed": armed, "controller_pid": os.getpid()}
 
+    @app.post('/internal/device-owner-proof/refresh')
+    async def _refresh_device_owner_proof():
+        from storage.mobile_read_proof import refresh_service_proof
+        return {'ready': await asyncio.to_thread(refresh_service_proof)}
+
     @app.get("/internal/health")
     async def _health() -> dict[str, Any]:
         from vibe.desktop_runtime import desktop_runtime_id
@@ -1134,10 +1136,8 @@ def create_app(
             "result": result,
         }
 
-    async def _computer_script_interaction(
-        request: Request,
-        operation: str,
-    ) -> Any:
+    @app.post("/internal/computer-script/notify")
+    async def _computer_script_notify(request: Request) -> Any:
         try:
             payload = await _bounded_json_object(
                 request,
@@ -1186,27 +1186,13 @@ def create_app(
                 },
             )
         try:
-            if operation == "notify":
-                result = await computer_script_interactions.notify(
-                    connection_token,
-                    message,
-                )
-            else:
-                result = await computer_script_interactions.confirm(
-                    connection_token,
-                    message,
-                )
+            result = await computer_script_interactions.notify(
+                connection_token,
+                message,
+            )
         except (ComputerScriptSessionError, ComputerScriptInteractionError) as exc:
             return _computer_script_interaction_error(exc)
         return {"ok": True, "result": result}
-
-    @app.post("/internal/computer-script/notify")
-    async def _computer_script_notify(request: Request) -> Any:
-        return await _computer_script_interaction(request, "notify")
-
-    @app.post("/internal/computer-script/confirm")
-    async def _computer_script_confirm(request: Request) -> Any:
-        return await _computer_script_interaction(request, "confirm")
 
     @app.post("/internal/computer-script/close")
     async def _computer_script_close(request: Request) -> Any:
@@ -1725,6 +1711,13 @@ def create_app(
             return JSONResponse(status_code=503, content={"ok": False, "error": "backend_runtime_unavailable"})
         return {"ok": True, "controller_pid": os.getpid(), **coordinator.snapshot(backend)}
 
+    configured_reconciles: set[asyncio.Task] = set()
+
+    def reconcile_finished(task: asyncio.Task) -> None:
+        configured_reconciles.discard(task)
+        if not task.cancelled():
+            task.exception()  # A disconnected request may no longer be awaiting the result.
+
     @app.post("/internal/reconcile-agent-backends")
     async def _reconcile_agent_backends(request: Request) -> Any:
         """Hot-apply persisted Agent backend config on the controller loop."""
@@ -1735,12 +1728,42 @@ def create_app(
                 status_code=400,
                 content={"ok": False, "error": "backends must be a list of strings"},
             )
+        from storage.configured_assistants import configured_id
+
+        has_configured = any(configured_id(backend) for backend in backends)
+        if has_configured and (
+            getattr(controller, "agent_service", None) is None
+            or getattr(controller, "backend_restart_coordinator", None) is None
+        ):
+            return JSONResponse(status_code=503, content={"ok": False, "error": "backend_runtime_unavailable"})
         try:
-            result = await controller.reconcile_agent_backends(backends)
+            if has_configured:
+                from core.configured_backend_runtime import RECONCILE_SECONDS
+
+                # One receipt budget for the batch, including lock contention and
+                # prior teardowns. Cancellation stops admission of subsequent IDs;
+                # an already-started retirement retains its lock until settled.
+                task = asyncio.create_task(controller.reconcile_agent_backends(backends))
+                configured_reconciles.add(task)
+                task.add_done_callback(reconcile_finished)
+                try:
+                    done, _ = await asyncio.wait({task}, timeout=RECONCILE_SECONDS)
+                    if not done:
+                        return JSONResponse(status_code=502, content={"ok": False, "error": "backend_reconcile_unacknowledged"})
+                    result = task.result()
+                finally:
+                    if not task.done():
+                        task.cancel()
+            else:
+                result = await controller.reconcile_agent_backends(backends)
             return JSONResponse(status_code=200, content=result)
         except ValueError as exc:
             return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
         except Exception as exc:
+            # A registry exception may include SQL parameters or the launch command.
+            if any(configured_id(backend) for backend in backends):
+                logger.error("Configured backend reconciliation failed (%s)", type(exc).__name__)
+                return JSONResponse(status_code=500, content={"ok": False, "error": "backend_reconcile_failed"})
             logger.exception("internal Agent backend reconcile failed")
             return JSONResponse(status_code=500, content={"ok": False, "error": str(exc)})
 
@@ -1905,7 +1928,7 @@ def create_app(
         operation = body.get("operation") if isinstance(body, dict) else None
         payload = body.get("payload") if isinstance(body, dict) else None
         dependency_operation = operation in {
-            "runtime_ensure_dependency", "engine_status", "engine_check", "engine_update",
+            "runtime_ensure_dependency", "engine_status", "engine_check", "engine_update", "engine_job", "engine_control",
         }
         if not is_model_hub_enabled() and not dependency_operation:
             return JSONResponse(
@@ -1919,8 +1942,16 @@ def create_app(
         if service is None and (not dependency_operation or adapter is None):
             return JSONResponse(status_code=503, content={"ok": False, "error": "engine_down"})
         try:
-            if service is not None:
+            if operation == "engine_control":
+                action = payload.get("action")
+                if action not in ("check", "update"):
+                    raise ModelHubError("invalid_request", status=400)
+                owner = service.adapter if service is not None else adapter
+                result = await owner.request_engine_operation(update=action == "update")
+            elif service is not None:
                 result = await dispatch_model_hub_rpc(service, operation, payload)
+            elif operation == "engine_job":
+                result = await adapter.engine_job(payload.get("operation_id"))
             elif operation == "engine_status":
                 result = await adapter.engine_status()
             elif operation in {"engine_check", "engine_update"}:
@@ -2066,6 +2097,20 @@ def create_app(
         asyncio.create_task(_runner(), name="vault-request-notification")
         return {"ok": True, "queued": True}
 
+    @app.post("/internal/bots/reset-conversation/{session_id}")
+    async def _reset_bot_conversation(session_id: str, language: str = "en") -> Any:
+        # The Web adapter owns browser authorization; this is private controller
+        # transport, not part of the versioned CLI/tool control operation table.
+        from vibe.i18n import t
+
+        result = await manager.reset_bot_conversation(
+            session_id, notice=t("error.conversationReset.divider", language),
+        )
+        if result["ok"]:
+            return result
+        status = 503 if result["code"] == "session_reset_unavailable" else 409
+        return JSONResponse(status_code=status, content=result)
+
     @app.post("/internal/cancel/{session_id}")
     async def _cancel(session_id: str, run_id: str | None = None) -> Any:
         """HTTP adapter: delegate Stop to the turn owner (FSM, Phase 1b) and map its
@@ -2177,7 +2222,7 @@ async def serve(
             # Freeze the warmed controller heap once, by default. Armed only once this
             # listener is published, so the unfreeze command is reachable for as long
             # as the freeze can last. Stream count does not gate the natural full
-            # collection that triggers the freeze after two hours of uptime.
+            # collection that triggers the freeze after two minutes of uptime.
             if watchdog is not None:
                 watchdog.arm_warm_freeze()
             await server.serve(sockets=[bound.listener])

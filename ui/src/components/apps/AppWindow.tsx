@@ -6,7 +6,7 @@ import { ExternalLink, MessageCircle, Minus, Plus, X, type LucideIcon } from 'lu
 
 import { appTabHref } from '../../apps/appLaunch';
 import { APP_REGISTRY } from '../../apps/registry';
-import { showPageAvatar, showPageIconUrl } from '../../apps/showPageAvatar';
+import { showPageAvatar, showPageIconUrl, showPagePrivatePath } from '../../apps/showPageAvatar';
 import { ShowPageAvatarContent } from '../../apps/showPageAvatarTile';
 import { useWindowManager, type WindowInstance } from '../../context/WindowManagerContext';
 import { useStandaloneAppTab } from '../../context/StandaloneAppTabContext';
@@ -434,6 +434,7 @@ export const AppWindow: React.FC<{
                 <ShowPageShareControl
                   compact
                   sessionId={showpageSid}
+                  showRoute={showPagePrivatePath(showpageSid)}
                   canManageInstance={capabilities.can_manage_instance}
                   canPinToDock={capabilities.can_chat}
                   onOpenChange={handleShareOpenChange}

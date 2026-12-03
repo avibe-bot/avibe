@@ -6,11 +6,26 @@ import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/lib/utils';
 
-export function SidebarStatusRow({ status, version }: { status: ReactNode; version?: ReactNode }) {
-  return (
+export function SidebarStatusRow({
+  status,
+  version,
+  notice,
+}: {
+  status: ReactNode;
+  version?: ReactNode;
+  notice?: ReactNode;
+}) {
+  const row = (
     <div data-sidebar-status-row className="flex h-8 min-w-0 items-center justify-between gap-2">
       <div className="flex min-w-0 flex-1 items-center">{status}</div>
       {version && <div data-version-trigger className="shrink-0">{version}</div>}
+    </div>
+  );
+  if (!notice) return row;
+  return (
+    <div data-sidebar-status-group className="flex min-w-0 flex-col gap-1.5">
+      {row}
+      {notice}
     </div>
   );
 }
@@ -64,5 +79,25 @@ export function RunningStatus({ running }: { running: boolean }) {
       <StatusGlyph label={label}><StatusDot tone={running ? 'running' : 'stopped'} /></StatusGlyph>
       <span className="truncate">{label}</span>
     </span>
+  );
+}
+
+/** Reason the service refused to start, shown directly beneath "Stopped" in the sidebar and phone drawer. */
+export function SidebarStatusNotice({
+  message,
+  action,
+}: {
+  message: string;
+  action?: ReactNode;
+}) {
+  return (
+    <div
+      role="alert"
+      data-startup-refusal
+      className="flex flex-col items-start gap-2 rounded-md border border-gold/40 bg-gold/[0.08] px-2.5 py-2 text-[11px] leading-relaxed text-foreground"
+    >
+      <p className="w-full break-words [overflow-wrap:anywhere]">{message}</p>
+      {action}
+    </div>
   );
 }

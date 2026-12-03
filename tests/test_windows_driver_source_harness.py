@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shutil
 import sys
 from types import SimpleNamespace
 
@@ -101,14 +102,127 @@ def test_production_capture_uses_isolated_direct_mcp(monkeypatch, tmp_path):
     assert calls[0][0] == [str(tmp_path / "cua-driver.exe"), "mcp", "--direct"]
 
 
-def test_production_capture_is_wired_into_the_existing_windows_job():
-    workflow = yaml.safe_load((ROOT / ".github/workflows/desktop-shell.yml").read_text())
-    steps = workflow["jobs"]["shell"]["steps"]
-    source = next(step for step in steps if step.get("name") == "Verify Windows Cua Driver security boundary as ordinary user")
-    assert "-CaptureProductionDriver" in source["run"]
-    upload = next(step for step in steps if step.get("with", {}).get("name", "").startswith("windows-cua-driver-production-"))
+def driver_job(name='verify'):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/windows-driver.yml").read_text())
+    return workflow["jobs"][name]
+
+
+def test_production_capture_is_a_required_parallel_windows_job():
+    jobs = yaml.safe_load((ROOT / ".github/workflows/desktop-shell.yml").read_text())["jobs"]
+    (caller,) = (job for job in jobs.values() if job.get("uses") == "./.github/workflows/windows-driver.yml")
+    job = driver_job('native')
+    for required in (caller, job):
+        assert not {"if", "needs", "continue-on-error"}.intersection(required)
+    assert job['strategy']['matrix']['leg'] == ['debug', 'release']
+    assert driver_job()['needs'] == 'native'
+    assert job["runs-on"] == "windows-latest"
+    steps = job["steps"]
+    (checkout,) = (s for s in steps if s.get("uses", "").startswith("actions/checkout@"))
+    assert checkout["with"]["ref"] == "${{ github.sha }}"
+    sources = {s['if']: s['run'] for s in steps if 'test-windows-driver-source.ps1' in s.get('run', '')}
+    assert sources == {"matrix.leg == 'debug'": './scripts/test-windows-driver-source.ps1',
+                       "matrix.leg == 'release'": './scripts/test-windows-driver-source.ps1 -SourceReleaseOnly'}
+    assert all('continue-on-error' not in s for s in steps)
+    assert any("uv sync --frozen --no-install-project --no-dev" in step.get("run", "")
+               and step['if'] == "matrix.leg == 'release'" for step in steps)
+    upload = next(step for step in driver_job()['steps'] if step.get("with", {}).get("name", "").startswith("windows-cua-driver-production-"))
     assert upload["with"]["if-no-files-found"] == "error"
     assert upload["with"]["path"].strip().endswith("production/**")
+
+
+@pytest.mark.parametrize("path", [
+    ".github/workflows/windows-driver.yml",
+    ".github/workflows/desktop-shell.yml",
+    "tests/test_windows_driver_source_harness.py",
+    "desktop/scripts/windows_driver_evidence.py",
+])
+def test_driver_gate_changes_require_native_execution(path):
+    from scripts.ci_docs_only import scope_of
+    from scripts.ci_fast_pr import selected
+    from scripts.ci_scope import make_plan
+
+    scope = scope_of([("M", "100644", "100644", path)], True)
+    _, jobs = selected(scope)
+    assert "desktop-shell" in jobs
+    assert make_plan("PR", scope)["jobs"]["desktop-shell"] == "run"
+
+
+def test_driver_workflow_receives_actionlint_validation():
+    from scripts.ci_manifest_guard import WORKFLOW_NAMES
+
+    assert "windows-driver.yml" in WORKFLOW_NAMES
+
+
+@pytest.mark.parametrize('fault', [None, 'missing-leg', 'sha', 'run', 'attempt', 'source', 'duplicate', 'missing-case',
+                                   'missing-refusal', 'missing-verdict', 'failed-refusal', 'exe', 'capture', 'changed-receipt'])
+def test_receipt_index_binds_candidate_binary_and_native_results(tmp_path, fault):
+    binder = runpy.run_path(str(ROOT / 'desktop/scripts/windows_driver_evidence.py'))
+    sha = 'b' * 40
+    identity = {'sha': sha, 'run': '1234', 'attempt': '2'}
+    rootname = 'avibe-windows-driver-security-' + 'a' * 32
+    incoming = tmp_path / 'incoming'
+    debug, release = [incoming / role / rootname for role in ('debug', 'release')]
+    debug.mkdir(parents=True)
+    transport = release / 'logs/refusal-transport'
+    transport.mkdir(parents=True)
+    (release / 'production').mkdir()
+    binary = b'candidate exe'
+    digest = hashlib.sha256(binary).hexdigest()
+    common = dict(schema_version=1, avibe_head=sha, source_commit='upstream', source_archive='source.tgz',
+                  source_archive_sha256='archive hash', patch_0001={}, patch_0002={}, ordinary_profile={})
+    verdict = {'binary_sha256': digest, 'verdict': 'FAIL' if fault == 'failed-refusal' else 'PASS'}
+    dp = dict(common, expected_test_count=13, test_binaries=['core', 'platform'])
+    rp = dict(common, expected_test_count=0, test_binaries=[], production_binary_sha256=digest,
+              production_capture={}, native_refusal_transport=verdict)
+    write = binder['write']
+    write(debug / 'provenance.json', dp)
+    write(release / 'provenance.json', {**rp, 'source_commit': 'wrong' if fault == 'source' else 'upstream'})
+    (release / 'production/cua-driver.exe').write_bytes(b'other exe' if fault == 'exe' else binary)
+    (release / 'production/cua-driver.exe.sha256').write_text(digest)
+    write(release / 'production/capture.json', {'binary_sha256': 'wrong' if fault == 'capture' else digest})
+    if fault != 'missing-verdict':
+        write(transport / 'verdict.json', verdict)
+
+    def junit(path, name):
+        path.write_text(f'<testsuite tests="1" failures="0" skipped="0"><testcase name="{name}"/></testsuite>')
+
+    if fault != 'missing-refusal':
+        junit(transport / 'junit.xml', 'protected-window-daemon-core-sdk-and-positive-readback')
+    for i in range(12 if fault == 'missing-case' else 13):
+        junit(debug / f'junit-case{i}.xml', f'case{0 if fault == "duplicate" else i}')
+    junit(debug / binder['GUARD'], 'expected-test-count-and-no-skip-guard')
+    receipts = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in debug.glob('junit-*.xml')}
+    for role, root in zip(('debug', 'release'), (debug, release)):
+        stamp = binder['stamp'](root, role, identity)
+        if role == 'debug' and fault in identity:
+            stamp[fault] = 'other'
+        write(root / 'leg.json', stamp)
+    if fault == 'changed-receipt':
+        junit(debug / 'junit-case0.xml', 'changed')
+    if fault == 'missing-leg':
+        shutil.rmtree(debug)
+    if fault:
+        reasons = {
+            'missing-leg': 'Expected one evidence root', 'sha': 'leg identity', 'run': 'leg identity', 'attempt': 'leg identity',
+            'source': 'source or ordinary-user profile', 'duplicate': 'Duplicate native receipt',
+            'missing-case': 'Missing or extra native receipts', 'missing-refusal': 'junit.xml',
+            'missing-verdict': 'verdict.json', 'failed-refusal': 'source refusal verdict',
+            'exe': 'Production binary digest', 'capture': 'Production binary digest', 'changed-receipt': 'file hash',
+        }
+        with pytest.raises((ValueError, FileNotFoundError), match=reasons[fault]):
+            binder['bind'](incoming, tmp_path, identity)
+        assert not (tmp_path / rootname / 'candidate.json').exists()
+    else:
+        receipts[binder['TRANSPORT']] = hashlib.sha256((transport / 'junit.xml').read_bytes()).hexdigest()
+        binder['bind'](incoming, tmp_path, identity)
+        out = tmp_path / rootname
+        assert json.loads((out / 'candidate.json').read_text()) == {
+            'candidate_sha': sha, 'production_binary_sha256': digest, 'junit_sha256': receipts,
+        }
+        assert json.loads((out / 'provenance.json').read_text()) == {
+            **rp, 'expected_test_count': 13, 'test_binaries': dp['test_binaries'],
+        }
+        assert (out / 'production/cua-driver.exe').read_bytes() == binary and not (out / 'leg.json').exists()
 
 
 def test_windows_manifest_records_ordered_final_patch():
@@ -133,15 +247,14 @@ def test_native_evidence_upload_is_bounded():
     # the native job. Do not pretend that finding their implementation spelling
     # in a script proves they execute. This check owns only the published
     # artifact-name/path contract in the parsed workflow configuration.
-    workflow = yaml.safe_load((ROOT / ".github/workflows/desktop-shell.yml").read_text())
-    steps = workflow["jobs"]["shell"]["steps"]
+    steps = driver_job()["steps"]
     upload = next(
         step for step in steps if step.get("with", {}).get("name", "").startswith("windows-cua-driver-security-")
     )
     assert upload["with"]["if-no-files-found"] == "error"
     paths = upload["with"]["path"].splitlines()
-    assert len(paths) == 3
     assert [path.rsplit("*/", 1)[-1] for path in paths] == [
+        "candidate.json",
         "provenance.json",
         "junit-*.xml",
         "logs/**",

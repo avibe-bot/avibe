@@ -783,6 +783,61 @@ def test_oauth_retained_material_vocabulary_and_pairing_guard() -> None:
             )
 
 
+@pytest.mark.asyncio
+async def test_v8_renewal_evidence_is_bound_and_closed(tmp_path, monkeypatch):
+    store = EngineStateStore(tmp_path / "engine")
+    src = "src_fixture123"
+    name = "claude-account.json"
+    ref = store.bind_oauth_credential(src, "anthropic", name)
+    owned_file = {"type": "claude", "prefix": store.credential_metadata(ref)["prefix"]}
+    store.write_oauth_auth_file(name, owned_file)
+    client = EngineClient(EngineConnection("http://127.0.0.1:1", "fixture-management", "fixture-gateway"))
+    supervisor = SimpleNamespace(state_store=store, client_if_running=lambda: client)
+    adapter = CLIProxyEngineAdapter(supervisor=supervisor, state_store=store)
+    row = {"id": name, "name": name, "provider": "claude", "requires_sign_in": True,
+           "renewal_event": {"occurred_at": "2026-07-22T18:00:00Z"},
+           "refresh_error": {"code": "refresh_token_expired", "message": "Bearer never-record-this"},
+           "status_message": "invalid_grant"}
+    rows = [row]
+    def response(method, path, *, headers, timeout):
+        assert (method, path) == ("GET", "/v8/management/credentials")
+        assert headers == {"X-Management-Key": "fixture-management"}
+        return {"files": rows}
+    monkeypatch.setattr(client, "_request_json", response)
+
+    async def read():
+        return await adapter.subscription_sign_in_required({src: ("anthropic", ref)})
+
+    result = (await read())[src]
+    assert result.provider_code == "refresh_token_expired"
+    assert result.occurred_at.isoformat() == "2026-07-22T18:00:00+00:00"
+    assert "never-record-this" not in repr(result)
+    row["refresh_error"]["code"] = "untrusted-provider-text"
+    assert (await read())[src].provider_code is None
+    for flag in (False, None, "true"):
+        row["requires_sign_in"] = flag
+        assert await read() == {}
+    row["requires_sign_in"] = True
+    rows.append(dict(row))  # Ambiguous same-name inventory is not a binding.
+    assert await read() == {}
+    rows.pop()
+    row["name"] = "superseded.json"
+    assert await read() == {}
+    row["name"], row["provider"] = name, "codex"
+    assert await read() == {}
+    row["provider"] = "claude"
+    assert await adapter.subscription_sign_in_required({"src_other123": ("anthropic", ref)}) == {}
+
+    # Same filename, same provider, but another Source's grant. Even a swap
+    # during the inventory request is not authority to mark the original owner.
+    def swap_during_read(*args, **kwargs):
+        store.write_oauth_auth_file(name, {**owned_file, "prefix": "avibe-foreign"})
+        return response(*args, **kwargs)
+    monkeypatch.setattr(client, "_request_json", swap_during_read)
+    assert await read() == {}
+    assert await read() == {}
+
+
 def test_orphaned_oauth_cleanup_keeps_ref_until_deletes_are_confirmed(
     tmp_path: Path,
 ) -> None:
@@ -920,45 +975,45 @@ def test_packaged_manifest_matches_frozen_runtime_dependency_values(
     assert manifest == {
         "name": "cliproxyapi",
         "resolution": "resolved",
-        "version": "v8.0.63",
-        "asset_release_tag": "model-hub-engine-v8.0.63-1",
-        "source_sha": "6db7d4b839d86c5b24e17bbe73bcd4db18ef1b1a",
+        "version": "v8.1.7",
+        "asset_release_tag": "model-hub-engine-v8.1.7-1",
+        "source_sha": "47f18e4d82bd72f7d2b5ecf5ede93e4837a4625e",
         "assets": [
             {
                 "platform": "darwin-arm64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.0.63-1/CLIProxyAPI_8.0.63_darwin_aarch64.tar.gz",
-                "size_bytes": 44468823,
-                "sha256": "bceca45843057c8bce485b5a40359961e87a269916b5d21c40ec018ae2efb35d",
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.7-1/CLIProxyAPI_8.1.7_darwin_aarch64.tar.gz",
+                "size_bytes": 47792911,
+                "sha256": "92271de06204b4887861d489b9aa08a06ea0b4505c975a579290d3011b4a67d5",
             },
             {
                 "platform": "darwin-x64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.0.63-1/CLIProxyAPI_8.0.63_darwin_amd64.tar.gz",
-                "size_bytes": 47197024,
-                "sha256": "78424c8fe43ab644c3165b484d58bfe876f59512a7ccfd5ea1c7508041bd575c",
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.7-1/CLIProxyAPI_8.1.7_darwin_amd64.tar.gz",
+                "size_bytes": 50785869,
+                "sha256": "758801bbea72f695c0b4b14c8ef18f1ad672080936b5135ce3afefc4b616fda3",
             },
             {
                 "platform": "linux-amd64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.0.63-1/CLIProxyAPI_8.0.63_linux_amd64.tar.gz",
-                "size_bytes": 45003530,
-                "sha256": "7886c37ef76fbba0f1409bad98d9fe3114951149c43b69f06a6ecfa858361046",
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.7-1/CLIProxyAPI_8.1.7_linux_amd64.tar.gz",
+                "size_bytes": 48494052,
+                "sha256": "c540e4f2d9edaa8faa61a40e475fb2feff2edd249d1aa6283766b8f0fda6d863",
             },
             {
                 "platform": "linux-arm64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.0.63-1/CLIProxyAPI_8.0.63_linux_aarch64.tar.gz",
-                "size_bytes": 41295445,
-                "sha256": "c82844eca214b0a8679b77049667f9818401c3afd533fc5f260d1e2fa32f2480",
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.7-1/CLIProxyAPI_8.1.7_linux_aarch64.tar.gz",
+                "size_bytes": 44444909,
+                "sha256": "9236123e9cfd8bb1b881f16c89fbe1f65585e3aa55fef29fb2c6ee3a61afe855",
             },
             {
                 "platform": "windows-amd64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.0.63-1/CLIProxyAPI_8.0.63_windows_amd64.tar.gz",
-                "size_bytes": 45566109,
-                "sha256": "2f276e9dde93767d0674bd5c0edd6b5936d887d4bb08636e856ccdcfb4277e14",
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.7-1/CLIProxyAPI_8.1.7_windows_amd64.tar.gz",
+                "size_bytes": 49079911,
+                "sha256": "58b5aba691c778aa307bf57f4de78e86bf0e63c24ad640d8b97d0823f3d60230",
             },
             {
                 "platform": "windows-arm64",
-                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.0.63-1/CLIProxyAPI_8.0.63_windows_aarch64.tar.gz",
-                "size_bytes": 41572027,
-                "sha256": "46495fc44b2f7c9dedf03017f3ac5afe31ba8814553c3efdfbfc3b98d7f18ede",
+                "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.7-1/CLIProxyAPI_8.1.7_windows_aarch64.tar.gz",
+                "size_bytes": 44739485,
+                "sha256": "35b4c70d2c206a44bef93f839c9503c2ec19c4b98d474b107b30c9897988c03a",
             },
         ],
     }
@@ -1461,45 +1516,45 @@ def test_installing_projection_matches_live_owner_or_resumable_claim(
                 "darwin-arm64",
                 False,
                 "darwin-arm64",
-                44468823,
-                "bceca45843057c8bce485b5a40359961e87a269916b5d21c40ec018ae2efb35d",
-                "b31b25e54e4b98a6a15662efe8aff54bb403070992ec97063617f386bd70dcf5",
+                47792911,
+                "92271de06204b4887861d489b9aa08a06ea0b4505c975a579290d3011b4a67d5",
+                "c8117733b1c115875dd1cdee986825dc3d4943b88b450f3c3bade59137104007",
                 "cli-proxy-api",
             ),
             (
                 "darwin-x64",
                 False,
                 "darwin-x64",
-                47197024,
-                "78424c8fe43ab644c3165b484d58bfe876f59512a7ccfd5ea1c7508041bd575c",
-                "4a1cebddb05115dc6af9ece586adacfec87afc39c8bff5daaf2ef0a14a9ed8c6",
+                50785869,
+                "758801bbea72f695c0b4b14c8ef18f1ad672080936b5135ce3afefc4b616fda3",
+                "0429087b01b89ef2c60aba343ee29fa9139737338caf75f4a6f48ed661a1f0b2",
                 "cli-proxy-api",
             ),
             (
                 "linux-x64",
                 False,
                 "linux-amd64",
-                45003530,
-                "7886c37ef76fbba0f1409bad98d9fe3114951149c43b69f06a6ecfa858361046",
-                "0a01e2f05aa7367630111d52d9a2e527f7bac667efbdebae93b8c974104906e2",
+                48494052,
+                "c540e4f2d9edaa8faa61a40e475fb2feff2edd249d1aa6283766b8f0fda6d863",
+                "e0b4f7d59f52271dc03c99922affe0e57318703fb1ed928b28cb54a221e5c29f",
                 "cli-proxy-api",
             ),
             (
                 "linux-arm64",
                 False,
                 "linux-arm64",
-                41295445,
-                "c82844eca214b0a8679b77049667f9818401c3afd533fc5f260d1e2fa32f2480",
-                "ca332023300355013889984ffc56cf1ab430fcb2bd8583862a8578c80dabe77a",
+                44444909,
+                "9236123e9cfd8bb1b881f16c89fbe1f65585e3aa55fef29fb2c6ee3a61afe855",
+                "a9d5ef436f78f926861c3ea418e653c27d0c440cca0efc3baeb22821e85ab590",
                 "cli-proxy-api",
             ),
             (
                 "win32-x64",
                 False,
                 "windows-amd64",
-                45566109,
-                "2f276e9dde93767d0674bd5c0edd6b5936d887d4bb08636e856ccdcfb4277e14",
-                "3b4fe80c5b6a5086a9828c0c2aedb26a968d206e1d4e9923f84b9c6fdee33992",
+                49079911,
+                "58b5aba691c778aa307bf57f4de78e86bf0e63c24ad640d8b97d0823f3d60230",
+                "a296965e9395c2e32e933000418997c940949e49e4ef7dc60873dc3f46035e66",
                 "cli-proxy-api.exe",
             ),
             # x64 Python on Windows on Arm still gets the native engine.
@@ -1507,18 +1562,18 @@ def test_installing_projection_matches_live_owner_or_resumable_claim(
                 "win32-x64",
                 True,
                 "windows-arm64",
-                41572027,
-                "46495fc44b2f7c9dedf03017f3ac5afe31ba8814553c3efdfbfc3b98d7f18ede",
-                "6fabeace9fc6f0be03711e01f57b110af4c1a2c46b11f5fddfd766f59119984c",
+                44739485,
+                "35b4c70d2c206a44bef93f839c9503c2ec19c4b98d474b107b30c9897988c03a",
+                "e12705d19dbd7e0bad555d90477a5ad134df564f4d15e499b9fb5ce1a085fda9",
                 "cli-proxy-api.exe",
             ),
             (
                 "win32-arm64",
                 True,
                 "windows-arm64",
-                41572027,
-                "46495fc44b2f7c9dedf03017f3ac5afe31ba8814553c3efdfbfc3b98d7f18ede",
-                "6fabeace9fc6f0be03711e01f57b110af4c1a2c46b11f5fddfd766f59119984c",
+                44739485,
+                "35b4c70d2c206a44bef93f839c9503c2ec19c4b98d474b107b30c9897988c03a",
+                "e12705d19dbd7e0bad555d90477a5ad134df564f4d15e499b9fb5ce1a085fda9",
                 "cli-proxy-api.exe",
             ),
     ],
@@ -1866,6 +1921,21 @@ def test_config_generation_is_private_and_never_logs_secrets(
     secrets_path = instance_dir / "runtime-secrets.json"
     secrets_path.chmod(0o644)
     with pytest.raises(EngineStateError, match="runtime secret permissions are unsafe"):
+        store.prepare_instance("install-1")
+
+
+def test_engine_server_identity_migration_keeps_legacy_credentials(tmp_path: Path) -> None:
+    store = EngineStateStore(tmp_path / "state")
+    directory, initial = store.prepare_instance("install-1")
+    path = directory / "runtime-secrets.json"
+    legacy = {"management_key": initial.management_key, "gateway_token": initial.gateway_token}
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    _, migrated = store.prepare_instance("install-1")
+    assert migrated.management_key == initial.management_key
+    assert migrated.gateway_token == initial.gateway_token
+    assert EngineStateStore(store.root).prepare_instance("install-1")[1] == migrated
+    path.write_text(json.dumps({**legacy, "server_id": "invalid"}), encoding="utf-8")
+    with pytest.raises(EngineStateError, match="invalid engine server identity"):
         store.prepare_instance("install-1")
 
 
@@ -2941,7 +3011,11 @@ def test_shipped_api_key_vendor_catalog_matches_its_schema() -> None:
 
 
 @pytest.mark.parametrize("vendor,protocol,snippet", [
-    ("deepseek", "openai_chat", "summary"), ("tavily", "search", "content"), ("exa", "search", "highlights"),
+    ("deepseek", "openai_chat", "summary"),
+    ("tavily", "search", "content"),
+    ("exa", "search", "highlights"),
+    ("keenable", "search", "snippet"),
+    ("keenable-public", "search", "snippet"),
 ])
 def test_search_catalog_maps_only_snippets_without_page_text_or_surcharges(vendor, protocol, snippet) -> None:
     """The bundled wire mapping is the owner of what S2 may request: no paid page text.
@@ -2952,7 +3026,7 @@ def test_search_catalog_maps_only_snippets_without_page_text_or_surcharges(vendo
     service = search_service(vendor, protocol)
     assert set(service["request"]) == (
         {"method", "query", "results"} | ({"highlights"} if vendor == "exa" else set())
-        | ({"defaults"} if vendor in {"exa", "tavily"} else set())
+        | ({"defaults"} if vendor in {"exa", "tavily", "keenable", "keenable-public"} else set())
     )
     assert set(service["result"]) == {"results", "url", "title", "snippet", "page_age"} | (
         {"reported_cost"} if vendor == "exa" else set()
@@ -3008,14 +3082,22 @@ def test_search_query_limits_use_only_documented_vendor_bounds() -> None:
     assert {
         entry.id: entry.search["limits"]["query_max_chars"]
         for entry in api_key_vendor_catalog() if entry.search is not None
-    } == {"deepseek": 128, "tavily": None, "exa": None, "exa-mcp": None, "parallel-mcp": None}
+    } == {
+        "deepseek": 128,
+        "tavily": None,
+        "exa": None,
+        "keenable": None,
+        "exa-mcp": None,
+        "parallel-mcp": None,
+        "keenable-public": None,
+    }
 
 
 def test_only_deepseek_search_auto_enrolls_model_sources() -> None:
     enrolled = [entry.id for entry in api_key_vendor_catalog() if entry.search and entry.search.get("auto_enroll")]
     assert enrolled == ["deepseek"]
     assert search_service("deepseek", "openai_chat")["auto_enroll"] is True
-    for vendor in ("tavily", "exa"):
+    for vendor in ("tavily", "exa", "keenable"):
         assert "auto_enroll" not in search_service(vendor, "search")
 
 
@@ -3037,7 +3119,7 @@ def test_model_search_auto_enrollment_matches_schema_and_runtime(auto_enroll) ->
             _validate_search_catalog(row["search"], protocol="openai_chat")
 
 
-@pytest.mark.parametrize("vendor", ["deepseek", "tavily", "exa"])
+@pytest.mark.parametrize("vendor", ["deepseek", "tavily", "exa", "keenable"])
 @pytest.mark.parametrize("results_max", [1, 5, 100, 101, 0, -1, True, 1.5, "100", None])
 def test_search_catalog_results_ceiling_matches_schema_and_runtime(vendor, results_max) -> None:
     catalog = json.loads(Path("vibe/data/api_key_vendors.json").read_text(encoding="utf-8"))
@@ -3054,6 +3136,52 @@ def test_search_catalog_results_ceiling_matches_schema_and_runtime(vendor, resul
     else:
         with pytest.raises(ValueError, match="results maximum"):
             _validate_search_catalog(row["search"], protocol=row["protocol"])
+
+
+@pytest.mark.parametrize(("headers", "valid"), [
+    ({"X-Keenable-Title": "Avibe"}, True),
+    ({}, True),
+    ({"Authorization": "Bearer secret"}, False),
+    ({"x-api-key": "secret"}, False),
+    ({"Cookie": "sid=1"}, False),
+    ({"Host": "evil.invalid"}, False),
+    ({"Mcp-Session-Id": "abc"}, False),
+    ({"X-Test": "bad\r\nvalue"}, False),
+    ({"": "blank-key"}, False),
+    ({"X-Num": 1}, False),
+    (["X-Keenable-Title"], False),
+])
+def test_search_catalog_static_headers_validation(headers, valid) -> None:
+    catalog = json.loads(Path("vibe/data/api_key_vendors.json").read_text(encoding="utf-8"))
+    row = next(row for row in catalog if row["id"] == "keenable-public")
+    row["search"]["headers"] = headers
+    if valid:
+        assert _validate_search_catalog(row["search"], protocol="search", built_in=True)["headers"] == headers
+    else:
+        with pytest.raises(ValueError, match="headers"):
+            _validate_search_catalog(row["search"], protocol="search", built_in=True)
+
+
+@pytest.mark.parametrize(("privacy", "valid"), [
+    ({"provider": "Keenable", "url": "https://docs.keenable.ai/data-privacy"}, True),
+    ({"provider": "", "url": "https://docs.keenable.ai/data-privacy"}, False),
+    ({"provider": "Keenable", "url": "http://docs.keenable.ai/data-privacy"}, False),
+    ({"provider": "Keenable", "url": "javascript:alert(1)"}, False),
+    ({"provider": "Keenable"}, False),
+    ({"provider": "Keenable", "url": "https://docs.keenable.ai/data-privacy", "extra": 1}, False),
+    ("https://docs.keenable.ai/data-privacy", False),
+])
+def test_search_catalog_privacy_metadata_matches_schema_and_runtime(privacy, valid) -> None:
+    catalog = json.loads(Path("vibe/data/api_key_vendors.json").read_text(encoding="utf-8"))
+    row = next(row for row in catalog if row["id"] == "keenable")
+    row["search"]["privacy"] = privacy
+    schema = json.loads(Path("vibe/data/api_key_vendors.schema.json").read_text(encoding="utf-8"))
+    assert Draft7Validator(schema).is_valid([row]) is valid
+    if valid:
+        assert _validate_search_catalog(row["search"], protocol="search")["privacy"] == privacy
+    else:
+        with pytest.raises(ValueError, match="privacy"):
+            _validate_search_catalog(row["search"], protocol="search")
 
 
 @pytest.mark.parametrize(
@@ -5743,7 +5871,7 @@ def test_adapter_enforces_origin_and_returns_raw_outcomes(tmp_path: Path) -> Non
         assert free_text_outcome.error_code is None
         assert "account_banned" not in (free_text_outcome.redacted_message or "")
         assert "upstream-secret" not in (free_text_outcome.redacted_message or "")
-        assert classify_outcome(free_text_outcome).reason == "credential_revoked"
+        assert classify_outcome(free_text_outcome).reason == "request_refused"
         redirected = await adapter.invoke("src_fixture123", "redirected", {}, False, "codex")
         redirect_outcome = await redirected.outcome()
         assert redirect_outcome.kind is RawOutcomeKind.HTTP_ERROR

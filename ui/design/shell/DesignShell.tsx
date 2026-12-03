@@ -10,6 +10,7 @@ import { AskTurnOffStateOverride, type AskTurnOffState } from '@/lib/useAskTurnO
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
 import { StatusContext, type RuntimeStatus } from '@/context/StatusContext';
 import { ThemeContext } from '@/context/ThemeContext';
+import { useTranslation } from 'react-i18next';
 import { ToastProvider } from '@/context/ToastProvider';
 import { UnsavedChangesContext } from '@/context/unsavedChangesContext';
 import { WindowManagerContext, type WindowManagerValue } from '@/context/WindowManagerContext';
@@ -19,6 +20,8 @@ import type { VaultRequest } from '@/context/ApiContext';
 import { isReviewableVaultRequest } from '@/lib/vaultPendingRequests';
 import { WorkbenchProjectsContext, type WorkbenchProjectsTree } from '@/context/WorkbenchProjectsContext';
 import { unreadByCategory } from '@/lib/notificationPreferences';
+import { MacShowAppActionsContext } from '@/lib/macShowApp';
+import { DesktopNotificationActionsContext } from '@/context/DesktopNotificationActionsContext';
 
 import type { DesignTheme, FrameRoute } from '../frame';
 
@@ -33,6 +36,20 @@ function inert<T extends object>(known: Partial<T>): T {
       return () => Promise.resolve(null);
     },
   }) as T;
+}
+
+function notificationActions(preference: WorkbenchFixtures['desktopNotifications']) {
+  if (!preference) return undefined;
+  let enabled = preference.enabled;
+  return {
+    get: async () => enabled,
+    set: async (value: boolean) => {
+      if (preference.failSave) throw new Error('Design notification preference save rejected');
+      enabled = value;
+      return enabled;
+    },
+    authorization: async () => preference.authorization,
+  };
 }
 
 /** The Bots' Sessions, which the Inbox files under Bots rather than Sessions. */
@@ -68,7 +85,13 @@ function pendingVaultRequestsValue(fixtures: WorkbenchFixtures): PendingVaultReq
 
 function statusValue(fixtures: WorkbenchFixtures) {
   const status: RuntimeStatus = fixtures.status ?? {};
-  return { status, health: true, refreshStatus: () => Promise.resolve(status), control: () => Promise.resolve(null) };
+  return {
+    status,
+    health: true,
+    refreshStatus: () => Promise.resolve(status),
+    control: () => Promise.resolve(null),
+    controlPending: fixtures.statusControlPending ?? null,
+  };
 }
 
 function projectsValue(fixtures: WorkbenchFixtures): WorkbenchProjectsTree {
@@ -131,10 +154,13 @@ export function DesignShell({
   theme?: DesignTheme;
   children: ReactNode;
 }) {
+  const { t } = useTranslation();
   const inbox = useMemo(() => inboxValue(fixtures), [fixtures]);
+  const initialToasts = useMemo(() => fixtures.toasts?.map((each) => ({ message: t(each.key, each.values), type: each.type })), [fixtures, t]);
   const pendingVaultRequests = useMemo(() => pendingVaultRequestsValue(fixtures), [fixtures]);
   const projects = useMemo(() => projectsValue(fixtures), [fixtures]);
   const status = useMemo(() => statusValue(fixtures), [fixtures]);
+  const desktopNotifications = useMemo(() => notificationActions(fixtures.desktopNotifications), [fixtures.desktopNotifications]);
   const themeValue = useMemo(() => ({ mode: theme, resolvedTheme: theme, setMode: () => {}, cycleMode: () => {} }), [theme]);
   const authorization = useMemo(
     () => ({
@@ -149,7 +175,9 @@ export function DesignShell({
   return (
     <MemoryRouter initialEntries={[route]}>
       <FixturesContext.Provider value={fixtures}>
-      <ToastProvider>
+      <MacShowAppActionsContext.Provider value={fixtures.desktopShowEntry ? { supported: true, install: async () => {}, status: async () => false } : undefined}>
+      <DesktopNotificationActionsContext.Provider value={desktopNotifications}>
+      <ToastProvider initial={initialToasts}>
         <ApiProvider>
           <InstanceAuthorizationContext.Provider value={authorization}>
           <AskTurnOffStateOverride.Provider value={fixtures.askTurnOff ?? UNAVAILABLE}>
@@ -178,6 +206,8 @@ export function DesignShell({
           </InstanceAuthorizationContext.Provider>
         </ApiProvider>
       </ToastProvider>
+      </DesktopNotificationActionsContext.Provider>
+      </MacShowAppActionsContext.Provider>
       </FixturesContext.Provider>
     </MemoryRouter>
   );

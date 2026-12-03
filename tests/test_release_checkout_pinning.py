@@ -9,6 +9,8 @@ from tests.test_desktop_release import workflow
 
 TOOLING = (
     "scripts/desktop_release.py",
+    "scripts/certum_signing.py",
+    "scripts/windows_bundle_receipt.py",
     "scripts/github_release.py",
     "scripts/release_package_version.py",
     "gh release",
@@ -43,7 +45,13 @@ def test_release_tooling_never_runs_from_an_unpinned_checkout():
         "signpath-test-build",
         "resolve-desktop-release",
         "build-assets",
+        "release-backstop",
+        "sign-outer",
+        "finalize-inner-windows",
+        "sign-inner",
+        "bundle-windows",
         "certum-windows-sign",
         "stage-desktop",
+        "announce-stable",
         "release",
     }

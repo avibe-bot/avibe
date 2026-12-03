@@ -35,6 +35,23 @@ def _clear_web_push_delivery_dispositions():
     yield
 
 
+def test_api_cache_default_covers_answers_outside_request_hooks():
+    from fastapi.testclient import TestClient
+
+    probe = ui_server._UIApp()
+
+    @probe.get("/api/broken")
+    async def broken():
+        raise RuntimeError("test server error")
+
+    with TestClient(probe, raise_server_exceptions=False) as client:
+        for path, status in (("/api/broken", 500), ("/api/missing", 404)):
+            response = client.get(path)
+            assert response.status_code == status
+            assert response.headers.get_list("cache-control") == ["private, no-store"]
+        assert "cache-control" not in client.get("/missing").headers
+
+
 @pytest.mark.parametrize("dispatch", [False, True])
 def test_compat_exception_log_preserves_error_and_request_metadata(caplog, dispatch):
     error = RuntimeError("diagnostic failure")
@@ -443,7 +460,7 @@ def test_websocket_echo_is_disabled_by_default(monkeypatch):
     monkeypatch.delenv("VIBE_UI_ENABLE_WS_ECHO", raising=False)
 
     with pytest.raises(WebSocketDisconnect) as exc:
-        with app.test_client().websocket_connect("/ws/echo"):
+        with app.test_client().websocket_connect("ws://127.0.0.1/ws/echo", headers={TEST_REMOTE_ADDR_HEADER: "127.0.0.1"}):
             pass
 
     assert exc.value.code == 1008
@@ -452,7 +469,7 @@ def test_websocket_echo_is_disabled_by_default(monkeypatch):
 def test_websocket_echo_smoke_when_enabled(monkeypatch):
     monkeypatch.setenv("VIBE_UI_ENABLE_WS_ECHO", "1")
 
-    with app.test_client().websocket_connect("/ws/echo") as websocket:
+    with app.test_client().websocket_connect("ws://127.0.0.1/ws/echo", headers={TEST_REMOTE_ADDR_HEADER: "127.0.0.1"}) as websocket:
         websocket.send_text("hello")
 
         assert websocket.receive_text() == "echo: hello"
@@ -2330,7 +2347,7 @@ def test_config_api_carries_why_the_model_hub_leaves_a_backend_no_model(
     monkeypatch, tmp_path, hub_switch, gateway_enabled, source_channel, blocks
 ):
     """The Backends page shows the server's answer; it keeps no rule of its own."""
-    from modules.agents.catalog import NATIVE_CLI_BACKENDS
+    from config.v2_config import MODEL_HUB_NATIVE_BACKENDS
     from tests.scenario_harness.model_hub import source
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
@@ -2339,7 +2356,7 @@ def test_config_api_carries_why_the_model_hub_leaves_a_backend_no_model(
 
     config = api.save_config(_full_config_payload())
     # The gateway turns off only while no native backend is in Hub mode (``runtime_in_use``).
-    for backend in NATIVE_CLI_BACKENDS:
+    for backend in MODEL_HUB_NATIVE_BACKENDS:
         config.model_hub.agents[backend].mode = "direct"
     config.model_hub.enabled = gateway_enabled
     if source_channel is not None:
@@ -2919,7 +2936,9 @@ def test_terminal_restart_failure_does_not_block_config_restart_retry(monkeypatc
     assert scheduled == [{"delay_seconds": 0.0, "trigger": "web-ui-config", "scope": "service"}]
 
 
-def test_static_ui_assets_use_cache_headers(monkeypatch, tmp_path):
+@pytest.mark.parametrize('ships', [False, True])
+def test_static_ui_assets_use_cache_headers(monkeypatch, tmp_path, ships):
+    monkeypatch.setattr(ui_server.device_channel_release, 'SHIPS_V1', ships)
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
     ui_dist = tmp_path / "dist"
     assets_dir = ui_dist / "assets"
@@ -2935,6 +2954,14 @@ def test_static_ui_assets_use_cache_headers(monkeypatch, tmp_path):
     manifest_response = client.get("/manifest.webmanifest")
     index_response = client.get("/")
     spa_response = client.get("/workbench/session-1")
+    expected_marks = ['1'] if ships else []
+    assert index_response.headers.get_list('x-avibe-workbench') == expected_marks
+    assert spa_response.headers.get_list('x-avibe-workbench') == expected_marks
+    assert index_response.content == spa_response.content == b'<html></html>'
+    assert 'x-avibe-workbench' not in asset_response.headers
+    assert 'x-avibe-workbench' not in client.get('/manifest.webmanifest', headers={'X-Avibe-Workbench':'1'}).headers
+    partial = client.get('/index.html', headers={'Range':'bytes=0-3'})
+    assert partial.status_code == 206 and 'x-avibe-workbench' not in partial.headers
 
     assert asset_response.status_code == 200
     assert asset_response.headers["Cache-Control"] == "public, max-age=31536000, immutable"
@@ -2944,6 +2971,27 @@ def test_static_ui_assets_use_cache_headers(monkeypatch, tmp_path):
     assert index_response.headers["Cache-Control"] == "no-store, private"
     assert spa_response.status_code == 200
     assert spa_response.headers["Cache-Control"] == "no-store, private"
+
+
+def test_non_workbench_html_cannot_supply_its_own_mark(monkeypatch):
+    monkeypatch.setattr(ui_server.device_channel_release, 'SHIPS_V1', True)
+    from starlette.responses import HTMLResponse
+
+    # Exercise the same final send guard with a simulated untrusted upstream.
+    test_app = ui_server._UIApp()
+
+    async def upstream():
+        response = HTMLResponse('user content', headers={'X-Avibe-Workbench': '1'})
+        response.headers.append('X-Avibe-Workbench', '1')
+        return response
+
+    for path in ('/show/example', '/p/example', '/proxy/example'):
+        test_app.add_api_route(path, upstream, methods=['GET'])
+    client = test_app.test_client()
+    for path in ('/show/example', '/p/example', '/proxy/example'):
+        response = client.get(path, headers={'X-Avibe-Workbench': '1'})
+        assert response.status_code == 200 and response.text == 'user content'
+        assert response.headers.get_list('x-avibe-workbench') == []
 
 
 def test_spa_load_opened_by_a_notification_is_logged(monkeypatch, tmp_path, caplog):
@@ -3841,9 +3889,16 @@ def test_wechat_qr_poll_blocks_restart_when_credential_persist_fails(monkeypatch
     assert bound_users == []
 
 
+def _unbound_push_install():
+    from config.v2_config import V2Config
+
+    V2Config.default().save()
+    ensure_sqlite_state()
+
+
 def test_web_push_subscription_routes_roundtrip(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    ensure_sqlite_state()
+    _unbound_push_install()
 
     client = app.test_client()
     headers = csrf_headers(client)
@@ -3897,7 +3952,7 @@ def test_web_push_disable_retires_a_racing_rotation_for_same_device(monkeypatch,
     from storage.db import create_sqlite_engine
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    ensure_sqlite_state()
+    _unbound_push_install()
     client = app.test_client()
     headers = csrf_headers(client)
     old = {
@@ -3950,7 +4005,7 @@ def test_web_push_status_sync_disables_previous_endpoint_for_same_device(monkeyp
     from storage.db import create_sqlite_engine
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    ensure_sqlite_state()
+    _unbound_push_install()
 
     client = app.test_client()
     headers = csrf_headers(client)
@@ -4008,7 +4063,7 @@ def test_web_push_status_sync_disables_client_known_previous_endpoint(monkeypatc
     from storage.db import create_sqlite_engine
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    ensure_sqlite_state()
+    _unbound_push_install()
 
     client = app.test_client()
     headers = csrf_headers(client)
@@ -4075,7 +4130,7 @@ def test_web_push_status_sync_does_not_reenable_disabled_endpoint(
     from storage.models import web_push_subscriptions
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    ensure_sqlite_state()
+    _unbound_push_install()
 
     client = app.test_client()
     headers = csrf_headers(client)
@@ -4127,7 +4182,7 @@ def test_web_push_background_rotation_preserves_logout_opt_out(monkeypatch, tmp_
     from storage.db import create_sqlite_engine
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    ensure_sqlite_state()
+    _unbound_push_install()
 
     client = app.test_client()
     headers = csrf_headers(client)
@@ -4211,7 +4266,7 @@ def test_web_push_unsubscribe_is_scoped_to_current_user(monkeypatch, tmp_path):
 
 def test_web_push_test_route_sends_to_enabled_subscriptions(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    ensure_sqlite_state()
+    _unbound_push_install()
 
     sends = []
     monkeypatch.setattr(
@@ -4277,7 +4332,7 @@ def test_web_push_test_route_recomputes_badge_inside_owner_lock(
     from storage.db import create_sqlite_engine
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    ensure_sqlite_state()
+    _unbound_push_install()
     endpoint = f"https://avibe.bot/api/push/apns/{'E' * 43}"
     engine = create_sqlite_engine()
     with engine.begin() as conn:
@@ -4415,7 +4470,7 @@ def test_web_push_status_reads_cross_process_delivery_dispositions(monkeypatch, 
 
 def test_web_push_test_route_targets_current_endpoint_only(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    ensure_sqlite_state()
+    _unbound_push_install()
 
     sends = []
     monkeypatch.setattr(

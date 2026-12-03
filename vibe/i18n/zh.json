@@ -12,6 +12,10 @@
     "enableOnDevice": "能接收这条的手机都关着「闹钟与提醒」。先请用户在「设备」中打开，再发新的闹钟或提醒。"
   },
   "storage": {
+    "startup": {
+      "insufficientSpace": "磁盘空间不够，Avibe 没有启动。请在 {path} 所在的磁盘上腾出至少 {need}，然后重试。",
+      "insufficientSpaceUnchanged": "磁盘空间不够，Avibe 没有启动，数据没有改动。请在 {path} 所在的磁盘上腾出至少 {need}，然后重试。"
+    },
     "notice": {
       "epoch3BackupSkipped": "磁盘空间快满了，这次更新数据库时没有另存备份。你仍然可以装回 3.2.6；3.2.5 及更早的版本无法再打开这个数据库。建议腾出一些磁盘空间。"
     }
@@ -56,7 +60,13 @@
     "title": "复刻 {title}",
     "titleUntitled": "复刻"
   },
+  "session": {
+    "untitled": "未命名会话"
+  },
   "show": {
+    "systemEntry": {
+      "defaultTitle": "Show Page"
+    },
     "event": {
       "acceptanceUnknown": "Show 事件可能仍在处理中，未在本地重复提交。",
       "dispatchFailed": "Show 事件已记录，但未能投递对应的 Agent turn。",
@@ -213,6 +223,8 @@
     },
     "notice": {
       "failed": "[Avibe Harness] 后台任务「{name}」执行失败。",
+      "taskFailedFallback": "定时任务「{name}」执行失败，没有会话接手处理。",
+      "watchFailedFallback": "Watch「{name}」运行失败，没有会话接手处理。",
       "watchProcessingFailed": "[Avibe Harness] Watch「{name}」已检测到事件,但 Agent 处理失败。",
       "watchFailureReportFailed": "[Avibe Harness] Watch「{name}」因 waiter 失败而停止,但 Agent 未能报告该故障。",
       "watchCircuitRepairFailed": "[Avibe Harness] Watch「{name}」的熔断修复 Agent Run 失败，Watch 将保持暂停。",
@@ -409,6 +421,14 @@
         "hint": "请选择使用相同 backend 的已启用 Agent 作为覆盖项。"
       }
     },
+    "conversationReset": {
+      "divider": "已重置对话",
+      "session_reset_not_bot": "只能重置伙伴的对话。",
+      "session_reset_unsupported_backend": "这个伙伴的后端无法重置对话。",
+      "session_reset_busy": "对话正在重置，请稍后再试。",
+      "session_reset_stop_failed": "当前轮次未能停止，对话没有重置。",
+      "session_reset_unavailable": "暂时无法重置对话，请稍后再试。"
+    },
     "sessionArchived": "该会话已归档，无法再修改。",
     "sessionArchiveUnavailable": "Avibe 控制器当前不可用，暂时无法归档该会话。请稍后重试。",
     "projectAccessDenied": "你没有权限在这个项目中创建会话。",
@@ -485,6 +505,8 @@
       "bot_main_not_removable": "主伙伴不能移出。",
       "bot_main_avatar": "主伙伴始终使用 Vibey 吉祥物头像，不能更换。",
       "bot_hide_details_invalid": "「隐藏细节」只能是开或关。",
+      "bot_reply_while_working_invalid": "「中途回复」只能是开或关。",
+      "bot_update_invalid": "这次伙伴更新无效。",
       "bot_main_unavailable": "主伙伴暂时不可用。"
     },
     "agentNameValidation": {
@@ -526,6 +548,7 @@
       "opencode": "请启用 OpenCode backend，安装 OpenCode CLI，或设置 OPENCODE_CLI_PATH。",
       "claude": "请启用 Claude Code backend，并确认 Claude Code CLI 路径已配置。",
       "codex": "请启用 Codex backend，安装 Codex CLI，或设置 CODEX_CLI_PATH。",
+      "antigravity": "请启用 Antigravity backend，安装 Antigravity CLI（agy），或配置其 CLI 路径。",
       "generic": "请在 Agent 设置里选择一个已启用的 Agent，或启用该 Agent 使用的 backend。"
     },
     "processMessageFailed": "出错：{error}",
@@ -559,6 +582,16 @@
     "codexCliPermissionDenied": "系统不允许运行 Codex CLI，因此 Codex 无法启动。仅重试无法解决。请让 Codex CLI 可以执行，或重新安装 Codex，然后重试这条输入。",
     "codexCliNotFound": "找不到 Codex CLI，因此 Codex 无法启动。请在设置的“后端”页面安装 Codex 或设置其 CLI 路径，然后重试这条输入。",
     "agentRuntimeRetired": "{agent} 已关闭或 Avibe 正在停止，这条消息没有开始执行。请在 {agent} 启用后重新发送。",
+    "antigravityAuthRequired": "Antigravity 需要登录：{detail}",
+    "antigravityVerificationRequired": "Antigravity 账号还需要在 Google 完成一次验证。请在终端运行一次 `agy`，按提示完成后再重试。\n\n{detail}",
+    "antigravityCapabilityMissing": "当前 Antigravity CLI（agy）版本不支持 Avibe 需要的功能，请升级后重试。",
+    "antigravityCliNotFound": "找不到 Antigravity CLI：{detail}",
+    "antigravityLaunchFailed": "Antigravity CLI 启动失败：{detail}",
+    "antigravityError": "Antigravity 错误：{detail}",
+    "antigravityTurnIncomplete": "Antigravity 这次回复没有完成（{reason}）。",
+    "antigravityTurnRefused": "模型服务商拦截了这次请求。请重新发送消息，或换一种说法。",
+    "antigravityTurnUnexpectedStop": "Antigravity 意外结束了这次回复（{reason}）。",
+    "antigravityTurnMissingStopReason": "Antigravity 没有正常结束这次回复。",
     "codexResponseTooLarge": "Codex 返回的响应超过 {limitMiB} MiB，此连接无法继续。请检查或升级 Codex 后重试。",
     "opencodeRuntimeConfigInvalid": "OpenCode 无法启动，因为 OPENCODE_CONFIG_CONTENT 无效。请修正运行时配置后重试。",
     "opencodeDirectoryBootstrapTimeout": "OpenCode 仍在完成首次准备，请稍后重新发送消息。",
@@ -571,7 +604,6 @@
     "opencodeEmptyResponse": "OpenCode 已结束，但没有产出模型回复。Provider：{provider}；模型：{model}；推理强度：{variant}。这次运行里 OpenCode 没有暴露服务商错误。",
     "opencodeProviderRuntimeError": "OpenCode 服务商请求失败。Provider：{provider}；模型：{model}；推理强度：{variant}。详情：{detail}",
     "opencodeBackendError": "OpenCode 错误：{error}",
-    "opencodeActiveTurnTimeout": "OpenCode 在配置的 active-turn 上限内没有产出结果（{seconds} 秒），原生 Turn 已中止。",
     "opencodePollTransportFailure": "OpenCode 连续 {count} 次轮询失败，运行时不可达；原生 Turn 已中止并记为失败。"
   },
   "success": {
@@ -615,28 +647,28 @@
   },
   "update": {
     "actionUnavailable": "这条消息当前无法执行更新操作。",
-    "alreadyInProgress": "升级已在进行中，请稍等。",
-    "alreadyInProgressShort": "升级已在进行中",
-    "alreadyInProgressWarning": "⚠️ 升级已在进行中，请稍等。",
+    "alreadyInProgress": "更新已在进行中，请稍等。",
+    "alreadyInProgressShort": "更新已在进行中",
+    "alreadyInProgressWarning": "⚠️ 更新已在进行中，请稍等。",
     "alreadyUpToDate": "已经是最新版本。",
     "latestVersionSlack": "✅ 当前已经是最新版本。",
     "checkFailed": "检查更新失败，请稍后重试。",
     "infoUnavailable": "更新信息不可用，请稍后重试。",
-    "upgradeFailed": "升级失败，请检查日志。",
-    "downloadHelp": "如果无法访问 PyPI 或下载其依赖（包括在中国大陆），请在终端设置 HTTPS 代理后重试：{proxyCommand}\n也可以明确选择你信任的索引：{indexCommand}\n请把示例地址换成实际代理或可信索引地址。这些变量必须设置在执行升级的终端中，仅在浏览器中设置无效。固定版本不等于验证依赖文件的真实性。",
-    "upgradeFailedShort": "升级失败",
-    "upgradeFailedSlack": "❌ *升级失败*\n\n请检查日志获取详情。",
+    "upgradeFailed": "更新失败，请检查日志。",
+    "downloadHelp": "如果无法访问 PyPI 或下载其依赖（包括在中国大陆），请在终端设置 HTTPS 代理后重试：{proxyCommand}\n也可以明确选择你信任的索引：{indexCommand}\n请把示例地址换成实际代理或可信索引地址。这些变量必须设置在执行更新的终端中，仅在浏览器中设置无效。固定版本不等于验证依赖文件的真实性。",
+    "upgradeFailedShort": "更新失败",
+    "upgradeFailedSlack": "❌ *更新失败*\n\n请检查日志获取详情。",
     "stableLauncherRepairInstruction": "从已激活的启动器运行 `{repairCommand}`",
     "stableLauncherRepairPowerShellInstruction": "请在 PowerShell 中从已激活的启动器运行 `{repairCommand}`",
-    "stableLauncherActivationFailed": "升级已激活新版本，但无法移动稳定启动器 {launcher}：{reason}\n请先处理所报告的原因，然后{repairInstruction}，以修复其余仍受管理的稳定启动器。",
-    "stableLauncherActivationPermissionDenied": "升级已激活新版本，但无法移动稳定启动器 {launcher}，因为启动器文件或目录不可写（{reason}）。请先修正其权限或所有者，然后{repairInstruction}。",
-    "stableLauncherActivationChanged": "升级已激活新版本，但无法移动稳定启动器 {launcher}，因为它在发现后发生了变化，因此该启动器保持原样。请检查该启动器并确认其目标或安装状态；如有需要先处理它，然后{repairInstruction}，以修复其他仍受管理的稳定启动器。",
+    "stableLauncherActivationFailed": "更新已激活新版本，但无法移动稳定启动器 {launcher}：{reason}\n请先处理所报告的原因，然后{repairInstruction}，以修复其余仍受管理的稳定启动器。",
+    "stableLauncherActivationPermissionDenied": "更新已激活新版本，但无法移动稳定启动器 {launcher}，因为启动器文件或目录不可写（{reason}）。请先修正其权限或所有者，然后{repairInstruction}。",
+    "stableLauncherActivationChanged": "更新已激活新版本，但无法移动稳定启动器 {launcher}，因为它在发现后发生了变化，因此该启动器保持原样。请检查该启动器并确认其目标或安装状态；如有需要先处理它，然后{repairInstruction}，以修复其他仍受管理的稳定启动器。",
     "deferredActivationLog": "延迟激活助手会将结果记录到 {logPath}。",
     "updating": "正在更新 Avibe...",
     "updatingSlack": "⏳ *正在更新 Avibe...*\n\n请稍等，服务稍后会重启。",
-    "restartRequired": "升级完成，请重启 Avibe。",
-    "restartRequiredShort": "升级完成 - 需要重启",
-    "restartRequiredSlack": "✅ *升级完成*\n\n请重启 Avibe 以应用更新。",
+    "restartRequired": "更新完成，请重启 Avibe。",
+    "restartRequiredShort": "更新完成 - 需要重启",
+    "restartRequiredSlack": "✅ *更新完成*\n\n请重启 Avibe 以应用更新。",
     "postUpdateVersionMismatch": "❌ Avibe 更新没有生效。尝试更新到 {target}，但服务仍在运行 {current}。已暂停这个版本的自动重试，请检查安装路径和重启日志。",
     "updated": "✅ Avibe 已更新到 {version}",
     "updatedSlack": "✅ *Avibe 更新成功*\n\n当前运行版本 {version}",
@@ -645,7 +677,10 @@
     "availableDiscord": "🚀 **Avibe 有可用更新**\n\n从 {current} 更新到 {latestLink}",
     "availableMarkdown": "🚀 Avibe 有可用更新\n\n从 {current} 更新到 {latestLink}",
     "availableText": "🚀 Avibe 有可用更新\n\n从 {current} 更新到 {latestLink}",
-    "actionUpdateNow": "立即更新"
+    "actionUpdateNow": "立即更新",
+    "cutoverHoldNamed": "请退出下面这个程序，或者重启运行 Avibe 的电脑，然后再点一次“立即更新”。更新没有安装：上一次更新还没有完成，Avibe 在等这个程序退出。\n{label} (PID {pid})",
+    "cutoverHold": "请重启 Avibe；还是这样的话，重启运行它的电脑，然后再点一次“立即更新”。更新没有安装：上一次更新还没有完成。",
+    "cutoverHoldRestartComputer": "请重启运行 Avibe 的电脑，然后再点一次“立即更新”。更新没有安装：上一次更新还没有完成。"
   },
   "discord": {
     "settingsSubtitle": "调整消息可见性、@提及策略与语言。",
@@ -831,6 +866,9 @@
       "manualFallback": "如果当前平台不支持按钮，请执行 `/setup {backend}`。",
       "codexInstructions": "Codex 登录修复已开始。\n\n1. 在浏览器打开这个地址：\n{url}\n\n2. 输入这个一次性验证码：\n`{code}`\n\nBot 会继续等待，并在登录完成后回消息确认。",
       "claudeInstructions": "Claude 登录修复已开始。\n\n请在浏览器打开下面的地址并完成登录：\n{url}\n\n浏览器回调页面会显示最终的 `authorizationCode#state`，请直接把它发回当前聊天。",
+      "antigravityInstructions": "Antigravity 登录修复已开始。\n\n请在浏览器打开下面的地址并完成登录：\n{url}\n\n浏览器显示授权码后，请直接把它发回当前聊天。也可以直接粘贴授权后浏览器地址栏里的完整链接。",
+      "antigravityBusinessFallback": "如果 Gemini Enterprise 在这里不支持网页登录，你可以在终端运行 `{command}`，但 Avibe 无法验证终端登录的账号类型，且尚未更改你已保存的连接方式。",
+      "antigravityAdcRecoveryPrompt": "Antigravity Agent Platform 需要有效的 Application Default Credentials。请在终端运行 `{command}` 或检查设置后重试。",
       "claudeCodePrompt": "Claude 正在等待后续回调值，请直接在当前聊天里发送。",
       "opencodeDeviceInstructions": "OpenCode 认证修复已开始。\n\n1. 请在浏览器打开这个地址：\n{url}\n\n2. 输入这个一次性验证码：\n`{code}`\n\nBot 会继续等待，并在授权完成后回消息确认。",
       "opencodeInstructions": "OpenCode 的 `{provider}` 认证修复已开始。\n\n请打开下面这个页面创建或获取凭据：\n{url}\n\n拿到 key 之后，直接在当前聊天里回复即可。",
@@ -838,7 +876,7 @@
       "opencodeCodeRetryPrompt": "OpenCode 仍在等待 `{provider}` 的 API key，上一条值可能没有被接受。请直接在当前聊天里回复 key。",
       "timedOut": "{backend} 登录修复已超时，请重新发起 setup 再试一次。",
       "success": "{backend} 已重新登录，可继续使用。",
-      "loginInProgress": "{vendor}（{backend}）登录正在进行中，请先完成或取消后再重新发起。",
+      "loginInProgress": "{backend} 已有一个登录正在进行中，请先在发起它的地方完成或取消。",
       "hubOwned": "请在模型网关中管理 {backend} 的认证。",
       "failed": "{backend} 登录修复失败：{detail}",
       "unknownFailure": "未知登录失败。"
@@ -948,11 +986,6 @@
         "scriptMessageTooLarge": "Computer Use 脚本消息超过大小上限。",
         "scriptNotifyFailed": "Computer Use 通知未能送达。",
         "scriptInvalidMessage": "Computer Use 脚本消息必须是非空文本。",
-        "confirmRefused": "所有者拒绝了这次确认。",
-        "confirmAlreadyPending": "脚本已经有一个等待回答的确认请求。",
-        "confirmApproverUnavailable": "无法确定这次确认的所有者身份。",
-        "confirmPromptFailed": "确认问题未能送达，因此没有任何操作获得批准。",
-        "confirmUnattended": "此脚本需要所有者确认，无人值守的运行无法给出确认。",
         "scriptControllerUnavailable": "Controller 当前不可用。",
         "scriptDeadlineExpired": "脚本截止时间已到。",
         "scriptElementNotActionable": "匹配到的元素无法执行操作。",
@@ -1000,11 +1033,6 @@
         "upstreamToolError": "Computer Use driver 返回了错误。",
         "upstreamUnavailable": "Computer Use driver 不可用，请重新观察后再重试。",
         "windowTargetRequired": "输入必须针对已观察的精确窗口或元素。"
-      },
-      "confirm": {
-        "prompt": "{message}\n\n请回复“是”或“否”。只有发起这项任务的人可以回答。",
-        "approved": "已确认，继续执行。",
-        "declined": "已拒绝，脚本不会执行这一步。"
       },
       "status": {
         "off": "未开启",
@@ -1173,6 +1201,13 @@
       "upstream_unauthorized": "刷新后供应商仍拒绝授权。",
       "upstream_error": "供应商返回错误。"
     },
+    "sourceFilter": {
+      "blocked": "已被信息茧房拦截：{reason}",
+      "blockedNoReason": "已被信息茧房拦截。",
+      "failed": "信息茧房脚本 {hook} 运行失败，这次调用已拦下：{reason}。",
+      "refused": "信息茧房改写后的参数未通过检查（{code}）。",
+      "interrupted": "信息茧房的结果处理被中断，原始输出未放行，命令也没有重新执行。"
+    },
     "hostedTools": {
       "noExecutor": {
         "web_search": {"one": "当前没有能运行网页搜索的供应商。请在 模型 › 供应商与路由 中把 {vendors} 的 API Key 添加为供应商；存在 Vaults 里的密钥不会用于这里。", "several": "当前没有能运行网页搜索的供应商。请在 模型 › 供应商与路由 中把 {vendors} 其中一家的 API Key 添加为供应商；存在 Vaults 里的密钥不会用于这里。", "refused": "{sources} 拒绝了网页搜索，当前没有能运行它的供应商。在 模型 › 工具 中清除拒绝记录后会再试。"},
@@ -1218,6 +1253,7 @@
         "upstream_tiers": "上游模型元数据",
         "catalog_tiers": "Avibe 内置模型目录",
         "credential_expired": "凭证已过期",
+        "request_refused": "请求被拒绝",
         "credential_revoked": "凭据无效或无权限",
         "balance_exhausted": "余额不足",
         "account_banned": "账户不可用",
@@ -1249,13 +1285,22 @@
       "last_connection_failure": "最后一次连接错误（{source}）：{detail}",
       "passthrough_model_unlisted": "供应商的模型列表里没有 {model}，换一个模型试试。",
       "model_unlisted": "模型 {model} 不在 {backend} 的模型列表中。请选择其他模型后继续。",
+      "request_refused": "{source} 拒绝了这次请求。可以重试，或换一个模型。",
       "request_incompatible": "此请求不兼容；切换模型供应商也无法解决。",
       "request_incompatible_detail": "供应商拒绝了此请求，切换模型供应商也无法解决。供应商返回：{detail}"
-    }
+    },
+    "blockerSeparator": "：",
+    "blockerJoiner": "；"
   },
   "remote_access": {
     "address_retired": {
       "line": "这个 Avibe 换了新地址。能访问它的人，在 avibe.bot 登录后可以打开。"
+    },
+    "bound_address": {
+      "title": "这个地址不再打开 Avibe",
+      "body": "这个 Avibe 已绑定账号，其他设备要先登录。在 avibe.bot 登录后，从你的列表里打开它。",
+      "account_action": "去 avibe.bot",
+      "local": "也可以在运行 Avibe 的那台电脑上直接打开（把这个地址里的 IP 换成 localhost），远程访问的开关也在那里。"
     },
     "oauth_error": {
       "sign_in_again": "重新登录",
@@ -1709,7 +1754,7 @@
   },
   "vibeyAgent": {
     "error": {
-      "refusal": "模型拒绝回答这个请求。",
+      "refusal": "模型服务商拦截了这次请求。请重新发送消息，或换一种说法。",
       "safety": "模型出于安全原因停止了这次回复。",
       "emptyResponse": "模型返回了空回复。请重试，或换一种说法。",
       "interrupted": "{backend} 的运行在完成前被中断。",
@@ -1745,6 +1790,7 @@
     "mainSessionProtected": "桌宠主会话由 Avibe 管理，不能归档或编辑。"
   },
   "hostedTools": {
+    "keylessKeenable": "Keenable（免费）",
     "keylessParallel": "Parallel (free)",
     "keylessExa": "Exa（免费）",
     "rateLimitSwitch": "{sources}限流，已改用 {provider}。冷却结束后会自动重试，也可在 模型 › 工具 中立即重试。",
@@ -1791,7 +1837,9 @@
       "fetch_unsupported_content": "不支持此文档类型",
       "fetch_refused": "网页请求被拒绝",
       "fetch_unavailable": "网页不可用",
-      "fetch_sources_blocked": "所有网页读取来源都被阻止或停用了"
+      "fetch_sources_blocked": "所有网页读取来源都被阻止或停用了",
+      "source_filter_blocked": "信息茧房拦下了这次调用",
+      "source_filter_failed": "信息茧房脚本运行失败，这次调用已拦下"
     },
     "tool": {
       "web_search": "网页搜索",
@@ -1922,11 +1970,41 @@
   "mcp_oauth_start_failure": "MCP OAuth 登录无法开始，请返回 Avibe 重试。",
   "mcp_oauth_start_rejected": "请从 Avibe 中打开此 MCP OAuth 链接。",
   "mobile": {
+    "cutoverNotice": {
+      "labels": {"alarm": "闹钟", "reminder": "提醒"},
+      "schedule_create_unissued": "Avibe 更新结束了请求 {id}，当时它还没有送到任何手机，所以没有任何效果：没有因此设下{label}。如果用户仍然需要，先确认这个时间还没过去，再运行 `vibe device {kind} create` 重新创建。",
+      "schedule_create_unconfirmed": "Avibe 更新结束了请求 {id}，当时手机还没有确认，所以这个{label}在手机上可能已经设好，也可能没有，而且 `vibe device {kind} list` 不会列出它。请用户到「时钟」或「提醒事项」里查看。只有那里没有，或用户接受可能出现重复时，才再次创建。",
+      "schedule_remove_unissued_last_set": "Avibe 更新结束了请求 {id}，当时它还没有送到任何手机，所以这次移除没有任何效果；这个{label}上一次确认时是设好的，但这个状态可能已经过时。运行 `vibe device {kind} list`：如果列表里有它，而用户仍想移除，就运行 `vibe device {kind} cancel ID`。如果列表里没有，它可能还在「时钟」或「提醒事项」里：Avibe 无法在那里移除，需要用户自己删除。",
+      "schedule_remove_unissued": "Avibe 更新结束了请求 {id}，当时它还没有送到任何手机，所以这次移除没有任何效果；Avibe 没有这个{label}的已确认状态。如果用户仍想移除，先在 `vibe device {kind} list` 里找到它，再运行 `vibe device {kind} cancel ID`。如果列表里没有，它可能还在「时钟」或「提醒事项」里：Avibe 无法在那里移除，需要用户自己删除。",
+      "schedule_remove_unconfirmed": "Avibe 更新结束了请求 {id}，当时手机还没有确认这次移除，所以这个{label}可能还在，也可能已经没有了。运行 `vibe device {kind} list`：如果列表里有它，而用户仍想移除，就再运行一次 `vibe device {kind} cancel ID`。如果列表里没有，Avibe 无法判断：请用户到「时钟」或「提醒事项」里查看，还在的话就在那里删除。",
+      "health_ended_at_upgrade": "Avibe 更新结束了健康请求 {id}，当时它还没有完成，所以「健康」可能已经连接，也可能没有：批准或上传可能刚好在更新前到达。先运行 `vibe device health status` 查看；仍有需要时，再连接一次（`vibe device health connect`）或再刷新一次（`vibe device health read --refresh`）。",
+      "health_previously_succeeded": "健康请求 {id} 在 Avibe 更新前就已经成功，它的结果还没有告知这个对话。这条消息不说明现在的连接或数据情况：要了解，请运行 `vibe device health status`。",
+      "health_previously_failed": "健康请求 {id} 在 Avibe 更新前就已经失败，它的结果还没有告知这个对话。这条消息只说明这一点：「健康」现在的情况请运行 `vibe device health status` 查看，仍有需要时再重新请求。",
+      "health_previously_expired": "健康请求 {id} 在 Avibe 更新前就已经过期（没有在限定时间内完成），它的结果还没有告知这个对话。这条消息只说明这一点：「健康」现在的情况请运行 `vibe device health status` 查看，仍有需要时再重新请求。",
+      "health_previously_canceled": "健康请求 {id} 在 Avibe 更新前就已经取消，它的结果还没有告知这个对话。这条消息只说明这一点：「健康」现在的情况请运行 `vibe device health status` 查看，仍有需要时再重新请求。"
+    },
     "health": {
+      "owner": {
+        "cloud_unavailable": "无法连接云端，健康同步已暂停，数据保留。请检查云端连接后重试。",
+        "cloud_owner_subject_unsupported": "云端版本过旧，健康同步已暂停，数据保留。请更新 Avibe Cloud 后重试。",
+        "legacy_owner_unproven": "无法确认这个健康连接的所有者，同步已暂停，数据保留。可断开后重新连接健康（会清除旧数据，自动补回最近 30 天）。",
+        "owner_record_missing": "云端缺少实例所有者信息，健康同步已暂停，数据保留。请联系 Avibe 支持。"
+      },
       "requestCreated": "已向 iPhone 发起健康数据请求。",
       "connectTitle": "{name} 请求读取你的健康数据",
       "refreshTitle": "{name} 请求更新健康数据",
       "notificationBody": "请在 iPhone 上打开 Avibe 处理。"
     }
+  },
+  "antigravityNotice": {
+      "summaryFork": "此分支从对话摘要开始，不包含完整历史。",
+      "effortAdjusted": "{model} 使用思考强度「{effort}」。",
+      "noEffort": "{model} 不支持设置思考强度。"
+  },
+  "antigravityAuth": {
+    "invalidPayload": "请以对象格式提交 Antigravity 设置。",
+    "invalidMode": "请选择有效的 Antigravity 登录方式。",
+    "fieldString": "请为 {field} 输入文本。",
+    "apiKeyRequired": "请先填写 Gemini API Key，再保存。"
   }
 }

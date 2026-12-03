@@ -237,7 +237,6 @@ class _OpenCodeSteerState:
     reconcile_initial_status: bool = False
     status_reconciliation_failures: int = 0
     terminal_status_failure_messages: list[Dict[str, Any]] | None = None
-    terminal_status_failure_generation: int = 0
     # The generation whose process runs this native turn.
     generation: Any = None
 
@@ -714,23 +713,8 @@ class _SteeringAwareOpenCodeServer:
 
     async def prompt_async(self, *args, **kwargs) -> None:
         async with self._state.lock:
-            terminal_messages = self._state.terminal_status_failure_messages
-            if terminal_messages is not None:
-                # The normal poll loop retries a first native error with
-                # "continue". Do not dispatch new work after reconciliation
-                # already proved terminal; advance only the synthetic evidence
-                # ID so its existing retry budget reaches terminal delivery.
-                self._state.terminal_status_failure_generation += 1
-                failure = terminal_messages[-1]
-                info = dict(failure.get("info", {}))
-                info["id"] = (
-                    f"avibe-status-reconciliation:{self._state.native_session_id}:"
-                    f"{self._state.terminal_status_failure_generation}"
-                )
-                self._state.terminal_status_failure_messages = [
-                    *terminal_messages[:-1],
-                    {**failure, "info": info},
-                ]
+            if self._state.terminal_status_failure_messages is not None:
+                # Do not dispatch new work after reconciliation already proved terminal.
                 return
             kwargs_map = dict(kwargs)
             prompt_text = str(kwargs_map.get("text") or "")
@@ -915,6 +899,41 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         finally:
             self._runtime.outside_turn_acquisitions -= 1
             publish_runtime_activity()
+
+    @asynccontextmanager
+    async def borrow_picker_server(self) -> AsyncIterator[OpenCodeGeneration]:
+        """Borrow, never prepare or acquire. Do not even wait for a drain to end."""
+        from modules.agents.direct_inventory import InventoryNotReady
+
+        service = self.controller.agent_service
+        server = self._runtime.current()
+        if (
+            server is None
+            or not server.picker_launch_proof
+            or server.model_hub_overlay_hash is not None
+            or server.model_hub_provider_ids
+            or not service.is_backend_ready(self.name)
+        ):
+            raise InventoryNotReady("no serving Direct OpenCode generation")
+
+        # bind is bookkeeping only. A generation replaced or force-stopped
+        # while the HTTP request was in flight cannot contribute an answer.
+        def still_current() -> bool:
+            return (
+                self._runtime.current() is server
+                and service.agents.get(self.name) is self
+                and service.is_backend_ready(self.name)
+            )
+
+        binding = await self._runtime.bind(server)
+        try:
+            if not await asyncio.to_thread(server.serves_picker) or not still_current():
+                raise InventoryNotReady("OpenCode generation not serving")
+            yield server
+            if not await asyncio.to_thread(server.serves_picker) or not still_current():
+                raise ValueError("OpenCode generation changed")
+        finally:
+            await self._release_binding(binding)
 
     @asynccontextmanager
     async def current_server(self) -> AsyncIterator[OpenCodeGeneration]:
@@ -1564,6 +1583,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             model_hub_config, model_hub_overlay, launch_spec, opencode_settings = await self._prepare_launch(
                 request.context
             )
+            if model_hub_overlay is None and (refresh := getattr(self.controller, "native_inventory_refresh", None)):
+                refresh.remember_opencode_cwd(request.working_path)
             turn.binding = await self._runtime.acquire(launch_spec)
             server = turn.binding.generation.runtime
             self._session_generations[request.base_session_id] = server
@@ -2020,11 +2041,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 request,
                 poll_server,
                 session_id,
-                agent_to_use=agent_to_use,
                 model_dict=model_dict,
                 reasoning_effort=reasoning_effort,
                 baseline_message_ids=baseline_message_ids,
-                settings=opencode_settings,
             )
 
             if not should_emit:

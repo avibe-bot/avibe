@@ -35,6 +35,7 @@ class RunTranscript:
     response_clocks: Mapping[tuple[str, str], float] = field(default_factory=dict)
     cache_records: tuple[Mapping[str, Any], ...] = ()
     change_seqs: Mapping[str, int] = field(default_factory=dict)
+    carry_projection: str = ""
 
 
 def is_anchor_response(row: ContextEntry) -> bool:
@@ -123,9 +124,13 @@ def compact_runtime(
             if row.context_seq >= floor and row.kind != "context_edit"
         }
         selected.update(pins)
+        # A checkpoint can cut away unanswered attempts. Keep the reset itself
+        # until a response commits, even when it is not the latest checkpoint.
+        if view.reset is not None and not view.reset_answered:
+            selected.add(view.reset.context_seq)
         # A rendered checkpoint's state strings are not the hook's agent_state.
         state = next((row for row in reversed(ordered) if row.kind == "agent_state"), None)
-        if state is not None:
+        if state is not None and (view.reset is None or state.context_seq > view.reset.context_seq):
             selected.add(state.context_seq)
         selected.update(row.context_seq for row in ordered if row.kind == "replay_refusal")
         selected.update(owner.context_seq for owner, _ in pending.values())

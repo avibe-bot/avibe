@@ -5,6 +5,8 @@ import json
 import os
 import shutil
 import sqlite3
+import threading
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -112,6 +114,222 @@ def test_prune_state_backups_preserves_invalid_or_incomplete_candidates(tmp_path
     assert incomplete.exists()
     assert invalid.exists()
     assert invalid_date.exists()
+
+
+def _completed_sqlite_backup(root: Path, day: int, *, position: int | None = None) -> Path:
+    point = root / f"avibe-sqlite-migration-202607{day:02}T010000Z"
+    point.mkdir(mode=0o700)
+    (point / "manifest.json").write_text(json.dumps({
+        "schema_version": 1, "managed_by": "avibe", "kind": "sqlite-migration", "database": "vibe.sqlite",
+        "from_revisions": [str(day if position is None else position)], "backup_sequence": day,
+    }), encoding="utf-8")
+    (point / "vibe.sqlite").write_bytes(b"upgrade copy")
+    return point
+
+
+def test_startup_prunes_only_owned_sqlite_files(tmp_path, caplog):
+    root = tmp_path / "backups"
+    root.mkdir()
+    live = tmp_path / "vibe.sqlite"
+    live.write_bytes(b"live database")
+    evicted, kept1, kept2 = [_completed_sqlite_backup(root, day) for day in (1, 2, 3)]
+    unrecognized = _completed_sqlite_backup(root, 4)
+    (unrecognized / "manifest.json").write_text('{"managed_by":"someone else"}', encoding="utf-8")
+    similar = root / "avibe-sqlite-migration-20260701T010000Z-01"
+    similar.mkdir(mode=0o700)
+    (similar / "vibe.sqlite.tmp").write_bytes(b"not a name Avibe emits")
+    wrong_mode = root / "avibe-sqlite-migration-20260701T010000Z-3"
+    wrong_mode.mkdir(mode=0o755)
+    wrong_mode.chmod(0o755)
+    (wrong_mode / "vibe.sqlite.tmp").write_bytes(b"not private")
+    partial = root / "avibe-sqlite-migration-20260701T010000Z-2"
+    partial.mkdir(mode=0o700)
+    for name in ("vibe.sqlite.tmp", "vibe.sqlite.tmp-journal", "vibe.sqlite"):
+        (partial / name).write_bytes(b"interrupted copy")
+    manual_partial = root / "avibe-sqlite-migration-20260701T010000Z-4"
+    manual_partial.mkdir(mode=0o700)
+    (manual_partial / "vibe.sqlite.tmp").write_bytes(b"ambiguous")
+    (manual_partial / "note.txt").write_text("keep", encoding="utf-8")
+    json_copy = _legacy_json_backup(root, "20260701T010000Z")
+    flat = _legacy_sqlite_backup(root, "vibe-pre-0026-repair-20260701T020000Z.sqlite")
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        (tmp_path / ("vibe.sqlite.restoring" + suffix)).write_bytes(b"interrupted restore")
+    for name in ("notes.txt", "vibe.sqlite.replaced", "vibe.sqlite.replaced-wal", "vibe.sqlite.replaced.incoming"):
+        (evicted / name).write_bytes(b"preserve")
+    (evicted / "vibe.sqlite-shm").write_bytes(b"remove")
+
+    assert backups.prune_sqlite_startup_backups(live) == "ok"
+    assert live.read_bytes() == b"live database"
+    assert set(path.name for path in evicted.iterdir()) == {
+        "notes.txt", "vibe.sqlite.replaced", "vibe.sqlite.replaced-wal", "vibe.sqlite.replaced.incoming",
+    }
+    assert all(path.read_bytes() == b"preserve" for path in evicted.iterdir())
+    assert all((point / "vibe.sqlite").exists() for point in (kept1, kept2, unrecognized))
+    assert all(path.exists() for path in (similar, wrong_mode, manual_partial, json_copy))
+    assert partial.exists() == (os.name == "nt")
+    assert not any(root.glob(flat.name + "*"))
+    assert not any(tmp_path.glob("vibe.sqlite.restoring*"))
+    backups.prune_sqlite_startup_backups(live)
+    assert caplog.text.count("Preserving files outside Avibe's SQLite backup inventory") == 1
+
+
+def test_count_eviction_does_not_follow_or_unlink_symlinks(tmp_path):
+    target = tmp_path / "outside"
+    target.write_bytes(b"someone else's file")
+    root = tmp_path / "backups"
+    root.mkdir()
+    candidate = _completed_sqlite_backup(root, 1)
+    link = candidate / "vibe.sqlite.tmp"
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+    fake = root / "avibe-sqlite-migration-20260702T010000Z"
+    fake.symlink_to(candidate, target_is_directory=True)
+    linked_root = tmp_path / "linked-backups"
+    linked_root.symlink_to(root, target_is_directory=True)
+
+    assert prune_state_backups(linked_root, json_retention=None, sqlite_retention=0) == []
+    assert (candidate / "vibe.sqlite").exists()
+    assert prune_state_backups(root, json_retention=None, sqlite_retention=0) == [candidate]
+    assert set(candidate.iterdir()) == {link}
+    assert link.is_symlink() and fake.is_symlink()
+    assert target.read_bytes() == b"someone else's file"
+
+
+def test_startup_leaves_inflight_copy_and_restore_staging_under_writer_lock(tmp_path):
+    from storage.lock import MigrationFileLock, migration_lock_path_for
+
+    live = tmp_path / "vibe.sqlite"
+    live.touch()
+    with MigrationFileLock(migration_lock_path_for(live)):
+        partial = tmp_path / "backups" / "avibe-sqlite-migration-20260701T010000Z"
+        partial.mkdir(parents=True, mode=0o700)
+        staged = tmp_path / "vibe.sqlite.restoring"
+        (partial / "vibe.sqlite.tmp").write_bytes(b"copy in progress")
+        staged.write_bytes(b"staging in progress")
+        observed = []
+        worker = threading.Thread(target=lambda: observed.append(backups.prune_sqlite_startup_backups(live)))
+        worker.start()
+        worker.join(timeout=5)
+        assert observed == ["busy"]
+        assert (partial / "vibe.sqlite.tmp").read_bytes() == b"copy in progress"
+        assert staged.read_bytes() == b"staging in progress"
+
+
+def test_pruning_resumes_after_interruption_before_unlinking_database(tmp_path, monkeypatch):
+    live = tmp_path / "vibe.sqlite"
+    live.touch()
+    root = tmp_path / "backups"
+    root.mkdir()
+    copy = _completed_sqlite_backup(root, 1)
+    wal = copy / "vibe.sqlite-wal"
+    wal.write_bytes(b"sidecar")
+    notes = copy / "user.txt"
+    notes.write_bytes(b"keep")
+    original = os.unlink
+
+    def interrupted(path, *args, **kwargs):
+        if Path(path).name == "vibe.sqlite":
+            raise KeyboardInterrupt
+        original(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            prune_state_backups(root, json_retention=None, sqlite_retention=0)
+    assert not wal.exists()
+    assert not (copy / "manifest.json").exists()
+    assert (copy / "vibe.sqlite").exists()
+    assert backups.find_restorable_backup(root, written_at_or_after=0) is None
+    assert backups.prune_sqlite_startup_backups(live) == "ok"
+    assert list(copy.iterdir()) == [notes]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory descriptor")
+def test_count_eviction_does_not_follow_directory_exchanged_after_admission(tmp_path, monkeypatch):
+    root = tmp_path / "backups"
+    root.mkdir()
+    candidate = _completed_sqlite_backup(root, 1)
+    renamed = root / "moved"
+    live = tmp_path / "vibe.sqlite"
+    live.write_bytes(b"live generation")
+    original = backups._fsync_directory_fd
+
+    def exchange_after_mark(fd, path):
+        original(fd, path)
+        if path == candidate and not renamed.exists():
+            # Another process exchanges the pathname after the receipt is
+            # retired but before the first data unlink.
+            candidate.rename(renamed)
+            candidate.symlink_to(tmp_path, target_is_directory=True)
+
+    monkeypatch.setattr(backups, "_fsync_directory_fd", exchange_after_mark)
+    prune_state_backups(root, json_retention=None, sqlite_retention=0)
+    assert live.read_bytes() == b"live generation"
+    assert candidate.is_symlink()
+
+
+def test_startup_decision_cost_is_metadata_only_with_four_sparse_copies(tmp_path, monkeypatch):
+    root = tmp_path / "backups"
+    root.mkdir()
+    live = tmp_path / "vibe.sqlite"
+    copies = [_completed_sqlite_backup(root, day, position=day % 2) for day in range(1, 5)]
+    for db in [live] + [copy / "vibe.sqlite" for copy in copies]:
+        with db.open("wb") as stream:
+            stream.truncate(12_000_000_000)
+    calls = Counter()
+    real_open, real_stat, real_lstat = Path.open, os.stat, os.lstat
+    real_scandir, real_listdir = os.scandir, os.listdir
+
+    def count_open(path, *args, **kwargs):
+        assert path.name in {"manifest.json", "manifest.json.pruning"}
+        calls["open"] += 1
+        return real_open(path, *args, **kwargs)
+
+    under_test = str(tmp_path) + os.sep
+
+    def count_stat(path, *args, **kwargs):
+        if str(path).startswith(under_test):
+            calls["stat"] += 1
+        return real_stat(path, *args, **kwargs)
+
+    def count_lstat(path, *args, **kwargs):
+        if str(path).startswith(under_test):
+            calls["stat"] += 1
+        return real_lstat(path, *args, **kwargs)
+
+    def count_scandir(path):
+        calls["list"] += 1
+        return real_scandir(path)
+
+    def count_listdir(path):
+        calls["list"] += 1
+        return real_listdir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", count_open)
+        patch.setattr(os, "stat", count_stat)
+        patch.setattr(os, "lstat", count_lstat)
+        patch.setattr(os, "scandir", count_scandir)
+        patch.setattr(os, "listdir", count_listdir)
+        assert backups.prune_sqlite_startup_backups(live) == "ok"
+    assert sorted(root.iterdir()) == copies
+    assert calls["open"] == 4
+    assert calls["stat"] <= 100 and calls["list"] <= 3, calls
+
+
+def test_startup_prunes_backlog_across_bounded_passes(tmp_path):
+    root = tmp_path / "backups"
+    root.mkdir()
+    live = tmp_path / "vibe.sqlite"
+    live.touch()
+    points = [_completed_sqlite_backup(root, day) for day in range(1, 23)]
+
+    assert backups.prune_sqlite_startup_backups(live) == "more"
+    assert 2 < len(list(root.iterdir())) < len(points)
+    assert backups.prune_sqlite_startup_backups(live) == "ok"
+    assert set(root.iterdir()) == set(points[-2:])
 
 
 def test_create_sqlite_migration_backup_is_consistent_without_copying_live_sidecars(tmp_path: Path) -> None:
@@ -827,14 +1045,14 @@ def test_a_copy_written_before_the_counter_existed_is_never_offered(tmp_path: Pa
     assert backups.find_restorable_backup(backups_dir, written_at_or_after=0) is None
 
 
-def test_restoring_a_rollback_point_destroys_neither_side(tmp_path: Path) -> None:
+def test_restoring_a_rollback_point_destroys_neither_side(restore_state_dir: Path) -> None:
     # A restore is a swap, and the property is that both sides survive it. The
     # database being rolled back FROM is the only copy of whatever the failing
     # version committed, and the restore's own outcome can turn out to be the bad
     # one, so neither the live database nor the rollback point may be consumed to
     # produce the other.
-    db_path = tmp_path / "vibe.sqlite"
-    backups_dir = tmp_path / "backups"
+    db_path = restore_state_dir / "vibe.sqlite"
+    backups_dir = restore_state_dir / "backups"
     _stamp(db_path, "20260806_0047")
     with sqlite3.connect(db_path) as conn:
         conn.execute("create table payload (value text)")
@@ -847,11 +1065,19 @@ def test_restoring_a_rollback_point_destroys_neither_side(tmp_path: Path) -> Non
     with sqlite3.connect(db_path) as conn:
         conn.execute("create table added_by_the_new_version (value text)")
         conn.execute("insert into payload (value) values ('written by the new version')")
-    _stamp(db_path, "20260819_0051")
+    _stamp(db_path, "20260811_0051")
     forward_contents = _db_contents(db_path)
 
+    from storage.db import get_cached_sqlite_engine
+
+    def pooled_values():
+        with get_cached_sqlite_engine(db_path, read_only=True).connect() as reader:
+            return reader.exec_driver_sql("select value from payload order by rowid").scalars().all()
+
+    assert pooled_values() == ["before the upgrade", "written by the new version"]
     replaced = backups.restore_sqlite_backup(rollback_point, db_path)
 
+    assert pooled_values() == ["before the upgrade"]
     assert _db_contents(db_path) == point_contents
     assert replaced == rollback_point / backups.REPLACED_DATABASE_NAME
     assert _db_contents(replaced) == forward_contents
@@ -859,13 +1085,13 @@ def test_restoring_a_rollback_point_destroys_neither_side(tmp_path: Path) -> Non
     assert oct(db_path.stat().st_mode)[-3:] == "600"
 
 
-def test_a_restore_leaves_no_journal_from_the_displaced_generation(tmp_path: Path) -> None:
+def test_a_restore_leaves_no_journal_from_the_displaced_generation(restore_state_dir: Path) -> None:
     # The sidecars are not tidiness. A `-wal` left beside the restored file
     # belongs to the database that was displaced, and SQLite would replay it into
     # the restored one and call the result consistent -- a rollback that reports
     # success while handing back the schema it was rolling back from.
-    db_path = tmp_path / "vibe.sqlite"
-    backups_dir = tmp_path / "backups"
+    db_path = restore_state_dir / "vibe.sqlite"
+    backups_dir = restore_state_dir / "backups"
     _stamp(db_path, "20260806_0047")
     with sqlite3.connect(db_path) as conn:
         conn.execute("create table payload (value text)")
@@ -888,7 +1114,7 @@ def test_a_restore_leaves_no_journal_from_the_displaced_generation(tmp_path: Pat
     assert replaced is not None and replaced.exists()
 
 
-def test_a_restore_over_a_missing_database_leaves_no_orphan_journal(tmp_path: Path) -> None:
+def test_a_restore_over_a_missing_database_leaves_no_orphan_journal(restore_state_dir: Path) -> None:
     # Same rule, on the branch that has nothing to displace. A migration can end
     # with the live name holding no database and its log still beside it, and a
     # log is paired to a database by name -- SQLite validates the log's own
@@ -897,8 +1123,8 @@ def test_a_restore_over_a_missing_database_leaves_no_orphan_journal(tmp_path: Pa
     # older database, and SQLite replays it and reports a recovered database:
     # back comes exactly what the rollback was removing, in the one code path
     # that only ever runs when something has already gone wrong.
-    db_path = tmp_path / "vibe.sqlite"
-    backups_dir = tmp_path / "backups"
+    db_path = restore_state_dir / "vibe.sqlite"
+    backups_dir = restore_state_dir / "backups"
     _stamp(db_path, "20260806_0047")
     with sqlite3.connect(db_path) as conn:
         conn.execute("create table payload (value text)")
@@ -920,14 +1146,14 @@ def test_a_restore_over_a_missing_database_leaves_no_orphan_journal(tmp_path: Pa
     assert _db_contents(db_path) == point_contents
 
 
-def test_a_restore_that_cannot_be_staged_leaves_the_database_alone(tmp_path: Path) -> None:
+def test_a_restore_that_cannot_be_staged_leaves_the_database_alone(restore_state_dir: Path) -> None:
     # The replacement is copied and verified before anything about the live
     # database changes, so a rollback point that turns out to be unreadable costs
     # nothing. The alternative -- displace first, then discover it -- leaves the
     # machine with no database at all, which is the failure this whole change
     # exists to prevent.
-    db_path = tmp_path / "vibe.sqlite"
-    backups_dir = tmp_path / "backups"
+    db_path = restore_state_dir / "vibe.sqlite"
+    backups_dir = restore_state_dir / "backups"
     _stamp(db_path, "20260806_0047")
     with sqlite3.connect(db_path) as conn:
         conn.execute("create table payload (value text)")
@@ -947,11 +1173,11 @@ def test_a_restore_that_cannot_be_staged_leaves_the_database_alone(tmp_path: Pat
 
 @pytest.mark.parametrize("eligible_older", [False, True])
 @pytest.mark.parametrize("missing_source", [False, True])
-def test_failed_restore_names_only_the_next_eligible_older_copy(tmp_path, eligible_older, missing_source):
+def test_failed_restore_names_only_the_next_eligible_older_copy(restore_state_dir, eligible_older, missing_source):
     # Sequence, not a reversed clock or the live revision, orders suggestions.
     # Known-failed copies and copies newer than the requested point are excluded;
     # even an eligible suggestion must never trigger an automatic second restore.
-    db_path = tmp_path / "vibe.sqlite"
+    db_path = restore_state_dir / "vibe.sqlite"
     copies = []
     for index, revision in enumerate(("a", "a", "b", "b")):
         _stamp(db_path, revision)
@@ -996,10 +1222,10 @@ def test_failed_restore_names_only_the_next_eligible_older_copy(tmp_path, eligib
     ("failure", "previous"),
     [("fsync", "deferred"), ("disk-full", "deferred"), ("disk-full", "passed"), ("disk-full", "failed")],
 )
-def test_staging_io_failure_preserves_actual_backup_verification(tmp_path, monkeypatch, failure, previous):
+def test_staging_io_failure_preserves_actual_backup_verification(restore_state_dir, monkeypatch, failure, previous):
     # Target I/O faults must neither disqualify a healthy copy nor erase known
     # corruption. Exercise every prior-result class, not only a fresh clone.
-    db_path = tmp_path / "vibe.sqlite"
+    db_path = restore_state_dir / "vibe.sqlite"
     _stamp(db_path, "old")
 
     def clone(source, destination):
@@ -1066,7 +1292,7 @@ def test_staging_io_failure_preserves_actual_backup_verification(tmp_path, monke
     assert not list(older.parent.glob("*/vibe.sqlite.replaced"))
 
 
-def test_repeated_restores_to_one_rollback_point_do_not_grow_the_window(tmp_path: Path) -> None:
+def test_repeated_restores_to_one_rollback_point_do_not_grow_the_window(restore_state_dir: Path) -> None:
     # A displaced database is a full copy, so it needs a bound like every other
     # copy in this directory. It gets the one that already exists by living inside
     # the rollback point it came from: a second restore to the same point replaces
@@ -1074,8 +1300,8 @@ def test_repeated_restores_to_one_rollback_point_do_not_grow_the_window(tmp_path
     # point takes it along. Otherwise a machine retrying an upgrade adds one copy
     # of the database per attempt -- the exact growth this window was bounded to
     # stop.
-    db_path = tmp_path / "vibe.sqlite"
-    backups_dir = tmp_path / "backups"
+    db_path = restore_state_dir / "vibe.sqlite"
+    backups_dir = restore_state_dir / "backups"
     _stamp(db_path, "20260806_0047")
     with sqlite3.connect(db_path) as conn:
         conn.execute("create table payload (value text)")
@@ -1130,7 +1356,9 @@ def test_no_rename_a_swap_performs_can_cost_the_live_generation(
     while True:
         renames += 1
         root = tmp_path / f"failing-rename-{renames}"
-        root.mkdir()
+        monkeypatch.setenv("AVIBE_HOME", str(root))
+        root = root / "state"
+        root.mkdir(parents=True)
         db_path = root / "vibe.sqlite"
         _stamp(db_path, "20260806_0047")
         with sqlite3.connect(db_path) as conn:
@@ -1180,8 +1408,10 @@ def test_no_rename_a_swap_performs_can_cost_the_live_generation(
         # The database the machine is running on is still there, still complete,
         # and still with the write-ahead log that holds the rest of it.
         assert db_path.exists()
-        assert ("second attempt",) in _db_contents(db_path)[1][1]
+        # Check before reopening SQLite: some SQLite builds discard the synthetic
+        # (non-WAL-formatted) sentinel when the connection reads the database.
         assert db_path.with_name(db_path.name + "-wal").read_bytes() == b"live write-ahead log"
+        assert ("second attempt",) in _db_contents(db_path)[1][1]
         # And whatever the rollback point holds under the displaced name is a
         # whole generation: the previous displacement until the new one is
         # complete on disk, the new one after that. Which of the two depends on
@@ -1200,7 +1430,7 @@ def test_no_rename_a_swap_performs_can_cost_the_live_generation(
 
 
 def test_the_displaced_generation_is_durable_before_the_live_path_commits(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    restore_state_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The same invariant as the test above, stated against power loss instead of
     # against an exception. A rename is visible to this process the moment it
@@ -1217,8 +1447,8 @@ def test_the_displaced_generation_is_durable_before_the_live_path_commits(
     # live rename, whichever renames those turn out to be. A sidecar added later
     # is covered without editing this test, which is the point -- the `-shm` and
     # `-wal` pair is a SQLite detail that has changed before.
-    db_path = tmp_path / "vibe.sqlite"
-    backups_dir = tmp_path / "backups"
+    db_path = restore_state_dir / "vibe.sqlite"
+    backups_dir = restore_state_dir / "backups"
     _stamp(db_path, "20260806_0047")
     with sqlite3.connect(db_path) as conn:
         conn.execute("create table payload (value text)")

@@ -1,6 +1,9 @@
 import { isRetiredAddressResponse, noteRetiredAddressResponse } from './addressRetired';
+import { buildInFlightGetKey, invalidateInFlightGets, runSingleFlightGet } from './inFlightGets';
 import { reportRemoteAuthorizationState } from './remoteAuth';
 import { inputTerminalHint } from './inputSource';
+import { pageRequestsReleased } from './pageConnections';
+import { PAGE_REPORT_HEADER, takePageReport } from './pageReport';
 
 const CSRF_COOKIE_NAME = 'vibe_csrf_token';
 const CSRF_HEADER_NAME = 'X-Vibe-CSRF-Token';
@@ -166,39 +169,24 @@ const signalWithDeadline = (
     `Request exceeded its ${deadlineMs}ms deadline`,
     'TimeoutError',
   );
-  const deadlineController = new AbortController();
-  const deadlineTimer = globalThis.setTimeout(() => {
-    deadlineController.abort(deadlineReason);
-  }, deadlineMs);
-  if (!callerSignal) {
-    return {
-      signal: deadlineController.signal,
-      isOwnDeadline: (reason) => reason === deadlineReason,
-      dispose: () => globalThis.clearTimeout(deadlineTimer),
-    };
-  }
-
-  const composedController = new AbortController();
-  let disposed = false;
-  const dispose = () => {
-    if (disposed) return;
-    disposed = true;
-    globalThis.clearTimeout(deadlineTimer);
-    callerSignal.removeEventListener('abort', abortFromCaller);
-    deadlineController.signal.removeEventListener('abort', abortFromDeadline);
-  };
-  const abortFromCaller = () => abortFrom(callerSignal);
-  const abortFromDeadline = () => abortFrom(deadlineController.signal);
-  const abortFrom = (source: AbortSignal) => {
+  const controller = new AbortController();
+  // One signal owns the race: AbortController retains the first reason. The
+  // winning source disposes both its timer and the caller listener at once.
+  const abort = (reason: unknown) => {
     dispose();
-    composedController.abort(
-      source.reason ?? new DOMException('request aborted', 'AbortError'),
-    );
+    controller.abort(reason);
   };
-  callerSignal.addEventListener('abort', abortFromCaller, { once: true });
-  deadlineController.signal.addEventListener('abort', abortFromDeadline, { once: true });
+  const abortFromCaller = () => abort(
+    callerSignal?.reason ?? new DOMException('request aborted', 'AbortError'),
+  );
+  const deadlineTimer = globalThis.setTimeout(() => abort(deadlineReason), deadlineMs);
+  const dispose = () => {
+    globalThis.clearTimeout(deadlineTimer);
+    callerSignal?.removeEventListener('abort', abortFromCaller);
+  };
+  callerSignal?.addEventListener('abort', abortFromCaller, { once: true });
   return {
-    signal: composedController.signal,
+    signal: controller.signal,
     isOwnDeadline: (reason) => reason === deadlineReason,
     dispose,
   };
@@ -215,12 +203,53 @@ export async function withApiDeadline<T>(
     // cover every phase inside it rather than restarting at inner fetches.
     return await run(deadline.signal);
   } catch (error) {
-    if (deadline.isOwnDeadline(error) && typeof error === 'object' && error !== null) {
+    // WebKit rejects fetch/body reads with a fresh AbortError rather than the
+    // reason supplied to abort(). The composed signal records which owner won.
+    // Do not turn an unrelated operation failure after cancellation into a timeout.
+    if (typeof error === 'object' && error !== null && deadline.isOwnDeadline(deadline.signal.reason)
+      && (error === deadline.signal.reason || (error instanceof DOMException && error.name === 'AbortError'))) {
       deadlineAbortReasons.add(error);
     }
     throw error;
   } finally {
     deadline.dispose();
+  }
+}
+
+/** A read of this page's own `/api/session`, given as a path or a URL. */
+function isOwnSessionRead(input: RequestInfo | URL): boolean {
+  if (typeof window === 'undefined' || input instanceof Request) return false;
+  try {
+    const url = new URL(String(input), window.location.href);
+    return url.origin === window.location.origin && url.pathname === '/api/session';
+  } catch {
+    return false;
+  }
+}
+
+async function attachOwnSessionPageReport(
+  input: RequestInfo | URL,
+  fetchInit: RequestInit,
+  headers: Headers,
+  signal?: AbortSignal,
+): Promise<void> {
+  // Why the page has not moved onto the App's direct path (lib/pageReport)
+  // rides the page's own session read and no other request. With it that
+  // read is same-origin by contract: the instance always answers it itself,
+  // and a redirect to another origin, which never gave this page an answer
+  // it could use, is now an error instead of carrying the header along.
+  if (fetchInit.mode !== undefined || !isOwnSessionRead(input)) return;
+  // The word is taken when the read can leave, not when it was asked for:
+  // a session read made during a return's hold (lib/native) then says how
+  // long that hold was. The request itself waits for the same holds.
+  await pageRequestsReleased();
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException('request aborted', 'AbortError');
+  }
+  const report = takePageReport();
+  if (report !== null) {
+    headers.set(PAGE_REPORT_HEADER, report);
+    fetchInit.mode = 'same-origin';
   }
 }
 
@@ -243,14 +272,66 @@ export async function apiFetch(
     headers.set('Accept', 'application/json');
   }
 
+  // Honor explicit cache-bypass reads (`no-store`/`reload`), Request objects,
+  // keepalive beacons, and non-GET requests without joining another in-flight GET.
+  const isDeduplicableGet =
+    method === 'GET'
+    && !(typeof Request !== 'undefined' && input instanceof Request)
+    && init.body == null
+    && !init.keepalive
+    && init.cache !== 'no-store'
+    && init.cache !== 'reload';
+
+  if (isDeduplicableGet) {
+    const key = buildInFlightGetKey(input as string | URL, nextInit, headers);
+    return runSingleFlightGet(key, input as string | URL, init.signal ?? undefined, async (sharedSignal) => {
+      const requestHeaders = new Headers(headers);
+      const fetchInit: RequestInit = { ...nextInit, headers: requestHeaders };
+      if (sharedSignal) {
+        fetchInit.signal = sharedSignal;
+      } else {
+        delete fetchInit.signal;
+      }
+
+      if (fetchInit.mode === undefined && isOwnSessionRead(input)) {
+        await attachOwnSessionPageReport(input, fetchInit, requestHeaders, sharedSignal);
+      }
+
+      const response = await fetch(input, fetchInit);
+      if (isRetiredAddressResponse(response)) noteRetiredAddressResponse();
+      if (response.status === 401 || response.status === 403 || response.status === 503) {
+        void maybeReportRemoteAuthorizationResponse(response.clone());
+      }
+      return response;
+    });
+  }
+
+  const isMutating = MUTATING_METHODS.has(method);
   let csrfToken = '';
-  if (MUTATING_METHODS.has(method)) {
+  if (isMutating) {
+    // Any GET started after a mutation begins must not join a pre-mutation GET.
+    invalidateInFlightGets();
     csrfToken = await ensureCsrfToken(init.signal ?? undefined);
     headers.set(CSRF_HEADER_NAME, csrfToken);
   }
 
+  if (method === 'GET' && nextInit.mode === undefined && isOwnSessionRead(input)) {
+    await attachOwnSessionPageReport(input, nextInit, headers, init.signal ?? undefined);
+  }
+
   nextInit.headers = headers;
-  let response = await fetch(input, nextInit);
+  let response: Response;
+  if (isMutating) {
+    // Evict synchronously as soon as the mutation settles or rejects/aborts,
+    // before any CSRF body inspection, so post-mutation GETs never join a stale GET.
+    try {
+      response = await fetch(input, nextInit);
+    } finally {
+      invalidateInFlightGets();
+    }
+  } else {
+    response = await fetch(input, nextInit);
+  }
   // The CSRF guard rejects before the endpoint runs, so this exact response is
   // safe to replay once. It covers a cookie/header race or a stale page without
   // turning arbitrary 403s or non-replayable request streams into retries.
@@ -264,7 +345,11 @@ export async function apiFetch(
     // Read once more at the replay boundary in case another tab won the race.
     csrfToken = readCookie(CSRF_COOKIE_NAME) || recoveredToken;
     headers.set(CSRF_HEADER_NAME, csrfToken);
-    response = await fetch(input, { ...nextInit, headers });
+    try {
+      response = await fetch(input, { ...nextInit, headers });
+    } finally {
+      invalidateInFlightGets();
+    }
   }
   // Global remote-access auth recovery. The AuthGuard validates the session
   // once and then stops re-running on ordinary navigation (so it doesn't
@@ -313,7 +398,6 @@ export async function recoverRemoteAuthFromSessionProbe(response: Response): Pro
   const session = payload as {
     remote?: boolean;
     authenticated?: boolean;
-    authorization_refresh_required?: boolean;
     authorization_state?: 'current' | 'revoked' | 'unavailable';
   } | null;
   if (session?.authorization_state === 'revoked') {
@@ -328,11 +412,10 @@ export async function recoverRemoteAuthFromSessionProbe(response: Response): Pro
     reportRemoteAuthorizationState('current');
     return;
   }
-  if (
-    session?.remote === true
-    && session.authenticated === false
-    && session.authorization_refresh_required === true
-  ) {
+  // The instance answers an ended session with `authenticated: false` alone; a
+  // page whose only reads are this probe and the stream (the setup wizard)
+  // must take the same sign-in path as a page whose reads get a 401.
+  if (session?.remote === true && session.authenticated === false) {
     reportRemoteAuthorizationState('login_required');
   }
 }

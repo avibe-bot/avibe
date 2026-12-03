@@ -1907,12 +1907,10 @@ scenarios:
     # ``3578f2b6``. ``test_a_captured_origin_lights_up_the_scope_and_owner_dm_rungs`` has NO
     # red of its own and says so -- overlaid at ``3578f2b6`` the ladder already resolved
     # those rungs from hand-written metadata, which is the evidence for "the reading logic
-    # was never dead". ``test_the_workspace_card_carries_the_creation_origin`` is red at
-    # ``d2c3bf31`` rather than at ``3578f2b6``, a deliberately SPLIT baseline: it imports
-    # round-12+ symbols, and an ``ImportError`` is not evidence of a defect. The new
-    # ``tests/test_origin_links.py`` states the same discipline for itself -- "There is
-    # deliberately no red baseline for this file. It characterises a new pure module, so at
-    # any earlier commit it would only raise ``ImportError``."
+    # was never dead". ``test_workspace_task_notice_does_not_broadcast_its_creation_origin``
+    # now pins the owner-routing policy: only the short Task summary reaches the workspace,
+    # not the captured IM conversation or its permalink. The origin remains available to
+    # the Agent handling the failure.
     # PR6 review round 14 (#1072), #1060's FIELD CASE, CONSUMED. A dead delivery target had
     # no name of its own: a ``once`` watch pinned with ``--session-id`` to a session that
     # later ceased to exist failed its follow-up delivery, retired, and "the only cause
@@ -3865,22 +3863,6 @@ scenarios:
     # than the late receipt and must clear stale UI working state, not surface a
     # false transport failure banner. A genuinely unresolved Stop remains 409.
     test: tests/test_internal_server.py::test_cancel_accepts_terminal_settlement_that_races_the_stop_receipt
-  - id: HFR-432
-    name: a timed-out OpenCode Turn releases its Session FIFO and the shared provider lane
-    status: covered
-    kind: recovery
-    layer: scenario
-    backend: opencode
-    # OpenCode may accept a prompt while its provider runtime retries forever. The
-    # accepted Turn has a bounded wall-clock owner: expiry aborts the exact native
-    # session, emits one failed terminal result, admits the same-Session successor,
-    # and lets a different OpenCode Agent waiting on that shared provider continue.
-    # The timeout never enters the empty successful-result fallback. Since the
-    # upstream runtime bounds its own retries and surfaces the exhausted error, the
-    # cap is an explicit opt-in (nonzero config); this scenario exercises the
-    # opted-in lifecycle only, and the default-disabled deadline has its own unit
-    # coverage beside the poll loop.
-    test: tests/test_agent_service.py::test_hfr_432_opencode_timeout_releases_fifo_and_shared_runtime
   - id: HFR-434
     name: an OpenCode steer at the native terminal boundary stays reconcilable
     status: covered

@@ -53,6 +53,7 @@ const CONFIG = {
     claude: { enabled: true, cli_path: 'claude' },
     codex: { enabled: true, cli_path: 'codex' },
     opencode: { enabled: true, cli_path: 'opencode' },
+    antigravity: { enabled: true, cli_path: 'agy' },
   },
   agent: { default_cwd: '/fixture/work' },
   show_duration: false,
@@ -313,6 +314,14 @@ export async function openSetup(
 
 export async function showMoreAssistants(page: Page, lang: string) {
   await page.getByRole('button', { name: lang === 'zh' ? '展开更多助手' : 'Show more assistants' }).click();
+  // Under a paused Playwright clock, rAF drives the open transition start, and the
+  // CSS grid-template-rows transition then finishes on the document timeline.
+  await page.clock.runFor(50).catch(() => null);
+  const panel = page.locator('.onboarding-more-panel');
+  await expect(panel).toHaveAttribute('data-open', 'true');
+  await panel.evaluate((node) =>
+    Promise.all(node.getAnimations({ subtree: true }).map((animation) => animation.finished.catch(() => null))),
+  );
 }
 
 /**

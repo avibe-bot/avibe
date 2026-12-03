@@ -135,4 +135,29 @@ describe('SessionDraftAttachmentsCache', () => {
     expect(cache.write('session-a', [])).toBe(generation);
     expect(cache.clear('session-a')).toBe(generation + 1);
   });
+
+  it('never matches a restore captured before a discard against a later generation', () => {
+    class EnumerableStorage extends MemoryStorage {
+      get length() { return this.values.size; }
+      key(index: number) { return [...this.values.keys()][index] ?? null; }
+    }
+    const storage = new EnumerableStorage();
+    const cache = new SessionDraftAttachmentsCache(storage);
+    const second = { ...attachment, token: 'second' };
+    const third = { ...attachment, token: 'third' };
+    cache.write('session-a', [attachment]);
+    const captured = cache.write('session-a', [attachment, second]);
+
+    cache.discardAll();
+    expect(storage.values.size).toBe(0);
+    cache.write('session-a', [attachment]);
+    expect(storage.values.size).toBe(0);
+    cache.reopen();
+    cache.write('session-a', [attachment]);
+    cache.write('session-a', [attachment, third]);
+
+    expect(cache.writeIfGeneration('session-a', captured, [])).toBe(false);
+    expect(cache.read('session-a')).toEqual([attachment, third]);
+  });
 });
+

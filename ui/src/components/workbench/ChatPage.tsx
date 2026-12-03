@@ -10,7 +10,7 @@ import { useDesktopWindowChrome } from '../../context/DesktopWindowChromeContext
 import { Fragment, forwardRef, memo, useCallback, useContext, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { Activity, ArrowLeft, ArrowRight, ArrowUpRight, Bell, Bot, ChevronDown, ChevronRight, Clock, Eye, EyeOff, GitFork, Image as ImageIcon, Info, Loader2, MapPin, MessageSquare, MessageSquareQuote, Pencil, Terminal, Undo2, UploadCloud, X } from 'lucide-react';
+import { Activity, ArrowLeft, ArrowRight, ArrowUpRight, Bell, Bot, ChevronDown, ChevronRight, Clock, Eye, EyeOff, GitFork, Image as ImageIcon, Info, Loader2, MapPin, MessageSquare, MessageSquarePlus, MessageSquareQuote, MessageSquareReply, Pencil, Search, Terminal, Undo2, UploadCloud, X } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type { TFunction } from 'i18next';
 import clsx from 'clsx';
@@ -31,13 +31,15 @@ import { isVoiceMessage } from '../../lib/voiceMessage';
 import { useRegisterComposerTarget, type ComposeTarget, type ComposerInsertTarget } from '../../context/ComposerBridgeContext';
 import { composeReady } from './composeReady';
 import type { SessionActivityItemKind, SessionActivityState, SessionRuntimeState, VaultRequest, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
+import { isNativeShell, nativeDirectPageHidden } from '../../lib/native';
+import { isIosDevice } from '../../lib/platform';
 import { apiFetch } from '../../lib/apiFetch';
 import { readChatViewMode, writeChatViewMode } from '../../lib/chatViewMemory';
 import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
 import { setConfigField } from '../../lib/configMutations';
 import { refreshFastModels } from '../../lib/modelLabelMemory';
 import { annotationStandIn, annotationTitleKey, readAnnotationView } from '../../lib/annotationView';
-import { isAgentActivityBoundaryMessage, isRetriedFailureNotice, isRetryableFailureNotice, isTerminalAgentMessage, offersContinueOnVibey, isTranscriptMessage, shouldRefreshAgentActivityForMessage } from '../../lib/chatMessageTypes';
+import { isAgentActivityBoundaryMessage, isConversationResetNotice, isRetriedFailureNotice, isRetryableFailureNotice, isTerminalAgentMessage, offersContinueOnVibey, isTranscriptMessage, shouldRefreshAgentActivityForMessage } from '../../lib/chatMessageTypes';
 import { chatRowKind, drawsEmptyBodyPlaceholder, isAgentAuthored } from '../../lib/chatRowKind';
 import { useIosKeyboardInset } from '../../lib/useIosKeyboardInset';
 import { dismissSoftKeyboard } from '../../lib/softKeyboard';
@@ -54,12 +56,12 @@ import {
   type ShowPageAccess,
   type ShowPageAccessProbe,
 } from '../../lib/showPageAccess';
-import { showPageEmbeddedPath } from '../../apps/showPageAvatar';
+import { showPageEmbeddedPath, showPagePrivatePath } from '../../apps/showPageAvatar';
 import { downloadFile, fileMeta } from '../../lib/filesApi';
 import { isEditableFile, isEditableMeta, previewOverlayKind } from '../../lib/filePreview';
 import { recentPathLabel } from '../../lib/editorRecents';
 import type { LocalFileLinkTarget } from '../../lib/localFileLinks';
-import { formatLocalDateTime, formatRelativeTime } from '../../lib/relativeTime';
+import { formatLocalClockTime, formatLocalDateTime, formatRelativeTime } from '../../lib/relativeTime';
 import { canMarkConversationRead, usePageActive, usePagePresented } from '../../lib/pageActivity';
 import { useRouteSurfaceActive, useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
 import { isDesktopViewport, useIsDesktop } from '../../lib/useIsDesktop';
@@ -85,6 +87,9 @@ import {
 import { AnnotationMessage } from './AnnotationMessage';
 import { FailureDetails } from './FailureDetails';
 import { FailureRetry, type FailureRetryOptions } from './FailureRetry';
+import { FailureResetConversation } from './FailureResetConversation';
+import { ResetConversationDialog } from './ResetConversationDialog';
+import { isBotResetSupported, latestResettableFailureIndex, requestResetConversation, resetConversationErrorKey } from '../../lib/botReset';
 import { WorkspaceNoticeActions } from './WorkspaceNoticeActions';
 import { workspaceNoticeSource } from '../../lib/workspaceNoticeSource';
 import { requestFailureRetry, retryAdmitted } from '../../lib/failureRetryRequest';
@@ -112,9 +117,22 @@ import { AgentRoutePicker } from './AgentRoutePicker';
 import type { MentionSearchResult } from './MentionEditor';
 import {
   archiveSessionShortcutLabel,
+  findInChatShortcutLabel,
   isArchiveSessionChord,
   isArchiveSessionKeydown,
 } from './chatShortcuts';
+import { ChatFindBar, ChatFindLoadingPill } from './ChatFindBar';
+import {
+  loadRestoredLatestWindow,
+  useChatFind,
+  type ReloadLatestWindowOptions,
+} from './useChatFind';
+import {
+  CHAT_FIND_ACTIVE_MARK_CLASS,
+  CHAT_FIND_PASSIVE_MARK_CLASS,
+  splitTextForFind,
+  type ActiveFindMatch,
+} from '../../lib/chatFind';
 import { bindFrameChord } from '../apps/windowChords';
 import {
   ChatSessionActionMenu,
@@ -157,6 +175,7 @@ import { ChatPageSkeleton, TranscriptSkeleton } from './ChatTranscriptSkeleton';
 import { Skeleton } from '../ui/skeleton';
 import { useSkeletonHandover } from '../ui/skeleton-handover';
 import {
+  clientMessageIdOf,
   clientMessageMetadata,
   newClientMessageId,
   STEERING_STATES,
@@ -165,6 +184,14 @@ import {
   usePendingSends,
 } from './usePendingSends';
 import type { ChatSnapshot } from '../../lib/chatSnapshots';
+import {
+  claimUnacknowledgedSends,
+  forgetUnacknowledgedSend,
+  rememberSend,
+  settleSend,
+  unacknowledgedSends,
+  type UnacknowledgedSend,
+} from '../../lib/unacknowledgedSends';
 import { InstallHint } from '../InstallHint';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
@@ -178,6 +205,7 @@ import { readLocalStoreAround, readLocalStoreOlder } from '../../lib/localStore'
 import { useFileViewer } from '../ui/file-viewer-context';
 import { Input } from '../ui/input';
 import { Markdown } from '../ui/markdown';
+import { SessionMentionChip } from '../ui/session-mention-chip';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { VaultApprovalFloat, VaultChatRequests } from '../ui/vault-chat-requests';
 import { VaultProvisionDialogProvider, VaultRequestCard } from '../ui/vault-request-card';
@@ -186,7 +214,7 @@ import { usePendingVaultRequests } from '../../lib/usePendingVaultRequests';
 import { useCoalescedWrite } from '../../lib/useCoalescedWrite';
 import { hasInAppBackEntry } from '../../lib/navigationHistory';
 import { Composer, type ComposerAttachment, type ComposerHandle, type ComposerProps } from './Composer';
-import type { MentionReference } from '../../lib/mentions';
+import { formatMentionsPlainText, type MentionReference } from '../../lib/mentions';
 import { bindCitations, remapCitations } from '../../lib/citations';
 import { QuickReplies } from './QuickReplies';
 import { QueuedAttachmentGroup, QueuedAttachmentSheet } from './QueuedAttachments';
@@ -308,6 +336,12 @@ const sessionUnavailable = (error: unknown): boolean => {
 
 // One older page: ``loadOlderMessages`` asks for this many rows.
 const OLDER_PAGE_SIZE = 50;
+// Restoring an unanswered send (lib/unacknowledgedSends): how far older history is
+// read for one the instance may hold, and how soon a refused restore is tried again.
+const RESTORE_MAX_OLDER_PAGES = 10;
+const RESTORE_CLOCK_SKEW_MS = 15 * 60_000;
+const RESTORE_RETRY_MS = 1_000;
+const RESTORE_RETRY_MAX_MS = 60_000;
 // Wheel events have no gesture-end event; an idle gap ends a momentum burst.
 const PAGING_WHEEL_IDLE_MS = 200;
 
@@ -352,6 +386,7 @@ export const ChatPage: React.FC = () => {
   const {
     capabilities,
     readerPrincipal,
+    provisional: readerProvisional,
   } = useInstanceAuthorization();
   // A Bot's permanent conversation (docs/plans/bots.md D5): the header shows the
   // Bot, and the Session cannot be archived or renamed. The id namespace says so
@@ -1767,27 +1802,52 @@ export const ChatPage: React.FC = () => {
     }
   }, [api, olderCursor, sessionId, isChatSnapshotPainted, prependOlder]);
 
-  const reloadLatestMessages = useCallback(async (): Promise<boolean> => {
-    if (!sessionId) return false;
-    const claimTranscriptSnapshot = beginTranscriptSnapshotRead(sessionId);
-    try {
-      const res = await api.listSessionMessages(sessionId, { limit: 50, tail: true, cache: false });
-      const tailMessages = res.messages.filter(isTranscriptMessage);
-      if (!claimTranscriptSnapshot()) return false;
-      if (tailMessages.length === 0) return false;
-      setMessages(tailMessages);
-      setOlderCursor(res.next_before_id ?? null);
-      setHistoricalWindow(false);
-      deepLinkWindowHandledRef.current = false;
-      // Returning to the live tail from a historical window: activity ingestion was
-      // suppressed while scrolled away, so resync groups from storage — a turn that
-      // finished in history still gets its chip without a full reload.
-      scheduleActivityRefresh();
-      return true;
-    } catch {
-      return false;
+  const cancelFindForSendRef = useRef<(() => void) | null>(null);
+
+  const reloadLatestMessages = useCallback(
+    async (options?: ReloadLatestWindowOptions): Promise<boolean> => {
+      if (!sessionId) return false;
+      // Non-Find callers (Jump to latest, send, retry, deep-link) take ownership of the
+      // live tail: retire any pending Find around_id or restore work immediately.
+      if (!options?.isCancelled) {
+        cancelFindForSendRef.current?.();
+      }
+      const claimTranscriptSnapshot = beginTranscriptSnapshotRead(sessionId);
+      try {
+        const restored = await loadRestoredLatestWindow(
+          api,
+          sessionId,
+          options?.preserveWindow,
+          MAX_RETAINED_MESSAGES,
+        );
+        if (!restored || options?.isCancelled?.()) return false;
+        if (!claimTranscriptSnapshot()) return false;
+        setMessages(restored.messages);
+        setOlderCursor(restored.nextBeforeId);
+        setHistoricalWindow(restored.historicalWindow);
+        deepLinkWindowHandledRef.current = restored.historicalWindow;
+        // Returning to the live tail from a historical window: activity ingestion was
+        // suppressed while scrolled away, so resync groups from storage — a turn that
+        // finished in history still gets its chip without a full reload.
+        if (!restored.historicalWindow) {
+          scheduleActivityRefresh();
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead],
+  );
+
+  const cancelPendingDraftSave = useCallback((targetSessionId: string) => {
+    if (draftPendingRef.current?.sessionId !== targetSessionId) return;
+    if (draftTimerRef.current) {
+      window.clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
     }
-  }, [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead]);
+    draftPendingRef.current = null;
+  }, []);
 
   // Cache every edit synchronously so navigation, a tab close, or a disconnected
   // network cannot lose it. Cloud persistence remains debounced and serialized.
@@ -1824,6 +1884,176 @@ export const ChatPage: React.FC = () => {
       if (pending) void api.setSessionDraft(pending.sessionId, pending.text);
     };
   }, [sessionId, api]);
+
+  // Sends an earlier page never saw answered (lib/unacknowledgedSends). Once this
+  // chat's first live read shows what the instance holds, a message it received
+  // (its client id on a transcript or queue row) is left alone, and one it did not
+  // goes back into the composer as a draft, never sent again by itself. Should the
+  // conversation show a restored one after all (the instance took that send after
+  // this read), the composer gives it back up unless the reader has changed it.
+  type RestorePass = {
+    sessionId: string;
+    /** Restored here, until the conversation shows them or the page moves on. */
+    sends: Map<string, UnacknowledgedSend>;
+    running: boolean;
+    /** The composer refused one (busy sending, voice owns the draft), or the page
+     *  moved on meanwhile: try again shortly, or on the next change. */
+    retry: boolean;
+    /** Sends already looked for through older history and not found there: a
+     *  retry reads only the instance's latest rows and queue for them. */
+    unheld: Set<string>;
+    /** Restored sends the live stream has brought since, drawn or not (an older stretch on screen draws none). */
+    streamed: Set<string>;
+    /** The one scheduled retry, and how many reads in a row have failed (its backoff). */
+    timer: number | null;
+    failures: number;
+  };
+  const restorePassRef = useRef<RestorePass | null>(null);
+  const [restoreRetry, setRestoreRetry] = useState(0);
+  // What the transcript and the queue last showed, by client id: a pass reads it
+  // after its asynchronous checks, and every later change runs this effect again.
+  const heldClientIdsRef = useRef<{ sessionId: string; ids: Set<string> } | null>(null);
+  // The reader as the page last committed it, for a pass that resumes after its check.
+  const restoreReaderRef = useRef({ principal: readerPrincipal ?? null, provisional: readerProvisional });
+  useEffect(() => {
+    restoreReaderRef.current = { principal: readerPrincipal ?? null, provisional: readerProvisional };
+    if (!sessionId || hydratedTranscriptSessionId !== sessionId || !writable) return;
+    const held = new Set<string>();
+    for (const row of [...messages, ...queue]) {
+      const clientId = clientMessageIdOf(row);
+      if (clientId) held.add(clientId);
+    }
+    heldClientIdsRef.current = { sessionId, ids: held };
+    if (!composerRef.current) return;
+    let pass = restorePassRef.current;
+    if (pass?.sessionId === sessionId) {
+      for (const clientId of pass.streamed) held.add(clientId);
+      for (const [clientId, send] of pass.sends) {
+        if (!held.has(clientId)) continue;
+        // Voice owning the draft, say: look again once it is free.
+        if (!composerRef.current.canRestoreUnsent()) {
+          const waiting = pass;
+          if (waiting.timer === null) {
+            waiting.timer = window.setTimeout(() => {
+              waiting.timer = null;
+              setRestoreRetry((n) => n + 1);
+            }, RESTORE_RETRY_MS);
+          }
+          continue;
+        }
+        pass.sends.delete(clientId);
+        pass.streamed.delete(clientId);
+        composerRef.current.withdrawUnsent(send);
+      }
+      if (!pass.retry || pass.running) return;
+    }
+    // Records are kept per reader, and only a reader the instance has confirmed
+    // may get one back: a replayed boot session may name the last one.
+    const principal = readerPrincipal ?? null;
+    if (!principal || readerProvisional) return;
+    if (pass?.sessionId !== sessionId) {
+      if (pass?.timer != null) window.clearTimeout(pass.timer);
+      pass = { sessionId, sends: new Map(), streamed: new Set(), running: false, retry: false, unheld: new Set(), timer: null, failures: 0 };
+      restorePassRef.current = pass;
+    }
+    const current = pass;
+    current.running = true;
+    current.retry = false;
+    // The page may have moved to another chat or reader during a check.
+    const stale = () => {
+      const reader = restoreReaderRef.current;
+      return restorePassRef.current !== current || !composerRef.current
+        || heldClientIdsRef.current?.sessionId !== sessionId || sessionIdRef.current !== sessionId
+        || reader.principal !== principal || reader.provisional;
+    };
+    // One timer per pass; after failed reads it waits longer each time.
+    const tryAgain = () => {
+      if (restorePassRef.current !== current) return;
+      current.retry = true;
+      if (current.timer !== null) return;
+      const delay = Math.min(RESTORE_RETRY_MS * 2 ** current.failures, RESTORE_RETRY_MAX_MS);
+      current.timer = window.setTimeout(() => {
+        current.timer = null;
+        setRestoreRetry((n) => n + 1);
+      }, delay);
+    };
+    void (async () => {
+      try {
+        const unsent = (await unacknowledgedSends(sessionId)).filter((send) => {
+          if (send.principal === principal) return true;
+          // Another reader's never comes back.
+          forgetUnacknowledgedSend(sessionId, send.clientId);
+          return false;
+        });
+        if (unsent.length === 0) return;
+        if (stale()) return tryAgain();
+        // While the composer cannot take a message (voice owns the draft), wait for
+        // it here, without asking the instance anything.
+        if (!composerRef.current!.canRestoreUnsent()) return tryAgain();
+        // Whether the instance holds a send is read from the instance, not from the
+        // window on screen (a deep link may show an older stretch): its latest rows
+        // and queue, every pass, then older pages back to a little before the oldest
+        // send (the device's clock may differ from the instance's), once per send.
+        const shown = new Set(heldClientIdsRef.current!.ids);
+        const unmatched = unsent.filter((send) => !shown.has(send.clientId));
+        const unread = unmatched.filter((send) => !current.unheld.has(send.clientId));
+        if (unmatched.length > 0) {
+          const note = (rows: WorkbenchMessage[]) => {
+            for (const row of rows) {
+              const clientId = clientMessageIdOf(row);
+              if (clientId) shown.add(clientId);
+            }
+          };
+          const [tail, queued] = await Promise.all([
+            api.listSessionMessages(sessionId, { tail: true, limit: OLDER_PAGE_SIZE, cache: false }),
+            api.listSessionQueue(sessionId, { cache: false }),
+          ]);
+          if (stale()) return tryAgain();
+          note(tail.messages);
+          note(queued.queued ?? []);
+          const since = Math.min(...unread.map((send) => send.sentAt)) - RESTORE_CLOCK_SKEW_MS;
+          let cursor = unread.length > 0 ? tail.next_before_id ?? null : null;
+          let oldest = tail.messages[0];
+          for (let page = 0; cursor && page < RESTORE_MAX_OLDER_PAGES; page += 1) {
+            if (unread.every((send) => shown.has(send.clientId))) break;
+            if (!oldest || Date.parse(oldest.created_at) < since) break;
+            const older = await api.listSessionMessages(sessionId, { beforeId: cursor, limit: OLDER_PAGE_SIZE, cache: false });
+            if (stale()) return tryAgain();
+            note(older.messages);
+            cursor = older.next_before_id ?? null;
+            oldest = older.messages[0];
+          }
+          current.failures = 0;
+          for (const send of unread) if (!shown.has(send.clientId)) current.unheld.add(send.clientId);
+        }
+        // Given back by one page only: other tabs may be deciding on the same records.
+        const checked = new Map(unsent.map((send) => [send.clientId, send]));
+        await claimUnacknowledgedSends(sessionId, (stored) => {
+          const send = checked.get(stored.clientId);
+          if (!send) return false;
+          for (const id of heldClientIdsRef.current?.ids ?? []) shown.add(id);
+          // One the instance holds is already in the conversation.
+          if (shown.has(send.clientId)) return true;
+          if (stale()) {
+            tryAgain();
+            return false;
+          }
+          if (!composerRef.current!.restoreUnsent(stored)) {
+            tryAgain();
+            return false;
+          }
+          current.sends.set(stored.clientId, stored);
+          return true;
+        });
+      } catch {
+        // The instance could not be read: whether it holds the send is not known yet.
+        current.failures += 1;
+        tryAgain();
+      } finally {
+        current.running = false;
+      }
+    })();
+  }, [sessionId, hydratedTranscriptSessionId, writable, messages, queue, readerPrincipal, readerProvisional, restoreRetry, api]);
 
   // The fire-and-forget turn survives browser disconnects, so a freshly loaded /
   // reconnected page asks the controller whether a turn is still in flight and
@@ -2214,6 +2444,14 @@ export const ChatPage: React.FC = () => {
           return;
         }
         if (!isTranscriptMessage(msg)) return;
+        // A send this page gave back as a draft is recognised wherever the reader
+        // is in the transcript, so the draft can be taken back.
+        const streamedClientId = clientMessageIdOf(msg);
+        const restoring = restorePassRef.current;
+        if (streamedClientId && restoring?.sessionId === msg.session_id && restoring.sends.has(streamedClientId)) {
+          restoring.streamed.add(streamedClientId);
+          setRestoreRetry((n) => n + 1);
+        }
         if (historicalWindowRef.current) return;
         // Reader scrolled up in an already-capped window: don't grow the DOM with a
         // live row they aren't looking at — detach the live tail so jump-to-latest
@@ -2338,7 +2576,11 @@ export const ChatPage: React.FC = () => {
       onConnectionState: (state) => {
         const connected = state === 'connected';
         setEventStreamConnected(connected);
-        if (!connected) void syncTurnState({ quiet: true });
+        // Not from a hidden page in a shell with a direct path: this read
+        // would take the page off that path (`nativeDirectPageHidden`). The
+        // return catches up through `onConnected`, and the interval below
+        // covers a stream that stays down; it never runs while hidden.
+        if (!connected && !nativeDirectPageHidden()) void syncTurnState({ quiet: true });
       },
       onError: () => {
         // ApiContext owns the explicit retry loop; keep the page usable while
@@ -2381,12 +2623,16 @@ export const ChatPage: React.FC = () => {
       attachments?: ComposerAttachment[],
       metadata?: Record<string, unknown>,
       references?: MentionReference[],
+      { fromComposer = false }: { fromComposer?: boolean } = {},
     ) => {
       if (!writable) return false;
       // NB: no ``working`` guard — sending WHILE a turn runs is the queue
       // feature; the backend enqueues it (202) instead of refusing.
       const ready = (attachments ?? []).filter((a) => a.status === 'ready');
       if (!sessionId || (!text.trim() && ready.length === 0)) return;
+      // Retire any pending Find navigation or close-time restore at the shared send
+      // boundary (covering composer submit, quick-reply clicks, and voice sends).
+      cancelFindForSendRef.current?.();
       const refs = references ?? [];
       const content =
         ready.length > 0 || refs.length > 0
@@ -2421,6 +2667,28 @@ export const ChatPage: React.FC = () => {
       const clientId = newClientMessageId();
       const sentMetadata = { ...metadata, ...clientMessageMetadata(clientId) };
       const sentAt = new Date().toISOString();
+      // The composer emptied in this same task: until the answer settles this send,
+      // its words stay on the device, so a page torn down meanwhile can give them
+      // back (lib/unacknowledgedSends).
+      // A spoken message is kept by its voice take until it lands (lib/voiceTakeStore).
+      const keepUntilAnswered = fromComposer && metadata?.input !== 'voice';
+      if (keepUntilAnswered) {
+        rememberSend({
+          sessionId,
+          clientId,
+          text,
+          attachments: ready.map((a) => ({
+            token: a.token,
+            name: a.name,
+            mime: a.mime,
+            size: a.size,
+            kind: a.kind,
+            url: a.url,
+            ...(a.width !== undefined ? { width: a.width } : {}),
+            ...(a.height !== undefined ? { height: a.height } : {}),
+          })),
+        });
+      }
       // The row is drawn once, where the send goes (owner, 2026-11-12): it must
       // not appear in one place and then jump to the other.
       //  * A quick reply keeps its place under the question it answers.
@@ -2502,6 +2770,7 @@ export const ChatPage: React.FC = () => {
           // Archive is terminal. Clear the original session's draft even when
           // this response settles after navigation, and do not return false:
           // false tells Composer to restore a retryable submission.
+          cancelPendingDraftSave(sessionId);
           api.convergeSessionArchived(sessionId);
           if (sessionId === sessionIdRef.current) {
             setWorking(false);
@@ -2547,6 +2816,11 @@ export const ChatPage: React.FC = () => {
           && body?.draft
           && typeof body.draft === 'object'
         ) {
+          // Cancel any debounced autosave still queued for this session before
+          // reconciling: an unchanged blank draft has already converged on the
+          // server, and any text typed while the POST was in flight is rebased
+          // and persisted immediately by reconcileSessionDraftAfterSend.
+          cancelPendingDraftSave(sessionId);
           void api.reconcileSessionDraftAfterSend(sessionId, body.draft);
         }
         // If the user switched chats while this POST was in flight, the response
@@ -2621,11 +2895,14 @@ export const ChatPage: React.FC = () => {
         // Every outcome ends the pending row, in the same render as the row that
         // replaces it (or the error and restored draft that withdraw it).
         if (!settledLater) settlePendingSend(clientId);
+        // Answered either way: the instance holds it, or the composer gets it back.
+        if (keepUntilAnswered) settleSend(sessionId, clientId);
       }
     },
     [
       sessionId,
       api,
+      cancelPendingDraftSave,
       appendMessage,
       addPendingSend,
       movePendingSend,
@@ -3071,6 +3348,8 @@ export const ChatPage: React.FC = () => {
     // update would otherwise re-run it, and its cleanup would cancel the
     // in-flight around-fetch — dropping the fetched window so ``msg`` never
     // scrolls/clears) (Codex P2).
+    // Deep-link jump takes ownership of the transcript: retire any pending Find navigation.
+    cancelFindForSendRef.current?.();
     if (messagesRef.current.some((m) => m.id === targetMsg)) {
       setJumpTarget(targetMsg);
       startHighlight(targetMsg);
@@ -3463,9 +3742,138 @@ export const ChatPage: React.FC = () => {
   });
   const agentDisplayName = session ? sessionAgentDisplayName(session, agents) : '';
   const conversationBot = botConversation ? botForSession(sessionId) : undefined;
+  // A Bot's conversation reads like talking to a person while its "Hide details"
+  // is on (docs/plans/bots.md D5): on unless the Bot turned it off, including
+  // before the Bot list has answered. Anything else shows what it always has.
+  const details = botConversation
+    ? conversationDetails(conversationBot?.hide_details ?? true, showAgentActivity)
+    : { executionProcess: showAgentActivity, harnessMessages: true, backgroundTasks: true };
+  const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
+  const handleLoadFindAroundWindow = useCallback(
+    (windowSlice: { messages: WorkbenchMessage[]; nextBeforeId: string | null; historicalWindow: boolean }) => {
+      // Advance transcript snapshot ownership so any in-flight close-time reloadLatestMessages
+      // cannot overwrite a newly loaded Find window if Find was reopened before it settled.
+      if (sessionIdRef.current) {
+        beginTranscriptSnapshotRead(sessionIdRef.current)();
+      }
+      setMessages(windowSlice.messages);
+      deepLinkWindowHandledRef.current = windowSlice.historicalWindow;
+      setOlderCursor(windowSlice.nextBeforeId);
+      setHistoricalWindow(windowSlice.historicalWindow);
+    },
+    [beginTranscriptSnapshotRead],
+  );
+  const handleFindFocusFallback = useCallback(() => {
+    const surface = chatSurfaceRef.current;
+    if (!surface) return;
+    const composerInput = surface.querySelector<HTMLElement>(
+      '[data-composer-input="true"], [contenteditable="true"], textarea:not([disabled])',
+    );
+    composerInput?.focus({ preventScroll: true });
+  }, []);
+  const chatFind = useChatFind({
+    sessionId,
+    messages: transcriptRows,
+    storedMessages: messages,
+    olderCursor,
+    showHarnessMessages: details.harnessMessages,
+    showPageActive,
+    historicalWindow,
+    followingTailRef,
+    transcriptScrollRef,
+    onLoadAroundWindow: handleLoadFindAroundWindow,
+    onReloadLatest: reloadLatestMessages,
+    onFocusFallback: handleFindFocusFallback,
+  });
+  useEffect(() => {
+    cancelFindForSendRef.current = chatFind.clearSavedReadingPosition;
+  }, [chatFind.clearSavedReadingPosition]);
   const conversationBotName = conversationBot
     ? botDisplayName(conversationBot)
     : botConversation ? session?.title?.trim() || t('bots.mainDefaultName') : null;
+  const [resetDialogSessionId, setResetDialogSessionId] = useState<string | null>(null);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetError, setResetError] = useState<{ sessionId: string; message: string } | null>(null);
+  const [unsupportedResetSessionIds, setUnsupportedResetSessionIds] = useState<Set<string>>(() => new Set());
+  const resetBusyRef = useRef(false);
+
+  const canResetConversation = Boolean(
+    session
+    && conversationBot
+    && writable
+    && isBotResetSupported(session, agents, unsupportedResetSessionIds),
+  );
+  const resetDialogOpen = Boolean(session && conversationBot && writable && resetDialogSessionId === session.id);
+  const activeResetError = resetError && session && resetError.sessionId === session.id ? resetError.message : null;
+
+  const openResetDialog = useCallback(() => {
+    if (!session) return;
+    setResetError(null);
+    setResetDialogSessionId(session.id);
+  }, [session]);
+
+  const handleResetDialogOpenChange = useCallback((next: boolean) => {
+    if (resetBusyRef.current) return;
+    if (!next) {
+      setResetDialogSessionId(null);
+      setResetError(null);
+    }
+  }, []);
+
+  const handleConfirmReset = useCallback(async () => {
+    if (!session || resetBusyRef.current) return;
+    const targetSessionId = session.id;
+    resetBusyRef.current = true;
+    setResetBusy(true);
+    setResetError(null);
+    try {
+      const result = await requestResetConversation(targetSessionId);
+      if (sessionIdRef.current !== targetSessionId) return;
+      if (result.ok) {
+        setResetDialogSessionId(null);
+        setResetError(null);
+        if (historicalWindowRef.current) {
+          void reloadLatestMessages();
+        } else {
+          appendMessage({
+            id: result.message_id,
+            scope_id: session.scope_id ?? '',
+            session_id: result.session_id,
+            platform: 'avibe',
+            author: 'system',
+            type: 'notify',
+            source: 'system',
+            author_id: null,
+            author_name: null,
+            native_message_id: null,
+            parent_native_message_id: null,
+            text: '',
+            content: {},
+            metadata: { event: 'conversation_reset' },
+            created_at: result.reset_at,
+            updated_at: result.reset_at,
+            delivered_at: result.reset_at,
+            read_at: result.reset_at,
+          });
+        }
+        void syncTurnState();
+        return;
+      }
+      if (result.reason === 'unsupported') {
+        setUnsupportedResetSessionIds((prev) => {
+          if (prev.has(targetSessionId)) return prev;
+          const next = new Set(prev);
+          next.add(targetSessionId);
+          return next;
+        });
+      }
+      setResetError({ sessionId: targetSessionId, message: t(resetConversationErrorKey(result.reason)) });
+    } finally {
+      resetBusyRef.current = false;
+      setResetBusy(false);
+    }
+  }, [session, appendMessage, reloadLatestMessages, syncTurnState, t]);
+
   const observationAgentName = conversationBotName ?? agentDisplayName;
   useLiveActivityObservation(routeSurfaceActive && observationAgentName && session && session.id === sessionId && viewState !== 'loading' && viewState !== 'failed' ? {
     sessionId: session.id,
@@ -3502,12 +3910,6 @@ export const ChatPage: React.FC = () => {
 
   // A runtime-owned row never inherits the default Agent, so it borrows no avatar from it.
   const agentBackend = sessionAgentBackend(session, agents, readOnlyReason === 'system' ? null : defaultAgentName);
-  // A Bot's conversation reads like talking to a person while its "Hide details"
-  // is on (docs/plans/bots.md D5): on unless the Bot turned it off, including
-  // before the Bot list has answered. Anything else shows what it always has.
-  const details = botConversation
-    ? conversationDetails(conversationBot?.hide_details ?? true, showAgentActivity)
-    : { executionProcess: showAgentActivity, harnessMessages: true, backgroundTasks: true };
   // The in-chat ways to the Settings switch stay only where it decides what shows.
   const offersActivitySwitch = canEditAgentActivityVisibility && details.harnessMessages;
   // Harness input waiting for its Turn is hidden with the delivered Harness rows;
@@ -3591,6 +3993,8 @@ export const ChatPage: React.FC = () => {
           canManageInstance={capabilities.can_manage_instance}
           canPinToDock={capabilities.can_chat}
           sessionActions={sessionActions}
+          onOpenFind={chatFind.openFind}
+          onResetConversation={canResetConversation ? openResetDialog : undefined}
           titleFieldRef={titleFieldRef}
         />
 
@@ -3626,6 +4030,19 @@ export const ChatPage: React.FC = () => {
           so unsent composer text + staged attachments survive the toggle instead
           of being discarded on unmount. */}
       <div className={clsx('flex min-h-0 flex-1 flex-col', showPageActive && 'hidden')}>
+        {chatFind.open && (
+          <ChatFindBar
+            variant="phone"
+            query={chatFind.query}
+            onQueryChange={chatFind.setQuery}
+            currentMatch={chatFind.currentMatch}
+            totalMatches={chatFind.totalMatches}
+            searching={chatFind.searching}
+            focusNonce={chatFind.focusNonce}
+            onStep={chatFind.step}
+            onClose={chatFind.closeFind}
+          />
+        )}
         {error && (
           <div className="motion-appear mx-auto mt-3 w-full max-w-[1080px] rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink">
             {error}
@@ -3633,6 +4050,35 @@ export const ChatPage: React.FC = () => {
         )}
         {offlineSessionId === sessionId && <ChatOfflineNotice />}
         <Transcript
+          externalScrollRef={transcriptScrollRef}
+          find={
+            chatFind.open
+              ? {
+                  query: chatFind.query,
+                  activeMatch: chatFind.activeMatch,
+                  matchedMessageIds: chatFind.matchedMessageIds,
+                  scrollNonce: chatFind.scrollNonce,
+                }
+              : undefined
+          }
+          findOverlay={
+            chatFind.open ? (
+              <>
+                <ChatFindBar
+                  variant="desktop"
+                  query={chatFind.query}
+                  onQueryChange={chatFind.setQuery}
+                  currentMatch={chatFind.currentMatch}
+                  totalMatches={chatFind.totalMatches}
+                  searching={chatFind.searching}
+                  focusNonce={chatFind.focusNonce}
+                  onStep={chatFind.step}
+                  onClose={chatFind.closeFind}
+                />
+                {chatFind.loadingOlder && <ChatFindLoadingPill />}
+              </>
+            ) : null
+          }
           messages={transcriptRows}
           isLiveMessage={isLiveMessage}
           skeleton={Boolean(chatSnapshotView?.partial)}
@@ -3650,12 +4096,14 @@ export const ChatPage: React.FC = () => {
           onLoadOlder={loadOlderMessages}
           needsLatestReload={historicalWindow}
           onReloadLatest={reloadLatestMessages}
+          onJumpToLatest={chatFind.clearSavedReadingPosition}
           jumpTarget={jumpTarget}
           onJumpHandled={() => setJumpTarget(null)}
           highlightedId={highlightedId}
           messageFontSize={messageFontSize}
           onQuickReply={handleQuickReply}
           onFailureRetry={handleFailureRetry}
+          onResetConversation={canResetConversation ? openResetDialog : undefined}
           provisionRequestsByMessage={provisionPlacement.byMessageId}
           onVaultRequestResolved={refreshVaultRequests}
           onQuoteSelection={quoteSelectionToComposer}
@@ -3737,7 +4185,9 @@ export const ChatPage: React.FC = () => {
           key={sessionId}
           composerRef={composerRef}
           readVoiceContext={readVoiceContext}
-          onSend={(text, attachments, references, metadata) => sendMessage(text, attachments, metadata, references)}
+          onSend={(text, attachments, references, metadata) =>
+            sendMessage(text, attachments, metadata, references, { fromComposer: true })
+          }
           onStop={stopMessage}
           busy={working}
           sessionId={sessionId ?? ''}
@@ -3765,6 +4215,8 @@ export const ChatPage: React.FC = () => {
               patchSaving={patchSaving}
               working={working}
               lockAgent={botConversation}
+              shortcutEnabled={voiceShortcutCanStart}
+              onReturnFocus={() => composerRef.current?.focusInput()}
             />
           )}
         />}
@@ -3772,6 +4224,17 @@ export const ChatPage: React.FC = () => {
       {/* Archive confirm — mounted at the chat surface (not inside the header's
           popover) so the ⌘⇧D chord can open it in Show Page mode too. */}
       {sessionArchiveDialog}
+      {conversationBotName && (
+        <ResetConversationDialog
+          open={resetDialogOpen}
+          onOpenChange={handleResetDialogOpenChange}
+          botName={conversationBotName}
+          busy={resetBusy}
+          confirmDisabled={session ? unsupportedResetSessionIds.has(session.id) : false}
+          error={activeResetError}
+          onConfirm={handleConfirmReset}
+        />
+      )}
       </div>
       </VaultProvisionDialogProvider>
       </MediaSessionContext.Provider>
@@ -4477,12 +4940,17 @@ interface ChatRoutePickerProps {
    *  and moves only the model, effort, and speed (docs/plans/bots.md D5); the
    *  server refuses any other route. */
   lockAgent?: boolean;
+  /** True while this chat surface is visible and writable, so the switch-model
+   *  shortcut can open the picker. */
+  shortcutEnabled?: boolean;
+  /** Return keyboard focus to the chat composer after closing the picker via keyboard. */
+  onReturnFocus?: () => void;
 }
 
 // The live session's agent/model/effort picker, hosted by the composer's action
 // row: the route is "who answers the next message", so it sits beside Send.
 // Read-only sessions never mount it — their header names the frozen route.
-const ChatRoutePicker: React.FC<ChatRoutePickerProps> = ({ session, agents, defaultAgentName, onPatch, patchSaving, working, lockAgent = false }) => {
+const ChatRoutePicker: React.FC<ChatRoutePickerProps> = ({ session, agents, defaultAgentName, onPatch, patchSaving, working, lockAgent = false, shortcutEnabled = false, onReturnFocus }) => {
   const { t } = useTranslation();
   const api = useApi();
   const defaultAgent = defaultAgentName ? agents.find((agent) => agent.name === defaultAgentName) : null;
@@ -4563,6 +5031,8 @@ const ChatRoutePicker: React.FC<ChatRoutePickerProps> = ({ session, agents, defa
         // The latest choice is where the next new Session starts.
         void api.setFastModeDefault(speed === 'fast').catch(() => undefined);
       }}
+      shortcutEnabled={shortcutEnabled}
+      onReturnFocus={onReturnFocus}
     />
   );
 };
@@ -4600,19 +5070,23 @@ interface ChatHeaderBarProps {
   // trigger — which is what a read-only session yields, since every one of those
   // writes is refused.
   sessionActions?: SessionActionDescriptor[];
+  /** Open the in-conversation Find bar (avibe-bot/avibe#4238). */
+  onOpenFind?: () => void;
+  /** Open the reset-conversation confirmation for a Bot's permanent Session. */
+  onResetConversation?: () => void;
   // Lets the menu's Rename row focus the title field that already lives here.
   titleFieldRef?: React.Ref<TitleFieldHandle>;
 }
 
 // Exported for the read-only regression test (ChatArchivedReadOnly.test.tsx),
 // which renders the header alone rather than mounting the whole page.
-export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canManageInstance = false, canPinToDock = false, sessionActions, titleFieldRef }) => {
+export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onResetConversation, titleFieldRef }) => {
   const { t } = useTranslation();
   // A Bot's conversation (docs/plans/bots.md D5) shows the Bot — avatar and display
   // name, on a phone also the switch to the other Bots (BotConversationTitle) — in
   // place of the editable title, with its profile and "Hide details" in the ⋯ menu.
   // Its id says it is a Bot's before the Bot list answers; until then the title stays static.
-  const { botForSession, openProfile: openBotProfile, setHideDetails } = useBots();
+  const { botForSession, openProfile: openBotProfile, setHideDetails, setReplyWhileWorking } = useBots();
   const { showToast } = useToast();
   const conversationBot = botForSession(session.id);
   const botConversation = isBotSessionId(session.id);
@@ -4649,10 +5123,51 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
             });
           },
         },
+        {
+          id: 'replyWhileWorking',
+          group: 'organize',
+          icon: MessageSquareReply,
+          label: t('bots.conversation.replyWhileWorking'),
+          checked: conversationBot.reply_while_working,
+          onSelect: () => {
+            void setReplyWhileWorking(conversationBot.handle, !conversationBot.reply_while_working).then((saved) => {
+              if (!saved) showToast(t('bots.conversation.replyWhileWorkingFailed'), 'error');
+            });
+          },
+        },
+        ...(onResetConversation
+          ? [
+              {
+                id: 'reset' as const,
+                group: 'lifecycle' as const,
+                icon: MessageSquarePlus,
+                label: t('bots.conversation.reset'),
+                danger: true,
+                onSelect: onResetConversation,
+              },
+            ]
+          : []),
       ]
     : [];
-  const headerSessionActions = [...botActions, ...(sessionActions ?? [])];
-  const hasSessionActions = writable && headerSessionActions.length > 0;
+  const findActions: SessionActionDescriptor[] = onOpenFind && !showPageMode
+    ? [
+        {
+          id: 'find',
+          group: 'find',
+          icon: Search,
+          label: t('chat.find.menuAction'),
+          hint: findInChatShortcutLabel(),
+          onSelect: onOpenFind,
+        },
+      ]
+    : [];
+  const writableHeaderActions = writable ? [...botActions, ...(sessionActions ?? [])] : [];
+  const headerSessionActions = [...findActions, ...writableHeaderActions];
+  const hasSessionActions = headerSessionActions.length > 0;
+  // Compact also serves narrow desktop windows, which keep their session menu.
+  const mobileDevice = isNativeShell() || isIosDevice()
+    || (typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent));
+  const showCompactSessionActions = hasSessionActions && !(mobileDevice && showPageMode);
   const defaultAgent = defaultAgentName ? agents.find((agent) => agent.name === defaultAgentName) : null;
   const sessionAgentLabel = sessionAgentDisplayName(session, agents);
   const header = (
@@ -4736,7 +5251,7 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
             back-to-chat button. */}
         {/* In Show Page mode the order is: annotation control, launch/back, Share.
             Share exists only there — never on the plain chat header. */}
-        {(showLaunchControl || showShareControl || hasSessionActions) && (
+        {(showLaunchControl || showShareControl || showCompactSessionActions) && (
           <div className="ml-auto flex items-center gap-1.5">
             {showPageActions.annotate && writable && (
               <ShowPageAnnotateControl
@@ -4761,6 +5276,7 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
               <ShowPageShareControl
                 key={session.id}
                 sessionId={session.id}
+                showRoute={showPagePrivatePath(session.id)}
                 initialAccess={showPageAccess}
                 canManageInstance={canManageInstance}
                 canPinToDock={canPinToDock}
@@ -4768,7 +5284,7 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
                 onOpenChange={onShareOpenChange}
               />
             )}
-            {hasSessionActions && (
+            {showCompactSessionActions && (
               <ChatSessionActionMenu
                 actions={headerSessionActions}
                 label={t('workbench.sessionActions')}
@@ -4931,6 +5447,7 @@ interface TranscriptProps {
   onLoadOlder: (whenSettled: () => Promise<void>) => void | Promise<boolean>;
   needsLatestReload: boolean;
   onReloadLatest: () => Promise<boolean>;
+  onJumpToLatest?: () => void;
   // Deep-link jump (P5): the message id to scroll to once it's in the DOM, a
   // callback to ack the jump (so it runs once per target), and the id currently
   // highlighted (~3s mint fade on the matching row).
@@ -4940,6 +5457,7 @@ interface TranscriptProps {
   messageFontSize: number;
   onQuickReply: (messageId: string, choice: string) => boolean | void | Promise<boolean | void>;
   onFailureRetry?: (messageId: string, options?: FailureRetryOptions) => Promise<boolean>;
+  onResetConversation?: () => void;
   provisionRequestsByMessage: Map<string, VaultRequest[]>;
   onVaultRequestResolved: () => void;
   // Chat-selection toolbar: quote the selection into the composer, or fork +
@@ -4995,6 +5513,17 @@ interface TranscriptProps {
   // Rendered at the end of the scroll content for approval cards and the brief
   // pre-reply window where a provision request has no Agent message to own yet.
   footer?: React.ReactNode;
+  /** Optional ref mirrored to the transcript scroll container (for Find reading-position restore). */
+  externalScrollRef?: React.MutableRefObject<HTMLDivElement | null>;
+  /** In-conversation Find state (avibe-bot/avibe#4238). */
+  find?: {
+    query: string;
+    activeMatch: ActiveFindMatch | null;
+    matchedMessageIds: ReadonlySet<string>;
+    scrollNonce: number;
+  };
+  /** Floating overlay mounted above the scroll viewport (desktop Find bar + loading-older pill). */
+  findOverlay?: React.ReactNode;
 }
 
 // Exported for tests (like ChatHeaderBar / MessageRow / ThinkingBubble below):
@@ -5017,12 +5546,14 @@ export const Transcript: React.FC<TranscriptProps> = ({
   onLoadOlder,
   needsLatestReload,
   onReloadLatest,
+  onJumpToLatest,
   jumpTarget,
   onJumpHandled,
   highlightedId,
   messageFontSize,
   onQuickReply,
   onFailureRetry,
+  onResetConversation,
   provisionRequestsByMessage,
   onVaultRequestResolved,
   onQuoteSelection,
@@ -5036,6 +5567,9 @@ export const Transcript: React.FC<TranscriptProps> = ({
   skeleton = false,
   activity,
   footer,
+  externalScrollRef,
+  find,
+  findOverlay,
 }) => {
   const { t } = useTranslation();
   const { instanceKind } = useInstanceAuthorization();
@@ -5085,6 +5619,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
   const latestRetryBoundary = messages.reduce((last, message, index) =>
     message.type === 'user' || message.type === 'harness' || isRetryableFailureNotice(message)
       ? index : last, -1);
+  const latestResetFailureIndex = useMemo(() => latestResettableFailureIndex(messages), [messages]);
   const forkSourceSessionId =
     typeof session.metadata?.fork_source_session_id === 'string'
       ? session.metadata.fork_source_session_id
@@ -5110,6 +5645,13 @@ export const Transcript: React.FC<TranscriptProps> = ({
       </div>
     ) : null;
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const setScrollNode = useCallback(
+    (node: HTMLDivElement | null) => {
+      scrollRef.current = node;
+      if (externalScrollRef) externalScrollRef.current = node;
+    },
+    [externalScrollRef],
+  );
   const contentRef = useRef<HTMLDivElement | null>(null);
   // Set just before a programmatic deep-link jump scroll and cleared once it
   // settles. While set, the manual scroll-anchor (captureAnchor + the
@@ -5253,6 +5795,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
         onRetry={() => activity.onRetryGroup(group)}
         showToolCalls={activity.showToolCalls}
         onToggleTools={activity.onToggleTools}
+        onDisableActivity={activity.onDisable}
       />
     ) : null;
   // Runs of Harness input fold into one group (docs/plans/workbench-refinements.md
@@ -5286,6 +5829,21 @@ export const Transcript: React.FC<TranscriptProps> = ({
   // A deep link or search hit opens the group it lands in, in the render that
   // carries it (so the jump below finds the row) and for good.
   if (jumpTarget && !openGroupIds.has(jumpTarget)) setGroupIdsOpen([jumpTarget], true);
+  // An active in-conversation Find match inside a collapsed Harness group or row
+  // opens it so the highlighted text is actually visible to the reader.
+  const activeFindMessageId = find?.activeMatch?.messageId ?? null;
+  if (activeFindMessageId && !openGroupIds.has(activeFindMessageId)) {
+    const inGroup = transcriptItems.some(
+      (item) => item.kind === 'harnessGroup' && item.members.some(({ message }) => message.id === activeFindMessageId),
+    );
+    if (inGroup) setGroupIdsOpen([activeFindMessageId], true);
+  }
+  if (activeFindMessageId && !openRowIds.has(activeFindMessageId)) {
+    const activeRow = messages.find((m) => m.id === activeFindMessageId);
+    if (activeRow && chatRowKind(activeRow).kind === 'harness') {
+      setRowIdsOpen([activeFindMessageId], true);
+    }
+  }
   // What the reader is reading is not folded away under them: a row they opened
   // that a new message turns into a group opens that group, and keeps it open
   // after they close the row again.
@@ -5321,12 +5879,23 @@ export const Transcript: React.FC<TranscriptProps> = ({
           messageFontSize={messageFontSize}
           onQuickReply={onQuickReply}
           onFailureRetry={onFailureRetry}
+          onResetConversation={
+            onResetConversation && index === latestResetFailureIndex ? onResetConversation : undefined
+          }
           retryDisabled={working || index < latestRetryBoundary}
           vaultRequests={provisionRequestsByMessage.get(message.id)}
           onVaultRequestResolved={onVaultRequestResolved}
           onOpenLocalFile={openLocalFile}
           readOnly={readOnly}
           highlighted={message.id === highlightedId}
+          findQuery={
+            find?.query?.trim() && find.matchedMessageIds.has(message.id) ? find.query : undefined
+          }
+          findActiveOccurrence={
+            find?.activeMatch?.messageId === message.id && find.matchedMessageIds.has(message.id)
+              ? find.activeMatch.occurrenceInMessage
+              : null
+          }
           harnessOpen={openRowIds.has(message.id)}
           onHarnessOpenChange={setHarnessRowOpen}
           pending={pendingIds.has(message.id)}
@@ -5598,6 +6167,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
   }, [isAtRest, scrollToBottom, setFollowingTail, stopGlideToLatest, whenSettled]);
 
   const jumpToLatest = useCallback(() => {
+    onJumpToLatest?.();
     if (!needsLatestReload) {
       glideToLatest();
       return;
@@ -5605,7 +6175,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
     void reloadLatestRef.current().then((installed) => {
       if (installed) requestAnimationFrame(() => glideToLatest());
     });
-  }, [needsLatestReload, glideToLatest]);
+  }, [needsLatestReload, glideToLatest, onJumpToLatest]);
   useEffect(() => stopGlideToLatest, [stopGlideToLatest]);
 
   // The one path that starts an older-page load, so upward input and the
@@ -5881,6 +6451,84 @@ export const Transcript: React.FC<TranscriptProps> = ({
   ]);
 
 
+  // Scroll the active in-conversation Find match into center view ONLY on an explicit
+  // navigation request (query change / step / around-load) or when a previously unloaded
+  // target row just entered `messages` — never on unrelated live updates while reading.
+  const activeFindOccurrence = find?.activeMatch?.occurrenceInMessage ?? null;
+  const findScrollNonce = find?.scrollNonce ?? 0;
+  const activeFindRowLoaded = Boolean(activeFindMessageId && messages.some((m) => m.id === activeFindMessageId));
+  const lastFindScrollRef = useRef<{
+    nonce: number;
+    messageId: string | null;
+    occurrence: number | null;
+    completed: boolean;
+  }>({ nonce: 0, messageId: null, occurrence: null, completed: true });
+
+  useEffect(() => {
+    const prev = lastFindScrollRef.current;
+    if (!activeFindMessageId) {
+      lastFindScrollRef.current = { nonce: findScrollNonce, messageId: null, occurrence: null, completed: true };
+      return;
+    }
+    const isNewRequest =
+      prev.nonce !== findScrollNonce ||
+      prev.messageId !== activeFindMessageId ||
+      prev.occurrence !== activeFindOccurrence;
+    if (!isNewRequest && prev.completed) return;
+
+    if (!activeFindRowLoaded) {
+      lastFindScrollRef.current = {
+        nonce: findScrollNonce,
+        messageId: activeFindMessageId,
+        occurrence: activeFindOccurrence,
+        completed: false,
+      };
+      return;
+    }
+
+    const el = scrollRef.current;
+    if (!el) return;
+    lastFindScrollRef.current = {
+      nonce: findScrollNonce,
+      messageId: activeFindMessageId,
+      occurrence: activeFindOccurrence,
+      completed: true,
+    };
+    stopGlideToLatest();
+    let raf2 = 0;
+    suppressAnchorRef.current = true;
+    anchorRef.current = null;
+    const raf1 = requestAnimationFrame(() => {
+      const row = el.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(activeFindMessageId)}"]`);
+      const mark = row?.querySelector<HTMLElement>('mark[data-chat-find-mark="active"]');
+      const target = mark ?? row;
+      if (target) {
+        setFollowingTail(false);
+        target.scrollIntoView({ block: 'center' });
+        lastScrollTopRef.current = Math.max(0, el.scrollTop);
+        const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+        setShowJump(distance > 240 || needsLatestReloadRef.current);
+      }
+      raf2 = requestAnimationFrame(() => {
+        suppressAnchorRef.current = false;
+        captureAnchor();
+      });
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+      suppressAnchorRef.current = false;
+    };
+  }, [
+    activeFindMessageId,
+    activeFindOccurrence,
+    activeFindRowLoaded,
+    findScrollNonce,
+    captureAnchor,
+    setFollowingTail,
+    stopGlideToLatest,
+  ]);
+
   // A group closed from its trailing control (or anywhere below its head) took
   // the anchored row with it, so the restore below has nothing to hold. Bring
   // the head back to the top of the viewport and anchor to it instead. Runs
@@ -5985,14 +6633,21 @@ export const Transcript: React.FC<TranscriptProps> = ({
         </div>
       );
     return (
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-5 [overflow-anchor:none] md:px-8">
-        {emptyBody}
-        {footer ? <div className="mx-auto mt-3 w-full max-w-[1080px] shrink-0">{footer}</div> : null}
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        {findOverlay}
+        <div
+          ref={setScrollNode}
+          className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-5 [overflow-anchor:none] md:px-8"
+        >
+          {emptyBody}
+          {footer ? <div className="mx-auto mt-3 w-full max-w-[1080px] shrink-0">{footer}</div> : null}
+        </div>
       </div>
     );
   }
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
+      {findOverlay}
       <BeforeCommit onBefore={motion.capture} />
       {!readOnly && (
         <SelectionQuoteToolbar
@@ -6005,7 +6660,7 @@ export const Transcript: React.FC<TranscriptProps> = ({
         />
       )}
       <div
-        ref={scrollRef}
+        ref={setScrollNode}
         data-testid="chat-transcript"
         tabIndex={0}
         onScroll={handleScroll}
@@ -6346,6 +7001,7 @@ type MessageRowProps = {
   messageFontSize: number;
   onQuickReply?: (messageId: string, choice: string) => boolean | void | Promise<boolean | void>;
   onFailureRetry?: (messageId: string, options?: FailureRetryOptions) => Promise<boolean>;
+  onResetConversation?: () => void;
   retryDisabled?: boolean;
   vaultRequests?: VaultRequest[];
   onVaultRequestResolved?: () => void;
@@ -6359,6 +7015,10 @@ type MessageRowProps = {
   // message; included in the memo's shallow compare so the highlight on/off
   // re-renders just this row.
   highlighted?: boolean;
+  /** Active in-conversation Find query highlighted inside this row's rendered text. */
+  findQuery?: string;
+  /** Zero-based occurrence index inside this row that is the active match. */
+  findActiveOccurrence?: number | null;
   // A Harness row's prompt is open. Held by the Transcript rather than the row,
   // because whether the reader is reading it decides whether a group may fold it.
   harnessOpen?: boolean;
@@ -6391,12 +7051,15 @@ export const MessageRow = memo(function MessageRow({
   messageFontSize,
   onQuickReply,
   onFailureRetry,
+  onResetConversation,
   retryDisabled,
   vaultRequests,
   onVaultRequestResolved,
   onOpenLocalFile,
   readOnly,
   highlighted,
+  findQuery,
+  findActiveOccurrence = null,
   harnessOpen = false,
   onHarnessOpenChange,
   pending = false,
@@ -6547,6 +7210,7 @@ export const MessageRow = memo(function MessageRow({
       // keeps their line breaks exactly as the ordinary user bubble does.
       softBreaks={isUser || isHarness || (row.kind === 'annotation' && row.annotation.direction === 'user')}
       references={(message.content as { references?: MentionReference[] } | null)?.references}
+      agentMentions={agentAuthored || isHarness}
       // Only the agent's own words may render `$<NAME>` as an interactive secret-input card;
       // user/harness/system bubbles with the marker stay plain text (no false "agent asked"
       // card). Keyed to authorship, not to the card family, so the agent's reverse annotation
@@ -6563,6 +7227,8 @@ export const MessageRow = memo(function MessageRow({
       // session's provision requests, so an enabled Provide button would tell the
       // reader an agent is waiting for this secret when none is.
       readOnly={readOnly}
+      findQuery={findQuery}
+      findActiveOccurrence={findActiveOccurrence}
       className="vr-markdown--inherit-size"
     />
   ) : !resultPresentation.footer && drawsEmptyBodyPlaceholder(row, messageAttachments.length > 0) ? (
@@ -6611,6 +7277,30 @@ export const MessageRow = memo(function MessageRow({
     </div>;
   }
 
+  // ----- Conversation reset: quiet centered divider line in place -----
+  if (isConversationResetNotice(message)) {
+    const resetTime = formatLocalClockTime(message.created_at);
+    return (
+      <div
+        data-message-id={message.id}
+        data-conversation-reset=""
+        role="separator"
+        className={rowClass('my-2 items-center gap-3')}
+      >
+        <span className="h-px flex-1 bg-border" aria-hidden="true" />
+        <span className="inline-flex shrink-0 items-center gap-2 text-[11px] text-muted">
+          <span>{t('bots.conversation.resetDivider')}</span>
+          {resetTime && (
+            <time dateTime={message.created_at} className="tabular-nums">
+              {resetTime}
+            </time>
+          )}
+        </span>
+        <span className="h-px flex-1 bg-border" aria-hidden="true" />
+      </div>
+    );
+  }
+
   // ----- Notify: compact gold pill, left-aligned (a status marker) -----
   if (isNotify) {
     // A notice in the workspace thread reports on another Session (ui/design: chat/workspace-notices/*).
@@ -6627,7 +7317,28 @@ export const MessageRow = memo(function MessageRow({
                   <span className="font-normal text-gold-ink/80"> · {t(vaultStatusKey)}</span>
                 )}
                 {resultPresentation.body && (
-                  <span className="font-normal text-gold-ink/80"> · {resultPresentation.body}</span>
+                  <span className="font-normal text-gold-ink/80">
+                    {' · '}
+                    {findQuery
+                      ? splitTextForFind(resultPresentation.body, findQuery, findActiveOccurrence).map((part, idx) =>
+                          part.kind === 'plain' ? (
+                            <Fragment key={idx}>{part.text}</Fragment>
+                          ) : (
+                            <mark
+                              key={idx}
+                              data-chat-find-mark={part.kind}
+                              className={
+                                part.kind === 'active'
+                                  ? CHAT_FIND_ACTIVE_MARK_CLASS
+                                  : CHAT_FIND_PASSIVE_MARK_CLASS
+                              }
+                            >
+                              {part.text}
+                            </mark>
+                          ),
+                        )
+                      : resultPresentation.body}
+                  </span>
                 )}
               </span>
               <FailureDetails message={message} />
@@ -6653,6 +7364,13 @@ export const MessageRow = memo(function MessageRow({
                 readOnly={readOnly}
                 disabled={retryDisabled}
                 onRetry={onFailureRetry}
+              />
+            )}
+            {onResetConversation && (
+              <FailureResetConversation
+                message={message}
+                readOnly={readOnly}
+                onReset={onResetConversation}
               />
             )}
           </div>
@@ -6702,14 +7420,19 @@ export const MessageRow = memo(function MessageRow({
 
   // ----- Harness: avatar+type header, then a narrow chip that expands -----
   if (isHarness) {
+    const sourceBot = message.source_session_id ? botForSession(message.source_session_id) : undefined;
+    const harnessRefs = (message.content as { references?: MentionReference[] } | null)?.references;
+    const collapsedPreview = message.text?.trim()
+      ? formatMentionsPlainText(message.text.trim(), harnessRefs, t('workbench.untitledSession'))
+      : '—';
     return (
       <div data-message-id={message.id} className={rowClass('justify-start')}>
         <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
-          <div className="flex items-center gap-2 px-0.5">
+          <div className="flex max-w-full min-w-0 items-center gap-2 px-0.5">
             <RoleAvatar tone="cyan"><Clock /></RoleAvatar>
             {/* Label and source title read as one phrase ("From · <title>"), so they
                 sit in a tight cluster; the parent gap only spaces avatar ↔ cluster. */}
-            <span className="inline-flex min-w-0 items-center gap-1">
+            <span className="flex min-w-0 items-center gap-1">
               {triggerLink?.kind === 'harness' ? (
                 // A9b: task/watch label deep-links to the Harness filtered view.
                 <button
@@ -6731,18 +7454,16 @@ export const MessageRow = memo(function MessageRow({
                   <span className="shrink-0 text-[11px] text-muted">{t(vaultStatusKey)}</span>
                 </>
               )}
-              {triggerLink?.kind === 'source' && (
-                // A9a: agent-callback shows the SOURCE session + links to its chat.
+              {triggerLink?.kind === 'source' && message.source_session_id && (
+                // A9a: agent-callback shows the SOURCE session using the shared Session chip
+                // (live current title + one-click link to its chat, never a bare id suffix).
                 <>
                   <span className="shrink-0 text-[11px] text-muted">·</span>
-                  <button
-                    type="button"
-                    onClick={() => navigate(triggerLink.to)}
-                    className="inline-flex min-w-0 items-center gap-1 text-[11px] font-medium text-cyan-ink hover:underline"
-                  >
-                    <span className="min-w-0 truncate">{triggerLink.label}</span>
-                    <ArrowUpRight className="size-3 shrink-0" />
-                  </button>
+                  <SessionMentionChip
+                    sessionId={message.source_session_id}
+                    title={sourceBot ? botDisplayName(sourceBot) : (message.source_session_title ?? null)}
+                    className="min-w-0"
+                  />
                 </>
               )}
             </span>
@@ -6760,7 +7481,7 @@ export const MessageRow = memo(function MessageRow({
             className="h-auto max-w-[min(100%,360px)] justify-start gap-2 rounded-xl rounded-tl-md border border-dashed border-cyan/40 bg-cyan/[0.05] px-3 py-1.5 hover:bg-cyan/[0.10]"
           >
             <span className="min-w-0 truncate text-[12px] text-muted">
-              {expanded ? t('chat.collapse') : message.text?.trim() || '—'}
+              {expanded ? t('chat.collapse') : collapsedPreview}
             </span>
             <ChevronDown className={clsx('size-3.5 shrink-0 text-muted transition-transform', expanded && 'rotate-180')} />
           </Button>

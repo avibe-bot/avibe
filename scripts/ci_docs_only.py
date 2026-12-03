@@ -19,10 +19,19 @@ ROOT_DOCS = frozenset({
     "AGENTS.md", "CONTRIBUTING.md", "CODE_OF_CONDUCT.md", "SECURITY.md",
     "VISION.md", "VISION_ZH.md", ".github/PULL_REQUEST_TEMPLATE.md",
 })
-# Installed CLI documentation is executable contract input. All plans stay
-# full: tests also glob plan prose, so a list of individual exceptions cannot
-# safely describe that boundary. AGENTS.md has a dedicated lightweight check.
-CONTRACT_DOCS = frozenset({"docs/INSTALL_FOR_AI.md", "docs/INSTALL_FOR_AI_ZH.md"})
+# Installed CLI documentation, test-read command references, and workflow-gated
+# guides are executable contract inputs. All plans stay full: tests also glob
+# plan prose, so a list of individual exceptions cannot safely describe that
+# boundary. AGENTS.md has a dedicated lightweight check inside `changes`.
+CONTRACT_DOCS = frozenset({
+    "docs/INSTALL_FOR_AI.md",
+    "docs/INSTALL_FOR_AI_ZH.md",
+    "docs/CLI.md",
+    "docs/CLI_ZH.md",
+    "docs/COMMANDS.md",
+    "docs/COMMANDS_ZH.md",
+    "docs/testing/ios-direct-interop.md",
+})
 # Built-in Skill publication compares directory identities. Windows DirEntry
 # listings zero those identities, so that path must run on the real Windows job.
 # CLI mutations served by the control channel resolve caller paths and the
@@ -48,10 +57,12 @@ RUN, SKIP = "run", "skip"
 
 # The browser lanes check out exactly these paths (lint.yml's sparse checkout,
 # pinned equal by tests/test_ci_pipeline.py): the Web UI, plus the files Vite
-# serves to it and the build's out-of-tree import check reads. Nothing else in
-# the repository exists on those runners.
+# serves to it, the server-injected Show script its browser consumer executes,
+# and the build's out-of-tree import check reads. Nothing else in the repository
+# exists on those runners.
 BROWSER_CHECKOUT = (
     "ui/",
+    "vibe/ui_server.py",
     "vibe/message_types.json",
     "vibe/data/",
     "assets/mascot/cloud-tuanzi-v2.png",
@@ -101,6 +112,8 @@ class Scope(NamedTuple):
     # A missing path set makes new heavy-job routes fail closed.
     paths: tuple[str, ...] = ()
     routable: bool = False
+    verified_paths: tuple[str, ...] = ()  # Complete event range, including both rename sides and executable files.
+    verified_checkout: str = ''  # Immutable Git object used for that diff, not an event-supplied revision.
 
 
 def full(reason: str, windows_control_ipc: bool) -> Scope:
@@ -187,16 +200,16 @@ def scope_of(entries: list[tuple[str, str, str, str]], routable: bool) -> Scope:
     if code is None:
         reason = f"all {len(paths)} changed paths are narrative documentation"
         return Scope(True, reason, False, SKIP, reason, SKIP, reason, tuple(paths), routable)
+    # For non-narrative diffs, evaluate added names independently of whether
+    # another path already selected platform checks.
+    added = next((p for status, _, _, p in entries if status == "A" and not portable_path(p)), None)
+    if added is not None:
+        return full(f"added name {json.dumps(added, ensure_ascii=True)} is not portable", windows_control_ipc)
     reason = f"not documentation only: {json.dumps(code, ensure_ascii=True)}"
     if not routable:
         return full(reason, windows_control_ipc)
     browser, browser_reason = route(paths, browser_independent, "browser lanes")
     platform, platform_reason = route(paths, platform_independent, "installed-package platform checks")
-    if platform == SKIP:
-        # No rename detection: a rename is a deletion plus this added path.
-        added = next((path for status, _, _, path in entries if status == "A" and not portable_path(path)), None)
-        if added is not None:
-            platform, platform_reason = RUN, f"added name {json.dumps(added, ensure_ascii=True)} is not portable"
     return Scope(False, reason, windows_control_ipc, browser, browser_reason, platform, platform_reason,
                  tuple(paths), routable)
 
@@ -306,7 +319,10 @@ def classify(event_name: str, event: dict, sha: str, repo: Path) -> Scope:
                 raise ValueError("unexpected diff record")
             entries.append((meta[4], meta[0][1:], meta[1], name.decode("utf-8")))
         routable = event_name in {"pull_request", "merge_group"} and targets_default_branch(event_name, event)
-        return scope_of(entries, routable)
+        result = scope_of(entries, routable)
+        if routable:
+            return result._replace(verified_paths=tuple(p for *_, p in entries), verified_checkout=checked_out_sha)
+        return result
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         # Do not print Git stderr, event payloads or arbitrary commit data.
         # Conservatively select the Windows job when classification cannot prove

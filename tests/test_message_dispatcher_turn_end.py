@@ -710,8 +710,13 @@ class ReplyAndTurnEndTests(unittest.IsolatedAsyncioTestCase):
         for name, (output, is_error, expected) in cases.items():
             with self.subTest(name), self.state():
                 controller = _Controller("avibe")
+                # This is an interactive Turn. A definition-owned terminal error
+                # is recorded on its Run and routed to the owner, not shown here.
+                context = self.context()
+                context.platform_specific.pop("task_trigger_kind")
+                context.platform_specific.pop("task_execution_id")
                 await controller.emit_agent_message(
-                    self.context(), "result", FIRST, output=output, is_error=is_error
+                    context, "result", FIRST, output=output, is_error=is_error
                 )
 
                 self.assertEqual(self.agent_rows(), [(expected, FIRST)])

@@ -1,13 +1,27 @@
 import { describe, expect, it } from 'vitest';
 import {
-  COLLABORATION_DURATION, RETURN_WIRE, SETUP_LINEUP, WORK_LINES, collaborationFrame,
+  ASSISTANT_ORDER,
+  COLLABORATION_DURATION,
+  FOLDED_ASSISTANTS,
+  HUB_SETUP_LINEUP,
+  PRIMARY_ASSISTANTS,
+  RETURN_WIRE,
+  SETUP_LINEUP,
+  STORY_LINEUP,
+  WORK_LINES,
+  collaborationFrame,
 } from './collaborationTimeline';
 
-const all = <T,>(value: T) => SETUP_LINEUP.map(() => value);
+const all = <T,>(value: T) => STORY_LINEUP.map(() => value);
 
 describe('one collaboration clock', () => {
-  it('stands the built-in coordinator before the assistants it hands work to', () => {
-    expect(SETUP_LINEUP).toEqual(['vibey', 'claude', 'codex', 'opencode']);
+  it('orders Claude Code, Codex, Antigravity first and folds OpenCode last', () => {
+    expect(PRIMARY_ASSISTANTS).toEqual(['claude', 'codex', 'antigravity']);
+    expect(FOLDED_ASSISTANTS).toEqual(['opencode']);
+    expect(ASSISTANT_ORDER).toEqual(['claude', 'codex', 'antigravity', 'opencode']);
+    expect(SETUP_LINEUP).toEqual(['vibey', 'claude', 'codex', 'antigravity', 'opencode']);
+    expect(STORY_LINEUP).toEqual(['vibey', 'claude', 'codex', 'antigravity']);
+    expect(HUB_SETUP_LINEUP).toEqual(['vibey', 'claude', 'codex', 'opencode']);
     expect(RETURN_WIRE).toBe(3);
   });
   it('keeps the source active until each pulse arrives', () => {

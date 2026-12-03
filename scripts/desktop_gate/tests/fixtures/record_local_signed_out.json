@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "profile_id": "00000000-0000-4000-8000-000000000002",
+  "account_id": null,
+  "last_committed": {
+    "kind": "local",
+    "name": "This Mac",
+    "instance_id": null
+  }
+}

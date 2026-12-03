@@ -1,3 +1,6 @@
+import { holdPageRequests } from './pageConnections';
+import { notePageHold } from './pageReport';
+
 export type NativePlatform = 'ios' | 'android';
 export type NativeCapability =
   | 'accountPresentation'
@@ -5,13 +8,17 @@ export type NativeCapability =
   | 'app'
   | 'badge'
   | 'device'
+  | 'deviceHealthApproval'
+  | 'deviceLink'
   | 'health'
   | 'haptics'
   | 'instancePresentation'
   | 'keyboardResizesViewport'
   | 'lockScreenProgress'
   | 'notifications'
+  | 'pageDiagnostics'
   | 'push'
+  | 'showHomeScreen'
   | 'systemSchedule'
   | 'viewport'
   | 'voice'
@@ -77,12 +84,12 @@ export type NativeAppInfo = {
 };
 
 /**
- * `device.describe`: who this iPhone is, as the page reports it to the
- * instance's device list (`POST /api/devices/self`). Display and grouping
+ * `device.describe`: who this iPhone or computer is, as the page reports it to
+ * the instance's device list (`POST /api/devices/self`). Display and grouping
  * only. `installation_id` is derived per instance by the App.
  */
 export type NativeDeviceDescription = {
-  kind: 'iphone_app';
+  kind: 'iphone_app' | 'desktop_app';
   display_name: string;
   installation_id?: string;
   aliases: Array<{ source: 'health' | 'schedule'; id: string }>;
@@ -142,10 +149,23 @@ interface AvibeNative {
   on(event: string, handler: (payload: unknown) => void): () => void;
 }
 
+export type AvibeDeviceHealthApprovalResult =
+  | { approval: string; expires_at: string }
+  | { error: 'source_changed' }
+  | null;
+
+export interface AvibeDevicePageApi {
+  readonly healthApproval: (
+    params: unknown,
+  ) => Promise<AvibeDeviceHealthApprovalResult>;
+}
+
 declare global {
   interface Window {
     /** Defined at document start by an Avibe native shell for a trusted main frame. */
     readonly avibeNative?: AvibeNative;
+    /** Installed only on a confirmed device channel v1 primary Workbench with deviceHealthApproval === 1. */
+    readonly avibeDevice?: AvibeDevicePageApi;
   }
 }
 
@@ -361,8 +381,68 @@ export async function nativeDeviceDescribe(params: { health_binding?: true } = {
   return callNative<unknown>('device', 'device.describe', params);
 }
 
+function isPrimaryTopFrame(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self === window.top;
+  } catch {
+    return false;
+  }
+}
+
+function iosDeviceLinkBridge(): AvibeNative | null {
+  if (!isPrimaryTopFrame()) return null;
+  const native = bridgeOn(['ios']);
+  if (!native || native.capabilities.deviceLink !== 1) return null;
+  return native;
+}
+
+/** True only in a top-frame iOS shell advertising exact numeric `capabilities.deviceLink === 1`. */
+export function hasNativeDeviceLinkV1(): boolean {
+  return iosDeviceLinkBridge() !== null;
+}
+
+/** True only when `hasNativeDeviceLinkV1()` and exact numeric `capabilities.deviceHealthApproval === 1`. */
+export function hasNativeDeviceHealthApprovalV1(): boolean {
+  const native = iosDeviceLinkBridge();
+  return native !== null && native.capabilities.deviceHealthApproval === 1;
+}
+
+/** Device channel v1: asks the iOS shell for the current link state or a fresh challenge. */
+export async function nativeDeviceLinkChallenge(): Promise<unknown> {
+  const native = iosDeviceLinkBridge();
+  if (!native) return null;
+  return native.call<unknown>('device.linkChallenge', {});
+}
+
+/** Device channel v1: hands the instance-issued code back to the iOS shell for the matching attempt. */
+export async function nativeDeviceLinkRedeem(params: {
+  attempt: string;
+  code: string;
+}): Promise<unknown> {
+  const native = iosDeviceLinkBridge();
+  if (!native) return null;
+  return native.call<unknown>('device.linkRedeem', {
+    attempt: params.attempt,
+    code: params.code,
+  });
+}
+
+/** Announces that the Desktop app has given this document its description (below). */
+export const DESKTOP_DEVICE_EVENT = 'avibe:desktop-device';
+
+/**
+ * The Desktop app's `device.describe`, given to the Workbench document of its committed view of
+ * another computer's instance when the view is published or the document loads
+ * (desktop/src-tauri/src/device_description.rs); undefined anywhere else, and until then. Unchecked.
+ */
+export function desktopDeviceDescription(): unknown {
+  if (typeof window === 'undefined') return undefined;
+  return (window as unknown as { __AVIBE_DESKTOP_DEVICE__?: unknown }).__AVIBE_DESKTOP_DEVICE__;
+}
+
 /** Establishes a connection only; request completion comes from the instance API. */
-export async function nativeHealthConnect(params: { requestId: string; pairingCode: string }): Promise<{ state: 'connected' | 'declined' | 'failed' } | null> {
+export async function nativeHealthConnect(params: { requestId: string; pairingCode: string; supportedMetrics?: string[]; requestedMetrics?: string[]; expansion?: boolean }): Promise<{ state: 'connected' | 'declined' | 'failed' } | null> {
   return callNative('health', 'health.connect', params);
 }
 
@@ -397,6 +477,22 @@ export async function nativeSystemScheduleCancel(
     'systemSchedule.cancel',
     request,
   );
+}
+
+export function hasNativeShowHomeScreen(): boolean {
+  return bridge()?.platform === 'ios' && hasNativeCapability('showHomeScreen');
+}
+
+export async function openNativeShowInSafari(sessionId: string, url: string): Promise<boolean> {
+  if (!hasNativeShowHomeScreen()) return false;
+  try {
+    const result = await callNative<{ opened: boolean }>(
+      'showHomeScreen', 'app.openShowInSafari', { sessionId, url },
+    );
+    return result?.opened === true;
+  } catch {
+    return false;
+  }
 }
 
 export async function openNativeExternal(url: string): Promise<boolean> {
@@ -984,7 +1080,7 @@ async function readDirectStatus(native: AvibeNative): Promise<NativeDirectStatus
  * its power to make the state `unavailable`. A valid answer from it still
  * counts, like any observation.
  */
-function startBaselineAttempt(native: AvibeNative, tracker: DirectTracker): void {
+function startBaselineAttempt(native: AvibeNative, tracker: DirectTracker): Promise<unknown> {
   tracker.attempt += 1;
   const attempt = tracker.attempt;
   if (tracker.attemptTimer !== null) window.clearTimeout(tracker.attemptTimer);
@@ -996,7 +1092,8 @@ function startBaselineAttempt(native: AvibeNative, tracker: DirectTracker): void
     notifyDirectState(tracker);
   }, DIRECT_BASELINE_WAIT_MS);
   notifyDirectState(tracker);
-  void readDirectStatus(native).then((status) => {
+  const read = readDirectStatus(native);
+  void read.then((status) => {
     if (status) {
       observeDirectStatus(tracker, status, true);
       return;
@@ -1008,6 +1105,41 @@ function startBaselineAttempt(native: AvibeNative, tracker: DirectTracker): void
     tracker.state = 'unavailable';
     notifyDirectState(tracker);
   });
+  return read;
+}
+
+/** The longest a return holds the page's requests for the shell's answer. */
+const DIRECT_RETURN_HOLD_MS = 1_000;
+
+/**
+ * Holds this document's new requests until `answered` settles, or
+ * DIRECT_RETURN_HOLD_MS at most, and notes how long that was.
+ *
+ * In the background the phone App closes the port its listener serves and
+ * opens it again on the return; the route in WebKit's store still points at
+ * it and allows fail-over. A request sent before the port is open again goes
+ * by a connection of WebKit's own to the public address, and WebKit then
+ * keeps every later request of the page on that connection, where no
+ * hand-over can reach it (measured, docs/plans/remote-direct-ios.md section
+ * 8). The App holds its `direct.status` answer on a return until the port is
+ * open, so that answer is the signal. With no answer in time the requests go
+ * as they always did; none fails for the hold.
+ */
+function holdRequestsForReturn(answered: Promise<unknown>): void {
+  const started = Date.now();
+  const release = holdPageRequests();
+  let ended = false;
+  const end = () => {
+    if (ended) return;
+    ended = true;
+    window.clearTimeout(timer);
+    // Noted before the requests are let go: the session read among them
+    // carries it (lib/apiFetch).
+    notePageHold(Date.now() - started);
+    release();
+  };
+  const timer = window.setTimeout(end, DIRECT_RETURN_HOLD_MS);
+  void answered.then(end, end);
 }
 
 function directTrackerFor(native: AvibeNative): DirectTracker {
@@ -1041,21 +1173,32 @@ function directTrackerFor(native: AvibeNative): DirectTracker {
   // missed while the App was suspended (the shell holds the answer until its
   // local proxy is ready again). When `unavailable`, it is a new baseline
   // attempt. While an attempt is pending it adds nothing.
+  // The phone App's listener closes its port in the background; the desktop
+  // app's does not. And only a page whose requests are counted can hold them
+  // (`installPageFetchCounting`, `direct` version 2).
+  const holdsOnReturn = native.platform !== 'desktop' && nativeDirectHandoverAvailable();
   const onReturn = () => {
     if (tracker.readForHidden === tracker.hiddenCount) return;
     tracker.readForHidden = tracker.hiddenCount;
+    let read: Promise<unknown> | null = null;
     if (tracker.state === 'unavailable') {
-      startBaselineAttempt(native, tracker);
+      read = startBaselineAttempt(native, tracker);
     } else if (tracker.state === 'ready') {
-      void readDirectStatus(native).then((status) => {
-        if (status) observeDirectStatus(tracker, status, true);
+      const status = readDirectStatus(native);
+      read = status;
+      void status.then((answer) => {
+        if (answer) observeDirectStatus(tracker, answer, true);
       });
     }
+    if (read && holdsOnReturn) holdRequestsForReturn(read);
   };
-  document.addEventListener('visibilitychange', () => {
+  // On the window, capturing: it runs before every listener on the document,
+  // so the hold is in place before another listener of the same return sends
+  // a request.
+  window.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') onReturn();
     else tracker.hiddenCount += 1;
-  });
+  }, true);
   window.addEventListener('pagehide', () => {
     tracker.hiddenCount += 1;
   });
@@ -1077,6 +1220,12 @@ function directBridge(): AvibeNative | null {
   return native && (native.capabilities.direct ?? 0) >= 1 ? native : null;
 }
 
+/** The shell that answers `direct` (the phone App, or a Desktop window of another computer's
+ *  instance), for the path choice on 「连接方式」 (src/lib/nativeDirectChoice.ts). */
+export function nativeDirectShell(): AvibeNative | null {
+  return directBridge();
+}
+
 function directVersion(): number {
   return directBridge()?.capabilities.direct ?? 0;
 }
@@ -1084,6 +1233,26 @@ function directVersion(): number {
 /** This page runs in a shell with a direct path of its own (any `direct` version). */
 export function nativeDirectAvailable(): boolean {
   return directVersion() >= 1;
+}
+
+/**
+ * This page is hidden, in a shell with a direct path: it must not send a
+ * request of its own in answer to its event stream ending.
+ *
+ * The phone App closes its listener's port when it goes to the background,
+ * and that is what ends the stream. A request sent then goes by a connection
+ * of WebKit's own to the public address, and WebKit keeps every later request
+ * of the page on it, where no hand-over can reach it (measured,
+ * docs/plans/remote-direct-ios.md section 8). Whatever such a request would
+ * have fetched is fetched on the return, under the hold: the stream opens
+ * again there and its consumers catch up.
+ *
+ * Everything that reacts to the stream ending asks this, so the rule is one.
+ * The desktop app's listener keeps its port; it follows the same rule, and a
+ * hidden window catches up when it is shown.
+ */
+export function nativeDirectPageHidden(): boolean {
+  return directVersion() >= 1 && document.visibilityState !== 'visible';
 }
 
 /**
@@ -1303,4 +1472,33 @@ export function nativeLiveActivityObserve(observation: NativeLiveActivityObserva
 
 export function nativeLiveActivityOpenSettings() {
   return callNative<{ ok: true }>('lockScreenProgress', 'liveActivity.openSettings');
+}
+
+export type NativePageReloadReason = 'upgrade_reload' | 'login_redirect' | 'error_reload';
+export type NativeStreamReconnectReason = 'link_ended' | 'error' | 'liveness' | 'other';
+
+/** The phone App counts page-initiated reloads and live-stream reconnects (`pageDiagnostics` v1).
+ *  False on Desktop, browsers, and older phone shells. */
+export function nativePageDiagnosticsAvailable(): boolean {
+  return hasNativeCapability('pageDiagnostics');
+}
+
+/** Tells the phone App why this page is about to reload itself (once, before the load).
+ *  Fire-and-forget; never throws; no-op outside a phone App with `pageDiagnostics`. */
+export function reportNativePageReloadReason(reason: NativePageReloadReason): boolean {
+  if (!nativePageDiagnosticsAvailable()) return false;
+  const native = bridge();
+  if (!native) return false;
+  void native.call<unknown>('page.reloadReason', { reason }).catch(() => {});
+  return true;
+}
+
+/** Tells the phone App that the live event stream completed a reconnect cycle.
+ *  Fire-and-forget; never throws; no-op outside a phone App with `pageDiagnostics`. */
+export function reportNativeStreamReconnect(reason: NativeStreamReconnectReason): boolean {
+  if (!nativePageDiagnosticsAvailable()) return false;
+  const native = bridge();
+  if (!native) return false;
+  void native.call<unknown>('page.streamReconnect', { reason }).catch(() => {});
+  return true;
 }

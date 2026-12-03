@@ -234,6 +234,7 @@ class StreamAssembler:
         self._hosted_inputs: dict[Hashable, io.StringIO] = {}
         self._hosted_counts: dict[str, int] = {}
         self._hosted_cited: tuple[HostedSource, ...] = ()
+        self._observed_hosted_call = False
         self._hosted_cost: HostedCost | None = None
         #: Whether the response was paused and continues (``pause``).
         self._continuing = False
@@ -428,6 +429,11 @@ class StreamAssembler:
 
     def text_citations(self) -> tuple[Citation, ...]:
         return tuple(item for index in sorted(self._citations) for item in self._citations[index])
+
+    def observe_hosted_call(self) -> str | None:
+        """Record execution even if its Source is unknown and the opaque call cannot be kept."""
+        self._observed_hosted_call = True
+        return self.source_id
 
     def hosted_block(self, key: Hashable, block: HostedToolBlock) -> None:
         """Place a hosted call in stream order at its slot ``key``, or replace the call already there: a result
@@ -1168,6 +1174,8 @@ class StreamAssembler:
         ))
 
     def _rendered_response(self, message: AssistantMessage) -> AssistantMessage:
+        if message.hosted_summary is None and (self._observed_hosted_call or any(self._hosted_counts.values())):
+            message = replace(message, hosted_call_unretained=True)
         if not self.hosted_render_omitted:
             return message
         return replace(
@@ -1652,6 +1660,8 @@ def request_credential_values(endpoint: ModelEndpoint) -> tuple[str, ...]:
     """Return endpoint credentials that may appear in transport diagnostics."""
 
     values = [endpoint.token] if endpoint.token else []
+    if endpoint.native_responses_grant:
+        values.append(endpoint.native_responses_grant)
     for name, value in endpoint.request_headers.items():
         if _is_sensitive_key(str(name)):
             values.append(str(value))
@@ -1883,6 +1893,8 @@ async def drive_sse_stream(
     translate: WireTranslator,
     refused: Callable[[ProviderError], bool] | None = None,
     on_send: Callable[[int], None] | None = None,
+    successful_wires: list[dict[str, Any]] | None = None,
+    on_http_error: Callable[[int, str], None] | None = None,
     bound_pin_handback: bool = False,
 ) -> AsyncIterator[Any]:
     """Own the complete request/stream/terminal/cleanup lifecycle.
@@ -1902,6 +1914,14 @@ async def drive_sse_stream(
     sent_at: float | None = None
     # The request's bytes, kept until it succeeds (``request_artifacts``), when a capture scope is active.
     attempt: RequestAttempt | None = None
+
+    receipt = None
+
+    def complete_wire() -> None:
+        nonlocal receipt
+        if receipt is not None and successful_wires is not None:
+            successful_wires.append(receipt)
+            receipt = None
 
     def silence_exhausted() -> bool:
         return (
@@ -1955,8 +1975,11 @@ async def drive_sse_stream(
                 # Retain the opening task even if cancellation wins the await:
                 # its successful result still belongs to this driver's finally.
                 sent_at = time.monotonic()
+                body_bytes = len(request.content)
                 if on_send is not None:
-                    on_send(len(request.content))
+                    on_send(body_bytes)
+                # Wall clock for reporting only; never use it for deadlines or retry decisions.
+                sent_at_us = time.time_ns() // 1000 if successful_wires is not None else None
                 opening = asyncio.create_task(client.send(request, stream=True))
                 response = await _await_network(
                     opening,
@@ -1983,6 +2006,8 @@ async def drive_sse_stream(
                             headers=response.headers,
                         )
                     else:
+                        if body is not None and on_http_error is not None:
+                            on_http_error(response.status_code, body)
                         if body is None:
                             candidate = assembler.aborted(cancel.reason)
                         elif (
@@ -2045,10 +2070,15 @@ async def drive_sse_stream(
                             resolved_origin.source_id,
                             resolved_origin.source_identity,
                         )
+                        if successful_wires is not None:
+                            receipt = upload_receipt(body_bytes, sent_at_us, resolved_origin.source_id, response.headers,
+                                                     gateway=gateway, custom_resolver=resolver is not None)
                         async for item in translate(iter_sse_events(response, cancel, capture=capture)):
                             if isinstance(item, (Done, ProviderError)):
                                 candidate = item
                                 break
+                            if item is PAUSE_TURN:
+                                complete_wire()
                             if item is PAUSE_TURN and attempt is not None:
                                 # A paused response's request ended normally; its continuation is another request.
                                 await _await_artifact(attempt.succeeded(), cancel)
@@ -2079,14 +2109,20 @@ async def drive_sse_stream(
                 # long again, so the failure ends the turn: neither replayed nor
                 # continued.
                 candidate = replace(candidate, retryable=False, continuable=False, silence_exhausted=True)
+            # Once the provider completed this POST, even a Stop during artifact cleanup cannot un-send it.
+            if isinstance(candidate, Done):
+                complete_wire()
             # Decided before the artifact's write is awaited: diagnostic storage never counts as provider silence.
+            # A model refusal arrives as HTTP 200 SSE ``Done(stop_reason="refusal")``; keep its request/response
+            # artifact under the same retention and limits as a provider error so the classifier input is inspectable.
             if attempt is not None:
+                refusal_done = isinstance(candidate, Done) and candidate.message.stop_reason == "refusal"
                 await _await_artifact(
                     attempt.succeeded()
-                    if isinstance(candidate, Done)
+                    if isinstance(candidate, Done) and not refusal_done
                     else attempt.failed(
-                        kind=_attempt_failure_kind(candidate, response),
-                        error_kind=candidate.kind,
+                        kind="refusal" if refusal_done else _attempt_failure_kind(candidate, response),
+                        error_kind="refusal" if refusal_done else candidate.kind,
                         status=response.status_code if response is not None else None,
                     ),
                     cancel,
@@ -2103,39 +2139,48 @@ async def drive_sse_stream(
             # Ended without a terminal (its consumer closed it, or its task was cancelled): out of the active set
             # and its ``unknown`` state queued, synchronously. Nothing here waits for diagnostics.
             attempt.abandon()
-        async def close_opened_response() -> None:
-            if opening is None:
-                return
-            try:
-                opened_response = opening.result()
-            except BaseException:
-                # A failed/cancelled open did not transfer a response to us.
-                return
-            try:
-                await _await_network(
-                    opened_response.aclose(),
-                    CancelToken(),
-                    timeout_s=CLEANUP_TIMEOUT_S,
-                )
-            except Exception:
-                # The terminal event has already been delivered. Cleanup is
-                # diagnostic only and must never create a second outcome.
-                # asyncio.CancelledError remains a BaseException so consumer
-                # and task cancellation continues through this cleanup path.
-                pass
         if opening is not None:
-            if opening.done():
-                await close_opened_response()
-            else:
-                # Non-cooperative opening tasks may outlive the bounded cancel
-                # join. Attach disposal here without delaying the terminal.
-                def close_late_response(_: asyncio.Future[httpx.Response]) -> None:
-                    cleanup = asyncio.create_task(close_opened_response())
-                    _response_cleanup_tasks.add(cleanup)
-                    cleanup.add_done_callback(_response_cleanup_tasks.discard)
-                    cleanup.add_done_callback(_consume_task_result)
+            await close_opening(opening)
 
-                opening.add_done_callback(close_late_response)
+
+def upload_receipt(body_bytes, sent_at_us, source, headers, *, gateway, custom_resolver):
+    """Successful client upload, with attribution only from the verified serving hop."""
+    source = source if source and len(source) <= 4096 and _SOURCE_ID.fullmatch(source) else None
+    kind = headers.get("x-avibe-source-kind") if source and gateway else None
+    if kind and custom_resolver:
+        reported = default_served_hop_resolver(headers)
+        if reported is None or reported.source_id != source:
+            kind = None
+    return {
+        "body_bytes": body_bytes, "sent_at_us": sent_at_us, "source_id": source,
+        "source_kind": kind if kind in ("official_api_key", "relay_key", "subscription") else "unknown",
+    }
+
+
+async def close_opening(opening: asyncio.Task[httpx.Response]) -> None:
+    """Dispose the response even if Stop won delivery or the opening task outlived its cancel join."""
+    async def dispose() -> None:
+        try:
+            response = opening.result()
+        except BaseException:
+            # A failed/cancelled open did not transfer a response to us.
+            return
+        try:
+            await _await_network(response.aclose(), CancelToken(), timeout_s=CLEANUP_TIMEOUT_S)
+        except Exception:
+            # Cleanup must never create a second terminal outcome.
+            pass
+
+    if opening.done():
+        await dispose()
+    else:
+        def dispose_late(_: asyncio.Future[httpx.Response]) -> None:
+            cleanup = asyncio.create_task(dispose())
+            _response_cleanup_tasks.add(cleanup)
+            cleanup.add_done_callback(_response_cleanup_tasks.discard)
+            cleanup.add_done_callback(_consume_task_result)
+
+        opening.add_done_callback(dispose_late)
 
 
 async def _await_artifact(written: asyncio.Future[Any] | None, cancel: CancelToken) -> None:

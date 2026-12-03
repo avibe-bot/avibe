@@ -54,6 +54,7 @@ from core.handlers.model_hub.resolver import (
     source_after_cooldown_recovery,
     source_eligible_for_backend,
 )
+from core.handlers.model_hub.source_filter import SourceFilterHooks
 from core.handlers.model_hub.service import (
     PRE_ATTEMPT_SETTLEMENT_GENERATION,
     ModelHubError,
@@ -138,12 +139,14 @@ class ModelHubLaunch:
     # clock intentionally remains keyed by provider/model rather than Source.
     cache_ttl: CacheTtl | None = None
     cache_ttl_wire: bool = False
+    developer_instructions_wire: bool = False
     # Vibey only: each enabled hosted tool's mode, declaration, executor and replay.
     hosted_tools: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     # Hub launches: the Source's credential-free identity, from the snapshot its origin came from.
     source_identity: Optional[str] = None
     # Vibey only: where the target model's list price steps up with its context, ascending (C-6, C-9 section 1).
     context_price_steps: tuple[int, ...] = ()
+    native_responses_grant: str | None = field(default=None, repr=False, compare=False)
 
     def to_hop_resolution(self) -> dict[str, Any]:
         """Project C-6 from the same launch that owns routing and credentials."""
@@ -165,8 +168,10 @@ class ModelHubLaunch:
             "source_identity": self.source_identity,
             "cache_ttl": self.cache_ttl,
             "cache_ttl_wire": self.cache_ttl_wire,
+            "developer_instructions_wire": self.developer_instructions_wire,
             "provider": self.provider,
             "request_headers": dict(self.gateway_request_metadata),
+            **({"native_responses_grant": self.native_responses_grant} if self.native_responses_grant else {}),
             "capabilities": {
                 "context_window": self.context_window,
                 "input_limit": self.input_limit,
@@ -341,6 +346,14 @@ async def resolve_model_hub_launch(
     Session names now.
     """
 
+    if backend not in MODEL_HUB_BACKENDS:
+        return ModelHubLaunch(
+            backend=backend,
+            channel="direct",
+            requested_model=requested_model,
+            target_model=requested_model,
+            runtime_model=requested_model,
+        )
     router = getattr(controller, "model_hub_runtime", None)
     resolver = getattr(router, "resolve", None)
     if callable(resolver):
@@ -355,7 +368,7 @@ async def resolve_model_hub_launch(
             turn_id = turn_lookup() if callable(turn_lookup) else None
         snapshot = {"config": config} if config is not None else {}
         try:
-            return await resolver(
+            launch = await resolver(
                 backend,
                 requested_model,
                 process_scope=process_scope,
@@ -363,6 +376,15 @@ async def resolve_model_hub_launch(
                 **snapshot,
                 **({"speed": speed} if speed is not None else {}),
             )
+            # Only live dispatch has the typed initiator and claimed Delivery. Generic hop resolution
+            # (previews, catalogs, hooks) cannot mint a native grant from a Session/turn string.
+            if (backend == "vibey" and context is not None and turn_id and process_scope
+                    and isinstance(router, ModelHubRuntimeRouter) and router.turn_gateway is not None
+                    and launch.protocol == "openai_responses"):
+                grant = await router.turn_gateway.admit_native_launch(launch, context, process_scope, turn_id)
+                if grant is not None:
+                    launch = replace(launch, native_responses_grant=grant)
+            return launch
         except ModelHubError as exc:
             failure = _localized_launch_error(
                 controller,
@@ -1244,6 +1266,16 @@ class ModelHubRuntimeRouter:
                 terminal_turn_id=terminal_turn_id,
             )
 
+    def local_source_filter_hooks(self, turn_id: Optional[str]) -> SourceFilterHooks | None:
+        """The shared executor only when this Vibey Turn froze the experiment on.
+
+        Pure lookup: detached previews neither activate a gateway nor issue credentials.
+        """
+        if self.turn_gateway is None:
+            return None
+        frozen = self.turn_gateway.correlation.turn_hosted_tools(turn_id)
+        return self.service.source_filter_hooks if frozen is not None and frozen.source_filter else None
+
     def has_proxied_hosted_candidate(self, turn_id: Optional[str], tool: str) -> bool:
         """Whether this Turn froze at least one enabled proxy executor for ``tool``.
 
@@ -1270,6 +1302,8 @@ class ModelHubRuntimeRouter:
         return self.service.store.load()
 
     def turn_mode(self, backend: BackendName, *, config: ModelHubConfig | None = None) -> TurnMode:
+        if backend not in MODEL_HUB_BACKENDS:
+            return "direct"
         config = config if config is not None else self.service.store.load()
         return cast(TurnMode, config.agents[backend].mode)
 
@@ -1298,6 +1332,7 @@ class ModelHubRuntimeRouter:
             provider=source.vendor if hub else None,
             cache_ttl=resolution.cache_ttl if hub else None,
             cache_ttl_wire=resolution.cache_ttl_wire if hub else False,
+            developer_instructions_wire=resolution.developer_instructions_wire if hub else False,
             supports_images=(
                 "image" in model.input_modalities if hub and model is not None and model.input_modalities else None
             ),
@@ -1344,6 +1379,8 @@ class ModelHubRuntimeRouter:
         """
 
         requested_model = str(requested_model or "").strip()
+        if backend not in MODEL_HUB_BACKENDS:
+            return self._direct_launch(backend, requested_model)
         config = config if config is not None else self.service.store.load()
         if backend == "vibey" and (
             config.agents[backend].mode != "hub" or self.turn_gateway is None
@@ -1410,7 +1447,14 @@ class ModelHubRuntimeRouter:
                 else None
             )
             if backend == "vibey" and frozen is None:
-                frozen = await asyncio.to_thread(self.service.freeze_turn_hosted_tools, config)
+                # Vibey owns this scope (vibey:<actual Session id>); never infer
+                # identity from a parent, title, active Session or requested model.
+                session_id = (
+                    process_scope[len("vibey:"):] if process_scope and process_scope.startswith("vibey:") else None
+                )
+                frozen = await asyncio.to_thread(
+                    self.service.freeze_turn_hosted_tools, config, session_id=session_id,
+                )
             hosted_tools = (
                 await asyncio.to_thread(self.service.hosted_tools_for_hop, source, target_model, frozen)
                 if frozen is not None

@@ -136,9 +136,12 @@ def test_an_inherited_manifest_url_never_selects_the_engine_the_acceptance_check
     monkeypatch.delenv(_ENV, raising=False)
     monkeypatch.setenv("VIBE_MODEL_HUB_ENGINE_MANIFEST_URL", "https://inherited.example/manifest.json")
 
+    monkeypatch.setenv("VIBE_MODEL_HUB_ENGINE_OFFLINE", "0")
     service = acceptance._Service(tmp_path / "home", 0)
     try:
-        assert not [name for name in service.env if name.startswith("VIBE_MODEL_HUB_ENGINE_MANIFEST")]
+        assert not service.env.get(_ENV)
+        assert "VIBE_MODEL_HUB_ENGINE_MANIFEST_URL" not in service.env
+        assert service.env["VIBE_MODEL_HUB_ENGINE_OFFLINE"] == "1"
     finally:
         service.close()
 

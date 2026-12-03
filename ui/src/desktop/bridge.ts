@@ -59,7 +59,9 @@ export type DesktopClientState = {
   catalog: { status: 'idle' | 'loading' | 'ready' | 'error'; instances: Instance[] };
   /** Display proof for the committed remote; never used to authorize a switch. */
   current_instance?: Instance | null;
-  local: { name: string; instance_id?: string | null; slug?: string | null; remote_access_url?: string | null; remote_access: 'off' | 'starting' | 'on' | 'unavailable' };
+  local: { name: string; instance_id?: string | null; slug?: string | null; remote_access_url?: string | null; remote_access: 'off' | 'starting' | 'on' | 'unavailable';
+    /** Avibe on this computer is too old to say what it is bound to: 升级并重试 on its row. */
+    runtime_too_old?: boolean };
   desktop: { version: string; update: DesktopUpdateState };
   /** Null while the committed connection is local. Never in the Workbench projection. */
   instance_update: InstanceUpdateState | null;
@@ -93,9 +95,12 @@ export type DesktopClientAction =
   | { type: 'refresh_instances' }
   | { type: 'retry_enrollment' }
   | { type: 'retry_local_remote_access' }
+  /** 升级并重试 on this computer's row: what 版本与更新 does for Avibe on this computer. */
+  | { type: 'upgrade_local_runtime' }
   | { type: 'select_instance'; instance_id: string }
   | { type: 'decide_consent'; approve: boolean }
   | { type: 'cancel' }
+  | { type: 'return_home' }
   | { type: 'return_local' }
   | { type: 'sign_out'; intent_id?: string }
   // This computer's desktop updater, from the trusted update view (ui/design: update/panel/trusted-view).
@@ -127,14 +132,28 @@ export const DESKTOP_CLIENT_STATE_EVENT = 'avibe:desktop-client-state';
 export const DESKTOP_PRESENT_EVENT = 'avibe:desktop-present';
 export const DESKTOP_CLIENT_VIEWS = ['account', 'instances', 'setup-complete', 'sign-out', 'updates'] as const;
 export type DesktopClientView = typeof DESKTOP_CLIENT_VIEWS[number];
+/** The claim view: only this computer's own Workbench asks for it (「开启远程访问」), never native
+ *  with a token. It carries nothing but the locale; the shell decides what it shows. */
+export const DESKTOP_CLAIM_VIEW = 'claim';
 declare global {
   interface Window {
+    __AVIBE_ACCOUNT_PRESENTATION_READY__?: () => void;
+    readonly __AVIBE_DESKTOP_CODE_PASTE__?: boolean;
     readonly __AVIBE_DESKTOP_CLIENT_VERSION__?: number;
     readonly __AVIBE_DESKTOP_CLIENT_STATE__?: DesktopClientProjection | DesktopClientState;
   }
 }
 export function hasDesktopClient(): boolean {
   return typeof window !== 'undefined' && window.top === window && window.__AVIBE_DESKTOP_CLIENT_VERSION__ === 1;
+}
+/** Bundled with the account document. Older shells and browser previews keep browser paste. */
+export function desktopPasteCodeReader(): (() => Promise<string | null>) | null {
+  if (window.__AVIBE_DESKTOP_CODE_PASTE__ !== true) return null;
+  const bridge = (window as Window & {
+    __TAURI_INTERNALS__?: { invoke?: (command: string) => Promise<string | null> };
+  }).__TAURI_INTERNALS__;
+  if (typeof bridge?.invoke !== 'function') return null;
+  return bridge.invoke.bind(bridge, 'desktop_read_paste_code');
 }
 export function isDesktopClientView(view: unknown): view is DesktopClientView {
   return typeof view === 'string' && DESKTOP_CLIENT_VIEWS.some((candidate) => candidate === view);
@@ -152,6 +171,12 @@ export function isNewerClientState(next: DesktopClientProjection, previous: Desk
   return !previous || next.generation > previous.generation
     || (next.generation === previous.generation && next.revision >= previous.revision);
 }
+/** Asks the shell to show the claim dialog in its own document, in front of this Workbench. */
+export function presentDesktopClaim(locale: 'en' | 'zh'): boolean {
+  if (!hasDesktopClient()) return false;
+  window.location.assign(`avibe://desktop/${DESKTOP_CLAIM_VIEW}?locale=${locale}`);
+  return true;
+}
 /** The caller owns the navigation guard. Sign-out admits the A4 native intent; other views present trusted UI. A native request
  *  carries its `presentationToken` back unchanged, so native can match the approval to that request. */
 export function presentDesktopClient(view: DesktopClientView | 'updates', presentationToken?: string, locale?: 'en' | 'zh'): boolean {
@@ -163,6 +188,12 @@ export function presentDesktopClient(view: DesktopClientView | 'updates', presen
   window.location.assign(query ? `avibe://desktop/${view}?${query}`
     : view === 'updates' ? 'avibe://updates' : `avibe://desktop/${view}`);
   return true;
+}
+
+/** Only the native Account document installs this callback. It reports listener
+ * installation, never an account action, generation, or navigation approval. */
+export function accountPresentationReady(): void {
+  if (hasDesktopClient()) window.__AVIBE_ACCOUNT_PRESENTATION_READY__?.();
 }
 
 /** Normalize absent metadata from older shells without inferring identity or ownership. */

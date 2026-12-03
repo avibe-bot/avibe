@@ -46,6 +46,7 @@ from storage.models import (
     run_definitions,
     runtime_records,
     scopes,
+    session_who_lines,
     state_meta,
 )
 from storage.session_reclaim import (
@@ -2749,9 +2750,11 @@ def _delete_agent_session_rows(
         from storage.background import (
             TEARDOWN_CONDEMNED_RUN_STATUSES,
             _defer_run_ids_updated_from_connection,
+            fail_unadmitted_reports_for_session_teardown,
             rearm_notices_for_escalations_canceled_with_session,
         )
 
+        fail_unadmitted_reports_for_session_teardown(conn, session_id, now=now)
         rearm_notices_for_escalations_canceled_with_session(conn, session_id, now=now)
         condemned_run_ids = list(
             conn.execute(
@@ -2843,6 +2846,7 @@ def _delete_agent_session_rows(
         )
         if not removed:
             raise RuntimeError(f"claimed Session {session_id} disappeared during teardown")
+        conn.execute(session_who_lines.delete().where(session_who_lines.c.session_id == session_id))
         deleted += 1
     return deleted
 

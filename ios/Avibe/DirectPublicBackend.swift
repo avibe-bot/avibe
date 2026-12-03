@@ -48,9 +48,31 @@ struct DirectResolvedAddress: Equatable, Sendable, CustomStringConvertible {
 }
 
 /// Which resolved addresses the public backend may connect to: public
-/// unicast only. Loopback, unspecified, link-local, multicast, private,
-/// shared (CGNAT), and documentation or benchmarking ranges are refused. A
+/// unicast, and the benchmarking range 198.18.0.0/15 that fake-IP VPNs
+/// answer with, as an IPv4 address or IPv4-mapped. Loopback, unspecified,
+/// link-local, multicast, private, shared (CGNAT), and documentation ranges
+/// are refused, and so is 198.18.0.0/15 behind the NAT64 prefix. A
 /// local-network path is the direct backend's job, not this one's.
+///
+/// A VPN app in fake-IP mode (the default in Clash, Surge and Shadowrocket)
+/// answers every DNS lookup with an address from 198.18.0.0/15 and carries
+/// the connection itself. Refused, the listener reached no instance under
+/// such a VPN and answered every page `502`, while Safari reached the same
+/// instance through the VPN.
+///
+/// What allowing it means, and no more: on a network that routes that range
+/// and resolves the instance's own host name into it, the App opens a TCP
+/// connection to port 443 there and relays the TLS of WebKit's session for
+/// that host name. The same holds for the control plane's host, which the
+/// listener also carries when it is the parent domain of a routed instance
+/// host. The App sends no Avibe credential. A host without that name's
+/// certificate fails the handshake and the page's load fails.
+/// For the instance, a connection that cannot be made at all (nothing routes
+/// the range) is given up, and the host leaves the listener by itself
+/// (`DirectPathController.listenerCannotCarry`); one that connected and then
+/// failed the handshake counts as carried, so only the failure screen's
+/// second 重试 takes the host to WebKit's own path. The control plane's
+/// connections are in no such count. No check for a VPN is made.
 enum DirectPublicAddressPolicy {
     static func allows(_ address: DirectResolvedAddress) -> Bool {
         switch address.family {
@@ -58,6 +80,56 @@ enum DirectPublicAddressPolicy {
             return allowsIPv4(address.bytes)
         case .ipv6:
             return allowsIPv6(address.bytes)
+        }
+    }
+
+    /// 198.18.0.0/15, the benchmarking range fake-IP VPNs answer with,
+    /// native, IPv4-mapped or in the NAT64 well-known prefix.
+    static func isFakeIPAddress(_ address: DirectResolvedAddress) -> Bool {
+        guard let v4 = carriedIPv4(address) else { return false }
+        return isBenchmarkingIPv4(v4)
+    }
+
+    private static func isBenchmarkingIPv4(_ bytes: [UInt8]) -> Bool {
+        bytes.count == 4 && bytes[0] == 198 && (bytes[1] == 18 || bytes[1] == 19)
+    }
+
+    /// Private, loopback, unspecified, link-local, shared (CGNAT), or for
+    /// IPv6 unique-local, link-local, loopback or unspecified.
+    static func isPrivateAddress(_ address: DirectResolvedAddress) -> Bool {
+        if let v4 = carriedIPv4(address) {
+            switch v4[0] {
+            case 0, 10, 127: return true
+            case 100: return (64...127).contains(v4[1])
+            case 169: return v4[1] == 254
+            case 172: return (16...31).contains(v4[1])
+            case 192: return v4[1] == 168
+            default: return false
+            }
+        }
+        let bytes = address.bytes
+        guard bytes.count == 16 else { return false }
+        if bytes[0] & 0xFE == 0xFC { return true }                 // fc00::/7
+        if bytes[0] == 0xFE, bytes[1] & 0xC0 == 0x80 { return true } // fe80::/10
+        return bytes[0..<15].allSatisfy { $0 == 0 } && (bytes[15] == 0 || bytes[15] == 1)
+    }
+
+    /// The IPv4 address `address` is, or carries (IPv4-mapped, or the
+    /// NAT64 well-known prefix).
+    private static func carriedIPv4(_ address: DirectResolvedAddress) -> [UInt8]? {
+        let bytes = address.bytes
+        switch address.family {
+        case .ipv4:
+            return bytes.count == 4 ? bytes : nil
+        case .ipv6:
+            guard bytes.count == 16 else { return nil }
+            let prefix = Array(bytes[0..<12])
+            if prefix == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF]
+                || prefix == [0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0]
+            {
+                return Array(bytes[12..<16])
+            }
+            return nil
         }
     }
 
@@ -83,9 +155,6 @@ enum DirectPublicAddressPolicy {
         case 192 where second == 0 && (third == 0 || third == 2):
             // IETF protocol assignments, documentation.
             return false
-        case 198 where second == 18 || second == 19:
-            // Benchmarking.
-            return false
         case 198 where second == 51 && third == 100:
             return false
         case 203 where second == 0 && third == 113:
@@ -106,10 +175,15 @@ enum DirectPublicAddressPolicy {
         // IPv4-mapped (::ffff:a.b.c.d) and the NAT64 well-known prefix
         // (64:ff9b::/96), which iOS synthesizes on IPv6-only networks.
         let prefix = Array(bytes[0..<12])
-        if prefix == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF]
-            || prefix == [0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0]
-        {
-            return allowsIPv4(Array(bytes[12..<16]))
+        let carried = Array(bytes[12..<16])
+        if prefix == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF] {
+            return allowsIPv4(carried)
+        }
+        if prefix == [0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0] {
+            // A translator drops this prefix around a non-global IPv4
+            // address (RFC 6052 section 3.1), so a fake-IP VPN's range is
+            // not allowed through it.
+            return allowsIPv4(carried) && !isBenchmarkingIPv4(carried)
         }
         // Global unicast only (2000::/3). This excludes the unspecified and
         // loopback addresses, unique-local (fc00::/7), link-local
@@ -129,6 +203,184 @@ enum DirectPublicAddressPolicy {
             return false
         }
         return true
+    }
+}
+
+/// Every resolved address was refused (`DirectPublicAddressPolicy`), and
+/// of what kind they were. Thrown out as `noPublicAddress`.
+struct DirectPublicRefusal: Error {
+    let cause: DirectPublicFaults.Cause
+}
+
+/// Why the listener's public leg failed, counted by cause until an answered
+/// rendezvous request has carried the counts (`public_faults`,
+/// `DirectRendezvous.requestBody`). Fixed words and counts only: no
+/// address, host or time.
+final class DirectPublicFaults: @unchecked Sendable {
+    static let shared = DirectPublicFaults()
+    /// The most rows a request carries (the instance's bound).
+    static let limit = 5
+
+    enum Cause: String, CaseIterable, Sendable {
+        /// Only 198.18.0.0/15 behind the NAT64 prefix, the one form of a fake-IP
+        /// VPN's addresses that is refused.
+        case addressBenchmark = "address_benchmark"
+        /// Only private, loopback, link-local, shared (CGNAT) or unique-local.
+        case addressPrivate = "address_private"
+        /// Only documentation, multicast or reserved addresses.
+        case addressOther = "address_other"
+        /// The host did not resolve.
+        case dnsFailed = "dns_failed"
+        case connectTimeout = "connect_timeout"
+        case connectRefused = "connect_refused"
+        case connectOther = "connect_other"
+    }
+
+    struct Row: Equatable, Sendable {
+        let cause: Cause
+        let count: Int
+        /// The cause's running total this row was taken at: answering it
+        /// marks everything up to there carried, however many requests
+        /// carried the same counts.
+        let through: Int
+
+        var json: String {
+            "{\"cause\":\"\(cause.rawValue)\",\"count\":\(count)}"
+        }
+    }
+
+    private let lock = NSLock()
+    /// Every failure counted in this process, by cause, and how many of
+    /// them an answered request has carried. Totals only grow, so two
+    /// requests that carried the same counts mark them once.
+    private var totals: [Cause: Int] = [:]
+    private var carried: [Cause: Int] = [:]
+
+    func record(_ cause: Cause) {
+        lock.withLock {
+            totals[cause] = (totals[cause] ?? 0) &+ 1
+        }
+    }
+
+    /// The counts not yet carried, the largest first, at most `limit` rows.
+    var pending: [Row] {
+        lock.withLock {
+            Cause.allCases
+                .compactMap { cause -> Row? in
+                    let total = totals[cause] ?? 0
+                    let left = total - (carried[cause] ?? 0)
+                    guard left > 0 else { return nil }
+                    return Row(cause: cause, count: min(left, Int(Int32.max)), through: total)
+                }
+                .enumerated()
+                .sorted { $0.element.count != $1.element.count ? $0.element.count > $1.element.count : $0.offset < $1.offset }
+                .prefix(Self.limit)
+                .map(\.element)
+        }
+    }
+
+    /// A request that carried `sent` was answered: those counts are done;
+    /// any counted since stay, and a second answer for the same counts
+    /// changes nothing.
+    func answered(_ sent: [Row]) {
+        lock.withLock {
+            for row in sent {
+                carried[row.cause] = max(carried[row.cause] ?? 0, row.through)
+            }
+        }
+    }
+
+    /// The cause of a failed resolution or dial.
+    static func cause(of error: Error) -> Cause {
+        if let error = error as? DirectPublicError, error == .resolutionFailed {
+            return .dnsFailed
+        }
+        if let error = error as? DirectConnectError, error == .timedOut {
+            return .connectTimeout
+        }
+        if case .posix(let code)? = error as? NWError {
+            switch code {
+            case .ETIMEDOUT:
+                return .connectTimeout
+            case .ECONNREFUSED:
+                return .connectRefused
+            default:
+                return .connectOther
+            }
+        }
+        return .connectOther
+    }
+
+    /// What every one of `addresses` was, when the policy refused them all.
+    static func cause(ofRefused addresses: [DirectResolvedAddress]) -> Cause {
+        if addresses.isEmpty {
+            return .dnsFailed
+        }
+        if addresses.allSatisfy(DirectPublicAddressPolicy.isFakeIPAddress) {
+            return .addressBenchmark
+        }
+        if addresses.contains(where: DirectPublicAddressPolicy.isPrivateAddress) {
+            return .addressPrivate
+        }
+        return .addressOther
+    }
+}
+
+/// How often the App took a host off its route because the listener could
+/// not carry it, by reason, until an answered rendezvous request has carried
+/// the counts (`route_fallbacks`). One count per activation (at most one per
+/// host per process); the loads that follow are not counted.
+final class DirectRouteFallbacks: @unchecked Sendable {
+    static let shared = DirectRouteFallbacks()
+    static let limit = 5
+
+    enum Reason: String, CaseIterable, Sendable {
+        /// The first load failed while the listener carried nothing.
+        case openFailed = "open_failed"
+        /// The same, with the open running out of time.
+        case openTimedOut = "open_timed_out"
+        /// The second 重试 on the failure screen.
+        case retry
+    }
+
+    struct Row: Equatable, Sendable {
+        let reason: Reason
+        let count: Int
+        /// The running total this row was taken at (as `DirectPublicFaults`).
+        let through: Int
+
+        var json: String {
+            "{\"reason\":\"\(reason.rawValue)\",\"count\":\(count)}"
+        }
+    }
+
+    private let lock = NSLock()
+    private var totals: [Reason: Int] = [:]
+    private var carried: [Reason: Int] = [:]
+
+    func record(_ reason: Reason) {
+        lock.withLock {
+            totals[reason] = (totals[reason] ?? 0) &+ 1
+        }
+    }
+
+    var pending: [Row] {
+        lock.withLock {
+            Reason.allCases.compactMap { reason in
+                let total = totals[reason] ?? 0
+                let left = total - (carried[reason] ?? 0)
+                guard left > 0 else { return nil }
+                return Row(reason: reason, count: min(left, Int(Int32.max)), through: total)
+            }
+        }
+    }
+
+    func answered(_ sent: [Row]) {
+        lock.withLock {
+            for row in sent {
+                carried[row.reason] = max(carried[row.reason] ?? 0, row.through)
+            }
+        }
     }
 }
 
@@ -162,6 +414,8 @@ struct DirectPublicBackend: Sendable {
     let connectSeconds: TimeInterval
     /// One address's dial, when another address follows it.
     let attemptSeconds: TimeInterval
+    /// Where each failure's cause is counted (`public_faults`).
+    let faults: DirectPublicFaults
 
     static let standardConnectSeconds: TimeInterval = 10
     /// The bound on each address but the last. Proposed, not measured.
@@ -171,12 +425,14 @@ struct DirectPublicBackend: Sendable {
         resolver: any DirectHostResolving = SystemHostResolver(),
         dialer: any DirectPublicDialing = NetworkPublicDialer(),
         connectSeconds: TimeInterval = DirectPublicBackend.standardConnectSeconds,
-        attemptSeconds: TimeInterval = DirectPublicBackend.standardAttemptSeconds
+        attemptSeconds: TimeInterval = DirectPublicBackend.standardAttemptSeconds,
+        faults: DirectPublicFaults = .shared
     ) {
         self.resolver = resolver
         self.dialer = dialer
         self.connectSeconds = connectSeconds
         self.attemptSeconds = attemptSeconds
+        self.faults = faults
     }
 
     /// Resolves `authority`'s host, keeps only addresses the policy allows,
@@ -185,7 +441,24 @@ struct DirectPublicBackend: Sendable {
     /// cancelled or the bound has passed. The resolver's own work may
     /// outlive the bound (a system lookup cannot be cancelled); its late
     /// answer is not used.
+    ///
+    /// A failure that is not a cancellation (a race the other leg won, or a
+    /// CONNECT that ended) is counted by its cause (`DirectPublicFaults`).
     func open(_ authority: DirectAuthority) async throws -> any DirectByteStream {
+        do {
+            return try await openUncounted(authority)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let refused as DirectPublicRefusal {
+            faults.record(refused.cause)
+            throw DirectPublicError.noPublicAddress
+        } catch {
+            faults.record(DirectPublicFaults.cause(of: error))
+            throw error
+        }
+    }
+
+    private func openUncounted(_ authority: DirectAuthority) async throws -> any DirectByteStream {
         let resolver = resolver
         let dialer = dialer
         let attemptSeconds = attemptSeconds
@@ -194,7 +467,7 @@ struct DirectPublicBackend: Sendable {
             try Task.checkCancellation()
             let allowed = addresses.filter(DirectPublicAddressPolicy.allows)
             guard !allowed.isEmpty else {
-                throw DirectPublicError.noPublicAddress
+                throw DirectPublicRefusal(cause: DirectPublicFaults.cause(ofRefused: addresses))
             }
             var lastError: Error = DirectPublicError.noPublicAddress
             for (index, address) in allowed.enumerated() {

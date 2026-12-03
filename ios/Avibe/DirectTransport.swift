@@ -37,6 +37,29 @@ struct DirectAuthority: Equatable, Sendable {
         "\(host):443"
     }
 
+    /// Whether `host` is the parent domain of one of `routed`: that host
+    /// without its first label, as `avibe.bot` is of an instance at
+    /// `name.avibe.bot`. Exactly that: no grandparent, and never a single
+    /// label (a top-level domain).
+    ///
+    /// WebKit sends a route's proxy not only the hosts `matchDomains` lists
+    /// and their subdomains but also their parent domain (measured
+    /// 2026-11-28, iOS 26.5 simulator, branch `experiment/webkit-rc6-gate`,
+    /// runs 46145770889 and 46147194369: a sibling host never came, the
+    /// parent always did, and `excludedDomains` with the parent took the
+    /// routed host off the route with it). Refusing the parent was harmless
+    /// only while the route allowed fail-over. Under 「仅直连和中继」 it does
+    /// not, and the page's requests to avibe.bot (voice) failed.
+    ///
+    /// Being a parent is spelling, not ownership: the parent of a routed
+    /// host can be anyone's. The controller carries one only when it is
+    /// also the control plane's own host (`DirectPathController.plan`).
+    static func isParentDomain(_ host: String, ofAny routed: some Sequence<String>) -> Bool {
+        host.contains(".") && routed.contains { name in
+            name.firstIndex(of: ".").map { name[name.index(after: $0)...] == host } ?? false
+        }
+    }
+
     private static func isDNSName(_ host: String) -> Bool {
         let labels = host.split(separator: ".", omittingEmptySubsequences: false)
         guard
@@ -83,7 +106,74 @@ struct DirectStreamTag: Equatable, Sendable {
     let pathGeneration: Int
 }
 
+/// Why a usable path was lost, as far as the transport can tell. The raw
+/// value is the word the App reports (`DirectPathUse.RetiredRule`).
+///
+/// A decision of our own, or a close the instance sent, is not a death of
+/// the path: `linkEnd` says which of these raise the probation level
+/// (docs/plans/remote-direct-probation.md section 2).
+enum DirectLossCause: String, Equatable, Sendable {
+    /// The connection timed out idle: nothing came from the instance.
+    case idle
+    /// The connection ended some other way with no close from the instance
+    /// (a reset, or a cause this build does not know).
+    case connectionEnded = "connection_ended"
+    /// A probe got no answer on a connection still open: after a direct
+    /// candidate failed, after a renewed answer, or on probation.
+    case probeTimeout = "timeout"
+    /// The instance closed the connection, saying the admission ended.
+    case revocation
+    /// The instance closed the connection for another reason of its own
+    /// (it is stopping, or the connection carried nothing for too long).
+    case closedByPeer = "closed_by_peer"
+    /// The newest rendezvous answer offers no direct path.
+    case notReady = "not_ready"
+    /// The connection ended after this App's lease on it had run out (no
+    /// rendezvous answer renewed it in time): however it ended, the App
+    /// had no more right to use it.
+    case leaseExpired = "lease"
+    /// A newer rendezvous answer replaced the endpoint.
+    case superseded
+    /// The probe that a change of network started failed.
+    case networkChange = "network_change"
+    /// This App closed the connection itself.
+    case withdrawn = "other"
+
+    /// The cause a connection's own close text gives. Both forms the
+    /// binding may hand over are read: the error's display text ("timed
+    /// out", "closed by peer: admission ended (code 1)", "closed") and its
+    /// debug form ("TimedOut", "ApplicationClosed(…)", "LocallyClosed").
+    /// Only a typed application close counts as the instance's own.
+    init(closeText text: String) {
+        if text.hasPrefix("closed by peer") || text.contains("ApplicationClosed") {
+            self = text.contains("admission") ? .revocation : .closedByPeer
+        } else if text == "timed out" || text.contains("TimedOut") {
+            self = .idle
+        } else if text == "closed" || text.contains("LocallyClosed") {
+            self = .withdrawn
+        } else {
+            self = .connectionEnded
+        }
+    }
+
+    /// What the probation rule is told.
+    var linkEnd: DirectLinkEnd {
+        switch self {
+        case .idle, .connectionEnded, .probeTimeout:
+            return .lost
+        case .revocation, .closedByPeer, .notReady, .leaseExpired, .withdrawn:
+            return .instanceEnded
+        case .superseded:
+            return .superseded
+        case .networkChange:
+            return .networkChange
+        }
+    }
+}
+
 enum DirectPathReport: Equatable, Sendable {
+    /// A validated answer from the selected instance ended without an admitted link.
+    case answeredWithoutLink
     /// A path to the target's instance is usable. `generation` is the
     /// rendezvous answer's.
     case usable(generation: String)
@@ -94,7 +184,7 @@ enum DirectPathReport: Equatable, Sendable {
     /// relays the path carried and counts them as one closure per host. A
     /// stream that failed on its own before this report is not counted: its
     /// page already saw that connection fail, and no event closed it.
-    case lost
+    case lost(DirectLossCause)
     /// The App went to the background: the transport stopped, and the path
     /// it reported usable is gone. The App handles it as its own background
     /// (`remote-direct-ios.md` section 9), whichever of the two heard the
@@ -152,6 +242,11 @@ struct DirectSelectedPath: Equatable, Sendable {
     let local: Bool?
     /// The path's round-trip time in milliseconds; nil until measured.
     let rttMs: Int?
+    /// Through the relay only: the region of the relay this path runs
+    /// through, when it is one of the known public ones
+    /// (`relayRegion(ofRelayURL:)`). Nil for any other relay, and for a
+    /// path to an address. A label, never the relay's address.
+    let relayRegion: String?
 
     /// From one of the connection's paths, as the binding reports it. Nil
     /// for a path that is neither the relay nor a numeric address.
@@ -159,9 +254,13 @@ struct DirectSelectedPath: Equatable, Sendable {
         if isRelay {
             kind = .relay
             local = nil
+            // For a relay path the binding's remote address is the relay's
+            // URL: the one this path is selected on, not one configured.
+            relayRegion = Self.relayRegion(ofRelayURL: remoteAddress)
         } else if isIp, let family = DirectPathKind.family(ofSocketAddress: remoteAddress) {
             kind = family
             local = Self.isLocalNetwork(socketAddress: remoteAddress)
+            relayRegion = nil
         } else {
             return nil
         }
@@ -169,11 +268,63 @@ struct DirectSelectedPath: Equatable, Sendable {
         self.rttMs = rttMs > 0 ? Int(min(rttMs, UInt64(Int.max))) : nil
     }
 
-    init(kind: DirectPathKind, local: Bool?, rttMs: Int?) {
+    init(kind: DirectPathKind, local: Bool?, rttMs: Int?, relayRegion: String? = nil) {
         self.kind = kind
         self.local = local
         self.rttMs = rttMs
+        self.relayRegion = kind == .relay ? relayRegion : nil
     }
+
+    /// The region label of one of the four public relays, by its URL, as
+    /// the desktop app names them (`desktop/src-tauri/src/direct/measure.rs`).
+    /// Nil for anything else: a region is never guessed from a name that is
+    /// not exactly one of the relays a dial may use
+    /// (`DirectTrialRelay.publicTrialRelayURLs`).
+    static func relayRegion(ofRelayURL url: String) -> String? {
+        relayEndpoint(url).flatMap { relayRegions[$0] }
+    }
+
+    /// A relay's URL as one comparable name: its host in lower case without
+    /// the root dot. Nil unless the URL is that relay's own root: `https`,
+    /// the default port (written or not), no path beyond `/`, and no user,
+    /// query or fragment. Another port or path on the same host is another
+    /// service, not that relay.
+    private static func relayEndpoint(_ url: String) -> String? {
+        guard
+            let components = URLComponents(string: url),
+            components.scheme?.lowercased() == "https",
+            components.user == nil,
+            components.password == nil,
+            components.query == nil,
+            components.fragment == nil,
+            components.port == nil || components.port == 443,
+            components.path.isEmpty || components.path == "/",
+            var host = components.host?.lowercased(),
+            !host.isEmpty
+        else {
+            return nil
+        }
+        if host.hasSuffix(".") {
+            host.removeLast()
+        }
+        return host
+    }
+
+    /// Each relay a dial may use, by `relayEndpoint`, with its region: the
+    /// first label of its name up to the hyphen (`euc1-1.…` is `euc1`).
+    private static let relayRegions: [String: String] = {
+        var regions: [String: String] = [:]
+        for url in DirectTrialRelay.publicTrialRelayURLs {
+            guard
+                let endpoint = relayEndpoint(url),
+                let region = endpoint.split(separator: "-").first
+            else {
+                continue
+            }
+            regions[endpoint] = String(region)
+        }
+        return regions
+    }()
 
     /// Whether a numeric socket address (`a.b.c.d:port` or `[x:...:x]:port`)
     /// is on a local network: IPv4 10/8, 172.16/12, 192.168/16, 169.254/16,
@@ -429,6 +580,12 @@ protocol DirectTransporting: AnyObject, Sendable {
     @MainActor
     func pathDidFail(for tag: DirectStreamTag)
 
+    /// The path reported usable is waiting on probation and carries
+    /// nothing: ask it once whether it still answers. A failure is reported
+    /// as `lost`; a pass reports nothing.
+    @MainActor
+    func probeWaitingPath()
+
     /// Opens one stream over the path reported usable for `tag`. Throws when
     /// that path is gone, and promptly when its task is cancelled.
     func openStream(for tag: DirectStreamTag) async throws -> any DirectByteStream
@@ -440,9 +597,52 @@ protocol DirectTransporting: AnyObject, Sendable {
     /// How often the path was checked again, and why.
     @MainActor
     var pathCounts: DirectPathCounts { get }
+
+    /// The path the usable connection runs on now, read now, with its
+    /// mark: for a measurement. Nil with no usable connection, once the
+    /// answer it was admitted under has run out (by the clock at this
+    /// read, not by a timer having run), with none of its paths selected or
+    /// one that has no kind, or when the transport cannot watch its paths.
+    @MainActor
+    var markedPath: DirectMarkedPath? { get }
+}
+
+/// A mark of the path a transport's connection runs on, for a measurement
+/// (`DirectMeasure.swift`). Two equal marks mean: the same connection, and
+/// the same path selected at every observation from the first to the
+/// second. An observation is a read of the connection's selected path made
+/// then: when the mark is read, and whenever the watch of the connection's
+/// paths reports. A report after which the selected path is the one it was
+/// changes nothing: the connection opens and closes other paths all the
+/// time while it looks for a better one. Another path of the same kind
+/// (another relay, another address) is another path. Counts only: which
+/// path it is, by its address or its relay, stays in the transport.
+///
+/// Not seen: a path that changed and changed back between two
+/// observations. The binding's watch reports once for changes that follow
+/// each other closely, so the read a report causes may find the path there
+/// was before.
+struct DirectPathMark: Equatable, Sendable {
+    /// Which of the transport's connections.
+    let connection: Int
+    /// How often an observation found another path selected than the one
+    /// before it.
+    let moves: Int
+}
+
+/// A path with its mark, both from one observation: the labels are the
+/// marked path's own, whatever the controller has been told so far.
+struct DirectMarkedPath: Equatable, Sendable {
+    let mark: DirectPathMark
+    let path: DirectSelectedPath
 }
 
 extension DirectTransporting {
+    @MainActor
+    var markedPath: DirectMarkedPath? {
+        nil
+    }
+
     @MainActor
     var pathCounts: DirectPathCounts {
         .zero

@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any, Final, Iterable
 
 import yaml
+from packaging.version import InvalidVersion, Version
 
 from config.atomic_io import write_atomic
 from core.agent_core.ai.claude_thinking import uses_adaptive_thinking
@@ -33,6 +34,8 @@ def write_engine_config(
     sources: Iterable[SourceRecord],
     state_store: EngineStateStore,
     generation: str = "0",
+    engine_version: str | None = None,
+    native_sources: frozenset[SourceRecord] = frozenset(),
 ) -> None:
     _secure_write_text(
         path,
@@ -45,6 +48,8 @@ def write_engine_config(
             sources=sources,
             state_store=state_store,
             generation=generation,
+            engine_version=engine_version,
+            native_sources=native_sources,
         ),
     )
 
@@ -59,6 +64,8 @@ def render_engine_config(
     sources: Iterable[SourceRecord],
     state_store: EngineStateStore,
     generation: str = "0",
+    engine_version: str | None = None,
+    native_sources: frozenset[SourceRecord] = frozenset(),
 ) -> str:
     """Render the engine YAML that ``path`` holds, for a start or a hot reload.
 
@@ -116,8 +123,15 @@ def render_engine_config(
         "routing": {"strategy": "fill-first", "session-affinity": False},
         "ws-auth": True,
     }
+    # A server section triggers a layout migration on the previous engine pin.
+    try:
+        supports_server_id = Version(engine_version or "") >= Version("8.1.2")
+    except InvalidVersion:
+        supports_server_id = False
+    if supports_server_id:
+        payload["server"] = {"server-id": runtime_secrets.server_id}
     for source in sources:
-        _append_source(payload, source, state_store, generation)
+        _append_source(payload, source, state_store, generation, native=source in native_sources)
     return yaml.safe_dump(payload, sort_keys=False, default_flow_style=False)
 
 
@@ -145,6 +159,8 @@ def _append_source(
     source: SourceRecord,
     store: EngineStateStore,
     generation: str = "0",
+    *,
+    native: bool = False,
 ) -> None:
     if source.protocol == "search":
         # Tool-only Sources are owned by Model Hub's search adapter, never by
@@ -209,6 +225,9 @@ def _append_source(
             # A Gemini Source names a model as Google lists it (``models/<id>``); the executor puts its name in the
             # upstream path itself, so the name is the bare id and the listed one is the alias it is routed by.
             entry["models"] = [{**model, "name": model["name"].removeprefix("models/")} for model in models]
+        else:
+            # CPA substitutes its native Gemini catalog for an empty models list.
+            entry["excluded-models"] = ["*"]
         payload.setdefault("gemini-api-key", []).append(entry)
         if images:
             # The engine's images endpoints serve an image model only from an OpenAI-compatible entry that flags it
@@ -245,6 +264,10 @@ def _append_source(
         }
         if models:
             entry["models"] = models
+        else:
+            # Keep the credential for discovery, not the built-in Claude catalog:
+            # otherwise a just-removed route can stay registered through reload.
+            entry["excluded-models"] = ["*"]
         payload.setdefault("claude-api-key", []).append(entry)
         return
     if source.protocol == "openai_responses":
@@ -254,6 +277,9 @@ def _append_source(
         if not base_url:
             raise EngineStateError("Responses API source requires a base URL")
         entry = {"api-key": api_key, "prefix": source.prefix, "base-url": base_url}
+        if native and credential["kind"] == "api_key":
+            # The same registration; no second principal/alias. Ordinary HTTP still selects CPA's HTTP executor.
+            entry["websockets"] = True
         if models and source.vendor == "xai":
             # CPA (MIT) v8.0.23, internal/runtime/executor/openai_responses_signature.go: a replayed
             # reasoning item keeps an encrypted_content without OpenAI's Fernet envelope, and its id,

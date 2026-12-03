@@ -20,6 +20,7 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager, suppress
 from copy import copy, deepcopy
+from datetime import datetime, timezone
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Literal, Mapping, Optional, Sequence, TypeVar
 
@@ -86,6 +87,7 @@ from core.agent_core.ai.provider import (
     ThinkingDelta,
 )
 from core.agent_core.cancel import CancelToken
+from core.agent_core.harness.cache_detail import BASELINE_FIELDS
 from core.agent_core.harness.cache_metrics import CacheTracker
 from core.agent_core.harness.context import (
     CLEAR_SOFT_RATIO,
@@ -127,6 +129,7 @@ from core.agent_core.harness.context import (
     half_cut,
     borrowed_last_anchor,
     conversation_history,
+    example_query,
     memo_budget,
     memo_item,
     memo_problems,
@@ -174,6 +177,7 @@ from core.agent_core.messages import (
     usage_to_dict,
 )
 from core.agent_core.tools.base import CallInstance, JobHost, Tool, ToolContext, ToolResult
+from core.agent_input import format_harness_time
 from core.loop_watchdog import model_stream_closed, model_stream_opened
 from core.agent_core.tools.paths import read_in_worker, to_thread_joined
 
@@ -336,12 +340,11 @@ class _Attempt:
     purpose: Literal["conversation", "side_turn"]
     message: Optional[AssistantMessage]
     # Only a conversation response needs the size of the request it answered, never its history.
-    request_facts: Optional[dict[str, int]] = None
+    request_facts: Optional[dict[str, int | str]] = None
     error: Optional[ProviderError] = None
     committed: bool = False
     audited: bool = False
     cache: Optional[dict[str, Any]] = None
-    after_commit: Callable[[], Awaitable[None]] | None = None
 
 
 @dataclass(frozen=True)
@@ -418,6 +421,7 @@ class Agent:
         self._scope = RunScope(self._ctx.cancel)
         self._outcome = OutcomeOwner()
         self._rows: list[ContextEntry] = []
+        self._carry_projection = ""
         self._committed_state: dict[str, Any] = {}
         self._committed_state_json = "{}"
         # C-9's per-run bound (section 10): unproductive checkpoint attempts this run, in memory only.
@@ -431,10 +435,14 @@ class Agent:
         self._typed_failure: Optional[Exception] = None
         # The run's attempt ledger (C-9): every model attempt, in order.
         self._attempts: list[_Attempt] = []
+        # Only until the normal transcript/audit owner records this attempt. A Stop may close
+        # an unfinished continuation or fork after an earlier physical POST already completed.
+        self._unsettled_wire_facts: dict[int, dict[str, Any]] = {}
         self._refusals = _Refusals()
         # The images the run's committed tool results generated, which its final delivers: a reply even without text
         # (``has_reply``). Read from the committed rows, so a result another writer settled counts as it committed.
         self._generated_images: list[HostedImage] = []
+        self._reply_sent_turn: Optional[str] = None
         # The C-9 cache clock deliberately keys the served provider/model boundary;
         # canonical rows also retain Source identity, but it is not a separate clock.
         self._last_model_at: dict[tuple[str, str], float] = {}
@@ -444,7 +452,6 @@ class Agent:
         self._cache_tracker = CacheTracker()
         self._cache_fork = False
         self._seq = 0
-
     @property
     def tools(self) -> tuple[Tool, ...]:
         """The configured tools, before a run takes its own fixed set."""
@@ -533,15 +540,27 @@ class Agent:
         async with self._lock:
             if self._running:
                 raise RuntimeError("cannot preview an Agent with an active run")
-            rows = deepcopy(list(entries if entries is not None else await self.store.load(self.session_id)))
+            clocks = {}
+            stored_cut = entries is None and context_seq is not None
+            if entries is None:
+                runtime = (await self.store.load_for_preview(self.session_id) if context_seq is None else
+                           await self.store.load_for_preview(self.session_id, context_seq=context_seq))
+                entries = runtime.entries
+                clocks = dict(runtime.response_clocks)
+                epoch = runtime.carry_projection
+                preview_session = self.session_id if context_seq is None else None
+            else:
+                epoch = ""
+                preview_session = None
+            rows = deepcopy(list(entries))
             head = max((row.context_seq for row in rows), default=0)
-            if context_seq is not None and context_seq > head:
+            if not stored_cut and context_seq is not None and context_seq > head:
                 raise ValueError("context_seq is beyond the committed context")
             if context_seq is not None:
                 rows = [row for row in rows if row.context_seq <= context_seq]
             projection = _borrowed_context_view(rows)
             snapshot = Snapshot(
-                self.session_id, max((row.context_seq for row in rows), default=0), deepcopy(dict(projection.state))
+                self.session_id, context_seq if stored_cut else max((row.context_seq for row in rows), default=0), deepcopy(dict(projection.state))
             )
             if self.hooks or self.rehydrate is not None:
                 return RequestPreview(snapshot, "unsupported_hooks")
@@ -556,7 +575,7 @@ class Agent:
             preparing._run_tools = None
             preparing._turn_inputs = {seq for seq in turn_inputs if 0 < seq <= snapshot.context_seq}
             preparing._unproductive = 0
-            preparing._last_model_at = {}
+            preparing._last_model_at = clocks
             preparing._refusals = _Refusals(opaque=set(projection.opaque_refused))
             if preparing.context is not None:
                 now = preparing.context.clock()
@@ -573,7 +592,10 @@ class Agent:
             )
             if transition is not None:
                 return RequestPreview(snapshot, "needs_context_transition", transition=transition, **facts)
-        wire = await preview_wire_request(prepared.request, gateway=gateway, media_loader=media_loader, session_id=self.session_id)
+        wire = await preview_wire_request(
+            replace(prepared.request, thread_observation=ThreadObservation(preview_session, carry_projection=epoch)),
+            gateway=gateway, media_loader=media_loader, session_id=preview_session,
+        )
         if isinstance(wire, ProviderError):
             return RequestPreview(snapshot, "preparation_error", error=wire, **facts)
         return RequestPreview(snapshot, "ready", wire=wire, **facts)
@@ -588,6 +610,7 @@ class Agent:
         *,
         turn_id: str,
         turn_inputs: Iterable[int] | None = None,
+        reply_sent: bool = False,
         pending_inputs: Iterable[AgentInput] = (),
     ) -> AsyncIterator[AgentEvent]:
         """Continue from the committed transcript without consuming another input row.
@@ -598,12 +621,14 @@ class Agent:
         pins only that Turn's inputs. Within the same Turn, newly admitted inputs
         extend the existing pins rather than replacing them. ``pending_inputs`` restores
         accepted but unconsumed steers behind the next response, not into its request.
+        ``reply_sent`` restores a confirmed tool reply of this exact Turn, even if
+        compaction has removed its tool result from the runtime context.
         """
         input = deepcopy(input)
         resume_turn_inputs = None if turn_inputs is None else set(turn_inputs)
         return self._pump(
             turn_id,
-            lambda emit: self._drive(emit, input, consume=False),
+            lambda emit: self._drive(emit, input, consume=False, reply_sent=reply_sent),
             preserve_turn_inputs=True,
             resume_turn_inputs=resume_turn_inputs,
             pending_inputs=deepcopy(tuple(pending_inputs)),
@@ -776,9 +801,8 @@ class Agent:
         )
         if attempt is not None:
             attempt.committed = True
+            self._unsettled_wire_facts.pop(id(attempt.cache), None)
         self._rows.append(row)
-        if attempt is not None and attempt.after_commit is not None:
-            await attempt.after_commit()
         return row
 
     async def _drive(
@@ -787,8 +811,11 @@ class Agent:
         input: AgentInput,
         *,
         consume: bool,
+        reply_sent: bool = False,
     ) -> None:
         """One run of ``input`` or one transcript-only continuation."""
+        if reply_sent:
+            self._reply_sent_turn = self._ctx.turn_id
         loaded = False
         try:
             try:
@@ -799,6 +826,7 @@ class Agent:
                 self._check_model_route(selected)
                 runtime = await self._scope.call(lambda: self.store.load_for_run(self.session_id))
                 self._rows = list(runtime.entries)
+                self._carry_projection = runtime.carry_projection
                 for route, used_at in runtime.response_clocks.items():
                     self._last_model_at[route] = max(self._last_model_at.get(route, used_at), used_at)
                 if self.context is not None:
@@ -923,6 +951,15 @@ class Agent:
         async with self._lock:
             self._open = False
         await self._scope.close()
+        # No new run operation after Stop: the joined cleanup owns any completed POST that
+        # never acquired a transcript row. Never keep the incomplete POST or copy usage here.
+        dangling, self._unsettled_wire_facts = self._unsettled_wire_facts, {}
+        for facts in dangling.values():
+            if facts['successful_wires']:
+                await self._cleanup(lambda facts=facts: self.store.append_audit(
+                    self.session_id, 'attempt', {'version': 1, 'error': None, 'cache': {**facts, 'receipt_only': True},
+                                                 'cache_state': list(self._cache_tracker.latest.values())},
+                ))
         await self._flush_diagnostics(emit)
         try:
             if loaded:
@@ -1048,6 +1085,10 @@ class Agent:
             # and whether the next request goes portable. Search-history trials keep the same hop.
             refused: Optional[ModelEndpoint] = None
             portable = False
+            # A provider that refuses a conversation request is asked once more, unchanged, when the refusal would
+            # otherwise end the Turn with nothing shown: refusals are rarely deterministic, and the attempt is never
+            # context (invariant 4). A second refusal is the Turn's answer.
+            refusal_retried = False
             while True:
                 self._scope.check()
                 if retry_error is not None and time.monotonic() - started >= self.retry.max_elapsed_s:
@@ -1075,11 +1116,22 @@ class Agent:
                         self._cache_tracker.begin, request, self._rows, now=self.context.clock(),
                         causes=self.cache_causes, fork=self._cache_fork,
                     ))
-                    cache.update(prompt_pending=self.prompt_pending, prompt_notice=self.prompt_notice)
+                    cache.update(prompt_pending=self.prompt_pending, prompt_notice=self.prompt_notice, successful_wires=[])
+                    request = replace(request, successful_wires=cache['successful_wires'])
+                    self._unsettled_wire_facts[id(cache)] = {
+                        key: cache[key] for key in ('version', 'started_at', 'provider', 'model', 'protocol', 'successful_wires')
+                    }
+                if request.endpoint.protocol == "openai_responses" and purpose == "conversation":
+                    observation = ThreadObservation(self.session_id, carry_projection=self._carry_projection,
+                                                    ordinary_retry=len(self._attempts) > first)
+                    request = replace(request, thread_observation=observation)
+                    if cache is not None:
+                        cache["responses_frames"] = observation.attempts
                 if request.endpoint.protocol == "anthropic":
                     observation = ThreadObservation(
                         self.session_id if purpose == "conversation" else None,
                         ordinary_retry=len(self._attempts) > first,
+                        carry_projection=self._carry_projection,
                     )
                     request = replace(request, thread_observation=observation)
                     if cache is not None:
@@ -1095,18 +1147,21 @@ class Agent:
                             if usage is not None:
                                 payload["usage"] = usage
                             if cache is not None:
-                                facts = {k: v for k, v in cache.items() if k not in ("prefix", "thread_attempts")}
+                                facts = {k: v for k, v in cache.items() if k not in BASELINE_FIELDS and k != "thread_attempts"}
                                 facts.update(
+                                    successful_wires=[],
                                     thread_attempts=[wire_attempt],
                                     writes_by_ttl=wire_attempt.get("writes_by_ttl", {}),
                                     cache_write_basis=wire_attempt.get("cache_write_basis", "unknown"),
                                 )
                                 payload["cache"] = facts
+                                payload["cache_state"] = list(self._cache_tracker.latest.values())
                             await self._audit("attempt", payload)
 
                         observation.settle_discard = settle_discard
                 stream = self.models.provider_for(request.endpoint.protocol).stream(request, self._ctx.cancel)
                 streamed = False
+                streamed_text = False
                 terminal = None
                 relieve = False
                 model_stream_opened()
@@ -1121,6 +1176,8 @@ class Agent:
                             break
                         streamed = True
                         if isinstance(event, TextDelta):
+                            if event.delta and event.delta.strip():
+                                streamed_text = True
                             await emit(AssistantTextDelta, delta=event.delta)
                         elif isinstance(event, ThinkingDelta):
                             await emit(AssistantThinkingDelta, delta=event.delta)
@@ -1139,8 +1196,6 @@ class Agent:
                             terminal.message if isinstance(terminal, Done) else terminal.partial,
                             error=None if isinstance(terminal, Done) else terminal,
                             cache=cache,
-                            after_commit=(request.thread_observation.after_commit
-                                          if isinstance(terminal, Done) and request.thread_observation else None),
                         )
                     )
                     relieve = (
@@ -1170,6 +1225,19 @@ class Agent:
                         )
                         else None
                     )
+                    # Only a refusal that would end the Turn as a failure: no text shown and no pending input that
+                    # keeps the Turn going past it. Thinking deltas are private (Vibey displays committed rows), and
+                    # tool calls are never run before admission, so nothing of this request has reached the user.
+                    refusal_retry = (
+                        purpose == "conversation"
+                        and not refusal_retried
+                        and isinstance(terminal, Done)
+                        and terminal.message.stop_reason == "refusal"
+                        and not streamed_text
+                        and not has_reply(terminal.message, generated_images=bool(self._generated_images))
+                        and not self._steers
+                        and not self._follow_ups
+                    )
                     # Search-history repair owns one changed-request trial even after deltas. No client tool from
                     # this attempt has run: _loop executes only a committed, successful tool-use response. Failed
                     # deltas stay speculative (Vibey displays committed rows); audit usage rather than publishing a
@@ -1183,7 +1251,16 @@ class Agent:
                         if thinking_retried:
                             delay = None
                         thinking_retried = True
-                    if delay is None and not relieve and rerender is None:
+                    if delay is None and not relieve and rerender is None and not refusal_retry:
+                        if refusal_retried:
+                            outcome = (
+                                "failed"
+                                if not isinstance(terminal, Done)
+                                else "refused again"
+                                if terminal.message.stop_reason == "refusal"
+                                else "answered"
+                            )
+                            logger.info("Model refusal retry %s: session=%s", outcome, self.session_id)
                         # Admitted here; the caller commits it inside the scope,
                         # BEFORE aclose. Never retry an accepted terminal.
                         admitted = terminal.message if isinstance(terminal, Done) else terminal.partial
@@ -1191,6 +1268,8 @@ class Agent:
                             self._validate_response(admitted, after=after)
                             if purpose == "conversation" and self.context is not None:
                                 self._attempts[-1].request_facts = request_facts(request)
+                                if self._carry_projection:
+                                    self._attempts[-1].request_facts["carry_projection"] = self._carry_projection
                         yield terminal, tools
                         return
                 finally:
@@ -1204,6 +1283,16 @@ class Agent:
                 # the audit. A retried request goes out again unchanged; one refused as overflow is rebuilt after a
                 # ladder step (section 8).
                 await self._settle_attempts(first)
+                if refusal_retry:
+                    refusal_retried = True
+                    retries, started, retry_error = 0, time.monotonic(), None
+                    logger.warning(
+                        "Model refused a request; sending it once more: session=%s detail=%s",
+                        self.session_id,
+                        terminal.message.error_message or "-",
+                    )
+                    selected = route
+                    continue
                 terminal = replace(terminal, partial=None)
                 if rerender is not None:
                     await self._save_refusals()
@@ -1265,14 +1354,23 @@ class Agent:
                 continue
             attempt.audited = True
             cause = attempt.error
+            if cause is not None:
+                audit_error: Optional[str] = f"{cause.kind}: {cause.message}"
+            elif error:
+                audit_error = str(error)
+            elif message is not None and message.stop_reason == "refusal":
+                audit_error = f"refusal: {message.error_message}" if message.error_message else "refusal"
+            else:
+                audit_error = None
             payload: dict[str, Any] = {
                 "version": 1,
                 **({"usage": usage_to_dict(usage)} if usage is not None else {}),
                 **({"cache": attempt.cache, "cache_state": list(self._cache_tracker.latest.values())}
                    if attempt.cache is not None else {}),
-                "error": f"{cause.kind}: {cause.message}" if cause is not None else str(error) if error else None,
+                "error": audit_error,
             }
             await self._audit("attempt", payload)
+            self._unsettled_wire_facts.pop(id(attempt.cache), None)
 
     async def _commit_model_message(
         self,
@@ -1401,7 +1499,9 @@ class Agent:
                         )
                     # A normal stop with only private/blank content is a retryable source failure for Vibey. Do not
                     # commit it as a final (or feed it back as assistant context); the adapter resumes this transcript.
-                    replied = has_reply(message, generated_images=bool(self._generated_images))
+                    replied = has_reply(
+                        message, generated_images=bool(self._generated_images), reply_sent=self._reply_sent_turn == self._ctx.turn_id
+                    )
                     retryable_empty = (
                         discard_silent_final
                         and message.stop_reason == "stop"
@@ -1700,6 +1800,9 @@ class Agent:
         )
         self._rows.append(row)
         # The committed result, which a settlement race may have taken from another writer, not this execution's.
+        if (isinstance(row.message, ToolResultMessage) and row.message.tool_name == "reply"
+                and not row.message.is_error and row.payload.get("details", {}).get("reply_sent") is True):
+            self._reply_sent_turn = self._ctx.turn_id
         committed = row.message.hosted if isinstance(row.message, ToolResultMessage) else None
         if (committed is not None and isinstance(committed.record, HostedRecord)
                 and committed.record.status == "completed" and call.name == "image_generate"):
@@ -1795,6 +1898,26 @@ class Agent:
         view, history, anchor = await self._scope.call(lambda: read_in_worker(
             conversation_history, tuple(self._rows), self.context is not None,
         ))
+        reset = view.reset
+        if (history and isinstance(history[0], UserMessage) and reset is not None
+                and reset.session_id == self.session_id and not view.reset_answered):
+            instant = datetime.fromtimestamp(reset.created_at or 0, timezone.utc).astimezone()
+            example = example_query(self.session_id, reset.context_seq)
+            example_hint = f" For example:\n{example}" if example is not None else ""
+            line = (
+                f"[Harness: conversation reset by the user at {format_harness_time(instant)}. "
+                "Nothing said before this point is in your context. Your memory directory still holds what you wrote "
+                "down. The earlier messages of this conversation are stored in Avibe's messages table, "
+                f"session_id = '{self.session_id}'; read them with `vibe data query`.{example_hint}\n"
+                "Read what you need for the message below, and no more than that.]"
+            )
+            first = history[0]
+            if first.content and isinstance(first.content[0], TextBlock):
+                head, *tail = first.content
+                rendered = replace(first, content=(replace(head, text=f"{line}\n{head.text}"), *tail))
+            else:
+                rendered = replace(first, content=(text(line), *first.content))
+            history = (rendered, *history[1:])
         request, tools = await self._request(
             system, selected, owned_messages=(*deepcopy(self._rehydrated()), *history),
         )
@@ -2609,6 +2732,8 @@ class Agent:
         finally:
             if not aborted:
                 await self._audit("fork_turn", self._side_record(turn, point, rounds, produced, start, finished))
+                for attempt in self._attempts[start:]:
+                    self._unsettled_wire_facts.pop(id(attempt.cache), None)
 
     def _side_request(
         self,
@@ -2788,6 +2913,8 @@ class Agent:
             skills=skills,
         )
         seq = max((row.context_seq for row in self._rows), default=0) + 1
+        if self._carry_projection:
+            payload["carry_projection"] = self._carry_projection
         candidate = ContextEntry(self.session_id, seq, "compaction", "uncommitted-compaction", payload=payload)
         after = _borrowed_context_view([*self._rows, candidate])
         # What the next request would carry; it is budgeted for real when it is built.

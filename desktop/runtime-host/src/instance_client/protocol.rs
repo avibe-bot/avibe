@@ -135,6 +135,10 @@ pub struct LocalState {
     #[serde(default)]
     pub remote_access_url: Option<String>,
     pub remote_access: RemoteAccessState,
+    /// This computer's Runtime is too old for this Desktop: it cannot describe
+    /// itself, or has no claim protocol. Cleared once it can.
+    #[serde(default)]
+    pub runtime_too_old: bool,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct DesktopState {
@@ -218,6 +222,7 @@ impl ClientState {
                 instance_id: None,
                 remote_access_url: None,
                 remote_access: RemoteAccessState::Off,
+                runtime_too_old: false,
             },
             desktop: DesktopState { version, update },
             instance_update: None,
@@ -312,7 +317,14 @@ pub enum ClientAction {
     UpdateInstall {
         target_version: String,
     },
+    /// Upgrades this computer's Runtime when it is too old for this Desktop
+    /// (`local_runtime_too_old`), as the Workbench's own update would, and waits
+    /// until this Desktop has the upgraded Runtime again. The shell answers it
+    /// (`Coordinator::upgrade_local_runtime`), with the Runtime host.
+    UpgradeLocalRuntime {},
     Cancel,
+    /// A completed sign-in returns to the selected instance's home.
+    ReturnHome,
     ReturnLocal,
     SignOut {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -349,7 +361,9 @@ impl std::fmt::Debug for ClientAction {
             Self::UpdateSetPrereleases { .. } => "UpdateSetPrereleases",
             Self::UpdateSetAutoUpdate { .. } => "UpdateSetAutoUpdate",
             Self::UpdateInstall { .. } => "UpdateInstall",
+            Self::UpgradeLocalRuntime {} => "UpgradeLocalRuntime",
             Self::Cancel => "Cancel",
+            Self::ReturnHome => "ReturnHome",
             Self::ReturnLocal => "ReturnLocal",
             Self::SignOut { .. } => "SignOut",
         };
@@ -423,21 +437,26 @@ impl SignInProvider {
 pub struct ClientError {
     pub code: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub retry_after_seconds: Option<u8>,
+    pub retry_after_seconds: Option<u64>,
+    // Keep the monotonic admission deadline private; the wire carries whole seconds.
+    #[serde(skip)]
+    pub(super) retry_until: Option<tokio::time::Instant>,
 }
 impl ClientError {
     pub fn new(code: impl Into<String>) -> Self {
         Self {
             code: code.into(),
             retry_after_seconds: None,
+            retry_until: None,
         }
     }
     pub fn pending(code: &str, delay: &serde_json::Value) -> Self {
-        let delay = delay.as_u64().filter(|n| (1..=60).contains(n)).map(|n| n as u8);
+        let delay = delay.as_u64().filter(|n| (1..=60).contains(n));
         if delay.is_some() {
             Self {
                 code: code.to_owned(),
                 retry_after_seconds: delay,
+                retry_until: None,
             }
         } else {
             Self::new("invalid_response")
@@ -466,6 +485,13 @@ pub enum DirectResult {
         method: TotpMethod,
         #[serde(rename = "recoveryCodes", skip_serializing_if = "Option::is_none")]
         recovery_codes: Option<Vec<String>>,
+    },
+    /// `upgrade_local_runtime`: `upgraded` (the Runtime answers a newer version,
+    /// this Desktop has it again, and it has the claim protocol: repeat the step
+    /// that needed it) or `desktop_update` (Desktop manages that Runtime: its
+    /// own update is the upgrade).
+    LocalRuntimeUpgrade {
+        state: String,
     },
 }
 impl DirectResult {
@@ -549,6 +575,7 @@ pub fn account_view(url: &Url, owned_bundle_origin: &Url) -> Option<&'static str
     }
     match view.as_deref().unwrap_or("account") {
         "account" => Some("account"),
+        "claim" => Some("claim"),
         "instances" => Some("instances"),
         "setup-complete" => Some("setup-complete"),
         "sign-out" => Some("sign-out"),
@@ -570,10 +597,19 @@ pub fn presentation_view(url: &Url) -> Option<&'static str> {
     }
     match url.path() {
         "/account" => Some("account"),
+        "/claim" => Some("claim"),
         "/instances" => Some("instances"),
         "/setup-complete" => Some("setup-complete"),
         "/sign-out" => Some("sign-out"),
         "/updates" => Some("updates"),
         _ => None,
     }
+}
+
+/// Presentation destination; ordinary cancellation preserves the exact document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreDestination {
+    Document,
+    Home,
+    Local,
 }

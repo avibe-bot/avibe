@@ -98,8 +98,10 @@ def test_packaged_install_keeps_semantic_update_behavior(monkeypatch) -> None:
     monkeypatch.setattr(
         api,
         "get_latest_version_info",
-        # With no config, pre-release updates stay off.
-        lambda current, *, prereleases: expected if (current, prereleases) == ("3.0.6", False) else None,
+        # With no config, pre-release updates stay off; an unprompted read offers announced releases only.
+        lambda current, *, prereleases, announced_only, listed_only: expected
+        if (current, prereleases, announced_only, listed_only) == ("3.0.6", False, True, True)
+        else None,
     )
 
     assert api.get_version_info() == {
@@ -124,7 +126,7 @@ def _desktop_managed(monkeypatch, state_dir: Path) -> None:
     )
 
 
-# A desktop app with no usable conclusion: the payload #2893 shipped.
+# A desktop app with no usable check conclusion or live install.
 DESKTOP_NO_CONCLUSION = {
     "current": "3.2.2rc13",
     "latest": None,
@@ -136,6 +138,7 @@ DESKTOP_NO_CONCLUSION = {
     "checked_at": None,
     "remote_install_allowed": False,
     "auto_update": None,
+    "install": None,
     "remote_request": None,
     "host_actions": [],
     "control_request": None,

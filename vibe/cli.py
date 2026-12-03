@@ -1287,6 +1287,13 @@ def _non_negative_float(value: str) -> float:
     return parsed
 
 
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return parsed
+
+
 def _task_examples_text() -> str:
     return dedent(
         """\
@@ -1303,15 +1310,16 @@ def _task_add_examples_text() -> str:
     return dedent(
         """\
         A message task stores --message and sends it to the target Session on each run.
-        A command task (--shell, or a command after '--') runs with no Agent turn. A success is
-          silent; a failure records a notice, or with --on-failure agent starts one Agent turn
-          with the failure and --message. Only that form takes Session, scope, or Agent flags.
+        A command task (--shell, or a command after '--') runs with no Agent turn.
+        By default, a recurring command reports the second matching failure once; a one-shot
+          reports its first failure. Reports go to --session-id or the creating Session.
+          Only if that Session is absent or cannot accept the report does the user get a notice.
+          Use --on-failure none to record failures without sending anything.
         Write cron weekdays as names (mon ... sun): numbers are rejected, because Avibe reads
           0 as Monday and crontab(5) reads it as Sunday.
 
         Examples:
           vibe task add --cron '0 9 * * mon-fri' --message 'Share the morning summary.'
-          vibe task add --at '2026-03-31T09:00:00+08:00' --create-session --scope-id slack::channel::C123 --message-file briefing.md
           vibe task add --cron '0 3 * * *' --shell './scripts/sync.sh' --on-failure agent --message 'The sync failed. Diagnose it.'
         """
     )
@@ -1322,6 +1330,7 @@ def _task_update_examples_text() -> str:
         """\
         Unspecified fields keep their values. A message task cannot become a command task, or
           the reverse, and --on-failure cannot change: remove the task and add a new one.
+        A new future --at or --cron re-arms a consumed one-shot. Paused tasks stay paused.
         Write cron weekdays as names (mon ... sun); numbers are rejected.
 
         Examples:
@@ -2027,12 +2036,83 @@ def _remote_examples_text() -> str:
           vibe remote start
           vibe remote stop
           vibe remote pair vrp_abc123
+          vibe remote rebind
         """
     )
 
 
 def _remote_pair_examples_text() -> str:
-    return "Guidance:\n  This is the direct pairing command for users who already have a pairing key.\n  For the guided setup flow, run `vibe remote`.\n  Without a key, the CLI resumes a recoverable local pairing, or prompts if none is pending.\n  To replace an uncertain pending attempt, explicitly supply a fresh key and the same backend URL.\n  Pairing saves the remote-access config and then starts the managed tunnel automatically.\n  The pairing key is one-time use; create a fresh key from the Avibe Cloud console if it fails.\n\nExamples:\n  vibe remote\n  vibe remote pair vrp_abc123\n  vibe remote pair --device-name \"Mac Studio\"\n  vibe remote pair --backend-url https://avibe.bot"
+    return dedent(
+        """\
+        Guidance:
+          Use this when avibe.bot has given you a pairing key.
+          To bind a computer again, or to bind it to another account, use
+          `vibe remote rebind`; it needs no key.
+          For the guided setup flow, run `vibe remote`.
+          Without a key, the CLI resumes a recoverable local pairing, or prompts if none is pending.
+          To replace an uncertain pending attempt, explicitly supply a fresh key and the same backend URL.
+          Pairing saves the binding and starts the tunnel. On a computer that was already
+          bound it replaces that binding. If the address stays the same, devices that are
+          signed in reconnect by themselves; if it changes, open the new address on them.
+          If remote access was off there, it stays off.
+          A pairing key works once. If it fails, a new one is needed.
+
+        Examples:
+          vibe remote
+          vibe remote pair vrp_abc123
+          vibe remote pair --device-name "Mac Studio"
+          vibe remote pair --backend-url https://avibe.bot
+        """
+    )
+
+
+def _remote_rebind_help_text() -> str:
+    return dedent(
+        """\
+        What it does depends on the state of this computer:
+          bound         Explains "Bind remote access again", which is done in a browser,
+                        and offers "Bind as a new computer" here.
+          refused       The same. avibe.bot refusing the binding does not say whether the
+                        Avibe was deleted or bound from another computer.
+          not bound     Binds this computer: prints a link, waits for it to be approved
+                        on avibe.bot, then shows the account and the domain and asks
+                        you to accept them.
+          unfinished    Continues the earlier attempt or reset. It never starts a
+                        second one.
+
+        Bind remote access again (browser)
+          For the Avibe this computer is bound to now. Open Avibe at this computer's own
+          address and go to Devices. On a server with no browser, forward the port from
+          your own computer and open it there (5123 unless you changed the port):
+              ssh -L 5123:127.0.0.1:5123 <user>@<this-server>
+              http://127.0.0.1:5123
+          After binding again, devices that are signed in reconnect by themselves.
+          Pages open on this computer are not affected. It does not change the
+          tunnel credential.
+          If someone may have copied this computer's Avibe data as a whole, delete this
+          Avibe at avibe.bot, bind it again, then take your name back.
+
+        Bind as a new computer (this command)
+          Deletes this computer's Avibe on avibe.bot first; its name stays with the
+          account that owns it for 30 days. Then binds this computer as a new one, to
+          the account you sign in with next. Everything on this computer is kept. If
+          avibe.bot no longer accepts this computer's key, nothing is deleted there,
+          and the command asks separately whether to clear this computer only. It
+          lists what is lost and asks first.
+
+        Taking the old name back
+          A name given up is kept for the account that had it for 30 days. An Avibe
+          gives it up when it is deleted on avibe.bot (by Unbind, by Bind as a new
+          computer, or on avibe.bot itself) or when its domain is changed, not when
+          only this computer is cleared.
+          To use it again, choose it at the naming step on avibe.bot, signed in with
+          that account, or later in Devices, under "Change the domain". avibe.bot
+          decides whether the name can be taken.
+
+        Examples:
+          vibe remote rebind
+        """
+    )
 
 
 def _show_examples_text() -> str:
@@ -2753,8 +2833,12 @@ def _task_projection_payload(task: Mapping[str, object], *, brief: bool = False)
     """
 
     kind = _task_kind(task)
+    disarmed = (
+        {"enabled": False, "next_run_at": None}
+        if task.get("enabled") is False and task.get("lifecycle_state") != "removed" else {}
+    )
     if not brief:
-        return _definition_detail_payload(task, kind=kind, on_failure=_task_on_failure(task))
+        return _definition_detail_payload(task, kind=kind, on_failure=_task_on_failure(task)) | disarmed
     name = task.get("name")
     # An unnamed task is labelled by what it does.
     preview = {}
@@ -2787,7 +2871,7 @@ def _task_projection_payload(task: Mapping[str, object], *, brief: bool = False)
             **({} if task.get("lifecycle_state") == "removed" else _definition_health_fields(task)),
             "resume_blocked": task.get("resume_blocked"),
         }
-    )
+    ) | disarmed
 
 
 def _task_fallback_projection(task) -> dict:
@@ -2909,6 +2993,14 @@ def _task_mutation_payload(task, reader: SQLiteBackgroundTaskStore | None = None
     if projected is None:
         projected = _task_fallback_projection(task)
     return _task_projection_payload(projected)
+
+
+def _task_update_payload(task, reader) -> dict:
+    payload = _task_mutation_payload(task, reader)
+    payload.setdefault("next_run_at", None)
+    if not payload["enabled"] and not payload.get("resume_blocked") and not payload.get("retired_at"):
+        payload["hint"] = f"paused; run `vibe task resume {task.id}` to arm it"
+    return payload
 
 
 def _task_request_store(*, read_only: bool = False) -> TaskExecutionStore:
@@ -4197,6 +4289,56 @@ def _run_other_outputs(run: Mapping[str, object]) -> list[str]:
     return texts
 
 
+def cmd_who(args) -> int:
+    from core.services.who import Roster, WhoNotFound, set_line
+    from vibe.who_output import render
+
+    setting = args.who_command == 'set'
+    help_command = 'vibe who set --help' if setting else 'vibe who --help'
+    try:
+        caller_context = caller_context_from_env()
+        caller = _default_session_id_from_caller(caller_context)
+        target = args.session_id
+        now = datetime.now(timezone.utc)
+        if setting:
+            if target or args.bot or args.all:
+                raise ValueError('vibe who set writes only the caller Session\'s own line.')
+            if not caller:
+                raise TaskCliError(
+                    'vibe who set requires an Avibe Agent caller Session.',
+                    code='missing_caller_session',
+                    hint="Run this from the Agent shell of the Session whose line it is; a line is what a Session says about itself.",
+                    help_command='vibe who set --help',
+                )
+            target = caller
+        elif target and args.all:
+            raise ValueError('--all cannot be used with --session-id.')
+        engine = _open_session_engine(read_only=not setting)
+        try:
+            if setting:
+                with engine.begin() as conn:
+                    set_line(conn, target, None if args.clear else args.line or '', now)
+            with engine.connect() as conn:
+                # sqlite3 does not begin a read transaction for a bare SELECT.
+                # Pin one snapshot before even the Bot lookup, through ranking and
+                # row assembly. Closing the connection releases it before rendering.
+                conn.exec_driver_sql("BEGIN")
+                payload = Roster(conn, None if setting else caller, now).snapshot(
+                    session_id=target, handle=args.bot, all_rows=args.all)
+        finally:
+            engine.dispose()
+        if args.json:
+            _print_cli_payload('who', **payload)
+        else:
+            print(render(payload))
+        return 0
+    except Exception as exc:
+        if isinstance(exc, WhoNotFound):
+            exc = TaskCliError(str(exc), code='not_found')
+        _print_task_error(exc, help_command=help_command)
+        return 1
+
+
 def cmd_harness_status(args) -> int:
     """Print one bounded operational snapshot across Harness work types."""
 
@@ -4479,6 +4621,16 @@ def _reject_session_flags_for_command_task(args, *, help_command: str) -> None:
     )
 
 
+def _reject_command_session_creation(args, *, help_command: str) -> None:
+    if getattr(args, "create_session", False) or getattr(args, "create_session_per_run", False):
+        raise TaskCliError(
+            "command failure reports use an existing Session",
+            code="command_requires_existing_owner",
+            hint="Use --session-id, or omit it to use the creating Session when present.",
+            help_command=help_command,
+        )
+
+
 def _validate_task_timeout(timeout: Optional[float], *, help_command: str) -> None:
     # ``isfinite`` and not just ``>= 0``: ``float("inf") >= 0`` is True, so ``--timeout
     # inf`` used to be stored and then waited on forever, while every reader of the
@@ -4566,20 +4718,38 @@ def _task_add(args, invocation: _ServiceInvocation) -> dict:
             help_command="vibe task add --help",
         )
         requested_on_failure = getattr(args, "on_failure", None)
-        effective_on_failure = requested_on_failure or "none"
-        # A command task that escalates keeps the whole Session/Agent flow below,
-        # because its failure notice runs a real Agent turn. A PURE command task has
-        # no Session at all, so every Session-shaped input is refused instead of
-        # silently stored.
-        is_pure_command = has_command and effective_on_failure == "none"
+        schedule_type = "cron" if args.cron else "at"
+        automatic = has_command and requested_on_failure is None
+        effective_on_failure = "auto" if automatic else requested_on_failure or "none"
+        # Without an owner the report takes the notice path; creating a Session
+        # just to receive the report would hide it from the actual owner.
+        reports_failure = has_command and effective_on_failure != "none"
+        if reports_failure:
+            _reject_command_session_creation(args, help_command="vibe task add --help")
+        has_owner = bool(_explicit_flag_names(args, _TASK_SESSION_FLAG_ARGS))
+        if reports_failure and not has_owner:
+            implicit_id = _default_session_id_from_caller(caller_context)
+            if implicit_id:
+                from core.scheduled_tasks import UnresolvableSessionTarget, resolve_session_id_target
+
+                # Provenance survives its Session. Only bind a usable maintainer;
+                # an explicit target, a denied admission, or a store fault must
+                # still follow the existing error path rather than reroute work.
+                try:
+                    resolve_session_id_target(implicit_id, read_only=True)
+                except UnresolvableSessionTarget as exc:
+                    if exc.reason not in {"missing", "archived"}:
+                        raise
+                else:
+                    has_owner = True
+        is_pure_command = has_command and (not reports_failure or not has_owner)
         _validate_task_action_matrix(
             args,
             has_command=has_command,
             requested_on_failure=requested_on_failure,
-            effective_on_failure=effective_on_failure,
+            effective_on_failure="none" if is_pure_command else effective_on_failure,
             help_command="vibe task add --help",
         )
-        schedule_type = "cron" if args.cron else "at"
         if is_pure_command:
             _reject_session_flags_for_command_task(args, help_command="vibe task add --help")
             # Deliberately BEFORE any caller default is applied: inside an Avibe Agent
@@ -4665,6 +4835,9 @@ def _task_add(args, invocation: _ServiceInvocation) -> dict:
                 invocation_cwd=invocation.cwd,
                 invocation_home=invocation.home,
             )
+            if automatic and not getattr(args, "cwd", None) and session_policy == "existing":
+                # Naming (or inheriting) the maintainer must not move a relative command.
+                cwd = _invocation_directory(invocation.cwd, help_command="vibe task add --help")
             agent_resolution = _resolve_agent_target(
                 agent_name=getattr(args, "agent", None),
                 session_id=session_id,
@@ -5008,6 +5181,8 @@ def _resolve_definition_schedule_update(
                 help_command=help_command,
                 details={"at": args.at, "timezone": timezone_name},
             ) from exc
+        if datetime.fromisoformat(run_at) <= datetime.now(timezone):
+            raise TaskCliError("--at must be in the future", code="invalid_run_at", help_command=help_command)
         return "at", None, run_at, timezone_name
     return task.schedule_type, task.cron, task.run_at, timezone_name
 
@@ -5131,7 +5306,7 @@ def _task_update_pure_command(args, store, task, invocation: _ServiceInvocation,
         update_command_fields=True,
         metadata=metadata,
     )
-    return _definition_payload(_task_mutation_payload(updated, invocation.stores.definition_reader))
+    return _definition_payload(_task_update_payload(updated, invocation.stores.definition_reader))
 
 
 def cmd_task_update(args):
@@ -5140,7 +5315,7 @@ def cmd_task_update(args):
 
 def _task_update(args, invocation: _ServiceInvocation) -> dict:
     from core.scheduled_tasks import BINDING_FOLLOWS_SESSION_METADATA_KEY
-    from storage.background import DefinitionWriteConflict
+    from storage.background import DefinitionWriteConflict, TaskScheduleRetired
 
     stores = invocation.stores
     reserved_session_id: Optional[str] = None
@@ -5163,7 +5338,12 @@ def _task_update(args, invocation: _ServiceInvocation) -> dict:
         # to be legal beside a command (``message_without_consumer``). Rejecting it for
         # every command task forbade the exact shape the add path blesses, so the
         # guidance could only be reworded by deleting and recreating the task.
-        if task.has_command and message_flags and task.on_failure == "none":
+        if task.has_command and task.on_failure != "none":
+            _reject_command_session_creation(args, help_command="vibe task update --help")
+        unbound_command = task.has_command and (task.on_failure == "none" or not (
+            task.session_policy or task.session_id or task.session_key or getattr(args, "session_id", None)
+        ))
+        if unbound_command and message_flags:
             raise TaskCliError(
                 "this task runs a command, so its message inputs cannot be changed",
                 code="task_mode_immutable",
@@ -5195,7 +5375,7 @@ def _task_update(args, invocation: _ServiceInvocation) -> dict:
                     "requested_on_failure": requested_on_failure,
                 },
             )
-        if task.has_command and task.on_failure == "none":
+        if unbound_command:
             return _task_update_pure_command(args, store, task, invocation, expected_state=expected_state)
 
         if getattr(args, "reset_delivery", False) and (
@@ -5604,7 +5784,7 @@ def _task_update(args, invocation: _ServiceInvocation) -> dict:
         )
         reserved_session_id = None
         warnings = _collect_target_warnings(session_target, delivery_target)
-        task_payload = _task_mutation_payload(updated, stores.definition_reader)
+        task_payload = _task_update_payload(updated, stores.definition_reader)
         return _definition_payload(task_payload, warnings=warnings)
     except DefinitionWriteConflict as exc:
         if reserved_session_id:
@@ -5617,12 +5797,18 @@ def _task_update(args, invocation: _ServiceInvocation) -> dict:
             help_command="vibe task update --help",
             details={"task_id": getattr(args, "task_id", exc.definition_id)},
         ) from exc
-    except Exception:
+    except Exception as exc:
         if reserved_session_id:
             _release_cli_session_reservation(
                 reserved_session_id,
                 reason="task update failed before its Session reservation was adopted",
             )
+        if isinstance(exc, TaskScheduleRetired):
+            raise TaskCliError(
+                "Cannot rewrite the recorded time of a retired one-shot.", code=exc.code,
+                hint="Pass a new future --at or --cron to replace the schedule.",
+                help_command="vibe task update --help",
+            ) from exc
         raise
 
 
@@ -5769,7 +5955,7 @@ def cmd_agent_default(args):
 
 def _agent_models_current(agent, options: dict) -> dict:
     """Echo an Agent's currently-set model/effort and whether they remain valid."""
-    by_value = {entry.get("value"): entry for entry in options.get("models") or []}
+    by_value = {entry.get("value"): entry for entry in _with_removed_entries(options)}
     model = agent.model
     effort = agent.reasoning_effort
     # An OpenCode Agent may store a bare model id that routes through the configured
@@ -5908,7 +6094,7 @@ def _catalog_mismatches(
     if not options.get("ok"):
         unavailable = f"the {backend} model catalog could not be loaded, so the model and reasoning effort cannot be checked"
         return ([unavailable] if authoritative else []), authoritative
-    by_value = {entry.get("value"): entry for entry in options.get("models") or []}
+    by_value = {entry.get("value"): entry for entry in _with_removed_entries(options)}
     model_unknown = bool(model) and model not in by_value
     mismatches: list[str] = []
     if model_unknown:
@@ -5938,7 +6124,7 @@ def _catalog_mismatches(
 
 def _agent_value_warning_fields(agent) -> dict:
     """Best-effort, non-fatal warnings when an Agent's model/effort is unknown (``_catalog_mismatches``)."""
-    if agent.backend not in ("claude", "codex"):
+    if agent.backend not in ("claude", "codex", "antigravity"):
         return {}
     warnings, _ = _catalog_mismatches(agent.backend, agent.model, agent.reasoning_effort)
     if not warnings:
@@ -5949,39 +6135,42 @@ def _agent_value_warning_fields(agent) -> dict:
     }
 
 
-def _session_model_override_fields(
+def _new_session_model_overrides(
     *,
     backend: str,
     agent_label: str,
     model: Optional[str],
     reasoning_effort: Optional[str],
     help_command: str,
+    inherited_reasoning_effort: Optional[str] = None,
     speed: Optional[str] = None,
     hub_agent_reader=None,
-) -> dict:
+) -> tuple[dict, dict]:
     """Check the model, effort, and speed a new Session will run on against the menu its Session will have.
 
-    ``model`` and ``reasoning_effort`` are the effective pair: the run's overrides over the defaults the Session would
-    otherwise keep. With a Model Hub reader the menu is the Web route picker's (``_check_session_route``); without
+    Return Session writes and response fields. ``model`` and ``reasoning_effort`` are the effective pair, except
+    when a model override inherits an effort: pass that default as ``inherited_reasoning_effort`` so the same
+    model-change rule as ``session update`` can clear it. With a Model Hub reader the menu is the Web route picker's; without
     one, the Agent's catalog: where it is authoritative (Vibey's Model Hub menu), a pair it does not offer is refused
     and its reservation released; elsewhere a mismatch is a warning on the run, as ``vibe agent create/update`` gives.
     """
-    if hub_agent_reader is not None or speed == "fast":
+    if hub_agent_reader is not None or speed is not None or inherited_reasoning_effort is not None:
         menu = _route_menu(backend, hub_agent_reader=hub_agent_reader, help_command=help_command)
-        _writes, notes = _check_session_route(
+        writes, notes = _check_session_route(
             menu,
             backend=backend,
-            current={"model": None, "reasoning_effort": None, "speed": "standard"},
+            current={"model": None, "reasoning_effort": inherited_reasoning_effort, "speed": "standard"},
             model=model,
             reasoning_effort=reasoning_effort,
             speed=speed,
             menu_command=f"vibe agent models {agent_label}",
             help_command=help_command,
         )
-        return {"warnings": notes, "hint": f"Run `vibe agent models {agent_label}` to list valid models and reasoning efforts."} if notes else {}
+        fields = {"warnings": notes, "hint": f"Run `vibe agent models {agent_label}` to list valid models and reasoning efforts."} if notes else {}
+        return writes, fields
     mismatches, authoritative = _catalog_mismatches(backend, model, reasoning_effort)
     if not mismatches:
-        return {}
+        return {}, {}
     hint = f"Run `vibe agent models {agent_label}` to list valid models and reasoning efforts."
     if authoritative:
         raise TaskCliError(
@@ -5991,7 +6180,7 @@ def _session_model_override_fields(
             help_command=help_command,
             details={"backend": backend, "model": model, "reasoning_effort": reasoning_effort},
         )
-    return {"warnings": mismatches, "hint": hint}
+    return {}, {"warnings": mismatches, "hint": hint}
 
 
 def cmd_agent_create(args):
@@ -7687,34 +7876,39 @@ def _enqueue_agent_run(
                 agent_store=agent_store,
             )
         override_fields: dict = {}
+        route_writes: dict = {}
+        effective_model = fork_result.model if fork_result else model_override or (agent.model if agent else None)
+        effective_effort = (
+            fork_result.reasoning_effort if fork_result else effort_override or (agent.reasoning_effort if agent else None)
+        )
         if model_override or effort_override or speed_override:
             # Checked only after the reservation, which admitted the caller to the source Session or the Agent, so a
             # refusal tells nothing about a Session or Agent the caller cannot reach; a refused pair releases the
             # reservation (the ``except`` below). The pair is the one the Session will run on: each override over the
             # default it would otherwise keep, the source Session's for a fork, else the Agent's.
-            override_fields = _session_model_override_fields(
+            inherited_effort = effective_effort if model_override and not effort_override else None
+            route_writes, override_fields = _new_session_model_overrides(
                 backend=agent.backend,
                 agent_label=agent.name,
-                model=fork_result.model if fork_result else model_override or agent.model,
-                reasoning_effort=(
-                    fork_result.reasoning_effort if fork_result else effort_override or agent.reasoning_effort
-                ),
+                model=effective_model,
+                reasoning_effort=None if inherited_effort else effective_effort,
+                inherited_reasoning_effort=inherited_effort,
                 speed=speed_override,
                 hub_agent_reader=hub_agent_reader,
                 help_command="vibe agent run --help",
             )
-        if speed_override and session_id:
+            effective_effort = route_writes.get("reasoning_effort", effective_effort)
+        if route_writes and session_id:
             from core.services import sessions as sessions_service
 
-            # A new Session starts at the standard tier and a fork keeps its source's; an explicit --speed sets it
-            # with the same Session write the Web picker makes.
+            # Persist the same route decision as session update, including clearing an incompatible inherited effort.
             from storage.db import get_cached_sqlite_engine
 
             with get_cached_sqlite_engine().begin() as conn:
                 sessions_service.update_session(
                     conn,
                     session_id,
-                    speed="fast" if speed_override == "fast" else None,
+                    **route_writes,
                     authorization_context=caller_authorization,
                 )
         source_kind, source_actor, parent_run_id, provenance_metadata = _agent_run_source_from_caller(caller_context)
@@ -7745,12 +7939,8 @@ def _enqueue_agent_run(
             agent_id=agent.id if agent else None,
             agent_backend=agent.backend if agent else None,
             # An existing Session's run never carries an override (``_validate_run_session_policy``).
-            model=fork_result.model if fork_result else model_override or (agent.model if agent else None),
-            reasoning_effort=(
-                fork_result.reasoning_effort
-                if fork_result
-                else effort_override or (agent.reasoning_effort if agent else None)
-            ),
+            model=effective_model,
+            reasoning_effort=effective_effort,
             session_policy=session_policy,
             session_key=session_key,
             session_id=session_id,
@@ -8377,7 +8567,11 @@ def cmd_data_retention(args):
         if bool(getattr(args, "compact", False)):
             from vibe import runtime
 
-            maintenance.enter_context(runtime.offline_maintenance())
+            try:
+                maintenance.enter_context(runtime.offline_maintenance())
+            except runtime.OfflineMaintenanceUnavailable as exc:
+                print(f"{exc} To run retention online, omit --compact. No retention was performed.", file=sys.stderr)
+                return 1
         ensure_sqlite_state()
         should_run = bool(getattr(args, "run", False)) or bool(getattr(args, "compact", False))
         engine = create_sqlite_engine(read_only=not should_run)
@@ -8719,8 +8913,19 @@ def cmd_data_cache(args):
         if until <= since:
             raise TaskCliError("--until must be later than --since", code="invalid_time_range", help_command=help_command)
         from core.handlers.cache_metrics import report
+        from storage.cache_window import DEFAULT_LOOKBACK_HOURS, cache_window_sql
 
+        bounded = getattr(args, 'creation_window', False)
+        hours = getattr(args, 'lookback_hours', None)
+        emit_sql = getattr(args, 'print_sql', False)
+        if (hours is not None or emit_sql) and not bounded:
+            raise TaskCliError("--lookback-hours and --print-sql require --creation-window", code="invalid_time_range", help_command=help_command)
+        hours = DEFAULT_LOOKBACK_HOURS if hours is None else hours
+        if emit_sql:
+            print(cache_window_sql(since, until, session_id=args.session_id, model=args.model, lookback_hours=hours))
+            return 0
         payload = report(
+            creation_window=bounded, lookback_hours=hours,
             since=since,
             until=until,
             session_id=getattr(args, "session_id", None),
@@ -9219,8 +9424,28 @@ def _bot_session_refusal(conn, session_id: str, caller_env=None) -> Optional[Tas
     )
 
 
+def _with_removed_entries(menu: dict) -> list[dict]:
+    """A menu's entries plus, for a Direct menu, the rows removed from it.
+
+    Removing takes a model off menus, not off a Session or Agent already on it, so checks of a stored or
+    requested choice still find it; listing commands show ``menu["models"]`` alone.
+    """
+    from vibe import api
+
+    entries = list(menu.get("models") or [])
+    if menu.get("mode") == "hub" or not menu.get("backend"):
+        return entries
+    try:
+        return entries + api.removed_menu_entries(str(menu["backend"]))
+    except Exception:
+        return entries
+
+
 def _menu_entry(menu: dict, model: Optional[str]) -> Optional[dict]:
-    return next((entry for entry in menu.get("models") or [] if model and entry.get("value") == model), None)
+    if not model:
+        return None
+    entry = next((entry for entry in menu.get("models") or [] if entry.get("value") == model), None)
+    return entry or next((entry for entry in _with_removed_entries(menu) if entry.get("value") == model), None)
 
 
 def _check_session_route(
@@ -14396,7 +14621,10 @@ def _doctor(*, deep: bool = False, language: str = "en"):
             label = display_name_for_backend(backend)
             if backend_config.enabled:
                 cli_path = backend_config.cli_path
-                detection = api.detect_cli(cli_path or backend, backend)
+                detection = api.detect_cli(
+                    cli_path or (api.default_cli_for_backend(backend) or backend),
+                    backend,
+                )
                 found_path = detection.get("path")
                 if detection.get("status") == "ok":
                     _add_doctor_item(
@@ -14849,7 +15077,7 @@ def _local_cli_installation_items(*, language: str = "en") -> list[dict]:
         # A successful package-manager exit only proves that its metadata was
         # written.  RECORD is the wheel-level evidence that every installed
         # file is still present and unchanged; this is what catches an
-        # interrupted dependency copy such as a half-written lark-oapi tree.
+        # interrupted dependency copy such as a half-written package tree.
         if any(site_packages.glob("*.dist-info")):
             integrity = verify_site_packages(site_packages)
             if integrity.ok:
@@ -15763,18 +15991,33 @@ def _handover_superseded_desktop_runtime(*, allowed: bool) -> int:
     return 0
 
 
+_CLI_UPGRADE_RESTART_BLOCKED_MESSAGE = (
+    "The new version is installed, but Avibe couldn't restart by itself. "
+    "Restart Avibe to finish the update."
+)
+_CLI_MAINTENANCE_LOCK_HELD_MESSAGE = (
+    "Avibe can't start yet: a maintenance operation (restore or compaction) "
+    "is using its data. It starts normally once that has finished."
+)
+
+
 def cmd_start(
     *,
     open_browser: bool | None = None,
     hand_over: bool = False,
     desktop_receipt: bool = False,
+    desktop_receipt_version: int = 1,
     desktop_ready_timeout: float | None = None,
 ):
+    from core import device_channel_release
     from vibe import runtime
 
     # A service failure recorded from here on belongs to this start.
     invoked_at = time.time()
     _guard_cli_default_state_migration()
+    if runtime.offline_maintenance_holds_service_lock():
+        print(_CLI_MAINTENANCE_LOCK_HELD_MESSAGE, file=sys.stderr)
+        return 1
     paths.ensure_data_dirs()
     config = _ensure_config()
     receipt_origin = None
@@ -15785,15 +16028,36 @@ def cmd_start(
         receipt_bind_host = runtime.effective_ui_bind_host(config)
         receipt_origin = desktop_origin(receipt_bind_host, config.ui.setup_port)
 
-    def emit_receipt(outcome: str, reason: str | None = None) -> None:
+    def emit_receipt(
+        outcome: str,
+        reason: str | None = None,
+        *,
+        schema_version: int = 1,
+        pid: int | None = None,
+        label: str | None = None,
+        path: str | None = None,
+        startup_refusal: dict | None = None,
+    ) -> None:
         if receipt_origin is None:
             return
         from vibe.desktop_startup import emit_desktop_start_receipt
 
+        if schema_version == 1:
+            emit_desktop_start_receipt(
+                origin=receipt_origin,
+                outcome=outcome,  # type: ignore[arg-type]
+                reason=reason,
+            )
+            return
         emit_desktop_start_receipt(
             origin=receipt_origin,
             outcome=outcome,  # type: ignore[arg-type]
             reason=reason,
+            schema_version=schema_version,  # type: ignore[arg-type]
+            **({"startup_refusal": startup_refusal} if startup_refusal else {}),
+            pid=pid,
+            label=label,
+            path=path,
         )
 
     handover_status = _handover_superseded_desktop_runtime(allowed=hand_over)
@@ -15825,6 +16089,7 @@ def cmd_start(
 
     service_start = runtime.ProcessStartInfo()
     ui_start = runtime.ProcessStartInfo()
+    started_service_pid: int | None = None
     startup_committed = False
     # Everything from here to the end of the start is one region under one
     # invariant: nothing THIS invocation created may survive a start that did not
@@ -15862,6 +16127,7 @@ def cmd_start(
                 if desktop_ready_timeout is None else desktop_ready_timeout
             )
         service_pid = runtime.start_service(**service_kwargs)
+        started_service_pid = service_start.pid or service_pid
         service_reused = service_start.reused
         if not service_reused:
             from vibe.restart_supervisor import OUTSIDE_DESKTOP_SESSION_WARNING, outside_desktop_session
@@ -15874,6 +16140,8 @@ def cmd_start(
         ui_kwargs = {"start_info": ui_start}
         if desktop_receipt:
             ui_kwargs["wait_for_ready"] = False
+        else:
+            ui_kwargs["require_bind"] = True
         ui_pid = runtime.start_ui(bind_host, config.ui.setup_port, **ui_kwargs)
         if ui_pid is None:
             # No pid means start_ui found a stale UI it could not stop and refused
@@ -15943,7 +16211,7 @@ def cmd_start(
                 else f"Vibe service process pid={service_pid} exited before acquiring the service lock"
             )
 
-        ui_url = "http://{}:{}".format(config.ui.setup_host, config.ui.setup_port)
+        ui_url = _local_ui_url(config)
 
         # Always print Web UI access instructions.
         print("Web UI:")
@@ -16011,24 +16279,86 @@ def cmd_start(
         # leaves evidence; either way the start has failed. Under a desktop
         # Runtime id only the processes this start created are stopped, so one
         # another Runtime started meanwhile is left running.
+        handoff_refusal = None
+        refused_service_pid = service_start.pid or started_service_pid
+        if (
+            device_channel_release.SHIPS_V1
+            and (launch := service_start.launch) is not None
+            and launch.pid == refused_service_pid
+            and not startup_committed
+            and isinstance(exc, RuntimeError)
+            and not isinstance(exc, (runtime.DesktopRuntimeClaimRefused, runtime.ServiceAlreadyRunningError))
+        ):
+            try:
+                from vibe.device_start_messages import refused_start_result
+
+                handoff_refusal = refused_start_result(pid=launch.pid, writer_start=launch.writer_start, since=launch.since)
+            except Exception:
+                logger.debug("Could not inspect device startup refusal", exc_info=True)
+                handoff_refusal = None
         if not startup_committed:
             runtime.roll_back_start(service_start, ui_start)
+        failure = (
+            runtime.service_start_failure(since=invoked_at)
+            if not startup_committed and (desktop_receipt or handoff_refusal is not None)
+            else None
+        )
+        if (
+            failure is None and not startup_committed and not desktop_receipt
+            and refused_service_pid and isinstance(exc, RuntimeError)
+        ):
+            # An ordinary terminal start also owns its child's explanation, not
+            # a traceback from the parent that merely saw the child exit.
+            failure = runtime.service_start_failure(pid=refused_service_pid, since=invoked_at)
         if desktop_receipt and not startup_committed:
-            failure = runtime.service_start_failure(since=invoked_at)
-            reason = (
-                "runtime_claim_refused" if isinstance(exc, runtime.DesktopRuntimeClaimRefused)
-                # The Desktop window shows the same sentence the CLI prints.
-                else failure["receipt_reason"] if failure is not None
-                else "runtime_not_ready" if isinstance(exc, RuntimeError)
-                else "startup_failed"
-            )
             try:
-                emit_receipt("failed", reason)
+                if isinstance(exc, runtime.DesktopRuntimeClaimRefused):
+                    emit_receipt("failed", "runtime_claim_refused")
+                elif failure and desktop_receipt_version >= 3 and (refusal := failure.get("startup_refusal")):
+                    emit_receipt("failed", refusal["kind"], schema_version=3, startup_refusal=refusal)
+                elif failure is not None:
+                    # Older hosts get a reason they understand.
+                    emit_receipt("failed", failure["receipt_reason"])
+                elif handoff_refusal is not None and desktop_receipt_version >= 2:
+                    emit_receipt(
+                        "failed",
+                        handoff_refusal.reason,
+                        schema_version=2,
+                        pid=handoff_refusal.pid,
+                        label=handoff_refusal.label,
+                        path=handoff_refusal.path,
+                    )
+                elif isinstance(exc, RuntimeError):
+                    emit_receipt("failed", "runtime_not_ready")
+                else:
+                    emit_receipt("failed", "startup_failed")
             except Exception:
                 logger.warning("Could not write the desktop startup failure receipt", exc_info=True)
         if isinstance(exc, runtime.DesktopRuntimeClaimRefused):
             _print_provenance_refusal("claim", exc)
             return 3
+        if isinstance(exc, runtime.ServiceAlreadyRunningError):
+            print(
+                _CLI_MAINTENANCE_LOCK_HELD_MESSAGE
+                if runtime.offline_maintenance_holds_service_lock()
+                else str(exc),
+                file=sys.stderr,
+            )
+            return 1
+        if isinstance(exc, runtime.UIPortInUseError):
+            print(
+                f"Avibe didn't start: port {exc.port} is already used by another program or another Avibe instance. "
+                f"Open {paths.get_config_path()}, set ui.setup_port to a free port, then start again.",
+                file=sys.stderr,
+            )
+            return 1
+        if not startup_committed and failure and failure.get("startup_refusal"):
+            print(failure["detail"], file=sys.stderr)
+            return 1
+        if handoff_refusal is not None and failure is None:
+            runtime.write_status("error", handoff_refusal.message, refused_service_pid, ui_start.pid)
+            print(handoff_refusal.message, file=sys.stderr)
+            return 1
         raise
     if service_ready and not desktop_receipt:
         from vibe.install_generations import collect_install_generations
@@ -16330,7 +16660,21 @@ def cmd_stop(*, expect_runtime_id: str | None = None):
 
 
 def cmd_status():
-    _print_cli_payload("service_status", **json.loads(_render_status()))
+    from core import device_channel_release
+    from vibe.upgrade import blocked_upgrade_for_cli
+
+    payload = json.loads(_render_status())
+    if blocked := blocked_upgrade_for_cli(__version__):
+        payload["upgrade_result"] = blocked
+    if device_channel_release.SHIPS_V1:
+        from vibe.device_cutover_handoff import local_status
+        from vibe.device_start_messages import format_handoff_message
+
+        if (handoff := local_status()) is not None:
+            if (message := format_handoff_message(handoff)) is not None:
+                handoff = {**handoff, "message": message}
+            payload['device_upgrade'] = handoff
+    _print_cli_payload("service_status", **payload)
     return 0
 
 
@@ -16367,10 +16711,68 @@ def _print_remote_status(result: dict) -> None:
         if direct.get("certificate_not_after"):
             print(f"  Direct certificate expiry: {direct['certificate_not_after']}")
         print(f"  Direct transport: {'running' if direct.get('transport_running') else 'stopped'}")
+    binding_line = _REMOTE_BINDING_STATUS_LINES.get(result.get("binding_state"))
+    if binding_line:
+        print(f"  Binding: {binding_line}")
     if result.get("error"):
         print(f"  Error: {result.get('error')}")
     if result.get("detail"):
         print(f"  Detail: {result.get('detail')}")
+
+
+#: Binding states that need the person at this computer; ordinary states add no line.
+_REMOTE_BINDING_STATUS_LINES = {
+    "binding_rejected": "refused by avibe.bot. See: vibe remote rebind",
+    "pairing_recovery_required": "an earlier attempt is unfinished. Continue it: vibe remote rebind",
+    "resetting": "a reset is unfinished. Continue it: vibe remote rebind",
+    "unbinding": "being removed on avibe.bot. See: vibe remote rebind",
+    "reset_repair_required": "a reset cannot finish. See: vibe remote rebind",
+}
+
+#: `vibe remote start` refusals that are about the binding, not the tunnel.
+_REMOTE_START_BINDING_REFUSALS = {
+    "binding_rejected": (
+        "Remote access was not started: avibe.bot is refusing this computer's binding.",
+        "See what can be done: vibe remote rebind",
+    ),
+    "reset_in_progress": (
+        "Remote access was not started: a reset of this computer's binding has not finished.",
+        "Continue it: vibe remote rebind",
+    ),
+}
+
+
+_REMOTE_DISABLED_AFTER_PAIRING = (
+    "Pairing saved. Remote access is disabled in this computer's settings and stays disabled."
+)
+
+
+#: The same refusals keyed by the local binding state, for a start that the
+#: settings refused before it reached the binding.
+_REMOTE_START_BINDING_STATES = {
+    "binding_rejected": _REMOTE_START_BINDING_REFUSALS["binding_rejected"],
+    "resetting": _REMOTE_START_BINDING_REFUSALS["reset_in_progress"],
+    "reset_repair_required": _REMOTE_START_BINDING_REFUSALS["reset_in_progress"],
+    "pairing_recovery_required": (
+        "Remote access was not started: an earlier attempt to bind this computer has not finished.",
+        "Continue it: vibe remote rebind",
+    ),
+}
+
+
+def _remote_disabled_lines() -> tuple[str, ...]:
+    """The way out when a bound computer has remote access disabled in settings.
+
+    No page and no `vibe remote` command writes that setting, so the sentence
+    names it and the file it is in, then the command that works afterwards.
+    """
+    return (
+        "vibe remote start does not turn it on. In the settings file, set",
+        "remote_access.vibe_cloud.enabled to true:",
+        f"  {paths.get_config_path()}",
+        "then run:",
+        "  vibe remote start",
+    )
 
 
 def _read_pairing_key_from_args(args) -> str:
@@ -16425,6 +16827,10 @@ def _print_remote_pair_failure(result: dict) -> None:
         print("  vibe remote", file=sys.stderr)
         if result.get("detail"):
             print(f"Detail: {result['detail']}", file=sys.stderr)
+        return
+    if error_code == "operation_in_progress":
+        print("Another change to this computer's binding or domain is running. No pairing key was used.", file=sys.stderr)
+        print("When it has finished, run the command again.", file=sys.stderr)
         return
     if error_code == "pairing_local_write_unavailable":
         print("Remote access setup stopped before contacting Avibe Cloud.", file=sys.stderr)
@@ -16510,7 +16916,8 @@ def _print_remote_pair_failure(result: dict) -> None:
 
 def _print_remote_start_failure(start_result: dict) -> None:
     error_code = str(start_result.get("error") or "unknown_error")
-    print("Remote access is paired, but the tunnel did not start.", file=sys.stderr)
+    if error_code != "remote_access_disabled":
+        print("Remote access is paired, but the tunnel did not start.", file=sys.stderr)
     if error_code == "cloudflared_install_failed":
         print("Avibe could not install cloudflared automatically.", file=sys.stderr)
     elif error_code == "cloudflared_spawn_failed":
@@ -16518,7 +16925,11 @@ def _print_remote_start_failure(start_result: dict) -> None:
     elif error_code == "cloudflared_exited":
         print("cloudflared exited immediately after launch.", file=sys.stderr)
     elif error_code == "remote_access_disabled":
-        print("Remote access is disabled in the saved config.", file=sys.stderr)
+        # The same state as a pairing that starts nothing: the same words.
+        print(_REMOTE_DISABLED_AFTER_PAIRING, file=sys.stderr)
+        for line in _remote_disabled_lines():
+            print(line, file=sys.stderr)
+        return
     else:
         print(f"Reason: {error_code}", file=sys.stderr)
     if start_result.get("detail"):
@@ -16566,8 +16977,9 @@ def _print_remote_already_configured(result: dict) -> None:
     print("  vibe remote start    Start the tunnel again after a reboot or stop")
     print("  vibe remote stop     Temporarily disable remote access")
     print("")
-    print("Need to switch account or domain?")
-    print("  Run: vibe remote pair")
+    print("To bind this computer again, or to another account:")
+    print("  vibe remote rebind")
+    print("To change the domain, open Devices in Avibe.")
 
 
 def _run_remote_pair(args, *, guided: bool) -> int:
@@ -16628,7 +17040,14 @@ def _run_remote_pair(args, *, guided: bool) -> int:
         getattr(args, "device_name", "avibe"),
     )
     start_result = result.get("start") if isinstance(result.get("start"), dict) else {}
-    command_ok = bool(result.get("ok") and start_result.get("ok"))
+    # Pairing over a computer whose remote access was off keeps it off and starts
+    # no tunnel. That is the result asked for, not a failed start.
+    kept_off = bool(result.get("ok")) and "start" not in result
+    # Disabled in settings is one state however the pairing reported it: with no start
+    # at all, or with a start that the setting refused.
+    settings_disabled = bool(result.get("ok")) and result.get("enabled") is False and (
+        kept_off or start_result.get("error") == "remote_access_disabled")
+    command_ok = bool(result.get("ok") and (kept_off or settings_disabled or start_result.get("ok")))
     if getattr(args, "json", False):
         payload = {**result, "ok": command_ok}
         if result.get("ok") and not command_ok:
@@ -16641,6 +17060,19 @@ def _run_remote_pair(args, *, guided: bool) -> int:
         _print_remote_pair_failure(result)
         return 1
 
+    if settings_disabled:
+        # Disabled in settings, not switched off: `vibe remote start` refuses it.
+        print("")
+        print(_REMOTE_DISABLED_AFTER_PAIRING)
+        for line in _remote_disabled_lines():
+            print(line)
+        return 0
+    if kept_off:
+        print("")
+        print("Pairing saved. Remote access was off on this computer and stays off.")
+        print("Turn it on with:")
+        print("  vibe remote start")
+        return 0
     _print_remote_pair_success(result, start_result)
     return 0 if command_ok else 1
 
@@ -16653,10 +17085,53 @@ def cmd_remote_setup(args):
     return _run_remote_pair(args, guided=True)
 
 
-def cmd_remote_status(args):
-    from vibe import remote_access
+def cmd_remote_rebind(args):
+    from vibe import remote_rebind
 
-    result = remote_access.status()
+    return remote_rebind.run()
+
+
+def cmd_remote_reset(args):
+    from vibe import remote_rebind
+
+    return remote_rebind.run_reset()
+
+
+def cmd_remote_status(args):
+    from vibe import remote_access, remote_rebind
+
+    try:
+        from config.v2_config import V2Config
+
+        config = V2Config.load()
+    except Exception:
+        config = None  # status() reports its defaults for a config that does not load.
+    result = remote_access.status(config)
+    if config is not None:
+        # The direct lifecycle lives in the UI process. This one only knows
+        # the setting, so ask the owner as `remote direct status` does: one
+        # bounded local read, and this process's own answer when none comes.
+        try:
+            live_direct = remote_access.live_direct_status(config)
+        except Exception:
+            live_direct = None  # The direct block is extra; status itself must still print.
+        if live_direct is not None:
+            result["direct"] = live_direct
+    try:
+        binding_state = remote_rebind.read_state()[0]
+    except Exception:
+        binding_state = None  # The binding note is extra; status itself must still print.
+    if binding_state == "resetting":
+        try:
+            from config.v2_config import V2Config
+            from vibe import binding_unbind
+
+            if binding_unbind.device_state(V2Config.load()) == {"state": "unbinding"}:
+                binding_state = "unbinding"
+        except Exception:
+            pass  # Keep the generic reset line.
+    if binding_state in _REMOTE_BINDING_STATUS_LINES:
+        result["binding_state"] = binding_state
     if getattr(args, "json", False):
         _print_cli_payload("remote_status", **result)
     else:
@@ -16680,6 +17155,27 @@ def cmd_remote_start(args):
                 print("Remote access tunnel is ready.")
             if result.get("public_url"):
                 print(f"Remote URL: {result['public_url']}")
+        elif result.get("error") in _REMOTE_START_BINDING_REFUSALS:
+            for line in _REMOTE_START_BINDING_REFUSALS[result["error"]]:
+                print(line, file=sys.stderr)
+        elif result.get("error") == "remote_access_disabled" and remote_access.status().get("paired"):
+            from vibe import remote_rebind
+
+            try:
+                binding_state = remote_rebind.read_state()[0]
+            except Exception:
+                binding_state = None
+            if binding_state == "bound":
+                print("Remote access was not started: it is disabled in this computer's settings.", file=sys.stderr)
+                lines = _remote_disabled_lines()
+            else:
+                # Start reports the setting before it looks at the binding. The setting is
+                # part of what unfinished binding work compares, so a person is never sent
+                # to edit it while that work, or a refused binding, is what stands in the way.
+                lines = _REMOTE_START_BINDING_STATES.get(binding_state, (
+                    "Remote access was not started.", "See what can be done: vibe remote rebind"))
+            for line in lines:
+                print(line, file=sys.stderr)
         else:
             print(f"Remote access failed to start: {result.get('error') or 'unknown_error'}", file=sys.stderr)
             if result.get("detail"):
@@ -16728,7 +17224,7 @@ def cmd_remote_direct(args):
                 except ConnectionError as exc:
                     print(exc.code, file=sys.stderr)
                     return 1
-            config = update_config_fields(lambda config: setattr(config.remote_access.vibe_cloud, "public_relay_trial", enabled))
+            config = update_config_fields(lambda config: config.remote_access.vibe_cloud.set_path_choice("public_relay_trial", enabled))
             connection_journal.legacy_supersede(config, {"public_relay_trial"})
         print(f"Public relay trial setting: {args.trial_state}. Direct-path permission and installation are unchanged.")
         return 0
@@ -16747,7 +17243,7 @@ def cmd_remote_direct(args):
         enabled = action == "on"
 
         def apply(config) -> None:
-            config.remote_access.vibe_cloud.direct = enabled
+            config.remote_access.vibe_cloud.set_path_choice("direct", enabled)
 
         from vibe.authorization import current_invocation_authority
         from vibe.connection_settings import ConnectionError, journal as connection_journal
@@ -17105,8 +17601,48 @@ def _read_cli_text_argument(
     return text
 
 
+def _bound_local_ui_host(setup_host: str) -> str:
+    """Where this computer's CLI reaches the UI of a bound Avibe: loopback only.
+
+    A saved host that is itself a loopback name or address is kept as written:
+    the listener is there, and ``localhost`` may resolve to IPv6 alone, where an
+    IPv4 literal would reach nothing. Any other host becomes the loopback
+    address of its family. Decided on the literal value; nothing is resolved.
+    """
+    import ipaddress
+
+    from vibe.desktop_runtime import desktop_loopback_host
+
+    host = setup_host.strip()
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if bare.lower() == "localhost":
+        return "localhost"
+    try:
+        if ipaddress.ip_address(bare).is_loopback:
+            return bare
+    except ValueError:
+        pass
+    return desktop_loopback_host(host)
+
+
+def _local_ui_url(config: V2Config) -> str:
+    """The Web UI address ``vibe`` prints and opens on this computer."""
+    from vibe.network_position import BindingState, binding_state
+
+    host = config.ui.setup_host
+    if binding_state(config) is not BindingState.UNBOUND:
+        host = _bound_local_ui_host(host)
+        if ":" in host:
+            host = f"[{host}]"
+    return "http://{}:{}".format(host, config.ui.setup_port)
+
+
 def _ui_show_events_host(config: V2Config) -> str:
+    from vibe.network_position import BindingState, binding_state
+
     host = (getattr(config.ui, "setup_host", "") or "").strip() or "127.0.0.1"
+    if binding_state(config) is not BindingState.UNBOUND:
+        host = _bound_local_ui_host(host)
     if host in {"0.0.0.0", "*"}:
         return "127.0.0.1"
     if host == "::":
@@ -18069,6 +18605,23 @@ def cmd_check_update(args=None):
     return 0
 
 
+def _wait_for_upgrade_restart(job_id: str, timeout: float = 8.0) -> dict | None:
+    """The scheduler seeded this job before returning. Never wait on a replacement job."""
+    from vibe import runtime
+
+    deadline = time.monotonic() + timeout
+    while True:
+        job = runtime.read_json(runtime.get_restart_status_path())
+        if not isinstance(job, dict) or job.get("job_id") != job_id:
+            return None
+        if isinstance(job.get("ok"), bool):
+            return job
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(0.2, remaining))
+
+
 def cmd_upgrade():
     """Upgrade avibe-os to the latest version."""
     from core.install_integrity import verify_python_environment
@@ -18079,6 +18632,7 @@ def cmd_upgrade():
         activate_upgrade_candidate,
         activation_block_reason,
         atomic_upgrade_lock,
+        blocked_upgrade_for_cli,
         build_upgrade_plan,
         defer_upgrade_activation,
         discard_atomic_uv_install_generation,
@@ -18087,6 +18641,7 @@ def cmd_upgrade():
         get_safe_cwd,
         is_desktop_managed_runtime,
         launcher_is_current_process,
+        record_install_blocked_locked,
         record_install_locked,
         restart_is_pending,
         should_skip_show_runtime_prepare,
@@ -18098,6 +18653,17 @@ def cmd_upgrade():
     if is_desktop_managed_runtime():
         print("This Runtime is managed by the Avibe desktop app. Update the app to update Avibe.")
         return 0
+    from vibe.device_update_hold import format_cli_hold_message, update_hold
+
+    if (hold := update_hold()) is not None:
+        _emit_upgrade_advisory(format_cli_hold_message(hold))
+        return 2
+    if blocked := blocked_upgrade_for_cli(__version__):
+        if blocked.get("startup_refusal"):
+            _emit_upgrade_advisory(f"Update installed but not started. {blocked['detail']}")
+        else:
+            _emit_upgrade_advisory(_CLI_UPGRADE_RESTART_BLOCKED_MESSAGE)
+        return 2
     print("Checking for updates...")
 
     info = get_latest_version()
@@ -18118,13 +18684,13 @@ def cmd_upgrade():
             package_spec=info.get("package_spec"),
         )
     except ValueError as exc:
-        print(f"\033[31mUpgrade failed: {exc}\033[0m")
+        print(f"\033[31mUpdate failed: {exc}\033[0m")
         return 1
     if info["error"]:
-        print("Attempting upgrade anyway...")
-    print("\nUpgrading...")
+        print("Attempting update anyway...")
+    print("\nUpdating...")
     if plan.preflight_error:
-        print(f"\033[31mUpgrade cannot be activated safely: {plan.preflight_error}\033[0m")
+        print(f"\033[31mUpdate cannot be activated safely: {plan.preflight_error}\033[0m")
         return 1
     print(f"Using {plan.method}: {' '.join(plan.command)}")
     runtime_was_running = _runtime_process_was_running()
@@ -18145,11 +18711,14 @@ def cmd_upgrade():
     try:
         with atomic_upgrade_lock():
             if restart_is_pending():
-                print("\033[31mUpgrade already has a restart in progress; wait for it to finish.\033[0m")
+                print("\033[31mUpdate already has a restart in progress; wait for it to finish.\033[0m")
                 return 1
             if plan.activation is not None and activation_block_reason(plan.activation) == "superseded":
-                print("\033[31mUpgrade was superseded by another activation; retry the upgrade.\033[0m")
+                print("\033[31mUpdate was superseded by another activation; retry the update.\033[0m")
                 return 1
+            if (hold := update_hold()) is not None:
+                _emit_upgrade_advisory(format_cli_hold_message(hold))
+                return 2
             record_install_locked(info.get("latest"))
             result = execute_upgrade_plan(
                 plan,
@@ -18185,7 +18754,7 @@ def cmd_upgrade():
                     activation_committed = activation_committed or plan.activation.committed
                     if not activation_committed:
                         discard_atomic_uv_install_generation(plan.activation.candidate_launcher)
-                        print(f"\033[31mUpgrade candidate failed integrity verification: {exc}\033[0m")
+                        print(f"\033[31mUpdate candidate failed integrity verification: {exc}\033[0m")
                         return 1
                     deferred_activation = deferred_activation or (
                         os.name == "nt" and launcher_is_current_process(plan.activation.launcher)
@@ -18197,7 +18766,7 @@ def cmd_upgrade():
             if result.returncode == 0 and plan.activation is None and plan.method == "pip":
                 integrity = verify_python_environment(sys.executable)
                 if not integrity.ok:
-                    print(f"\033[31mUpgrade installed an incomplete Python environment: {integrity.detail}\033[0m")
+                    print(f"\033[31mUpdate installed an incomplete Python environment: {integrity.detail}\033[0m")
                     return 1
             if result.returncode == 0 and runtime_was_running and not deferred_activation:
                 try:
@@ -18210,19 +18779,22 @@ def cmd_upgrade():
                     )
                 except Exception as exc:
                     restart_error = exc
+                    record_install_blocked_locked()
+                    logger.debug("Upgrade installed, but restart scheduling failed: %s", exc)
         if result.returncode == 0:
             if not deferred_activation and restart is None and restart_error is None:
                 _prepare_show_runtime_after_install(current_vibe_path)
-            print("\033[32mUpgrade successful!\033[0m")
+            if restart is None and restart_error is None and not deferred_activation:
+                print("\033[32mUpdate successful!\033[0m")
             if activation_postcommit_error:
                 _emit_upgrade_advisory(
-                    f"Upgrade activated the new version, but post-activation cleanup reported: "
+                    f"Update activated the new version, but post-activation cleanup reported: "
                     f"{activation_postcommit_error}"
                 )
             if activation_outcome is not None:
                 _emit_activation_notice(activation_outcome)
             if deferred_activation:
-                print("Upgrade validated; launcher activation will complete after this command exits.")
+                print("Update validated; launcher activation will complete after this command exits.")
                 if deferred_activation_log_error is not None:
                     _emit_upgrade_advisory(
                         f"Deferred activation diagnostics unavailable: {deferred_activation_log_error}"
@@ -18233,21 +18805,25 @@ def cmd_upgrade():
                     print("Restart will be scheduled by the activation helper.")
                 return 0
             if restart_error is not None:
-                _emit_upgrade_advisory(
-                    "\033[33mUpgrade installed, but restart scheduling failed.\033[0m\n"
-                    f"Restart error: {restart_error}\n"
-                    "Run `vibe restart` to use the new version."
-                )
+                _emit_upgrade_advisory(_CLI_UPGRADE_RESTART_BLOCKED_MESSAGE)
                 return 2
             if restart is not None:
-                print("Restart scheduled to use the new version.")
+                print("Update installed. Restart scheduled to use the new version.")
                 _print_restart_job(restart)
+                # Outside the installation lock: the supervisor needs it to proceed.
+                completed = _wait_for_upgrade_restart(restart["job_id"])
+                if completed is not None:
+                    if completed["ok"]:
+                        print("Update successful! The service is running.")
+                        return 0
+                    print(f"Update installed but not started. {completed.get('error') or 'Restart failed.'}")
+                    return 2
                 print("Run `vibe status` to inspect the restart result and database migration progress.")
             else:
                 print("Avibe was not running; the new version will be used next time you start it.")
             return 0
         else:
-            print(f"\033[31mUpgrade failed:\033[0m\n{result.stderr}")
+            print(f"\033[31mUpdate failed:\033[0m\n{result.stderr}")
             print(upgrade_download_help(plan.method))
             return 1
     except Exception as e:
@@ -18256,18 +18832,14 @@ def cmd_upgrade():
         if plan.activation is not None and not activation_committed:
             discard_atomic_uv_install_generation(plan.activation.candidate_launcher)
         if restart_error is not None:
-            _emit_upgrade_advisory(
-                "\033[33mUpgrade installed, but restart scheduling failed.\033[0m\n"
-                f"Restart error: {restart_error}\n"
-                "Run `vibe restart` to use the new version."
-            )
+            _emit_upgrade_advisory(_CLI_UPGRADE_RESTART_BLOCKED_MESSAGE)
             return 2
         if activation_committed:
             _emit_upgrade_advisory(
-                f"Upgrade activated the new version, but post-activation reporting failed: {e}"
+                f"Update activated the new version, but post-activation reporting failed: {e}"
             )
             return 0
-        print(f"\033[31mUpgrade failed: {e}\033[0m")
+        print(f"\033[31mUpdate failed: {e}\033[0m")
         print(upgrade_download_help(plan.method))
         return 1
 
@@ -19002,8 +19574,12 @@ def _generation_downgrade_blocks(command: str | None, *, allow_downgrade: bool =
 
 def _cmd_restart_with_delay(delay_seconds: float) -> int:
     # Checked again by the restart job, which acts on whatever runs by then.
+    from vibe import runtime
     from vibe.restart_supervisor import schedule_restart
 
+    if runtime.offline_maintenance_holds_service_lock():
+        print(_CLI_MAINTENANCE_LOCK_HELD_MESSAGE, file=sys.stderr)
+        return 1
     if _desktop_provenance_refused("restart"):
         return 3
     if delay_seconds > 0:
@@ -19052,6 +19628,12 @@ def build_parser():
     )
     start_parser.add_argument("--hand-over", action="store_true", help=argparse.SUPPRESS)
     start_parser.add_argument("--desktop-receipt", action="store_true", help=argparse.SUPPRESS)
+    start_parser.add_argument(
+        "--desktop-receipt-version",
+        type=_positive_int,
+        default=1,
+        help=argparse.SUPPRESS,
+    )
     start_parser.add_argument("--desktop-ready-timeout", type=_non_negative_float, help=argparse.SUPPRESS)
     # The desktop shell's own entry points: runnable, but never listed.
     desktop_parser = subparsers.add_parser("desktop")
@@ -19187,7 +19769,7 @@ def build_parser():
     _add_json_flag(version_parser)
     check_update_parser = subparsers.add_parser("check-update", help="Check for updates")
     _add_json_flag(check_update_parser)
-    subparsers.add_parser("upgrade", help="Upgrade to latest version")
+    subparsers.add_parser("upgrade", help="Update to latest version")
     skill_parser = subparsers.add_parser(
         "skill",
         help="List and load Skills through Avibe",
@@ -19492,7 +20074,7 @@ def build_parser():
 
     remote_pair_parser = remote_subparsers.add_parser(
         "pair",
-        help="Pair directly when you already have a pairing key",
+        help="Pair with a one-time pairing key from avibe.bot",
         description="Redeem an Avibe Cloud pairing key, save remote-access config, and start the managed tunnel.",
         epilog=_remote_pair_examples_text(),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -19502,7 +20084,7 @@ def build_parser():
     remote_pair_parser.add_argument(
         "pairing_key",
         nargs="?",
-        help="One-time pairing key from the Avibe Cloud console. Omit to enter it securely.",
+        help="One-time pairing key from avibe.bot. Omit to enter it securely.",
     )
     remote_pair_parser.add_argument(
         "--backend-url",
@@ -19518,6 +20100,29 @@ def build_parser():
         "--json",
         action="store_true",
         help="Print the pairing result as the JSON envelope.",
+    )
+
+    remote_subparsers.add_parser(
+        "rebind",
+        help="Bind this computer's remote access again (asks at the terminal)",
+        description=(
+            "Show which Avibe this computer is bound to, and bind it again. It asks its questions "
+            "at the terminal, so it runs by hand only: not from an Agent, a Task, a script or a pipe. "
+            "An SSH session works."
+        ),
+        epilog=_remote_rebind_help_text(),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        error_help_command="vibe remote rebind --help",
+    )
+
+    from vibe.remote_rebind import TEXT as _rebind_text
+
+    remote_subparsers.add_parser(
+        "reset",
+        help=_rebind_text["local_reset_help"],
+        description=_rebind_text["local_reset_description"],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        error_help_command="vibe remote reset --help",
     )
 
     remote_status_parser = remote_subparsers.add_parser(
@@ -19993,6 +20598,19 @@ def build_parser():
     model_requests_export_parser.add_argument("request_id")
     model_requests_export_parser.add_argument("--to", required=True, metavar="DIR", help="Directory to export into")
     _add_json_noop(model_requests_export_parser)
+
+    who = subparsers.add_parser('who', help='Who is doing what right now', error_help_command='vibe who --help')
+    who.add_argument('--all', action='store_true', help='Include Sessions active in the last 24 hours (at most 100)')
+    lookup = who.add_mutually_exclusive_group()
+    lookup.add_argument('--bot', metavar='HANDLE', help='Show one Bot and the Sessions it dispatched')
+    lookup.add_argument('--session-id', metavar='ID', help='Show one Session with every field')
+    _add_json_flag(who)
+    who_set = who.add_subparsers(dest='who_command').add_parser('set', help="Write this Session's own line",
+                                                                error_help_command='vibe who set --help')
+    own = who_set.add_mutually_exclusive_group()
+    own.add_argument('line', nargs='?', help='What this Session is doing')
+    own.add_argument('--clear', action='store_true', help='Remove the own line')
+    who_set.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='Print the row as JSON')
 
     harness_parser = subparsers.add_parser(
         "harness",
@@ -20664,6 +21282,9 @@ def build_parser():
     data_cache_parser.add_argument("--until", help="Exclusive end time (ISO 8601 or relative value; default now).")
     data_cache_parser.add_argument("--session-id", help="Limit the report to one Session.")
     data_cache_parser.add_argument("--model", help="Limit the report to one served model id.")
+    data_cache_parser.add_argument("--creation-window", action="store_true", help="Bound source reads by row creation time; idle/classification still uses request start. Default: request-start window.")
+    data_cache_parser.add_argument("--lookback-hours", type=_non_negative_int, help="Hours before the creation window to search for a comparison baseline (default 1).")
+    data_cache_parser.add_argument("--print-sql", action="store_true", help="Print the bounded creation-window request SELECT for vibe data query instead of executing it.")
     _add_json_noop(data_cache_parser)
     data_query_parser = data_subparsers.add_parser(
         "query",
@@ -20912,7 +21533,6 @@ def build_parser():
     task_add_parser = task_subparsers.add_parser(
         "add",
         help="Create a scheduled task",
-        description="Schedule an Agent message (message task) or a command with no Agent turn (command task).",
         epilog=_task_add_examples_text(),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe task add --help",
@@ -20941,7 +21561,7 @@ def build_parser():
         "--on-failure",
         choices=["none", "agent"],
         default=None,
-        help="Command task failure: record a notice, or start an Agent turn",
+        help="Override the default: only record the failure (none), or report every failure (agent)",
     )
     task_add_parser.add_argument(
         "--timeout",
@@ -21602,6 +22222,8 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("remote", "start"): "member",
     ("remote", "stop"): "member",
     ("remote", "pair"): "owner",
+    ("remote", "rebind"): "owner",
+    ("remote", "reset"): "owner",
     ("remote", "direct", "on"): "owner",
     ("remote", "direct", "off"): "owner",
     ("remote", "direct", "status"): "member",
@@ -21644,6 +22266,8 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("schedule", "create"): "editor",
     ("schedule", "status"): "editor",
     ("schedule", "cancel"): "editor",
+    ("who",): "viewer",
+    ("who", "set"): "member",
     ("harness", "status"): "editor",
     ("task", "add"): "editor",
     ("task", "update"): "editor",
@@ -21860,8 +22484,30 @@ def main():
     so nested local calls never inherit an outer remote authority.
     """
 
-    cache_running_vibe_path()
     argv = sys.argv[1:]
+    if argv[:1] == ["__desktop-claim-pipe"]:
+        # An internal child protocol, never an argparse/Harness command. Do not
+        # echo extra argv or mask an inherited represented invocation as local.
+        if len(argv) != 1:
+            sys.exit(1)
+        try:
+            from vibe.authorization import current_invocation_authority
+
+            if current_invocation_authority() is not None or _cli_invocation_authority() is not None:
+                sys.exit(1)
+            from vibe.desktop_claim_pipe import run_private_stdio
+
+            status = run_private_stdio()
+        except Exception:
+            status = 1  # even missing handles or an authority-resolution error has no diagnostic body
+        sys.exit(status)
+    if argv[:1] == ["mobile"]:
+        # The whole namespace concerns Health. A refused account gets the same
+        # answer even for malformed leaf arguments; admitted callers keep argparse.
+        from vibe.cli_mobile import dispatch_health_cli
+
+        sys.exit(dispatch_health_cli(argv))
+    cache_running_vibe_path()
     if not (argv and argv[0] in (*_INTERNAL_ACTIVATION_COMMANDS, "mcp", "mcp-add", "mcp-discover", "device")):
         parser = build_parser()
         args = parser.parse_args()
@@ -21929,6 +22575,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         start_kwargs = {"open_browser": args.open_browser, "hand_over": args.hand_over}
         if args.desktop_receipt:
             start_kwargs["desktop_receipt"] = True
+            if args.desktop_receipt_version != 1:
+                start_kwargs["desktop_receipt_version"] = args.desktop_receipt_version
             if args.desktop_ready_timeout is not None:
                 start_kwargs["desktop_ready_timeout"] = args.desktop_ready_timeout
         sys.exit(cmd_start(**start_kwargs))
@@ -21991,6 +22639,10 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
             sys.exit(cmd_remote_setup(args))
         if args.remote_command == "pair":
             sys.exit(cmd_remote_pair(args))
+        if args.remote_command == "rebind":
+            sys.exit(cmd_remote_rebind(args))
+        if args.remote_command == "reset":
+            sys.exit(cmd_remote_reset(args))
         if args.remote_command == "status":
             sys.exit(cmd_remote_status(args))
         if args.remote_command == "start":
@@ -22066,6 +22718,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         if args.model_requests_command == "export":
             sys.exit(cmd_model_requests_export(args))
         parser.error("model-requests command is required")
+    if args.command == "who":
+        sys.exit(cmd_who(args))
     if args.command == "harness":
         if args.harness_command == "status":
             sys.exit(cmd_harness_status(args))

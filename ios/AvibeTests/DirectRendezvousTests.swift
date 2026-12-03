@@ -150,7 +150,7 @@ final class DirectRendezvousTests: XCTestCase {
             )
         )
         XCTAssertEqual(
-            DirectRendezvous.requestBody(clientEndpointID: client),
+            DirectRendezvous.requestBody(clientEndpointID: client, listenerFaults: []),
             "{\"version\":1,\"client_endpoint_id\":\"\(client.hex)\"}"
         )
     }
@@ -529,8 +529,373 @@ final class DirectRendezvousTests: XCTestCase {
         data(readyObject())
     }
 
+    // MARK: The listener's failures
+
+    private func failure(
+        _ step: DirectListenerFailure.Step,
+        code: Int32? = nil,
+        away: Int? = nil,
+        at: ContinuousClock.Instant = .now
+    ) -> DirectListenerFailure {
+        DirectListenerFailure(step: step, code: code, backgroundSeconds: away, at: at)
+    }
+
+    /// A first bind confirmed after the first load is reported in the
+    /// instance's own shape: the step `late`, and the bind's duration in
+    /// milliseconds where a failure has its error number.
+    func testTheRequestReportsALateFirstBindWithItsDuration() throws {
+        XCTAssertEqual(
+            DirectRendezvous.requestBody(clientEndpointID: client, listenerFaults: [failure(.late, code: 1_840)]),
+            "{\"version\":1,\"client_endpoint_id\":\"\(client.hex)\""
+                + ",\"listener_faults\":[{\"step\":\"late\",\"code\":1840,\"background_seconds\":0}]}"
+        )
+    }
+
+    /// The App's slow store removals ride on the same request, as at most
+    /// five non-negative integers the instance accepts (milliseconds), and
+    /// no field when there are none.
+    func testTheRequestReportsSlowStoreRemovalsWithinTheInstancesLimits() throws {
+        let head = "{\"version\":1,\"client_endpoint_id\":\"\(client.hex)\""
+        XCTAssertEqual(
+            DirectRendezvous.requestBody(clientEndpointID: client, listenerFaults: [], slowStoreRemovalsMs: []),
+            head + "}"
+        )
+        XCTAssertEqual(
+            DirectRendezvous.requestBody(clientEndpointID: client, listenerFaults: [], slowStoreRemovalsMs: [1_200, 485_000]),
+            head + ",\"slow_store_removals_ms\":[1200,485000]}"
+        )
+        XCTAssertEqual(
+            DirectRendezvous.requestBody(
+                clientEndpointID: client,
+                listenerFaults: [failure(.deadline)],
+                slowStoreRemovalsMs: [-5, 1, 2, 3, 4, Int.max]
+            ),
+            head + ",\"listener_faults\":[{\"step\":\"deadline\",\"code\":0,\"background_seconds\":0}]"
+                + ",\"slow_store_removals_ms\":[1,2,3,4,\(Int32.max)]}"
+        )
+    }
+
+    /// The account of which leg carried the pages' connections rides on the
+    /// same request: at most ten entries, each as `DirectPathUse` wrote it,
+    /// after the other reports; and no field when there are none.
+    func testTheRequestReportsPathUseWithinTheInstancesLimit() throws {
+        let head = "{\"version\":1,\"client_endpoint_id\":\"\(client.hex)\""
+        let clock = DirectPathUseTestClock()
+        let use = DirectPathUse(seconds: { clock.now })
+        let scope = DirectPathUse.Scope(store: UUID(), host: "instance-one.example")
+        XCTAssertEqual(
+            DirectRendezvous.requestBody(clientEndpointID: client, listenerFaults: [], pathUse: use.pending(for: scope)),
+            head + "}"
+        )
+        for _ in 0..<12 {
+            use.connection(
+                DirectPathUseConnection(carrier: .tunnel, plan: .raced, readyMs: 80), scope: scope, path: .relay
+            )
+            clock.now += 60
+        }
+        let reports = use.pending(for: scope)
+        XCTAssertEqual(reports.count, 10)
+        let body = DirectRendezvous.requestBody(
+            clientEndpointID: client,
+            listenerFaults: [failure(.deadline)],
+            slowStoreRemovalsMs: [1_200],
+            pathUse: reports + reports
+        )
+        XCTAssertEqual(
+            body,
+            head + ",\"listener_faults\":[{\"step\":\"deadline\",\"code\":0,\"background_seconds\":0}]"
+                + ",\"slow_store_removals_ms\":[1200]"
+                + ",\"path_use\":[" + reports.map(\.json).joined(separator: ",") + "]}"
+        )
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any])
+        let entries = try XCTUnwrap(object["path_use"] as? [[String: Any]])
+        XCTAssertEqual(entries.count, 10)
+        // Oldest first, and no wall time: only how long ago.
+        XCTAssertEqual(entries.first?["age_min"] as? Int, 12)
+        XCTAssertEqual(entries.last?["age_min"] as? Int, 3)
+        XCTAssertEqual(entries.first?["tunnel_won"] as? Int, 1)
+    }
+
+    /// `listener_faults` is what the instance accepts and nothing more: at
+    /// most five entries, the newest, each with exactly a step (one it
+    /// knows), a code and the seconds away, all within its bounds; no time,
+    /// address, port or identifier; and no field at all when there is
+    /// nothing to report. (The instance ignores the whole list for one
+    /// entry it does not accept: `vibe/direct_rendezvous.py`.)
+    func testTheRequestReportsTheListenersLastFailuresWithinTheInstancesLimits() throws {
+        let head = "{\"version\":1,\"client_endpoint_id\":\"\(client.hex)\""
+        XCTAssertEqual(
+            DirectRendezvous.requestBody(clientEndpointID: client, listenerFaults: []),
+            head + "}"
+        )
+        XCTAssertEqual(
+            DirectRendezvous.requestBody(
+                clientEndpointID: client,
+                listenerFaults: [
+                    failure(.bind, code: EADDRINUSE, away: 1_860),
+                    failure(.deadline),
+                    failure(.socket, code: ECONNABORTED),
+                ]
+            ),
+            head + ",\"listener_faults\":["
+                + "{\"step\":\"bind\",\"code\":48,\"background_seconds\":1860},"
+                // No number and no background before it: zeros, never a
+                // missing key.
+                + "{\"step\":\"deadline\",\"code\":0,\"background_seconds\":0},"
+                + "{\"step\":\"socket\",\"code\":53,\"background_seconds\":0}]}"
+        )
+
+        // Every step is one the instance knows (it also accepts
+        // `foreign`, which the App never sends).
+        let steps: [DirectListenerFailure.Step] = [.bind, .waiting, .ownership, .deadline, .socket]
+        XCTAssertEqual(
+            steps.map(\.rawValue),
+            ["bind", "waiting", "ownership", "deadline", "socket"]
+        )
+
+        // Seven failures: the last five. Seconds away outside what the
+        // instance accepts are sent as its nearest bound.
+        let many = (1...7).map { failure(.bind, code: Int32($0), away: $0 == 7 ? Int.max : -$0) }
+        let body = DirectRendezvous.requestBody(clientEndpointID: client, listenerFaults: many)
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(Set(object.keys), ["version", "client_endpoint_id", "listener_faults"])
+        let faults = try XCTUnwrap(object["listener_faults"] as? [[String: Any]])
+        XCTAssertEqual(faults.count, 5)
+        XCTAssertEqual(faults.map { $0["code"] as? Int }, [3, 4, 5, 6, 7])
+        XCTAssertEqual(
+            faults.map { $0["background_seconds"] as? Int },
+            [0, 0, 0, 0, Int(Int32.max)]
+        )
+        for fault in faults {
+            XCTAssertEqual(Set(fault.keys), ["step", "code", "background_seconds"])
+            XCTAssertNotNil(fault["code"] as? Int)
+            XCTAssertNotNil(fault["background_seconds"] as? Int)
+        }
+        // `direct.status()` says the same of one failure.
+        XCTAssertEqual(
+            failure(.bind, code: EADDRINUSE, away: 12).jsonObject as NSDictionary,
+            ["step": "bind", "code": 48, "background_seconds": 12] as NSDictionary
+        )
+        XCTAssertEqual(
+            failure(.ownership).jsonObject as NSDictionary,
+            ["step": "ownership"] as NSDictionary
+        )
+    }
+
+    /// Each failure reaches the instance once, with the first request that
+    /// is answered after it: a request that fails reports it again, and an
+    /// answered one never does.
+    func testEachListenerFailureIsReportedOnceWithTheFirstAnsweredRequest() {
+        var report = DirectListenerFaultReport()
+        let start = ContinuousClock.now
+        func at(_ seconds: Int) -> ContinuousClock.Instant {
+            start.advanced(by: .seconds(seconds))
+        }
+        XCTAssertEqual(report.pending(from: []), [])
+
+        let first = failure(.bind, code: EADDRINUSE, at: at(1))
+        let second = failure(.deadline, at: at(2))
+        XCTAssertEqual(report.pending(from: [first, second]), [first, second])
+        // The request failed: nothing was answered, so both are still due.
+        XCTAssertEqual(report.pending(from: [first, second]), [first, second])
+
+        // A request that carried only the first is answered while the
+        // second has happened: the second is still due.
+        report.answered([first])
+        XCTAssertEqual(report.pending(from: [first, second]), [second])
+        report.answered([second])
+        XCTAssertEqual(report.pending(from: [first, second]), [])
+        // An answer to an older request arriving late takes nothing back.
+        report.answered([first])
+        XCTAssertEqual(report.pending(from: [first, second]), [])
+
+        // A new failure is due again, alone; and never more than five.
+        let third = failure(.socket, code: ECONNABORTED, at: at(3))
+        XCTAssertEqual(report.pending(from: [first, second, third]), [third])
+        let many = (10...16).map { failure(.bind, code: Int32($0), at: at($0)) }
+        XCTAssertEqual(report.pending(from: many), Array(many.suffix(5)))
+        report.answered([])
+        XCTAssertEqual(report.pending(from: [third]), [third])
+    }
+
     private func data(_ object: [String: Any]) -> Data {
         // swiftlint:disable:next force_try
         try! JSONSerialization.data(withJSONObject: object)
+    }
+}
+
+/// The App's cold starts of a restored instance, as the rendezvous request
+/// reports them (`startup`): exactly the four keys the instance accepts, one
+/// entry per launch only when both times were measured, at most five.
+@MainActor
+final class ColdStartTimingsTests: XCTestCase {
+    private let client = DirectEndpointID(bytes: Data(repeating: 0x11, count: 32))!
+
+    func testAnEntryNeedsTheRestoredOpenTheBindAndAVisibleFrame() throws {
+        let timings = ColdStartTimings()
+        timings.launched()
+        timings.firstBindConfirmed(took: .milliseconds(240), late: false)
+        // A frame with no restored open (a launch from a tap, or the list)
+        // is not measured.
+        timings.firstVisible(.live, attemptID: 1)
+        XCTAssertTrue(timings.pending.isEmpty)
+        timings.openedRestoredInstance(attemptID: 1)
+        XCTAssertTrue(timings.pending.isEmpty)
+        timings.firstVisible(.cached, attemptID: 1)
+        let entry = try XCTUnwrap(timings.pending.first)
+        XCTAssertEqual(timings.pending.count, 1)
+        XCTAssertEqual(entry.bindMs, 240)
+        XCTAssertFalse(entry.late)
+        XCTAssertEqual(entry.visible, .cached)
+        XCTAssertGreaterThanOrEqual(entry.visibleMs, 0)
+        // Later binds, frames or opens in the same process add nothing.
+        timings.firstBindConfirmed(took: .seconds(3), late: true)
+        timings.firstVisible(.live, attemptID: 1)
+        timings.openedRestoredInstance(attemptID: 1)
+        XCTAssertEqual(timings.pending, [entry])
+
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(entry.json.utf8)) as? [String: Any])
+        XCTAssertEqual(Set(object.keys), ["bind_ms", "visible_ms", "late", "visible"])
+        XCTAssertEqual(object["bind_ms"] as? Int, 240)
+        XCTAssertEqual(object["late"] as? Bool, false)
+        XCTAssertEqual(object["visible"] as? String, "cached")
+    }
+
+    func testNoEntryWithoutABindOrAVisibleFrame() {
+        let noBind = ColdStartTimings()
+        noBind.launched()
+        noBind.openedRestoredInstance(attemptID: 1)
+        noBind.firstVisible(.live, attemptID: 1)
+        XCTAssertTrue(noBind.pending.isEmpty)
+
+        let nothingShown = ColdStartTimings()
+        nothingShown.launched()
+        nothingShown.openedRestoredInstance(attemptID: 1)
+        nothingShown.firstBindConfirmed(took: .milliseconds(1_800), late: true)
+        XCTAssertTrue(nothingShown.pending.isEmpty)
+
+        // Another attempt's frame is not this launch's, and once the
+        // restored attempt has ended without a frame nothing is recorded.
+        let other = ColdStartTimings()
+        other.launched()
+        other.openedRestoredInstance(attemptID: 1)
+        other.firstBindConfirmed(took: .milliseconds(300), late: false)
+        other.firstVisible(.live, attemptID: 2)
+        XCTAssertTrue(other.pending.isEmpty)
+        other.openEnded(attemptID: 1)
+        other.firstVisible(.live, attemptID: 1)
+        XCTAssertTrue(other.pending.isEmpty)
+
+        // An attempt that ends after its frame keeps its entry.
+        let ended = ColdStartTimings()
+        ended.launched()
+        ended.openedRestoredInstance(attemptID: 1)
+        ended.firstVisible(.cached, attemptID: 1)
+        ended.openEnded(attemptID: 1)
+        ended.firstBindConfirmed(took: .milliseconds(90), late: false)
+        XCTAssertEqual(ended.pending.count, 1)
+
+        // A frame before `launched` is not measured.
+        let unlaunched = ColdStartTimings()
+        unlaunched.openedRestoredInstance(attemptID: 1)
+        unlaunched.firstBindConfirmed(took: .milliseconds(10), late: false)
+        unlaunched.firstVisible(.live, attemptID: 1)
+        XCTAssertTrue(unlaunched.pending.isEmpty)
+    }
+
+    /// `public_faults` and `route_fallbacks`: rows of exactly the two keys
+    /// the instance accepts, at most five each, and no field when empty.
+    func testTheRequestCarriesPublicFaultsAndRouteFallbacks() throws {
+        let head = "{\"version\":1,\"client_endpoint_id\":\"\(client.hex)\""
+        let faults = (0..<7).map { #"{"cause":"connect_other","count":\#($0 + 1)}"# }
+        let body = DirectRendezvous.requestBody(
+            clientEndpointID: client, listenerFaults: [],
+            publicFaults: faults,
+            routeFallbacks: [#"{"reason":"open_failed","count":1}"#]
+        )
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any])
+        let rows = try XCTUnwrap(object["public_faults"] as? [[String: Any]])
+        XCTAssertEqual(rows.count, 5)
+        XCTAssertEqual(Set(rows[0].keys), ["cause", "count"])
+        let fallbacks = try XCTUnwrap(object["route_fallbacks"] as? [[String: Any]])
+        XCTAssertEqual(fallbacks.first?["reason"] as? String, "open_failed")
+        XCTAssertEqual(fallbacks.first?["count"] as? Int, 1)
+        XCTAssertEqual(DirectRendezvous.requestBody(clientEndpointID: client, listenerFaults: []), head + "}")
+    }
+
+    /// `path_guard`: beside `path_use`, never inside it; at most ten rows,
+    /// the newest; and no field when there is none.
+    func testTheRequestCarriesThePathGuardBesidePathUse() throws {
+        let rows = (0..<12).map {
+            #"{"client":"ios","age_min":\#(12 - $0),"path":"lan","guard_level_s":30,"guard_rose":"adopted","held":1}"#
+        }
+        let body = DirectRendezvous.requestBody(clientEndpointID: client, listenerFaults: [], pathGuard: rows)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any])
+        XCTAssertNil(object["path_use"])
+        let sent = try XCTUnwrap(object["path_guard"] as? [[String: Any]])
+        XCTAssertEqual(sent.count, DirectPathUse.guardLimit)
+        XCTAssertEqual(sent.first?["age_min"] as? Int, 10)
+        XCTAssertEqual(sent.last?["age_min"] as? Int, 1)
+        XCTAssertEqual(Set(sent[0].keys), ["client", "age_min", "path", "guard_level_s", "guard_rose", "held"])
+        XCTAssertFalse(DirectRendezvous.requestBody(clientEndpointID: client, listenerFaults: []).contains("path_guard"))
+    }
+
+    func testTheRequestCarriesTheEntriesUntilAnswered() throws {
+        let timings = ColdStartTimings()
+        timings.launched()
+        timings.openedRestoredInstance(attemptID: 1)
+        timings.firstBindConfirmed(took: .milliseconds(2_400), late: true)
+        timings.firstVisible(.live, attemptID: 1)
+        let sent = timings.pending
+        let head = "{\"version\":1,\"client_endpoint_id\":\"\(client.hex)\""
+        XCTAssertEqual(
+            DirectRendezvous.requestBody(clientEndpointID: client, listenerFaults: []),
+            head + "}"
+        )
+        let body = DirectRendezvous.requestBody(
+            clientEndpointID: client, listenerFaults: [], startup: sent.map(\.json)
+        )
+        XCTAssertTrue(body.hasPrefix(head + ",\"startup\":[{\"bind_ms\":2400,\"visible_ms\":"))
+        XCTAssertTrue(body.hasSuffix(",\"late\":true,\"visible\":\"live\"}]}"))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any])
+        XCTAssertEqual((object["startup"] as? [[String: Any]])?.count, 1)
+        // At most five, the newest.
+        let six = (0..<6).map { "{\"bind_ms\":\($0),\"visible_ms\":0,\"late\":false,\"visible\":\"live\"}" }
+        let capped = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: Data(DirectRendezvous.requestBody(clientEndpointID: client, listenerFaults: [], startup: six).utf8)
+        ) as? [String: Any])
+        let entries = try XCTUnwrap(capped["startup"] as? [[String: Any]])
+        XCTAssertEqual(entries.map { $0["bind_ms"] as? Int }, [1, 2, 3, 4, 5])
+
+        timings.answered(sent)
+        XCTAssertTrue(timings.pending.isEmpty)
+    }
+
+    /// The hand-overs ride the request as `handovers`, after everything
+    /// else, as they were given; at most eight, the newest.
+    func testTheRequestCarriesTheHandovers() throws {
+        let head = "{\"version\":1,\"client_endpoint_id\":\"\(client.hex)\""
+        let one = #"{"age_s":3,"ms":0,"refused":"other_documents","other":"voice","closed":0,"kept":0,"path":"lan"}"#
+        XCTAssertEqual(
+            DirectRendezvous.requestBody(clientEndpointID: client, listenerFaults: [], handovers: [one]),
+            head + ",\"handovers\":[" + one + "]}"
+        )
+        let nine = (0..<9).map {
+            "{\"age_s\":0,\"ms\":0,\"refused\":\"none\",\"other\":\"none\",\"closed\":\($0),\"kept\":0,\"path\":\"lan\"}"
+        }
+        let capped = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: Data(DirectRendezvous.requestBody(clientEndpointID: client, listenerFaults: [], handovers: nine).utf8)
+        ) as? [String: Any])
+        let entries = try XCTUnwrap(capped["handovers"] as? [[String: Any]])
+        XCTAssertEqual(entries.map { $0["closed"] as? Int }, Array(1..<9))
+    }
+
+    func testMillisecondsAreWholeAndNeverNegative() {
+        XCTAssertEqual(ColdStartTimings.milliseconds(.milliseconds(1_234)), 1_234)
+        XCTAssertEqual(ColdStartTimings.milliseconds(.microseconds(999)), 0)
+        XCTAssertEqual(ColdStartTimings.milliseconds(.zero - .seconds(1)), 0)
+        XCTAssertEqual(ColdStartTimings.milliseconds(.seconds(3_000_000)), Int(Int32.max))
     }
 }

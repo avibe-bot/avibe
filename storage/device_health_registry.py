@@ -6,7 +6,7 @@ import math
 import secrets
 import time
 
-from sqlalchemy import select
+from sqlalchemy import case, select
 
 from core.mobile_health_contract import METRICS, MobileError
 from storage.db import get_cached_sqlite_engine
@@ -27,6 +27,9 @@ def issue_pairing(store, request_id, identity, viewer):
         except DeviceError:
             raise MobileError("device_unauthorized", 401) from None
         result = store.issue_pairing(request_id, identity)
+        if result.get("expansion"):
+            # This device keeps its original registry link and sign-out lifecycle.
+            return result
         conn.execute(
             links.insert().values(
                 mobile_id="mdev_" + secrets.token_hex(16),
@@ -65,20 +68,47 @@ def pair(store, payload, identity):
         return result
 
 
+def record_disconnect_intent(conn, mid):
+    """Keep the exact enrollment's last full-disconnect intent past worker cleanup/expiry.
+
+    Same registry transaction as the intent and SID tombstone; no Health storage I/O.
+    """
+    conn.exec_driver_sql('INSERT INTO state_meta(key,value_json,updated_at) VALUES(?,?,?) '
+                         'ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at',
+                         ('device.health.disconnect.' + mid, json.dumps(secrets.token_hex(16)),
+                          datetime.now(timezone.utc).isoformat()))
+
+
 def queue_disconnect(conn, binding, subject, device, *, sids, remove_pairing, codes_only=False):
     """Commit the exact cleanup targets with the session tombstone. No private DB IO."""
     condition = (links.c.code_hash.is_not(None) & links.c.issuer_sid.in_(sids))
     if remove_pairing:
         condition |= links.c.linked_at.is_not(None) & links.c.code_hash.is_(None)
+        if not codes_only:
+            # A code left for codes-only cleanup (a browser that signed in again) may already
+            # have paired in the private store: an unpair of this device takes it with it.
+            condition |= links.c.cleanup_pending == 2
     scope = (links.c.binding == binding, links.c.subject == subject, links.c.device_id == device, condition)
     # Caller owns the main DB write lock. This also works on SQLite before RETURNING.
     targets = list(conn.scalars(select(links.c.mobile_id).where(*scope)))
     if targets:
-        conn.execute(links.update().where(*scope).values(cleanup_pending=2 if codes_only else 1, ticket_hash=None))
+        # A full unpair (1) is never lowered to codes-only (2).
+        intent = case((links.c.cleanup_pending == 1, 1), else_=2) if codes_only else 1
+        conn.execute(links.update().where(*scope).values(cleanup_pending=intent, ticket_hash=None))
+        if not codes_only:
+            for mid in targets:
+                record_disconnect_intent(conn, mid)
     return targets
 
 
-def finish_pending(engine, targets):
+def _store_for(reg, open_source):
+    if open_source is None:
+        return MobileStore(existing_only=True)
+    from storage.device_health_retirement import paired
+    return paired(reg, open_source).mobile_store()
+
+
+def finish_pending(engine, targets, *, open_source=None):
     """True if cleanup still needs retry. Both steps are idempotent across crashes."""
     import logging
     deferred = False
@@ -90,12 +120,15 @@ def finish_pending(engine, targets):
                                                        links.c.cleanup_pending.in_((1, 2)))).mappings().first()
                 if not row:
                     continue
-                store = MobileStore(existing_only=True)
+                store = _store_for(conn, open_source)
                 with store.transaction() as mobile:
                     if row['code_hash']:
                         mobile.execute('DELETE FROM pairings WHERE code_hash=?', (row['code_hash'],))
                     active = mobile.execute('SELECT 1 FROM devices WHERE id=? AND revoked_at IS NULL', (mid,)).fetchone()
-                if active and row['cleanup_pending'] == 1:
+                    if open_source is not None and active and row['cleanup_pending'] == 1:
+                        # This signed association's exact enrollment, never an unscoped revoke.
+                        store.revoke_locked(mobile, device_id=mid, caller='device_sign_out')
+                if open_source is None and active and row['cleanup_pending'] == 1:
                     store.revoke(device_id=mid, caller='device_sign_out')
                 if row['code_hash'] and not active:
                     conn.execute(links.delete().where(links.c.mobile_id == mid))
@@ -109,13 +142,13 @@ def finish_pending(engine, targets):
     return deferred
 
 
-def maintain(engine, now, cancel=None):
+def maintain(engine, now, cancel=None, *, open_source=None):
     with engine.connect() as conn:
         pending = conn.execute(select(links.c.mobile_id).where(links.c.cleanup_pending.in_((1, 2)))
                                .order_by(links.c.mobile_id).limit(128)).scalars().all()
     if cancel is not None and cancel.is_set():
         return
-    finish_pending(engine, pending)
+    finish_pending(engine, pending, open_source=open_source)
     # A private pairing may have committed before the main DB transaction was interrupted.
     # Retain that exact pairing's provenance; delete only unused, expired reservations.
     with engine.begin() as conn:
@@ -123,7 +156,7 @@ def maintain(engine, now, cancel=None):
         expired = conn.execute(select(links.c.mobile_id).where(links.c.code_expires_at <= now,
             links.c.code_hash.is_not(None), links.c.cleanup_pending.is_(None)).limit(128)).scalars().all()
         if expired:
-            with MobileStore(existing_only=True).transaction() as mobile:
+            with _store_for(conn, open_source).transaction() as mobile:
                 for mid in expired:
                     match = links.c.mobile_id == mid
                     if mobile.execute('SELECT 1 FROM devices WHERE id=?', (mid,)).fetchone():
@@ -132,14 +165,30 @@ def maintain(engine, now, cancel=None):
                         conn.execute(links.delete().where(match))
 
 
-def scoped_rows(conn, instance, owner):
+def scoped_rows(conn, instance, owner, owner_subject=None, *, registry=None, binding=None):
+    # A guarded store carries its explicit selection into this shared projection.
+    # The released query (including its label rules) remains unchanged below.
+    if getattr(conn, 'paired_source', None) is not None:
+        from storage.device_health_selection import catalog_device
+        row = catalog_device(registry, conn, conn.paired_source, instance, binding, owner_subject, time.time())
+        if row is not None:
+            selected = conn.execute("""SELECT d.id,d.name,d.metrics,json_extract(d.manifest,'$.os_version') AS os_version,
+                d.last_seen,max(s.synced_at) AS latest,group_concat(CASE WHEN s.synced_at IS NOT NULL THEN s.metric END) AS synced
+                FROM devices d LEFT JOIN metric_sync s ON s.device_id=d.id WHERE d.id=? AND d.instance_id=? GROUP BY d.id""",
+                (row['id'],instance))
+            yield from _project_rows(selected)
+        return
     rows = conn.execute(
         """SELECT d.id,d.name,d.metrics,json_extract(d.manifest,'$.os_version') AS os_version,
             d.last_seen,max(s.synced_at) AS latest,group_concat(CASE WHEN s.synced_at IS NOT NULL THEN s.metric END) AS synced
         FROM devices d LEFT JOIN metric_sync s ON s.device_id=d.id
-        WHERE d.instance_id=? AND d.owner=? AND d.revoked_at IS NULL GROUP BY d.id""",
-        (instance, owner),
+        WHERE d.instance_id=? AND d.owner_subject IS ? AND (d.owner_subject IS NOT NULL OR d.owner=?) AND d.revoked_at IS NULL GROUP BY d.id""",
+        (instance, owner_subject, owner),
     )
+    yield from _project_rows(rows)
+
+
+def _project_rows(rows):
     for row in rows:
         keys = row["synced"].split(",") if row["synced"] else []
         consented = json.loads(row["metrics"])

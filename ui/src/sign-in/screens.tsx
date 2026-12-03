@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import {
   type FormEvent,
+  type RefObject,
   useCallback,
   useEffect,
   useRef,
@@ -22,11 +23,13 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import type { TranslationKey } from '@/i18n/types';
+import { isTouchCapableDevice } from '@/lib/softKeyboard';
 import { cn } from '@/lib/utils';
 
 import { alternative, PageMark, Primary, raised, SignInFrame } from './chrome';
 import { useSignInPlatform } from './chromeContext';
 import type { SecondFactorStep, SignInErrorKey } from './errors';
+import { PasteCodeButton } from './PasteCodeButton';
 import { SignInDivider, SignInProviderRow } from './SignInProviders';
 import type { SignInMethods, SignInProvider, SignInStep, WeakPasswordReason } from './types';
 
@@ -101,32 +104,11 @@ export function SignInStart({
 
 export type EmailMode = 'code' | 'password';
 
-// ui/design: mobile-app/welcome, mobile-app/password
-/**
- * The email step. Code mode sends a verification code; password mode turns the
- * same form into email + password at once (the email is the saved login's
- * username). The password lives only in this step's field state: switching back
- * to code mode clears it, and leaving the step unmounts it.
- */
-export function EmailEntry({
-  mode,
-  email,
-  busy,
-  locked,
-  cooldown,
-  errorKey,
-  retryIn,
-  onBack,
-  onEmailChange,
-  onSubmit,
-  onMode,
-  onSignIn,
-  onPasswordEdit,
-  onForgot,
-  onUseCode,
-}: {
+export type EmailEntryViewProps = {
   mode: EmailMode;
   email: string;
+  password: string;
+  shown: boolean;
   busy: SignInBusy;
   locked: boolean;
   cooldown: number;
@@ -134,19 +116,43 @@ export function EmailEntry({
   retryIn: number;
   onBack: () => void;
   onEmailChange: (value: string) => void;
+  onPasswordChange: (value: string) => void;
+  onToggleShown: () => void;
   onSubmit: () => void;
-  onMode: (mode: EmailMode) => void;
-  onSignIn: (password: string) => void;
-  onPasswordEdit: () => void;
+  onSwitchMode: (mode: EmailMode) => void;
   onForgot: () => void;
   onUseCode: () => void;
-}) {
+  emailFieldRef?: RefObject<HTMLInputElement | null>;
+  passwordFieldRef?: RefObject<HTMLInputElement | null>;
+};
+
+// ui/design: mobile-app/welcome, mobile-app/password
+/**
+ * The email step as a props-only view (drawn by design frames and by `EmailEntry`).
+ */
+export function EmailEntryView({
+  mode,
+  email,
+  password,
+  shown,
+  busy,
+  locked,
+  cooldown,
+  errorKey,
+  retryIn,
+  onBack,
+  onEmailChange,
+  onPasswordChange,
+  onToggleShown,
+  onSubmit,
+  onSwitchMode,
+  onForgot,
+  onUseCode,
+  emailFieldRef,
+  passwordFieldRef,
+}: EmailEntryViewProps) {
   const { t } = useTranslation();
   const passwordMode = mode === 'password';
-  const emailField = useRef<HTMLInputElement>(null);
-  const passwordField = useRef<HTMLInputElement>(null);
-  const [password, setPassword] = useState('');
-  const [shown, setShown] = useState(false);
   const { codeActionRegion: actionRegion, revealCodeActions: revealActions } =
     useCodeActionReveal<HTMLFormElement>('mobile-login-password');
   const emailInvalid = errorKey === 'mobileApp.email.invalid';
@@ -159,28 +165,13 @@ export function EmailEntry({
   const codeFixes = wrong || errorKey === 'mobileApp.password.unconfirmed' || busy === 'send';
   const signingIn = busy === 'signIn';
 
-  // Entering password mode focuses the field the person needs next.
-  useEffect(() => {
-    if (mode !== 'password') return;
-    const target = emailField.current?.value.trim() ? passwordField.current : emailField.current;
-    target?.focus();
-  }, [mode]);
-
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (passwordMode) onSignIn(password);
-    else onSubmit();
-  };
-  const switchMode = (next: EmailMode) => {
-    if (locked) return;
-    // Code mode keeps no password: it is cleared on the way out.
-    setPassword('');
-    setShown(false);
-    onMode(next);
+    onSubmit();
   };
 
   return (
-    <SignInFrame back={{ disabled: locked, onBack: passwordMode ? () => switchMode('code') : onBack }}>
+    <SignInFrame back={{ disabled: locked, onBack: passwordMode ? () => onSwitchMode('code') : onBack }}>
       <div className="flex flex-col items-center pt-8 pb-6">
         <img src={mailMascot} alt="" className="mb-5 size-28 object-contain" />
         <h1 className="text-center text-3xl font-semibold leading-tight">
@@ -201,7 +192,7 @@ export function EmailEntry({
           <div className="flex flex-col gap-3">
             <Label htmlFor="mobile-login-email">{t('mobileApp.email.label')}</Label>
             <Input
-              ref={emailField}
+              ref={emailFieldRef}
               id="mobile-login-email"
               name={passwordMode ? 'username' : 'email'}
               type="email"
@@ -226,7 +217,7 @@ export function EmailEntry({
                 // Return moves on to the password instead of submitting.
                 if (!passwordMode || event.key !== 'Enter' || event.nativeEvent.isComposing) return;
                 event.preventDefault();
-                passwordField.current?.focus();
+                passwordFieldRef?.current?.focus();
               }}
             />
             {passwordMode ? null : (
@@ -263,7 +254,7 @@ export function EmailEntry({
               </div>
               <div className="relative">
                 <Input
-                  ref={passwordField}
+                  ref={passwordFieldRef}
                   id="mobile-login-password"
                   name="password"
                   type={shown ? 'text' : 'password'}
@@ -281,10 +272,7 @@ export function EmailEntry({
                     wrong && 'border-destructive',
                   )}
                   onFocus={revealActions}
-                  onChange={(event) => {
-                    setPassword(event.target.value);
-                    onPasswordEdit();
-                  }}
+                  onChange={(event) => onPasswordChange(event.target.value)}
                 />
                 <Button
                   type="button"
@@ -294,7 +282,7 @@ export function EmailEntry({
                   aria-pressed={shown}
                   aria-label={t('mobileApp.password.show')}
                   className="absolute top-1/2 right-1.5 size-11 -translate-y-1/2 rounded-xl text-muted"
-                  onClick={() => setShown((value) => !value)}
+                  onClick={onToggleShown}
                 >
                   {shown ? <EyeOff className="size-5" /> : <Eye className="size-5" />}
                 </Button>
@@ -336,7 +324,7 @@ export function EmailEntry({
               size="compact"
               disabled={locked}
               className={cn(alternative, 'gap-2 self-center')}
-              onClick={() => switchMode(passwordMode ? 'code' : 'password')}
+              onClick={() => onSwitchMode(passwordMode ? 'code' : 'password')}
             >
               {passwordMode ? <Mail className="size-4" /> : <KeyRound className="size-4" />}
               {t(passwordMode ? 'mobileApp.password.codeEntry' : 'mobileApp.password.entry')}
@@ -366,11 +354,102 @@ export function EmailEntry({
   );
 }
 
+/**
+ * The email step. Code mode sends a verification code; password mode turns the
+ * same form into email + password at once (the email is the saved login's
+ * username). The password lives only in this step's field state: switching back
+ * to code mode clears it, and leaving the step unmounts it.
+ */
+export function EmailEntry({
+  mode,
+  email,
+  busy,
+  locked,
+  cooldown,
+  errorKey,
+  retryIn,
+  onBack,
+  onEmailChange,
+  onSubmit,
+  onMode,
+  onSignIn,
+  onPasswordEdit,
+  onForgot,
+  onUseCode,
+}: {
+  mode: EmailMode;
+  email: string;
+  busy: SignInBusy;
+  locked: boolean;
+  cooldown: number;
+  errorKey: SignInErrorKey | null;
+  retryIn: number;
+  onBack: () => void;
+  onEmailChange: (value: string) => void;
+  onSubmit: () => void;
+  onMode: (mode: EmailMode) => void;
+  onSignIn: (password: string) => void;
+  onPasswordEdit: () => void;
+  onForgot: () => void;
+  onUseCode: () => void;
+}) {
+  const emailField = useRef<HTMLInputElement>(null);
+  const passwordField = useRef<HTMLInputElement>(null);
+  const [password, setPassword] = useState('');
+  const [shown, setShown] = useState(false);
+
+  // Entering password mode focuses the field the person needs next.
+  useEffect(() => {
+    if (mode !== 'password') return;
+    const target = emailField.current?.value.trim() ? passwordField.current : emailField.current;
+    target?.focus();
+  }, [mode]);
+
+  const switchMode = (next: EmailMode) => {
+    if (locked) return;
+    // Code mode keeps no password: it is cleared on the way out.
+    setPassword('');
+    setShown(false);
+    onMode(next);
+  };
+
+  return (
+    <EmailEntryView
+      mode={mode}
+      email={email}
+      password={password}
+      shown={shown}
+      busy={busy}
+      locked={locked}
+      cooldown={cooldown}
+      errorKey={errorKey}
+      retryIn={retryIn}
+      onBack={onBack}
+      onEmailChange={onEmailChange}
+      onPasswordChange={(value) => {
+        setPassword(value);
+        onPasswordEdit();
+      }}
+      onToggleShown={() => setShown((value) => !value)}
+      onSubmit={() => {
+        if (mode === 'password') onSignIn(password);
+        else onSubmit();
+      }}
+      onSwitchMode={switchMode}
+      onForgot={onForgot}
+      onUseCode={onUseCode}
+      emailFieldRef={emailField}
+      passwordFieldRef={passwordField}
+    />
+  );
+}
+
 export function OtpCells({
   code,
   label,
   invalid,
   busy,
+  hasHint = false,
   onChange,
   onFocus,
 }: {
@@ -378,48 +457,61 @@ export function OtpCells({
   label: string;
   invalid: boolean;
   busy: boolean;
+  hasHint?: boolean;
   onChange: (value: string) => void;
   onFocus: () => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
+  const platform = useSignInPlatform();
+  const autoFocus = platform === 'desktop' || !isTouchCapableDevice();
+
+  // Entering a code step or finishing its operation restores desktop typing.
+  // Touch browsers/iOS keep their existing tap-to-open-keyboard behavior.
+  useEffect(() => {
+    if (autoFocus && !busy) input.current?.focus();
+  }, [autoFocus, busy]);
+
   return (
-    <div className="relative">
-      <Label htmlFor="mobile-login-code" className="sr-only">
-        {label}
-      </Label>
-      <Input
-        ref={input}
-        id="mobile-login-code"
-        className="absolute inset-0 z-10 h-full w-full cursor-text opacity-0 disabled:opacity-0"
-        type="text"
-        inputMode="numeric"
-        autoComplete="one-time-code"
-        pattern="[0-9]{6}"
-        maxLength={6}
-        value={code}
-        disabled={busy}
-        aria-invalid={invalid || undefined}
-        aria-describedby="mobile-login-code-hint mobile-login-code-feedback"
-        onFocus={onFocus}
-        onChange={(event) => onChange(event.target.value.replace(/\D/g, '').slice(0, 6))}
-      />
-      <div aria-hidden="true" className="grid grid-cols-6 gap-2">
-        {Array.from({ length: 6 }, (_, index) => (
-          <span
-            key={index}
-            className={cn(
-              'grid aspect-square min-w-0 place-items-center rounded-2xl border bg-surface text-2xl font-medium tabular-nums shadow-elevation-0 transition-colors duration-(--motion-duration-fast)',
-              invalid ? 'border-destructive text-destructive-ink' : 'border-edge',
-              !invalid && !busy && index === code.length && 'border-mint ring-2 ring-mint/30',
-            )}
-          >
-            {code[index] || (!busy && index === code.length ? (
-              <span className="h-6 w-px bg-mint-ink" />
-            ) : null)}
-          </span>
-        ))}
+    <>
+      <div className="group/otp relative">
+        <Label htmlFor="mobile-login-code" className="sr-only">
+          {label}
+        </Label>
+        <Input
+          ref={input}
+          id="mobile-login-code"
+          className="absolute inset-0 z-10 h-full w-full cursor-text opacity-0 disabled:opacity-0"
+          type="text"
+          inputMode="numeric"
+          autoComplete="one-time-code"
+          pattern="[0-9]{6}"
+          maxLength={6}
+          value={code}
+          disabled={busy}
+          aria-invalid={invalid || undefined}
+          aria-describedby={hasHint ? 'mobile-login-code-hint mobile-login-code-feedback' : 'mobile-login-code-feedback'}
+          onFocus={onFocus}
+          onChange={(event) => onChange(event.target.value.replace(/\D/g, '').slice(0, 6))}
+        />
+        <div aria-hidden="true" className="grid grid-cols-6 gap-2">
+          {Array.from({ length: 6 }, (_, index) => (
+            <span
+              key={index}
+              className={cn(
+                'grid aspect-square min-w-0 place-items-center rounded-2xl border bg-surface text-2xl font-medium tabular-nums shadow-elevation-0 transition-colors duration-(--motion-duration-fast)',
+                invalid ? 'border-destructive text-destructive-ink' : 'border-edge',
+                !invalid && !busy && index === code.length && 'group-focus-within/otp:border-mint group-focus-within/otp:ring-2 group-focus-within/otp:ring-mint/30',
+              )}
+            >
+              {code[index] || (!busy && index === code.length ? (
+                <span className="hidden h-6 w-px bg-mint-ink group-focus-within/otp:block" />
+              ) : null)}
+            </span>
+          ))}
+        </div>
       </div>
-    </div>
+      <PasteCodeButton value={code} disabled={busy} platform={platform} onChange={onChange} />
+    </>
   );
 }
 
@@ -463,6 +555,8 @@ export function CodeEntry({
   onCodeChange,
   onVerify,
   onResend,
+  verifyLabel,
+  invalidText,
 }: {
   email: string;
   code: string;
@@ -472,16 +566,22 @@ export function CodeEntry({
   cooldown: number;
   providerCooldownActive: boolean;
   resent: boolean;
-  onBack: () => void;
+  /** Absent where the email is fixed (a binding's verification): no back and no change of email. */
+  onBack?: () => void;
   onCodeChange: (value: string) => void;
   onVerify: () => void;
-  onResend: () => void;
+  /** Absent where one code is all a step may send (a binding's verification). */
+  onResend?: () => void;
+  /** The primary action where it is not a sign-in (a binding's verification). */
+  verifyLabel?: string;
+  /** A wrong code said in the step's own words, in place of `errorKey`. */
+  invalidText?: string;
 }) {
   const { t } = useTranslation();
   const { codeActionRegion, revealCodeActions } = useCodeActionReveal<HTMLDivElement>();
 
   return (
-    <SignInFrame back={{ disabled: locked, onBack: onBack }}>
+    <SignInFrame back={onBack ? { disabled: locked, onBack } : undefined}>
       <div className="flex flex-col items-center pt-8 pb-6">
         <img src={mailMascot} alt="" className="mb-5 size-28 object-contain" />
         <h1 className="text-center text-3xl font-semibold leading-tight">
@@ -491,36 +591,36 @@ export function CodeEntry({
       <div className="pb-7 text-center">
         <p className="text-sm leading-7 text-muted">{t('mobileApp.code.sentTo')}</p>
         <p className="break-all text-sm font-medium leading-6">{email}</p>
-        <Button
-          type="button"
-          variant="link"
-          size="compact"
-          disabled={locked}
-          className="mt-1 px-0 text-muted underline"
-          onClick={onBack}
-        >
-          {t('mobileApp.code.changeEmail')}
-        </Button>
+        {onBack ? (
+          <Button
+            type="button"
+            variant="link"
+            size="compact"
+            disabled={locked}
+            className="mt-1 px-0 text-muted underline"
+            onClick={onBack}
+          >
+            {t('mobileApp.code.changeEmail')}
+          </Button>
+        ) : null}
       </div>
       <div ref={codeActionRegion} data-mobile-code-actions className="scroll-mb-4">
         <OtpCells
+          key={email}
           code={code}
           label={t('mobileApp.code.label')}
-          invalid={errorKey === 'mobileApp.code.invalid'}
+          invalid={Boolean(invalidText) || errorKey === 'mobileApp.code.invalid'}
           busy={locked}
           onChange={onCodeChange}
           onFocus={revealCodeActions}
         />
-        <p id="mobile-login-code-hint" className="mt-5 text-center text-sm leading-6 text-muted">
-          {t('mobileApp.code.hint')}
-        </p>
         <div
           id="mobile-login-code-feedback"
           className="mt-3 min-h-6 text-center text-xs leading-6"
         >
-          {errorKey ? (
+          {invalidText || errorKey ? (
             <p role="alert" className="text-destructive-ink">
-              {t(errorKey as TranslationKey)}
+              {invalidText ?? t(errorKey as TranslationKey)}
             </p>
           ) : resent ? (
             <p role="status" className="text-mint-ink">{t('mobileApp.code.resent')}</p>
@@ -535,27 +635,29 @@ export function CodeEntry({
               ? t('mobileApp.code.verifying')
               : providerCooldownActive
                 ? t('mobileApp.email.sendIn', { count: cooldown })
-                : t('mobileApp.code.verify')}
+                : verifyLabel ?? t('mobileApp.code.verify')}
           </Primary>
         </div>
       </div>
-      <div className="mt-6 text-center text-sm leading-7">
-        <p className="text-muted">{t('mobileApp.code.resendPrompt')}</p>
-        <Button
-          type="button"
-          variant="link"
-          size="compact"
-          disabled={locked || cooldown > 0}
-          className={alternative}
-          onClick={onResend}
-        >
-          {busy === 'resend'
-            ? t('mobileApp.code.resending')
-            : cooldown > 0
-              ? t('mobileApp.code.resendIn', { count: cooldown })
-              : t('mobileApp.code.resend')}
-        </Button>
-      </div>
+      {onResend ? (
+        <div className="mt-6 text-center text-sm leading-7">
+          <p className="text-muted">{t('mobileApp.code.resendPrompt')}</p>
+          <Button
+            type="button"
+            variant="link"
+            size="compact"
+            disabled={locked || cooldown > 0}
+            className={alternative}
+            onClick={onResend}
+          >
+            {busy === 'resend'
+              ? t('mobileApp.code.resending')
+              : cooldown > 0
+                ? t('mobileApp.code.resendIn', { count: cooldown })
+                : t('mobileApp.code.resend')}
+          </Button>
+        </div>
+      ) : null}
       <p className="mt-auto pt-7 pb-3 text-center text-xs leading-6 text-muted">
         {t('mobileApp.code.footer')}
       </p>
@@ -591,9 +693,10 @@ export function SecondFactor({
   onCodeChange: (value: string) => void;
   onVerify: () => void;
   onPasskey: () => void;
-  onOpenSecurity: () => void;
-  onSetupDone: () => void;
-  onDifferentAccount: () => void;
+  onOpenSecurity?: () => void;
+  onSetupDone?: () => void;
+  /** Absent where the account is fixed (a binding's verification). */
+  onDifferentAccount?: () => void;
 }) {
   const { t } = useTranslation();
   const desktop = useSignInPlatform() === 'desktop';
@@ -677,7 +780,9 @@ export function SecondFactor({
           onSubmit={submit}
         >
           <OtpCells
+            key={session.email}
             code={code}
+            hasHint
             label={t('mobileApp.twoFactor.totpLabel')}
             invalid={errorKey === 'mobileApp.twoFactor.codeInvalid'}
             busy={locked}
@@ -766,18 +871,20 @@ export function SecondFactor({
           ))}
         </div>
       ) : null}
-      <div className="mt-auto pt-7 pb-3 text-center">
-        <Button
-          type="button"
-          variant="link"
-          size="compact"
-          disabled={locked}
-          className="h-auto px-0 text-xs text-muted underline"
-          onClick={onDifferentAccount}
-        >
-          {t('mobileApp.twoFactor.differentAccount')}
-        </Button>
-      </div>
+      {onDifferentAccount ? (
+        <div className="mt-auto pt-7 pb-3 text-center">
+          <Button
+            type="button"
+            variant="link"
+            size="compact"
+            disabled={locked}
+            className="h-auto px-0 text-xs text-muted underline"
+            onClick={onDifferentAccount}
+          >
+            {t('mobileApp.twoFactor.differentAccount')}
+          </Button>
+        </div>
+      ) : null}
     </SignInFrame>
   );
 }

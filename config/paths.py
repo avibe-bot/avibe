@@ -130,6 +130,17 @@ def get_state_dir() -> Path:
     return get_vibe_remote_dir() / "state"
 
 
+def get_remote_binding_reset_path() -> Path:
+    """The record a reset of the account binding leaves from its start until it has finished.
+
+    Shared by its writer (the reset) and by every reader that closes
+    network-position trust while it exists (``vibe/network_position.py``): the
+    two must name the same file, so both take the path from here.
+    """
+
+    return get_state_dir() / "remote-binding-reset.json"
+
+
 def get_model_request_artifacts_dir() -> Path:
     """Where Vibey keeps the exact bytes of model requests that did not succeed (``request_artifacts``)."""
 
@@ -239,6 +250,10 @@ def get_watch_runtime_path() -> Path:
 
 def get_discovered_chats_path() -> Path:
     return get_state_dir() / "discovered_chats.json"
+
+
+def get_mobile_sqlite_path() -> Path:
+    return get_state_dir() / "mobile" / "mobile.sqlite3"
 
 
 def get_sqlite_state_path() -> Path:

@@ -104,7 +104,16 @@ final class TurnActivityCoordinator {
     private let beginBackgroundTask: BackgroundTask
     private let isActive: @MainActor () -> Bool
     private static let settingKey = "avibe.liveActivities.enabled"
-    var deviceEnabled: Bool { defaults.bool(forKey: Self.settingKey) }
+    /// Lock Screen and Dynamic Island progress is switched off again (11-28)
+    /// for the public build, until the owner approves the card on his phone
+    /// (it was off 11-26, on 11-27). Off, the setting reads off (the user's
+    /// stored choice is kept for a later switched-on build), nothing starts a
+    /// card, and a card an earlier build left ends at launch and whenever the
+    /// App comes to the front. Switching on again also means
+    /// adding `lockScreenProgress: 1` to NativeShellMetadata.capabilities.
+    static let shipsLockScreenProgress = false
+    private let available: Bool
+    var deviceEnabled: Bool { available && defaults.bool(forKey: Self.settingKey) }
 
     typealias Request = @MainActor (Target, String, String, [String: Any]?) async throws -> VoiceCaptureInstanceClient.Response
     typealias Create = @MainActor (TurnActivityAttributes, TurnActivityAttributes.ContentState) throws -> any TurnActivityHandle
@@ -142,6 +151,7 @@ final class TurnActivityCoordinator {
                  content: ActivityContent(state: state, staleDate: state.staleDate), pushType: .token))
          }, request: Request? = nil,
          mayRequest: @escaping @MainActor (Target) -> Bool,
+         available: Bool = TurnActivityCoordinator.shipsLockScreenProgress,
          isActive: @escaping @MainActor () -> Bool = { UIApplication.shared.applicationState == .active },
          beginBackgroundTask: @escaping BackgroundTask = { expiration in
              let lease = TurnActivityBackgroundLease(expiration: expiration)
@@ -150,6 +160,10 @@ final class TurnActivityCoordinator {
         self.isActive = isActive
         self.beginBackgroundTask = beginBackgroundTask
         self.defaults = defaults
+        self.available = available
+        // Switched off, the stored setting is left as the user set it:
+        // `deviceEnabled` reads off meanwhile, and a later switched-on build
+        // finds the user's own choice.
         self.mayRequest = mayRequest
         self.now = now
         self.enabled = enabled
@@ -182,11 +196,15 @@ final class TurnActivityCoordinator {
     }
 
     func setSetting(_ value: Bool) async {
+        // Switched off: no page shows the row; store nothing, start nothing.
+        guard available else { await endAll(reason: "disabled"); return }
         defaults.set(value, forKey: Self.settingKey)
         if !value { await endAll(reason: "disabled") }
     }
 
     func observe(_ value: Observation?) async {
+        // Switched off: no observation, so no prefetch request and nothing to start.
+        guard available else { return }
         guard value?.target == selectedTarget || value == nil else { return }
         guard observation != value else { return }
         observation = value
@@ -217,6 +235,8 @@ final class TurnActivityCoordinator {
     }
 
     func foreground(target: Target?) async {
+        // Switched off: a card still showing (an earlier build's) ends here.
+        guard available else { await endAll(reason: "disabled"); return }
         guard target == selectedTarget else { return }
         await refreshObservation()
         await reconcile(target: target)
@@ -426,7 +446,34 @@ final class TurnActivityCoordinator {
     private func save() {
         if let data = try? JSONEncoder().encode(ledger) { defaults.set(data, forKey: Self.ledgerKey) }
     }
+
+    /// A request that got no answer from the instance this soon lost its
+    /// connection rather than ran out of time.
+    static let lostConnectionWithin: TimeInterval = 5
+
     private func request(_ target: Target, _ method: String, _ path: String, _ body: [String: Any]?) async throws -> VoiceCaptureInstanceClient.Response {
+        // Each request has a hidden WebView and a store of its own
+        // (`VoiceCaptureInstanceClient`), so nothing the instance page does
+        // can close its connection. One that still fails at once, with no
+        // answer, lost its connection some other way (the network changed
+        // under it) and is made once more; every request here is safe to
+        // repeat (two reads, a replace, a removal). One that waited out its
+        // deadline is not: the instance is not answering, and a second wait
+        // helps nobody.
+        let started = now()
+        do {
+            let response = try await requestOnce(target, method, path, body)
+            // A redirect arrives with status 0 too (it is not followed),
+            // and it is an answer.
+            if response.status != 0 || response.redirected
+                || now().timeIntervalSince(started) >= Self.lostConnectionWithin { return response }
+        } catch VoiceCaptureInstanceClient.Failure.offline where now().timeIntervalSince(started) < Self.lostConnectionWithin {
+            // Made again below.
+        }
+        return try await requestOnce(target, method, path, body)
+    }
+
+    private func requestOnce(_ target: Target, _ method: String, _ path: String, _ body: [String: Any]?) async throws -> VoiceCaptureInstanceClient.Response {
         // The one way out to an instance: refused for an address the
         // session no longer vouches for. A refused removal is left to the
         // instance's own expiry.

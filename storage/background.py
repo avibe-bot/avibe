@@ -38,7 +38,7 @@ from storage.agent_session_rows import (
     session_openable_in_chat,
     unchanged_text,
 )
-from storage.db import SqliteInvalidationProbe, create_sqlite_engine, retry_sqlite_write
+from storage.db import SqliteInvalidationProbe, create_sqlite_engine, get_cached_sqlite_engine, retry_sqlite_write
 from storage.migrations import (
     background_tables_ready,
     ensure_background_indexes,
@@ -51,6 +51,7 @@ from storage.models import (
     agent_sessions,
     message_deliveries,
     messages,
+    command_failure_incidents,
     run_definitions,
     runtime_records,
     scopes,
@@ -68,6 +69,7 @@ logger = logging.getLogger(__name__)
 
 CALLBACK_TERMINAL_TURN_ID_METADATA_KEY = "callback_terminal_turn_id"
 RUN_LAST_ACTIVITY_METADATA_KEY = "last_activity_at"
+TASK_PAUSED_AFTER_CONSUMPTION = "paused_after_consumption"
 TASK_RETIREMENT_SCHEDULE_CONSUMED = "schedule_consumed"
 TASK_RETIREMENT_SCHEDULE_MISSED = "schedule_missed"
 TASK_SCHEDULE_CONSUMED_METADATA_KEY = "task_schedule_consumed"
@@ -294,7 +296,7 @@ def compute_next_run_at(
             if not run_at:
                 return None
             instant = resolve_run_at(run_at, timezone_name)
-            if instant <= now:
+            if instant.timestamp() <= now.timestamp():
                 # A one-shot whose time has already passed has no next run.
                 return None
             trigger = DateTrigger(run_date=instant)
@@ -401,6 +403,31 @@ def definition_owner_session_id(metadata: Any) -> Optional[str]:
     if not isinstance(raw_owner, str):
         return None
     return raw_owner.strip() or None
+
+
+def failure_owner_session_id(session_id: Any, session_policy: Any, metadata: Any) -> Optional[str]:
+    """A success-only reserved Session never owns a definition's failure."""
+    if session_policy in (None, "", "existing") and isinstance(session_id, str) and session_id.strip():
+        return session_id.strip()
+    return definition_owner_session_id(metadata)
+
+
+TASK_FAILURE_OWNER_KEY = "task_failure_owner"
+
+
+def snapshot_task_failure_owner(
+    metadata: dict[str, Any], session_id: Any, session_policy: Any, run_id: str,
+) -> dict[str, Any]:
+    """Bind a deferred handoff to this fire, independently of its execution Session."""
+    from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
+
+    owner = failure_owner_session_id(session_id, session_policy, metadata)
+    auth = metadata.get(RESOURCE_USER_CONTEXT_METADATA_KEY)
+    if RESOURCE_USER_CONTEXT_METADATA_KEY in metadata and not isinstance(auth, dict):
+        owner = None  # Malformed provenance is not a local grant.
+    # The id distinguishes runtime provenance from free-form definition metadata
+    # copied verbatim to a legacy Run. Null authority explicitly records local.
+    return {"run_id": run_id, "session_id": owner, RESOURCE_USER_CONTEXT_METADATA_KEY: auth if owner else None}
 
 
 def task_resume_block(metadata: Any, session_id: Any) -> Optional[dict[str, str]]:
@@ -739,6 +766,7 @@ class DefinitionWriteExpectation:
     #: definition carried no reclaim snapshot.
     snapshot_captured_at: Optional[str] = None
     agent_binding_revision: Optional[str] = None
+    paused_after_consumption: Optional[str] = None
 
     @classmethod
     def from_read(
@@ -757,6 +785,7 @@ class DefinitionWriteExpectation:
             deleted_at=str(deleted_at) if deleted_at else None,
             snapshot_captured_at=reclaim_snapshot_marker(metadata),
             agent_binding_revision=definition_agent_binding_revision(metadata),
+            paused_after_consumption=(metadata.get(TASK_PAUSED_AFTER_CONSUMPTION) if isinstance(metadata, dict) else None),
         )
 
 
@@ -825,6 +854,11 @@ def definition_state_unchanged(expect: DefinitionWriteExpectation) -> list[Any]:
 
     return [
         unchanged_text(run_definitions.c.session_id, expect.session_id),
+        unchanged_text(
+            case((func.json_valid(run_definitions.c.metadata_json) == 1,
+                  func.json_extract(run_definitions.c.metadata_json, f"$.{TASK_PAUSED_AFTER_CONSUMPTION}"))),
+            expect.paused_after_consumption,
+        ),
         run_definitions.c.enabled == (1 if expect.enabled else 0),
         unchanged_text(run_definitions.c.deleted_at, expect.deleted_at),
         unchanged_text(_RECLAIM_SNAPSHOT_MARKER_SQL, expect.snapshot_captured_at),
@@ -1929,6 +1963,12 @@ WATCH_TARGET_METADATA_KEY = "watch_target"
 WATCH_TARGET_KIND_JOB = "job"
 
 
+def is_watch_failure_report(run_type: Any, metadata: Any) -> bool:
+    return run_type == "watch" and isinstance(metadata, dict) and metadata.get(
+        WATCH_HOOK_OUTCOME_METADATA_KEY
+    ) in (WATCH_HOOK_OUTCOME_WAITER_FAILURE, WATCH_HOOK_OUTCOME_CIRCUIT_REPAIR)
+
+
 def watch_job_target(metadata: Any) -> Optional[dict[str, Any]]:
     """The job target in a Watch's metadata, or ``None`` for a waiter-command Watch."""
 
@@ -2031,9 +2071,24 @@ HEALTH_WINDOW_RUNS = 10
 HEALTH_WINDOW_HOURS = 72
 
 
+def command_run_failure_policy(run_type: Any, metadata: Any) -> Optional[str]:
+    """Use the Run's command/policy snapshot, never today's editable definition."""
+
+    if run_type in {"scheduled", "task_run"} and isinstance(metadata, dict) and isinstance(
+        metadata.get(COMMAND_SNAPSHOT_METADATA_KEY), dict
+    ):
+        return str(metadata.get("on_failure") or "").strip().lower() or None
+    return None
+
+
+def command_failure_is_record_only(run_type: Any, metadata: Any) -> bool:
+    return command_run_failure_policy(run_type, metadata) == "none"
+
+
 def _owed_failure_notice_for_transition(
     run_id: str,
     *,
+    run_type: str,
     status: Any,
     metadata: dict[str, Any],
     now: str,
@@ -2063,14 +2118,11 @@ def _owed_failure_notice_for_transition(
     would close the duplicate at the cost of the never-silent bias, and the duplicate
     is the cheaper failure.
 
-    THE OPPOSITE ORDERING NEEDS NO GUARD HERE, and the reason is worth stating because
-    it looks like it should. A teardown that cancels the escalation in that same window
-    cancels the PARENT with it -- ``archive_session`` flags every non-terminal run of
-    the session, and the hard-delete path removes their rows -- so this settle sees
-    ``canceled`` (or no row at all) and owes nothing to suppress. Checking the
-    escalation's status from here would only describe ``vibe runs cancel`` aimed at the
-    escalation itself, which is the user declining that report the same way
-    ``canceled`` above declines a notice.
+    A teardown canceling the escalation before settlement ordinarily cancels its
+    bound parent too. A provenance-only creator is different: its Session teardown
+    records the id of the unavailable report so the still-running, unbound command
+    can owe a fallback if it actually settles failed. A user canceling a Run directly
+    is still declining that report; that is not Session teardown.
     """
 
     if normalize_run_status(status) != "failed":
@@ -2078,8 +2130,11 @@ def _owed_failure_notice_for_transition(
     existing = metadata.get(OWED_FAILURE_NOTICE_KEY)
     if isinstance(existing, dict) and str(existing.get("state") or "").strip():
         return None
-    if str(metadata.get("escalation_run_id") or "").strip():
-        # The escalation turn IS the user-visible report for this failure.
+    if command_failure_is_record_only(run_type, metadata) or metadata.get("quiet_command_run_id") == run_id:
+        return None
+    escalation_id = str(metadata.get("escalation_run_id") or "").strip()
+    if escalation_id and metadata.get("unavailable_escalation_run_id") != escalation_id:
+        # An escalation is the report, unless its owner's teardown withdrew it.
         return None
     reason = str(metadata.get("interrupt_reason") or "").strip() or None
     turn_notification = metadata.get("turn_failure_notification")
@@ -2166,6 +2221,7 @@ def _owed_failure_notice_for_transition(
         # owner prevent those rows from becoming duplicate messages.
         "turn_id": turn_id,
         "turn_notification_delivered": bool(turn_notification.get("delivered")),
+        **({"harness_failure_origin_run_id": origin} if (origin := turn_notification.get("harness_failure_origin_run_id")) else {}),
         "turn_notification_ack_evidence": turn_notification.get("ack_evidence"),
         **(
             {"local_error_detail": turn_notification["local_error_detail"]}
@@ -2184,6 +2240,52 @@ def _owed_failure_notice_for_transition(
     }
 
 
+def _report_still_needs_handoff(session_id: str) -> Any:
+    """Shared teardown predicate: neither user cancellation nor a native write is refusal."""
+    from storage.delivery_states import RUN_CANCEL_RETIRE_STATES
+
+    return and_(
+        agent_runs.c.session_id == session_id,
+        agent_runs.c.status.in_(TEARDOWN_CONDEMNED_RUN_STATUSES),
+        func.coalesce(agent_runs.c.cancel_requested, 0) == 0,
+        or_(agent_runs.c.delivery_id.is_(None), exists().where(
+            message_deliveries.c.id == agent_runs.c.delivery_id,
+            message_deliveries.c.session_id == session_id,
+            message_deliveries.c.state.in_(RUN_CANCEL_RETIRE_STATES),
+        )),
+    )
+
+
+def fail_unadmitted_reports_for_session_teardown(conn: Any, session_id: str, *, now: str) -> None:
+    """A removed owner cannot accept these reports. Leave one notice on the report
+    itself before teardown blanket-cancels the Session's remaining work. Neither an
+    explicit cancellation nor a potentially accepted native submission is a refusal.
+    Both teardown callers already hold the SQLite writer.
+    """
+    rows = conn.execute(
+        select(agent_runs.c.id, agent_runs.c.run_type, agent_runs.c.source_kind,
+               agent_runs.c.parent_run_id, agent_runs.c.metadata_json)
+        .where(_report_still_needs_handoff(session_id),
+               or_(agent_runs.c.run_type == "watch", agent_runs.c.source_kind == "harness_failure_report"))
+    ).mappings().all()
+    failed = []
+    for row in rows:
+        metadata = _decoded_failure_notice_metadata(row["metadata_json"]) or {}
+        if row["source_kind"] != "harness_failure_report" and not is_watch_failure_report(row["run_type"], metadata):
+            continue
+        values = dict(status="failed", completed_at=now, updated_at=now,
+                      error=metadata.get("watch_failure_detail") or "delivery_target_missing")
+        _merge_owed_failure_notice(
+            values, conn=conn, run_id=row["id"], run_type=row["run_type"], status="failed",
+            source_kind=row["source_kind"], parent_run_id=row["parent_run_id"],
+            row_metadata_json=row["metadata_json"], now=now,
+        )
+        conn.execute(update(agent_runs).where(agent_runs.c.id == row["id"]).values(**values))
+        failed.append(row["id"])
+    if failed:
+        _defer_run_ids_updated_from_connection(conn, failed)
+
+
 def rearm_notices_for_escalations_canceled_with_session(
     conn: Any, session_id: str, *, now: str
 ) -> list[str]:
@@ -2197,15 +2299,8 @@ def rearm_notices_for_escalations_canceled_with_session(
     the silent direction, which is the one direction the design refuses. The accepted
     crash window biases towards BOTH reports; this must not bias towards neither.
 
-    The notice ladder is the right fallback precisely because it does not need the
-    session: a notice is delivered to the scope, not into a conversation.
-
-    Escalations teardown has merely condemned count too, not only the ones it
-    terminalizes on the spot (``TEARDOWN_CONDEMNED_RUN_STATUSES``). A turn already
-    under way is the worse case, since it can have reported nothing yet while looking
-    like it will. Re-arming one that did manage to report costs a duplicate, which is
-    the bias the design already accepts; the alternative costs silence, which it does
-    not.
+    A report already accepted by its owner needs no fallback. A scheduler claim,
+    on the other hand, can still be awaiting native admission when teardown starts.
 
     MUST be called inside the SAME transaction as the cancel it compensates for. Two
     commits are not one decision: a teardown that committed the cancel and then failed
@@ -2221,20 +2316,13 @@ def rearm_notices_for_escalations_canceled_with_session(
         return []
     doomed = (
         conn.execute(
-            select(agent_runs.c.parent_run_id)
-            .where(agent_runs.c.session_id == normalized)
-            .where(agent_runs.c.run_type == "task_escalation")
-            # Not just the queued ones. An escalation the executor had already claimed
-            # is condemned by this same teardown, only terminalized later and
-            # elsewhere -- and it is the worse case, because a turn killed mid-flight
-            # can have reported nothing while still looking like it was under way.
-            .where(agent_runs.c.status.in_(TEARDOWN_CONDEMNED_RUN_STATUSES))
+            select(agent_runs.c.id, agent_runs.c.parent_run_id)
+            .where(_report_still_needs_handoff(normalized), agent_runs.c.run_type == "task_escalation")
         )
-        .scalars()
         .all()
     )
     rearmed: list[str] = []
-    for raw_parent_id in doomed:
+    for escalation_id, raw_parent_id in doomed:
         parent_id = str(raw_parent_id or "").strip()
         if not parent_id:
             continue
@@ -2252,6 +2340,14 @@ def rearm_notices_for_escalations_canceled_with_session(
         metadata = _json_loads(parent["metadata_json"], {})
         if not isinstance(metadata, dict):
             continue
+        if normalize_run_status(parent["status"]) in {"running", "queued"}:
+            # A creator-owned escalation can target a different Session than the
+            # command fire. Teardown cancels the child but not that parent, whose
+            # terminal write can still be carrying the original escalation id.
+            conn.execute(update(agent_runs).where(agent_runs.c.id == parent_id).values(
+                metadata_json=func.json_set(agent_runs.c.metadata_json, "$.unavailable_escalation_run_id", escalation_id),
+            ))
+            continue
         # The marker is withheld from the BUILDER, not from the row: it exists only to
         # suppress this notice in favour of a turn that is being canceled in this very
         # transaction, so for the purpose of deciding what is owed it no longer applies.
@@ -2259,6 +2355,7 @@ def rearm_notices_for_escalations_canceled_with_session(
         # still picks the identity the live path would have used.
         notice = _owed_failure_notice_for_transition(
             parent_id,
+            run_type="scheduled",
             status=parent["status"],
             metadata={
                 key: value
@@ -2333,7 +2430,12 @@ def _run_can_own_failure_notice(
         )
     if not will_settle_failed:
         return False
-    if str(metadata.get("escalation_run_id") or "").strip():
+    if command_failure_is_record_only(row["run_type"], metadata):
+        return False
+    if metadata.get("quiet_command_run_id") == row["id"]:
+        return False
+    escalation_id = str(metadata.get("escalation_run_id") or "").strip()
+    if escalation_id and metadata.get("unavailable_escalation_run_id") != escalation_id:
         return False
     return not _callback_parent_owns_failure_notice(
         conn,
@@ -2347,6 +2449,7 @@ def _merge_owed_failure_notice(
     *,
     conn: Any,
     run_id: str,
+    run_type: str,
     status: Any,
     source_kind: Any,
     parent_run_id: Any,
@@ -2401,6 +2504,7 @@ def _merge_owed_failure_notice(
     ):
         notice = _owed_failure_notice_for_transition(
             run_id,
+            run_type=run_type,
             status=status,
             metadata=merged,
             now=now,
@@ -2824,6 +2928,7 @@ def _turn_participant_terminal_write(
         values,
         conn=conn,
         run_id=run_id,
+        run_type=row["run_type"],
         status=values["status"],
         source_kind=row["source_kind"],
         parent_run_id=row["parent_run_id"],
@@ -3462,7 +3567,8 @@ def _runs_blocked_by_live_activities(
 
 class SQLiteBackgroundTaskStore:
     def __init__(
-        self, db_path: Optional[Path] = None, *, include_private_metadata: bool = True, read_only: bool = False
+        self, db_path: Optional[Path] = None, *, include_private_metadata: bool = True, read_only: bool = False,
+        track_changes: bool = True,
     ):
         self._include_private_metadata = include_private_metadata
         self.db_path = db_path or paths.get_sqlite_state_path()
@@ -3476,21 +3582,21 @@ class SQLiteBackgroundTaskStore:
             if not background_tables_ready(self.db_path):
                 initialize_background_tables(self.db_path)
             ensure_background_indexes(self.db_path)
-        self.engine = (
-            create_sqlite_engine(self.db_path, read_only=True) if read_only else create_sqlite_engine(self.db_path)
-        )
+        factory = create_sqlite_engine if track_changes else get_cached_sqlite_engine
+        self.engine = factory(self.db_path, read_only=read_only)
         try:
-            self._probe = SqliteInvalidationProbe(self.engine)
+            self._probe = SqliteInvalidationProbe(self.engine) if track_changes else None
         except BaseException:
             self.engine.dispose()
             raise
 
     def close(self) -> None:
-        self._probe.close()
-        self.engine.dispose()
+        if self._probe is not None:
+            self._probe.close()
+            self.engine.dispose()
 
     def maybe_reload(self) -> bool:
-        return self._probe.has_external_write()
+        return self._probe is None or self._probe.has_external_write()
 
     def get_definition_record(self, definition_type: str, definition_id: str) -> Optional[dict[str, Any]]:
         """One definition and, for a consumed Task, its exact owning Run.
@@ -3682,6 +3788,8 @@ class SQLiteBackgroundTaskStore:
                 .where(run_definitions.c.deleted_at.is_(None))
                 .values(deleted_at=deleted_at or _utc_now_iso())
             )
+            if result.rowcount:
+                conn.execute(command_failure_incidents.delete().where(command_failure_incidents.c.definition_id == definition_id))
             return bool(result.rowcount)
 
     def set_definition_enabled(
@@ -3698,6 +3806,13 @@ class SQLiteBackgroundTaskStore:
                 # orphan-owner block after the SELECT and before this UPDATE.
                 reserve_write_lock(conn)
             values: dict[str, Any] = {"enabled": 1 if enabled else 0, "updated_at": _utc_now_iso()}
+            # Pausing an already consumed one-shot changes intent, not its run history.
+            if not enabled:
+                values["metadata_json"] = case(
+                    (run_definitions.c.retirement_reason == TASK_RETIREMENT_SCHEDULE_CONSUMED,
+                     func.json_set(run_definitions.c.metadata_json, f"$.{TASK_PAUSED_AFTER_CONSUMPTION}", "paused")),
+                    else_=run_definitions.c.metadata_json,
+                )
             if enabled:
                 # Resuming may start a new lifecycle, and the old one must stop
                 # deciding the row's state when it does. The rule needs to know
@@ -3988,16 +4103,19 @@ class SQLiteBackgroundTaskStore:
     def job_watch_settled(self, job_id: str) -> bool:
         """Whether every Watch of ``job_id`` has settled it (J5): ``True`` when none ever owned it."""
 
+        return job_id not in self.unsettled_job_watches([job_id])
+
+    def unsettled_job_watches(self, job_ids: list[str]) -> set[str]:
+        """Which candidate jobs have an unreleased Watch, including paused/deleted Watches."""
+        job_id = _watch_target_sql("job_id")
         with self.engine.connect() as conn:
-            unsettled = conn.execute(
-                select(run_definitions.c.id)
+            return set(conn.execute(
+                select(job_id)
                 .where(run_definitions.c.definition_type == "watch")
                 .where(_watch_target_sql("kind") == WATCH_TARGET_KIND_JOB)
-                .where(_watch_target_sql("job_id") == job_id)
+                .where(job_id.in_(job_ids))
                 .where(_watch_target_sql("released_at").is_(None))
-                .limit(1)
-            ).first()
-        return unsettled is None
+            ).scalars())
 
     def release_job_watch(self, watch_id: str, *, released_at: str) -> bool:
         """Record that ``watch_id`` no longer has a job to manage; one key, whatever else the row holds."""
@@ -4120,7 +4238,8 @@ class SQLiteBackgroundTaskStore:
         payload: dict[str, Any],
         *,
         expect: DefinitionWriteExpectation | None,
-        run_payload: dict[str, Any],
+        run_payload: Optional[dict[str, Any]],
+        repeat_failure_key: Optional[str] = None,
         expected_uncanceled_run_id: Optional[str] = None,
         expected_schedule_generation: Optional[dict[str, str]] = None,
         expected_terminal_run_id: Optional[str] = None,
@@ -4162,12 +4281,12 @@ class SQLiteBackgroundTaskStore:
 
         def write(conn: Any) -> bool:
             values = self._scheduled_task_values(payload)
-            run_values = self._run_values(run_payload)
             reserve_write_lock(conn)
             if expected_uncanceled_run_id and agent_run_cancellation_won_in_connection(
                 conn, expected_uncanceled_run_id
             ):
                 return False
+            report = run_payload is not None
             if not upsert_definition_in_connection(
                 # Only the refusal LOG's label; the row's ``definition_type`` column
                 # comes from ``_scheduled_task_values``. Spelled the way the rest of
@@ -4186,10 +4305,65 @@ class SQLiteBackgroundTaskStore:
                 ),
             ):
                 return False
-            _pin_run_to_definition_agent(
-                conn, run_values, agent_name=values.get("agent_name")
-            )
-            enqueue_run_in_connection(conn, run_values)
+            if repeat_failure_key is not None:
+                # Serialized with this command stamp. An independent definition
+                # rename or schedule edit cannot overwrite runtime incident state.
+                incident = command_failure_incidents
+                match_task = incident.c.definition_id == values["id"]
+                if not repeat_failure_key:
+                    # A zero exit is provisional: Stop can still win settlement.
+                    # Keep the incident intact until this exact Run is succeeded.
+                    assert expected_uncanceled_run_id
+                    conn.execute(update(incident).where(match_task).values(recovery_fire_id=expected_uncanceled_run_id))
+                else:
+                    assert expected_uncanceled_run_id
+                    previous = conn.execute(select(incident).where(match_task)).first()
+                    # A replay of the same stamp is not another occurrence; the
+                    # decision and any outbox entry were already committed together.
+                    if previous is not None and previous.fire_id == expected_uncanceled_run_id:
+                        return True
+                    # A stop can retract a fire after its stamp. Ignore it and
+                    # compare against the incident it replaced, even if it was
+                    # a different error. All lookups here are by primary key.
+                    prior_key, prior_reported = None, False
+                    if previous is not None:
+                        if agent_run_cancellation_won_in_connection(conn, previous.fire_id):
+                            prior_key, prior_reported = previous.prior_fingerprint, previous.prior_reported
+                        else:
+                            prior_key, prior_reported = previous.fingerprint, previous.reported
+                    same = prior_key == repeat_failure_key
+                    report = same and not prior_reported
+                    facts = dict(
+                        fingerprint=repeat_failure_key, fire_id=expected_uncanceled_run_id,
+                        reported=int(same), prior_fingerprint=prior_key, prior_reported=int(prior_reported),
+                        recovery_fire_id=None,
+                    )
+                    if previous is None:
+                        conn.execute(insert(incident).values(definition_id=values["id"], **facts))
+                    else:
+                        conn.execute(update(incident).where(match_task).values(**facts))
+            if report and run_payload is not None:
+                run_values = self._run_values(run_payload)
+                _pin_run_to_definition_agent(conn, run_values, agent_name=values.get("agent_name"))
+                enqueue_run_in_connection(conn, run_values)
+            if repeat_failure_key:
+                # Bind the notice decision to the actual command Run, never to the
+                # definition or a hypothetical escalation. A refused transaction
+                # leaves the ordinary user notice intact.
+                assert expected_uncanceled_run_id
+                if report and run_payload is None:
+                    # No maintenance Session: the normal terminal failure notice
+                    # is the report. Do not suppress it or invent an Agent turn.
+                    return True
+                key, value = (("escalation_run_id", run_payload["id"]) if report else
+                              ("quiet_command_run_id", expected_uncanceled_run_id))
+                result = conn.execute(update(agent_runs).where(
+                    agent_runs.c.id == expected_uncanceled_run_id,
+                    agent_runs.c.definition_id == values["id"],
+                    agent_runs.c.run_type == "scheduled",
+                ).values(metadata_json=func.json_set(agent_runs.c.metadata_json, f"$.{key}", value)))
+                if result.rowcount != 1:
+                    raise ValueError("repeat failure decision requires its command run")
             return True
 
         return _retry_run_update_write(self.engine, write)
@@ -4267,6 +4441,17 @@ class SQLiteBackgroundTaskStore:
             return True
 
         return _retry_run_update_write(self.engine, write)
+
+    def admit_callback_run(self, conn, payload):
+        """Insert once in the caller's registry writer, never requeue an existing Run."""
+        values = self._run_values(payload)
+        prior = conn.execute(select(agent_runs.c.session_id, agent_runs.c.source_actor).where(
+            agent_runs.c.id == values['id'])).first()
+        if prior is not None:
+            if tuple(prior) != (values['session_id'], values['source_actor']):
+                raise ValueError('callback_run_conflict')
+            return
+        enqueue_run_in_connection(conn, values)
 
     def enqueue_run(
         self,
@@ -4490,11 +4675,11 @@ class SQLiteBackgroundTaskStore:
                     and values.get("run_type") == "scheduled"
                     and definition["definition_type"] == "scheduled"
                 ):
-                    # Scheduled Task execution reloads the definition and authorizes from
-                    # its current metadata. Watch rows keep their per-run authority
-                    # snapshot because their hook request executes from the Run itself.
                     from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 
+                    metadata[TASK_FAILURE_OWNER_KEY] = snapshot_task_failure_owner(
+                        metadata, definition["session_id"], definition["session_policy"], values["id"]
+                    )
                     metadata.pop(RESOURCE_USER_CONTEXT_METADATA_KEY, None)
                 # Internal Run provenance: a definition's free-form metadata
                 # cannot claim that this enqueue owned the lifecycle transition.
@@ -4650,6 +4835,7 @@ class SQLiteBackgroundTaskStore:
                         values,
                         conn=conn,
                         run_id=str(values["id"]),
+                        run_type=values["run_type"],
                         status=values["status"],
                         source_kind=values.get("source_kind"),
                         parent_run_id=values.get("parent_run_id"),
@@ -4660,8 +4846,9 @@ class SQLiteBackgroundTaskStore:
                         # A missed fire is its own bounded event, not another failed
                         # execution in a streak of earlier manual runs.
                         notice_metadata = _json_loads(values["metadata_json"], {})
-                        notice_metadata[OWED_FAILURE_NOTICE_KEY]["schedule_missed"] = True
-                        values["metadata_json"] = _json_dumps(notice_metadata)
+                        if notice_metadata.get(OWED_FAILURE_NOTICE_KEY):
+                            notice_metadata[OWED_FAILURE_NOTICE_KEY]["schedule_missed"] = True
+                            values["metadata_json"] = _json_dumps(notice_metadata)
             enqueue_run_in_connection(conn, values)
         return {
             "agent_name": values["agent_name"],
@@ -5311,6 +5498,13 @@ class SQLiteBackgroundTaskStore:
                 counts["total"] += value
         return counts
 
+    def failure_report_accepted(self, delivery_id: str) -> bool:
+        """Native acceptance, unlike an outbox enqueue, proves the Agent got the report."""
+        with self.engine.connect() as conn:
+            return conn.execute(
+                select(message_deliveries.c.state).where(message_deliveries.c.id == delivery_id)
+            ).scalar_one_or_none() == "accepted"
+
     def get_run(self, run_id: str) -> Optional[dict[str, Any]]:
         from core.notification_categories import category_expression
 
@@ -5534,6 +5728,18 @@ class SQLiteBackgroundTaskStore:
                 )
                 payload = None
             else:
+                # Upgrade queued failure hooks in the claim transaction, before
+                # admission compares its target against this durable Session id.
+                # A Delivery already attached is the owner, not work to retarget.
+                route = {}
+                if row["run_type"] == "task_escalation" or (
+                    row["run_type"] == "watch" and is_watch_failure_report("watch", _json_loads(row["metadata_json"], {}))
+                ):
+                    if row["delivery_id"]:
+                        return None
+                    route = dict(session_policy="existing", legacy_session_key=None, post_to=None, deliver_key=None,
+                                 session_id=failure_owner_session_id(row["session_id"], row["session_policy"],
+                                                                     _json_loads(row["metadata_json"], {})))
                 result = conn.execute(
                     update(agent_runs)
                     .where(agent_runs.c.id == run_id)
@@ -5543,6 +5749,7 @@ class SQLiteBackgroundTaskStore:
                         started_at=started_at,
                         pid=None,
                         updated_at=started_at,
+                        **route,
                     )
                 )
                 if not result.rowcount:
@@ -5668,8 +5875,10 @@ class SQLiteBackgroundTaskStore:
         run_id: str,
         key: str,
         value: Optional[dict[str, Any]],
+        *,
+        also_set: Optional[dict[str, Any]] = None,
     ) -> bool:
-        """Set (or drop) ONE key on a ``running`` run's metadata document.
+        """Set (or drop) a key and its associated facts on a ``running`` run.
 
         Restricted to ``running`` rows because every caller is an in-flight execution
         describing itself: a terminal run's worker is by definition already gone, and
@@ -5700,6 +5909,7 @@ class SQLiteBackgroundTaskStore:
                 metadata.pop(key, None)
             else:
                 metadata[key] = dict(value)
+            metadata.update(also_set or {})
             result = conn.execute(
                 update(agent_runs)
                 .where(agent_runs.c.id == run_id)
@@ -5722,27 +5932,6 @@ class SQLiteBackgroundTaskStore:
 
         return self.merge_running_run_metadata(
             run_id, COMMAND_WORKER_METADATA_KEY, identity
-        )
-
-    def record_command_snapshot(
-        self,
-        run_id: str,
-        snapshot: Optional[dict[str, Any]],
-    ) -> bool:
-        """Re-stamp what this run is ABOUT TO RUN, over what its enqueue predicted.
-
-        The enqueue writes the snapshot from the definition row as it stood then, but
-        the executor re-reads the definition after claiming the run -- so an edit
-        committed in the enqueue-to-claim window left the run naming command A while
-        command B ran, and the notice, the escalation prompt and the Workbench run
-        detail all repeated that wrong answer with the authority of a snapshot.
-
-        Called from the execution path with the exact definition instance being
-        executed, which is the only object that can settle the question.
-        """
-
-        return self.merge_running_run_metadata(
-            run_id, COMMAND_SNAPSHOT_METADATA_KEY, snapshot
         )
 
     def list_running_command_workers(self) -> list[dict[str, Any]]:
@@ -6486,6 +6675,7 @@ class SQLiteBackgroundTaskStore:
                         terminal_values,
                         conn=conn,
                         run_id=run_id,
+                        run_type=terminal_row["run_type"],
                         status=status,
                         source_kind=terminal_row["source_kind"],
                         parent_run_id=terminal_row["parent_run_id"],
@@ -7112,6 +7302,7 @@ class SQLiteBackgroundTaskStore:
                     values,
                     conn=conn,
                     run_id=run_id,
+                    run_type=row["run_type"],
                     status=status,
                     source_kind=row["source_kind"],
                     parent_run_id=row["parent_run_id"],
@@ -7127,6 +7318,15 @@ class SQLiteBackgroundTaskStore:
                 )
                 if transition.rowcount:
                     written_status = status
+                    if status == "succeeded" and row["run_type"] == "scheduled" and exit_code == 0:
+                        # Clear only the incident that named this fire as a possible
+                        # recovery. A canceled/losing settle or an older Run cannot
+                        # erase another fire's evidence; both writes roll back together.
+                        incident = command_failure_incidents
+                        conn.execute(incident.delete().where(
+                            incident.c.definition_id == row["definition_id"],
+                            incident.c.recovery_fire_id == run_id,
+                        ))
                     _defer_run_ids_updated_from_connection(conn, [run_id])
                     break
                 if final_attempt:
@@ -7384,6 +7584,7 @@ class SQLiteBackgroundTaskStore:
                     values,
                     conn=conn,
                     run_id=run_id,
+                    run_type=row["run_type"],
                     status=status,
                     source_kind=row["source_kind"],
                     parent_run_id=row["parent_run_id"],
@@ -7627,6 +7828,7 @@ class SQLiteBackgroundTaskStore:
                     values,
                     conn=conn,
                     run_id=run_id,
+                    run_type=row["run_type"],
                     status=status,
                     source_kind=row["source_kind"],
                     parent_run_id=row["parent_run_id"],

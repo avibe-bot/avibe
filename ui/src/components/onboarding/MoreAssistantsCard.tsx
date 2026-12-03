@@ -1,22 +1,13 @@
-import { ChevronDown, LayoutGrid } from 'lucide-react';
+import { useEffect, useId, useState, type ReactNode } from 'react';
+import { ChevronDown } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { getBackendUiMeta } from '@/lib/agentBackends';
 import { BackendIcon } from '../visual';
-import { Button } from '../ui/button';
-import { Card } from '../ui/card';
 import type { AssistantId } from './collaborationTimeline';
+import { mediaQuery } from './setupHandoff';
 
-/**
- * The CLI assistants, folded (ui/design: setup/assistants/default).
- *
- * A new user needs one thing on this screen: an assistant with a model. Vibey is that
- * assistant, so its card stays as it is and the others wait behind this one. Folded is
- * not hidden: each assistant is named here with whether it is switched on, or that its
- * card has an error to read, so an assistant that is already enabled — and can already
- * open the workspace — or one that failed is never a state the person cannot see.
- */
-/** What a folded assistant's line says: on, off, or that its card has something to fix. */
+/** What a folded assistant's chip says: on, off, or that its row has something to fix. */
 export type FoldedAssistantState = 'enabled' | 'notEnabled' | 'attention';
 
 const STATE_LABEL = {
@@ -25,38 +16,137 @@ const STATE_LABEL = {
   attention: 'onboarding.setup.moreAssistantsAttention',
 } as const;
 
-export function MoreAssistantsCard({ backends, state, onShow }: {
+/**
+ * Quiet reversible disclosure row at the bottom of the grouped "Other assistants"
+ * container (Proposal A). Holds less-used assistants (OpenCode) and provides the
+ * structural slot for future ACP Agents, with smooth height + fade open/close motion
+ * matching Avibe's disclosure tokens and full reduced-motion support.
+ */
+export function MoreAssistantsCard({
+  backends,
+  state,
+  expanded,
+  onToggle,
+  children,
+}: {
   backends: readonly AssistantId[];
   state: (backend: AssistantId) => FoldedAssistantState;
-  onShow: () => void;
+  expanded: boolean;
+  onToggle: () => void;
+  children: ReactNode;
 }) {
   const { t } = useTranslation();
+  const panelId = useId();
+  const chipsId = useId();
+  const reduced = mediaQuery('(prefers-reduced-motion: reduce)');
+  // Keep children mounted during the closing height transition while keeping closed
+  // rows out of the accessibility tree (`inert` + unmounted once collapsed).
+  const [prevExpanded, setPrevExpanded] = useState(expanded);
+  const [closing, setClosing] = useState(false);
+  const [visualOpen, setVisualOpen] = useState(expanded);
+  const [settled, setSettled] = useState(expanded);
+
+  if (expanded !== prevExpanded) {
+    setPrevExpanded(expanded);
+    if (expanded) {
+      const immediate = reduced || typeof window.requestAnimationFrame !== 'function';
+      setClosing(false);
+      setVisualOpen(immediate);
+      setSettled(immediate);
+    } else {
+      setVisualOpen(false);
+      setSettled(false);
+      setClosing(!reduced);
+    }
+  }
+
+  useEffect(() => {
+    if (!expanded || visualOpen || reduced || typeof window.requestAnimationFrame !== 'function') return;
+    // Two frames guarantee the browser commits the 0fr start box before opening to 1fr.
+    let inner = 0;
+    const outer = window.requestAnimationFrame(() => {
+      inner = window.requestAnimationFrame(() => setVisualOpen(true));
+    });
+    return () => {
+      window.cancelAnimationFrame(outer);
+      if (inner) window.cancelAnimationFrame(inner);
+    };
+  }, [expanded, visualOpen, reduced]);
+
+  useEffect(() => {
+    if (!expanded || !visualOpen || settled) return;
+    const timer = window.setTimeout(() => setSettled(true), 480);
+    return () => window.clearTimeout(timer);
+  }, [expanded, visualOpen, settled]);
+
+  useEffect(() => {
+    if (expanded || !closing) return;
+    const timer = window.setTimeout(() => setClosing(false), 380);
+    return () => window.clearTimeout(timer);
+  }, [expanded, closing]);
+
   const title = t('onboarding.setup.moreAssistants');
+  const toggleLabel = t(expanded ? 'onboarding.setup.moreAssistantsHide' : 'onboarding.setup.moreAssistantsShow');
+
   return (
-    <Card className="onboarding-assistant onboarding-more-assistants" aria-label={title}>
-      <div className="onboarding-card-identity">
-        <span className="onboarding-card-logo onboarding-more-assistants-logo"><LayoutGrid aria-hidden="true" /></span>
-        <h3 className="onboarding-card-name">{title}</h3>
-      </div>
-      <div className="onboarding-assistant-body">
-        <p className="onboarding-assistant-note">{t('onboarding.setup.moreAssistantsNote')}</p>
-        <ul className="onboarding-more-assistants-list">
-          {backends.map((backend) => (
-            <li key={backend} data-backend={backend}>
-              <BackendIcon backend={backend} size={18} variant="brand" aria-hidden="true" />
-              <span className="onboarding-more-assistants-name">{getBackendUiMeta(backend).label}</span>
-              <span className="onboarding-more-assistants-state" data-state={state(backend)}>
-                {t(STATE_LABEL[state(backend)])}
-              </span>
-            </li>
-          ))}
-        </ul>
-        <div className="onboarding-assistant-actions">
-          <Button type="button" variant="secondary" className="onboarding-method-row" aria-expanded={false} onClick={onShow}>
-            <ChevronDown size={16} />{t('onboarding.setup.moreAssistantsShow')}
-          </Button>
+    <div className="onboarding-more-disclosure" data-expanded={expanded}>
+      <button
+        type="button"
+        className="onboarding-more-trigger"
+        aria-expanded={expanded}
+        aria-controls={panelId}
+        aria-label={toggleLabel}
+        aria-describedby={!expanded && backends.length > 0 ? chipsId : undefined}
+        onClick={onToggle}
+      >
+        <span className="onboarding-more-trigger-lead">
+          <ChevronDown size={15} className="onboarding-more-chevron" aria-hidden="true" />
+          <span className="onboarding-more-title">{title}</span>
+          {!expanded && (
+            <span id={chipsId} className="onboarding-more-chips">
+              {backends.map((backend) => {
+                const status = state(backend);
+                return (
+                  <span key={backend} className="onboarding-more-chip" data-backend={backend} data-state={status}>
+                    <BackendIcon backend={backend} size={13} variant="brand" aria-hidden="true" />
+                    <span>{getBackendUiMeta(backend).label}</span>
+                    {status !== 'notEnabled' && (
+                      <span className="onboarding-more-chip-state" data-state={status}>
+                        {t(STATE_LABEL[status])}
+                      </span>
+                    )}
+                  </span>
+                );
+              })}
+            </span>
+          )}
+        </span>
+        <span className="onboarding-more-action" aria-hidden="true">
+          {t(expanded ? 'onboarding.setup.moreAssistantsCollapse' : 'onboarding.setup.moreAssistantsExpand')}
+        </span>
+      </button>
+
+      <div
+        id={panelId}
+        className="onboarding-more-panel"
+        data-open={expanded && (reduced || visualOpen)}
+        data-settled={expanded && settled}
+        aria-hidden={!expanded || undefined}
+        inert={!expanded || undefined}
+        onTransitionEnd={(event) => {
+          if (event.target !== event.currentTarget) return;
+          if (expanded) setSettled(true);
+          else setClosing(false);
+        }}
+      >
+        <div className="onboarding-more-panel-inner">
+          {(expanded || closing) && (
+            <div className="onboarding-more-panel-rows">
+              {children}
+            </div>
+          )}
         </div>
       </div>
-    </Card>
+    </div>
   );
 }

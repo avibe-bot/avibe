@@ -73,7 +73,10 @@ const newVendors = (): HostedWebSearchToolStatus => ({
   service_vendors: ACTIVE_SEARCH.service_vendors!.map((vendor) => ({ ...vendor, source_ids: [] })),
 });
 
-afterEach(() => { cleanup(); vi.restoreAllMocks(); localStorage.clear(); });
+// Local noon keeps the displayed cooldown on December 1 in every time zone.
+const COOLDOWN_UNTIL = new Date(2026, 11, 1, 12).toISOString();
+
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); localStorage.clear(); });
 
 describe('search service activation and mixed order', () => {
   it.each(['en', 'zh'])('exposes service order, native preference and add entry points on the active read in %s', async (lng) => {
@@ -258,8 +261,9 @@ describe('search service activation and mixed order', () => {
   });
 
   it('shows keyless cooldown and retries through the built-in route without credential wording', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 10, 28, 12) });
     const candidate = KEYLESS_ACTIVE_SEARCH.executor_candidates.find((row) => row.source_id === 'src_exakeyless')!;
-    const tool = { ...KEYLESS_ACTIVE_SEARCH, executor_candidates: KEYLESS_ACTIVE_SEARCH.executor_candidates.map((row) => row.source_id === candidate.source_id ? { ...row, cooldown_until: '2026-12-01T10:00:00Z' } : row) };
+    const tool = { ...KEYLESS_ACTIVE_SEARCH, executor_candidates: KEYLESS_ACTIVE_SEARCH.executor_candidates.map((row) => row.source_id === candidate.source_id ? { ...row, cooldown_until: COOLDOWN_UNTIL } : row) };
     const view = tab(tool);
     const row = document.querySelector('[data-executor="src_exakeyless"]') as HTMLElement;
     expect(row.textContent).toContain('Rate-limited · retry later');
@@ -352,7 +356,8 @@ describe('search Source detail', () => {
     expect(onOpenUsage).toHaveBeenCalledOnce();
   });
 
-  it.each([null, '2026-12-01T10:00:00Z'])('offers retry exactly when cooldown_until=%s on both row and detail', async (cooldown_until) => {
+  it.each([null, COOLDOWN_UNTIL])('offers retry exactly when cooldown_until=%s on both row and detail', async (cooldown_until) => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 10, 28, 12) });
     const candidate: HostedServiceExecutorCandidate = { ...(ACTIVE_SEARCH.executor_candidates[1] as HostedServiceExecutorCandidate), cooldown_until };
     const tool = { ...ACTIVE_SEARCH, executor_candidates: [candidate] };
     const view = tab(tool);
@@ -366,6 +371,7 @@ describe('search Source detail', () => {
     const panel = detail(SEARCH_SOURCES[1], tool);
     if (cooldown_until === null) expect(screen.queryByRole('button', { name: 'Retry now' })).toBeNull();
     else {
+      expect(screen.getByText(/Paused until 12-01/)).toBeTruthy();
       await userEvent.click(screen.getByRole('button', { name: 'Retry now' }));
       expect(panel.onRetryService).toHaveBeenCalledWith('src_exa000001');
     }
@@ -554,5 +560,80 @@ describe('keyless identity is the synthetic row, not a source id', () => {
     detail(builtinSearchSource('src_acmekeyless', tool)!, tool);
     expect(screen.queryByRole('button', { name: 'Replace key' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Remove' })).toBeNull();
+  });
+});
+
+describe('catalog-declared vendor privacy disclosure', () => {
+  const keenablePrivacy = { provider: 'Keenable', url: 'https://docs.keenable.ai/data-privacy' };
+  const keenableVendors = (): HostedSearchServiceVendor[] => [
+    {
+      id: 'keenable', name: 'Keenable', results_max: 50,
+      price: { unit: 'search', usd_per_1k: 4, extra: [], as_of: '2026-11-28', url: 'https://docs.keenable.ai/pricing' },
+      free_tier: null, source_ids: [], privacy: keenablePrivacy,
+      facts: { tool_only: true, auto_enroll: false, free_check: false },
+    },
+    {
+      id: 'keenable-public', name: 'Keenable (free)', results_max: 50,
+      price: { unit: 'search', usd_per_1k: 0, extra: [], as_of: '2026-11-28', url: 'https://docs.keenable.ai/api-reference/search' },
+      free_tier: 'Free; IP rate-limited', source_ids: ['src_keenablekeyless'],
+      endpoint: 'https://api.keenable.ai/v1/search/public', privacy: keenablePrivacy,
+      facts: { tool_only: true, auto_enroll: false, free_check: false, built_in: true, requires_setup: false, default_enabled: false },
+    },
+  ];
+  const toolWithKeenable = (keyedSourceIds: string[] = []): HostedWebSearchToolStatus => ({
+    ...KEYLESS_ACTIVE_SEARCH,
+    service_vendors: [
+      ...KEYLESS_ACTIVE_SEARCH.service_vendors!,
+      ...keenableVendors().map((vendor) => (vendor.id === 'keenable' ? { ...vendor, source_ids: keyedSourceIds } : vendor)),
+    ],
+  });
+
+  it.each(['en', 'zh'] as const)('shows the quiet privacy line and link in Add search service and Service detail, not repeated in Add API key (%s)', async (lng) => {
+    const locale = i18n.cloneInstance({ lng });
+    const note = locale.t('settings.models.searchServices.privacyNote', { provider: 'Keenable' }) as string;
+    const linkLabel = locale.t('settings.models.searchServices.privacyPolicy') as string;
+    const tool = toolWithKeenable();
+
+    const { onEnableService } = addDialog(tool, lng);
+    for (const regionName of ['Keenable', locale.t('settings.models.searchServices.vendorName.keenable-public') as string]) {
+      const card = screen.getByRole('region', { name: regionName });
+      expect(within(card).getByText(note)).toBeTruthy();
+      const link = within(card).getByRole('link', { name: linkLabel });
+      expect(link.getAttribute('href')).toBe(keenablePrivacy.url);
+    }
+    const freeCard = screen.getByRole('region', { name: locale.t('settings.models.searchServices.vendorName.keenable-public') as string });
+    expect(freeCard.textContent).toContain('api.keenable.ai');
+    await userEvent.click(within(freeCard).getByRole('button', { name: locale.t('settings.models.searchServices.use') as string }));
+    expect(onEnableService).toHaveBeenCalledExactlyOnceWith('src_keenablekeyless');
+
+    // Opening Add API key for keyed Keenable does not repeat the privacy line.
+    await userEvent.click(screen.getByRole('button', { name: locale.t('settings.models.searchServices.addVendor', { vendor: 'Keenable' }) as string }));
+    expect(screen.queryByText(note)).toBeNull();
+    expect(screen.getByText(locale.t('settings.models.searchServices.noFreeCheck') as string)).toBeTruthy();
+    cleanup();
+
+    // Service detail shows the privacy line and link for both built-in keyless and keyed Keenable.
+    render(wrap(<SourceDetailPanel source={builtinSearchSource('src_keenablekeyless', tool)!} hostedTools={readyRegion({ tools: [tool] })} onSaveSearch={vi.fn()} onRetryService={vi.fn()} serviceView trackMutation={(work) => work(builtinSearchSource('src_keenablekeyless', tool)!, { source: vi.fn().mockResolvedValue(null), gone: vi.fn().mockResolvedValue(null), unread: vi.fn().mockResolvedValue(null), release: vi.fn(), readInventory: vi.fn().mockResolvedValue({ snapshot: 1, sources: [] }) })} onReauth={vi.fn()} onMutationCommitted={async (commit) => { await commit.settle(); }} />, lng));
+    expect(screen.getByText(note)).toBeTruthy();
+    expect(screen.getByRole('link', { name: linkLabel }).getAttribute('href')).toBe(keenablePrivacy.url);
+    cleanup();
+
+    const keyedSource: Source = { ...SEARCH_SOURCES[1], id: 'src_keenable1', vendor: 'keenable', display_name: 'Keenable' };
+    const keyedTool = toolWithKeenable([keyedSource.id]);
+    render(wrap(<SourceDetailPanel source={keyedSource} hostedTools={readyRegion({ tools: [keyedTool] })} onSaveSearch={vi.fn()} onRetryService={vi.fn()} serviceView trackMutation={(work) => work(keyedSource, { source: vi.fn().mockResolvedValue(null), gone: vi.fn().mockResolvedValue(null), unread: vi.fn().mockResolvedValue(null), release: vi.fn(), readInventory: vi.fn().mockResolvedValue({ snapshot: 1, sources: [keyedSource] }) })} onReauth={vi.fn()} onMutationCommitted={async (commit) => { await commit.settle(); }} />, lng));
+    expect(screen.getByText(note)).toBeTruthy();
+    expect(screen.getByRole('link', { name: linkLabel }).getAttribute('href')).toBe(keenablePrivacy.url);
+  });
+
+  it('ignores non-https privacy URLs instead of rendering an unsafe link', () => {
+    const tool: HostedWebSearchToolStatus = {
+      ...KEYLESS_ACTIVE_SEARCH,
+      service_vendors: [{
+        ...keenableVendors()[0],
+        privacy: { provider: 'Unsafe', url: 'javascript:alert(1)' },
+      }],
+    };
+    addDialog(tool);
+    expect(screen.queryByRole('link', { name: 'Data & privacy' })).toBeNull();
   });
 });

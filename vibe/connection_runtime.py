@@ -40,9 +40,11 @@ def delegated_direct_change(authority, enabled):
             if config.remote_access.vibe_cloud.direct != enabled:
                 cs.journal.supersede(config, {'direct'})
                 cs.journal.begin(config, 'direct', enabled)
-                config.remote_access.vibe_cloud.direct = enabled
+                config.remote_access.vibe_cloud.set_path_choice("direct", enabled)
                 config.save()
                 cs.journal.finish(cs.journal.load(config), 'applied', 'delegated_cli')
+            elif config.remote_access.vibe_cloud.set_path_choice('direct', enabled):
+                config.save()  # a reaffirmed default is now an explicit choice
             return {'ok': True, 'accepted': False}
         expected = cs.binding(config)
         origin = tunnel.origin_service_for_pairing(config)
@@ -185,6 +187,8 @@ def prepare(actor, key, new):
             old = state['operation'] or {}
             if old.get('setting') == key and old['state'] != 'restoring':
                 raise cs.ConnectionError('connection_change_busy')
+            if key in cs.SWITCHES and config.remote_access.vibe_cloud.set_path_choice(cs.FIELDS[key], new):
+                config.save()  # provenance only; no transport operation or pin cancellation
             return None  # reaffirming a value does not cancel an in-flight pin retry
         if key in cs.SWITCHES:
             _switch_gate(actor, config, key, new)
@@ -274,7 +278,7 @@ def apply(actor, reservation):
                 _bound(actor, config)
                 cs.journal.applying(config, op_id)
                 _switch_gate(actor, config, key, new)
-                setattr(config.remote_access.vibe_cloud, cs.FIELDS[key], new)
+                config.remote_access.vibe_cloud.set_path_choice(cs.FIELDS[key], new)
                 config.save()
                 cs.journal.finish(cs.journal.load(config), 'applied', 'saved')
                 direct_lifecycle.notify_config_changed(config)
@@ -563,7 +567,7 @@ def _request_identity():
         return None
 
 
-def observe_pins(window, config, *, active, pid_state, sample, interval_seconds):
+def observe_pins(window, config, *, active, pid_state, sample, interval_seconds, allow_trial=True):
     pins = {k: cs.value(config, k) for k, auto in cs.AUTOMATIC.items() if cs.value(config, k) != auto} if config and _requested(config) else {}
     request = _request_identity() if pins else None
     identity = (cs.relay_pairing(config), tuple(pins.items()), request) if request else None
@@ -581,7 +585,7 @@ def observe_pins(window, config, *, active, pid_state, sample, interval_seconds)
                 break
     # One missed scrape spans two ticks plus normal scheduling jitter. A third
     # unobserved interval is a genuine gap, not evidence of continuous loss.
-    if not window.observe(identity, disconnected=down, max_gap=2.5 * interval_seconds):
+    if not window.observe(identity, disconnected=down, max_gap=2.5 * interval_seconds) or not allow_trial:
         return
     with tunnel._connector_lifecycle(timeout=0), tunnel._RECOVERY_LOCK, config_file_lock():
         live = V2Config.load()
@@ -917,9 +921,13 @@ def start():
             return
         home = paths.get_state_dir()
         def run():
+            from vibe import service_claim_binding
+
             backoff = 1
             while paths.get_state_dir() == home:
                 _wake.clear()
+                if (observe := service_claim_binding.current()) is not None:
+                    observe()  # independent of any settings journal or Desktop reply
                 try:
                     _consume_pin_attempt()
                     idle = recover()

@@ -30,6 +30,9 @@ export function DesktopAccountRowView({ state, onPresent, localUpdater, instance
   // button and as far from its left edge as from its top and bottom, 10 px each (Max, 2026-11-22 13:15).
   // A long name truncates; no hover tip, not even for a truncated name (Max, 2026-11-20): the label is
   // the button's name.
+  // One click, Enter or Space goes straight to the page: Instances when signed in (owner, 2026-11-28, as
+  // on the iPhone), sign-in otherwise. Nothing opens in between, so the button promises no menu: no
+  // chevron and no expansion state. The account and its sign-out are on the Instances page.
   const accountTrigger = <button data-account-trigger type="button" onClick={() => onPresent(signedIn ? 'instances' : 'account')}
     className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md pl-2.5 pr-3 text-left text-xs font-medium text-foreground transition-colors hover:bg-field-hover active:bg-field-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background">
     {/* A fixed 10 px slot centred on the button, not on the name's letters. The icon fills its box where
