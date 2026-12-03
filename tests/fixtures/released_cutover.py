@@ -166,7 +166,7 @@ def exercise(home, role, guard=None):
         from storage import device_cutover as cut
         from tests.fixtures.cutover_admission import seal_main
         if role == 'pair-copy-prepare':
-            mobile_store.MobileStore()
+            assert mobile_store.mobile_store_path().is_file()
             seal_main(guard, stamp=False)
             return
         if role == 'pair-copy-interrupt':
