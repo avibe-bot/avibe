@@ -34,7 +34,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.model_hub_failure_signature import digest, failure_signature  # noqa: E402
+from scripts.model_hub_failure_signature import digest, failure_components, failure_signature  # noqa: E402
 from core import model_hub_engine_channel as channel  # noqa: E402
 from core.model_hub_engine_manifest import (  # noqa: E402
     EXPECTED_PLATFORMS,
@@ -507,9 +507,12 @@ def junit_summary(report: Path) -> dict[str, int]:
     return {"tests": len(cases), "failed": failed, "skipped": skipped}
 
 
-def compare_released_cases(baseline: Path, candidate: Path, *, diagnostics: Path | None = None) -> dict[str, list[str]]:
+def compare_released_cases(baseline: Path, candidate: Path, *, diagnostics: Path | None = None,
+                           components: Path | None = None) -> dict[str, list[str]]:
     """Compare the complete case inventories; a missing test is not a fix."""
-    def observations(report: Path) -> dict[str, tuple[str, ...]]:
+    component_rows = {}
+
+    def observations(report: Path, side: str) -> dict[str, tuple[str, ...]]:
         cases = {}
         try:
             root = ElementTree.parse(report).getroot()
@@ -529,6 +532,8 @@ def compare_released_cases(baseline: Path, candidate: Path, *, diagnostics: Path
                     raise QualificationError('collection/setup/teardown error: ' + key)
                 if node.tag == 'failure':
                     cases[key] = ('failure', *failure_signature(node))
+                    if components is not None:
+                        component_rows.setdefault(digest(key), {})[side] = failure_components(node, group)
                 else:
                     cases[key] = ('skipped', digest([node.get('type'), node.get('message')]))
             else:
@@ -537,7 +542,9 @@ def compare_released_cases(baseline: Path, candidate: Path, *, diagnostics: Path
             raise QualificationError('empty comparison JUnit')
         return cases
 
-    before, after = observations(baseline), observations(candidate)
+    before, after = observations(baseline, 'baseline'), observations(candidate, 'candidate')
+    if components is not None:
+        components.write_text(json.dumps(component_rows, sort_keys=True, indent=2) + '\n', encoding='utf-8')
     if diagnostics is not None:
         diagnostics.write_text(json.dumps([
             {'case': name, 'baseline': before.get(name), 'candidate': after.get(name)}
@@ -1254,6 +1261,7 @@ def _build_parser() -> argparse.ArgumentParser:
     for side in ("baseline", "candidate"):
         compare.add_argument(f"--{side}", type=Path, required=True)
         compare.add_argument(f"--{side}-exit", type=int, choices=(0, 1), required=True)
+    compare.add_argument("--components", type=Path)
     compare.add_argument("--diagnostics", type=Path)
     compare.add_argument("--output", type=Path, required=True)
 
@@ -1321,7 +1329,8 @@ def main(argv: list[str] | None = None) -> int:
             for report, code in ((args.baseline, args.baseline_exit), (args.candidate, args.candidate_exit)):
                 if code != int(junit_summary(report)['failed'] > 0):
                     raise QualificationError('pytest exit code disagrees with recorded test outcomes')
-            delta = compare_released_cases(args.baseline, args.candidate, diagnostics=args.diagnostics)
+            delta = compare_released_cases(args.baseline, args.candidate, diagnostics=args.diagnostics,
+                                           components=args.components)
             args.output.write_text(json.dumps(delta, indent=2) + '\n', encoding='utf-8')
             summary = os.environ.get('GITHUB_STEP_SUMMARY')
             if summary:
