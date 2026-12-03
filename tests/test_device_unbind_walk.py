@@ -91,6 +91,17 @@ def test_hosted_unbind_on_started_home(install, tmp_path, monkeypatch, populated
         assert result['ok'], result.get('error')
         config = V2Config.load()
         assert config.remote_access.vibe_cloud.instance_id == 'inst_B'
+        # The redeem response established a new installation. Answer for that
+        # instance, not the retired phone's issuer, without changing its credentials.
+        from types import SimpleNamespace
+        from vibe import permissions
+        from tests.test_instance_device_registry import mock_device_access
+        def rebound_permissions(cfg):
+            assert cfg.remote_access.vibe_cloud.instance_id == 'inst_B'
+            return SimpleNamespace(source='live', projection={
+                'instance': {'id': 'inst_B'}, 'access': {'owner': {'user_id': 'owner', 'email': 'owner@test.invalid'}}})
+        monkeypatch.setattr(permissions, '_get_current_permissions', rebound_permissions)
+        mock_device_access(monkeypatch, {'owner': ('owner', 'owner')})
         env = signed_phones(config)
         phone, _ = env.add('rebound-phone')
         assert devices.health_status(env.ctx) == {'read_allowed': True, 'connected': False, 'metrics': {}}
