@@ -38,7 +38,7 @@ def test_save_requires_matching_trial_and_removal_preserves_routing_identity(tmp
     assert evidence["trial_id"] and evidence["offers_models"] is has_menu
     saved = {"name": "First name", "command": cmd, "trial_id": evidence["trial_id"]}
     refused = client.post(BASE, headers=headers, json={**saved, "command": "not-the-tested-command"})
-    assert refused.status_code == 409 and applied == []
+    assert refused.status_code == 409 and refused.get_json()["error"] == "trial_expired" and applied == []
     assert client.get(BASE).get_json() == {"ok": True, "assistants": []}
     created = client.post(BASE, headers=headers, json=saved)
     assert created.status_code == 200

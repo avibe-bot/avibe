@@ -24,7 +24,7 @@ def apply_settings(method: str, backend: str | None, payload: dict, actor: tuple
     if method in {"POST", "PATCH"}:
         if set(payload) - {"name", "enabled", "command", "trial_id"} or not payload:
             raise SettingsError("invalid_request", 400)
-        if method == "POST" and not {"name", "command", "trial_id"} <= payload.keys():
+        if method == "POST" and not {"name", "command"} <= payload.keys():
             raise SettingsError("invalid_request", 400)
         if "name" in payload and not isinstance(payload["name"], str):
             raise SettingsError("invalid_name", 400)
@@ -41,7 +41,8 @@ def apply_settings(method: str, backend: str | None, payload: dict, actor: tuple
         token = payload.get("trial_id")
         verified = receipts.verify(token, actor, argv) if isinstance(token, str) else None
         if verified is None:
-            raise SettingsError("trial_required", 409)
+            # Do not reveal whether a presented receipt belonged to a different actor or argv.
+            raise SettingsError("trial_expired", 409)
         checked = registry.CheckedCommand(payload["command"], verified.can_resume, json.loads(verified.models_json))
     try:
         ensure_sqlite_state()
