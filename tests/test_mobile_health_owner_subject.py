@@ -370,22 +370,28 @@ def test_migration_transaction_rolls_back_and_retries(store, mobile_http):
     assert mobile_health.current_identity(MobileStore(store.path))['owner_subject'] == SUBJECT
 
 
-def test_pending_pairing_registry_proves_request_and_code(store, mobile_http):
-    from storage.device_health_tickets import digest
-    _, projection = mobile_http
-    req, _ = store.create_request('health.connect', IDENTITY)
-    code = store.issue_pairing(req['id'], IDENTITY)
-    from storage.importer import ensure_sqlite_state
-    ensure_sqlite_state()
-    with get_cached_sqlite_engine().begin() as conn:
-        conn.execute(insert(device_health_links).values(mobile_id='reserved', subject=SUBJECT,
-                     binding=device_binding(V2Config.load()), device_id='phone', linked_at='2026-11-18',
-                     code_hash=digest(code['pairing_code'])))
-    projection['access']['owner']['user_id'] = SUBJECT
-    identity = mobile_health.current_identity(store)
-    result = store.pair(dict(pairing_code=code['pairing_code'], device_name='Synthetic',
-                            platform='ios', app_version='1', metrics=['steps']), identity)
-    assert store.authenticate(result['credential'], identity)['owner_subject'] == SUBJECT
+def test_pending_released_code_is_not_a_completed_enrollment(prepare_moved_device, monkeypatch):
+    from sqlalchemy import select
+    from storage import device_health_source, device_legacy_health
+
+    source = prepare_moved_device('index-reserved')
+    config = V2Config.load()
+    _live_owner(monkeypatch, config, 'owner', None)
+    store = source.mobile_store()
+    with get_cached_sqlite_engine().connect() as reg:
+        assoc = reg.execute(select(device_health_links)).mappings().one()
+    assert assoc['subject'] == 'owner' and assoc['binding'] == device_binding(config)
+    with store.transaction(read_only=True) as db:
+        request, = db.execute('SELECT r.id FROM requests r JOIN pairings p ON p.request_id=r.id '
+                              'WHERE p.code_hash=?', (assoc['code_hash'],)).fetchone()
+        assert request and not db.execute('SELECT 1 FROM devices').fetchone()
+    with device_legacy_health.prepared_health_index(source) as index, devices._live_transaction() as (reg, owner, now, _):
+        assert not index(reg, owner)
+        assert device_health_source.current(reg, owner, now).legacy is None
+    with store.transaction(read_only=True) as db:
+        assert not db.execute('SELECT 1 FROM devices').fetchone()
+        assert db.execute('SELECT 1 FROM pairings WHERE request_id=? AND code_hash=?',
+                          (request, assoc['code_hash'])).fetchone()
 
 
 def test_concurrent_enrollment_fences_delayed_subject_answer(store, mobile_http, monkeypatch):
