@@ -118,6 +118,13 @@ final class InstanceSessionCopyTests: XCTestCase {
         }
     }
 
+    /// What a test is waiting for when WebKit has not finished an operation
+    /// within a web content launch's time.
+    private struct WebKitSilent: Error, CustomStringConvertible {
+        let message: String
+        var description: String { message }
+    }
+
     @MainActor
     private final class FirstAnswer<Value: Sendable> {
         var continuation: CheckedContinuation<Value?, Never>?
@@ -128,11 +135,8 @@ final class InstanceSessionCopyTests: XCTestCase {
         }
     }
 
-    /// One answer of a WebKit cookie store, or `CookieStoreSilent` naming
-    /// what was asked: a store that stops answering ends the test with its
-    /// name instead of holding it to the execution allowance.
-    private static func answer<Value: Sendable>(
-        _ asked: String,
+    private static func withinLaunch<Value: Sendable>(
+        onTimeout error: Error,
         _ ask: (@escaping @MainActor @Sendable (Value) -> Void) -> Void
     ) async throws -> Value {
         let first = FirstAnswer<Value>()
@@ -150,9 +154,78 @@ final class InstanceSessionCopyTests: XCTestCase {
             }
         }
         guard let value else {
-            throw CookieStoreSilent(asked: asked)
+            throw error
         }
         return value
+    }
+
+    /// One answer of a WebKit cookie store, or `CookieStoreSilent` naming
+    /// what was asked: a store that stops answering ends the test with its
+    /// name instead of holding it to the execution allowance.
+    private static func answer<Value: Sendable>(
+        _ asked: String,
+        _ ask: (@escaping @MainActor @Sendable (Value) -> Void) -> Void
+    ) async throws -> Value {
+        try await withinLaunch(onTimeout: CookieStoreSilent(asked: asked), ask)
+    }
+
+    /// Loads a trivial page in a `WKWebsiteDataStore` so WebKit brings up the
+    /// store's networking session before any cookie IPC, matching production
+    /// order (`InstanceSessionCopy`: the client copies after its document has
+    /// loaded, and the account store already has a live page).
+    @MainActor
+    private final class StoreActivation: NSObject, WKNavigationDelegate {
+        private var finish: (@MainActor @Sendable (Result<Void, Error>) -> Void)?
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation?) {
+            finish?(.success(()))
+            finish = nil
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation?, withError error: Error) {
+            finish?(.failure(error))
+            finish = nil
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFailProvisionalNavigation navigation: WKNavigation?,
+            withError error: Error
+        ) {
+            finish?(.failure(error))
+            finish = nil
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            finish?(.failure(WebKitSilent(message: "WebKit's web content process terminated during store activation")))
+            finish = nil
+        }
+
+        static func activate(
+            _ store: WKWebsiteDataStore,
+            named label: String,
+            baseURL: URL
+        ) async throws -> WKWebView {
+            let configuration = WKWebViewConfiguration()
+            configuration.websiteDataStore = store
+            let webView = WKWebView(frame: .zero, configuration: configuration)
+            let delegate = StoreActivation()
+            webView.navigationDelegate = delegate
+            defer {
+                webView.navigationDelegate = nil
+                _ = delegate
+            }
+            let result: Result<Void, Error> = try await InstanceSessionCopyTests.withinLaunch(
+                onTimeout: WebKitSilent(
+                    message: "WebKit did not load the activation page for the \(label) store within \(WebKitReadiness.webContentLaunch)"
+                )
+            ) { done in
+                delegate.finish = done
+                webView.loadHTMLString("<!doctype html><title>ready</title>", baseURL: baseURL)
+            }
+            try result.get()
+            return webView
+        }
     }
 
     /// Between two of WebKit's stores, through `copy(host:within:read:store:)`
@@ -161,16 +234,22 @@ final class InstanceSessionCopyTests: XCTestCase {
     /// keeps its three, and with no session for the host nothing is copied.
     /// Nightly: the copy's rule is gated above; this is WebKit's round trip,
     /// whose cookie store has gone minutes without answering on the CI
-    /// simulator (runs 46658921567, 47012910016). Every WebKit call is bounded
-    /// at `WebKitReadiness.webContentLaunch` and named.
+    /// simulator when a fresh non-persistent store has had no WebView load
+    /// (runs 46658921567, 47012910016, 47028535877). Each store loads a
+    /// trivial page first to match production order, and every WebKit call is
+    /// bounded at `WebKitReadiness.webContentLaunch` and named.
     func testWebKitsStoresCarryTheSessionAsTheInstanceSetIt() async throws {
-        // The stores are held to the end: a cookie store does not keep its
-        // data store alive.
+        // The stores and their activation WebViews are held to the end: a
+        // cookie store does not keep its data store alive.
         let account = WKWebsiteDataStore.nonPersistent()
         let client = WKWebsiteDataStore.nonPersistent()
         let empty = WKWebsiteDataStore.nonPersistent()
-        defer { withExtendedLifetime((account, client, empty)) {} }
         let host = "one.example"
+        let activationBase = try XCTUnwrap(URL(string: "https://\(host)/"))
+        let accountView = try await StoreActivation.activate(account, named: "account's", baseURL: activationBase)
+        let clientView = try await StoreActivation.activate(client, named: "client's", baseURL: activationBase)
+        let emptyView = try await StoreActivation.activate(empty, named: "empty client's", baseURL: activationBase)
+        defer { withExtendedLifetime((account, client, empty, accountView, clientView, emptyView)) {} }
         for cookie in [
             try Self.cookie(host: host), try Self.cookie(host: "two.example"), try Self.cookie("other", host: host),
         ] {
