@@ -58,6 +58,8 @@ export class SessionDraftPersistence {
   private readonly entries = new Map<string, DraftEntry>();
   private readonly activeReads = new Map<string, Set<SessionDraftRead>>();
   private readonly serverVersions = new Map<string, string | null>();
+  private readonly observedServerVersions = new Map<string, Set<string>>();
+  private readonly serverEpochs = new Map<string, number>();
   private readonly invalidations = new Map<string, string | null>();
   private readonly localCache: SessionDraftLocalCache;
   // Advanced when the reader is forgotten. Everything started under an earlier
@@ -80,6 +82,8 @@ export class SessionDraftPersistence {
     this.entries.clear();
     this.activeReads.clear();
     this.serverVersions.clear();
+    this.observedServerVersions.clear();
+    this.serverEpochs.clear();
     this.invalidations.clear();
     this.localCache.clearAll();
   }
@@ -123,7 +127,7 @@ export class SessionDraftPersistence {
       localOwned: true,
       rebaseOnConflict: current?.rebaseOnConflict ?? false,
       rebaseOnConflictServerText: current?.rebaseOnConflictServerText,
-      serverEpoch: current?.serverEpoch ?? 0,
+      serverEpoch: current?.serverEpoch ?? this.serverEpochs.get(sessionId) ?? 0,
     });
   }
 
@@ -148,7 +152,7 @@ export class SessionDraftPersistence {
 
   retry(sessionId: string, write: DraftSave): Promise<SessionDraftSaveResult> {
     const current = this.hydrateDirty(sessionId);
-    if (!current) return Promise.resolve({ ok: true });
+    if (!current || !current.dirty) return Promise.resolve({ ok: true });
     return this.startSync(sessionId, current, write);
   }
 
@@ -222,7 +226,7 @@ export class SessionDraftPersistence {
         return server.text;
       }
 
-      this.serverVersions.set(sessionId, server.updatedAt);
+      this.recordServerVersion(sessionId, server.updatedAt);
       if (dirty.baseUpdatedAt !== server.updatedAt) {
         dirty.conflict = true;
       }
@@ -242,7 +246,7 @@ export class SessionDraftPersistence {
       );
       current.text = server.text;
       current.baseUpdatedAt = server.updatedAt;
-      this.serverVersions.set(sessionId, server.updatedAt);
+      this.recordServerVersion(sessionId, server.updatedAt);
       return current.text;
     }
 
@@ -254,33 +258,97 @@ export class SessionDraftPersistence {
   clearSession(sessionId: string): void {
     const invalidation = this.localCache.invalidate(sessionId);
     this.invalidations.set(sessionId, invalidation);
+    this.serverEpochs.set(sessionId, (this.serverEpochs.get(sessionId) ?? 0) + 1);
     this.entries.delete(sessionId);
     this.activeReads.delete(sessionId);
     this.serverVersions.delete(sessionId);
+    this.observedServerVersions.delete(sessionId);
     this.localCache.clear(sessionId);
   }
 
   rebase(sessionId: string, server: SessionDraftServerState): void {
     if (this.sealed) return;
-    this.serverVersions.set(sessionId, server.updatedAt);
+    if (this.isStaleServerVersion(sessionId, server.updatedAt)) return;
     const current = this.hydrateDirty(sessionId);
-    if (!current) return;
+    if (!current) {
+      const cached = this.localCache.read(sessionId);
+      // A clean local draft with different text (such as a follow-up autosaved
+      // before a delayed send response arrives) must not be wiped or have its
+      // newer server revision regressed to the older blank send draft.
+      if (cached && cached.text !== server.text) return;
+      this.recordServerVersion(sessionId, server.updatedAt);
+      if (cached) {
+        this.localCache.writeClean(sessionId, server.text, server.updatedAt);
+      }
+      if (this.activeReads.has(sessionId)) {
+        const nextEpoch = (this.serverEpochs.get(sessionId) ?? 0) + 1;
+        this.serverEpochs.set(sessionId, nextEpoch);
+        this.entries.set(sessionId, {
+          revision: 1,
+          text: server.text,
+          localId: cached?.mutationId ?? '',
+          baseUpdatedAt: server.updatedAt,
+          pending: null,
+          pendingRevision: null,
+          dirty: false,
+          conflict: false,
+          localOwned: false,
+          rebaseOnConflict: false,
+          serverEpoch: nextEpoch,
+        });
+      }
+      return;
+    }
+    if (!current.dirty) {
+      if (current.text !== server.text) return;
+      this.recordServerVersion(sessionId, server.updatedAt);
+      if (current.baseUpdatedAt !== server.updatedAt) {
+        current.revision += 1;
+        current.baseUpdatedAt = server.updatedAt;
+      }
+      if (this.localCache.read(sessionId)?.text === server.text) {
+        this.localCache.writeClean(sessionId, server.text, server.updatedAt);
+      }
+      this.cleanupSuccessfulEntry(sessionId);
+      return;
+    }
+    this.recordServerVersion(sessionId, server.updatedAt);
+    const nextEpoch = (this.serverEpochs.get(sessionId) ?? 0) + 1;
+    this.serverEpochs.set(sessionId, nextEpoch);
+    // Advance the entry's revision whenever an authoritative server state is
+    // applied so any read that started before this rebase (even after the
+    // optimistic blank was cached with pending: false) is treated as stale.
+    current.revision += 1;
     current.baseUpdatedAt = server.updatedAt;
     current.conflict = false;
     current.rebaseOnConflict = false;
     current.rebaseOnConflictServerText = undefined;
-    current.serverEpoch += 1;
+    current.serverEpoch = nextEpoch;
     // The external revision is causally newer than every write already in
     // flight. Detach that promise chain; its eventual result is ignored by the
     // epoch guard below, while retry() starts from this exact server revision.
     current.pending = null;
     current.pendingRevision = null;
+    if (current.text === server.text) {
+      // The local draft already matches the authoritative server state (such as
+      // the blank draft cleared by an accepted send). Acknowledge it as clean
+      // instead of issuing a redundant PUT for the same text.
+      current.dirty = false;
+      this.localCache.acknowledge(
+        sessionId,
+        current.localId,
+        server.text,
+        server.updatedAt,
+      );
+      this.cleanupSuccessfulEntry(sessionId);
+      return;
+    }
     this.localCache.rebaseDirty(sessionId, current.localId, server.updatedAt, false);
   }
 
   markRejectedSend(sessionId: string): void {
     const current = this.hydrateDirty(sessionId);
-    if (!current) return;
+    if (!current || !current.dirty) return;
     current.rebaseOnConflict = true;
     current.rebaseOnConflictServerText = undefined;
     this.localCache.markRebaseOnConflict(sessionId, current.localId);
@@ -388,7 +456,7 @@ export class SessionDraftPersistence {
         text: current.text,
         updatedAt: current.baseUpdatedAt,
       };
-      this.serverVersions.set(sessionId, server.updatedAt);
+      this.recordServerVersion(sessionId, server.updatedAt);
       if (current.revision === revision) {
         current.pending = null;
         current.pendingRevision = null;
@@ -433,7 +501,7 @@ export class SessionDraftPersistence {
       );
     }
     if (result.conflict) {
-      if (result.server) this.serverVersions.set(sessionId, result.server.updatedAt);
+      if (result.server) this.recordServerVersion(sessionId, result.server.updatedAt);
       if (current.revision !== revision && result.server) {
         current.baseUpdatedAt = result.server.updatedAt;
         current.conflict = false;
@@ -505,7 +573,7 @@ export class SessionDraftPersistence {
       localOwned: false,
       rebaseOnConflict: cached.rebaseOnConflict ?? false,
       rebaseOnConflictServerText: cached.rebaseOnConflictServerText,
-      serverEpoch: current?.serverEpoch ?? 0,
+      serverEpoch: current?.serverEpoch ?? this.serverEpochs.get(sessionId) ?? 0,
     };
     this.entries.set(sessionId, hydrated);
     return hydrated;
@@ -516,13 +584,31 @@ export class SessionDraftPersistence {
     server: SessionDraftServerState,
     mutationId?: string,
   ): void {
-    this.serverVersions.set(sessionId, server.updatedAt);
+    this.recordServerVersion(sessionId, server.updatedAt);
     this.entries.delete(sessionId);
     if (mutationId) {
       this.localCache.acknowledge(sessionId, mutationId, server.text, server.updatedAt);
     } else {
       this.localCache.writeClean(sessionId, server.text, server.updatedAt);
     }
+  }
+
+  private recordServerVersion(sessionId: string, updatedAt: string | null): void {
+    this.serverVersions.set(sessionId, updatedAt);
+    if (updatedAt === null) return;
+    let seen = this.observedServerVersions.get(sessionId);
+    if (!seen) {
+      seen = new Set<string>();
+      this.observedServerVersions.set(sessionId, seen);
+    }
+    seen.add(updatedAt);
+  }
+
+  private isStaleServerVersion(sessionId: string, updatedAt: string | null): boolean {
+    const currentVersion = this.serverVersions.get(sessionId);
+    if (currentVersion === undefined || currentVersion === updatedAt) return false;
+    if (updatedAt === null) return currentVersion !== null;
+    return this.observedServerVersions.get(sessionId)?.has(updatedAt) === true;
   }
 
   private observeInvalidation(sessionId: string): void {
@@ -537,9 +623,11 @@ export class SessionDraftPersistence {
 
   private discardInvalidatedSession(sessionId: string, invalidation: string | null): void {
     this.invalidations.set(sessionId, invalidation);
+    this.serverEpochs.set(sessionId, (this.serverEpochs.get(sessionId) ?? 0) + 1);
     this.entries.delete(sessionId);
     this.activeReads.delete(sessionId);
     this.serverVersions.delete(sessionId);
+    this.observedServerVersions.delete(sessionId);
     this.localCache.clear(sessionId);
   }
 
