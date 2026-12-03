@@ -37,7 +37,7 @@ def main(tree: Path, home: Path, phase: str):
     mobile = '/api/mobile/device/v1/'
     native = ui_server.app.test_client()
     identity_path = home / 'phone.json'
-    if phase in ('clear-enrollment', 'catalog-current', 'catalog-expired'):
+    if phase in ('clear-enrollment', 'catalog-current', 'catalog-expired', 'audited-enrollment'):
         # Use the release's own Clear setup: signed installation and its main
         # association, one uploaded day, cancelled setup and pending refresh.
         from pytest import MonkeyPatch
@@ -52,6 +52,10 @@ def main(tree: Path, home: Path, phase: str):
                 assert db.execute('SELECT count(*) FROM health_days').fetchone()[0] > 0
                 assert db.execute("SELECT count(*) FROM requests WHERE state='queued'").fetchone()[0] == 1
             observed = {'cookie': cookie, 'target': target}
+            if phase == 'audited-enrollment':
+                from core.handlers import mobile_health
+                mobile_health.current_identity(store, retire=False)
+                store.read(['steps'], '2026-11-18', '2026-11-18', caller='original-reader')
             if phase.startswith('catalog-'):
                 import time
                 from core.handlers import mobile_health

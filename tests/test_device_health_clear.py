@@ -45,10 +45,11 @@ def seed(install):
 
 @pytest.fixture
 def moved_clear_seed(install, tagged_device_seed, prepare_moved_device):
-    def prepare():
-        released = tagged_device_seed('clear-enrollment')
+    def prepare(phase='clear-enrollment'):
+        assert phase in ('clear-enrollment', 'audited-enrollment')
+        released = tagged_device_seed(phase)
         identity = json.loads((released.parent / 'phone.json').read_text())
-        source = prepare_moved_device('clear-enrollment', configure=lambda: install)
+        source = prepare_moved_device(phase, configure=lambda: install)
         store = source.mobile_store()
         cookie, target = identity['cookie'], identity['target']
         sid = remote_access.parse_session_identity(install, cookie)['browser_session_id']
