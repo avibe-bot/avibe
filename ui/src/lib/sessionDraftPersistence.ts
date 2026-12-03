@@ -23,6 +23,8 @@ export type SessionDraftRead = {
   revision: number;
   pending: boolean;
   generation: string | null;
+  /** The reader epoch this read began in (see ``discardAll``). */
+  epoch: number;
 };
 
 type DraftEntry = {
@@ -58,12 +60,37 @@ export class SessionDraftPersistence {
   private readonly serverVersions = new Map<string, string | null>();
   private readonly invalidations = new Map<string, string | null>();
   private readonly localCache: SessionDraftLocalCache;
+  // Advanced when the reader is forgotten. Everything started under an earlier
+  // epoch (a write, a read, a retry) is void when it settles: it must not touch
+  // what a later reader holds, even for the same session id.
+  private epoch = 0;
+  private sealed = false;
 
   constructor(localCache = new SessionDraftLocalCache()) {
     this.localCache = localCache;
   }
 
+  /** The reader was forgotten (sign-out): drop every draft, queued write and
+   *  in-flight read, in memory and in storage, and refuse new ones until
+   *  ``reopen``. Writes already on the wire cannot be recalled, but whatever
+   *  they answer is ignored. */
+  discardAll(): void {
+    this.epoch += 1;
+    this.sealed = true;
+    this.entries.clear();
+    this.activeReads.clear();
+    this.serverVersions.clear();
+    this.invalidations.clear();
+    this.localCache.clearAll();
+  }
+
+  /** Another reader is known: drafts are accepted again. */
+  reopen(): void {
+    this.sealed = false;
+  }
+
   cache(sessionId: string, text: string): void {
+    if (this.sealed) return;
     this.observeInvalidation(sessionId);
     const current = this.entries.get(sessionId);
     const cached = this.localCache.read(sessionId);
@@ -101,6 +128,7 @@ export class SessionDraftPersistence {
   }
 
   peek(sessionId: string): string | null {
+    if (this.sealed) return null;
     this.observeInvalidation(sessionId);
     const current = this.entries.get(sessionId);
     if (current?.dirty) return current.text;
@@ -108,6 +136,7 @@ export class SessionDraftPersistence {
   }
 
   save(sessionId: string, text: string, write: DraftSave): Promise<SessionDraftSaveResult> {
+    if (this.sealed) return Promise.resolve({ ok: false });
     this.observeInvalidation(sessionId);
     let current = this.entries.get(sessionId);
     if (!current || current.text !== text || !current.dirty) {
@@ -124,6 +153,7 @@ export class SessionDraftPersistence {
   }
 
   retryAll(write: SessionDraftSave): Promise<SessionDraftSaveResult[]> {
+    if (this.sealed) return Promise.resolve([]);
     const sessionIds = new Set(this.localCache.dirtySessionIds());
     for (const [sessionId, entry] of this.entries) {
       if (entry.dirty) sessionIds.add(sessionId);
@@ -142,6 +172,7 @@ export class SessionDraftPersistence {
       revision: current?.revision ?? 0,
       pending: Boolean(current?.pending),
       generation: this.localCache.readInvalidation(sessionId),
+      epoch: this.epoch,
     };
     const reads = this.activeReads.get(sessionId) ?? new Set<SessionDraftRead>();
     reads.add(read);
@@ -164,6 +195,9 @@ export class SessionDraftPersistence {
     server: SessionDraftServerState,
   ): string {
     this.finishRead(sessionId, read);
+    // An answer to a read begun for a reader who has since been forgotten says
+    // nothing the next reader may see, and is never stored.
+    if (read.epoch !== this.epoch || this.sealed) return '';
     const invalidation = this.localCache.readInvalidation(sessionId);
     if (read.generation !== invalidation) {
       this.discardInvalidatedSession(sessionId, invalidation);
@@ -227,6 +261,7 @@ export class SessionDraftPersistence {
   }
 
   rebase(sessionId: string, server: SessionDraftServerState): void {
+    if (this.sealed) return;
     this.serverVersions.set(sessionId, server.updatedAt);
     const current = this.hydrateDirty(sessionId);
     if (!current) return;
@@ -260,6 +295,7 @@ export class SessionDraftPersistence {
     if (entry.pending && entry.pendingRevision === entry.revision) return entry.pending;
 
     const predecessor = entry.pending;
+    const epoch = this.epoch;
     const revision = entry.revision;
     const serverEpoch = entry.serverEpoch;
     const text = entry.text;
@@ -267,6 +303,7 @@ export class SessionDraftPersistence {
       const predecessorResult: SessionDraftSaveResult | undefined = await predecessor?.catch(
         (): SessionDraftSaveResult => ({ ok: false }),
       );
+      if (epoch !== this.epoch) return { ok: false };
       const beforeWrite = this.entries.get(sessionId);
       if (!beforeWrite || beforeWrite.revision !== revision) return { ok: true };
       if (beforeWrite.serverEpoch !== serverEpoch) return { ok: false };
@@ -306,6 +343,8 @@ export class SessionDraftPersistence {
       } catch {
         result = { ok: false };
       }
+      // Answered after the reader was forgotten: not applied, not retried.
+      if (epoch !== this.epoch) return { ok: false };
 
       // The cloud may already contain this exact text because another write
       // (notably the send transaction clearing a draft) won the race. That is
@@ -439,6 +478,7 @@ export class SessionDraftPersistence {
   }
 
   private hydrateDirty(sessionId: string): DraftEntry | null {
+    if (this.sealed) return null;
     this.observeInvalidation(sessionId);
     const current = this.entries.get(sessionId);
     const cached = this.localCache.read(sessionId);

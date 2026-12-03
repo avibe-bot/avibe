@@ -14,7 +14,13 @@ import { reprobeDeviceChannelOnStreamReconnect } from '../lib/deviceLink';
 import { invalidateInFlightGets } from '../lib/inFlightGets';
 import { accessDigestChanged, isAccessDigestChange, recordAccessDigest } from '../lib/accessDigest';
 import { isAuthorizationSensitiveReadPath } from '../lib/authorizationCache';
-import { clearLocalSnapshots, forgetLocalSnapshots } from '../lib/localSnapshots';
+import {
+  clearLocalSnapshots,
+  forgetLocalSnapshots,
+  subscribeLocalSnapshotForget,
+  subscribeLocalSnapshotPrincipal,
+} from '../lib/localSnapshots';
+import { SIGN_OUT_GENERATION_KEY } from '../lib/signOutGeneration';
 import {
   type LocalStorePageRequest,
   type LocalStoreTicket,
@@ -3464,6 +3470,36 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
   }, []);
+
+  // The reader was forgotten (sign-out, here or in another tab): what they typed
+  // and had not sent goes with them, from storage and from memory, and a request
+  // started for them answers into nothing. Another reader's drafts are accepted
+  // again once one is known. An ordinary network failure never comes here.
+  useEffect(() => {
+    const discardDrafts = () => {
+      sessionDraftPersistence.discardAll();
+      sessionDraftAttachmentsCache.discardAll();
+      clearReadCache();
+    };
+    const stopForget = subscribeLocalSnapshotForget(discardDrafts);
+    const stopPrincipal = subscribeLocalSnapshotPrincipal((next) => {
+      if (!next) return;
+      sessionDraftPersistence.reopen();
+      sessionDraftAttachmentsCache.reopen();
+    });
+    // Another tab signed out: it bumped the shared generation (or emptied the
+    // whole origin, which reads as a null key).
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === SIGN_OUT_GENERATION_KEY) discardDrafts();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      stopForget();
+      stopPrincipal();
+      window.removeEventListener('storage', onStorage);
+    };
+    // eslint-disable-next-line react-hooks-js/exhaustive-deps
+  }, [sessionDraftPersistence]);
 
   // Feed a locally-synthesized session.activity event through the SAME handler
   // set + read-cache invalidation the SSE 'session.activity' listener uses, so a
