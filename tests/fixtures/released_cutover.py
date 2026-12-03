@@ -124,9 +124,10 @@ def exercise(home, role, guard=None):
             assert days[-1][2] == ack['received_at']
             assert not db.execute("SELECT 1 FROM device_private_accesses WHERE caller='spill'").fetchone()
         return
-    if role == 'v1-off-read':
-        from core import device_channel_release
-        assert not device_channel_release.SHIPS_V1
+    if role in ('v1-control-read', 'v1-off-read'):
+        if role == 'v1-off-read':
+            from core import device_channel_release
+            assert not device_channel_release.SHIPS_V1
         # Both copies receive the same released receipt instant; no calendar,
         # audit or freshness difference can be explained by elapsed test time.
         store = mobile_store.MobileStore(existing_only=True)

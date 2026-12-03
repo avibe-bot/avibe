@@ -115,7 +115,8 @@ def test_original_v328_phone_off_matches_master_on_two_copies(tmp_path, off_rele
     for tree,name in ((master,'control'),(off_release,'released-off')):
         home = tmp_path/name
         shutil.copytree(original,home)
-        subprocess.run(args(tree,home,'v1-off-read'),cwd=home,env=phone_env(home),check=True,timeout=90)
+        role = 'v1-off-read' if tree == off_release else 'v1-control-read'
+        subprocess.run(args(tree,home,role),cwd=home,env=phone_env(home),check=True,timeout=90)
         outputs.append(json.loads((home/'observed.json').read_text()))
     assert outputs[0] == outputs[1]
 
