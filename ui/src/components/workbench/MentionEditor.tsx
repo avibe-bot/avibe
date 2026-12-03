@@ -142,12 +142,15 @@ export interface MentionEditorProps {
   className?: string;
   /** ``isDraftSeed`` flags the change produced by the mount-time draft seed
    *  (BootstrapPlugin), so callers can mirror the value without treating the
-   *  restore as a user edit (e.g. skip re-persisting it as a draft). */
+   *  restore as a user edit (e.g. skip re-persisting it as a draft).
+   *  ``isProgrammaticClear`` flags ``clear()`` so callers that already recorded
+   *  the optimistic empty draft do not re-arm autosave when Lexical flushes. */
   onChange: (
     text: string,
     references: MentionReference[],
     isDraftSeed?: boolean,
     isVoicePreview?: boolean,
+    isProgrammaticClear?: boolean,
   ) => void;
   onSubmit: () => void;
   /** The `@` list: Bots first, then Agents. */
@@ -508,6 +511,7 @@ function PasteFilesPlugin({ onPasteFiles }: { onPasteFiles?: (files: File[]) => 
 // saved draft" apart from a real user edit (restoring must not re-persist).
 const DRAFT_SEED_TAG = 'avibe-draft-seed';
 const VOICE_PREVIEW_TAG = 'avibe-voice-preview';
+const PROGRAMMATIC_CLEAR_TAG = 'avibe-programmatic-clear';
 
 function BootstrapPlugin({
   autoFocus,
@@ -586,15 +590,18 @@ function BootstrapPlugin({
         clear: (options) => {
           voicePreviewRef.current = null;
           const blur = options?.blur === true;
-          editor.update(() => {
-            const root = $getRoot();
-            root.clear();
-            root.append($createParagraphNode());
-            // A range selection would be written back to the DOM, which focuses
-            // the editor again (Lexical's $updateDOMSelection) and keeps the
-            // soft keyboard up.
-            if (blur) $setSelection(null);
-          });
+          editor.update(
+            () => {
+              const root = $getRoot();
+              root.clear();
+              root.append($createParagraphNode());
+              // A range selection would be written back to the DOM, which focuses
+              // the editor again (Lexical's $updateDOMSelection) and keeps the
+              // soft keyboard up.
+              if (blur) $setSelection(null);
+            },
+            { tag: PROGRAMMATIC_CLEAR_TAG },
+          );
         },
         append: (text: string, separator = ' ') =>
           editor.update(() => {
@@ -1062,6 +1069,7 @@ export const MentionEditor = forwardRef<MentionEditorHandle, MentionEditorProps>
         references,
         tags.has(DRAFT_SEED_TAG),
         tags.has(VOICE_PREVIEW_TAG),
+        tags.has(PROGRAMMATIC_CLEAR_TAG),
       );
     },
     [onChange],

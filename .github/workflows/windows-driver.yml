@@ -32,6 +32,11 @@ jobs:
 
       - name: Verify Windows Cua Driver security boundary as ordinary user
         working-directory: desktop
+        # Only the two test binaries: skip PDBs and single-use incremental
+        # state. Leave the candidate release binary's profile untouched.
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_PROFILE_TEST_INCREMENTAL: "false"
         shell: pwsh
         run: ./scripts/test-windows-driver-source.ps1 -CaptureProductionDriver
 

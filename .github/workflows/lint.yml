@@ -377,8 +377,9 @@ jobs:
       fail-fast: false
       matrix:
         # Keep each suite's workers, server and type check unchanged. Five
-        # independent runners balance measured command wall times; pet-mini
-        # runs on the scheduled nightly workflow instead of blocking PRs/master.
+        # independent runners hold the PR/master browser behavior & security
+        # gate (zero skips); layout, secondary-engine alignment, and pet-mini
+        # suites run on the scheduled nightly workflow instead.
         # See docs/plans/ci-browser-parallelism.md for the coverage contract.
         include:
           - lane: 1
@@ -386,40 +387,29 @@ jobs:
               # Chromium and WebKit (the macOS shell's engine).
               npm run test:safe-browser
               npm run test:show-system-entry
-              npm run test:chat-interactions
+              # Rendering/previewing citations must issue zero requests to cited sites.
+              npm run test:citations -- --project=desktop citations-egress.spec.ts
           - lane: 2
             suites: |
-              npm run test:workbench-general -- sidebar-floating.spec.ts desktop-window-chrome.spec.ts show-controls-cleanup.spec.ts composer-route-trigger.spec.ts skills-dialog.spec.ts bots.spec.ts project-expansion-return.spec.ts cocoon-script-editor.spec.ts
-              # Against the built app: StrictMode's dev double-mount drops the picker's first open.
-              npm run test:workbench-general-build -- composer-mention-picker.spec.ts inbox-skeleton-loading.spec.ts
-              npm run test:project-order
-              # Paging older history through the retained-window cap (Chromium, desktop and phone).
-              npm run test:chat-paging
-              npm run test:model-provider
-              npm run test:web-fetch
-              npm run test:voice-shortcut
+              # U1 update-check contract + unacknowledged-send data-loss and cross-reader proofs.
+              npm run test:workbench-general -- --project=chromium version-update-check.spec.ts unacknowledged-send.spec.ts
+              # Update-panel permission and host-installing guards.
+              npm run test:badge-triggers -- --project=desktop update-popover.spec.ts
           - lane: 3
             suites: |
-              npm run test:onboarding-fidelity -- hub-ownership.spec.ts provider-gate.spec.ts lineup.spec.ts mobile-otp.spec.ts
-              npm run test:home-media
-              npm run test:pdf-preview
-              # Motion of the shared surfaces: sheets, popovers, toasts (Chromium and WebKit).
-              npm run test:motion
-              npm run test:citations
-              npm run test:session-dot
-              npm run test:vault-integrity
+              # Vault Sandbox SRI/CSP integrity (19) and entry/Save-blur data proofs (12) on Chromium.
+              npm run test:vault-integrity -- --project=chromium integrity.spec.ts entry.spec.ts
           - lane: 4
             suites: |
-              # The Workbench shell measured in a browser (sidebar, Settings frame, phone home).
-              npm run test:workbench-general -- geometry.spec.ts native-keyboard.spec.ts unacknowledged-send.spec.ts
-              npm run test:badge-triggers
-              # What a real browser does with a retired address's answer (Chromium and WebKit).
+              # Setup Hub take-over, provider gate, mobile OTP lock, home-media data-loss proofs,
+              # and retired-address clearing (5 Chromium + 3 WebKit, zero skips).
+              npm run test:onboarding-fidelity -- --project=chromium hub-ownership.spec.ts provider-gate.spec.ts mobile-otp.spec.ts
+              npm run test:home-media -- media.spec.ts sheet-suspension.spec.ts
               npm run test:address-retired
-              npm run test:chat-selection
-              npm run test:chat-scroll
           - lane: 5
             suites: |
-              npm run test:inbox-return
+              # Vault Sandbox SRI/CSP integrity (19) on WebKit (product-required second-engine proof).
+              npm run test:vault-integrity -- --project=webkit integrity.spec.ts
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -461,10 +451,9 @@ jobs:
           JS
 
       - name: Test browser interactions
-        # The Model Hub catalog regression (about ten minutes) and pet-mini
-        # (Chromium/WebKit shards) run on the scheduled/manual
-        # model-hub-ui-regression workflow instead of blocking every PR/master.
-        # The Model Hub provider suite runs here, in lane 2.
+        # The Model Hub catalog regression, pet-mini shards, and non-gating
+        # layout/secondary-engine browser suites run on the scheduled/manual
+        # model-hub-ui-regression nightly workflow instead of blocking PRs/master.
         working-directory: ui
         run: |
           # Time the entire npm command (including built-app preparation), not
@@ -616,8 +605,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Each Python version runs the full suite over 16 timing-balanced lanes,
-        # two per runner, under the same 20-minute job deadline.
+        # Each Python version runs the full suite over 32 timing-balanced lanes
+        # on master (16 shards, two lanes per runner) and 48 lanes on portfolio
+        # PRs, under the same 20-minute job deadline.
         # Forward compatibility runs on the full master backstop, not on PRs.
         python: ${{ fromJSON(needs.changes.outputs.unit_python) }}
         shard: ${{ fromJSON(needs.changes.outputs.unit_shards) }}

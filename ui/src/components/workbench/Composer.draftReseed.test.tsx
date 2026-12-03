@@ -201,3 +201,25 @@ describe('Composer programmatic Home focus', () => {
     expect(scrollIntoView).toHaveBeenCalledWith({ block: 'end', inline: 'nearest' });
   });
 });
+
+describe('Composer send clear', () => {
+  it('does not emit a duplicate delayed onDraftChange clear when MentionEditor clears on send', async () => {
+    const onDraftChange = vi.fn();
+    const handle = createRef<ComposerHandle>();
+    render(composer({ initialDraft: 'ready to send', mentions: true, handle }, onDraftChange));
+    await waitFor(() => expect(textOf(screen.getByRole('textbox'))).toBe('ready to send'));
+    expect(onDraftChange).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByLabelText(en.chat.compose.send));
+    await waitFor(() => expect(textOf(screen.getByRole('textbox'))).toBe(''));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(onDraftChange.mock.calls.map(([text]) => text)).toEqual(['']);
+
+    // New input after send still propagates to onDraftChange.
+    await typeInto(true, handle, 'follow up');
+    await waitFor(() => expect(onDraftChange).toHaveBeenLastCalledWith('follow up'));
+  });
+});

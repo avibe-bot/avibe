@@ -328,6 +328,57 @@ const designFrames = frames([
       '[role="dialog"] >> role=button[name="{t:settings.backends.addAssistant.removeButton}"]',
     ],
   ),
+
+  // 13. Non-2xx error: invalid_command (400, unmatched quote)
+  ...dialogPair(
+    '13-dialog-invalid-command',
+    '13 · 添加弹窗 · 错误状态 · 命令引号未配对（invalid_command）',
+    {
+      'POST /api/settings/assistants/trial': new Response(
+        JSON.stringify({ ok: false, error: 'invalid_command' }),
+        { status: 400, headers: { 'content-type': 'application/json' } },
+      ),
+    },
+    [
+      ...openAddDialog,
+      '[role="dialog"] >> role=radio[name="{t:settings.backends.addAssistant.tabCustom}"]',
+      { fill: '#add-acp-name', text: 'Kimi' },
+      { fill: '#add-acp-command', text: 'kimi acp --note "hello' },
+      ...clickTestInDialog,
+    ],
+  ),
+
+  // 14. Non-2xx error: trial_busy (429, concurrent trial limit reached)
+  ...dialogPair(
+    '14-dialog-trial-busy',
+    '14 · 添加弹窗 · 错误状态 · 同时测试数量已满（trial_busy）',
+    {
+      'POST /api/settings/assistants/trial': new Response(
+        JSON.stringify({ ok: false, error: 'trial_busy' }),
+        { status: 429, headers: { 'content-type': 'application/json' } },
+      ),
+    },
+    [...openAddDialog, '[role="dialog"] >> [data-preset-id="gemini"]', ...clickTestInDialog],
+  ),
+
+  // 15. Non-2xx error: trial_expired (409 on Save after receipt expired)
+  ...dialogPair(
+    '15-dialog-trial-expired',
+    '15 · 添加弹窗 · 错误状态 · 测试凭证已过期需重新试连（trial_expired）',
+    {
+      'POST /api/settings/assistants/trial': TRIAL_ALL_OK,
+      'POST /api/settings/assistants': new Response(
+        JSON.stringify({ ok: false, error: 'trial_expired' }),
+        { status: 409, headers: { 'content-type': 'application/json' } },
+      ),
+    },
+    [
+      ...openAddDialog,
+      '[role="dialog"] >> [data-preset-id="gemini"]',
+      ...clickTestInDialog,
+      '[role="dialog"] >> role=button[name="{t:settings.backends.addAssistant.saveAction}"]',
+    ],
+  ),
 ]);
 
 export default designFrames;

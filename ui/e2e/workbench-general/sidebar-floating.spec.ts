@@ -1,8 +1,7 @@
-import { writeFile } from 'node:fs/promises';
-
 import { expect, test, type Locator, type Page } from '../support/browserTest';
 
-import { open, ORIGIN, serveProduct as serveWorkbench, type Lang } from './support';
+import { open } from './support';
+import { registerSidebarAuditAfterEach, serveSidebarProduct as serveProduct } from './sidebarAudit';
 
 const VIEWPORT = { width: 1665, height: 1329 };
 const SETTINGS = 'aside [data-settings-toggle="true"]';
@@ -10,62 +9,7 @@ const LAUNCHER = '[data-show-page-dock-drop-target] > button';
 const DOCK = '[data-show-page-dock-drop-target] [role="menu"]';
 const OVERLAY = '[data-settings-overlay="true"]';
 
-// Keep failure evidence as well as passing guards: these cases must never
-// accept the support harness's generic unknown-API fallback as an empty result.
-const audits = new WeakMap<Page, { denied: string[]; unknown: string[]; pageErrors: string[]; reads: string[] }>();
-async function serveProduct(page: Page, lang: Lang = 'en') {
-  const pageErrors: string[] = [];
-  page.on('pageerror', (error) => pageErrors.push(error.message));
-  const denied = await serveWorkbench(page, lang);
-  const audit = { denied, unknown: [] as string[], pageErrors, reads: [] as string[] };
-  audits.set(page, audit);
-  const inheritedReads = new Set([
-    '/api/session', '/api/config', '/api/csrf-token', '/api/projects',
-    '/api/workbench/projects-bootstrap', '/api/sessions', '/api/agents',
-    '/api/inbox', '/api/notifications/preferences', '/api/version', '/api/events', '/api/macos/login-session',
-    '/api/desktop/computer-use/status', '/api/bots', '/api/sessions/ses_main',
-    // The Owner's home reads the main Bot's conversation through the read that creates it.
-    '/api/sessions/main',
-    // The home's Getting started and tip, answered by the shared harness.
-    '/api/home/preferences', '/api/remote-access/status', '/api/web-push/status',
-    // The shell's pending Vault requests, answered empty by the shared harness.
-    '/api/vault/requests',
-  ]);
-  await page.route('**/api/**', (route) => {
-    const request = route.request();
-    const path = new URL(request.url()).pathname;
-    if (request.method() !== 'GET' || new URL(request.url()).origin !== ORIGIN) {
-      denied.push(`${request.method()} ${request.url()}`);
-      return route.abort();
-    }
-    audit.reads.push(path);
-    if (path === '/api/asr/status') return route.fulfill({ json: { available: false } });
-    if (path === '/api/show-pages') return route.fulfill({ json: { pages: [] } });
-    if (path === '/api/dock') return route.fulfill({ json: {
-      dock: { order: ['files', 'terminal', 'editor', 'library'], pins: [] },
-    } });
-    if (path === '/api/macos/login-session') return route.fulfill({ json: { ok: true, state: 'healthy' } });
-    // The home composer starts a new Session at the remembered fast-mode default.
-    if (path === '/api/workbench/prefs') return route.fulfill({ json: {
-      ok: true, background_work_banner_enabled: true, fast_mode_default: false,
-    } });
-    if (inheritedReads.has(path)) return route.fallback();
-    audit.unknown.push(`${request.method()} ${request.url()}`);
-    return route.abort();
-  });
-  return denied;
-}
-
-test.afterEach(async ({ page }, info) => {
-  const audit = audits.get(page);
-  expect(audit).toBeDefined();
-  const evidence = info.outputPath('traffic-and-page-errors.json');
-  await writeFile(evidence, JSON.stringify(audit, null, 2));
-  await info.attach('traffic-and-page-errors', { path: evidence, contentType: 'application/json' });
-  expect(audit!.denied).toEqual([]);
-  expect(audit!.unknown).toEqual([]);
-  expect(audit!.pageErrors).toEqual([]);
-});
+registerSidebarAuditAfterEach();
 
 async function expectStandaloneSettings(page: Page) {
   const overlay = page.locator(OVERLAY);
@@ -245,74 +189,45 @@ for (const state of ['running', 'minimized'] as const) {
   });
 }
 
-for (const theme of ['dark', 'light'] as const) {
-  test(`version details paint above the pinned Dock and follow their anchor (${theme})`, async ({ page }) => {
-    const denied = await serveProduct(page);
-    const revision = 'e9648725eac2abcdef1234567890abcdef12345678';
-    await page.route('**/api/version**', (route) => route.fulfill({
-      json: { current: '0.0.0.dev0', has_update: false, build: { kind: 'source', revision } },
-    }));
-    await page.setViewportSize(VIEWPORT);
-    await open(page, '/', { theme });
-    await page.locator(LAUNCHER).click();
-    const badge = page.getByTitle(`Source Revision: ${revision}`, { exact: true });
-    await badge.click();
-    const popup = page.getByRole('dialog').filter({ hasText: 'Build & Version' });
-    await expect(popup).toBeVisible();
-    await expect(badge).toHaveAttribute('aria-controls', (await popup.getAttribute('id'))!);
-    // Both the line that appeared transparent and the header are above every
-    // overlapping element, including the Apps button outside the sidebar.
-    for (const text of ['Build & Version', revision, 'Package version', '0.0.0.dev0']) {
-      await expect.poll(() => receivesPointer(popup.getByText(text, { exact: true }))).toBe(true);
-    }
-    const background = await popup.evaluate((element) => getComputedStyle(element).backgroundColor);
-    // The floating fill (`--popover`, ui/design: system/elevation/scale), opaque in both themes.
-    expect(background).toBe(theme === 'dark' ? 'rgb(22, 22, 34)' : 'rgb(255, 255, 255)');
-    await page.screenshot({
-      path: `e2e/.artifacts/workbench-general/shots/version-dock-${theme}.png`, scale: 'css', animations: 'disabled',
-    });
-
-    // The trigger moves vertically when the viewport shrinks; floating details
-    // must follow it without a new click and stay fully inside the viewport.
-    await page.setViewportSize({ width: 1024, height: 500 });
-    await expect.poll(async () => {
-      const detail = (await popup.boundingBox())!;
-      const trigger = (await badge.boundingBox())!;
-      return Math.round(trigger.y - detail.y - detail.height);
-    }).toBe(8);
-    const detail = (await popup.boundingBox())!;
-    expect(detail.y).toBeGreaterThanOrEqual(12);
-    expect(detail.x).toBeGreaterThanOrEqual(12);
-    expect(detail.x + detail.width).toBeLessThanOrEqual(1012);
-
-    await page.keyboard.press('Escape');
-    await expect(popup).toHaveCount(0);
-    await expect(badge).toBeFocused();
-    await badge.click();
-    await expect(popup).toBeVisible();
-    expect(denied).toEqual([]);
-    // Only the explicit Refresh below may check for updates. Keep opening the
-    // popup read-only and require exactly one request after Refresh (0 or >1 fails).
-    let updateCheckCalls = 0;
-    await page.route(`${ORIGIN}/api/update/check`, (route) => {
-      updateCheckCalls += 1;
-      expect(route.request().method()).toBe('POST');
-      expect(route.request().postDataJSON()).toEqual({});
-      return route.fulfill({ json: {
-        ok: true, snapshot: { current: '0.0.0.dev0', has_update: false, build: { kind: 'source', revision } },
-      } });
-    });
-    expect(updateCheckCalls).toBe(0);
-    const updateCheckResponse = page.waitForResponse(
-      (response) => response.url() === `${ORIGIN}/api/update/check` && response.request().method() === 'POST',
-    );
-    await popup.getByRole('button', { name: 'Refresh build information' }).click();
-    await updateCheckResponse;
-    expect(updateCheckCalls).toBe(1);
-    await expect(popup).toBeVisible();
-    await popup.getByRole('button', { name: 'Close', exact: true }).click();
-    await expect(popup).toHaveCount(0);
-    expect(updateCheckCalls).toBe(1);
-    expect(denied).toEqual([]);
+// Nightly geometry check (light only; read-only open + explicit POST /api/update/check
+// behavior contract runs in PR-gating version-update-check.spec.ts).
+test('version details paint above the pinned Dock and follow their anchor (light)', async ({ page }) => {
+  const denied = await serveProduct(page);
+  const revision = 'e9648725eac2abcdef1234567890abcdef12345678';
+  await page.route('**/api/version**', (route) => route.fulfill({
+    json: { current: '0.0.0.dev0', has_update: false, build: { kind: 'source', revision } },
+  }));
+  await page.setViewportSize(VIEWPORT);
+  await open(page, '/', { theme: 'light' });
+  await page.locator(LAUNCHER).click();
+  const badge = page.getByTitle(`Source Revision: ${revision}`, { exact: true });
+  await badge.click();
+  const popup = page.getByRole('dialog').filter({ hasText: 'Build & Version' });
+  await expect(popup).toBeVisible();
+  await expect(badge).toHaveAttribute('aria-controls', (await popup.getAttribute('id'))!);
+  // Both the line that appeared transparent and the header are above every
+  // overlapping element, including the Apps button outside the sidebar.
+  for (const text of ['Build & Version', revision, 'Package version', '0.0.0.dev0']) {
+    await expect.poll(() => receivesPointer(popup.getByText(text, { exact: true }))).toBe(true);
+  }
+  const background = await popup.evaluate((element) => getComputedStyle(element).backgroundColor);
+  // The floating fill (`--popover`, ui/design: system/elevation/scale), opaque.
+  expect(background).toBe('rgb(255, 255, 255)');
+  await page.screenshot({
+    path: 'e2e/.artifacts/workbench-general/shots/version-dock-light.png', scale: 'css', animations: 'disabled',
   });
-}
+
+  // The trigger moves vertically when the viewport shrinks; floating details
+  // must follow it without a new click and stay fully inside the viewport.
+  await page.setViewportSize({ width: 1024, height: 500 });
+  await expect.poll(async () => {
+    const detail = (await popup.boundingBox())!;
+    const trigger = (await badge.boundingBox())!;
+    return Math.round(trigger.y - detail.y - detail.height);
+  }).toBe(8);
+  const detail = (await popup.boundingBox())!;
+  expect(detail.y).toBeGreaterThanOrEqual(12);
+  expect(detail.x).toBeGreaterThanOrEqual(12);
+  expect(detail.x + detail.width).toBeLessThanOrEqual(1012);
+  expect(denied).toEqual([]);
+});

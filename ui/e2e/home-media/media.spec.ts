@@ -1,26 +1,8 @@
-import { expect, test, type Page } from '../support/browserTest';
+// PR-gating home-media data-loss and duplicate-submission proofs.
+// Voice recording and directory-picker focus details live in media-nightly.spec.ts.
+import { expect, test } from '../support/browserTest';
 import en from '../../src/i18n/en.json' with { type: 'json' };
-import zh from '../../src/i18n/zh.json' with { type: 'json' };
-
-const file = { name: '发布说明 中文.txt', mimeType: 'text/plain', buffer: Buffer.from('版本内容 ✓') };
-const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-// The home composer: with speech available its idle placeholder names hold-to-talk, and while a
-// tap dictation owns the box it is the plain one.
-const input = (page: Page) => page.getByPlaceholder(
-  new RegExp(`^(${escape(en.voice.composer.homePlaceholder)}|${escape(en.workbench.home.inputPlaceholder)})$`),
-);
-const send = (page: Page) => page.getByRole('button', { name: en.chat.compose.send, exact: true });
-const writes = (page: Page, suffix: string) => page.evaluate((suffix) => window.homeMedia.writes.filter((write) => write.path.endsWith(suffix)), suffix);
-const attach = async (page: Page) => page.locator('input[type=file]').setInputFiles(file);
-async function open(page: Page, query = '') {
-  await page.route('**/*', (route) => {
-    const url = new URL(route.request().url());
-    if (url.origin !== 'http://127.0.0.1:5217') return route.abort();
-    return route.continue();
-  });
-  await page.goto(`/e2e/home-media/fixture.html${query}`);
-  await expect(page.getByRole('button', { name: en.chat.compose.attach })).toBeEnabled();
-}
+import { attach, file, input, open, send, writes } from './mediaSupport';
 
 test('draft files follow final project and Agent selection through picker cancellation and Settings', async ({ page }) => {
   await open(page);
@@ -29,8 +11,6 @@ test('draft files follow final project and Agent selection through picker cancel
   await expect(page.getByText(file.name, { exact: true })).toBeVisible();
   expect(await writes(page, '/api/sessions')).toEqual([]);
   expect(await writes(page, '/attachments')).toEqual([]);
-  // Opening a folder is the project row's own chip; the row shows which project
-  // the draft is bound to, with the mint fill marking the target.
   const openProject = () => page.getByRole('button', { name: en.newSession.newProject, exact: true });
   const projectChip = (name: string) => page.getByRole('button', { name, exact: true });
   await openProject().click();
@@ -46,7 +26,6 @@ test('draft files follow final project and Agent selection through picker cancel
   await page.getByRole('dialog').getByRole('button', { name: en.workbench.newProjectDialog.create, exact: true }).click();
   await expect(projectChip('另一个项目')).toHaveClass(/bg-mint-soft/);
   await page.getByRole('button', { name: /codex/ }).first().click();
-  // The composer's picker keeps Agents one level below its model page.
   await page.getByRole('button', { name: /^Agent/ }).click();
   await page.getByRole('button', { name: /^claude/ }).click();
   await page.keyboard.press('Escape');
@@ -100,28 +79,6 @@ for (const mode of ['unknown', 'network'] as const) test(`ambiguous ${mode} resu
   expect(await writes(page, '/messages')).toHaveLength(1);
 });
 
-test('real microphone capture before any session supports cancel, final transcription, Settings and Send', async ({ page }) => {
-  await open(page);
-  await input(page).fill('原始草稿');
-  await page.getByRole('button', { name: en.chat.compose.voice, exact: true }).click();
-  await expect(page.getByRole('button', { name: en.chat.compose.stopRecording, exact: true })).toBeVisible();
-  await page.getByRole('button', { name: en.chat.compose.cancelRecording, exact: true }).click();
-  await expect(input(page)).toHaveValue('原始草稿');
-  await page.getByRole('button', { name: en.chat.compose.voice, exact: true }).click();
-  await expect(page.getByRole('button', { name: en.chat.compose.stopRecording, exact: true })).toBeVisible();
-  await expect.poll(async () => page.locator('span').filter({ hasText: /^0:01$/ }).count()).toBeGreaterThan(0);
-  await page.getByTestId('settings-entry').click();
-  await page.getByRole('button', { name: 'Back to app' }).click();
-  await page.getByRole('button', { name: en.chat.compose.stopRecording, exact: true }).click();
-  await expect(input(page)).toHaveValue(/请整理中文发布说明。/);
-  expect(await writes(page, '/api/sessions')).toEqual([]);
-  expect(await writes(page, '/messages')).toEqual([]);
-  expect(await writes(page, '/api/asr/transcribe')).not.toEqual([]);
-  await send(page).click();
-  await expect(page.getByTestId('conversation')).toBeVisible();
-  expect(await writes(page, '/messages')).toHaveLength(1);
-});
-
 test('Settings opened during upload suspends submission and preserves the draft for explicit retry', async ({ page }) => {
   await open(page);
   await input(page).fill('保留到返回');
@@ -138,65 +95,6 @@ test('Settings opened during upload suspends submission and preserves the draft 
   await expect(page.getByTestId('conversation')).toBeVisible();
   expect(await writes(page, '/attachments')).toHaveLength(1);
   expect(await writes(page, '/messages')).toHaveLength(1);
-});
-
-for (const width of [320, 375, 390, 1366, 1600]) {
-  for (const [lang, theme] of [['zh', 'dark'], ['en', 'dark'], ['zh', 'light'], ['en', 'light']]) {
-    test(`home layout ${width} ${lang} ${theme}`, async ({ page }, testInfo) => {
-      await page.setViewportSize({ width, height: width < 500 ? 700 : 768 });
-      await page.route('**/*', (route) => new URL(route.request().url()).origin === 'http://127.0.0.1:5217' ? route.continue() : route.abort());
-      await page.goto(`/e2e/home-media/fixture.html?lang=${lang}&theme=${theme}`);
-      const copy = lang === 'zh' ? zh : en;
-      await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
-      await expect(page.getByRole('button', { name: copy.workbench.home.asks.remember })).toBeVisible();
-      await expect(page.getByRole('button', { name: copy.chat.compose.voice, exact: true })).toBeVisible();
-      expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
-      // The home uses the composer's two-row box, the same one the chat page
-      // uses, and that box gives Attach a 36x36 target of its own on the action
-      // row. Fixed numbers either way: the control must not shrink or stretch
-      // with the viewport, the language or the theme.
-      const attachBox = await page.getByRole('button', { name: copy.chat.compose.attach }).boundingBox();
-      expect(attachBox?.width).toBe(36);
-      expect(attachBox?.height).toBe(36);
-      await page.getByRole('button', { name: copy.chat.compose.attach }).focus();
-      await expect(page.getByRole('button', { name: copy.chat.compose.attach })).toBeFocused();
-      await page.screenshot({ path: testInfo.outputPath('home.png'), fullPage: true });
-    });
-  }
-}
-
-test('voice failure retains the recording for explicit retry while preserving the surrounding draft', async ({ page }) => {
-  await open(page);
-  await input(page).fill('上下文：');
-  // Every automatic attempt fails (one and two retries), so the take is left for the user.
-  await page.evaluate(() => { window.homeMedia.asrFailures = 3; });
-  await input(page).focus();
-  await page.keyboard.press('Alt+z');
-  await expect(page.getByRole('button', { name: en.chat.compose.stopRecording, exact: true })).toBeVisible();
-  await expect.poll(async () => page.locator('span').filter({ hasText: /^0:01$/ }).count()).toBeGreaterThan(0);
-  await page.keyboard.press('Alt+z');
-  await expect(page.getByRole('button', { name: en.chat.compose.voiceRetry, exact: true })).toBeVisible({ timeout: 15_000 });
-  await expect(input(page)).toHaveValue('上下文：');
-  expect(await writes(page, '/api/sessions')).toEqual([]);
-  await page.getByRole('button', { name: en.chat.compose.voiceRetry, exact: true }).click();
-  await expect(input(page)).toHaveValue(/上下文：.*请整理中文发布说明。/);
-  await expect(send(page)).toBeEnabled();
-});
-
-test('directory picker remains keyboard-contained and its footer reachable on a short narrow viewport', async ({ page }) => {
-  await page.setViewportSize({ width: 320, height: 440 });
-  await open(page);
-  await page.getByRole('button', { name: en.newSession.newProject, exact: true }).click();
-  const dialog = page.getByRole('dialog');
-  const select = dialog.getByRole('button', { name: en.directoryBrowser.select, exact: true });
-  await expect(select).toBeInViewport();
-  await select.focus();
-  for (let i = 0; i < 18; i++) await page.keyboard.press('Tab');
-  expect(await dialog.evaluate((node) => node.contains(document.activeElement))).toBe(true);
-  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
-  await page.keyboard.press('Escape');
-  await expect(dialog).toHaveCount(0);
-  await expect(input(page)).toBeVisible();
 });
 
 test('global new-session sheet can be reopened after uncertain admission without carrying a send lock or old draft', async ({ page }) => {

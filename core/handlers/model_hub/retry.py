@@ -315,6 +315,11 @@ class RecoveryPolicy:
         self.notify()
         return True
 
+    def owns_claim(self, source_id: str, generation: int | None) -> bool:
+        """Only the request holding this exact half-open generation may revalidate its own hop."""
+        state = self._sources.get(source_id)
+        return generation is not None and state is not None and state.owner == generation
+
     def release(self, source_id: str, generation: int | None) -> None:
         state = self._sources.get(source_id)
         if state is not None and generation is not None and state.owner == generation:

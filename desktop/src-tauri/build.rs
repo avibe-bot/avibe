@@ -51,6 +51,7 @@ fn main() {
         "desktop_client_request",
         "desktop_claim_review",
         "desktop_account_recovery",
+        "desktop_read_paste_code",
         "update_popover_fit",
         "bootstrap_status",
         "bootstrap_retry",

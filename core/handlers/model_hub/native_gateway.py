@@ -1,0 +1,417 @@
+"""Live Vibey launch and one-attempt Responses transport. No client-defined route or commit."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
+import json
+import secrets
+
+from aiohttp import web
+
+from vibe.model_hub_runtime import native_responses_projection as projection
+from vibe.model_hub_runtime import native_responses_wire as wire
+from vibe.model_hub_runtime.supervisor import EngineUnavailableError
+from .adapter import RawCallOutcome, RawOutcomeKind
+from .async_owner import run_owned_in_thread
+from .capability_evidence import identity_digest
+from .classification import ResolutionDecision
+from .hosted_admission import hosted_content
+from .native_turn_authority import TurnWitness, read_witness
+from .resolver import resolve_model_hub_turn
+from .responses_sockets import AmbiguousWrite, AuthorizedTurn, Binding, NotSent, Parent, ResponsesSocketPool
+from .stream_wire import extract_protocol_usage
+
+GRANT_HEADER = "x-avibe-responses-grant"
+FRESH = {"disposition": "not_sent", "require_fresh_grant": True}
+_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+
+
+@dataclass(frozen=True, repr=False)
+class _Launch:
+    secret: str
+    witness: TurnWitness
+    authorized: AuthorizedTurn
+    requested: str
+    identity: str
+    credential_ref: str
+
+
+def _line(value):
+    return (json.dumps(value, allow_nan=False, separators=(",", ":")) + "\n").encode()
+
+
+def _result(value, status=200):
+    return web.Response(status=status, body=_line(value), content_type="application/x-ndjson", headers=_HEADERS)
+
+
+def _request(raw, model):
+    envelope = json.loads(raw, object_pairs_hook=wire._object)
+    if not isinstance(envelope, dict) or set(envelope) != {"request", "parent"}:
+        raise NotSent
+    body, parent = envelope["request"], envelope["parent"]
+    if (
+        not isinstance(body, dict)
+        or body.get("model") != model
+        or body.get("stream") is not True
+        or not isinstance(body.get("input"), list)
+        or body.get("store") is not False
+        or body.keys() & {"native_responses_grant", "authorization", "headers", "source", "auth_index", "receipt"}
+    ):
+        raise NotSent
+    if parent is not None:
+        if (
+            not isinstance(parent, dict)
+            or set(parent) != {"association", "response"}
+            or not all(isinstance(v, str) and 0 < len(v) <= 1024 for v in parent.values())
+        ):
+            raise NotSent
+        parent = Parent(**parent)
+    # The ordinary resolver owns specialized hosted tools and tier overrides; don't bypass either.
+    if hosted_content(body, "openai_responses", pinned=True) or "service_tier" in body:
+        raise NotSent
+    return body, parent
+
+
+class NativeGateway:
+    def __init__(self, gateway):
+        self.gateway = gateway
+        self.pool = ResponsesSocketPool()
+        self.launches: dict[str, _Launch] = {}
+        self.pending: set[str] = set()
+        self.closed = False
+
+    def _live(self, token, turn):
+        return self.gateway.correlation.live_hosted_turn(
+            backend="vibey", token=token, request_metadata={"avibe_turn_id": turn}
+        )
+
+    def _owns(self, token, turn, launch):
+        return (
+            not self.closed
+            and self.launches.get(turn) is launch
+            and self._live(token, turn) is not None
+            and self.gateway.correlation.credential_scope("vibey", token) == "vibey:" + launch.witness.session
+        )
+
+    @staticmethod
+    def _witness(witness):
+        return read_witness(witness.session, witness.turn, witness.delivery, witness.platform, witness.actor)
+
+    async def admit(self, launch, context, scope, turn):
+        if self.closed or not projection.QUALIFIED_NATIVE_MANIFESTS:
+            return None
+        service = self.gateway.service
+        adapter = service.adapter
+        supervisor = getattr(adapter, "supervisor", None)
+        if supervisor is None or not hasattr(supervisor, "native_route") or not scope.startswith("vibey:"):
+            return None
+        data = getattr(context, "platform_specific", None) or {}
+        session = scope.removeprefix("vibey:")
+        token = launch.gateway_token
+        if (
+            launch.channel != "hub"
+            or not token
+            or self._live(token, turn) is None
+            or self.gateway.correlation.credential_scope("vibey", token) != scope
+            or data.get("turn_token") != turn
+            or data.get("agent_session_id") != session
+            or self.gateway.correlation.turn_speed(turn) is not None
+        ):
+            return None
+        witness = await run_owned_in_thread(
+            read_witness,
+            session,
+            turn,
+            data.get("delivery_id"),
+            getattr(context, "platform", None),
+            getattr(context, "user_id", None),
+        )
+        if witness is None:
+            return None
+        route = await run_owned_in_thread(supervisor.native_route, launch.source_id, launch.target_model)
+        if route is None:
+            return None
+        config = await run_owned_in_thread(self._read_authority_config)
+        async with service._mutation_lock, adapter._routing_lock:
+            if not supervisor.native_route_current(route):
+                return None
+            source = self._source(config, launch.requested_model, route, launch.source_identity)
+            if (
+                source is None
+                or self._live(token, turn) is None
+                or self.closed
+                or (turn not in self.launches and len(self.launches) >= 256)
+            ):
+                return None
+            binding = Binding(
+                session,
+                witness.cut,
+                witness.platform + ":" + witness.actor,
+                source.id,
+                launch.source_identity,
+                route.launch,
+                route.model,
+                route.routed_model,
+            )
+            secret = secrets.token_urlsafe(32)
+            self.launches[turn] = _Launch(
+                secret,
+                witness,
+                AuthorizedTurn(turn, binding, witness.predecessor),
+                launch.requested_model,
+                launch.source_identity,
+                route.credential_ref,
+            )
+            return secret
+
+    def _read_authority_config(self):
+        """Worker only: the config and revocation journal can both require file and lock I/O."""
+        service = self.gateway.service
+        try:
+            config = service.store.load()
+            return None if service.revocations.list() else config
+        except (OSError, ValueError):
+            return None
+
+    def _source(self, config, requested, route, identity, generation=None):
+        # Loop only: combine the fresh file snapshot with current, loop-owned recovery state.
+        service = self.gateway.service
+        if config is None or not service._engine_synced or config.agents["vibey"].mode != "hub":
+            return None
+        recovery = service.recovery.annotations(config)
+        if service.recovery.owns_claim(route.source, generation) and route.source in recovery:
+            recovery[route.source] = replace(recovery[route.source], in_flight=False)
+        plan = resolve_model_hub_turn(
+            config, "vibey", requested, now=service.now(), supply_channel="hub", live_recovery=recovery
+        )
+        hop = next(iter(plan.candidate_hops), None)
+        if (
+            hop is None
+            or hop.source is None
+            or (hop.source_id, hop.model_id) != (route.source, route.model)
+            or hop.source.kind != "api_key"
+            or hop.source.protocol != "openai_responses"
+            or hop.source.credential_ref != route.credential_ref
+            or identity_digest(hop.source) != identity
+        ):
+            return None
+        return hop.source
+
+    def _revoke(self, grant):
+        # A late request must never revoke the successor that now owns the turn.
+        if self.launches.get(grant.witness.turn) is grant:
+            del self.launches[grant.witness.turn]
+        return FRESH
+
+    def ordinary(self, scope):
+        if scope and scope.startswith("vibey:"):
+            session = scope.removeprefix("vibey:")
+            self.pool.invalidate(session)
+            # A native request can still be reading its body when ordinary transport supersedes it.
+            for launch in tuple(self.launches.values()):
+                if launch.witness.session == session:
+                    self._revoke(launch)
+
+    def finish(self, turn, canceled):
+        grant = self.launches.pop(turn, None)
+        if grant is not None and canceled:
+            self.pool.invalidate(grant.witness.session)
+
+    def close(self):
+        self.closed = True
+        self.launches.clear()
+        self.pool.close()
+
+    async def handle(self, request):
+        token = self.gateway._authorized_token(request, "vibey")
+        if token is None:
+            return _result(FRESH, 401)
+        turns = request.headers.getall("x-avibe-turn-id", [])
+        grants = request.headers.getall(GRANT_HEADER, [])
+        turn = turns[0] if len(turns) == 1 else ""
+        grant = self.launches.get(turn)
+        if (
+            grant is None
+            or len(grants) != 1
+            or not grants[0].isascii()
+            or not secrets.compare_digest(grants[0], grant.secret)
+            or not self._owns(token, turn, grant)
+        ):
+            return _result(FRESH)
+        session = grant.witness.session
+        if session in self.pending or len(self.pending) >= 32:
+            return _result({"disposition": "not_sent"})
+        if (
+            request.content_length is None
+            or request.content_length > 64 << 20
+            or request.headers.get("Content-Encoding", "identity").lower() != "identity"
+        ):
+            return _result({"disposition": "not_sent"})
+        self.pending.add(session)
+        try:
+            with self.gateway._own_turn_call(turn):
+                try:
+                    raw = await asyncio.wait_for(request.read(), timeout=20)
+                    body, parent = await run_owned_in_thread(_request, raw, grant.authorized.binding.model)
+                except (ValueError, RecursionError, NotSent, asyncio.TimeoutError, web.HTTPRequestEntityTooLarge):
+                    return _result({"disposition": "not_sent"} if self._owns(token, turn, grant) else FRESH)
+                # The parse-error path above cannot reinterpret a model attempt or start a second response.
+                return await self._exchange(request, token, grant, body, parent)
+        finally:
+            self.pending.discard(session)
+
+    async def _exchange(self, request, token, grant, body, parent):
+        service = self.gateway.service
+        adapter = service.adapter
+        turn, binding = grant.witness.turn, grant.authorized.binding
+        outcome = None
+        response = None
+        usage = None
+        visible = False
+        work = None
+        gen = None
+        disposition = {"disposition": "unknown"}  # Including cancellation or unexpected loss after send starts.
+        registry = self.gateway.correlation
+        terminal = registry.gateway_terminalizer(backend="vibey", token=token, request_metadata={"avibe_turn_id": turn})
+        with terminal, ExitStack() as owned:
+            if (
+                terminal.turn_id != turn
+                or terminal.resolution_model(binding.model) != grant.requested
+                or terminal.primary_origin is None
+            ):
+                terminal.hand_back()
+                return _result(self._revoke(grant))
+
+            def live():
+                return grant.authorized if self._owns(token, turn, grant) else None
+
+            async def snapshot():
+                if await run_owned_in_thread(self._witness, grant.witness) != grant.witness:
+                    raise NotSent
+                route = await run_owned_in_thread(adapter.supervisor.native_route, binding.source, binding.model)
+                if (
+                    route is None
+                    or route.credential_ref != grant.credential_ref
+                    or route.launch != binding.engine_generation
+                    or route.routed_model != binding.routed_model
+                ):
+                    raise NotSent
+                return route, await run_owned_in_thread(self._read_authority_config)
+
+            def validate(route, config):
+                if (
+                    live() is None
+                    or registry.turn_speed(turn) is not None
+                    or not adapter.supervisor.native_route_current(route)
+                ):
+                    raise NotSent
+                source = self._source(config, grant.requested, route, grant.identity, gen)
+                if source is None:
+                    raise NotSent
+                return source
+
+            async def before_write():
+                # Encoding and READY are complete. Do not queue a retained transport behind a drain.
+                # No suspension between the final checks and initiation of the one physical write.
+                latest = await snapshot()
+                if service._mutation_lock.locked() or adapter._routing_lock.locked():
+                    raise NotSent
+                validate(*latest)
+
+            async def commit_check():
+                # observe calls us only after a matched engine commit AND provider terminal. There
+                # is no more engine I/O. Release transport ownership before refreshing snapshots;
+                # a lifecycle drain never depends on a request waiting for its locks. Pool
+                # ownership continues through disposition.
+                release_transport()
+                # The engine receipt names the previous write, not a new admission. A snapshot
+                # comparison suffices here; each later write separately revalidates authority.
+                validate(*(await snapshot()))
+
+            async def emit(event):
+                nonlocal visible, usage
+                visible = True
+                report = extract_protocol_usage("openai_responses", event)
+                if report is not None:
+                    usage = report if usage is None else usage.merge(report)
+                terminal.mark_stream_started()
+                await response.write(await run_owned_in_thread(_line, {"event": event}))
+
+            try:
+                route, config = await snapshot()
+                async with service._mutation_lock, adapter._routing_lock:
+                    source = validate(route, config)
+                    work = owned.enter_context(self.pool.turn(live, parent))
+                    try:
+                        lease = adapter._engine_admission.retain()
+                    except EngineUnavailableError:
+                        # Refused at lease acquisition, before any dial or model write. Do not
+                        # translate this exception around submit/observe: there it is ambiguous.
+                        raise NotSent from None
+                    release_transport = adapter._acquire_transport(lease)  # idempotent on every exit
+                    owned.callback(release_transport)
+                    lease.abort = lambda: self.pool.invalidate(binding.session)
+                    gen = service._reserve_settlement_generation(source.id, source=source)
+                    if not service.recovery.claim(source, gen):
+                        raise NotSent
+                    owned.callback(service.recovery.release, source.id, gen)
+                if work.ready is None:
+                    work.bind_ready(await wire.negotiate(work, await wire.dial(route), route.routed_model))
+                event_id = await wire.submit(work, body, work.ready, parent, before_write)
+                terminal.begin_attempt(
+                    source_id=binding.source,
+                    resolved_model_id=binding.model,
+                    channel="hub",
+                    via_mapping=False,
+                    origin=terminal.primary_origin,
+                )
+                response = web.StreamResponse(
+                    headers={
+                        **_HEADERS,
+                        "Content-Type": "application/x-ndjson",
+                        **terminal.primary_origin.response_headers(),
+                    }
+                )
+                await response.prepare(request)
+                disposition = await wire.observe(work, event_id, work.ready, parent, emit, commit_check)
+                if disposition.get("require_fresh_grant"):
+                    self._revoke(grant)
+            except NotSent:
+                # A stale grant or an engine-local refusal is never permission to reroute on the old launch.
+                disposition = {"disposition": "unknown"} if work is not None and work.attempted else self._revoke(grant)
+            except AmbiguousWrite:
+                disposition = {"disposition": "unknown"}
+            finally:
+                if work is not None and work.attempted:
+                    committed = disposition["disposition"] == "committed"
+                    if committed and service.recovery.owns_claim(binding.source, gen):
+                        service.recovery.succeeded(source)
+                    outcome = RawCallOutcome(
+                        kind=RawOutcomeKind.SUCCESS if committed else RawOutcomeKind.PROTOCOL_ERROR,
+                        model_id=binding.model,
+                        source_id=binding.source,
+                        http_status=200 if committed else None,
+                        error_code=None,
+                        redacted_message=None,
+                        stream_started=visible,
+                        usage=usage,
+                        recovery_verified=committed,
+                    )
+                    await service._meter_call(
+                        source_id=binding.source, model_id=binding.model, outcome=outcome, observed=None
+                    )
+                    if committed or disposition["disposition"] == "unknown":
+                        terminal.finish_attempt(
+                            outcome=outcome, decision=ResolutionDecision("return" if committed else "surface")
+                        )
+                    else:
+                        terminal.hand_back()
+                else:
+                    terminal.hand_back()
+            if response is None:
+                return _result(disposition)
+            await response.write(_line(disposition))
+            await response.write_eof()
+            return response
