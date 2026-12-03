@@ -2907,6 +2907,9 @@
         "expand": "展开",
         "collapse": "收起",
         "truncated": "已截断",
+        "continuation": {
+          "verified": "长对话只发送新增内容"
+        },
         "unreached": {
           "network": "未能连接到供应商",
           "timeout": "请求超时，未收到供应商返回",

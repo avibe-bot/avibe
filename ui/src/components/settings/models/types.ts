@@ -1464,6 +1464,8 @@ export type SourceProbeProviderResponse = {
   truncated?: boolean;
 };
 
+export type ResponsesContinuationState = 'ws_verified' | 'http_full_history' | 'not_verified';
+
 export type SourceProbeResult = {
   source_id: string;
   model_id: string;
@@ -1473,6 +1475,8 @@ export type SourceProbeResult = {
   error: string | null;
   /** Additive provider-response block; absent on older servers. */
   provider_response?: SourceProbeProviderResponse | null;
+  /** Additive OpenAI Responses continuation verdict; absent on older servers and non-Responses Sources. */
+  responses_continuation?: ResponsesContinuationState | null;
 };
 
 /** POST /api/models/sources — the UI always uses save-first configuration. */
