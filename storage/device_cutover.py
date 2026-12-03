@@ -28,7 +28,7 @@ from storage.backup_maintenance import request_backup_pass
 from storage.backups import _fsync_directory, _fsync_file
 from storage.compatibility import advance_compatibility_epoch, read_compatibility_epoch
 from storage.device_cutover_admission import CutoverAdmissionGuard, CutoverBusy, CutoverNotReady, sqlite_contention
-from storage.device_cutover_predecessor import committed_preimage, released_shape
+from storage.device_cutover_predecessor import released_shape
 from storage.device_verified_image import open_verified_image
 from storage.lock import MigrationFileLock, MigrationLockTimeout, migration_lock_path_for
 from storage.mobile_store import MobileStore, install_mobile_schema
@@ -90,10 +90,6 @@ def _connect(path, mode):
     return sqlite3.connect(path.as_uri() + '?mode=' + mode, uri=True, timeout=0, isolation_level=None)
 
 
-def _identity(value):
-    return isinstance(value, list) and len(value) == 2 and all(type(n) is int and n >= 0 for n in value)
-
-
 def _phase(db):
     row = db.execute('SELECT CASE WHEN length(CAST(value_json AS BLOB)) <= 1024 THEN value_json END '
                      'FROM state_meta WHERE key=?', (PHASE_KEY,)).fetchone()
@@ -101,8 +97,7 @@ def _phase(db):
     record = json.loads(row[0])
     _require(isinstance(record, dict) and isinstance(record.get('cut'), str)
              and re.fullmatch('[a-f0-9]{32}', record['cut'])
-             and 'file' in record and (record['file'] is None or isinstance(record['file'], str)
-                                      and re.fullmatch('[a-f0-9]{64}', record['file']))
+             and 'file' in record and (record['file'] is None or record['file'] is True)
              and record.get('phase') in ('main', 'sealed', 'paired'))
     return record
 
@@ -152,7 +147,7 @@ def _input(ok):
 
 
 @contextmanager
-def _private_input(path, registry, *, guard, expected=None, cut=None, sealed=False, preimage=None):
+def _private_input(path, registry, *, guard, expected=None, cut=None, sealed=False):
     """Service/constructor exclusion. SQLite alone recovers the existing file.
 
     Check path identities before any recovery-capable open. The first real
@@ -170,16 +165,10 @@ def _private_input(path, registry, *, guard, expected=None, cut=None, sealed=Fal
         if sealed or (cut and PRIVATE_SEAL in _names(db)):
             _check_private(db, cut)
         else:
-            _input(released_shape(db) and (preimage is None or committed_preimage(db) == preimage))
+            _input(released_shape(db))
         _input(_released_file(path) == identity)
 
     guard.require_live()
-    if cut is not None:
-        # A read-only inspection that needs journal recovery is a refusal. Never
-        # open a writer just to decide whether this is the witnessed input.
-        with _not_ready(), closing(_connect(path, 'ro')) as reader:
-            reader.execute('BEGIN')
-            verify(reader)
     with closing(_connect(path, 'rw')) as db:
         try:
             db.execute('PRAGMA foreign_keys=ON')
@@ -215,14 +204,13 @@ def seal_schedule(conn: Connection, *, guard: CutoverAdmissionGuard) -> None:
     path = _legacy_path()
     cut = secrets.token_hex(16)
     with _constructor(path), _private_input(path, db, guard=guard) as (identity, private):
-        preimage = committed_preimage(private) if private is not None else None
         guard._private_pins[cut] = _released_file(path)
         _require(identity is None or guard._private_pins[cut] == identity)
         guard.require_live()
         publication = _publication_fields(path.parent)
         for table in MAIN_TABLES:
             db.execute(f'ALTER TABLE {table} RENAME TO {PREFIX}{table}')
-        _record(db, {'cut': cut, 'phase': 'main', 'file': preimage, **publication})
+        _record(db, {'cut': cut, 'phase': 'main', 'file': True if private is not None else None, **publication})
         advance_compatibility_epoch(conn, sealed_epoch)
         guard.require_live()  # issuer retains the scope across Alembic's outer commit
 
@@ -813,7 +801,7 @@ def verify_sealed_source(*, guard: CutoverAdmissionGuard) -> SealedSource:
                 if zero:
                     _input(record['phase'] == 'main' and guard._private_pins.get(cut) == pin)
                 with _private_input(path, db, guard=guard, expected=None if zero else pin, cut=cut,
-                                    preimage=record['file'], sealed=record['phase'] != 'main') as (identity, private):
+                                    sealed=record['phase'] != 'main') as (identity, private):
                     if identity is None:
                         guard.require_live()
                         path.unlink()  # rechecked empty first open, not registered

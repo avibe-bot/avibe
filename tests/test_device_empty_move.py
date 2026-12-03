@@ -570,7 +570,7 @@ def test_retained_service_waits_only_for_populated_home(tmp_path, monkeypatch, t
 
 @pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('kind,edge', [('empty','paired'), ('populated','paired'),
-                                       ('populated','before-seal'), ('populated','after-seal')])
+                                       ('populated','before-seal'), ('populated','in-seal'), ('populated','after-seal')])
 def test_copied_home_resumes_its_cut(tmp_path, monkeypatch, tagged_device_seed, kind, edge):
     import os
     import shutil
@@ -603,6 +603,11 @@ if operation == 'move' and edge != 'paired':
     commit = cut._commit_private
     def boundary(db, generation, guard):
         if edge == 'after-seal': commit(db, generation, guard)
+        if edge == 'in-seal':
+            db.execute('PRAGMA cache_size=2')
+            for _ in range(20):  # spill dirty pages: the file itself changes under a hot journal
+                db.execute("INSERT INTO accesses(at,caller,operation,metrics) VALUES('0','spill','test',zeroblob(8192))")
+            cut._seal_private(db, generation)
         os._exit(73)
     cut._commit_private = boundary
 if operation == 'restore':
@@ -640,9 +645,14 @@ with closing(sqlite3.connect(paths.get_sqlite_state_path().as_uri()+'?mode=ro', 
         return subprocess.run([sys.executable, '-B', '-c', code, edge, kind, operation],
                               env=phone_env(root), cwd=Path(__file__).resolve().parents[1], timeout=90).returncode
     assert start(original, 'move') == (0 if edge == 'paired' else 73)
+    if edge == 'in-seal':  # power loss inside the seal's own transaction: SQLite must settle the leftover
+        with (home / 'state/mobile/mobile.sqlite3-journal').open('rb') as journal:
+            assert journal.read(8) == bytes.fromhex('d9d505f920a163d7')
     subprocess.run(['cp','-a',str(original),str(restored)], check=True)
     assert not os.path.samefile(home / 'state/vibe.sqlite', restored / 'instance/state/vibe.sqlite')
     assert start(restored, 'restore') == 0
+    if edge == 'in-seal':
+        assert start(original, 'restart') == 0
 
 
 @pytest.mark.no_sqlite_template

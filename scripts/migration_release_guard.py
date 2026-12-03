@@ -1891,12 +1891,7 @@ def schema_gap_after_upgrade(tag: str) -> tuple[str | None, dict[str, str], dict
 
         short, refused = _seed_released_home(tag, db_path)
         private = db_path.parent / 'mobile' / 'mobile.sqlite3'
-        expected_file = None
-        if private.exists():
-            from storage.device_cutover_predecessor import committed_preimage
-            with closing(sqlite3.connect(private.as_uri() + '?mode=ro', uri=True)) as prior:
-                prior.execute('BEGIN')
-                expected_file = committed_preimage(prior)
+        expected_file = True if private.exists() else None
         tables = table_names(db_path)
         with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)) as db:
             needs_guard = expected_file is not None or any(

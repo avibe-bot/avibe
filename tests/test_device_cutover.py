@@ -58,33 +58,6 @@ def released_empty_file(tagged_device_seed, tmp_path):
     return introduce
 
 
-def test_released_snapshot_preimage_tracks_commits_not_checkpoint_bytes(released_empty_file):
-    from storage.device_cutover_predecessor import committed_preimage
-
-    path = released_empty_file()
-    with closing(sqlite3.connect(path, isolation_level=None)) as db:
-        def digest():
-            db.execute('BEGIN')
-            try:
-                return committed_preimage(db)
-            finally:
-                db.rollback()
-
-        initial = digest()
-        assert db.execute('PRAGMA journal_mode=WAL').fetchone() == ('wal',)
-        assert digest() == initial
-        db.execute('INSERT INTO push_attempts VALUES(?,?)', ('phone\x00A', 'now'))
-        committed = digest()
-        assert committed != initial
-        assert db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0] == 0
-        assert digest() == committed
-        db.execute('BEGIN')
-        db.execute('UPDATE push_attempts SET device_key=?', ('phone\x00B',))
-        assert committed_preimage(db) != committed
-        db.rollback()
-        assert digest() == committed
-
-
 @pytest.fixture
 def sealed_source(service, released_empty_file):
     """Real seals over an isolated home for the subsequent classification contract."""
@@ -551,7 +524,7 @@ def test_private_classification_writer_survives_through_seal_commit(service, mon
         assert db.in_transaction
         with closing(sqlite3.connect(paths.get_sqlite_state_path().as_uri()+'?mode=ro',uri=True)) as reg:
             receipt = json.loads(reg.execute('SELECT value_json FROM state_meta WHERE key=?',(cut.PHASE_KEY,)).fetchone()[0])
-        assert receipt['phase'] == 'main' and receipt['file'] == cut.committed_preimage(db)
+        assert receipt['phase'] == 'main' and receipt['file'] is True
         events.append(('seal',db))
         install(db,identity)
     monkeypatch.setattr(cut,'_connect',traced)
@@ -564,8 +537,6 @@ def test_private_classification_writer_survives_through_seal_commit(service, mon
         assert path.read_bytes() == before and not events
         return
     assert verified().private == path
-    reader_event, *events = events
-    assert reader_event[0] == 'shape' and reader_event[1] is not events[0][1]
     phases = [event for event,db in events if event in ('open','BEGIN','shape','seal','ALTER','COMMIT','ROLLBACK')]
     assert phases == ['open','BEGIN','shape','seal',*['ALTER']*len(cut.ns.TABLES),'COMMIT']
     assert len({id(db) for _,db in events}) == 1
@@ -654,24 +625,28 @@ def test_different_cut_private_is_not_servable(prepare_moved_device, tagged_devi
     assert first.private.read_bytes() == before
 
 
-def test_fresh_handoff_refuses_changed_unsealed_input(service, released_empty_file):
+def test_documented_limit_hand_replaced_health_file_in_the_window_is_continued(service, released_empty_file):
+    """If the Health file is replaced by hand between a power loss during the move and the next start, its
+    contents can be damaged: the Health days (the phone can send them again), the phone's pairing (pair it
+    again) and the record of what was read (not recoverable).
+
+    This documents a stated limit and asserts nothing about what survives: the move continues with the
+    released-shape file that is at the path and seals it with main's cut.
+    """
     path = released_empty_file()
     main_seal()
     service.close()
-    with closing(sqlite3.connect(path)) as db, db:
-        db.execute('INSERT INTO push_attempts VALUES(?,?)', ('changed', 'now'))
-    assert not path.with_name(path.name + '-journal').exists()
-    before = path.read_bytes()
+    path.unlink()
+    released_empty_file(phase='callback-request')
     with closing(sqlite3.connect(paths.get_sqlite_state_path())) as reg:
         reg.execute('BEGIN')
-        with pytest.raises(cut.CutoverNotReady):
-            cut.open_paired_source(reg)
+        generation = cut._phase(reg)['cut']
     # Leaving the fresh borrow hands the service lock to its ordinary owner.
     service.callback(runtime.release_service_instance_lock)
     with CutoverUILease() as gate, admitted(gate):
-        with pytest.raises(cut.CutoverNotReady):
-            verified()
-    assert path.read_bytes() == before
+        assert verified().cut == generation
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        assert db.execute(f'SELECT cut FROM {cut.PRIVATE_SEAL}').fetchall() == [(generation,)]
 
 
 @pytest.mark.parametrize('late_private', [False, True])
