@@ -71,12 +71,17 @@ class FakeApi:
         if path.endswith("/runs"):
             assert query is not None
             if query["page"] == 1:
-                return {"workflow_runs": self.runs}
-            return {"workflow_runs": self.pages.get(int(query["page"]), [])}
+                return {"total_count": len(self.runs) + sum(map(len, self.pages.values())), "workflow_runs": self.runs}
+            return {"total_count": len(self.runs) + sum(map(len, self.pages.values())),
+                    "workflow_runs": self.pages.get(int(query["page"]), [])}
         if path.startswith("actions/runs/") and path.endswith("/jobs"):
             run_id = int(path.split("/")[2])
             assert query is not None
             rows = self.jobs.get(run_id, [])
+            if query.get("filter") == "all":
+                attempt = next(run["run_attempt"] for run in self.runs if run["id"] == run_id)
+                rows = [dict({"id": run_id * 1000 + a * 100 + i, "run_id": run_id, "run_attempt": a,
+                              "head_sha": SOURCE_SHA}, **job) for a in range(1, attempt + 1) for i, job in enumerate(rows)]
             size = int(query["per_page"])
             start = (int(query["page"]) - 1) * size
             return {"total_count": len(rows), "jobs": rows[start:start + size]}
@@ -729,7 +734,10 @@ def test_stage1_line_round_trips_through_stage2() -> None:
 
 
 SIMULATOR = "ios-shell / simulator"
-FAILED_TESTS = "Failed tests: NavigationPolicyTests/testRedirect; runner stalled before an unchanged assertion"
+FAILED_TESTS = "Failed tests: NavigationPolicyTests/testRedirect; runner stalled during the same wait twice"
+SIM_TEST_STEP = "Run XCTest on iPhone Simulator"
+SIM_BUILD_STEPS = ("Build bundled mobile UI", "Build for the iOS Simulator SDK",
+                   "Verify linked iroh binary in the simulator product", "Build the sheet gesture XCUITest fixture")
 RED_OVERRIDES = gate.UnverifiedJob(SIMULATOR, FAILED_TESTS, "Product: ship this RC")
 UNIT_STEP = "Require exactly the results declared by this CI mode"
 MASTER_STEP = "Certify this exact SHA only after every full-scope job succeeded"
@@ -802,9 +810,69 @@ def _simulator_jobs() -> list[dict[str, Any]]:
     for index, job in enumerate(jobs, start=101):
         job.update(id=index, run_id=1, run_attempt=2, head_sha=SOURCE_SHA,
                    check_run_url=f"https://api.github.com/repos/fixture/release/check-runs/{index}")
+    jobs[2]["steps"] = [*(_job(name=name) for name in SIM_BUILD_STEPS), {
+        **_job(name=SIM_TEST_STEP, conclusion="failure"),
+        "started_at": "2026-12-01T14:15:00Z", "completed_at": "2026-12-01T14:30:00Z",
+    }]
     for job, step in zip(jobs[3:5], (UNIT_STEP, MASTER_STEP), strict=True):
         job["steps"] = [_job(name="Set up job"), _job(name=step, conclusion="failure"), _job(name="Complete job")]
     return jobs
+
+
+def _stall_log(*, retry_error="Asynchronous wait failed: Exceeded timeout", warning=True) -> str:
+    def phase(initial):
+        selected = "All tests" if initial else "Selected tests"
+        args = "/tmp/AvibeTests.xcresult test" if initial else (
+            "/tmp/AvibeTestsRerun.xcresult -only-testing:AvibeTests/NavigationPolicyTests/testRedirect test-without-building"
+        )
+        name = "-[AvibeTests.NavigationPolicyTests testRedirect]"
+        error = "Asynchronous wait failed: Exceeded timeout" if initial else retry_error
+        return ["Command line invocation:", f"  /usr/bin/xcodebuild -project ios/Avibe.xcodeproj -scheme Avibe -resultBundlePath {args}",
+                f"Test Case '{name}' started.", "WebContent process (0xabc) took 35 seconds to launch",
+                f"/src/a.swift:43: error: {name} : {error}", f"Test Case '{name}' failed (65 seconds).",
+                f"Test Suite '{selected}' failed at 2026-12-01 14:23:08.001.",
+                "\t Executed 1 test, with 1 failure (0 unexpected) in 65.0 (65.0) seconds",
+                "Failing tests:", "\tNavigationPolicyTests.testRedirect()",
+                "** TEST FAILED **" if initial else "** TEST EXECUTE FAILED **", "Testing started"]
+
+    lines = phase(True)
+    if warning:
+        lines.append("##[warning]NavigationPolicyTests.testRedirect failed through a simulator stall "
+                     "(WebContent process took 35.0 s to launch) and runs once more.")
+    lines.extend([*phase(False), "##[error]Process completed with exit code 65."])
+    return "".join(f"2026-12-01T14:20:{index:02}.016Z {line}\n" for index, line in enumerate(lines))
+
+
+def _master_graph_digest(workflows: Path) -> str:
+    graph = {}
+
+    def visit(file):
+        if file in graph:
+            return
+        jobs = yaml.safe_load((workflows / file).read_text(encoding="utf-8"))["jobs"]
+        graph[file] = {name: {k: job[k] for k in ("name", "if", "needs", "uses", "with") if k in job}
+                       for name, job in jobs.items()}
+        for name, job in jobs.items():
+            matrix = job.get("strategy", {}).get("matrix")
+            if matrix is not None:
+                graph[file][name]["matrix"] = {
+                    k: [{field: v for field, v in row.items() if field != "suites"} for row in value]
+                    if k == "include" and isinstance(value, list) else value for k, value in matrix.items()
+                }
+            uses = job.get("uses", "")
+            if uses.startswith("./.github/workflows/"):
+                visit(uses.removeprefix("./.github/workflows/"))
+
+    visit("lint.yml")
+    topology = json.dumps(graph, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(topology.encode()).hexdigest()
+
+
+def test_master_job_graph_changes_require_an_explicit_rc_inventory_decision() -> None:
+    assert _master_graph_digest(WORKFLOWS) == "4ded39bed9896787054ac09762f194cc0e4f9e7c41c6167ff9cdbe19349aba33", (
+        "The master lint job graph changed, including a reusable workflow or matrix. "
+        "Review the legacy RC inventory explicitly; never add ios-shell / gate-verdict to its allow-list."
+    )
 
 
 class SimulatorApi(NotesApi):
@@ -833,11 +901,23 @@ class SimulatorApi(NotesApi):
         self.inventory = {"status": "ahead" if five_lanes else "behind",
                           "merge_base_commit": {"sha": BROWSER_CUTOVER if five_lanes else SOURCE_SHA}}
         self.total_count = None
+        self.logs = _stall_log()
+        self.all_jobs: dict[int, list[dict[str, Any]]] = {}
+
+    def job_log(self, job_id: int) -> str:
+        assert job_id == self.job(SIMULATOR)["id"]
+        return self.logs
 
     def job(self, name: str) -> dict[str, Any]:
         return next(job for job in self.jobs[1] if job["name"] == name)
 
     def get(self, path: str, *, query: dict[str, str | int] | None = None) -> Any:
+        if path.startswith("actions/runs/") and path.endswith("/jobs") and query is not None and query.get("filter") == "all":
+            self.calls.append((path, query))
+            run_id = int(path.split("/")[2])
+            start = (int(query["page"]) - 1) * int(query["per_page"])
+            rows = self.all_jobs.get(run_id, self.jobs.get(run_id, []))
+            return {"total_count": len(rows), "jobs": rows[start:start + int(query["per_page"])]}
         if path.startswith("actions/runs/1/") and path.endswith("/jobs"):
             self.calls.append((path, query))
             assert query is not None
@@ -972,6 +1052,7 @@ def test_attestation_cannot_relabel_a_named_finished_failure(job: str, status: s
 def test_fresh_no_runner_attestation_is_distinct_from_the_finished_red_proof(runner_id) -> None:
     api = SimulatorApi(runs=[_run(status="in_progress", conclusion=None)])
     api.job("ruff").update(status="queued", conclusion=None, runner_id=runner_id)
+    api.all_jobs[1] = [*api.jobs[1], {**api.job("changes"), "id": 900, "run_attempt": 1}]
     record = gate.UnverifiedJob("ruff", "no runner", RED_OVERRIDES.go)
     if runner_id is None:
         assert gate.prove_release(api, tag=RC_TAG, unverified=record).backstop == "pending"
@@ -979,6 +1060,97 @@ def test_fresh_no_runner_attestation_is_distinct_from_the_finished_red_proof(run
     else:
         with pytest.raises(gate.ReleaseBackstopError, match="already got a runner"):
             gate.prove_release(api, tag=RC_TAG, unverified=record)
+
+
+@pytest.mark.parametrize("fault", ["older-run", "older-attempt", "partial-pagination", "missing-attempt", "new-verdict"])
+def test_fresh_no_runner_reads_complete_history_and_never_covers_the_new_verdict(fault) -> None:
+    api = SimulatorApi(runs=[_run(status="queued", conclusion=None, run_attempt=2)])
+    api.job(SIMULATOR).update(status="queued", conclusion=None, runner_id=None, steps=[])
+    historical = dict(api.job(SIMULATOR), id=901, run_attempt=1, status="completed", conclusion="failure")
+    api.all_jobs[1] = [*api.jobs[1], historical]
+    error = "actually completed with failure"
+    if fault == "older-run":
+        api.runs.append(_run(run_id=2, status="queued", conclusion=None, run_attempt=1))
+        api.all_jobs[2] = [dict(api.job(SIMULATOR), id=902, run_id=2, run_attempt=1)]
+    elif fault == "missing-attempt":
+        api.all_jobs[1].remove(historical)
+        error = "Incomplete job attempts"
+    elif fault == "partial-pagination":
+        get = api.get
+
+        def missing_page(path, *, query=None):
+            payload = get(path, query=query)
+            if query is not None and query.get("filter") == "all" and query.get("page") == 2:
+                return {**payload, "jobs": []}
+            return payload
+
+        api.get = missing_page
+        error = "incomplete job list"
+    elif fault == "new-verdict":
+        historical["name"] = "ios-shell / gate-verdict"
+        error = "four-shard iOS gate verdict is red"
+    with pytest.raises(gate.ReleaseBackstopError, match=error):
+        gate.prove_release(api, tag=RC_TAG, unverified=gate.UnverifiedJob(SIMULATOR, "no runner", RED_OVERRIDES.go))
+    assert any(query and query.get("filter") == "all" for _, query in api.calls)
+
+
+@pytest.mark.parametrize("fault", [*SIM_BUILD_STEPS, "missing-steps", "no-retry", "wrong-method", "no-signature",
+                                          "retry-assertion", "late-assertion", "retry-different-stall", "truncated",
+                                          "away-from-step", "extra-method", "incomplete-summary"])
+def test_finished_red_requires_the_real_xctest_retry_and_matching_stall_evidence(fault) -> None:
+    api = SimulatorApi()
+    job = api.job(SIMULATOR)
+    reason = FAILED_TESTS
+    if fault in SIM_BUILD_STEPS:
+        for step in job["steps"]:
+            step["conclusion"] = "failure" if step["name"] == fault else "success"
+        error = "fail only in XCTest"
+    elif fault == "missing-steps":
+        job.pop("steps")
+        error = "missing or invalid step evidence"
+    elif fault == "no-retry":
+        api.logs = api.logs.split("##[warning]", 1)[0].rsplit("\n", 1)[0] + "\n"
+        error = "does not prove"
+    elif fault in ("wrong-method", "extra-method"):
+        reason = reason.replace("/testRedirect", "/testOther" if fault == "wrong-method" else "/testRedirect, Suite/testOther")
+        error = "exact simulator failing-test list" if fault == "wrong-method" else "does not prove"
+    elif fault == "no-signature":
+        api.logs = _stall_log(warning=False)
+        error = "missing the classifier's retry signatures"
+    elif fault == "retry-assertion":
+        api.logs = _stall_log(retry_error="XCTAssertEqual failed: durable state changed")
+        error = "does not prove"
+    elif fault == "late-assertion":
+        api.logs = api.logs.replace("Test Suite 'Selected tests' failed", "src/a.swift:45: error: -[AvibeTests.NavigationPolicyTests testRedirect] : XCTAssertEqual failed\\n2026-12-01T14:20:25.016Z Test Suite 'Selected tests' failed")
+        error = "does not prove"
+    elif fault == "retry-different-stall":
+        first, retry = api.logs.split("test-without-building", 1)
+        api.logs = first + "test-without-building" + retry.replace("WebContent process", "GPU process")
+        error = "same simulator stall signature"
+    elif fault == "away-from-step":
+        api.logs = api.logs.replace("T14:20:", "T16:20:")
+        error = "does not prove"
+    elif fault == "incomplete-summary":
+        api.logs = api.logs.replace("Executed 1 test, with 1 failure", "Executed 1 test, with 2 failures")
+        error = "does not prove"
+    else:
+        api.logs = api.logs.rsplit("\n", 2)[0] + "\n"
+        error = "does not prove"
+    with pytest.raises(gate.ReleaseBackstopError, match=error):
+        gate.prove_release(api, tag=RC_TAG, unverified=gate.UnverifiedJob(SIMULATOR, reason, RED_OVERRIDES.go))
+
+
+def test_finished_red_refuses_the_complete_four_shard_topology() -> None:
+    api = SimulatorApi(five_lanes=True)
+    legacy = api.job(SIMULATOR)
+    api.jobs[1].remove(legacy)
+    api.jobs[1].extend(dict(legacy, name=f"ios-shell / {name}", id=1001 + i, conclusion=conclusion)
+                       for i, (name, conclusion) in enumerate([
+                           ("gate-build", "success"), *((f"gate-shard ({i})", "success") for i in range(4)),
+                           ("gate-verdict", "failure"), ("pr-native", "skipped"),
+                       ]))
+    with pytest.raises(gate.ReleaseBackstopError, match="extra or unknown .*gate-verdict"):
+        gate.prove_release(api, tag=RC_TAG, unverified=RED_OVERRIDES)
 
 
 def test_stage2_keeps_a_published_no_runner_attestation_after_the_job_runs(monkeypatch, tmp_path) -> None:

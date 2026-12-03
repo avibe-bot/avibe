@@ -62,9 +62,11 @@ stable tag or PyPI. There are two ways to qualify:
 - **Never got a runner (attested).** The release lead checks the exact SHA's
   full run by hand and attests that the named job is the only one not green
   and was queued without a runner or cancelled before a runner took it. The
-  script does not prove that. Stage 1 refuses a fresh no-runner attestation
-  if it sees that the named job already got a runner. If the job later runs
-  and fails after the attestation is published, fix forward in the next RC.
+  script does not prove that it was the only non-green job. Stage 1 checks
+  all attempts of the exact SHA's master runs and refuses when any record
+  shows the named job got a runner, or when the run history is incomplete.
+  If the job later runs and fails after the attestation is published, fix
+  forward in the next RC.
 - **Finished red (proven narrow).** Only the legacy `ios-shell / simulator`
   job is allow-listed; `ios-shell / gate-verdict` never qualifies. The script
   checks the newest full master `lint` run for this tag's exact SHA. One
@@ -74,10 +76,17 @@ stable tag or PyPI. There are two ways to qualify:
   their verdict step. Their GitHub Actions check runs must belong to those
   jobs and the exact run and SHA; their failure annotations must contain
   only the expected dependency errors for `ios-shell` (plus `unit-tests`
-  in `master-full-backstop`) and the runner's exit-code report. A missing,
-  extra, unknown, running, or otherwise unproven job blocks the exception.
-  If a partial rerun cannot supply the whole job list for one attempt, rerun
-  all jobs or choose another SHA.
+  in `master-full-backstop`) and the runner's exit-code report. The simulator
+  must fail only in its XCTest step, with its build and verification steps
+  green. The exact job log must show the same set of at most three named
+  methods fail from the same kind of host stall in both the initial test run
+  and the built-in targeted retry. A test assertion, missing or incomplete
+  evidence, or an unfamiliar job topology blocks the exception. Four-shard
+  iOS has no finished-red exception. If a partial rerun cannot supply the
+  whole job list for one attempt, rerun all jobs or choose another SHA.
+
+  **review date: seven days after the four-shard iOS gate merges (date to be filled by the CI Session at that merge).**
+  If the finished-red exception was not used in those seven days, remove it.
 
 Dispatch `Release (AI Notes)` on `master` for the RC tag with all three fields:
 
@@ -86,8 +95,8 @@ Dispatch `Release (AI Notes)` on `master` for the RC tag with all three fields:
    For finished red use `Failed tests: Suite/testOne, Suite/testTwo; ...`,
    replacing the dots with why **each** named failure was unrelated to this
    candidate. The release lead records the same names, reasons, and approver
-   in the release ledger. The gate proves the job verdict, not the operator's
-   account of the test failures.
+   in the release ledger. The gate verifies the test list and stall evidence,
+   not Product's approval or the release lead's account of the candidate.
 3. `unverified_go`: the named approver and Product's go, quoted verbatim for
    this exception.
 

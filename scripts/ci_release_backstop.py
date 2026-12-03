@@ -16,6 +16,8 @@ import http.client
 import json
 import os
 import re
+import runpy
+import shlex
 import sys
 import time
 import urllib.error
@@ -23,6 +25,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable
 
 API_ROOT = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
@@ -77,6 +80,15 @@ _RC_BROWSER_LANE_FIVE = "ui-browser-checks (5)"
 # inspecting the attempted names alone could mistake a missing lane for history.
 _FIVE_BROWSER_LANES_SHA = "9d63490b6b5308d4b76a1ecd1a780da103c73fb0"
 _GITHUB_ACTIONS_APP_ID = 15368
+_SIM_XCTEST_STEP = "Run XCTest on iPhone Simulator"
+_SIM_BUILD_STEPS = ("Build bundled mobile UI", "Build for the iOS Simulator SDK",
+                    "Verify linked iroh binary in the simulator product", "Build the sheet gesture XCUITest fixture")
+_MAX_STALL_TESTS = 3
+_MAX_JOB_LOG_BYTES = 32 * 1024 * 1024
+_LOG_LINE = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?Z (.*)")
+_TEST_SUMMARY_METHOD = re.compile(r"\s+(\w+)\.(\w+)\(\)\s*")
+_STALL_WARNING = re.compile(r"##\[warning\](\w+\.\w+) failed through a simulator stall \((.+)\) and runs once more\.")
+_ASSERTION_LOG = re.compile(r"\b(?:XCTAssert\w*|XCTUnwrap|XCTFail) (?:failed|failure)\b|\b(?:Assertion failed|Fatal error):")
 
 
 class ReleaseBackstopError(RuntimeError):
@@ -152,7 +164,7 @@ class GitHubApi:
         self.api_root = api_root.rstrip("/")
         self.opener = opener
 
-    def get(self, path: str, *, query: dict[str, str | int] | None = None) -> Any:
+    def _read(self, path: str, query: dict[str, str | int] | None, decode: Callable[..., Any]) -> Any:
         url = f"{self.api_root}/repos/{self.repository}/{path.lstrip('/')}"
         if query:
             url += "?" + urllib.parse.urlencode(query)
@@ -160,15 +172,17 @@ class GitHubApi:
             url,
             headers={
                 "Accept": "application/vnd.github+json",
-                "Authorization": f"Bearer {self.token}",
                 "User-Agent": "avibe-release-backstop/1",
                 "X-GitHub-Api-Version": "2022-11-28",
             },
         )
+        # The job-log endpoint redirects to a temporary download. The token
+        # must stay on this API request, not be forwarded to the storage host.
+        request.add_unredirected_header("Authorization", f"Bearer {self.token}")
         for delay in (1, 2, 4, 0):  # No delay or retry after the last attempt.
             try:
                 with self.opener(request, timeout=30) as response:
-                    return json.load(response)
+                    return decode(response)
             except urllib.error.HTTPError as exc:
                 exc.close()
                 if not delay or not 500 <= exc.code < 600:
@@ -179,6 +193,25 @@ class GitHubApi:
             except json.JSONDecodeError as exc:
                 raise ReleaseBackstopError(f"GitHub API request failed ({type(exc).__name__})") from None
             time.sleep(delay)
+
+
+    def get(self, path: str, *, query: dict[str, str | int] | None = None) -> Any:
+        return self._read(path, query, json.load)
+
+    def job_log(self, job_id: int) -> str:
+        def decode(response: Any) -> str:
+            data = response.read(_MAX_JOB_LOG_BYTES + 1)
+            length = response.headers.get("Content-Length")
+            if len(data) > _MAX_JOB_LOG_BYTES or not data.endswith(b"\n") or (
+                length is not None and (not length.isdecimal() or len(data) != int(length))
+            ):
+                raise ReleaseBackstopError("Simulator job log is too large or incomplete")
+            try:
+                return data.decode("utf-8")
+            except UnicodeDecodeError:
+                raise ReleaseBackstopError("Simulator job log is not valid UTF-8") from None
+
+        return self._read(f"actions/jobs/{job_id}/logs", None, decode)
 
 
 def _sha(value: Any, *, context: str) -> str:
@@ -213,25 +246,28 @@ def resolve_tag_sha(api: GitHubApi, tag: str) -> str:
 
 def _paged(
     api: GitHubApi, path: str, *, query: dict[str, str],
-    strict_jobs: bool = False, annotation_count: int | None = None,
+    job_list: bool = False, run_list: bool = False, annotation_count: int | None = None,
 ) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     total = annotation_count
-    strict = strict_jobs or annotation_count is not None
-    page_size = 30 if strict_jobs else PAGE_SIZE  # Full job records include every step.
+    strict = job_list or run_list or annotation_count is not None
+    list_key = "jobs" if job_list else "workflow_runs" if run_list else None
+    page_size = 30 if job_list else PAGE_SIZE  # Full job records include every step.
     page = 1
     while True:
         payload = api.get(path, query={**query, "page": page, "per_page": page_size})
         page_items = payload
-        if strict_jobs and (not isinstance(payload, dict) or "total_count" not in payload or "jobs" not in payload):
-            raise ReleaseBackstopError("GitHub returned an incomplete job list for the full master run")
+        if list_key is not None and (
+            not isinstance(payload, dict) or "total_count" not in payload or list_key not in payload
+        ):
+            raise ReleaseBackstopError(f"GitHub returned an incomplete {'job' if job_list else 'run'} list")
         if isinstance(payload, dict) and annotation_count is None:
             if "total_count" in payload:
                 count = payload["total_count"]
                 if type(count) is not int or count < 0 or (total is not None and count != total):
                     raise ReleaseBackstopError("GitHub returned an invalid list response")
                 total = count
-            page_items = payload["jobs"] if strict_jobs else next(
+            page_items = payload[list_key] if list_key is not None else next(
                 (payload[key] for key in ("jobs", "workflow_runs", "check_runs") if key in payload),
                 None,
             )
@@ -241,16 +277,16 @@ def _paged(
         if len(page_items) < page_size or (total is not None and len(items) >= total):
             if total is not None:
                 # A repeated page can reach the advertised count while omitting jobs.
-                ids = [item["id"] for item in items if isinstance(item.get("id"), int)]
-                if len(items) != total or len(set(ids)) != len(ids):
-                    if strict_jobs:
-                        raise ReleaseBackstopError("GitHub returned an incomplete job list for the full master run")
+                ids = [item["id"] for item in items if type(item.get("id")) is int]
+                if len(items) != total or len(set(ids)) != len(ids) or (list_key is not None and len(ids) != total):
+                    if list_key is not None:
+                        raise ReleaseBackstopError(f"GitHub returned an incomplete {'job' if job_list else 'run'} list")
                     raise ReleaseBackstopError("GitHub returned an invalid list response")
             return items
         page += 1
 
 
-def _candidate_runs(api: GitHubApi, source_sha: str) -> list[dict[str, Any]]:
+def _candidate_runs(api: GitHubApi, source_sha: str, *, complete: bool = False) -> list[dict[str, Any]]:
     path = f"actions/workflows/{urllib.parse.quote(WORKFLOW, safe='')}/runs"
     runs: list[dict[str, Any]] = []
     for event in ("push", "workflow_dispatch"):
@@ -263,6 +299,7 @@ def _candidate_runs(api: GitHubApi, source_sha: str) -> list[dict[str, Any]]:
                     "branch": MASTER_BRANCH,
                     "head_sha": source_sha,
                 },
+                run_list=complete,
             )
         )
     return [
@@ -280,6 +317,39 @@ def _jobs(api: GitHubApi, run_id: int) -> list[dict[str, Any]]:
     return _paged(api, f"actions/runs/{run_id}/jobs", query={})
 
 
+def _check_fresh_no_runner(
+    api: GitHubApi, candidates: list[dict[str, Any]], source_sha: str, name: str,
+) -> None:
+    # Latest alone hides a previously red attempt when a replacement is queued.
+    for run_id, run in {run["id"]: run for run in candidates}.items():
+        attempt = run.get("run_attempt")
+        if type(run_id) is not int or run_id < 1 or type(attempt) is not int or attempt < 1:
+            raise ReleaseBackstopError("Cannot confirm the run and attempt history for the no-runner attestation")
+        jobs = _paged(api, f"actions/runs/{run_id}/jobs", query={"filter": "all"}, job_list=True)
+        attempts_with_jobs = set()
+        for job in jobs:
+            job_attempt = job.get("run_attempt")
+            if (job.get("run_id"), job.get("head_sha")) != (run_id, source_sha) or (
+                type(job_attempt) is not int or not 1 <= job_attempt <= attempt
+            ):
+                raise ReleaseBackstopError("Job does not belong to the no-runner candidate's run history")
+            attempts_with_jobs.add(job_attempt)
+            if job.get("name") == "ios-shell / gate-verdict" and job.get("conclusion") == "failure":
+                raise ReleaseBackstopError("The four-shard iOS gate verdict is red; no RC exception applies to it")
+            if job.get("name") != name:
+                continue
+            if job.get("conclusion") in ("failure", "timed_out"):
+                raise ReleaseBackstopError(f"{name} actually completed with {job['conclusion']}; no-runner attestation refused")
+            if job.get("runner_id") or job.get("runner_name") or job.get("steps") or (
+                job.get("status") == "in_progress" or job.get("conclusion") == "success"
+            ):
+                raise ReleaseBackstopError(f"{name} already got a runner; no-runner attestation refused")
+        # A queued attempt need not have any jobs yet. Earlier attempts did.
+        required_tail = attempt if run.get("status") == "completed" and run.get("conclusion") != "cancelled" else attempt - 1
+        if not set(range(1, required_tail + 1)).issubset(attempts_with_jobs):
+            raise ReleaseBackstopError("Incomplete job attempts for the no-runner candidate")
+
+
 def _backstop(
     api: GitHubApi, source_sha: str, *, newly_attested_job: str | None = None,
 ) -> tuple[BackstopProof | None, str, int | None]:
@@ -289,23 +359,9 @@ def _backstop(
     pending one was coalesced away or cancelled.
     """
 
-    candidates = _candidate_runs(api, source_sha)
+    candidates = _candidate_runs(api, source_sha, complete=newly_attested_job is not None)
     if newly_attested_job is not None:
-        ids = [run["id"] for run in candidates if type(run.get("id")) is int and run["id"] > 0]
-        if ids:
-            for job in _jobs(api, max(ids)):
-                if job.get("name") != newly_attested_job:
-                    continue
-                if job.get("status") == "completed" and job.get("conclusion") == "failure":
-                    raise ReleaseBackstopError(
-                        f"{newly_attested_job} actually completed with failure; a no-runner attestation cannot "
-                        "cover it. Use the finished-red format only for an allow-listed job."
-                    )
-                runner_id = job.get("runner_id")
-                if (type(runner_id) is int and runner_id > 0) or job.get("steps") or (
-                    job.get("status") == "completed" and job.get("conclusion") in ("success", "timed_out")
-                ):
-                    raise ReleaseBackstopError(f"{newly_attested_job} already got a runner; no-runner attestation refused")
+        _check_fresh_no_runner(api, candidates, source_sha, newly_attested_job)
     state: tuple[str, int | None] = ("missing", None)
     for run in candidates:
         run_id = run.get("id")
@@ -531,6 +587,117 @@ def _require_rc_echo(
         raise ReleaseBackstopError(f"{name} failure annotations do not prove it only echoed the simulator failure")
 
 
+def _prove_simulator_stall(api: GitHubApi, job: dict[str, Any], reason: str) -> None:
+    steps = job.get("steps")
+    if not isinstance(steps, list) or not steps or any(
+        not isinstance(step, dict) or not isinstance(step.get("name"), str)
+        or step.get("status") != "completed" or step.get("conclusion") not in ("success", "skipped", "failure")
+        for step in steps
+    ):
+        raise ReleaseBackstopError("Simulator has missing or invalid step evidence")
+    failed = [step for step in steps if step["conclusion"] == "failure"]
+    if len(failed) != 1 or failed[0]["name"] != _SIM_XCTEST_STEP or any(
+        [step["conclusion"] for step in steps if step["name"] == name] != ["success"] for name in _SIM_BUILD_STEPS
+    ):
+        raise ReleaseBackstopError("Simulator must fail only in XCTest, with every build and verification step successful")
+    start = _timestamp(failed[0].get("started_at"), context="XCTest step start")
+    end = _timestamp(failed[0].get("completed_at"), context="XCTest step end")
+    if end <= start:
+        raise ReleaseBackstopError("Invalid XCTest step window")
+    # Read by the unique Actions job ID from the exact attempt listing, never
+    # a URL or log supplied by the operator. Keep status lines outside this step out.
+    log = api.job_log(job["id"])
+    records = []
+    if not log.endswith("\n"):
+        raise ReleaseBackstopError("Simulator job log is incomplete")
+    in_step = False
+    for line in log[:-1].split("\n"):
+        match = _LOG_LINE.fullmatch(line.removeprefix("\ufeff").removesuffix("\r"))
+        if match is None:
+            if in_step:
+                raise ReleaseBackstopError("Simulator XCTest step log contains unframed evidence")
+            continue  # Actions prints multiline inputs in other steps without a timestamp.
+        in_step = start <= _timestamp(match[1] + "Z", context="Actions log time") <= end
+        if in_step:
+            records.append(match[2])
+    try:
+        _verify_stall_log(records, reason)
+    except (OSError, ValueError) as exc:
+        raise ReleaseBackstopError("Cannot read or classify the simulator XCTest evidence") from exc
+
+
+def _verify_stall_log(lines: list[str], reason: str) -> None:
+    """Recognize the legacy command and its one built-in retry, not an arbitrary third run."""
+    error = "The simulator XCTest log does not prove the declared failures were stalls in both attempts"
+    starts = [i for i, line in enumerate(lines) if line == "Command line invocation:"]
+    ends = [i for i, line in enumerate(lines) if line in ("** TEST FAILED **", "** TEST EXECUTE FAILED **")]
+    exit_code = [i for i, line in enumerate(lines) if line == "##[error]Process completed with exit code 65."]
+    if not (len(starts) == len(ends) == 2 and len(exit_code) == 1
+            and starts[0] + 1 < ends[0] < starts[1] and starts[1] + 1 < ends[1] < exit_code[0]):
+        raise ReleaseBackstopError(error)
+    declared = reason.removeprefix(FAILED_TESTS_PREFIX).partition(";")[0].strip().split(", ")
+    if len(declared) > _MAX_STALL_TESTS or len(set(declared)) != len(declared):
+        raise ReleaseBackstopError("Name at most three distinct failing XCTest methods")
+    classifier = runpy.run_path(str(Path(__file__).resolve().parents[1] / "ios/scripts/xctest_stall_retry.py"))
+    known: set[str] = set()
+    signatures: dict[str, set[str]] = {}
+    for index, (start, end) in enumerate(zip(starts, ends, strict=True)):
+        initial = index == 0
+        command = shlex.split(lines[start + 1])
+        tail = "test" if initial else "test-without-building"
+        bundle = "AvibeTests.xcresult" if initial else "AvibeTestsRerun.xcresult"
+        if not command or Path(command[0]).name != "xcodebuild" or command[-1] != tail or (
+            command.count("-resultBundlePath") != 1 or Path(command[command.index("-resultBundlePath") + 1]).name != bundle
+        ) or not {"ios/Avibe.xcodeproj", "Avibe"}.issubset(command):
+            raise ReleaseBackstopError(error)
+        only = [arg for arg in command if arg.startswith("-only-testing:")]
+        if (initial and only) or (not initial and (len(only) != len(known) or set(only) != known)):
+            raise ReleaseBackstopError(error)
+        phase = lines[start + 2:end + 1]
+        suite = "All tests" if initial else "Selected tests"
+        terminal = [i for i, line in enumerate(phase) if line.startswith(f"Test Suite '{suite}' failed at ")]
+        summary = [i for i, line in enumerate(phase) if line == "Failing tests:"]
+        executed = re.compile(r"\s*Executed (\d+) tests?, with (?:\d+ tests? skipped and )?(\d+) failures? \(0 unexpected\) in .+")
+        counts = executed.fullmatch(phase[terminal[0] + 1]) if len(terminal) == 1 and terminal[0] + 1 < len(phase) else None
+        if len(summary) != 1 or counts is None or not terminal[0] + 1 < summary[0] or (
+            int(counts[2]) != len(declared) or (not initial and int(counts[1]) != len(declared))
+        ):
+            raise ReleaseBackstopError(error)
+        summary_lines = [line for line in phase[summary[0] + 1:-1] if line.strip()]
+        methods = [_TEST_SUMMARY_METHOD.fullmatch(line) for line in summary_lines]
+        if not all(methods) or {f"{m[1]}/{m[2]}" for m in methods} != set(declared):
+            raise ReleaseBackstopError("Declared test methods do not match the exact simulator failing-test list")
+        # The shared strict classifier checks in-method attribution and driver
+        # completion. Normalize only the two legacy full-run terminal spellings.
+        if initial:
+            phase = [line.replace("Test Suite 'All tests' failed at ", "Test Suite 'Selected tests' failed at ", 1)
+                     if line.startswith("Test Suite 'All tests' failed at ") else line for line in phase]
+        if phase[-1] == "** TEST FAILED **":
+            phase[-1] = "** TEST EXECUTE FAILED **"
+        # The CI retry classifier also permits an auth assertion after a stall;
+        # release may not. Every XCTest error must be a true timeout, not a
+        # later assertion that the classifier correctly ignores for CI retry.
+        errors = [line for line in phase if ": error: -[" in line]
+        if any(_ASSERTION_LOG.search(line) for line in phase) or len(errors) != len(declared) or any(
+            not classifier["_wait_ran_out"](line) for line in errors
+        ):
+            raise ReleaseBackstopError(error)
+        failed, diagnostic = classifier["stalled_failures"](phase, _MAX_STALL_TESTS, selected=True)
+        if diagnostic or len(failed) != len(declared) or {f"{case.cls}/{case.method}" for case in failed} != set(declared):
+            raise ReleaseBackstopError(error)
+        # Preserve the diagnostic kind, not incidental timings, on the retry.
+        kinds = {case.name: {re.sub(r"\d+(?:\.\d+)? s\b", "N s", s) for s in case.stalls} for case in failed}
+        if initial:
+            signatures = kinds
+            known = {case.only_testing for case in failed}
+            warnings = [_STALL_WARNING.fullmatch(line) for line in lines[end + 1:starts[1]]]
+            warnings = [(match[1], match[2]) for match in warnings if match]
+            if sorted(warnings) != sorted((case.name, "; ".join(case.stalls)) for case in failed):
+                raise ReleaseBackstopError("The simulator log is missing the classifier's retry signatures")
+        elif any(not sig.intersection(signatures[name]) for name, sig in kinds.items()):
+            raise ReleaseBackstopError("The retry does not have the same simulator stall signature")
+
+
 def _rc_master_inventory(api: GitHubApi, source_sha: str) -> frozenset[str]:
     if source_sha == _FIVE_BROWSER_LANES_SHA:
         return _RC_MASTER_PASS | {_RC_BROWSER_LANE_FIVE}
@@ -551,7 +718,7 @@ def _prove_finished_red_rc(api: GitHubApi, source_sha: str, unverified: Unverifi
     if not FAILED_TESTS_REASON_RE.fullmatch(unverified.reason):
         raise ReleaseBackstopError("Use 'Failed tests: Suite/testMethod; why each failure is unrelated' in the reason")
 
-    candidates = _candidate_runs(api, source_sha)
+    candidates = _candidate_runs(api, source_sha, complete=True)
     if not candidates or any(type(run.get("id")) is not int or run["id"] < 1 for run in candidates):
         raise ReleaseBackstopError(f"No full master lint run found for exact source SHA {source_sha} with a valid run ID")
     # Judge the newest run only, not a conveniently older red run alongside it.
@@ -562,7 +729,7 @@ def _prove_finished_red_rc(api: GitHubApi, source_sha: str, unverified: Unverifi
     if run.get("conclusion") != "failure" or type(attempt) is not int or attempt < 1:
         raise ReleaseBackstopError(f"Full master lint run {run_id} must have concluded failure with a known attempt")
 
-    jobs = _paged(api, f"actions/runs/{run_id}/attempts/{attempt}/jobs", query={}, strict_jobs=True)
+    jobs = _paged(api, f"actions/runs/{run_id}/attempts/{attempt}/jobs", query={}, job_list=True)
     by_name = {}
     ids = set()
     for job in jobs:
@@ -597,6 +764,7 @@ def _prove_finished_red_rc(api: GitHubApi, source_sha: str, unverified: Unverifi
             )
     for name in _RC_ECHOES:
         _require_rc_echo(api, name, by_name[name], run, source_sha)
+    _prove_simulator_stall(api, by_name[unverified.job], unverified.reason)
     return UnverifiedProof(source_sha, unverified, "failed", run_id, failed_run_attempt=attempt)
 
 

@@ -22,7 +22,7 @@ on:
         type: string
         default: "200"
       unverified_job:
-        description: "RC only: exact name of the one job with no runner, or ios-shell / simulator if it finished red"
+        description: "RC only: exact job with no runner, or legacy ios-shell / simulator with a proven repeated stall"
         required: false
         type: string
         default: ""
