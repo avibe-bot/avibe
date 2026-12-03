@@ -99,3 +99,12 @@ describe('ToastProvider', () => {
     act(() => vi.advanceTimersByTime(3000));
   });
 });
+
+
+it('shows the name actually saved by macOS and a retry message on failure', () => {
+  render(<ToastProvider><div /></ToastProvider>);
+  act(() => { window.dispatchEvent(new CustomEvent('avibe:attachment-saved', { detail: 'Confirm (1).txt' })); });
+  expect(screen.getByText('Saved “Confirm (1).txt” to Downloads.')).toBeTruthy();
+  act(() => { window.dispatchEvent(new CustomEvent('avibe:attachment-saved', { detail: null })); });
+  expect(screen.getByText('Couldn’t save the attachment. Try downloading it again.')).toBeTruthy();
+});

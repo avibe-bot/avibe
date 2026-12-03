@@ -14,8 +14,8 @@
 //! request for a new context whose destination `on_new_window` would hand to
 //! the system browser. It allows that request, so WebKit carries it to
 //! `on_new_window`, which opens the browser and never returns a webview.
-//! Every other navigation, downloads included, still goes to wry unchanged,
-//! so the in-window navigation rules stay where they are.
+//! The current Workbench also handles attachment saves and static preview
+//! frames here, while WebKit still provides the originating and target frames.
 //!
 //! The decision is made on WebKit's own navigation action, after the page has
 //! finished handling the click: page scripts, frames, and modifier keys cannot
@@ -51,15 +51,17 @@ fn allows_new_context(opens_new_context: bool, should_download: bool, url: Optio
 /// one navigation delegate class for every webview it builds; the shell builds
 /// only the main window, and the first call adopts that class for the process.
 pub fn install(window: &Webview) {
-    let _ = window.with_webview(|webview| {
-        if WRY_POLICY.get().is_some() {
-            return;
-        }
+    let owner = window.clone();
+    let _ = window.with_webview(move |webview| {
         // SAFETY: Tauri hands out the live WKWebView, on the main thread, for
         // the duration of this closure.
         let Some(webview) = (unsafe { Retained::retain(webview.inner().cast::<WKWebView>()) }) else {
             return;
         };
+        crate::instance_downloads::macos::register(&webview, &owner);
+        if WRY_POLICY.get().is_some() {
+            return;
+        }
         let Some(delegate) = (unsafe { webview.navigationDelegate() }) else {
             return;
         };
@@ -111,6 +113,12 @@ unsafe extern "C-unwind" fn decide_policy(
     {
         handler.call((WKNavigationActionPolicy::Cancel,));
         return;
+    }
+    if let Some(url) = url.as_ref().filter(|url| should_download || url.as_str() == "about:srcdoc") {
+        if let Some(policy) = crate::instance_downloads::macos::action(webview, action, url, should_download) {
+            handler.call((policy,));
+            return;
+        }
     }
     if allows_new_context(opens_new_context, should_download, url.as_ref()) {
         handler.call((WKNavigationActionPolicy::Allow,));
