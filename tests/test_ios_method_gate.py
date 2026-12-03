@@ -1,4 +1,4 @@
-"""Test the trusted 4-shard iOS gate (Slice A 284 RC set, dormant guard, shard Node fixture, fail-closed verdict)."""
+"""Test the trusted 4-shard iOS gate (Slice A RC set, dormant guard, shard Node fixture, fail-closed verdict)."""
 from collections import Counter
 import hashlib
 import json
@@ -17,7 +17,7 @@ from ios.scripts import method_gate as gate
 from ios.scripts.method_gate_plan import DATA, Policy, RC_BUCKETS, TARGETS, rows
 
 ROOT = Path(__file__).resolve().parents[1]
-RC_SET_SHA256 = '3545f4a2d7bf4e9bf156d744d5edce3d1b455546f162edde5b2a4ddb5ce5d56e'
+RC_SET_SHA256 = 'eff3fdbbf7849ab9adaaedafd27ecccc3aa7fd3c424fac855e6c40d37dcca068'
 DORMANT_SET_SHA256 = '1cb3c78d7c4538a40482e8f70520e54de4610ad6bcbf819afae5a992314e274d'
 APP, UI = TARGETS
 A = APP + '/SharedTests/testPrimary'
@@ -96,14 +96,14 @@ def test_rc_candidate_set_cross_verifies_partition_and_fails_closed_on_drift(tmp
     assert set(p.rc_buckets) == gating
     assert len(gating) == 625
     assert p.rc_methods <= gating
-    assert len(p.rc_methods) == 284
+    assert len(p.rc_methods) == 302
     assert p.rc_set_sha256() == RC_SET_SHA256
     assert p.dormant_set_sha256() == DORMANT_SET_SHA256
     # No unread BOUNDARY_PRESUMED rows remain after Slice A review.
     assert 'BOUNDARY_PRESUMED' not in p.rc_buckets.values()
     assert Counter(p.rc_buckets.values())['MAIN_PATH'] == 8
 
-    # Equal-count swap (40 BOUNDARY_CONFIRMED <-> 40 RETAIN_NOT_AUTOMATIC) keeps count 284 but changes rc_set_sha256.
+    # Equal-count swap (40 BOUNDARY_CONFIRMED <-> 40 RETAIN_NOT_AUTOMATIC) keeps count 302 but changes rc_set_sha256.
     swapped_dir = tmp_path / 'equal-count-swap'
     swapped_dir.mkdir()
     for name in ('reviewed-tests.tsv', 'test-owners.tsv', 'rc-candidate-set.tsv', 'dormant-feature-rc.tsv'):
@@ -123,7 +123,7 @@ def test_rc_candidate_set_cross_verifies_partition_and_fails_closed_on_drift(tmp
     assert demoted == 40 and promoted == 40
     (swapped_dir / 'rc-candidate-set.tsv').write_text('\n'.join(swapped_out) + '\n', encoding='utf-8')
     swapped_policy = Policy.load(swapped_dir)
-    assert len(swapped_policy.rc_methods) == len(p.rc_methods) == 284
+    assert len(swapped_policy.rc_methods) == len(p.rc_methods) == 302
     assert swapped_policy.rc_set_sha256() != RC_SET_SHA256
 
     # Drift checks: missing row, renamed row, extra row, or bad bucket fail closed.
@@ -203,8 +203,9 @@ def test_shipping_flags_require_dormant_rc_methods(tmp_path):
     assert selected_rc == p.rc_methods
 
     # 1. Verify the live repository state (all 19 dormant methods present in manifests & Swift sources).
+    # shipsV1 is on in the repository, with its 18 methods in the RC set; shipsLockScreenProgress is off.
     states = p.verify_dormant_shipping_flags(ROOT, selected_rc=selected_rc, check_swift_sources=True)
-    assert set(states) == {'shipsV1', 'shipsLockScreenProgress'}
+    assert states == {'shipsV1': True, 'shipsLockScreenProgress': False}
     by_flag: dict[str, list[str]] = {}
     for entry in p.dormant_entries:
         by_flag.setdefault(entry.feature_flag, []).append(entry.method)
@@ -214,8 +215,11 @@ def test_shipping_flags_require_dormant_rc_methods(tmp_path):
     ]
 
     # Helper to build an isolated copy of the Swift flag files + CI manifests for positive/negative controls.
-    def make_sandbox(name: str, *, ships_v1: str = 'false', ships_live: str = 'false', promote: set[str] | None = None,
-                     drop_from_rc_tsv: str | None = None, drop_from_swift: str | None = None):
+    # The repository ships with shipsV1 on and its 18 methods promoted, so the controls set each flag
+    # explicitly and `demote` takes methods back out of the RC set.
+    def make_sandbox(name: str, *, ships_v1: str = 'true', ships_live: str = 'false', promote: set[str] | None = None,
+                     demote: set[str] | None = None, drop_from_rc_tsv: str | None = None,
+                     drop_from_swift: str | None = None):
         box = tmp_path / name
         (box / 'ios/ci').mkdir(parents=True)
         for fname in ('reviewed-tests.tsv', 'test-owners.tsv', 'rc-candidate-set.tsv', 'dormant-feature-rc.tsv'):
@@ -227,7 +231,9 @@ def test_shipping_flags_require_dormant_rc_methods(tmp_path):
             dst = box / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             src = (ROOT / rel).read_text(encoding='utf-8')
-            dst.write_text(src.replace(f'static let {flag_name} = false', f'static let {flag_name} = {val}', 1), encoding='utf-8')
+            flag_line = re.compile(rf'static let {flag_name} = (?:true|false)')
+            assert len(flag_line.findall(src)) == 1, flag_name
+            dst.write_text(flag_line.sub(f'static let {flag_name} = {val}', src, count=1), encoding='utf-8')
         # Copy the Swift test files owning the 19 dormant methods.
         for rel in (
             'ios/AvibeTests/SystemScheduleTests.swift',
@@ -240,7 +246,7 @@ def test_shipping_flags_require_dormant_rc_methods(tmp_path):
             if drop_from_swift:
                 text = text.replace(f'func {drop_from_swift}(', 'func helperRemoved(')
             dst.write_text(text, encoding='utf-8')
-        if promote or drop_from_rc_tsv:
+        if promote or demote or drop_from_rc_tsv:
             rc_path = box / 'ios/ci/rc-candidate-set.tsv'
             lines = rc_path.read_text(encoding='utf-8').splitlines()
             updated = [lines[0]]
@@ -251,12 +257,14 @@ def test_shipping_flags_require_dormant_rc_methods(tmp_path):
                     continue
                 if promote and full_id in promote:
                     cols[3] = 'BOUNDARY_CONFIRMED'
+                if demote and full_id in demote:
+                    cols[3] = 'RETAIN_NOT_AUTOMATIC'
                 updated.append('\t'.join(cols))
             rc_path.write_text('\n'.join(updated) + '\n', encoding='utf-8')
         return box
 
     # 2. shipsV1 = true without promoting the 18 methods -> fails listing ALL 18 missing full IDs.
-    box_v1_missing = make_sandbox('v1-missing', ships_v1='true')
+    box_v1_missing = make_sandbox('v1-missing', ships_v1='true', demote=set(by_flag['shipsV1']))
     p_v1 = Policy.load(box_v1_missing / 'ios/ci')
     sel_v1 = set(sum(p_v1.select(current_catalog(p_v1), [], 'workflow_dispatch', 'rc')['shards'], []))
     with pytest.raises(ValueError) as exc_v1:
@@ -266,33 +274,32 @@ def test_shipping_flags_require_dormant_rc_methods(tmp_path):
     assert by_flag['shipsLockScreenProgress'][0] not in str(exc_v1.value)
 
     # 3. shipsV1 = true with only 17 of 18 promoted -> fails listing the exact 1 missing full ID.
-    seventeen = set(by_flag['shipsV1'][1:])
     missing_one = by_flag['shipsV1'][0]
-    box_v1_partial = make_sandbox('v1-partial', ships_v1='true', promote=seventeen)
+    box_v1_partial = make_sandbox('v1-partial', ships_v1='true', demote={missing_one})
     p_v1p = Policy.load(box_v1_partial / 'ios/ci')
     sel_v1p = set(sum(p_v1p.select(current_catalog(p_v1p), [], 'workflow_dispatch', 'rc')['shards'], []))
     with pytest.raises(ValueError, match=missing_one):
         p_v1p.verify_dormant_shipping_flags(box_v1_partial, selected_rc=sel_v1p)
 
-    # 4. shipsV1 = true with all 18 promoted -> passes (selection grows cleanly from 284 to 302!).
-    box_v1_ok = make_sandbox('v1-ok', ships_v1='true', promote=set(by_flag['shipsV1']))
+    # 4. shipsV1 = true with all 18 promoted (the repository's own state) -> passes at 302 methods.
+    box_v1_ok = make_sandbox('v1-ok', ships_v1='true')
     p_v1ok = Policy.load(box_v1_ok / 'ios/ci')
     sel_v1ok = set(sum(p_v1ok.select(current_catalog(p_v1ok), [], 'workflow_dispatch', 'rc')['shards'], []))
-    assert len(sel_v1ok) == len(p.rc_methods) + 18
+    assert len(sel_v1ok) == len(p.rc_methods) == 302
     assert p_v1ok.verify_dormant_shipping_flags(box_v1_ok, selected_rc=sel_v1ok) == {
         'shipsV1': True, 'shipsLockScreenProgress': False,
     }
 
     # 5. shipsLockScreenProgress = true without promoting the 1 method -> fails listing that exact ID.
     live_id = by_flag['shipsLockScreenProgress'][0]
-    box_live_missing = make_sandbox('live-missing', ships_live='true')
+    box_live_missing = make_sandbox('live-missing', ships_v1='false', ships_live='true')
     p_lm = Policy.load(box_live_missing / 'ios/ci')
     sel_lm = set(sum(p_lm.select(current_catalog(p_lm), [], 'workflow_dispatch', 'rc')['shards'], []))
     with pytest.raises(ValueError, match=live_id):
         p_lm.verify_dormant_shipping_flags(box_live_missing, selected_rc=sel_lm)
 
-    # 6. shipsLockScreenProgress = true with its 1 method promoted -> passes (285 RC methods).
-    box_live_ok = make_sandbox('live-ok', ships_live='true', promote={live_id})
+    # 6. shipsLockScreenProgress = true with its 1 method promoted -> passes (303 RC methods).
+    box_live_ok = make_sandbox('live-ok', ships_v1='false', ships_live='true', promote={live_id})
     p_lok = Policy.load(box_live_ok / 'ios/ci')
     sel_lok = set(sum(p_lok.select(current_catalog(p_lok), [], 'workflow_dispatch', 'rc')['shards'], []))
     assert len(sel_lok) == len(p.rc_methods) + 1
@@ -301,10 +308,10 @@ def test_shipping_flags_require_dormant_rc_methods(tmp_path):
     }
 
     # 7. Deleting any of the 19 dormant methods while flags are OFF still fails closed (manifest or Swift).
-    box_del_manifest = make_sandbox('del-manifest', drop_from_rc_tsv=live_id)
+    box_del_manifest = make_sandbox('del-manifest', ships_v1='false', drop_from_rc_tsv=live_id)
     with pytest.raises(ValueError, match='RC candidate|Dormant'):
         Policy.load(box_del_manifest / 'ios/ci')
-    box_del_swift = make_sandbox('del-swift', drop_from_swift='testLiveActivityRegistrationIsBoundToActiveAccountOriginAndGeneration')
+    box_del_swift = make_sandbox('del-swift', ships_v1='false', drop_from_swift='testLiveActivityRegistrationIsBoundToActiveAccountOriginAndGeneration')
     p_ds = Policy.load(box_del_swift / 'ios/ci')
     with pytest.raises(ValueError, match='deleted from Swift source'):
         p_ds.verify_dormant_shipping_flags(box_del_swift)
