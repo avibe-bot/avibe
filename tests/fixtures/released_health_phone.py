@@ -153,14 +153,17 @@ def main(tree: Path, home: Path, phase: str):
             store.cancel_request(request['id'])
             (home / 'cancelled-request.json').write_text(json.dumps(request['id']))
         return
-    if phase in {'pair', 'pair-local', 'pair-ended', 'pair-signed-null', 'pending-connect'}:
-        if phase in {'pair-local', 'pair-signed-null'}:
+    auth_phases = {f'auth-{kind}-{owner_kind}' for kind in ('personal', 'organization')
+                   for owner_kind in ('email', 'subject')}
+    if phase in {'pair', 'pair-local', 'pair-ended', 'pair-signed-null', 'pending-connect'} | auth_phases:
+        auth_seed = phase in auth_phases
+        if phase in {'pair-local', 'pair-signed-null'} or (auth_seed and phase.endswith('-email')):
             del projection['access']['owner']['user_id']
             owner['owner_subject'] = None
         assert not mobile_store.mobile_store_path().exists()
         config = _config()
         config.remote_access.vibe_cloud.instance_secret = 'synthetic-test-only'
-        config.remote_access.vibe_cloud.instance_kind = 'personal'
+        config.remote_access.vibe_cloud.instance_kind = phase.split('-')[1] if auth_seed else 'personal'
         config.save()
         signed = client(login(config, 'owner', 'owner', installation='test-iphone'))
         store = mobile_store.MobileStore()
@@ -176,20 +179,44 @@ def main(tree: Path, home: Path, phase: str):
                                    headers=csrf_headers(signed, ORIGIN))
             assert response.status_code == 200, response.status_code
             code = response.get_json()['pairing_code']
+        initial_names = ['steps', 'sleep'] if auth_seed else ['steps']
         pair = native.post(mobile + 'pair', json={'pairing_code': code,
                            'device_name': 'Test iPhone', 'platform': 'ios', 'app_version': '1',
-                           'metrics': ['steps'], 'installation_id': 'test-iphone'})
+                           'metrics': initial_names, 'installation_id': 'test-iphone'})
         assert pair.status_code == 200, pair.status_code
         phone = pair.get_json()
         headers = {'Authorization': 'Bearer ' + phone['credential']}
-        manifest = native.put(mobile + 'manifest', json=heart_manifest(['steps']), headers=headers)
+        manifest = native.put(mobile + 'manifest', json=heart_manifest(initial_names), headers=headers)
         assert manifest.status_code == 200
-        payload = upload_payload(seq=20, day='2026-11-17', names=('steps',))
+        day = '2026-11-18' if auth_seed else '2026-11-17'
+        payload = upload_payload(seq=20, day=day, names=initial_names)
         history = 'health_history' in manifest.get_json()
         if history:
             payload['stream'] = 'recent'
         accepted = native.put(mobile + 'health/days', json=payload, headers=headers)
         assert accepted.status_code == 200 and accepted.get_json()['accepted_seq'] == 20
+        if auth_seed:
+            from core.mobile_health_contract import METRICS
+            store.cancel_request(req['id'])
+            expand, _ = store.create_request('health.connect', owner)
+            expansion = signed.post('/api/mobile/pairings', base_url=ORIGIN, json={'request_id': expand['id']},
+                                    headers=csrf_headers(signed, ORIGIN))
+            assert expansion.status_code == 200 and expansion.get_json()['expansion']
+            response = native.put(mobile + 'manifest', headers=headers, json=heart_manifest(list(METRICS),
+                                  pairing_code=expansion.get_json()['pairing_code'], request_id=expand['id']))
+            assert response.status_code == 200
+            additions = [metric for metric in METRICS if metric not in initial_names]
+            extra = upload_payload(seq=21, day=day, names=additions, empty=True)
+            values = {'heart_rate': {'min_bpm': 50, 'average_bpm': 72.5, 'max_bpm': 140},
+                      'resting_heart_rate': {'bpm': 55}, 'hrv': {'sdnn_ms': 42.5}}
+            for item in extra['items']:
+                if item['metric'] in values:
+                    item.update(value=values[item['metric']], availability='ok',
+                                latest_sample_end_at='2026-11-18T07:00:00+08:00')
+            if history:
+                extra['stream'] = 'recent'
+            response = native.put(mobile + 'health/days', headers=headers, json=extra)
+            assert response.status_code == 200 and response.get_json()['accepted_seq'] == 21
         phone.update(request=req['id'], history=history, now=datetime.now(timezone.utc).isoformat())
         if phase == 'pair-ended':
             from sqlalchemy import select
@@ -200,6 +227,7 @@ def main(tree: Path, home: Path, phase: str):
                 device = reg.scalar(select(device_health_links.c.device_id).where(device_health_links.c.mobile_id == phone['device_id']))
             assert sign_out(signed, device + '/sign-out').status_code == 200
         identity_path.write_text(json.dumps(phone))
+        identity_path.chmod(0o600)
         return
 
     assert phase in {'resume-control','resume-tagged-off','legacy-read','channel-read'} and mobile_store.mobile_store_path().is_file()

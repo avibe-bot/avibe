@@ -343,192 +343,108 @@ def test_terminal_rebind_resets_on_a_typed_yes_then_binds_the_accepted_account(b
 
 @pytest.mark.parametrize("instance_kind", ["personal", "organization"])
 @pytest.mark.parametrize("stable_owner", [False, True], ids=["email-cloud", "subject-cloud"])
-def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(monkeypatch, tmp_path, instance_kind, stable_owner):
-    """AUTH-SETUP-186: real producers/consumers; fake phone, policy and push only.
-
-    Personal and shared organization instances follow the same closed loop: who may reach
-    the instance is the owner's own access setting, not a Health eligibility rule."""
+def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(
+    monkeypatch, instance_kind, stable_owner, tagged_device_seed, prepare_moved_device,
+):
+    """AUTH-SETUP-186: the represented owner adopts, reads and erases the released enrollment."""
     from core.caller_context import caller_env_for_platform_payload
+    from core.handlers import devices
+    from core.mobile_health_contract import MobileError
     from modules.im import MessageContext
-    from storage import mobile_store, resource_access_service
+    from storage import resource_access_service
     from storage.db import get_cached_sqlite_engine
     from storage.models import agent_sessions
     from storage.settings_service import upsert_scope
-    from tests.test_mobile_health import IDENTITY, upload_payload
-    from vibe import cli_mobile, permissions
+    from tests.test_device_channel_service import candidate
+    from tests.test_device_health_cleanup import phone
+    from vibe import permissions
+    from vibe.authorization import invocation_authority
 
-    now = datetime(2026, 11, 18, 1, tzinfo=timezone.utc)
-    monkeypatch.setattr(mobile_store, "_now", lambda: now.isoformat())
-    config = _save_config(tmp_path, paired=True, instance_kind=instance_kind)
-    config.language = "zh"
-    config.save()
-    transition = remote_access_authorization_service.begin_instance_binding_transition(
-        instance_id=IDENTITY['id'], instance_kind=instance_kind,
-    )
-    assert remote_access_authorization_service.complete_instance_binding_transition(
-        instance_id=IDENTITY['id'], instance_kind=instance_kind, generation=transition['generation'],
-    )
-    organization = instance_kind == "organization"
+    phase = f"auth-{instance_kind}-{'subject' if stable_owner else 'email'}"
+    old = json.loads((tagged_device_seed(phase).parent / 'phone.json').read_text())
+    moved = prepare_moved_device(phase)
+    config = V2Config.load()
+    cloud = config.remote_access.vibe_cloud
+    assert cloud.instance_kind == instance_kind
+    state = remote_access_authorization_service.reconcile_instance_binding(instance_id=cloud.instance_id,
+                                                                           instance_kind=instance_kind)
+    assert state['ready']
+    subject, email = 'owner', 'owner@test.invalid'
     projection = {
-        "instance": {"id": IDENTITY["id"], "name": IDENTITY["name"], "access_mode": "allowlist",
-                     "organization": {"id": "org_synthetic", "name": "Synthetic org"} if organization else None},
-        "access": {"owner": {"email": IDENTITY["owner"]}, "entries": [
-            {"kind": "email", "value": "colleague@example.test", "role": "member"},
-        ] if organization else []},
+        'instance': {'id': cloud.instance_id, 'name': 'Fixture', 'access_mode': 'allowlist',
+                     'organization': {'id': 'org_synthetic'} if instance_kind == 'organization' else None},
+        'access': {'owner': {'user_id': subject, 'email': None} if stable_owner else {'email': email},
+                   'entries': [{'kind': 'email', 'value': 'colleague@example.test', 'role': 'member'}]
+                              if instance_kind == 'organization' else []},
     }
-    if stable_owner:
-        projection["access"]["owner"] = {"user_id": "synthetic-owner", "email": None}
-    monkeypatch.setattr(permissions, "get_current_permissions", lambda *_a: SimpleNamespace(
-        source="live", projection=projection,
-    ))
-    remote_access_authorization_service.upsert_scoped(
-        reference=None, instance_id=IDENTITY["id"], subject="synthetic-owner",
-        email=IDENTITY["owner"], scope_kind="instance", scope_ref=IDENTITY["id"],
-        authorization_state="current", last_checked_at=int(now.timestamp()), updated_at=int(now.timestamp()),
-        claims={"sub": "synthetic-owner", "email": IDENTITY["owner"],
-                "vibe_instance_id": IDENTITY["id"], "vibe_instance_role": "owner",
-                "vibe_instance_access_source": "owner", "vibe_instance_kind": instance_kind},
-    )
-    engine = get_cached_sqlite_engine()
-    session_id = "ses_mobile_synthetic"
-    with engine.begin() as conn:
-        scope_id = upsert_scope(conn, platform="avibe", scope_type="project",
-                                native_id="proj_mobile_synthetic", now=now.isoformat())
-        conn.execute(agent_sessions.insert().values(
-            id=session_id, scope_id=scope_id, agent_backend="codex", agent_variant="default",
-            session_anchor="anchor_mobile", native_session_id="", status="active", metadata_json="{}",
-            created_at=now.isoformat(), updated_at=now.isoformat(), last_active_at=now.isoformat(),
-        ))
-    # The Agent represents the signed-in Workbench owner; the Session label and
-    # a remote flag alone carry no account. Use the same snapshot/env producers as Chat.
-    cookie = remote_session_cookie(config, IDENTITY['owner'], 'synthetic-owner')
+    monkeypatch.setattr(permissions, 'get_current_permissions', lambda *_: SimpleNamespace(source='live', projection=projection))
+    cookie, viewer, did = phone(config, 'test-iphone')
     signed = remote_access.parse_session_cookie(config, cookie)
-    assert signed is not None and signed['sub'] == 'synthetic-owner'
+    assert signed is not None and signed['sub'] == viewer[1] == subject
     actor = resource_access_service.current_resource_context(signed, is_remote=True)
+    session_id = 'ses_mobile_synthetic'
+    stamp = datetime.now(timezone.utc).isoformat()
+    with get_cached_sqlite_engine().begin() as reg:
+        scope = upsert_scope(reg, platform='avibe', scope_type='project', native_id='proj_mobile_synthetic', now=stamp)
+        reg.execute(agent_sessions.insert().values(id=session_id, scope_id=scope, agent_backend='codex',
+                    agent_variant='default', session_anchor='anchor_mobile', native_session_id='', status='active',
+                    metadata_json='{}', created_at=stamp, updated_at=stamp, last_active_at=stamp))
     env = caller_env_for_platform_payload(
-        {'agent_session_id': session_id,
-         'message_metadata': resource_access_service.metadata_with_resource_user_context({}, actor)},
-        message=MessageContext(platform='avibe', channel_id=session_id, user_id=f'remote:{actor.subject}'),
-    )
+        {'agent_session_id': session_id, 'message_metadata': resource_access_service.metadata_with_resource_user_context({}, actor)},
+        message=MessageContext(platform='avibe', channel_id=session_id, user_id=f'remote:{actor.subject}'))
+    assert env['AVIBE_SESSION_ID'] == session_id
     assert env['AVIBE_CALLER_REMOTE'] == '1' and 'AVIBE_CALLER_RESOURCE_CONTEXT' in env
     for key, value in env.items():
         monkeypatch.setenv(key, value)
-    monkeypatch.setenv("AVIBE_AGENT_NAME", "伙伴")
-    store = mobile_store.MobileStore()
-    client = app.test_client()
-    ui_server._auth_ratelimit.clear()
-    harness = SimpleNamespace(request=None, auth=None, claim=None)
-    runner = ScenarioRunner(harness)
-
-    def connect(h):
-        args = cli.build_parser().parse_args(["mobile", "health", "connect", "--no-callback"])
-        h.request = cli_mobile.execute(args)["request"]
-
-    def pair(h):
-        code = client.post("/api/mobile/pairings", json={"request_id": h.request["id"]},
-                           headers=csrf_headers(client))
-        assert code.status_code == 200
-        payload = {
-            "pairing_code": code.get_json()["pairing_code"], "device_name": "合成 iPhone",
-            "platform": "ios", "app_version": "1", "metrics": ["steps", "sleep"],
-            "installation_id": "synthetic-install",
-        }
-        response = client.post("/api/mobile/device/v1/pair", json=payload)
-        assert response.status_code == 200
-        assert response.get_json()["instance"]["id"] == config.remote_access.vibe_cloud.instance_id
-        h.auth = {"Authorization": "Bearer " + response.get_json()["credential"]}
-        response = client.post("/api/mobile/device/v1/requests/claim", headers=h.auth,
-                               json={"wait_seconds": 0, "max": 1, "request_id": h.request["id"]})
-        assert response.status_code == 200
-        h.claim = response.get_json()["requests"][0]
-        assert h.claim["id"] == h.request["id"]
-
-    def upload_and_complete(h):
-        response = client.put("/api/mobile/device/v1/health/days",
-                              headers=h.auth, json=upload_payload())
-        assert response.status_code == 200
-        response = client.post(f"/api/mobile/device/v1/requests/{h.request['id']}/result",
-                              headers=h.auth, json={
-                                  "claim_token": h.claim["claim_token"], "outcome": "succeeded",
-                                  "result": {"metrics": {"steps": "ok", "sleep": "ok"}},
-                              })
-        assert response.status_code == 200
-        status = client.get(f"/api/mobile/requests/{h.request['id']}").get_json()
-        assert status["state"] == "succeeded" and "987654321" not in json.dumps(status)
-        if stable_owner:
-            projection["access"]["owner"]["email"] = "changed@example.test"
-            assert cli_mobile.execute(cli.build_parser().parse_args(["mobile", "health", "status"]))["read_allowed"]
-
-    def confirm_heart_metrics_without_replacing_device(h):
-        # AUTH-SETUP-186: CLI -> owner card/code -> authenticated manifest ->
-        # upload/receipt -> local CLI. The original credential and values survive.
-        from core.mobile_health_contract import METRICS
-        from tests.test_mobile_health import heart_manifest
-        names = ["heart_rate", "resting_heart_rate", "hrv"]
-        args = cli.build_parser().parse_args([
-            "mobile", "health", "connect", "--no-callback",
-        ])
-        request = cli_mobile.execute(args)["request"]
-        assert request["minimum_health_version"] == 2
-        pairing = client.post("/api/mobile/pairings", json={"request_id": request["id"]},
-                              headers=csrf_headers(client)).get_json()
-        assert pairing["supported_metrics"] == list(METRICS) and pairing["expansion"]
-        response = client.put("/api/mobile/device/v1/manifest", headers=h.auth,
-            json=heart_manifest(list(METRICS),
-                                pairing_code=pairing["pairing_code"], request_id=request["id"]))
-        assert response.status_code == 200
-        claim = client.post("/api/mobile/device/v1/requests/claim", headers=h.auth,
-            json={"wait_seconds": 0, "max": 1, "request_id": request["id"]}).get_json()["requests"][0]
-        additions = [m for m in METRICS if m not in ["steps", "sleep"]]
-        assert request["metrics"] == additions
-        payload = upload_payload(seq=2, names=tuple(additions), empty=True)
-        values = dict(zip(names, [
-            {"min_bpm": 50, "average_bpm": 72.5, "max_bpm": 140}, {"bpm": 55}, {"sdnn_ms": 42.5},
-        ]))
-        for item in payload["items"]:
-            if item["metric"] in values:
-                item.update(value=values[item["metric"]], availability="ok",
-                            latest_sample_end_at="2026-11-18T07:00:00+08:00")
-        assert client.put("/api/mobile/device/v1/health/days", headers=h.auth, json=payload).status_code == 200
-        result = client.post(f"/api/mobile/device/v1/requests/{request['id']}/result", headers=h.auth,
-            json={"claim_token": claim["claim_token"], "outcome": "succeeded",
-                  "result": {"metrics": {name: "ok" if name in names else "empty" for name in additions}}})
-        assert result.status_code == 200
-        data = cli_mobile.execute(cli.build_parser().parse_args([
-            "mobile", "health", "read", "--metric", ",".join(names), "--period", "today",
-        ]))["metrics"]
-        assert data["hrv"]["items"][0]["value"] == {"sdnn_ms": 42.5}
-        assert not data["hrv"]["confirmation_required"]
-
-    def read_and_revoke(h):
-        args = cli.build_parser().parse_args([
-            "mobile", "health", "read", "--metric", "steps,sleep",
-            "--from", "2026-11-18", "--to", "2026-11-18",
-        ])
-        data = cli_mobile.execute(args)["metrics"]
-        assert data["steps"]["items"][0]["value"]["count"] == 987654321
-        assert data["sleep"]["items"][0]["value"]["in_bed_minutes"] is None
-        assert cli_mobile.execute(cli.build_parser().parse_args(["mobile", "health", "revoke"]))["purged"]
-        response = client.post("/api/mobile/device/v1/requests/claim", headers=h.auth,
-                               json={"wait_seconds": 0, "max": 1})
-        assert response.status_code == 403 and response.get_json()["code"] == "device_revoked"
-        assert b"987654321" not in store.path.read_bytes()
-        with store.transaction() as conn:
-            accesses = [dict(row) for row in conn.execute("SELECT * FROM accesses")]
-        assert any(row["caller"] == "伙伴" and row["session_id"] == session_id for row in accesses)
-        assert "987654321" not in json.dumps(accesses)
-
-    asyncio.run(runner.run(
-        ScenarioStep("connect", connect),
-        ScenarioStep("pair-and-claim-same-request", pair),
-        ScenarioStep("upload-before-status-result", upload_and_complete),
-        ScenarioStep("expand-heart-metrics-in-place", confirm_heart_metrics_without_replacing_device),
-        ScenarioStep("local-agent-read-and-revoke", read_and_revoke),
-    ))
-    ScenarioExpect.step_history(runner, [
-        "connect", "pair-and-claim-same-request",
-        "upload-before-status-result", "expand-heart-metrics-in-place", "local-agent-read-and-revoke",
-    ])
+    monkeypatch.setenv('AVIBE_AGENT_NAME', '伙伴')
+    store = moved.mobile_store()
+    def days():
+        with store.transaction(read_only=True) as db:
+            return [tuple(row) for row in db.execute('SELECT device_id,metric,day,item FROM health_days ORDER BY 1,2,3')]
+    before = days()
+    assert before and {r[0] for r in before} == {old['device_id']}
+    with store.transaction(read_only=True) as db:
+        row = db.execute('SELECT owner_subject FROM devices WHERE id=?', (old['device_id'],)).fetchone()
+        assert row is not None and row[0] == (subject if stable_owner else None)
+    token, challenge = candidate()
+    if not stable_owner:
+        with pytest.raises(MobileError) as denied:
+            devices.issue_paired_link(viewer, cloud.instance_id, {'challenge': challenge})
+        assert (denied.value.status, denied.value.code) == (403, 'instance_not_eligible')
+        assert days() == before
+        projection['access']['owner']['user_id'] = subject
+    code = devices.issue_paired_link(viewer, cloud.instance_id, {'challenge': challenge})['code']
+    from storage.device_cutover import open_paired_source
+    adopted = devices.redeem_link({'code': code, 'credential': token}, old['credential'], open_source=open_paired_source)
+    assert adopted['device_id'] == did
+    manifest = devices.report_manifest(token, dict(contract=1, app_version='1', os_version='1', timezone='UTC',
+                                      capabilities={'health':'available'}), open_source=open_paired_source)
+    assert manifest['grant_id'] and days() == before
+    projection['access']['owner']['email'] = 'changed@example.test'
+    with invocation_authority(cli._cli_invocation_authority()):
+        ctx = devices.invocation()
+        assert ctx.authority.is_remote and ctx.authority.subject == subject and ctx.session_id == session_id
+        assert devices.health_status(ctx)['read_allowed']
+        metrics = devices.health_read(ctx, ['steps', 'sleep', 'heart_rate', 'resting_heart_rate', 'hrv'],
+                                      start='2026-11-18', end='2026-11-18')['metrics']
+        assert metrics['steps']['items'][0]['value'] == {'count': 987654321}
+        assert metrics['sleep']['items'][0]['value']['in_bed_minutes'] is None
+        assert metrics['heart_rate']['items'][0]['value'] == {'min_bpm': 50, 'average_bpm': 72.5, 'max_bpm': 140}
+        assert metrics['resting_heart_rate']['items'][0]['value'] == {'bpm': 55}
+        assert metrics['hrv']['items'][0]['value'] == {'sdnn_ms': 42.5} and not metrics['hrv']['confirmation_required']
+        assert devices.erase_health(ctx) == {'purged': True}
+    from tests.test_mobile_health import upload_payload
+    stale_upload = dict(upload_payload(seq=22, day='2026-11-18', names=['steps']),
+                        grant_id=manifest['grant_id'], stream='recent')
+    with pytest.raises(MobileError) as retired:
+        devices.upload_health_days(token, stale_upload, open_source=open_paired_source)
+    assert (retired.value.status, retired.value.code) == (409, 'grant_retired')
+    assert days() == [] and b'987654321' not in store.path.read_bytes()
+    with store.transaction(read_only=True) as db:
+        assert not db.execute('SELECT 1 FROM devices WHERE revoked_at IS NULL').fetchone()
+        audits = [dict(row) for row in db.execute('SELECT * FROM accesses')]
+    assert any(r['operation'] == 'health.read' and r['caller'] == '伙伴' and r['session_id'] == session_id for r in audits)
+    assert '987654321' not in json.dumps(audits)
 
 
 def test_selected_cli_health_refusal_recovers_through_setup_http(monkeypatch, tmp_path):
