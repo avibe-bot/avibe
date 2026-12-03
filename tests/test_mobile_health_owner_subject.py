@@ -446,19 +446,49 @@ def test_pending_released_code_is_not_a_completed_enrollment(prepare_moved_devic
                           (request, assoc['code_hash'])).fetchone()
 
 
-def test_concurrent_enrollment_fences_delayed_subject_answer(store, mobile_http, monkeypatch):
-    _, projection = mobile_http
-    projection['access']['owner']['user_id'] = SUBJECT
-    def delayed(_config):
-        paired, _ = new_pair(store, subject_identity(subject='new-owner'))
-        store.upload(store.authenticate(paired['credential'], subject_identity(subject='new-owner')), upload_payload())
-        return SimpleNamespace(source='live', projection=projection)
-    monkeypatch.setattr(permissions, 'get_current_permissions', delayed)
-    with pytest.raises(MobileError) as exc:
-        mobile_health.current_identity(store)
-    assert exc.value.status == 503
-    assert counts(store)[:2] == (2, 2)
-    assert store.active_device()['owner_subject'] == 'new-owner'
+@pytest.mark.parametrize('renew_health_consent', [False, True], ids=['relink-only', 'relink-and-health-consent'])
+def test_concurrent_enrollment_fences_delayed_subject_answer(prepare_moved_device, monkeypatch, renew_health_consent):
+    from sqlalchemy import select
+    from storage import device_channel_registry as registry
+    from tests.fixtures.device_owner_history import owner_phones, read, upload
+    from tests.test_device_health_service import signed_phones, values
+
+    store, ctx, enroll = owner_phones(prepare_moved_device, monkeypatch)
+    latest = devices.live_owner
+    enrolled = {}
+    def delayed(config):
+        # The outer GET has reserved its sequence, but has not returned an owner.
+        # Complete the newer enrollment and upload while that answer is outstanding.
+        with monkeypatch.context() as inner:
+            inner.setattr(devices, 'live_owner', latest)
+            phone, grant = enroll('race-phone')
+            upload(ctx, phone, grant, '2026-11-17', 73, 2)
+            enrolled.update(phone=phone, mid=store.active_device()['id'], days=values(store))
+        return {'id': config.remote_access.vibe_cloud.instance_id, 'owner_subject': 'prior'}
+
+    with monkeypatch.context() as race:
+        race.setattr(devices, 'live_owner', delayed)
+        with pytest.raises(MobileError) as stale:
+            devices._live_observation()
+    assert (stale.value.status, stale.value.code) == (503, 'instance_eligibility_unavailable')
+    phone = enrolled['phone']
+    with get_cached_sqlite_engine().connect() as db:
+        assert db.execute(select(registry.observations.c.subject)).scalars().all() == ['owner']
+        assert db.execute(select(registry.links.c.subject, registry.links.c.device_id)).all() == [('owner', phone.device)]
+    assert store.active_device()['id'] == enrolled['mid'] and values(store) == enrolled['days']
+    with pytest.raises(MobileError, match='link_revoked'):
+        devices.report_manifest(phone.token, {}, open_source=ctx.open_source)
+    # A contrary answer fences the bearer. The new link does not itself renew Health consent.
+    new, _ = signed_phones(V2Config.load()).add('race-phone')
+    assert new.device == phone.device and new.epoch != phone.epoch
+    if renew_health_consent:
+        new.setup(['steps'])  # Explicit consent, not a day upload.
+        assert read(ctx, '2026-11-17', '2026-11-17')[0]['value'] == {'count': 73}
+    else:
+        with pytest.raises(MobileError) as denied:
+            read(ctx, '2026-11-17', '2026-11-17')
+        assert (denied.value.status, denied.value.code) == (409, 'not_connected')
+    assert values(store) == enrolled['days']
 
 
 @pytest.mark.parametrize('value', [None, '', ' ', 1, ' padded '])
