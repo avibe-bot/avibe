@@ -1465,7 +1465,7 @@ NOTICE_FAILED = "failed"
 NOTICE_TERMINAL_STATES = frozenset({NOTICE_SENT, NOTICE_SKIPPED, NOTICE_FAILED})
 
 #: Where a command run records WHAT IT RAN, inside the run's own ``metadata``.
-#: Entry: ``{"shell": str | None, "argv": list[str]}``. Read by
+#: Entry: ``{"shell": str | None, "argv": list[str], "cron": str | None}``. Read by
 #: ``core.scheduled_tasks.command_snapshot_of_run`` and by the Workbench run detail.
 COMMAND_SNAPSHOT_METADATA_KEY = "command"
 
@@ -1495,7 +1495,7 @@ TASK_LAST_RESULT_STATUS_METADATA_KEY = "last_result_status"
 
 
 def command_snapshot_from_definition_row(row: Any) -> Optional[dict[str, Any]]:
-    """The ``{"shell", "argv"}`` record of what a scheduled definition row would run.
+    """The command and cron cadence a scheduled definition row would run.
 
     ``None`` for anything that is not a command *task*: a message task has both
     columns NULL, and a watch fills them with its WAITER command, which is not the
@@ -1509,7 +1509,11 @@ def command_snapshot_from_definition_row(row: Any) -> Optional[dict[str, Any]]:
     argv = [str(part) for part in argv] if isinstance(argv, (list, tuple)) else []
     if not shell_command and not argv:
         return None
-    return {"shell": str(shell_command) if shell_command else None, "argv": argv}
+    return {
+        "shell": str(shell_command) if shell_command else None,
+        "argv": argv,
+        "cron": row["cron"] if row["schedule_type"] == "cron" else None,
+    }
 
 
 class _UnstampableInstant(str):
@@ -2657,6 +2661,9 @@ def _publish_run_rows_updated(rows: list[Any]) -> None:
             continue
         try:
             status = normalize_run_status(row.get("status"))
+            metadata = _json_loads(row.get("metadata_json"), {})
+            command = metadata.get(COMMAND_SNAPSHOT_METADATA_KEY) if isinstance(metadata, dict) else None
+            command_cron = command.get("cron") if isinstance(command, dict) else None
             payload = run_updated_payload(
                 run_id=run_id,
                 status=status,
@@ -2667,6 +2674,11 @@ def _publish_run_rows_updated(rows: list[Any]) -> None:
                 started_at=row.get("started_at") if status in TERMINAL_RUN_STATUSES else None,
                 completed_at=row.get("completed_at") if status in TERMINAL_RUN_STATUSES else None,
                 cancel_requested=bool(row.get("cancel_requested")),
+                command_cron=(
+                    command_cron
+                    if row.get("run_type") == "scheduled" and isinstance(command_cron, str)
+                    else None
+                ),
             )
             bus.publish(RUNS_UPDATED_EVENT, payload)
             if not is_controller_process():
@@ -4606,6 +4618,7 @@ class SQLiteBackgroundTaskStore:
                     run_definitions.c.command_json,
                     run_definitions.c.shell_command,
                     run_definitions.c.schedule_type,
+                    run_definitions.c.cron,
                     run_definitions.c.run_at,
                     run_definitions.c.timezone,
                     run_definitions.c.updated_at,

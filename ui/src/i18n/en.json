@@ -182,7 +182,7 @@
         "body": "Background work was canceled."
       },
       "answerRequested": {
-        "title": "Waiting for your answer",
+        "title": "New reply",
         "body": "An Agent is waiting for your answer."
       },
       "answer": {
