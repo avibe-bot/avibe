@@ -1001,10 +1001,6 @@ _BROWSER_COMMANDS = (
     "run test:workbench-general -- geometry.spec.ts native-keyboard.spec.ts unacknowledged-send.spec.ts",
     "run test:safe-browser",
     "run test:show-system-entry",
-    "run test:pet-mini -- --project=chromium --shard=1/2",
-    "run test:pet-mini -- --project=chromium --shard=2/2",
-    "run test:pet-mini -- --project=webkit --shard=1/2",
-    "run test:pet-mini -- --project=webkit --shard=2/2",
     "run test:project-order",
     "run test:inbox-return",
     "run test:workbench-general -- sidebar-floating.spec.ts desktop-window-chrome.spec.ts "
@@ -1031,14 +1027,20 @@ def test_nightly_model_hub_regression_runs_only_suites_no_browser_lane_runs() ->
     nightly = yaml.safe_load(
         (ROOT / ".github/workflows/model-hub-ui-regression.yml").read_text(encoding="utf-8")
     )
+    triggers = nightly.get(True) or nightly.get("on") or {}
+    assert triggers.get("schedule"), "nightly UI regression must have a real schedule trigger"
     nightly_suites = set().union(*(
         _npm_suites(step.get("run", "")) for job in nightly["jobs"].values() for step in job["steps"]
     ))
     legs = _jobs()["ui-browser-checks"]["strategy"]["matrix"]["include"]
     lane_suites = set().union(*(_npm_suites(leg["suites"]) for leg in legs))
     assert "test:model-provider" in lane_suites
+    assert "test:inbox-return" in lane_suites
+    assert "test:vault-integrity" in lane_suites
+    assert "test:address-retired" in lane_suites
+    assert "test:pet-mini" not in lane_suites
     assert not nightly_suites & lane_suites
-    assert nightly_suites == {"test:model-catalog"}
+    assert nightly_suites == {"test:model-catalog", "test:pet-mini"}
 
 
 def test_browser_matrix_runs_complete_disjoint_commands_and_propagates_each_failure(tmp_path: Path) -> None:
@@ -1091,8 +1093,8 @@ def test_browser_matrix_runs_complete_disjoint_commands_and_propagates_each_fail
     assert Counter(observed) == Counter(expected)
 
 
-def test_pet_mini_browser_shards_cover_declared_projects_with_bounded_servers() -> None:
-    """Every pet-mini project is split into complete bounded Vite-server shards placed after unrelated suites."""
+def test_pet_mini_runs_full_engine_shard_matrix_on_nightly_only(tmp_path: Path) -> None:
+    """PR/master browser gate runs zero pet-mini; scheduled nightly runs all 4 project/shard legs with failure visibility."""
     config_text = (ROOT / "ui/playwright.pet-mini.config.ts").read_text(encoding="utf-8")
     assert re.search(r"\bfullyParallel:\s*true\b", config_text)
     assert re.search(r"\bworkers:\s*1\b", config_text)
@@ -1102,39 +1104,124 @@ def test_pet_mini_browser_shards_cover_declared_projects_with_bounded_servers() 
     declared_projects = re.findall(r"name:\s*['\"]([^'\"]+)['\"]", projects_block.group("body"))
     assert declared_projects == ["chromium", "webkit"]
 
-    legs = _jobs()["ui-browser-checks"]["strategy"]["matrix"]["include"]
-    shards_by_project: dict[str, list[tuple[int, int]]] = {project: [] for project in declared_projects}
-    pet_mini_lanes: set[int] = set()
-    for leg in legs:
+    # PR/master browser gate has zero pet-mini commands, and no other workflow duplicates it.
+    pr_legs = _jobs()["ui-browser-checks"]["strategy"]["matrix"]["include"]
+    for leg in pr_legs:
         commands = [
             line.strip() for line in leg["suites"].splitlines()
             if line.strip() and not line.strip().startswith("#")
         ]
-        seen_pet_mini = False
-        for command in commands:
-            if command.startswith("npm run test:pet-mini"):
-                seen_pet_mini = True
-                pet_mini_lanes.add(leg["lane"])
-                match = re.fullmatch(
-                    r"npm run test:pet-mini -- --project=([a-z0-9-]+) --shard=(\d+)/(\d+)",
-                    command,
-                )
-                assert match is not None, f"pet-mini must run as explicit project/shard invocations: {command}"
-                project, index_s, total_s = match.groups()
-                assert project in shards_by_project, f"undeclared pet-mini project in CI: {project}"
-                shards_by_project[project].append((int(index_s), int(total_s)))
-            else:
-                assert not seen_pet_mini, (
-                    f"lane {leg['lane']} runs {command!r} after pet-mini; a Vite crash in pet-mini would abort it"
-                )
+        assert commands, f"lane {leg['lane']} must not be empty"
+        assert all("test:pet-mini" not in command for command in commands), (leg["lane"], commands)
+    workflows_with_pet_mini = [
+        path.name
+        for path in sorted((ROOT / ".github/workflows").iterdir())
+        if path.suffix in {".yml", ".yaml"} and "test:pet-mini" in path.read_text(encoding="utf-8")
+    ]
+    assert workflows_with_pet_mini == ["model-hub-ui-regression.yml"]
 
-    assert len(pet_mini_lanes) >= 2
+    nightly = yaml.safe_load(
+        (ROOT / ".github/workflows/model-hub-ui-regression.yml").read_text(encoding="utf-8")
+    )
+    triggers = nightly.get(True) or nightly.get("on") or {}
+    assert any(isinstance(item, dict) and item.get("cron") for item in triggers.get("schedule", []))
+    assert "workflow_dispatch" in triggers
+
+    job = nightly["jobs"]["pet-mini"]
+    assert job["runs-on"] == "ubuntu-latest"
+    assert job["timeout-minutes"] == 45
+    assert job["defaults"]["run"]["shell"] == "bash"
+    assert not job.get("if") and not job.get("continue-on-error")
+    assert job["strategy"]["fail-fast"] is False
+
+    lock = json.loads((ROOT / "ui/package-lock.json").read_text(encoding="utf-8"))
+    version = lock["packages"]["node_modules/@playwright/test"]["version"]
+    assert job["container"] == {
+        "image": f"mcr.microsoft.com/playwright:v{version}-noble",
+        "options": "--init --ipc=host",
+    }
+
+    steps = job["steps"]
+    assert all(not step.get("continue-on-error") for step in steps)
+    verify, = [step for step in steps if step.get("name") == "Verify preinstalled browsers"]
+    assert not verify.get("if")
+    assert "import { chromium, webkit } from 'playwright';" in verify["run"]
+    assert "for (const engine of [chromium, webkit])" in verify["run"]
+    all_step_runs = "\n".join(step.get("run", "") for step in steps)
+    for forbidden in ("apt-get", "apt install", "playwright install", "playwright-apt"):
+        assert forbidden not in all_step_runs
+
+    run_step, = [step for step in steps if "npm run test:pet-mini" in step.get("run", "")]
+    assert run_step["working-directory"] == "ui"
+    assert not run_step.get("if") and not run_step.get("continue-on-error")
+    assert steps.index(verify) < steps.index(run_step)
+
+    artifact = steps[-1]
+    assert artifact["name"] == "Upload pet-mini failure artifacts"
+    assert artifact["if"] == "${{ failure() }}"
+    assert artifact["with"]["path"] == "ui/e2e/.artifacts"
+    assert "${{ matrix.project }}" in artifact["with"]["name"]
+    assert "${{ matrix.shard_id }}" in artifact["with"]["name"]
+
+    legs = job["strategy"]["matrix"]["include"]
+    assert len(legs) == 4
+    shards_by_project: dict[str, list[tuple[int, int]]] = {project: [] for project in declared_projects}
+    artifact_keys: set[tuple[str, str]] = set()
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    calls = tmp_path / "calls.jsonl"
+    npm = binary / "npm"
+    npm.write_text(
+        f"#!{sys.executable}\nimport json, os, sys\n"
+        "with open(os.environ['NPM_CALLS'], 'a') as stream: stream.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "sys.exit(17 if os.environ.get('FAIL') == '1' else 0)\n",
+        encoding="utf-8",
+    )
+    npm.chmod(0o755)
+
+    for leg in legs:
+        project = leg["project"]
+        shard = leg["shard"]
+        shard_id = leg["shard_id"]
+        assert project in shards_by_project
+        assert "/" not in shard_id
+        artifact_keys.add((project, shard_id))
+        match = re.fullmatch(r"(\d+)/(\d+)", shard)
+        assert match is not None, shard
+        shards_by_project[project].append((int(match.group(1)), int(match.group(2))))
+
+        rendered = (
+            run_step["run"]
+            .replace("${{ matrix.project }}", project)
+            .replace("${{ matrix.shard }}", shard)
+        )
+        expected_cmd = ("run", "test:pet-mini", "--", f"--project={project}", f"--shard={shard}")
+        calls.write_text("", encoding="utf-8")
+        ok = subprocess.run(
+            ["bash", "-e", "-c", rendered], cwd=tmp_path,
+            env={**os.environ, "PATH": f"{binary}{os.pathsep}{os.environ['PATH']}", "NPM_CALLS": str(calls)},
+            capture_output=True, text=True, timeout=10,
+        )
+        assert ok.returncode == 0, ok.stdout + ok.stderr
+        recorded = [tuple(json.loads(line)) for line in calls.read_text().splitlines()]
+        assert recorded == [expected_cmd]
+
+        failed = subprocess.run(
+            ["bash", "-e", "-c", rendered], cwd=tmp_path,
+            env={
+                **os.environ,
+                "PATH": f"{binary}{os.pathsep}{os.environ['PATH']}",
+                "NPM_CALLS": str(calls),
+                "FAIL": "1",
+            },
+            capture_output=True, text=True, timeout=10,
+        )
+        assert failed.returncode == 17, (leg, failed.stdout, failed.stderr)
+        assert "exit=17 command=npm " + " ".join(expected_cmd) in failed.stdout
+
+    assert len(artifact_keys) == 4
     for project, shards in shards_by_project.items():
-        totals = {total for _, total in shards}
-        assert len(totals) == 1, (project, shards)
-        total = next(iter(totals))
-        assert total >= 2, (project, shards)
-        assert sorted(index for index, _ in shards) == list(range(1, total + 1)), (project, shards)
+        assert sorted(shards) == [(1, 2), (2, 2)], (project, shards)
 
 
 def test_windows_platform_checks_route_prs_and_always_run_on_master() -> None:

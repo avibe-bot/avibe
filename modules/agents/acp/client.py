@@ -66,17 +66,19 @@ def _reap_process_tree(
     identity: PersistedProcessIdentity | None,
     fingerprint: str | None,
     terminate_timeout: float,
-) -> None:
+) -> bool:
     """Reap any surviving descendants in the ACP process tree after the leader exits."""
+    group = marked = "gone"
     if identity is not None:
-        reap_orphaned_process_tree(logger, "ACP server", expected_identity=identity)
+        group = reap_orphaned_process_tree(logger, "ACP server", expected_identity=identity)
     if fingerprint is not None:
-        reap_marked_processes(
+        marked = reap_marked_processes(
             logger,
             "ACP server",
             worker_fingerprint=fingerprint,
             terminate_timeout=terminate_timeout,
         )
+    return "unconfirmed" not in (group, marked)
 
 
 class AcpClient:
@@ -191,7 +193,9 @@ class AcpClient:
         self._reader_task = asyncio.create_task(self._reader_loop())
         self._notify_task = asyncio.create_task(self._notify_worker())
 
-    async def close(self, *, graceful_timeout: float = 5.0, terminate_timeout: float = 3.0) -> None:
+    async def close(
+        self, *, graceful_timeout: float = 5.0, terminate_timeout: float = 3.0, require_reap: bool = False
+    ) -> None:
         """Shut down the subprocess tree and cancel background tasks."""
         self._fail_pending(AcpTransportError("ACP client closed"))
 
@@ -213,10 +217,12 @@ class AcpClient:
 
         identity = self._process_identity
         fingerprint = self._process_fingerprint
-        self._process_identity = None
-        self._process_fingerprint = None
+        confirmed = True
         if identity is not None or fingerprint is not None:
-            await asyncio.to_thread(_reap_process_tree, identity, fingerprint, terminate_timeout)
+            confirmed = await asyncio.to_thread(_reap_process_tree, identity, fingerprint, terminate_timeout)
+        if confirmed or not require_reap:
+            self._process_identity = None
+            self._process_fingerprint = None
 
         tasks: list[asyncio.Task[None]] = []
         for task in (self._reader_task, self._notify_task, *self._server_request_tasks):
@@ -230,6 +236,8 @@ class AcpClient:
         self._notify_task = None
         self._server_request_tasks.clear()
         self._fail_pending(AcpTransportError("ACP client closed"))
+        if require_reap and not confirmed:
+            raise AcpTransportError("ACP process reap unconfirmed")
 
     @property
     def is_alive(self) -> bool:

@@ -55,6 +55,7 @@ from core.vibe_agents import VibeAgent, VibeAgentStore
 from core.blocking import run_blocking
 from vibe.i18n import get_supported_languages, t as i18n_t
 from core.loop_watchdog import EventLoopWatchdog
+from storage.configured_assistants import configured_id
 from storage import loop_writers
 from vibe.runtime import current_process_owns_service_instance, mark_service_instance_started
 
@@ -384,7 +385,7 @@ class Controller:
         result: list[str] = []
         agent_config = getattr(self.config, "agents", None)
         if agent_config is None:
-            return list(getattr(self.agent_service, "agents", {}).keys()) or [DEFAULT_AGENT_BACKEND]
+            return [key for key in getattr(self.agent_service, "agents", {}) if not configured_id(key)] or [DEFAULT_AGENT_BACKEND]
         for backend in AGENT_BACKENDS:
             cfg = getattr(agent_config, backend, None)
             if bool(getattr(cfg, "enabled", False)):
@@ -634,7 +635,7 @@ class Controller:
 
         requested: list[str] = []
         for backend in backends:
-            if backend not in AGENT_BACKENDS:
+            if backend not in AGENT_BACKENDS and not configured_id(backend):
                 raise ValueError(f"Unsupported agent backend: {backend}")
             if backend not in requested:
                 requested.append(backend)
@@ -901,6 +902,10 @@ class Controller:
                 logger.error(f"Failed to initialize Antigravity agent: {e}")
         # Built in: always registered, never unregistered.
         self.agent_service.register(VibeyAgent(self))
+
+        from core import configured_backend_runtime as configured
+
+        configured.register_enabled(self)
 
     def _setup_callbacks(self):
         """Setup callback connections between modules"""
@@ -1945,7 +1950,7 @@ class Controller:
             )
             if vibe_agent:
                 return vibe_agent.backend
-        if target_backend and str(target_backend) in AGENT_BACKENDS:
+        if target_backend and (str(target_backend) in AGENT_BACKENDS or configured_id(target_backend)):
             return str(target_backend)
 
         vibe_agent = self.resolve_vibe_agent_for_context(context, required=False)
@@ -1995,7 +2000,7 @@ class Controller:
                 return self.vibe_agent_store.require("default")
             return None
         except Exception as exc:
-            if required:
+            if required or configured_id(agent_id) or configured_id(agent_name):
                 raise
             logger.warning(
                 "Scope references Vibe Agent '%s' but it cannot be resolved: %s",
@@ -2677,7 +2682,14 @@ class Controller:
 
                 # Retiring runtime generations stop once drained, whatever the
                 # idle timeouts say.
-                for agent in list(getattr(self.agent_service, "agents", {}).values()):
+                for backend, agent in list(getattr(self.agent_service, "agents", {}).items()):
+                    if configured_id(backend):
+                        # A single ownership scan handles both idle and superseded transports.
+                        try:
+                            await agent.evict_idle_transports(DEFAULT_AGENT_IDLE_TIMEOUT_SECONDS)
+                        except Exception:
+                            logger.exception("Configured runtime sweep failed for %s", backend)
+                        continue
                     reap = getattr(agent, "reap_runtime_generations", None)
                     if callable(reap):
                         try:
@@ -2739,18 +2751,21 @@ class Controller:
         cleanup_started_at = time.monotonic()
         logger.info("Shutdown phase=controller_cleanup_sync start")
 
-        def _stop_loop_coroutine(coro, label: str, *, timeout: float | None = 5) -> None:
+        def _stop_loop_coroutine(coro, label: str, *, timeout: float | None = 5) -> bool:
             try:
                 loop = self._loop
                 if not loop or loop.is_closed():
-                    return
+                    coro.close()
+                    return False
                 if loop.is_running():
                     future = asyncio.run_coroutine_threadsafe(coro, loop)
                     future.result(timeout=timeout)
-                    return
-                loop.run_until_complete(coro)
+                else:
+                    loop.run_until_complete(coro)
+                return True
             except Exception as e:
                 logger.debug(f"{label} cleanup skipped: {e}")
+                return False
 
         mcp_runtime = getattr(self, "mcp_runtime", None)
         if mcp_runtime is not None:
@@ -2920,6 +2935,13 @@ class Controller:
                 _stop_loop_coroutine(antigravity_agent.shutdown_runtime(), "Antigravity runtime")
         except Exception as e:
             logger.debug(f"Antigravity runtime cleanup skipped: {e}")
+        from core import configured_backend_runtime as configured
+
+        if not _stop_loop_coroutine(
+            configured.shutdown_all(self), "Configured ACP runtimes", timeout=configured.CONTROLLER_SHUTDOWN_SECONDS
+        ):
+            logger.error("Configured ACP shutdown unconfirmed; service lock is not safe to release")
+            self._shutdown_tainted = True
         try:
             # A disabled backend whose stop failed has no other owner: its
             # agent is out of routing and the idle sweep that retries it is

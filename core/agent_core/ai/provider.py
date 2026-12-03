@@ -118,6 +118,10 @@ class ModelEndpoint:
     #: True only when Model Hub confirmed that the provider-specific TTL can be
     #: sent on the wire (currently official OpenAI Responses GPT-5.6+).
     cache_ttl_wire: bool = False
+    #: True only when Model Hub confirmed that reusable system instructions
+    #: should travel as the leading Responses ``developer`` input message rather
+    #: than top-level ``instructions`` (official OpenAI API-key Responses GPT-6.2+).
+    developer_instructions_wire: bool = False
     #: The hop's Source (``HopResolution.source_id``): the pin of a request that carries native hosted content.
     source_id: Optional[str] = None
     #: That Source's credential-free identity (``HopResolution.source_identity``): the account a response's opaque

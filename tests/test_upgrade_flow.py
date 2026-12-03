@@ -1817,7 +1817,8 @@ def test_do_upgrade_keeps_runtime_stopped_when_it_was_not_running(monkeypatch):
     assert calls["runtime_prepare_cmd"] == ["/custom/bin/vibe", "runtime", "prepare", "--strict"]
 
 
-def test_cmd_upgrade_uses_upgrade_plan_env(monkeypatch):
+@pytest.mark.parametrize("refused", [False, True])
+def test_cmd_upgrade_uses_upgrade_plan_env(monkeypatch, capsys, refused):
     plan = UpgradePlan(
         command=["/usr/local/bin/uv", "tool", "install", "avibe-os", "--upgrade"],
         env={"UV_TOOL_BIN_DIR": "/custom/bin"},
@@ -1836,6 +1837,11 @@ def test_cmd_upgrade_uses_upgrade_plan_env(monkeypatch):
 
     def fake_schedule_restart(**kwargs):
         calls["restart_kwargs"] = kwargs
+        if refused:
+            vibe.restart_supervisor._write_status({
+                "ok": False, "job_id": "restart", "state": "failed",
+                "error": "Not enough free disk space. Free at least 2.2 GB on the disk that holds /database, then retry.",
+            })
         return {"job_id": "restart"}
 
     monkeypatch.setattr(vibe.restart_supervisor, "schedule_restart", fake_schedule_restart)
@@ -1852,7 +1858,12 @@ def test_cmd_upgrade_uses_upgrade_plan_env(monkeypatch):
 
     result = cli.cmd_upgrade()
 
-    assert result == 0
+    assert result == (2 if refused else 0)
+    output = capsys.readouterr().out
+    assert 'successful' not in output.lower()  # neither a pending nor a refused start is success
+    if refused:
+        assert 'installed but not started' in output
+        assert 'Free at least 2.2 GB on the disk that holds /database' in output
     assert calls["cmd"] == plan.command
     assert calls["kwargs"]["capture_output"] is True
     assert calls["kwargs"]["text"] is True

@@ -910,6 +910,104 @@ async def test_verification_required_reply_fails_turn_and_normal_verification_pr
         assert len(title_backfills) == 1
 
 
+_CLI_ERROR_MESSAGES = [
+    "Third-party quota reached. Please switch to Gemini models or upgrade your "
+    "subscription to increase your limits. Resets in 83h32m16s.",
+    "Individual quota reached. Please upgrade your subscription to increase your "
+    "limits. Resets in 1h55m45s.",
+    "User location is not supported for the API use.",
+    "This service has been disabled in this account for violation of Terms of Service. "
+    "Please submit an appeal to continue using this product.",
+    "Agent execution terminated due to error.",
+]
+# Known phrases seen only in the agy binary/changelog; covered frame-only.
+_CLI_ERROR_MESSAGES_FRAME_ONLY = [
+    "You have exhausted your quota on this model.",
+    "Your AI credits balance is too low to continue.",
+    "Your prepaid balance is insufficient.",
+]
+
+
+def _cli_error_frame(message: str) -> str:
+    return f"\n\u26a0 {message}\n"
+
+
+async def _run_scripted_chunks(h, chunks: list[str]) -> None:
+    """Run one turn whose reply is exactly these agent_message_chunk updates, then end_turn."""
+    warm = make_request(message="say:warm", workdir=h.workdir)
+    await h.agent.handle_message(warm)
+    sess = h.agent._sessions[warm.composite_session_id]
+
+    async def _scripted_prompt(sid: str, _blocks: Any, **_pkw: Any) -> dict[str, Any]:
+        for part in chunks:
+            await h.agent._handle_notification(
+                sess,
+                "session/update",
+                {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": part}}},
+            )
+        return {"stopReason": "end_turn"}
+
+    sess.client.session_prompt = _scripted_prompt  # type: ignore[method-assign]
+    h.controller.emitted.clear()
+    await h.agent.handle_message(make_request(message="scripted-turn", workdir=h.workdir))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "preamble"),
+    [
+        *[(m, []) for m in _CLI_ERROR_MESSAGES + _CLI_ERROR_MESSAGES_FRAME_ONLY],
+        *[(m, ["Let me check ", "the repo."]) for m in _CLI_ERROR_MESSAGES],
+    ],
+)
+async def test_cli_error_step_frame_fails_turn_with_verbatim_message(
+    tmp_path: Path, message: str, preamble: list[str]
+) -> None:
+    title_backfills: list[str] = []
+    async with make_agent_harness(tmp_path, name="cli-error-step") as h:
+        h.agent._maybe_backfill_session_title = lambda _req, sid: title_backfills.append(sid)
+        await _run_scripted_chunks(h, [*preamble, _cli_error_frame(message)])
+
+        results = h.controller.events("result")
+        assert len(results) == 1 and results[0][2].get("is_error") is True
+        assert results[0][2].get("terminal_error") == message
+        assert [text for _k, text, _o in h.controller.events("notify")] == [f"❌ Antigravity error: {message}"]
+        narrations = [text for _k, text, _o in h.controller.events("assistant")]
+        assert narrations == (["Let me check the repo."] if preamble else [])
+        assert title_backfills[1:] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        # Frame split across chunks: not the CLI's single error-step chunk.
+        ["\n\u26a0 User location is not supported ", "for the API use.\n"],
+        # Frame followed by further output: the turn went on.
+        [_cli_error_frame("User location is not supported for the API use."), "Retried and done."],
+        # Warning without the CLI's newline framing.
+        ["\u26a0 User location is not supported for the API use."],
+        # Model prose quoting a notice mid-reply.
+        [f"The CLI printed:{_cli_error_frame('Individual quota reached.')}so we wait."],
+        # Normal reply quoting the account-disabled phrase.
+        [
+            "If you see 'This service has been disabled in this account for violation of "
+            "Terms of Service', submit an appeal."
+        ],
+        # Correctly framed, but no known Antigravity error phrase.
+        [_cli_error_frame("Heads up: this file is large.")],
+    ],
+    ids=["split", "followed", "unframed", "quoted", "quoted-account-disabled", "unknown-phrase"],
+)
+async def test_cli_error_lookalikes_succeed_as_ordinary_reply(tmp_path: Path, chunks: list[str]) -> None:
+    async with make_agent_harness(tmp_path, name="cli-error-negative") as h:
+        await _run_scripted_chunks(h, chunks)
+        results = h.controller.events("result")
+        assert len(results) == 1 and not results[0][2].get("is_error")
+        assert results[0][1] == "".join(chunks)
+        assert h.controller.events("notify") == []
+
+
 async def _start_steer_chain(h):
     req = make_request(message="STEER_CHAIN", workdir=h.workdir, platform_specific={"turn_token": "logical-1"})
     target = ActiveSteerTarget(req.composite_session_id, "logical-1", req.context, req, h.agent)

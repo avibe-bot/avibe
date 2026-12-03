@@ -75,12 +75,16 @@ class VibeyRecovery:
             self._task = asyncio.create_task(self._retry(), name="vibey-agent-recovery")
 
     async def stop(self) -> None:
-        """Stop retrying (service stop); the next start recovers again."""
+        """Stop retrying and close the legacy scan; the next start recovers again."""
         task, self._task = self._task, None
         if task is not None and not task.done():
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        agents = getattr(getattr(self._controller, "agent_service", None), "agents", {})
+        stop_lookup = getattr(agents.get("vibey"), "stop_legacy_job_lookup", None)
+        if callable(stop_lookup):
+            await stop_lookup()
 
     async def _retry(self) -> None:
         # No kill fail-safe: a transient DB or Watch failure must not kill a user's command,

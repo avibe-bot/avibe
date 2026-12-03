@@ -22,7 +22,7 @@ import json
 import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
+from typing import Any, AsyncIterator, Awaitable, Callable, Mapping, Optional, Sequence
 
 import httpx
 
@@ -44,6 +44,7 @@ from core.agent_core.messages import (
 )
 from core.agent_core.tools.base import CallInstance, JobHost, JobStatus, Tool, ToolContext, ToolResult, ToolSpec
 from core.agent_core.tools.hosted import MAX_IMAGES, hosted_tool_spec, image_generate_spec, size_form
+from core.agent_core.tools.jobs import PrunePass
 from core.agent_core.tools.read import MAX_INLINE_IMAGE_BYTES, ImageUnreadable, read_image
 from core.agent_core.tools.truncate import format_size
 from core.agent_core.tools.shell import default_shell
@@ -65,12 +66,14 @@ class ToolSuite:
     render_recovered: RecoveryRenderer
     #: The job a call instance started, if any.
     find_job: Callable[[CallInstance], Optional[str]]
-    prune: Optional[Callable[[CallSettled], Awaitable[list[str]]]] = None
+    prune: Optional[Callable[[CallSettled, PrunePass], Awaitable[list[str]]]] = None
     #: ``(call, job_id, stop)``: a surviving job settled as its live call would, from its launch, or until
     #: ``stop``: its status and Watch (``settle_in_foreground``); ``None`` hands a running job over at once.
     wait_recovered: Optional[Callable[[Any, str, asyncio.Event], Awaitable[tuple[JobStatus, Optional[str]]]]] = None
     #: The shell commands run in, as the environment block names it (C-7 tools.md section 8).
     shell: str = field(default_factory=lambda: default_shell().describe())
+    #: Only the post-readiness recovery worker may enumerate the old job layout.
+    find_legacy_jobs: Optional[Callable[[set[CallInstance]], AsyncIterator[tuple[CallInstance, Optional[str]]]]] = None
 
 
 #: The hand-over route for a job (``hand_over_job``'s keywords), from its owning Turn.
@@ -117,13 +120,14 @@ def local_tool_suite(jobs_dir: Optional[str] = None, *, route: Optional[HandOver
     async def wait_recovered(call: Any, job_id: str, stop: asyncio.Event) -> tuple[JobStatus, Optional[str]]:
         return await settle_in_foreground(host, call, job_id, stop=stop)
 
-    async def prune(call_settled: CallSettled) -> list[str]:
+    async def prune(call_settled: CallSettled, report: PrunePass) -> list[str]:
         # Discover a worklist only once per rotation, in bounded off-loop pages. If discovery does
         # not finish in this window, pick up the scanner at the next hourly pass.
         clock = asyncio.get_running_loop().time
         deadline = clock() + _JOB_PRUNE_DISCOVERY_S
         while not await asyncio.to_thread(host.prepare_prune):
             if clock() >= deadline:
+                report.stop = "discovery_time_cap"
                 return []
             await asyncio.sleep(0.01)
 
@@ -131,7 +135,7 @@ def local_tool_suite(jobs_dir: Optional[str] = None, *, route: Optional[HandOver
             # J5: keep each job until it has both a durable result and no unreleased Watch.
             watches = SQLiteBackgroundTaskStore()
             return host.prune(
-                call_settled, max_jobs=_JOB_PRUNE_BATCH, unsettled_watches=watches.unsettled_job_watches
+                call_settled, max_jobs=_JOB_PRUNE_BATCH, unsettled_watches=watches.unsettled_job_watches, report=report,
             )
 
         return await asyncio.to_thread(remove)
@@ -141,6 +145,7 @@ def local_tool_suite(jobs_dir: Optional[str] = None, *, route: Optional[HandOver
         create_tools=create_tools,
         render_recovered=render,
         find_job=host.find_job,
+        find_legacy_jobs=host.find_legacy_jobs,
         prune=prune,
         shell=host.shell.describe(),
         wait_recovered=wait_recovered,

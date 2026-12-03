@@ -377,9 +377,9 @@ jobs:
       fail-fast: false
       matrix:
         # Keep each suite's workers, server and type check unchanged. Five
-        # independent runners balance measured command wall times and isolate
-        # pet-mini into bounded per-project/shard Vite dev servers; see
-        # docs/plans/ci-browser-parallelism.md for the coverage contract.
+        # independent runners balance measured command wall times; pet-mini
+        # runs on the scheduled nightly workflow instead of blocking PRs/master.
+        # See docs/plans/ci-browser-parallelism.md for the coverage contract.
         include:
           - lane: 1
             suites: |
@@ -387,8 +387,6 @@ jobs:
               npm run test:safe-browser
               npm run test:show-system-entry
               npm run test:chat-interactions
-              npm run test:pet-mini -- --project=chromium --shard=1/2
-              npm run test:pet-mini -- --project=webkit --shard=1/2
           - lane: 2
             suites: |
               npm run test:workbench-general -- sidebar-floating.spec.ts desktop-window-chrome.spec.ts show-controls-cleanup.spec.ts composer-route-trigger.spec.ts skills-dialog.spec.ts bots.spec.ts project-expansion-return.spec.ts cocoon-script-editor.spec.ts
@@ -422,8 +420,6 @@ jobs:
           - lane: 5
             suites: |
               npm run test:inbox-return
-              npm run test:pet-mini -- --project=chromium --shard=2/2
-              npm run test:pet-mini -- --project=webkit --shard=2/2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -465,9 +461,10 @@ jobs:
           JS
 
       - name: Test browser interactions
-        # The Model Hub catalog regression (about ten minutes) runs on the
-        # scheduled/manual model-hub-ui-regression workflow instead of blocking
-        # every PR. Its provider suite runs here, in lane 2.
+        # The Model Hub catalog regression (about ten minutes) and pet-mini
+        # (Chromium/WebKit shards) run on the scheduled/manual
+        # model-hub-ui-regression workflow instead of blocking every PR/master.
+        # The Model Hub provider suite runs here, in lane 2.
         working-directory: ui
         run: |
           # Time the entire npm command (including built-app preparation), not

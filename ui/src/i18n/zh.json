@@ -46,6 +46,7 @@
       "probing": "正在准备 Avibe…",
       "adopted": "已连接到这台电脑上正在运行的 Avibe。",
       "starting": "正在启动 Avibe…",
+      "database_migrating": "正在更新数据库，可能需要几分钟。请先不要关闭 Avibe。",
       "ready": "Avibe 已就绪。",
       "invalid_origin": "Avibe 已拒绝不安全的 Runtime 地址。",
       "runtime_not_found": "本机尚未安装 Avibe Runtime。",
@@ -57,6 +58,7 @@
       "runtime_stop_failed": "Avibe 无法确认运行时已停止，其部分或全部组件可能仍在运行。点击“重试”重新连接，如有需要可再次停止它。",
       "launcher_exited": "Avibe Runtime 未能启动。请更新 Avibe 后重试。",
       "ready_timeout": "Avibe Runtime 未能在 {{seconds}} 秒内就绪。",
+      "database_migration_timeout": "数据库更新超过 30 分钟还没有完成。点「重试」可以继续等。",
       "workbench_navigation_failed": "Avibe 无法在当前窗口中打开工作台。",
       "database_disk_full": "磁盘已满，Avibe 无法更新数据库。数据没有任何改动。请在存放 Avibe 数据的磁盘上腾出一些空间，然后点击“重试”。",
       "database_disk_full_unconfirmed": "磁盘已满，Avibe 无法更新数据库。请在存放 Avibe 数据的磁盘上腾出一些空间，然后点击“重试”。",
@@ -99,6 +101,11 @@
       "device_recovery_busy": {
         "do": "请稍等一下再点「重试」；还是不行，就重启电脑。",
         "why": "Avibe 的数据正被占用，所以这次更新没能完成。"
+      },
+      "insufficient_disk_space": {
+        "do": "请在下面这个位置所在的磁盘上腾出至少 {{need}}，然后点「重试」。",
+        "why": "这次更新需要先给数据库留出空间，现在不够。Avibe 没有启动，也没有改动任何东西。",
+        "whyUnconfirmed": "这次更新需要先给数据库留出空间，现在不够。Avibe 没有启动。"
       }
     },
     "tray": {
@@ -566,6 +573,10 @@
     "default": "默认",
     "running": "运行中",
     "stopped": "已停止",
+    "startupRefusal": {
+      "insufficientDiskSpace": "磁盘空间不够，Avibe 没有启动，数据没有改动。请在 {{path}} 所在的磁盘上腾出至少 {{need}}，然后点「启动」。",
+      "insufficientDiskSpaceUnconfirmed": "磁盘空间不够，Avibe 没有启动。请在 {{path}} 所在的磁盘上腾出至少 {{need}}，然后点「启动」。"
+    },
     "unknown": "未知",
     "online": "在线",
     "offline": "离线",
@@ -594,6 +605,7 @@
     "copy": "复制",
     "copied": "已复制",
     "copyFailed": "复制失败，请手动复制",
+    "wrapLines": "自动换行",
     "localLinkUnavailable": "这个本机链接只能在运行 Avibe 的电脑上打开。",
     "remove": "移除",
     "removing": "移除中…",
@@ -5601,6 +5613,8 @@
       "cancelSend": "不发了",
       "hideDetails": "隐藏细节",
       "hideDetailsFailed": "「隐藏细节」没能保存，请再试一次。",
+      "replyWhileWorking": "中途回复",
+      "replyWhileWorkingFailed": "「中途回复」没能保存，请再试一次。",
       "editProfile": "编辑资料",
       "reset": "重置对话",
       "resetConfirmBody": "重置只清空{{name}}这次对话的上下文。长期记忆不会丢，聊天记录也都在，需要时它会自己找回来。",

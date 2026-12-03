@@ -13,6 +13,7 @@ export type PlainNoticeCode =
   | 'probing'
   | 'adopted'
   | 'starting'
+  | 'database_migrating'
   | 'ready'
   | 'invalid_origin'
   | 'runtime_not_found'
@@ -24,6 +25,7 @@ export type PlainNoticeCode =
   | 'runtime_stop_failed'
   | 'launcher_exited'
   | 'ready_timeout'
+  | 'database_migration_timeout'
   | 'workbench_navigation_failed'
   | 'database_disk_full'
   | 'database_disk_full_unconfirmed';
@@ -40,7 +42,9 @@ export type StructuredNoticeCode =
   | 'device_recovery_failed'
   | 'device_recovery_busy';
 
-export type NoticeCode = PlainNoticeCode | StructuredNoticeCode;
+export type DiskSpaceNoticeCode = 'insufficient_disk_space';
+
+export type NoticeCode = PlainNoticeCode | StructuredNoticeCode | DiskSpaceNoticeCode;
 
 export interface BootstrapNotice {
   code: string;
@@ -48,6 +52,8 @@ export interface BootstrapNotice {
   pid?: number;
   label?: string;
   path?: string;
+  need_bytes?: number;
+  nothing_changed?: boolean;
 }
 
 export interface BootstrapStatus {
@@ -63,6 +69,10 @@ export interface StructuredNoticeEntry {
   why: string;
 }
 
+export interface InsufficientDiskSpaceNoticeEntry extends StructuredNoticeEntry {
+  whyUnconfirmed: string;
+}
+
 export type NoticeEntry = string | StructuredNoticeEntry;
 
 export interface BootstrapCatalog {
@@ -72,7 +82,9 @@ export interface BootstrapCatalog {
   shellUnavailable: string;
   slowStart: string;
   genericFailure: string;
-  notices: Record<PlainNoticeCode, string> & Record<StructuredNoticeCode, StructuredNoticeEntry>;
+  notices: Record<PlainNoticeCode, string>
+    & Record<StructuredNoticeCode, StructuredNoticeEntry>
+    & Record<DiskSpaceNoticeCode, InsufficientDiskSpaceNoticeEntry>;
 }
 
 export interface BootstrapViewOptions {
@@ -84,7 +96,8 @@ export interface BootstrapViewOptions {
 export type BootstrapMessagePart =
   | { kind: 'text'; text: string }
   | { kind: 'mail'; email: string }
-  | { kind: 'command'; text: string };
+  | { kind: 'command'; text: string }
+  | { kind: 'nowrap'; text: string };
 
 export interface BootstrapCardView {
   phase: BootstrapPhase;
@@ -106,7 +119,7 @@ export interface BootstrapCardView {
 export const DEFAULT_SUPPORT_EMAIL = 'support@avibe.bot';
 
 const MAIL_SUPPORT_TOKEN = '<mail>{{support}}</mail>';
-const INLINE_COMMAND_PATTERN = /\bvibe (?:status|start|stop|restart|upgrade)\b/g;
+const INLINE_UNBROKEN_PATTERN = /\b(vibe (?:status|start|stop|restart|upgrade))|\b(\d+(?:\.\d+)? GB)\b/g;
 
 /** Closed vocabulary of namable blocker process labels (excluding `* command unreadable`). */
 export const VALID_BLOCKER_LABELS: ReadonlySet<string> = new Set([
@@ -127,6 +140,7 @@ export const NOTICE_CODES: ReadonlySet<string> = new Set<NoticeCode>([
   'probing',
   'adopted',
   'starting',
+  'database_migrating',
   'ready',
   'invalid_origin',
   'runtime_not_found',
@@ -138,6 +152,7 @@ export const NOTICE_CODES: ReadonlySet<string> = new Set<NoticeCode>([
   'runtime_stop_failed',
   'launcher_exited',
   'ready_timeout',
+  'database_migration_timeout',
   'workbench_navigation_failed',
   'database_disk_full',
   'database_disk_full_unconfirmed',
@@ -151,7 +166,22 @@ export const NOTICE_CODES: ReadonlySet<string> = new Set<NoticeCode>([
   'partial_cut_record_conflict',
   'device_recovery_failed',
   'device_recovery_busy',
+  'insufficient_disk_space',
 ]);
+
+const TENTH_GB_BYTES = 100_000_000;
+
+/**
+ * Decimal GB rounded up to one decimal place: ceil(need_bytes / 100_000_000) / 10.
+ * Uses integer remainder arithmetic so exact multiples never drift under binary float division.
+ */
+function formatDiskSpaceNeedGb(needBytes: number): string {
+  const remainder = needBytes % TENTH_GB_BYTES;
+  const tenths = (needBytes - remainder) / TENTH_GB_BYTES + (remainder > 0 ? 1 : 0);
+  const whole = Math.floor(tenths / 10);
+  const frac = tenths % 10;
+  return `${whole}.${frac} GB`;
+}
 
 const PATH_NOTICE_CODES: ReadonlySet<NoticeCode> = new Set([
   'registry_link_target_missing',
@@ -189,14 +219,14 @@ function interpolateSegment(segment: string, values: Record<string, string>): st
   );
 }
 
-function pushTextWithCommands(parts: BootstrapMessagePart[], text: string): void {
+function pushTextWithUnbrokenTokens(parts: BootstrapMessagePart[], text: string): void {
   let cursor = 0;
-  for (const match of text.matchAll(INLINE_COMMAND_PATTERN)) {
+  for (const match of text.matchAll(INLINE_UNBROKEN_PATTERN)) {
     const start = match.index ?? 0;
     if (start > cursor) {
       parts.push({ kind: 'text', text: text.slice(cursor, start) });
     }
-    parts.push({ kind: 'command', text: match[0] });
+    parts.push({ kind: match[1] ? 'command' : 'nowrap', text: match[0] });
     cursor = start + match[0].length;
   }
   if (cursor < text.length) {
@@ -217,7 +247,7 @@ function renderTemplateParts(
     }
     const text = interpolateSegment(piece, values);
     if (text.length > 0) {
-      pushTextWithCommands(parts, text);
+      pushTextWithUnbrokenTokens(parts, text);
     }
   });
   return parts;
@@ -294,6 +324,23 @@ function resolveNotice(
       return renderNoticeEntry(catalog.notices.partial_cut_waiting_for_recovery, {}, supportEmail);
     }
     return renderNoticeEntry(entry, {}, supportEmail, `${notice.label as string} (PID ${notice.pid})`);
+  }
+  if (code === 'insufficient_disk_space') {
+    if (
+      !Number.isSafeInteger(notice.need_bytes)
+      || (notice.need_bytes ?? 0) <= 0
+      || !isValidPathValue(notice.path)
+    ) {
+      return { messageParts: plainParts(catalog.genericFailure), hintParts: [], detail: null };
+    }
+    const diskEntry = catalog.notices.insufficient_disk_space;
+    const why = notice.nothing_changed === true ? diskEntry.why : diskEntry.whyUnconfirmed;
+    return renderNoticeEntry(
+      { do: diskEntry.do, why },
+      { need: formatDiskSpaceNeedGb(notice.need_bytes as number) },
+      supportEmail,
+      notice.path,
+    );
   }
   if (PATH_NOTICE_CODES.has(code)) {
     if (!isValidPathValue(notice.path)) {
@@ -372,12 +419,17 @@ export function projectBootstrapCard(
   const fallbackOrigin = isFailed && trimmedOrigin.length > 0 ? trimmedOrigin : null;
   const showRetry = isFailed && status.retryable;
   const showHelp = isFailed && showInstallHelp(status.notice);
-  const resolved = resolveNotice(status.notice, catalog, supportEmail);
+  // Still starting while the service updates its database: the same first
+  // line, and the second line, once the wait is long, says why and what to do.
+  const migrating = status.notice.code === 'database_migrating';
+  const resolved = migrating
+    ? renderNoticeEntry(catalog.notices.starting, {}, supportEmail)
+    : resolveNotice(status.notice, catalog, supportEmail);
   const showSlow = slow && status.phase !== 'failed' && status.phase !== 'ready';
   const hintParts = resolved.hintParts.length > 0
     ? resolved.hintParts
     : showSlow
-      ? plainParts(catalog.slowStart)
+      ? plainParts(migrating ? catalog.notices.database_migrating : catalog.slowStart)
       : [];
   const hint = hintParts.length > 0 ? joinParts(hintParts) : null;
   const origin = isFailed ? (resolved.detail ?? fallbackOrigin) : null;

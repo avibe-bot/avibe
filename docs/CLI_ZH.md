@@ -404,6 +404,16 @@ vibe data cache --since 30d --until 2026-10-31T00:00:00Z
 vibe data cache --session-id sesk8m4q2p7x --model claude-opus-5-5
 ```
 
+默认时间范围按请求**开始**时间计算，可能读取全部历史。若要限制读取范围，改用响应或审计行的**创建**时间：
+
+```bash
+vibe data cache --creation-window --since 24h --lookback-hours 1
+window_sql=$(vibe data cache --creation-window --since 24h --print-sql)
+vibe data query --sql "SELECT temperature, count(*) AS requests FROM ($window_sql) GROUP BY temperature"
+```
+
+创建时间范围含 `--since`、不含 `--until`。长请求按写入时间归入窗口；空闲时间、温度和分类仍依据请求开始时的事实。旧记录与同一 Session、provider、model 在窗口结束前写入的上一条请求比较，默认额外向前查一小时。找不到上一条时分类为 `unknown`，`missed_prefix_tokens` 为 NULL。`--print-sql` 不读取数据库。只在外层过滤 `cache_requests.at`，即使加 `LIMIT`，也不能限制历史比较范围。
+
 报告按服务路由汇总请求事实，包含空闲区间、active/passive/provider-miss/estimated-miss 分类、原因、
 TTL 写入桶、按 tier 的提示词新鲜度，以及支持指定 lifetime 的 what-if 估算。费用使用
 本地缓存的当前标准价目表（含本地别名或缺省倍率），不是历史供应商账单或订阅费用。

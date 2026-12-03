@@ -65,7 +65,15 @@ opening the source read/write, checkpointing WAL, creating a backup directory,
 or pruning. Import/bootstrap and explicit engine factories share that boundary.
 Standalone migration backups also check their actual destination before mkdir or
 clone. Current-schema, compatible-open and proven no-copy paths do not acquire an
-upgrade-sized normal-use free-space requirement.
+upgrade-sized normal-use free-space requirement. For a same-epoch, proven
+additive upgrade of the selected home, an absent deferred-resource receipt
+can also mean there is no importer work: the other receipts must be valid,
+the config must read as unpaired without recovery, and the existing deferred
+record predicate must find nothing to bind or seal. The probe uses the shipped
+definition-type, Run-status and Delivery-state indexes. Missing indexes,
+unreadable data, or a probe beyond its candidate/JSON budget keep the copy
+requirement. It writes no receipt, so the first pairing can still migrate
+legacy records. Current-schema readiness and the epoch-3 boundary are unchanged.
 
 `storage/migration_space.py` reports a **conservative reserve**, not a measured
 minimum or a reservation. It never assumes sparse-file savings, reusable backups,

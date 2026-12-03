@@ -67,9 +67,9 @@ from core.agent_core.harness.projection import open_tool_calls
 from core.agent_core.hosted_continuations import pending_hosted
 from core.agent_core.ai.request_artifacts import RequestArtifactStore, capture_model_requests
 from core.agent_core.ai.transform import in_flight_position
-from core.agent_core.tools.base import CallInstance
+from core.agent_core.tools.base import CallInstance, ToolResult
 from core.agent_core.tools.paths import to_thread_joined
-from core.agent_core.tools.jobs import call_instance
+from core.agent_core.tools.jobs import PrunePass, call_instance
 from core.agent_core.messages import (
     HOSTED_RENDER_EPOCH,
     HOSTED_RENDER_RULE,
@@ -124,6 +124,7 @@ from modules.agents.vibey.prompt import EnvironmentValue, current_environment, s
 from modules.agents.vibey.source_filter import LOCAL_TOOL_HOOKS, RECOVERY_MARKER, filter_local_tools, interrupted_local_result
 from core.handlers.model_hub.source_filter import SourceFilterHooks
 from modules.agents.vibey.store import AdapterTranscriptStore
+from modules.agents.vibey.reply import ReplyTool, reply_key, sent_result
 from modules.agents.vibey.tools import ToolSuite, hosted_tools, local_tool_suite
 from modules.agents.base import AGENT_RUNTIME_TURN_KEY, AgentRequest, BaseAgent
 from modules.agents.catalog import display_name_for_backend
@@ -140,6 +141,7 @@ from storage.agent_transcript import (
     final_outcome,
     render_text,
     text_parts,
+    turn_reply_sent,
 )
 from storage.db import get_cached_sqlite_engine
 from storage.models import agent_events, agent_runs, agent_sessions, agents, message_deliveries, messages, session_turns
@@ -218,6 +220,7 @@ class _Run:
     errors: list[AgentError] = field(default_factory=list)
     final_row: Optional[str] = None
     tool_calls: dict[str, ToolCallBlock] = field(default_factory=dict)
+    reply_ready: dict[str, asyncio.Future[bool]] = field(default_factory=dict)
     tool_responses: dict[str, str] = field(default_factory=dict)
     # This run's committed responses by row id, for delivering them; released with the run.
     responses: dict[str, AssistantMessage] = field(default_factory=dict)
@@ -257,6 +260,9 @@ class _SessionRuntime:
     run: Optional[_Run] = None
     cwd: str = ""
     holders: int = 0
+
+
+_CALL_JOB_SLOT = "call_job_slot_v1"
 
 
 class VibeyAgent(BaseAgent):
@@ -313,6 +319,10 @@ class VibeyAgent(BaseAgent):
         self._pruned_at: Optional[float] = None
         self._prune_task: Optional[asyncio.Task] = None
         self._media_sweep: Optional[asyncio.Task] = None
+        self._startup_recovery_started = False
+        self._post_readiness = asyncio.Event()
+        self._legacy_jobs: dict[CallInstance, asyncio.Future[Optional[str]]] = {}
+        self._legacy_job_task: Optional[asyncio.Task] = None
 
     # --- BaseAgent -----------------------------------------------------------
 
@@ -377,14 +387,14 @@ class VibeyAgent(BaseAgent):
         # the foreground wait its live call would have, so its real output becomes the call's result.
         resuming = (context.platform_specific or {}).get("vibey_resume") is True
         try:
-            await self._resume(runtime, stop=turn.stop_event if resuming else None)
+            await self._resume(runtime, stop=turn.stop_event if resuming else None, wait_for_legacy=True)
         except asyncio.CancelledError:
             if resuming and getattr(self.controller, "shutdown_requested", False) is not True:
                 # Cancelled outside a shutdown (the backend disabled or refreshed): the work
                 # stops, so the command the wait was for ends with it instead of running on
                 # unowned. A shutdown leaves it for the next start's rerun.
                 turn.stop_event.set()
-                await self._settle_open_calls(runtime, stop=turn.stop_event)
+                await self._settle_open_calls(runtime, stop=turn.stop_event, wait_for_legacy=True)
             raise
         if resuming and await self._take_committed_final(turn):
             # The run that died committed the Turn's final: this one ends where that one
@@ -416,6 +426,7 @@ class VibeyAgent(BaseAgent):
         environment = await asyncio.to_thread(self._turn_environment, request, cwd)
         files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
         self._start_agent(turn, cwd, join_prompt_blocks(sections), environment,
+                          offer_reply=await asyncio.to_thread(self._offer_reply, session_id),
                           builtin_agent=builtin_agent, instructions=project_context(files))
         prompt_state = await self._prepare_prompt(
             turn.agent, request, turn.router, sections, files, environment, builtin_agent=builtin_agent, catalog=skill_catalog,
@@ -455,6 +466,7 @@ class VibeyAgent(BaseAgent):
                     agent_input,
                     turn_id=turn.turn_id,
                     turn_inputs=resume_turn_inputs,
+                    reply_sent=await asyncio.to_thread(self._turn_reply_sent, session_id, turn.turn_id),
                     pending_inputs=await self._recovered_inputs(session_id),
                 )
                 if transcript_resume
@@ -541,6 +553,10 @@ class VibeyAgent(BaseAgent):
     def _service_stopping(self, run: _Run) -> bool:
         """Whether the service is stopping under a run nobody asked to stop."""
         return not run.stop_requested and getattr(self.controller, "shutdown_requested", False) is True
+
+    def _turn_reply_sent(self, session_id: str, turn_id: str) -> bool:
+        with self._engine.connect() as conn:
+            return turn_reply_sent(conn, session_id, turn_id)
 
     def _resume_turn_inputs(self, session_id: str, source_turn_id: Any) -> tuple[int, ...]:
         """Committed inputs of the failed task, including steers across its retry ancestry."""
@@ -690,7 +706,8 @@ class VibeyAgent(BaseAgent):
         async with self._held(session_id, wait=False) as runtime:
             if runtime is None:
                 return {"ok": False, "code": "session_reset_busy"}
-            await self._settle_left_open(runtime)
+            if not await self._settle_left_open(runtime):
+                return {"ok": False, "code": "session_reset_busy"}
             if stopped_turn_id:
                 # A late accepted input may not have entered the old transcript yet.
                 # Finish T3 under the lock so recovery cannot admit both copies.
@@ -724,6 +741,7 @@ class VibeyAgent(BaseAgent):
         """
         if self._media_sweep is None:
             self._media_sweep = asyncio.create_task(self._sweep_media(), name="vibey-agent-media-sweep")
+        self._startup_recovery_started = True
         explicit = session_id is not None
         candidates_started_at = time.monotonic()
         candidates = [session_id] if session_id else await asyncio.to_thread(self._recovery_candidates)
@@ -738,7 +756,8 @@ class VibeyAgent(BaseAgent):
                 if runtime is None:
                     continue
                 try:
-                    await self._resume(runtime, defer_continued=not explicit)
+                    if not await self._resume(runtime, defer_continued=not explicit):
+                        unsettled.append(candidate)
                 except Exception:
                     logger.exception("Vibey could not settle Session %s outside a Turn", candidate)
                     unsettled.append(candidate)
@@ -879,8 +898,40 @@ class VibeyAgent(BaseAgent):
             recovery.ensure()
 
     def schedule_post_readiness_maintenance(self) -> None:
-        """Start settled-job bookkeeping after the controller has published readiness."""
+        """Start deferred job lookup and settled-job bookkeeping after readiness."""
+        self._post_readiness.set()
+        self._schedule_legacy_jobs()
         self._prune_jobs_soon()
+
+    def _schedule_legacy_jobs(self) -> None:
+        if not self._post_readiness.is_set() or not any(not future.done() for future in self._legacy_jobs.values()):
+            return
+        if self._legacy_job_task is None or self._legacy_job_task.done():
+            self._legacy_job_task = asyncio.create_task(self._resolve_legacy_jobs(), name="vibey-legacy-job-lookup")
+
+    async def stop_legacy_job_lookup(self) -> None:
+        """Join the current worker slice and release the scan's directory cursor."""
+        task, self._legacy_job_task = self._legacy_job_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _resolve_legacy_jobs(self) -> None:
+        scan = self._tools().find_legacy_jobs
+        assert scan is not None
+        while batch := {call: future for call, future in self._legacy_jobs.items() if not future.done()}:
+            started = time.monotonic()
+            try:
+                async for call, job_id in scan(set(batch)):
+                    logger.info(
+                        "Vibey job lookup session=%s response=%s call=%s path=fallback outcome=%s seconds=%.3f",
+                        call.session_id, call.response_id, call.tool_call_id,
+                        "hit" if job_id is not None else "miss", time.monotonic() - started,
+                    )
+                    batch[call].set_result(job_id)
+            except Exception:
+                logger.exception("Vibey legacy job lookup failed; remaining calls are still open")
+                await asyncio.sleep(5)
 
     def _prune_jobs_soon(self) -> None:
         """J5 while the service runs: runs create jobs, so a run's end prunes, at most hourly, off the Turn."""
@@ -892,15 +943,37 @@ class VibeyAgent(BaseAgent):
 
     async def _prune_settled_jobs(self) -> None:
         """J5: remove finished jobs whose call has a durable result and whose Watch settled."""
-        self._pruned_at = time.monotonic()
+        started = self._pruned_at = time.monotonic()
+        report = PrunePass()
         try:
             suite = self._tools()
-            if suite.prune is not None:
-                removed = await suite.prune(self._job_call_settled)
-                if removed:
-                    logger.info("Vibey pruned %d settled job(s)", len(removed))
+            if suite.prune is None:
+                return
+            await suite.prune(self._job_call_settled, report)
+        except asyncio.CancelledError:
+            report.stop = "cancelled"
+            self._log_prune_pass(report, started, logging.INFO)
+            raise
         except Exception:
-            logger.exception("Vibey job pruning failed")
+            report.stop = "error"
+            self._log_prune_pass(report, started, logging.WARNING)
+        else:
+            self._log_prune_pass(report, started, logging.INFO)
+
+    def _log_prune_pass(self, report: PrunePass, started: float, level: int) -> None:
+        logger.log(
+            level,
+            "Vibey pruned %d settled job(s) examined=%d removed=%d "
+            "skipped_young=%d skipped_unsettled=%d skipped_watch_owned=%d skipped_vanished=%d "
+            "skipped_invalid=%d skipped_unexpected_shape=%d skipped_empty=%d skipped_running=%d skipped_io_error=%d "
+            "deferred=%d elapsed_seconds=%.3f stop=%s cursor_start=%d cursor_end=%d list_size=%d",
+            report.removed, report.examined, report.removed,
+            *(report.skipped[reason] for reason in (
+                "young", "unsettled", "watch_owned", "vanished", "invalid", "unexpected_shape", "empty", "running", "io_error",
+            )),
+            report.deferred, time.monotonic() - started, report.stop,
+            report.cursor_start, report.cursor_end, report.list_size,
+        )
 
     async def _sweep_media(self) -> None:
         """Remove the media files no row registers, once per process, off the loop (``MediaSnapshots.sweep``)."""
@@ -1186,6 +1259,12 @@ class VibeyAgent(BaseAgent):
         backoff = min(policy.max_delay_s, policy.initial_delay_s * 2**turn.continuations)
         return elapsed + backoff >= policy.max_elapsed_s
 
+    def _offer_reply(self, session_id: str) -> bool:
+        from core.bots import reply_while_working
+
+        with self._engine.connect() as conn:
+            return reply_while_working(conn, session_id)
+
     def _start_agent(
         self,
         turn: _Run,
@@ -1194,13 +1273,14 @@ class VibeyAgent(BaseAgent):
         environment: Mapping[str, str],
         *,
         builtin_agent: bool,
+        offer_reply: bool = False,
         instructions: str = "",
     ) -> None:
         hooks = self.controller.model_hub_runtime.local_source_filter_hooks(turn.turn_id)
         turn.source_filter = hooks is not None
         turn.agent = self._build_agent(
             turn.request, turn.session_id, turn.router, cwd, sections, environment,
-            builtin_agent=builtin_agent, instructions=instructions, source_filter_hooks=hooks,
+            builtin_agent=builtin_agent, instructions=instructions, source_filter_hooks=hooks, offer_reply=offer_reply,
         )
         turn.cwd = cwd
 
@@ -1215,6 +1295,7 @@ class VibeyAgent(BaseAgent):
         *,
         builtin_agent: bool,
         instructions: str = "",
+        offer_reply: bool = False,
         source_filter_hooks: SourceFilterHooks | None = None,
     ) -> Agent:
         """Production construction shared with detached previews; this does not register or start a Turn.
@@ -1247,6 +1328,26 @@ class VibeyAgent(BaseAgent):
                 *suite.create_tools(agent.jobs, self.media.image_sink(session_id)),
             ), source_filter_hooks, lambda key, **values: i18n_t(key, self._language(), **values),
         ))
+        if offer_reply:
+            async def send(call: CallInstance, event: Reply) -> bool:
+                # Side turns/preview have no authority. The live turn's event
+                # consumer presents preceding narration before its reply lands.
+                run = self._run_for(session_id, (request.context.platform_specific or {}).get("turn_token"))
+                if run is None or run.request is not request or call.response_id not in run.reply_ready:
+                    return False
+                if not await run.reply_ready[call.response_id] or run.stop_requested or run.settled:
+                    return False
+                try:
+                    receipt = await emit_output(self.controller, request.context, event)
+                except Exception:
+                    # Local publication may fail *after* commit. Its row, not the
+                    # exception from SSE, says whether another send is owed.
+                    if await asyncio.to_thread(self._reply_stored, run.turn_id, call):
+                        return True
+                    raise
+                return receipt.delivered
+
+            tools = (*tools, ReplyTool(send))
         agent.set_tools(tools)
         finds_rg = shutil.which("rg", path=environment.get("PATH", "")) is not None
         agent.system = system_prompt(
@@ -1359,6 +1460,7 @@ class VibeyAgent(BaseAgent):
         files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
         agent = self._build_agent(
             request, session_id, router, cwd, join_prompt_blocks(sections), environment,
+            offer_reply=await asyncio.to_thread(self._offer_reply, session_id),
             builtin_agent=builtin_agent, instructions=project_context(files),
         )
         await self._prepare_prompt(agent, request, router, sections, files, environment,
@@ -1377,17 +1479,30 @@ class VibeyAgent(BaseAgent):
             if message is not None:
                 run.tool_calls.update({call.id: call for call in message.tool_calls})
                 run.tool_responses.update({call.id: event.message_id for call in message.tool_calls})
-            # A response's native hosted calls show before the text that reads their results.
-            await self._emit_native_hosted(run, event.message_id)
-            await self.controller.message_dispatcher.publish_tool_projection(run.request.context, event.message_id, unhosted_only=True)
-            if event.final:
-                # Delivered at the end of the run, which decides how the Turn settles.
-                run.final_row = event.message_id
-            elif event.superseded:
-                await self._emit_reply(run, event.message_id)
-            else:
-                await self._emit_narration(run, event.message_id)
+            # Release the tool even when the presentation consumer fails or is
+            # cancelled. Failure is not permission to send out of order.
+            presented = False
+            try:
+                # A response's native hosted calls show before the text that reads their results.
+                await self._emit_native_hosted(run, event.message_id)
+                await self.controller.message_dispatcher.publish_tool_projection(
+                    run.request.context, event.message_id, unhosted_only=True,
+                )
+                if event.final:
+                    # Delivered at the end of the run, which decides how the Turn settles.
+                    run.final_row = event.message_id
+                elif event.superseded:
+                    await self._emit_reply(run, event.message_id)
+                else:
+                    await self._emit_narration(run, event.message_id)
+                presented = True
+            finally:
+                ready = run.reply_ready.get(event.message_id)
+                if ready is not None and not ready.done():
+                    ready.set_result(presented)
         elif isinstance(event, ToolStarted):
+            if event.name == "reply":
+                return
             run.tool_started[event.tool_call_id] = time.monotonic()
             response_id = run.tool_responses.get(event.tool_call_id)
             if response_id:
@@ -1397,6 +1512,8 @@ class VibeyAgent(BaseAgent):
                 )
             await self._emit_tool_started(run, event)
         elif isinstance(event, ToolFinished):
+            if (call := run.tool_calls.get(event.tool_call_id)) is not None and call.name == "reply":
+                return
             started = run.tool_started.pop(event.tool_call_id, None)
             duration = int((time.monotonic() - started) * 1000) if started is not None else None
             response_id = run.tool_responses.get(event.tool_call_id)
@@ -1591,23 +1708,27 @@ class VibeyAgent(BaseAgent):
         *,
         stop: Optional[asyncio.Event] = None,
         defer_continued: bool = False,
-    ) -> None:
-        """T2, then T3. ``stop``: the continuing Turn's own resume, which waits for a running job
-        (``_settle_open_calls``). ``defer_continued``: recovery leaves alone a Session the Turn owner
-        has yet to continue or settle."""
+        wait_for_legacy: bool = False,
+    ) -> bool:
+        """T2, then T3. A deferred job lookup leaves both steps to the recovery owner."""
         session_id = runtime.session_id
         # T2 before every run: idempotent, and a Turn that waited behind an aborted one
         # finds the call that abort left open on the same, still-held runtime.
-        if not await self._settle_open_calls(runtime, stop=stop, defer_continued=defer_continued):
-            return
+        settled = await self._settle_open_calls(
+            runtime, stop=stop, defer_continued=defer_continued, wait_for_legacy=wait_for_legacy,
+        )
+        if settled is not True:
+            # None means T2 is already owned by a continuing Turn, not missing evidence.
+            return settled is None
         if not runtime.cwd:
             runtime.cwd = await asyncio.to_thread(self._session_workdir, session_id)
         if (defer_continued or stop is not None) and await self._deferred_continuation_open(session_id):
             # T3 cannot close an Anthropic server-tool turn. Startup leaves the accepted
             # rows untouched; Agent.resume restores them to its queue before admission opens.
-            return
+            return True
         for item in await self._recovered_inputs(session_id):
             await self.store.consume_input(session_id, item.message_id, item.message)
+        return True
 
     async def _deferred_continuation_open(self, session_id: str) -> bool:
         turn = await asyncio.to_thread(self._active_turn, session_id)
@@ -1650,18 +1771,20 @@ class VibeyAgent(BaseAgent):
             logger.exception("Vibey could not rebuild sender facts for input %s", delivery.get("id"))
             return None
 
-    async def _settle_left_open(self, runtime: _SessionRuntime) -> None:
+    async def _settle_left_open(self, runtime: _SessionRuntime) -> bool:
         """T2 as soon as a run ends without completing (a Stop, a failure), not at the Session's next resume.
 
         The calls the run was executing then carry what their jobs recorded, such as a
         Stop's reason, while the Turn's own outcome is still being settled.
         """
         try:
-            await self._settle_open_calls(runtime)
+            if await self._settle_open_calls(runtime) is True:
+                return True
         except Exception:
             # The calls stay open, and the recovery owner settles them once this Turn releases the Session.
             logger.exception("Vibey could not settle the calls a run left open in Session %s", runtime.session_id)
-            self._schedule_recovery()
+        self._schedule_recovery()
+        return False
 
     async def _settle_open_calls(
         self,
@@ -1669,13 +1792,17 @@ class VibeyAgent(BaseAgent):
         *,
         stop: Optional[asyncio.Event] = None,
         defer_continued: bool = False,
-    ) -> bool:
+        wait_for_legacy: bool = False,
+    ) -> Optional[bool]:
         """T2: one committed result for every open tool call, chosen from its job's state.
+
+        ``False`` means job lookup is still pending; ``None`` means the continuing Turn
+        already owns T2. Neither case admits inputs or writes a result in this pass.
 
         With ``stop``, a job still running is first waited for as its live call would wait
         (its foreground window from the job's launch, or until ``stop``), so only a job still
         running then is handed to a Watch. With ``defer_continued``, a running job whose Turn
-        is not yet settled is left to that Turn's owner and nothing is written: ``False``.
+        is not yet settled is left to that Turn's owner.
         """
         session_id = runtime.session_id
         open_calls = open_tool_calls((await self.store.load_for_run(session_id)).entries)
@@ -1683,34 +1810,69 @@ class VibeyAgent(BaseAgent):
             return True
         suite = self._tools()
 
-        def evidence() -> dict[CallInstance, str]:
-            # A call is its instance, the owning response plus its id (providers reuse ids). A fork's
-            # point is settled (C-10 fork.md section 2), so every open call is this Session's own.
+        # The owning response was committed before its tools could start. Only responses
+        # written with the slot contract can rule out a legacy (randomly named) job.
+        owner_agent, owner_turn, filtered, uses_slot = await asyncio.to_thread(
+            self._response_owner, open_calls[0][0].row_id,
+        )
+
+        def evidence() -> tuple[dict[CallInstance, str], list[CallInstance], dict[CallInstance, ToolResult]]:
             found = {}
+            missing = []
+            recorded = {}
             for owner, call in open_calls:
-                # The local file tools never launch a job. Looking one up for them would force
-                # the exhaustive miss path, and failure still returns their interrupted result.
-                if call.name in {"read", "write", "edit"}:
+                if call.name == "reply":
+                    instance = CallInstance(owner.session_id, owner.row_id, owner.context_seq, call.id)
+                    if self._reply_stored(owner_turn, instance):
+                        recorded[instance] = sent_result()
+                    else:
+                        recorded[instance] = ToolResult((TextBlock("No stored reply."),), is_error=True)
                     continue
+                if call.name in {"read", "write", "edit"}:
+                    continue  # File tools never launch a shell job.
+                if suite.find_legacy_jobs is not None and call.name not in {"bash", "powershell"}:
+                    continue  # Hosted tools use the gateway, not the local job host.
                 instance = CallInstance(owner.session_id, owner.row_id, owner.context_seq, call.id)
+                started = time.monotonic()
                 job_id = suite.find_job(instance)
                 if job_id is not None:
                     found[instance] = job_id
-            return found
+                elif suite.find_legacy_jobs is not None:
+                    missing.append(instance)
+                logger.info(
+                    "Vibey job lookup session=%s response=%s call=%s path=window outcome=%s seconds=%.3f",
+                    instance.session_id, instance.response_id, instance.tool_call_id,
+                    "hit" if job_id is not None else "miss", time.monotonic() - started,
+                )
+            return found, missing, recorded
 
-        # Job lookups can scan the directory on a recovery miss. Keep them off the controller loop.
-        job_ids = await asyncio.to_thread(evidence)
-        # A tool result is the Agent's that made the call: its owning response's author, not
-        # the Turn writing it now (or none, at startup) or the Session's current selection.
-        # Only the last response can hold open calls, so they share one owner.
-        owner_agent, owner_turn, filtered = await asyncio.to_thread(self._response_owner, open_calls[0][0].row_id)
+        job_ids, missing, recorded = await asyncio.to_thread(evidence)
+        legacy: dict[CallInstance, asyncio.Future[Optional[str]]] = {}
+        if missing:
+            if not uses_slot:
+                for instance in missing:
+                    if instance not in self._legacy_jobs:
+                        self._legacy_jobs[instance] = asyncio.get_running_loop().create_future()
+                    legacy[instance] = self._legacy_jobs[instance]
+                self._schedule_legacy_jobs()
+                for instance, lookup in legacy.items():
+                    if not lookup.done() and not wait_for_legacy:
+                        return False
+                    job_id = await asyncio.shield(lookup)
+                    if job_id is not None:
+                        job_ids[instance] = job_id
+            elif self._startup_recovery_started and not self._post_readiness.is_set():
+                if not wait_for_legacy:
+                    return False
+                await self._post_readiness.wait()
+
         work = await asyncio.to_thread(self._work_state, owner_turn)
         if (
             defer_continued
             and work == "open"
             and any(suite.jobs.status(job_id).state == "running" for job_id in job_ids.values())
         ):
-            return False
+            return None
         if work == "stopped" and stop is None:
             # A Stop settled the Turn while its command outlived the run: it ends the command,
             # as it ends a live foreground command, rather than leaving it to a Watch.
@@ -1737,9 +1899,12 @@ class VibeyAgent(BaseAgent):
                 store=self.store,
                 jobs=suite.jobs,
                 job_ids=job_ids,
+                recorded_results=recorded,
                 render_result=render_recovered,
                 wait_running=wait_running,
             )
+        for instance in legacy:
+            self._legacy_jobs.pop(instance, None)
         # Recovery commits results without ToolFinished events. For the live
         # owner, publish their settled projection now, before a terminal (or an
         # automatic continuation) can clear/reuse the browser's activity buffer.
@@ -1751,6 +1916,18 @@ class VibeyAgent(BaseAgent):
                     run.request.context, owner.row_id, call_id=call.id,
                 )
         return True
+
+    def _reply_stored(self, turn_id: Optional[str], call: CallInstance) -> bool:
+        if not turn_id:
+            return False
+        # The Turn index bounds recovery even if an existing delivery override
+        # placed the receipt on a different surface from the model response.
+        with self._engine.connect() as conn:
+            return conn.execute(select(messages.c.id).where(
+                literal_column(MESSAGE_TURN_ID_SQL) == turn_id,
+                messages.c.native_message_id == f"agent-output:vibey:{reply_key(call)}",
+                messages.c.type == "result", messages.c.author == "agent",
+            ).limit(1)).scalar() is not None
 
     def _work_state(self, turn_id: Optional[str]) -> str:
         """Where the Turn owning an open call stands: ``open``, ``stopped``, or ``settled``.
@@ -1771,15 +1948,15 @@ class VibeyAgent(BaseAgent):
             return "settled"
         return "stopped" if turn.get("terminal_outcome") == "canceled" else "settled"
 
-    def _response_owner(self, row_id: str) -> tuple[Optional[str], Optional[str], bool]:
+    def _response_owner(self, row_id: str) -> tuple[Optional[str], Optional[str], bool, bool]:
         with self._engine.connect() as conn:
             row = conn.execute(
                 select(messages.c.author_name, messages.c.metadata_json).where(messages.c.id == row_id)
             ).first()
         if row is None:
-            return None, None, False
+            return None, None, False, False
         metadata = _json_object(row.metadata_json)
-        return row.author_name, metadata.get("turn_id"), metadata.get(RECOVERY_MARKER) is True
+        return row.author_name, metadata.get("turn_id"), metadata.get(RECOVERY_MARKER) is True, metadata.get(_CALL_JOB_SLOT) is True
 
     def _job_route(self, meta: Mapping[str, Any]) -> dict[str, Any]:
         """A job Watch's Agent and authorization, from the job's owning Turn (fail closed).
@@ -2010,7 +2187,7 @@ class VibeyAgent(BaseAgent):
         the complete reply even if delivery never runs.
         """
         value = render_text(message)
-        # A final that replies without text replies with its Turn's images, so there is nothing to explain.
+        # A textless normal stop needs no explanation if the Turn already replied or has images to deliver.
         if final and not value.strip() and not replied:
             kind = message.stop_reason if message.stop_reason in _EXPLAINED_STOPS else "empty_response"
             return self._with_images(error_text(kind, self._language()), images)
@@ -2122,6 +2299,12 @@ class VibeyAgent(BaseAgent):
         runtime = self._runtimes.get(session_id)
         cwd = ((runtime.run.cwd if runtime.run is not None else "") or runtime.cwd) if runtime is not None else ""
         fields = {"session": session_id, **current_environment(cwd, self._watch_lines(session_id), shell=self._tools().shell)}
+        # The model this Session's next request uses: a rule that depends on the model (a GPT model asks first, say) can
+        # only work if the Session is told. It is a field of the per-input block, not of the cached prefix; the block
+        # carries it on the first input and again only when the Session is switched.
+        route = runtime.run.route if runtime is not None and runtime.run is not None else None
+        if route is not None and route.model:
+            fields["model"] = route.model
         if runtime is not None and runtime.run is not None and runtime.run.instructions_notice is not None:
             fields["instructions"] = runtime.run.instructions_notice
         return fields
@@ -2433,6 +2616,10 @@ class VibeyAgent(BaseAgent):
             )),
             **({RECOVERY_MARKER: True} if run and run.source_filter else {}),
             "hosted_render_epoch": HOSTED_RENDER_EPOCH,
+            **({_CALL_JOB_SLOT: True} if any(
+                isinstance(block, ToolCallBlock) and block.name in {"bash", "powershell"}
+                for block in message.content
+            ) else {}),
             **({
                 "hosted_render_rule": HOSTED_RENDER_RULE,
                 "hosted_render_omitted": list(message.hosted_render_omitted),
@@ -2452,6 +2639,8 @@ class VibeyAgent(BaseAgent):
         if run is None:
             return
         run.responses[row_id] = message
+        if any(call.name == "reply" for call in message.tool_calls):
+            run.reply_ready[row_id] = asyncio.get_running_loop().create_future()
         if message.stop_reason not in {"error", "aborted"}:
             run.continuations = 0
             run.continuation_started_at = None

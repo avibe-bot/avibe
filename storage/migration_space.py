@@ -27,6 +27,15 @@ class MigrationSpaceCheckError(RuntimeError):
 class InsufficientMigrationSpaceError(MigrationSpaceCheckError):
     def __init__(self, plan: SpacePlan, *, recovered: bool = False):
         self.plan = plan
+        # plan_space already groups role paths by pool, database first. Never
+        # add deficits from what may be the same underlying free space.
+        tightest = min(plan.volumes, key=lambda volume: volume.available_bytes)
+        self.startup_refusal = {
+            "kind": "insufficient_disk_space",
+            "need_bytes": plan.required_bytes - tightest.available_bytes,
+            "path": tightest.paths[0],
+            "nothing_changed": not recovered,
+        }
         lines = ["SQLite upgrade not started: insufficient free space for a fresh rollback copy and migration workspace."]
         if recovered:
             lines.insert(0, "SQLite crash recovery already completed; database/journal bytes may have changed.")

@@ -4354,12 +4354,14 @@ class V2Config:
         return cls._parse_bytes(path, read_snapshot(path), True, _migration_reload_depth)
 
     @classmethod
-    def read_network(cls, config_path: Optional[Path] = None) -> NetworkConfigSnapshot:
-        """Read only network-position/pairing fields. Safe to share; no edit/save API."""
-        return cls._read_revision(config_path, network_only=True).network
+    def read_network(cls, config_path: Optional[Path] = None, *, recover: bool = True) -> NetworkConfigSnapshot:
+        """Read pairing fields. With recover=False, reject invalid input without writing evidence."""
+        return cls._read_revision(config_path, network_only=True, recover=recover).network
 
     @classmethod
-    def _read_revision(cls, config_path: Optional[Path], *, network_only: bool = False) -> _ConfigRevision:
+    def _read_revision(
+        cls, config_path: Optional[Path], *, network_only: bool = False, recover: bool = True,
+    ) -> _ConfigRevision:
         from storage.migrations import guard_source_checkout_default_state_bootstrap
 
         guard_source_checkout_default_state_bootstrap()
@@ -4368,7 +4370,7 @@ class V2Config:
         def cached(stamp: tuple[int, ...]) -> _ConfigRevision | None:
             with _READ_LOCK:
                 revision = _READ_REVISIONS.get((cls, path, stamp))
-            return revision if revision and (network_only or not revision.template.load_warnings) else None
+            return revision if revision and ((network_only and recover) or not revision.template.load_warnings) else None
 
         try:
             if os.name == "posix":
@@ -4392,7 +4394,7 @@ class V2Config:
         inputs = _MenuInputs()
         token = _MENU_INPUTS.set(inputs)
         try:
-            config = cls._parse_bytes(path, raw, False, 0)
+            config = cls._parse_bytes(path, raw, False, 0, recover=recover)
         finally:
             _MENU_INPUTS.reset(token)
         revision = _ConfigRevision(config, NetworkConfigSnapshot.from_config(config), raw if os.name == "nt" else None)
@@ -4422,7 +4424,10 @@ class V2Config:
         return digest, None if previous == digest else cls._parse_bytes(path, raw, False, 0)
 
     @classmethod
-    def _parse_bytes(cls, path: Path, raw_bytes: bytes, persist_migrations: bool, _migration_reload_depth: int) -> "V2Config":
+    def _parse_bytes(
+        cls, path: Path, raw_bytes: bytes, persist_migrations: bool, _migration_reload_depth: int,
+        *, recover: bool = True,
+    ) -> "V2Config":
         """Project a complete file without implicitly upgrading the shared file.
 
         A newly installed CLI can coexist with a still-running older service.
@@ -4444,6 +4449,8 @@ class V2Config:
         try:
             raw = raw_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
+            if not recover:
+                raise
             backup = _backup_config_file(path, "invalid-encoding", content=raw_bytes)
             warning = f"Config is not valid UTF-8; using recovery defaults: {exc.reason}"
             logger.error("%s (backup=%s)", warning, backup)
@@ -4456,6 +4463,8 @@ class V2Config:
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError as exc:
+            if not recover:
+                raise
             backup = _backup_config_file(path, "invalid-json", content=raw_bytes)
             warning = f"Config JSON could not be parsed; using recovery defaults: {exc.msg}"
             logger.error("%s (backup=%s)", warning, backup)
@@ -4466,6 +4475,8 @@ class V2Config:
             return config
 
         if not isinstance(payload, dict):
+            if not recover:
+                raise ValueError("Config root is not an object")
             backup = _backup_config_file(path, "invalid-root", content=raw_bytes)
             warning = "Config root is not an object; using recovery defaults"
             logger.error("%s (backup=%s)", warning, backup)
@@ -4515,6 +4526,8 @@ class V2Config:
                 # performed.
                 config.model_hub.runtime_default_applied = False
         all_warnings = tuple(dict.fromkeys((*migration_warnings, *recovery_warnings)))
+        if all_warnings and not recover:
+            raise ValueError("Config requires recovery")
         if (
             persist_migrations
             and (migrated or "memory" in payload)

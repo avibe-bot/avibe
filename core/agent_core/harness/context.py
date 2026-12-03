@@ -553,6 +553,19 @@ def borrowed_last_anchor(rows: Sequence[ContextEntry], view: ContextView) -> Opt
     return _anchor(rows, view, _borrowed_context_view)
 
 
+def example_query(session_id: str, through_seq: int) -> Optional[str]:
+    """One runnable ``vibe data query`` line over the user's own earlier messages, in order; None for an id it could
+    not quote as it is."""
+    if re.fullmatch(r"[A-Za-z0-9_-]+", session_id) is None:
+        return None
+    sql = (
+        "SELECT context_seq, created_at, substr(content_text,1,300) FROM messages"
+        f" WHERE session_id='{session_id}' AND type='user' AND context_seq <= {int(through_seq)}"
+        " ORDER BY context_seq LIMIT 50"
+    )
+    return f'vibe data query --sql "{sql}" --format text'
+
+
 def conversation_history(
     rows: Sequence[ContextEntry], anchored: bool,
 ) -> tuple[ContextView, tuple[Message, ...], Optional[Anchor]]:

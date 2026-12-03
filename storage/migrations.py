@@ -692,11 +692,12 @@ def preflight_database(
                 epoch is not None and epoch == VERIFIED_PREDECESSOR_EPOCH
                 and is_proven_additive_successor(current_revisions, target_revisions, epoch, script=script)
             ):
-                # Incomplete importer work is unclassified, not an additive DDL
-                # batch. Observe its existing receipts on this same snapshot.
+                # Incomplete importer work normally needs a rollback copy.
+                # For the selected home only, also prove the intentional
+                # missing receipt of an unpaired home with no legacy work.
                 from storage.importer import completed_sqlite_imports
 
-                skip_snapshot = completed_sqlite_imports(conn)
+                skip_snapshot = completed_sqlite_imports(conn, additive_upgrade_db=db_path if read_only else None)
             if (
                 epoch == 2 and VERIFIED_PREDECESSOR_EPOCH == 3
                 and current_revisions == {"20261112_0088"}

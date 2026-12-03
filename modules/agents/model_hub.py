@@ -139,6 +139,7 @@ class ModelHubLaunch:
     # clock intentionally remains keyed by provider/model rather than Source.
     cache_ttl: CacheTtl | None = None
     cache_ttl_wire: bool = False
+    developer_instructions_wire: bool = False
     # Vibey only: each enabled hosted tool's mode, declaration, executor and replay.
     hosted_tools: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     # Hub launches: the Source's credential-free identity, from the snapshot its origin came from.
@@ -166,6 +167,7 @@ class ModelHubLaunch:
             "source_identity": self.source_identity,
             "cache_ttl": self.cache_ttl,
             "cache_ttl_wire": self.cache_ttl_wire,
+            "developer_instructions_wire": self.developer_instructions_wire,
             "provider": self.provider,
             "request_headers": dict(self.gateway_request_metadata),
             "capabilities": {
@@ -1319,6 +1321,7 @@ class ModelHubRuntimeRouter:
             provider=source.vendor if hub else None,
             cache_ttl=resolution.cache_ttl if hub else None,
             cache_ttl_wire=resolution.cache_ttl_wire if hub else False,
+            developer_instructions_wire=resolution.developer_instructions_wire if hub else False,
             supports_images=(
                 "image" in model.input_modalities if hub and model is not None and model.input_modalities else None
             ),

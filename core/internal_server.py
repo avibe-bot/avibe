@@ -1705,6 +1705,13 @@ def create_app(
             return JSONResponse(status_code=503, content={"ok": False, "error": "backend_runtime_unavailable"})
         return {"ok": True, "controller_pid": os.getpid(), **coordinator.snapshot(backend)}
 
+    configured_reconciles: set[asyncio.Task] = set()
+
+    def reconcile_finished(task: asyncio.Task) -> None:
+        configured_reconciles.discard(task)
+        if not task.cancelled():
+            task.exception()  # A disconnected request may no longer be awaiting the result.
+
     @app.post("/internal/reconcile-agent-backends")
     async def _reconcile_agent_backends(request: Request) -> Any:
         """Hot-apply persisted Agent backend config on the controller loop."""
@@ -1715,12 +1722,42 @@ def create_app(
                 status_code=400,
                 content={"ok": False, "error": "backends must be a list of strings"},
             )
+        from storage.configured_assistants import configured_id
+
+        has_configured = any(configured_id(backend) for backend in backends)
+        if has_configured and (
+            getattr(controller, "agent_service", None) is None
+            or getattr(controller, "backend_restart_coordinator", None) is None
+        ):
+            return JSONResponse(status_code=503, content={"ok": False, "error": "backend_runtime_unavailable"})
         try:
-            result = await controller.reconcile_agent_backends(backends)
+            if has_configured:
+                from core.configured_backend_runtime import RECONCILE_SECONDS
+
+                # One receipt budget for the batch, including lock contention and
+                # prior teardowns. Cancellation stops admission of subsequent IDs;
+                # an already-started retirement retains its lock until settled.
+                task = asyncio.create_task(controller.reconcile_agent_backends(backends))
+                configured_reconciles.add(task)
+                task.add_done_callback(reconcile_finished)
+                try:
+                    done, _ = await asyncio.wait({task}, timeout=RECONCILE_SECONDS)
+                    if not done:
+                        return JSONResponse(status_code=502, content={"ok": False, "error": "backend_reconcile_unacknowledged"})
+                    result = task.result()
+                finally:
+                    if not task.done():
+                        task.cancel()
+            else:
+                result = await controller.reconcile_agent_backends(backends)
             return JSONResponse(status_code=200, content=result)
         except ValueError as exc:
             return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
         except Exception as exc:
+            # A registry exception may include SQL parameters or the launch command.
+            if any(configured_id(backend) for backend in backends):
+                logger.error("Configured backend reconciliation failed (%s)", type(exc).__name__)
+                return JSONResponse(status_code=500, content={"ok": False, "error": "backend_reconcile_failed"})
             logger.exception("internal Agent backend reconcile failed")
             return JSONResponse(status_code=500, content={"ok": False, "error": str(exc)})
 

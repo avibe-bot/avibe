@@ -193,6 +193,10 @@ def selection_from_hop(hop: Mapping[str, Any]) -> ModelSelection:
     cache_ttl_wire = raw_cache_ttl_wire
     if cache_ttl_wire and cache_ttl not in {"30m", "12h"}:
         raise HopResolutionError("hop cache_ttl_wire requires 30m or 12h")
+    raw_developer_instructions_wire = hop.get("developer_instructions_wire", False)
+    if not isinstance(raw_developer_instructions_wire, bool):
+        raise HopResolutionError("hop developer_instructions_wire is invalid")
+    developer_instructions_wire = raw_developer_instructions_wire
     endpoint = ModelEndpoint(
         protocol=protocol,
         base_url=base_url,
@@ -202,6 +206,7 @@ def selection_from_hop(hop: Mapping[str, Any]) -> ModelSelection:
         provider=hop["provider"],
         cache_ttl=cache_ttl,
         cache_ttl_wire=cache_ttl_wire,
+        developer_instructions_wire=developer_instructions_wire,
         source_id=hop["source_id"],
         source_identity=hop["source_identity"],
         via_hub=True,

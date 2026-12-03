@@ -84,6 +84,55 @@ def test_prompt_cache_override_is_route_wide_and_openai_wire_eligible():
     assert resolution.cache_ttl_wire is False
 
 
+@pytest.mark.parametrize(
+    ("model_id", "kind", "base_url", "backend", "extra_hop", "expected"),
+    [
+        ("gpt-6.2", "api_key", None, "vibey", None, True),
+        ("gpt-6.2-astra", "api_key", None, "vibey", None, True),
+        ("gpt-6.2-sol", "api_key", None, "vibey", None, True),
+        ("gpt-7", "api_key", None, "vibey", None, True),
+        ("gpt-6-astra", "api_key", None, "vibey", None, False),
+        ("gpt-6.1", "api_key", None, "vibey", None, False),
+        ("gpt-5.6", "api_key", None, "vibey", None, False),
+        ("gpt-6.2-astra", "subscription", None, "vibey", None, False),
+        ("gpt-6.2-astra", "api_key", "https://relay.example.test/v1", "vibey", None, False),
+        ("gpt-6.2-astra", "api_key", None, "codex", None, False),
+        ("gpt-6.2-astra", "api_key", None, "vibey", ("subscription", None, "gpt-6.2-astra"), False),
+        ("gpt-6.2-astra", "api_key", None, "vibey", ("api_key", "https://relay.example.test/v1", "gpt-6.2-astra"), False),
+        ("gpt-6.2-astra", "api_key", None, "vibey", ("api_key", None, "gpt-6-astra"), False),
+    ],
+)
+def test_developer_instructions_wire_applies_only_to_official_openai_api_key_gpt_6_2_plus_routes(
+    model_id: str,
+    kind: str,
+    base_url: str | None,
+    backend: str,
+    extra_hop: tuple[str, str | None, str] | None,
+    expected: bool,
+):
+    primary = _source("src_openai001", (model_id,), vendor="openai")
+    primary.kind = kind
+    primary.base_url = base_url
+    sources = [primary]
+    hops = [ModelHubRouteHopConfig(primary.id, model_id)]
+    if extra_hop is not None:
+        hop_kind, hop_base_url, hop_model = extra_hop
+        secondary = _source("src_openai002", (hop_model,), vendor="openai")
+        secondary.kind = hop_kind
+        secondary.base_url = hop_base_url
+        sources.append(secondary)
+        hops.append(ModelHubRouteHopConfig(secondary.id, hop_model))
+    config = ModelHubConfig(sources=sources)
+    agent = config.agents[backend]
+    agent.mode = "hub"
+    agent.models = [ModelHubBackendModelConfig(id=model_id)]
+    agent.sources.order = [source.id for source in sources]
+    agent.routes[model_id] = ModelHubRouteConfig(hops=tuple(hops))
+
+    resolution = resolve_model_hub_turn(config, backend, model_id)
+    assert resolution.developer_instructions_wire is expected
+
+
 def test_prompt_cache_override_rejects_unsupported_official_values():
     source = _source("src_openai001", ("gpt-6-astra",), vendor="openai")
     config = ModelHubConfig(sources=[source])
