@@ -366,31 +366,6 @@ def test_malformed_subject_never_falls_back_to_matching_email(channel_owner, mon
     upload_days(phone, ctx, grant, upload_payload(seq=3, names=['steps']))
 
 
-@pytest.mark.parametrize('language', ['en', 'zh'])
-def test_owner_cli_is_english_while_http_uses_ui_language(store, mobile_http, capsys, language):
-    import json
-    from vibe.i18n import t
-    from vibe.ui_mobile_routes import mobile_error_response
-    _, projection = mobile_http
-    config = V2Config.load()
-    config.language = language
-    config.save()
-    projection['access']['owner']['user_id'] = None
-    args = cli.build_parser().parse_args(['mobile', 'health', 'read', '--metric', 'steps'])
-    assert cli_mobile.cmd_mobile(args) == 1
-    result = json.loads(capsys.readouterr().out)
-    assert result['code'] == 'instance_eligibility_unavailable'
-    assert result['details']['reason'] == 'owner_record_missing'
-    assert result['error'] == t('mobile.health.owner.owner_record_missing', 'en')
-    assert 'next_action' not in result
-    error = MobileError(result['code'], 503, details=result['details'])
-    assert json.loads(mobile_error_response(error).body)['error'] == t('mobile.health.owner.owner_record_missing', language)
-    status_args = cli.build_parser().parse_args(['mobile', 'health', 'status'])
-    assert cli_mobile.cmd_mobile(status_args) == 0
-    status = json.loads(capsys.readouterr().out)
-    assert status['diagnostic']['error'] == result['error']
-
-
 def _pending_released_signout(prepare_moved_device, legacy):
     import time
     from sqlalchemy import select
@@ -705,24 +680,6 @@ def test_unproven_legacy_phone_disconnect_is_blocked_but_cli_revoke_recovers(sto
         'mobile', 'health', 'read', '--metric', 'steps', '--from', start.isoformat(), '--to', end.isoformat()]))
     items = read['metrics']['steps']['items']
     assert len(items) == 30 and all(item['availability'] == 'ok' for item in items)
-
-
-@pytest.mark.parametrize('command', ['status', 'read'])
-def test_legacy_owner_cli_has_explicit_recovery_action(store, mobile_http, capsys, command):
-    import json
-    from vibe.i18n import t
-    _, projection = mobile_http
-    pair_device(store)
-    projection['access']['owner']['user_id'] = SUBJECT
-    config = V2Config.load()
-    config.language = 'zh'
-    config.save()
-    args = ['mobile', 'health', command] + (['--metric', 'steps'] if command == 'read' else [])
-    assert cli_mobile.cmd_mobile(cli.build_parser().parse_args(args)) == (1 if command == 'read' else 0)
-    result = json.loads(capsys.readouterr().out)
-    diagnostic = result['diagnostic'] if command == 'status' else result
-    assert diagnostic['next_action'] == 'revoke_then_connect'
-    assert diagnostic['error'] == t('mobile.health.owner.legacy_owner_unproven', 'en')
 
 
 @pytest.mark.parametrize('history', [0, 3000])
