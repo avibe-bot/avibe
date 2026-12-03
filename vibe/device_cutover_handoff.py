@@ -332,13 +332,7 @@ def _unguarded(phase, reason, generation=None, blocker=None):
         else:
             # This service owns startup and has proved the pair. A refusal from
             # a previous launch must not be rendered as the current outcome.
-            try:
-                entry = _status_path()
-                info = entry.lstat()
-                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                    entry.unlink()
-            except OSError:
-                pass  # An optional diagnostic is never a startup prerequisite.
+            _remove_status_file(_status_path())
         return Paired(private_available=available)
     if phase == 'predecessor':
         # Negative cut evidence alone doesn't make a foreign/corrupt stamp a
@@ -393,7 +387,11 @@ def _status(reason: str, generation: processes.Generation | None = None, *, bloc
         pass
 
 
+_listener_wait = None  # Only the publishing service can retire this diagnostic.
+
+
 def _publish_status(reason, generation, *, blocker):
+    global _listener_wait
     payload = {'reason': reason, 'code': DeviceNotReady.code, 'recorded_at': wall_time(),
                'writer_pid': os.getpid(), 'writer_start': runtime.process_start_token(os.getpid())}
     if generation is not None:
@@ -401,7 +399,39 @@ def _publish_status(reason, generation, *, blocker):
         payload.update(pid=blocker.pid, start=blocker.start)
     if blocker is not None:
         payload['last_observed_blocker'] = blocker.fields()
-    write_atomic(_status_path(), json.dumps(payload))
+    path = _status_path()
+    write_atomic(path, json.dumps(payload))
+    _listener_wait = (path, payload['recorded_at']) if reason == 'waiting_for_new_listener' else None
+
+
+def _remove_status_file(path):
+    try:
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            path.unlink()
+    except OSError:
+        pass  # An optional diagnostic is never a startup prerequisite.
+
+
+async def retire_listener_wait():
+    if _listener_wait is not None:
+        import asyncio
+        await asyncio.to_thread(_retire_own_wait, _listener_wait)
+
+
+def _retire_own_wait(pending):
+    global _listener_wait
+    try:
+        path, stamp = pending
+        if pending == _listener_wait and path == _status_path():
+            status = local_status() or {}
+            if (status.get('reason') == 'waiting_for_new_listener' and status['writer_pid'] == os.getpid()
+                    and status.get('recorded_at') == stamp and status['writer_start'] == runtime.process_start_token(os.getpid())):
+                _remove_status_file(path)
+            if not path.exists() or (status and status.get('recorded_at') != stamp):
+                _listener_wait = None
+    except Exception:
+        pass  # Never turn a successful dispatch proof into a failure over a diagnostic.
 
 
 def local_status() -> dict | None:

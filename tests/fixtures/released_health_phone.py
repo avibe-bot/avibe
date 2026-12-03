@@ -37,6 +37,11 @@ def main(tree: Path, home: Path, phase: str):
     mobile = '/api/mobile/device/v1/'
     native = ui_server.app.test_client()
     identity_path = home / 'phone.json'
+    if phase == 'empty-file':
+        from storage.importer import ensure_sqlite_state
+        ensure_sqlite_state()
+        mobile_store.MobileStore()  # Released constructor alone: no account, request or phone.
+        return
     if phase in {'pair', 'pair-local', 'pair-ended', 'pair-signed-null', 'pending-connect'}:
         if phase in {'pair-local', 'pair-signed-null'}:
             del projection['access']['owner']['user_id']

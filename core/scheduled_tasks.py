@@ -5264,7 +5264,11 @@ class ScheduledTaskService:
         from vibe.device_listener_readiness import ready
 
         generation = getattr(self.controller, 'device_staged_generation', None)
-        return isinstance(generation, str) and await ready(service_generation=generation)
+        if not isinstance(generation, str) or not await ready(service_generation=generation):
+            return False
+        from vibe.device_cutover_handoff import retire_listener_wait
+        await retire_listener_wait()
+        return True
 
     async def _reconcile_device_channel(self) -> None:
         from core.handlers.device_schedule_recovery import recover_paired
