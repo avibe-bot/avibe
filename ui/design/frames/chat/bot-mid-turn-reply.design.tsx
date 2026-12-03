@@ -1,15 +1,18 @@
-// Bot mid-Turn reply (desktop 1192px & phone 390px, zh & en):
-// (1) the ⋯ menu with "Reply while working" off (default) and on (light & dark, also showing destructive "Reset conversation"),
-// (2) a Bot conversation showing an ordinary green mid-Turn reply with the working indicator underneath (light),
-// (3) the same conversation after the Turn finishes normally (light).
+// Global Bot mid-Turn reply (desktop & phone, zh & en, light):
+// (1) Settings › Experimental with the instance-wide "Bots reply while working" switch off (default) and on,
+// (2) a Bot conversation showing a tagged mid-Turn green reply with the working indicator underneath,
+// (3) the same conversation after normal finish (tagged mid-Turn reply + untagged ordinary final reply).
 import { Route, Routes } from 'react-router-dom';
 
+import { SettingsExperimentalPage } from '@/components/settings/experimental/SettingsExperimentalPages';
+import type { SourceFilterStatus } from '@/components/settings/experimental/sourceFilterApi';
 import { ChatPage } from '@/components/workbench/ChatPage';
 
 import { frames } from '../../frame';
-import { botConversationApi, message as botMessage } from '../../shell/fixtures';
+import { botConversationApi, IPHONE_17_PRO, message as botMessage } from '../../shell/fixtures';
 import { PhoneConversation } from '../../shell/PhoneScreen';
 import { agentsApi, mainRunningFixtures, team, teamFixtures } from '../../shell/teamFixtures';
+import { settingsConfig, settingsFixtures, settingsPage } from '../settings/fixtures';
 import { consolePage } from '../workbench/fixtures';
 import { withChatProviders } from './fixtures';
 
@@ -25,6 +28,45 @@ const desktopConversation = consolePage(
     </Routes>,
   ),
 );
+
+const sourceFilterOff: SourceFilterStatus = {
+  enabled: false,
+  dir: '/Users/demo/.avibe/hooks/source_filter',
+  hooks: {
+    before_search: { found: false, last_failure: null },
+    after_search: { found: false, last_failure: null },
+    before_fetch: { found: false, last_failure: null },
+    after_fetch: { found: false, last_failure: null },
+    after_read: { found: false, last_failure: null },
+    after_bash: { found: false, last_failure: null },
+  },
+  scope: 'selected',
+  session_ids: [],
+  selected_sessions: [],
+  selected_count: 0,
+  eligible_count: 0,
+};
+
+const experimentalFixtures = (enabled: boolean) =>
+  settingsFixtures({
+    '/api/config': { ...settingsConfig, language: undefined },
+    '/api/settings/experimental/source-filter': { ok: true, ...sourceFilterOff },
+    '/api/settings/experimental/bot-replies': { enabled },
+  });
+
+const midTurnReplyMessage = {
+  ...botMessage(
+    'ses_main',
+    'm_mid_reply',
+    'agent',
+    tText(
+      '安全审查刚过，登录流程没有阻塞项，可以按计划上线。',
+      'The security review just passed with no blockers on sign-in, so it is clear for launch.',
+    ),
+    1,
+  ),
+  metadata: { author_backend: 'vibey', output_id: 'reply:resp_demo:call_demo' },
+};
 
 const workingTranscript = [
   botMessage(
@@ -47,16 +89,7 @@ const workingTranscript = [
     ),
     2,
   ),
-  botMessage(
-    'ses_main',
-    'm_mid_reply',
-    'agent',
-    tText(
-      '安全审查刚过，登录流程没有阻塞项，可以按计划上线。',
-      'The security review just passed with no blockers on sign-in, so it is clear for launch.',
-    ),
-    1,
-  ),
+  midTurnReplyMessage,
 ];
 
 const finishedTranscript = [
@@ -73,95 +106,67 @@ const finishedTranscript = [
   ),
 ];
 
-const teamWithReply = (enabled: boolean) =>
-  team.map((each) => (each.handle === main.handle ? { ...each, reply_while_working: enabled } : each));
-
-const menuFixtures = (enabled: boolean) => {
-  const bots = teamWithReply(enabled);
-  const subject = bots[0];
-  return {
-    ...teamFixtures,
-    bots,
-    unreadBySession: { ses_cso: 2, ses_demo_cache: 3 },
-    api: { ...agentsApi, ...botConversationApi(subject, bots, finishedTranscript, false) },
-  };
+const workingFixtures = {
+  ...mainRunningFixtures,
+  bots: team,
+  api: { ...agentsApi, ...botConversationApi(main, team, workingTranscript, true) },
 };
 
-const workingFixtures = (() => {
-  const bots = teamWithReply(true);
-  const subject = bots[0];
-  return {
-    ...mainRunningFixtures,
-    bots,
-    api: { ...agentsApi, ...botConversationApi(subject, bots, workingTranscript, true) },
-  };
-})();
+const finishedFixtures = {
+  ...teamFixtures,
+  bots: team,
+  unreadBySession: { ses_cso: 2, ses_demo_cache: 3 },
+  api: { ...agentsApi, ...botConversationApi(main, team, finishedTranscript, false) },
+};
 
-const finishedFixtures = (() => {
-  const bots = teamWithReply(true);
-  const subject = bots[0];
-  return {
-    ...teamFixtures,
-    bots,
-    unreadBySession: { ses_cso: 2, ses_demo_cache: 3 },
-    api: { ...agentsApi, ...botConversationApi(subject, bots, finishedTranscript, false) },
-  };
-})();
-
-const openMenu = ['role=button[name="{t:workbench.sessionActions}"]'];
+const renderExperimental = settingsPage('experimental', <SettingsExperimentalPage />);
 
 const designFrames = frames([
   {
-    name: 'menu-off-desktop',
-    title: '伙伴中途回复 · 菜单开关关闭（桌面）',
-    width: 1192,
+    name: 'experimental-off-desktop',
+    title: '设置 · 实验性 · 伙伴中途回复关闭（桌面）',
+    width: 1440,
     height: 760,
-    themes: ['light', 'dark'],
+    themes: ['light'],
     status: 'shipped',
-    route: '/chat/ses_main',
-    fixtures: menuFixtures(false),
-    click: openMenu,
-    render: desktopConversation,
+    route: '/settings/experimental',
+    fixtures: experimentalFixtures(false),
+    render: renderExperimental,
   },
   {
-    name: 'menu-off-phone',
-    title: '伙伴中途回复 · 菜单开关关闭（手机 390px）',
-    width: 390,
-    height: 844,
-    themes: ['light', 'dark'],
+    name: 'experimental-off-phone',
+    title: '设置 · 实验性 · 伙伴中途回复关闭（手机）',
+    ...IPHONE_17_PRO,
+    themes: ['light'],
     status: 'shipped',
-    route: '/chat/ses_main',
-    fixtures: menuFixtures(false),
-    click: openMenu,
-    render: () => <PhoneConversation />,
+    route: '/settings/experimental',
+    fixtures: experimentalFixtures(false),
+    render: renderExperimental,
   },
   {
-    name: 'menu-on-desktop',
-    title: '伙伴中途回复 · 菜单开关开启（桌面）',
-    width: 1192,
+    name: 'experimental-on-desktop',
+    title: '设置 · 实验性 · 伙伴中途回复开启（桌面）',
+    width: 1440,
     height: 760,
-    themes: ['light', 'dark'],
+    themes: ['light'],
     status: 'shipped',
-    route: '/chat/ses_main',
-    fixtures: menuFixtures(true),
-    click: openMenu,
-    render: desktopConversation,
+    route: '/settings/experimental',
+    fixtures: experimentalFixtures(true),
+    render: renderExperimental,
   },
   {
-    name: 'menu-on-phone',
-    title: '伙伴中途回复 · 菜单开关开启（手机 390px）',
-    width: 390,
-    height: 844,
-    themes: ['light', 'dark'],
+    name: 'experimental-on-phone',
+    title: '设置 · 实验性 · 伙伴中途回复开启（手机）',
+    ...IPHONE_17_PRO,
+    themes: ['light'],
     status: 'shipped',
-    route: '/chat/ses_main',
-    fixtures: menuFixtures(true),
-    click: openMenu,
-    render: () => <PhoneConversation />,
+    route: '/settings/experimental',
+    fixtures: experimentalFixtures(true),
+    render: renderExperimental,
   },
   {
     name: 'working-desktop',
-    title: '伙伴中途回复 · 绿色气泡下方仍在工作（桌面）',
+    title: '伙伴中途回复 · 带标签的绿色回复下方仍在工作（桌面）',
     width: 1192,
     height: 760,
     themes: ['light'],
@@ -172,7 +177,7 @@ const designFrames = frames([
   },
   {
     name: 'working-phone',
-    title: '伙伴中途回复 · 绿色气泡下方仍在工作（手机 390px）',
+    title: '伙伴中途回复 · 带标签的绿色回复下方仍在工作（手机 390px）',
     width: 390,
     height: 844,
     themes: ['light'],
@@ -183,7 +188,7 @@ const designFrames = frames([
   },
   {
     name: 'finished-desktop',
-    title: '伙伴中途回复 · 正常结束（桌面）',
+    title: '伙伴中途回复 · 正常结束（中途回复带标签，最终回复不带标签 · 桌面）',
     width: 1192,
     height: 760,
     themes: ['light'],
@@ -194,7 +199,7 @@ const designFrames = frames([
   },
   {
     name: 'finished-phone',
-    title: '伙伴中途回复 · 正常结束（手机 390px）',
+    title: '伙伴中途回复 · 正常结束（中途回复带标签，最终回复不带标签 · 手机 390px）',
     width: 390,
     height: 844,
     themes: ['light'],

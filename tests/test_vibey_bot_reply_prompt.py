@@ -9,6 +9,7 @@ import pytest
 from core.agent_core.ai.provider import Done
 from core.bots import BotService
 from modules.agents.vibey import prompt
+from storage import bot_reply_setting
 from tests.agent_core.fakes import assistant
 from tests.test_vibey_agent import _Harness, _agent_store, _as_agent, engine, published, session  # noqa: F401
 
@@ -24,12 +25,10 @@ def test_off_keeps_the_existing_system_prompt_bytes(shell, digest):
     assert sha256(system.encode()).hexdigest() == digest
 
 
-def test_only_an_offered_reply_selects_its_rule(monkeypatch):
-    # The pending production copy is intentionally identical; distinguish the two choices here only.
-    monkeypatch.setattr(prompt, "REPLY_TOOL_FINAL_RULE", "enabled-rule-marker")
+def test_only_an_offered_reply_selects_its_rule():
     for tools in ([], ["reply"]):
         system = prompt.coding_prompt(tools, builtin_agent=False, rg=False)
-        assert ("enabled-rule-marker" in system) is bool(tools)
+        assert (prompt.REPLY_TOOL_FINAL_RULE in system) is bool(tools)
         assert (prompt.FINAL_REPLY_RULE in system) is not bool(tools)
 
 
@@ -42,7 +41,7 @@ async def test_reply_gate_replaces_the_warm_prefix_for_preview_then_next_turn(en
         h.controller.vibe_agent_store = store
         h.controller.model_hub_runtime.describe_vibey_request = AsyncMock(return_value=await h.controller._resolve("vibey", "test-model"))
         monkeypatch.setattr("modules.agents.vibey.agent.cache_cold", lambda *args, **kwargs: False)
-        # Exercise the production placeholder: declaration change alone has to refresh the warm prefix.
+        # The global switch changes declarations only at the next Turn boundary.
         for turn, enabled in enumerate((False, True, False)):
             request = _as_agent(h.request("Continue"), bot.agent)
             request.working_path = str(bot.directory)
@@ -50,7 +49,8 @@ async def test_reply_gate_replaces_the_warm_prefix_for_preview_then_next_turn(en
             if turn:
                 assert saved is not None
                 assert ("reply" in {tool.name for tool in saved.snapshot.prefix.tools}) is not enabled
-                bots.update_bot(bot.handle, reply_while_working=enabled)
+                with engine.begin() as conn:
+                    bot_reply_setting.set_enabled(conn, enabled)
                 preview = await h.agent.preview_request(bot.session_id, request, context_seq=1)
                 assert preview.status == "ready"
                 body = json.loads(preview.wire.body)

@@ -241,7 +241,6 @@ class Bot:
     avatar: Optional[dict[str, Any]]
     agent: VibeAgent
     hide_details: bool = True
-    reply_while_working: bool = False
     #: When the user last sent this Bot a message (D13), read only for the display order (``list_bots_by_recent_use``).
     last_user_message_at: Optional[str] = None
 
@@ -289,7 +288,6 @@ class Bot:
             "session_id": self.session_id,
             "builtin": self.builtin,
             "hide_details": self.hide_details,
-            "reply_while_working": self.reply_while_working,
             "last_user_message_at": self.last_user_message_at,
         }
 
@@ -309,7 +307,6 @@ def bot_from_agent(agent: VibeAgent) -> Optional[Bot]:
         agent=agent,
         # Records written before the switch existed have no value: details stay hidden.
         hide_details=record.get("hide_details") is not False,
-        reply_while_working=record.get("reply_while_working") is True,
     )
 
 
@@ -338,8 +335,10 @@ def _session_bot(conn: Connection, session_id: str) -> Bot | None:
 
 def reply_while_working(conn: Connection, session_id: str) -> bool:
     """Whether to offer the reply tool in this Session's next Turn or preview."""
-    bot = _session_bot(conn, session_id)
-    return bot is not None and bot.reply_while_working
+    from storage import bot_reply_setting
+
+    return (bot_handle_for_session_id(session_id) is not None
+            and bot_reply_setting.enabled(conn) and _session_bot(conn, session_id) is not None)
 
 
 def bot_display_name(agent: VibeAgent, language: str) -> Optional[str]:
@@ -747,9 +746,8 @@ class BotService:
                 "avatar": avatar_record if avatar is not None else previous.get("avatar"),
             }
             # Setting a removed Bot again reconnects its conversation as the user left it.
-            for key in ("hide_details", "reply_while_working"):
-                if isinstance(previous.get(key), bool):
-                    record[key] = previous[key]
+            if isinstance(previous.get("hide_details"), bool):
+                record["hide_details"] = previous["hide_details"]
             self._write_record(conn, agent, record)
             self._sync_session_title(conn, bot_session_id(handle), name)
             # A Bot set again reconnects its conversation, and with it when the user last wrote there.
@@ -765,7 +763,6 @@ class BotService:
         display_name: Any = ...,
         avatar: Any = ...,
         hide_details: Any = ...,
-        reply_while_working: Any = ...,
         authorization_context: Any = None,
     ) -> Bot:
         """Change a Bot's profile or conversation settings (D5 ``PATCH``). Its place follows use (D13)."""
@@ -785,13 +782,6 @@ class BotService:
                 if not isinstance(hide_details, bool):
                     raise BotError("bot_hide_details_invalid", "Hide details is on or off")
                 record["hide_details"] = hide_details
-            if reply_while_working is not ...:
-                if not isinstance(reply_while_working, bool):
-                    raise BotError("bot_reply_while_working_invalid", "reply_while_working must be a boolean")
-                owner = _session_bot(conn, bot.session_id)
-                if owner is None or owner.agent.id != bot.agent.id:
-                    raise _not_found(handle)
-                record["reply_while_working"] = reply_while_working
             self._write_record(conn, bot.agent, record)
             if display_name is not ...:
                 self._sync_session_title(conn, bot.session_id, record["display_name"])
