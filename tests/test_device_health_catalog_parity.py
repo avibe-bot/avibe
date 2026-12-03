@@ -238,17 +238,16 @@ def test_main_settings_survive_private_loss_without_creating_health(install, mon
 @pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('operation', ['clear', 'revoke', 'unlinked-revoke'])
 @pytest.mark.parametrize('actor', ['signed', 'loopback', 'revoked-signed'])
-def test_removal_checks_caller_before_changing_paired_health(install, tmp_path, monkeypatch, operation, actor):
+def test_removal_checks_caller_before_changing_paired_health(install, monkeypatch, operation, actor, moved_clear_seed):
     from storage import device_health_retirement as retire
     from storage.models import remote_device_sessions as sessions
-    from tests.fixtures.device_fresh_paired import started_pair
-    from tests.test_device_health_clear import seed, clear, remember_owner, issuer_calls
+    from tests.test_device_health_clear import clear, remember_owner, issuer_calls
     from tests.test_device_health_cleanup import swept
     from tests.test_instance_device_registry import login, mock_device_access, sign_out
     from vibe import remote_access
 
     pair_health_install(install, monkeypatch)
-    store, cookie, did = seed(install)
+    store, cookie, did = moved_clear_seed()
     swept(store)
     remember_owner(install)
     with store.transaction(read_only=True) as db:
@@ -259,9 +258,9 @@ def test_removal_checks_caller_before_changing_paired_health(install, tmp_path, 
             reg.execute(sessions.update().where(sessions.c.session_id == old_sid).values(cookie_exp=int(time.time()) - 1))
         cookie = login(install, 'owner', 'owner')
     browser = client(cookie)
-    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
-    with started_pair(monkeypatch, install, test_root=tmp_path) as source:
-        guard_released_calls(monkeypatch, root_erase=operation == 'clear')
+    source = store.source
+    with monkeypatch.context() as proof:
+        guard_released_calls(proof, root_erase=operation == 'clear')
         def health_state():
             from contextlib import closing
             with closing(source.mobile_store().open_reader(5)) as db:
