@@ -27,6 +27,7 @@ The reader accepts only a bounded, private, singly linked regular file at `runti
 | `installer_busy` | Verified pre-cut work can run while the installer holds exclusion | none |
 | `sealing` | The authorized update is in progress | none |
 | `waiting_for_new_listener` | Storage preparation finished; this is not a readiness acknowledgement | none |
+| `device_cut_space_short` | Less than the fixed floor is free on a disk the move writes to; verified pre-cut work can run and the update hold applies | none |
 | `private_store_unavailable` | Ordinary startup can run; private Health work cannot. Not proof of permanent loss | none |
 
 With no main database, a `-journal`, `-wal` or `-shm` at its name blocks first creation. An existing zero-byte main with only a rollback journal can be an interrupted first transaction; it is not equivalent to missing main with an orphan journal. Do not delete individual recovery files on this evidence.

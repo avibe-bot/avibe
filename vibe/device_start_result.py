@@ -14,7 +14,7 @@ REFUSALS = REGISTRY_REFUSALS | STORAGE_REFUSALS | {'partial_cut_waiting_for_reco
 WAITS = frozenset({
     'coverage_unknown', 'coverage_unknown_process', 'record_conflict', 'waiting_for_previous_ui',
     'waiting_for_previous_service', 'waiting_for_new_listener', 'waiting_for_admission', 'installer_busy',
-    'sealing', 'registry_uninitialized', 'private_store_unavailable',
+    'sealing', 'registry_uninitialized', 'private_store_unavailable', 'device_cut_space_short',
 })
 
 

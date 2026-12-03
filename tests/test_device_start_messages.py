@@ -112,6 +112,12 @@ def test_all_21_reasons_render_exact_messages_without_internal_terms():
         ({"reason": "installer_busy"}, "An Avibe install or update is running"),
         ({"reason": "private_store_unavailable"}, "Clear Health data in Settings › Devices"),
         (
+            {"reason": "device_cut_space_short"},
+            "Device features are not ready: the disk that holds Avibe's data has less than 256 MB free. "
+            "Free some space, then restart Avibe; until then Avibe does not install updates, and "
+            "everything else works.",
+        ),
+        (
             {"reason": "record_conflict", "pid": 888, "label": "python main.py"},
             f"Device features are not ready: Avibe's record of its earlier processes does not match "
             f"what is running on this computer; restart this computer, and if this stays, do not "
