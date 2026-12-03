@@ -146,29 +146,21 @@ def test_targeted_disconnect_preserves_other_phone_data_and_pending_pairing(stor
     store.precheck_pairing({"pairing_code": code["pairing_code"]})
 
 
-def test_history_follows_the_owner_and_the_connected_phone_wins_a_shared_day(store, clock):
-    first, request = pair_device(store, installation="phone-a")
-    store.upload(device_for(store, first), upload_payload(day="2026-11-16"))
-    store.cancel_request(request["id"])
-    clock[0] += timedelta(seconds=1)
-    # A replacement pairing of the same installation continues the history.
-    again, request = pair_device(store, installation="phone-a", legacy_initial=True)
-    with pytest.raises(MobileError, match="device_revoked"):
-        device_for(store, first)
-    store.upload(device_for(store, again), upload_payload(day="2026-11-17"))
-    store.cancel_request(request["id"])
-    clock[0] += timedelta(seconds=1)
-    # A new iPhone continues it as well; an older phone still linked loses a shared day to it.
-    new, _ = pair_device(store, installation="phone-b", legacy_initial=True)
-    store.upload(device_for(store, new), upload_payload(day="2026-11-18"))
-    clock[0] += timedelta(seconds=1)
-    store.upload(device_for(store, again), upload_payload(seq=2, day="2026-11-18"))
-    items = store.read(["steps"], "2026-11-16", "2026-11-18", caller="codex")["metrics"]["steps"]["items"]
-    assert [item["value"] is not None for item in items] == [True, True, True]
-    with store.transaction() as conn:
-        mine = conn.execute("SELECT received_at FROM health_days WHERE device_id=? AND day='2026-11-18'",
-                            (new["device_id"],)).fetchone()[0]
-    assert items[2]["received_at"] == mine
+def test_history_follows_the_owner_and_the_connected_phone_wins_a_shared_day(prepare_moved_device, monkeypatch, clock):
+    from tests.fixtures.device_owner_history import owner_phones, upload, read
+    _, ctx, add = owner_phones(prepare_moved_device, monkeypatch)
+    first, a = add('phone-a')
+    upload(ctx, first, a, '2026-11-16', 16, 2)
+    ended = upload(ctx, first, a, '2026-11-17', 170, 3)
+    second, b = add('phone-b')
+    # The ended phone cannot upload under its retired grant. Move only the
+    # private receipt clock back so receipt order deliberately opposes source priority.
+    clock[0] -= timedelta(seconds=1)
+    current = upload(ctx, second, b, '2026-11-17', 17, 2)
+    assert current['received_at'] < ended['received_at']
+    items = read(ctx, '2026-11-16', '2026-11-17')
+    assert [i['value'] for i in items] == [{'count': 16}, {'count': 17}]
+    assert items[1]['received_at'] == current['received_at']
 
 
 def test_kept_history_without_a_phone_still_counts_as_held_for_a_reset(store, clock):
@@ -1845,15 +1837,18 @@ def test_native_health_push_filters_owner_and_keeps_budget_across_endpoint_rotat
     assert len(sent) == 4 and "987654321" not in json.dumps(sent)
 
 
-def test_replacement_keeps_days_no_longer_readable_on_phone(store):
-    """A retained day HealthKit can no longer return survives a replacement's empty backfill."""
-    first, setup = pair_device(store)
-    store.cancel_request(setup["id"])
-    store.upload(device_for(store, first), upload_payload(day="2026-11-01"))
-    assert store.read(["steps"], "2026-11-01", "2026-11-01", caller="test")["metrics"]["steps"]["items"][0]["value"]
-    second, _ = pair_device(store, legacy_initial=True)
-    store.upload(device_for(store, second), upload_payload(day="2026-11-01", empty=True))
-    assert store.read(["steps"], "2026-11-01", "2026-11-01", caller="test")["metrics"]["steps"]["items"][0]["value"]
+def test_replacement_keeps_days_no_longer_readable_on_phone(prepare_moved_device, monkeypatch):
+    from tests.fixtures.device_owner_history import owner_phones, upload, read
+    _, ctx, add = owner_phones(prepare_moved_device, monkeypatch)
+    first, a = add('phone-a')
+    # First recent upload at connect initializes the replacement's history cursor to today.
+    day = (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
+    receipt = upload(ctx, first, a, day, 71, 2)
+    second, b = add('phone-b')
+    ack = upload(ctx, second, b, day, None, 1, history=True)
+    assert ack['history']['complete']
+    item, = read(ctx, day, day)
+    assert item['value'] == {'count': 71} and item['received_at'] == receipt['received_at']
 
 
 def heart_manifest(names, **extra):
