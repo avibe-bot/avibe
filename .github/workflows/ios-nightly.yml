@@ -54,7 +54,9 @@ jobs:
     needs: guard-build
     if: github.ref == 'refs/heads/master' && needs.guard-build.outputs.proceed == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    # Covers 45m build + 5m shard-guard + 60m shards plus runner queue headroom;
+    # the watcher self-preempts at 170m before this 180m job timeout can fire.
+    timeout-minutes: 180
     permissions:
       actions: write  # Self-cancellation only; never exposed to Mac test runners or PR code.
       contents: read
@@ -66,7 +68,7 @@ jobs:
       - name: Watch for higher-priority candidate or release work
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci_ios_nightly_guard.py watch --interval 60
+        run: python3 scripts/ci_ios_nightly_guard.py watch --interval 60 --max-seconds 10200
 
   nightly-build:
     needs: guard-build

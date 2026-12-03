@@ -304,6 +304,11 @@ def main() -> int:
                 ios_fast_native = not any(p in IOS_METHOD_GATE_INPUTS for p in scope.verified_paths)
             dispatch = {job: 'run' if job in chosen else 'skip' for job in PRODUCERS}
             advisory_ios = 'skip'  # selected native PR paths call the real required job instead
+        elif advisory_ios == 'run' and scope is not None and scope.verified_paths:
+            from scripts.ci_fast_pr import native_path_receipt
+            if scope.verified_checkout != os.environ.get('GITHUB_SHA'):
+                raise ValueError('Native path receipt requires the classified checkout to match the run SHA')
+            native_receipt = native_path_receipt(scope.verified_checkout, scope.verified_paths)
         desktop_bootstrap = desktop_bootstrap_route(
             mode, scope, desktop_shell_dispatched=dispatch['desktop-shell'],
         )

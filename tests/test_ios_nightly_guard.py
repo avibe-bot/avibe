@@ -252,6 +252,31 @@ def test_cancel_own_nightly_refuses_non_nightly_or_non_master_runs():
     assert api.cancelled == []
 
 
+def test_watcher_preempts_own_nightly_when_monitoring_deadline_expires():
+    clock = [0.0]
+    api = FakeApi(
+        attempt_jobs={(999, 1): [_job("nightly-shard (0)", status="in_progress", conclusion=None)]},
+        run_details={999: _run(999, path=guard.NIGHTLY_WORKFLOW_PATH, event="schedule", head_branch="master")},
+    )
+
+    def advance(seconds):
+        clock[0] += seconds
+
+    outcome = guard.run_watch(
+        api,
+        run_id=999,
+        run_attempt=1,
+        interval=60,
+        max_seconds=120,
+        max_polls=5,
+        sleep_fn=advance,
+        monotonic_fn=lambda: clock[0],
+        now_fn=lambda: NOW,
+    )
+    assert outcome == "preempted_deadline"
+    assert api.cancelled == [999]
+
+
 def test_ios_nightly_workflow_isolates_concurrency_permissions_and_yield_gating():
     workflow = yaml.safe_load((ROOT / ".github/workflows/ios-nightly.yml").read_text(encoding="utf-8"))
     triggers = workflow.get(True) or workflow.get("on")
@@ -279,3 +304,13 @@ def test_ios_nightly_workflow_isolates_concurrency_permissions_and_yield_gating(
     assert "needs.guard-build.outputs.proceed == 'true'" in jobs["nightly-verdict"]["if"]
     assert "needs.guard-shards.outputs.proceed == 'true'" in jobs["nightly-verdict"]["if"]
     assert jobs["nightly-verdict"]["runs-on"] == "ubuntu-latest"
+    watcher_timeout = jobs["nightly-watcher"]["timeout-minutes"]
+    mac_budget = (
+        jobs["nightly-build"]["timeout-minutes"]
+        + jobs["guard-shards"]["timeout-minutes"]
+        + jobs["nightly-shard"]["timeout-minutes"]
+    )
+    assert watcher_timeout > mac_budget
+    watch_step, = [s for s in jobs["nightly-watcher"]["steps"] if "ci_ios_nightly_guard.py watch" in s.get("run", "")]
+    assert "--max-seconds 10200" in watch_step["run"]
+    assert 10200 < watcher_timeout * 60

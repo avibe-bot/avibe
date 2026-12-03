@@ -68,6 +68,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.advisory_ios == 'run'
     uses: ./.github/workflows/ios-shell.yml
+    with:
+      native-path-receipt: ${{ needs.changes.outputs.native_path_receipt }}
 
   ios-shell:
     needs: changes

@@ -332,7 +332,11 @@ def test_real_scope_cli_routes_docs_and_advisory_ios_from_the_same_git_diff(tmp_
     assert {k for k, v in json.loads(routed['dispatch_jobs']).items() if v == 'run'} == LINUX | extras
     assert json.loads(routed['unit_shards']) == list(range(24))
     assert routed['advisory_ios'] == 'skip'
-    assert outputs['native_path_receipt'] == ''
+    if ios == 'run':
+        from scripts.ci_fast_pr import native_path_receipt
+        assert outputs['native_path_receipt'] == native_path_receipt(sha, (path,))
+    else:
+        assert outputs['native_path_receipt'] == ''
     if 'ios-shell' in extras:
         from scripts.ci_fast_pr import native_path_receipt
         from scripts.ci_native_pr_tests import verified_merge_paths

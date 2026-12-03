@@ -610,6 +610,7 @@ def test_ios_shell_builds_the_mobile_bundle_before_every_app_build() -> None:
     assert inputs['native-path-receipt']['type'] == 'string'
     assert _jobs()['changes']['outputs']['native_path_receipt'] == '${{ steps.scope.outputs.native_path_receipt }}'
     assert _jobs()['changes']['outputs']['ios_fast_native'] == '${{ steps.scope.outputs.ios_fast_native }}'
+    assert _jobs()['advisory-ios']['with']['native-path-receipt'] == '${{ needs.changes.outputs.native_path_receipt }}'
     assert _jobs()['ios-shell']['with']['native-path-receipt'] == '${{ needs.changes.outputs.native_path_receipt }}'
     assert inputs["fast-native"]["type"] == "boolean" and inputs["fast-native"]["default"] is False
     assert _jobs()["ios-shell"]["with"]["fast-native"] == (

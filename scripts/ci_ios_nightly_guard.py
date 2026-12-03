@@ -334,13 +334,16 @@ def run_watch(
     run_id: int,
     run_attempt: int,
     interval: float = 60.0,
+    max_seconds: float | None = None,
     max_polls: int | None = None,
     sleep_fn=time.sleep,
+    monotonic_fn=time.monotonic,
     now_fn=None,
 ) -> str:
-    """Poll until Mac phases finish or a priority blocker requires self-cancellation."""
+    """Poll until Mac phases finish, a priority blocker arrives, or deadline expires."""
     polls = 0
     consecutive_errors = 0
+    deadline = monotonic_fn() + max_seconds if max_seconds is not None else None
     while max_polls is None or polls < max_polls:
         polls += 1
         stamp = (now_fn or _utc_now)().isoformat()
@@ -369,8 +372,19 @@ def run_watch(
                 )
                 cancel_own_nightly_run(api, run_id=run_id)
                 return "preempted"
+        if deadline is not None and monotonic_fn() >= deadline:
+            print(
+                f"[{stamp}] watcher: monitoring deadline reached while Mac phases remain active; "
+                f"preempting own nightly run {run_id}.",
+                flush=True,
+            )
+            cancel_own_nightly_run(api, run_id=run_id)
+            return "preempted_deadline"
         if max_polls is None or polls < max_polls:
-            sleep_fn(interval)
+            wait = interval
+            if deadline is not None:
+                wait = max(0.0, min(interval, deadline - monotonic_fn()))
+            sleep_fn(wait)
     return "max_polls"
 
 
@@ -388,6 +402,7 @@ def main(argv: list[str] | None = None) -> int:
     watch.add_argument("--run-id", type=int, default=int(os.environ.get("GITHUB_RUN_ID", "0")))
     watch.add_argument("--run-attempt", type=int, default=int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")))
     watch.add_argument("--interval", type=float, default=60.0)
+    watch.add_argument("--max-seconds", type=float, default=None)
     args = parser.parse_args(argv)
 
     try:
@@ -414,7 +429,13 @@ def main(argv: list[str] | None = None) -> int:
         print("::error::watch requires positive GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT", file=sys.stderr)
         return 1
     try:
-        run_watch(api, run_id=args.run_id, run_attempt=args.run_attempt, interval=args.interval)
+        run_watch(
+            api,
+            run_id=args.run_id,
+            run_attempt=args.run_attempt,
+            interval=args.interval,
+            max_seconds=args.max_seconds,
+        )
     except backstop.ReleaseBackstopError as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1
