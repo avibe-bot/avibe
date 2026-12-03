@@ -421,4 +421,101 @@ describe('ChatPage post-send draft persistence', () => {
       { text: 'typed after reconcile', expected_updated_at: 'rev-clear-after' },
     ]);
   });
+
+  it('preserves a follow-up draft autosaved before a delayed send response arrives', async () => {
+    vi.useFakeTimers();
+    const draftPuts: Array<{ text: string; expected_updated_at: string | null }> = [];
+    const postReply = deferred<Response>();
+    let serverDraft: { text: string; updated_at: string | null } = {
+      text: '',
+      updated_at: 'rev-clear-delayed',
+    };
+    mocks.apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (path.includes(`/api/sessions/${SESSION}/bootstrap`)) {
+        return Response.json(bootstrapPayload());
+      }
+      if (path === `/api/sessions/${SESSION}/messages` && method === 'POST') {
+        return postReply.promise;
+      }
+      if (path === `/api/sessions/${SESSION}/draft` && method === 'PUT') {
+        const body = JSON.parse(String(init?.body)) as { text: string; expected_updated_at: string | null };
+        draftPuts.push(body);
+        if (body.expected_updated_at !== serverDraft.updated_at) {
+          return Response.json({
+            ok: false,
+            code: 'draft_conflict',
+            draft: serverDraft,
+          }, { status: 409 });
+        }
+        serverDraft = { text: body.text, updated_at: `rev-followup-${draftPuts.length}` };
+        return Response.json({ ok: true, draft: serverDraft });
+      }
+      if (path.includes('/turn-state')) return Response.json(idleTurnState);
+      if (path.includes('/queue')) return Response.json({ queued: [] });
+      if (path.includes('/activity')) return Response.json({ items: [], running: false });
+      return Response.json({ ok: true });
+    });
+
+    await mountChat();
+
+    let sendPromise!: Promise<boolean | void>;
+    act(() => {
+      mocks.composer!.onDraftChange?.('first message');
+      mocks.composer!.onDraftChange?.('');
+      sendPromise = mocks.composer!.onSend('first message');
+    });
+
+    // User types a follow-up while the POST response is delayed > 600 ms.
+    // First autosave conflicts with the server's send-clear revision; the next
+    // keystroke rebases onto it and autosaves cleanly before POST returns.
+    act(() => {
+      mocks.composer!.onDraftChange?.('follow up');
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(650);
+    });
+    act(() => {
+      mocks.composer!.onDraftChange?.('follow up!');
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(650);
+    });
+
+    // Delayed POST /messages response arrives with the earlier send-clear draft.
+    await act(async () => {
+      postReply.resolve(Response.json({
+        id: 'msg-1',
+        session_id: SESSION,
+        platform: 'avibe',
+        author: 'user',
+        type: 'user',
+        source: 'user',
+        text: 'first message',
+        content: {},
+        metadata: {},
+        created_at: '2026-12-03T01:00:00Z',
+        updated_at: '2026-12-03T01:00:00Z',
+        delivered_at: '2026-12-03T01:00:00Z',
+        read_at: null,
+        draft_advanced: true,
+        draft: { text: '', updated_at: 'rev-clear-delayed' },
+      }, { status: 202 }));
+      await sendPromise;
+    });
+
+    // Next edit must base on the autosaved follow-up revision, not rev-clear-delayed.
+    act(() => {
+      mocks.composer!.onDraftChange?.('follow up! more');
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(650);
+    });
+
+    expect(draftPuts).toEqual([
+      { text: 'follow up', expected_updated_at: null },
+      { text: 'follow up!', expected_updated_at: 'rev-clear-delayed' },
+      { text: 'follow up! more', expected_updated_at: 'rev-followup-2' },
+    ]);
+  });
 });

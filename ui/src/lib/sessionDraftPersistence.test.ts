@@ -583,6 +583,67 @@ describe('SessionDraftPersistence', () => {
     expect(persistence.revision('session-a')).toBe(0);
   });
 
+  it('preserves a follow-up draft autosaved before a delayed send response arrives', async () => {
+    const cache = localCache();
+    const persistence = new SessionDraftPersistence(cache);
+    persistence.cache('session-a', 'follow up');
+    await persistence.save('session-a', 'follow up', async () => ({
+      ok: true,
+      server: { text: 'follow up', updatedAt: 'followup-revision' },
+    }));
+
+    // Delayed POST /messages response arrives after the follow-up autosave
+    // already committed and cleaned the in-memory entry.
+    persistence.rebase('session-a', { text: '', updatedAt: 'clear-revision' });
+
+    expect(persistence.peek('session-a')).toBe('follow up');
+    expect(cache.read('session-a')).toMatchObject({
+      text: 'follow up',
+      serverUpdatedAt: 'followup-revision',
+      dirty: false,
+    });
+
+    const nextWrite = vi.fn(async (draft: SessionDraftWrite): Promise<SessionDraftSaveResult> => ({
+      ok: true,
+      server: { text: draft.text, updatedAt: 'followup-revision-2' },
+    }));
+    persistence.cache('session-a', 'follow up more');
+    await persistence.save('session-a', 'follow up more', nextWrite);
+    expect(nextWrite).toHaveBeenCalledWith({
+      text: 'follow up more',
+      expectedUpdatedAt: 'followup-revision',
+    });
+  });
+
+  it('does not regress a dirty follow-up edit when a delayed send revision was already superseded', async () => {
+    const cache = localCache();
+    const persistence = new SessionDraftPersistence(cache);
+    await persistence.save('session-a', 'follow up', async () => ({
+      ok: false,
+      conflict: true,
+      server: { text: '', updatedAt: 'clear-revision' },
+    }));
+    persistence.cache('session-a', 'follow up!');
+    await persistence.save('session-a', 'follow up!', async (draft) => ({
+      ok: true,
+      server: { text: draft.text, updatedAt: 'followup-revision' },
+    }));
+    persistence.cache('session-a', 'follow up! more');
+
+    // Delayed POST /messages response still carries the earlier clear-revision.
+    persistence.rebase('session-a', { text: '', updatedAt: 'clear-revision' });
+
+    const nextWrite = vi.fn(async (draft: SessionDraftWrite): Promise<SessionDraftSaveResult> => ({
+      ok: true,
+      server: { text: draft.text, updatedAt: 'followup-revision-2' },
+    }));
+    await persistence.retry('session-a', nextWrite);
+    expect(nextWrite).toHaveBeenCalledWith({
+      text: 'follow up! more',
+      expectedUpdatedAt: 'followup-revision',
+    });
+  });
+
   it('persists rejected-send recovery and retries its first conflict after reload', async () => {
     const storage = new MemoryStorage();
     const first = new SessionDraftPersistence(localCache(storage));
