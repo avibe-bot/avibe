@@ -694,7 +694,8 @@ def generate_wire_fixtures(monkeypatch, tmp_path: Path, origin: str) -> dict[str
             pending_status = devices.health_status(ctx)
             assert pending_status == {"read_allowed": False, "sync_state": "unknown",
                                       "diagnostic": {"code": "health_approved_waiting_for_phone"}}
-            fixtures['health_status_approved_waiting.json'] = pending_status
+            command_fixture = FIXTURES_DIR.parent / 'device_command' / 'health_status_approved_waiting.json'
+            assert command_fixture.read_bytes() == _canonical_json(pending_status).encode('utf-8')
 
             recent_upload_body = _health_upload_body(
                 stream="recent", seq=1, day=FIXED_DAY, metrics=["steps"], grant_id=grant_a1
