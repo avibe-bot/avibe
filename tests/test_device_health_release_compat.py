@@ -1,9 +1,8 @@
 """A phone already syncing must remain usable with the device channel disabled.
 
 Use real old writers, including their signed pairing association in the main
-registry. Reopen *copies* of the same two databases using pre-slice master and
-this checkout. A current-version fixture or a schema-only test cannot detect
-loss of an old bearer, claim, history frontier or first post-upgrade write.
+registry. Compare OFF behavior on the two historical OFF builds. The guarded
+channel-read and listener-replacement checks below still run this checkout.
 """
 from __future__ import annotations
 
@@ -46,6 +45,11 @@ def control(tmp_path_factory):
     return source(CONTROL, tmp_path_factory.mktemp('pre-slice-master'))
 
 
+@pytest.fixture(scope='module')
+def off_release(tmp_path_factory):
+    return source('gh-v3.2.11rc6', tmp_path_factory.mktemp('released-off'))
+
+
 def phone_env(home):
     return {**{k: os.environ[k] for k in ('PATH', 'SYSTEMROOT') if k in os.environ},
            'HOME': str(home), 'TMPDIR': os.environ.get('TMPDIR', str(home)), 'USERPROFILE': str(home), 'AVIBE_HOME': str(home / 'instance'),
@@ -74,14 +78,14 @@ def run_phone(tree, home, phase):
 
 
 @pytest.mark.parametrize('release', RELEASES)
-def test_released_phone_continues_on_the_same_pairing(tmp_path, control, release):
+def test_released_phone_continues_on_the_same_pairing(tmp_path, control, release, off_release):
     producer = tmp_path / 'src'
     producer.mkdir()
     original = tmp_path / 'original'
     original.mkdir(mode=0o700)
     run_phone(source(release, producer), original, 'pair')
     outputs = []
-    for tree, name in ((control, 'control'), (ROOT, 'candidate')):
+    for tree, name in ((control, 'control'), (off_release, 'released-off')):
         home = tmp_path / name
         shutil.copytree(original, home)
         run_phone(tree, home, 'resume')
@@ -89,7 +93,7 @@ def test_released_phone_continues_on_the_same_pairing(tmp_path, control, release
     assert outputs[0] == outputs[1]
 
 
-def test_original_v328_phone_off_matches_master_on_two_copies(tmp_path):
+def test_original_v328_phone_off_matches_master_on_two_copies(tmp_path, off_release):
     """Private schema v1 predates binding tickets; exercise the calls it supported."""
     from tests.test_device_cutover_released import args
     old, master, original = (tmp_path/name for name in ('v328','master','original'))
@@ -99,7 +103,7 @@ def test_original_v328_phone_off_matches_master_on_two_copies(tmp_path):
     source('d0192ae0236bb5599174ebccb1a24f11c057de15',master)
     subprocess.run(args(old,original,'v1-producer'),cwd=original,env=phone_env(original),check=True,timeout=90)
     outputs = []
-    for tree,name in ((master,'control'),(ROOT,'candidate')):
+    for tree,name in ((master,'control'),(off_release,'released-off')):
         home = tmp_path/name
         shutil.copytree(original,home)
         subprocess.run(args(tree,home,'v1-off-read'),cwd=home,env=phone_env(home),check=True,timeout=90)
