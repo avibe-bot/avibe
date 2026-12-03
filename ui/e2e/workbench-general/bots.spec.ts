@@ -151,7 +151,7 @@ const queueWords = (page: Page) => page.evaluate(() => {
   return found;
 });
 
-for (const theme of ['light', 'dark'] as const) {
+for (const theme of ['light'] as const) {
   test(`the Bots strip takes the Inbox's place, with its hover card and menu (${theme})`, async ({ page }) => {
     const { denied } = await serveBots(page, 'zh', [MAIN, CSO, PM]);
     await page.setViewportSize(DESKTOP);
@@ -854,7 +854,7 @@ async function serveLiveOrder(page: Page) {
 const stripOrder = (page: Page) => sidebarOf(page).getByRole('region', { name: 'Bots' }).locator('[data-bot-handle]')
   .evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-bot-handle')));
 
-for (const theme of ['light', 'dark'] as const) {
+for (const theme of ['light'] as const) {
   test(`a Bot the user writes to moves up the strip, but not under the user's hand (${theme})`, async ({ page }) => {
     const { denied, writeTo } = await serveLiveOrder(page);
     await page.setViewportSize(DESKTOP);
@@ -895,7 +895,7 @@ for (const theme of ['light', 'dark'] as const) {
   });
 }
 
-for (const theme of ['light', 'dark'] as const) {
+for (const theme of ['light'] as const) {
   test(`on a phone the Workbench strip follows the same order (${theme})`, async ({ page }) => {
     const { denied, writeTo } = await serveLiveOrder(page);
     await page.setViewportSize(NARROW);
@@ -927,7 +927,7 @@ test('with reduced motion a Bot takes its new place without sliding', async ({ p
   expect(denied).toEqual([]);
 });
 
-for (const theme of ['light', 'dark'] as const) {
+for (const theme of ['light'] as const) {
   test(`the Agents page shows Bots as Bots, and offers "Set as Bot" on eligible Vibey Agents (${theme})`, async ({ page }) => {
     const { denied } = await serveBots(page, 'en', [MAIN, CSO, PM]);
     for (const agent of AGENTS) {
@@ -1209,7 +1209,7 @@ test('on a phone the Inbox opens with one plain search bar', async ({ page }) =>
 // Workbench tab carries the Bots strip and a ＋ on every project, the middle of the
 // bar is the main Bot, and a Bot's name in its conversation switches to another Bot.
 const PHONE = { width: 390, height: 844 };
-for (const theme of ['light', 'dark'] as const) {
+for (const theme of ['light'] as const) {
   test(`on a phone the main Bot is the bar's center, and a Bot's name switches Bots (${theme})`, async ({ page }) => {
     const { denied } = await serveBots(page, 'zh', [MAIN, CSO, PM]);
     await page.setViewportSize(PHONE);

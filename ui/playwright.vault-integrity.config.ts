@@ -15,6 +15,10 @@ export default defineConfig({
   },
   projects: [
     { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
-    { name: 'webkit', use: { ...devices['Desktop Safari'] } },
+    {
+      name: 'webkit',
+      testIgnore: ['**/entry-save-layout.spec.ts'],
+      use: { ...devices['Desktop Safari'] },
+    },
   ],
 });

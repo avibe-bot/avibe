@@ -139,9 +139,9 @@ jobs:
           await browser.close();
           JS
 
-      - name: Run named U1 update-check contract (sidebar-floating.spec.ts)
+      - name: Run named U1 update-check contract (version-update-check.spec.ts)
         working-directory: ui
         run: |
           started=$SECONDS
-          npm run test:workbench-general -- --project=chromium sidebar-floating.spec.ts
+          npm run test:workbench-general -- --project=chromium version-update-check.spec.ts
           echo "CI_U1_UPDATE_CHECK_CONTRACT seconds=$((SECONDS - started))"
