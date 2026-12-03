@@ -77,6 +77,30 @@ def main(tree: Path, home: Path, phase: str):
         identity_path.write_text(json.dumps(observed))
         identity_path.chmod(0o600)
         return
+    if phase in ('index-reserved', 'index-committed'):
+        from pytest import MonkeyPatch
+        from sqlalchemy import select
+        from storage.db import get_cached_sqlite_engine
+        from storage.models import device_health_links
+        from tests.test_device_health_cleanup import code_for, pair_health_install, phone as signed_phone
+
+        config = _config()
+        with MonkeyPatch.context() as patch:
+            pair_health_install(config, patch)
+            store = mobile_store.MobileStore()
+            _, viewer, device = signed_phone(config, 'old-installation')
+            identity, payload = code_for(store, viewer, legacy_initial=True)
+            with get_cached_sqlite_engine().connect() as reg:
+                assoc = reg.execute(select(device_health_links)).mappings().one()
+            mid = assoc['mobile_id']
+            if phase == 'index-committed':
+                paired = store.pair(payload, identity, reserved_device_id=mid)
+                store.upload(store.authenticate(paired['credential'], identity),
+                             dict(upload_payload(seq=21, names=['steps']), stream='recent'))
+            with store.transaction(read_only=True) as db:
+                assert bool(db.execute('SELECT 1 FROM devices WHERE id=?', (mid,)).fetchone()) == (phase == 'index-committed')
+        (home/'index-inputs.json').write_text(json.dumps({'viewer':viewer, 'device':device, 'mobile_id':mid}))
+        return
     if phase == 'notice-debt':
         from storage.db import get_cached_sqlite_engine
         from storage.importer import ensure_sqlite_state
