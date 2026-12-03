@@ -155,6 +155,10 @@ def main(tree: Path, home: Path, phase: str):
         return
     auth_phases = {f'auth-{kind}-{owner_kind}' for kind in ('personal', 'organization')
                    for owner_kind in ('email', 'subject')}
+    # The address fixture needs a local enrollment without also introducing a browser session.
+    address_local = phase == 'address-local'
+    if address_local:
+        phase = 'pair-local'
     if phase in {'pair', 'pair-local', 'pair-ended', 'pair-signed-null', 'pair-expired-catalog', 'pending-connect'} | auth_phases:
         auth_seed = phase in auth_phases
         if phase in {'pair-local', 'pair-signed-null'} or (auth_seed and phase.endswith('-email')):
@@ -165,7 +169,11 @@ def main(tree: Path, home: Path, phase: str):
         config.remote_access.vibe_cloud.instance_secret = 'synthetic-test-only'
         config.remote_access.vibe_cloud.instance_kind = phase.split('-')[1] if auth_seed else 'personal'
         config.save()
-        signed = client(login(config, 'owner', 'owner', installation='test-iphone'))
+        if address_local:
+            from storage.importer import ensure_sqlite_state
+            ensure_sqlite_state()
+        else:
+            signed = client(login(config, 'owner', 'owner', installation='test-iphone'))
         store = mobile_store.MobileStore()
         req, _ = store.create_request('health.connect', owner)
         if phase == 'pending-connect':

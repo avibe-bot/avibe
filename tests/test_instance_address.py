@@ -20,7 +20,6 @@ from core.services import settings as settings_service
 from storage import migrations
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
-from storage.mobile_store import MobileStore
 from storage.models import (
     device_health_owner_checks,
     instance_address_clearings,
@@ -591,31 +590,39 @@ def test_invalid_prefixes_are_refused_locally(address, prefix):
 # --- B1, C1, C2, C4, F1-F3: the switch ---------------------------------------------------
 
 
-def health_pairing(*, legacy_initial=False, viewer=None):
-    store = MobileStore()
+@pytest.fixture
+def address_phone(prepare_moved_device, tagged_device_seed, request):
+    source = prepare_moved_device('address-local')
+    phone = json.loads((tagged_device_seed('address-local').parent / 'phone.json').read_text())['device_id']
+    store = source.mobile_store()
+    assert active_health_devices(store) == [phone]
+    plane, clocks = request.getfixturevalue('address')  # configure this copy, not the template home
+    return plane, clocks, store, phone
+
+
+def health_pairing(store, *, legacy_initial=False):
+    """Finish a real released enrollment on the admitted store at this point in the rename."""
     identity = {"id": "inst_123", "owner": "owner@test.invalid", "name": "Fixture"}
     if legacy_initial:
         from tests.test_mobile_health import legacy_initial_request
         request = legacy_initial_request(store, identity)
     else:
         request, _ = store.create_request("health.connect", identity, names=["steps"])
-    from storage import device_health_registry
-    code = device_health_registry.issue_pairing(store, request["id"], identity, viewer)["pairing_code"]
+    code = store.issue_pairing(request["id"], identity)["pairing_code"]
     payload = {"pairing_code": code, "device_name": "Fixture", "platform": "ios", "app_version": "1",
                "metrics": ["steps"], "installation_id": "fixture-" + request["id"]}
-    return (device_health_registry.pair(store, payload, identity) if viewer else store.pair(payload, identity))["device_id"]
+    return store.pair(payload, identity)["device_id"]
 
 
-def active_health_devices():
-    with MobileStore().transaction() as conn:
+def active_health_devices(store):
+    with store.transaction(read_only=True) as conn:
         return [row["id"] for row in conn.execute("SELECT id FROM devices WHERE revoked_at IS NULL")]
 
 
-def test_b1_c1_an_own_change_switches_ends_sessions_and_lists_the_devices(address):
-    plane, _ = address
+def test_b1_c1_an_own_change_switches_ends_sessions_and_lists_the_devices(address_phone):
+    plane, _, store, _ = address_phone
     owner_cookie, owner_sid = sign_in()
     sign_in("member", "member")
-    health_pairing()
     config = settings_service.load_config()
     with get_cached_sqlite_engine().begin() as conn:
         conn.execute(web_push_subscriptions.insert().values(
@@ -639,7 +646,7 @@ def test_b1_c1_an_own_change_switches_ends_sessions_and_lists_the_devices(addres
         assert conn.execute(select(device_health_owner_checks)).all() == []  # no Health owner check armed
         enabled = dict(conn.execute(select(web_push_subscriptions.c.id, web_push_subscriptions.c.enabled)).all())
     assert enabled == {"remote-sub": 0, "local-sub": 1}
-    assert active_health_devices() == []  # C4: an own change ends Health and deletes its data
+    assert active_health_devices(store) == []  # C4: an own change ends the old Health link
     described = instance_address.describe()
     assert described["hostname"] == NEW and described["operation"] is None and described["unrecognized_change"] is None
     (old,) = described["cleanup"]
@@ -655,10 +662,9 @@ def test_b1_c1_an_own_change_switches_ends_sessions_and_lists_the_devices(addres
 
 
 @pytest.mark.parametrize("crash_after", ["receipt", "flip", "sessions", "closed", "health"])
-def test_b1_a_crash_at_any_step_resumes_to_the_same_end_without_a_second_operation(address, monkeypatch, crash_after):
-    plane, _ = address
+def test_b1_a_crash_at_any_step_resumes_to_the_same_end_without_a_second_operation(address_phone, monkeypatch, crash_after):
+    plane, _, store, first_phone = address_phone
     sign_in()
-    first_phone = health_pairing()
     rename_to("new")
     original = instance_address._set_journal
     crashed = []
@@ -677,7 +683,7 @@ def test_b1_a_crash_at_any_step_resumes_to_the_same_end_without_a_second_operati
         run()
     later_phone = None
     if crash_after == "health":
-        later_phone = health_pairing()  # paired after the deletion ran: a repeat must not touch it
+        later_phone = health_pairing(store)  # paired after the deletion ran: a repeat must not touch it
     # A restart: memory is gone, the journal is not.
     for name, value in (("_authority", None), ("_retired_at_flip", {}), ("_BINDING_CACHE", None), ("_last_read_started", None), ("_last_read_failed", None)):
         monkeypatch.setattr(instance_address, name, value)
@@ -688,8 +694,8 @@ def test_b1_a_crash_at_any_step_resumes_to_the_same_end_without_a_second_operati
     with get_cached_sqlite_engine().connect() as conn:
         assert conn.execute(select(remote_device_sessions)).all() == []
         assert len(conn.execute(select(instance_address_clearings)).all()) == 1
-    assert active_health_devices() == ([later_phone] if later_phone else [])
-    assert first_phone not in active_health_devices()
+    assert active_health_devices(store) == ([later_phone] if later_phone else [])
+    assert first_phone not in active_health_devices(store)
     assert is_cleaning(get(OLD))
 
 
@@ -1241,12 +1247,11 @@ def held_journal():
     ((409, {"error": "rebind_required"}), "rebind_required"),
     ((403, {"error": "forbidden"}), "rename_ineligible"),
 ])
-def test_a_refused_repeat_after_pending_holds_the_change_until_the_state_says_what_became_of_it(address, refusal, said):
+def test_a_refused_repeat_after_pending_holds_the_change_until_the_state_says_what_became_of_it(address_phone, refusal, said):
     """avibe.bot may answer a repeat of a request it took (202) with a 409 that does not cancel it."""
 
-    plane, clocks = address
+    plane, clocks, store, phone = address_phone
     _cookie, sid = sign_in()
-    phone = health_pairing()
     plane.pending_answers = 1
     plane.refuse = refusal
     rename_to("new")
@@ -1281,7 +1286,7 @@ def test_a_refused_repeat_after_pending_holds_the_change_until_the_state_says_wh
     with get_cached_sqlite_engine().connect() as conn:
         assert conn.execute(select(remote_device_sessions.c.session_id)).scalars().all() == []
     # Not the permission to delete Health data: the generation it was committed at is unknown.
-    assert phone in active_health_devices()
+    assert phone in active_health_devices(store)
 
 
 def test_a_lost_receipt_then_a_refused_credential_stops_sending_and_the_state_settles_it(address, monkeypatch):
@@ -1321,11 +1326,10 @@ def test_a_lost_receipt_then_a_refused_credential_stops_sending_and_the_state_se
     assert binding().active_host == NEW and instance_address._journal(binding()) is None
 
 
-def test_a_held_change_is_not_given_the_generation_of_a_later_operation(address):
+def test_a_held_change_is_not_given_the_generation_of_a_later_operation(address_phone):
     """A→B committed at 8, its receipt lost; a later operation raises the generation to 9 while B stays."""
 
-    plane, clocks = address
-    phone = health_pairing()
+    plane, clocks, store, phone = address_phone
     answer = plane.rename
 
     def committed_but_lost(body):
@@ -1346,7 +1350,7 @@ def test_a_held_change_is_not_given_the_generation_of_a_later_operation(address)
     instance_address.describe()
     run()
     assert binding().active_host == NEW and instance_address._journal(binding()) is None
-    assert phone in active_health_devices()
+    assert phone in active_health_devices(store)
 
 
 def test_an_id_of_the_earlier_form_refused_by_the_wire_rule_never_landed_and_settles(address):
@@ -1490,19 +1494,19 @@ def test_a_prefix_avibe_bot_refuses_is_refused_here_first(address, prefix):
     assert not any(call[1] == "hostname-renames" for call in address[0].calls)
 
 
-def test_c4_a_phone_paired_on_the_new_address_before_the_health_step_is_kept(address):
-    plane, _ = address
-    old_phone = health_pairing()
+def test_c4_a_phone_paired_on_the_new_address_before_the_health_step_is_kept(address_phone):
+    plane, _, store, old_phone = address_phone
     paired_after = []
     # Pages are woken as soon as the new address is live; a phone can pair there from then on.
     instance_address._hooks.update(
-        wake_pages=lambda: paired_after or paired_after.append(health_pairing()),
+        wake_pages=lambda: paired_after or paired_after.append(health_pairing(store, legacy_initial=True)),
         close_connections=lambda hosts: None,
     )
     rename_to("new")
     run()
     assert binding().active_host == NEW
-    assert active_health_devices() == paired_after and old_phone not in paired_after
+    assert len(paired_after) == 1  # errors in a page-wake hook are contained
+    assert active_health_devices(store) == paired_after and old_phone not in paired_after
 
 
 def test_f2_a_page_that_reports_the_moment_it_is_woken_is_marked(address):
@@ -1522,9 +1526,8 @@ def test_f2_a_page_that_reports_the_moment_it_is_woken_is_marked(address):
     assert [device["state"] for device in old["devices"]] == ["cleared"]
 
 
-def test_b5_an_older_reply_cannot_name_the_address_or_decide_what_is_deleted(address, monkeypatch):
-    plane, _ = address
-    phone = health_pairing()
+def test_b5_an_older_reply_cannot_name_the_address_or_decide_what_is_deleted(address_phone, monkeypatch):
+    plane, _, store, phone = address_phone
     rename_to("new")
     original = instance_address._read_state_once
     overtaken = []
@@ -1540,34 +1543,30 @@ def test_b5_an_older_reply_cannot_name_the_address_or_decide_what_is_deleted(add
 
     monkeypatch.setattr(instance_address, "_read_state_once", read_then_be_overtaken)
     assert instance_address._advance_operation() > 0  # the older reply is not applied
-    assert binding().active_host == OLD and active_health_devices() == [phone]
+    assert binding().active_host == OLD and active_health_devices(store) == [phone]
     run()
-    assert binding().active_host == THIRD and active_health_devices() == [phone]
+    assert binding().active_host == THIRD and active_health_devices(store) == [phone]
     assert instance_address.describe()["unrecognized_change"]["hostname"] == THIRD
 
 
-def test_c4_a_health_store_that_cannot_be_read_is_not_taken_for_no_pairings(address, monkeypatch):
-    from storage import mobile_store
+def test_c4_a_health_store_that_cannot_be_read_is_not_taken_for_no_pairings(address_phone):
+    from storage.device_cutover import CutoverNotReady
 
-    plane, _ = address
-    phone = health_pairing()
+    _, _, store, phone = address_phone
     rename_to("new")
-    real = mobile_store.MobileStore
-
-    class Locked(real):
-        def __init__(self, *args, **kwargs):
-            raise mobile_store.MobileError("private_storage_unavailable", 503)
-
-    monkeypatch.setattr(mobile_store, "MobileStore", Locked)
-    with pytest.raises(mobile_store.MobileError):
+    path = store.path
+    held = path.rename(path.with_suffix('.held'))
+    with pytest.raises(CutoverNotReady):
         run()
-    # The address moved; the Health step did not, and the state says so rather than "none".
+    # The address moved; the real private file could not be opened, so the journal owes Health.
     assert binding().active_host == NEW and instance_address._journal(binding()) is not None
-    monkeypatch.setattr(mobile_store, "MobileStore", real)
-    assert active_health_devices() == [phone]
+    cutoff = instance_address._journal(binding())['health_cutoff']
+    held.rename(path)  # restore the same file, not a copy with a different identity
+    assert active_health_devices(store) == [phone]
     assert instance_address.describe()["health"]["cleanup"] == "pending"
+    assert instance_address._journal(binding())['health_cutoff'] == cutoff
     run()
-    assert active_health_devices() == [] and instance_address.describe()["health"]["cleanup"] == "none"
+    assert active_health_devices(store) == [] and instance_address.describe()["health"]["cleanup"] == "none"
 
 
 def test_a5_a_return_made_elsewhere_is_drained_and_settled_like_our_own(address, monkeypatch):
@@ -1613,11 +1612,10 @@ def test_b1_a_journal_is_not_left_idle_while_the_pairing_is_unreadable(address):
     assert binding().active_host == NEW
 
 
-def test_rejected_committed_rename_retires_reconciliation_not_cloud_change(address, monkeypatch):
+def test_rejected_committed_rename_retires_reconciliation_not_cloud_change(address_phone, monkeypatch):
     from vibe import binding_health
 
-    plane, _ = address
-    phone = health_pairing()
+    plane, _, store, phone = address_phone
     rename_to('new')
     before_commit = plane.state()
     monkeypatch.setattr(plane, 'state', lambda: before_commit)
@@ -1632,12 +1630,11 @@ def test_rejected_committed_rename_retires_reconciliation_not_cloud_change(addre
     last = instance_address._load_state(binding().instance_id)['last_operation']
     assert last['state'] == 'interrupted' and last['operation_id'] == committed['operation_id']
     assert binding().active_host == OLD and plane.active == NEW and len(plane.calls) == calls
-    assert phone and active_health_devices()
+    assert phone and active_health_devices(store)
 
 
-def test_b5_the_state_from_before_our_own_commit_does_not_end_the_journal(address):
-    plane, _ = address
-    phone = health_pairing()
+def test_b5_the_state_from_before_our_own_commit_does_not_end_the_journal(address_phone):
+    plane, _, store, phone = address_phone
     rename_to("new")
     before_commit, current, served = plane.state(), plane.state, []
 
@@ -1653,7 +1650,7 @@ def test_b5_the_state_from_before_our_own_commit_does_not_end_the_journal(addres
     journal = instance_address._journal(binding())
     assert journal["origin"] == "local" and journal["phase"] == "committed" and binding().active_host == OLD
     run()
-    assert binding().active_host == NEW and active_health_devices() == [] and phone
+    assert binding().active_host == NEW and active_health_devices(store) == [] and phone
     assert instance_address.describe()["unrecognized_change"] is None
 
 
@@ -1705,12 +1702,11 @@ def test_b4_a_further_change_seen_while_a_journal_is_open_is_adopted_when_it_clo
     assert [entry["hostname"] for entry in instance_address.describe()["cleanup"]] == [OLD, NEW]
 
 
-def test_c4_a_phone_paired_on_the_old_address_while_a_returning_name_settles_is_ended_too(address, monkeypatch):
-    plane, clocks = address
+def test_c4_a_phone_paired_on_the_old_address_while_a_returning_name_settles_is_ended_too(address_phone, monkeypatch):
+    plane, clocks, store, _ = address_phone
     rename_to("new")
     run()
-    before = health_pairing()
-    store = MobileStore()
+    before = health_pairing(store)
     with store.transaction() as mobile:
         setup_id = mobile.execute("SELECT id FROM requests WHERE device_id=?", (before,)).fetchone()[0]
     store.cancel_request(setup_id)  # The first connection finishes before another phone pairs.
@@ -1720,16 +1716,17 @@ def test_c4_a_phone_paired_on_the_old_address_while_a_returning_name_settles_is_
     def pair_while_the_name_settles(seconds):
         # The address being left is still served during the settle; a phone can finish pairing there.
         if seconds == instance_address.REACTIVATION_SETTLE_SECONDS and not during:
-            during.append(health_pairing(legacy_initial=True))
+            during.append(health_pairing(store, legacy_initial=True))
         settle(seconds)
 
     monkeypatch.setattr(instance_address, "_sleep", pair_while_the_name_settles)
     instance_address._hooks.update(
-        wake_pages=lambda: after or after.append(health_pairing()), close_connections=lambda hosts: None)
+        wake_pages=lambda: after or after.append(health_pairing(store, legacy_initial=True)), close_connections=lambda hosts: None)
     rename_to("old")
     run()
-    assert binding().active_host == OLD and during and before not in active_health_devices()
-    assert active_health_devices() == after  # only the phone paired on the new address is left
+    assert binding().active_host == OLD and during and before not in active_health_devices(store)
+    assert len(after) == 1 and during[0] not in active_health_devices(store)
+    assert active_health_devices(store) == after  # only the phone paired on the new address is left
 
 
 def test_b4_an_owed_read_is_not_asked_for_ever_of_an_instance_that_has_no_former_names(address):
@@ -1829,15 +1826,14 @@ def test_b4_a_read_that_is_owed_survives_a_failed_request(address):
     assert binding().active_host == NEW
 
 
-def test_a5_a_change_made_elsewhere_is_adopted_without_deleting_anything(address):
-    plane, _ = address
+def test_a5_a_change_made_elsewhere_is_adopted_without_deleting_anything(address_phone):
+    plane, _, store, phone = address_phone
     sign_in()
-    phone = health_pairing()
     plane.move(NEW, "an-operation-this-computer-never-wrote")
     assert instance_address.refresh_state(force=True)
     run()
     assert binding().active_host == NEW
-    assert active_health_devices() == [phone]
+    assert active_health_devices(store) == [phone]
     with get_cached_sqlite_engine().connect() as conn:
         assert conn.execute(select(remote_device_sessions)).all() == []
         assert conn.execute(select(device_health_owner_checks)).all() == []
@@ -1847,9 +1843,8 @@ def test_a5_a_change_made_elsewhere_is_adopted_without_deleting_anything(address
     assert is_cleaning(get(OLD))  # the old name is cleaned like any cleanup name
 
 
-def test_a5_our_own_operation_overtaken_by_another_deletes_nothing(address):
-    plane, _ = address
-    phone = health_pairing()
+def test_a5_our_own_operation_overtaken_by_another_deletes_nothing(address_phone):
+    plane, _, store, phone = address_phone
     rename_to("new")
     original = plane.rename
 
@@ -1861,7 +1856,7 @@ def test_a5_our_own_operation_overtaken_by_another_deletes_nothing(address):
     plane.rename = commit_then_move_again
     run()
     assert binding().active_host == THIRD
-    assert active_health_devices() == [phone]
+    assert active_health_devices(store) == [phone]
     assert instance_address.describe()["unrecognized_change"]["hostname"] == THIRD
 
 
@@ -2299,12 +2294,11 @@ def test_f2_a_report_whose_answer_was_not_admitted_marks_nothing(address, monkey
     assert [device["state"] for device in old["devices"]] == ["unconfirmed"]
 
 
-def test_b8_work_begun_for_one_instance_never_writes_over_the_next_pairing(address, monkeypatch):
+def test_b8_work_begun_for_one_instance_never_writes_over_the_next_pairing(address_phone, monkeypatch):
     from config.v2_config import update_config_fields
 
-    plane, clocks = address
+    plane, clocks, store, phone = address_phone
     sign_in()
-    phone = health_pairing()
     rename_to("new")
     settle = instance_address._sleep
     repaired = []
@@ -2330,7 +2324,7 @@ def test_b8_work_begun_for_one_instance_never_writes_over_the_next_pairing(addre
     stored = json.loads(instance_address._state_path().read_text(encoding="utf-8"))
     assert stored["instance_id"] == "inst_other" and stored["last_operation"] == {"state": "applied", "theirs": True}
     assert stored["journal"] is None
-    assert active_health_devices() == [phone]  # the old change's Health step did not run against the new pairing
+    assert active_health_devices(store) == [phone]  # the old change's Health step did not run against the new pairing
 
 
 def test_d1_only_streams_open_at_the_switch_are_told_the_new_origin(address):
@@ -2433,72 +2427,63 @@ def test_an_accepted_rename_says_applying_at_once_and_is_asked_again_within_seco
 
 @pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('layout', ['empty', 'connected', 'missing', 'foreign', 'main-link-only'])
-def test_paired_address_warns_on_private_uncertainty_without_blocking_change(address, tmp_path, monkeypatch, layout):
+def test_paired_address_warns_on_private_uncertainty_without_blocking_change(tmp_path, monkeypatch, layout, request, prepare_moved_device):
     from config.v2_config import V2Config
-    from core import device_channel_release
     from tests.fixtures.device_fresh_paired import started_pair
 
-    plane, _ = address
-    if layout == 'main-link-only':
-        _, sid = sign_in()
-        health_pairing(viewer=(binding().registry_binding, 'owner', True, sid))
-    elif layout != 'empty':
-        health_pairing()
-    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
-    with started_pair(monkeypatch, V2Config.load(), test_root=tmp_path) as source:
-        if layout in ('missing', 'foreign', 'main-link-only'):
-            path = source.private
-            path.rename(path.with_suffix('.held'))
-            if layout == 'foreign':
-                path.write_bytes(b'not this generation')
-        local = ui_server.app.test_client()
-        headers = csrf_headers(local, LOCAL)
-        info = local.get('/api/instance-address', base_url=LOCAL)
-        assert info.status_code == 200, info.text
-        connected = {'empty':False, 'connected':True, 'main-link-only':True}.get(layout)
-        assert info.get_json()['health'] == {'connected':connected, 'held':layout != 'empty', 'cleanup':'none'}
-        preview = local.post('/api/instance-address/preview', base_url=LOCAL, headers=headers, json={'prefix':'new'})
-        assert preview.status_code == 200, preview.text
-        body = preview.get_json()
-        assert body['health_connected'] is connected
-        assert body.get('health_preview') == ('unavailable' if connected is None else None)
-        change = local.post('/api/instance-address/change', base_url=LOCAL, headers=headers,
-                            json={'confirmation_id':body['confirmation_id']})
-        assert change.status_code == 202, change.text
-        assert not any(call[1] == 'hostname-renames' for call in plane.calls)
-        if layout in ('missing', 'main-link-only'):
-            assert not path.exists()
-        elif layout == 'foreign':
-            assert path.read_bytes() == b'not this generation'
+    if layout == 'empty':
+        plane, _ = request.getfixturevalue('address')
+        with started_pair(monkeypatch, V2Config.load(), test_root=tmp_path) as source:
+            assert source.private is None
+    else:
+        source = prepare_moved_device('pair' if layout == 'main-link-only' else 'pair-local')
+        plane, _ = request.getfixturevalue('address')
+    if layout in ('missing', 'foreign', 'main-link-only'):
+        path = source.private
+        path.rename(path.with_suffix('.held'))
+        if layout == 'foreign':
+            path.write_bytes(b'not this generation')
+    local = ui_server.app.test_client()
+    headers = csrf_headers(local, LOCAL)
+    info = local.get('/api/instance-address', base_url=LOCAL)
+    assert info.status_code == 200, info.text
+    connected = {'empty':False, 'connected':True, 'main-link-only':True}.get(layout)
+    assert info.get_json()['health'] == {'connected':connected, 'held':layout != 'empty', 'cleanup':'none'}
+    preview = local.post('/api/instance-address/preview', base_url=LOCAL, headers=headers, json={'prefix':'new'})
+    assert preview.status_code == 200, preview.text
+    body = preview.get_json()
+    assert body['health_connected'] is connected
+    assert body.get('health_preview') == ('unavailable' if connected is None else None)
+    change = local.post('/api/instance-address/change', base_url=LOCAL, headers=headers,
+                        json={'confirmation_id':body['confirmation_id']})
+    assert change.status_code == 202, change.text
+    assert not any(call[1] == 'hostname-renames' for call in plane.calls)
+    if layout in ('missing', 'main-link-only'):
+        assert not path.exists()
+    elif layout == 'foreign':
+        assert path.read_bytes() == b'not this generation'
 
 
 @pytest.mark.no_sqlite_template
-def test_paired_address_does_not_report_private_uncertainty_when_main_refuses(address, tmp_path, monkeypatch):
+def test_paired_address_does_not_report_private_uncertainty_when_main_refuses(address_phone):
     from contextlib import closing
     from config import paths
-    from config.v2_config import V2Config
-    from core import device_channel_release
     from storage.device_cutover import CutoverNotReady, PHASE_KEY
-    from tests.fixtures.device_fresh_paired import started_pair
 
-    health_pairing()
-    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
-    with started_pair(monkeypatch, V2Config.load(), test_root=tmp_path):
-        assert instance_address._health_connected() is True
-        with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db, db:
-            assert db.execute('DELETE FROM state_meta WHERE key=?', (PHASE_KEY,)).rowcount == 1
-        with pytest.raises(CutoverNotReady):
-            instance_address.preview('new', ('loopback',))
+    assert instance_address._health_connected() is True
+    with closing(sqlite3.connect(paths.get_sqlite_state_path())) as db, db:
+        assert db.execute('DELETE FROM state_meta WHERE key=?', (PHASE_KEY,)).rowcount == 1
+    with pytest.raises(CutoverNotReady):
+        instance_address.preview('new', ('loopback',))
 
 
-def test_c4_kept_health_history_is_held_for_unbind_but_not_connected_for_a_rename(address):
-    phone = health_pairing()
+def test_c4_kept_health_history_is_held_for_unbind_but_not_connected_for_a_rename(address_phone):
+    _, _, store, phone = address_phone
     assert instance_address.describe()["health"] == {"connected": True, "held": True, "cleanup": "none"}
-    with MobileStore().transaction() as conn:
-        conn.execute("INSERT INTO health_days VALUES(?,?,?,?,?)",
-                     (phone, "steps", "2026-11-18", '{"timezone":"UTC"}', "2026-11-18T00:00:00+00:00"))
+    with store.transaction(read_only=True) as conn:
+        assert conn.execute('SELECT 1 FROM health_days WHERE device_id=?', (phone,)).fetchone()
     rename_to("new")
     run()
     # The address change ended the link; the history stays, so only unbind still affects Health.
-    assert active_health_devices() == []
+    assert active_health_devices(store) == []
     assert instance_address.describe()["health"] == {"connected": False, "held": True, "cleanup": "none"}
