@@ -1,5 +1,8 @@
 """The released wheel must not lose a passing case when only its engine changes."""
 
+import json
+import subprocess
+import sys
 from xml.etree import ElementTree as ET
 
 import pytest
@@ -57,3 +60,80 @@ def test_new_changed_or_incomplete_result_is_not_ignored(tmp_path, candidate):
     baseline = report(tmp_path/'base.xml', [('stream', 'missing content'), ('buffered', None)])
     with pytest.raises(q.QualificationError):
         q.compare_released_cases(baseline, report(tmp_path/'candidate.xml', candidate))
+
+
+def test_real_junit_same_line_preserves_name_args_and_status(tmp_path):
+    """Two runs of identical test source. Only the simulated engine replies change."""
+    tests = tmp_path / 'tests'
+    tests.mkdir()
+    (tests / 'test_wire.py').write_text('''\
+import json
+from pathlib import Path
+import pytest
+
+rows = json.loads(Path('observations.json').read_text())
+
+@pytest.mark.parametrize('case', sorted(rows))
+def test_wire(case):
+    row = rows[case]
+    expected = {'name': 'lookup', 'args': {'number': 17}}
+    if 'phase' in row:
+        samples = row['samples']
+        n, status = samples[0]['listed'], samples[0]['entitled_status']
+        assert n > 0 and status == 200, (row['phase'], samples)
+    else:
+        assert row == expected
+''', encoding='utf-8')
+
+    def run(side, rows):
+        xml = tmp_path / f'{side}.xml'
+        (tmp_path / 'observations.json').write_text(json.dumps(rows), encoding='utf-8')
+        proc = subprocess.run([
+            sys.executable, '-m', 'pytest', '--tb=long', '-o', 'verbosity_assertions=2',
+            '--show-capture=no', '-p', 'no:cacheprovider', '--junitxml', str(xml), 'tests',
+        ], cwd=tmp_path, env={'HOME': str(tmp_path), 'PYTEST_DISABLE_PLUGIN_AUTOLOAD': '1'},
+            stdout=subprocess.DEVNULL, check=False)
+        assert proc.returncode == 1
+        return xml
+
+    def rows(ns, seconds):
+        call = {'name': 'lookup', 'args': {'number': 17}, 'id': f'lookup-{ns}-1'}
+        sample = {'t': seconds, 'listed': 7, 'excluded_listed': True,
+                  'entitled_status': 503, 'excluded_status': 403}
+        return {'call': call, 'timeline': {'phase': 'start', 'samples': [sample]}}
+
+    base = run('base', rows(1700000000000000001, 0.1))
+    candidate = rows(1700000000000000002, 0.2)
+    evidence = tmp_path / 'comparison.json'
+    result = q.compare_released_cases(base, run('noise', candidate), diagnostics=evidence)
+    assert not result['fixed'] and len(result['ignored']) == 2
+    for field, value in [('name', 'lookup2'), ('args', {'number': 18}), ('id', 'provider-123')]:
+        changed = {**candidate, 'call': {**candidate['call'], field: value}}
+        with pytest.raises(q.QualificationError, match=r'test_wire\[call\]'):
+            q.compare_released_cases(base, run('changed', changed), diagnostics=evidence)
+        text = evidence.read_text()
+        record = next(row for row in json.loads(text) if row['case'].endswith('[call]'))
+        assert record['baseline'][-1] != record['candidate'][-1]
+        assert all(raw not in text for raw in ('lookup', 'number', 'provider-123', '1700000000'))
+    candidate['timeline']['samples'][0]['excluded_status'] = 404
+    with pytest.raises(q.QualificationError, match=r'test_wire\[timeline\]'):
+        q.compare_released_cases(base, run('status', candidate))
+
+
+@pytest.mark.parametrize('change', ['line', 'exception', 'error', 'whitespace', 'truncated'])
+def test_incomplete_or_changed_failure_not_normalized(tmp_path, change):
+    base = report(tmp_path/'a.xml', [('wire', 'mismatch')])
+    tree = ET.parse(base)
+    node = tree.find('.//failure')
+    node.text = 'E   AssertionError: assert {...} == {...}\n\ntests/test_wire.py:8: AssertionError'
+    tree.write(base)
+    if change == 'error':
+        node.tag = 'error'
+    else:
+        node.text = {'line': node.text.replace(':8:', ':9:'),
+                     'exception': node.text.replace('AssertionError', 'ValueError'),
+                     'whitespace': '  ', 'truncated': node.text.replace('{...}', '{...1}') }[change]
+    head = tmp_path/'b.xml'
+    tree.write(head)
+    with pytest.raises(q.QualificationError):
+        q.compare_released_cases(base, head)
