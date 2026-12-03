@@ -1400,22 +1400,77 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertTrue(fixture.reader.slices.isEmpty)
         XCTAssertNil(fixture.coordinator.historyAdvertisement)
         let target = HealthConnectionTarget(accountID: "account-1", instanceID: "instance-1", name: "Fixture", origin: fixture.origin.serialized)
-        var offView = HealthConsentView(request: HealthConsentRequest(target: target, metrics: ["steps"]), answer: { _ in })
-        offView.history = false
+        let offView = HealthConsentView(request: HealthConsentRequest(target: target, metrics: ["steps"]), answer: { _ in })
         XCTAssertFalse(offView.history)
         XCTAssertEqual(HealthConsentView.explanation(history: false), String(localized: "health.explanation"))
     }
 
-    // Observable contract: the shipped build's consent sheet, built without
-    // being told, uses the history wording.
+    // Observable contract: the sheet words the history the instance will invite
+    // only for a claim over the device link; a page-driven connect (an instance
+    // without the channel, or one that offers history only in its legacy reply)
+    // gets the released wording and no line about choosing all recorded data.
     @MainActor
-    func testTheShippedBuildsConsentSheetUsesTheHistoryWording() throws {
-        XCTAssertTrue(DeviceChannelRelease.shipsV1)
+    func testOnlyALinkRequestsConsentSheetWordsTheHistory() throws {
         let target = HealthConnectionTarget(accountID: "account-1", instanceID: "instance-1", name: "Fixture", origin: "https://instance-one.example")
-        let view = HealthConsentView(request: HealthConsentRequest(target: target, metrics: ["steps"]), answer: { _ in })
-        XCTAssertTrue(view.history)
-        XCTAssertEqual(HealthConsentView.explanation(history: view.history, asksHowMuchData: false),
+        let legacy = HealthConsentView(request: HealthConsentRequest(target: target, metrics: ["steps"]), answer: { _ in })
+        XCTAssertFalse(legacy.history)
+        XCTAssertEqual(HealthConsentView.explanation(history: legacy.history, asksHowMuchData: false), String(localized: "health.explanation"))
+        XCTAssertNil(HealthConsentView.dataAmountHint(history: legacy.history, asksHowMuchData: true))
+        var linked = HealthConsentRequest(target: target, metrics: ["steps"])
+        linked.offersHistory = true
+        let link = HealthConsentView(request: linked, answer: { _ in })
+        XCTAssertTrue(link.history)
+        XCTAssertEqual(HealthConsentView.explanation(history: link.history, asksHowMuchData: false),
                        String(localized: "health.explanation.history"))
+        XCTAssertEqual(HealthConsentView.dataAmountHint(history: link.history, asksHowMuchData: true),
+                       String(localized: "health.data_amount_hint"))
+    }
+
+    // Observable contract: a page-driven connect ignores an instance's history
+    // offer (the production default, `acceptsLegacyHistory: false`), so a
+    // 3.2.10-era instance that offers history in its pairing reply gets only the
+    // 30-day first read the sheet promised: no walk, no history upload, and
+    // the sheet it showed was the released one. Credible regression: accepting
+    // the offer after consent uploads more than the person was told.
+    @MainActor
+    func testAPageDrivenConnectIgnoresAnInstancesHistoryOffer() async throws {
+        let fixture = try coordinatorFixture(history: true, acceptsLegacyHistory: false)
+        fixture.coordinator.protectedDataAvailable = { true }
+        fixture.client.historyOffer = Self.offer
+        fixture.reader.oldest = try localDay("2026-01-01")
+        let operation = fixture.connect()
+        try await eventually { fixture.coordinator.consent != nil }
+        XCTAssertEqual(fixture.coordinator.consent?.offersHistory, false)
+        fixture.coordinator.answerConsent(true)
+        let state = await operation.value
+        XCTAssertEqual(state, "connected")
+        try await eventually { !fixture.uploader.uploads.isEmpty }
+        XCTAssertEqual(fixture.reader.days.first, 30)
+        XCTAssertNil(fixture.uploader.payload(fixture.uploader.uploads[0])["stream"])
+        XCTAssertTrue(fixture.client.uploadCalls.isEmpty)
+        await fixture.uploader.acknowledge(fixture.uploader.uploads[0])
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(fixture.reader.oldestQueries, 0, "no history walk")
+        XCTAssertTrue(fixture.reader.slices.isEmpty)
+        XCTAssertNil(fixture.coordinator.historyAdvertisement)
+        XCTAssertNil(try HealthDeviceStore(directory: fixture.directory).state.history)
+    }
+
+    // Observable contract: a device on the link takes the instance's history
+    // offer with no help from the legacy test seam.
+    @MainActor
+    func testADeviceOnTheLinkTakesTheHistoryOfferWithoutTheLegacySeam() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true, history: true, acceptsLegacyHistory: false)
+        fixture.coordinator.accountIDProvider = { "account-1" }
+        fixture.coordinator.protectedDataAvailable = { true }
+        await fixture.coordinator.resume(foreground: false)
+        await fixture.coordinator.channelManifest(
+            accountID: "account-1", instanceID: "instance-1", origin: fixture.origin.serialized, link: "dev_1#3",
+            grantID: String(repeating: "a", count: 32),
+            history: ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
+        )
+        XCTAssertTrue(fixture.coordinator.isOnLink)
+        XCTAssertNotNil(fixture.coordinator.historyAdvertisement)
     }
 
     // Observable contract: a 429/503 on the connect's foreground upload goes
@@ -5675,11 +5730,12 @@ final class HealthSyncTests: XCTestCase {
     @MainActor
     private func coordinatorFixture(
         directory: URL? = nil, savedIdentity: Bool = false, connectionTimeout: Duration = .seconds(90),
-        history: Bool = false, now: @escaping () -> Date = Date.init,
+        history: Bool = false, acceptsLegacyHistory: Bool? = nil, now: @escaping () -> Date = Date.init,
         consentRetry: HealthConsentRetry = HealthConsentRetry(maxAttempts: 1)
     ) throws -> HealthCoordinatorFixture {
         let fixture = HealthCoordinatorFixture(directory: try directory ?? temporaryDirectory(), savedIdentity: savedIdentity,
-                                              connectionTimeout: connectionTimeout, history: history, now: now,
+                                              connectionTimeout: connectionTimeout, history: history,
+                                              acceptsLegacyHistory: acceptsLegacyHistory, now: now,
                                               consentRetry: consentRetry)
         addTeardownBlock { @MainActor in
             fixture.reader.releaseAuthorization()
@@ -6181,7 +6237,7 @@ final class HealthCoordinatorFixture {
     let coordinator: HealthSyncCoordinator
     let origin: WebOrigin
     init(directory: URL, savedIdentity: Bool, origin originText: String = "https://health-fixture.invalid",
-         connectionTimeout: Duration = .seconds(90), history: Bool = false,
+         connectionTimeout: Duration = .seconds(90), history: Bool = false, acceptsLegacyHistory: Bool? = nil,
          now: @escaping () -> Date = Date.init,
          consentRetry: HealthConsentRetry = HealthConsentRetry(maxAttempts: 1)) {
         self.directory = directory
@@ -6194,7 +6250,8 @@ final class HealthCoordinatorFixture {
         }
         coordinator = HealthSyncCoordinator(
             credentials: credentials, reader: reader, client: client, uploader: uploader, directory: directory,
-            connectionTimeout: connectionTimeout, consentRetry: consentRetry, historyEnabled: history, now: now
+            connectionTimeout: connectionTimeout, consentRetry: consentRetry, historyEnabled: history,
+            acceptsLegacyHistory: acceptsLegacyHistory ?? history, now: now
         )
         let target = HealthConnectionTarget(
             accountID: "account-1", instanceID: "instance-1", name: "Fixture", origin: origin.serialized

@@ -3,8 +3,9 @@ import SwiftUI
 struct HealthConsentView: View {
     let request: HealthConsentRequest
     let answer: (Bool) -> Void
-    /// The history wording (#4510) follows the channel's release switch.
-    var history = DeviceChannelRelease.shipsV1
+    /// The history wording (#4510): only when the instance invites it, that
+    /// is for a claim over the device link (`HealthConsentRequest.offersHistory`).
+    var history: Bool { request.offersHistory }
     @State private var showsPrivacyDetails = false
 
     /// The system sheet asks "how much data" from iOS 27 on.

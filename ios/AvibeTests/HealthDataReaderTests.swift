@@ -137,6 +137,65 @@ final class HealthDataReaderTests: XCTestCase {
         }
     }
 
+    /// Observable contract: the consent sheet before Allow guides to "All Recorded
+    /// Data" (iOS 27+) only when the instance invites history, that is for a claim
+    /// over the device link; a page-driven connect shows the released sheet, with
+    /// the destination and both disclosures as in the test above. The "earlier
+    /// records" sentence lives in the privacy details (and, before iOS 27, takes the
+    /// place of the released one): its wording follows the same flag.
+    /// Credible regression: the history wording promised to an instance that was
+    /// never asked for it, and more uploaded than the sheet told.
+    @MainActor
+    func testNativeConsentSheetGuidesToAllRecordedDataOnlyWhenTheInstanceInvitesHistory() async throws {
+        let hint = String(localized: "health.data_amount_hint")
+        let released = String(localized: "health.explanation")
+        let earlier = String(localized: "health.explanation.history")
+        XCTAssertNotEqual(hint, "health.data_amount_hint")
+        XCTAssertNotEqual(released, earlier)
+        let restoreAutomation = try enableConsentAccessibilityAutomation()
+        defer { restoreAutomation() }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        for invites in [false, true] {
+            var request = HealthConsentRequest(target: HealthConnectionTarget(
+                accountID: "consent-test-account", instanceID: "consent-test-instance",
+                name: "Consent Target 7F3A", origin: "https://consent-target-7f3a.example.invalid"
+            ))
+            request.offersHistory = invites
+            let view = HealthConsentView(request: request, answer: { _ in })
+            XCTAssertEqual(view.history, invites)
+            // The details wording, before iOS 27 (where it replaces the released sentence).
+            XCTAssertEqual(HealthConsentView.explanation(history: view.history, asksHowMuchData: false), invites ? earlier : released)
+            let host = UIHostingController(rootView: view)
+            let window = UIWindow(windowScene: scene)
+            window.frame = scene.coordinateSpace.bounds
+            window.windowLevel = .normal + 1
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+                previous?.makeKey()
+            }
+            let expectsHint = invites && HealthConsentView.asksHowMuchData
+            var elements: [ConsentAccessibilityElement] = []
+            let settled = try await eventually(timeout: .seconds(10)) {
+                window.layoutIfNeeded()
+                elements = consentAccessibilityElements(in: window)
+                let hasAllow = elements.contains { !$0.frame.isEmpty && $0.identifier == "health.allow" }
+                let hasHint = elements.contains { !$0.frame.isEmpty && ($0.identifier == "health.data_amount_hint" || $0.label.contains(hint)) }
+                return hasAllow && (!expectsHint || hasHint)
+            }
+            let dump = elements.map { "id=\($0.identifier) label=\($0.label)" }.joined(separator: "\n")
+            XCTAssertTrue(settled, "invites=\(invites): sheet did not settle:\n\(dump)")
+            let showsHint = elements.contains { $0.identifier == "health.data_amount_hint" || $0.label.contains(hint) || $0.value.contains(hint) }
+            XCTAssertEqual(showsHint, expectsHint, "invites=\(invites):\n\(dump)")
+            if !invites {
+                XCTAssertFalse(elements.contains { $0.label.contains(earlier) || $0.value.contains(earlier) }, dump)
+            }
+        }
+    }
+
     /// The connect page and its privacy details claim nothing that is untrue on any instance
     /// version a phone can connect to (Product, 11-30): Health connects to organization
     /// instances too, and instances on 3.2.9 keep 30 days and delete the data when Health is

@@ -7,8 +7,9 @@ name: ios-real-instance-gate
 # - Runs under the master-only GitHub environment `ios-real-pairing`.
 # - Checks out an explicit 40-hex `source_sha` verified to be an ancestor of
 #   `origin/master` before any code from the checkout executes.
-# - Flips `DeviceChannelRelease.shipsV1` to `true` only inside this ephemeral
-#   job (never committed) and builds all products before any secret is loaded.
+# - Makes sure `DeviceChannelRelease.shipsV1` is `true` (a committed `false` is
+#   flipped only inside this ephemeral job and never committed; a committed
+#   `true` is left as is) and builds all products before any secret is loaded.
 # - Exposes `AVIBE_CI_PAIRING_EMAIL` and `AVIBE_CI_PAIRING_PASSWORD` ONLY to
 #   the single `test-without-building` step that drives the prebuilt test
 #   against the verified master-ancestor build.

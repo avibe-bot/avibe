@@ -27,6 +27,12 @@ struct HealthConsentRequest: Identifiable {
     /// already made safe to show (`safeReplacesName`).
     var displayID: String?
     var replacesName: String?
+    /// Whether the sheet words the history the instance will invite once this
+    /// is allowed (#4510): only a claim over the device link, whose instance
+    /// invites history with the grant. A page-driven connect (an instance
+    /// without the channel) never offers history, so its sheet is the
+    /// released one.
+    var offersHistory = false
 
     /// The replaced phone's name is the instance's text, not ours: control
     /// and format characters (bidi marks, zero-width) are dropped, any
@@ -312,10 +318,19 @@ final class HealthSyncCoordinator: ObservableObject {
     /// grant_retired`, so the current grant (or its absence) is learned.
     var onGrantRetired: (() -> Void)?
     /// Recent-first and the history walk (#4510) follow the channel's release
-    /// switch; with it off (a test seam) an instance's offer is ignored and
-    /// every upload is exactly as released. Fixed at construction, like the
+    /// switch and a device on the link; with it off (a test seam), or on a
+    /// page-driven device, an instance's offer is ignored and every upload is
+    /// exactly as released. Fixed at construction, like the
     /// bridge's `deviceLinkEnabled`.
     let historyEnabled: Bool
+    /// TEST SEAM; production never passes it. The page-driven (legacy) path
+    /// ignores an instance's history offer, as it did with the switch off: a
+    /// 3.2.10-era instance offers it in its pairing reply, and the connect
+    /// sheet for that path promises only the 30-day window. Tests of the
+    /// history machinery that still drive it through the legacy fixture set
+    /// this until they run on a linked device (follow-up: convert them and
+    /// delete this flag). It changes nothing for a device on the link.
+    let acceptsLegacyHistory: Bool
     /// One history slice is read at a time, only while unlocked and idle.
     private var historyTask: Task<Void, Never>?
     /// The step `historyTask` tracks: a step that ends after it began the
@@ -403,8 +418,10 @@ final class HealthSyncCoordinator: ObservableObject {
           connectionTimeout: Duration = .seconds(90),
          consentRetry: HealthConsentRetry = HealthConsentRetry(),
          historyEnabled: Bool = DeviceChannelRelease.shipsV1,
+         acceptsLegacyHistory: Bool = false,
          now: @escaping () -> Date = Date.init) {
         self.historyEnabled = historyEnabled
+        self.acceptsLegacyHistory = acceptsLegacyHistory
         self.credentials = credentials
         self.reader = reader ?? HealthDataReader()
         self.client = client
@@ -1928,7 +1945,10 @@ final class HealthSyncCoordinator: ObservableObject {
     /// lose their `stream` key and queued history slices are dropped.
     private func applyHistoryAdvertisement(_ response: [String: Any], seedsFrontier: Bool = false) throws {
         guard let store else { return }
-        let offer = historyEnabled ? response["health_history"] as? [String: Any] : nil
+        // Only over the device link: a page-driven (legacy) device ignores an
+        // instance's offer exactly as before, whatever instance it is.
+        let offer = historyEnabled && (store.state.channelLink != nil || acceptsLegacyHistory)
+            ? response["health_history"] as? [String: Any] : nil
         let from = offer?["from"] as? String
         guard let offer, (offer["version"] as? NSNumber)?.intValue == 1,
               let accepted = offer["accepted_seq"] as? NSNumber, CFGetTypeID(accepted) != CFBooleanGetTypeID(),
@@ -2591,7 +2611,8 @@ final class HealthSyncCoordinator: ObservableObject {
         // the person's answer or an overtaken decision.
         let sheet = HealthConsentRequest(
             target: target, metrics: request.metrics, displayID: displayID,
-            replacesName: HealthConsentRequest.safeReplacesName(request.replacesName)
+            replacesName: HealthConsentRequest.safeReplacesName(request.replacesName),
+            offersHistory: historyEnabled
         )
         var withdrawn = false
         let timer = Task { @MainActor [weak self] in
