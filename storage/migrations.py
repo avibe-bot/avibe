@@ -143,6 +143,7 @@ class MigrationPreflight:
     clone_first_backup: bool = False
     backup_omitted: bool = False
     imports_complete: bool = False
+    move_after_parent: bool = False
 
 
 HEAD_TABLES = INITIAL_TABLES | {
@@ -520,7 +521,7 @@ def _run_migrations_locked(
         return decision
     backup_revisions = decision.backup_revisions
     backup_attempt: str | None = None
-    if backup_revisions is not None and not decision.skip_snapshot:
+    if backup_revisions is not None and not (decision.skip_snapshot or decision.backup_omitted):
         _current_revisions, target_revisions = backup_revisions
         try:
             backup_path = create_sqlite_migration_backup(
@@ -588,6 +589,10 @@ def _run_migrations_locked(
             logger.warning("SQLite migration completed without expiry evidence; retaining backups", exc_info=True)
     if prune_backups_after_upgrade and not decision.skip_snapshot and not decision.backup_omitted:
         prune_state_backups(target_db.parent / "backups", json_retention=None)
+    if decision.move_after_parent:
+        # Re-read the committed parent before the separate no-copy edge.
+        return _run_migrations_locked(target_db, revision=revision, cfg=cfg,
+                                      prune_backups_after_upgrade=prune_backups_after_upgrade)
     return decision
 
 
@@ -643,7 +648,7 @@ def require_upgrade_space(db_path: Path, decision: MigrationPreflight):
     """
     if (
         decision.compatible_open or decision.backup_revisions is None
-        or decision.skip_snapshot or decision.clone_first_backup
+        or decision.skip_snapshot or decision.clone_first_backup or decision.backup_omitted
     ):
         return None
     from storage.migration_space import plan_space
@@ -697,8 +702,12 @@ def preflight_database(
     db_path = binding.path if binding is not None else resolve_sqlite_path(db_path)
     script = _script_directory(cfg)
     move_empty = cfg.attributes.get('move_empty') is True
+    cut = device_boundary(script) if binding is not None else None
     if not db_path.exists() or db_path.stat().st_size == 0:
-        return MigrationPreflight(effective_revision=target(script, revision, db_path, moving=move_empty))
+        selected = target(script, revision, db_path, moving=move_empty)
+        if cut is not None and selected == cut.revision:
+            return MigrationPreflight(effective_revision=cut.down_revision, move_after_parent=True)
+        return MigrationPreflight(effective_revision=selected)
     installed_heads = set(script.get_heads())
     target_revisions: set[str] = set()
     current_revisions: set[str] = set()
@@ -721,7 +730,18 @@ def preflight_database(
             epoch = read_compatibility_epoch(conn)
             effective_revision = target(script, revision, db_path, db=conn, epoch=epoch, tables=tables,
                                         stamps=current_revisions, moving=move_empty)
+            move_after_parent = False
+            if cut is not None and effective_revision == cut.revision and current_revisions != {cut.revision}:
+                if current_revisions == {cut.down_revision}:
+                    backup_omitted = True  # target() admitted this guarded or explicit empty move.
+                else:
+                    effective_revision, move_after_parent = cut.down_revision, True
             target_revisions = {item.revision for item in script.get_revisions(effective_revision)}
+            if cut is not None and epoch is not None and current_revisions != target_revisions:
+                from storage.device_migration_target import cut_epoch
+                if epoch >= cut_epoch(cut):
+                    # target() already verified the pair before admitting a successor.
+                    backup_omitted = True
             installed_revisions = {item.revision for item in script.walk_revisions()}
             unknown = current_revisions - installed_revisions
             if unknown and current_revisions != {""}:
@@ -826,7 +846,8 @@ def preflight_database(
     return MigrationPreflight(
         effective_revision=effective_revision, stored_revisions=frozenset(current_revisions),
         compatibility_epoch=epoch, backup_revisions=backup, skip_snapshot=skip_snapshot,
-        clone_first_backup=clone_first_backup, backup_omitted=backup_omitted, imports_complete=imports_complete,
+        imports_complete=imports_complete, move_after_parent=move_after_parent,
+        clone_first_backup=clone_first_backup, backup_omitted=backup_omitted,
     )
 
 

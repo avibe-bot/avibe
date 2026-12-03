@@ -127,12 +127,12 @@ def seal_empty(conn, cfg, revision, parent):
     before, after = cut._sealing_epochs(main)
     cut._require(read_compatibility_epoch(db) == before and
                  [r[0] for r in db.execute('SELECT version_num FROM alembic_version')] == [parent])
-    import shutil
+    from storage.device_move_space import move_has_space
     directory = main.parent / 'mobile'
     try:
         cut.ensure_private_directory(directory)
         publication = cut._publication_fields(directory)
-        if min(shutil.disk_usage(p).free for p in (main.parent, directory)) < 256 * 1024 * 1024:
+        if not move_has_space(main, directory):
             raise EmptyPublicationUnavailable()
     except OSError as exc:
         raise EmptyPublicationUnavailable() from exc

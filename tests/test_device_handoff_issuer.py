@@ -332,6 +332,9 @@ def test_pre_cut_rollback_point_cannot_overwrite_a_physically_paired_home(tmp_pa
 
     main = paths.get_sqlite_state_path()
     ensure_sqlite_state()
+    # This rollback point predates the cut. The cut itself no longer takes one.
+    point = backups.create_sqlite_migration_backup(main, to_revisions=['20261201_0106'])
+    backups.begin_sqlite_backup_migration(main, point)
     MobileStore()
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
     with cut_graph(tmp_path) as revision:
@@ -347,9 +350,7 @@ def test_pre_cut_rollback_point_cannot_overwrite_a_physically_paired_home(tmp_pa
         finally:
             runtime.release_service_instance_lock()
         dispose_cached_sqlite_engines(main)
-        [manifest] = [p for p in (main.parent / 'backups').glob('*/manifest.json')
-                      if json.loads(p.read_text()).get('to_revisions') == [revision]]
-        point = manifest.parent
+        manifest = point / 'manifest.json'
         image = point / 'vibe.sqlite'
         with closing(sqlite3.connect(image)) as db:
             assert cut.read_compatibility_epoch(db) == 3

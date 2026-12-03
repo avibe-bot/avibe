@@ -449,7 +449,7 @@ def _read_local_status(*, child_pid=None, child_start=None, since=None):
     if not isinstance(entry, dict) or not isinstance(entry.get('reason'), str) or entry['reason'] not in _REGISTRY_REFUSALS | STORAGE_REFUSALS | {
         'waiting_for_previous_ui', 'waiting_for_previous_service', 'waiting_for_new_listener',
         'coverage_unknown', 'waiting_for_admission', 'sealing', 'registry_uninitialized',
-        'partial_cut_waiting_for_recovery', 'installer_busy', 'private_store_unavailable',
+        'partial_cut_waiting_for_recovery', 'installer_busy', 'private_store_unavailable', 'device_cut_space_short',
     }:
         return None
     # A dead startup/supervisor cannot still be waiting or sealing. Keep an
@@ -828,6 +828,10 @@ def _reconciled_storage(held, gate, borrow, previous):
     if binding[:3] != origin or registry.identity != binding[-1]:
         raise processes.CoverageUnknown
     guard = admission.CutoverAdmissionGuard(gate, acquisition, borrow, holder, binding, registry)
+    if phase == 'predecessor':
+        from storage.device_move_space import move_has_space
+        if not move_has_space(registry.path, registry.path.parent / 'mobile'):
+            raise _Abandon('device_cut_space_short')
     token = admission._completed_handoff.set(guard)
     try:
         guard.require_live()
