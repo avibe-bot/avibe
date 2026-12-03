@@ -1019,12 +1019,12 @@ def test_the_testflight_workflow_runs_by_hand_from_master_and_scopes_its_secrets
     assert job["if"] == "github.ref == 'refs/heads/master'"
     assert job["needs"] == "source"
     steps = job["steps"]
-    shell = yaml.safe_load((ROOT / ".github/workflows/ios-shell.yml").read_text(encoding="utf-8"))
-    assert workflow["env"] == shell["env"]  # the same pinned Xcode
-    shell_pins = {step["uses"] for step in shell["jobs"]["gate-build"]["steps"] if "uses" in step}
+    gate_workflow = yaml.safe_load((ROOT / ".github/workflows/ios-gate.yml").read_text(encoding="utf-8"))
+    assert workflow["env"]["DEVELOPER_DIR"] == gate_workflow["env"]["DEVELOPER_DIR"]  # the same pinned Xcode
+    gate_pins = {step["uses"] for step in gate_workflow["jobs"]["gate-build"]["steps"] if "uses" in step}
     for step in steps:
         if step.get("uses", "").startswith(("actions/checkout@", "actions/setup-node@")):
-            assert step["uses"] in shell_pins
+            assert step["uses"] in gate_pins
 
     names = [step.get("name") for step in steps]
     order = [

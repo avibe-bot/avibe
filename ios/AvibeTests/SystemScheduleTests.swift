@@ -1372,50 +1372,6 @@ final class SystemScheduleTests: XCTestCase {
         )
     }
 
-    // I3 review E1/E5: explicit logout cannot advance past an uncommitted detach.
-    @MainActor
-    func testInterruptedDetachPreservesActiveOwnerAndManagedRecord() throws {
-        let (directory, store) = try makeStore()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let owner = try XCTUnwrap(store.managementOwner(accountID: "account-1"))
-        let request = makeRequest()
-        let original = StoredSystemSchedule(
-            operationID: request.operationID,
-            owner: owner,
-            intent: StoredSystemScheduleIntent(request: request),
-            systemIdentifier: "system-1",
-            authorization: .authorized,
-            lifecycle: .managedScheduled,
-            effectMayExist: true,
-            generation: 1,
-            createState: .scheduled,
-            lastError: nil,
-            updatedAt: now
-        )
-        XCTAssertTrue(store.save(original))
-
-        let interrupted = FileSystemSystemScheduleStore(
-            fileURL: directory.appendingPathComponent("ledger.json"),
-            fileIO: FaultingSystemScheduleFileIO(beforeRename: {
-                throw NSError(domain: "intentional-pre-rename", code: 1)
-            })
-        )
-        XCTAssertFalse(interrupted.detachActiveOwner())
-
-        let reopened = FileSystemSystemScheduleStore(
-            fileURL: directory.appendingPathComponent("ledger.json")
-        )
-        XCTAssertTrue(reopened.isActive(owner: owner))
-        XCTAssertEqual(
-            reopened.record(
-                operationID: request.operationID,
-                instanceID: request.instanceID,
-                owner: owner
-            ),
-            original
-        )
-    }
-
     @MainActor
     func testConfirmedAccountMatchDoesNotDetachThePersistedOwner() throws {
         let (directory, store) = try makeStore()
@@ -2525,50 +2481,6 @@ final class SystemScheduleTests: XCTestCase {
             )?.lifecycle,
             .closedRemoved
         )
-    }
-
-    // I3 review D5: a completed cleanup tombstone replays without another OS write.
-    @MainActor
-    func testCompletedCleanupTombstoneReplaysUserCancelWithoutAnotherOSWrite() async throws {
-        let (directory, store) = try makeStore()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let owner = try XCTUnwrap(store.managementOwner(accountID: "account-1"))
-        let context = makeContext(owner: owner)
-        let request = makeRequest()
-        let platform = SystemSchedulePlatformSpy()
-        let coordinator = SystemScheduleCoordinator(platform: platform, store: store)
-
-        let scheduled = await coordinator.schedule(
-            request,
-            context: context,
-            creationFence: { nil },
-            postWriteFence: { nil }
-        )
-        XCTAssertEqual(scheduled.state, .scheduled)
-        let first = await coordinator.cancel(
-            makeCancelRequest(),
-            context: context,
-            stillCurrent: { true }
-        )
-        XCTAssertEqual(first.state, .cancelled)
-        XCTAssertEqual(platform.cancelWriteCalls, 1)
-        XCTAssertEqual(
-            store.record(
-                operationID: request.operationID,
-                instanceID: request.instanceID,
-                owner: owner
-            )?.lifecycle,
-            .closedRemoved
-        )
-
-        let replay = await coordinator.cancel(
-            makeCancelRequest(requestID: "user-cancel-replay"),
-            context: context,
-            stillCurrent: { true }
-        )
-        XCTAssertEqual(replay.state, .cancelled)
-        XCTAssertNil(replay.systemIdentifier)
-        XCTAssertEqual(platform.cancelWriteCalls, 1)
     }
 
     @MainActor

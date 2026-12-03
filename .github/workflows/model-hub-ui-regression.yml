@@ -1,15 +1,32 @@
-name: Model Hub UI regression
+name: Nightly browser regression
+
+# Scheduled nightly Linux browser regression at 19:37 UTC (03:37 Beijing time
+# next day). Path `.github/workflows/model-hub-ui-regression.yml` is preserved
+# for run history and Watches.
+#
+# Runner budget:
+# - Hosted Linux (`ubuntu-latest`) ONLY — zero iOS/macOS simulator jobs.
+# - Single fixed workflow concurrency group (`nightly-browser-regression`,
+#   `cancel-in-progress: false`) across schedule, manual dispatch, and retries so
+#   overlapping runs never race or cancel an active run.
+# - Hard 3-stage `needs` serialization:
+#     1. `model-hub-ui` (1 runner)
+#     2. `pet-mini` (`max-parallel: 2`, `fail-fast: false`)
+#     3. `browser-nightly` (`max-parallel: 2`, `fail-fast: false`)
+#   So at most 2 hosted Linux runners are occupied simultaneously across the
+#   entire workflow, a failure in an earlier stage still collects evidence from
+#   later stages, and true cancellation stops later stages from starting.
 
 on:
   schedule:
-    - cron: "37 4 * * *"
+    - cron: "37 19 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: model-hub-ui-regression
+  group: nightly-browser-regression
   cancel-in-progress: false
 
 env:
@@ -30,16 +47,19 @@ jobs:
           cache-dependency-path: ui/package-lock.json
 
       - name: Install UI dependencies
+        timeout-minutes: 10
         working-directory: ui
         run: npm ci
 
       - name: Install Chromium
+        timeout-minutes: 10
         working-directory: ui
         run: npx playwright install --with-deps chromium
 
       # Only suites no pull request lane runs (lint.yml ui-browser-checks):
       # the provider suite runs in browser-nightly below.
       - name: Run Model Catalog browser regression
+        timeout-minutes: 15
         working-directory: ui
         run: npm run test:model-catalog
 
@@ -54,6 +74,8 @@ jobs:
 
   pet-mini:
     name: pet-mini (${{ matrix.project }} ${{ matrix.shard }})
+    needs: [model-hub-ui]
+    if: ${{ !cancelled() && (needs.model-hub-ui.result == 'success' || needs.model-hub-ui.result == 'failure') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # Browsers and their OS libraries are baked in: no runtime apt/mirror
@@ -66,6 +88,7 @@ jobs:
         shell: bash
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         include:
           - project: chromium
@@ -90,6 +113,7 @@ jobs:
           cache-dependency-path: ui/package-lock.json
 
       - name: Install UI dependencies
+        timeout-minutes: 10
         working-directory: ui
         run: npm ci
 
@@ -109,6 +133,7 @@ jobs:
           JS
 
       - name: Run pet-mini (${{ matrix.project }} ${{ matrix.shard }})
+        timeout-minutes: 30
         working-directory: ui
         run: |
           # Preserve ui/playwright.pet-mini.config.ts workers/retries and fail-fast exit status.
@@ -132,6 +157,8 @@ jobs:
 
   browser-nightly:
     name: browser-nightly (${{ matrix.shard }})
+    needs: [model-hub-ui, pet-mini]
+    if: ${{ !cancelled() && needs.model-hub-ui.result != 'cancelled' && (needs.pet-mini.result == 'success' || needs.pet-mini.result == 'failure') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # Browsers and their OS libraries are baked in: no runtime apt/mirror
@@ -144,6 +171,7 @@ jobs:
         shell: bash
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         include:
           - shard: chat-scroll-and-selection
@@ -190,6 +218,7 @@ jobs:
           cache-dependency-path: ui/package-lock.json
 
       - name: Install UI dependencies
+        timeout-minutes: 10
         working-directory: ui
         run: npm ci
 
@@ -209,6 +238,7 @@ jobs:
           JS
 
       - name: Run nightly browser suites (${{ matrix.shard }})
+        timeout-minutes: 30
         working-directory: ui
         run: |
           # Time the entire npm command (including built-app preparation), not

@@ -261,18 +261,15 @@ def test_a_rerun_that_fails_again_fails_the_step(tmp_path: Path) -> None:
 
 
 def test_the_stall_evidence_is_uploaded_for_the_weekly_count() -> None:
-    workflow = yaml.safe_load((ROOT / ".github/workflows/ios-shell.yml").read_text(encoding="utf-8"))
-    steps = workflow["jobs"]["pr-native"]["steps"]
-    upload, = [step for step in steps if step.get("name") == "Upload simulator stall evidence"]
-    assert upload["if"] == "${{ always() }}"
-    assert upload["with"]["name"] == "ios-simulator-stall"
-    assert upload["with"]["path"] == "${{ runner.temp }}/ios-simulator-stall.txt"
-    assert upload["with"]["if-no-files-found"] == "ignore"
-    test_step, = [step for step in steps if step.get("id") == "native"]
-    assert steps.index(test_step) < steps.index(upload)
-    # The 4-shard master gate never runs automatic stall retries.
-    for job_name in ("gate-build", "gate-shard", "gate-verdict"):
-        assert "xctest_stall_retry" not in yaml.safe_dump(workflow["jobs"][job_name])
+    # The trusted 4-shard ios-gate workflow runs zero automatic stall retries,
+    # and lint.yml runs no iOS simulator jobs at all.
+    ios_gate = yaml.safe_load((ROOT / ".github/workflows/ios-gate.yml").read_text(encoding="utf-8"))
+    assert set(ios_gate["jobs"]) == {"prepare", "gate-build", "gate-shard", "ios-gate-verdict"}
+    for job_name, job in ios_gate["jobs"].items():
+        assert "xctest_stall_retry" not in yaml.safe_dump(job), job_name
+    lint = yaml.safe_load((ROOT / ".github/workflows/lint.yml").read_text(encoding="utf-8"))
+    assert "ios-shell" not in lint["jobs"]
+    assert "advisory-ios" not in lint["jobs"]
 
 
 def test_the_weekly_count_groups_reruns_by_iso_week() -> None:

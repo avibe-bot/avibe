@@ -14,21 +14,37 @@ release gate, `scripts/ci_release_backstop.py`, before any build, signing, or
 publication path. It resolves the tag to its exact source SHA and requires
 proof about that SHA. The proof depends on the tag.
 
-### Stable and every other tag: the full master backstop
+### Stable and every other tag: the full master backstop and trusted iOS RC candidate proof
 
-Require a successful **full master backstop at the exact candidate SHA**.
-`lint.yml` runs that full pass after master pushes, including iOS, desktop,
-browser, installer, web-fetch and Windows checks. A running pass finishes; only
-the newest pending master pass waits. See
-[CI scope and routing](plans/ci-affected-routing.md). The PR-only iOS
-NavigationPolicyTests quarantine (#3418) does not relax this release gate:
-iOS must pass in the exact full master run, even while its PR check is advisory.
+Require **both**:
+
+1. A successful **full master backstop at the exact candidate SHA** (`lint.yml`
+   on `master`, `push` or `workflow_dispatch`, `master-full-backstop` green).
+   `lint.yml` runs the non-iOS full pass after master pushes, including desktop,
+   browser, installer, web-fetch, and Windows checks. A running pass finishes;
+   only the newest pending master pass waits. See
+   [CI scope and routing](plans/ci-affected-routing.md).
+2. A passing **trusted iOS RC candidate proof** from `.github/workflows/ios-gate.yml`
+   (`name: ios-gate`, `mode=rc`, `workflow_dispatch` only) on `refs/heads/master`
+   for that exact 40-character candidate `source_sha`, verified by the shared
+   checker (`scripts/ios_candidate_proof.py`, imported by both
+   `scripts/ci_release_backstop.py` and `scripts/testflight_source_gate.py`).
+   The proof binds the trusted workflow path/ref, `workflow_dispatch` event,
+   `mode=rc`, exact candidate `source_sha` (distinct from `workflow_dispatch`'s
+   `run.head_sha`), exact `run_id` + `run_attempt`, all four `gate-shard (0..3)`
+   jobs, `gate-build`, and `ios-gate-verdict` with every assigned RC candidate
+   method (284 exact IDs under Slice A, plus any dormant methods restored when
+   `DeviceChannelRelease.shipsV1` or `TurnActivityCoordinator.shipsLockScreenProgress`
+   turns on) passing on the first run (no skips, duplicates, missing methods,
+   or retries).
+   `optional-pr` dispatches and a green non-iOS `master-full-backstop` without
+   an `ios-gate` `mode=rc` proof never certify a release candidate.
 
 A green PR head, another SHA's full run, or a missing/coalesced run is not
-proof. Select a full-green master SHA; wait for its current full pass, or rerun
-its existing master backstop. Manual full validation is available on master.
-Historical runs with no explicit full-backstop certificate are not assumed
-equivalent.
+proof. Select a master SHA whose non-iOS `master-full-backstop` is green and
+dispatch `ios-gate.yml` (`mode=rc`, `source_sha=<40-hex>`) from `master` before
+cutting the tag. Historical pre-cutover commits without `.github/workflows/ios-gate.yml`
+retain their prior single-run backstop rule.
 
 This is the gate for every release tag, stable `v*` and GitHub-only
 `gh-vX.Y.ZrcN` alike, in Stage 1, Stage 2 and `Publish to PyPI` as defined on
@@ -56,8 +72,10 @@ GH_TOKEN="$(gh auth token)" python3 scripts/ci_release_backstop.py \
 ```
 
 **The one RC exception (Product's plain override).** It is an accepted risk,
-not evidence. When exactly one full-backstop job never got a runner, an RC may
-still ship with Product's go:
+not evidence. When exactly one non-iOS `master-full-backstop` job never got a
+runner, an RC may still ship with Product's go. This existing override covers
+only a single unstarted non-iOS backstop job; it can **never** substitute for
+the trusted `ios-gate` `mode=rc` candidate proof:
 
 1. Before using it, the operator confirms by hand, on the tag SHA's own full
    run, that the named job is the only one not green and that it never started

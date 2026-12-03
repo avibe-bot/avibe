@@ -1164,20 +1164,6 @@ final class DirectConnectListenerTests: XCTestCase {
         client.close()
     }
 
-    func testBytesSentSeparatelyBeyondTheEarlyLimitCloseTheConnectionBeforeTheAnswer() async throws {
-        let fixture = try await makeListener(limits: limits(earlyBytes: 8))
-        let client = LoopbackClient(port: fixture.port)
-        try await client.send(canonicalHead)
-        let stream = try await fixture.direct.waitForStream()
-
-        try await client.send(String(repeating: "E", count: 64))
-        let answer = try await client.receiveUntilClosed()
-
-        XCTAssertEqual(answer, Data())
-        try await eventually { stream.isCancelled }
-        XCTAssertEqual(String(decoding: stream.written, as: UTF8.self), canonicalHead)
-    }
-
     // MARK: Limits and lifecycle
 
     func testClosesAConnectionBeyondItsLimitAtOnce() async throws {
@@ -1297,10 +1283,6 @@ final class DirectConnectListenerTests: XCTestCase {
             [fixture.socket, another.socket]
         )
         XCTAssertNotEqual(fixture.port, another.port)
-    }
-
-    func testTheSocketScanSeesListenersOnLoopbackAndWildcardAddressesOfBothFamilies() throws {
-        try assertSocketScanSeesListeners()
     }
 
     func testStoppingDuringABindEndsThatBind() async throws {

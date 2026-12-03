@@ -5,7 +5,7 @@ import hashlib
 import re
 
 from scripts.ci_docs_only import Scope, WINDOWS_CONTROL_IPC_PATHS
-from scripts.ci_scope import DESKTOP_CONTRACTS, IOS_CONTRACTS
+from scripts.ci_scope import DESKTOP_CONTRACTS
 from scripts.ci_targeted_paths import matched_proofs
 
 LINUX = frozenset(('ruff', 'unit-test-shards', 'ui-checks', 'ui-tests', 'show-router-integration',
@@ -17,7 +17,6 @@ PROOFS = {
     'migration': {'install-upgrade-shards'},  # Linux floor already exercises the previous published reader/writer.
     'engine-wire': {'model-hub-hosted-wire'},
     'desktop': {'desktop-shell'},
-    'ios': {'ios-shell'},
     'shared': {'manifest-consistency'},  # The Linux floor also builds the wheel and UIs.
 }
 EXTRA = frozenset().union(*PROOFS.values())
@@ -74,8 +73,6 @@ def path_groups(path: str) -> set[str]:
         groups.add('engine-wire')
     if p in {'scripts/desktop_release.py', 'scripts/check-restricted-entitlement-refusal.sh'}:
         groups.add('desktop')
-    if p.startswith('packaging/iroh-apple/'):
-        groups.add('ios')
     if IDENTITY.search(p) or p in WINDOWS_CONTROL_IPC_PATHS or p in {
         'core/control_ipc.py', 'core/private_fs.py', 'tests/test_control_ipc.py',
     }:
@@ -88,8 +85,6 @@ def path_groups(path: str) -> set[str]:
         groups.add('migration')
     if path.startswith(DESKTOP_CONTRACTS) or any(s in p for s in ('updater', 'auto_update', 'signing', 'codesign', 'notariz')):
         groups.add('desktop')
-    if path.startswith(IOS_CONTRACTS) or p.endswith('.swift'):
-        groups.add('ios')
     if SHARED.search(p) or p.startswith(('.github/', 'patches/', 'scripts/ci_')) or 'release' in p or p in ('hatch_build.py', 'hatch_exact_peer.py'):
         groups.add('shared')
     return groups
@@ -125,17 +120,11 @@ def _standard_portfolio(paths: tuple[str, ...]) -> tuple[set[str], set[str]]:
     } for p in paths)
     if not named:
         return ({'desktop'}, set(LINUX | PROOFS['desktop'])) if desktop else (set(), set(LINUX))
-    if named == {'ios-app'}:
-        # App build inputs require the simulator, not unrelated historical heuristics.
-        groups = {'ios', 'desktop'} if desktop else {'ios'}
-        return groups, set(LINUX).union(*(PROOFS[g] for g in groups))
     groups = set().union(*(path_groups(p) for p in paths))
     if desktop:
         groups.add('desktop')
     if named & {'engine-publication', 'manifest-guard'}:
         groups.add('shared')
-    if 'ios-app' in named:
-        groups.add('ios')
     # Named inputs that the old path heuristic did not recognize in isolation.
     if 'updater-ui' in named:
         groups.add('desktop')

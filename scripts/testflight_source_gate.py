@@ -10,19 +10,19 @@ A commit may be built, signed and uploaded only when:
   SHA (``push`` or ``workflow_dispatch``) whose latest attempt concluded
   ``success`` with ``master-full-backstop`` green. A cancelled or unfinished
   run never counts;
-- that exact run and attempt satisfy the iOS gate declared by that exact
-  commit's ``.github/workflows/ios-shell.yml``:
-  - for the 4-shard method gate: unique completed ``success`` for
-    ``ios-shell / gate-verdict``, ``ios-shell / gate-build``, and all four
-    ``ios-shell / gate-shard (0..3)`` jobs plus ``master-full-backstop`` in the
-    exact same run, attempt, and head SHA, with no legacy
-    ``ios-shell / simulator`` job present;
-  - for pre-cutover legacy commits: unique completed ``success`` for
-    ``ios-shell / simulator`` (and no ``ios-shell / gate-verdict`` present).
-  Unknown workflow topologies fail closed.
+- and its iOS candidate proof is green:
+  - for commits carrying ``.github/workflows/ios-gate.yml``: a passing trusted
+    ``ios-gate.yml`` ``mode=rc`` ``workflow_dispatch`` run on ``master``
+    verified by the shared ``scripts/ios_candidate_proof.py`` checker (exact
+    ``source_sha``, exact run/attempt jobs ``gate-build``, ``gate-shard (0..3)``,
+    ``ios-gate-verdict``, and exact-attempt ``ios-gate-rc-proof-<attempt>``
+    artifact). ``optional-pr`` runs never qualify;
+  - for pre-cutover legacy commits carrying ``.github/workflows/ios-shell.yml``
+    (without ``ios-gate.yml``): unique completed ``success`` for
+    ``ios-shell / simulator`` in that exact ``lint`` run and attempt.
 
-There is no exception path. The gate prints the run and attempt it trusted and
-fails closed on anything it cannot read.
+There is no exception path. The gate prints the runs and attempts it trusted
+and fails closed on anything it cannot read.
 """
 
 from __future__ import annotations
@@ -37,14 +37,13 @@ from typing import Any
 
 try:
     from scripts import ci_release_backstop as backstop
+    from scripts import ios_candidate_proof as ios_proof
 except ImportError:  # run as `python scripts/testflight_source_gate.py`
     import ci_release_backstop as backstop
+    import ios_candidate_proof as ios_proof
 
 IOS_JOB = "ios-shell / simulator"
 LEGACY_IOS_JOB = IOS_JOB
-GATE_BUILD_JOB = "ios-shell / gate-build"
-GATE_SHARD_JOBS = tuple(f"ios-shell / gate-shard ({index})" for index in range(4))
-GATE_VERDICT_JOB = "ios-shell / gate-verdict"
 IOS_SHELL_WORKFLOW = ".github/workflows/ios-shell.yml"
 
 LEGACY_JOB_TOPOLOGIES = frozenset({
@@ -52,10 +51,6 @@ LEGACY_JOB_TOPOLOGIES = frozenset({
     frozenset({"route", "simulator"}),
     frozenset({"simulator", "pr-shard", "pr-full-inputs", "pr-full-verdict"}),
 })
-FOUR_SHARD_REQUIRED_JOB_IDS = frozenset({"gate-build", "gate-shard", "gate-verdict"})
-FOUR_SHARD_ALLOWED_JOB_IDS = FOUR_SHARD_REQUIRED_JOB_IDS | frozenset(
-    {"pr-native", "pr-shard", "pr-full-inputs", "pr-full-verdict"}
-)
 
 INPUT_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _JOB_KEY_RE = re.compile(r"^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$")
@@ -74,8 +69,17 @@ class SourceProof:
     event: str
     ios_job_id: int
     ios_job_name: str = LEGACY_IOS_JOB
+    ios_gate_run_id: int | None = None
+    ios_gate_run_attempt: int | None = None
 
     def line(self) -> str:
+        if self.ios_gate_run_id is not None:
+            return (
+                f"TestFlight source {self.source_sha} verified: it is on master; non-iOS full master "
+                f"backstop run {self.run_id} attempt {self.run_attempt} (event {self.event}) succeeded, "
+                f"and trusted ios-gate RC run {self.ios_gate_run_id} attempt {self.ios_gate_run_attempt} "
+                f"({self.ios_job_name}) succeeded."
+            )
         return (
             f"TestFlight source {self.source_sha} verified: it is on master; full master backstop "
             f"run {self.run_id} attempt {self.run_attempt} (event {self.event}) succeeded, "
@@ -119,29 +123,13 @@ def _parse_workflow_jobs(workflow_text: str) -> dict[str, str]:
 
 
 def classify_ios_shell_workflow(workflow_text: str) -> str:
-    """Classify the exact commit's ios-shell.yml topology; fail closed on unknown layouts."""
+    """Classify a pre-cutover commit's ios-shell.yml topology; fail closed on unknown layouts."""
     jobs = _parse_workflow_jobs(workflow_text)
     job_ids = frozenset(jobs)
-    if "simulator" in job_ids:
-        if job_ids in LEGACY_JOB_TOPOLOGIES:
-            return "legacy"
-        raise TestFlightSourceError(
-            f"unknown or mixed {IOS_SHELL_WORKFLOW} topology: {sorted(job_ids)}"
-        )
-    if FOUR_SHARD_REQUIRED_JOB_IDS <= job_ids <= FOUR_SHARD_ALLOWED_JOB_IDS:
-        build_body = jobs["gate-build"]
-        shard_body = jobs["gate-shard"]
-        verdict_body = jobs["gate-verdict"]
-        if (
-            "python3 -m ios.scripts.method_gate prepare" in build_body
-            and "shard: [0, 1, 2, 3]" in shard_body
-            and "python3 -m ios.scripts.method_gate collect" in shard_body
-            and "needs: [gate-build, gate-shard]" in verdict_body
-            and "python3 -m ios.scripts.method_gate verdict" in verdict_body
-        ):
-            return "four-shard-gate"
+    if "simulator" in job_ids and job_ids in LEGACY_JOB_TOPOLOGIES:
+        return "legacy"
     raise TestFlightSourceError(
-        f"unknown {IOS_SHELL_WORKFLOW} workflow topology: {sorted(job_ids)}"
+        f"unknown or unsupported {IOS_SHELL_WORKFLOW} topology: {sorted(job_ids)}"
     )
 
 
@@ -163,187 +151,171 @@ def _fetch_ios_shell_workflow(api: backstop.GitHubApi, sha: str) -> str:
         raise TestFlightSourceError(f"could not decode {IOS_SHELL_WORKFLOW} at {sha}") from None
 
 
-def _require_exact_job(
+def _attempt_jobs(api: backstop.GitHubApi, run_id: int, run_attempt: int) -> list[dict[str, Any]]:
+    return backstop._paged(api, f"actions/runs/{run_id}/attempts/{run_attempt}/jobs", query={})
+
+
+def _exact_attempt_number(run: dict[str, Any]) -> int | None:
+    attempt = run.get("run_attempt")
+    if isinstance(attempt, int) and not isinstance(attempt, bool) and attempt >= 1:
+        return attempt
+    return None
+
+
+def _succeeded_unique_job(
     jobs: list[dict[str, Any]],
-    *,
     name: str,
-    sha: str,
+    *,
     run_id: int,
     run_attempt: int,
-) -> dict[str, Any]:
-    matches = [job for job in jobs if job.get("name") == name]
-    if len(matches) != 1:
-        raise TestFlightSourceError(
-            f"run {run_id} attempt {run_attempt} for {sha} has {len(matches)} {name!r} jobs; "
-            "exactly one must succeed"
-        )
-    job = matches[0]
-    if job.get("status") != "completed" or job.get("conclusion") != "success":
-        raise TestFlightSourceError(
-            f"run {run_id} attempt {run_attempt} for {sha}: {name} is "
-            f"{job.get('status')}/{job.get('conclusion')}, not success"
-        )
-    job_run_id = job.get("run_id")
-    job_attempt = job.get("run_attempt")
-    job_sha = job.get("head_sha")
+    head_sha: str,
+) -> int | None:
+    matching = [job for job in jobs if job.get("name") == name]
+    if len(matching) != 1:
+        return None
+    job = matching[0]
+    job_id = job.get("id")
     if (
-        type(job_run_id) is not int
-        or job_run_id != run_id
-        or type(job_attempt) is not int
-        or job_attempt != run_attempt
-        or not isinstance(job_sha, str)
-        or job_sha.lower() != sha
+        job.get("status") != "completed"
+        or job.get("conclusion") != "success"
+        or not isinstance(job_id, int)
+        or isinstance(job_id, bool)
     ):
+        return None
+    job_run_id = job.get("run_id")
+    if job_run_id is not None and job_run_id != run_id:
         raise TestFlightSourceError(
-            f"run {run_id} attempt {run_attempt} for {sha}: {name} job identity mismatch "
-            f"(run_id={job_run_id!r}, run_attempt={job_attempt!r}, head_sha={job_sha!r})"
+            f"job identity mismatch on {name!r}: run_id={job_run_id!r} != {run_id}"
         )
-    return job
+    job_attempt = job.get("run_attempt")
+    if job_attempt is not None and job_attempt != run_attempt:
+        raise TestFlightSourceError(
+            f"job identity mismatch on {name!r}: run_attempt={job_attempt!r} != {run_attempt}"
+        )
+    job_sha = job.get("head_sha")
+    if job_sha is not None and (not isinstance(job_sha, str) or job_sha.lower() != head_sha):
+        raise TestFlightSourceError(
+            f"job identity mismatch on {name!r}: head_sha={job_sha!r} != {head_sha}"
+        )
+    return job_id
 
 
-def _prove_legacy(api: backstop.GitHubApi, sha: str, proof: backstop.BackstopProof) -> SourceProof:
-    if type(proof.run_attempt) is not int or proof.run_attempt < 1:
-        raise TestFlightSourceError(f"run {proof.run_id} for {sha} has invalid run_attempt {proof.run_attempt!r}")
+def _verify_master_backstop_run(api: backstop.GitHubApi, sha: str) -> tuple[int, int, str, list[dict[str, Any]]]:
+    for run in backstop._candidate_runs(api, sha):
+        run_id = run.get("id")
+        if not isinstance(run_id, int) or isinstance(run_id, bool):
+            continue
+        if run.get("status") != "completed" or run.get("conclusion") != "success":
+            continue
+        attempt = _exact_attempt_number(run)
+        if attempt is None:
+            raise TestFlightSourceError(
+                f"full master backstop run {run_id} has invalid run_attempt={run.get('run_attempt')!r}"
+            )
+        jobs = _attempt_jobs(api, run_id, attempt)
+        if _succeeded_unique_job(
+            jobs, backstop.TERMINAL_JOB, run_id=run_id, run_attempt=attempt, head_sha=sha,
+        ) is None:
+            continue
+        return run_id, attempt, str(run.get("event")), jobs
+    raise TestFlightSourceError(
+        f"No green full master backstop ({backstop.TERMINAL_JOB}) found for exact source SHA {sha}; "
+        "wait for or run the master backstop at that SHA before uploading to TestFlight."
+    )
+
+
+def prove_source(api: backstop.GitHubApi, *, source_sha: str) -> SourceProof:
+    sha = check_input(source_sha)
     try:
-        jobs = backstop._paged(
-            api,
-            f"actions/runs/{proof.run_id}/attempts/{proof.run_attempt}/jobs",
-            query={},
-        )
+        backstop._require_on_master(api, sha)
     except backstop.ReleaseBackstopError as error:
         raise TestFlightSourceError(str(error)) from None
-    if any(
-        isinstance(job.get("name"), str) and job["name"].startswith("ios-shell / gate-")
-        for job in jobs
-    ):
-        raise TestFlightSourceError(
-            f"run {proof.run_id} attempt {proof.run_attempt} for {sha} mixes legacy {LEGACY_IOS_JOB!r} with {GATE_VERDICT_JOB!r}"
+
+    try:
+        uses_ios_gate = ios_proof.has_ios_gate_workflow(api, sha)
+    except (backstop.ReleaseBackstopError, ios_proof.IosCandidateProofError) as error:
+        raise TestFlightSourceError(str(error)) from None
+
+    try:
+        run_id, attempt, event, jobs = _verify_master_backstop_run(api, sha)
+    except backstop.ReleaseBackstopError as error:
+        raise TestFlightSourceError(str(error)) from None
+
+    if uses_ios_gate:
+        try:
+            rc = ios_proof.prove_ios_candidate(api, repository=api.repository, source_sha=sha)
+        except (backstop.ReleaseBackstopError, ios_proof.IosCandidateProofError) as error:
+            raise TestFlightSourceError(str(error)) from None
+        return SourceProof(
+            source_sha=sha,
+            run_id=run_id,
+            run_attempt=attempt,
+            event=event,
+            ios_job_id=rc.verdict_job_id,
+            ios_job_name=rc.verdict_job,
+            ios_gate_run_id=rc.run_id,
+            ios_gate_run_attempt=rc.run_attempt,
         )
-    _require_exact_job(
-        jobs,
-        name=backstop.TERMINAL_JOB,
-        sha=sha,
-        run_id=proof.run_id,
-        run_attempt=proof.run_attempt,
+
+    # Pre-cutover legacy commits without ios-gate.yml must still prove unique ios-shell / simulator.
+    workflow_text = _fetch_ios_shell_workflow(api, sha)
+    classify_ios_shell_workflow(workflow_text)
+    sim_id = _succeeded_unique_job(
+        jobs, LEGACY_IOS_JOB, run_id=run_id, run_attempt=attempt, head_sha=sha,
     )
-    job = _require_exact_job(
-        jobs,
-        name=LEGACY_IOS_JOB,
-        sha=sha,
-        run_id=proof.run_id,
-        run_attempt=proof.run_attempt,
-    )
-    job_id = job.get("id")
+    if sim_id is None:
+        raise TestFlightSourceError(
+            f"No green full master backstop with {LEGACY_IOS_JOB} found for legacy source SHA {sha}."
+        )
     return SourceProof(
         source_sha=sha,
-        run_id=proof.run_id,
-        run_attempt=proof.run_attempt,
-        event=proof.event,
-        ios_job_id=job_id if isinstance(job_id, int) else 0,
+        run_id=run_id,
+        run_attempt=attempt,
+        event=event,
+        ios_job_id=sim_id,
         ios_job_name=LEGACY_IOS_JOB,
     )
 
 
-def _prove_four_shard_gate(api: backstop.GitHubApi, sha: str, proof: backstop.BackstopProof) -> SourceProof:
-    if type(proof.run_attempt) is not int or proof.run_attempt < 1:
-        raise TestFlightSourceError(f"run {proof.run_id} for {sha} has invalid run_attempt {proof.run_attempt!r}")
-    try:
-        jobs = backstop._paged(
-            api,
-            f"actions/runs/{proof.run_id}/attempts/{proof.run_attempt}/jobs",
-            query={},
-        )
-    except backstop.ReleaseBackstopError as error:
-        raise TestFlightSourceError(str(error)) from None
-
-    if any(job.get("name") == LEGACY_IOS_JOB for job in jobs):
-        raise TestFlightSourceError(
-            f"run {proof.run_id} attempt {proof.run_attempt} for {sha} unexpectedly includes legacy {LEGACY_IOS_JOB!r}"
-        )
-    expected_gate_jobs = {GATE_BUILD_JOB, *GATE_SHARD_JOBS, GATE_VERDICT_JOB}
-    extra_gate_jobs = sorted(
-        {
-            str(job.get("name"))
-            for job in jobs
-            if isinstance(job.get("name"), str)
-            and job["name"].startswith("ios-shell / gate-")
-            and job["name"] not in expected_gate_jobs
-        }
-    )
-    if extra_gate_jobs:
-        raise TestFlightSourceError(
-            f"run {proof.run_id} attempt {proof.run_attempt} for {sha} has unexpected iOS gate jobs: {extra_gate_jobs}"
-        )
-
-    _require_exact_job(
-        jobs,
-        name=backstop.TERMINAL_JOB,
-        sha=sha,
-        run_id=proof.run_id,
-        run_attempt=proof.run_attempt,
-    )
-    for name in (GATE_BUILD_JOB, *GATE_SHARD_JOBS):
-        _require_exact_job(
-            jobs,
-            name=name,
-            sha=sha,
-            run_id=proof.run_id,
-            run_attempt=proof.run_attempt,
-        )
-    verdict_job = _require_exact_job(
-        jobs,
-        name=GATE_VERDICT_JOB,
-        sha=sha,
-        run_id=proof.run_id,
-        run_attempt=proof.run_attempt,
-    )
-    job_id = verdict_job.get("id")
-    return SourceProof(
-        source_sha=sha,
-        run_id=proof.run_id,
-        run_attempt=proof.run_attempt,
-        event=proof.event,
-        ios_job_id=job_id if isinstance(job_id, int) else 0,
-        ios_job_name=GATE_VERDICT_JOB,
-    )
+def prove(api: backstop.GitHubApi, source_sha: str) -> SourceProof:
+    return prove_source(api, source_sha=source_sha)
 
 
-def prove(api: backstop.GitHubApi, value: str) -> SourceProof:
-    sha = check_input(value)
-    try:
-        backstop._require_on_master(api, sha)
-    except backstop.ReleaseBackstopError as error:
-        # The backstop words this for an RC; an unreadable or unknown commit keeps its reason.
-        reason = "" if "is not on" in str(error) else f" ({error})"
-        raise TestFlightSourceError(f"{sha} is not on master{reason}") from None
-    try:
-        proof = backstop.prove_backstop_sha(api, source_sha=sha)
-    except backstop.ReleaseBackstopError as error:
-        raise TestFlightSourceError(str(error)) from None
-    topology = classify_ios_shell_workflow(_fetch_ios_shell_workflow(api, sha))
-    if topology == "legacy":
-        return _prove_legacy(api, sha, proof)
-    return _prove_four_shard_gate(api, sha, proof)
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", ""))
+    parser.add_argument("--source-sha", required=True, help="Full 40-character master commit SHA to build")
+    parser.add_argument("--token", default=os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN", ""))
+    return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", ""))
-    parser.add_argument("--source-sha", default=os.environ.get("SOURCE_SHA", ""))
-    parser.add_argument("--token", default=os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN", ""))
-    args = parser.parse_args(argv)
+    args = _parser().parse_args(argv)
     try:
-        sha = check_input(args.source_sha)
         api = backstop.GitHubApi(args.repository, args.token)
-        proof = prove(api, sha)
-    except (TestFlightSourceError, backstop.ReleaseBackstopError) as error:
+        proof = prove_source(api, source_sha=args.source_sha)
+    except (backstop.ReleaseBackstopError, TestFlightSourceError) as error:
         print(f"::error::{error}", file=sys.stderr)
         return 1
     print(proof.line())
-    output = os.environ.get("GITHUB_OUTPUT")
-    if output:
-        with open(output, "a", encoding="utf-8") as handle:
-            handle.write(f"source_sha={proof.source_sha}\nrun_id={proof.run_id}\nrun_attempt={proof.run_attempt}\n")
+    outputs = [
+        f"source_sha={proof.source_sha}",
+        f"run_id={proof.run_id}",
+        f"run_attempt={proof.run_attempt}",
+        f"ios_job_id={proof.ios_job_id}",
+        f"ios_job_name={proof.ios_job_name}",
+    ]
+    if proof.ios_gate_run_id is not None:
+        outputs.append(f"ios_gate_run_id={proof.ios_gate_run_id}")
+        outputs.append(f"ios_gate_run_attempt={proof.ios_gate_run_attempt}")
+    github_output = os.environ.get("GITHUB_OUTPUT")
+    if github_output:
+        with open(github_output, "a", encoding="utf-8") as output:
+            output.write("".join(f"{line}\n" for line in outputs))
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as handle:
+            handle.write(f"{proof.line()}\n")
     return 0
 
 

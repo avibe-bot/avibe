@@ -27,7 +27,7 @@ FAST_JOBS = (
 )
 PR_TEST_JOBS = ("unit-test-shards", "ui-tests", "scenario-evidence", "model-hub-hosted-wire")
 HEAVY_JOBS = (
-    "ui-browser-checks", "ios-shell", "desktop-shell", "install-upgrade-shards",
+    "ui-browser-checks", "desktop-shell", "install-upgrade-shards",
     "web-fetch-runtime", "web-fetch-macos", "windows-install-smoke-runners",
     "windows-agent", "windows-model-hub", "windows-control-ipc", "model-hub-lifecycle-native",
 )
@@ -36,7 +36,7 @@ GATES = {
     "unit-tests": (
         "unit-test-shards", "scenario-evidence", "ui-checks", "ui-tests",
         "ui-browser-checks", "model-hub-hosted-wire", "model-hub-lifecycle-native", "manifest-consistency",
-        "python-smoke", "ios-shell", "desktop-shell",
+        "python-smoke", "desktop-shell",
         "ruff", "show-router-integration",
         "build-linux-artifacts", "migration-release-guard", "npm-wrapper",
     ),
@@ -55,21 +55,6 @@ KNOWN_FILES = {"main.py", "AGENTS.md", "VISION.md", "VISION_ZH.md", "SECURITY.md
 # These can change dependency resolution, generated paths, or the runner itself.
 SHARED_INPUTS = (".github/", "scripts/", "npm/", "patches/")
 NATIVE_UI = ("ui/src/lib/native", "ui/src/lib/useNative", "ui/src/mobile/")
-IOS_CONTRACTS = ("ios/", *NATIVE_UI, "vibe/data/", "vibe/message_types.json",
-                 "assets/mascot/cloud-tuanzi-v2.png")
-# PRs that change the 4-shard method gate, its runtime/verifier dependencies, or
-# nightly wiring must exercise the real 4-shard gate rather than pr-native.
-IOS_METHOD_GATE_INPUTS = frozenset({
-    ".github/workflows/ios-shell.yml",
-    ".github/workflows/ios-nightly.yml",
-    "ios/scripts/method_gate.py",
-    "ios/scripts/method_gate_plan.py",
-    "ios/scripts/pr_xctest_shards.py",
-    "ios/scripts/show_home_fixture.py",
-    "ios/ci/reviewed-tests.tsv",
-    "ios/ci/test-owners.tsv",
-    "scripts/ci_native_pr_tests.py",
-})
 # The page desktop-shell's composer caret probe loads, and the composer it guards.
 COMPOSER_CARET = (
     "ui/src/components/workbench/Composer.tsx", "ui/src/components/workbench/MentionEditor.tsx",
@@ -137,7 +122,6 @@ def heavy_routes(scope: Scope) -> dict[str, str]:
     installer = affected(INSTALL_INPUTS)
     return {
         "ui-browser-checks": scope.browser,
-        "ios-shell": affected(IOS_CONTRACTS),
         "desktop-shell": ("run" if "tests/test_windows_driver_source_harness.py" in scope.paths
                           else affected(DESKTOP_CONTRACTS)),
         "install-upgrade-shards": affected((*INSTALL_INPUTS, "vibe/ui_network_access.py", "tests/test_ui_listener_lifecycle.py")),
@@ -167,9 +151,6 @@ def make_plan(mode: str, scope: Scope | None = None) -> dict:
             raise ValueError("PR routing needs a complete change classification")
         docs_only = scope.docs_only and scope.routable and bool(scope.paths)
         jobs.update(heavy_routes(scope))
-        # #3418: keep PR iOS failures visible but advisory in its own workflow.
-        # The main workflow's reusable iOS job belongs to the full backstop only.
-        jobs["ios-shell"] = "skip"
         if docs_only:
             jobs = dict.fromkeys(PRODUCERS, "skip")
     return {"mode": mode, "docs_only": docs_only, "jobs": jobs}
@@ -190,8 +171,6 @@ def validate_plan(plan: object) -> dict:
             raise ValueError("Narrative-only PR must explicitly skip every producer")
     elif any(jobs[job] != "run" for job in (*FAST_JOBS, *PR_TEST_JOBS)):
         raise ValueError("Non-narrative PR must run every cheap Linux check")
-    if plan['mode'] == 'PR' and jobs['ios-shell'] != 'skip':
-        raise ValueError('The PR simulator is advisory; master requires the real result')
     return plan
 
 
@@ -327,7 +306,6 @@ def main() -> int:
     commands = parser.add_mutually_exclusive_group()
     commands.add_argument('--portfolio-gate', choices=['fast-gate', 'sensitive-proof'])
     commands.add_argument("--gate", choices=[*GATES, "master-full-backstop"])
-    commands.add_argument("--optional-ios", action="store_true", help="Route the standalone advisory PR iOS check")
     args = parser.parse_args()
     event_name, ref = os.environ.get("GITHUB_EVENT_NAME", ""), os.environ.get("GITHUB_REF", "")
     try:
@@ -351,37 +329,14 @@ def main() -> int:
             except (KeyError, OSError, ValueError):
                 event = {}
             scope = classify(event_name, event, os.environ.get("GITHUB_SHA", ""), Path.cwd())
-        if args.optional_ios:
-            if mode != "PR" or scope is None:
-                raise ValueError("The advisory iOS route is only valid for a PR")
-            route = heavy_routes(scope)["ios-shell"]
-            if output := os.environ.get("GITHUB_OUTPUT"):
-                with Path(output).open("a", encoding="utf-8") as stream:
-                    stream.write(f"ios={route}\n")
-            print(f"Advisory PR iOS: {route}. {scope.reason}")
-            return 0
         plan = make_plan(mode, scope)
         portfolio = mode == 'PR' and os.environ.get('FAST_PR_ENABLED') == 'true'
-        advisory_ios = heavy_routes(scope)['ios-shell'] if mode == 'PR' else 'skip'
         dispatch = plan['jobs']
         groups = set()
-        native_receipt = ''
-        ios_fast_native = False
         if portfolio and not plan['docs_only']:
-            from scripts.ci_fast_pr import native_path_receipt, selected
+            from scripts.ci_fast_pr import selected
             groups, chosen = selected(scope)
-            if 'ios-shell' in chosen:
-                if scope.verified_checkout != os.environ.get('GITHUB_SHA'):
-                    raise ValueError('Native path receipt requires the classified checkout to match the run SHA')
-                native_receipt = native_path_receipt(scope.verified_checkout, scope.verified_paths)
-                ios_fast_native = not any(p in IOS_METHOD_GATE_INPUTS for p in scope.verified_paths)
             dispatch = {job: 'run' if job in chosen else 'skip' for job in PRODUCERS}
-            advisory_ios = 'skip'  # selected native PR paths call the real required job instead
-        elif advisory_ios == 'run' and scope is not None and scope.verified_paths:
-            from scripts.ci_fast_pr import native_path_receipt
-            if scope.verified_checkout != os.environ.get('GITHUB_SHA'):
-                raise ValueError('Native path receipt requires the classified checkout to match the run SHA')
-            native_receipt = native_path_receipt(scope.verified_checkout, scope.verified_paths)
         desktop_bootstrap = desktop_bootstrap_route(
             mode, scope, desktop_shell_dispatched=dispatch['desktop-shell'],
         )
@@ -389,9 +344,6 @@ def main() -> int:
         serialized = json.dumps(plan, separators=(",", ":"))
         if output := os.environ.get("GITHUB_OUTPUT"):
             with Path(output).open("a", encoding="utf-8") as stream:
-                stream.write(f"native_path_receipt={native_receipt}\n")
-                stream.write(f"ios_fast_native={str(ios_fast_native).lower()}\n")
-                stream.write(f"advisory_ios={advisory_ios}\n")
                 stream.write(f"desktop_bootstrap={desktop_bootstrap}\n")
                 stream.write(f"portfolio={str(portfolio).lower()}\nsensitive={str(bool(groups)).lower()}\n")
                 stream.write(f"unit_shards={json.dumps(shards)}\nunit_total=[{len(shards)}]\n")

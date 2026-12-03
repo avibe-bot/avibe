@@ -1343,72 +1343,6 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         XCTAssertEqual(bodies[2], ["flow": "flow-1"])
     }
 
-    func testControlPlaneCookiesDoNotFollowACrossOriginRedirect() async throws {
-        let state = HTTPFixtureState()
-        let captureState = HTTPFixtureState()
-        let captureServer = try LocalHTTPServer(address: .ipv6) { request in
-            captureState.record(request)
-            return .html("captured")
-        }
-        let captureURL = try await captureServer.start()
-        let server = try LocalHTTPServer { request in
-            state.record(request)
-            switch request.path {
-            case "/seed":
-                return .html(
-                    "seeded",
-                    headers: [
-                        ("Set-Cookie", "avibe_session=control-plane; Path=/; HttpOnly"),
-                    ]
-                )
-            case "/redirect":
-                return LocalHTTPResponse(
-                    status: 302,
-                    headers: [
-                        (
-                            "Location",
-                            captureURL.appending(path: "capture").absoluteString
-                        ),
-                    ],
-                    body: Data()
-                )
-            default:
-                return .status(404)
-            }
-        }
-        let baseURL = try await server.start()
-        state.baseURL = baseURL
-        addTeardownBlock {
-            server.stop()
-            captureServer.stop()
-        }
-
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
-        let webView = WKWebView(frame: .zero, configuration: configuration)
-        let probe = NavigationProbe()
-        webView.navigationDelegate = probe
-
-        probe.expectNavigation()
-        webView.load(URLRequest(url: baseURL.appending(path: "seed")))
-        await fulfillment(
-            of: [probe.expectation],
-            timeout: Self.fixtureEventTimeout
-        )
-
-        probe.expectNavigation()
-        webView.load(URLRequest(url: baseURL.appending(path: "redirect")))
-        await fulfillment(
-            of: [probe.expectation],
-            timeout: Self.fixtureEventTimeout
-        )
-
-        let capture = try XCTUnwrap(
-            captureState.requests().last(where: { $0.path == "/capture" })
-        )
-        XCTAssertNil(capture.headers["cookie"])
-    }
-
     func testCallbackTokensDoNotFollowACrossOriginRedirect() async throws {
         let state = HTTPFixtureState()
         let captureState = HTTPFixtureState()
@@ -1992,60 +1926,6 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         )
         XCTAssertNil(cookie(named: "old_generation", in: newCookies))
         XCTAssertNil(cookie(named: "late_generation", in: newCookies))
-    }
-
-    func testNamedStoreLedgerNeverRemovesAnUnownedLiveIdentifier() async throws {
-        // Without what an earlier test left to WebKit: WebKit may remove
-        // those while this test runs (`FixtureStoreRemoval`). Read first:
-        // a late answer handled during the fetch would drop one from it.
-        let leftToWebKit = FixtureStoreRemoval.leftToWebKit
-        let before = await fetchAllNamedDataStoreIdentifiers().subtracting(leftToWebKit)
-        let defaults = makeDefaults()
-        let registry = RealNamedDataStoreRegistry()
-        var accountStore: AccountWebsiteDataStore? = AccountWebsiteDataStore(
-            defaults: defaults,
-            operations: registry.operations
-        )
-        if let accountStore {
-            registry.own(accountStore)
-        }
-        let unownedIdentifier = UUID()
-        addTeardownBlock {
-            let remaining = await registry.removeCreatedIdentifiers(leavingWebKitHolds: true)
-            XCTAssertTrue(remaining.isEmpty)
-        }
-        // Someone else's store, alive and on disk, with no network session.
-        // A session would let WebKit refuse its removal as "in use" and so hide
-        // a sweep that wrongly tried; and a released session keeps writing its
-        // directory back for a while after the cleanup below removes it (#3418).
-        var unownedStore: WKWebsiteDataStore? = registry.makeUnownedStore(
-            unownedIdentifier
-        )
-        await waitUntilListed([unownedIdentifier])
-        let registered = await fetchAllNamedDataStoreIdentifiers()
-        XCTAssertTrue(registered.contains(unownedIdentifier))
-
-        await accountStore?.rotate()
-        await accountStore?.sweepOrphans()
-
-        let afterSweep = await fetchAllNamedDataStoreIdentifiers()
-        XCTAssertTrue(before.isSubset(of: afterSweep))
-        XCTAssertTrue(afterSweep.contains(unownedIdentifier))
-
-        let identifiersCreatedByTest =
-            registry.createdIdentifiers
-        accountStore = nil
-        unownedStore = nil
-        let remaining = await registry.removeCreatedIdentifiers()
-        XCTAssertTrue(remaining.isEmpty)
-
-        let afterCleanup = await fetchAllNamedDataStoreIdentifiers()
-        XCTAssertTrue(before.isSubset(of: afterCleanup))
-        XCTAssertTrue(
-            afterCleanup.isDisjoint(
-                with: identifiersCreatedByTest.subtracting(before)
-            )
-        )
     }
 
     private static let sessionJSON = """

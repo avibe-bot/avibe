@@ -1662,29 +1662,35 @@ Avibe instance.
 
 ## CI
 
-`.github/workflows/ios-shell.yml` runs for iOS changes and the complete browser
-input set declared by `BROWSER_CHECKOUT` (except the Docker packaging file).
-A structural test derives both pull-request and push path lists from that
-single source, so new shared or out-of-tree UI inputs cannot silently skip the
-mobile build. The job installs the repository-pinned Node version and lockfile,
-runs `build:mobile`, generates the license notices, verifies the generated
-entry, assets and notices, then pins Xcode 27.2 and the iOS 27.2 SDK on
-GitHub's hosted `xcode-27` image (the desktop native workflow stays on Xcode
-26.6). It builds against the iOS Simulator SDK without signing and runs the
-XCTest navigation, new-window, download, bundled-page, and WebKit capability
-contracts on the pinned iPhone 18 Pro / iOS 27.2 simulator. Debug and Release
-use the same generated folder resource; the bundled-page XCTest resolves
-`MobileApp` from the built application bundle and executes its React entry
-through `avibe-app://bundle`.
+PR, `merge_group`, `master` push, and scheduled nightly CI no longer invoke the
+iOS simulator (the Linux floor still builds and verifies the bundled mobile UI).
+iOS XCTest runs live in the trusted manual 4-shard workflow
+`.github/workflows/ios-gate.yml` (`name: ios-gate`, `workflow_dispatch` only
+from `master` with an explicit 40-hex `source_sha`):
+
+- `mode=rc`: required Slice A RC candidate proof (currently 284 exact IDs: 8
+  `MAIN_PATH` + 276 `BOUNDARY_CONFIRMED` from `ios/ci/rc-candidate-set.tsv`,
+  with 19 dormant methods guarded by `ios/ci/dormant-feature-rc.tsv` for
+  `DeviceChannelRelease.shipsV1` and `TurnActivityCoordinator.shipsLockScreenProgress`)
+  run across 4 shards on pinned Xcode 27.2 / iOS 27.2 / iPhone 18 Pro (`xcode-27`),
+  adjudicated on Linux (`ios-gate-verdict`).
+- `mode=optional-pr`: manual iOS-lead PR head check; never required and never
+  accepted as RC proof.
+
+Non-RC reviewed iOS methods remain accounted for in `ios/ci/reviewed-tests.tsv`,
+`ios/ci/rc-candidate-set.tsv`, and `ios/ci/test-owners.tsv` — they are not
+auto-run, deleted, or faked as passing.
+
+Debug and Release use the same generated `MobileApp` folder resource; the
+bundled-page XCTest resolves `MobileApp` from the built application bundle and
+executes its React entry through `avibe-app://bundle`.
 
 **Going back to Xcode 26.6.** GitHub lists the `xcode-27` image as a public
 preview. If it breaks or is withdrawn, revert the squash commit of
-avibe-bot/avibe#4128 (one commit; it restores both workflows, their lint
-expectations and the tests as they were on Xcode 26.6). To keep its test
-changes instead, change only these lines: in `ios-shell.yml` and
-`ios-testflight.yml`, `runs-on: macos-26`,
+avibe-bot/avibe#4128 (one commit) or change only these lines: in `ios-gate.yml`
+and `ios-testflight.yml`, `runs-on: macos-26`,
 `DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer`, the
-`Xcode 26.6` version check (dropping the 27.2 SDK check); in `ios-shell.yml`,
+`Xcode 26.6` version check (dropping the 27.2 SDK check); in `ios-gate.yml`,
 the simulator `SimRuntime.iOS-26-5` / `iPhone 17 Pro`; and the matching
 expectations in `tests/test_ci_pipeline.py`. Everything else from that PR works on
 Xcode 26.6 as it is: the sheet fixture's scene life cycle (the comparison's 26.6
@@ -1704,15 +1710,16 @@ gh workflow run ios-testflight.yml --ref master -f source_sha=<full 40-character
 
 (or Actions → ios-testflight → Run workflow, with `source_sha`). Its `source`
 job proves that commit before anything signs or uploads, and the build stops
-if it can't: the SHA must be full-length and on `master`, its own full master
-CI run must be green by the release backstop's rule
-(`scripts/ci_release_backstop.py`: a master `lint` run for exactly that SHA,
-`push` or `workflow_dispatch`, whose latest attempt succeeded; a cancelled or
-unfinished run never counts), and that exact run and attempt's iOS gate verdict
-(`ios-shell / gate-verdict` together with `ios-shell / gate-build` and all four
-`ios-shell / gate-shard (0..3)` jobs on the 4-shard gate, or legacy
-`ios-shell / simulator` on pre-cutover commits) must have succeeded. It prints
-the run and attempt it trusted (`scripts/testflight_source_gate.py`). A merge to `master` after the dispatch
+if it can't: the SHA must be full-length and on `master`, its own non-iOS full
+master backstop (`lint.yml` `master-full-backstop`, `push` or
+`workflow_dispatch`, latest attempt succeeded; a cancelled or unfinished run
+never counts) must be green, **and** its trusted iOS RC candidate proof
+(`.github/workflows/ios-gate.yml` on `master`, `mode=rc`, exact `source_sha`,
+exact-attempt `gate-build`, `gate-shard (0..3)`, `ios-gate-verdict`, and
+`ios-gate-rc-proof-<attempt>`, verified by shared `scripts/ios_candidate_proof.py`;
+pre-cutover commits without `ios-gate.yml` keep legacy `ios-shell / simulator`)
+must have succeeded. `optional-pr` runs never qualify. It prints
+the runs and attempts it trusted (`scripts/testflight_source_gate.py`). A merge to `master` after the dispatch
 changes nothing: the build checks out the proven commit and confirms it. Then,
 in one job, it:
 

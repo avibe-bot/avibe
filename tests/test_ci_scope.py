@@ -36,13 +36,13 @@ FAST = {
 }
 PR_TESTS = {"unit-test-shards", "ui-tests", "scenario-evidence", "model-hub-hosted-wire"}
 HEAVY = {
-    "ui-browser-checks", "ios-shell", "desktop-shell", "install-upgrade-shards", "web-fetch-runtime",
+    "ui-browser-checks", "desktop-shell", "install-upgrade-shards", "web-fetch-runtime",
     "web-fetch-macos", "windows-install-smoke-runners", "windows-agent", "windows-model-hub", "windows-control-ipc", "model-hub-lifecycle-native",
 }
 GATES = {
     "unit-tests": {
         "unit-test-shards", "scenario-evidence", "ui-checks", "ui-tests", "ui-browser-checks",
-        "model-hub-hosted-wire", "model-hub-lifecycle-native", "manifest-consistency", "python-smoke", "ios-shell", "desktop-shell",
+        "model-hub-hosted-wire", "model-hub-lifecycle-native", "manifest-consistency", "python-smoke", "desktop-shell",
         "ruff", "show-router-integration", "build-linux-artifacts",
         "migration-release-guard", "npm-wrapper",
     },
@@ -65,7 +65,7 @@ def scope(*paths):
     (("ui/design/frame.ts", "desktop/src-tauri/src/main.rs"), {"ui-browser-checks", "desktop-shell", "install-upgrade-shards", "web-fetch-runtime", "web-fetch-macos", "windows-install-smoke-runners"}),
     (("ui/src/App.tsx",), {"ui-browser-checks"}),
     (("core/controller.py",), {"web-fetch-runtime", "windows-agent", "windows-model-hub", "windows-control-ipc", "model-hub-lifecycle-native"}),
-    (("ios/Avibe/NavigationPolicy.swift",), {"ui-browser-checks", "ios-shell", "web-fetch-runtime"}),
+    (("ios/Avibe/NavigationPolicy.swift",), {"ui-browser-checks", "web-fetch-runtime"}),
     (("desktop/src-tauri/src/main.rs",), {"desktop-shell", "install-upgrade-shards", "web-fetch-runtime", "web-fetch-macos", "windows-install-smoke-runners"}),
     (("pyproject.toml",), HEAVY),
     (("install.ps1",), HEAVY),
@@ -73,7 +73,7 @@ def scope(*paths):
     ((".github/workflows/lint.yml",), HEAVY),
     (("unknown/new.py",), HEAVY),
     (("ui/new-config.ts",), HEAVY),
-    (("ui/src/mobile/bridge.ts",), {"ui-browser-checks", "ios-shell", "desktop-shell"}),
+    (("ui/src/mobile/bridge.ts",), {"ui-browser-checks", "desktop-shell"}),
     (("ui/src/i18n/en.json",), {"ui-browser-checks", "desktop-shell"}),
     # desktop-shell's composer caret probe guards these.
     (("ui/src/components/workbench/Composer.tsx",), {"ui-browser-checks", "desktop-shell"}),
@@ -84,9 +84,8 @@ def test_representative_pr_diffs_are_conservative(paths, expected):
     plan = make_plan("PR", scope(*paths))
     assert set(plan["jobs"]) == FAST | PR_TESTS | HEAVY
     assert all(plan["jobs"][job] == ("skip" if plan["docs_only"] else "run") for job in FAST | PR_TESTS)
-    assert {job for job in HEAVY if plan["jobs"][job] == "run"} == expected - {"ios-shell"}
-    # The same classification drives the visible but non-required PR iOS workflow.
-    assert heavy_routes(scope(*paths))["ios-shell"] == ("run" if "ios-shell" in expected else "skip")
+    assert {job for job in HEAVY if plan["jobs"][job] == "run"} == expected
+    assert "ios-shell" not in heavy_routes(scope(*paths))
 
 
 @pytest.mark.parametrize("change", [
@@ -334,7 +333,8 @@ def workflow():
 
 def test_workflow_routes_match_the_contract_and_every_producer_has_a_required_gate():
     jobs = workflow()["jobs"]
-    assert set(jobs) == {"changes", "master-full-backstop", "fast-gate", "sensitive-proof", "advisory-ios"} | FAST | PR_TESTS | HEAVY | GATES.keys()
+    assert set(jobs) == {"changes", "master-full-backstop", "fast-gate", "sensitive-proof"} | FAST | PR_TESTS | HEAVY | GATES.keys()
+    assert "ios-shell" not in jobs and "advisory-ios" not in jobs
     leaves = {"ruff", "show-router-integration", "migration-release-guard", "npm-wrapper", "build-linux-artifacts"}
     for name in FAST | PR_TESTS | HEAVY:
         job = jobs[name]
@@ -376,12 +376,13 @@ def test_full_master_workflow_batches_pending_runs():
         "group": "${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && 'push' || github.event_name }}-${{ github.event.pull_request.number || github.ref }}",
         "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
     }
-    for filename in ("ios-shell.yml", "desktop-shell.yml", "web-fetch-runtime.yml"):
+    for filename in ("desktop-shell.yml", "web-fetch-runtime.yml"):
         called = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())
         assert set(called[True]) == {"workflow_call"}
         assert "concurrency" not in called
-    assert data['jobs']['advisory-ios']['if'] == "needs.changes.outputs.advisory_ios == 'run'"
-    for name in ("ios-shell", "desktop-shell", "web-fetch-runtime", "web-fetch-macos"):
+    assert "advisory-ios" not in data["jobs"]
+    assert "ios-shell" not in data["jobs"]
+    for name in ("desktop-shell", "web-fetch-runtime", "web-fetch-macos"):
         call = data["jobs"][name]
         assert call["uses"].startswith("./.github/workflows/")
     assert data["jobs"]["windows-install-smoke-runners"]["strategy"]["matrix"]["runner"] == ["windows-latest", "windows-11-arm"]
@@ -406,7 +407,7 @@ def test_docs_fast_path_is_explicit_and_cannot_leak_into_full_modes(path):
     uncertain = scope(path)._replace(routable=False)
     plan = make_plan("PR", uncertain)
     assert plan["docs_only"] is False
-    assert all(plan["jobs"][job] == "run" for job in FAST | PR_TESTS | (HEAVY - {"ios-shell"}))
+    assert all(plan["jobs"][job] == "run" for job in FAST | PR_TESTS | HEAVY)
 
 
 def test_docs_fast_path_keeps_only_the_existing_dependency_free_guidance_check():
@@ -420,16 +421,16 @@ def test_docs_fast_path_keeps_only_the_existing_dependency_free_guidance_check()
     ]
 
 
-@pytest.mark.parametrize("path,docs,ios", [
-    ("docs/guide.md", True, "skip"),
-    (".github/PULL_REQUEST_TEMPLATE.md", True, "skip"),
-    ("ui/src/App.tsx", False, "skip"),
-    ("ios/Avibe/NavigationPolicy.swift", False, "run"),
-    ("scripts/ci_scope.py", False, "run"),
-    ("unknown/input", False, "run"),
-    ("storage/alembic/env.py", False, "skip"),
+@pytest.mark.parametrize("path,docs", [
+    ("docs/guide.md", True),
+    (".github/PULL_REQUEST_TEMPLATE.md", True),
+    ("ui/src/App.tsx", False),
+    ("ios/Avibe/NavigationPolicy.swift", False),
+    ("scripts/ci_scope.py", False),
+    ("unknown/input", False),
+    ("storage/alembic/env.py", False),
 ])
-def test_real_scope_cli_routes_docs_and_advisory_ios_from_the_same_git_diff(tmp_path, path, docs, ios):
+def test_real_scope_cli_routes_docs_and_non_ios_pr_checks_from_the_same_git_diff(tmp_path, path, docs):
     from tests.test_ci_docs_only import make_repo, synthetic_pr, writes
 
     repo = make_repo(tmp_path / "repo")
@@ -445,136 +446,67 @@ def test_real_scope_cli_routes_docs_and_advisory_ios_from_the_same_git_diff(tmp_
     outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
     plan = json.loads(outputs["plan"])
     assert plan["docs_only"] is docs and outputs["docs_only"] == str(docs).lower()
-    assert plan["jobs"]["ios-shell"] == "skip"
-    assert outputs['advisory_ios'] == ios and outputs['portfolio'] == 'false'
+    assert "ios-shell" not in plan["jobs"]
+    assert "advisory_ios" not in outputs and outputs["portfolio"] == "false"
     output.unlink()
-    enabled = {**env, 'FAST_PR_ENABLED': 'true', 'RUNNER_TEMP': str(tmp_path)}
+    enabled = {**env, "FAST_PR_ENABLED": "true", "RUNNER_TEMP": str(tmp_path)}
     result = subprocess.run(command, cwd=repo, env=enabled, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    routed = dict(line.split('=', 1) for line in output.read_text().splitlines())
+    routed = dict(line.split("=", 1) for line in output.read_text().splitlines())
     from scripts.ci_fast_pr import LINUX
     extras = {
-        'storage/alembic/env.py': {'install-upgrade-shards'},
-        'ios/Avibe/NavigationPolicy.swift': {'ios-shell'},
-        'scripts/ci_scope.py': {'manifest-consistency'},
-        'ui/src/App.tsx': set(),  # The Linux floor builds and type-checks the mobile bundle.
+        "storage/alembic/env.py": {"install-upgrade-shards"},
+        "scripts/ci_scope.py": {"manifest-consistency"},
+        "ui/src/App.tsx": set(),  # The Linux floor builds and type-checks the mobile bundle.
+        "ios/Avibe/NavigationPolicy.swift": set(),  # iOS simulator runs only via trusted manual ios-gate.yml.
     }.get(path, set())
     expected_dispatch = set() if docs else LINUX | extras
-    assert routed['portfolio'] == 'true' and routed['sensitive'] == str(bool(extras)).lower()
-    assert routed['docs_only'] == str(docs).lower()
-    assert {k for k, v in json.loads(routed['dispatch_jobs']).items() if v == 'run'} == expected_dispatch
-    assert json.loads(routed['unit_shards']) == list(range(15))
-    assert json.loads(routed['unit_total']) == [15]
-    assert json.loads(routed['unit_python']) == ['3.12']
-    assert routed['advisory_ios'] == 'skip'
-    if ios == 'run':
-        from scripts.ci_fast_pr import native_path_receipt
-        assert outputs['native_path_receipt'] == native_path_receipt(sha, (path,))
-    else:
-        assert outputs['native_path_receipt'] == ''
-    if 'ios-shell' in extras:
-        from scripts.ci_fast_pr import native_path_receipt
-        from scripts.ci_native_pr_tests import verified_merge_paths
-        assert routed['ios_fast_native'] == 'true'
-        shallow = tmp_path / 'native-worker'
-        subprocess.run(['git', 'clone', '--depth=2', repo.as_uri(), str(shallow)], check=True)
-        assert verified_merge_paths(shallow, routed['native_path_receipt']) == (event['pull_request']['base']['sha'], (path,))
-        for stale in ('', native_path_receipt('1' * 40, (path,)), native_path_receipt(sha, ('wrong/path',))):
-            with pytest.raises(ValueError, match='do not match'):
-                verified_merge_paths(shallow, stale)
-        subprocess.run(['git', 'checkout', '--detach', 'HEAD^2'], cwd=shallow, check=True)
-        with pytest.raises(ValueError, match='two-parent merge'):
-            verified_merge_paths(shallow, routed['native_path_receipt'])
-    else:
-        assert routed['native_path_receipt'] == ''
-        assert routed['ios_fast_native'] == 'false'
-    output.unlink()
-    result = subprocess.run([*command, "--optional-ios"], cwd=repo, env=env, capture_output=True, text=True)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert output.read_text() == f"ios={ios}\n"
-    output.unlink()
-    # Missing event evidence never silently skips the optional native probe.
-    event_file.write_text("{}")
-    result = subprocess.run([*command, "--optional-ios"], cwd=repo, env=env, capture_output=True, text=True)
-    assert result.returncode == 0 and output.read_text() == "ios=run\n"
+    assert routed["portfolio"] == "true" and routed["sensitive"] == str(bool(extras)).lower()
+    assert routed["docs_only"] == str(docs).lower()
+    assert {k for k, v in json.loads(routed["dispatch_jobs"]).items() if v == "run"} == expected_dispatch
+    assert json.loads(routed["unit_shards"]) == list(range(15))
+    assert json.loads(routed["unit_total"]) == [15]
+    assert json.loads(routed["unit_python"]) == ["3.12"]
+    assert "advisory_ios" not in routed
+    assert "ios_fast_native" not in routed
+    assert "native_path_receipt" not in routed
 
 
-def test_native_receipt_uses_the_classified_checkout_not_another_run(tmp_path):
+def test_native_path_receipt_helper_rejects_mismatched_checkout_or_paths(tmp_path):
+    from scripts.ci_fast_pr import native_path_receipt
     from scripts.ci_native_pr_tests import verified_merge_paths
     from tests.test_ci_docs_only import make_repo, synthetic_pr, write
 
-    path = 'ios/Avibe/NavigationPolicy.swift'
+    path = "ios/Avibe/NavigationPolicy.swift"
     cases = []
-    for name in ('first', 'second'):
+    for name in ("first", "second"):
         repo = make_repo(tmp_path / name)
-        event, merge = synthetic_pr(repo, lambda root: write(root, path, f'// {name}\n'))
+        event, merge = synthetic_pr(repo, lambda root: write(root, path, f"// {name}\n"))
         cases.append((repo, event, merge))
     repo, event, merge = cases[0]
     other, _, other_merge = cases[1]
     assert merge != other_merge
-    payload, output = tmp_path / 'event.json', tmp_path / 'scope.out'
-    payload.write_text(json.dumps(event))
-    env = {**os.environ, 'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_REF': 'refs/pull/1/merge',
-           'GITHUB_EVENT_PATH': str(payload), 'GITHUB_OUTPUT': str(output), 'FAST_PR_ENABLED': 'true'}
-    command = [sys.executable, str(ROOT / 'scripts/ci_scope.py')]
-    # Two valid merges change the same path. A stale run identity must fail on
-    # the issuing worker, before any receipt or dispatch outputs are written.
-    mixed = subprocess.run(command, cwd=repo, env={**env, 'GITHUB_SHA': other_merge}, capture_output=True, text=True)
-    assert mixed.returncode != 0 and 'classified checkout' in mixed.stdout and not output.exists()
-    subprocess.run(command, cwd=repo, env={**env, 'GITHUB_SHA': merge}, check=True, capture_output=True)
-    receipt = dict(line.split('=', 1) for line in output.read_text().splitlines())['native_path_receipt']
-    assert verified_merge_paths(repo, receipt) == (event['pull_request']['base']['sha'], (path,))
-    with pytest.raises(ValueError, match='do not match'):
+    receipt = native_path_receipt(merge, (path,))
+    assert verified_merge_paths(repo, receipt) == (event["pull_request"]["base"]["sha"], (path,))
+    with pytest.raises(ValueError, match="do not match"):
         verified_merge_paths(other, receipt)
+    for stale in ("", native_path_receipt("1" * 40, (path,)), native_path_receipt(merge, ("wrong/path",))):
+        with pytest.raises(ValueError, match="do not match"):
+            verified_merge_paths(repo, stale)
 
 
-@pytest.mark.parametrize('path,expected_fast', [
-    ('ios/Avibe/NavigationPolicy.swift', 'true'),
-    ('.github/workflows/ios-shell.yml', 'false'),
-    ('.github/workflows/ios-nightly.yml', 'false'),
-    ('ios/scripts/method_gate.py', 'false'),
-    ('ios/scripts/method_gate_plan.py', 'false'),
-    ('ios/scripts/pr_xctest_shards.py', 'false'),
-    ('ios/scripts/show_home_fixture.py', 'false'),
-    ('ios/ci/reviewed-tests.tsv', 'false'),
-    ('ios/ci/test-owners.tsv', 'false'),
-    ('scripts/ci_native_pr_tests.py', 'false'),
-])
-def test_ios_method_gate_inputs_exercise_the_four_shard_gate_on_pr(tmp_path, path, expected_fast):
-    from tests.test_ci_docs_only import make_repo, synthetic_pr, writes
-
-    repo = make_repo(tmp_path / 'repo')
-    event, sha = synthetic_pr(repo, writes(path))
-    payload, output = tmp_path / 'event.json', tmp_path / 'scope.out'
-    payload.write_text(json.dumps(event))
-    env = {**os.environ, 'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_REF': 'refs/pull/1/merge',
-           'GITHUB_EVENT_PATH': str(payload), 'GITHUB_SHA': sha, 'GITHUB_OUTPUT': str(output),
-           'FAST_PR_ENABLED': 'true'}
-    subprocess.run([sys.executable, str(ROOT / 'scripts/ci_scope.py')], cwd=repo, env=env, check=True)
-    routed = dict(line.split('=', 1) for line in output.read_text().splitlines())
-    assert json.loads(routed['dispatch_jobs'])['ios-shell'] == 'run'
-    assert routed['native_path_receipt']
-    assert routed['ios_fast_native'] == expected_fast
-
-
-def test_nightly_guard_changes_trigger_manifest_consistency_and_advisory_ios_fails_closed_on_sha_mismatch(tmp_path):
+def test_ios_gate_and_nightly_browser_workflow_changes_trigger_manifest_consistency_without_simulator(tmp_path):
     from scripts.ci_fast_pr import LINUX, selected
-    from tests.test_ci_docs_only import make_repo, synthetic_pr, writes
 
-    assert selected(scope('scripts/ci_ios_nightly_guard.py')) == ({'shared'}, LINUX | {'manifest-consistency'})
-    assert selected(scope('.github/workflows/ios-nightly.yml')) == (
-        {'ios', 'shared'}, LINUX | {'ios-shell', 'manifest-consistency'},
-    )
-    # Legacy advisory-ios path must still reject a checkout SHA mismatch before writing outputs.
-    repo = make_repo(tmp_path / 'repo')
-    event, _sha = synthetic_pr(repo, writes('ios/Avibe/NavigationPolicy.swift'))
-    payload, output = tmp_path / 'event.json', tmp_path / 'scope.out'
-    payload.write_text(json.dumps(event))
-    env = {**os.environ, 'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_REF': 'refs/pull/1/merge',
-           'GITHUB_EVENT_PATH': str(payload), 'GITHUB_SHA': '1' * 40, 'GITHUB_OUTPUT': str(output)}
-    failed = subprocess.run([sys.executable, str(ROOT / 'scripts/ci_scope.py')], cwd=repo, env=env,
-                            capture_output=True, text=True)
-    assert failed.returncode != 0 and 'classified checkout' in failed.stdout and not output.exists()
+    for path in (
+        ".github/workflows/ios-gate.yml",
+        ".github/workflows/model-hub-ui-regression.yml",
+        "scripts/ios_candidate_proof.py",
+        "scripts/testflight_source_gate.py",
+    ):
+        assert selected(scope(path)) == ({"shared"}, LINUX | {"manifest-consistency"}), path
+    # Pure iOS Swift edits no longer dispatch a PR simulator job; Linux floor still runs.
+    assert selected(scope("ios/Avibe/NavigationPolicy.swift")) == (set(), LINUX)
 
 
 @pytest.mark.parametrize("path", ["vibe/ui_network_access.py", "tests/test_ui_listener_lifecycle.py"])
@@ -626,8 +558,6 @@ def test_portfolio_unions_mixed_sensitive_paths_and_ordinary_unknown_paths():
     ('ui/src/components/workbench/MentionEditor.tsx', 'desktop', 'desktop-shell'),
     ('ui/src/components/voice/ComposerHold.tsx', 'desktop', 'desktop-shell'),
     ('ui/e2e/voice-shortcut/fixture.tsx', 'desktop', 'desktop-shell'),
-    ('assets/mascot/cloud-tuanzi-v2.png', 'ios', 'ios-shell'),
-    ('packaging/iroh-apple/release.json', 'ios', 'ios-shell'),
     ('storage/compatibility.py', 'migration', 'install-upgrade-shards'),
 ])
 def test_indirect_sensitive_inputs_require_the_consuming_producer(path, group, proof):
@@ -695,8 +625,8 @@ def test_admission_unions_with_other_named_proofs():
     assert selected(scope('vibe/account_signout_worker.py', 'storage/device_health_owner_checks.py')) == (
         {'identity'}, LINUX | IDENTITY_PRODUCERS,
     )
-    assert selected(scope('storage/db.py', 'storage/alembic/env.py', 'ios/Avibe/App.swift')) == (
-        {'identity', 'migration', 'ios'}, LINUX | IDENTITY_PRODUCERS | {'install-upgrade-shards', 'ios-shell'},
+    assert selected(scope('storage/db.py', 'storage/alembic/env.py', 'desktop/src-tauri/src/lib.rs')) == (
+        {'identity', 'migration', 'desktop'}, LINUX | IDENTITY_PRODUCERS | {'install-upgrade-shards', 'desktop-shell'},
     )
 
 
@@ -771,7 +701,7 @@ def test_named_files_and_manual_request_select_real_proofs():
     assert selected(scope('ui/src/components/update/versions.ts'))[1] == LINUX | {'desktop-shell'}
     assert selected(scope('patches/model-hub-engine-channel.json')) == ({'shared'}, LINUX | {'manifest-consistency'})
     assert selected(scope('storage/alembic/versions/new_revision.py'))[1] == LINUX | {'install-upgrade-shards'}
-    assert selected(scope('ios/AvibeTests/MobileOnboardingTests.swift', 'ui/thread_bootstrap.ts'))[1] == LINUX | {'ios-shell'}
+    assert selected(scope('ios/AvibeTests/MobileOnboardingTests.swift', 'ui/thread_bootstrap.ts'))[1] == LINUX
     marker = '.github/request-sensitive-checks.md'
     assert selected(scope(marker))[1] == LINUX | EXTRA
     assert selected(scope(marker, 'config/v2_config.py'))[1] == LINUX | EXTRA | {'windows-model-hub'}
@@ -948,21 +878,21 @@ def test_base_sensitive_request_files_do_not_trigger_other_prs_and_parallel_file
 
 
 @pytest.mark.parametrize('path,expected_groups,expected_extra', [
-    ('ios/Avibe/DirectPathController.swift', {'ios'}, {'ios-shell'}),
-    ('ios/AvibeTests/LiveActivityTests.swift', {'ios'}, {'ios-shell'}),
-    ('.github/workflows/ios-shell.yml', {'ios', 'shared'}, {'ios-shell', 'manifest-consistency'}),
-    ('ui/src/lib/native.ts', {'ios'}, {'ios-shell'}),
-    ('ui/src/mobile/bridge.ts', {'ios'}, {'ios-shell'}),
-    ('packaging/iroh-apple/release.json', {'ios'}, {'ios-shell'}),
-    ('tests/fixtures/live_activity/contract_vectors.json', {'ios'}, {'ios-shell'}),
-    ('scripts/cargo_notices.py', {'ios'}, {'ios-shell'}),
-    ('tests/fixtures/system_schedule_contract_vectors.json', {'ios'}, {'ios-shell'}),
+    ('ios/Avibe/DirectPathController.swift', set(), set()),
+    ('ios/AvibeTests/LiveActivityTests.swift', set(), set()),
+    ('.github/workflows/ios-gate.yml', {'shared'}, {'manifest-consistency'}),
+    ('ui/src/lib/native.ts', set(), set()),
+    ('ui/src/mobile/bridge.ts', set(), set()),
+    ('packaging/iroh-apple/release.json', set(), set()),
+    ('tests/fixtures/live_activity/contract_vectors.json', set(), set()),
+    ('scripts/cargo_notices.py', set(), set()),
+    ('tests/fixtures/system_schedule_contract_vectors.json', set(), set()),
 ])
-def test_app_build_input_alone_requires_simulator_proof(path, expected_groups, expected_extra):
+def test_ios_paths_use_linux_floor_and_manifest_guard_without_pr_simulator(path, expected_groups, expected_extra):
     from scripts.ci_fast_pr import LINUX, selected
 
     assert selected(scope(path)) == (expected_groups, LINUX | expected_extra)
-    assert 'ios-shell' in workflow()['jobs']['sensitive-proof']['needs']
+    assert 'ios-shell' not in workflow()['jobs']['sensitive-proof']['needs']
 
 
 @pytest.mark.parametrize('path', [
@@ -1342,7 +1272,7 @@ def test_w3_pr_4513_docs_only_preserves_skip_under_portfolio_and_real_required_g
     assert outputs["portfolio"] == "true"
     assert outputs["docs_only"] == "true"
     assert outputs["sensitive"] == "false"
-    assert outputs["advisory_ios"] == "skip"
+    assert "advisory_ios" not in outputs
     assert outputs["desktop_bootstrap"] == "skip"
     assert set(dispatch.values()) == {"skip"}
 
@@ -1476,9 +1406,9 @@ def test_w3_pr_4789_and_4794_ci_edits_require_manifest_consistency_and_applicabl
         groups, jobs = selected(scope(ci_path))
         assert "shared" in groups and "manifest-consistency" in jobs and LINUX <= jobs, ci_path
 
-    # Native workflow/script edits keep BOTH their native proof AND manifest-consistency.
-    assert selected(scope(".github/workflows/ios-shell.yml")) == ({"ios", "shared"}, LINUX | {"ios-shell", "manifest-consistency"})
-    assert selected(scope("scripts/ci_native_pr_tests.py")) == ({"ios", "shared"}, LINUX | {"ios-shell", "manifest-consistency"})
+    # Workflow/CI edits keep manifest-consistency without reintroducing PR iOS simulator jobs.
+    assert selected(scope(".github/workflows/ios-gate.yml")) == ({"shared"}, LINUX | {"manifest-consistency"})
+    assert selected(scope("scripts/ci_native_pr_tests.py")) == ({"shared"}, LINUX | {"manifest-consistency"})
 
 
 def test_w3_negative_controls_protect_docs_mixed_renames_deletes_new_and_unclassifiable(tmp_path):
@@ -1586,7 +1516,7 @@ def test_w3_negative_controls_protect_docs_mixed_renames_deletes_new_and_unclass
     assert rc_fast == 1
     rc_legacy, out_legacy = run_pr_scope(r_unclass, ev, sha, fast_pr=False)
     assert rc_legacy == 0 and out_legacy["docs_only"] == "false"
-    assert {k for k, v in json.loads(out_legacy["dispatch_jobs"]).items() if v == "run"} == FAST | PR_TESTS | (HEAVY - {"ios-shell"})
+    assert {k for k, v in json.loads(out_legacy["dispatch_jobs"]).items() if v == "run"} == FAST | PR_TESTS | HEAVY
     rc_broken, _ = run_pr_scope(r_unclass, {}, sha, fast_pr=True)
     assert rc_broken == 1
 
