@@ -81,15 +81,19 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
                          for f in row['functions'] if f['kind'] == 'health']
             assert len(functions) <= 1
             return functions[0] if functions else None
+        def audit_count():
+            with store.transaction(read_only=True) as db:
+                return db.execute("SELECT count(*) FROM accesses WHERE operation='health.read'").fetchone()[0]
+
         if variant == 'pair':
             assert catalog()['legacy_health_awaiting_adoption'] is True
         else:
             assert catalog() is None
-            with pytest.raises(MobileError, match='not_connected'):
+            prior_audits = audit_count()
+            with pytest.raises(MobileError) as refused:
                 health.read(ctx,['steps'],start='2026-11-17',end='2026-11-17',open_source=cut.open_paired_source)
-        def audit_count():
-            with store.transaction(read_only=True) as db:
-                return db.execute("SELECT count(*) FROM accesses WHERE operation='health.read'").fetchone()[0]
+            assert (refused.value.status, refused.value.code) == (503, 'instance_eligibility_unavailable')
+            assert audit_count() == prior_audits
         with store.transaction(read_only=True) as db:
             assert evidence(db,mid)==before
             frontier = history.progress(db,mid)
