@@ -182,13 +182,24 @@ def validate_plan(plan: object) -> dict:
     return plan
 
 
+# 12 two-lane shards (24 virtual lanes) per Python version:
+# - MASTER_FULL runs both 3.12 and 3.15 (24 runners total).
+# - PR runs the single release-default Python 3.12 (12 runners total), chosen
+#   from multi-head natural PR replay as the minimum runner-minute shard count
+#   that keeps every shard under the 600s acquisition-to-completion budget.
+UNIT_SHARD_COUNT = 12
+
+
 def unit_shards(portfolio: bool = False) -> list[int]:
-    return list(range(24 if portfolio else 16))
+    return list(range(UNIT_SHARD_COUNT))
 
 
 def unit_python_versions(mode: str) -> list[str]:
     if mode not in MODES:
         raise ValueError(f"Unsupported matrix mode: {mode}")
+    # 3.12 is the shipped release-default Python (desktop/runtime-sources.json,
+    # Dockerfile, Windows-on-Arm installer policy, and release workflows);
+    # forward-compatibility 3.15 runs on the full master backstop.
     return ["3.12", "3.15"] if mode == "MASTER_FULL" else ["3.12"]
 
 
