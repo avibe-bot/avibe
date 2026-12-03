@@ -6377,9 +6377,10 @@ final class MobileOnboardingTests: XCTestCase {
             "<!doctype html><title>Child</title><p>Loading</p>",
             baseURL: nil
         )
+        // The popup's first navigation may need a web content launch.
         await fulfillment(
             of: [navigationProbe.started],
-            timeout: 5
+            timeout: WebKitReadiness.webContentLaunchSeconds
         )
 
         let runtimeReference = WeakObjectReference(runtimeWebView)
