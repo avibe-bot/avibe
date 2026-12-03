@@ -693,6 +693,24 @@ class _RequestRestart(_Abandon):
         self.records, self.generations = records, generations
 
 
+def restart_needs_handoff():
+    """Select ordinary stop only on positive evidence; startup rechecks before moving."""
+    phase = cut_state()
+    if phase != 'predecessor':
+        return phase != 'paired'
+    from storage.device_cutover import verified_predecessor
+    from storage.device_empty_move import empty_at_parent
+
+    main = paths.get_sqlite_state_path()
+    try:
+        with closing(sqlite3.connect(main.absolute().as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+            db.execute('BEGIN')
+            return not (verified_predecessor(db) and empty_at_parent(db, main))
+    except Exception:
+        # An optional shortcut failed. Keep all the original stop-time checks.
+        return True
+
+
 def _has_device_data():
     from storage.device_empty_move import has_device_data
     return has_device_data(paths.get_sqlite_state_path())

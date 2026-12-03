@@ -512,7 +512,7 @@ def _run_restart_job(
             from vibe import device_cutover_handoff
 
             try:
-                if device_cutover_handoff.cut_state() != 'paired':
+                if device_cutover_handoff.restart_needs_handoff():
                     handoff = device_cutover_handoff
                     restart_ui = True
                     payload['scope'] = 'all'
@@ -974,7 +974,7 @@ def _schedule_restart_locked(
     )
     join_path = None
     if device_channel_release.SHIPS_V1:
-        from vibe.device_cutover_handoff import cut_state
+        from vibe.device_cutover_handoff import restart_needs_handoff
         from vibe.upgrade import restart_record_is_pending
 
         if source_checkout is not None:
@@ -983,7 +983,7 @@ def _schedule_restart_locked(
             invocation = [python_executable, '-I', '-c',
                           'import sys; sys.path.insert(0, sys.argv.pop(1)); from vibe.cli import main; main()',
                           str(source_checkout), 'restart']
-        if cut_state() != 'paired':
+        if restart_needs_handoff():
             # This is a scheduling hint under the existing activation lock,
             # never an exit witness. Keep launch identity out of HTTP status.
             join_path = paths.get_runtime_dir() / 'device-restart-job.json'
