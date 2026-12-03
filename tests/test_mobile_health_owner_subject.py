@@ -391,15 +391,12 @@ def test_owner_cli_is_english_while_http_uses_ui_language(store, mobile_http, ca
     assert status['diagnostic']['error'] == result['error']
 
 
-@pytest.mark.parametrize('legacy', [False, True])
-@pytest.mark.parametrize('answer', ['same', 'other', 'old-cloud', 'offline'])
-def test_deferred_signout_owner_proof_preserves_or_revokes_exact_pairing(prepare_moved_device, monkeypatch, legacy, answer):
+def _pending_released_signout(prepare_moved_device, legacy):
     import time
     from sqlalchemy import select
-    from storage import device_health_owner_checks as checks, device_registry
+    from storage import device_registry
     from storage.models import device_health_owner_checks as debt
-    from tests.test_device_health_service import connect, signed_phones, values
-    from tests.test_instance_device_registry import mock_device_access
+    from tests.test_device_health_service import values
     from vibe.account_session_revoke import pairing_epoch
 
     source = prepare_moved_device('auth-personal-email' if legacy else 'auth-personal-subject')
@@ -417,6 +414,16 @@ def test_deferred_signout_owner_proof_preserves_or_revokes_exact_pairing(prepare
         with get_cached_sqlite_engine().connect() as reg:
             return reg.scalar(select(debt.c.mobile_id))
     assert pending() == prior['id'] and store.active_device()['id'] == prior['id']
+    return config, store, prior, before, pending
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+@pytest.mark.parametrize('answer', ['same', 'other', 'old-cloud', 'offline'])
+def test_deferred_signout_owner_proof_preserves_or_revokes_exact_pairing(prepare_moved_device, monkeypatch, legacy, answer):
+    from storage import device_health_owner_checks as checks
+    from tests.test_device_health_service import connect, signed_phones, values
+    from tests.test_instance_device_registry import mock_device_access
+    config, store, prior, before, pending = _pending_released_signout(prepare_moved_device, legacy)
     with monkeypatch.context() as proof:
         record = {'email': 'owner@test.invalid'}
         if answer in ('same', 'other'):
@@ -630,27 +637,20 @@ def test_local_host_health_attribution_and_revoke_use_subject(install, live_emai
     assert store.active_device() is None
 
 
-def test_deferred_signout_retries_subject_absence_until_live_proof_returns(store, mobile_http, monkeypatch):
-    import time
-    from sqlalchemy import select
+def test_deferred_signout_retries_subject_absence_until_live_proof_returns(prepare_moved_device, monkeypatch):
     from storage import device_health_owner_checks as worker
-    from storage.models import device_health_owner_checks as checks
-    from vibe.account_session_revoke import pairing_epoch
-    _, projection = mobile_http
-    paired, _ = new_pair(store, subject_identity())
-    link_device(paired['device_id'])
-    config = V2Config.load()
-    now = int(time.time())
-    with get_cached_sqlite_engine().begin() as conn:
-        worker.queue(conn, binding=device_binding(config), epoch=pairing_epoch(config), subject=SUBJECT,
-                     device='synthetic-phone', email=IDENTITY['owner'], now=now)
-    assert worker.run_once(lambda: config) is False
-    with get_cached_sqlite_engine().connect() as conn:
-        assert conn.scalar(select(checks.c.mobile_id)) == paired['device_id']
-    projection['access']['owner'] = {'user_id': SUBJECT, 'email': None}
-    monkeypatch.setattr(worker.time, 'time', lambda: now + 31)
-    assert worker.run_once(lambda: config)
-    assert store.active_device() is None
+    from tests.test_device_health_service import values
+    config, store, prior, before, pending = _pending_released_signout(prepare_moved_device, legacy=False)
+    now = int(worker.time.time())
+    monkeypatch.setattr(permissions, '_get_current_permissions', lambda cfg: SimpleNamespace(source='live', projection={
+        'instance': {'id': cfg.remote_access.vibe_cloud.instance_id}, 'access': {'owner': {'email': 'owner@test.invalid'}}}))
+    assert not worker.run_once(lambda: config, open_source=devices.invocation().open_source)
+    assert pending() == prior['id'] and store.active_device()['id'] == prior['id']
+    _live_owner(monkeypatch, config, 'owner', None)
+    monkeypatch.setattr(worker, 'time', SimpleNamespace(time=lambda: now + 31))
+    assert worker.run_once(lambda: config, open_source=devices.invocation().open_source)
+    assert pending() is None and store.active_device() is None
+    assert values(store) == before
 
 
 def test_unswept_expired_legacy_request_does_not_block_subject_status(store, mobile_http, clock):
