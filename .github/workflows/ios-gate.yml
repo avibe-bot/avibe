@@ -325,7 +325,7 @@ jobs:
         run: xcrun simctl boot "$SIMULATOR_ID" || echo "Early boot did not start; checking readiness below."
 
       - name: Download prebuilt test products and gate plan
-        uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           artifact-ids: ${{ needs.gate-build.outputs.products }}
           path: ${{ runner.temp }}/gate-input
@@ -336,7 +336,7 @@ jobs:
 
       - name: Download sealed pinned Node fixture bundle (consumer shard only)
         if: steps.shard_node.outputs.mode == 'artifact'
-        uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           artifact-ids: ${{ needs.gate-build.outputs.node_fixture }}
           path: ${{ runner.temp }}/gate-node-fixture
@@ -428,13 +428,13 @@ jobs:
           git cat-file -e "${SOURCE_SHA}^{commit}"
 
       - name: Download exact-attempt gate plan
-        uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           artifact-ids: ${{ needs.gate-build.outputs.products }}
           path: ${{ runner.temp }}/gate-input
 
       - name: Download exact-attempt shard evidence
-        uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           pattern: ios-gate-evidence-${{ github.run_attempt }}-*
           path: ${{ runner.temp }}/gate-evidence-raw
@@ -534,20 +534,20 @@ jobs:
         run: xcrun simctl boot "$SIMULATOR_ID" || echo "Early boot did not start; checking readiness below."
 
       - name: Download prebuilt test products and gate plan
-        uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           artifact-ids: ${{ needs.gate-build.outputs.products }}
           path: ${{ runner.temp }}/gate-input
 
       - name: Download sealed stall-retry plan
-        uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           artifact-ids: ${{ needs.gate-stall-adjudicate.outputs.retry_plan_id }}
           path: ${{ runner.temp }}/gate-retry-plan
 
       - name: Download sealed pinned Node fixture bundle (if retried method needs it)
         if: needs.gate-stall-adjudicate.outputs.retry_node_mode == 'artifact'
-        uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           artifact-ids: ${{ needs.gate-build.outputs.node_fixture }}
           path: ${{ runner.temp }}/gate-node-fixture
@@ -677,27 +677,27 @@ jobs:
           git cat-file -e "${SOURCE_SHA}^{commit}"
 
       - name: Download exact-attempt gate plan
-        uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           artifact-ids: ${{ needs.gate-build.outputs.products }}
           path: ${{ runner.temp }}/gate-input
 
       - name: Download exact-attempt shard evidence
-        uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           pattern: ios-gate-evidence-${{ github.run_attempt }}-*
           path: ${{ runner.temp }}/gate-evidence-raw
 
       - name: Download exact-attempt stall-retry plan (when authorized)
         if: needs.gate-stall-adjudicate.outputs.retry_needed == 'true'
-        uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           artifact-ids: ${{ needs.gate-stall-adjudicate.outputs.retry_plan_id }}
           path: ${{ runner.temp }}/gate-retry-plan
 
       - name: Download exact-attempt isolated stall-retry evidence (when authorized)
         if: needs.gate-stall-adjudicate.outputs.retry_needed == 'true'
-        uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           artifact-ids: ${{ needs.gate-stall-retry.outputs.retry_evidence_id }}
           path: ${{ runner.temp }}/gate-retry-evidence

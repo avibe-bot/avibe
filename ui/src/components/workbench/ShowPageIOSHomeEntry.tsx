@@ -1,10 +1,6 @@
-import { useState } from 'react';
 import { Plus } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
-import { Button } from '../ui/button';
-import { useToast } from '../../context/ToastContext';
-import { openNativeShowInSafari } from '../../lib/native';
 import type { ShowPageAccess } from '../../lib/showPageAccess';
 import type { ShowPagePayload } from '../../lib/showPageLinks';
 import { ShowPageSystemEntryGuide } from './ShowPageSystemEntryGuide';
@@ -28,39 +24,21 @@ function showHomeScreenHref(page: ShowPagePayload, access: ShowPageAccess | null
 }
 
 // ui/design: show-pages/ios-sharing/home
-export function ShowPageIOSHomeEntry({ payload, access, onOpenBrowser, onCopyLink }: {
+export function ShowPageIOSHomeEntry({ payload, access }: {
   payload: ShowPagePayload;
   access: ShowPageAccess | null;
-  onOpenBrowser: () => void;
-  onCopyLink: () => void;
 }) {
   const { t } = useTranslation();
-  const { showToast } = useToast();
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
   const link = showHomeScreenHref(payload, access);
   if (!link) return <ShowPageSystemEntryGuide mode="unavailable" />;
-  if (failed) return <ShowPageSystemEntryGuide mode="native" onOpenBrowser={onOpenBrowser} onCopyLink={onCopyLink} />;
 
-  const open = async () => {
-    if (busy) return;
-    setBusy(true);
-    const opened = await openNativeShowInSafari(payload.session_id, link);
-    setBusy(false);
-    if (!opened) {
-      setFailed(true);
-      showToast(t('chat.showPage.homeScreenOpenFailed'), 'error');
-    }
-  };
   return (
     <div className="pt-2">
-      <div className="space-y-2">
-        <Button type="button" variant="outline" size="sm" className="h-7 shrink-0 px-2.5" disabled={busy} onClick={() => { void open(); }}>
-          <Plus className="mr-1.5 size-3.5" />
-          {t('chat.showPage.addToHomeTitle')}
-        </Button>
-        <p className="text-xs leading-relaxed text-muted">{t('chat.showPage.addToHomeBodyInApp')}</p>
+      <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+        <Plus className="size-3.5 shrink-0 text-cyan-ink" />
+        {t('chat.showPage.addToHomeTitle')}
       </div>
+      <p className="mt-2 text-xs leading-relaxed text-muted">{t('chat.showPage.addToHomeBodyInApp')}</p>
     </div>
   );
 }

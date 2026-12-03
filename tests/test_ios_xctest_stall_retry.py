@@ -1386,11 +1386,25 @@ def test_rc_classifier_matches_real_hosted_47030117969_held_gate_0435_fixture(ra
 
 def test_rc_classifier_refuses_to_guess_when_structured_xcresult_timings_are_missing() -> None:
     """Missing structured xcresult event timing fails closed; Actions timestamps and OSLog lines never substitute."""
+    # Real 07:52 log also has 130s OSLog silence before the error, but without structured xcresult
+    # timing its GPU 130.7s launch is NEVER attributed.
     gpu_raw = (ROOT / "tests" / "fixtures" / "ios_xctest_rc_stall_47046112625_gpu_0752.txt").read_text(encoding="utf-8").splitlines()
-    failed_gpu, reason_gpu = rc_stalled_failures([*gpu_raw, *SELECTED_END], case_timings=None)
-    assert failed_gpu == []
-    assert reason_gpu is not None and "no simulator stall" in reason_gpu
+    failed_gpu, _reason_gpu = rc_stalled_failures([*gpu_raw, *SELECTED_END], case_timings=None)
+    assert all(not c.launch_evidence for c in failed_gpu)
+    assert all("GPU process took" not in " ".join(c.stalls) for c in failed_gpu)
 
+    # Without 120s OSLog silence, a pre-error GPU launch with missing xcresult timing is rejected outright.
+    pure_gpu = _structured_launch_log(
+        process="GPU",
+        launch_position="before_error",
+        launch_seconds="35.000000",
+        launch_stamp="2026-12-03 10:00:35.000000+0000",
+    )
+    failed_pure_gpu, reason_pure_gpu = rc_stalled_failures(pure_gpu, case_timings=None)
+    assert failed_pure_gpu == []
+    assert reason_pure_gpu is not None and "no simulator stall" in reason_pure_gpu
+
+    # Real held-gate 04:35 log (no pre-error silence/bootstrap stall) is rejected outright without xcresult timing.
     held_raw = (ROOT / "tests" / "fixtures" / "ios_xctest_rc_stall_47030117969_held_gate_0435.txt").read_text(encoding="utf-8").splitlines()
     held_lines = [
         *held_raw,

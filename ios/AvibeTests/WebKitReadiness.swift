@@ -342,6 +342,32 @@ enum WebKitReadiness {
             return webView
         }
     }
+
+    /// What a test is waiting for when WebKit has not finished loading its
+    /// fixture page within a web content launch's time.
+    struct PageLoadSilent: Error, CustomStringConvertible {
+        var description: String {
+            "WebKit did not finish loading the test page within \(WebKitReadiness.webContentLaunch)"
+        }
+    }
+
+    /// The one bound on a fixture page load: after `webContentLaunch`, `expire`
+    /// runs once with `PageLoadSilent`, unless the returned task was cancelled
+    /// first. A loader arms it before it awaits its continuation and cancels it
+    /// when the wait returns (`defer`), so a later load on the same loader is
+    /// never failed by an earlier one's deadline. `expire` resumes the
+    /// loader's continuation through the loader's own once-only path.
+    @MainActor
+    static func pageLoadDeadline(
+        _ expire: @escaping @MainActor (Error) -> Void
+    ) -> Task<Void, Never> {
+        Task { @MainActor in
+            guard (try? await Task.sleep(for: webContentLaunch)) != nil,
+                  !Task.isCancelled
+            else { return }
+            expire(PageLoadSilent())
+        }
+    }
 }
 
 /// Only fixture metadata, never request bodies, headers, query strings or
