@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 
+import httpx
 import pytest
 import uvicorn
 
@@ -40,6 +41,14 @@ def serving_device_origin(monkeypatch, fresh_paired_home):
     config.save()
     with serving_paired_origin(monkeypatch, config) as (origin, _):
         yield origin
+
+
+@contextmanager
+def paired_http_client(monkeypatch, config):
+    """Serve the caller's existing paired registry; never replace its enrollment."""
+    with serving_paired_origin(monkeypatch, config) as (origin, _):
+        with httpx.Client(base_url=origin, trust_env=False, timeout=40) as client:
+            yield client
 
 
 @contextmanager

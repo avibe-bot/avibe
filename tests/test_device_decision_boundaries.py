@@ -11,6 +11,7 @@ from core.handlers import device_schedule, mobile_health
 from core.mobile_health_contract import ChannelRegistryUnavailable, MobileError
 from storage import device_channel_registry as registry
 from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
+from tests.fixtures.device_serving_origin import serving_device_origin  # noqa: F401
 from tests.test_device_channel_registry import engine as engine, issue, redeem, write
 from tests.test_device_channel_schedule_flow import create, paired_store, retained_result, started_flow as started_flow
 from tests.test_device_channel_service import enrollment as enrollment
@@ -187,7 +188,7 @@ def test_settings_writer_leaves_operation_errors_unchanged(engine):
 
 
 @pytest.mark.parametrize('cancel',[False, True])
-def test_poll_signal_does_not_need_a_spare_executor_worker(monkeypatch,cancel):
+def test_poll_signal_does_not_need_a_spare_executor_worker(monkeypatch, cancel, serving_device_origin):
     async def exercise():
         loop = asyncio.get_running_loop()
         loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
@@ -206,12 +207,15 @@ def test_poll_signal_does_not_need_a_spare_executor_worker(monkeypatch,cancel):
                 return {'type':'http.disconnect'}
         observed = []
         from storage.device_cutover import open_paired_source
-        def poll(*_, detached, open_source):
+        def poll(*_, detached, open_source, recheck):
             assert open_source is open_paired_source
             loop.call_soon_threadsafe(started.set)
             assert release.wait(4)
             observed.append(detached.is_set())
-        task = asyncio.create_task(routes._attached_claim(Request(),poll,None,{},open_source=open_paired_source))
+        from vibe.ui_server import device_listener_ticket
+        ticket = await device_listener_ticket()
+        assert ticket and ticket[2] == serving_device_origin
+        task = asyncio.create_task(routes._attached_claim(Request(),poll,None,{},open_source=open_paired_source, ticket=ticket))
         await asyncio.wait_for(started.wait(),2)
         if cancel:
             task.cancel()

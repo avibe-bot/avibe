@@ -1,4 +1,5 @@
 """The CLI and native route share a lease and recheck authority inside the releasing transaction."""
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -55,7 +56,18 @@ def _started_flow(monkeypatch, request):
     monkeypatch.setenv('AVIBE_SESSION_ID', 'source')
     ctx = devices.invocation()
     assert ctx.session_id == 'source'
-    client = ui_server.app.test_client()
+    from config.paths import get_config_path
+    from config.v2_config import V2Config
+    from tests.fixtures.device_serving_origin import paired_http_client
+
+    if get_config_path().exists():
+        config = V2Config.load()
+    else:
+        config = V2Config.default()
+        config.save()
+    stack = ExitStack()
+    request.addfinalizer(stack.close)
+    client = stack.enter_context(paired_http_client(monkeypatch, config))
     def post(path,data):
         return client.post(path,json=data,headers={'Authorization':'Bearer '+token})
     return ctx,proof,provider,post

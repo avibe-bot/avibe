@@ -13,6 +13,7 @@ from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as registry, device_request_store as queue
 from storage.db import get_cached_sqlite_engine
 from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
+from tests.fixtures.device_serving_origin import serving_device_origin  # noqa: F401
 from storage.models import agent_runs, agent_sessions, device_schedule_links
 from tests.test_device_channel_schedule_flow import create, flow as flow, paired_store, retained_result, started_flow as started_flow
 from tests.test_device_channel_service import candidate, enrollment as enrollment
@@ -308,7 +309,7 @@ def test_manifest_fences_first_claim_not_sticky_or_removal(started_flow):
 
 
 @pytest.mark.parametrize('exit_path', ['disconnect', 'cancel'])
-def test_poll_detach_does_not_take_commit_guard_on_event_loop(monkeypatch, exit_path):
+def test_poll_detach_does_not_take_commit_guard_on_event_loop(monkeypatch, exit_path, serving_device_origin):
     from threading import get_ident
     on_loop = get_ident()
     started, disconnected, release = Event(), Event(), Event()
@@ -326,13 +327,16 @@ def test_poll_detach_does_not_take_commit_guard_on_event_loop(monkeypatch, exit_
             await asyncio.to_thread(started.wait, 2)
             return {'type':'http.disconnect'}
     from storage.device_cutover import open_paired_source
-    def work(_token, _data, *, detached, open_source):
+    def work(_token, _data, *, detached, open_source, recheck):
         assert open_source is open_paired_source
         with detached.guard:
             started.set()
             assert release.wait(3)
     async def exercise():
-        task = asyncio.create_task(routes._attached_claim(Request(), work, None, {}, open_source=open_paired_source))
+        from vibe.ui_server import device_listener_ticket
+        ticket = await device_listener_ticket()
+        assert ticket and ticket[2] == serving_device_origin
+        task = asyncio.create_task(routes._attached_claim(Request(), work, None, {}, open_source=open_paired_source, ticket=ticket))
         assert await asyncio.to_thread(started.wait, 2)
         if exit_path == 'cancel':
             task.cancel()
@@ -362,7 +366,7 @@ def test_disconnect_notifies_worker_before_it_can_lease(started_flow, monkeypatc
         seen.append(token)
         return original(token, data, **kw)
     monkeypatch.setattr(service,'claim_once',capture)
-    assert post(routes.CLAIM_PATH,POLL).json() == {'requests':[]}
+    assert post(routes.CLAIM_PATH,POLL).json() == {'device_channel': 1, 'requests':[]}
     real_wait = service.device_poll_wake.wait
     def sleeping(*args):
         create(ctx)
@@ -371,8 +375,11 @@ def test_disconnect_notifies_worker_before_it_can_lease(started_flow, monkeypatc
     monkeypatch.setattr(service.device_poll_wake, 'wait', sleeping)
     async def run():
         from storage.device_cutover import open_paired_source
+        from vibe.ui_server import device_listener_ticket
+        ticket = await device_listener_ticket()
+        assert ticket
         task = asyncio.create_task(routes._attached_claim(Request(),original,seen[0],{**POLL,'wait_seconds':5},
-                                                          open_source=open_paired_source))
+                                                          open_source=open_paired_source, ticket=ticket))
         while not disconnected.is_set():
             await asyncio.sleep(.001)
         with pytest.raises(MobileError, match='poll_detached'):
