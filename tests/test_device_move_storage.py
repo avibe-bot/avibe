@@ -51,6 +51,27 @@ def test_ordinary_backup_before_move_is_not_omitted(tmp_path, monkeypatch, cross
     assert [(m['from_revisions'], m['to_revisions']) for m in manifests] == [(['20261201_0105'], ['20261201_0106'])]
 
 
+@pytest.mark.no_sqlite_template
+def test_single_start_from_released_alarm_retires_parent_copy_on_ready_pass(tmp_path, monkeypatch):
+    from core.controller import Controller
+    from tests.test_device_legacy_cut import released_home
+
+    released_home(tmp_path, 'v3.2.10', monkeypatch, 'released_schedule_items.py', '--one-alarm',
+                  prepare_candidate=False)
+    main = paths.get_sqlite_state_path()
+    with closing(sqlite3.connect(main.as_uri() + '?mode=ro', uri=True)) as db:
+        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261130_0104',)]
+        assert db.execute('SELECT count(*) FROM system_schedule_operations').fetchone() == (1,)
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    with started_pair(monkeypatch, V2Config.default(), test_root=tmp_path):
+        manifests = [json.loads((main.parent/'backups'/name/'manifest.json').read_text()) for name in copies(main)]
+        assert any(m['from_revisions'] == ['20261130_0104'] and m['to_revisions'] == ['20261201_0106']
+                   for m in manifests)
+        runtime.mark_service_instance_started()
+        Controller._run_sqlite_backup_expiry_pass(None, at_start=True)
+        assert not copies(main)
+
+
 @pytest.mark.parametrize('with_phone', [False, True])
 def test_move_adds_no_copy_and_successor_adds_none(tmp_path, monkeypatch, released_device_data, with_phone):
     main = parent_home(tmp_path, monkeypatch)
