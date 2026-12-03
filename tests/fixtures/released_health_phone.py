@@ -133,7 +133,7 @@ def main(tree: Path, home: Path, phase: str):
         identity_path.write_text(json.dumps(phone))
         return
 
-    assert phase in {'resume','legacy-read','channel-read'} and mobile_store.mobile_store_path().is_file()
+    assert phase in {'resume-control','resume-tagged-off','legacy-read','channel-read'} and mobile_store.mobile_store_path().is_file()
     from core import device_channel_release
     from core.handlers.mobile_health import current_identity
     from storage.db import get_cached_sqlite_engine
@@ -141,7 +141,10 @@ def main(tree: Path, home: Path, phase: str):
     from sqlalchemy import select
     from storage.models import device_health_links
 
-    assert device_channel_release.SHIPS_V1 is (phase == 'channel-read')
+    if phase == 'channel-read':
+        assert device_channel_release.SHIPS_V1 is True
+    elif phase == 'resume-tagged-off':
+        assert device_channel_release.SHIPS_V1 is False
     phone = json.loads(identity_path.read_text())
     mobile_store._now = lambda: phone['now']  # identical receipt clock on both copies
     headers = {'Authorization': 'Bearer ' + phone['credential']}

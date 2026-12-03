@@ -97,7 +97,7 @@ def test_released_phone_continues_on_the_same_pairing(tmp_path, control, release
     for tree, name in ((control, 'control'), (off_release, 'released-off')):
         home = tmp_path / name
         shutil.copytree(original, home)
-        run_phone(tree, home, 'resume')
+        run_phone(tree, home, 'resume-tagged-off' if tree == off_release else 'resume-control')
         outputs.append(json.loads((home / 'observed.json').read_text()))
     assert outputs[0] == outputs[1]
 
