@@ -14,6 +14,7 @@ from storage.db import get_cached_sqlite_engine
 from storage.mobile_store import MobileStore
 from tests.fixtures.sealed_health_guards import guard_released_calls
 from tests.test_device_cutover import main_seal, service, verified  # noqa: F401
+from tests.test_device_health_clear import moved_clear_seed  # noqa: F401
 from tests.test_device_health_cleanup import pair_health_install, phone, code_for
 from tests.test_instance_device_registry import install, client, ORIGIN  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
@@ -74,18 +75,17 @@ def test_optional_health_never_hides_an_admitted_activity_event(install, request
 
 
 @pytest.mark.parametrize('layout', ['original', 'absent', 'foreign', 'generation-name', 'named-in-main', 'read-error'])
-def test_general_activity_keeps_main_events_and_types_unavailable_audits(install, request, monkeypatch, layout):
-    from tests.test_device_health_clear import seed, remember_owner, issuer_calls, grant_rows
+def test_general_activity_keeps_main_events_and_types_unavailable_audits(install, monkeypatch, layout, moved_clear_seed):
+    from tests.test_device_health_clear import remember_owner, issuer_calls, grant_rows
     from tests.test_device_health_cleanup import swept
     pair_health_install(install, monkeypatch)
-    store, cookie, device_id = seed(install)
+    store, cookie, device_id = moved_clear_seed()
     swept(store)
     store.read(['steps'], '2026-11-18', '2026-11-18', caller='synthetic-agent')
     remember_owner(install)
-    with request.getfixturevalue('service'):
-        main_seal(); verified()
-        monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
-        guard_released_calls(monkeypatch)
+    with monkeypatch.context() as proof:
+        assert store.source.private == store.path
+        guard_released_calls(proof)
         path = store.path
         if layout not in ('original', 'read-error'):
             target = path.with_name('device-' + 'a'*32 + '.sqlite3')
