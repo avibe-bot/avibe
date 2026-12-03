@@ -2790,7 +2790,11 @@ final class DirectPathAppTests: XCTestCase {
                 )
             )
         }
-        try await eventually { app.systemScheduleConfirmation != nil }
+        // Both waits may span a web content launch: the page goes to another
+        // origin, which WebKit gives a process of its own.
+        try await eventually(timeout: WebKitReadiness.launchedTransportOperation) {
+            app.systemScheduleConfirmation != nil
+        }
         let confirmation = try XCTUnwrap(app.systemScheduleConfirmation)
         try await page.load(
             "<!doctype html><title>Elsewhere</title>",
@@ -2798,7 +2802,9 @@ final class DirectPathAppTests: XCTestCase {
         )
 
         app.confirmSystemSchedule(id: confirmation.id)
-        try await eventually { app.systemScheduleConfirmation == nil }
+        try await eventually(timeout: WebKitReadiness.launchedTransportOperation) {
+            app.systemScheduleConfirmation == nil
+        }
         _ = await request.result
         XCTAssertEqual(platform.scheduleCalls, 0)
         XCTAssertEqual(platform.systemCreationCalls, 0)
