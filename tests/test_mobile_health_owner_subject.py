@@ -652,28 +652,55 @@ def test_native_upload_status_and_signed_devices_share_subject(prepare_moved_dev
 
 
 @pytest.mark.parametrize('command', ['read', 'connect', 'status', 'upload'])
-def test_unproven_owner_blocks_consumers_and_status_hides_metadata(store, mobile_http, command):
-    c, projection = mobile_http
-    paired, _ = pair_device(store)
-    store.upload(device_for(store, paired), upload_payload())
-    projection['access']['owner']['user_id'] = SUBJECT
-    if command == 'upload':
-        result = c.put('/api/mobile/device/v1/health/days', json=upload_payload(seq=2),
-                       headers={'Authorization': 'Bearer ' + paired['credential']})
-        assert result.status_code == 503
-        assert result.get_json()['details']['reason'] == 'legacy_owner_unproven'
+def test_unproven_owner_blocks_consumers_and_status_hides_metadata(prepare_moved_device, tagged_device_seed, monkeypatch, command):
+    import json
+    from tests.test_device_health_cleanup import pair_health_install
+    from tests.test_device_sealed_health_adopt import evidence
+    from tests.fixtures.device_serving_origin import paired_http_client
+
+    old = json.loads((tagged_device_seed('pair-signed-null').parent / 'phone.json').read_text())
+    def configure():
+        cfg = V2Config.load()
+        pair_health_install(cfg, monkeypatch)
+        return cfg
+    source = prepare_moved_device('pair-signed-null', configure=configure)
+    store, config = source.mobile_store(), V2Config.load()
+    mid = old['device_id']
+    with store.transaction(read_only=True) as db:
+        before = evidence(db, mid)
+    assert before[0][1] is None and before[1] and before[2]
+    ctx = devices.invocation()
+    if command == 'status':
+        monkeypatch.setattr(devices, 'live_owner', lambda *_: pytest.fail('local status contacted issuer'))
+        result = devices.health_status(ctx)
+        assert result['read_allowed'] is False and result['sync_state'] == 'unknown'
+        assert set(result) == {'read_allowed', 'sync_state', 'diagnostic'}
+        assert mid not in str(result) and before[1][0][1] not in str(result)
+    elif command == 'upload':
+        with paired_http_client(monkeypatch, config) as native:
+            result = native.put('/api/mobile/device/v1/health/days', json=upload_payload(seq=2),
+                                headers={'Authorization': 'Bearer ' + old['credential']})
+            assert (result.status_code, result.json()) == (426, {'ok': False, 'code': 'contract_unsupported'})
+            assert result.headers['Cache-Control'] == 'no-store'
     else:
-        args = cli.build_parser().parse_args(['mobile', 'health', command])
-        if command == 'status':
-            result = cli_mobile.execute(args)
-            assert result['read_allowed'] is False and result['sync_state'] == 'unknown'
-            assert set(result) == {'kind', 'read_allowed', 'sync_state', 'diagnostic'}
-            assert paired['device_id'] not in str(result) and '987654321' not in str(result)
-        else:
-            with pytest.raises(MobileError) as exc:
-                cli_mobile.execute(args)
-            assert (exc.value.code, exc.value.status) == ('instance_eligibility_unavailable', 503)
-    assert counts(store)[:2] == (2, 2)
+        from tests.test_device_health_cleanup import phone
+        from tests.test_device_channel_service import candidate
+        # Publishing a link code indexes the predecessor. It does not adopt it.
+        _live_owner(monkeypatch, config, 'owner', None)
+        _, viewer, did = phone(config, 'test-iphone')
+        _, challenge = candidate()
+        devices.issue_paired_link(viewer, config.remote_access.vibe_cloud.instance_id, {'challenge': challenge})
+        with pytest.raises(MobileError) as exc:
+            if command == 'read':
+                devices.health_read(ctx, ['steps'], start='2026-11-17', end='2026-11-17')
+            else:
+                devices.create_request(ctx, 'health.connect', {}, device=did)
+        expected = ('device_unavailable', 409) if command == 'connect' else ('instance_eligibility_unavailable', 503)
+        assert (exc.value.code, exc.value.status) == expected
+    with store.transaction(read_only=True) as db:
+        assert evidence(db, mid) == before
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='channel_requests'").fetchone():
+            assert not db.execute("SELECT 1 FROM channel_requests WHERE operation='health.connect'").fetchone()
 
 
 def test_read_audit_projection_matches_subject_after_email_change(prepare_moved_device, monkeypatch):
