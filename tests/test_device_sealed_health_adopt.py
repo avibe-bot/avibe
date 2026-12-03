@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import select
 
 from config.v2_config import V2Config
-from tests.device_channel_fixture import enable_channel
+from tests.fixtures.device_serving_origin import paired_http_client
 from core.handlers import devices, device_schedule as schedule, device_health_service as health
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as links, device_cutover as cut
@@ -62,8 +62,9 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
     # Acquire the landed guard only after the tagged process exits and its home is selected.
     with request.getfixturevalue('service'):
         main_seal(); verified = guarded_source()
+    # End the sealing lease before the normal service starts over the same home.
+    with paired_http_client(monkeypatch, cfg) as native:
         engine=get_cached_sqlite_engine(); store=verified.mobile_store()
-        enable_channel(monkeypatch)  # install the actual native receiver on the isolated test app
         guard_released_calls(monkeypatch, root_erase=True)
         legacy.prepare(verified,engine,0)
         if notice.stage(verified):
@@ -76,9 +77,16 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
         from tests.test_instance_device_registry import client, listing, ORIGIN
         browser = client(signed)
         def catalog():
-            row = next(r for r in listing(browser)['mine'] if r['id'] == did)
-            return next(f for f in row['functions'] if f['kind'] == 'health')
-        assert catalog()['legacy_health_awaiting_adoption'] is True
+            functions = [f for row in listing(browser)['mine'] if row['id'] == did
+                         for f in row['functions'] if f['kind'] == 'health']
+            assert len(functions) <= 1
+            return functions[0] if functions else None
+        if variant == 'pair':
+            assert catalog()['legacy_health_awaiting_adoption'] is True
+        else:
+            assert catalog() is None
+            with pytest.raises(MobileError, match='not_connected'):
+                health.read(ctx,['steps'],start='2026-11-17',end='2026-11-17',open_source=cut.open_paired_source)
         def audit_count():
             with store.transaction(read_only=True) as db:
                 return db.execute("SELECT count(*) FROM accesses WHERE operation='health.read'").fetchone()[0]
@@ -86,14 +94,12 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
             assert evidence(db,mid)==before
             frontier = history.progress(db,mid)
         baseline = private_digest(store)
-        # 426 on landed ingress is a separate, pending gate until #4636 is present.
-        from vibe import ui_device_channel_routes as channel, ui_mobile_routes, ui_server
-        native = ui_server.app.test_client()
+        from vibe import ui_device_channel_routes as channel
         routes = [('post','pair'), ('post','binding-ticket'), ('put','manifest'), ('put','health/days'),
                   ('post','requests/claim'), ('post',f"requests/{old['request']}/result"), ('delete','health'), ('delete','')]
-        for method, suffix in routes if hasattr(ui_mobile_routes,'retired_device_route') else ():
+        for method, suffix in routes:
             refusal = getattr(native,method)('/api/mobile/device/v1/'+suffix,headers={'Authorization':'Bearer '+old['credential']})
-            assert (refusal.status_code, refusal.get_json()) == (426, {'ok':False,'code':'contract_unsupported'})
+            assert (refusal.status_code, refusal.json()) == (426, {'ok':False,'code':'contract_unsupported'})
             assert refusal.headers['Cache-Control']=='no-store'
         assert private_digest(store)==baseline
         with pytest.raises(MobileError, match='unknown_credential'):
@@ -103,10 +109,10 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
         code = devices.issue_link(wrong,who.instance_id,{'challenge':challenge})['code']
         prior_auth = {'Authorization':'Bearer '+old['credential']}
         denied = native.post(channel.REDEEM_PATH, json={'code':code,'credential':other}, headers=prior_auth)
-        assert (denied.status_code, denied.json()['code']) == (401, 'device_unauthorized')
+        assert (denied.status_code, denied.json()['device_channel'], denied.json()['code']) == (401, 1, 'device_unauthorized')
         assert private_digest(store)==baseline
         adopted = native.post(channel.REDEEM_PATH, json={'code':owner_code,'credential':new}, headers=prior_auth)
-        assert adopted.status_code == 200 and adopted.json()['device_id'] == did
+        assert adopted.status_code == 200 and adopted.json()['device_channel'] == 1 and adopted.json()['device_id'] == did
         auth = {'Authorization':'Bearer '+new}
         # Before manifest/upload: the first signed link itself published the grant.
         # No separate consent code or Health connect request was issued.
