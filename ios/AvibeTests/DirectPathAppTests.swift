@@ -4498,6 +4498,7 @@ final class DirectPathAppTests: XCTestCase {
             websiteDataStore: app.runtimeWebsiteDataStore,
             directStatus: app.directStatusProvider,
             directLoadGate: app.directLoadGateProvider(for: runtime),
+            deviceLinkEnabled: app.deviceChannelEnabled,
             didStartLoading: { starts += 1 },
             didFinishLoading: {},
             didFailLoading: {}
@@ -5888,6 +5889,7 @@ final class DirectPathAppTests: XCTestCase {
             instanceOrigin: WebOrigin(url: runtime.instance.url)!,
             websiteDataStore: app.runtimeWebsiteDataStore,
             directStatus: app.directStatusProvider,
+            deviceLinkEnabled: app.deviceChannelEnabled,
             didStartLoading: {},
             didFinishLoading: {},
             didFailLoading: {}
@@ -10263,6 +10265,7 @@ private final class RootViewStandIn {
             instanceOrigin: origin,
             websiteDataStore: app.runtimeWebsiteDataStore,
             directStatus: app.directStatusProvider,
+            deviceLinkEnabled: app.deviceChannelEnabled,
             didStartLoading: {},
             didFinishLoading: {},
             didFailLoading: {}
