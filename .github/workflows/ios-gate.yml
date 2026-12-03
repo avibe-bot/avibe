@@ -8,11 +8,15 @@ run-name: ios-gate rc ${{ inputs.source_sha }}
 # runner checks out candidate code:
 # - Runs the checked-in Slice A RC candidate set (284 exact IDs, growing as
 #   dormant shipping flags enable + any unreviewed active methods) across 4
-#   parallel simulator shards with zero retries.
+#   parallel simulator shards with zero per-shard retries.
+# - After all 4 shards complete, Linux `gate-stall-adjudicate` (trusted
+#   `workflow_sha`) verifies all 4 shards together and authorizes at most ONE
+#   isolated method retry (`gate-stall-retry`) in this same attempt only when
+#   all-or-nothing host-stall evidence holds across the whole run.
 # - Adjudicates on Linux (`ios-gate-verdict`) from the trusted `workflow_sha`
 #   checkout while loading Git-authenticated candidate policy manifests and
 #   Swift shipping flags from `source_sha`, emitting `ios-gate-rc-proof-<attempt>`
-#   with `rc_set_sha256` and `dormant_set_sha256`.
+#   and `ios-gate-rc-stall-ledger-<attempt>` (90-day retention).
 # - Optional PR verification is isolated in its own separate workflow file
 #   (`.github/workflows/ios-optional-pr.yml`) so untrusted PR code can NEVER run
 #   inside `.github/workflows/ios-gate.yml` or forge an RC proof.
@@ -354,6 +358,7 @@ jobs:
         run: xcrun simctl bootstatus "$SIMULATOR_ID" -b
 
       - name: Execute assigned gate shard (zero retries)
+        id: collect
         run: python3 -m ios.scripts.method_gate collect ${{ matrix.shard }}
 
       - name: Upload shard evidence
@@ -366,7 +371,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Upload failed shard xcresult diagnostics
-        if: failure()
+        if: failure() || steps.collect.outputs.had_failure == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: ios-gate-xcresult-${{ github.run_attempt }}-${{ matrix.shard }}
@@ -374,12 +379,22 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  ios-gate-verdict:
-    name: ios-gate-verdict
+  gate-stall-adjudicate:
+    name: gate-stall-adjudicate
     needs: [prepare, gate-build, gate-shard]
-    if: always()
+    if: >-
+      needs.prepare.result == 'success' &&
+      needs.gate-build.result == 'success' &&
+      needs.gate-shard.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      retry_needed: ${{ steps.adjudicate.outputs.retry_needed }}
+      retry_plan: ${{ steps.adjudicate.outputs.retry_plan }}
+      retry_plan_id: ${{ steps.retry_plan.outputs.artifact-id }}
+      retry_shard: ${{ steps.adjudicate.outputs.retry_shard }}
+      retry_method: ${{ steps.adjudicate.outputs.retry_method }}
+      retry_node_mode: ${{ steps.adjudicate.outputs.retry_node_mode }}
     env:
       IOS_GATE_MODE: rc
       SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
@@ -389,36 +404,19 @@ jobs:
       PLAN_SHA: ${{ needs.gate-build.outputs.plan }}
       PRODUCTS_ID: ${{ needs.gate-build.outputs.products }}
       NODE_FIXTURE_ID: ${{ needs.gate-build.outputs.node_fixture }}
-      PREPARE_RESULT: ${{ needs.prepare.result }}
       BUILD_RESULT: ${{ needs.gate-build.result }}
       SHARDS_RESULT: ${{ needs.gate-shard.result }}
     steps:
-      - name: Require prepare, gate-build, and all 4 shards succeeded
-        run: |
-          set -euo pipefail
-          if [ "$PREPARE_RESULT" != "success" ]; then
-            echo "::error::ios-gate prepare did not succeed ($PREPARE_RESULT)." >&2
-            exit 1
-          fi
-          if [ "$BUILD_RESULT" != "success" ] || [ "$SHARDS_RESULT" != "success" ]; then
-            echo "::error::ios-gate requires gate-build=success and gate-shard=success (got build=$BUILD_RESULT shards=$SHARDS_RESULT)." >&2
-            exit 1
-          fi
-          [[ "$PLAN_SHA" =~ ^[0-9a-f]{64}$ && "$PRODUCTS_ID" =~ ^[1-9][0-9]*$ ]] || {
-            echo "::error::Invalid gate-build outputs (plan=${PLAN_SHA:-<empty>} products=${PRODUCTS_ID:-<empty>})." >&2
-            exit 1
-          }
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.workflow_sha }}
 
-      - name: Confirm trusted workflow commit for verdict verification
+      - name: Confirm trusted workflow commit for stall adjudication
         run: |
           set -euo pipefail
           actual="$(git rev-parse HEAD)"
           if [ "$actual" != "$WORKFLOW_SHA" ]; then
-            echo "::error::Verdict checked out $actual, expected trusted workflow_sha $WORKFLOW_SHA." >&2
+            echo "::error::Adjudicator checked out $actual, expected trusted workflow_sha $WORKFLOW_SHA." >&2
             exit 1
           fi
 
@@ -459,7 +457,272 @@ jobs:
             exit 1
           fi
 
-      - name: Verify complete 4-shard proof and emit candidate proof artifact
+      - name: Adjudicate all 4 shards for single-method isolated stall-retry
+        id: adjudicate
+        run: python3 -m ios.scripts.method_gate adjudicate
+
+      - name: Upload sealed isolated stall-retry plan
+        id: retry_plan
+        if: steps.adjudicate.outputs.retry_needed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ios-gate-stall-retry-plan-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gate-retry-plan
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Check exported stall-retry plan outputs
+        if: steps.adjudicate.outputs.retry_needed == 'true'
+        env:
+          RETRY_PLAN_SHA: ${{ steps.adjudicate.outputs.retry_plan }}
+          RETRY_PLAN_ID: ${{ steps.retry_plan.outputs.artifact-id }}
+        run: |
+          set -euo pipefail
+          [[ "$RETRY_PLAN_SHA" =~ ^[0-9a-f]{64}$ && "$RETRY_PLAN_ID" =~ ^[1-9][0-9]*$ ]] || {
+            echo "::error::Invalid stall-retry plan outputs (retry_plan=${RETRY_PLAN_SHA:-<empty>} retry_plan_id=${RETRY_PLAN_ID:-<empty>})." >&2
+            exit 1
+          }
+
+  gate-stall-retry:
+    name: gate-stall-retry
+    needs: [prepare, gate-build, gate-shard, gate-stall-adjudicate]
+    if: >-
+      needs.gate-stall-adjudicate.result == 'success' &&
+      needs.gate-stall-adjudicate.outputs.retry_needed == 'true' &&
+      needs.gate-stall-adjudicate.outputs.retry_plan != '' &&
+      needs.gate-stall-adjudicate.outputs.retry_plan_id != ''
+    runs-on: xcode-27
+    timeout-minutes: 25
+    outputs:
+      retry_evidence_id: ${{ steps.retry_evidence.outputs.artifact-id }}
+    env:
+      IOS_GATE_MODE: rc
+      SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+      WORKFLOW_SHA: ${{ needs.prepare.outputs.workflow_sha }}
+      WORKFLOW_REF: ${{ github.ref }}
+      WORKFLOW_PATH: .github/workflows/ios-gate.yml
+      PLAN_SHA: ${{ needs.gate-build.outputs.plan }}
+      PRODUCTS_ID: ${{ needs.gate-build.outputs.products }}
+      NODE_FIXTURE_ID: ${{ needs.gate-build.outputs.node_fixture }}
+      RETRY_PLAN_SHA: ${{ needs.gate-stall-adjudicate.outputs.retry_plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          fetch-depth: 0
+
+      - name: Confirm exact checked-out source commit
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$SOURCE_SHA" ]; then
+            echo "::error::Checked out $actual, expected source_sha $SOURCE_SHA." >&2
+            exit 1
+          fi
+
+      - name: Check pinned Xcode toolchain
+        run: ${{ env.IOS_TOOLCHAIN_CHECK }}
+
+      - name: Select the pinned iPhone 18 Pro / iOS 27.2 simulator
+        run: |
+          set -euo pipefail
+          xcrun simctl list devices available --json > "$RUNNER_TEMP/ios-simulators.json"
+          simulator_id="$(python3 ios/scripts/select_simulator.py "$RUNNER_TEMP/ios-simulators.json")"
+          echo "SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"
+
+      - name: Request early simulator boot
+        run: xcrun simctl boot "$SIMULATOR_ID" || echo "Early boot did not start; checking readiness below."
+
+      - name: Download prebuilt test products and gate plan
+        uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
+        with:
+          artifact-ids: ${{ needs.gate-build.outputs.products }}
+          path: ${{ runner.temp }}/gate-input
+
+      - name: Download sealed stall-retry plan
+        uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
+        with:
+          artifact-ids: ${{ needs.gate-stall-adjudicate.outputs.retry_plan_id }}
+          path: ${{ runner.temp }}/gate-retry-plan
+
+      - name: Download sealed pinned Node fixture bundle (if retried method needs it)
+        if: needs.gate-stall-adjudicate.outputs.retry_node_mode == 'artifact'
+        uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
+        with:
+          artifact-ids: ${{ needs.gate-build.outputs.node_fixture }}
+          path: ${{ runner.temp }}/gate-node-fixture
+
+      - name: Set up pinned Node (retried method fallback only)
+        if: needs.gate-stall-adjudicate.outputs.retry_node_mode == 'setup'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies (retried method fallback only)
+        if: needs.gate-stall-adjudicate.outputs.retry_node_mode == 'setup'
+        working-directory: ui
+        run: npm ci
+
+      - name: Boot the pinned simulator
+        run: xcrun simctl bootstatus "$SIMULATOR_ID" -b
+
+      - name: Execute single isolated stall-retry once
+        run: python3 -m ios.scripts.method_gate retry
+
+      - name: Upload isolated stall-retry evidence
+        id: retry_evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ios-gate-stall-retry-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gate-retry-evidence
+          retention-days: 90
+          if-no-files-found: ignore
+
+      - name: Upload isolated stall-retry xcresult diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ios-gate-stall-retry-xcresult-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gate-retry-xcresults
+          retention-days: 7
+          if-no-files-found: ignore
+
+  ios-gate-verdict:
+    name: ios-gate-verdict
+    needs: [prepare, gate-build, gate-shard, gate-stall-adjudicate, gate-stall-retry]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    env:
+      IOS_GATE_MODE: rc
+      SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+      WORKFLOW_SHA: ${{ needs.prepare.outputs.workflow_sha }}
+      WORKFLOW_REF: ${{ github.ref }}
+      WORKFLOW_PATH: .github/workflows/ios-gate.yml
+      PLAN_SHA: ${{ needs.gate-build.outputs.plan }}
+      PRODUCTS_ID: ${{ needs.gate-build.outputs.products }}
+      NODE_FIXTURE_ID: ${{ needs.gate-build.outputs.node_fixture }}
+      PREPARE_RESULT: ${{ needs.prepare.result }}
+      BUILD_RESULT: ${{ needs.gate-build.result }}
+      SHARDS_RESULT: ${{ needs.gate-shard.result }}
+      ADJUDICATE_RESULT: ${{ needs.gate-stall-adjudicate.result }}
+      RETRY_NEEDED: ${{ needs.gate-stall-adjudicate.outputs.retry_needed }}
+      RETRY_PLAN_SHA: ${{ needs.gate-stall-adjudicate.outputs.retry_plan }}
+      RETRY_PLAN_ID: ${{ needs.gate-stall-adjudicate.outputs.retry_plan_id }}
+      RETRY_EVIDENCE_ID: ${{ needs.gate-stall-retry.outputs.retry_evidence_id }}
+      RETRY_RESULT: ${{ needs.gate-stall-retry.result }}
+    steps:
+      - name: Require prepare, gate-build, all 4 shards, adjudicator, and authorized retry state
+        run: |
+          set -euo pipefail
+          if [ "$PREPARE_RESULT" != "success" ]; then
+            echo "::error::ios-gate prepare did not succeed ($PREPARE_RESULT)." >&2
+            exit 1
+          fi
+          if [ "$BUILD_RESULT" != "success" ] || [ "$SHARDS_RESULT" != "success" ]; then
+            echo "::error::ios-gate requires gate-build=success and gate-shard=success (got build=$BUILD_RESULT shards=$SHARDS_RESULT)." >&2
+            exit 1
+          fi
+          if [ "$ADJUDICATE_RESULT" != "success" ]; then
+            echo "::error::ios-gate requires gate-stall-adjudicate=success (got $ADJUDICATE_RESULT)." >&2
+            exit 1
+          fi
+          [[ "$PLAN_SHA" =~ ^[0-9a-f]{64}$ && "$PRODUCTS_ID" =~ ^[1-9][0-9]*$ ]] || {
+            echo "::error::Invalid gate-build outputs (plan=${PLAN_SHA:-<empty>} products=${PRODUCTS_ID:-<empty>})." >&2
+            exit 1
+          }
+          if [ "$RETRY_NEEDED" = "true" ]; then
+            if [ "$RETRY_RESULT" != "success" ]; then
+              echo "::error::Authorized isolated stall-retry did not succeed ($RETRY_RESULT)." >&2
+              exit 1
+            fi
+            [[ "$RETRY_PLAN_SHA" =~ ^[0-9a-f]{64}$ && "$RETRY_PLAN_ID" =~ ^[1-9][0-9]*$ && "$RETRY_EVIDENCE_ID" =~ ^[1-9][0-9]*$ ]] || {
+              echo "::error::Invalid stall-retry outputs (retry_plan=${RETRY_PLAN_SHA:-<empty>} retry_plan_id=${RETRY_PLAN_ID:-<empty>} retry_evidence_id=${RETRY_EVIDENCE_ID:-<empty>})." >&2
+              exit 1
+            }
+          elif [ "$RETRY_NEEDED" = "false" ]; then
+            if [ "$RETRY_RESULT" != "skipped" ]; then
+              echo "::error::gate-stall-retry must be skipped when no retry was authorized (got $RETRY_RESULT)." >&2
+              exit 1
+            fi
+          else
+            echo "::error::Unexpected RETRY_NEEDED output: ${RETRY_NEEDED:-<empty>}." >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.workflow_sha }}
+
+      - name: Confirm trusted workflow commit for verdict verification
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$WORKFLOW_SHA" ]; then
+            echo "::error::Verdict checked out $actual, expected trusted workflow_sha $WORKFLOW_SHA." >&2
+            exit 1
+          fi
+
+      - name: Fetch candidate commit objects for read-only policy verification
+        if: needs.prepare.outputs.source_sha != needs.prepare.outputs.workflow_sha
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$SOURCE_SHA"
+          git cat-file -e "${SOURCE_SHA}^{commit}"
+
+      - name: Download exact-attempt gate plan
+        uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
+        with:
+          artifact-ids: ${{ needs.gate-build.outputs.products }}
+          path: ${{ runner.temp }}/gate-input
+
+      - name: Download exact-attempt shard evidence
+        uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
+        with:
+          pattern: ios-gate-evidence-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/gate-evidence-raw
+
+      - name: Download exact-attempt stall-retry plan (when authorized)
+        if: needs.gate-stall-adjudicate.outputs.retry_needed == 'true'
+        uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
+        with:
+          artifact-ids: ${{ needs.gate-stall-adjudicate.outputs.retry_plan_id }}
+          path: ${{ runner.temp }}/gate-retry-plan
+
+      - name: Download exact-attempt isolated stall-retry evidence (when authorized)
+        if: needs.gate-stall-adjudicate.outputs.retry_needed == 'true'
+        uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
+        with:
+          artifact-ids: ${{ needs.gate-stall-retry.outputs.retry_evidence_id }}
+          path: ${{ runner.temp }}/gate-retry-evidence
+
+      - name: Stage disjoint shard evidence directories
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/gate-evidence"
+          for shard in 0 1 2 3; do
+            src="$RUNNER_TEMP/gate-evidence-raw/ios-gate-evidence-$GITHUB_RUN_ATTEMPT-$shard"
+            test -d "$src" || {
+              echo "::error::Missing exact-attempt shard evidence directory: $src" >&2
+              exit 1
+            }
+            mv "$src" "$RUNNER_TEMP/gate-evidence/$shard"
+          done
+          leftover="$(find "$RUNNER_TEMP/gate-evidence-raw" -mindepth 1 -maxdepth 1)"
+          if [ -n "$leftover" ]; then
+            echo "::error::Unexpected shard evidence artifacts: $leftover" >&2
+            exit 1
+          fi
+
+      - name: Verify complete 4-shard proof and emit candidate proof and ledger artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python3 -m ios.scripts.method_gate verdict
 
       - name: Upload trusted RC gate proof artifact
@@ -467,5 +730,13 @@ jobs:
         with:
           name: ios-gate-rc-proof-${{ github.run_attempt }}
           path: ${{ runner.temp }}/gate-proof
-          retention-days: 30
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Upload trusted RC stall-retry ledger snapshot
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ios-gate-rc-stall-ledger-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gate-ledger
+          retention-days: 90
           if-no-files-found: error

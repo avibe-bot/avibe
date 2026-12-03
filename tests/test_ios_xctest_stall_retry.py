@@ -261,12 +261,22 @@ def test_a_rerun_that_fails_again_fails_the_step(tmp_path: Path) -> None:
 
 
 def test_the_stall_evidence_is_uploaded_for_the_weekly_count() -> None:
-    # The trusted 4-shard ios-gate workflow runs zero automatic stall retries,
-    # and lint.yml runs no iOS simulator jobs at all.
+    # The trusted 4-shard ios-gate workflow runs zero per-shard retries; isolated
+    # single-method retry runs only via gate-stall-adjudicate -> gate-stall-retry
+    # after all 4 shards complete. Optional PR stays zero-retry, and lint.yml runs
+    # no iOS simulator jobs at all.
     ios_gate = yaml.safe_load((ROOT / ".github/workflows/ios-gate.yml").read_text(encoding="utf-8"))
-    assert set(ios_gate["jobs"]) == {"prepare", "gate-build", "gate-shard", "ios-gate-verdict"}
-    for job_name, job in ios_gate["jobs"].items():
-        assert "xctest_stall_retry" not in yaml.safe_dump(job), job_name
+    assert set(ios_gate["jobs"]) == {
+        "prepare",
+        "gate-build",
+        "gate-shard",
+        "gate-stall-adjudicate",
+        "gate-stall-retry",
+        "ios-gate-verdict",
+    }
+    assert "xctest_stall_retry" not in yaml.safe_dump(ios_gate["jobs"]["gate-shard"])
+    opt_pr = yaml.safe_load((ROOT / ".github/workflows/ios-optional-pr.yml").read_text(encoding="utf-8"))
+    assert set(opt_pr["jobs"]) == {"prepare", "gate-build", "gate-shard", "ios-optional-pr-verdict"}
     lint = yaml.safe_load((ROOT / ".github/workflows/lint.yml").read_text(encoding="utf-8"))
     assert "ios-shell" not in lint["jobs"]
     assert "advisory-ios" not in lint["jobs"]
@@ -1231,3 +1241,192 @@ def test_silence_rejects_non_qualifying_failures(lines: list[str], expected_reas
     failed, reason = stalled_failures(lines, 3)
     assert failed == []
     assert reason == expected_reason
+
+
+# ---------------------------------------------------------------------------
+# RC Option A: real hosted log fixtures, post-failure <=60 s GPU/WebContent
+# launch window, strict causal attribution, and RC all-or-nothing negatives.
+# ---------------------------------------------------------------------------
+
+from xctest_stall_retry import rc_stalled_failures  # noqa: E402
+
+
+def _strip_actions_stamps(lines: list[str]) -> list[str]:
+    import re as _re
+    return [_re.sub(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ", "", line) for line in lines]
+
+
+@pytest.mark.parametrize("raw_mode", [False, True], ids=["actions-stamped", "raw-unprefixed"])
+def test_rc_classifier_matches_real_hosted_47046112625_gpu_0752_fixture(raw_mode: bool) -> None:
+    """Real job 144077992905 (07:52): 130.7s GPU launch + 140s expectation wait timeout."""
+    raw = (ROOT / "tests" / "fixtures" / "ios_xctest_rc_stall_47046112625_gpu_0752.txt").read_text(encoding="utf-8").splitlines()
+    if raw_mode:
+        raw = _strip_actions_stamps(raw)
+    lines = [*raw, *SELECTED_END]
+    failed, reason = rc_stalled_failures(lines)
+    assert reason is None
+    assert [c.full_id for c in failed] == [
+        "AvibeTests/DirectPathAppTests/testAccountReopenedDuringRefreshPushCleanupBootstrapsSignedOut"
+    ]
+    assert "GPU process took 130.7 s to launch" in failed[0].stalls
+    assert any(le.process == "GPU" and pytest.approx(le.seconds, abs=0.01) == 130.716 and le.timing == "before_error" for le in failed[0].launch_evidence)
+
+
+@pytest.mark.parametrize("raw_mode", [False, True], ids=["actions-stamped", "raw-unprefixed"])
+@pytest.mark.parametrize("drop_bootstrap_line", [False, True], ids=["full-real-log", "late-launch-only-without-bootstrap-line"])
+def test_rc_classifier_matches_real_hosted_47046112625_webcontent_0759_fixture(
+    raw_mode: bool, drop_bootstrap_line: bool
+) -> None:
+    """Real job 144077992905 (07:59): 152.2s WebContent launch printed ~32s AFTER failure."""
+    raw = (ROOT / "tests" / "fixtures" / "ios_xctest_rc_stall_47046112625_webcontent_0759.txt").read_text(encoding="utf-8").splitlines()
+    if drop_bootstrap_line:
+        raw = [line for line in raw if "[iOS fixture] stage=bootstrap settled," not in line]
+    if raw_mode:
+        raw = _strip_actions_stamps(raw)
+    lines = [
+        *raw,
+        "Test Case '-[AvibeTests.DirectPathAppTests testAFailedOpenNeverLocksTheUserOutAndRetryTriesEveryWayIn]' passed (29.100 seconds).",
+        *SELECTED_END,
+    ]
+    failed, reason = rc_stalled_failures(lines)
+    assert reason is None
+    assert [c.full_id for c in failed] == [
+        "AvibeTests/DirectPathAppTests/testADropUnderDirectOnlyReopensTheInstanceOnceAndKeepsTheChoice"
+    ]
+    assert "WebContent process took 152.2 s to launch" in failed[0].stalls
+    late = [le for le in failed[0].launch_evidence if le.timing == "after_error"]
+    assert len(late) == 1
+    assert late[0].process == "WebContent"
+    assert pytest.approx(late[0].seconds, abs=0.01) == 152.237
+    assert late[0].delay_after_failure_s is not None and 30.0 <= late[0].delay_after_failure_s <= 35.0
+    assert "took 152.237295 seconds to launch" in late[0].line
+
+
+@pytest.mark.parametrize("raw_mode", [False, True], ids=["actions-stamped", "raw-unprefixed"])
+def test_rc_classifier_matches_real_hosted_47030117969_held_gate_0435_fixture(raw_mode: bool) -> None:
+    """Real job 143995464759 (held-gate 04:35): 38.1s WebContent launch printed ~0.2s AFTER failure."""
+    raw = (ROOT / "tests" / "fixtures" / "ios_xctest_rc_stall_47030117969_held_gate_0435.txt").read_text(encoding="utf-8").splitlines()
+    if raw_mode:
+        raw = _strip_actions_stamps(raw)
+    lines = [
+        *raw,
+        "Test Case '-[AvibeTests.DirectPathAppTests testAnEarlierVersionsFaultNoteIsRemovedUnreadAndOnlyWithATransport]' passed (5.321 seconds).",
+        *SELECTED_END,
+    ]
+    failed, reason = rc_stalled_failures(lines)
+    assert reason is None
+    assert [c.full_id for c in failed] == [
+        "AvibeTests/DirectPathAppTests/testAnAutomaticLoadThatMeetsAHeldGateIsMadeOnceWhenTheGateOpens"
+    ]
+    assert failed[0].stalls == ["WebContent process took 38.1 s to launch"]
+    assert len(failed[0].launch_evidence) == 1
+    assert failed[0].launch_evidence[0].process == "WebContent"
+    assert failed[0].launch_evidence[0].timing == "after_error"
+    assert pytest.approx(failed[0].launch_evidence[0].seconds, abs=0.01) == 38.135
+    assert "took 38.135499 seconds to launch" in failed[0].launch_evidence[0].line
+
+
+def _late_launch_log(
+    *,
+    process: str = "WebContent",
+    launch_seconds: str = "20.000000",
+    launch_stamp: str = "2026-12-03 10:01:00.000000+0000",
+    launch_host: str = "Avibe[500:10]",
+    message: str = WAIT,
+    prev_oslog: str | None = "2026-12-03 09:59:59.000000+0000 Avibe[500:10] [Process] prev",
+    first_oslog: str | None = "2026-12-03 10:00:00.000000+0000 Avibe[500:10] [Process] start",
+    pre_error_oslog: str | None = "2026-12-03 10:00:40.000000+0000 Avibe[500:10] [Process] wait",
+    duration: str = "40.500",
+) -> list[str]:
+    lines: list[str] = []
+    if prev_oslog is not None:
+        lines.extend([
+            STARTED.format(cls="DirectPathAppTests", method="testPrev"),
+            prev_oslog,
+            PASSED.format(cls="DirectPathAppTests", method="testPrev"),
+        ])
+    lines.append(STARTED.format(cls="DirectPathAppTests", method="testTarget"))
+    if first_oslog is not None:
+        lines.append(first_oslog)
+    if pre_error_oslog is not None:
+        lines.append(pre_error_oslog)
+    lines.append(ERROR.format(cls="DirectPathAppTests", method="testTarget", message=message))
+    lines.append(f"Test Case '-[AvibeTests.DirectPathAppTests testTarget]' failed ({duration} seconds).")
+    lines.append(STARTED.format(cls="DirectPathAppTests", method="testAfter"))
+    lines.append(
+        f"{launch_stamp} {launch_host} [Process] {process} process (0x1160fc0c0) "
+        f"took {launch_seconds} seconds to launch"
+    )
+    lines.append(PASSED.format(cls="DirectPathAppTests", method="testAfter"))
+    lines.extend(SELECTED_END)
+    return lines
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "accepted"),
+    [
+        # Exact 20.0s duration and 20.0s after failure (derived start 10:00:40 == last_pre_error_oslog_at).
+        pytest.param({"launch_seconds": "20.000000", "launch_stamp": "2026-12-03 10:01:00.000000+0000"}, True, id="exact-20s-threshold-accepted"),
+        # 19.999s below 20s launch threshold.
+        pytest.param({"launch_seconds": "19.999000", "launch_stamp": "2026-12-03 10:00:59.999000+0000"}, False, id="below-20s-threshold-rejected"),
+        # Exact 60.0s post-failure delay (10:01:40 - 10:00:40 == 60.0s, launch 80s -> start 10:00:20).
+        pytest.param({"process": "GPU", "launch_seconds": "80.000000", "launch_stamp": "2026-12-03 10:01:40.000000+0000"}, True, id="exact-60s-delay-gpu-accepted"),
+        # 60.001s post-failure delay -> rejected.
+        pytest.param({"process": "GPU", "launch_seconds": "80.001000", "launch_stamp": "2026-12-03 10:01:40.001000+0000"}, False, id="over-60s-delay-rejected"),
+        # Networking process after failure -> rejected (only GPU/WebContent allowed).
+        pytest.param({"process": "Networking", "launch_seconds": "30.000000", "launch_stamp": "2026-12-03 10:01:00.000000+0000"}, False, id="networking-post-failure-rejected"),
+        # Real assertion + slow launch -> rejected in RC mode.
+        pytest.param({"message": ASSERTION, "launch_seconds": "45.000000", "launch_stamp": "2026-12-03 10:01:00.000000+0000"}, False, id="real-assertion-with-slow-launch-rejected"),
+        # Launch started AFTER test failed/ended (start = 10:01:10 - 25 = 10:00:45 > 10:00:40) -> rejected.
+        pytest.param({"launch_seconds": "25.000000", "launch_stamp": "2026-12-03 10:01:10.000000+0000"}, False, id="launch-started-after-end-rejected"),
+        # Launch started during PREVIOUS test (start = 10:00:55 - 60 = 09:59:55 <= prev 09:59:59) -> rejected.
+        pytest.param({"launch_seconds": "60.000000", "launch_stamp": "2026-12-03 10:00:55.000000+0000"}, False, id="launch-belonged-to-previous-test-rejected"),
+        # Different host PID -> rejected.
+        pytest.param({"launch_host": "Avibe[999:10]", "launch_seconds": "35.000000", "launch_stamp": "2026-12-03 10:01:00.000000+0000"}, False, id="different-host-pid-rejected"),
+        # Different host process name -> rejected.
+        pytest.param({"launch_host": "OtherApp[500:10]", "launch_seconds": "35.000000", "launch_stamp": "2026-12-03 10:01:00.000000+0000"}, False, id="different-host-name-rejected"),
+        # Missing pre-error OSLog timestamps (no causal host binding) -> rejected.
+        pytest.param({"first_oslog": None, "pre_error_oslog": None, "launch_seconds": "35.000000", "launch_stamp": "2026-12-03 10:01:00.000000+0000"}, False, id="missing-host-oslog-rejected"),
+    ],
+)
+def test_rc_post_failure_launch_boundaries_and_negatives(kwargs: dict[str, object], accepted: bool) -> None:
+    lines = _late_launch_log(**kwargs)  # type: ignore[arg-type]
+    failed, reason = rc_stalled_failures(lines)
+    if accepted:
+        assert reason is None
+        assert [c.name for c in failed] == ["DirectPathAppTests.testTarget"]
+    else:
+        assert failed == []
+        assert reason is not None
+
+
+def test_rc_rejects_direct_path_auth_document_assertion_even_with_webcontent_stall() -> None:
+    """In RC mode, EVERY real assertion blocks (no auth-document assertion rescue)."""
+    lines = [
+        *failure(
+            AUTH_DOC_STALL_METHOD,
+            SLOW_LAUNCH,
+            AUTH_DOC_FAILED_SLOW,
+            message=AUTH_DOC_ONBOARDING_ERROR,
+        ),
+        *SELECTED_END,
+    ]
+    failed, reason = rc_stalled_failures(lines)
+    assert failed == []
+    assert reason == f"the first failure is not a wait that ran out in DirectPathAppTests.{AUTH_DOC_STALL_METHOD}"
+
+
+def test_rc_two_failures_one_unexplained_triggers_zero_retries(tmp_path: Path) -> None:
+    """Two failures (one stalled, one unexplained) produce zero retries."""
+    lines = [
+        *failure("testStalled", SLOW_LAUNCH),
+        *failure("testUnexplained"),
+        *SELECTED_END,
+    ]
+    failed, reason = rc_stalled_failures(lines)
+    assert failed == []
+    assert reason is not None and "2 tests failed" in reason
+
+    result, calls = run_step(tmp_path, [*failure("testStalled", SLOW_LAUNCH), *failure("testUnexplained"), *ENDED])
+    assert result.returncode != 0
+    assert len(calls) == 1  # Zero retry calls!

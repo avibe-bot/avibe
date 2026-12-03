@@ -21,7 +21,9 @@ import tarfile
 
 from ios.scripts import pr_xctest_shards as transport
 from ios.scripts.method_gate_plan import MODE_EVENTS, Policy, SHARDS, TARGETS
+from ios.scripts.xctest_stall_retry import rc_stalled_failures
 from scripts import ci_native_pr_tests as native
+from scripts import ios_rc_stall_ledger as rc_ledger
 
 WORKFLOW_PATH = '.github/workflows/ios-gate.yml'
 MODE_WORKFLOW_PATHS = {
@@ -413,6 +415,41 @@ def prepared_node_fixture(temp: Path, plan: dict, index: int):
             os.environ['AVIBE_REQUIRE_PREPACKAGED_NODE_FIXTURE'] = old_req
 
 
+def _check_non_passing_nodes(report: dict, target: str, *, allowed_failed_method: str | None = None) -> None:
+    """Walk the entire xcresult tree; reject skips/flaky/expected failures and unexpected failures."""
+    allowed_bundle_and_id: tuple[str, str] | None = None
+    if allowed_failed_method is not None:
+        t_name, cls_name, meth_name = allowed_failed_method.split('/')
+        allowed_bundle_and_id = (t_name, f'{cls_name}/{meth_name}')
+    seen_allowed_failed = False
+
+    def visit(node: dict, bundle: str | None = None) -> None:
+        nonlocal seen_allowed_failed
+        kind = node.get('nodeType')
+        if kind in ('Unit test bundle', 'UI test bundle'):
+            bundle = node.get('name')
+        result = node.get('result')
+        if result in {'Skipped', 'Expected Failure', 'Flaky'}:
+            raise ValueError(f'{target}: non-passing XCTest node: {node.get("name")} ({result})')
+        if result == 'Failed':
+            if allowed_bundle_and_id is None:
+                raise ValueError(f'{target}: non-passing XCTest node: {node.get("name")} ({result})')
+            if kind == 'Test Case':
+                ident = str(node.get('nodeIdentifier', '')).removesuffix('()')
+                if (bundle, ident) != allowed_bundle_and_id:
+                    raise ValueError(f'{target}: unexpected failed XCTest case: {bundle}/{ident}')
+                seen_allowed_failed = True
+            elif kind in ('Repetition',):
+                raise ValueError(f'{target}: non-passing XCTest node: {node.get("name")} ({result})')
+        for child in node.get('children', []):
+            visit(child, bundle)
+
+    for top in report['testNodes']:
+        visit(top)
+    if allowed_bundle_and_id is not None and not seen_allowed_failed:
+        raise ValueError(f'{target}: stalled failure {allowed_failed_method} missing Failed node in xcresult')
+
+
 def collect(temp, index):
     source = temp / 'gate-input'
     plan = load_plan(source / 'plan.json', mac=True, checkout_role='candidate')
@@ -427,6 +464,7 @@ def collect(temp, index):
     exported.mkdir(parents=True)
     raw = temp / 'gate-xcresults'
     raw.mkdir()
+    is_rc = plan['identity']['mode'] == 'rc'
     executions = {}
     with prepared_node_fixture(temp, plan, index):
         for target, methods in target_methods(plan, index).items():
@@ -434,54 +472,497 @@ def collect(temp, index):
             # grants/install on fixture-owned devices remain in run_methods.
             subprocess.run(['xcrun', 'simctl', 'bootstatus', os.environ['SIMULATOR_ID'], '-b'], check=True)
             result = raw / f'{target}.xcresult'
+            log_path = raw / f'{target}.log'
             proc = transport.run_methods(products, target, {'runfile': plan['specs'][target]}, methods,
-                                         result, raw / f'{target}.log', temp)
+                                         result, log_path, temp)
             report = exported / f'{target}.json'
             transport.save(report, transport.read_result(result))  # Raw xcresulttool tree, not a worker's boolean.
-            executions[target] = {'exit': proc.returncode, 'report': transport.digest(report)}
+            entry: dict = {'exit': proc.returncode, 'report': transport.digest(report)}
+            if is_rc and proc.returncode == 65:
+                log_copy = exported / f'{target}.log'
+                shutil.copyfile(log_path, log_copy)
+                entry['log'] = transport.digest(log_copy)
+            executions[target] = entry
     transport.save(exported / 'receipt.json', {**binding(plan, index), 'executions': executions})
-    verify_worker(plan, index, exported)  # Never let a red first attempt become a green worker.
+    # Zero retries inside gate-shard. In RC mode a single individually stall-qualified
+    # failure may hand its raw exit-65 receipt, xcresult, and log to the trusted Linux
+    # adjudicator, which enforces the run-wide 1-method cap across all 4 shards.
+    stalled, _outcomes = verify_worker(plan, index, exported, allow_rc_stall=is_rc)
+    if output := os.environ.get('GITHUB_OUTPUT'):
+        with open(output, 'a', encoding='utf-8') as stream:
+            print(f'had_failure={"true" if stalled else "false"}', file=stream)
+    if stalled:
+        cand = stalled[0]
+        print(
+            f'::warning title=iOS RC first-round stall failure::Shard {index}: '
+            f'{cand["method"]} failed on first round ({"; ".join(cand["first_round"]["stalls"])}); '
+            'awaiting trusted 4-shard adjudication before any isolated retry.',
+            flush=True,
+        )
 
 
-def verify_worker(plan, index, folder):
+def verify_worker(plan, index, folder, *, allow_rc_stall: bool = False):
     receipt = read_json(folder / 'receipt.json')
     executions = receipt.pop('executions')
     if receipt != binding(plan, index):
         raise ValueError(f'Shard {index}: wrong run, attempt, shard, toolchain, products or plan')
     wanted = target_methods(plan, index)
-    if set(executions) != set(wanted) or {p.name for p in folder.iterdir()} != {'receipt.json', *(f'{t}.json' for t in wanted)}:
+    if set(executions) != set(wanted):
         raise ValueError(f'Shard {index}: missing or extra target evidence')
+    is_rc = plan['identity']['mode'] == 'rc'
+    expected_files = {'receipt.json', *(f'{t}.json' for t in wanted)}
+    for target, execution in executions.items():
+        if is_rc and allow_rc_stall and execution.get('exit') == 65:
+            expected_files.add(f'{target}.log')
+    if {p.name for p in folder.iterdir()} != expected_files:
+        raise ValueError(f'Shard {index}: missing or extra target evidence')
+
+    stalled_candidates: list[dict] = []
+    outcomes: dict[str, str] = {}
     for target, methods in wanted.items():
         execution = executions[target]
         path = folder / f'{target}.json'
-        if type(execution['exit']) is not int or execution['exit'] != 0:
-            raise ValueError(f'{target}: first xcodebuild exit {execution["exit"]}')
-        if execution['report'] != transport.digest(path):
+        code = execution.get('exit')
+        if type(code) is not int:
+            raise ValueError(f'{target}: first xcodebuild exit {code}')
+        if execution.get('report') != transport.digest(path):
             raise ValueError(f'{target}: wrong result digest')
         report = read_json(path)
-        native.verify(report, target, set(methods), assigned=set(methods))
-        # The first run is authoritative. A passing parent must not hide a
-        # failed repetition or an xcresult that Xcode calls flaky.
-        pending = list(report['testNodes'])
-        while pending:
-            node = pending.pop()
-            if node.get('result') in {'Failed', 'Skipped', 'Expected Failure', 'Flaky'}:
-                raise ValueError(f'{target}: non-passing XCTest node: {node.get("name")} ({node["result"]})')
-            pending.extend(node.get('children', []))
+        if code == 0:
+            if 'log' in execution:
+                raise ValueError(f'{target}: unexpected log digest on exit 0')
+            outcomes.update(native.verify(report, target, set(methods), assigned=set(methods)))
+            _check_non_passing_nodes(report, target)
+            continue
+        if not (is_rc and allow_rc_stall and code == 65):
+            raise ValueError(f'{target}: first xcodebuild exit {code}')
+        log_digest = execution.get('log')
+        log_path = folder / f'{target}.log'
+        if not isinstance(log_digest, str) or not SHA64.fullmatch(log_digest) or not log_path.is_file():
+            raise ValueError(f'{target}: missing or invalid first-round log evidence for stall check')
+        if log_digest != transport.digest(log_path):
+            raise ValueError(f'{target}: wrong log digest')
+        log_lines = log_path.read_text(encoding='utf-8', errors='replace').splitlines()
+        failed_cases, reason = rc_stalled_failures(log_lines)
+        if reason or len(failed_cases) != 1:
+            raise ValueError(f'{target}: not eligible for RC stall-retry: {reason or "multiple failures"}')
+        case = failed_cases[0]
+        method = case.full_id
+        if method not in set(methods):
+            raise ValueError(f'{target}: stalled failure {method} not assigned to shard {index}')
+        target_outcomes = native.verify(
+            report, target, set(methods), assigned=set(methods), stalled={method},
+        )
+        _check_non_passing_nodes(report, target, allowed_failed_method=method)
+        outcomes.update(target_outcomes)
+        stalled_candidates.append({
+            'shard_index': index,
+            'target': target,
+            'method': method,
+            'display_name': case.name,
+            'needs_node_fixture': transport.needs_node_fixture([method]),
+            'first_round': {
+                'exit': 65,
+                'outcome': 'Failed',
+                'skipped_count': 0,
+                'report_sha256': execution['report'],
+                'log_sha256': log_digest,
+                'first_error': case.first_error or '',
+                'stalls': list(case.stalls),
+                'evidence_lines': list(case.evidence),
+                'launch_durations_s': [le.to_dict() for le in case.launch_evidence],
+            },
+        })
+    if len(stalled_candidates) > 1:
+        names = ', '.join(c['method'] for c in stalled_candidates)
+        raise ValueError(f'Shard {index}: more than one stalled target failure ({names}); RC allows at most 1')
+    return stalled_candidates, outcomes
+
+
+def adjudicate_first_round(plan: dict, evidence_root: Path) -> tuple[dict | None, dict[str, str]]:
+    """Independently verify all 4 shards and enforce the run-wide 1-method RC stall-retry cap."""
+    shards = plan['assignment']['shards']
+    if {p.name for p in evidence_root.iterdir()} != {str(i) for i in range(len(shards))}:
+        raise ValueError('Missing, duplicate or extraneous shard evidence')
+    is_rc = plan['identity']['mode'] == 'rc'
+    all_stalled: list[dict] = []
+    all_outcomes: dict[str, str] = {}
+    for index in range(len(shards)):
+        stalled, shard_outcomes = verify_worker(plan, index, evidence_root / str(index), allow_rc_stall=is_rc)
+        if all_outcomes.keys() & shard_outcomes.keys():
+            raise ValueError(f'Shard {index}: duplicate method across shards')
+        all_outcomes.update(shard_outcomes)
+        all_stalled.extend(stalled)
+    expected_methods = set(sum(shards, []))
+    if set(all_outcomes) != expected_methods:
+        raise ValueError('First-round shard outcomes do not cover exact assigned RC method set')
+    if len(all_stalled) > 1:
+        names = ', '.join(f"shard {c['shard_index']}:{c['method']}" for c in all_stalled)
+        raise ValueError(
+            f'RC stall-retry allows at most 1 failed method across all {len(shards)} shards, '
+            f'found {len(all_stalled)} ({names}); zero retries authorized'
+        )
+    return (all_stalled[0] if all_stalled else None), all_outcomes
+
+
+def _retry_node_mode(plan: dict, needs_node: bool) -> str:
+    if not needs_node:
+        return 'none'
+    nf = plan.get('node_fixture')
+    if nf is not None and nf.get('archive') is not None:
+        return 'artifact'
+    return 'setup'
+
+
+def adjudicate(temp: Path) -> dict | None:
+    """Trusted Linux adjudicator: inspect all 4 shards before authorizing at most one isolated retry."""
+    if any(os.environ[k] != 'success' for k in ('BUILD_RESULT', 'SHARDS_RESULT')):
+        raise ValueError('Producer and every first-round shard must complete before adjudication')
+    plan = load_plan(temp / 'gate-input/plan.json', mac=False, checkout_role='trusted')
+    if plan['identity']['mode'] != 'rc':
+        raise ValueError('Isolated stall-retry adjudication is RC-only')
+    candidate, _outcomes = adjudicate_first_round(plan, temp / 'gate-evidence')
+    if candidate is None:
+        if output := os.environ.get('GITHUB_OUTPUT'):
+            with open(output, 'a', encoding='utf-8') as stream:
+                print('retry_needed=false', file=stream)
+        print('All 4 RC shards passed cleanly on first round; zero isolated retries needed.', flush=True)
+        return None
+
+    retry_plan = {
+        'version': 1,
+        'identity': plan['identity'],
+        'plan_sha': os.environ['PLAN_SHA'],
+        'products': plan['products'],
+        'products_id': os.environ['PRODUCTS_ID'],
+        'shard_index': candidate['shard_index'],
+        'target': candidate['target'],
+        'method': candidate['method'],
+        'display_name': candidate['display_name'],
+        'needs_node_fixture': candidate['needs_node_fixture'],
+        'first_round': candidate['first_round'],
+    }
+    plan_dir = temp / 'gate-retry-plan'
+    plan_dir.mkdir(exist_ok=True)
+    plan_file = plan_dir / 'stall-retry-plan.json'
+    transport.save(plan_file, retry_plan)
+    retry_plan_sha = transport.digest(plan_file)
+    node_mode = _retry_node_mode(plan, candidate['needs_node_fixture'])
+    if output := os.environ.get('GITHUB_OUTPUT'):
+        with open(output, 'a', encoding='utf-8') as stream:
+            print('retry_needed=true', file=stream)
+            print(f'retry_plan={retry_plan_sha}', file=stream)
+            print(f'retry_shard={candidate["shard_index"]}', file=stream)
+            print(f'retry_method={candidate["method"]}', file=stream)
+            print(f'retry_node_mode={node_mode}', file=stream)
+    stalls_text = '; '.join(candidate['first_round']['stalls'])
+    print(
+        f'::warning title=iOS RC stall-retry authorized::{candidate["method"]} '
+        f'(shard {candidate["shard_index"]}) failed first round with proven host stall '
+        f'({stalls_text}); authorizing exactly 1 isolated retry in this attempt.',
+        flush=True,
+    )
+    print(f'Matched stall evidence lines for {candidate["method"]}:', flush=True)
+    for line in candidate['first_round']['evidence_lines']:
+        print(f'  {line}', flush=True)
+    if summary := os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(summary, 'a', encoding='utf-8') as handle:
+            handle.write('### iOS RC Isolated Stall-Retry Authorized (1 method)\n\n')
+            handle.write(f'- Method: `{candidate["method"]}` (shard `{candidate["shard_index"]}`)\n')
+            handle.write(f'- Stall evidence: {stalls_text}\n')
+            for line in candidate['first_round']['evidence_lines']:
+                handle.write(f'  - `{line}`\n')
+    return retry_plan
+
+
+def _retry_binding(plan: dict, retry_plan: dict, retry_plan_sha: str) -> dict:
+    artifact_id = os.environ['PRODUCTS_ID']
+    if not POS_INT.fullmatch(artifact_id):
+        raise ValueError('Missing product artifact identity')
+    result = {
+        'shard_index': retry_plan['shard_index'],
+        'identity': plan['identity'],
+        'toolchain': plan['toolchain'],
+        'plan': os.environ['PLAN_SHA'],
+        'retry_plan_sha': retry_plan_sha,
+        'products': plan['products'],
+        'products_id': artifact_id,
+        'target': retry_plan['target'],
+        'method': retry_plan['method'],
+    }
+    nf = plan.get('node_fixture')
+    if retry_plan.get('needs_node_fixture') and nf is not None and nf.get('archive') is not None:
+        fixture_id = os.environ.get('NODE_FIXTURE_ID', '')
+        if not POS_INT.fullmatch(fixture_id):
+            raise ValueError('Isolated stall-retry: missing Node fixture artifact identity')
+        result['node_fixture'] = nf['archive']
+        result['node_fixture_id'] = fixture_id
+    return result
+
+
+def load_retry_plan(plan: dict, file: Path, expected_sha: str) -> dict:
+    if not SHA64.fullmatch(expected_sha):
+        raise ValueError('Invalid RETRY_PLAN_SHA')
+    if not file.is_file() or transport.digest(file) != expected_sha:
+        raise ValueError('Stall-retry plan digest mismatch')
+    retry_plan = read_json(file)
+    if (
+        retry_plan.get('version') != 1
+        or retry_plan.get('identity') != plan['identity']
+        or retry_plan.get('plan_sha') != os.environ['PLAN_SHA']
+        or retry_plan.get('products') != plan['products']
+        or retry_plan.get('products_id') != os.environ['PRODUCTS_ID']
+    ):
+        raise ValueError('Stall-retry plan does not match this exact run/attempt/plan/products')
+    shard_index = retry_plan.get('shard_index')
+    target = retry_plan.get('target')
+    method = retry_plan.get('method')
+    if (
+        type(shard_index) is not int
+        or not isinstance(target, str)
+        or not isinstance(method, str)
+        or method not in target_methods(plan, shard_index).get(target, [])
+    ):
+        raise ValueError('Stall-retry plan names a method outside the assigned shard')
+    return retry_plan
+
+
+def verify_retry_evidence(plan: dict, retry_plan: dict, folder: Path, *, retry_plan_sha: str) -> dict:
+    if not folder.is_dir():
+        raise ValueError('Missing isolated stall-retry evidence directory')
+    if {p.name for p in folder.iterdir()} != {'retry-receipt.json', 'retry.json', 'retry.log'}:
+        raise ValueError('Missing or extra isolated stall-retry evidence files')
+    receipt = read_json(folder / 'retry-receipt.json')
+    code = receipt.pop('exit', None)
+    report_digest = receipt.pop('report', None)
+    log_digest = receipt.pop('log', None)
+    if receipt != _retry_binding(plan, retry_plan, retry_plan_sha):
+        raise ValueError('Isolated stall-retry receipt binding mismatch')
+    if type(code) is not int or code != 0:
+        raise ValueError(f'Isolated stall-retry failed with xcodebuild exit {code}')
+    report_path = folder / 'retry.json'
+    log_path = folder / 'retry.log'
+    if report_digest != transport.digest(report_path):
+        raise ValueError('Isolated stall-retry xcresult digest mismatch')
+    if log_digest != transport.digest(log_path):
+        raise ValueError('Isolated stall-retry log digest mismatch')
+    target = retry_plan['target']
+    method = retry_plan['method']
+    report = read_json(report_path)
+    outcomes = native.verify(report, target, {method}, isolated=True)
+    _check_non_passing_nodes(report, target)
+    if outcomes != {method: 'Passed'}:
+        raise ValueError(f'Isolated stall-retry did not produce Passed for {method}: {outcomes!r}')
+    return {
+        'method': method,
+        'exit': 0,
+        'outcome': 'Passed',
+        'skipped_count': 0,
+        'report_sha256': report_digest,
+        'log_sha256': log_digest,
+        'retry_plan_sha256': retry_plan_sha,
+    }
+
+
+def retry(temp: Path) -> dict:
+    """Execute the single authorized isolated stall-retry on Mac within the exact same attempt."""
+    source = temp / 'gate-input'
+    plan = load_plan(source / 'plan.json', mac=True, checkout_role='candidate')
+    if plan['identity']['mode'] != 'rc':
+        raise ValueError('Isolated stall-retry is RC-only')
+    retry_plan_sha = os.environ['RETRY_PLAN_SHA']
+    retry_plan = load_retry_plan(plan, temp / 'gate-retry-plan/stall-retry-plan.json', retry_plan_sha)
+    archive = source / 'products.tgz'
+    if transport.digest(archive) != plan['products']:
+        raise ValueError('Wrong test products')
+    products = temp / 'products'
+    products.mkdir()
+    with tarfile.open(archive, 'r:gz') as packed:
+        packed.extractall(products, filter='data')
+
+    exported = temp / 'gate-retry-evidence'
+    exported.mkdir(parents=True, exist_ok=True)
+    raw = temp / 'gate-retry-xcresults'
+    raw.mkdir(parents=True, exist_ok=True)
+    target = retry_plan['target']
+    method = retry_plan['method']
+    shard_index = retry_plan['shard_index']
+
+    node_ctx = (
+        prepared_node_fixture(temp, plan, shard_index)
+        if retry_plan.get('needs_node_fixture')
+        else _noop_context()
+    )
+    with node_ctx:
+        subprocess.run(['xcrun', 'simctl', 'bootstatus', os.environ['SIMULATOR_ID'], '-b'], check=True)
+        result = raw / 'retry.xcresult'
+        log_path = raw / 'retry.log'
+        proc = transport.run_methods(
+            products, target, {'runfile': plan['specs'][target]}, [method], result, log_path, temp,
+        )
+        report_path = exported / 'retry.json'
+        transport.save(report_path, transport.read_result(result))
+        log_copy = exported / 'retry.log'
+        shutil.copyfile(log_path, log_copy)
+    transport.save(
+        exported / 'retry-receipt.json',
+        {
+            **_retry_binding(plan, retry_plan, retry_plan_sha),
+            'exit': proc.returncode,
+            'report': transport.digest(report_path),
+            'log': transport.digest(log_copy),
+        },
+    )
+    return verify_retry_evidence(plan, retry_plan, exported, retry_plan_sha=retry_plan_sha)
+
+
+@contextmanager
+def _noop_context():
+    yield
+
+
+def _build_rc_ledger_snapshot(
+    *,
+    ident: dict,
+    stall_retry_payload: dict | None,
+    temp: Path,
+) -> tuple[dict, dict]:
+    """Build per-RC ledger entry + rolling ledger snapshot using read-only GitHub API when available."""
+    retried_method = stall_retry_payload['method'] if stall_retry_payload else None
+    run_id = int(ident['run'])
+    run_attempt = int(ident['attempt'])
+    token = os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN') or ''
+    prior_candidates: list[dict] = []
+    history_error: str | None = None
+    if token:
+        try:
+            from scripts.ci_release_backstop import GitHubApi
+            api = GitHubApi(ident['repository'], token)
+            prior_candidates, history_error = rc_ledger.collect_distinct_candidates(
+                api, exclude_run_id=run_id,
+            )
+        except Exception as exc:
+            history_error = f'could not read prior RC ledger history: {exc}'
+    else:
+        history_error = 'GH_TOKEN unavailable during verdict; prior RC history unreadable'
+
+    recurrence = rc_ledger.evaluate_recurrence(
+        prior_candidates,
+        current_sha=ident['source_sha'],
+        current_retried_method=retried_method,
+        history_error=history_error,
+    )
+    current_entry = {
+        'source_sha': ident['source_sha'],
+        'latest_run_id': run_id,
+        'latest_run_attempt': run_attempt,
+        'workflow_sha': ident['workflow_sha'],
+        'completed_at': '',
+        'proof_readable': True,
+        'proof_error': None,
+        'verdict_outcome': 'passed_on_stall_retry' if retried_method else 'clean_first_round',
+        'retried_method': retried_method,
+        'stall_retry': stall_retry_payload,
+        'observed_runs': [{
+            'run_id': run_id,
+            'run_attempt': run_attempt,
+            'conclusion': 'success',
+            'created_at': '',
+        }],
+    }
+    ledger = rc_ledger.build_ledger(
+        [*prior_candidates, current_entry],
+        repository=ident['repository'],
+        history_error=history_error,
+    )
+    ledger_dir = temp / 'gate-ledger'
+    ledger_dir.mkdir(exist_ok=True)
+    transport.save(ledger_dir / rc_ledger.LEDGER_FILENAME, ledger)
+    ledger_entry = {
+        'distinct_candidate_sha': ident['source_sha'],
+        'retried_method': retried_method,
+        'recurrence_status': recurrence['recurrence_status'],
+        'flagged': recurrence['flagged'],
+        'flagged_method': recurrence['flagged_method'],
+        'escalate_to': recurrence['escalate_to'],
+        'previous_candidate_sha': recurrence['previous_candidate_sha'],
+        'previous_retried_method': recurrence['previous_retried_method'],
+        'unknown_reason': recurrence['unknown_reason'],
+        'ledger_artifact': f'{rc_ledger.LEDGER_ARTIFACT_PREFIX}{ident["attempt"]}',
+        'retention_days': rc_ledger.LEDGER_RETENTION_DAYS,
+        'read_command': rc_ledger.READ_COMMAND,
+    }
+    return ledger_entry, ledger
 
 
 def verdict(temp):
-    # These two inputs must be the scheduler's needs.<job>.result, never worker artifacts.
+    # These inputs must be the scheduler's needs.<job>.result, never worker artifacts.
     if any(os.environ[k] != 'success' for k in ('BUILD_RESULT', 'SHARDS_RESULT')):
         raise ValueError('Producer and every worker must have succeeded in this run')
     plan = load_plan(temp / 'gate-input/plan.json', mac=False, checkout_role='trusted')
+    ident = plan['identity']
+    is_rc = ident['mode'] == 'rc'
+    adjudicate_result = os.environ.get('ADJUDICATE_RESULT')
+    retry_needed_env = os.environ.get('RETRY_NEEDED')
+    retry_result = os.environ.get('RETRY_RESULT')
+    if adjudicate_result is not None and adjudicate_result != 'success':
+        raise ValueError(f'Adjudicator job did not succeed ({adjudicate_result})')
+    if retry_needed_env not in (None, 'false', 'true'):
+        raise ValueError(f'Invalid RETRY_NEEDED value: {retry_needed_env!r}')
+    if retry_needed_env == 'true' and not is_rc:
+        raise ValueError('Isolated stall-retry is authorized only for RC mode')
+
     root = temp / 'gate-evidence'
     shards = plan['assignment']['shards']
-    if {p.name for p in root.iterdir()} != {str(i) for i in range(len(shards))}:
-        raise ValueError('Missing, duplicate or extraneous shard evidence')
-    for index in range(len(shards)):
-        verify_worker(plan, index, root / str(index))
-    ident = plan['identity']
+    if is_rc and retry_needed_env == 'true':
+        if retry_result != 'success':
+            raise ValueError(f'Authorized isolated stall-retry did not succeed ({retry_result})')
+        candidate, outcomes = adjudicate_first_round(plan, root)
+        if candidate is None:
+            raise ValueError('RETRY_NEEDED=true but no first-round stall failure exists in shard evidence')
+        retry_plan_sha = os.environ['RETRY_PLAN_SHA']
+        retry_plan = load_retry_plan(plan, temp / 'gate-retry-plan/stall-retry-plan.json', retry_plan_sha)
+        if (
+            retry_plan['shard_index'] != candidate['shard_index']
+            or retry_plan['target'] != candidate['target']
+            or retry_plan['method'] != candidate['method']
+            or retry_plan['first_round'] != candidate['first_round']
+        ):
+            raise ValueError('Stall-retry plan does not match independently adjudicated first-round evidence')
+        retry_info = verify_retry_evidence(
+            plan, retry_plan, temp / 'gate-retry-evidence', retry_plan_sha=retry_plan_sha,
+        )
+        if retry_info['report_sha256'] == candidate['first_round']['report_sha256']:
+            raise ValueError('Isolated stall-retry report digest duplicates first-round report digest')
+        outcomes[candidate['method']] = 'Passed'
+        stall_retry_payload = {
+            'status': 'passed_on_stall_retry',
+            'method': candidate['method'],
+            'display_name': candidate['display_name'],
+            'shard_index': candidate['shard_index'],
+            'target': candidate['target'],
+            'first_round': candidate['first_round'],
+            'retry': retry_info,
+        }
+    else:
+        if retry_result is not None and retry_result != 'skipped':
+            raise ValueError(f'Unexpected gate-stall-retry result when no retry authorized: {retry_result}')
+        if (temp / 'gate-retry-evidence').exists():
+            raise ValueError('Unexpected isolated stall-retry evidence when no retry was authorized')
+        if {p.name for p in root.iterdir()} != {str(i) for i in range(len(shards))}:
+            raise ValueError('Missing, duplicate or extraneous shard evidence')
+        outcomes = {}
+        for index in range(len(shards)):
+            _stalled, shard_outcomes = verify_worker(plan, index, root / str(index), allow_rc_stall=False)
+            if outcomes.keys() & shard_outcomes.keys():
+                raise ValueError(f'Shard {index}: duplicate method across shards')
+            outcomes.update(shard_outcomes)
+        stall_retry_payload = None
+
+    expected_methods = set(sum(shards, []))
+    if set(outcomes) != expected_methods or any(state != 'Passed' for state in outcomes.values()):
+        raise ValueError('Final merged method outcomes do not show every assigned method Passed with zero skips')
+
     assigned_count = sum(map(len, shards))
     retired = list(plan['assignment']['retired'])
     proof = {
@@ -506,17 +987,73 @@ def verdict(temp):
         'dormant_set_sha256': plan['assignment']['dormant_set_sha256'],
         'assigned_count': assigned_count,
         'passed_count': assigned_count,
+        'skipped_count': 0,
         'retired': retired,
     }
+    ledger_doc: dict | None = None
+    if is_rc:
+        ledger_entry, ledger_doc = _build_rc_ledger_snapshot(
+            ident=ident, stall_retry_payload=stall_retry_payload, temp=temp,
+        )
+        proof['passed_on_stall_retry'] = stall_retry_payload is not None
+        proof['stall_retry'] = stall_retry_payload
+        proof['stall_ledger_entry'] = ledger_entry
+
     proof_dir = temp / 'gate-proof'
     proof_dir.mkdir(exist_ok=True)
     transport.save(proof_dir / 'candidate-proof.json', proof)
-    print(
-        f'{assigned_count} assigned XCTest methods passed across {len(shards)} shards '
-        f'(mode={ident["mode"]}, source_sha={ident["source_sha"]}, retired={len(retired)})'
-    )
+    if stall_retry_payload is not None:
+        first_round = stall_retry_payload['first_round']
+        durations = ', '.join(
+            f"{d['process']} {d['seconds']:.1f}s ({d['timing']})"
+            for d in first_round['launch_durations_s']
+        )
+        detail = '; '.join(first_round['stalls'])
+        print(
+            f'{assigned_count} assigned XCTest methods passed across {len(shards)} shards '
+            f'(1 test passed on a stall-retry: {stall_retry_payload["method"]}; {detail}; '
+            f'launches: {durations or "none"}; mode={ident["mode"]}, source_sha={ident["source_sha"]}, '
+            f'retired={len(retired)})'
+        )
+        print(
+            f'::warning title=iOS RC passed on a stall-retry::1 test passed on a stall-retry: '
+            f'{stall_retry_payload["method"]} ({detail})'
+        )
+        print(f'Raw stall evidence lines for {stall_retry_payload["method"]}:')
+        for line in first_round['evidence_lines']:
+            print(f'  {line}')
+        ledger_entry = proof['stall_ledger_entry']
+        if ledger_entry['flagged']:
+            print(
+                f'::warning title=Consecutive RC stall-retry recurrence::FLAGGED '
+                f'{ledger_entry["flagged_method"]} needed stall-retry in 2 consecutive RC candidates '
+                f'({ledger_entry["previous_candidate_sha"][:12]} -> {ident["source_sha"][:12]}); '
+                f'escalate to iOS lead {ledger_entry["escalate_to"]}'
+            )
+        elif str(ledger_entry['recurrence_status']).startswith('unknown_'):
+            print(
+                f'Ledger recurrence status: {ledger_entry["recurrence_status"]} '
+                f'({ledger_entry["unknown_reason"]}; never treated as no recurrence)'
+            )
+    else:
+        print(
+            f'{assigned_count} assigned XCTest methods passed across {len(shards)} shards '
+            f'(mode={ident["mode"]}, source_sha={ident["source_sha"]}, retired={len(retired)})'
+        )
     if retired:
         print(f'Retired methods explicitly excluded (not counted as passed): {", ".join(retired)}')
+    if summary := os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(summary, 'a', encoding='utf-8') as handle:
+            if stall_retry_payload is not None:
+                first_round = stall_retry_payload['first_round']
+                handle.write('### iOS RC Gate Verdict: Passed on a stall-retry\n\n')
+                handle.write(f'- **1 test passed on a stall-retry**: `{stall_retry_payload["method"]}` (shard `{stall_retry_payload["shard_index"]}`)\n')
+                handle.write(f'- **Stalls**: {"; ".join(first_round["stalls"])}\n')
+                for line in first_round['evidence_lines']:
+                    handle.write(f'  - `{line}`\n')
+                handle.write('\n')
+            if ledger_doc is not None:
+                handle.write(rc_ledger.format_markdown(ledger_doc))
     return proof
 
 
@@ -526,6 +1063,8 @@ def main():
     commands.add_parser('prepare')
     commands.add_parser('shard-node').add_argument('shard', type=int)
     commands.add_parser('collect').add_argument('shard', type=int)
+    commands.add_parser('adjudicate')
+    commands.add_parser('retry')
     commands.add_parser('verdict')
     args = parser.parse_args()
     temp = Path(os.environ['RUNNER_TEMP'])
@@ -535,6 +1074,10 @@ def main():
         shard_node_mode(temp, args.shard)
     elif args.command == 'prepare':
         prepare(temp)
+    elif args.command == 'adjudicate':
+        adjudicate(temp)
+    elif args.command == 'retry':
+        retry(temp)
     else:
         verdict(temp)
 

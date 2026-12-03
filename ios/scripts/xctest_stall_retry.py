@@ -44,9 +44,14 @@ from pathlib import Path
 
 # A process WebKit launched for the App took this long to come up. The stalls
 # behind failed tests took 28-41 s; a passing test can also see one, so a
-# stall alone proves nothing: it counts only before the test's first failure,
+# stall alone proves nothing: it counts only before the test's first failure
+# (or, for GPU/WebContent launches, logged within POST_FAILURE_LAUNCH_WINDOW_SECONDS
+# after the first failure when derived start time and host Process[PID] prove
+# the launch was already in flight during this failing test's pre-failure window),
 # and only when that failure is a wait that ran out.
 LAUNCH_STALL_SECONDS = 20.0
+POST_FAILURE_LAUNCH_WINDOW_SECONDS = 60.0
+_POST_FAILURE_LAUNCH_PROCESSES = frozenset({"GPU", "WebContent"})
 # The test fixture's App took this long to settle its account bootstrap; the
 # stalled ones behind failed tests took 120-126 s.
 BOOTSTRAP_STALL_SECONDS = 60.0
@@ -69,6 +74,7 @@ _FIXTURE_PREFIX = "[iOS fixture] "
 _CASE = re.compile(
     r"Test Case '-\[(?P<target>\w+)\.(?P<cls>\w+) (?P<method>\w+)\]' "
     r"(?P<event>started|passed|failed|skipped)"
+    r"(?: \((?P<duration>\d+(?:\.\d+)?) seconds\))?"
 )
 _LAUNCH = re.compile(
     r"\b(?P<process>WebContent|GPU|Networking) process \(0x[0-9a-f]+\) "
@@ -107,6 +113,7 @@ _OSLOG_STAMP = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+[+-]\d{4}"
 # so concurrent OSLog writes spliced mid-offset (e.g. "+002026-...") or dates
 # embedded in log bodies cannot fabricate a timezone jump.
 _OSLOG_LINE_STAMP = re.compile(rf"^(?P<stamp>{_OSLOG_STAMP}) ")
+_OSLOG_LINE_HEADER = re.compile(rf"^(?P<stamp>{_OSLOG_STAMP}) (?P<host>[^\s\[\]]+\[\d+):\d+\] ")
 # WebKit's ProcessAssertion::acquireSync diagnostic in the iOS simulator ends
 # with ", error: (null)". Concurrent OSLog writes from the same host process
 # can splice a timestamped system record right before "error: (null)", leaving
@@ -124,6 +131,36 @@ ARTIFACT = "ios-simulator-stall"
 _RESTARTED = "Restarting after unexpected exit, crash, or test timeout"
 
 
+@dataclass(frozen=True)
+class LaunchEvidence:
+    process: str
+    seconds: float
+    timing: str  # "before_error" | "after_error"
+    line: str
+    delay_after_failure_s: float | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "process": self.process,
+            "seconds": round(self.seconds, 3),
+            "timing": self.timing,
+            "line": self.line,
+        }
+        if self.delay_after_failure_s is not None:
+            payload["delay_after_failure_s"] = round(self.delay_after_failure_s, 3)
+        return payload
+
+
+@dataclass(frozen=True)
+class _LateLaunchCandidate:
+    line_index: int
+    line: str
+    stamp: datetime
+    host: str
+    process: str
+    seconds: float
+
+
 @dataclass
 class _Case:
     target: str
@@ -131,17 +168,28 @@ class _Case:
     method: str
     stalls: list[str] = field(default_factory=list)
     evidence: list[str] = field(default_factory=list)
+    launch_evidence: list[LaunchEvidence] = field(default_factory=list)
     first_error: str | None = None
+    first_error_line_index: int | None = None
     has_webcontent_stall: bool = False
     auth_document_stalls: list[str] = field(default_factory=list)
     auth_document_evidence: list[str] = field(default_factory=list)
     last_oslog_at: datetime | None = None
     last_oslog_line: str | None = None
+    first_oslog_at: datetime | None = None
+    last_in_case_oslog_at: datetime | None = None
+    prev_case_last_oslog_at: datetime | None = None
+    pre_error_hosts: set[str] = field(default_factory=set)
+    duration_seconds: float | None = None
     awaiting_post_error_oslog: bool = False
 
     @property
     def name(self) -> str:
         return f"{self.cls}.{self.method}"
+
+    @property
+    def full_id(self) -> str:
+        return f"{self.target}/{self.cls}/{self.method}"
 
     @property
     def only_testing(self) -> str:
@@ -156,6 +204,17 @@ def _oslog_stamp(raw: str) -> datetime | None:
         return datetime.strptime(match["stamp"], "%Y-%m-%d %H:%M:%S.%f%z")
     except ValueError:
         return None
+
+
+def _oslog_header(raw: str) -> tuple[datetime | None, str | None]:
+    match = _OSLOG_LINE_HEADER.match(raw)
+    if match is None:
+        return None, None
+    try:
+        stamp = datetime.strptime(match["stamp"], "%Y-%m-%d %H:%M:%S.%f%z")
+    except ValueError:
+        return None, None
+    return stamp, f"{match['host']}]"
 
 
 def _record_silence(case: _Case, gap: float, prev_line: str | None, curr_line: str) -> None:
@@ -233,7 +292,89 @@ def _is_split_process_assertion_continuation(prev: str | None, curr: str) -> boo
     return curr == expected
 
 
-def stalled_failures(lines: list[str], max_tests: int, *, selected: bool = False) -> tuple[list[_Case], str | None]:
+def is_wait_timeout_error(error: str | None) -> bool:
+    """Return True only when ``error`` is a recognized bootstrap/wait timeout."""
+    return _wait_ran_out(error)
+
+
+def _attribute_post_failure_launches(
+    failed: list[_Case], candidates: list[_LateLaunchCandidate]
+) -> None:
+    """Attach late-printed GPU/WebContent launch stalls when causally proven.
+
+    A launch line logged up to ``POST_FAILURE_LAUNCH_WINDOW_SECONDS`` after the
+    first failure qualifies only when:
+    - the test's first failure is a recognized bootstrap/wait timeout (never an
+      assertion);
+    - the launch is ``GPU`` or ``WebContent`` with duration >= 20.0 s;
+    - the launch line carries a valid OSLog timestamp and matches the exact host
+      ``Process[PID]`` observed in the failing test before its first error;
+    - the derived launch start (``launch_end - duration``) falls within the
+      failing test's pre-failure causal window: strictly after the previous
+      test's last OSLog (if any), at or after ``last_in_case_oslog - duration``
+      (guaranteed <= actual test start), and at or before
+      ``last_pre_error_oslog_at`` (cannot have started after failure/end);
+    - the log timestamp is within ``<= 60.0 s`` after ``last_pre_error_oslog_at``
+      and not before ``first_oslog_at``;
+    - each launch line is attributed to at most one failed test.
+    """
+    used_lines: set[int] = set()
+    for case in failed:
+        if not _wait_ran_out(case.first_error):
+            continue
+        if (
+            case.first_error_line_index is None
+            or case.first_oslog_at is None
+            or case.last_oslog_at is None
+            or case.last_in_case_oslog_at is None
+            or case.duration_seconds is None
+            or not case.pre_error_hosts
+        ):
+            continue
+        start_floor = case.last_in_case_oslog_at - timedelta(seconds=case.duration_seconds)
+        for cand in candidates:
+            if cand.line_index <= case.first_error_line_index or cand.line_index in used_lines:
+                continue
+            if cand.host not in case.pre_error_hosts:
+                continue
+            if cand.stamp < case.first_oslog_at:
+                continue
+            delay_s = (cand.stamp - case.last_oslog_at).total_seconds()
+            if delay_s > POST_FAILURE_LAUNCH_WINDOW_SECONDS:
+                continue
+            derived_start = cand.stamp - timedelta(seconds=cand.seconds)
+            if case.prev_case_last_oslog_at is not None and derived_start <= case.prev_case_last_oslog_at:
+                continue
+            if derived_start < start_floor:
+                continue
+            if derived_start > case.last_oslog_at:
+                continue
+            used_lines.add(cand.line_index)
+            stall = f"{cand.process} process took {cand.seconds:.1f} s to launch"
+            if stall not in case.stalls:
+                case.stalls.append(stall)
+            if cand.line not in case.evidence:
+                case.evidence.append(cand.line)
+            if cand.process == "WebContent":
+                case.has_webcontent_stall = True
+            case.launch_evidence.append(
+                LaunchEvidence(
+                    process=cand.process,
+                    seconds=cand.seconds,
+                    timing="after_error",
+                    line=cand.line,
+                    delay_after_failure_s=max(0.0, delay_s),
+                )
+            )
+
+
+def stalled_failures(
+    lines: list[str],
+    max_tests: int,
+    *,
+    selected: bool = False,
+    allow_auth_document_assertion: bool = True,
+) -> tuple[list[_Case], str | None]:
     """Return the failed tests and ``None``, or ``[]`` and why they stand."""
     current: _Case | None = None
     failed: list[_Case] = []
@@ -241,7 +382,9 @@ def stalled_failures(lines: list[str], max_tests: int, *, selected: bool = False
     ended = False
     driver_ended = False
     prev_raw: str | None = None
-    for line in lines:
+    last_overall_oslog_at: datetime | None = None
+    late_launch_candidates: list[_LateLaunchCandidate] = []
+    for line_index, line in enumerate(lines):
         raw = _ACTIONS_STAMP.sub("", line)
         prev, prev_raw = prev_raw, raw
         error_of = _ERROR_OF.search(line)
@@ -280,19 +423,50 @@ def stalled_failures(lines: list[str], max_tests: int, *, selected: bool = False
                 # The test host's own log can split the previous test's end
                 # line, so a start also ends that test. Should that test have
                 # failed, its failure is never attributed, and the run stands.
-                current = _Case(case["target"], case["cls"], case["method"])
+                current = _Case(
+                    case["target"],
+                    case["cls"],
+                    case["method"],
+                    prev_case_last_oslog_at=last_overall_oslog_at,
+                )
             elif case["event"] == "failed":
                 name = f"{case['cls']}.{case['method']}"
                 if current is None or current.name != name or (selected and current.target != case["target"]):
                     return [], f"{name} failed outside its own lines"
+                if case["duration"] is not None:
+                    current.duration_seconds = float(case["duration"])
                 failed.append(current)
                 current = None
             else:
                 current = None
             continue
+
+        header_stamp, header_host = _oslog_header(raw)
+        if header_stamp is not None:
+            if last_overall_oslog_at is None or header_stamp > last_overall_oslog_at:
+                last_overall_oslog_at = header_stamp
+            if not ended and header_host is not None:
+                late_launch = _LAUNCH.search(raw)
+                if (
+                    late_launch
+                    and late_launch["process"] in _POST_FAILURE_LAUNCH_PROCESSES
+                    and float(late_launch["seconds"]) >= LAUNCH_STALL_SECONDS
+                ):
+                    late_launch_candidates.append(
+                        _LateLaunchCandidate(
+                            line_index=line_index,
+                            line=line.strip(),
+                            stamp=header_stamp,
+                            host=header_host,
+                            process=late_launch["process"],
+                            seconds=float(late_launch["seconds"]),
+                        )
+                    )
+
         if current is not None and current.first_error is None:
             if _ERROR in line:
                 current.first_error = line.strip()
+                current.first_error_line_index = line_index
                 current.awaiting_post_error_oslog = (
                     current.last_oslog_at is not None and _wait_ran_out(current.first_error)
                 )
@@ -303,15 +477,31 @@ def stalled_failures(lines: list[str], max_tests: int, *, selected: bool = False
                     gap = (stamp - current.last_oslog_at).total_seconds()
                     if gap >= SILENCE_STALL_SECONDS:
                         _record_silence(current, gap, current.last_oslog_line, line.strip())
+                if current.first_oslog_at is None or stamp < current.first_oslog_at:
+                    current.first_oslog_at = stamp
                 if current.last_oslog_at is None or stamp > current.last_oslog_at:
                     current.last_oslog_at = stamp
                     current.last_oslog_line = line.strip()
+                if current.last_in_case_oslog_at is None or stamp > current.last_in_case_oslog_at:
+                    current.last_in_case_oslog_at = stamp
+                if header_host is not None:
+                    current.pre_error_hosts.add(header_host)
             stall = _stall(line)
             if stall:
                 if line.strip() not in current.evidence:
                     current.evidence.append(line.strip())
                 if stall not in current.stalls:
                     current.stalls.append(stall)
+                launch = _LAUNCH.search(line)
+                if launch and float(launch["seconds"]) >= LAUNCH_STALL_SECONDS:
+                    current.launch_evidence.append(
+                        LaunchEvidence(
+                            process=launch["process"],
+                            seconds=float(launch["seconds"]),
+                            timing="before_error",
+                            line=line.strip(),
+                        )
+                    )
                 if _is_webcontent_stall(line):
                     current.has_webcontent_stall = True
             auth_stall = _auth_document_stall(line)
@@ -319,21 +509,24 @@ def stalled_failures(lines: list[str], max_tests: int, *, selected: bool = False
                 current.auth_document_evidence.append(line.strip())
                 if auth_stall not in current.auth_document_stalls:
                     current.auth_document_stalls.append(auth_stall)
-        elif current is not None and current.awaiting_post_error_oslog:
-            # XCTest's error line carries no OSLog timestamp, so when the whole
-            # process freezes during a wait, the first post-freeze OSLog stamp
-            # often arrives right after the error line. Check only that first
-            # stamp before fixture teardown or another error.
-            if _ERROR in line or _FIXTURE_PREFIX in raw:
-                current.awaiting_post_error_oslog = False
-                continue
+        elif current is not None:
             stamp = _oslog_stamp(raw)
-            if stamp is not None:
-                assert current.last_oslog_at is not None
-                gap = (stamp - current.last_oslog_at).total_seconds()
-                if gap >= SILENCE_STALL_SECONDS:
-                    _record_silence(current, gap, current.last_oslog_line, line.strip())
-                current.awaiting_post_error_oslog = False
+            if stamp is not None and (current.last_in_case_oslog_at is None or stamp > current.last_in_case_oslog_at):
+                current.last_in_case_oslog_at = stamp
+            if current.awaiting_post_error_oslog:
+                # XCTest's error line carries no OSLog timestamp, so when the whole
+                # process freezes during a wait, the first post-freeze OSLog stamp
+                # often arrives right after the error line. Check only that first
+                # stamp before fixture teardown or another error.
+                if _ERROR in line or _FIXTURE_PREFIX in raw:
+                    current.awaiting_post_error_oslog = False
+                    continue
+                if stamp is not None:
+                    assert current.last_oslog_at is not None
+                    gap = (stamp - current.last_oslog_at).total_seconds()
+                    if gap >= SILENCE_STALL_SECONDS:
+                        _record_silence(current, gap, current.last_oslog_line, line.strip())
+                    current.awaiting_post_error_oslog = False
     if not ended or (selected and not driver_ended):
         return [], "the run did not complete"
     if not failed:
@@ -343,10 +536,12 @@ def stalled_failures(lines: list[str], max_tests: int, *, selected: bool = False
         return [], "a failure without its own failed line in " + ", ".join(unattributed)
     if len(failed) > max_tests:
         return [], f"{len(failed)} tests failed, more than one stall explains"
+    _attribute_post_failure_launches(failed, late_launch_candidates)
     not_a_wait = [
         case.name
         for case in failed
-        if not _wait_ran_out(case.first_error) and not _is_auth_document_stall_failure(case)
+        if not _wait_ran_out(case.first_error)
+        and not (allow_auth_document_assertion and _is_auth_document_stall_failure(case))
     ]
     if not_a_wait:
         return [], "the first failure is not a wait that ran out in " + ", ".join(not_a_wait)
@@ -354,7 +549,7 @@ def stalled_failures(lines: list[str], max_tests: int, *, selected: bool = False
     if unexplained:
         return [], "no simulator stall before the first failure of " + ", ".join(unexplained)
     for case in failed:
-        if not _wait_ran_out(case.first_error) and _is_auth_document_stall_failure(case):
+        if not _wait_ran_out(case.first_error) and allow_auth_document_assertion and _is_auth_document_stall_failure(case):
             for stall in case.auth_document_stalls:
                 if stall not in case.stalls:
                     case.stalls.append(stall)
@@ -364,6 +559,16 @@ def stalled_failures(lines: list[str], max_tests: int, *, selected: bool = False
                 if line not in case.evidence:
                     case.evidence.append(line)
     return failed, None
+
+
+def rc_stalled_failures(lines: list[str]) -> tuple[list[_Case], str | None]:
+    """Strict RC gate stall classifier: at most 1 failed test, wait/bootstrap timeout only."""
+    return stalled_failures(
+        lines,
+        max_tests=1,
+        selected=True,
+        allow_auth_document_assertion=False,
+    )
 
 
 def _rerun(args: argparse.Namespace) -> int:
@@ -428,6 +633,18 @@ def _count(args: argparse.Namespace) -> int:
     return 0
 
 
+def _rc_ledger(args: argparse.Namespace) -> int:
+    repo_root = Path(__file__).resolve().parents[2]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from scripts import ios_rc_stall_ledger
+
+    argv = ["--repo", args.repo, "--format", args.format, "--limit", str(args.limit)]
+    if args.fail_on_flagged:
+        argv.append("--fail-on-flagged")
+    return ios_rc_stall_ledger.main(argv)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -441,6 +658,12 @@ def main(argv: list[str] | None = None) -> int:
     count.add_argument("--repo", default="avibe-bot/avibe")
     count.add_argument("--weeks", type=int, default=4)
     count.set_defaults(run=_count)
+    ledger = commands.add_parser("rc-ledger", help="read the per-RC distinct-SHA stall-retry ledger")
+    ledger.add_argument("--repo", default="avibe-bot/avibe")
+    ledger.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    ledger.add_argument("--limit", type=int, default=30)
+    ledger.add_argument("--fail-on-flagged", action="store_true")
+    ledger.set_defaults(run=_rc_ledger)
     args = parser.parse_args(argv)
     return args.run(args)
 
