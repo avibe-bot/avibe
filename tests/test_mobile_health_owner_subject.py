@@ -84,20 +84,28 @@ def test_subject_change_with_identical_email_revokes(channel_owner, monkeypatch)
     assert values(store) == before  # Refusing an old credential is not permission to erase.
 
 
-def test_new_instance_id_for_the_same_subject_keeps_history_isolated(store):
-    """An instance id change ends links but is not an owner change; reads stay per instance."""
-    identity = subject_identity()
-    ended, _ = new_pair(store, identity)
-    store.upload(store.authenticate(ended['credential'], identity), upload_payload())
-    store.revoke(device_id=ended['device_id'])
-    live, _ = new_pair(store, identity)
-    store.upload(store.authenticate(live['credential'], identity), upload_payload(day='2026-11-17'))
-    store.retire_other_identities(instance='inst_new', owner=IDENTITY['owner'], owner_subject=SUBJECT,
-                                  expected_device=live['device_id'])
+def test_new_instance_id_for_the_same_subject_keeps_history_isolated(prepare_moved_device, monkeypatch):
+    from tests.fixtures.device_owner_history import owner_phones, upload
+    from tests.test_device_health_service import values
+
+    store, ctx, add = owner_phones(prepare_moved_device, monkeypatch)
+    first, first_grant = add('first')
+    upload(ctx, first, first_grant, '2026-11-16', 16, 2)
+    second, second_grant = add('replacement')
+    upload(ctx, second, second_grant, '2026-11-17', 17, 2)
+    before = values(store)
+    assert len({device for device, _, _ in before}) == 2
+    config = V2Config.load()
+    config.remote_access.vibe_cloud.instance_id = 'inst_new'
+    config.save()
+    _live_owner(monkeypatch, config, 'owner', 'owner@test.invalid')
+    with pytest.raises(MobileError, match='not_connected'):
+        devices.health_read(ctx, ['steps'], start='2026-11-16', end='2026-11-17')
     assert store.active_device() is None
-    assert counts(store)[0] == 4
-    with pytest.raises(MobileError, match='device_revoked'):
-        store.authenticate(live['credential'], identity)
+    with pytest.raises(MobileError) as denied:
+        upload(ctx, second, second_grant, '2026-11-17', 99, 3)
+    assert denied.value.status == 403
+    assert values(store) == before
 
 
 @pytest.fixture
@@ -265,35 +273,56 @@ def test_browser_and_push_owner_checks_use_subject_with_null_email():
     assert not mobile_health.context_is_owner(context, subject_identity(subject='other'))
 
 
-def test_ticket_redemption_matches_subject_with_null_email(install):
-    from storage import device_health_tickets as tickets
-    from tests.test_device_health_cleanup import phone
-    from tests.test_instance_device_registry import client, report
-    store = MobileStore()
-    identity = subject_identity('', 'owner')
-    paired, _ = new_pair(store, identity)
-    cookie, viewer, _ = phone(install, 'subject-phone')
-    token = tickets.issue(store, {'id': paired['device_id']}, viewer[0])['health_binding_ticket']
-    response = report(client(cookie), 'subject-phone', health_binding_ticket=token)
-    assert response.status_code == 200
+def _signed_owner_on_moved_store(prepare, monkeypatch, *, email):
+    from tests.test_device_health_cleanup import pair_health_install
+    from tests.test_device_health_service import signed_phones
+    from tests.test_remote_access_vibe_cloud import _config
+
+    config = _config()
+    def configure():
+        pair_health_install(config, monkeypatch)
+        return config
+    source = prepare('empty-file', configure=configure)
+    _live_owner(monkeypatch, config, 'owner', email)
+    env = signed_phones(config)
+    phone, browser = env.add('subject-phone')
+    return config, source, env.ctx, phone, browser
 
 
-def test_catalog_subject_scope_survives_email_change(install):
-    import time
-    from storage import device_catalog, device_health_tickets as tickets
-    from tests.test_device_health_cleanup import phone
-    from tests.test_instance_device_registry import client, report
-    store = MobileStore()
-    identity = subject_identity('old@example.test', 'owner')
-    paired, _ = new_pair(store, identity)
-    cookie, viewer, _ = phone(install, 'subject-phone')
-    token = tickets.issue(store, {'id': paired['device_id']}, viewer[0])['health_binding_ticket']
-    assert report(client(cookie), 'subject-phone', health_binding_ticket=token).status_code == 200
-    with get_cached_sqlite_engine().connect() as conn:
-        rows, active, _ = device_catalog.snapshot(conn, viewer, IDENTITY['id'], 'new@example.test',
-                                                  int(time.time()), health_identity=identity)
-    assert any(paired['device_id'] in mids for mids in active.values())
-    assert any(f['kind'] == 'health' for row in rows.values() for f in row['functions'])
+def test_signed_enrollment_matches_subject_with_null_email(prepare_moved_device, monkeypatch):
+    from tests.test_device_health_service import connect
+
+    _, source, ctx, phone, _ = _signed_owner_on_moved_store(prepare_moved_device, monkeypatch, email=None)
+    grant = connect(phone, ctx, ['steps'])
+    upload_days(phone, ctx, grant)
+    active = source.mobile_store().active_device()
+    # Channel attribution is the applied grant for this exact private enrollment,
+    # not a requirement to rewrite the released devices.owner_subject column.
+    from sqlalchemy import select
+    from storage import device_channel_registry as registry
+    links = registry.links.c
+    with get_cached_sqlite_engine().connect() as reg:
+        assert reg.execute(select(links.subject, links.device_id, links.epoch, links.health_device_id)
+                           .where(links.grant_id == grant)).one() == ('owner', phone.device, phone.epoch, active['id'])
+    assert devices.health_status(ctx)['device']['id'] == phone.device
+
+
+def test_catalog_subject_scope_survives_email_change(prepare_moved_device, monkeypatch):
+    from tests.test_device_health_service import connect
+    from tests.test_instance_device_registry import listing
+
+    config, _, ctx, phone, browser = _signed_owner_on_moved_store(prepare_moved_device, monkeypatch,
+                                                                 email='old@example.test')
+    connect(phone, ctx, ['steps'])
+    def health_function():
+        row, = [r for r in listing(browser)['mine'] if r['id'] == phone.device]
+        feature, = [f for f in row['functions'] if f['kind'] == 'health']
+        return feature
+    before = health_function()
+    assert before['on']
+    _live_owner(monkeypatch, config, 'owner', 'new@example.test')
+    assert devices.health_read(ctx, ['steps'], period='today')['metrics']
+    assert health_function() == before
 
 
 from tests.test_instance_device_registry import install  # noqa: F401, E402
