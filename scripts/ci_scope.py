@@ -21,7 +21,7 @@ from scripts.ci_docs_only import Scope, classify, narrative_path, well_formed
 
 MODES = ("PR", "MG_THIN", "MASTER_FULL")
 FAST_JOBS = (
-    "ruff", "memory-insight-contract", "show-router-integration",
+    "ruff", "show-router-integration",
     "build-linux-artifacts", "migration-release-guard", "npm-wrapper",
     "ui-checks", "manifest-consistency", "python-smoke",
 )
@@ -37,7 +37,7 @@ GATES = {
         "unit-test-shards", "scenario-evidence", "ui-checks", "ui-tests",
         "ui-browser-checks", "model-hub-hosted-wire", "model-hub-lifecycle-native", "manifest-consistency",
         "python-smoke", "ios-shell", "desktop-shell",
-        "ruff", "memory-insight-contract", "show-router-integration",
+        "ruff", "show-router-integration",
         "build-linux-artifacts", "migration-release-guard", "npm-wrapper",
     ),
     "install-upgrade-regression": ("install-upgrade-shards",),
@@ -351,7 +351,7 @@ def main() -> int:
         groups = set()
         native_receipt = ''
         ios_fast_native = False
-        if portfolio:
+        if portfolio and not plan['docs_only']:
             from scripts.ci_fast_pr import native_path_receipt, selected
             groups, chosen = selected(scope)
             if 'ios-shell' in chosen:
@@ -382,8 +382,12 @@ def main() -> int:
                 stream.write(f"dispatch_jobs={json.dumps(dispatch)}\n")
                 stream.write(f"unit_python={json.dumps(unit_python_versions(mode))}\n")
                 stream.write(f"mode={mode}\ndocs_only={str(plan['docs_only']).lower()}\nplan={serialized}\n")
+        scope_label = (
+            'docs-only' if plan['docs_only']
+            else (', '.join(sorted(groups)) or ('ordinary' if portfolio else 'legacy'))
+        )
         summary = (
-            f"## CI scope: {mode} ({', '.join(sorted(groups)) or ('ordinary' if portfolio else 'legacy')})\n\n"
+            f"## CI scope: {mode} ({scope_label})\n\n"
             + "\n".join(f"- `{job}`: **{route}**" for job, route in dispatch.items())
             + f"\n- `desktop_bootstrap` (Linux static): **{desktop_bootstrap}**\n"
         )

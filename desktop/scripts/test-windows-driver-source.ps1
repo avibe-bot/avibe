@@ -1,11 +1,18 @@
 param(
     [switch] $CaptureProductionDriver,
     [string] $ProductionBinaryPath,
-    [string] $ProductionEvidencePath
+    [string] $ProductionEvidencePath,
+    [switch] $SourceReleaseOnly
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+# The split CI release leg must build from source. The external-binary path
+# belongs to packaging and deliberately does not issue a refusal receipt.
+if ($SourceReleaseOnly -and ($ProductionBinaryPath -or $ProductionEvidencePath -or $CaptureProductionDriver)) {
+    throw 'SourceReleaseOnly cannot be combined with packaging or capture arguments.'
+}
 
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
     throw 'Windows Cua Driver native tests require a disposable GitHub-hosted Windows job.'
@@ -47,6 +54,12 @@ $tests = @(
     @{ Package = 'platform-windows'; Selector = 'tools::impl_::literal_launch_callsite_tests::literal_creation_is_not_advertised_as_idempotent' },
     @{ Package = 'platform-windows'; Selector = 'tools::impl_::literal_launch_callsite_tests::owner_only_termination_matches_creation_time' }
 )
+
+$packages = @('cua-driver-core', 'platform-windows')
+if ($SourceReleaseOnly) {
+    $packages = @()
+    $tests = @()
+}
 
 $results = [System.Collections.Generic.List[object]]::new()
 $recordedProcesses = [System.Collections.Generic.List[Diagnostics.Process]]::new()
@@ -275,7 +288,7 @@ try {
     $targetDir = Join-Path $sourceWork 'target'
     $env:CARGO_TARGET_DIR = $targetDir
     $artifacts = @{}
-    foreach ($package in @('cua-driver-core', 'platform-windows')) {
+    foreach ($package in $packages) {
         $rows = Invoke-CargoJson $workspace @('test', '--locked', '-p', $package, '--lib', '--no-run', '--message-format=json') ('build-' + ($package -replace '-', '_'))
         $targetName = $package -replace '-', '_'
         $artifactRows = @($rows | Where-Object { $_.reason -eq 'compiler-artifact' })
@@ -337,7 +350,7 @@ try {
         PATH = $env:PATH
     }
 
-    if ($CaptureProductionDriver) {
+    if ($CaptureProductionDriver -or $SourceReleaseOnly) {
         if (-not (Test-Path -LiteralPath $captureScript -PathType Leaf)) {
             throw "Production metadata capture script is missing: $captureScript"
         }
@@ -541,7 +554,7 @@ foreach ($test in $tests) {
         $results.Add([pscustomobject]@{ Selector = $test.Selector; Status = 'missing'; Seconds = 0; Failure = $message })
     }
 }
-Write-GuardJunit
+if (-not $SourceReleaseOnly) { Write-GuardJunit }
 if ($ProductionEvidencePath) {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $ProductionEvidencePath
     New-Item -ItemType Directory -Force -Path $ProductionEvidencePath | Out-Null
@@ -550,7 +563,7 @@ if ($ProductionEvidencePath) {
     Copy-Item -Recurse -Force -LiteralPath $logs -Destination (Join-Path $ProductionEvidencePath 'logs')
     Get-ChildItem -LiteralPath $artifactRoot -Filter 'junit-*.xml' -File | Copy-Item -Destination $ProductionEvidencePath -Force
 }
-Verify-JunitEvidence
+if (-not $SourceReleaseOnly) { Verify-JunitEvidence }
 if ($cleanupFailures.Count) { throw ($cleanupFailures -join '; ') }
 if ($fatal) { throw $fatal }
 $failedResults = @($results | Where-Object { $_.Status -ne 'passed' })

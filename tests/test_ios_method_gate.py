@@ -49,8 +49,8 @@ def test_versioned_rows_match_the_reviewed_inputs():
             gating.append((suite, method, seconds, why))
     def fingerprint(records):
         return hashlib.sha256(''.join('\t'.join(row) + '\n' for row in sorted(records)).encode()).hexdigest()
-    assert fingerprint(classification) == 'b4143e73d987d20949b989cc91108a7c8f2720f24f798857e9885e5cfc7edda5'
-    assert fingerprint(gating) == 'af3202acf7fbaa75cf15d5dd8094a5a260faaff6385e219ddf88727fc81d22db'
+    assert fingerprint(classification) == '3353e1c4e1daadb56274363df38a93ea44f14a9a5406c0f018c6212a015f22a2'
+    assert fingerprint(gating) == 'dcb163025e463502cceed61a89595589499cf3d0d0356024406c397af4c062d8'
 
 
 def test_restored_credential_upload_and_document_trust_boundaries_are_gated_once_and_must_pass():
@@ -85,7 +85,7 @@ def current_catalog(policy):
 def test_pr_unions_reviewed_contract_and_touched_methods_without_exempting_future_siblings():
     p = Policy.load()
     compiled = current_catalog(p)
-    assert Counter(p.categories.values()) == {'GATING': 646, 'NIGHTLY': 1015}
+    assert Counter(p.categories.values()) == {'GATING': 646, 'NIGHTLY': 1016}
     owners = {k: {m for m, (kind, _) in p.owners.items() if kind == k} for k in ('fixture', 'external', 'retired')}
     new = next(iter(owners['external'])).rsplit('/', 1)[0] + '/testAdded'
     compiled[new.split('/')[0]].append(new)

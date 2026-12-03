@@ -434,7 +434,7 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     assert set(jobs["unit-tests"]["needs"]) == {
         "changes", "unit-test-shards", "scenario-evidence", "ui-checks", "ui-tests",
         "ui-browser-checks", "model-hub-hosted-wire", "model-hub-lifecycle-native", "manifest-consistency", "python-smoke",
-        "ios-shell", "desktop-shell", "ruff", "memory-insight-contract",
+        "ios-shell", "desktop-shell", "ruff",
         "show-router-integration", "build-linux-artifacts", "migration-release-guard", "npm-wrapper",
     }
     # Captures are an explicit design-review command, not routine CI work.
@@ -1841,3 +1841,13 @@ def test_web_fetch_runtime_verifies_every_python_in_its_own_interpreter(tmp_path
         assert named == (version in failing)
     if failing:
         assert "web-fetch-runtime failed on Python: 3.11 3.13" in result.stdout
+
+
+def test_iroh_apple_gate_pr_paths_exclude_unrelated_release_backstop() -> None:
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/iroh-apple-gate.yml").read_text(encoding="utf-8")
+    )
+    paths = workflow[True]["pull_request"]["paths"]
+    assert "packaging/iroh-apple/**" in paths
+    assert "scripts/cargo_notices.py" in paths
+    assert "scripts/ci_release_backstop.py" not in paths

@@ -40,11 +40,19 @@ BOUNDARIES = {
         'config/v2_config.py', 'storage/lock.py', 'vibe/runtime.py', 'config/atomic_io.py',
         'core/agent_core/tools/windows_files.py', 'storage/models.py', 'storage/db.py',
     }),
-    # The manifest guard parses every tracked JSON/YAML file, so these inputs
-    # must run the named manifest job even when no other shared path is touched.
+    # The manifest guard parses every tracked JSON/YAML file, validates
+    # CI/release workflows with actionlint, and runs CI contract tests.
     'manifest-guard': frozenset({
-        'scripts/ci_manifest_guard.py', 'tests/test_ci_manifest_guard.py',
-        '.github/workflows/ios-nightly.yml', 'scripts/ci_ios_nightly_guard.py',
+        'scripts/ci_manifest_guard.py',
+        'tests/test_ci_manifest_guard.py',
+        'tests/test_ci_scope.py',
+        'tests/test_ci_release_backstop.py',
+        'tests/test_ci_docs_only.py',
+        'tests/test_ci_scenario_evidence.py',
+        'tests/test_workflow_call_permissions.py',
+        'tests/test_workflow_runner_isolation.py',
+        'tests/test_repository_guidance.py',
+        'tests/test_ci_pipeline.py',
     }),
     'vault-policy': frozenset({'storage/vault_policy.py', 'storage/vault_service.py', 'storage/vault_protected.py', 'storage/vault_protected_hd.py', 'storage/vault_crypto.py', 'vibe/avault_authorization.py'}),
     'vault-window-macos': frozenset({'desktop/src-tauri/src/macos_vault_window.rs'}),
@@ -79,6 +87,11 @@ def matched_proofs(path: str) -> set[str]:
     if path == 'patches/model-hub-engine-channel.json':
         result.add('engine-publication')
     p = PurePosixPath(path)
+    if (
+        path.startswith(('.github/workflows/', '.github/actions/', 'scripts/ci_'))
+        or (p.parent.as_posix() == '.github' and p.suffix in {'.yml', '.yaml'})
+    ):
+        result.add('manifest-guard')  # Workflows, actions, actionlint config, and CI scripts.
     if path.startswith('scripts/desktop_gate/tests/fixtures/') and p.suffix in {'.json', '.yaml', '.yml'}:
         result.add('manifest-guard')  # Scanned by the guard, including a removed or renamed old path.
     if p.parent.as_posix() == 'storage/alembic/versions' and p.suffix == '.py':

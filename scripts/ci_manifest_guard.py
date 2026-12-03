@@ -30,6 +30,7 @@ WORKFLOW_NAMES = {
     "windows-driver.yml",
     "desktop-native-update-acceptance.yml",
     "web-fetch-runtime.yml",
+    "ui-browser-main-flow-smoke.yml",
     "release_ai.yml",
     "publish.yml",
 }
