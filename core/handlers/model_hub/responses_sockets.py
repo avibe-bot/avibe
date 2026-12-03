@@ -20,6 +20,7 @@ from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed
 from websockets.protocol import State
 
+from core.agent_core.ai._common import PROVIDER_SILENCE_TIMEOUT_S
 from .async_owner import run_owned_in_thread
 
 if TYPE_CHECKING:
@@ -40,7 +41,6 @@ class AmbiguousWrite(Exception):
 class Binding:
     session: str
     branch: str
-    principal: str
     source: str
     credential_generation: str
     engine_generation: str
@@ -93,12 +93,11 @@ def _identifier(value: object) -> bool:
 class ResponsesSocketPool:
     """One exclusive checkout per Session; no wait queue. Count reservations *before* opening sockets."""
 
-    def __init__(self, *, capacity: int = 32, idle_seconds: float = 60, turn_seconds: float = 600) -> None:
-        if capacity < 1 or any(not math.isfinite(t) or t <= 0 for t in (idle_seconds, turn_seconds)):
+    def __init__(self, *, capacity: int = 32, idle_seconds: float = 60) -> None:
+        if capacity < 1 or not math.isfinite(idle_seconds) or idle_seconds <= 0:
             raise ValueError("invalid socket pool limit")
         self._capacity = capacity
         self._idle = idle_seconds
-        self._turn_timeout = turn_seconds
         self._entries: OrderedDict[str, _Entry] = OrderedDict()
         self._closed = False
 
@@ -186,7 +185,7 @@ class ResponsesSocketPool:
             entry.expiry.cancel()
             entry.expiry = None
         entry.holder = asyncio.current_task()
-        entry.expiry = loop.call_later(self._turn_timeout, self._retire, entry)
+        # Active I/O is bounded by silence and caller cancellation, not elapsed turn time.
         work = SocketTurn(self, entry, authorize, grant)
         entry.committed = None  # consume the parent; an exception, partial stream or cancellation retires it
         try:
@@ -199,7 +198,6 @@ class ResponsesSocketPool:
                 self._drop(entry)
             elif self._entries.get(binding.session) is entry:
                 self._entries.move_to_end(binding.session)
-                entry.expiry.cancel()
                 entry.idle_deadline = loop.time() + self._idle
                 entry.expiry = loop.call_at(entry.idle_deadline, self._drop, entry)
         finally:
@@ -307,8 +305,8 @@ class SocketTurn:
         if not self._owned() or not self._attempted or self._entry.socket is None:
             raise RuntimeError("not an active model write")
         try:
-            return await self._entry.socket.recv()
-        except (ConnectionClosed, OSError):
+            return await asyncio.wait_for(self._entry.socket.recv(), timeout=PROVIDER_SILENCE_TIMEOUT_S)
+        except (ConnectionClosed, OSError, asyncio.TimeoutError):
             raise AmbiguousWrite from None
 
     def commit(self, terminal_response: str, receipt: CommittedResponse) -> Parent | None:

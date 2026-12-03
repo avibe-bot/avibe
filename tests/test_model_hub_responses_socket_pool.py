@@ -24,7 +24,7 @@ from core.handlers.model_hub.responses_sockets import (
 
 
 SCOPE = Binding(
-    "session-a", "branch-a", "principal-a", "source-a", "credential-a", "auth-a", "model-a", "route/model-a"
+    "session-a", "branch-a", "source-a", "credential-a", "auth-a", "model-a", "route/model-a"
 )
 TURN = AuthorizedTurn("turn-1", SCOPE)
 FULL = {"type": "response.create", "model": "route/model-a", "input": ["first", "second"]}
@@ -71,7 +71,6 @@ async def test_only_exact_authorized_owner_latest_parent_and_receipt_keep_origin
             for field in (
                 "session",
                 "branch",
-                "principal",
                 "source",
                 "credential_generation",
                 "engine_generation",
@@ -187,6 +186,55 @@ async def test_busy_slots_include_opening_and_release_on_cancel_idle_eviction_tt
 
 
 @pytest.mark.asyncio
+async def test_active_socket_uses_http_silence_budget_per_read_not_per_turn(monkeypatch):
+    """Four 180s thinking gaps succeed on one write; one uninterrupted 601s gap cannot hold the slot."""
+    pool = ResponsesSocketPool(capacity=1)
+    loop = asyncio.get_running_loop()
+    real_clock, elapsed = loop.time, 0
+    monkeypatch.setattr(loop, "time", lambda: real_clock() + elapsed)
+    connected, reading = asyncio.Queue(), asyncio.Queue()
+
+    async def hold(socket):
+        assert json.loads(await socket.recv()) == FULL
+        await connected.put(socket)
+        await socket.wait_closed()
+
+    async with serve(hold, "127.0.0.1", 0, subprotocols=["responses.native.v1"], ping_interval=None) as server:
+        port = server.sockets[0].getsockname()[1]
+
+        async def owner():
+            with pool.turn(lambda: TURN) as work:
+                work.attach(await connect(f"ws://127.0.0.1:{port}", subprotocols=["responses.native.v1"],
+                                          ping_interval=None, proxy=None))
+                work.bind_ready(READY)
+                await work.send_create(FULL)
+                for index in range(4):
+                    reading.put_nowait(index)
+                    assert await work.receive() == str(index)
+                reading.put_nowait(4)
+                with pytest.raises(AmbiguousWrite):
+                    await work.receive()
+
+        task = asyncio.create_task(owner())
+        try:
+            socket = await asyncio.wait_for(connected.get(), 2)
+            for index in range(4):
+                assert await asyncio.wait_for(reading.get(), 2) == index
+                elapsed += 180
+                await asyncio.sleep(0)
+                await socket.send(str(index))
+            assert await asyncio.wait_for(reading.get(), 2) == 4
+            elapsed += 601
+            assert (await asyncio.wait({task}, timeout=1))[0], "silent peer kept an active lease indefinitely"
+            await task
+            assert not pool._entries
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            pool.close()
+
+
+@pytest.mark.asyncio
 async def test_lost_ack_after_attempt_never_replays_on_a_new_connection():
     pool = ResponsesSocketPool()
     frames = []
@@ -209,8 +257,8 @@ async def test_lost_ack_after_attempt_never_replays_on_a_new_connection():
 
 
 @pytest.mark.asyncio
-async def test_retire_before_write_and_deadline_do_not_leave_an_owner_or_usable_parent():
-    pool = ResponsesSocketPool(capacity=1, turn_seconds=0.15)
+async def test_retire_before_write_and_cancel_do_not_leave_an_owner_or_usable_parent():
+    pool = ResponsesSocketPool(capacity=1)
     async with peer() as (dial, _, frames):
         try:
             parent = await seed(pool, dial)
@@ -223,14 +271,20 @@ async def test_retire_before_write_and_deadline_do_not_leave_an_owner_or_usable_
                 pool.invalidate(SCOPE.session)
                 await work.send_create(FULL)
 
+            opened = asyncio.Event()
+
             async def hung_open():
                 with pool.turn(lambda: TURN):
+                    opened.set()
                     await asyncio.Future()
 
+            active = asyncio.create_task(hung_open())
+            await opened.wait()
+            active.cancel()
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(asyncio.create_task(hung_open()), 1)
-            with pytest.raises(NotSent), pool.turn(lambda: replace(TURN, binding=replace(SCOPE, principal=""))):
-                pytest.fail("unverifiable principal admitted")
+                await active
+            with pytest.raises(NotSent), pool.turn(lambda: replace(TURN, binding=replace(SCOPE, session=""))):
+                pytest.fail("unowned Session admitted")
             with pool.turn(lambda: TURN) as work:
                 work.attach(await dial())
                 work.bind_ready(READY)

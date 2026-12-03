@@ -1287,6 +1287,7 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                 if terminal is not None:
                     yield terminal
             observation = request.thread_observation
+            http_handback = None
             if self._gateway and observation and observation.session_id:
                 from core.agent_core.ai import responses_native
                 if responses_native.admitted(request, wire):
@@ -1295,19 +1296,23 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                     try:
                         async for event in driver:
                             yield event
+                    except responses_native.FullHTTPHandback as handback:
+                        http_handback = handback.marker
+                    else:
+                        return
                     finally:
                         await driver.aclose()
-                    return
-                responses_native.forget(observation.session_id)
+                else:
+                    responses_native.forget(observation.session_id)
             def full_http_sent(n: int) -> None:
-                observation.attempts.append({"mode":"direct_full", "reason":"no_admission" if not request.endpoint.native_responses_grant else "ineligible_request", "input_items":len(wire.body["input"]), "client_body_bytes":n, "engine_create_bytes":None})
+                observation.attempts.append({"mode":"direct_full", "reason":"not_sent" if http_handback else "no_admission" if not request.endpoint.native_responses_grant else "ineligible_request", "input_items":len(wire.body["input"]), "client_body_bytes":n, "engine_create_bytes":None})
 
             driver = drive_sse_stream(
                 self._client,
                 method="POST",
                 url=wire.url,
                 json_body=wire.body,
-                headers=wire.headers,
+                headers={**wire.headers, "x-avibe-responses-handback": http_handback} if http_handback else wire.headers,
                 cancel=cancel,
                 assembler=assembler,
                 endpoint=request.endpoint,

@@ -9,7 +9,7 @@ from vibe.model_hub_runtime.config import render_engine_config
 from vibe.model_hub_runtime.state import EngineStateStore
 
 
-def test_native_projection_uses_the_current_source_record_and_never_creates_another_principal(tmp_path):
+def test_native_projection_uses_the_current_source_record_and_never_creates_another_principal(tmp_path, monkeypatch):
     store = EngineStateStore(tmp_path / "state")
     instance, secrets = store.prepare_instance("fixture")
     creds = [store.store_api_key(f"synthetic-{n}", vendor="openai", protocol="openai_responses") for n in range(3)]
@@ -44,7 +44,18 @@ def test_native_projection_uses_the_current_source_record_and_never_creates_anot
     def keys(doc):
         return {entry["prefix"]: entry for entry in doc["codex-api-key"]}
 
-    opted = yaml.safe_load(render([first]))
+    # A qualified engine alone does not qualify the second Source for WebSocket writes.
+    from vibe.model_hub_runtime import native_responses_projection as projection
+
+    digest = 'a' * 64
+    monkeypatch.setattr(projection, 'QUALIFIED_NATIVE_MANIFESTS', frozenset({digest}))
+    assert not projection.projected_sources(digest, (first, second))
+    monkeypatch.setattr(projection, 'VERIFIED_NATIVE_SOURCES', frozenset({(digest, first)}))
+    selected = projection.projected_sources(digest, (second, first))
+    assert selected == {first}
+    assert not projection.projected_sources('b' * 64, (first,))
+    assert not projection.projected_sources(digest, (replace(first, credential_ref=creds[2]),))
+    opted = yaml.safe_load(render(selected))
     assert keys(opted)[first.prefix].pop("websockets") is True
     assert opted == baseline
     assert len(keys(opted)) == len(rows) and "websockets" not in keys(opted)[second.prefix]

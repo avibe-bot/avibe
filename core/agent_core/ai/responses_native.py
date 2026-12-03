@@ -10,7 +10,11 @@ from contextlib import aclosing
 from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
-from ._common import _await_network, _unique_json_object, close_opening, resolve_served_origin, upload_receipt
+import httpx
+
+from core.handlers.model_hub.native_error import ReceivedUpstreamError
+
+from ._common import CONNECT_TIMEOUT_S, PROVIDER_SILENCE_TIMEOUT_S, _await_network, _unique_json_object, close_opening, resolve_served_origin, upload_receipt
 from .provider import Done, ProviderError
 from .responses_history import HistoryWitness, RecoveryWindow, DeltaOutcome
 from .sse import SSEEvent, DEFAULT_MAX_PENDING_LINE_SIZE
@@ -58,6 +62,19 @@ def admitted(req, wire):
     )
 
 
+class FullHTTPHandback(Exception):
+    """A clean terminal offered one full HTTP attempt for this same live Turn."""
+
+    def __init__(self, marker: str):
+        super().__init__()
+        self.marker = marker
+
+
+class UpstreamAnswered(Exception):
+    def __init__(self, error: ReceivedUpstreamError):
+        self.error = error
+
+
 class Rejected(Exception):
     def __init__(self, outcome, fresh):
         self.outcome, self.fresh = outcome, fresh
@@ -68,7 +85,7 @@ async def records(response, cancel):
     buf = bytearray()
     chunks = response.aiter_bytes().__aiter__()
     while not cancel.cancelled:
-        chunk = await _await_network(anext(chunks, b""), cancel, timeout_s=120)
+        chunk = await _await_network(anext(chunks, b""), cancel, timeout_s=PROVIDER_SILENCE_TIMEOUT_S)
         if not chunk:
             if buf or cancel.cancelled:
                 raise ValueError
@@ -118,6 +135,21 @@ async def events(response, cancel, attempt, ref, receipt, assembler, req, resolv
                 yield SSEEvent(json.dumps(event, ensure_ascii=False))
     disposition = disposition or {}
     kind = disposition.get("disposition")
+    if kind == "upstream_error":
+        if (set(disposition) != {"disposition", "status", "code", "message"} or terminal is not None
+                or origin is None or not origin.verified or origin.source_id != req.endpoint.source_id
+                or origin.source_identity != req.endpoint.source_identity):
+            raise ValueError
+        error = ReceivedUpstreamError.read(disposition)
+        attempt["outcome"] = kind
+        raise UpstreamAnswered(error)
+    if (not seen and kind == "not_sent" and disposition.get("require_fresh_grant") is True
+            and set(disposition) == {"disposition", "require_fresh_grant", "http_handback"}):
+        marker = disposition["http_handback"]
+        if not isinstance(marker, str) or len(marker) != 32 or any(c not in "0123456789abcdef" for c in marker):
+            raise ValueError
+        attempt["outcome"] = kind
+        raise FullHTTPHandback(marker)
     if (
         not seen
         and kind in ("not_sent", "parent_rejected")
@@ -180,6 +212,7 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
                     "POST",
                     wire.url + "/native",
                     headers={**wire.headers, "x-avibe-responses-grant": ep.native_responses_grant},
+                    timeout=httpx.Timeout(None, connect=CONNECT_TIMEOUT_S),
                     json={"parent": parent, "request": body},
                 ),
                 cancel,
@@ -199,7 +232,7 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
             sent_at_us = time.time_ns() // 1000
             opening = asyncio.create_task(client.send(packet, stream=True, follow_redirects=False))
             try:
-                resp = await _await_network(opening, cancel, timeout_s=120)
+                resp = await _await_network(opening, cancel)
                 if resp is None:
                     break
                 if (
@@ -238,22 +271,33 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
                         window.seal()
                         yield e
                 raise ValueError
+            except UpstreamAnswered as received:
+                error = received.error
+                classified = assembler.error(error.message, code=error.code, status=error.status or None)
+                # Even a 429 or 503 is evidence of a write, not permission to replay or resume it.
+                yield replace(classified, message=error.message, retryable=False, continuable=False)
+                return
+            except FullHTTPHandback:
+                if not cancel.cancelled and _parents.get(session) is owner and reason != "parent_rejected":
+                    raise
+                yield (assembler.aborted(cancel.reason) if cancel.cancelled else
+                       assembler.error("Native Responses request was not admitted", kind="invalid_request"))
+                return
             except Rejected as reject:
-                if (
-                    not window.finish(reject.outcome, was_delta=parent is not None, same_route=not reject.fresh)
-                    or cancel.cancelled
-                ):
-                    # A definite fresh-admission handback is never permission to reuse this grant.
-                    error = assembler.error("Native Responses request was not admitted", kind="invalid_request")
-                    if reject.fresh and parent is not None and not obs.ordinary_retry and not cancel.cancelled:
-                        error = replace(error, retryable=True)
-                    yield error
+                if (reject.outcome is not DeltaOutcome.PARENT_REJECTED
+                        or not window.finish(reject.outcome, was_delta=parent is not None, same_route=not reject.fresh)
+                        or _parents.get(session) is not owner or cancel.cancelled):
+                    # An unmarked refusal (stale grant or concurrent owner) is never replay permission.
+                    yield (assembler.aborted(cancel.reason) if cancel.cancelled else
+                           assembler.error("Native Responses request was not admitted", kind="invalid_request"))
                     return
                 parent = None
                 reason = attempt["outcome"]
             finally:
                 await close_opening(opening)
         yield assembler.aborted(cancel.reason)
+    except FullHTTPHandback:
+        raise
     except Exception:
         # No automatic replay, even if a disconnect ordinarily looks transient. No peer text or IDs in receipts.
         yield (
