@@ -25,6 +25,13 @@ CONTRACTS = {
     "AvibeTests/NavigationPolicyTests/testConfiguredOriginRequiresHTTPSAndCanonicalizesToOrigin",
     "AvibeTests/SystemScheduleTests/testSharedContractVectorsCoverSwiftParsersAndEveryTerminalReceipt",
 }
+RESOURCE_CLASSES = {
+    "tests/fixtures/device_channel_wire/": (
+        "AvibeTests/DeviceChannelWireContractTests",
+        "AvibeTests/DeviceLinkTests",
+        "AvibeTests/DeviceRequestPushTests",
+    ),
+}
 
 
 MASTER_INTEROP = "AvibeTests/DirectIrohInteropTests"
@@ -244,7 +251,18 @@ def enumerate_tests(common, target, temp):
                 print(note, file=evidence)
 
 
-def selection(target, sources, enabled, disabled, *, separately_owned=None):
+def resource_classes(target, paths):
+    changed = tuple(paths)
+    selected = []
+    for folder, prefixes in RESOURCE_CLASSES.items():
+        if any(path.startswith(folder) for path in changed):
+            for prefix in prefixes:
+                if prefix.startswith(target + "/") and prefix not in selected:
+                    selected.append(prefix)
+    return tuple(selected)
+
+
+def selection(target, sources, enabled, disabled, paths=(), *, separately_owned=None):
     required = {s for s in CONTRACTS if s.startswith(target + "/")}
     selectors = set(required)
     available = enabled | disabled
@@ -273,8 +291,17 @@ def selection(target, sources, enabled, disabled, *, separately_owned=None):
                 required.update(members)
         if not matches and exists:
             broad = True  # An unowned shared helper/resource: exercise this target.
-    if not required <= enabled:
-        raise ValueError(f"Required tests unavailable on this configuration: {sorted(required - enabled)}")
+    unavailable = set()
+    for prefix in resource_classes(target, paths):
+        members = {s for s in available if s.startswith(prefix + "/")}
+        if not members:
+            unavailable.add(prefix)
+            continue
+        selectors.add(prefix)
+        required.update(members)
+    unavailable.update(required - enabled)
+    if unavailable:
+        raise ValueError(f"Required tests unavailable on this configuration: {sorted(unavailable)}")
     if broad:
         return [target], required
     return sorted(s for s in selectors if not any(s.startswith(parent + "/") for parent in selectors)), required
@@ -505,7 +532,7 @@ def main():
     sharding = env.get('GITHUB_EVENT_NAME') == 'pull_request' and env.get('PR_FULL_SHARDS') == 'true'
     for target, scheme in SCHEMES.items():
         sources = changes.get(target, [])
-        compile_only = target == 'AvibeSheetFixtureTests' and not sources
+        compile_only = target == 'AvibeSheetFixtureTests' and not sources and not resource_classes(target, paths)
         if compile_only and not needs_fixture_build(paths):
             continue
         temp = Path(env["RUNNER_TEMP"])
@@ -531,7 +558,7 @@ def main():
             continue
         verify_membership(target, sources, temp / "AvibeDerivedData")
         enabled, disabled = enumerate_tests(common, target, temp)
-        selectors, required = selection(target, sources, enabled, disabled)
+        selectors, required = selection(target, sources, enabled, disabled, paths)
         if not selectors:  # All touched fixture classes were genuinely deleted.
             continue
         print(f"{scheme}: {selectors}", flush=True)

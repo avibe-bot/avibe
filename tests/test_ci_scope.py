@@ -327,6 +327,7 @@ def test_real_scope_cli_routes_docs_and_advisory_ios_from_the_same_git_diff(tmp_
     extras = {
         'storage/alembic/env.py': {'install-upgrade-shards'},
         'ios/Avibe/NavigationPolicy.swift': {'ios-shell'},
+        'tests/fixtures/device_channel_wire/redeem.json': {'ios-shell'},
         'ui/src/App.tsx': set(),  # The Linux floor builds and type-checks the mobile bundle.
     }.get(path, set())
     assert routed['portfolio'] == 'true' and routed['sensitive'] == str(bool(extras)).lower()
@@ -762,7 +763,8 @@ def test_base_sensitive_request_files_do_not_trigger_other_prs_and_parallel_file
     'ios/Avibe/DirectPathController.swift', 'ios/AvibeTests/LiveActivityTests.swift',
     '.github/workflows/ios-shell.yml', 'ui/src/lib/native.ts', 'ui/src/mobile/bridge.ts',
     'packaging/iroh-apple/release.json',
-    'tests/fixtures/live_activity/contract_vectors.json', 'scripts/cargo_notices.py',
+    'tests/fixtures/live_activity/contract_vectors.json', 'tests/fixtures/device_channel_wire/redeem.json',
+    'scripts/cargo_notices.py',
     'tests/fixtures/system_schedule_contract_vectors.json',
 ])
 def test_app_build_input_alone_requires_simulator_proof(path):

@@ -69,7 +69,8 @@ BOUNDARIES = {
 def matched_proofs(path: str) -> set[str]:
     result = {name for name, files in BOUNDARIES.items() if path in files}
     if path.startswith(('ios/', 'packaging/iroh-apple/', 'vibe/data/',
-                        'tests/fixtures/push/', 'tests/fixtures/live_activity/')):
+                        'tests/fixtures/push/', 'tests/fixtures/live_activity/',
+                        'tests/fixtures/device_channel_wire/')):
         result.add('ios-app')
     # This file first appears when a real engine update is proposed.
     if path == 'patches/model-hub-engine-channel.json':
