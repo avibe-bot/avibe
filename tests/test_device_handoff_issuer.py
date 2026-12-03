@@ -15,7 +15,8 @@ from sqlalchemy.pool import NullPool
 from config import paths
 from storage import device_cutover as cut, migrations
 from storage.importer import ensure_sqlite_state
-from storage.mobile_store import MobileStore
+from storage.mobile_store import MobileStore, mobile_store_path
+from tests.fixtures.device_moved_home import copy_released_empty_file
 from tests.fixtures.device_handoff_entry import prior_install, settle_launch_files
 from tests.fixtures.device_handoff_graph import cut_graph
 from vibe import device_cutover_handoff as handoff, runtime
@@ -24,7 +25,7 @@ pytestmark = pytest.mark.no_sqlite_template
 
 
 @pytest.mark.parametrize('fresh', [True, False], ids=['absent-registry', 'existing-registry'])
-def test_service_issues_on_real_exclusion_through_alembic_commit_and_pair(monkeypatch, tmp_path, fresh):
+def test_service_issues_on_real_exclusion_through_alembic_commit_and_pair(monkeypatch, tmp_path, fresh, tagged_device_seed):
     from config.v2_config import V2Config
     from core import device_channel_release
     from storage.device_migration_target import device_boundary
@@ -38,7 +39,7 @@ def test_service_issues_on_real_exclusion_through_alembic_commit_and_pair(monkey
         graph = nullcontext(revision)
     else:
         ensure_sqlite_state()
-        MobileStore()
+        copy_released_empty_file(tagged_device_seed, mobile_store_path(), tmp_path)
         graph = cut_graph(tmp_path)
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
     with graph as revision:
@@ -324,7 +325,7 @@ with cut_graph(graph):
 
 
 @pytest.mark.parametrize('live_main', ['paired', 'missing', 'readable-pre-cut'])
-def test_pre_cut_rollback_point_cannot_overwrite_a_physically_paired_home(tmp_path, monkeypatch, live_main):
+def test_pre_cut_rollback_point_cannot_overwrite_a_physically_paired_home(tmp_path, monkeypatch, live_main, tagged_device_seed):
     """Offline restore barrier on physical seals; not proof of the release cut."""
     import json
     from storage import backups
@@ -335,7 +336,7 @@ def test_pre_cut_rollback_point_cannot_overwrite_a_physically_paired_home(tmp_pa
     # This rollback point predates the cut. The cut itself no longer takes one.
     point = backups.create_sqlite_migration_backup(main, to_revisions=['20261201_0106'])
     backups.begin_sqlite_backup_migration(main, point)
-    MobileStore()
+    copy_released_empty_file(tagged_device_seed, mobile_store_path(), tmp_path)
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
     with cut_graph(tmp_path) as revision:
         try:
@@ -380,7 +381,7 @@ def test_pre_cut_rollback_point_cannot_overwrite_a_physically_paired_home(tmp_pa
 
 
 @pytest.mark.parametrize('loss', ['absent', 'substituted'])
-def test_completed_cut_restarts_without_using_unavailable_private_store(tmp_path, monkeypatch, loss):
+def test_completed_cut_restarts_without_using_unavailable_private_store(tmp_path, monkeypatch, loss, tagged_device_seed):
     """Inherited handoff graph only: exercise ordinary preparation, not release admission."""
     import main as service
     from types import SimpleNamespace
@@ -390,7 +391,8 @@ def test_completed_cut_restarts_without_using_unavailable_private_store(tmp_path
 
     main = paths.get_sqlite_state_path()
     ensure_sqlite_state()
-    private = MobileStore().path
+    private = mobile_store_path()
+    copy_released_empty_file(tagged_device_seed, private, tmp_path)
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
     with cut_graph(tmp_path) as revision:
         try:
@@ -546,7 +548,7 @@ with cut_graph(Path(sys.argv[1])):
 
 
 @pytest.mark.parametrize('fault', ['before-proof', 'during-bootstrap', 'after-main', 'after-private'])
-def test_dead_holder_never_leaves_admission_for_the_next_start(monkeypatch, tmp_path, fault, released_device_data):
+def test_dead_holder_never_leaves_admission_for_the_next_start(monkeypatch, tmp_path, fault, released_device_data, tagged_device_seed):
     # No listeners, signals, or machine-wide process inventory on a developer
     # host. A dying test process exercises real SQLite and both kernel locks.
     from tests.test_device_health_release_compat import phone_env
@@ -560,7 +562,7 @@ def test_dead_holder_never_leaves_admission_for_the_next_start(monkeypatch, tmp_
     if fault in ('during-bootstrap', 'before-proof'):
         released_device_data()  # A blocked predecessor is visible only on a home with actual rows.
     else:
-        MobileStore()
+        copy_released_empty_file(tagged_device_seed, mobile_store_path(), tmp_path)
     code = '''
 import os, sys
 from pathlib import Path
