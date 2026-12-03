@@ -60,6 +60,25 @@ def test_probe_environment_has_no_caller_credentials_routing_or_real_home(tmp_pa
         assert Path(env[key]).is_dir()
 
 
+def test_fresh_probe_prepares_the_installed_release_target(tmp_path):
+    from alembic.script import ScriptDirectory
+    from core import device_channel_release
+    from storage.device_migration_target import device_boundary
+    from storage.migrations import alembic_config
+
+    db = tmp_path / 'state' / 'vibe.sqlite'
+    graph = ScriptDirectory.from_config(alembic_config(db))
+    cut = device_boundary(graph)
+    contract.run_probe(Path(sys.executable), 'prepare-head', tmp_path, current=True)
+    target = graph.get_current_head() if device_channel_release.SHIPS_V1 else cut.down_revision
+    with sqlite3.connect(db.as_uri() + '?mode=ro', uri=True) as conn:
+        assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(target,)]
+        names = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        for table in ('system_schedule_operations', 'system_schedule_attempts'):
+            assert (table in names) is not device_channel_release.SHIPS_V1
+            assert ('device_sealed_' + table in names) is device_channel_release.SHIPS_V1
+
+
 def test_activation_fills_both_literals_independently_or_changes_neither(tmp_path, monkeypatch):
     path = tmp_path / "storage" / "compatibility.py"
     path.parent.mkdir()

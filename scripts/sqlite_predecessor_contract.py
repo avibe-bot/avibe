@@ -59,6 +59,12 @@ def _prepare_fixture_registry(home: Path, db: Path) -> None:
     import main as service
 
     try:
+        if not service.device_channel_release.SHIPS_V1:
+            # Match the ordinary service entry. OFF owns the registry lock but
+            # cannot issue a device handoff or claim to have crossed the cut.
+            runtime.acquire_service_instance_lock()
+            service.prepare_sqlite_state(V2Config.default())
+            return
         # The fixture is private to this probe. Restrict discovery, not the
         # exclusion check, issued guard, migration or pair verification.
         with patch.object(handoff.processes.psutil, "pids", lambda: [os.getpid()]):
