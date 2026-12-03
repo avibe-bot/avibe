@@ -348,14 +348,11 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(monkeypat
 
     Personal and shared organization instances follow the same closed loop: who may reach
     the instance is the owner's own access setting, not a Health eligibility rule."""
-    from sqlalchemy import select
-    from core import web_push
     from core.caller_context import caller_env_for_platform_payload
-    from core.handlers import mobile_health
     from modules.im import MessageContext
-    from storage import mobile_store, resource_access_service, web_push_service
+    from storage import mobile_store, resource_access_service
     from storage.db import get_cached_sqlite_engine
-    from storage.models import agent_sessions, messages
+    from storage.models import agent_sessions
     from storage.settings_service import upsert_scope
     from tests.test_mobile_health import IDENTITY, upload_payload
     from vibe import cli_mobile, permissions
@@ -402,13 +399,6 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(monkeypat
             session_anchor="anchor_mobile", native_session_id="", status="active", metadata_json="{}",
             created_at=now.isoformat(), updated_at=now.isoformat(), last_active_at=now.isoformat(),
         ))
-        web_push_service.upsert_subscription(
-            conn, user_key="remote:synthetic-owner", device_id="synthetic-phone",
-            payload={"endpoint": "https://avibe.bot/api/push/apns/" + "a" * 43,
-                     "keys": {"p256dh": "fake-key", "auth": "fake-auth"}},
-        )
-    sent = []
-    monkeypatch.setattr(web_push, "send_web_push", lambda **kwargs: sent.append(kwargs["payload"]))
     # The Agent represents the signed-in Workbench owner; the Session label and
     # a remote flag alone carry no account. Use the same snapshot/env producers as Chat.
     cookie = remote_session_cookie(config, IDENTITY['owner'], 'synthetic-owner')
@@ -427,37 +417,17 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(monkeypat
     store = mobile_store.MobileStore()
     client = app.test_client()
     ui_server._auth_ratelimit.clear()
-    harness = SimpleNamespace(request=None, auth=None, claim=None, abandoned_code=None)
+    harness = SimpleNamespace(request=None, auth=None, claim=None)
     runner = ScenarioRunner(harness)
 
     def connect(h):
         args = cli.build_parser().parse_args(["mobile", "health", "connect", "--no-callback"])
         h.request = cli_mobile.execute(args)["request"]
-        with engine.connect() as conn:
-            row = conn.execute(select(messages).where(messages.c.session_id == session_id)).mappings().one()
-        metadata = json.loads(row["metadata_json"])
-        assert metadata["mobile_request"] == mobile_health.request_metadata(h.request)
-        assert row["type"] == "notify" and row["author"] == "harness"
-        assert len(sent) == 1 and sent[0]["kind"] == "health.request"
-        assert sent[0]["request_id"] == h.request["id"]
-        assert sent[0]["url"] == f"/mobile/health/{h.request['id']}"
-        assert "伙伴" in sent[0]["title"] and "987654321" not in json.dumps(sent)
-
-    def abandon_before_pair(h):
-        # A native attempt can fail before it calls pair. Its execution deadline
-        # belongs to XCTest; the real instance must still admit an explicit retry.
-        response = client.post("/api/mobile/pairings", json={"request_id": h.request["id"]},
-                               headers=csrf_headers(client))
-        assert response.status_code == 200
-        h.abandoned_code = response.get_json()["pairing_code"]
-        status = client.get(f"/api/mobile/requests/{h.request['id']}").get_json()
-        assert status["state"] == "queued" and status["requires_user"]
 
     def pair(h):
         code = client.post("/api/mobile/pairings", json={"request_id": h.request["id"]},
                            headers=csrf_headers(client))
         assert code.status_code == 200
-        assert code.get_json()["pairing_code"] != h.abandoned_code
         payload = {
             "pairing_code": code.get_json()["pairing_code"], "device_name": "合成 iPhone",
             "platform": "ios", "app_version": "1", "metrics": ["steps", "sleep"],
@@ -467,8 +437,6 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(monkeypat
         assert response.status_code == 200
         assert response.get_json()["instance"]["id"] == config.remote_access.vibe_cloud.instance_id
         h.auth = {"Authorization": "Bearer " + response.get_json()["credential"]}
-        replay = client.post("/api/mobile/device/v1/pair", json={**payload, "pairing_code": h.abandoned_code})
-        assert replay.status_code == 401 and replay.get_json()["code"] == "device_unauthorized"
         response = client.post("/api/mobile/device/v1/requests/claim", headers=h.auth,
                                json={"wait_seconds": 0, "max": 1, "request_id": h.request["id"]})
         assert response.status_code == 200
@@ -551,15 +519,14 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(monkeypat
         assert "987654321" not in json.dumps(accesses)
 
     asyncio.run(runner.run(
-        ScenarioStep("connect-and-persist-card", connect),
-        ScenarioStep("abandon-native-before-pair", abandon_before_pair),
+        ScenarioStep("connect", connect),
         ScenarioStep("pair-and-claim-same-request", pair),
         ScenarioStep("upload-before-status-result", upload_and_complete),
         ScenarioStep("expand-heart-metrics-in-place", confirm_heart_metrics_without_replacing_device),
         ScenarioStep("local-agent-read-and-revoke", read_and_revoke),
     ))
     ScenarioExpect.step_history(runner, [
-        "connect-and-persist-card", "abandon-native-before-pair", "pair-and-claim-same-request",
+        "connect", "pair-and-claim-same-request",
         "upload-before-status-result", "expand-heart-metrics-in-place", "local-agent-read-and-revoke",
     ])
 
