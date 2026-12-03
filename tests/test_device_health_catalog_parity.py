@@ -33,34 +33,20 @@ def assert_route_calls(route, local, calls):
     assert [calls.count(kind) for kind in baseline['call_order']] == expected, (route, local, calls, before)
 
 
-def test_off_unmatched_activity_never_constructs_private_store(install,monkeypatch):
-    assert not device_channel_release.SHIPS_V1
-    pair_health_install(install,monkeypatch)
-    cookie,_,_ = phone(install,'signed')
-    assert MobileStore().path.is_file()
-    monkeypatch.setattr(feed,'MobileStore',lambda *a,**kw:pytest.fail('private constructor for unmatched feed'))
-    response = client(cookie).get('/api/devices/activity?device_id=no-such-device',base_url=ORIGIN)
-    assert response.status_code == 200 and response.get_json()['items'] == []
+def test_tagged_off_catalog_keeps_its_lookup_order(tmp_path):
+    from tests.test_device_health_release_compat import phone_env, source
+    import subprocess
+    import sys
 
-
-@pytest.mark.parametrize('valid',[False,True])
-def test_off_put_observes_scope_then_identity_even_on_invalid_input(install,monkeypatch,valid):
-    assert not device_channel_release.SHIPS_V1
-    pair_health_install(install,monkeypatch)
-    cookie,_,did = phone(install,'signed')
-    browser = client(cookie)
-    seen = []
-    def observe(name, fn):
-        def wrapped(*a,**kw):
-            seen.append(name)
-            return fn(*a,**kw)
-        return wrapped
-    for name in ('_device_owner_scope','_device_health_identity'):
-        monkeypatch.setattr(ui_server,name,observe(name,getattr(ui_server,name)))
-    response = browser.put(f'/api/devices/{did}/schedule',base_url=ORIGIN,headers=csrf_headers(browser,ORIGIN),
-                           json={'on': False} if valid else {'on':1})
-    assert response.status_code == (200 if valid else 400)
-    assert seen == ['_device_owner_scope','_device_health_identity']
+    tree, home = tmp_path / 'released-off', tmp_path / 'home'
+    tree.mkdir()
+    home.mkdir(mode=0o700)
+    source('gh-v3.2.11rc6', tree, 'tests', 'scripts')
+    module = 'tests/test_device_health_catalog_parity.py::'
+    subprocess.run([sys.executable, '-B', '-m', 'pytest', '-q', '--basetemp', str(tmp_path / 'tagged-pytest'),
+                    module + 'test_off_unmatched_activity_never_constructs_private_store',
+                    module + 'test_off_put_observes_scope_then_identity_even_on_invalid_input'],
+                   cwd=tree, env=phone_env(home), check=True, timeout=120)
 
 
 @pytest.mark.parametrize('failure',['offline','email-only','private'])

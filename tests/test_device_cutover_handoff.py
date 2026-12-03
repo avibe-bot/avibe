@@ -811,7 +811,11 @@ command.stamp(alembic_config(path), 'base')
     env.update(HOME=str(home), USERPROFILE=str(home), AVIBE_HOME=str(home / 'instance'),
                XDG_CONFIG_HOME=str(home / 'config'), XDG_DATA_HOME=str(home / 'data'),
                XDG_STATE_HOME=str(home / 'state'), XDG_CACHE_HOME=str(home / 'cache'))
+    from tests.test_device_health_release_compat import source
+    tree = tmp_path / 'off-release'
+    tree.mkdir()
+    source('gh-v3.2.11rc6', tree)
     subprocess.run([sys.executable, '-c', code], check=True, env=env,
-                   cwd=Path(__file__).resolve().parents[1], timeout=30)
+                   cwd=tree, timeout=30)
     assert not (home / 'instance/runtime/device-handoff.json').exists()
     assert not (home / 'instance/runtime/ui-start.lock').exists()
