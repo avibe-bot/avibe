@@ -9,6 +9,19 @@ from core.mobile_health_authority import require_health_command_authority
 from core.mobile_health_contract import MobileError
 
 
+def device_manifest(device):
+    raw = device['manifest'] if device is not None else None
+    if raw is None:
+        return {}
+    try:
+        manifest = json.loads(raw)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise MobileError('private_storage_unavailable', 503) from exc
+    if not isinstance(manifest, dict):
+        raise MobileError('private_storage_unavailable', 503)
+    return manifest
+
+
 def grouping(by, length):
     selected = ("day" if length <= 30 else "week" if length <= 90 else "month") if by is None else by
     if selected not in ("day", "week", "month") or not 1 <= length <= (366 if selected == "day" else 3660):
@@ -91,7 +104,7 @@ def read_metric(snapshot, device, name, first, last, by, history, max_age, now):
     require_health_command_authority()
     rows, gaps = snapshot
     confirmed = name in json.loads(device["metrics"])
-    zone = json.loads(device["manifest"] or "{}").get("timezone")
+    zone = device_manifest(device).get('timezone')
     oldest = oldest_text = None
     missing = False
 

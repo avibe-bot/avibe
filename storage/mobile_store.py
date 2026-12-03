@@ -1105,7 +1105,7 @@ class MobileStore:
 
     @staticmethod
     def _status_snapshot(conn, device):
-        manifest = json.loads(device["manifest"]) if device["manifest"] else {}
+        manifest = health_reads.device_manifest(device)
         cursor, _ = history.progress(conn, device["id"])
         return {
             **({"history": cursor} if cursor else {}),
@@ -1158,8 +1158,7 @@ class MobileStore:
     @staticmethod
     def _device_today(conn, device) -> date:
         from zoneinfo import ZoneInfo
-        manifest = json.loads(device["manifest"]) if device and device["manifest"] else {}
-        zone = manifest.get("timezone")
+        zone = health_reads.device_manifest(device).get('timezone')
         if zone is None and device:
             row = conn.execute(
                 "SELECT item FROM health_days WHERE device_id=? ORDER BY received_at DESC LIMIT 1",
