@@ -7,6 +7,8 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from tests.test_mobile_health import channel_owner  # noqa: F401 (moved-home fixture)
+
 import pytest
 
 from core import managed_skills
@@ -2114,10 +2116,11 @@ def test_flagged_skill_is_advertised_while_unavailable_builtin_remains_hidden(tm
     assert "disable-model-invocation" not in render_skill_content(unavailable)
 
 
-def test_builtin_skill_requiring_a_paired_phone_is_listed_only_while_one_is_paired(tmp_path: Path) -> None:
+def test_builtin_skill_requiring_a_paired_phone_is_listed_only_while_one_is_paired(tmp_path: Path, channel_owner) -> None:
     """#3989: an instance that never pairs a phone neither advertises nor pays for the Health Skill."""
-    from storage.mobile_store import MobileStore, mobile_store_path
-    from tests.test_mobile_health import pair_device
+    from core.handlers import devices
+    from storage.mobile_store import mobile_store_path
+    from tests.test_device_health_service import connect
 
     builtin_root = tmp_path / "builtin"
     _write_requiring_skill(builtin_root, "phone", "phone-only", "mobile-device")
@@ -2139,14 +2142,15 @@ def test_builtin_skill_requiring_a_paired_phone_is_listed_only_while_one_is_pair
     assert not mobile_store_path().parent.exists()  # listing never creates the Health store
     assert {"phone-only", "future-only"} <= loadable()  # still loadable by name
 
-    store = MobileStore()
-    assert listed() == ["always", "user-skill"]  # a store without a device is not a paired phone
-    pair_device(store)
+    phone, ctx, _, source = channel_owner()
+    assert not source.mobile_store().active_device()
+    assert listed() == ["always", "user-skill"]  # a store without Health consent is not a paired Health phone
+    connect(phone, ctx, ["steps"])
     assert listed() == ["always", "phone-only", "user-skill"]
     prompt = render_skill_catalog_prompt(_isolated_resolve(cwd, tmp_path, builtin_catalog_root=builtin_root))
     assert "- phone-only: Needs mobile-device." in prompt and "future-only" not in prompt
 
-    store.revoke()
+    assert devices.disconnect_health(ctx) == {"disconnected": True}
     assert listed() == ["always", "user-skill"]
 
 

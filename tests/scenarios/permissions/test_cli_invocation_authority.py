@@ -34,6 +34,10 @@ from storage.resource_access_service import (
     RESOURCE_USER_CONTEXT_METADATA_KEY,
     metadata_with_resource_user_context,
 )
+from core.handlers import devices
+from core.mobile_health_contract import MobileError
+from tests.test_mobile_health import channel_owner, upload_days, upload_payload  # noqa: F401 (fixture)
+from vibe.authorization import invocation_authority
 from vibe import cli
 from vibe.authorization import (
     INSTANCE_ROLES,
@@ -173,127 +177,153 @@ _HEALTH_REFUSAL = {
 }
 
 
+@pytest.fixture
+def enrolled_health(channel_owner):
+    from datetime import datetime, timezone
+    from tests.test_device_health_service import connect
+
+    phone, ctx, config, source = channel_owner(kind='organization')
+    names = ['steps', 'sleep']
+    grant = connect(phone, ctx, names)
+    day = datetime.now(timezone.utc).date().isoformat()
+    upload_days(phone, ctx, grant, upload_payload(seq=2, names=names, day=day))
+    return config.remote_access.vibe_cloud.instance_id, day, source
+
+
+def _as_caller(env, operation, *args, **kwargs):
+    with invocation_authority(cli._cli_invocation_authority(env)):
+        return operation(devices.invocation(), *args, **kwargs)
+
+
 @pytest.mark.parametrize("role", ["member", "editor", "viewer"])
-def test_permissions_026_health_commands_answer_every_role_as_the_owner(role, invoke, monkeypatch, capsys):
-    """PERMISSIONS-026: Health does not distinguish members from the owner; each command answers alike."""
+def test_permissions_026_health_commands_answer_every_role_as_the_owner(role, enrolled_health):
+    """PERMISSIONS-026: each admitted account may use the same Health data and requests."""
     from core.caller_context import background_command_env
-    from storage import mobile_store
-    from storage.mobile_store import MobileStore
-    from tests.test_mobile_health import upload_payload
-    from tests.test_mobile_health_owner_subject import new_pair
-    from vibe import cli_mobile
 
-    identity = {'id': _INSTANCE_ID, 'name': 'Test', 'owner': 'owner@example.com', 'owner_subject': 'owner-subject'}
-    monkeypatch.setattr(mobile_store, "_now", lambda: "2026-11-18T01:00:00+00:00")
-    store = MobileStore()
-    paired, connected = new_pair(store, identity)
-    store.upload(store.authenticate(paired['credential'], identity), upload_payload())
-    monkeypatch.setattr(cli_mobile, "live_owner", lambda *_: identity)
-    monkeypatch.setattr(cli_mobile, "current_identity", lambda *_: identity)
-    monkeypatch.setattr(cli_mobile, "notify_phone", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(cli_mobile, "publish_request_card", lambda *_args, **_kwargs: None)
+    instance, day, _ = enrolled_health
+    owner, caller = (_caller_env(r, instance_id=instance) for r in ('owner', role))
 
-    def run(command, caller):
-        status = invoke(["mobile", *command], caller=caller)
-        return status, *capsys.readouterr()
+    def compare(operation, *args, **kwargs):
+        expected = _as_caller(owner, operation, *args, **kwargs)
+        actual = _as_caller(caller, operation, *args, **kwargs)
+        assert actual == expected
+        return actual
 
-    for command in [
-        ["health", "status"],
-        ["health", "read", "--metric", "steps,sleep", "--from", "2026-11-18", "--to", "2026-11-18"],
-        ["health", "read", "--metric", "steps", "--period", "last30d"],
-        ["health", "read", "--metric", "steps", "--period", "today", "--refresh", "--wait", "0", "--no-callback"],
-        ["health", "connect", "--wait", "0", "--no-callback"],
-        ["requests", "show", connected["id"]],
-        ["requests", "await", connected["id"], "--timeout", "0"],
-        ["health", "read", "--period", "not-a-period"],
-    ]:
-        owner = run(command, _caller_env("owner"))
-        assert _HEALTH_REFUSAL["code"] not in owner[1]
-        assert run(command, _caller_env(role)) == owner
-    # The same account through a Watch or Task shell job with no callback Session.
-    watch = background_command_env(session_id=None, source="watch",
-                                   metadata={"resource_user_context": _snapshot(role)})
-    assert run(["health", "read", "--metric", "steps", "--period", "today"], watch) == run(
-        ["health", "read", "--metric", "steps", "--period", "today"], _caller_env("owner"))
-    status, out, _ = run(["health", "read", "--metric", "steps", "--period", "today"], _caller_env(role))
-    assert status == 0 and json.loads(out)["metrics"]["steps"]["items"][0]["value"]["count"] == 987654321
+    assert compare(devices.health_status)['connected']
+    assert compare(devices.health_read, ['steps', 'sleep'], start=day, end=day)['metrics']['sleep']['items'][0]['value']
+    compare(devices.health_read, ['steps'], period='last30d')
+    def compare_create(op, args):
+        # Each standalone invocation may create its own request; verify each ID by lookup,
+        # then compare every non-identity field of the two public receipts.
+        requests = []
+        for env in (owner, caller):
+            req = _as_caller(env, devices.create_request, op, args, wait=0)['request']
+            assert req['operation'] == op and _as_caller(env, devices.show_request, req['id'])['request'] == req
+            requests.append(req)
+        assert {**requests[0], 'id': requests[1]['id']} == requests[1]
+        return requests[1]
+
+    assert compare_create('health.refresh', {'metrics': ['steps']})['state'] == 'waiting_for_device'
+    connect = compare_create('health.connect', {})
+    assert compare(devices.show_request, connect['id'])['request'] == connect
+    assert compare(devices.wait_request, connect['id'], 0)['request'] == connect
+    for env in (owner, caller):
+        with pytest.raises(MobileError, match='invalid_window'):
+            _as_caller(env, devices.health_read, ['steps'], period='not-a-period')
+    data = compare(devices.health_read, ['steps'], period='today')
+    watch = background_command_env(session_id=None, source='watch', metadata={
+        'resource_user_context': _snapshot(role, instance_id=instance)})
+    assert cli._cli_invocation_authority(watch).instance_role == role
+    assert _as_caller(watch, devices.health_read, ['steps'], period='today') == data
+    assert data['metrics']['steps']['items'][0]['value']['count'] == 987654321
 
 
 @pytest.mark.parametrize("populated", [False, True])
-def test_permissions_026_health_commands_refuse_an_unproven_caller_before_health_work(populated, invoke, monkeypatch, capsys):
-    """PERMISSIONS-026: a caller not proven to belong to this installation gets one fixed answer, before any Health work."""
+def test_permissions_026_health_commands_refuse_an_unproven_caller_before_health_work(populated, request, monkeypatch):
+    """Refusal must precede lookup, upload discovery, private I/O and argument validation."""
     from core.caller_context import background_command_env
-    from storage import mobile_read_proof, mobile_store
-    from storage import remote_access_authorization_service as binding
-    from vibe import cli_mobile
-
-    def unexpected(*args, **kwargs):
-        pytest.fail("A refused command reached private state or owner discovery")
+    from storage import mobile_read_proof, mobile_store, remote_access_authorization_service as binding
 
     if populated:
-        from tests.test_mobile_health import device_for, pair_device, upload_payload
-
-        store = mobile_store.MobileStore()
-        paired, request = pair_device(store)
-        store.upload(device_for(store, paired), upload_payload())
-        request_id = request["id"]
+        instance, _, source = request.getfixturevalue('enrolled_health')
+        with source.mobile_store().transaction(read_only=True) as db:
+            request_id, = db.execute("SELECT id FROM channel_requests WHERE operation='health.connect'").fetchone()
+        private = source.mobile_store().path
     else:
-        request_id = "missing"
-    monkeypatch.setattr(cli_mobile, "MobileStore", unexpected)
-    monkeypatch.setattr(cli_mobile, "current_identity", unexpected)
-    monkeypatch.setattr(cli_mobile, "live_owner", unexpected)
-    monkeypatch.setattr(mobile_read_proof, "_slot", unexpected)
-    malformed = {**_caller_env("owner"), AVIBE_CALLER_RESOURCE_CONTEXT_ENV: "{not json"}
-    roleless = {key: value for key, value in _snapshot("member").items() if key != "vibe_instance_role"}
-    unknown_role = {**_snapshot("member"), "vibe_instance_role": "admin"}
-    outputs = []
-    for command, caller in [
-        (["health", "status"], {"AVIBE_CALLER_REMOTE": "1"}),
-        (["health", "revoke"], {"AVIBE_CALLER_REMOTE": "1"}),
-        (["health", "read", "--from", "2025-01-01", "--to", "2026-01-01"], malformed),
-        (["health", "read", "--refresh", "--wait", "0"], _caller_env("member", instance_id="previous")),
-        (["requests", "show", request_id], _caller_env("owner", instance_id="previous")),
-        (["health", "connect", "--wait", "not-a-number"], _caller_env("viewer", instance_kind="personal")),
-        (["requests", "await", request_id], _caller_env("owner", instance_kind="personal")),
-        (["health", "read", "--period", "not-a-period"], background_command_env(
-            session_id=None, source="watch", metadata={"resource_user_context": roleless},
-        )),
-        (["health", "status"], {"AVIBE_CALLER_REMOTE": "1", AVIBE_CALLER_RESOURCE_CONTEXT_ENV: json.dumps(unknown_role)}),
-    ]:
-        assert invoke(["mobile", *command], caller=caller) == 1
-        outputs.append(capsys.readouterr().out)
+        instance, private, request_id = _INSTANCE_ID, mobile_store.mobile_store_path(), 'missing'
+    assert private.exists() is populated
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('A refused invocation reached private state or owner discovery')
+
+    monkeypatch.setattr(mobile_store.MobileStore, '__init__', unexpected)
+    monkeypatch.setattr(devices, 'live_owner', unexpected)
+    monkeypatch.setattr(mobile_read_proof, '_slot', unexpected)
+    monkeypatch.setattr(devices, '_preflight_read', unexpected)
+    missing = {'AVIBE_CALLER_REMOTE': '1'}
+    malformed = {**missing, AVIBE_CALLER_RESOURCE_CONTEXT_ENV: '{not json'}
+    invalid_kind = _caller_env('viewer', instance_id=instance, instance_kind='personal')
+    stale = _caller_env('owner', instance_id='previous')
+    roleless = _snapshot('member', instance_id=instance)
+    del roleless['vibe_instance_role']
+    watch = background_command_env(session_id=None, source='watch', metadata={'resource_user_context': roleless})
+    unknown = {**missing, AVIBE_CALLER_RESOURCE_CONTEXT_ENV: json.dumps({**roleless, 'vibe_instance_role': 'admin'})}
+
+    def refused(env, operation, *args, **kw):
+        with pytest.raises(MobileError) as error:
+            _as_caller(env, operation, *args, **kw)
+        assert (error.value.code, error.value.status, error.value.details) == ('health_owner_session_required', 403, None)
+
+    refused(missing, devices.health_status)
+    refused(missing, devices.erase_health)
+    refused(malformed, devices.health_read, ['steps'], start='bad', end='bad')
+    refused(stale, devices.create_request, 'health.refresh', {'metrics': ['steps']})
+    refused(stale, devices.show_request, request_id)
+    refused(invalid_kind, devices.create_request, 'health.connect', {'unexpected': True})
+    refused(invalid_kind, devices.wait_request, request_id, 0)
+    refused(watch, devices.health_read, ['steps'], period='not-a-period')
+    refused(unknown, devices.health_status)
 
     def unreadable(**kwargs):
-        raise OSError("binding unavailable")
+        raise OSError('binding unavailable')
 
-    # A binding that cannot be read is an unverified remote caller, never a local one.
-    with monkeypatch.context() as m:
-        m.setattr(binding, "load_instance_binding_state", unreadable)
-        for command, role in [(["health", "status"], "owner"), (["requests", "show"], "member")]:
-            assert invoke(["mobile", *command], caller=_caller_env(role)) == 1
-            outputs.append(capsys.readouterr().out)
-    assert set(outputs) == {outputs[0]} and json.loads(outputs[0]) == _HEALTH_REFUSAL
-    assert mobile_store.mobile_store_path().exists() is populated
+    # Resolve the two callers while the binding is readable. Even an already-restored
+    # invocation has to pass the handler's independent binding check before Health I/O.
+    contexts = [cli._cli_invocation_authority(_caller_env(role, instance_id=instance)) for role in ('owner', 'member')]
+    monkeypatch.setattr(binding, 'load_instance_binding_state', unreadable)
+    for ctx in contexts:
+        with invocation_authority(ctx), pytest.raises(MobileError) as denied:
+            devices.health_status(devices.invocation())
+        assert (denied.value.code, denied.value.status, denied.value.details) == ('health_owner_session_required', 403, None)
+    # The shared Health command resolver also contains an unreadable binding before dispatch.
+    from core.mobile_health_authority import resolve_health_command_context
+    for name, value in _caller_env('member', instance_id=instance).items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(MobileError) as denied:
+        resolve_health_command_context()
+    assert (denied.value.code, denied.value.status, denied.value.details) == ('health_owner_session_required', 403, None)
+    assert private.exists() is populated
 
 
-@pytest.mark.parametrize("role", [None, "owner", "member", "viewer"])
-def test_permissions_026_health_revoke_still_erases_offline(invoke, monkeypatch, capsys, role):
-    """PERMISSIONS-026: an admitted caller can erase retained data without contacting the control plane."""
-    from storage.mobile_store import MobileStore
-    from tests.test_mobile_health import upload_payload
-    from tests.test_mobile_health_owner_subject import new_pair
-    from vibe import cli_mobile
+@pytest.mark.parametrize('role', [None, 'owner', 'member', 'viewer'])
+def test_permissions_026_health_revoke_still_erases_offline(enrolled_health, monkeypatch, role):
+    """An admitted caller can erase retained data without contacting the issuer."""
+    from vibe import permissions, remote_access
 
-    store = MobileStore()
-    identity = {'id': _INSTANCE_ID, 'name': 'Test', 'owner': 'owner@example.com', 'owner_subject': 'owner-subject'}
-    paired, _ = new_pair(store, identity)
-    store.upload(store.authenticate(paired['credential'], identity), upload_payload())
-    monkeypatch.setattr(cli_mobile, "live_owner", lambda: pytest.fail("offline erase contacted Cloud"))
-    monkeypatch.setattr(cli_mobile, "current_identity", lambda *_: pytest.fail("offline erase contacted Cloud"))
-    assert invoke(["mobile", "health", "revoke"], caller=_caller_env(role)) == 0
-    assert json.loads(capsys.readouterr().out)["purged"] is True
-    with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 0
+    instance, _, source = enrolled_health
+    store = source.mobile_store()
+    with store.transaction(read_only=True) as conn:
+        assert conn.execute('SELECT count(*) FROM health_days').fetchone()[0] > 0
+
+    def offline(*args, **kwargs):
+        pytest.fail('offline erase contacted the issuer')
+
+    monkeypatch.setattr(devices, 'live_owner', offline)
+    monkeypatch.setattr(permissions, '_get_current_permissions', offline)
+    monkeypatch.setattr(remote_access, '_device_json_request', offline)
+    assert _as_caller(_caller_env(role, instance_id=instance), devices.erase_health)['purged'] is True
+    with store.transaction(read_only=True) as conn:
+        assert conn.execute('SELECT count(*) FROM health_days').fetchone()[0] == 0
 
 
 def test_permissions_026_health_authority_failure_precedes_argparse(invoke, monkeypatch, capsys):
@@ -330,15 +360,18 @@ def test_permissions_026_health_explicit_context_matches_current_binding_kind():
         assert (denied.value.code, denied.value.status, denied.value.details) == ('health_owner_session_required', 403, None)
 
 
-def test_permissions_026_health_admits_only_a_context_with_a_recognized_role():
-    """PERMISSIONS-026: an account carries a recognized role; a blank or role-less context is not one."""
+def test_permissions_026_health_admits_only_a_context_with_a_recognized_role(prepare_moved_device):
+    """A blank or role-less context is not an admitted account, even with an already-open store."""
+    from config.v2_config import V2Config
     from core.mobile_health_authority import require_health_authority
-    from core.mobile_health_contract import MobileError
-    from storage.mobile_store import MobileStore
-    from vibe.authorization import instance_owner_context, invocation_authority
+    from vibe.authorization import instance_owner_context
+
+    def configure():
+        _pair_instance()
+        return V2Config.load()
 
     require_health_authority(instance_owner_context())
-    store = MobileStore()
+    store = prepare_moved_device('empty-file', configure=configure).mobile_store()
     for context in (
         AuthorizationContext(),
         AuthorizationContext(instance_role='admin'),
