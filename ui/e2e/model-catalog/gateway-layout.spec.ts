@@ -68,6 +68,18 @@ for (const backend of ['claude', 'codex', 'opencode']) {
         });
       }
 
+      await page.route(`**/api/backend/${backend}/models/visibility*`, (route) => route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ok: true,
+          models: [
+            { id: 'claude-fable-5', label: 'Claude Fable 5' },
+            { id: 'claude-opus-5', label: 'Claude Opus 5' },
+          ],
+          removed: [],
+        }),
+      }));
       await page.goto(`/e2e/model-catalog/fixture.html?view=gateway&backend=${backend}&lang=${lang}&mode=direct`);
       const connect = head.getByRole('button', { name: hub('gateway.switchToGateway', {}, lang), exact: true });
       await expect(status).toHaveCount(0);
