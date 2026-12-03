@@ -22,8 +22,27 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.scope.outputs.mode }}
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # Synthetic PR merge + both parents, without downloading all history.
+          fetch-depth: 2
+      - name: Classify the complete change
+        id: scope
+        run: python3 scripts/ci_scope.py
+
   main-flow-smoke:
     name: ui-browser-main-flow-smoke (${{ matrix.browser }})
+    needs: changes
+    if: needs.changes.outputs.mode != 'PR' || needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     container:
@@ -107,6 +126,8 @@ jobs:
 
   update-check-contract-u1:
     name: ui-update-check-contract-u1 (chromium)
+    needs: changes
+    if: needs.changes.outputs.mode != 'PR' || needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     container:

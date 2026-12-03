@@ -409,10 +409,13 @@ def test_real_scope_cli_routes_docs_and_advisory_ios_from_the_same_git_diff(tmp_
     extras = {
         'storage/alembic/env.py': {'install-upgrade-shards'},
         'ios/Avibe/NavigationPolicy.swift': {'ios-shell'},
+        'scripts/ci_scope.py': {'manifest-consistency'},
         'ui/src/App.tsx': set(),  # The Linux floor builds and type-checks the mobile bundle.
     }.get(path, set())
+    expected_dispatch = set() if docs else LINUX | extras
     assert routed['portfolio'] == 'true' and routed['sensitive'] == str(bool(extras)).lower()
-    assert {k for k, v in json.loads(routed['dispatch_jobs']).items() if v == 'run'} == LINUX | extras
+    assert routed['docs_only'] == str(docs).lower()
+    assert {k for k, v in json.loads(routed['dispatch_jobs']).items() if v == 'run'} == expected_dispatch
     assert json.loads(routed['unit_shards']) == list(range(24))
     assert routed['advisory_ios'] == 'skip'
     assert outputs['native_path_receipt'] == ''
@@ -483,16 +486,16 @@ def test_listener_consumers_alone_do_not_trigger_install_regressions(path):
     assert make_plan("PR", scope(path))["jobs"]["install-upgrade-shards"] == "skip"
 
 
-@pytest.mark.parametrize('paths', [
-    ('desktop/src-tauri/src/direct/offer.rs', 'desktop/src-tauri/tests/direct/cross_network.rs'),
-    ('desktop/src-tauri/src/direct/shell_windows.rs', 'desktop/src-tauri/src/lib.rs'),
-    ('desktop/new-product-area/new-file.rs',),
-    ('.github/workflows/desktop-shell.yml',),
+@pytest.mark.parametrize('paths,expected_groups,expected_extra', [
+    (('desktop/src-tauri/src/direct/offer.rs', 'desktop/src-tauri/tests/direct/cross_network.rs'), {'desktop'}, {'desktop-shell'}),
+    (('desktop/src-tauri/src/direct/shell_windows.rs', 'desktop/src-tauri/src/lib.rs'), {'desktop'}, {'desktop-shell'}),
+    (('desktop/new-product-area/new-file.rs',), {'desktop'}, {'desktop-shell'}),
+    (('.github/workflows/desktop-shell.yml',), {'desktop', 'shared'}, {'desktop-shell', 'manifest-consistency'}),
 ])
-def test_desktop_directory_requires_desktop_shell_only_beyond_linux(paths):
+def test_desktop_directory_requires_desktop_shell_only_beyond_linux(paths, expected_groups, expected_extra):
     from scripts.ci_fast_pr import LINUX, selected
 
-    assert selected(scope(*paths)) == ({'desktop'}, LINUX | {'desktop-shell'})
+    assert selected(scope(*paths)) == (expected_groups, LINUX | expected_extra)
     assert 'desktop-shell' in workflow()['jobs']['sensitive-proof']['needs']
 
 
@@ -840,17 +843,21 @@ def test_base_sensitive_request_files_do_not_trigger_other_prs_and_parallel_file
     assert merge_tree.returncode == 0, merge_tree.stdout + merge_tree.stderr
 
 
-@pytest.mark.parametrize('path', [
-    'ios/Avibe/DirectPathController.swift', 'ios/AvibeTests/LiveActivityTests.swift',
-    '.github/workflows/ios-shell.yml', 'ui/src/lib/native.ts', 'ui/src/mobile/bridge.ts',
-    'packaging/iroh-apple/release.json',
-    'tests/fixtures/live_activity/contract_vectors.json', 'scripts/cargo_notices.py',
-    'tests/fixtures/system_schedule_contract_vectors.json',
+@pytest.mark.parametrize('path,expected_groups,expected_extra', [
+    ('ios/Avibe/DirectPathController.swift', {'ios'}, {'ios-shell'}),
+    ('ios/AvibeTests/LiveActivityTests.swift', {'ios'}, {'ios-shell'}),
+    ('.github/workflows/ios-shell.yml', {'ios', 'shared'}, {'ios-shell', 'manifest-consistency'}),
+    ('ui/src/lib/native.ts', {'ios'}, {'ios-shell'}),
+    ('ui/src/mobile/bridge.ts', {'ios'}, {'ios-shell'}),
+    ('packaging/iroh-apple/release.json', {'ios'}, {'ios-shell'}),
+    ('tests/fixtures/live_activity/contract_vectors.json', {'ios'}, {'ios-shell'}),
+    ('scripts/cargo_notices.py', {'ios'}, {'ios-shell'}),
+    ('tests/fixtures/system_schedule_contract_vectors.json', {'ios'}, {'ios-shell'}),
 ])
-def test_app_build_input_alone_requires_simulator_proof(path):
+def test_app_build_input_alone_requires_simulator_proof(path, expected_groups, expected_extra):
     from scripts.ci_fast_pr import LINUX, selected
 
-    assert selected(scope(path)) == ({'ios'}, LINUX | {'ios-shell'})
+    assert selected(scope(path)) == (expected_groups, LINUX | expected_extra)
     assert 'ios-shell' in workflow()['jobs']['sensitive-proof']['needs']
 
 
@@ -1179,4 +1186,284 @@ def test_desktop_bootstrap_mixed_diffs_keep_all_existing_checks_and_deduplicate(
     assert desktop_bootstrap_route("PR", full("Git failed", True), desktop_shell_dispatched="skip") == "run"
     assert desktop_bootstrap_route("PR", full("Git failed", True), desktop_shell_dispatched="run") == "skip"
     assert desktop_bootstrap_route("PR", scope("docs/guide.md"), desktop_shell_dispatched="skip") == "skip"
+
+
+def test_w3_pr_4513_docs_only_preserves_skip_under_portfolio_and_real_required_gate_verdicts(tmp_path):
+    """PR #4513 (docs/release.md) must skip unrelated matrix jobs under FAST_PR_ENABLED=true while keeping real gate checks."""
+    from scripts.ci_fast_pr import LINUX, verify
+    from scripts.ci_manifest_guard import WORKFLOW_NAMES
+    from tests.test_ci_docs_only import commit, make_repo, synthetic_pr, write, writes
+
+    repo = make_repo(tmp_path / "repo")
+    write(repo, "docs/release.md", "# Release\n")
+    commit(repo)
+    event, sha = synthetic_pr(repo, writes("docs/release.md"))
+    payload = tmp_path / "event.json"
+    output = tmp_path / "scope.out"
+    payload.write_text(json.dumps(event))
+    env = {
+        **os.environ,
+        "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_REF": "refs/pull/4513/merge",
+        "GITHUB_EVENT_PATH": str(payload),
+        "GITHUB_SHA": sha,
+        "GITHUB_OUTPUT": str(output),
+        "FAST_PR_ENABLED": "true",
+    }
+    res = subprocess.run([sys.executable, str(ROOT / "scripts/ci_scope.py")], cwd=repo, env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "## CI scope: PR (docs-only)" in res.stdout
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    dispatch = json.loads(outputs["dispatch_jobs"])
+    assert outputs["portfolio"] == "true"
+    assert outputs["docs_only"] == "true"
+    assert outputs["sensitive"] == "false"
+    assert outputs["advisory_ios"] == "skip"
+    assert outputs["desktop_bootstrap"] == "skip"
+    assert set(dispatch.values()) == {"skip"}
+
+    # lint.yml must expose changes.outputs.docs_only so fast-gate can verify real docs-only semantics.
+    lint = workflow()
+    assert lint["jobs"]["changes"]["outputs"]["docs_only"] == "${{ steps.scope.outputs.docs_only }}"
+
+    # Real fast-gate accepts a verified docs-only skip and rejects any failure, forged skip, or non-PR mode.
+    fast_needs = {job: {"result": "skipped"} for job in LINUX}
+    fast_needs["changes"] = {"result": "success", "outputs": outputs}
+    verify("fast-gate", fast_needs)
+
+    # Failed guidance check inside `changes` fails required `fast-gate`.
+    failed_changes = copy.deepcopy(fast_needs)
+    failed_changes["changes"]["result"] = "failure"
+    with pytest.raises(ValueError, match="Classification"):
+        verify("fast-gate", failed_changes)
+
+    # Any producer with unexpected result (failure, cancelled, success, empty) fails `fast-gate`.
+    for bad_status in ("failure", "cancelled", "success", ""):
+        bad = copy.deepcopy(fast_needs)
+        bad[min(LINUX)]["result"] = bad_status
+        with pytest.raises(ValueError):
+            verify("fast-gate", bad)
+
+    # Forged docs_only metadata cannot authorize skipping Linux floor jobs.
+    for mutate in (
+        lambda out: out.update(docs_only="false"),
+        lambda out: out.pop("docs_only"),
+        lambda out: out.update(mode="MG_THIN"),
+        lambda out: out.update(sensitive="true"),
+        lambda out: out.update(plan=json.dumps({**json.loads(out["plan"]), "docs_only": False})),
+        lambda out: out.update(dispatch_jobs=json.dumps({**json.loads(out["dispatch_jobs"]), "ruff": "run"})),
+    ):
+        forged = copy.deepcopy(fast_needs)
+        mutate(forged["changes"]["outputs"])
+        with pytest.raises(ValueError):
+            verify("fast-gate", forged)
+
+    # ui-browser-main-flow-smoke.yml gates both Playwright jobs via scripts/ci_scope.py (never paths-ignore)
+    # and is semantically validated by actionlint via WORKFLOW_NAMES.
+    smoke = yaml.safe_load((ROOT / ".github/workflows/ui-browser-main-flow-smoke.yml").read_text(encoding="utf-8"))
+    assert "ui-browser-main-flow-smoke.yml" in WORKFLOW_NAMES
+    pr_trigger = smoke[True]["pull_request"]
+    assert not (isinstance(pr_trigger, dict) and ("paths-ignore" in pr_trigger or "paths" in pr_trigger))
+    changes_job = smoke["jobs"]["changes"]
+    assert changes_job["outputs"]["mode"] == "${{ steps.scope.outputs.mode }}"
+    assert changes_job["outputs"]["docs_only"] == "${{ steps.scope.outputs.docs_only }}"
+    assert any("scripts/ci_scope.py" in step.get("run", "") for step in changes_job["steps"])
+    expected_if = "needs.changes.outputs.mode != 'PR' || needs.changes.outputs.docs_only != 'true'"
+    for job_id in ("main-flow-smoke", "update-check-contract-u1"):
+        assert smoke["jobs"][job_id]["needs"] == "changes"
+        assert smoke["jobs"][job_id]["if"] == expected_if
+
+
+def test_w3_pr_4789_and_4794_ci_edits_require_manifest_consistency_and_applicable_checks(tmp_path):
+    """PR #4789 and PR #4794 workflow/CI edits must run actionlint/manifest-consistency plus their real consumers."""
+    from scripts.ci_fast_pr import EXTRA, LINUX, selected, verify
+    from tests.test_ci_docs_only import commit, make_repo, synthetic_pr, write, writes
+
+    # Exact 7-file diff of PR #4789 (previously skipped manifest-consistency/actionlint).
+    pr_4789 = (
+        ".github/workflows/lint.yml",
+        "scripts/ci_scenario_evidence.py",
+        "scripts/ci_scope.py",
+        "scripts/ci_unit_test_timings.json",
+        "tests/test_ci_scenario_evidence.py",
+        "tests/test_ci_scope.py",
+        "tests/test_ci_unit_test_shards.py",
+    )
+    repo = make_repo(tmp_path / "repo")
+    for p in pr_4789:
+        write(repo, p, "# base\n")
+    commit(repo)
+    event, sha = synthetic_pr(repo, writes(*pr_4789))
+    payload = tmp_path / "event.json"
+    output = tmp_path / "scope.out"
+    payload.write_text(json.dumps(event))
+    env = {
+        **os.environ,
+        "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_REF": "refs/pull/4789/merge",
+        "GITHUB_EVENT_PATH": str(payload),
+        "GITHUB_SHA": sha,
+        "GITHUB_OUTPUT": str(output),
+        "FAST_PR_ENABLED": "true",
+    }
+    res = subprocess.run([sys.executable, str(ROOT / "scripts/ci_scope.py")], cwd=repo, env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    dispatch = json.loads(outputs["dispatch_jobs"])
+    assert outputs["portfolio"] == "true"
+    assert outputs["docs_only"] == "false"
+    assert outputs["sensitive"] == "true"
+    assert outputs["desktop_bootstrap"] == "run"
+    assert {job for job, route in dispatch.items() if route == "run"} == LINUX | {"manifest-consistency"}
+
+    # sensitive-proof requires real success on manifest-consistency (rejects skipped or failure).
+    sens_jobs = EXTRA | {"windows-model-hub", "windows-agent"}
+    sens_needs = {job: {"result": "success" if dispatch[job] == "run" else "skipped"} for job in sens_jobs}
+    sens_needs.update({gate: {"result": "skipped"} for gate in GATES})
+    sens_needs["changes"] = {"result": "success", "outputs": outputs}
+    verify("sensitive-proof", sens_needs)
+    for bad_status in ("skipped", "failure", "cancelled"):
+        with pytest.raises(ValueError, match="manifest-consistency"):
+            verify("sensitive-proof", {**sens_needs, "manifest-consistency": {"result": bad_status}})
+
+    # Exact 3-file diff of PR #4794 (previously ran desktop-shell but skipped manifest-consistency/actionlint).
+    pr_4794 = (
+        ".github/workflows/desktop-shell.yml",
+        ".github/workflows/windows-driver.yml",
+        "tests/test_desktop_cache_keepalive.py",
+    )
+    assert selected(scope(*pr_4794)) == ({"desktop", "shared"}, LINUX | {"desktop-shell", "manifest-consistency"})
+
+    # Every workflow, composite action, actionlint/dependabot YAML, CI script, and manifest-guard test runs actionlint/manifest-consistency.
+    for ci_path in (
+        ".github/workflows/ui-browser-main-flow-smoke.yml",
+        ".github/workflows/web-fetch-runtime.yml",
+        ".github/workflows/publish.yml",
+        ".github/workflows/new-workflow.yml",
+        ".github/actions/sqlite-predecessor-contract/action.yml",
+        ".github/actionlint.yaml",
+        ".github/dependabot.yml",
+        "scripts/ci_fast_pr.py",
+        "scripts/ci_docs_only.py",
+        "scripts/ci_new_helper.py",
+        "tests/test_ci_pipeline.py",
+        "tests/test_workflow_runner_isolation.py",
+    ):
+        groups, jobs = selected(scope(ci_path))
+        assert "shared" in groups and "manifest-consistency" in jobs and LINUX <= jobs, ci_path
+
+    # Native workflow/script edits keep BOTH their native proof AND manifest-consistency.
+    assert selected(scope(".github/workflows/ios-shell.yml")) == ({"ios", "shared"}, LINUX | {"ios-shell", "manifest-consistency"})
+    assert selected(scope("scripts/ci_native_pr_tests.py")) == ({"ios", "shared"}, LINUX | {"ios-shell", "manifest-consistency"})
+
+
+def test_w3_negative_controls_protect_docs_mixed_renames_deletes_new_and_unclassifiable(tmp_path):
+    """Protected docs, mixed diffs, renames, deletions, unknown paths, and unclassifiable diffs never silently skip."""
+    from scripts.ci_fast_pr import LINUX, selected
+    from tests.test_ci_docs_only import commit, irregular_change, make_repo, moves, synthetic_pr, write, writes
+
+    def run_pr_scope(repo, event, sha, *, fast_pr: bool = True):
+        payload = tmp_path / "neg-event.json"
+        output = tmp_path / "neg-scope.out"
+        output.unlink(missing_ok=True)
+        payload.write_text(json.dumps(event))
+        env = {
+            **os.environ,
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_REF": "refs/pull/1/merge",
+            "GITHUB_EVENT_PATH": str(payload),
+            "GITHUB_SHA": sha,
+            "GITHUB_OUTPUT": str(output),
+            "FAST_PR_ENABLED": "true" if fast_pr else "false",
+        }
+        res = subprocess.run([sys.executable, str(ROOT / "scripts/ci_scope.py")], cwd=repo, env=env, capture_output=True, text=True)
+        outputs = dict(line.split("=", 1) for line in output.read_text().splitlines()) if output.exists() else {}
+        return res.returncode, outputs
+
+    # Packaged README, test-read docs, workflow-consumed docs, plans, skills: NEVER docs_only.
+    for protected in (
+        "README.md",
+        "README_ZH.md",
+        "LICENSE",
+        "docs/CLI.md",
+        "docs/CLI_ZH.md",
+        "docs/COMMANDS.md",
+        "docs/COMMANDS_ZH.md",
+        "docs/INSTALL_FOR_AI.md",
+        "docs/INSTALL_FOR_AI_ZH.md",
+        "docs/testing/ios-direct-interop.md",
+        "docs/plans/new-plan.md",
+        "skills/use-avibe/SKILL.md",
+        ".agents/skills/pr-delivery-loop/SKILL.md",
+    ):
+        plan = make_plan("PR", scope(protected))
+        assert plan["docs_only"] is False, protected
+        assert selected(scope(protected)) == (set(), LINUX), protected
+
+    # Mixed diffs: narrative doc + protected doc / CI / migration / admission / unknown.
+    assert make_plan("PR", scope("docs/release.md", "docs/CLI.md"))["docs_only"] is False
+    assert make_plan("PR", scope("docs/release.md", "README.md"))["docs_only"] is False
+    assert selected(scope("docs/release.md", ".github/workflows/lint.yml")) == ({"shared"}, LINUX | {"manifest-consistency"})
+    assert selected(scope(".github/workflows/lint.yml", "storage/alembic/env.py")) == (
+        {"migration", "shared"}, LINUX | {"install-upgrade-shards", "manifest-consistency"},
+    )
+    assert selected(scope(".github/workflows/lint.yml", "vibe/binding_admission.py")) == (
+        {"identity", "shared"}, LINUX | IDENTITY_PRODUCERS | {"manifest-consistency"},
+    )
+    assert make_plan("PR", scope("docs/release.md", "unknown/new_area.py"))["docs_only"] is False
+    assert selected(scope("docs/release.md", "unknown/new_area.py")) == (set(), LINUX)
+
+    # Real Git rename & delete diffs keep both sides protected.
+    # Rename test-read doc -> narrative path still runs full LINUX.
+    r_cli = make_repo(tmp_path / "r-cli")
+    write(r_cli, "docs/CLI.md", "# cli\n")
+    commit(r_cli)
+    ev, sha = synthetic_pr(r_cli, moves("docs/CLI.md", "docs/renamed_guide.md"))
+    rc, out = run_pr_scope(r_cli, ev, sha)
+    assert rc == 0 and out["docs_only"] == "false"
+    assert {k for k, v in json.loads(out["dispatch_jobs"]).items() if v == "run"} == LINUX
+
+    # Rename workflow -> narrative path still runs LINUX + manifest-consistency.
+    r_wf = make_repo(tmp_path / "r-wf")
+    write(r_wf, ".github/workflows/lint.yml", "on: push\n")
+    commit(r_wf)
+    ev, sha = synthetic_pr(r_wf, moves(".github/workflows/lint.yml", "docs/old_lint.md"))
+    rc, out = run_pr_scope(r_wf, ev, sha)
+    assert rc == 0 and out["docs_only"] == "false" and out["sensitive"] == "true"
+    assert {k for k, v in json.loads(out["dispatch_jobs"]).items() if v == "run"} == LINUX | {"manifest-consistency"}
+
+    # Deleting a workflow or CI script still runs LINUX + manifest-consistency.
+    def delete_file(rel: str):
+        def change(r: Path) -> None:
+            subprocess.run(["git", "-C", str(r), "rm", "-q", rel], check=True)
+        return change
+
+    r_del = make_repo(tmp_path / "r-del")
+    write(r_del, "scripts/ci_scope.py", "# scope\n")
+    commit(r_del)
+    ev, sha = synthetic_pr(r_del, delete_file("scripts/ci_scope.py"))
+    rc, out = run_pr_scope(r_del, ev, sha)
+    assert rc == 0 and out["docs_only"] == "false" and out["sensitive"] == "true"
+    assert {k for k, v in json.loads(out["dispatch_jobs"]).items() if v == "run"} == LINUX | {"manifest-consistency"}
+
+    # Irregular file mode (executable or symlink) on a narrative path never skips.
+    for idx, kind in enumerate(("executable", "symlink")):
+        r_irr = make_repo(tmp_path / f"r-irr-{idx}")
+        ev, sha = synthetic_pr(r_irr, lambda r, k=kind: irregular_change(r, k, "docs/guide.md"))
+        rc, out = run_pr_scope(r_irr, ev, sha)
+        assert rc == 0 and out["docs_only"] == "false"
+        assert {k for k, v in json.loads(out["dispatch_jobs"]).items() if v == "run"} == LINUX
+
+    # Non-default base branch or broken event payload fails closed (never skips).
+    r_unclass = make_repo(tmp_path / "r-unclass")
+    ev, sha = synthetic_pr(r_unclass, writes("docs/release.md"))
+    ev["pull_request"]["base"]["ref"] = "release"
+    rc_fast, _ = run_pr_scope(r_unclass, ev, sha, fast_pr=True)
+    assert rc_fast == 1
+    rc_legacy, out_legacy = run_pr_scope(r_unclass, ev, sha, fast_pr=False)
+    assert rc_legacy == 0 and out_legacy["docs_only"] == "false"
+    assert {k for k, v in json.loads(out_legacy["dispatch_jobs"]).items() if v == "run"} == FAST | PR_TESTS | (HEAVY - {"ios-shell"})
+    rc_broken, _ = run_pr_scope(r_unclass, {}, sha, fast_pr=True)
+    assert rc_broken == 1
+
 
