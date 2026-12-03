@@ -141,12 +141,17 @@ def test_targeted_revoke_keeps_history_and_old_owner_is_not_an_erasure_fence(ins
     assert listing(successor)['health_history'] is False
 
 
-def test_absent_store_reports_false_and_is_not_created(install):
+def test_absent_store_reports_false_and_is_not_created(install, monkeypatch, tmp_path):
+    from tests.fixtures.device_fresh_paired import started_pair
+
     browser = client(login(install, 'owner', 'owner'))
     assert not mobile_store_path().exists()
-    assert listing(browser)['health_history'] is False
-    assert clear(browser).get_json() == {'ok': True, 'purged': True}
-    assert not mobile_store_path().exists()
+    with started_pair(monkeypatch, install, test_root=tmp_path) as source:
+        assert source.private is None and source.existing_store() is None
+        assert listing(browser)['health_history'] is False
+        assert clear(browser).get_json() == {'ok': True, 'purged': True}
+        assert source.existing_store() is None
+        assert not mobile_store_path().with_name('device-v1.sqlite3').exists()
 
 
 def test_loopback_remains_usable_offline(install, monkeypatch):
