@@ -6306,6 +6306,7 @@ final class MobileOnboardingTests: XCTestCase {
     }
 
     func testAccountTransitionReleasesARealPopupBeforeStoreRemoval() async throws {
+        let steps = PopupTestSteps()
         let defaults = makeDefaults()
         let registry = FakeNamedDataStoreRegistry()
         let store = AccountWebsiteDataStore(
@@ -6325,9 +6326,19 @@ final class MobileOnboardingTests: XCTestCase {
             didFinishLoading: {},
             didFailLoading: {}
         )
-        let window = UIWindow(
-            frame: CGRect(x: 0, y: 0, width: 390, height: 700)
+        // Hosted in the app's window scene, as the tests that need a live
+        // WebKit page are (HealthDataReaderTests, NavigationPolicyTests):
+        // a window made with only a frame belongs to no scene.
+        let scene = try XCTUnwrap(
+            UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first,
+            "The popup test hosts its page in the app's window scene."
         )
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
+        window.windowLevel = .normal + 1
         window.rootViewController = controller
         window.makeKeyAndVisible()
         controller.loadViewIfNeeded()
@@ -6335,7 +6346,9 @@ final class MobileOnboardingTests: XCTestCase {
         controller.view.layoutIfNeeded()
         defer {
             window.isHidden = true
+            previous?.makeKey()
         }
+        steps.ended("host-window")
 
         var runtimeWebView: WKWebView? = try XCTUnwrap(
             controller.view.subviews.compactMap { $0 as? WKWebView }.first
@@ -6353,19 +6366,29 @@ final class MobileOnboardingTests: XCTestCase {
             """,
             baseURL: URL(string: "https://alice-app.avibe.bot")!
         )
-        let popupButtonReady = try await waitForJavaScriptValue(
-            in: try XCTUnwrap(runtimeWebView)
-        ) {
-            """
-            document.querySelector("#open-popup") instanceof HTMLButtonElement
-            """
+        // Its own bound (`webContentLaunch`); waited for apart from the
+        // button so the step line tells a silent process from a page.
+        try await steps.bounded("runtime-document") {
+            try await WebKitReadiness.waitForDocument(in: try XCTUnwrap(runtimeWebView))
+        }
+        let popupButtonReady = try await steps.bounded("popup-button") {
+            try await waitForJavaScriptValue(
+                in: try XCTUnwrap(runtimeWebView)
+            ) {
+                """
+                document.querySelector("#open-popup") instanceof HTMLButtonElement
+                """
+            }
         }
         XCTAssertTrue(popupButtonReady)
-        _ = try await runtimeWebView?.evaluateJavaScript(
-            """
-            document.querySelector("#open-popup").click()
-            """
-        )
+        // Weak: the view must be released before the store is removed.
+        try await steps.run("click") { [weak runtimeWebView] in
+            _ = try await runtimeWebView?.evaluateJavaScript(
+                """
+                document.querySelector("#open-popup").click()
+                """
+            )
+        }
 
         var popupNavigationController: UINavigationController?
         for _ in 0..<50 {
@@ -6377,6 +6400,7 @@ final class MobileOnboardingTests: XCTestCase {
             }
             try await Task.sleep(for: .milliseconds(100))
         }
+        steps.ended("popup-presented")
         var popupController: UIViewController? = try XCTUnwrap(
             popupNavigationController?.topViewController
         )
@@ -6396,6 +6420,7 @@ final class MobileOnboardingTests: XCTestCase {
             of: [navigationProbe.started],
             timeout: WebKitReadiness.webContentLaunchSeconds
         )
+        steps.ended("popup-navigation-started")
 
         let runtimeReference = WeakObjectReference(runtimeWebView)
         let childReference = WeakObjectReference(childWebView)
@@ -6428,9 +6453,13 @@ final class MobileOnboardingTests: XCTestCase {
         )
         coordinator.activateAccountSurface()
 
-        _ = try await coordinator.logout()
+        try await steps.run("logout") {
+            _ = try await coordinator.logout()
+        }
         // The removal runs behind the sign-out: wait for it.
-        await store.sweepOrphans()
+        try await steps.run("store-removal") {
+            await store.sweepOrphans()
+        }
 
         XCTAssertEqual(registry.removalAttempts, [oldIdentifier])
         XCTAssertTrue(releasedBeforeRemoval)
@@ -6444,6 +6473,7 @@ final class MobileOnboardingTests: XCTestCase {
             }
             try await Task.sleep(for: .milliseconds(100))
         }
+        steps.ended("popup-dismissed")
         XCTAssertTrue(popupWasDismissed)
         XCTAssertNil(
             popupNavigationReference.value?.presentingViewController
@@ -6451,6 +6481,7 @@ final class MobileOnboardingTests: XCTestCase {
 
         let callbackCountAfterLogout = navigationProbe.callbackCount
         try await Task.sleep(for: .milliseconds(500))
+        steps.ended("after-logout-quiet")
         XCTAssertEqual(
             navigationProbe.callbackCount,
             callbackCountAfterLogout
@@ -7032,7 +7063,10 @@ final class MobileOnboardingTests: XCTestCase {
 
     /// Waits for the page's own state. The web content process and the
     /// document are waited for first, on WebKit's bound (`WebKitReadiness`),
-    /// so the five seconds left are the page's alone.
+    /// so the five seconds left are the page's alone. Each evaluation is
+    /// bounded too, within one `webContentLaunch` for the whole check: a
+    /// script WebKit never answers ends the test with that, not with the
+    /// execution allowance.
     private func waitForJavaScriptValue(
         in webView: WKWebView,
         file: StaticString = #filePath,
@@ -7044,8 +7078,30 @@ final class MobileOnboardingTests: XCTestCase {
             file: file,
             line: line
         )
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: WebKitReadiness.webContentLaunch)
         for _ in 0..<50 {
-            if try await webView.evaluateJavaScript(script()) as? Bool == true {
+            let source = script()
+            let answer: Result<Bool, Error>
+            do {
+                answer = try await WebKitReadiness.withinLaunch(
+                    budget: clock.now.duration(to: deadline),
+                    onTimeout: WebKitReadiness.WebKitSilent(
+                        message: "WebKit did not answer the page-state script within \(WebKitReadiness.webContentLaunch)"
+                    )
+                ) { done in
+                    webView.evaluateJavaScript(source) { value, error in
+                        if let error {
+                            done(.failure(error))
+                        } else {
+                            done(.success(value as? Bool == true))
+                        }
+                    }
+                }
+            } catch {
+                throw recordThrown("The page-state script was not answered", error, file: file, line: line)
+            }
+            if try answer.get() {
                 return true
             }
             try await Task.sleep(for: .milliseconds(100))
@@ -7210,6 +7266,88 @@ private final class NavigationCallbackProbe: NSObject, WKNavigationDelegate {
         withError error: Error
     ) {
         callbackCount += 1
+    }
+}
+
+/// The popup test's steps, each printed when it ends as
+/// `[popup-test] step=<name> elapsed=<s>` (seconds since the test began), so
+/// a run that stalls shows the last step that ended and how long it took.
+/// `run` bounds a step that has no bound of its own.
+@MainActor
+private final class PopupTestSteps {
+    struct Silent: Error, CustomStringConvertible {
+        let step: String
+        let budget: Duration
+        var description: String { "popup test step \(step) did not end within \(budget)" }
+    }
+
+    private let clock = ContinuousClock()
+    private let started: ContinuousClock.Instant
+
+    init() {
+        started = clock.now
+    }
+
+    private var elapsed: String {
+        let components = started.duration(to: clock.now).components
+        let seconds = Double(components.seconds) + Double(components.attoseconds) / 1e18
+        return String(format: "%.1f", seconds)
+    }
+
+    func ended(_ step: String, _ outcome: String = "") {
+        print("[popup-test] step=\(step) elapsed=\(elapsed)\(outcome.isEmpty ? "" : " \(outcome)")")
+    }
+
+    /// A step with a bound of its own (`WebKitReadiness`): printed when it
+    /// returns or throws.
+    func bounded<Value>(
+        _ step: String,
+        _ operation: () async throws -> Value
+    ) async throws -> Value {
+        do {
+            let value = try await operation()
+            ended(step)
+            return value
+        } catch {
+            ended(step, "threw")
+            throw error
+        }
+    }
+
+    /// `operation` within `budget`; past it, a failure naming the step and
+    /// the elapsed time ends the test.
+    func run(
+        _ step: String,
+        budget: Duration = WebKitReadiness.webContentLaunch,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ operation: @escaping @MainActor () async throws -> Void
+    ) async throws {
+        let result: Result<Void, Error>
+        do {
+            result = try await WebKitReadiness.withinLaunch(
+                budget: budget,
+                onTimeout: Silent(step: step, budget: budget)
+            ) { done in
+                Task { @MainActor in
+                    do {
+                        try await operation()
+                        done(.success(()))
+                    } catch {
+                        done(.failure(error))
+                    }
+                }
+            }
+        } catch {
+            ended(step, "silent past \(budget)")
+            throw recordThrown("step=\(step) elapsed=\(elapsed)", error, file: file, line: line)
+        }
+        if case .failure = result {
+            ended(step, "threw")
+        } else {
+            ended(step)
+        }
+        try result.get()
     }
 }
 
