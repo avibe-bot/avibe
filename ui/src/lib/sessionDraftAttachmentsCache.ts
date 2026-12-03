@@ -15,7 +15,8 @@ type SessionDraftAttachmentsCacheRecord = {
   attachments: SessionDraftAttachment[];
 };
 
-type AttachmentsStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+type AttachmentsStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
+  & Partial<Pick<Storage, 'key' | 'length'>>;
 
 type CacheState = {
   generation: number;
@@ -101,6 +102,14 @@ function parseRecord(raw: string | null): SessionDraftAttachmentsCacheRecord | n
 export class SessionDraftAttachmentsCache {
   private readonly storage?: AttachmentsStorage;
   private readonly memory = new Map<string, CacheState>();
+  // Set when the reader is forgotten: an upload that finishes afterwards must
+  // not put its attachment back. Cleared once another reader is known.
+  private sealed = false;
+  // Generations restart from nothing when a discard removes the records. They
+  // restart above every one already handed out, so a restore captured before the
+  // discard can never match a generation of a later reader.
+  private highest = 0;
+  private floor = 0;
 
   constructor(storage?: AttachmentsStorage) {
     this.storage = storage;
@@ -143,7 +152,31 @@ export class SessionDraftAttachmentsCache {
     return true;
   }
 
+  /** Remove every session's attachments and refuse further writes until
+   *  ``reopen``: the reader these belonged to was forgotten. */
+  discardAll(): void {
+    this.sealed = true;
+    this.floor = this.highest + 1;
+    this.highest = this.floor;
+    this.memory.clear();
+    const target = browserStorage(this.storage);
+    if (!target) return;
+    if (typeof target.length !== 'number' || typeof target.key !== 'function') return;
+    try {
+      const keys = Array.from({ length: target.length }, (_, index) => target.key!(index))
+        .filter((key): key is string => Boolean(key?.startsWith(SESSION_DRAFT_ATTACHMENTS_STORAGE_PREFIX)));
+      for (const key of keys) target.removeItem(key);
+    } catch {
+      // Best-effort; the seal still refuses what a late writer would add.
+    }
+  }
+
+  reopen(): void {
+    this.sealed = false;
+  }
+
   private readState(sessionId: string): CacheState {
+    if (this.sealed) return { generation: this.floor, attachments: [], persistenceFailed: false };
     const remembered = this.memory.get(sessionId);
     if (remembered?.persistenceFailed) return cloneState(remembered);
 
@@ -151,7 +184,7 @@ export class SessionDraftAttachmentsCache {
     if (!target) {
       return remembered
         ? cloneState(remembered)
-        : { generation: 0, attachments: [], persistenceFailed: true };
+        : { generation: this.floor, attachments: [], persistenceFailed: true };
     }
     try {
       const key = this.key(sessionId);
@@ -163,8 +196,9 @@ export class SessionDraftAttachmentsCache {
         } catch {
           // Invalid storage is still treated as empty; cleanup is best effort.
         }
-        return { generation: 0, attachments: [], persistenceFailed: false };
+        return { generation: this.floor, attachments: [], persistenceFailed: false };
       }
+      this.highest = Math.max(this.highest, record.generation);
       const state = {
         generation: record.generation,
         attachments: record.attachments,
@@ -175,7 +209,7 @@ export class SessionDraftAttachmentsCache {
     } catch {
       return remembered
         ? cloneState(remembered)
-        : { generation: 0, attachments: [], persistenceFailed: true };
+        : { generation: this.floor, attachments: [], persistenceFailed: true };
     }
   }
 
@@ -183,6 +217,8 @@ export class SessionDraftAttachmentsCache {
     sessionId: string,
     state: CacheState,
   ): number {
+    if (this.sealed) return state.generation;
+    this.highest = Math.max(this.highest, state.generation);
     const next = cloneState(state);
     this.memory.set(sessionId, next);
     const target = browserStorage(this.storage);

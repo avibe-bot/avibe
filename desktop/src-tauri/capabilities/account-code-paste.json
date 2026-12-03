@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "account-code-paste",
+  "description": "Read only a six-digit paste code for the registered bundled account document.",
+  "platforms": ["macOS", "windows"],
+  "local": true,
+  "webviews": ["main-account-*"],
+  "permissions": ["allow-desktop-read-paste-code"]
+}

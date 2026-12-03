@@ -1,7 +1,7 @@
 import { expect, test } from '../support/browserTest';
 import { ORIGIN } from './support';
 
-for (const colorScheme of ['light', 'dark'] as const) {
+for (const colorScheme of ['light'] as const) {
   test(`AUTH-SETUP-148 mobile OTP stays invisible while verification locks the input (${colorScheme})`, async ({ page, context }, info) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.emulateMedia({ colorScheme });

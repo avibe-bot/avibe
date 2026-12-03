@@ -17,7 +17,16 @@ import pytest
 import yaml
 
 from scripts.ci_docs_only import full, scope_of
-from scripts.ci_scope import check_gate, check_results, heavy_routes, make_plan, mode_for_event, validate_plan
+from scripts.ci_scope import (
+    check_gate,
+    check_results,
+    heavy_routes,
+    make_plan,
+    mode_for_event,
+    unit_python_versions,
+    unit_shards,
+    validate_plan,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 FAST = {
@@ -104,7 +113,20 @@ def test_mode_declares_exact_coverage_even_for_docs(mode):
 def fixture(mode, gate, paths=("ui/src/App.tsx",)):
     plan = make_plan(mode, scope(*paths))
     jobs = FAST | PR_TESTS | HEAVY | GATES.keys() if gate == "master-full-backstop" else GATES[gate]
-    needs = {"changes": {"result": "success", "outputs": {"mode": mode, "plan": json.dumps(plan)}}}
+    shards = unit_shards(False)
+    needs = {
+        "changes": {
+            "result": "success",
+            "outputs": {
+                "mode": mode,
+                "plan": json.dumps(plan),
+                "portfolio": "false",
+                "unit_shards": json.dumps(shards),
+                "unit_total": json.dumps([len(shards)]),
+                "unit_python": json.dumps(unit_python_versions(mode)),
+            },
+        }
+    }
     needs.update({job: {"result": "success" if plan["jobs"].get(job, "run") == "run" else "skipped"} for job in jobs})
     return plan, needs
 
@@ -186,8 +208,69 @@ def test_real_unit_matrix_evidence_count_matches_pr_and_master():
     from scripts.ci_scenario_evidence import matrix_size
 
     job = workflow()['jobs']['unit-test-shards']
-    assert matrix_size(job, mode='PR') == 8
-    assert matrix_size(job, mode='MASTER_FULL') == 16
+    assert matrix_size(job, mode='PR') == 16
+    assert matrix_size(job, mode='MASTER_FULL') == 32
+
+
+def test_master_unit_shards_route_16_per_python_and_rollups_reject_missing_or_duplicate_shards(tmp_path):
+    output = tmp_path / "output"
+    env = {
+        **os.environ,
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": "refs/heads/master",
+        "GITHUB_OUTPUT": str(output),
+    }
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/ci_scope.py")],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    routed = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert routed["mode"] == "MASTER_FULL"
+    assert routed["portfolio"] == "false"
+    assert json.loads(routed["unit_python"]) == ["3.12", "3.15"]
+    assert json.loads(routed["unit_shards"]) == list(range(16))
+    assert json.loads(routed["unit_total"]) == [16]
+
+    for gate in ("unit-tests", "master-full-backstop"):
+        _, needs = fixture("MASTER_FULL", gate)
+        kwargs = {"event_name": "push", "ref": "refs/heads/master"}
+        assert check_gate(gate, needs, **kwargs) == []
+
+        # Missing shard (15 shards instead of 16)
+        missing = copy.deepcopy(needs)
+        missing["changes"]["outputs"]["unit_shards"] = json.dumps(list(range(15)))
+        assert any("missing shard" in problem for problem in check_gate(gate, missing, **kwargs))
+
+        # Duplicate shard (same count 16, shard 0 repeated and shard 15 omitted)
+        dup = copy.deepcopy(needs)
+        dup["changes"]["outputs"]["unit_shards"] = json.dumps([0, *range(15)])
+        problems = check_gate(gate, dup, **kwargs)
+        assert any("duplicate shard" in problem for problem in problems)
+        assert any("missing shard" in problem for problem in problems)
+
+        # Extra shard (17 shards)
+        extra = copy.deepcopy(needs)
+        extra["changes"]["outputs"]["unit_shards"] = json.dumps(list(range(17)))
+        assert any("unexpected shard" in problem for problem in check_gate(gate, extra, **kwargs))
+
+        # Mismatched unit_total
+        bad_total = copy.deepcopy(needs)
+        bad_total["changes"]["outputs"]["unit_total"] = json.dumps([15])
+        assert any("unit_total" in problem for problem in check_gate(gate, bad_total, **kwargs))
+
+        # Dropped Python 3.15 on master
+        dropped_py = copy.deepcopy(needs)
+        dropped_py["changes"]["outputs"]["unit_python"] = json.dumps(["3.12"])
+        assert any("unit_python" in problem for problem in check_gate(gate, dropped_py, **kwargs))
+
+        # Master cannot opt into portfolio matrix
+        forged_portfolio = copy.deepcopy(needs)
+        forged_portfolio["changes"]["outputs"]["portfolio"] = "true"
+        assert any("portfolio" in problem for problem in check_gate(gate, forged_portfolio, **kwargs))
 
 
 def test_design_fixture_and_added_reserved_names_remain_covered():

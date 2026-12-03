@@ -369,6 +369,7 @@
       "changeEmail": "修改邮箱",
       "label": "输入邮件里的 6 位验证码",
       "paste": "粘贴验证码",
+      "pasteEmpty": "剪贴板里没有 6 位验证码。",
       "pasteDesktopHint": "读不到剪贴板。点一下输入框，按 ⌘V 或 Ctrl+V 粘贴。",
       "pastePhoneHint": "读不到剪贴板。长按输入框，选择「粘贴」。",
       "verify": "验证并登录",
@@ -1395,7 +1396,10 @@
           "incomplete_response": "连上了，但这条试用消息没有收到完整的回复。可以再发一次。",
           "empty_response": "连上了，但这条试用消息没有收到完整的回复。可以再发一次。",
           "reply_too_large": "回复太长，这里显示不下。换一条简短的消息再试。",
-          "needs_sign_in": "请先在终端里运行它并登录"
+          "needs_sign_in": "请先在终端里运行它并登录",
+          "invalid_command": "这条命令的引号没有配对。请检查后再试。",
+          "trial_busy": "正在测试的助手太多了，请稍等一会儿再试。",
+          "trial_expired": "上次测试已经过去一段时间了。请再测试一次连接，然后保存。"
         }
       },
       "activeAuthOauth": "当前：OAuth",
@@ -2906,6 +2910,9 @@
         "expand": "展开",
         "collapse": "收起",
         "truncated": "已截断",
+        "continuation": {
+          "verified": "长对话只发送新增内容"
+        },
         "unreached": {
           "network": "未能连接到供应商",
           "timeout": "请求超时，未收到供应商返回",
