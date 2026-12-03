@@ -1708,9 +1708,11 @@ if it can't: the SHA must be full-length and on `master`, its own full master
 CI run must be green by the release backstop's rule
 (`scripts/ci_release_backstop.py`: a master `lint` run for exactly that SHA,
 `push` or `workflow_dispatch`, whose latest attempt succeeded; a cancelled or
-unfinished run never counts), and that run's `ios-shell / simulator` job must
-have succeeded. It prints the run and attempt it trusted
-(`scripts/testflight_source_gate.py`). A merge to `master` after the dispatch
+unfinished run never counts), and that exact run and attempt's iOS gate verdict
+(`ios-shell / gate-verdict` together with `ios-shell / gate-build` and all four
+`ios-shell / gate-shard (0..3)` jobs on the 4-shard gate, or legacy
+`ios-shell / simulator` on pre-cutover commits) must have succeeded. It prints
+the run and attempt it trusted (`scripts/testflight_source_gate.py`). A merge to `master` after the dispatch
 changes nothing: the build checks out the proven commit and confirms it. Then,
 in one job, it:
 

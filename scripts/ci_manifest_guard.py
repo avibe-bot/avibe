@@ -25,6 +25,7 @@ ACTIONLINT_VERSION = "1.7.12"
 WORKFLOW_NAMES = {
     "lint.yml",
     "ios-shell.yml",
+    "ios-nightly.yml",
     "desktop-shell.yml",
     "windows-driver.yml",
     "desktop-native-update-acceptance.yml",

@@ -1,22 +1,26 @@
-"""Test the inactive gate boundary without running Xcode, a fixture server or a simulator."""
+"""Test the 4-shard iOS method gate boundary without running Xcode, a fixture server or a simulator."""
 from collections import Counter
 import hashlib
 import json
+import os
 from pathlib import Path
 import plistlib
 import shutil
 import subprocess
 
 import pytest
+import yaml
 
 from ios.scripts import method_gate as gate
 from ios.scripts.method_gate_plan import DATA, Policy, TARGETS, rows
 
+ROOT = Path(__file__).resolve().parents[1]
 APP, UI = TARGETS
 A = APP + '/SharedTests/testPrimary'
 B = UI + '/SharedTests/testPrimary'  # Same class and method; different product.
 C = APP + '/OtherTests/testGuard'
-BASE = {APP: [A, C], UI: [B]}
+D = UI + '/OtherTests/testLaunch'
+BASE = {APP: [A, C], UI: [B, D]}
 
 
 def test_versioned_rows_match_the_reviewed_inputs():
@@ -52,9 +56,10 @@ def test_pr_unions_reviewed_contract_and_touched_methods_without_exempting_futur
     methods = sum(assignment['shards'], [])
     assert Counter(methods) == Counter(reviewed | gate.native.CONTRACTS | owners['fixture'] | {new})
     assert assignment['unreviewed_gating'] == [new]
-    assert len(assignment['shards']) == 3
+    assert len(assignment['shards']) == 4
     assert max(assignment['estimated_tenths']) - min(assignment['estimated_tenths']) <= 2
     master = p.select(compiled, [], 'push', 'gate')
+    assert len(master['shards']) == 4
     assert Counter(sum(master['shards'], [])) == Counter(reviewed | {new})
     night = p.select(compiled, [], 'workflow_dispatch', 'nightly')
     assert len(night['shards']) == 4
@@ -113,7 +118,7 @@ def toy(tmp_path, monkeypatch):
     toy_policy = tmp_path / 'policy'
     toy_policy.mkdir()
     (toy_policy / 'reviewed-tests.tsv').write_text('target\tclass\tmethod\tcategory\tmedian_s\twhy\n' + ''.join(
-        m.replace('/', '\t') + f'\tGATING\t{s}.0\tguard\n' for m, s in ((A, 6), (B, 5), (C, 4))))
+        m.replace('/', '\t') + f'\tGATING\t{s}.0\tguard\n' for m, s in ((A, 6), (B, 5), (C, 4), (D, 3))))
     (toy_policy / 'test-owners.tsv').write_text('method\tdisposition\towner\n')
     policy = Policy.load(toy_policy)
     monkeypatch.setattr(Policy, 'load', lambda: policy)
@@ -124,16 +129,16 @@ def toy(tmp_path, monkeypatch):
         monkeypatch.setenv(key, value)
     ident = dict(sha=head, repository='toy/test', run='42', attempt='2', event='push', scope='gate')
     tools = dict(arch='arm64', developer='/toy', xcode='Xcode toy', sdk='toy', sdk_build='toy')
-    plan = dict(version=1, identity=ident, toolchain=tools, products='a' * 64, specs={t: t+'.xctestrun' for t in TARGETS},
+    plan = dict(version=1, identity=ident, toolchain=tools, products='a' * 64, specs={t: t + '.xctestrun' for t in TARGETS},
                 catalogs=BASE, pr_required=[], assignment=policy.select(BASE, [], 'push', 'gate'))
-    assert plan['assignment']['shards'] == [[A], [B], [C]]
+    assert plan['assignment']['shards'] == [[A], [B], [C], [D]]
     file = tmp_path / 'gate-input/plan.json'
     file.parent.mkdir()
     write(file, plan)
     monkeypatch.setenv('PLAN_SHA', sha(file))
     # Independently authored toy xcresulttool trees and driver exit statuses,
     # not a worker mocking gate.verify() or manufacturing receipts from its output.
-    for i, method in enumerate((A, B, C)):
+    for i, method in enumerate((A, B, C, D)):
         t, suite, name = method.split('/')
         folder = tmp_path / 'gate-evidence' / str(i)
         folder.mkdir(parents=True)
@@ -146,7 +151,7 @@ def toy(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_producer_packs_both_products_and_three_consumers_replay_prebuilt_tests(toy, monkeypatch):
+def test_producer_packs_both_products_and_four_consumers_replay_prebuilt_tests(toy, monkeypatch):
     # Relocate a tiny two-target archive to fresh worker directories. Only OS
     # commands that need an Apple toolchain or a real built app are replaced.
     producer = toy / 'build'
@@ -184,7 +189,7 @@ def test_producer_packs_both_products_and_three_consumers_replay_prebuilt_tests(
     verifier = toy / 'linux'
     (verifier / 'gate-input').mkdir(parents=True)
     shutil.copyfile(producer / 'gate-input/plan.json', verifier / 'gate-input/plan.json')
-    for i, expected in enumerate((A, B, C)):
+    for i, expected in enumerate((A, B, C, D)):
         worker = toy / f'mac-{i}'
         shutil.copytree(producer / 'gate-input', worker / 'gate-input')
         target = expected.split('/')[0]
@@ -221,16 +226,18 @@ def test_exact_external_owner_does_not_exempt_a_reviewed_touched_sibling(tmp_pat
 
 def test_complete_toy_verdict(toy, capsys):
     gate.verdict(toy)
-    assert '3 assigned XCTest methods passed across 3 shards' in capsys.readouterr().out
+    assert '4 assigned XCTest methods passed across 4 shards' in capsys.readouterr().out
 
 
 @pytest.mark.parametrize('fault,reason', [
     ('Failed', 'not allowed'), ('Skipped', 'not allowed'), ('Expected Failure', 'not allowed'),
+    ('Flaky', 'not allowed'),
     ('missing', 'assigned methods differ'), ('substituted', 'assigned methods differ'), ('duplicate', 'Duplicate XCTest'),
     ('wrong-target', 'Unexpected XCTest bundle'), ('failed-repetition', 'non-passing XCTest node'),
     ('driver-red', 'first xcodebuild exit 65'), ('bad-digest', 'wrong result digest'),
     ('old-worker', 'wrong run'), ('wrong-products', 'wrong run'), ('wrong-artifact-id', 'wrong run'), ('wrong-xcode', 'wrong run'),
-    ('old-producer', 'Different checkout/run/attempt'), ('missing-shard', 'Missing, duplicate'),
+    ('wrong-sha', 'Wrong checkout'), ('old-producer', 'Different checkout/run/attempt'), ('missing-shard', 'Missing, duplicate'),
+    ('extra-shard', 'Missing, duplicate'),
     ('red-build', 'Producer and every worker'), ('cancelled', 'Producer and every worker'),
     ('swapped-plan', 'Plan digest mismatch'), ('overlap', 'expected assignments'),
 ])
@@ -243,7 +250,7 @@ def test_verdict_refuses_nonpassing_or_unbound_results(toy, monkeypatch, fault, 
     proof = json.loads(receipt.read_bytes())
     bundle, = tree['testNodes']
     case, = bundle['children']
-    if fault in ('Failed', 'Skipped', 'Expected Failure'):
+    if fault in ('Failed', 'Skipped', 'Expected Failure', 'Flaky'):
         case['result'] = fault
     elif fault == 'failed-repetition':
         case['children'] = [{'nodeType': 'Repetition', 'result': 'Failed'}]
@@ -265,10 +272,14 @@ def test_verdict_refuses_nonpassing_or_unbound_results(toy, monkeypatch, fault, 
         proof['products_id'] = '87'
     elif fault == 'wrong-xcode':
         proof['toolchain']['xcode'] = 'other'
+    elif fault == 'wrong-sha':
+        monkeypatch.setenv('GITHUB_SHA', '0' * 40)
     elif fault == 'old-producer':
         monkeypatch.setenv('GITHUB_RUN_ATTEMPT', '3')
     elif fault == 'missing-shard':
-        shutil.rmtree(toy / 'gate-evidence/2')
+        shutil.rmtree(toy / 'gate-evidence/3')
+    elif fault == 'extra-shard':
+        shutil.copytree(toy / 'gate-evidence/0', toy / 'gate-evidence/4')
     elif fault in ('red-build', 'cancelled'):
         monkeypatch.setenv('BUILD_RESULT' if fault == 'red-build' else 'SHARDS_RESULT', 'failure' if fault == 'red-build' else 'cancelled')
     elif fault in ('overlap', 'swapped-plan'):
@@ -282,3 +293,45 @@ def test_verdict_refuses_nonpassing_or_unbound_results(toy, monkeypatch, fault, 
     write(receipt, proof)
     with pytest.raises(ValueError, match=reason):
         gate.verdict(toy)
+
+
+@pytest.mark.parametrize('case', ['valid', 'wrong-attempt', 'non-numeric', 'unexpected-file'])
+def test_gate_verdict_workflow_staging_script_enforces_exact_attempt_and_disjoint_dirs(tmp_path, case):
+    """Execute the real ios-shell.yml gate-verdict staging loop with a stub python3."""
+    workflow = yaml.safe_load((ROOT / '.github/workflows/ios-shell.yml').read_text(encoding='utf-8'))
+    step, = [
+        s for s in workflow['jobs']['gate-verdict']['steps']
+        if s.get('name') == 'Stage per-shard evidence and adjudicate gate verdict'
+    ]
+    downloaded = tmp_path / 'downloaded-evidence'
+    downloaded.mkdir()
+    for i in range(4):
+        shard_dir = downloaded / f'ios-gate-evidence-2-{i}'
+        shard_dir.mkdir()
+        (shard_dir / 'receipt.json').write_text(f'{{"index": {i}}}\n', encoding='utf-8')
+    if case == 'wrong-attempt':
+        (downloaded / 'ios-gate-evidence-1-0').mkdir()
+    elif case == 'non-numeric':
+        (downloaded / 'ios-gate-evidence-2-extra').mkdir()
+    elif case == 'unexpected-file':
+        (downloaded / 'stray.txt').write_text('bad\n', encoding='utf-8')
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    marker = tmp_path / 'verdict-called'
+    python3 = bin_dir / 'python3'
+    python3.write_text(f'#!/bin/sh\necho "$*" > "{marker}"\n', encoding='utf-8')
+    python3.chmod(0o755)
+    result = subprocess.run(
+        ['bash', '-e', '-c', step['run']],
+        cwd=tmp_path,
+        env={**os.environ, 'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}',
+             'RUNNER_TEMP': str(tmp_path), 'GITHUB_RUN_ATTEMPT': '2'},
+        capture_output=True, text=True,
+    )
+    if case == 'valid':
+        assert result.returncode == 0, result.stderr
+        assert marker.read_text().strip() == '-m ios.scripts.method_gate verdict'
+        assert sorted(p.name for p in (tmp_path / 'gate-evidence').iterdir()) == ['0', '1', '2', '3']
+    else:
+        assert result.returncode != 0
+        assert not marker.exists()

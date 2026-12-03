@@ -590,8 +590,14 @@ def test_ios_mobile_captures_are_on_demand_and_bound_to_the_real_merged_bundle()
     assert "xcresulttool export attachments" in commands
     assert "CODE_SIGNING_ALLOWED=NO" in commands
     shell = yaml.safe_load((ROOT / ".github/workflows/ios-shell.yml").read_text(encoding="utf-8"))
-    regular_commands = "\n".join(step.get("run", "") for step in shell["jobs"]["simulator"]["steps"])
-    assert "-skip-testing:AvibeSheetFixtureTests/RealBundleCaptureUITests" in regular_commands
+    assert "simulator" not in shell["jobs"]
+    from ios.scripts.method_gate_plan import Policy
+    owners = Policy.load().owners
+    for method in (
+        "AvibeSheetFixtureTests/RealBundleCaptureUITests/testInformationalMainThreadStallInputReceipts",
+        "AvibeSheetFixtureTests/RealBundleCaptureUITests/testRealBundledPageCaptureMatrix",
+    ):
+        assert owners[method] == ("external", ".github/workflows/ios-mobile-captures.yml")
 
 
 def test_ios_shell_builds_the_mobile_bundle_before_every_app_build() -> None:
@@ -603,165 +609,116 @@ def test_ios_shell_builds_the_mobile_bundle_before_every_app_build() -> None:
     assert set(inputs) == {"fast-native", "native-path-receipt"}
     assert inputs['native-path-receipt']['type'] == 'string'
     assert _jobs()['changes']['outputs']['native_path_receipt'] == '${{ steps.scope.outputs.native_path_receipt }}'
+    assert _jobs()['changes']['outputs']['ios_fast_native'] == '${{ steps.scope.outputs.ios_fast_native }}'
     assert _jobs()['ios-shell']['with']['native-path-receipt'] == '${{ needs.changes.outputs.native_path_receipt }}'
     assert inputs["fast-native"]["type"] == "boolean" and inputs["fast-native"]["default"] is False
     assert _jobs()["ios-shell"]["with"]["fast-native"] == (
-        "${{ github.event_name == 'pull_request' && needs.changes.outputs.portfolio == 'true' }}"
+        "${{ github.event_name == 'pull_request' && needs.changes.outputs.ios_fast_native == 'true' }}"
     )
 
-    steps = workflow["jobs"]["simulator"]["steps"]
-    setup_node, = [
-        (index, step) for index, step in enumerate(steps)
-        if step.get("uses", "").startswith("actions/setup-node@")
-    ]
-    node_index, node_step = setup_node
-    assert node_step["with"] == {
-        "node-version": "26.13.1",
-        "cache": "npm",
-        "cache-dependency-path": "ui/package-lock.json",
+    jobs = workflow["jobs"]
+    assert set(jobs) == {
+        "gate-build", "gate-shard", "gate-verdict",
+        "pr-native", "pr-shard", "pr-full-inputs", "pr-full-verdict",
+    }
+    assert "simulator" not in jobs
+
+    # Both the 4-shard gate producer and the fast-native PR job build the
+    # mobile bundle before compiling Xcode schemes.
+    for job_name in ("gate-build", "pr-native"):
+        steps = jobs[job_name]["steps"]
+        setup_node, = [
+            (index, step) for index, step in enumerate(steps)
+            if step.get("uses", "").startswith("actions/setup-node@")
+        ]
+        node_index, node_step = setup_node
+        assert node_step["with"] == {
+            "node-version": "26.13.1",
+            "cache": "npm",
+            "cache-dependency-path": "ui/package-lock.json",
+        }
+        prepare_index, prepare_step = next(
+            (index, step) for index, step in enumerate(steps)
+            if step.get("name") == "Prepare published iroh App artifact"
+        )
+        bundle_index, bundle_step = next(
+            (index, step) for index, step in enumerate(steps)
+            if step.get("name") == "Build bundled mobile UI"
+        )
+        verify_index, verify_step = next(
+            (index, step) for index, step in enumerate(steps)
+            if step.get("name") == "Verify bundled mobile UI"
+        )
+        generate_index, generate_step = next(
+            (index, step) for index, step in enumerate(steps)
+            if step.get("name") == "Generate the App's license notices"
+        )
+        assert prepare_index < node_index < bundle_index < generate_index < verify_index
+        assert prepare_step["run"] == (
+            "python3 ios/scripts/prepare_iroh_app.py stage --staging ios/Avibe/IrohLib"
+        )
+        assert generate_step["run"] == (
+            "python3 ios/scripts/app_licenses.py generate --bundle ios/Avibe/Resources/MobileApp --support-zip ios/Avibe/IrohLib/IrohLib-support.zip"
+        )
+        assert bundle_step["working-directory"] == "ui"
+        assert bundle_step["run"].splitlines() == ["npm ci", "npm run build:mobile"]
+        assert verify_step["run"] == (
+            "ios/scripts/verify_mobile_bundle.sh ios/Avibe/Resources/MobileApp"
+        )
+
+    # 4-shard gate topology: one shared build, 4 parallel workers without rebuild, one Linux fail-closed verdict.
+    gate_build = jobs["gate-build"]
+    gate_shard = jobs["gate-shard"]
+    gate_verdict = jobs["gate-verdict"]
+    assert gate_build["if"] == "${{ !inputs.fast-native }}"
+    assert gate_build["runs-on"] == gate_shard["runs-on"] == "xcode-27"
+    assert gate_verdict["runs-on"] == "ubuntu-latest"
+    assert gate_shard["needs"] == "gate-build"
+    assert gate_shard["strategy"] == {"fail-fast": False, "matrix": {"shard": [0, 1, 2, 3]}}
+    assert gate_verdict["needs"] == ["gate-build", "gate-shard"]
+    assert gate_verdict["if"] == "${{ always() && !inputs.fast-native }}"
+    assert not any(job.get("continue-on-error") for job in (gate_build, gate_shard, gate_verdict))
+
+    build_steps = gate_build["steps"]
+    build_step, = [s for s in build_steps if s.get("name") == "Build both simulator test schemes once"]
+    prepare_gate, = [s for s in build_steps if s.get("id") == "prepare"]
+    upload_gate, = [s for s in build_steps if s.get("id") == "products"]
+    assert "for scheme in Avibe AvibeSheetFixture; do" in build_step["run"]
+    assert '-derivedDataPath "$RUNNER_TEMP/AvibeDerivedData"' in build_step["run"]
+    assert "build-for-testing" in build_step["run"]
+    assert "python3 -m ios.scripts.method_gate prepare" in prepare_gate["run"]
+    assert upload_gate["with"]["name"] == "ios-gate-input-${{ github.run_attempt }}"
+    assert gate_build["outputs"] == {
+        "plan": "${{ steps.prepare.outputs.plan }}",
+        "products": "${{ steps.products.outputs.artifact-id }}",
     }
 
-    prepare_index, prepare_step = next(
-        (index, step) for index, step in enumerate(steps)
-        if step.get("name") == "Prepare published iroh App artifact"
-    )
-    bundle_index, bundle_step = next(
-        (index, step) for index, step in enumerate(steps)
-        if step.get("name") == "Build bundled mobile UI"
-    )
-    verify_index, verify_step = next(
-        (index, step) for index, step in enumerate(steps)
-        if step.get("name") == "Verify bundled mobile UI"
-    )
-    generate_index, generate_step = next(
-        (index, step) for index, step in enumerate(steps)
-        if step.get("name") == "Generate the App's license notices"
-    )
-    assert prepare_index < node_index < bundle_index < generate_index < verify_index
-    assert prepare_step["run"] == (
-        "python3 ios/scripts/prepare_iroh_app.py stage --staging ios/Avibe/IrohLib"
-    )
-    assert generate_step["run"] == (
-        "python3 ios/scripts/app_licenses.py generate --bundle ios/Avibe/Resources/MobileApp --support-zip ios/Avibe/IrohLib/IrohLib-support.zip"
-    )
-    assert bundle_step["working-directory"] == "ui"
-    assert bundle_step["run"].splitlines() == ["npm ci", "npm run build:mobile"]
-    assert verify_step["run"] == (
-        "ios/scripts/verify_mobile_bundle.sh ios/Avibe/Resources/MobileApp"
-    )
+    assert "build-for-testing" not in yaml.safe_dump(gate_shard)
+    assert any("python3 -m ios.scripts.method_gate collect ${{ matrix.shard }}" in s.get("run", "") for s in gate_shard["steps"])
+    assert any("python3 -m ios.scripts.method_gate verdict" in s.get("run", "") for s in gate_verdict["steps"])
+    assert "xctest_stall_retry" not in yaml.safe_dump([gate_build, gate_shard, gate_verdict])
 
-    app_builds = [
-        index for index, step in enumerate(steps)
-        if "-project ios/Avibe.xcodeproj" in step.get("run", "")
-    ]
-    py_step, prepare_selector, early_boot, fast_step = [step for step in steps if step.get('if') == 'inputs.fast-native']
+    # PR fast-native keeps its verified selector and iroh verification.
+    pr_steps = jobs["pr-native"]["steps"]
+    assert jobs["pr-native"]["if"] == "inputs.fast-native"
+    py_step, = [s for s in pr_steps if s.get("id") == "native_pr_python"]
+    prepare_selector, = [s for s in pr_steps if s.get("name") == "Prepare and check the native PR test selector before simulator boot"]
+    early_boot, = [s for s in pr_steps if s.get("name") == "Request early simulator boot for native PR contracts"]
+    fast_step, = [s for s in pr_steps if s.get("id") == "native"]
     assert py_step['uses'].startswith('actions/setup-python@')
     assert py_step['with']['python-version'] == '3.13' and str(py_step['with']['update-environment']).lower() == 'false'
     assert prepare_selector['env']['SELECTOR_PYTHON'] == '${{ steps.' + py_step['id'] + '.outputs.python-path }}'
     assert '"$SELECTOR_PYTHON" -m venv "$RUNNER_TEMP/native-pr-python"' in prepare_selector['run']
     assert '--only-binary=:all: tree-sitter==0.25.2 tree-sitter-swift==0.7.4' in prepare_selector['run']
-    assert steps.index(prepare_selector) < steps.index(early_boot) < prepare_index
+    assert pr_steps.index(prepare_selector) < pr_steps.index(early_boot)
     assert 'xcrun simctl boot "$SIMULATOR_ID"' in early_boot['run']
     fast_script = fast_step['run']
     assert 'source "$RUNNER_TEMP/native-pr-python/bin/activate"' in fast_script
     assert fast_step['env']['NATIVE_PATH_RECEIPT'] == '${{ inputs.native-path-receipt }}'
-    assert fast_step['name'] == 'Compile the app and run the native PR contracts'
     assert not fast_step.get('continue-on-error') and 'set -euo pipefail' in fast_script
     assert 'python3 -m scripts.ci_native_pr_tests' in fast_script
     assert fast_script.index('scripts.ci_native_pr_tests') < fast_script.index('verify_iroh_app_product.sh')
     assert 'Avibe.app/Avibe.debug.dylib" YES' in fast_script
-    assert steps.index(fast_step) > verify_index
-    assert {s['name'] for s in steps if s.get('if') == '${{ !inputs.fast-native }}'} == {
-        'Build for the iOS Simulator SDK', 'Verify linked iroh binary in the simulator product',
-        'Build the sheet gesture XCUITest fixture', 'Run XCTest on iPhone Simulator',
-    }
-    # The full branch still performs the original four builds/tests.
-    app_builds = [i for i in app_builds if steps[i] is not fast_step]
-    assert len(app_builds) == 4
-    assert all(verify_index < index for index in app_builds)
-    simulator_build = steps[app_builds[0]]["run"]
-    assert '-derivedDataPath "$RUNNER_TEMP/AvibeDerivedData"' in simulator_build
-    linked_check = next(step for step in steps if step.get("name") == "Verify linked iroh binary in the simulator product")
-    lines = linked_check["run"].splitlines()
-    assert lines[1] == "ios/scripts/verify_iroh_app_product.sh \\"
-    assert lines[2] == "  ios/Avibe/IrohLib \\"
-    assert lines[3].startswith('  "') and lines[3].endswith('Avibe.app/Avibe" \\')
-    assert lines[4].endswith('Avibe.app/Avibe.debug.dylib" \\')
-    assert lines[5] == "  YES"
-
-    test_step, = [
-        step for step in steps
-        if step.get("name") == "Run XCTest on iPhone Simulator"
-    ]
-    assert "-parallel-testing-enabled NO" in test_step["run"]
-    assert '-resultBundlePath "$RUNNER_TEMP/AvibeTests.xcresult"' in test_step["run"]
-
-    artifact, = [
-        step for step in steps
-        if step.get("name") == "Upload XCTest result bundle"
-    ]
-    assert artifact["if"] == "${{ always() }}"
-    assert artifact["uses"] == (
-        "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
-    )
-    assert artifact["with"] == {
-        "name": "ios-shell-xcresult",
-        "path": (
-            "${{ runner.temp }}/AvibeTests.xcresult\n"
-            "${{ runner.temp }}/AvibeTestsRerun.xcresult\n"
-            "${{ runner.temp }}/*TestsRerun[1-3].xcresult\n"
-            "${{ runner.temp }}/native-enumeration-retry.txt\n"
-        ),
-        "if-no-files-found": "ignore",
-        "retention-days": 7,
-    }
-
-    fixture_build_index, fixture_build = next(
-        (index, step) for index, step in enumerate(steps)
-        if step.get("id") == "sheet-fixture-build"
-    )
-    assert fixture_build_index < steps.index(test_step)
-    assert "-scheme AvibeSheetFixture" in fixture_build["run"]
-    assert '-destination "platform=iOS Simulator,id=$SIMULATOR_ID"' in fixture_build["run"]
-    assert '-derivedDataPath "$RUNNER_TEMP/AvibeSheetFixtureDerivedData"' in fixture_build["run"]
-    assert "-parallel-testing-enabled NO" in fixture_build["run"]
-    assert fixture_build["run"].splitlines()[-1].strip() == "build-for-testing"
-
-    fixture_index, fixture_step = next(
-        (index, step) for index, step in enumerate(steps)
-        if step.get("name") == "Run sheet gesture XCUITest fixture"
-    )
-    assert fixture_step["if"] == (
-        "${{ always() && !cancelled() && steps.sheet-fixture-build.outcome == 'success'"
-        " && steps.fixture-microphone.outcome == 'success' }}"
-    )
-    # The simulator is booted again before the grant, and a missing grant
-    # stops the fixture run instead of every hold test meeting the alert.
-    boot_index = next(i for i, step in enumerate(steps) if step.get("name") == "Boot the simulator for the fixture")
-    grant_index, grant = next(
-        (i, step) for i, step in enumerate(steps) if step.get("id") == "fixture-microphone"
-    )
-    assert fixture_build_index < boot_index < grant_index < fixture_index
-    assert 'bootstatus "$SIMULATOR_ID" -b' in steps[boot_index]["run"]
-    assert "grant microphone bot.avibe.ios.sheet-fixture" in grant["run"] and "exit 1" in grant["run"]
-    assert not workflow["jobs"]["simulator"].get("continue-on-error")
-    assert not any(step.get("continue-on-error") for step in [test_step, fixture_build, fixture_step])
-    assert fixture_index == app_builds[-1]
-    assert "-scheme AvibeSheetFixture" in fixture_step["run"]
-    assert '-destination "platform=iOS Simulator,id=$SIMULATOR_ID"' in fixture_step["run"]
-    assert '-derivedDataPath "$RUNNER_TEMP/AvibeSheetFixtureDerivedData"' in fixture_step["run"]
-    assert "-parallel-testing-enabled NO" in fixture_step["run"]
-    assert '-resultBundlePath "$RUNNER_TEMP/AvibeSheetFixtureTests.xcresult"' in fixture_step["run"]
-    assert fixture_step["run"].splitlines()[-1].strip() == "test-without-building"
-    fixture_artifact = steps[fixture_index + 1]
-    assert fixture_artifact["if"] == "${{ always() }}"
-    assert fixture_artifact["uses"] == artifact["uses"]
-    assert fixture_artifact["with"] == {
-        "name": "ios-sheet-fixture-xcresult",
-        "path": "${{ runner.temp }}/AvibeSheetFixtureTests.xcresult",
-        "if-no-files-found": "ignore",
-        "retention-days": 7,
-    }
 
     scheme = (
         ROOT / "ios/Avibe.xcodeproj/xcshareddata/xcschemes/Avibe.xcscheme"
@@ -774,23 +731,19 @@ def test_ios_shell_selects_only_the_pinned_simulator(tmp_path: Path, inventory: 
     workflow = yaml.safe_load(
         (ROOT / ".github/workflows/ios-shell.yml").read_text(encoding="utf-8")
     )
-    steps = workflow["jobs"]["simulator"]["steps"]
+    steps = workflow["jobs"]["gate-build"]["steps"]
     selection_index, selection = next(
         (index, step) for index, step in enumerate(steps)
         if step.get("name") == "Select the pinned iPhone 18 Pro / iOS 27.2 simulator"
     )
-    assert steps[selection_index + 1]['name'] == 'Request early simulator boot for native PR contracts'
+    assert steps[selection_index + 1]['name'] == 'Request early simulator boot'
     boot_index = next(i for i, step in enumerate(steps) if step.get('name') == 'Boot the pinned simulator')
     boot = steps[boot_index]
     assert 'if' not in boot and not boot.get('continue-on-error')
     assert boot["run"] == 'xcrun simctl bootstatus "$SIMULATOR_ID" -b'
     after_boot = steps[boot_index + 1:]
-    assert after_boot[0]['name'] == 'Compile the app and run the native PR contracts'
-    assert after_boot[0]['if'] == 'inputs.fast-native'
-    assert [(step['name'], step['if']) for step in after_boot[1:3]] == [
-        ('Build the sheet gesture XCUITest fixture', '${{ !inputs.fast-native }}'),
-        ('Run XCTest on iPhone Simulator', '${{ !inputs.fast-native }}'),
-    ]
+    assert after_boot[0]['id'] == 'prepare'
+    assert 'python3 -m ios.scripts.method_gate prepare' in after_boot[0]['run']
     shell = selection["run"]
     subprocess.run(["bash", "-n"], input=shell, text=True, check=True)
     # Execute the actual workflow selector, not a copied implementation.

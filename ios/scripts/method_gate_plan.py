@@ -11,7 +11,7 @@ from scripts import ci_native_pr_tests as native
 DATA = Path(__file__).resolve().parents[1] / 'ci'
 TARGETS = tuple(native.SCHEMES)
 IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
-SHARDS = {'gate': 3, 'nightly': 4}
+SHARDS = {'gate': 4, 'nightly': 4}
 
 
 def check_method(method):

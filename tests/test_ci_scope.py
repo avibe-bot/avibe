@@ -336,6 +336,7 @@ def test_real_scope_cli_routes_docs_and_advisory_ios_from_the_same_git_diff(tmp_
     if 'ios-shell' in extras:
         from scripts.ci_fast_pr import native_path_receipt
         from scripts.ci_native_pr_tests import verified_merge_paths
+        assert routed['ios_fast_native'] == 'true'
         shallow = tmp_path / 'native-worker'
         subprocess.run(['git', 'clone', '--depth=2', repo.as_uri(), str(shallow)], check=True)
         assert verified_merge_paths(shallow, routed['native_path_receipt']) == (event['pull_request']['base']['sha'], (path,))
@@ -347,6 +348,7 @@ def test_real_scope_cli_routes_docs_and_advisory_ios_from_the_same_git_diff(tmp_
             verified_merge_paths(shallow, routed['native_path_receipt'])
     else:
         assert routed['native_path_receipt'] == ''
+        assert routed['ios_fast_native'] == 'false'
     output.unlink()
     result = subprocess.run([*command, "--optional-ios"], cwd=repo, env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -385,6 +387,31 @@ def test_native_receipt_uses_the_classified_checkout_not_another_run(tmp_path):
     assert verified_merge_paths(repo, receipt) == (event['pull_request']['base']['sha'], (path,))
     with pytest.raises(ValueError, match='do not match'):
         verified_merge_paths(other, receipt)
+
+
+@pytest.mark.parametrize('path,expected_fast', [
+    ('ios/Avibe/NavigationPolicy.swift', 'true'),
+    ('.github/workflows/ios-shell.yml', 'false'),
+    ('ios/scripts/method_gate.py', 'false'),
+    ('ios/scripts/method_gate_plan.py', 'false'),
+    ('ios/ci/reviewed-tests.tsv', 'false'),
+    ('ios/ci/test-owners.tsv', 'false'),
+])
+def test_ios_method_gate_inputs_exercise_the_four_shard_gate_on_pr(tmp_path, path, expected_fast):
+    from tests.test_ci_docs_only import make_repo, synthetic_pr, writes
+
+    repo = make_repo(tmp_path / 'repo')
+    event, sha = synthetic_pr(repo, writes(path))
+    payload, output = tmp_path / 'event.json', tmp_path / 'scope.out'
+    payload.write_text(json.dumps(event))
+    env = {**os.environ, 'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_REF': 'refs/pull/1/merge',
+           'GITHUB_EVENT_PATH': str(payload), 'GITHUB_SHA': sha, 'GITHUB_OUTPUT': str(output),
+           'FAST_PR_ENABLED': 'true'}
+    subprocess.run([sys.executable, str(ROOT / 'scripts/ci_scope.py')], cwd=repo, env=env, check=True)
+    routed = dict(line.split('=', 1) for line in output.read_text().splitlines())
+    assert json.loads(routed['dispatch_jobs'])['ios-shell'] == 'run'
+    assert routed['native_path_receipt']
+    assert routed['ios_fast_native'] == expected_fast
 
 
 @pytest.mark.parametrize("path", ["vibe/ui_network_access.py", "tests/test_ui_listener_lifecycle.py"])

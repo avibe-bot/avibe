@@ -8,7 +8,7 @@ on:
         type: string
         default: ''
       fast-native:
-        description: Build the app and exercise the named native PR contracts instead of the full simulator suite
+        description: Build the app and exercise the named native PR contracts instead of the 4-shard method gate
         type: boolean
         default: false
 
@@ -21,16 +21,19 @@ env:
   DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
 
 jobs:
-  simulator:
+  gate-build:
+    if: ${{ !inputs.fast-native }}
     runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      IOS_TEST_SCOPE: gate
     outputs:
-      route: ${{ steps.native.outputs.route }}
-      plan: ${{ steps.native.outputs.plan }}
+      plan: ${{ steps.prepare.outputs.plan }}
       products: ${{ steps.products.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2  # Verify the PR merge's parents for touched XCTest files.
+          fetch-depth: 2  # Verify PR merge parents when the gate runs on pull_request.
 
       - name: Report pinned Apple toolchain
         run: &pinned-xcode |
@@ -52,24 +55,23 @@ jobs:
           }
 
       - name: Select Python for the native PR test selector
-        if: inputs.fast-native
+        if: github.event_name == 'pull_request'
         id: native_pr_python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
           update-environment: false
 
-      - name: Prepare and check the native PR test selector before simulator boot
-        if: inputs.fast-native
+      - name: Prepare the native PR test selector before simulator boot
+        if: github.event_name == 'pull_request'
         env:
           SELECTOR_PYTHON: ${{ steps.native_pr_python.outputs.python-path }}
         run: |
           set -euo pipefail
           "$SELECTOR_PYTHON" -m venv "$RUNNER_TEMP/native-pr-python"
           source "$RUNNER_TEMP/native-pr-python/bin/activate"
-          python3 -m pip install --only-binary=:all: tree-sitter==0.25.2 tree-sitter-swift==0.7.4 pytest==9.0.3
+          python3 -m pip install --only-binary=:all: tree-sitter==0.25.2 tree-sitter-swift==0.7.4
           python3 -c 'import tree_sitter, tree_sitter_swift'
-          python3 -m pytest --noconftest -o addopts='' -q tests/test_ci_native_pr_tests.py
 
       - name: Select the pinned iPhone 18 Pro / iOS 27.2 simulator
         run: &select-simulator |
@@ -99,9 +101,8 @@ jobs:
           echo "SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"
 
       # Request boot while the independent iroh and UI steps run. CoreSimulator
-      # owns startup; the blocking readiness check below still gates XCTest.
-      - name: Request early simulator boot for native PR contracts
-        if: inputs.fast-native
+      # owns startup; the blocking readiness check below still gates enumeration.
+      - name: Request early simulator boot
         run: |
           xcrun simctl boot "$SIMULATOR_ID" || echo "Early boot did not start; checking readiness after preparation."
 
@@ -126,36 +127,255 @@ jobs:
       - name: Verify bundled mobile UI
         run: ios/scripts/verify_mobile_bundle.sh ios/Avibe/Resources/MobileApp
 
-      - name: Build for the iOS Simulator SDK
-        if: ${{ !inputs.fast-native }}
+      - name: Build both simulator test schemes once
         run: |
           set -euo pipefail
-          xcodebuild \
-            -project ios/Avibe.xcodeproj \
-            -scheme Avibe \
-            -configuration Debug \
-            -sdk iphonesimulator \
-            -destination 'generic/platform=iOS Simulator' \
-            -derivedDataPath "$RUNNER_TEMP/AvibeDerivedData" \
-            CODE_SIGNING_ALLOWED=NO \
-            build
+          for scheme in Avibe AvibeSheetFixture; do
+            xcodebuild \
+              -project ios/Avibe.xcodeproj \
+              -scheme "$scheme" \
+              -configuration Debug \
+              -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+              -derivedDataPath "$RUNNER_TEMP/AvibeDerivedData" \
+              -parallel-testing-enabled NO \
+              CODE_SIGNING_ALLOWED=NO \
+              build-for-testing
+          done
 
-      - name: Verify linked iroh binary in the simulator product
-        if: ${{ !inputs.fast-native }}
+      - name: Boot the pinned simulator
+        run: xcrun simctl bootstatus "$SIMULATOR_ID" -b
+
+      - name: Verify products, enumerate both targets, and seal the 4-shard gate plan
+        id: prepare
+        env:
+          NATIVE_PATH_RECEIPT: ${{ inputs.native-path-receipt }}
         run: |
           set -euo pipefail
-          ios/scripts/verify_iroh_app_product.sh \
-            ios/Avibe/IrohLib \
-            "$RUNNER_TEMP/AvibeDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app/Avibe" \
-            "$RUNNER_TEMP/AvibeDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app/Avibe.debug.dylib" \
-            YES
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            source "$RUNNER_TEMP/native-pr-python/bin/activate"
+          fi
+          python3 -m ios.scripts.method_gate prepare
+
+      - name: Upload sealed gate input
+        id: products
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-gate-input-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gate-input/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+      - name: Check gate outputs before scheduling shards
+        env:
+          PLAN_SHA: ${{ steps.prepare.outputs.plan }}
+          PRODUCTS_ID: ${{ steps.products.outputs.artifact-id }}
+        run: &check-products '[[ "$PLAN_SHA" =~ ^[0-9a-f]{64}$ && "$PRODUCTS_ID" =~ ^[1-9][0-9]*$ ]]'
+
+      - name: Upload enumeration retry evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-gate-enumeration-retry-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-enumeration-retry.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+  gate-shard:
+    needs: gate-build
+    if: >-
+      !inputs.fast-native && needs.gate-build.outputs.plan != '' &&
+      needs.gate-build.outputs.products != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      IOS_TEST_SCOPE: gate
+      PLAN_SHA: ${{ needs.gate-build.outputs.plan }}
+      PRODUCTS_ID: ${{ needs.gate-build.outputs.products }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Report pinned Apple toolchain
+        run: *pinned-xcode
+
+      - name: Select the pinned iPhone 18 Pro / iOS 27.2 simulator
+        run: *select-simulator
+
+      - name: Request early simulator boot
+        run: xcrun simctl boot "$SIMULATOR_ID" || echo "Early boot did not start; checking readiness below."
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Download sealed gate input
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: &gate-input-download
+          artifact-ids: ${{ needs.gate-build.outputs.products }}
+          path: ${{ runner.temp }}/gate-input
+          merge-multiple: true
+
+      - name: Boot the pinned simulator
+        run: xcrun simctl bootstatus "$SIMULATOR_ID" -b
+
+      - name: Collect shard ${{ matrix.shard }} without rebuilding
+        timeout-minutes: 35
+        run: python3 -m ios.scripts.method_gate collect ${{ matrix.shard }}
+
+      - name: Upload shard evidence
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-gate-evidence-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/gate-evidence/${{ matrix.shard }}
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload shard XCTest result bundles
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-gate-xcresult-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/gate-xcresults/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  gate-verdict:
+    needs: [gate-build, gate-shard]
+    if: ${{ always() && !inputs.fast-native }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      IOS_TEST_SCOPE: gate
+      BUILD_RESULT: ${{ needs.gate-build.result }}
+      SHARDS_RESULT: ${{ needs.gate-shard.result }}
+      PLAN_SHA: ${{ needs.gate-build.outputs.plan }}
+      PRODUCTS_ID: ${{ needs.gate-build.outputs.products }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Require producer outputs and complete shard results
+        run: |
+          set -euo pipefail
+          [[ "$BUILD_RESULT" == success && "$SHARDS_RESULT" == success ]] || {
+            echo "::error::ios-shell gate requires build=success and shards=success (got build=$BUILD_RESULT shards=$SHARDS_RESULT)." >&2
+            exit 1
+          }
+          [[ "$PLAN_SHA" =~ ^[0-9a-f]{64}$ && "$PRODUCTS_ID" =~ ^[1-9][0-9]*$ ]] || {
+            echo "::error::Missing or invalid gate plan digest or products artifact ID." >&2
+            exit 1
+          }
+
+      - name: Download sealed gate input
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: *gate-input-download
+
+      - name: Download this attempt's shard evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: ios-gate-evidence-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/downloaded-evidence
+
+      - name: Stage per-shard evidence and adjudicate gate verdict
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/downloaded-evidence" "$RUNNER_TEMP/gate-evidence"
+          shopt -s nullglob
+          for dir in "$RUNNER_TEMP/downloaded-evidence"/*; do
+            [ -d "$dir" ] || { echo "::error::Unexpected file in downloaded evidence: $dir" >&2; exit 1; }
+            base="$(basename "$dir")"
+            prefix="ios-gate-evidence-${GITHUB_RUN_ATTEMPT}-"
+            [[ "$base" == "${prefix}"* ]] || {
+              echo "::error::Unexpected shard evidence artifact: $base" >&2
+              exit 1
+            }
+            shard="${base#"$prefix"}"
+            [[ "$shard" =~ ^[0-9]+$ ]] || {
+              echo "::error::Invalid shard suffix in artifact: $base" >&2
+              exit 1
+            }
+            [ ! -e "$RUNNER_TEMP/gate-evidence/$shard" ] || {
+              echo "::error::Duplicate shard evidence directory: $shard" >&2
+              exit 1
+            }
+            mv "$dir" "$RUNNER_TEMP/gate-evidence/$shard"
+          done
+          python3 -m ios.scripts.method_gate verdict
+
+  pr-native:
+    if: inputs.fast-native
+    runs-on: xcode-27
+    outputs:
+      route: ${{ steps.native.outputs.route }}
+      plan: ${{ steps.native.outputs.plan }}
+      products: ${{ steps.products.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2  # Verify the PR merge's parents for touched XCTest files.
+
+      - name: Report pinned Apple toolchain
+        run: *pinned-xcode
+
+      - name: Select Python for the native PR test selector
+        id: native_pr_python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+          update-environment: false
+
+      - name: Prepare and check the native PR test selector before simulator boot
+        env:
+          SELECTOR_PYTHON: ${{ steps.native_pr_python.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          "$SELECTOR_PYTHON" -m venv "$RUNNER_TEMP/native-pr-python"
+          source "$RUNNER_TEMP/native-pr-python/bin/activate"
+          python3 -m pip install --only-binary=:all: tree-sitter==0.25.2 tree-sitter-swift==0.7.4 pytest==9.0.3
+          python3 -c 'import tree_sitter, tree_sitter_swift'
+          python3 -m pytest --noconftest -o addopts='' -q tests/test_ci_native_pr_tests.py
+
+      - name: Select the pinned iPhone 18 Pro / iOS 27.2 simulator
+        run: *select-simulator
+
+      # Request boot while the independent iroh and UI steps run. CoreSimulator
+      # owns startup; the blocking readiness check below still gates XCTest.
+      - name: Request early simulator boot for native PR contracts
+        run: |
+          xcrun simctl boot "$SIMULATOR_ID" || echo "Early boot did not start; checking readiness after preparation."
+
+      - name: Prepare published iroh App artifact
+        run: python3 ios/scripts/prepare_iroh_app.py stage --staging ios/Avibe/IrohLib
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build bundled mobile UI
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build:mobile
+
+      - name: Generate the App's license notices
+        run: python3 ios/scripts/app_licenses.py generate --bundle ios/Avibe/Resources/MobileApp --support-zip ios/Avibe/IrohLib/IrohLib-support.zip
+
+      - name: Verify bundled mobile UI
+        run: ios/scripts/verify_mobile_bundle.sh ios/Avibe/Resources/MobileApp
 
       - name: Boot the pinned simulator
         run: xcrun simctl bootstatus "$SIMULATOR_ID" -b
 
       - name: Compile the app and run the native PR contracts
         id: native
-        if: inputs.fast-native
         env:
           PR_FULL_SHARDS: 'true'
           NATIVE_PATH_RECEIPT: ${{ inputs.native-path-receipt }}
@@ -166,56 +386,6 @@ jobs:
           ios/scripts/verify_iroh_app_product.sh ios/Avibe/IrohLib \
             "$RUNNER_TEMP/AvibeDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app/Avibe" \
             "$RUNNER_TEMP/AvibeDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app/Avibe.debug.dylib" YES
-
-      - name: Build the sheet gesture XCUITest fixture
-        if: ${{ !inputs.fast-native }}
-        id: sheet-fixture-build
-        run: |
-          set -euo pipefail
-          xcodebuild \
-            -project ios/Avibe.xcodeproj \
-            -scheme AvibeSheetFixture \
-            -configuration Debug \
-            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
-            -derivedDataPath "$RUNNER_TEMP/AvibeSheetFixtureDerivedData" \
-            -parallel-testing-enabled NO \
-            CODE_SIGNING_ALLOWED=NO \
-            build-for-testing
-
-      - name: Run XCTest on iPhone Simulator
-        if: ${{ !inputs.fast-native }}
-        # The build takes about 11 minutes and the tests 34-58 on this runner;
-        # one run that passed every test still met the old 70-minute bound.
-        # A test rerun after a simulator stall adds a few minutes.
-        timeout-minutes: 90
-        run: |
-          set -euo pipefail
-          xctest() {
-            xcodebuild \
-              -project ios/Avibe.xcodeproj \
-              -scheme Avibe \
-              -configuration Debug \
-              -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
-              -derivedDataPath "$RUNNER_TEMP/AvibeTestDerivedData" \
-              -parallel-testing-enabled NO \
-              -test-timeouts-enabled YES \
-              -default-test-execution-time-allowance 600 \
-              -maximum-test-execution-time-allowance 600 \
-              CODE_SIGNING_ALLOWED=NO \
-              "$@"
-          }
-          xctest -resultBundlePath "$RUNNER_TEMP/AvibeTests.xcresult" test \
-            2>&1 | tee "$RUNNER_TEMP/AvibeTests.log" && exit 0
-          # The hosted simulator now and then stalls WebKit's processes for
-          # 30 s or more. A failed test whose own lines show such a stall runs
-          # once more, alone; any other failure stands. See the script.
-          python3 ios/scripts/xctest_stall_retry.py rerun "$RUNNER_TEMP/AvibeTests.log" \
-            --out "$RUNNER_TEMP/AvibeTests.rerun" \
-            --evidence "$RUNNER_TEMP/ios-simulator-stall.txt"
-          rerun=()
-          while IFS= read -r only; do rerun+=("$only"); done < "$RUNNER_TEMP/AvibeTests.rerun"
-          xctest -resultBundlePath "$RUNNER_TEMP/AvibeTestsRerun.xcresult" \
-            "${rerun[@]}" test-without-building
 
       - name: Upload XCTest result bundle
         if: ${{ always() }}
@@ -230,9 +400,8 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      # Only a job that reran a test after a simulator stall has one; the
-      # matched lines are its content. `xctest_stall_retry.py count` reads
-      # these per week, so a rising count is seen.
+      # Only a PR fast-native job that reran a test after a simulator stall has one;
+      # the matched lines are its content. `xctest_stall_retry.py count` reads these.
       - name: Upload simulator stall evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -242,51 +411,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 90
           overwrite: true
-
-      # The simulator can be shut down by the time the AvibeTests run ends
-      # (master 149ce662: `Unable to lookup in current state: Shutdown` here).
-      # Boot it again, so the grant and the install below apply.
-      - name: Boot the simulator for the fixture
-        if: ${{ always() && !cancelled() && steps.sheet-fixture-build.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          echo "Before: $(xcrun simctl list devices | grep "$SIMULATOR_ID" || echo 'not listed')"
-          xcrun simctl boot "$SIMULATOR_ID" 2>/dev/null || true
-          xcrun simctl bootstatus "$SIMULATOR_ID" -b
-
-      # The fixture's hold-to-talk page (HoldTouchUITests): the App follows a
-      # press only with the microphone allowed. Without the grant the system
-      # asks during each test, so the fixture tests do not run without it.
-      - name: Allow the fixture the simulator's microphone
-        id: fixture-microphone
-        if: ${{ always() && !cancelled() && steps.sheet-fixture-build.outcome == 'success' }}
-        run: |
-          xcrun simctl privacy "$SIMULATOR_ID" grant microphone bot.avibe.ios.sheet-fixture || {
-            echo "::error::Could not grant the sheet fixture the simulator's microphone; the fixture tests are not run."
-            exit 1
-          }
-
-      # TurnLiveActivityLayoutUITests draws the real App's Turn card: install
-      # the simulator build next to the fixture.
-      - name: Install the App for the Turn card check
-        if: ${{ always() && !cancelled() && steps.sheet-fixture-build.outcome == 'success' }}
-        run: xcrun simctl install "$SIMULATOR_ID" "$RUNNER_TEMP/AvibeDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app"
-
-      - name: Run sheet gesture XCUITest fixture
-        if: ${{ always() && !cancelled() && steps.sheet-fixture-build.outcome == 'success' && steps.fixture-microphone.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          xcodebuild \
-            -project ios/Avibe.xcodeproj \
-            -scheme AvibeSheetFixture \
-            -configuration Debug \
-            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
-            -derivedDataPath "$RUNNER_TEMP/AvibeSheetFixtureDerivedData" \
-            -parallel-testing-enabled NO \
-            -resultBundlePath "$RUNNER_TEMP/AvibeSheetFixtureTests.xcresult" \
-            -skip-testing:AvibeSheetFixtureTests/RealBundleCaptureUITests \
-            CODE_SIGNING_ALLOWED=NO \
-            test-without-building
 
       - name: Upload sheet gesture XCUITest result bundle
         if: ${{ always() }}
@@ -313,20 +437,20 @@ jobs:
         env:
           PLAN_SHA: ${{ steps.native.outputs.plan }}
           PRODUCTS_ID: ${{ steps.products.outputs.artifact-id }}
-        run: &check-products '[[ "$PLAN_SHA" =~ ^[0-9a-f]{64}$ && "$PRODUCTS_ID" =~ ^[1-9][0-9]*$ ]]'
+        run: *check-products
 
   pr-shard:
-    needs: simulator
+    needs: pr-native
     if: >-
-      github.event_name == 'pull_request' && inputs.fast-native && needs.simulator.outputs.route == 'split' &&
-      needs.simulator.outputs.plan != '' && needs.simulator.outputs.products != ''
+      github.event_name == 'pull_request' && inputs.fast-native && needs.pr-native.outputs.route == 'split' &&
+      needs.pr-native.outputs.plan != '' && needs.pr-native.outputs.products != ''
     strategy:
       fail-fast: false
       matrix:
         shard: [0, 1]
     runs-on: xcode-27
     env:
-      PLAN_SHA: ${{ needs.simulator.outputs.plan }}
+      PLAN_SHA: ${{ needs.pr-native.outputs.plan }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: *pinned-xcode
@@ -338,7 +462,7 @@ jobs:
       - name: Download the producer's test products
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with: &products-input
-          artifact-ids: ${{ needs.simulator.outputs.products }}
+          artifact-ids: ${{ needs.pr-native.outputs.products }}
           path: ${{ runner.temp }}/shard-input
           merge-multiple: true
       - name: Run assigned XCTest methods without rebuilding
@@ -358,28 +482,28 @@ jobs:
           retention-days: 7
 
   pr-full-inputs:
-    needs: [simulator, pr-shard]
-    if: always() && github.event_name == 'pull_request' && inputs.fast-native && needs.simulator.outputs.route != 'inline'
+    needs: [pr-native, pr-shard]
+    if: always() && github.event_name == 'pull_request' && inputs.fast-native && needs.pr-native.outputs.route != 'inline'
     runs-on: ubuntu-latest
     steps:
       - name: Require producer plan and product artifact ID
         env:
-          PLAN_SHA: ${{ needs.simulator.outputs.plan }}
-          PRODUCTS_ID: ${{ needs.simulator.outputs.products }}
+          PLAN_SHA: ${{ needs.pr-native.outputs.plan }}
+          PRODUCTS_ID: ${{ needs.pr-native.outputs.products }}
         run: *check-products
       - name: Require successful build and both workers
         env:
-          ROUTE: ${{ needs.simulator.outputs.route }}
-          BUILD: ${{ needs.simulator.result }}
+          ROUTE: ${{ needs.pr-native.outputs.route }}
+          BUILD: ${{ needs.pr-native.result }}
           WORKERS: ${{ needs.pr-shard.result }}
         run: '[[ "$ROUTE" == split && "$BUILD" == success && "$WORKERS" == success ]]'
 
   pr-full-verdict:
-    needs: [simulator, pr-full-inputs]
+    needs: [pr-native, pr-full-inputs]
     if: needs.pr-full-inputs.result == 'success'
     runs-on: xcode-27
     env:
-      PLAN_SHA: ${{ needs.simulator.outputs.plan }}
+      PLAN_SHA: ${{ needs.pr-native.outputs.plan }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: *pinned-xcode

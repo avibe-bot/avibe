@@ -434,22 +434,22 @@ def test_workflow_requires_two_workers_and_no_fresh_build_in_workers():
     jobs = yaml.safe_load((ROOT / '.github/workflows/ios-shell.yml').read_text())['jobs']
     worker, verdict = jobs['pr-shard'], jobs['pr-full-verdict']
     assert worker['strategy'] == {'fail-fast': False, 'matrix': {'shard': [0, 1]}}
-    assert worker['needs'] == 'simulator' and worker['runs-on'] == jobs['simulator']['runs-on'] == 'xcode-27'
-    assert worker['if'] == ("github.event_name == 'pull_request' && inputs.fast-native && needs.simulator.outputs.route == 'split' && "
-                            "needs.simulator.outputs.plan != '' && needs.simulator.outputs.products != ''")
+    assert worker['needs'] == 'pr-native' and worker['runs-on'] == jobs['pr-native']['runs-on'] == 'xcode-27'
+    assert worker['if'] == ("github.event_name == 'pull_request' && inputs.fast-native && needs.pr-native.outputs.route == 'split' && "
+                            "needs.pr-native.outputs.plan != '' && needs.pr-native.outputs.products != ''")
     inputs = jobs['pr-full-inputs']
-    assert inputs['needs'] == ['simulator', 'pr-shard'] and inputs['runs-on'] == 'ubuntu-latest'
-    assert inputs['if'] == "always() && github.event_name == 'pull_request' && inputs.fast-native && needs.simulator.outputs.route != 'inline'"
-    assert verdict['needs'] == ['simulator', 'pr-full-inputs'] and verdict['runs-on'] == 'xcode-27'
+    assert inputs['needs'] == ['pr-native', 'pr-shard'] and inputs['runs-on'] == 'ubuntu-latest'
+    assert inputs['if'] == "always() && github.event_name == 'pull_request' && inputs.fast-native && needs.pr-native.outputs.route != 'inline'"
+    assert verdict['needs'] == ['pr-native', 'pr-full-inputs'] and verdict['runs-on'] == 'xcode-27'
     assert verdict['if'] == "needs.pr-full-inputs.result == 'success'"
     assert not any(j.get('continue-on-error') for j in (worker, inputs, verdict))
-    producer_check = jobs['simulator']['steps'][-1]
+    producer_check = jobs['pr-native']['steps'][-1]
     receipt_check, worker_check = inputs['steps']
     assert producer_check['if'] == "steps.native.outputs.route == 'split'"
-    assert jobs['simulator']['outputs']['products'] == producer_check['env']['PRODUCTS_ID'] == '${{ steps.products.outputs.artifact-id }}'
-    assert jobs['simulator']['outputs']['plan'] == producer_check['env']['PLAN_SHA'] == '${{ steps.native.outputs.plan }}'
+    assert jobs['pr-native']['outputs']['products'] == producer_check['env']['PRODUCTS_ID'] == '${{ steps.products.outputs.artifact-id }}'
+    assert jobs['pr-native']['outputs']['plan'] == producer_check['env']['PLAN_SHA'] == '${{ steps.native.outputs.plan }}'
     assert producer_check['run'] == receipt_check['run']
-    assert receipt_check['env'] == {'PLAN_SHA': '${{ needs.simulator.outputs.plan }}', 'PRODUCTS_ID': '${{ needs.simulator.outputs.products }}'}
+    assert receipt_check['env'] == {'PLAN_SHA': '${{ needs.pr-native.outputs.plan }}', 'PRODUCTS_ID': '${{ needs.pr-native.outputs.products }}'}
     downloads = [s['with'] for j in (worker, verdict) for s in j['steps'] if s.get('with', {}).get('path') == '${{ runner.temp }}/shard-input']
     assert len(downloads) == 2 and all(d['artifact-ids'] == receipt_check['env']['PRODUCTS_ID'] for d in downloads)
     digest = 'a' * 64
@@ -479,8 +479,8 @@ def test_exported_outputs_gate_both_mac_allocations(route, plan, products, expec
     # Replay the workflow's simple conjunctions with a successful PR build;
     # an output missing at the job boundary need not imply producer failure.
     substitutions = {'github.event_name': '"pull_request"', 'inputs.fast-native': 'true == true', 'always()': 'true == true',
-                     'needs.simulator.outputs.route': '"$ROUTE"', 'needs.simulator.outputs.plan': '"$PLAN_SHA"',
-                     'needs.simulator.outputs.products': '"$PRODUCTS_ID"', 'needs.pr-full-inputs.result': '"$INPUTS"'}
+                     'needs.pr-native.outputs.route': '"$ROUTE"', 'needs.pr-native.outputs.plan': '"$PLAN_SHA"',
+                     'needs.pr-native.outputs.products': '"$PRODUCTS_ID"', 'needs.pr-full-inputs.result': '"$INPUTS"'}
     env = dict(os.environ, ROUTE=route, PLAN_SHA=plan, PRODUCTS_ID=products, BUILD='success')
 
     def scheduled(job):

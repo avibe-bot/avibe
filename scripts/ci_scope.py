@@ -57,6 +57,15 @@ SHARED_INPUTS = (".github/", "scripts/", "npm/", "patches/")
 NATIVE_UI = ("ui/src/lib/native", "ui/src/lib/useNative", "ui/src/mobile/")
 IOS_CONTRACTS = ("ios/", *NATIVE_UI, "vibe/data/", "vibe/message_types.json",
                  "assets/mascot/cloud-tuanzi-v2.png")
+# PRs that change the 4-shard method gate itself must exercise the real gate
+# rather than skipping it behind the fast-native PR shortcut.
+IOS_METHOD_GATE_INPUTS = frozenset({
+    ".github/workflows/ios-shell.yml",
+    "ios/scripts/method_gate.py",
+    "ios/scripts/method_gate_plan.py",
+    "ios/ci/reviewed-tests.tsv",
+    "ios/ci/test-owners.tsv",
+})
 # The page desktop-shell's composer caret probe loads, and the composer it guards.
 COMPOSER_CARET = (
     "ui/src/components/workbench/Composer.tsx", "ui/src/components/workbench/MentionEditor.tsx",
@@ -284,6 +293,7 @@ def main() -> int:
         dispatch = plan['jobs']
         groups = set()
         native_receipt = ''
+        ios_fast_native = False
         if portfolio:
             from scripts.ci_fast_pr import native_path_receipt, selected
             groups, chosen = selected(scope)
@@ -291,6 +301,7 @@ def main() -> int:
                 if scope.verified_checkout != os.environ.get('GITHUB_SHA'):
                     raise ValueError('Native path receipt requires the classified checkout to match the run SHA')
                 native_receipt = native_path_receipt(scope.verified_checkout, scope.verified_paths)
+                ios_fast_native = not any(p in IOS_METHOD_GATE_INPUTS for p in scope.verified_paths)
             dispatch = {job: 'run' if job in chosen else 'skip' for job in PRODUCERS}
             advisory_ios = 'skip'  # selected native PR paths call the real required job instead
         desktop_bootstrap = desktop_bootstrap_route(
@@ -301,6 +312,7 @@ def main() -> int:
         if output := os.environ.get("GITHUB_OUTPUT"):
             with Path(output).open("a", encoding="utf-8") as stream:
                 stream.write(f"native_path_receipt={native_receipt}\n")
+                stream.write(f"ios_fast_native={str(ios_fast_native).lower()}\n")
                 stream.write(f"advisory_ios={advisory_ios}\n")
                 stream.write(f"desktop_bootstrap={desktop_bootstrap}\n")
                 stream.write(f"portfolio={str(portfolio).lower()}\nsensitive={str(bool(groups)).lower()}\n")

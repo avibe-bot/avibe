@@ -1,4 +1,4 @@
-"""Inactive iOS CI entry points: seal compiled products, collect, and adjudicate on Linux.
+"""iOS CI method-gate entry points: seal compiled products, collect, and adjudicate on Linux.
 
 `prepare` consumes both schemes' already-built Debug products. No command builds,
 selects a runner, triggers Actions, or edits the release backstop.

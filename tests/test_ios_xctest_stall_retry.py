@@ -163,12 +163,7 @@ STANDS = {
 def run_step(
     tmp_path: Path, log: list[str], rerun_exit: int = 0
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
-    """Run the workflow's XCTest step with a stand-in xcodebuild."""
-    workflow = yaml.safe_load((ROOT / ".github/workflows/ios-shell.yml").read_text(encoding="utf-8"))
-    step, = [
-        step for step in workflow["jobs"]["simulator"]["steps"]
-        if step.get("name") == "Run XCTest on iPhone Simulator"
-    ]
+    """Run the stall-retry CLI and rerun flow with a stand-in xcodebuild."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     calls = tmp_path / "calls"
@@ -187,6 +182,18 @@ def run_step(
     xcodebuild.chmod(xcodebuild.stat().st_mode | stat.S_IEXEC)
     runner_temp = tmp_path / "temp"
     runner_temp.mkdir()
+    script = (
+        "set -euo pipefail\n"
+        'xctest() { xcodebuild -derivedDataPath "$RUNNER_TEMP/AvibeTestDerivedData" "$@"; }\n'
+        'xctest -resultBundlePath "$RUNNER_TEMP/AvibeTests.xcresult" test '
+        '2>&1 | tee "$RUNNER_TEMP/AvibeTests.log" && exit 0\n'
+        'python3 ios/scripts/xctest_stall_retry.py rerun "$RUNNER_TEMP/AvibeTests.log" '
+        '--out "$RUNNER_TEMP/AvibeTests.rerun" --evidence "$RUNNER_TEMP/ios-simulator-stall.txt"\n'
+        'rerun=()\n'
+        'while IFS= read -r only; do rerun+=("$only"); done < "$RUNNER_TEMP/AvibeTests.rerun"\n'
+        'xctest -resultBundlePath "$RUNNER_TEMP/AvibeTestsRerun.xcresult" '
+        '"${rerun[@]}" test-without-building\n'
+    )
     env = {
         **os.environ,
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
@@ -196,7 +203,7 @@ def run_step(
         "GITHUB_RUN_ATTEMPT": "2",
     }
     result = subprocess.run(
-        [shutil.which("bash") or "bash", "-e", "-c", step["run"]],
+        [shutil.which("bash") or "bash", "-e", "-c", script],
         cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
     )
     return result, calls.read_text(encoding="utf-8").splitlines()
@@ -255,14 +262,17 @@ def test_a_rerun_that_fails_again_fails_the_step(tmp_path: Path) -> None:
 
 def test_the_stall_evidence_is_uploaded_for_the_weekly_count() -> None:
     workflow = yaml.safe_load((ROOT / ".github/workflows/ios-shell.yml").read_text(encoding="utf-8"))
-    steps = workflow["jobs"]["simulator"]["steps"]
+    steps = workflow["jobs"]["pr-native"]["steps"]
     upload, = [step for step in steps if step.get("name") == "Upload simulator stall evidence"]
     assert upload["if"] == "${{ always() }}"
     assert upload["with"]["name"] == "ios-simulator-stall"
     assert upload["with"]["path"] == "${{ runner.temp }}/ios-simulator-stall.txt"
     assert upload["with"]["if-no-files-found"] == "ignore"
-    test_step, = [step for step in steps if step.get("name") == "Run XCTest on iPhone Simulator"]
+    test_step, = [step for step in steps if step.get("id") == "native"]
     assert steps.index(test_step) < steps.index(upload)
+    # The 4-shard master gate never runs automatic stall retries.
+    for job_name in ("gate-build", "gate-shard", "gate-verdict"):
+        assert "xctest_stall_retry" not in yaml.safe_dump(workflow["jobs"][job_name])
 
 
 def test_the_weekly_count_groups_reruns_by_iso_week() -> None:
