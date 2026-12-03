@@ -15,7 +15,8 @@ from sqlalchemy.pool import NullPool
 from config import paths
 from storage import device_cutover as cut, migrations
 from storage.importer import ensure_sqlite_state
-from storage.mobile_store import MobileStore, mobile_store_path
+from storage.mobile_store import mobile_store_path
+from tests.test_device_cutover import released_empty_file  # noqa: F401
 from tests.fixtures.device_moved_home import copy_released_empty_file
 from tests.fixtures.device_handoff_entry import prior_install, settle_launch_files
 from tests.fixtures.device_handoff_graph import cut_graph
@@ -126,7 +127,7 @@ def _check_paired_restart(monkeypatch, fresh):
         runtime.release_service_instance_lock()
 
 
-def test_service_replays_notice_staging_after_pair_commit(tmp_path, monkeypatch):
+def test_service_replays_notice_staging_after_pair_commit(tmp_path, monkeypatch, released_empty_file):
     """Handover-fixture integration, not a release-graph walk."""
     from types import SimpleNamespace
     import main as service
@@ -139,11 +140,15 @@ def test_service_replays_notice_staging_after_pair_commit(tmp_path, monkeypatch)
 
     monkeypatch.setattr(notices, '_retry_source', None)
     ensure_sqlite_state()
+    private = released_empty_file(phase='callback-request')
+    with closing(sqlite3.connect(private.as_uri() + '?mode=ro', uri=True)) as db:
+        (request_id, session_id), = db.execute(
+            "SELECT id,callback_session FROM requests WHERE operation='health.connect'"
+        ).fetchall()
+        assert session_id == 'original'
     with get_cached_sqlite_engine().begin() as reg:
-        reg.execute(agent_sessions.insert().values(id='fixture-session', agent_backend='fixture', agent_variant='fixture',
-                    session_anchor='fixture', native_session_id='fixture-session', status='active', metadata_json='{}', created_at='2026-01-01', updated_at='2026-01-01'))
-    req, _ = MobileStore().create_request('health.connect', dict(id='inst', owner='fixture', name='Fixture'),
-                                           callback_session='fixture-session')
+        reg.execute(agent_sessions.insert().values(id=session_id, agent_backend='fixture', agent_variant='fixture',
+                    session_anchor='fixture', native_session_id=session_id, status='active', metadata_json='{}', created_at='2026-01-01', updated_at='2026-01-01'))
     monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
     config = SimpleNamespace(platform='avibe')
     with cut_graph(tmp_path):
@@ -180,7 +185,7 @@ def test_service_replays_notice_staging_after_pair_commit(tmp_path, monkeypatch)
             assert db.execute("SELECT count(*) FROM agent_runs WHERE source_kind='callback'").fetchone() == (0,)
         with source.mobile_store().transaction(read_only=True) as db:
             assert [tuple(row) for row in db.execute('SELECT cut,request,reason,settled FROM channel_legacy_notices')] == [
-                (source.cut, req['id'], 'health_ended_at_upgrade', 0)]
+                (source.cut, request_id, 'health_ended_at_upgrade', 0)]
         scheduler = ScheduledTaskService.__new__(ScheduledTaskService)
         scheduler._run_runtime_sync = asyncio.to_thread
         runtime.acquire_service_instance_lock()
@@ -198,7 +203,7 @@ def test_service_replays_notice_staging_after_pair_commit(tmp_path, monkeypatch)
                 asyncio.run(scheduler._retry_device_notices())
             with closing(sqlite3.connect(source.main)) as db:
                 [(message,)] = db.execute("SELECT content_text FROM messages WHERE source='device_update'").fetchall()
-                assert '健康' in message and req['id'] in message
+                assert '健康' in message and request_id in message
                 assert db.execute("SELECT count(*) FROM agent_runs WHERE source_kind='callback'").fetchone() == (0,)
             with source.mobile_store().transaction(read_only=True) as db:
                 assert db.execute('SELECT settled FROM channel_legacy_notices').fetchone()[0] == 1
