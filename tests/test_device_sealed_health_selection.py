@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 import json
 
 from storage.device_health_selection import Selection
-from tests.test_device_cutover import sealed_source, service  # noqa: F401 (fixture dependencies)
+from tests.test_device_cutover import released_empty_file, sealed_source, service  # noqa: F401 (fixture dependencies)
 
 
 def test_scope_before_ranking_keeps_local_runner_up_and_excludes_foreign_only_days(sealed_source):

@@ -1,6 +1,7 @@
 """Two independent storage commits, not a feature switch or a downgrade test hook."""
 from contextlib import closing, ExitStack
 import json
+import shutil
 import sqlite3
 
 import pytest
@@ -38,9 +39,28 @@ def verified():
 
 
 @pytest.fixture
-def sealed_source(service):
+def released_empty_file(tagged_device_seed, tmp_path):
+    """Introduce a real released private file at the point this case specifies."""
+    def introduce(*, fill_zero=False):
+        source = tagged_device_seed('empty-file') / 'state/mobile/mobile.sqlite3'
+        dest = mobile_store_path()
+        assert dest.resolve().is_relative_to(tmp_path.resolve())
+        assert not any(source.with_name(source.name + suffix).exists() for suffix in ('-wal', '-shm', '-journal'))
+        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if fill_zero:
+            assert dest.is_file() and dest.stat().st_size == 0
+        with source.open('rb') as src, dest.open('r+b' if fill_zero else 'xb') as dst:
+            shutil.copyfileobj(src, dst)
+        dest.chmod(0o600)
+        assert not dest.samefile(source)
+        return dest
+    return introduce
+
+
+@pytest.fixture
+def sealed_source(service, released_empty_file):
     """Real seals over an isolated home for the subsequent classification contract."""
-    MobileStore()
+    released_empty_file()
     main_seal()
     return verified()
 
@@ -263,9 +283,9 @@ def test_separate_snapshots_keep_the_same_callback_keys_during_capture(service,m
 
 
 @pytest.mark.parametrize('stop', ['before-rename','after-rename'])
-def test_anchored_replay_validates_stage_or_publication_without_recapture(service,monkeypatch,stop):
+def test_anchored_replay_validates_stage_or_publication_without_recapture(service,monkeypatch,stop,released_empty_file):
     from storage import mobile_store_file
-    MobileStore()
+    released_empty_file()
     main_seal()
     rename = mobile_store_file.rename_exclusive
     def interrupt(stage,path):
@@ -345,9 +365,9 @@ def test_manifest_refuses_incomplete_or_wrong_domain_before_admission(sealed_sou
         cut._verify_pair(s.baseline,s.cut,True)  # independent of mismatch to the outer anchor
 
 
-def test_registration_and_durability_precede_publication(service,monkeypatch):
+def test_registration_and_durability_precede_publication(service,monkeypatch,released_empty_file):
     from storage import mobile_store_file
-    MobileStore()
+    released_empty_file()
     main_seal()
     events=[]
     connect, fsync, dirsync, rename = cut._connect,cut._fsync_file,cut._fsync_directory,mobile_store_file.rename_exclusive
@@ -466,10 +486,11 @@ def test_publication_primitive_refuses_before_main_seal(service,monkeypatch):
         assert not db.execute('SELECT 1 FROM state_meta WHERE key=?',(cut.PHASE_KEY,)).fetchone()
 
 
-def test_no_service_or_busy_before_seals(service):
-    old = MobileStore()
-    with old.transaction(), pytest.raises(cut.CutoverNotReady, match='busy; retry'):
-        main_seal()
+def test_no_service_or_busy_before_seals(service, released_empty_file):
+    with closing(sqlite3.connect(released_empty_file())) as old:
+        old.execute('BEGIN IMMEDIATE')
+        with pytest.raises(cut.CutoverNotReady, match='busy; retry'):
+            main_seal()
     service.close()
     with pytest.raises(cut.CutoverNotReady):
         main_seal()
@@ -480,10 +501,10 @@ def test_no_service_or_busy_before_seals(service):
 
 @pytest.mark.parametrize('mode', ['wal', 'delete'])
 @pytest.mark.parametrize('late', [False, True])
-def test_private_classification_writer_survives_through_seal_commit(service, monkeypatch, mode, late):
+def test_private_classification_writer_survives_through_seal_commit(service, monkeypatch, mode, late, released_empty_file):
     if late:
         main_seal()
-    path = MobileStore().path
+    path = released_empty_file()
     with closing(sqlite3.connect(path)) as db:
         assert db.execute('PRAGMA journal_mode='+mode).fetchone() == (mode,)
     if not late:
@@ -516,17 +537,19 @@ def test_private_classification_writer_survives_through_seal_commit(service, mon
     assert len({id(db) for _,db in events}) == 1
 
 
-def test_busy_after_main_retries_without_replacing_private(service):
-    old = MobileStore()
+def test_busy_after_main_retries_without_replacing_private(service, released_empty_file):
+    path = released_empty_file()
     main_seal()
-    with old.transaction(), pytest.raises(cut.CutoverNotReady, match='busy; retry'):
-        verified()
-    assert verified().private == old.path
+    with closing(sqlite3.connect(path)) as old:
+        old.execute('BEGIN IMMEDIATE')
+        with pytest.raises(cut.CutoverNotReady, match='busy; retry'):
+            verified()
+    assert verified().private == path
 
 
 @pytest.mark.parametrize('after_main', [False, True])
-def test_leftover_shm_without_wal_is_not_a_corruption_signal(service, after_main):
-    path = MobileStore().path
+def test_leftover_shm_without_wal_is_not_a_corruption_signal(service, after_main, released_empty_file):
+    path = released_empty_file()
     if after_main:
         main_seal()
     shm = path.with_name(path.name+'-shm')
@@ -545,8 +568,8 @@ def test_leftover_shm_without_wal_is_not_a_corruption_signal(service, after_main
 
 
 @pytest.mark.parametrize('after_main', [False, True])
-def test_sidecar_must_be_a_private_file_before_any_recovery_open(service, monkeypatch, after_main):
-    path = MobileStore().path
+def test_sidecar_must_be_a_private_file_before_any_recovery_open(service, monkeypatch, after_main, released_empty_file):
+    path = released_empty_file()
     if after_main:
         main_seal()
     journal = path.with_name(path.name+'-journal')
@@ -561,11 +584,11 @@ def test_sidecar_must_be_a_private_file_before_any_recovery_open(service, monkey
     assert journal.is_dir()
 
 
-def test_recovery_never_opens_a_replacement_for_the_witnessed_file(service, monkeypatch):
-    path = MobileStore().path
+def test_recovery_never_opens_a_replacement_for_the_witnessed_file(service, monkeypatch, released_empty_file):
+    path = released_empty_file()
     main_seal()
     path.rename(path.with_name('original'))
-    MobileStore()
+    released_empty_file()
     connect = cut._connect
     def guard(candidate, mode):
         assert candidate != path, 'opened private replacement before checking its identity'
@@ -576,11 +599,11 @@ def test_recovery_never_opens_a_replacement_for_the_witnessed_file(service, monk
 
 
 @pytest.mark.parametrize('late_private', [False, True])
-def test_restart_after_main_observes_actual_private_root(service, late_private):
+def test_restart_after_main_observes_actual_private_root(service, late_private, released_empty_file):
     main_seal()
     assert not mobile_store_path().exists()
     if late_private:
-        MobileStore()
+        released_empty_file()
     s = verified()
     assert (s.private is not None) == late_private
     if late_private:
@@ -597,9 +620,9 @@ def test_restart_after_main_observes_actual_private_root(service, late_private):
 
 
 @pytest.mark.parametrize('present', [True, False])
-def test_interrupted_after_private_commit_reopens_forward_only(service, monkeypatch, present):
+def test_interrupted_after_private_commit_reopens_forward_only(service, monkeypatch, present, released_empty_file):
     if present:
-        MobileStore()
+        released_empty_file()
     main_seal()
     name = '_commit_private' if present else '_absent'
     original = getattr(cut, name)
@@ -616,14 +639,14 @@ def test_interrupted_after_private_commit_reopens_forward_only(service, monkeypa
     assert bool(verified().private) == present
 
 
-def test_resolver_uses_only_borrowed_wal_snapshot(service, monkeypatch):
+def test_resolver_uses_only_borrowed_wal_snapshot(service, monkeypatch, released_empty_file):
     # Keep the pre-cut reader open so the final paired commit lives only in WAL.
     main = paths.get_sqlite_state_path()
     with closing(sqlite3.connect(main)) as old:
         old.execute('PRAGMA wal_checkpoint(TRUNCATE)')
         old.execute('BEGIN')
         assert old.execute("SELECT value_json FROM state_meta WHERE key='compatibility_epoch'").fetchone() == ('3',)
-        MobileStore()
+        released_empty_file()
         with pytest.raises(cut.CutoverNotReady):
             cut.open_paired_source(old)
         main_seal()
@@ -678,9 +701,9 @@ def test_resolver_never_begins_or_reconnects_a_registry(service):
 
 
 @pytest.mark.parametrize('damage', ['sealed', 'cut', 'digest', 'manifest', 'epoch', 'main-id', 'private-id', 'lost', 'registered'])
-def test_resolver_does_not_recover_missing_or_mismatched_state(service, damage):
+def test_resolver_does_not_recover_missing_or_mismatched_state(service, damage, released_empty_file):
     if damage != 'registered':
-        MobileStore()
+        released_empty_file()
     main_seal()
     source = verified()
     service.close()
@@ -741,8 +764,8 @@ def test_absent_resolver_and_existing_handle_do_not_touch_the_constructor(servic
 
 
 @pytest.mark.parametrize('damage', ['unknown-version','wrong-schema','truncated','missing-registered','zero-registered'])
-def test_preflight_preserves_both_inputs_on_refusal(service, damage):
-    path = MobileStore().path
+def test_preflight_preserves_both_inputs_on_refusal(service, damage, released_empty_file):
+    path = released_empty_file()
     if damage in ('missing-registered', 'zero-registered'):
         with closing(sqlite3.connect(paths.get_sqlite_state_path())) as reg, reg:
             reg.execute("INSERT INTO state_meta VALUES('device_channel_queue_incarnation_v1','\"fixture\"','0')")
@@ -766,14 +789,14 @@ def test_preflight_preserves_both_inputs_on_refusal(service, damage):
 
 
 @pytest.mark.parametrize('late', ['empty','initialized','invalid'])
-def test_unregistered_zero_file_is_reclassified_at_private_commit(service, late):
+def test_unregistered_zero_file_is_reclassified_at_private_commit(service, late, released_empty_file):
     path = mobile_store_path()
     path.parent.mkdir(mode=0o700)
     path.touch(mode=0o600)
     main_seal()
     assert path.stat().st_size == 0
     if late == 'initialized':
-        MobileStore()
+        released_empty_file(fill_zero=True)
     elif late == 'invalid':
         path.write_bytes(b'fixture-incomplete')
         with pytest.raises(cut.CutoverNotReady, match='Preserve both stores'):
@@ -786,11 +809,11 @@ def test_unregistered_zero_file_is_reclassified_at_private_commit(service, late)
 
 
 @pytest.mark.parametrize('populated', [False, True])
-def test_explicit_history_schedule_and_retirement_readers(service, populated):
+def test_explicit_history_schedule_and_retirement_readers(service, populated, released_empty_file):
     from storage import mobile_store, device_request_store as queue, device_health_retirement as retire
     from tests.test_mobile_health import pair_device, upload_payload, device_for
     if populated:
-        MobileStore()
+        released_empty_file()
     main_seal()
     source = verified()
     service.close()
