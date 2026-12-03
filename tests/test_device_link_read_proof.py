@@ -28,7 +28,7 @@ from vibe.remote_access import device_binding
 @pytest.fixture
 def channel(tmp_path, monkeypatch, request):
     from tests.test_mobile_health import _save_config
-    if getattr(request, 'param', None) in {'started', 'paired'} or 'store' in request.fixturenames:
+    if getattr(request, 'param', None) in {'started', 'paired', 'serving'} or 'store' in request.fixturenames:
         request.getfixturevalue('fresh_paired_home')
     elif getattr(request, 'param', None) == 'released':
         request.getfixturevalue('released_device_data')(kind='alarm')
@@ -52,6 +52,11 @@ def channel(tmp_path, monkeypatch, request):
         return SimpleNamespace(source='live', projection={'instance': {'id': cloud.instance_id},
                                'access': {'owner': {'user_id': SUBJECT, 'email': 'owner@example.invalid'}}})
     monkeypatch.setattr(permissions, '_get_current_permissions', owner)
+    if getattr(request, 'param', None) == 'serving':
+        from tests.fixtures.device_serving_origin import paired_http_client
+        with paired_http_client(monkeypatch, cfg) as client:
+            yield cfg, viewer, calls, client
+        return
     runtime.acquire_service_instance_lock()
     try:
         yield cfg, viewer, calls

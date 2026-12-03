@@ -68,7 +68,7 @@ def test_settlement_before_wait_reservation(started_flow, monkeypatch, entry, pr
     ctx, _, _, post = started_flow
     req = create(ctx)
     payload = retained_result(post)
-    assert post(routes.RESULT_PATH, payload).json() == {'state':'done'}
+    assert post(routes.RESULT_PATH, payload).json() == {'device_channel': 1, 'state':'done'}
     def ownership():
         with paired_store().transaction(read_only=True) as db:
             return tuple(db.execute('SELECT continuation,waiter FROM channel_requests WHERE id=?',
@@ -239,7 +239,7 @@ def test_immediate_held_return_supersedes_sleeping_poll(started_flow,monkeypatch
         assert service.device_poll_wake.generation() != previous
         real_wait(previous, attachment, timeout)
     monkeypatch.setattr(service.device_poll_wake, 'wait', replace_before_wait)
-    assert post(routes.CLAIM_PATH,{**POLL,'wait_seconds':4}).json() == {'requests':[]}
+    assert post(routes.CLAIM_PATH,{**POLL,'wait_seconds':4}).json() == {'device_channel': 1, 'requests':[]}
     with paired_store().transaction(read_only=True) as db:
         assert db.execute('SELECT lease_token FROM channel_requests WHERE id=?',next_id).fetchone()[0] is None
 
@@ -473,7 +473,7 @@ def test_cancel_item_withdraws_unleased_create_without_returning_intent(flow):
 def test_committed_withdrawal_returns_id_and_keeps_prior_item_state(started_flow,monkeypatch):
     ctx, _, _, post = started_flow
     request = create(ctx)
-    assert post(routes.RESULT_PATH, retained_result(post)).json() == {'state': 'done'}
+    assert post(routes.RESULT_PATH, retained_result(post)).json() == {'device_channel': 1, 'state': 'done'}
     removal = devices.cancel_item(ctx,'alarm',request['id'])['request']
     monkeypatch.setattr(service,'_schedule_changed',lambda:(_ for _ in ()).throw(OSError('unavailable')))
     answer = devices.cancel_request(ctx,removal['id'])['request']

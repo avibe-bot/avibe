@@ -12,7 +12,7 @@ from storage.models import agent_sessions
 from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
 from tests.test_device_link_read_proof import channel as channel, enroll
 from tests.test_device_channel_service import candidate, enrollment as enrollment
-from vibe import ui_server, ui_device_channel_routes as routes
+from vibe import ui_device_channel_routes as routes
 
 
 @pytest.fixture
@@ -176,7 +176,7 @@ def test_release_uses_provider_witness_and_only_decision_targets(channel, monkey
         assert db.execute('SELECT lease_token FROM channel_requests WHERE id=?', (rid,)).fetchone()[0] is None
 
 
-@pytest.mark.parametrize('channel', ['paired'], indirect=True)
+@pytest.mark.parametrize('channel', ['serving'], indirect=True)
 def test_production_link_proof_serves_cli_and_native_receipt(channel, monkeypatch):
     from core import inbox_events
     from storage import mobile_read_proof
@@ -184,8 +184,8 @@ def test_production_link_proof_serves_cli_and_native_receipt(channel, monkeypatc
 
     from tests.device_channel_fixture import enable_channel
     enable_channel(monkeypatch)  # exercise the enabled ASGI router, without changing production registration
-    _, _, calls = channel  # Only the external permissions GET is a fixture.
-    token, epoch = enroll(channel)
+    cfg, viewer, calls, client = channel  # Only the external permissions GET is a fixture.
+    token, epoch = enroll((cfg, viewer, calls))
     devices.report_manifest(token, {'contract':1,'app_version':'1','os_version':'1','timezone':'UTC',
                                     'capabilities':{'alarm':'authorized'}})
     monkeypatch.setattr(inbox_events, 'is_controller_process', lambda: True)
@@ -195,7 +195,6 @@ def test_production_link_proof_serves_cli_and_native_receipt(channel, monkeypatc
     req = create(ctx)
     assert len(calls) == 1
     assert device_schedule.mobile_read_proof is mobile_read_proof
-    client = ui_server.app.test_client()
     def post(path, data):
         return client.post(path, json=data, headers={'Authorization':'Bearer '+token})
     response = post(routes.CLAIM_PATH, {'wait_seconds':0,'allow_create':True,'exclude':[],'request_id':req['id']})
@@ -206,7 +205,7 @@ def test_production_link_proof_serves_cli_and_native_receipt(channel, monkeypatc
     result['receipt'] = dict(contract=1, requestId=req['id'], operationId=claim['item_id'], kind='alarm',
         state='scheduled', systemIdentifier='test-id', fireAt=claim['args']['fire_at'], timeZone='UTC',
         authorization='authorized', error=None)
-    assert post(routes.RESULT_PATH,result).json() == {'state':'done'}
+    assert post(routes.RESULT_PATH,result).json() == {'device_channel': 1, 'state':'done'}
     assert devices.list_items(ctx,'alarm')['items'][0]['state'] == 'set' and len(calls) == 1
     # A recorded contrary owner plus unavailable refresh cannot serve the retained title.
     mobile_read_proof.observe('other-owner')
@@ -263,7 +262,7 @@ def test_cli_schedule_through_native_receipt(paired_flow):
     assert claim['args']['title']=='Wake up'
     progress = {'id': claim['id'], 'lease_token': claim['lease_token'], 'phase': 'waiting_for_user'}
     for _ in range(2):
-        assert post(routes.PROGRESS_PATH, progress).json() == {'state': 'waiting_for_user'}
+        assert post(routes.PROGRESS_PATH, progress).json() == {'device_channel': 1, 'state': 'waiting_for_user'}
     receipt = dict(contract=1,requestId=claim['id'],operationId=claim['item_id'],kind='alarm',state='scheduled',
                    systemIdentifier='fixture-os-id',fireAt=claim['args']['fire_at'],timeZone='UTC',authorization='authorized',error=None)
     payload = {key:claim[key] for key in ('id','item_id','generation','lease_token','operation')}
@@ -277,8 +276,8 @@ def test_cli_schedule_through_native_receipt(paired_flow):
     assert (invisible.status_code, invisible.json()) == (404, {'ok':False,'code':'request_not_found'})
     for _ in range(2):
         res = post(routes.RESULT_PATH,payload)
-        assert res.status_code == 200 and res.json()=={'state':'done'},res.text
-    assert post(routes.PROGRESS_PATH, progress).json() == {'state': 'done'}
+        assert res.status_code == 200 and res.json()=={'device_channel': 1, 'state':'done'},res.text
+    assert post(routes.PROGRESS_PATH, progress).json() == {'device_channel': 1, 'state': 'done'}
     different = {**payload, 'receipt':{**receipt,'systemIdentifier':'another-fixture-os-id'}}
     conflict = post(routes.RESULT_PATH, different)
     assert (conflict.status_code, conflict.json()) == (409, {'ok':False,'code':'receipt_conflict'})
@@ -335,7 +334,7 @@ def test_overdue_schedule_result_needs_committed_terminality(paired_flow, claime
     response = post(routes.RESULT_PATH, wrong)
     if claimed:
         assert (response.status_code, response.json()) == (409, {'ok': False, 'code': 'claim_mismatch'})
-        assert snapshot() == before and post(routes.RESULT_PATH, held).json() == {'state': 'done'}
+        assert snapshot() == before and post(routes.RESULT_PATH, held).json() == {'device_channel': 1, 'state': 'done'}
     else:
         assert snapshot()['state'] == 'expired' and snapshot()['receipt'] is None
         assert (response.status_code, response.json()) == (410, {'ok': False, 'code': 'request_terminal'})
@@ -349,10 +348,10 @@ def test_lost_disclosure_access_does_not_erase_or_block_held_receipt(paired_flow
     with get_cached_sqlite_engine().begin() as db:
         db.execute(auth.update().where(auth.c.subject == 'person').values(authorization_state='revoked'))
     assert post(routes.CLAIM_PATH, {'wait_seconds': 0, 'allow_create': True, 'exclude': [],
-                                    'request_id': req['id']}).json() == {'requests': []}
+                                    'request_id': req['id']}).json() == {'device_channel': 1, 'requests': []}
     progress = {'id': req['id'], 'lease_token': held['lease_token'], 'phase': 'waiting_for_user'}
-    assert post(routes.PROGRESS_PATH, progress).json() == {'state': 'waiting_for_user'}
-    assert post(routes.RESULT_PATH, held).json() == {'state': 'done'}
+    assert post(routes.PROGRESS_PATH, progress).json() == {'device_channel': 1, 'state': 'waiting_for_user'}
+    assert post(routes.RESULT_PATH, held).json() == {'device_channel': 1, 'state': 'done'}
 
 
 def test_result_does_not_infer_absence_from_missing_queue(paired_flow):
@@ -449,7 +448,7 @@ def test_push_discloses_only_to_exact_attested_native_target(paired_flow, monkey
                 db.execute(registry.links.update().values(poll_id=None))
         monkeypatch.setattr(device_schedule.device_poll_wake, 'wait', during_poll)
         monkeypatch.setattr(device_schedule,'_wait_sleep',lambda _:pytest.fail('cancel-only poll reserved create waiter'))
-        assert post(routes.CLAIM_PATH,{'wait_seconds':5,'allow_create':False,'exclude':[]}).json() == {'requests':[]}
+        assert post(routes.CLAIM_PATH,{'wait_seconds':5,'allow_create':False,'exclude':[]}).json() == {'device_channel': 1, 'requests':[]}
         req, = requests
     else:
         req = create(ctx)
@@ -544,7 +543,7 @@ def test_archive_during_prepare_prevents_release(paired_flow):
         return True
     provider.prepare_schedule_proof = archive
     body = {'wait_seconds':0,'allow_create':True,'exclude':[],'request_id':req['id']}
-    assert post(routes.CLAIM_PATH,body).json()=={'requests':[]}
+    assert post(routes.CLAIM_PATH,body).json()=={'device_channel': 1, 'requests':[]}
     proof.age_seconds = 180
     assert post(routes.CLAIM_PATH,body).status_code==503
 

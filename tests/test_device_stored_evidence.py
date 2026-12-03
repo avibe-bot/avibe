@@ -68,7 +68,7 @@ def test_retained_receipt_cannot_be_discarded_after_failed_read(started_flow, fi
     ctx, _, _, post = started_flow
     create(ctx)
     payload = retained_result(post)
-    assert post(routes.RESULT_PATH, payload).json() == {'state':'done'}
+    assert post(routes.RESULT_PATH, payload).json() == {'device_channel': 1, 'state':'done'}
     with paired_store().transaction() as db:
         db.execute(f'UPDATE channel_requests SET {field}=? WHERE id=?', (bad,payload['id']))
     response = post(routes.RESULT_PATH, payload)

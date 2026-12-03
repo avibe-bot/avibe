@@ -27,12 +27,12 @@ def test_equivalent_saved_fire_at_is_not_receipt_conflict(started_flow):
     ctx, _, _, post = started_flow
     create(ctx)
     packet = retained_result(post)
-    assert post(routes.RESULT_PATH, packet).json() == {'state':'done'}
+    assert post(routes.RESULT_PATH, packet).json() == {'device_channel': 1, 'state':'done'}
     with paired_store().transaction() as db:
         saved = json.loads(db.execute('SELECT receipt FROM channel_requests WHERE id=?', (packet['id'],)).fetchone()[0])
         saved['fireAt'] = saved['fireAt'].replace('Z','+00:00')
         db.execute('UPDATE channel_requests SET receipt=? WHERE id=?', (json.dumps(saved),packet['id']))
-    assert post(routes.RESULT_PATH, packet).json() == {'state':'done'}
+    assert post(routes.RESULT_PATH, packet).json() == {'device_channel': 1, 'state':'done'}
 
 
 @pytest.mark.parametrize('saved,status', [('bad',503), (None,503), ('0'*32,409)])

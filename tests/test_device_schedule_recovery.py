@@ -242,7 +242,7 @@ def test_other_phones_epoch_cannot_prove_retirement(flow, pair, stage):
         from tests.test_device_channel_schedule_flow import retained_result
         from vibe import ui_device_channel_routes as routes
         payload = retained_result(post)
-        assert payload['id'] == rid and post(routes.RESULT_PATH,payload).json() == {'state':'done'}
+        assert payload['id'] == rid and post(routes.RESULT_PATH,payload).json() == {'device_channel': 1, 'state':'done'}
     if stage == 'detached_item':
         with store.transaction() as db:
             db.execute("UPDATE channel_requests SET continuation='sent' WHERE id=?", (rid,))

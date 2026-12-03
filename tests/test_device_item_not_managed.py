@@ -12,7 +12,7 @@ from vibe import ui_device_channel_routes as routes
 def test_exact_v1_cancel_not_managed(started_flow, code,reason,listed):
     ctx,_,_,post = started_flow
     original = create(ctx)
-    assert post(routes.RESULT_PATH,retained_result(post)).json()=={'state':'done'}
+    assert post(routes.RESULT_PATH,retained_result(post)).json()=={'device_channel': 1, 'state':'done'}
     cancel = devices.cancel_item(ctx,'alarm',original['id'])['request']
     claim, = post(routes.CLAIM_PATH,dict(wait_seconds=0,allow_create=False,exclude=[])).json()['requests']
     payload = {k:claim[k] for k in ('id','operation','generation','lease_token','item_id')}
@@ -22,7 +22,7 @@ def test_exact_v1_cancel_not_managed(started_flow, code,reason,listed):
     assert post(routes.RESULT_PATH,{**payload,'lease_token':'x'*43}).status_code==409
     assert devices.list_items(ctx,'alarm')['items'][0]['id']==original['id']
     for _ in range(2):
-        assert post(routes.RESULT_PATH,payload).json()=={'state':'failed'}
+        assert post(routes.RESULT_PATH,payload).json()=={'device_channel': 1, 'state':'failed'}
     shown = devices.show_request(ctx,cancel['id'])['request']
     assert wire.callback_facts(shown)==dict(id=cancel['id'],operation='alarm.cancel',state='failed',reason=reason)
     assert bool(devices.list_items(ctx,'alarm')['items']) is listed
@@ -48,4 +48,4 @@ def test_exact_v1_cancel_not_managed(started_flow, code,reason,listed):
         assert retry['id']!=cancel['id']
     else:
         assert (retry['id'],retry['reason'])==(cancel['id'],'item_not_managed')
-        assert post(routes.CLAIM_PATH,dict(wait_seconds=0,allow_create=True,exclude=[])).json()=={'requests':[]}
+        assert post(routes.CLAIM_PATH,dict(wait_seconds=0,allow_create=True,exclude=[])).json()=={'device_channel': 1, 'requests':[]}

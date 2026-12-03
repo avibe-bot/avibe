@@ -33,7 +33,7 @@ def test_failed_native_create_with_identifier_stays_removable(started_flow):
     envelope['receipt'] = dict(contract=1, requestId=claim['id'], operationId=claim['item_id'], kind='alarm',
         state='failed', systemIdentifier='retained-os-identifier', fireAt=claim['args']['fire_at'], timeZone='UTC',
         authorization='authorized', error={'code':'cleanup_pending','message':'Removal is pending.'})
-    assert post(routes.RESULT_PATH, envelope).json() == {'state':'failed'}
+    assert post(routes.RESULT_PATH, envelope).json() == {'device_channel': 1, 'state':'failed'}
     item, = devices.list_items(ctx, 'alarm')['items']
     assert (item['id'], item['state'], item['device_id']) == (req['id'], 'unknown', 'phone')
     assert devices.cancel_item(ctx, 'alarm', item['id'], device='phone')['request']['operation'] == 'alarm.cancel'
@@ -213,7 +213,7 @@ def test_claim_waits_for_registry_admission_and_sees_committed_archive(started_f
             assert started.wait(3)
         finally:
             other.commit()
-        assert result.result(5).json() == {'requests':[]}
+        assert result.result(5).json() == {'device_channel': 1, 'requests':[]}
     with paired_store().transaction(read_only=True) as db:
         assert db.execute('SELECT lease_token FROM channel_requests').fetchone()[0] is None
 
@@ -245,7 +245,7 @@ def test_result_refusal_rechecks_proof_before_disclosure(started_flow, monkeypat
         state='scheduled', systemIdentifier='fixture', fireAt=claim['args']['fire_at'], timeZone='UTC',
         authorization='authorized', error=None)
     if case in ('conflict', 'stale_terminal'):
-        assert post(routes.RESULT_PATH, payload).json() == {'state':'done'}
+        assert post(routes.RESULT_PATH, payload).json() == {'device_channel': 1, 'state':'done'}
         if case == 'conflict':
             payload['receipt']['systemIdentifier'] = 'different'
         else:

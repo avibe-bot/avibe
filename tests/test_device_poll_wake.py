@@ -127,7 +127,7 @@ def test_silent_poll_scans_only_at_its_deadlines(started_flow, monkeypatch, reas
         assert [r['id'] for r in response.json()['requests']] == enqueued
         assert scans == [0, .25]
     else:
-        assert response.json() == {'requests': []}
+        assert response.json() == {'device_channel': 1, 'requests': []}
         assert scans == [0, 5, 6, 11, 12]
         with paired_store().transaction(read_only=True) as db:
             row = db.execute('SELECT state,continuation FROM channel_requests WHERE id=?', (rid,)).fetchone()
