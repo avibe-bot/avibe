@@ -1018,7 +1018,44 @@ def _stall_log_for_method(
     return '\n'.join(lines) + '\n'
 
 
-def _mark_shard_failed(toy: Path, shard_index: int, method: str, log_text: str, *, xcresult_state: str = 'Failed') -> None:
+def _timing_doc_for_method(
+    method: str,
+    *,
+    test_start: str = '2026-12-03T07:57:20.151+0000',
+    first_failure_time: str = '2026-12-03T07:59:20.420+0000',
+    first_failure_message: str = 'Asynchronous wait failed: Exceeded timeout of 120 seconds, with unfulfilled expectations: "ready".',
+    host_process: str = 'Avibe[30434]',
+) -> dict:
+    target = method.split('/')[0]
+    return {
+        'schema_version': 1,
+        'clock': 'utc_wall_clock',
+        'target': target,
+        'xcresult_format_version': '3.60',
+        'failed_cases': {
+            method: {
+                'clock': 'utc_wall_clock',
+                'test_start': test_start,
+                'test_start_source': 'xcresult:ActivityLogUnitTestSection.startTime',
+                'first_failure_time': first_failure_time,
+                'first_failure_source': 'xcresult:ActionTestSummary.failureSummaries[0].timestamp',
+                'first_failure_message': first_failure_message,
+                'host_process': host_process,
+            }
+        },
+    }
+
+
+def _mark_shard_failed(
+    toy: Path,
+    shard_index: int,
+    method: str,
+    log_text: str,
+    *,
+    xcresult_state: str = 'Failed',
+    timing_doc: dict | None = None,
+    first_failure_message: str = 'Asynchronous wait failed: Exceeded timeout of 120 seconds, with unfulfilled expectations: "ready".',
+) -> None:
     target, suite, name = method.split('/')
     folder = toy / 'gate-evidence' / str(shard_index)
     report = folder / f'{target}.json'
@@ -1027,9 +1064,19 @@ def _mark_shard_failed(toy: Path, shard_index: int, method: str, log_text: str, 
                                                 'result': xcresult_state}]}]})
     log_file = folder / f'{target}.log'
     log_file.write_text(log_text, encoding='utf-8')
+    timing_file = folder / f'{target}-timing.json'
+    write(
+        timing_file,
+        timing_doc if timing_doc is not None else _timing_doc_for_method(method, first_failure_message=first_failure_message),
+    )
     receipt_path = folder / 'receipt.json'
     receipt = json.loads(receipt_path.read_bytes())
-    receipt['executions'][target] = {'exit': 65, 'report': sha(report), 'log': sha(log_file)}
+    receipt['executions'][target] = {
+        'exit': 65,
+        'report': sha(report),
+        'log': sha(log_file),
+        'timing': sha(timing_file),
+    }
     write(receipt_path, receipt)
 
 
@@ -1123,6 +1170,8 @@ def test_rc_four_shard_end_to_end_isolated_stall_retry_and_final_method_set(toy,
     assert proof['stall_retry']['method'] == B
     assert proof['stall_retry']['first_round']['exit'] == 65
     assert proof['stall_retry']['first_round']['outcome'] == 'Failed'
+    assert proof['stall_retry']['first_round']['timing_evidence']['test_start'] == '2026-12-03T07:57:20.151+0000'
+    assert proof['stall_retry']['first_round']['timing_evidence']['first_failure_time'] == '2026-12-03T07:59:20.420+0000'
     assert proof['stall_retry']['retry']['exit'] == 0
     assert proof['stall_retry']['retry']['outcome'] == 'Passed'
     assert proof['stall_retry']['retry']['report_sha256'] != proof['stall_retry']['first_round']['report_sha256']
@@ -1201,6 +1250,27 @@ def test_rc_isolated_retry_failures_and_tampering_block_verdict(toy, monkeypatch
         gate.verdict(toy)
 
 
+def test_rc_missing_structured_xcresult_timing_blocks_adjudication(toy):
+    """If xcresult failed-case timing extraction is missing/empty online, RC fails closed with 0 retries."""
+    b_target = B.split('/')[0]
+    _mark_shard_failed(
+        toy,
+        1,
+        B,
+        _stall_log_for_method(B, late_after_failure=True),
+        timing_doc={
+            'schema_version': 1,
+            'clock': 'utc_wall_clock',
+            'target': b_target,
+            'failed_cases': {},
+            'extraction_error': 'simulated missing startTime',
+        },
+    )
+    with pytest.raises(ValueError, match='not eligible for RC stall-retry'):
+        gate.adjudicate(toy)
+    assert not (toy / 'gate-retry-plan/stall-retry-plan.json').exists()
+
+
 def test_optional_pr_mode_never_admits_stall_retry(toy, monkeypatch):
     plan_file = toy / 'gate-input/plan.json'
     plan = json.loads(plan_file.read_bytes())
@@ -1217,9 +1287,10 @@ def test_optional_pr_mode_never_admits_stall_retry(toy, monkeypatch):
     rec['plan'] = sha(plan_file)
     rec['identity'] = plan['identity']
     write(rp, rec)
-    # With .log attached, optional-pr refuses extra target evidence; without .log, refuses exit 65 directly.
+    # With .log / -timing.json attached, optional-pr refuses extra target evidence; without them, refuses exit 65 directly.
     with pytest.raises(ValueError, match='missing or extra target evidence'):
         gate.verify_worker(plan, 1, toy / 'gate-evidence/1', allow_rc_stall=True)
     (toy / f'gate-evidence/1/{b_target}.log').unlink()
+    (toy / f'gate-evidence/1/{b_target}-timing.json').unlink()
     with pytest.raises(ValueError, match='first xcodebuild exit 65'):
         gate.verify_worker(plan, 1, toy / 'gate-evidence/1', allow_rc_stall=True)

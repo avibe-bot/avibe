@@ -809,6 +809,7 @@ def _stall_retry_artifacts_and_payload(
         "2026-12-03 04:35:17.571116+0000 Avibe[32324:89349] [Process] "
         "WebContent process (0x115110c40) took 38.135499 seconds to launch"
     )
+    first_failure_msg = "failed - The condition did not become true within 30.0 seconds."
     payload = _proof_payload(run_id=str(run_id), run_attempt=str(run_attempt), source_sha=source_sha, workflow_sha=workflow_sha)
     payload["skipped_count"] = 0
     payload["passed_on_stall_retry"] = True
@@ -824,16 +825,29 @@ def _stall_retry_artifacts_and_payload(
             "skipped_count": 0,
             "report_sha256": "1" * 64,
             "log_sha256": "2" * 64,
-            "first_error": f"/Users/runner/work/avibe/avibe/ios/{target}/{cls}.swift:4418: error: -[{target}.{cls} {meth}] : failed - The condition did not become true within 30.0 seconds.",
+            "timing_sha256": "3" * 64,
+            "timing_evidence": {
+                "clock": "utc_wall_clock",
+                "test_start": "2026-12-03T04:34:39.448+0000",
+                "test_start_source": "xcresult:ActivityLogUnitTestSection.startTime",
+                "first_failure_time": "2026-12-03T04:35:09.764+0000",
+                "first_failure_source": "xcresult:ActionTestSummary.failureSummaries[0].timestamp",
+                "first_failure_message": first_failure_msg,
+                "host_process": "Avibe[32324]",
+            },
+            "first_error": f"/Users/runner/work/avibe/avibe/ios/{target}/{cls}.swift:4418: error: -[{target}.{cls} {meth}] : {first_failure_msg}",
             "stalls": ["WebContent process took 38.1 s to launch"],
             "evidence_lines": [raw_line],
             "launch_durations_s": [
                 {
                     "process": "WebContent",
-                    "seconds": 38.135,
+                    "seconds": 38.135499,
                     "timing": "after_error",
+                    "host": "Avibe[32324]",
+                    "launch_start": "2026-12-03T04:34:39.435617+0000",
+                    "launch_end": "2026-12-03T04:35:17.571116+0000",
                     "line": raw_line,
-                    "delay_after_failure_s": 8.457,
+                    "delay_after_failure_s": 7.807116,
                 }
             ],
         },
@@ -918,7 +932,7 @@ def test_consumer_verifies_stall_retry_evidence_and_names_it_only_on_rc_and_test
     rc_out = capsys.readouterr().out
     assert "passed on a stall-retry" in rc_out
     assert "testAnAutomaticLoadThatMeetsAHeldGateIsMadeOnceWhenTheGateOpens" in rc_out
-    assert "WebContent 38.1s (after_error, +8.5s)" in rc_out
+    assert "WebContent 38.1s (after_error, +7.8s)" in rc_out
     assert "took 38.135499 seconds to launch" in rc_out
     assert "FLAGGED 2 consecutive RC candidates" in rc_out
     assert "ses3eqbd6mtfe" in rc_out
@@ -946,6 +960,12 @@ def test_consumer_verifies_stall_retry_evidence_and_names_it_only_on_rc_and_test
     [
         ("boolean-only-no-evidence", "passed_on_stall_retry without first-round and retry evidence"),
         ("assertion-first-error", "first_round receipt is invalid"),
+        ("missing-timing-evidence", "first_round receipt is invalid"),
+        ("spoofed-oslog-test-start-source", "lacks valid same-clock xcresult start/failure event timing"),
+        ("launch-started-after-failure", "fails the exact 4-condition stall timing conjunction"),
+        ("launch-ended-before-test-start", "fails the exact 4-condition stall timing conjunction"),
+        ("launch-over-60s-after-failure", "fails the exact 4-condition stall timing conjunction"),
+        ("launch-host-mismatch", "host does not match xcresult test host process"),
         ("retry-skipped-in-zip", "contains non-passing node"),
         ("retry-job-missing", "requires unique completed/success 'gate-stall-retry'"),
         ("retry-evidence-artifact-missing", "requires exact-attempt ios-gate-stall-retry-plan-1 and ios-gate-stall-retry-evidence-1"),
@@ -968,6 +988,66 @@ def test_consumer_rejects_forged_boolean_and_tampered_stall_retry_evidence(case:
         zips[700] = _zip_proof(payload)
     elif case == "assertion-first-error":
         payload["stall_retry"]["first_round"]["first_error"] = "T.swift:1: error: -[AvibeTests.DirectPathAppTests testX] : XCTAssertTrue failed"
+        zips[700] = _zip_proof(payload)
+    elif case == "missing-timing-evidence":
+        payload["stall_retry"]["first_round"].pop("timing_evidence")
+        zips[700] = _zip_proof(payload)
+    elif case == "spoofed-oslog-test-start-source":
+        payload["stall_retry"]["first_round"]["timing_evidence"]["test_start_source"] = "oslog:first_line"
+        zips[700] = _zip_proof(payload)
+    elif case == "launch-started-after-failure":
+        bad_line = (
+            "2026-12-03 04:35:35.000000+0000 Avibe[32324:89349] [Process] "
+            "WebContent process (0x115110c40) took 25.000000 seconds to launch"
+        )
+        payload["stall_retry"]["first_round"]["evidence_lines"] = [bad_line]
+        payload["stall_retry"]["first_round"]["launch_durations_s"][0].update({
+            "seconds": 25.0,
+            "line": bad_line,
+            "launch_start": "2026-12-03T04:35:10.000000+0000",
+            "launch_end": "2026-12-03T04:35:35.000000+0000",
+            "delay_after_failure_s": 25.236,
+        })
+        zips[700] = _zip_proof(payload)
+    elif case == "launch-ended-before-test-start":
+        bad_line = (
+            "2026-12-03 04:34:39.448000+0000 Avibe[32324:89349] [Process] "
+            "WebContent process (0x115110c40) took 25.000000 seconds to launch"
+        )
+        payload["stall_retry"]["first_round"]["evidence_lines"] = [bad_line]
+        payload["stall_retry"]["first_round"]["launch_durations_s"][0].update({
+            "seconds": 25.0,
+            "timing": "before_error",
+            "line": bad_line,
+            "launch_start": "2026-12-03T04:34:14.448000+0000",
+            "launch_end": "2026-12-03T04:34:39.448000+0000",
+            "delay_after_failure_s": None,
+        })
+        zips[700] = _zip_proof(payload)
+    elif case == "launch-over-60s-after-failure":
+        bad_line = (
+            "2026-12-03 04:36:09.764001+0000 Avibe[32324:89349] [Process] "
+            "WebContent process (0x115110c40) took 80.000000 seconds to launch"
+        )
+        payload["stall_retry"]["first_round"]["evidence_lines"] = [bad_line]
+        payload["stall_retry"]["first_round"]["launch_durations_s"][0].update({
+            "seconds": 80.0,
+            "line": bad_line,
+            "launch_start": "2026-12-03T04:34:49.764001+0000",
+            "launch_end": "2026-12-03T04:36:09.764001+0000",
+            "delay_after_failure_s": 60.000001,
+        })
+        zips[700] = _zip_proof(payload)
+    elif case == "launch-host-mismatch":
+        bad_line = (
+            "2026-12-03 04:35:17.571116+0000 Avibe[99999:89349] [Process] "
+            "WebContent process (0x115110c40) took 38.135499 seconds to launch"
+        )
+        payload["stall_retry"]["first_round"]["evidence_lines"] = [bad_line]
+        payload["stall_retry"]["first_round"]["launch_durations_s"][0].update({
+            "host": "Avibe[99999]",
+            "line": bad_line,
+        })
         zips[700] = _zip_proof(payload)
     elif case == "retry-skipped-in-zip":
         payload_bad, bad_zip, _ = _stall_retry_artifacts_and_payload(retry_outcome="Skipped")

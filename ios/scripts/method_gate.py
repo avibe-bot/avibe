@@ -22,7 +22,13 @@ import tarfile
 
 from ios.scripts import pr_xctest_shards as transport
 from ios.scripts.method_gate_plan import MODE_EVENTS, Policy, SHARDS, TARGETS
-from ios.scripts.xctest_stall_retry import rc_stalled_failures
+from ios.scripts.xctest_stall_retry import (
+    XCRESULT_CLOCK_NAME,
+    XCRESULT_TIMING_SCHEMA_VERSION,
+    extract_xcresult_case_timings,
+    parse_timing_payload,
+    rc_stalled_failures,
+)
 from scripts import ci_native_pr_tests as native
 from scripts import ios_rc_stall_ledger as rc_ledger
 
@@ -483,6 +489,19 @@ def collect(temp, index):
                 log_copy = exported / f'{target}.log'
                 shutil.copyfile(log_path, log_copy)
                 entry['log'] = transport.digest(log_copy)
+                timing_path = exported / f'{target}-timing.json'
+                try:
+                    timing_doc = extract_xcresult_case_timings(result, target)
+                except Exception as exc:
+                    timing_doc = {
+                        'schema_version': XCRESULT_TIMING_SCHEMA_VERSION,
+                        'clock': XCRESULT_CLOCK_NAME,
+                        'target': target,
+                        'failed_cases': {},
+                        'extraction_error': str(exc),
+                    }
+                transport.save(timing_path, timing_doc)
+                entry['timing'] = transport.digest(timing_path)
             executions[target] = entry
     transport.save(exported / 'receipt.json', {**binding(plan, index), 'executions': executions})
     # Zero retries inside gate-shard. In RC mode a single individually stall-qualified
@@ -515,6 +534,7 @@ def verify_worker(plan, index, folder, *, allow_rc_stall: bool = False):
     for target, execution in executions.items():
         if is_rc and allow_rc_stall and execution.get('exit') == 65:
             expected_files.add(f'{target}.log')
+            expected_files.add(f'{target}-timing.json')
     if {p.name for p in folder.iterdir()} != expected_files:
         raise ValueError(f'Shard {index}: missing or extra target evidence')
 
@@ -530,8 +550,8 @@ def verify_worker(plan, index, folder, *, allow_rc_stall: bool = False):
             raise ValueError(f'{target}: wrong result digest')
         report = read_json(path)
         if code == 0:
-            if 'log' in execution:
-                raise ValueError(f'{target}: unexpected log digest on exit 0')
+            if 'log' in execution or 'timing' in execution:
+                raise ValueError(f'{target}: unexpected log/timing digest on exit 0')
             outcomes.update(native.verify(report, target, set(methods), assigned=set(methods)))
             _check_non_passing_nodes(report, target)
             continue
@@ -543,11 +563,23 @@ def verify_worker(plan, index, folder, *, allow_rc_stall: bool = False):
             raise ValueError(f'{target}: missing or invalid first-round log evidence for stall check')
         if log_digest != transport.digest(log_path):
             raise ValueError(f'{target}: wrong log digest')
+        timing_digest = execution.get('timing')
+        timing_path = folder / f'{target}-timing.json'
+        if not isinstance(timing_digest, str) or not SHA64.fullmatch(timing_digest) or not timing_path.is_file():
+            raise ValueError(f'{target}: missing or invalid structured xcresult timing evidence for stall check')
+        if timing_digest != transport.digest(timing_path):
+            raise ValueError(f'{target}: wrong timing digest')
+        timing_doc = read_json(timing_path)
+        case_timings = parse_timing_payload(timing_doc, expected_target=target)
         log_lines = log_path.read_text(encoding='utf-8', errors='replace').splitlines()
-        failed_cases, reason = rc_stalled_failures(log_lines)
+        failed_cases, reason = rc_stalled_failures(log_lines, case_timings=case_timings)
         if reason or len(failed_cases) != 1:
             raise ValueError(f'{target}: not eligible for RC stall-retry: {reason or "multiple failures"}')
         case = failed_cases[0]
+        if case.event_timing is None:
+            raise ValueError(
+                f'{target}: missing structured xcresult start/failure event timestamps for {case.full_id}'
+            )
         method = case.full_id
         if method not in set(methods):
             raise ValueError(f'{target}: stalled failure {method} not assigned to shard {index}')
@@ -568,6 +600,8 @@ def verify_worker(plan, index, folder, *, allow_rc_stall: bool = False):
                 'skipped_count': 0,
                 'report_sha256': execution['report'],
                 'log_sha256': log_digest,
+                'timing_sha256': timing_digest,
+                'timing_evidence': case.event_timing.to_dict(),
                 'first_error': case.first_error or '',
                 'stalls': list(case.stalls),
                 'evidence_lines': list(case.evidence),
