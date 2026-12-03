@@ -267,7 +267,7 @@ def test_result_refusal_rechecks_proof_before_disclosure(started_flow, monkeypat
     monkeypatch.setattr(service, '_result_evidence', observe)
     response = post(routes.RESULT_PATH, payload)
     assert states == ['waiting_for_device', 'waiting_for_device']
-    assert (response.status_code, response.json()) == (503, {'ok':False,'code':'instance_eligibility_unavailable'})
+    assert (response.status_code, response.json()) == (503, {'device_channel': 1, 'ok':False,'code':'instance_eligibility_unavailable'})
     with paired_store().transaction(read_only=True) as db:
         assert db.execute('SELECT state FROM channel_requests WHERE id=?', (pending['id'],)).fetchone()[0] == 'waiting_for_device'
 

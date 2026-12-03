@@ -268,19 +268,19 @@ def test_cli_schedule_through_native_receipt(paired_flow):
     payload = {key:claim[key] for key in ('id','item_id','generation','lease_token','operation')}
     payload['receipt'] = receipt
     wrong_attempt = post(routes.RESULT_PATH,{**payload,'generation':2})
-    assert (wrong_attempt.status_code, wrong_attempt.json()) == (409, {'ok':False,'code':'receipt_mismatch'})
+    assert (wrong_attempt.status_code, wrong_attempt.json()) == (409, {'device_channel': 1, 'ok':False,'code':'receipt_mismatch'})
     absent = 'dreq_'+'0'*32
     contradictory = post(routes.RESULT_PATH, {**payload, 'id':absent})
-    assert (contradictory.status_code, contradictory.json()) == (409, {'ok':False,'code':'receipt_mismatch'})
+    assert (contradictory.status_code, contradictory.json()) == (409, {'device_channel': 1, 'ok':False,'code':'receipt_mismatch'})
     invisible = post(routes.RESULT_PATH, {**payload, 'id':absent, 'receipt':{**receipt, 'requestId':absent}})
-    assert (invisible.status_code, invisible.json()) == (404, {'ok':False,'code':'request_not_found'})
+    assert (invisible.status_code, invisible.json()) == (404, {'device_channel': 1, 'ok':False,'code':'request_not_found'})
     for _ in range(2):
         res = post(routes.RESULT_PATH,payload)
         assert res.status_code == 200 and res.json()=={'device_channel': 1, 'state':'done'},res.text
     assert post(routes.PROGRESS_PATH, progress).json() == {'device_channel': 1, 'state': 'done'}
     different = {**payload, 'receipt':{**receipt,'systemIdentifier':'another-fixture-os-id'}}
     conflict = post(routes.RESULT_PATH, different)
-    assert (conflict.status_code, conflict.json()) == (409, {'ok':False,'code':'receipt_conflict'})
+    assert (conflict.status_code, conflict.json()) == (409, {'device_channel': 1, 'ok':False,'code':'receipt_conflict'})
     item, = devices.list_items(ctx,'alarm')['items']
     assert (item['id'],item['title'],item['state'])==(req['id'],'Wake up','set')
     shown = devices.show_request(ctx, req['id'])['request']
@@ -328,16 +328,16 @@ def test_overdue_schedule_result_needs_committed_terminality(paired_flow, claime
                  authorization='authorized', error=None))
     for _ in range(2):
         response = post(routes.RESULT_PATH, wrong)
-        assert (response.status_code, response.json()) == (409, {'ok': False, 'code': 'claim_mismatch'})
+        assert (response.status_code, response.json()) == (409, {'device_channel': 1, 'ok': False, 'code': 'claim_mismatch'})
         assert snapshot() == before
     recovery.recover_paired(scheduled_tasks.TaskExecutionStore())
     response = post(routes.RESULT_PATH, wrong)
     if claimed:
-        assert (response.status_code, response.json()) == (409, {'ok': False, 'code': 'claim_mismatch'})
+        assert (response.status_code, response.json()) == (409, {'device_channel': 1, 'ok': False, 'code': 'claim_mismatch'})
         assert snapshot() == before and post(routes.RESULT_PATH, held).json() == {'device_channel': 1, 'state': 'done'}
     else:
         assert snapshot()['state'] == 'expired' and snapshot()['receipt'] is None
-        assert (response.status_code, response.json()) == (410, {'ok': False, 'code': 'request_terminal'})
+        assert (response.status_code, response.json()) == (410, {'device_channel': 1, 'ok': False, 'code': 'request_terminal'})
 
 
 def test_lost_disclosure_access_does_not_erase_or_block_held_receipt(paired_flow):
@@ -595,11 +595,11 @@ def test_poll_only_reports_empty_for_verified_original(existing_private_flow, la
     monkeypatch.setattr(sqlite3, 'connect', checked_connect)
     response = post(routes.CLAIM_PATH, {'wait_seconds':0,'allow_create':True,'exclude':[]})
     if layout == 'original-empty':
-        assert (response.status_code, response.json()) == (200, {'requests':[]})
+        assert (response.status_code, response.json()) == (200, {'device_channel': 1, 'requests':[]})
         with paired_store().transaction(read_only=True) as db:
             assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='channel_requests'").fetchone()
     else:
-        assert (response.status_code, response.json()) == (503, {'ok':False, 'code':'private_storage_unavailable'})
+        assert (response.status_code, response.json()) == (503, {'device_channel': 1, 'ok':False, 'code':'private_storage_unavailable'})
         if layout == 'foreign':
             assert path.read_bytes() == b'foreign data; do not open'
         else:

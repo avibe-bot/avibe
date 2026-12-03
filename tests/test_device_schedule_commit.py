@@ -164,10 +164,10 @@ def test_detach_after_selection_aborts_lease(started_flow, monkeypatch):
     assert before[1] is None
     original_worker, original_claim = service.claim_once, queue.claim
     current, selected_ids = [], []
-    def worker(token, data, *, detached, open_source):
-        assert open_source is ctx.open_source
+    def worker(token, data, *, detached, open_source, recheck):
+        assert open_source is ctx.open_source and callable(recheck)
         current.append(detached)
-        return original_worker(token, data, detached=detached, open_source=open_source)
+        return original_worker(token, data, detached=detached, open_source=open_source, recheck=recheck)
     def selected(*a,**kw):
         response = original_claim(*a,**kw)
         selected_ids.extend(r['id'] for r in response['requests'])
