@@ -370,7 +370,8 @@ final class VoiceCaptureController {
 
 
     /// When the press arrived, and its steps since (ms): the island, the
-    /// session, the recorder, and for a press that came forward, the
+    /// hand-over from an App hold, the session, the recorder, and for a
+    /// press that came forward, the
     /// refusal and Avibe being in front. Sent as `capture_timing`.
     private var pressAt: Date?
     private var marks: [String] = []
@@ -969,6 +970,9 @@ final class VoiceCaptureController {
             // A hold in the App gives the microphone up before this take
             // sets the session, so its end cannot deactivate this take's.
             NativeHoldCapture.shared.yieldToActionButton()
+            // Diagnostics only: the hand-over (and its wait for the hold's
+            // audio queue) apart from activating the session.
+            mark(inFront ? "frontYield" : "yield")
             try audio.prepare(inFront ? .exclusiveRecord : .mixableBackground)
             mark(inFront ? "frontSession" : "session")
             try audio.start()
