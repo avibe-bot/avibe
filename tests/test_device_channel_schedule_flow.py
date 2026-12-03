@@ -555,18 +555,18 @@ def test_archive_during_prepare_prevents_release(paired_flow):
 
 
 @pytest.fixture
-def existing_private_flow(tmp_path, monkeypatch, request):
+def existing_private_flow(tmp_path, monkeypatch, request, tagged_device_seed):
     from config.v2_config import V2Config
-    from core import device_channel_release
-    from storage.mobile_store import MobileStore
+    from storage.mobile_store import mobile_store_path
+    from tests.fixtures.device_moved_home import copy_released_empty_file
     from tests.fixtures.device_fresh_paired import started_pair
 
     # These cases move a real original file, not the witnessed-absence sentinel.
     home = tmp_path / 'existing-private'
     home.mkdir(mode=0o700)
     monkeypatch.setenv('AVIBE_HOME', str(home))
-    original = MobileStore().path
-    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    original = mobile_store_path()
+    copy_released_empty_file(tagged_device_seed, original, tmp_path)
     with started_pair(monkeypatch, V2Config.default(), test_root=tmp_path) as source:
         assert source.existing_store().path == original and original.is_file()
     return _started_flow(monkeypatch, request), original
