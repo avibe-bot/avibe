@@ -1,11 +1,8 @@
 name: Rehearse the released-wheel Model Hub E2E
 
-# Exercise the qualification harness against a published stable wheel, pinned by
-# tag, commit and SHA-256. Both legs use the shared released-wheel E2E action.
-# The tag leg checks that the harness ran the wheel and reports any test failures;
-# the head leg also requires this checkout's tests and scenario evidence to pass.
-# This catches harness changes that accidentally rely on code outside the wheel.
-# Its rehearsal record does not qualify an engine or authorize publication.
+# Rehearse the minimum wheel with its own tests, and this checkout's tests with
+# a published wheel that implements their contract. Both pairs are pinned and
+# must pass the same absolute checks. This does not qualify or publish an engine.
 
 on:
   pull_request:
@@ -25,11 +22,6 @@ concurrency:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  RC_TAG: v3.2.8
-  RC_TAG_COMMIT: 643075b3fa441939e4aa476e53cff747703e22a3
-  RC_VERSION: 3.2.8
-  RC_WHEEL: avibe_os-3.2.8-py3-none-any.whl
-  RC_WHEEL_SHA256: 71f37919f62ad76d4355ce6f226d288811a278a0b83250a9b7f9e0f3cb199d66
 
 jobs:
   rehearsal:
@@ -39,7 +31,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tests: [tag, head]
+        include:
+          - tests: tag
+            version: '3.2.8'
+            commit: 643075b3fa441939e4aa476e53cff747703e22a3
+            sha256: 71f37919f62ad76d4355ce6f226d288811a278a0b83250a9b7f9e0f3cb199d66
+          - tests: head
+            version: '3.2.10'
+            commit: d65d94d61e15d8dc06d8971f85c49be150318d04
+            sha256: cdbcf924ec02b5340e92741a689fc75f178aff21abc2b6b6e17555ae79fcbaad
+    env:
+      RC_TAG: v${{ matrix.version }}
+      RC_TAG_COMMIT: ${{ matrix.commit }}
+      RC_VERSION: ${{ matrix.version }}
+      RC_WHEEL: avibe_os-${{ matrix.version }}-py3-none-any.whl
+      RC_WHEEL_SHA256: ${{ matrix.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
@@ -98,8 +104,6 @@ jobs:
           engine-manifest: ${{ runner.temp }}/rehearsal/local-manifest.json
           work-dir: ${{ runner.temp }}/rehearsal/run
 
-      # Always fails when the run did not provably use the wheel. Failing tests
-      # fail the head leg; the tag leg only reports them.
       - name: Record the rehearsal
         shell: bash
         env:
@@ -109,17 +113,13 @@ jobs:
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/rehearsal"
-          args=()
-          if [ "$TESTS" = "head" ]; then
-            args+=(--require-pass)
-          fi
           status=0
           python3 scripts/model_hub_engine_qualification.py rehearsal-record \
             --tag "$RC_TAG" --tag-commit "$RC_TAG_COMMIT" --version "$RC_VERSION" \
             --wheel "$work/$RC_WHEEL" --wheel-sha256 "$RC_WHEEL_SHA256" \
             --environment "$work/run/venv" --harness "$work/run/harness" --origins-dir "$work/run/origins" \
             --junit "$work/run/junit/junit.xml" --provenance "$work/run/provenance.json" \
-            --output "$work/record/rehearsal-$TESTS.json" "${args[@]}" || status=$?
+            --output "$work/record/rehearsal-$TESTS.json" --require-pass || status=$?
           {
             echo "### Released-wheel rehearsal: $TESTS tests against $RC_TAG"
             echo
@@ -130,8 +130,8 @@ jobs:
                 "$work/record/rehearsal-$TESTS.json"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$TESTS" = "head" ] && [ "$SCENARIO_OUTCOME" != "success" ]; then
-            echo "::error::the scenario evidence of this commit's tests did not pass"
+          if [ "$PYTEST_OUTCOME" != "success" ] || [ "$SCENARIO_OUTCOME" != "success" ]; then
+            echo "::error::$TESTS tests or scenario evidence did not pass on $RC_TAG"
             status=1
           fi
           exit "$status"
