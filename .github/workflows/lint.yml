@@ -616,8 +616,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Each Python version runs the full suite over 16 timing-balanced lanes,
-        # two per runner, under the same 20-minute job deadline.
+        # Each Python version runs the full suite over 32 timing-balanced lanes
+        # on master (16 shards, two lanes per runner) and 48 lanes on portfolio
+        # PRs, under the same 20-minute job deadline.
         # Forward compatibility runs on the full master backstop, not on PRs.
         python: ${{ fromJSON(needs.changes.outputs.unit_python) }}
         shard: ${{ fromJSON(needs.changes.outputs.unit_shards) }}
