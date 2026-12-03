@@ -211,15 +211,15 @@ enum WebKitReadiness {
             + "route=\(app.route), account=\(account), instances=\(instances); "
             + requests.summary()
     }
-}
 
-/// One answer of WebKit, within a web content launch's time, and the page
-/// load that brings up a store before it is asked anything. Shared by the
-/// tests that ask a `WKWebsiteDataStore`'s cookie store directly: such a
-/// store, fresh and with no WebView loaded in it, has gone minutes without
-/// answering on the CI simulator (runs 46658921567, 47012910016,
-/// 47028535877; #4799).
-extension WebKitReadiness {
+    // One answer of WebKit, within a web content launch's time, and the page
+    // load that brings up a store before it is asked anything. Shared by the
+    // tests that ask a `WKWebsiteDataStore`'s cookie store directly: such a
+    // store, fresh and with no WebView loaded in it, has gone minutes without
+    // answering on the CI simulator (runs 46658921567, 47012910016,
+    // 47028535877; #4799). Inside the enum, not an extension of it: the PR
+    // test router treats an extension in a shared helper as a possible suite.
+
     /// What a test is waiting for when WebKit's cookie store has not
     /// answered it within a web content launch's time.
     struct CookieStoreSilent: Error, CustomStringConvertible {
