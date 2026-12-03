@@ -525,17 +525,56 @@ def test_native_fixture_build_vs_execution(monkeypatch, tmp_path, fixture_projec
     assert enumerated == executed == ['AvibeTests'] + [target] * fixture_runs
 
 
-@pytest.mark.skipif(sys.platform != 'darwin', reason='Requires the native OpenStep project reader')
-def test_fixture_members_have_an_outer_native_pr_route(monkeypatch):
-    from scripts.ci_targeted_paths import matched_proofs
+def test_fixture_members_resolve_under_ios_and_route_without_pr_simulator(monkeypatch):
+    """Static Linux+Darwin check: AvibeSheetFixture sources stay under ios/ and route to Linux floor, not ios-shell.
 
-    monkeypatch.chdir(Path(__file__).resolve().parents[1])
-    members = native.read_fixture_members()
-    if members is None:
-        pytest.skip('Cannot establish outer route coverage; native selector requires a conservative fixture build')
-    # A new shared source outside ios/ must also reach this selector from Linux.
-    for path in members:
-        assert 'ios-app' in matched_proofs(path), path
+    The legacy ``ios-app`` PR simulator proof was intentionally retired in #4788
+    (covered by ``tests/test_ci_scope.py::test_ios_paths_use_linux_floor_and_manifest_guard_without_pr_simulator``
+    and ``tests/test_ci_pipeline.py::test_ios_gate_builds_the_mobile_bundle_before_building_app_schemes``).
+    Non-iOS proof boundaries in ``scripts/ci_targeted_paths.py`` remain intact.
+    """
+    from scripts.ci_docs_only import Scope, narrative_path
+    from scripts.ci_fast_pr import LINUX, selected
+    from scripts.ci_targeted_paths import BOUNDARIES, matched_proofs
+
+    repo_root = Path(__file__).resolve().parents[1]
+    monkeypatch.chdir(repo_root)
+    project = native.parse_openstep_plist((repo_root / native.PROJECT).read_text(encoding='utf-8'))
+    members = native.fixture_members(project)
+    assert members, 'AvibeSheetFixture must declare explicit Compile Sources'
+    if sys.platform == 'darwin':
+        assert native.read_fixture_members() == members
+
+    assert 'ios-app' not in BOUNDARIES
+    expected_non_ios_boundaries = {
+        'engine-wire', 'engine-publication', 'admission', 'manifest-guard',
+        'vault-policy', 'vault-window-macos', 'sign-context', 'sign-macos', 'sign-windows',
+        'updater-ui', 'updater-native', 'upgrade-runtime', 'install-posix', 'install-windows',
+        'migration',
+    }
+    assert expected_non_ios_boundaries <= set(BOUNDARIES)
+    for boundary in expected_non_ios_boundaries:
+        assert BOUNDARIES[boundary], boundary
+
+    for path in sorted(members):
+        assert path.startswith('ios/'), f'Unexpected fixture source outside ios/: {path}'
+        assert not narrative_path(path), path
+        assert 'ios-app' not in matched_proofs(path), path
+        sc = Scope(
+            docs_only=False,
+            routable=True,
+            browser='skip',
+            platform='skip',
+            windows_control_ipc='skip',
+            reason='fixture member check',
+            browser_reason='',
+            platform_reason='',
+            paths=(path,),
+            verified_paths=(path,),
+        )
+        _, jobs = selected(sc)
+        assert LINUX <= jobs, (path, jobs)
+        assert 'ios-shell' not in jobs, (path, jobs)
 
 
 def test_unreadable_fixture_project_builds_instead_of_skipping(monkeypatch):

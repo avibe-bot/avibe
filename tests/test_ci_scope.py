@@ -1531,3 +1531,43 @@ def test_w3_negative_controls_protect_docs_mixed_renames_deletes_new_and_unclass
     assert rc_broken == 1
 
 
+def test_linux_pr_runs_ios_inventory_drift_check_for_tests_manifests_and_checker():
+    """Linux PRs touching Swift test targets, ios/ci TSVs, or the checker execute the drift check without PR Mac."""
+    from scripts.ci_docs_only import narrative_path
+    from scripts.ci_fast_pr import LINUX, selected
+    from scripts.ci_unit_test_shards import discover_unit_test_files
+
+    unit_files = {p.relative_to(ROOT).as_posix() for p in discover_unit_test_files(ROOT / "tests")}
+    assert "tests/test_ios_method_gate.py" in unit_files
+    assert "tests/test_ci_native_pr_tests.py" in unit_files
+    assert "unit-test-shards" in LINUX
+
+    # Touching either iOS test directory runs the Linux floor (unit-test-shards -> test_ios_method_gate.py),
+    # never docs-only skip and never reviving PR Mac simulator jobs.
+    for swift_test_path in (
+        "ios/AvibeTests/DirectPathControllerTests.swift",
+        "ios/AvibeSheetFixtureTests/ShowHomeScreenUITests.swift",
+    ):
+        assert not narrative_path(swift_test_path)
+        groups, jobs = selected(scope(swift_test_path))
+        assert groups == set() and jobs == LINUX, (swift_test_path, groups, jobs)
+        assert "ios-shell" not in jobs
+
+    # Touching any ios/ci TSV or the checker/tests runs BOTH unit-test-shards (LINUX) and manifest-consistency.
+    for guarded_path in (
+        "ios/ci/test-owners.tsv",
+        "ios/ci/rc-candidate-set.tsv",
+        "ios/ci/dormant-feature-rc.tsv",
+        "ios/ci/reviewed-tests.tsv",
+        "ios/scripts/method_gate_plan.py",
+        "tests/test_ios_method_gate.py",
+        "scripts/ci_native_pr_tests.py",
+        "tests/test_ci_native_pr_tests.py",
+    ):
+        groups, jobs = selected(scope(guarded_path))
+        assert "shared" in groups and "manifest-consistency" in jobs and LINUX <= jobs, (guarded_path, groups, jobs)
+        assert "ios-shell" not in jobs
+
+    mc_run = "\n".join(s.get("run", "") for s in workflow()["jobs"]["manifest-consistency"]["steps"])
+    assert "tests/test_ios_method_gate.py" in mc_run
+    assert "tests/test_ci_native_pr_tests.py" in mc_run
