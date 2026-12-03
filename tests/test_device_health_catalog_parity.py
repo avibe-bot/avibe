@@ -136,28 +136,27 @@ def test_general_activity_keeps_main_events_and_types_unavailable_audits(install
 @pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('bulk', [False, True], ids=['single', 'others'])
 @pytest.mark.parametrize('available', [True, False], ids=['verified-private', 'private-unavailable'])
-def test_signed_offline_signout_commits_main_independently_of_health(install, tmp_path, monkeypatch, bulk, available):
+def test_signed_offline_signout_commits_main_independently_of_health(install, monkeypatch, bulk, available, moved_clear_seed):
     from contextlib import closing
     from sqlalchemy import select
     from storage.models import device_health_links, remote_device_sessions, state_meta
     from storage.remote_access_authorization_service import REVOKED_BROWSER_SESSION_KEY_PREFIX
-    from tests.fixtures.device_fresh_paired import started_pair
-    from tests.test_device_health_clear import seed, grant_rows
+    from tests.test_device_health_clear import grant_rows
     from tests.test_device_health_cleanup import swept
     from tests.test_instance_device_registry import login, sign_out
     from vibe import permissions, remote_access
 
     pair_health_install(install, monkeypatch)
-    store, target_cookie, target = seed(install)
+    store, target_cookie, target = moved_clear_seed()
     swept(store)
     caller_cookie = login(install, 'owner', 'owner', installation='keeper-phone')
     caller = client(caller_cookie)
     def sid(cookie):
         return remote_access.parse_session_identity(install, cookie)['browser_session_id']
     target_sid, keeper_sid = sid(target_cookie), sid(caller_cookie)
-    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
-    with started_pair(monkeypatch, install, test_root=tmp_path) as source:
-        guard_released_calls(monkeypatch)
+    source = store.source
+    with monkeypatch.context() as proof:
+        guard_released_calls(proof)
         def health_state():
             with closing(source.mobile_store().open_reader(5)) as db:
                 mid, revoked = db.execute('SELECT id,revoked_at FROM devices').fetchone()
@@ -196,30 +195,28 @@ def test_signed_offline_signout_commits_main_independently_of_health(install, tm
 @pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('missing', [False, True], ids=['intact', 'private-generation-absent'])
 @pytest.mark.parametrize('local', [False, True], ids=['signed', 'loopback'])
-def test_main_settings_survive_private_loss_without_creating_health(install, tmp_path, monkeypatch, missing, local):
-    from tests.fixtures.device_fresh_paired import started_pair
-    from tests.test_device_health_clear import issuer_calls, seed
+def test_main_settings_survive_private_loss_without_creating_health(install, monkeypatch, missing, local, moved_clear_seed):
+    from tests.test_device_health_clear import issuer_calls
     from storage import device_catalog
     from storage.models import device_function_settings as prefs
     from sqlalchemy import select
     pair_health_install(install, monkeypatch)
-    store, cookie, did = seed(install)
+    store, cookie, did = moved_clear_seed()
     browser = client(cookie)
     payload = {'device_id':'fixture-notification', 'subscription':{'endpoint':'https://example.invalid/unused',
                                                                   'keys':{'auth':'test','p256dh':'test'}}}
     assert browser.post('/api/web-push/subscriptions', json=payload, base_url=ORIGIN,
                         headers=csrf_headers(browser, ORIGIN)).status_code == 200
-    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
-    with started_pair(monkeypatch, install, test_root=tmp_path) as source:
-        assert source.private == store.path
+    assert store.source.private == store.path
+    with monkeypatch.context() as proof:
         root = store.path.parent
         if missing:
             root.rename(root.with_name(root.name + '-removed'))
         def forbidden(*args, **kwargs):
             pytest.fail('ordinary settings consulted Health storage')
-        monkeypatch.setattr(device_catalog, 'MobileStore', forbidden)
-        monkeypatch.setattr(device_catalog, 'mobile_store_path', forbidden)
-        monkeypatch.setattr(cut.SealedSource, 'existing_store', forbidden)
+        proof.setattr(device_catalog, 'MobileStore', forbidden)
+        proof.setattr(device_catalog, 'mobile_store_path', forbidden)
+        proof.setattr(cut.SealedSource, 'existing_store', forbidden)
         origin = 'http://127.0.0.1:5123' if local else ORIGIN
         actor = ui_server.app.test_client() if local else browser
         asked = issuer_calls(monkeypatch)
