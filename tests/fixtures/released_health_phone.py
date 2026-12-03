@@ -30,6 +30,9 @@ def main(tree: Path, home: Path, phase: str):
     assert mobile_store.mobile_store_path().resolve().is_relative_to(home)
     # Only the external permissions response and the scheduling bus are doubles.
     owner = {'id': 'inst_123', 'name': 'Fixture', 'owner_subject': 'owner', 'owner': 'owner@test.invalid'}
+    if phase == 'pair-local-other-email':
+        owner['owner'] = 'earlier-address@test.invalid'
+        phase = 'pair-local'
     projection = {'instance': {'id': owner['id'], 'name': owner['name'], 'access_mode': 'allowlist'},
                   'access': {'owner': {'email': owner['owner'], 'user_id': owner['owner_subject']}, 'entries': []}}
     permissions.get_current_permissions = lambda *_args, **_kw: SimpleNamespace(source='live', projection=projection)

@@ -10588,11 +10588,14 @@ async def device_list():
             try:
                 with catalog_store(reg) as store:
                     history = False
-                    if store is not None:
+                    if store is not None and identity and identity.get('owner_subject') and identity['id'] == scope[0]:
+                        from storage.device_health_history_owner import HistoryOwner
+                        owner = HistoryOwner.capture(reg, scope[0], identity['owner_subject'], identity.get('owner'))
                         with closing(store.open_reader(5)) as private:
-                            history = private.execute(
-                                'SELECT 1 FROM health_days h JOIN devices d ON d.id=h.device_id '
-                                'WHERE d.instance_id=? LIMIT 1', (scope[0],)).fetchone() is not None
+                            private.row_factory = sqlite3.Row  # open_reader already pinned this transaction
+                            eligible, params = owner.predicate(private)
+                            history = private.execute('SELECT 1 FROM health_days h JOIN devices d ON d.id=h.device_id '
+                                                      f'WHERE {eligible} LIMIT 1', params).fetchone() is not None
                     return *snapshot(reg, identity or {}, paired_store=store), {'health_history': history}
             except ChannelRegistryUnavailable:
                 raise  # never widen authorization on a registry failure

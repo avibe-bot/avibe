@@ -5,7 +5,8 @@ publishes a link, extends activity, settles an owner, or synthesizes a grant.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, replace
 from datetime import datetime
 import hashlib
 import time
@@ -134,7 +135,7 @@ _INSTANCE_WINNERS = """
             PARTITION BY h.day ORDER BY (json_extract(h.item,'$.availability')!='empty') DESC,
                                         (h.device_id=?) DESC,h.received_at DESC,h.device_id
         ) AS rank FROM devices d JOIN health_days h ON h.device_id=d.id
-        WHERE d.instance_id=? AND h.metric=? AND h.day BETWEEN ? AND ?
+        WHERE {eligible} AND h.metric=? AND h.day BETWEEN ? AND ?
     ) SELECT h.day,CAST(h.item AS BLOB),h.received_at FROM ranked JOIN health_days h ON h.rowid=ranked.rid
       WHERE rank=1
 """
@@ -149,11 +150,15 @@ class Selection:
     digest: str | None = None
     queue_id: str | None = None
     subject: str | None = None
+    history_owner: object | None = None
+
+    def for_history(self, reg, subject, email):
+        from storage.device_health_history_owner import HistoryOwner
+        return replace(self, history_owner=HistoryOwner.capture(reg, self.instance, subject, email))
 
     @classmethod
     def published(cls, source, reg, producer):
         """Resolve only the grant from the checked registry row, never one named by a phone."""
-        import json
         execute = getattr(reg, 'exec_driver_sql', None) or reg.execute
         marker = execute("SELECT value_json FROM state_meta WHERE key='device_channel_queue_incarnation_v1'").fetchone()
         if marker is None:
@@ -194,8 +199,11 @@ class Selection:
 
     def snapshot(self, db, device, name, start, end, history):
         require_health_command_authority()
-        params = (self.mobile, self.instance, name, start, end)
-        rows = {day: (raw, received) for day, raw, received in db.execute(_INSTANCE_WINNERS, params)}
+        if self.history_owner is None:
+            raise unavailable()
+        eligible, args = self.history_owner.predicate(db)
+        params = (self.mobile, *args, name, start, end)
+        rows = {day: (raw, received) for day, raw, received in db.execute(_INSTANCE_WINNERS.format(eligible=eligible), params)}
         gaps = {r[0] for r in db.execute('SELECT day FROM health_history_gaps WHERE device_id=? AND metric=? '
                                          'AND day BETWEEN ? AND ?', (self.mobile, name, start, end))} if history else set()
         return rows, gaps

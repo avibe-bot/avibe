@@ -72,7 +72,7 @@ def _live_observation():
     observed = live_owner(config)
     if not observed.get('owner_subject') or observed['id'] != expected[0]:
         raise MobileError('instance_not_eligible', 403)
-    owner = registry.Owner(expected[1], expected[0], observed['owner_subject'], expected[2])
+    owner = registry.Owner(expected[1], expected[0], observed['owner_subject'], expected[2], observed.get('owner') or '')
     # Commit the transition separately: refusing the operation must never roll it back.
     with _scope_write(expected) as db:
         accepted = registry.observe(db, owner, ticket, int(time.time()))

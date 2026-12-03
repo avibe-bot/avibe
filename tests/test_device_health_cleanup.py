@@ -41,8 +41,8 @@ def swept(store):
     mobile_health.current_identity(store, retire=False)
 
 
-def phone(config, name):
-    cookie = login(config, "owner", "owner", installation=name)
+def phone(config, name, *, subject='owner'):
+    cookie = login(config, subject, 'owner', installation=name)
     sid = remote_access.parse_session_identity(config, cookie)["browser_session_id"]
     with get_cached_sqlite_engine().connect() as conn:
         row = conn.execute(select(sessions).where(sessions.c.session_id == sid)).mappings().one()

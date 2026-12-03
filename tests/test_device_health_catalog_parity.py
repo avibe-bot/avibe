@@ -423,9 +423,10 @@ def test_first_observation_must_match_retained_health_enrollment(install, monkey
         scope = devices._scope(install)
         def retained():
             with closing(source.mobile_store().open_reader(5)) as db:
-                assert db.execute('SELECT owner_subject FROM devices WHERE revoked_at IS NULL').fetchone()[0] == 'owner'
+                assert db.execute("SELECT 1 FROM devices WHERE owner_subject='owner'").fetchone()
                 assert db.execute("SELECT 1 FROM accesses WHERE caller='original-reader'").fetchone()
-                return [tuple(r) for r in db.execute('SELECT * FROM health_days ORDER BY rowid')]
+                return [tuple(r) for r in db.execute("SELECT h.* FROM health_days h JOIN devices d ON h.device_id=d.id "
+                                                     "WHERE d.owner_subject='owner' ORDER BY h.rowid")]
         before = retained()
         assert before
         with get_cached_sqlite_engine().connect() as reg:
@@ -448,6 +449,32 @@ def test_first_observation_must_match_retained_health_enrollment(install, monkey
             assert not status.get('connected') and not status.get('metrics') and 'steps' not in catalog.text
             with pytest.raises(MobileError):
                 devices.health_read(ctx, ['steps'], start='2026-11-18', end='2026-11-18')
+            from tests.test_device_health_cleanup import phone
+            from tests.test_device_health_consent import Phone
+            from tests.test_instance_device_registry import listing
+            from tests.test_mobile_health import upload_payload
+            from vibe.authorization import AuthorizationContext
+            cookie, viewer, did = phone(install, 'successor-phone', subject=subject)
+            signed = client(cookie)
+            who = AuthorizationContext(is_remote=True, subject=subject, instance_id=scope[0],
+                                       instance_role='owner', instance_kind='personal')
+            p = Phone(viewer, did, who, paired=True).enroll()
+            req = devices.create_request(ctx, 'health.connect', {}, device=did)['request']
+            claim = p.claim(req['id'])
+            grant = p.consume(claim, ['steps'], p.approve(claim, ['steps']))
+            assert listing(signed)['health_history'] is False
+            with p.writer() as writer:
+                from datetime import datetime, timezone
+                today = datetime.fromtimestamp(writer.now, timezone.utc).date().isoformat()
+                assert today != '2026-11-18'
+                body = dict(upload_payload(day=today, names=['steps']), stream='recent', grant_id=grant)
+                body['items'][0]['value'] = {'count': 4321}
+                assert writer.upload(p.token, body)['accepted_seq'] == 1
+            assert listing(signed)['health_history'] is True
+            own = devices.health_read(ctx, ['steps'], start=today, end=today)['metrics']['steps']['items']
+            assert [r['value'] for r in own] == [{'count': 4321}]
+            foreign = devices.health_read(ctx, ['steps'], start='2026-11-18', end='2026-11-18')['metrics']['steps']['items']
+            assert not any(r.get('value') is not None for r in foreign)
         assert retained() == before
 
 

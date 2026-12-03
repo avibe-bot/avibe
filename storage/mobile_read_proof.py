@@ -300,6 +300,13 @@ class ReadAdmission:
                         raise _Miss
                     from storage.device_health_selection import Selection
                     selected = Selection.published(self.open_source(reg), reg, evidence)
+                    from core.handlers.mobile_health import remembered_owner
+                    try:
+                        identity, _ = remembered_owner(V2Config.load())
+                    except MobileError:
+                        identity = {}
+                    email = identity.get('owner') if (identity.get('id'), identity.get('owner_subject')) == (selected.instance, record['subject']) else None
+                    selected = selected.for_history(reg, record['subject'], email)
                     if self.selection is not None and self.selection != selected:
                         raise _Miss
                     self.selection = selected

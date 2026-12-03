@@ -157,6 +157,9 @@ class LiveRead:
             current = sources.current(reg,o,time.time())
             if self.selection is not None and retire.paired(reg,self.open_source) != self.selection.source:
                 raise MobileError('private_storage_unavailable',503)
+            if self.selection is not None and self.selection.history_owner is not None:
+                if self.selection.for_history(reg, o.subject, o.email) != self.selection:
+                    raise MobileError('health_read_changed', 503)
             if self.selection is not None and current.stamp == 'initial':
                 from storage.device_health_selection import local_source
                 with self.selection.source.mobile_store().transaction(read_only=True) as db:
@@ -234,6 +237,8 @@ def _live_read(ctx, operation, expected, *, status, open_source):
                                       digest=src.legacy['digest'] if src.legacy else src.local_digest,
                                       queue_id=queue.marker_identity(marker) if marker is not None else None)
                 enrollment = sealed_enrollment(selection.device(db))
+                if not status:
+                    selection = selection.for_history(reg, owner.subject, owner.email)
             else:
                 enrollment = store.read_enrollment(db)
                 if (not enrollment or (enrollment['id'],enrollment['instance_id'],enrollment['owner_subject']) !=

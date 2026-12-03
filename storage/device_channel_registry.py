@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import base64
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import re
@@ -34,6 +34,7 @@ class Owner:
     instance: str
     subject: str
     pairing_epoch: str
+    email: str = field(default='', compare=False, repr=False)
 
 
 def reserve_observation(conn, binding, instance):

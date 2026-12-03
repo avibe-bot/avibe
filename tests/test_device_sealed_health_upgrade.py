@@ -26,7 +26,7 @@ from vibe.authorization import AuthorizationContext
 @pytest.mark.parametrize('tag,phase,first', [
     (tag,phase,first) for tag,phase in [('v3.2.9','pair-local'),('gh-v3.2.10rc4','pair-ended')]
     for first in ('alarm','health')
-] + [('v3.2.9',phase,'health') for phase in ('restored','expired')])
+] + [('v3.2.9',phase,'health') for phase in ('restored','expired','pair-local-other-email')])
 def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, first, request):
     legacy = pytest.importorskip('storage.device_legacy_attach', reason='composed upgrade case requires S1b')
     from storage import device_legacy_health as index
@@ -35,6 +35,9 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
     producer.mkdir(); home.mkdir(mode=0o700)
     historical_intent = phase in ('restored','expired')
     run_phone(released_source(tag, producer),home,'pair' if historical_intent else phase)
+    email_matches = phase != 'pair-local-other-email'
+    if not email_matches:
+        phase = 'pair-local'
     old = json.loads((home/'phone.json').read_text())
     monkeypatch.setenv('AVIBE_HOME',str(home/'instance'))
     monkeypatch.setattr(inbox_events,'is_controller_process',lambda: True)
@@ -64,7 +67,7 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
         with engine.connect() as reg:
             assert not reg.scalar(select(checks.checks.c.operation)) and not proof._pending(reg,old['device_id'])
         _,returning,_ = phone(config,'test-iphone')
-    _, viewer, did = phone(config,'replacement-installation')
+    cookie, viewer, did = phone(config,'replacement-installation')
     who = AuthorizationContext(is_remote=True,subject=viewer[1],instance_id=config.remote_access.vibe_cloud.instance_id,
                                instance_kind='personal',instance_role='owner')
     p = Phone(viewer,did,who,paired=True)
@@ -87,6 +90,8 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
                 assert (rows[0]['revoked_at'] is None) == (phase != 'pair-ended')
                 if phase == 'pair-local':
                     assert rows[0]['owner_subject'] is None
+                    stored_email = db.execute('SELECT owner FROM devices WHERE id=?', (old['device_id'],)).fetchone()[0]
+                    assert bool(stored_email) and (stored_email == 'owner@test.invalid') == email_matches
                 return [tuple(row) for row in db.execute('SELECT device_id,metric,day,item FROM health_days')]
         days = before_work()
         assert days
@@ -95,7 +100,7 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
             values = health.read(ctx,['steps'],start='2026-11-17',end='2026-11-17',open_source=cut.open_paired_source)
             assert values['metrics']['steps']['items'][0]['value'] == {'count':987654321}
         else:
-            # An unadopted NULL-subject record is retained, not readable by a new owner.
+            # An unassociated enrollment alone never authorizes a read.
             assert not health.status(ctx,open_source=cut.open_paired_source)['connected']
             with pytest.raises(MobileError,match='not_connected'):
                 health.read(ctx,['steps'],period='today',open_source=cut.open_paired_source)
@@ -140,6 +145,12 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
                 claim = refreshed
                 approval = p.approve(claim,['steps'])
             grant = p.consume(claim,['steps'],approval)
+            if phase == 'pair-local':
+                from tests.test_instance_device_registry import client, listing
+                assert listing(client(cookie))['health_history'] is email_matches
+                historical = health.read(ctx, ['steps'], start='2026-11-17', end='2026-11-17', open_source=ctx.open_source)
+                values = [row['value'] for row in historical['metrics']['steps']['items'] if row.get('value') is not None]
+                assert values == ([{'count': 987654321}] if email_matches else [])
             assert p.upload(grant,1,['steps'])['accepted_seq'] == 1
             return grant
         if first=='alarm':
