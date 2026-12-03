@@ -33,17 +33,34 @@ def test_save_time_models_witness(tmp_path, monkeypatch, operation, outcome):
         supervisor=Mock(lifecycle=None, _published_release=None), state_store=state,
     )
     for method in (
-        "check_api_key_models", "provision_credential", "retarget_api_key_credential",
-        "credential_auth_scheme", "revoke_credential", "revoke_api_key_credential",
+        "provision_credential", "retarget_api_key_credential", "credential_auth_scheme",
+        "revoke_credential", "revoke_api_key_credential",
     ):
         monkeypatch.setattr(adapter, method, AsyncMock(wraps=getattr(runtime, method)))
-    # Tiny per-request budgets exercise real cancellation without slowing the suite.
-    monkeypatch.setattr("core.handlers.model_hub.service._SOURCE_DISCOVERY_TIMEOUT_SECONDS", 0.1)
 
     async def scenario():
         requests = []
+        response_headers = []
+        witness = None
+        probe_started = 0.0
+        loop = asyncio.get_running_loop()
         mode = "public"
         expected_key = "unverified-test-key"
+
+        async def check_api_key_models(*args, **kwargs):
+            nonlocal witness, probe_started
+            # Keep the normal budget except when the fixture deliberately delays a response.
+            if mode in {"timeout", "keyless_timeout", "rejected_401_slow_body", "keyless_slow_401"}:
+                kwargs["timeout"] = 0.1
+            probe_started = loop.time()
+            witness = await runtime.check_api_key_models(*args, **kwargs)
+            return witness
+
+        async def record_response_headers(request, response):
+            response_headers.append((bool(request.headers.get("Authorization")), response.status,
+                                     round((loop.time() - probe_started) * 1000)))
+
+        monkeypatch.setattr(adapter, "check_api_key_models", AsyncMock(wraps=check_api_key_models))
 
         async def models(request):
             requests.append((request.method, request.path, bool(request.headers.get("Authorization"))))
@@ -68,6 +85,7 @@ def test_save_time_models_witness(tmp_path, monkeypatch, operation, outcome):
             ]})
 
         app = web.Application()
+        app.on_response_prepare.append(record_response_headers)
         app.router.add_get("/v1/models", models)
         app.router.add_get("/new/v1/models", models)
         runner = web.AppRunner(app)
@@ -85,6 +103,7 @@ def test_save_time_models_witness(tmp_path, monkeypatch, operation, outcome):
                 source_id = initial["source"]["id"]
                 old_ref = initial["source"]["credential_ref"]
             requests.clear()
+            response_headers.clear()
             adapter.provision_credential.reset_mock()
             mode = outcome
             if outcome == "connection_refused":
@@ -126,7 +145,10 @@ def test_save_time_models_witness(tmp_path, monkeypatch, operation, outcome):
                 source = result["source"]
                 _assert_valid("source.schema.json", source)
                 confirmed = outcome in {"confirmed", "empty_confirmed", "keyless_slow_401"}
-                assert ("verification_pending" not in source) is confirmed
+                assert ("verification_pending" not in source) is confirmed, (
+                    f"requests={requests}; response headers (keyed, status, ms since check started)={response_headers}; "
+                    f"authenticated={getattr(witness, 'authenticated', 'no result')}"
+                )
                 assert (store.config.sources[0].verification_pending is None) is confirmed
                 assert source["credential_generation"]
                 if not confirmed:

@@ -321,7 +321,7 @@ jobs:
         run: xcrun simctl boot "$SIMULATOR_ID" || echo "Early boot did not start; checking readiness below."
 
       - name: Download prebuilt test products and gate plan
-        uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           artifact-ids: ${{ needs.gate-build.outputs.products }}
           path: ${{ runner.temp }}/gate-input
@@ -332,7 +332,7 @@ jobs:
 
       - name: Download sealed pinned Node fixture bundle (consumer shard only)
         if: steps.shard_node.outputs.mode == 'artifact'
-        uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           artifact-ids: ${{ needs.gate-build.outputs.node_fixture }}
           path: ${{ runner.temp }}/gate-node-fixture
@@ -430,13 +430,13 @@ jobs:
           git cat-file -e "${SOURCE_SHA}^{commit}"
 
       - name: Download exact-attempt gate plan
-        uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           artifact-ids: ${{ needs.gate-build.outputs.products }}
           path: ${{ runner.temp }}/gate-input
 
       - name: Download exact-attempt shard evidence
-        uses: actions/download-artifact@2249f352f46bc3e9ff6d6b56959326a7e49e1312  # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           pattern: ios-gate-evidence-${{ github.run_attempt }}-*
           path: ${{ runner.temp }}/gate-evidence-raw

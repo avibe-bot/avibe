@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import en from '../../i18n/en.json';
 import { showDockId } from '../../context/dockDoc';
-import { openNativeExternal, openNativeShowInSafari } from '../../lib/native';
+import { openNativeExternal } from '../../lib/native';
 import type { ShowPageAccess } from '../../lib/showPageAccess';
 import { ShowPageShareControl } from './ShowPageShareControl';
 import { ShowPageAnnotationHost } from './ShowPageAnnotationHost';
@@ -30,7 +30,6 @@ vi.mock('../../lib/native', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../lib/native')>()),
   isNativeShell: () => native.shell,
   hasNativeShowHomeScreen: () => native.homeScreen,
-  openNativeShowInSafari: vi.fn(async () => true),
   openNativeExternal: vi.fn(async () => true),
 }));
 vi.mock('../../lib/platform', async (importOriginal) => ({
@@ -104,7 +103,6 @@ beforeEach(() => {
   dock.isPinned.mockReturnValue(false);
   native.shell = false;
   native.homeScreen = false;
-  vi.mocked(openNativeShowInSafari).mockResolvedValue(true);
   platform.ios = false;
   platform.safari = false;
   platform.standalone = false;
@@ -215,6 +213,18 @@ describe('ShowPageShareControl installation guidance', () => {
     const showUrl = (screen.getByDisplayValue(/\/show\/ses-1\//) as HTMLInputElement).value;
     fireEvent.click(screen.getByRole('button', { name: 'Open in browser' }));
     expect(openNativeExternal).toHaveBeenCalledWith(showUrl);
+  });
+
+  it.each(['safari', 'standalone'])('shows text-only iOS guidance in %s and retains Copy link', async (entry) => {
+    platform.ios = true;
+    platform.safari = entry === 'safari';
+    platform.standalone = entry === 'standalone';
+    await renderOpenControl();
+
+    expect(screen.getByText(en.chat.showPage.addToHomeTitle)).toBeTruthy();
+    expect(screen.getByText(en.chat.showPage.addToHomeBodySafari)).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'Open Show Page' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Copy link' })).toBeTruthy();
   });
 
   it.each(['limited', 'public'])('keeps the %s recipient Safari guide identical with native capability present', async (visibility) => {
@@ -1414,35 +1424,20 @@ describe('iOS native Home Screen entry', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Share' }));
     await screen.findByDisplayValue(/instance.example/);
   }
-  it('opens the current Show in embedded Safari without external-browser handoff', async () => {
+  it('shows native Home Screen guidance as text and retains Copy link', async () => {
     await openControl();
-    fireEvent.click(await screen.findByRole('button', { name: 'Add to Home Screen' }));
-    await waitFor(() => expect(openNativeShowInSafari).toHaveBeenCalledWith('ses-1', page.active_url));
+    expect(screen.getByText(en.chat.showPage.addToHomeTitle)).toBeTruthy();
+    expect(screen.getByText(en.chat.showPage.addToHomeBodyInApp)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Add to Home Screen' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Open Show Page' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Copy link' })).toBeTruthy();
     expect(openNativeExternal).not.toHaveBeenCalled();
-    expect(screen.queryByText('Add to Home Screen or Dock')).toBeNull();
-  });
-  it('uses the authorized recipient route, while a manager keeps the author route', async () => {
-    const shared = { ...page, visibility: 'limited', share_id: 'shared-show', public_url: 'https://instance.example/p/shared-show/', active_url: 'https://instance.example/p/shared-show/' };
-    await openControl(shared as typeof page);
-    fireEvent.click(await screen.findByRole('button', { name: 'Add to Home Screen' }));
-    await waitFor(() => expect(openNativeShowInSafari).toHaveBeenLastCalledWith('ses-1', shared.public_url));
-    cleanup();
-    await openControl(shared as typeof page, showPageAccess({ can_manage: true }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Add to Home Screen' }));
-    await waitFor(() => expect(openNativeShowInSafari).toHaveBeenLastCalledWith('ses-1', page.active_url));
   });
   it.each(['http://instance.example/show/ses-1/', 'https://token@instance.example/show/ses-1/',
     'https://instance.example/show/ses-1/?token=secret', 'https://instance.example/show/ses-1/#secret'])('does not offer installation for unusable address %s', async (url) => {
     await openControl({ ...page, public_url: url, active_url: url });
     expect(screen.queryByRole('button', { name: 'Add to Home Screen' })).toBeNull();
     expect(screen.getByText(en.chat.showPage.systemEntryUnavailableBody)).toBeTruthy();
-    expect(openNativeShowInSafari).not.toHaveBeenCalled();
   });
-  it('reports presentation failure and restores existing actionable fallback', async () => {
-    vi.mocked(openNativeShowInSafari).mockResolvedValue(false);
-    await openControl();
-    fireEvent.click(await screen.findByRole('button', { name: 'Add to Home Screen' }));
-    expect(await screen.findByRole('button', { name: 'Open in browser' })).toBeTruthy();
-    expect(toast).toHaveBeenCalledWith(en.chat.showPage.homeScreenOpenFailed, 'error');
-  });
+
 });
