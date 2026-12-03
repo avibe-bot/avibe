@@ -470,18 +470,27 @@ def surface_gate_notices(log_path: Path, target: str) -> list[str]:
     test prints on a pass is otherwise lost. The text after the marker is
     taken even when other output ran into the start of the line; at most
     `GATE_NOTICE_LIMIT` per target, each cut to `GATE_NOTICE_CHARS`. Purely
-    informational: nothing here reaches the receipt or the verdict.
+    informational: nothing here reaches the receipt or the verdict, and a log
+    that cannot be read (missing, a directory, unreadable) yields no notes
+    instead of failing the shard. The log is read a line at a time.
     """
-    if not log_path.is_file():
-        return []
     notes = []
-    for line in log_path.read_text(encoding='utf-8', errors='replace').splitlines():
-        at = line.find(GATE_NOTICE)
-        if at < 0:
-            continue
-        notes.append(line[at + len(GATE_NOTICE):][:GATE_NOTICE_CHARS])
-        if len(notes) == GATE_NOTICE_LIMIT:
-            break
+    try:
+        with log_path.open(encoding='utf-8', errors='replace') as stream:
+            for line in stream:
+                at = line.find(GATE_NOTICE)
+                if at < 0:
+                    continue
+                notes.append(line[at + len(GATE_NOTICE):].rstrip('\r\n')[:GATE_NOTICE_CHARS])
+                if len(notes) == GATE_NOTICE_LIMIT:
+                    break
+    except OSError:
+        return []
+    if notes:
+        # The replay before this can stop in the middle of a line (or the log
+        # can end without one), and the runner reads a command only at the
+        # start of a line.
+        print(flush=True)
     for note in notes:
         escaped = note.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
         print(f'::notice title=iOS test note ({target})::{escaped}', flush=True)
