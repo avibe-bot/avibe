@@ -244,3 +244,59 @@ def test_ledger_does_not_expand_pr_or_write_permissions() -> None:
     assert opt_pr["permissions"] == {"contents": "read"}
     for job_name, job in opt_pr["jobs"].items():
         assert "permissions" not in job, job_name
+
+
+def test_verdict_ledger_snapshot_orders_current_candidate_last_and_supersedes_same_sha(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live verdict stamps current candidate, places it last, and supersedes older same-SHA runs."""
+    from ios.scripts import method_gate as gate
+    from scripts import ci_release_backstop as backstop
+
+    sha0, sha1, sha2 = "0" * 40, "1" * 40, "2" * 40
+    api = FakeLedgerApi(
+        runs=[
+            _run(500, sha0, attempt=1, at="2026-12-03T07:00:00Z"),
+            _run(501, sha1, attempt=1, at="2026-12-03T08:00:00Z"),
+            # Earlier passing dispatch of current sha2 that was clean; current run 502 must supersede it.
+            _run(502, sha2, attempt=1, at="2026-12-03T09:00:00Z"),
+        ],
+        artifacts={
+            500: [{"id": 50, "name": "ios-gate-rc-proof-1", "expired": False}],
+            501: [{"id": 51, "name": "ios-gate-rc-proof-1", "expired": False}],
+            502: [{"id": 52, "name": "ios-gate-rc-proof-1", "expired": False}],
+        },
+        zips={
+            50: _proof_zip(sha0, 500, 1, None),
+            51: _proof_zip(sha1, 501, 1, METHOD_A),
+            52: _proof_zip(sha2, 502, 1, None),
+        },
+    )
+    monkeypatch.setattr(backstop, "GitHubApi", lambda repo, token: api)
+    monkeypatch.setenv("GH_TOKEN", "tok")
+
+    ident = {
+        "repository": REPO,
+        "source_sha": sha2,
+        "workflow_sha": sha2,
+        "run": "503",
+        "attempt": "1",
+    }
+    stall_payload = {"status": "passed_on_stall_retry", "method": METHOD_A}
+    entry, doc = gate._build_rc_ledger_snapshot(ident=ident, stall_retry_payload=stall_payload, temp=tmp_path)
+
+    # Chronological order must place sha2 LAST, matching stall_ledger_entry and flagging recurrence.
+    assert [c["source_sha"] for c in doc["candidates"]] == [sha0, sha1, sha2]
+    newest = doc["candidates"][-1]
+    assert newest["completed_at"].endswith("Z") and len(newest["completed_at"]) == 20
+    assert newest["latest_run_id"] == 503
+    assert newest["retried_method"] == METHOD_A
+    assert len(newest["observed_runs"]) == 2
+    assert newest["recurrence"]["recurrence_status"] == "consecutive_recurrence_flagged"
+    assert newest["recurrence"]["flagged"] is True
+    assert entry["recurrence_status"] == "consecutive_recurrence_flagged"
+    assert entry["flagged"] is True
+    assert entry["escalate_to"] == "ses3eqbd6mtfe"
+    assert len(doc["flagged_recurrences"]) == 1
+    assert doc["flagged_recurrences"][0]["current_candidate_sha"] == sha2
+    assert doc["flagged_recurrences"][0]["previous_candidate_sha"] == sha1

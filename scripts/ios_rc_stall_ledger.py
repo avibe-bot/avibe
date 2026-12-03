@@ -346,9 +346,28 @@ def build_ledger(
     *,
     repository: str,
     history_error: str | None = None,
+    current_candidate: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Assemble the canonical rolling per-RC ledger document keyed by distinct ``source_sha``."""
-    # Deduplicate by distinct source_sha preserving latest chronological order.
+    """Assemble the canonical rolling per-RC ledger document keyed by distinct ``source_sha``.
+
+    When ``current_candidate`` is supplied (during live ``ios-gate-verdict``),
+    it always supersedes any older run for the same ``source_sha`` and is
+    guaranteed to sort last so the uploaded ledger and Job Summary match
+    ``stall_ledger_entry`` in ``candidate-proof.json`` even under clock skew.
+    """
+    current_sha = str(current_candidate["source_sha"]).lower() if current_candidate is not None else None
+
+    def _merge_runs(existing_runs: list[dict[str, Any]], new_runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        seen_keys: set[tuple[Any, Any]] = set()
+        dedup_runs: list[dict[str, Any]] = []
+        for row in [*existing_runs, *new_runs]:
+            key = (row.get("run_id"), row.get("run_attempt"))
+            if key not in seen_keys:
+                seen_keys.add(key)
+                dedup_runs.append(row)
+        return dedup_runs
+
+    # Deduplicate prior candidates by distinct source_sha preserving latest chronological order.
     by_sha: dict[str, dict[str, Any]] = {}
     for item in candidates:
         sha = str(item["source_sha"]).lower()
@@ -356,14 +375,7 @@ def build_ledger(
         if existing is None:
             by_sha[sha] = dict(item, source_sha=sha)
             continue
-        merged_runs = list(existing.get("observed_runs", [])) + list(item.get("observed_runs", []))
-        seen_keys: set[tuple[Any, Any]] = set()
-        dedup_runs = []
-        for row in merged_runs:
-            key = (row.get("run_id"), row.get("run_attempt"))
-            if key not in seen_keys:
-                seen_keys.add(key)
-                dedup_runs.append(row)
+        dedup_runs = _merge_runs(list(existing.get("observed_runs", [])), list(item.get("observed_runs", [])))
         newer = item if (
             str(item.get("completed_at") or ""),
             int(item.get("latest_run_id") or 0),
@@ -375,10 +387,23 @@ def build_ledger(
         ) else existing
         by_sha[sha] = dict(newer, source_sha=sha, observed_runs=dedup_runs)
 
+    current_merged: dict[str, Any] | None = None
+    if current_candidate is not None and current_sha is not None:
+        existing = by_sha.pop(current_sha, None)
+        merged_runs = _merge_runs(
+            list(existing.get("observed_runs", [])) if existing is not None else [],
+            list(current_candidate.get("observed_runs", [])),
+        )
+        current_merged = dict(current_candidate, source_sha=current_sha, observed_runs=merged_runs)
+
     ordered = sorted(
         by_sha.values(),
         key=lambda e: (str(e.get("completed_at") or ""), int(e.get("latest_run_id") or 0), int(e.get("latest_run_attempt") or 0), e["source_sha"]),
-    )[-MAX_LEDGER_CANDIDATES:]
+    )
+    if current_merged is not None:
+        ordered = [*ordered[-(MAX_LEDGER_CANDIDATES - 1):], current_merged]
+    else:
+        ordered = ordered[-MAX_LEDGER_CANDIDATES:]
 
     flagged_recurrences: list[dict[str, Any]] = []
     unknown_gaps: list[dict[str, Any]] = []

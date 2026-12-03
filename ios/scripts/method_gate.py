@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -852,12 +853,13 @@ def _build_rc_ledger_snapshot(
         current_retried_method=retried_method,
         history_error=history_error,
     )
+    now_utc = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     current_entry = {
         'source_sha': ident['source_sha'],
         'latest_run_id': run_id,
         'latest_run_attempt': run_attempt,
         'workflow_sha': ident['workflow_sha'],
-        'completed_at': '',
+        'completed_at': now_utc,
         'proof_readable': True,
         'proof_error': None,
         'verdict_outcome': 'passed_on_stall_retry' if retried_method else 'clean_first_round',
@@ -867,13 +869,14 @@ def _build_rc_ledger_snapshot(
             'run_id': run_id,
             'run_attempt': run_attempt,
             'conclusion': 'success',
-            'created_at': '',
+            'created_at': now_utc,
         }],
     }
     ledger = rc_ledger.build_ledger(
-        [*prior_candidates, current_entry],
+        prior_candidates,
         repository=ident['repository'],
         history_error=history_error,
+        current_candidate=current_entry,
     )
     ledger_dir = temp / 'gate-ledger'
     ledger_dir.mkdir(exist_ok=True)
