@@ -78,6 +78,13 @@ async function boot() {
     Object.defineProperty(window, '__AVIBE_DESKTOP_SHOW_SHARE__', { configurable: true, value: 1 });
     Object.defineProperty(window, '__AVIBE_DESKTOP_SHOW_EXPORT__', { configurable: true, value: 1 });
   }
+  // Simulate iOS Safari userAgent when a frame exercises mobile-Safari-only surfaces (such as InstallHint).
+  if (shown?.fixtures?.mobileSafari) {
+    Object.defineProperty(window.navigator, 'userAgent', {
+      configurable: true,
+      value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
+    });
+  }
   // The phone app defines its bridge at document start, before any page script (`src/lib/native.ts`).
   if (shown?.fixtures?.nativeShell) {
     const capabilities = shown.fixtures.nativeShell;
