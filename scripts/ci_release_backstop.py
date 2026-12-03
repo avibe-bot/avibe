@@ -79,6 +79,8 @@ _RC_BROWSER_LANE_FIVE = "ui-browser-checks (5)"
 # #4740 introduced lane 5. Compare the exact source to this master commit;
 # inspecting the attempted names alone could mistake a missing lane for history.
 _FIVE_BROWSER_LANES_SHA = "9d63490b6b5308d4b76a1ecd1a780da103c73fb0"
+# #4789 doubled master unit shards. Only strict ancestors may use its predecessor inventory.
+_UNIT_MATRIX_CUTOVER_SHA = "c8f0e1db90a5b831c2ddabfa80d07e54c1c28847"
 _GITHUB_ACTIONS_APP_ID = 15368
 _SIM_XCTEST_STEP = "Run XCTest on iPhone Simulator"
 _SIM_BUILD_STEPS = ("Build bundled mobile UI", "Build for the iOS Simulator SDK",
@@ -731,6 +733,12 @@ def _verify_stall_log(lines: list[str], reason: str) -> None:
 
 
 def _rc_master_inventory(api: GitHubApi, source_sha: str) -> frozenset[str]:
+    # The exact legacy job list is necessary but not sufficient: do not
+    # implicitly grant later topologies (including a future return to 8 shards).
+    cutover = api.get(f"compare/{_UNIT_MATRIX_CUTOVER_SHA}...{source_sha}", query={"per_page": 1})
+    merge_base = cutover.get("merge_base_commit") if isinstance(cutover, dict) else None
+    if not isinstance(merge_base, dict) or merge_base.get("sha") != source_sha or cutover.get("status") != "behind":
+        raise ReleaseBackstopError(f"The legacy RC simulator inventory applies only before the unit matrix cutover: {source_sha}")
     if source_sha == _FIVE_BROWSER_LANES_SHA:
         return _RC_MASTER_PASS | {_RC_BROWSER_LANE_FIVE}
     comparison = api.get(f"compare/{_FIVE_BROWSER_LANES_SHA}...{source_sha}", query={"per_page": 1})

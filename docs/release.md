@@ -82,7 +82,10 @@ stable tag or PyPI. There are two ways to qualify:
   methods fail from the same kind of host stall in both the initial test run
   and the built-in targeted retry. A test assertion, missing or incomplete
   evidence, or an unfamiliar job topology blocks the exception. Four-shard
-  iOS has no finished-red exception. If a partial rerun cannot supply the
+  iOS has no finished-red exception. The legacy 8-shard-per-Python inventory
+  applies only to strict ancestors of the #4789 cutover
+  (`c8f0e1db90a5b831c2ddabfa80d07e54c1c28847`) whose actual job graph still matches;
+  the 16-shard topology is not eligible. If a partial rerun cannot supply the
   whole job list for one attempt, rerun all jobs or choose another SHA.
 
   **review date: seven days after the four-shard iOS gate merges (date to be filled by the CI Session at that merge).**

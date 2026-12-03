@@ -14,6 +14,7 @@ import pytest
 import yaml
 
 from scripts import ci_release_backstop as gate
+from scripts.ci_scope import unit_python_versions, unit_shards
 
 
 TAG = "v4.2.0"
@@ -742,6 +743,7 @@ RED_OVERRIDES = gate.UnverifiedJob(SIMULATOR, FAILED_TESTS, "Product: ship this 
 UNIT_STEP = "Require exactly the results declared by this CI mode"
 MASTER_STEP = "Certify this exact SHA only after every full-scope job succeeded"
 BROWSER_CUTOVER = "9d63490b6b5308d4b76a1ecd1a780da103c73fb0"
+UNIT_MATRIX_CUTOVER = "c8f0e1db90a5b831c2ddabfa80d07e54c1c28847"
 RUN_URL = "https://github.com/fixture/release/actions/runs/1"
 # Job display names from historical lint run 46658921567, attempt 1.
 HISTORICAL_LEAVES = """
@@ -883,12 +885,16 @@ def _master_graph_digest(workflows: Path) -> str:
                 visit(uses.removeprefix("./.github/workflows/"))
 
     visit("lint.yml")
+    # Workflow expressions still read the same outputs when ci_scope changes.
+    graph["lint.yml"]["unit-test-shards"]["resolved_master_matrix"] = {
+        "python": unit_python_versions("MASTER_FULL"), "shard": unit_shards(),
+    }
     topology = json.dumps(graph, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(topology.encode()).hexdigest()
 
 
 def test_master_job_graph_changes_require_an_explicit_rc_inventory_decision() -> None:
-    assert _master_graph_digest(WORKFLOWS) == "fd2b308a2f93896e4240eb793fa2f48b66f737c5836a6e973734aee3e16d0d73", (
+    assert _master_graph_digest(WORKFLOWS) == "75c3ea773839dac721bc512ba16d1bf30f1cd339bcc4dc5ca9eb9848f8c1ec27", (
         "The master lint job graph changed, including a reusable workflow or matrix. "
         "Review the legacy RC inventory and simulator step contract explicitly; "
         "never add ios-shell / gate-verdict to its allow-list."
@@ -965,6 +971,7 @@ class SimulatorApi(NotesApi):
             }
             for row in jobs[3:5]
         }
+        self.unit_cutover = {"status": "behind", "merge_base_commit": {"sha": SOURCE_SHA}}
         self.inventory = {"status": "ahead" if five_lanes else "behind",
                           "merge_base_commit": {"sha": BROWSER_CUTOVER if five_lanes else SOURCE_SHA}}
         self.total_count = None
@@ -991,6 +998,9 @@ class SimulatorApi(NotesApi):
             start = (int(query["page"]) - 1) * int(query["per_page"])
             count = len(self.jobs[1]) if self.total_count is None else self.total_count
             return {"total_count": count, "jobs": self.jobs[1][start:start + int(query["per_page"])]}
+        if path == f"compare/{UNIT_MATRIX_CUTOVER}...{SOURCE_SHA}":
+            self.calls.append((path, query))
+            return self.unit_cutover
         if path == f"compare/{BROWSER_CUTOVER}...{SOURCE_SHA}":
             self.calls.append((path, query))
             return self.inventory
@@ -1001,6 +1011,20 @@ class SimulatorApi(NotesApi):
                 return [{"annotation_level": "failure", "message": msg} for msg in self.annotation_messages[check_id]]
             return self.checks[check_id]
         return super().get(path, query=query)
+
+
+@pytest.mark.parametrize("comparison", [
+    {"status": "ahead", "merge_base_commit": {"sha": UNIT_MATRIX_CUTOVER}},
+    {"status": "identical", "merge_base_commit": {"sha": SOURCE_SHA}},
+    {"status": "diverged", "merge_base_commit": {"sha": BROWSER_CUTOVER}},
+    {"status": "behind", "merge_base_commit": {"sha": BROWSER_CUTOVER}},
+    {},
+])
+def test_finished_red_requires_proven_ancestry_before_unit_matrix_cutover(comparison) -> None:
+    api = SimulatorApi()  # Even an otherwise qualifying legacy graph must not pass.
+    api.unit_cutover = comparison
+    with pytest.raises(gate.ReleaseBackstopError, match="only before the unit matrix cutover"):
+        gate.prove_release(api, tag=RC_TAG, unverified=RED_OVERRIDES)
 
 
 @pytest.mark.parametrize(
