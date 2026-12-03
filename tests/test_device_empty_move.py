@@ -339,7 +339,20 @@ def test_empty_publication_capability_at_service_start(tmp_path, monkeypatch, un
                 if runtime.current_process_owns_service_instance():
                     runtime.release_service_instance_lock()
     if unavailable:
-        return  # The additive successor was installed and verified under the unsupported primitive.
+        # The later build installed an additive revision; the installed reader now sees
+        # an unknown stamp. Opening this pair must not restamp, migrate or read Health.
+        from storage import backups
+        from storage.device_migration_target import check_connection_cut
+        before = registry.read_bytes()
+        decision = migrations.preflight_for_write(registry)
+        assert decision.compatible_open and decision.stored_revisions == frozenset({'20991231_9999'})
+        with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
+            db.execute('BEGIN')
+            assert check_connection_cut(db, registry)
+            cut.require_completed_main(db, path=registry)
+        assert handoff.cut_state() == 'paired' and backups._startup_sqlite_limit(registry) == 0
+        assert registry.read_bytes() == before
+        return
     try:
         with main._shipping_preparation() as prepare:
             prepare(config)

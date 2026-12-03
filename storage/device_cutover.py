@@ -610,13 +610,21 @@ def _completed_main(db, main=None):
     graph = _script_directory(alembic_config(main))
     boundary = device_boundary(graph)
     stamps = db.execute('SELECT version_num FROM alembic_version LIMIT 2').fetchall()
-    _require(boundary is not None and len(stamps) == 1 and stamps[0][0] in _descendants(graph, boundary))
+    _require(boundary is not None and len(stamps) == 1)
     epoch = read_compatibility_epoch(db)
     require_recognized_storage_epoch(epoch)  # format evidence, not ordinary application admission
     first = cut_epoch(boundary)
     stamp = stamps[0][0]
-    expected = first if stamp == boundary.revision else declared_compatibility_epoch(graph, {stamp})
-    _require(epoch >= first and epoch == expected)
+    if stamp in _descendants(graph, boundary):
+        expected = first if stamp == boundary.revision else declared_compatibility_epoch(graph, {stamp})
+        _require(epoch >= first and epoch == expected)
+    else:
+        from storage.compatibility import require_supported_compatibility_epoch
+        from storage.migrations import _compatible_schema_problem
+        _require(isinstance(stamp, str) and re.fullmatch(r'\d{8}_\d{4}', stamp) and epoch == first)
+        _require(all(r.revision != stamp for r in graph.walk_revisions()))
+        require_supported_compatibility_epoch(epoch)
+        _require(_compatible_schema_problem(db, script=graph) is None)
     _main_names(db)
     for name in MAIN_TABLES:
         _require(db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (PREFIX + name,)).fetchone())

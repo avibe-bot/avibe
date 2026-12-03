@@ -75,9 +75,10 @@ def check_connection_cut(db, path) -> bool:
         if sealed:
             # A new connection asks to use its stored revision, not to advance
             # to an installed successor (which would require private evidence).
-            if len(stamps) != 1 or not stamps.issubset(_descendants(graph, cut)):
+            if len(stamps) != 1:
                 raise CompatibilityEpochError('Unverified sealed registry revision')
-            requested = next(iter(stamps))
+            if stamps.issubset(_descendants(graph, cut)):
+                requested = next(iter(stamps))
         target(graph, requested, path, db=db, epoch=epoch, tables=tables, stamps=stamps)
         return sealed
     except CompatibilityEpochError as exc:
@@ -121,6 +122,12 @@ def target(script, requested, registry_path, *, db=None, epoch=None, tables=(), 
                 if live_guard(sqlite_url(registry_path)) is not None:
                     return cut.revision
             require_completed_main(db, path=registry_path)
+            if not stamps.issubset(descendants):
+                # Completed-main proof admitted a single unknown compatible stamp. Never
+                # resolve that stamp with Alembic, open private data or advance it here.
+                if requested != 'head':
+                    raise CompatibilityEpochError('Device storage cannot be downgraded or restamped')
+                return requested
             if stamps != requested_revs:
                 # A successor can need both stores. Main-only admission permits
                 # opening this revision, never advancing it on a lost store.
