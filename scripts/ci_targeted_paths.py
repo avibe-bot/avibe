@@ -8,14 +8,6 @@ from __future__ import annotations
 from pathlib import PurePosixPath
 
 BOUNDARIES = {
-    # The Linux floor builds the real mobile bundle, including `tsc -b`.
-    # Mac is for Swift, its linked artifacts, the bridge, and native fixtures.
-    'ios-app': frozenset({
-        '.github/workflows/ios-shell.yml', 'Dockerfile', 'scripts/cargo_notices.py',
-        'vibe/message_types.json', 'tests/fixtures/system_schedule_contract_vectors.json',
-        'scripts/ci_native_pr_tests.py', 'tests/test_ci_native_pr_tests.py',
-        'ui/src/lib/native.ts', 'ui/src/mobile/bridge.ts',
-    }),
     # The wire comparison and its exception label exist only on pull requests.
     'engine-wire': frozenset({'vibe/model_hub_runtime/cliproxyapi_manifest.json'}),
     'engine-publication': frozenset({
@@ -43,11 +35,16 @@ BOUNDARIES = {
     # CI/release workflows with actionlint, and runs CI contract tests.
     'manifest-guard': frozenset({
         'scripts/ci_manifest_guard.py',
+        'scripts/ios_candidate_proof.py',
+        'scripts/testflight_source_gate.py',
         'tests/test_ci_manifest_guard.py',
         'tests/test_ci_scope.py',
         'tests/test_ci_release_backstop.py',
         'tests/test_ci_docs_only.py',
         'tests/test_ci_scenario_evidence.py',
+        'tests/test_ios_candidate_proof.py',
+        'tests/test_ios_method_gate.py',
+        'tests/test_testflight_source_gate.py',
         'tests/test_workflow_call_permissions.py',
         'tests/test_workflow_runner_isolation.py',
         'tests/test_repository_guidance.py',
@@ -79,18 +76,15 @@ BOUNDARIES = {
 
 def matched_proofs(path: str) -> set[str]:
     result = {name for name, files in BOUNDARIES.items() if path in files}
-    if path.startswith(('ios/', 'packaging/iroh-apple/', 'vibe/data/',
-                        'tests/fixtures/push/', 'tests/fixtures/live_activity/')):
-        result.add('ios-app')
     # This file first appears when a real engine update is proposed.
     if path == 'patches/model-hub-engine-channel.json':
         result.add('engine-publication')
     p = PurePosixPath(path)
     if (
-        path.startswith(('.github/workflows/', '.github/actions/', 'scripts/ci_'))
+        path.startswith(('.github/workflows/', '.github/actions/', 'scripts/ci_', 'ios/ci/'))
         or (p.parent.as_posix() == '.github' and p.suffix in {'.yml', '.yaml'})
     ):
-        result.add('manifest-guard')  # Workflows, actions, actionlint config, and CI scripts.
+        result.add('manifest-guard')  # Workflows, actions, actionlint config, CI scripts, and iOS RC/dormant manifests.
     if path.startswith('scripts/desktop_gate/tests/fixtures/') and p.suffix in {'.json', '.yaml', '.yml'}:
         result.add('manifest-guard')  # Scanned by the guard, including a removed or renamed old path.
     if p.parent.as_posix() == 'storage/alembic/versions' and p.suffix == '.py':

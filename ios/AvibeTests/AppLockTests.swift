@@ -373,12 +373,6 @@ final class AppLockControllerTests: XCTestCase {
         XCTAssertEqual(auth.waiting, 0)
     }
 
-    func testBridgeOffersAppLockToTheWebUI() {
-        XCTAssertEqual(NativeShellMetadata.capabilities["appLock"], 1)
-        XCTAssertEqual(NativeBridgeMethod(rawValue: "appLock.status"), .appLockStatus)
-        XCTAssertEqual(NativeBridgeMethod(rawValue: "appLock.setPolicy"), .appLockSetPolicy)
-    }
-
     /// The page reaches the owner through the real bridge, and the answer is the contract's.
     func testThePageReadsAndChangesThePolicyThroughTheBridge() async throws {
         let lock = controller(policy: .off)

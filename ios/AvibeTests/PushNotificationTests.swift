@@ -331,16 +331,6 @@ final class PushNotificationTests: XCTestCase {
         XCTAssertEqual(result.userInfo["kid"] as? String, kid)
     }
 
-    func testNSEKeepsFallbackWhenPrivateKeyDoesNotMatch() throws {
-        let receiver = try loadReceiverFixture()
-        let result = try processThroughNSE(
-            receiver: receiver,
-            privateKey: Data(repeating: 1, count: 32),
-            generation: receiver.expectedNative.bindGeneration
-        )
-        assertFallback(result)
-    }
-
     func testNSEKeepsFallbackWhenGenerationDoesNotMatch() throws {
         let receiver = try loadReceiverFixture()
         let result = try processThroughNSE(

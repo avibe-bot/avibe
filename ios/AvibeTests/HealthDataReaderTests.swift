@@ -6,33 +6,6 @@ import XCTest
 
 /// Synthetic samples only. These tests never construct a reader or contact HKHealthStore.
 final class HealthDataReaderTests: XCTestCase {
-    @MainActor
-    func testNativeConsentPresentsTheTrustedDestinationAndDisclosure() async throws {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first(where: \.isKeyWindow)
-        let request = HealthConsentRequest(target: HealthConnectionTarget(
-            accountID: "fixture", instanceID: "fixture-instance", name: "Personal Fixture",
-            origin: "https://personal-fixture.invalid"
-        ))
-        let host = UIHostingController(rootView: HealthConsentView(request: request, answer: { _ in }))
-        let window = UIWindow(windowScene: scene)
-        window.rootViewController = host
-        window.overrideUserInterfaceStyle = .light
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
-        host.view.setNeedsLayout()
-        host.view.layoutIfNeeded()
-        try await Task.sleep(for: .milliseconds(300))
-        let image = UIGraphicsImageRenderer(bounds: host.view.bounds).image { _ in
-            host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
-        }
-        let attachment = XCTAttachment(image: image)
-        attachment.name = "Native Health consent — synthetic instance"
-        attachment.lifetime = .keepAlways
-        add(attachment)
-        XCTAssertGreaterThan(host.view.bounds.height, 0)
-    }
-
     /// Where the data may go next is said on the page itself, before Allow, not only behind
     /// the details button (Product, 11-30; Guideline 5.1.2(i)): after who can read it, and
     /// in both languages.

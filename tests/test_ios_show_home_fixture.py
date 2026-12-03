@@ -212,6 +212,101 @@ def test_shard_prepares_companion_on_fixture_destination(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize("destination", [SOURCE, OWNED])
+def test_shard_prepackaged_node_fixture_verifies_before_context_and_prepares_inside(tmp_path, monkeypatch, destination):
+    from contextlib import contextmanager
+    from ios.scripts import pr_xctest_shards as shards
+    from scripts import ci_native_pr_tests as native
+
+    monkeypatch.chdir(tmp_path)
+    fake_bin = tmp_path / "node-bin"
+    fake_bin.mkdir()
+    fake_node = fake_bin / "node"
+    fake_node.write_text("#!/bin/sh\necho v26.13.1\n")
+    fake_node.chmod(0o755)
+    (tmp_path / "ui/node_modules/vite").mkdir(parents=True)
+    (tmp_path / "ui/node_modules/vite/package.json").write_text('{"name":"vite"}\n')
+
+    active = False
+
+    @contextmanager
+    def prepared(*args):
+        nonlocal active
+        active = True
+        yield {"SIMULATOR_ID": destination, "TEST_RUNNER_AVIBE_FIXTURE_SHOW_HOME_URL": "https://127.0.0.1:8765"}
+        active = False
+
+    preparations, node_checks = [], []
+
+    def dispatch(command, **kwargs):
+        if command == [str(fake_node), "--version"]:
+            assert not active
+            node_checks.append(command)
+            return subprocess.CompletedProcess(command, 0, stdout=shards.PINNED_NODE_VERSION + "\n", stderr="")
+        assert command != ["npm", "ci"], "prepackaged Node fixture must never fall back to npm ci"
+        assert active
+        preparations.append(command)
+        return subprocess.CompletedProcess(command, 0)
+
+    calls = []
+
+    def consume(command, env, log):
+        assert active
+        assert preparations == [
+            ["xcrun", "simctl", "privacy", destination, "grant", "microphone", "bot.avibe.ios.sheet-fixture"],
+            ["xcrun", "simctl", "install", destination, tmp_path / "Debug-iphonesimulator/Avibe.app"],
+        ]
+        calls.append((command, env))
+
+    monkeypatch.setenv("PATH", str(fake_bin))
+    monkeypatch.setenv("SIMULATOR_ID", SOURCE)
+    monkeypatch.setenv("AVIBE_REQUIRE_PREPACKAGED_NODE_FIXTURE", "1")
+    monkeypatch.setattr(native, "fixture_env", prepared)
+    monkeypatch.setattr(shards, "runfile", lambda *_: "fixture.xctestrun")
+    monkeypatch.setattr(subprocess, "run", dispatch)
+    monkeypatch.setattr(native, "run_logged", consume)
+    shards.run_methods(tmp_path, "AvibeSheetFixtureTests", {"runfile": "fixture.xctestrun"},
+                       [PREFIX + "testHome", "AvibeSheetFixtureTests/TurnLiveActivityLayoutUITests/testLayout"],
+                       tmp_path / "result", tmp_path / "log", tmp_path)
+    command, env = calls[0]
+    assert node_checks == [[str(fake_node), "--version"]]
+    assert command[command.index("-destination") + 1] == "platform=iOS Simulator,id=" + destination
+    assert env["SIMULATOR_ID"] == destination
+
+
+def test_shard_prepackaged_node_fixture_fails_closed_before_entering_fixture_context(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from ios.scripts import pr_xctest_shards as shards
+    from scripts import ci_native_pr_tests as native
+
+    monkeypatch.chdir(tmp_path)
+    fake_bin = tmp_path / "node-bin"
+    fake_bin.mkdir()
+    fake_node = fake_bin / "node"
+    fake_node.write_text("#!/bin/sh\necho v26.13.1\n")
+    fake_node.chmod(0o755)
+    # Empty directory without vite/package.json must fail closed in prepackaged mode.
+    (tmp_path / "ui/node_modules/vite").mkdir(parents=True)
+
+    entered_fixture = False
+
+    @contextmanager
+    def prepared(*args):
+        nonlocal entered_fixture
+        entered_fixture = True
+        yield {"SIMULATOR_ID": OWNED}
+
+    monkeypatch.setenv("PATH", str(fake_bin))
+    monkeypatch.setenv("SIMULATOR_ID", SOURCE)
+    monkeypatch.setenv("AVIBE_REQUIRE_PREPACKAGED_NODE_FIXTURE", "1")
+    monkeypatch.setattr(native, "fixture_env", prepared)
+    monkeypatch.setattr(shards, "runfile", lambda *_: "fixture.xctestrun")
+    with pytest.raises(ValueError, match="Missing ui/node_modules/vite package"):
+        shards.run_methods(tmp_path, "AvibeSheetFixtureTests", {"runfile": "fixture.xctestrun"},
+                           [PREFIX + "testHome"], tmp_path / "result", tmp_path / "log", tmp_path)
+    assert not entered_fixture
+
+
+@pytest.mark.parametrize("destination", [SOURCE, OWNED])
 def test_inline_prepares_companion_on_fixture_destination(tmp_path, monkeypatch, destination):
     from contextlib import contextmanager
     from scripts import ci_native_pr_tests as native
