@@ -261,9 +261,7 @@ def matrix_size(job: dict, *, mode: str | None = None) -> int:
             raise ValueError('Unit evidence requires a validated workflow mode')
         matrix = {**matrix, 'python': unit_python_versions(mode)}
         if matrix.get('shard') == '${{ fromJSON(needs.changes.outputs.unit_shards) }}':
-            # Portfolio PRs do not produce scenario evidence. Legacy PRs and
-            # MASTER_FULL use exactly the same shard layout as the dispatcher.
-            matrix['shard'] = unit_shards(False)
+            matrix['shard'] = unit_shards(mode=mode)
     size = 1
     lists = [value for key, value in matrix.items() if key not in ("include", "exclude") and isinstance(value, list)]
     for value in lists:

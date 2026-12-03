@@ -195,13 +195,29 @@ def validate_plan(plan: object) -> dict:
     return plan
 
 
-def unit_shards(portfolio: bool = False) -> list[int]:
-    return list(range(24 if portfolio else 16))
+# Two-lane Linux unit shards per Python version:
+# - MASTER_FULL runs both 3.12 and 3.15 at 12 shards each (24 runners, 24 lanes/Python).
+# - PR runs the single release-default Python 3.12 at 15 shards (15 runners, 30 lanes),
+#   the minimum runner-minute shard count that keeps every shard under the 600s
+#   acquisition-to-completion budget across 10-run LOO replay and observed slow-host variance.
+MASTER_UNIT_SHARD_COUNT = 12
+PR_UNIT_SHARD_COUNT = 15
+
+
+def unit_shards(portfolio: bool = False, *, mode: str | None = None) -> list[int]:
+    if mode is not None:
+        if mode not in MODES:
+            raise ValueError(f"Unsupported matrix mode: {mode}")
+        return list(range(MASTER_UNIT_SHARD_COUNT if mode == "MASTER_FULL" else PR_UNIT_SHARD_COUNT))
+    return list(range(PR_UNIT_SHARD_COUNT if portfolio else MASTER_UNIT_SHARD_COUNT))
 
 
 def unit_python_versions(mode: str) -> list[str]:
     if mode not in MODES:
         raise ValueError(f"Unsupported matrix mode: {mode}")
+    # 3.12 is the shipped release-default Python (desktop/runtime-sources.json,
+    # Dockerfile, Windows-on-Arm installer policy, and release workflows);
+    # forward-compatibility 3.15 runs on the full master backstop.
     return ["3.12", "3.15"] if mode == "MASTER_FULL" else ["3.12"]
 
 
@@ -210,7 +226,7 @@ def validate_unit_matrix(outputs: dict, *, mode: str, portfolio: bool = False) -
     problems: list[str] = []
     if mode != "PR" and portfolio:
         problems.append(f"portfolio unit matrix is only valid for PR, not {mode}")
-    expected_shards = unit_shards(portfolio if mode == "PR" else False)
+    expected_shards = unit_shards(portfolio if mode == "PR" else False, mode=mode)
     expected_python = unit_python_versions(mode)
     try:
         shards = json.loads(outputs.get("unit_shards", ""))
@@ -369,7 +385,7 @@ def main() -> int:
         desktop_bootstrap = desktop_bootstrap_route(
             mode, scope, desktop_shell_dispatched=dispatch['desktop-shell'],
         )
-        shards = unit_shards(portfolio)
+        shards = unit_shards(portfolio, mode=mode)
         serialized = json.dumps(plan, separators=(",", ":"))
         if output := os.environ.get("GITHUB_OUTPUT"):
             with Path(output).open("a", encoding="utf-8") as stream:
