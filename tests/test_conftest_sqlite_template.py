@@ -121,6 +121,26 @@ def test_explicit_non_default_db_path_bypasses_template(tmp_path):
     assert report.backup_path is not None
 
 
+def test_patched_internal_importer_helper_bypasses_template_before_building_it(monkeypatch):
+    from config import paths
+    from core.vibe_agents import VibeAgentStore
+    from storage import importer
+
+    observed = []
+    original_write = importer._write_parsed_state
+
+    def observe_write(target_db, parsed):
+        observed.append(target_db)
+        return original_write(target_db, parsed)
+
+    monkeypatch.setattr(importer, "_write_parsed_state", observe_write)
+    store = VibeAgentStore()
+    try:
+        assert observed == [(paths.get_state_dir() / "vibe.sqlite").resolve()]
+    finally:
+        store.close()
+
+
 def test_patched_repair_bypasses_template(monkeypatch):
     from core.vibe_agents import VibeAgentStore
     from storage import importer
@@ -138,9 +158,47 @@ def test_patched_repair_bypasses_template(monkeypatch):
 """
 
 
+_PATCHED_FIRST_TEST = """
+def test_patched_internal_importer_helper_bypasses_before_template_build(monkeypatch):
+    from config import paths
+    from core.vibe_agents import VibeAgentStore
+    from storage import importer
+
+    observed = []
+    original_write = importer._write_parsed_state
+
+    def observe_write(target_db, parsed):
+        observed.append(target_db)
+        return original_write(target_db, parsed)
+
+    monkeypatch.setattr(importer, "_write_parsed_state", observe_write)
+    store = VibeAgentStore()
+    try:
+        assert observed == [(paths.get_state_dir() / "vibe.sqlite").resolve()]
+    finally:
+        store.close()
+"""
+
+
 def test_non_sqlite_module_stays_lazy(pytester: pytest.Pytester, monkeypatch) -> None:
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1]))
     pytester.makepyfile(test_non_sqlite=_PURE_NON_SQLITE)
+    result = pytester.runpytest_subprocess(
+        "-p",
+        "tests.conftest",
+        "-p",
+        "no:cacheprovider",
+        "-p",
+        "no:randomly",
+    )
+    result.assert_outcomes(passed=1)
+
+
+def test_patched_importer_first_in_session_never_observes_template_build(
+    pytester: pytest.Pytester, monkeypatch
+) -> None:
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1]))
+    pytester.makepyfile(test_patched_first=_PATCHED_FIRST_TEST)
     result = pytester.runpytest_subprocess(
         "-p",
         "tests.conftest",
@@ -163,4 +221,4 @@ def test_indirect_sqlite_template_contracts(pytester: pytest.Pytester, monkeypat
         "-p",
         "no:randomly",
     )
-    result.assert_outcomes(passed=6)
+    result.assert_outcomes(passed=7)

@@ -454,6 +454,18 @@ def _unwrap_template_seeder(func: object) -> object:
     return func
 
 
+def _callable_snapshot(module: object, *, exclude: frozenset[str] = frozenset()) -> dict[str, object]:
+    return {
+        name: value
+        for name, value in vars(module).items()
+        if name not in exclude and callable(value)
+    }
+
+
+def _callables_unchanged(module: object, snapshot: dict[str, object]) -> bool:
+    return all(getattr(module, name, None) is value for name, value in snapshot.items())
+
+
 def _restore_template_seeder_bindings(raw_ensure: object, *, wrapper: object | None = None) -> None:
     for module in tuple(sys.modules.values()):
         try:
@@ -852,21 +864,29 @@ def _seed_sqlite_state_template(
         from config import paths
 
         raw_ensure = _unwrap_template_seeder(importer.ensure_sqlite_state)
-        original_repair = importer.repair_sqlite_state
-        original_run_migrations = importer.run_migrations
-        original_migration_lock = importer.MigrationFileLock
+        importer_callables = _callable_snapshot(
+            importer,
+            exclude=frozenset({"ensure_sqlite_state"}),
+        )
+        migrations_mod = sys.modules.get("storage.migrations")
+        migrations_callables = (
+            _callable_snapshot(migrations_mod) if migrations_mod is not None else None
+        )
 
         @wraps(raw_ensure)
         def seeded_ensure_sqlite_state(*, db_path=None, state_dir=None, primary_platform=None):
             if (
                 active
                 and (primary_platform is None or bool(str(primary_platform).strip()))
-                and importer.repair_sqlite_state is original_repair
-                and importer.run_migrations is original_run_migrations
-                and importer.MigrationFileLock is original_migration_lock
+                and _callables_unchanged(importer, importer_callables)
             ):
-                migrations_mod = sys.modules.get("storage.migrations")
-                if migrations_mod is None or migrations_mod.run_migrations is original_run_migrations:
+                current_migrations = sys.modules.get("storage.migrations")
+                migrations_clean = (
+                    current_migrations is None
+                    or migrations_callables is None
+                    or _callables_unchanged(current_migrations, migrations_callables)
+                )
+                if migrations_clean:
                     default_db = paths.get_sqlite_state_path().expanduser().resolve()
                     default_state_dir = paths.get_state_dir().expanduser().resolve()
                     resolved_db = Path(db_path).expanduser().resolve() if db_path is not None else default_db
