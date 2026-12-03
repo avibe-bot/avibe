@@ -47,7 +47,11 @@ GATE_SHARD_JOBS = tuple(f"ios-shell / gate-shard ({index})" for index in range(4
 GATE_VERDICT_JOB = "ios-shell / gate-verdict"
 IOS_SHELL_WORKFLOW = ".github/workflows/ios-shell.yml"
 
-LEGACY_ALLOWED_JOB_IDS = frozenset({"simulator", "pr-shard", "pr-full-inputs", "pr-full-verdict"})
+LEGACY_JOB_TOPOLOGIES = frozenset({
+    frozenset({"simulator"}),
+    frozenset({"route", "simulator"}),
+    frozenset({"simulator", "pr-shard", "pr-full-inputs", "pr-full-verdict"}),
+})
 FOUR_SHARD_REQUIRED_JOB_IDS = frozenset({"gate-build", "gate-shard", "gate-verdict"})
 FOUR_SHARD_ALLOWED_JOB_IDS = FOUR_SHARD_REQUIRED_JOB_IDS | frozenset(
     {"pr-native", "pr-shard", "pr-full-inputs", "pr-full-verdict"}
@@ -117,9 +121,9 @@ def _parse_workflow_jobs(workflow_text: str) -> dict[str, str]:
 def classify_ios_shell_workflow(workflow_text: str) -> str:
     """Classify the exact commit's ios-shell.yml topology; fail closed on unknown layouts."""
     jobs = _parse_workflow_jobs(workflow_text)
-    job_ids = set(jobs)
+    job_ids = frozenset(jobs)
     if "simulator" in job_ids:
-        if job_ids <= LEGACY_ALLOWED_JOB_IDS:
+        if job_ids in LEGACY_JOB_TOPOLOGIES:
             return "legacy"
         raise TestFlightSourceError(
             f"unknown or mixed {IOS_SHELL_WORKFLOW} topology: {sorted(job_ids)}"
@@ -198,24 +202,37 @@ def _require_exact_job(
 
 
 def _prove_legacy(api: backstop.GitHubApi, sha: str, proof: backstop.BackstopProof) -> SourceProof:
+    if type(proof.run_attempt) is not int or proof.run_attempt < 1:
+        raise TestFlightSourceError(f"run {proof.run_id} for {sha} has invalid run_attempt {proof.run_attempt!r}")
     try:
-        jobs = backstop._paged(api, f"actions/runs/{proof.run_id}/jobs", query={"filter": "latest"})
+        jobs = backstop._paged(
+            api,
+            f"actions/runs/{proof.run_id}/attempts/{proof.run_attempt}/jobs",
+            query={},
+        )
     except backstop.ReleaseBackstopError as error:
         raise TestFlightSourceError(str(error)) from None
-    if any(job.get("name") == GATE_VERDICT_JOB for job in jobs):
+    if any(
+        isinstance(job.get("name"), str) and job["name"].startswith("ios-shell / gate-")
+        for job in jobs
+    ):
         raise TestFlightSourceError(
-            f"run {proof.run_id} for {sha} mixes legacy {LEGACY_IOS_JOB!r} with {GATE_VERDICT_JOB!r}"
+            f"run {proof.run_id} attempt {proof.run_attempt} for {sha} mixes legacy {LEGACY_IOS_JOB!r} with {GATE_VERDICT_JOB!r}"
         )
-    ios = [job for job in jobs if job.get("name") == LEGACY_IOS_JOB]
-    if len(ios) != 1:
-        raise TestFlightSourceError(
-            f"run {proof.run_id} for {sha} has {len(ios)} {LEGACY_IOS_JOB!r} jobs; exactly one must be green"
-        )
-    job = ios[0]
-    if job.get("status") != "completed" or job.get("conclusion") != "success":
-        raise TestFlightSourceError(
-            f"run {proof.run_id} for {sha}: {LEGACY_IOS_JOB} is {job.get('status')}/{job.get('conclusion')}, not success"
-        )
+    _require_exact_job(
+        jobs,
+        name=backstop.TERMINAL_JOB,
+        sha=sha,
+        run_id=proof.run_id,
+        run_attempt=proof.run_attempt,
+    )
+    job = _require_exact_job(
+        jobs,
+        name=LEGACY_IOS_JOB,
+        sha=sha,
+        run_id=proof.run_id,
+        run_attempt=proof.run_attempt,
+    )
     job_id = job.get("id")
     return SourceProof(
         source_sha=sha,

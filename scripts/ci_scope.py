@@ -57,14 +57,18 @@ SHARED_INPUTS = (".github/", "scripts/", "npm/", "patches/")
 NATIVE_UI = ("ui/src/lib/native", "ui/src/lib/useNative", "ui/src/mobile/")
 IOS_CONTRACTS = ("ios/", *NATIVE_UI, "vibe/data/", "vibe/message_types.json",
                  "assets/mascot/cloud-tuanzi-v2.png")
-# PRs that change the 4-shard method gate itself must exercise the real gate
-# rather than skipping it behind the fast-native PR shortcut.
+# PRs that change the 4-shard method gate, its runtime/verifier dependencies, or
+# nightly wiring must exercise the real 4-shard gate rather than pr-native.
 IOS_METHOD_GATE_INPUTS = frozenset({
     ".github/workflows/ios-shell.yml",
+    ".github/workflows/ios-nightly.yml",
     "ios/scripts/method_gate.py",
     "ios/scripts/method_gate_plan.py",
+    "ios/scripts/pr_xctest_shards.py",
+    "ios/scripts/show_home_fixture.py",
     "ios/ci/reviewed-tests.tsv",
     "ios/ci/test-owners.tsv",
+    "scripts/ci_native_pr_tests.py",
 })
 # The page desktop-shell's composer caret probe loads, and the composer it guards.
 COMPOSER_CARET = (

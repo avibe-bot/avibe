@@ -195,6 +195,10 @@ def completed_full_in_window(
             continue
         if run.get("path") != NIGHTLY_WORKFLOW_PATH or run.get("status") != "completed":
             continue
+        # Preempted/cancelled runs never consume the nightly window even if a downstream
+        # job recorded a failure before cancellation settled; the next slot retries.
+        if run.get("conclusion") not in {"success", "failure"}:
+            continue
         created = _parse_iso(run.get("created_at"))
         if created is None:
             raise backstop.ReleaseBackstopError(f"Nightly run {run_id} has invalid created_at")

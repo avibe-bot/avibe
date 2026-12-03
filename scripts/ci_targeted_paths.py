@@ -11,7 +11,8 @@ BOUNDARIES = {
     # The Linux floor builds the real mobile bundle, including `tsc -b`.
     # Mac is for Swift, its linked artifacts, the bridge, and native fixtures.
     'ios-app': frozenset({
-        '.github/workflows/ios-shell.yml', 'Dockerfile', 'scripts/cargo_notices.py',
+        '.github/workflows/ios-shell.yml', '.github/workflows/ios-nightly.yml',
+        'Dockerfile', 'scripts/cargo_notices.py',
         'vibe/message_types.json', 'tests/fixtures/system_schedule_contract_vectors.json',
         'scripts/ci_native_pr_tests.py', 'tests/test_ci_native_pr_tests.py',
         'ui/src/lib/native.ts', 'ui/src/mobile/bridge.ts',
@@ -41,7 +42,10 @@ BOUNDARIES = {
     }),
     # The manifest guard parses every tracked JSON/YAML file, so these inputs
     # must run the named manifest job even when no other shared path is touched.
-    'manifest-guard': frozenset({'scripts/ci_manifest_guard.py', 'tests/test_ci_manifest_guard.py'}),
+    'manifest-guard': frozenset({
+        'scripts/ci_manifest_guard.py', 'tests/test_ci_manifest_guard.py',
+        '.github/workflows/ios-nightly.yml', 'scripts/ci_ios_nightly_guard.py',
+    }),
     'vault-policy': frozenset({'storage/vault_policy.py', 'storage/vault_service.py', 'storage/vault_protected.py', 'storage/vault_protected_hd.py', 'storage/vault_crypto.py', 'vibe/avault_authorization.py'}),
     'vault-window-macos': frozenset({'desktop/src-tauri/src/macos_vault_window.rs'}),
     'sign-context': frozenset({'storage/vault_signatures.py', 'storage/vault_signing_input.py', 'storage/vault_bitcoin.py', 'storage/vault_hd.py', 'storage/vault_solana.py'}),

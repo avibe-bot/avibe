@@ -179,21 +179,21 @@ def test_unknown_or_incomplete_api_state_never_counts_as_idle(api_kwargs):
     assert "refusing to allocate Mac runners" in message
 
 
-@pytest.mark.parametrize("prior_verdict,event_name,expected_status,expected_proceed", [
-    ("success", "schedule", "already_completed", False),
-    ("failure", "schedule", "already_completed", False),
-    ("skipped", "schedule", "idle", True),  # prior slot yielded -> retry now
-    ("cancelled", "schedule", "idle", True),  # prior slot preempted -> retry now
-    ("success", "workflow_dispatch", "idle", True),  # manual dispatch still runs when idle
+@pytest.mark.parametrize("run_conclusion,prior_verdict,event_name,expected_status,expected_proceed", [
+    ("success", "success", "schedule", "already_completed", False),
+    ("failure", "failure", "schedule", "already_completed", False),  # real test red stands and does not burn a duplicate slot
+    ("success", "skipped", "schedule", "idle", True),  # prior slot yielded -> retry now
+    ("cancelled", "cancelled", "schedule", "idle", True),  # prior slot preempted -> retry now
+    ("cancelled", "failure", "schedule", "idle", True),  # cancelled run with failing verdict still never consumes window
+    ("success", "success", "workflow_dispatch", "idle", True),  # manual dispatch still runs when idle
 ])
 def test_nightly_window_runs_at_most_one_completed_full_without_blocking_after_yield(
-    prior_verdict, event_name, expected_status, expected_proceed,
+    run_conclusion, prior_verdict, event_name, expected_status, expected_proceed,
 ):
     api = FakeApi(
         nightly_runs=[
             _run(800, path=guard.NIGHTLY_WORKFLOW_PATH, event="schedule", status="completed",
-                 conclusion="success" if prior_verdict in {"success", "skipped"} else prior_verdict,
-                 created_at="2026-12-03T18:15:00Z"),
+                 conclusion=run_conclusion, created_at="2026-12-03T18:15:00Z"),
         ],
         jobs={800: [_job("nightly-verdict", status="completed", conclusion=prior_verdict)]},
     )
@@ -303,6 +303,9 @@ def test_ios_nightly_workflow_isolates_concurrency_permissions_and_yield_gating(
     assert "needs.guard-shards.outputs.proceed == 'true'" in jobs["nightly-shard"]["if"]
     assert "needs.guard-build.outputs.proceed == 'true'" in jobs["nightly-verdict"]["if"]
     assert "needs.guard-shards.outputs.proceed == 'true'" in jobs["nightly-verdict"]["if"]
+    assert "!cancelled()" in jobs["nightly-verdict"]["if"]
+    assert "needs.nightly-build.result != 'cancelled'" in jobs["nightly-verdict"]["if"]
+    assert "needs.nightly-shard.result != 'cancelled'" in jobs["nightly-verdict"]["if"]
     assert jobs["nightly-verdict"]["runs-on"] == "ubuntu-latest"
     watcher_timeout = jobs["nightly-watcher"]["timeout-minutes"]
     mac_budget = (

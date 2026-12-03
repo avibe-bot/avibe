@@ -277,8 +277,9 @@ jobs:
   nightly-verdict:
     needs: [guard-build, nightly-build, guard-shards, nightly-shard]
     if: >-
-      always() && github.ref == 'refs/heads/master' &&
-      needs.guard-build.outputs.proceed == 'true' && needs.guard-shards.outputs.proceed == 'true'
+      always() && !cancelled() && github.ref == 'refs/heads/master' &&
+      needs.guard-build.outputs.proceed == 'true' && needs.guard-shards.outputs.proceed == 'true' &&
+      needs.nightly-build.result != 'cancelled' && needs.nightly-shard.result != 'cancelled'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:

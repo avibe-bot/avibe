@@ -396,10 +396,14 @@ def test_native_receipt_uses_the_classified_checkout_not_another_run(tmp_path):
 @pytest.mark.parametrize('path,expected_fast', [
     ('ios/Avibe/NavigationPolicy.swift', 'true'),
     ('.github/workflows/ios-shell.yml', 'false'),
+    ('.github/workflows/ios-nightly.yml', 'false'),
     ('ios/scripts/method_gate.py', 'false'),
     ('ios/scripts/method_gate_plan.py', 'false'),
+    ('ios/scripts/pr_xctest_shards.py', 'false'),
+    ('ios/scripts/show_home_fixture.py', 'false'),
     ('ios/ci/reviewed-tests.tsv', 'false'),
     ('ios/ci/test-owners.tsv', 'false'),
+    ('scripts/ci_native_pr_tests.py', 'false'),
 ])
 def test_ios_method_gate_inputs_exercise_the_four_shard_gate_on_pr(tmp_path, path, expected_fast):
     from tests.test_ci_docs_only import make_repo, synthetic_pr, writes
@@ -416,6 +420,26 @@ def test_ios_method_gate_inputs_exercise_the_four_shard_gate_on_pr(tmp_path, pat
     assert json.loads(routed['dispatch_jobs'])['ios-shell'] == 'run'
     assert routed['native_path_receipt']
     assert routed['ios_fast_native'] == expected_fast
+
+
+def test_nightly_guard_changes_trigger_manifest_consistency_and_advisory_ios_fails_closed_on_sha_mismatch(tmp_path):
+    from scripts.ci_fast_pr import LINUX, selected
+    from tests.test_ci_docs_only import make_repo, synthetic_pr, writes
+
+    assert selected(scope('scripts/ci_ios_nightly_guard.py')) == ({'shared'}, LINUX | {'manifest-consistency'})
+    assert selected(scope('.github/workflows/ios-nightly.yml')) == (
+        {'ios', 'shared'}, LINUX | {'ios-shell', 'manifest-consistency'},
+    )
+    # Legacy advisory-ios path must still reject a checkout SHA mismatch before writing outputs.
+    repo = make_repo(tmp_path / 'repo')
+    event, _sha = synthetic_pr(repo, writes('ios/Avibe/NavigationPolicy.swift'))
+    payload, output = tmp_path / 'event.json', tmp_path / 'scope.out'
+    payload.write_text(json.dumps(event))
+    env = {**os.environ, 'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_REF': 'refs/pull/1/merge',
+           'GITHUB_EVENT_PATH': str(payload), 'GITHUB_SHA': '1' * 40, 'GITHUB_OUTPUT': str(output)}
+    failed = subprocess.run([sys.executable, str(ROOT / 'scripts/ci_scope.py')], cwd=repo, env=env,
+                            capture_output=True, text=True)
+    assert failed.returncode != 0 and 'classified checkout' in failed.stdout and not output.exists()
 
 
 @pytest.mark.parametrize("path", ["vibe/ui_network_access.py", "tests/test_ui_listener_lifecycle.py"])

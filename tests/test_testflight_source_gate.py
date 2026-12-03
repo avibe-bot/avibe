@@ -29,6 +29,27 @@ jobs:
     runs-on: xcode-27
 """
 
+LEGACY_ROUTE_WORKFLOW = """\
+name: ios-shell
+on:
+  workflow_call:
+jobs:
+  route:
+    runs-on: ubuntu-latest
+  simulator:
+    needs: route
+    runs-on: xcode-27
+"""
+
+LEGACY_SINGLE_WORKFLOW = """\
+name: ios-shell
+on:
+  workflow_call:
+jobs:
+  simulator:
+    runs-on: xcode-27
+"""
+
 FOUR_SHARD_WORKFLOW = (ROOT / ".github/workflows/ios-shell.yml").read_text(encoding="utf-8")
 
 
@@ -99,7 +120,16 @@ class FakeApi:
         self.compare = {"status": "ahead", "merge_base_commit": {"sha": SHA}} if compare is None else compare
         self.runs = {"push": [_run()], "workflow_dispatch": []} if runs is None else runs
         self.jobs = {RUN: GREEN_LEGACY_JOBS} if jobs is None else jobs
-        self.attempt_jobs = attempt_jobs
+        if attempt_jobs is None:
+            self.attempt_jobs = {
+                (run_id, int(run.get("run_attempt", 1))): self.jobs.get(run_id, [])
+                for group in self.runs.values()
+                for run in group
+                if isinstance(run.get("id"), int)
+                for run_id in (run["id"],)
+            }
+        else:
+            self.attempt_jobs = attempt_jobs
         self.workflow = _content(LEGACY_WORKFLOW) if workflow is None else workflow
         self.calls: list[tuple[str, dict[str, Any] | None]] = []
 
@@ -132,17 +162,24 @@ class FakeApi:
 def test_real_repository_ios_shell_workflow_classifies_as_four_shard_gate():
     assert gate.classify_ios_shell_workflow(FOUR_SHARD_WORKFLOW) == "four-shard-gate"
     assert gate.classify_ios_shell_workflow(LEGACY_WORKFLOW) == "legacy"
+    assert gate.classify_ios_shell_workflow(LEGACY_ROUTE_WORKFLOW) == "legacy"
+    assert gate.classify_ios_shell_workflow(LEGACY_SINGLE_WORKFLOW) == "legacy"
 
 
-def test_a_green_legacy_master_commit_is_proven_unchanged():
-    api = FakeApi()
+@pytest.mark.parametrize("workflow_text", [LEGACY_WORKFLOW, LEGACY_ROUTE_WORKFLOW, LEGACY_SINGLE_WORKFLOW],
+                         ids=["pr-split-legacy", "route-simulator-legacy", "single-simulator-legacy"])
+def test_a_green_legacy_master_commit_is_proven_from_exact_attempt_jobs(workflow_text):
+    jobs = list(GREEN_LEGACY_JOBS)
+    if workflow_text == LEGACY_ROUTE_WORKFLOW:
+        jobs.append(_job("ios-shell / route", job_id=3))
+    api = FakeApi(jobs={RUN: jobs}, workflow=_content(workflow_text))
     proof = gate.prove(api, SHA.upper())
     assert proof == gate.SourceProof(
         source_sha=SHA, run_id=RUN, run_attempt=1, event="push", ios_job_id=2, ios_job_name=gate.LEGACY_IOS_JOB,
     )
     assert f"run {RUN} attempt 1 (event push)" in proof.line()
     assert "ios-shell / simulator job 2 succeeded" in proof.line()
-    assert (f"actions/runs/{RUN}/jobs", {"filter": "latest", "page": 1, "per_page": 50}) in api.calls
+    assert (f"actions/runs/{RUN}/attempts/1/jobs", {"page": 1, "per_page": 50}) in api.calls
 
 
 def test_a_green_four_shard_master_commit_is_proven_from_exact_attempt_gate_verdict():
@@ -199,11 +236,14 @@ def test_a_commit_without_a_green_full_run_fails(runs):
     [_job("ios-shell / simulator", conclusion="skipped")],
     [_job("ios-shell / simulator", status="in_progress", conclusion=None)],
     [_job("ios-shell / simulator"), _job("ios-shell / simulator", job_id=8)],
+    [_job("ios-shell / simulator", run_attempt=2)],
+    [_job("ios-shell / simulator", head_sha=OTHER_SHA)],
     [_job("ios-shell / simulator"), _job("ios-shell / gate-verdict", job_id=9)],
-], ids=["missing", "cancelled", "skipped", "running", "twice", "mixed-verdict"])
+    [_job("ios-shell / simulator"), _job("ios-shell / gate-build", job_id=10)],
+], ids=["missing", "cancelled", "skipped", "running", "twice", "wrong-attempt", "wrong-sha", "mixed-verdict", "mixed-build"])
 def test_a_green_legacy_run_without_exactly_one_green_ios_simulator_job_fails(ios):
-    api = FakeApi(jobs={RUN: [_job("master-full-backstop", job_id=1), *ios]})
-    with pytest.raises(gate.TestFlightSourceError, match="ios-shell / simulator"):
+    api = FakeApi(jobs={RUN: [_job("master-full-backstop", job_id=1), *ios]}, workflow=_content(LEGACY_ROUTE_WORKFLOW))
+    with pytest.raises(gate.TestFlightSourceError, match="ios-shell / simulator|job identity mismatch"):
         gate.prove(api, SHA)
 
 
@@ -321,7 +361,11 @@ def test_unreadable_workflow_or_missing_attempt_fails_closed():
 
 
 def test_a_rerun_attempt_and_a_dispatched_full_run_count_as_the_backstop_reads_them():
-    rerun = FakeApi(runs={"push": [_run(attempt=3)], "workflow_dispatch": []})
+    attempt3_jobs = [
+        _job("master-full-backstop", job_id=1, run_attempt=3),
+        _job("ios-shell / simulator", job_id=2, run_attempt=3),
+    ]
+    rerun = FakeApi(runs={"push": [_run(attempt=3)], "workflow_dispatch": []}, jobs={RUN: attempt3_jobs})
     assert gate.prove(rerun, SHA).run_attempt == 3
     dispatched = FakeApi(runs={"push": [_run(41, conclusion="cancelled")],
                                "workflow_dispatch": [_run(event="workflow_dispatch")]})
