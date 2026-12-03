@@ -12,6 +12,7 @@ import pytest
 from config import paths
 from config.v2_config import V2Config
 from core import device_channel_release
+from tests.fixtures.device_handoff_entry import prior_install
 from tests.test_device_legacy_cut import released_home
 from vibe import cli, device_cutover_handoff as handoff, restart_supervisor as supervisor, runtime
 
@@ -27,12 +28,16 @@ def test_restart_with_visible_unknown_only_waits_when_device_move_is_owed(tmp_pa
     with closing(sqlite3.connect(main_path.as_uri() + '?mode=ro', uri=True)) as db:
         assert db.execute('SELECT count(*) FROM system_schedule_operations').fetchone() == (int(alarm),)
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
-    # Inert test-owned process with a released launch token but no provable entry.
-    code = 'from vibe.ui_server import run_ui_server; import sys; print("pending", flush=True); sys.stdin.readline(); sys.exit(); run_ui_server()'
+    # A retired installation's service is still alive after its launch file was removed.
+    tree = tmp_path / 'retiring-install'
+    prior_install(tree)
+    entry = tree / 'main.py'
+    entry.write_text('import sys\nprint("pending", flush=True)\nsys.stdin.readline()\n')
     env = {k: os.environ[k] for k in ('HOME', 'PATH', 'SYSTEMROOT', 'TMPDIR', 'AVIBE_HOME') if k in os.environ}
-    with subprocess.Popen([sys.executable, '-Bc', code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as child:
+    with subprocess.Popen([sys.executable, '-B', str(entry)], cwd=tree, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as child:
         try:
             assert child.stdout.readline().strip() == 'pending'
+            entry.unlink()
             monkeypatch.setattr(handoff.psutil, 'pids', lambda: [os.getpid(), child.pid])
             with pytest.raises(handoff.processes.CoverageUnknown) as unknown:
                 handoff.processes.discover(retained=set(), recorded=set())
