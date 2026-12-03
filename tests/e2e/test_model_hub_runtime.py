@@ -84,7 +84,7 @@ config.save()
 
 
 @contextmanager
-def _isolated_engine_adapter(tmp_path, monkeypatch):
+def _isolated_engine_adapter(tmp_path, monkeypatch, *, extra_engine_env: dict[str, str] | None = None):
     """Use the existing verified offline archive seeder without starting a backend CLI."""
     from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
     from vibe.model_hub_runtime.installer import EngineRuntimeManager
@@ -108,6 +108,8 @@ def _isolated_engine_adapter(tmp_path, monkeypatch):
         assert installed["installed"], installed
 
         def spawn(args, **kwargs):
+            if extra_engine_env:
+                kwargs["env"] = {**kwargs["env"], **extra_engine_env}
             if sys.platform == "darwin":
                 args = [
                     "/usr/bin/sandbox-exec", "-p",
