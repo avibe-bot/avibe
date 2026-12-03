@@ -457,6 +457,46 @@ def _check_non_passing_nodes(report: dict, target: str, *, allowed_failed_method
         raise ValueError(f'{target}: stalled failure {allowed_failed_method} missing Failed node in xcresult')
 
 
+GATE_NOTICE = '[gate-notice] '
+GATE_NOTICE_LIMIT = 5
+GATE_NOTICE_CHARS = 4000
+
+
+def surface_gate_notices(log_path: Path, target: str) -> list[str]:
+    """Print a test's `[gate-notice] ` lines from the saved xcodebuild log as notices.
+
+    A passing shard uploads neither its log nor its result bundle, and the
+    log's replay to the console stops after 2 s (`run_logged`), so a note a
+    test prints on a pass is otherwise lost. The text after the marker is
+    taken even when other output ran into the start of the line; at most
+    `GATE_NOTICE_LIMIT` per target, each cut to `GATE_NOTICE_CHARS`. Purely
+    informational: nothing here reaches the receipt or the verdict, and a log
+    that cannot be read (missing, a directory, unreadable) yields no notes
+    instead of failing the shard. The log is read a line at a time.
+    """
+    notes = []
+    try:
+        with log_path.open(encoding='utf-8', errors='replace') as stream:
+            for line in stream:
+                at = line.find(GATE_NOTICE)
+                if at < 0:
+                    continue
+                notes.append(line[at + len(GATE_NOTICE):].rstrip('\r\n')[:GATE_NOTICE_CHARS])
+                if len(notes) == GATE_NOTICE_LIMIT:
+                    break
+    except OSError:
+        return []
+    if notes:
+        # The replay before this can stop in the middle of a line (or the log
+        # can end without one), and the runner reads a command only at the
+        # start of a line.
+        print(flush=True)
+    for note in notes:
+        escaped = note.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+        print(f'::notice title=iOS test note ({target})::{escaped}', flush=True)
+    return notes
+
+
 def collect(temp, index):
     source = temp / 'gate-input'
     plan = load_plan(source / 'plan.json', mac=True, checkout_role='candidate')
@@ -482,6 +522,7 @@ def collect(temp, index):
             log_path = raw / f'{target}.log'
             proc = transport.run_methods(products, target, {'runfile': plan['specs'][target]}, methods,
                                          result, log_path, temp)
+            surface_gate_notices(log_path, target)
             report = exported / f'{target}.json'
             transport.save(report, transport.read_result(result))  # Raw xcresulttool tree, not a worker's boolean.
             entry: dict = {'exit': proc.returncode, 'report': transport.digest(report)}

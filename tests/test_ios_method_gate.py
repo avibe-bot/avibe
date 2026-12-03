@@ -422,7 +422,7 @@ def toy(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_producer_packs_both_products_and_four_consumers_replay_prebuilt_tests(toy, monkeypatch):
+def test_producer_packs_both_products_and_four_consumers_replay_prebuilt_tests(toy, monkeypatch, capsys):
     producer = toy / 'build'
     products = producer / gate.transport.PRODUCTS
     for target in TARGETS:
@@ -460,6 +460,15 @@ def test_producer_packs_both_products_and_four_consumers_replay_prebuilt_tests(t
     assert outs['node_fixture_packaged'] == 'false'
     assert not (producer / 'gate-node-fixture').exists()
     monkeypatch.setenv('PLAN_SHA', outs['plan'])
+    unreadable = set()
+    real_open = Path.open
+
+    def guarded_open(self, *args, **kwargs):
+        if self in unreadable:
+            raise PermissionError(13, 'Permission denied', str(self))
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', guarded_open)
     verifier = toy / 'linux'
     (verifier / 'gate-input').mkdir(parents=True)
     shutil.copyfile(producer / 'gate-input/plan.json', verifier / 'gate-input/plan.json')
@@ -477,11 +486,25 @@ def test_producer_packs_both_products_and_four_consumers_replay_prebuilt_tests(t
             assert (root / 'tiny-binary').stat().st_mode & 0o111
             result.mkdir()
             write(result / 'simulated-tree', report)
+            # Shard 0: a passing test's note behind the marker, run into by
+            # other output, on a last line with no newline. Shards 1-3: a log
+            # that is a directory, missing, or unreadable changes nothing.
+            if i == 0:
+                log.write_text('Test Case started.\nos_log line[gate-notice] note 0: 50% slow', encoding='utf-8')
+            elif i == 1:
+                log.mkdir()
+            elif i == 3:
+                log.write_text('[gate-notice] never read\n', encoding='utf-8')
+                unreadable.add(log)
             return subprocess.CompletedProcess([], 0)
 
         monkeypatch.setattr(gate.transport, 'run_methods', execute)
         monkeypatch.setattr(gate.transport, 'read_result', lambda path: json.loads((path / 'simulated-tree').read_bytes()))
+        capsys.readouterr()
         gate.collect(worker, i)
+        out = capsys.readouterr().out.splitlines()
+        notices = [line for line in out if line.startswith('::notice')]
+        assert notices == ([f'::notice title=iOS test note ({target})::note 0: 50%25 slow'] if i == 0 else [])
         shutil.copytree(worker / 'gate-evidence' / str(i), verifier / 'gate-evidence' / str(i))
     proof = gate.verdict(verifier)
     assert proof['mode'] == 'rc'
@@ -2312,3 +2335,46 @@ def test_optional_fixture_xcresult_verifier_rejects_every_non_passing_or_ambiguo
             xcresulttool_returncode=tool_code,
             report=report,
         )
+
+
+def test_gate_notices_are_bounded_and_need_the_marker(tmp_path, capsys):
+    log = tmp_path / 'AvibeTests.log'
+    assert gate.surface_gate_notices(log, 'AvibeTests') == []
+    lines = ['[popup-test] step=runtime-document elapsed=2.0', 'gate-notice without its brackets']
+    lines += [f'[gate-notice] note {n} ' + 'x' * (gate.GATE_NOTICE_CHARS + 10) for n in range(gate.GATE_NOTICE_LIMIT + 2)]
+    log.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    notes = gate.surface_gate_notices(log, 'AvibeTests')
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == ''
+    assert len(notes) == len(out[1:]) == gate.GATE_NOTICE_LIMIT
+    assert all(len(note) == gate.GATE_NOTICE_CHARS for note in notes)
+    assert out[1].startswith('::notice title=iOS test note (AvibeTests)::note 0 ')
+
+
+def test_a_gate_notice_starts_its_own_line_after_a_replay_cut_mid_line(tmp_path, capsys):
+    log = tmp_path / 'AvibeTests.log'
+    log.write_text('[gate-notice] the last line, with no newline', encoding='utf-8')
+    print('a replay stopped in the middle of a li', end='')
+    assert gate.surface_gate_notices(log, 'AvibeTests') == ['the last line, with no newline']
+    assert capsys.readouterr().out.splitlines() == [
+        'a replay stopped in the middle of a li',
+        '::notice title=iOS test note (AvibeTests)::the last line, with no newline',
+    ]
+
+
+def test_a_log_that_cannot_be_read_yields_no_notes(tmp_path, monkeypatch, capsys):
+    directory = tmp_path / 'directory.log'
+    directory.mkdir()
+    unreadable = tmp_path / 'unreadable.log'
+    unreadable.write_text('[gate-notice] never read\n', encoding='utf-8')
+    real_open = Path.open
+
+    def guarded_open(self, *args, **kwargs):
+        if self == unreadable:
+            raise PermissionError(13, 'Permission denied', str(self))
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', guarded_open)
+    for log in (tmp_path / 'missing.log', directory, unreadable):
+        assert gate.surface_gate_notices(log, 'AvibeTests') == []
+    assert capsys.readouterr().out == ''

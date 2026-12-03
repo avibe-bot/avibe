@@ -4791,7 +4791,7 @@ private final class WebViewLoadProbe: NSObject, WKNavigationDelegate {
         line: UInt = #line
     ) async throws {
         do {
-            let deadline = WebKitReadiness.pageLoadDeadline { [weak self] in
+            let deadline = WebKitReadiness.pageLoadDeadline(page: webView) { [weak self] in
                 self?.finish(with: .failure($0))
             }
             defer { deadline.cancel() }
