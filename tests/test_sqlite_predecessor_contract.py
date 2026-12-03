@@ -16,7 +16,8 @@ import sys
 import pytest
 
 from scripts import sqlite_predecessor_contract as contract
-from tests.migration_helpers import latest_migration_revision
+from alembic.script import ScriptDirectory
+from storage import migrations
 
 pytestmark = pytest.mark.no_sqlite_template
 
@@ -215,7 +216,7 @@ def test_source_fixture_exercises_probe_and_detects_reader_write_loss(tmp_path, 
         assert not summary.exists()
     else:
         proofs = contract.verify_predecessor(fixture_python, tmp_path, expected_version="source-fixture")
-        assert proofs == ((3, 3) if loss is None else (None, None))
+        assert proofs == ((4, 3) if loss is None else (None, None))
         if loss is not None:
             failed_action = "projection-read" if loss == "projection" else "epoch3-read"
             reason = f"Released SQLite reader failed {failed_action} ({loss}); withholding both"
@@ -228,8 +229,9 @@ def test_source_fixture_proves_trace_only_reader_refusal_is_not_a_capability_pas
 
     def unsupported_reader(python, action, home, *, current=False):
         if not current and action == "open":
-            with sqlite3.connect(home / "state/vibe.sqlite") as conn:
-                assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (latest_migration_revision(),)
+            db = home / "state/vibe.sqlite"
+            head = ScriptDirectory.from_config(migrations.alembic_config(db)).get_current_head()
+            contract._require_position(db, head, 4)
             return {"refused": True}
         result = real_probe(Path(sys.executable), action, home, current=True)
         if action == "identity":
@@ -261,7 +263,7 @@ def test_newer_graph_distinguishes_head_refusal_from_epoch3_writer_proof(tmp_pat
         'MIGRATION_COMPATIBILITY = "additive"\n'
         'def upgrade():\n    op.execute("CREATE TABLE fixture_successor (value INTEGER)")\n'
     )
-    real_probe = contract.run_probe
+    installed_dir = migrations.alembic_dir()
     monkeypatch.setattr(migrations, "alembic_dir", lambda: graph)
     fixture_epochs = frozenset({1, 2, 3, 4})
     monkeypatch.setattr(compatibility, "SUPPORTED_COMPATIBILITY_EPOCHS", fixture_epochs)
@@ -271,15 +273,18 @@ def test_newer_graph_distinguishes_head_refusal_from_epoch3_writer_proof(tmp_pat
     admitted_head = case.startswith("admitted-head-")
 
     def source_fixture(python, action, home, *, current=False):
-        if current or admitted_head:
-            with monkeypatch.context() as env:
-                from core import device_channel_release
-                env.setattr(device_channel_release, 'SHIPS_V1', True)
-                for key, value in contract._probe_env(home, tmpdir=os.environ.get('TMPDIR')).items():
-                    env.setenv(key, value)
-                result = contract._probe(action, home)
-        else:
-            result = real_probe(Path(sys.executable), action, home, current=True)
+        with monkeypatch.context() as env:
+            # This is a source-fixture control, not a released-wheel verdict.
+            # The narrow reader must actually refuse the newer epoch on open;
+            # changing just its reported identity would make the test circular.
+            if not current and not admitted_head:
+                reader_epochs = frozenset({1, 2, 3})
+                env.setattr(migrations, 'alembic_dir', lambda: installed_dir)
+                env.setattr(compatibility, 'SUPPORTED_COMPATIBILITY_EPOCHS', reader_epochs)
+                env.setattr(compatibility, 'supported_reader_epochs', lambda: reader_epochs)
+            for key, value in contract._probe_env(home, tmpdir=os.environ.get('TMPDIR')).items():
+                env.setenv(key, value)
+            result = contract._probe(action, home)
         if current and action == "epoch3-seed" and case.endswith("cache-loss"):
             with sqlite3.connect(home / "state/vibe.sqlite") as conn:
                 conn.execute("DELETE FROM session_cache_state")

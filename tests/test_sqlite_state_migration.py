@@ -3846,7 +3846,11 @@ def test_run_migrations_serializes_alembic_context(monkeypatch, tmp_path: Path) 
         *,
         revision: str,
         prune_backups_after_upgrade: bool,
+        cfg=None,
     ) -> None:
+        if cfg is not None:
+            _, binding = cfg.attributes['device_registry_open']
+            assert binding.path == target_db
         assert revision == "head"
         assert prune_backups_after_upgrade is True
         calls.append(target_db)
