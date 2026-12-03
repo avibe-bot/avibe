@@ -49,6 +49,121 @@ final class HealthDataReaderTests: XCTestCase {
         }
     }
 
+    /// Observable contract: before the person taps Allow (and without opening
+    /// Privacy details), the native Health consent sheet renders the target
+    /// instance's name and origin alongside both required disclosures.
+    /// Credible regression: dropping the destination fields from the Form or
+    /// hiding the disclosures behind the details button. Existing coverage only
+    /// checked non-zero view height, screenshots, or bundle-key existence.
+    @MainActor
+    func testNativeConsentSheetShowsTheDestinationAndDisclosuresBeforeAllow() async throws {
+        let destinationName = "Consent Target 7F3A"
+        let destinationOrigin = "https://consent-target-7f3a.example.invalid"
+        let syncToLabel = String(localized: "health.sync_to")
+        let expectedSummary = String.localizedStringWithFormat(String(localized: "health.summary"), destinationName)
+        let allowLabel = String(localized: "health.allow")
+        let detailsOnlyText = String(localized: "health.single_instance")
+        let disclosureKeys = ["health.access_summary", "health.ai_services"]
+        XCTAssertEqual(HealthConsentView.disclosures, disclosureKeys)
+        let expectedDisclosures = disclosureKeys.map { key in
+            (key: key, text: String(localized: String.LocalizationValue(key)))
+        }
+        for (key, text) in expectedDisclosures {
+            XCTAssertNotEqual(text, key, key)
+            XCTAssertFalse(text.isEmpty, key)
+        }
+        XCTAssertNotEqual(syncToLabel, "health.sync_to")
+        XCTAssertTrue(expectedSummary.contains(destinationName), expectedSummary)
+        XCTAssertNotEqual(allowLabel, "health.allow")
+        XCTAssertNotEqual(detailsOnlyText, "health.single_instance")
+
+        let restoreAutomation = try enableConsentAccessibilityAutomation()
+        defer { restoreAutomation() }
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let request = HealthConsentRequest(target: HealthConnectionTarget(
+            accountID: "consent-test-account",
+            instanceID: "consent-test-instance",
+            name: destinationName,
+            origin: destinationOrigin
+        ))
+        var answers: [Bool] = []
+        let host = UIHostingController(rootView: HealthConsentView(request: request, answer: { answers.append($0) }))
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        window.windowLevel = .normal + 1
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+
+        func containsText(_ needle: String, in element: ConsentAccessibilityElement) -> Bool {
+            element.label.contains(needle) || element.value.contains(needle)
+        }
+
+        func hasSyncToDestination(in elements: [ConsentAccessibilityElement]) -> Bool {
+            let combined = elements.contains {
+                !$0.frame.isEmpty && containsText(syncToLabel, in: $0) && containsText(destinationName, in: $0)
+            }
+            let separate = elements.contains { !$0.frame.isEmpty && $0.label == syncToLabel }
+                && elements.contains { !$0.frame.isEmpty && ($0.label == destinationName || $0.value == destinationName) }
+            return combined || separate
+        }
+
+        host.view.setNeedsLayout()
+        var elements: [ConsentAccessibilityElement] = []
+        _ = try await eventually(timeout: .seconds(10)) {
+            window.layoutIfNeeded()
+            elements = consentAccessibilityElements(in: window)
+            let hasAllow = elements.contains {
+                !$0.frame.isEmpty && ($0.identifier == "health.allow" || containsText(allowLabel, in: $0))
+            }
+            let hasOrigin = elements.contains { !$0.frame.isEmpty && containsText(destinationOrigin, in: $0) }
+            let hasSummary = elements.contains { !$0.frame.isEmpty && containsText(expectedSummary, in: $0) }
+            let hasDisclosures = expectedDisclosures.allSatisfy { disclosure in
+                elements.contains { !$0.frame.isEmpty && containsText(disclosure.text, in: $0) }
+            }
+            return hasAllow && hasSyncToDestination(in: elements) && hasOrigin && hasSummary && hasDisclosures
+        }
+
+        let dump = elements.map {
+            "id=\($0.identifier) label=\($0.label) value=\($0.value) frame=\($0.frame)"
+        }.joined(separator: "\n")
+
+        XCTAssertTrue(answers.isEmpty, "Consent must not answer before Allow is tapped")
+        XCTAssertNil(host.presentedViewController, "Privacy details sheet must not be presented before Allow")
+        XCTAssertTrue(
+            elements.contains { !$0.frame.isEmpty && ($0.identifier == "health.allow" || containsText(allowLabel, in: $0)) },
+            "Allow button missing on consent sheet:\n\(dump)"
+        )
+        XCTAssertFalse(
+            elements.contains { containsText(detailsOnlyText, in: $0) },
+            "Privacy-details-only copy should not appear on the main consent sheet:\n\(dump)"
+        )
+        XCTAssertTrue(
+            hasSyncToDestination(in: elements),
+            "Destination name '\(destinationName)' missing from '\(syncToLabel)' row:\n\(dump)"
+        )
+        XCTAssertTrue(
+            elements.contains { !$0.frame.isEmpty && containsText(destinationOrigin, in: $0) },
+            "Destination origin '\(destinationOrigin)' missing on consent sheet:\n\(dump)"
+        )
+        XCTAssertTrue(
+            elements.contains { !$0.frame.isEmpty && containsText(expectedSummary, in: $0) },
+            "Consent summary naming '\(destinationName)' missing on consent sheet:\n\(dump)"
+        )
+        for disclosure in expectedDisclosures {
+            XCTAssertTrue(
+                elements.contains { !$0.frame.isEmpty && containsText(disclosure.text, in: $0) },
+                "Disclosure '\(disclosure.key)' missing before Allow:\n\(dump)"
+            )
+        }
+    }
+
     /// The connect page and its privacy details claim nothing that is untrue on any instance
     /// version a phone can connect to (Product, 11-30): Health connects to organization
     /// instances too, and instances on 3.2.9 keep 30 days and delete the data when Health is
@@ -494,4 +609,88 @@ final class HealthDataReaderTests: XCTestCase {
             XCTAssertEqual(predicate.evaluate(with: span), expected, name)
         }
     }
+
+    @MainActor
+    private func eventually(
+        timeout: Duration = .seconds(5),
+        _ condition: () -> Bool
+    ) async throws -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while !condition() {
+            guard ContinuousClock.now < deadline else { return false }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        return true
+    }
+}
+
+private struct ConsentAccessibilityElement {
+    let identifier: String
+    let label: String
+    let value: String
+    let frame: CGRect
+}
+
+/// Turns on the simulator's accessibility automation, as XCUITest does, and
+/// returns what restores its previous value.
+private func enableConsentAccessibilityAutomation() throws -> () -> Void {
+    let root = ProcessInfo.processInfo.environment["IPHONE_SIMULATOR_ROOT"] ?? ""
+    guard
+        let handle = dlopen(root + "/usr/lib/libAccessibility.dylib", RTLD_NOW)
+            ?? dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW),
+        let isEnabledSymbol = dlsym(handle, "_AXSAutomationEnabled"),
+        let setEnabledSymbol = dlsym(handle, "_AXSSetAutomationEnabled")
+    else {
+        throw NSError(
+            domain: "AccessibilityAutomation",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "libAccessibility is not available."]
+        )
+    }
+    typealias IsEnabled = @convention(c) () -> Int32
+    typealias SetEnabled = @convention(c) (Int32) -> Void
+    let isEnabled = unsafeBitCast(isEnabledSymbol, to: IsEnabled.self)
+    let setEnabled = unsafeBitCast(setEnabledSymbol, to: SetEnabled.self)
+    let previous = isEnabled()
+    setEnabled(1)
+    return { setEnabled(previous) }
+}
+
+@MainActor
+private func consentAccessibilityElements(in root: NSObject) -> [ConsentAccessibilityElement] {
+    var found: [ConsentAccessibilityElement] = []
+    var visited = Set<ObjectIdentifier>()
+    func visit(_ object: NSObject, depth: Int) {
+        guard depth < 64, visited.insert(ObjectIdentifier(object)).inserted else { return }
+        if let view = object as? UIView, view.isHidden || view.alpha <= 0.01 { return }
+        if object.isAccessibilityElement {
+            found.append(ConsentAccessibilityElement(
+                identifier: (object as? UIAccessibilityIdentification)?.accessibilityIdentifier ?? "",
+                label: object.accessibilityLabel ?? "",
+                value: object.accessibilityValue ?? "",
+                frame: object.accessibilityFrame
+            ))
+        }
+        if let children = object.accessibilityElements as? [NSObject], !children.isEmpty {
+            for child in children {
+                visit(child, depth: depth + 1)
+            }
+        } else {
+            let count = object.accessibilityElementCount()
+            if count != NSNotFound, count > 0 {
+                for index in 0..<count {
+                    if let child = object.accessibilityElement(at: index) as? NSObject {
+                        visit(child, depth: depth + 1)
+                    }
+                }
+            }
+        }
+        if let view = object as? UIView {
+            for subview in view.subviews {
+                visit(subview, depth: depth + 1)
+            }
+        }
+    }
+    visit(root, depth: 0)
+    return found
 }
