@@ -8,7 +8,7 @@ import pytest
 
 from core.agent_core.ai.openai_responses import OpenAIResponsesAdapter, build_responses_payload
 from core.agent_core.ai.provider import Done
-from core.agent_core.ai.responses_history import DeltaOutcome, HistoryWitness, LocalLineage, RecoveryWindow, TurnScope
+from core.agent_core.ai.responses_history import DeltaOutcome, HistoryWitness, RecoveryWindow
 from core.agent_core.messages import AssistantMessage, Origin, TextBlock, UserMessage
 from tests.agent_core.ai.test_provider_adapters import _events, _request
 
@@ -117,43 +117,6 @@ def test_signed_reasoning_and_parallel_tool_results_need_exact_ids():
     assert "sensitive-fixture" not in repr(witness)
     assert HistoryWitness.record(full, []) is None
     assert HistoryWitness.record(full, [output[1], output[1]]) is None
-
-
-@pytest.mark.parametrize(
-    "field",
-    ["session", "branch", "source", "model", "account", "generation", "registration_epoch", "credential_version"],
-)
-def test_changing_scope_discards_the_last_witness_even_with_identical_history(field):
-    scope = TurnScope(
-        "session", "branch", "source", "model-x", "account", "generation-a", "registration-a", "credential-1"
-    )
-    lineage = LocalLineage()
-    witness = HistoryWitness.record(payload([user("first")]), payload([assistant("second")])["input"])
-    first = lineage.begin(scope)
-    assert first.previous is None
-    assert lineage.complete(first, scope, witness)
-    changed = lineage.begin(replace(scope, **{field: "different"}))
-    assert changed.previous is None
-    assert lineage.begin(scope).previous is None
-
-
-def test_only_the_last_completed_turn_survives_a_late_terminal_or_cancel():
-    scope = TurnScope("s", "b", "r", "m", "account", "socket", "reg", "v1")
-    lineage = LocalLineage()
-    witness = HistoryWitness.record(payload([user("one")]), payload([assistant("two")])["input"])
-    first = lineage.begin(scope)
-    second = lineage.begin(scope)
-    assert not lineage.complete(first, scope, witness)
-    assert lineage.complete(second, scope, witness)
-    assert not lineage.complete(second, scope, None)  # duplicate terminal must not change committed history
-    third = lineage.begin(scope)
-    assert third.previous is witness
-    assert not lineage.complete(third, replace(scope, generation="later"), witness)
-    fourth = lineage.begin(scope)
-    assert fourth.previous is None
-    lineage.clear()
-    assert not lineage.complete(fourth, scope, witness)
-    assert lineage.begin(scope).previous is None
 
 
 def test_a_changed_route_needs_new_admission_even_for_a_known_pre_write_rejection():

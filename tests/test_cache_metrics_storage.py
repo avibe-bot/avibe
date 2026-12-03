@@ -87,6 +87,7 @@ def test_cache_view_reads_observed_rows_and_ignores_scalar_optional_json(state_d
         "previous_input_tokens": 100,
         "writes_by_ttl": {"5m": 10},
         "thread_attempts": [{"mode": "continue", "body_bytes": 450, "full_bytes": 8000}],
+        "responses_frames": [{"mode":"continue", "input_items":1, "client_body_bytes":230, "engine_create_bytes":181}],
         "successful_wires": [{"body_bytes": 450, "source_id": "src_fixture001", "source_kind": "subscription"}],
         "cache_write_basis": "reported",
         "causes": [],
@@ -118,13 +119,15 @@ def test_cache_view_reads_observed_rows_and_ignores_scalar_optional_json(state_d
         conn.commit()
 
     result = run_read_only_query(
-        "select request_id, purpose, idle_s, classification, data_basis, input_tokens, cache_write_basis, writes_by_ttl, thread_attempts "
+        "select request_id, purpose, idle_s, classification, data_basis, input_tokens, cache_write_basis, writes_by_ttl, thread_attempts, responses_frames "
         "from cache_requests order by request_id",
         db_path=state_db, page_request=PageRequest(), user_context=instance_owner_context(),
     )
     by_id = {row["request_id"]: row for row in result.rows}
     assert json.loads(by_id['m-observed']['thread_attempts']) == cache['thread_attempts']
     assert by_id['m-scalar']['thread_attempts'] is None
+    assert json.loads(by_id['m-observed']['responses_frames']) == cache['responses_frames']
+    assert by_id['m-scalar']['responses_frames'] is None
     uploads = run_read_only_query('select request_id, successful_wires from request_uploads', db_path=state_db,
                                   page_request=None, user_context=instance_owner_context()).rows
     assert {row['request_id'] for row in uploads} == set(by_id)

@@ -1660,6 +1660,8 @@ def request_credential_values(endpoint: ModelEndpoint) -> tuple[str, ...]:
     """Return endpoint credentials that may appear in transport diagnostics."""
 
     values = [endpoint.token] if endpoint.token else []
+    if endpoint.native_responses_grant:
+        values.append(endpoint.native_responses_grant)
     for name, value in endpoint.request_headers.items():
         if _is_sensitive_key(str(name)):
             values.append(str(value))

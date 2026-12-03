@@ -61,65 +61,6 @@ class HistoryWitness:
         return None if pending else self.count
 
 
-@dataclass(frozen=True, repr=False)
-class TurnScope:
-    # Local comparison only. The engine/gateway assigns and validates the serving account and epoch.
-    session: str
-    branch: str
-    source: str
-    model: str
-    account: str
-    generation: str
-    registration_epoch: str
-    credential_version: str
-
-    def known(self) -> bool:
-        return all(
-            (
-                self.session,
-                self.branch,
-                self.source,
-                self.model,
-                self.account,
-                self.generation,
-                self.registration_epoch,
-                self.credential_version,
-            )
-        )
-
-
-@dataclass(frozen=True, eq=False, repr=False)
-class _Started:
-    scope: TurnScope
-    previous: HistoryWitness | None
-
-
-class LocalLineage:
-    """One branch's single-use history witness. A concurrent begin invalidates the older turn."""
-
-    def __init__(self) -> None:
-        self._started: _Started | None = None
-        self._last: tuple[TurnScope, HistoryWitness] | None = None
-
-    def clear(self) -> None:
-        self._started = self._last = None
-
-    def begin(self, scope: TurnScope) -> _Started:
-        previous = self._last[1] if self._last and self._last[0] == scope else None
-        self._last = None
-        self._started = _Started(scope, previous)
-        return self._started
-
-    def complete(self, started: _Started, scope: TurnScope, witness: HistoryWitness | None) -> bool:
-        if self._started is not started:
-            return False
-        self.clear()
-        if not scope.known() or scope != started.scope or witness is None:
-            return False
-        self._last = (scope, witness)
-        return True
-
-
 class DeltaOutcome(Enum):
     # Internal decisions, not codes to derive from provider frames, statuses or close reasons.
     NOT_SENT = auto()
