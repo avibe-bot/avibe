@@ -206,26 +206,65 @@ final class SystemScheduleTests: XCTestCase {
     func testAClaimedRemovalIsDurableInTheTurnItIsDecided() async throws {
         let (directory, store) = try makeStore()
         defer { try? FileManager.default.removeItem(at: directory) }
+        let ledgerURL = directory.appendingPathComponent("ledger.json")
         let owner = try XCTUnwrap(store.managementOwner(accountID: "account-1"))
         var clock = now
         let platform = SystemSchedulePlatformSpy()
         let coordinator = SystemScheduleCoordinator(platform: platform, store: store, now: { clock })
         let context = claimedContext(owner: owner)
         await scheduled(coordinator, context: context)
+        let cleanupSuspended = expectation(description: "platform cleanup suspended before ledger close")
+        platform.suspendCancelAfterWrite = true
+        platform.onCancelSuspended = { cleanupSuspended.fulfill() }
         var admitted = 0
+        var lifecycleAtAdmission: StoredSystemSchedule.Lifecycle?
+        var cancelCallsAtAdmission: Int?
+        var cancelWriteCallsAtAdmission: Int?
         let cancel = Task { @MainActor in
-            await coordinator.cancel(self.makeCancelRequest(), context: context,
-                deadline: self.now.addingTimeInterval(1), onAdmitted: { admitted += 1 }, stillCurrent: { true })
+            await coordinator.cancel(
+                self.makeCancelRequest(),
+                context: context,
+                deadline: self.now.addingTimeInterval(1),
+                onAdmitted: {
+                    admitted += 1
+                    cancelCallsAtAdmission = platform.cancelCalls
+                    cancelWriteCallsAtAdmission = platform.cancelWriteCalls
+                    let reader = FileSystemSystemScheduleStore(fileURL: ledgerURL)
+                    lifecycleAtAdmission = reader.record(
+                        operationID: "operation-1",
+                        instanceID: "instance-1",
+                        owner: owner
+                    )?.lifecycle
+                    clock = self.now.addingTimeInterval(2)
+                },
+                stillCurrent: { true }
+            )
         }
-        await Task.yield()
-        let reader = FileSystemSystemScheduleStore(fileURL: directory.appendingPathComponent("ledger.json"))
-        XCTAssertEqual(reader.record(operationID: "operation-1", instanceID: "instance-1", owner: owner)?.lifecycle,
-                       .managedCleanupPending, "durable before its cleanup is queued")
+        await fulfillment(of: [cleanupSuspended], timeout: 3)
         XCTAssertEqual(admitted, 1)
-        clock = now.addingTimeInterval(2)
+        XCTAssertEqual(cancelCallsAtAdmission, 0, "no OS removal is started before admission is durable")
+        XCTAssertEqual(cancelWriteCallsAtAdmission, 0, "no OS removal write precedes durable admission")
+        XCTAssertEqual(
+            lifecycleAtAdmission,
+            .managedCleanupPending,
+            "durable before its cleanup is queued"
+        )
+        let readerWhileSuspended = FileSystemSystemScheduleStore(fileURL: ledgerURL)
+        XCTAssertEqual(
+            readerWhileSuspended.record(operationID: "operation-1", instanceID: "instance-1", owner: owner)?.lifecycle,
+            .managedCleanupPending,
+            "still pending on disk until platform cleanup completes"
+        )
+        platform.resumeCancel()
         let receipt = await cancel.value
         XCTAssertEqual(receipt.state, .cancelled)
         XCTAssertEqual(platform.cancelWriteCalls, 1)
+        let readerAfterCleanup = FileSystemSystemScheduleStore(fileURL: ledgerURL)
+        XCTAssertEqual(
+            readerAfterCleanup.record(operationID: "operation-1", instanceID: "instance-1", owner: owner)?.lifecycle,
+            .closedRemoved,
+            "closed on disk once platform cleanup completes"
+        )
     }
 
     /// The deadline is read after the cancel's checks and ledger read: a
