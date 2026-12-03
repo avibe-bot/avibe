@@ -57,7 +57,7 @@ def update_hold(*, include_since: bool = False) -> dict[str, Any] | None:
     try:
         status = device_cutover_handoff.local_status()
     except Exception:
-        return {"reason": FALLBACK_HOLD_REASON}
+        return {"reason": FALLBACK_HOLD_REASON} if device_cutover_handoff._has_device_data() else None
     if status is None:
         return None
     try:
@@ -68,6 +68,8 @@ def update_hold(*, include_since: bool = False) -> dict[str, Any] | None:
         # registry_link_target_missing) means cutover is not confirmed paired.
         pass
 
+    if not device_cutover_handoff._has_device_data():
+        return None
     reason = str(status["reason"])
     blocker = status.get("last_observed_blocker")
     blocker_reason = blocker.get("reason") if isinstance(blocker, Mapping) else None
@@ -119,7 +121,15 @@ async def update_hold_async(*, timeout: float = HOLD_READ_TIMEOUT_SECONDS) -> di
     try:
         return await asyncio.wait_for(asyncio.to_thread(update_hold), timeout=timeout)
     except Exception:
-        return {"reason": FALLBACK_HOLD_REASON}
+        # A timeout is not evidence of device data. Retain the fallback only
+        # if the independent, non-waiting data probe can establish it.
+        from vibe.device_cutover_handoff import _has_device_data
+        try:
+            if await asyncio.wait_for(asyncio.to_thread(_has_device_data), timeout=timeout):
+                return {"reason": FALLBACK_HOLD_REASON}
+        except Exception:
+            pass
+        return None
 
 
 def hold_upgrade_result(hold: Mapping[str, Any], running_version: str | None) -> dict[str, Any]:

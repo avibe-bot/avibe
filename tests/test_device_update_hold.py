@@ -17,6 +17,7 @@ from vibe import api, cli, device_cutover_handoff, device_update_hold, runtime, 
 def _enable_switch(monkeypatch: pytest.MonkeyPatch, status: dict | None, *, cut_state: str = "pre_cut", token: str | None = "1700000000.0") -> None:
     monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
     monkeypatch.setattr(device_cutover_handoff, "local_status", lambda: status)
+    monkeypatch.setattr(device_cutover_handoff, "_has_device_data", lambda: True)
     monkeypatch.setattr(device_cutover_handoff, "cut_state", lambda **_kw: cut_state)
     monkeypatch.setattr(runtime, "process_start_token", lambda _pid: token)
 
@@ -114,6 +115,7 @@ def test_update_hold_names_process_only_when_verified_and_readable(monkeypatch: 
 def test_update_hold_preserved_when_cut_state_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
     monkeypatch.setattr(device_cutover_handoff, "local_status", lambda: {"reason": "registry_phase_unknown"})
+    monkeypatch.setattr(device_cutover_handoff, "_has_device_data", lambda: True)
     monkeypatch.setattr(
         device_cutover_handoff,
         "cut_state",
@@ -125,7 +127,8 @@ def test_update_hold_preserved_when_cut_state_raises(monkeypatch: pytest.MonkeyP
 def test_update_hold_async_fails_closed_on_timeout_or_exception_when_switch_on(monkeypatch: pytest.MonkeyPatch) -> None:
     import time
 
-    # Switch on + timeout -> fail closed without naming a process
+    monkeypatch.setattr(device_cutover_handoff, "_has_device_data", lambda: True)
+    # Switch on + timeout on a populated home -> fail closed without naming a process
     monkeypatch.setattr(device_channel_release, "SHIPS_V1", True)
     monkeypatch.setattr(device_update_hold, "update_hold", lambda: time.sleep(0.2))
     assert asyncio.run(device_update_hold.update_hold_async(timeout=0.02)) == {"reason": "waiting_for_admission"}

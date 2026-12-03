@@ -528,6 +528,47 @@ def test_guarded_health_store_visibility_and_first_start(tmp_path, monkeypatch, 
 
 
 @pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('seed_phase', ['empty-file', 'pair-local'])
+def test_retained_service_waits_only_for_populated_home(tmp_path, monkeypatch, tagged_device_seed, seed_phase):
+    import shutil
+    from types import SimpleNamespace
+    import main
+    from tests.fake_pid_helpers import fake_pid
+    from vibe import device_start_messages
+
+    home = tmp_path / 'retained-home'
+    shutil.copytree(tagged_device_seed(seed_phase), home)
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    registry = paths.get_sqlite_state_path()
+    private = registry.parent / 'mobile/mobile.sqlite3'
+    before = private.stat().st_ino, private.read_bytes()
+    retained = handoff.processes.Generation(fake_pid(), '1234.5', 'service')
+    monkeypatch.setattr(handoff, 'previous_service', lambda: {retained})
+    monkeypatch.setattr(handoff.processes, 'discover', lambda *, retained, **_: set(retained))
+    monkeypatch.setattr(handoff.processes.Generation, 'exited', lambda _: False)
+    clock = [100.0]
+    monkeypatch.setattr(handoff, 'time', SimpleNamespace(monotonic=lambda: clock[0],
+                        sleep=lambda t: clock.__setitem__(0, clock[0] + t)))
+    populated = seed_phase == 'pair-local'
+    if not populated:
+        V2Config.default().save()
+    try:
+        with main._shipping_preparation() as prepare:
+            prepare(V2Config.load())
+        assert (clock[0] >= 100 + handoff._DRAIN_SECONDS) if populated else clock[0] == 100
+        assert (private.stat().st_ino, private.read_bytes()) == before
+        assert handoff.cut_state() == 'predecessor'
+        with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
+            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261201_0106',)]
+        assert handoff._status_path().exists() == populated
+        assert bool(device_start_messages.format_handoff_message(handoff.local_status())) == populated
+        assert bool(device_update_hold.update_hold()) == populated
+    finally:
+        if runtime.current_process_owns_service_instance():
+            runtime.release_service_instance_lock()
+
+
+@pytest.mark.no_sqlite_template
 def test_lazy_ensure_stays_at_parent_until_service_moves_empty_home(tmp_path, monkeypatch):
     from storage import db as factory
     from storage.compatibility import read_compatibility_epoch

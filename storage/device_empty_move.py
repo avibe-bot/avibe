@@ -3,7 +3,8 @@ import sqlite3
 import stat
 from pathlib import Path
 
-from storage.device_cutover import MAIN_TABLES, _registered
+from storage.device_cutover import MAIN_TABLES, PREFIX, _registered
+from storage.device_private_namespace import TABLES as SEALED_PRIVATE
 
 
 def released_health_absent(registry: Path) -> bool:
@@ -41,34 +42,39 @@ def released_health_protected(registry, *, uncertain=True):
                 continue
             with closing(sqlite3.connect(private.absolute().as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
                 db.execute('BEGIN')
-                if any(db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone() for table in ('devices', 'health_days')):
-                    return True
+                tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+                for name in ('devices', 'health_days'):
+                    table = name if name in tables else SEALED_PRIVATE[name]
+                    if table in tables and db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone():
+                        return True
+                    if uncertain and table not in tables:
+                        return True
         except (sqlite3.DatabaseError, OSError):
             if uncertain:
                 return True
     return False
 
 
-def has_device_data(registry, *, uncertain=True):
-    """A visibility decision for pre-move startup; never admission to a writer."""
+def has_device_data(registry):
+    """Positive evidence for device-only waits and messages. Never seal admission."""
     from contextlib import closing
-    if released_health_protected(registry, uncertain=uncertain):
-        return True
     try:
+        if released_health_protected(registry, uncertain=False):
+            return True
         with closing(sqlite3.connect(registry.absolute().as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
             db.execute('BEGIN')
-            return _main_data_present(db, count_cut_receipt=uncertain)
-    except (sqlite3.DatabaseError, OSError):
+            return _main_data_present(db)
+    except (sqlite3.DatabaseError, OSError, RuntimeError, ValueError):
         # Missing/busy/unreadable main alone is not positive device evidence.
         return False
 
 
-def _main_data_present(db, *, count_cut_receipt):
+def _main_data_present(db):
     names = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type IN ('table','view')")}
     return any(t in names and db.execute(f'SELECT 1 FROM {t} LIMIT 1').fetchone()
-               for t in (*MAIN_TABLES, 'device_health_links')) or bool('state_meta' in names and db.execute(
-        "SELECT 1 FROM state_meta WHERE (? AND key='device.storage.cut.v1') OR key='device_channel_queue_incarnation_v1' "
-        "OR key GLOB 'device.health.source.v1:*' LIMIT 1", (count_cut_receipt,)).fetchone())
+               for t in (*MAIN_TABLES, *(PREFIX + t for t in MAIN_TABLES), 'device_health_links')) or bool('state_meta' in names and db.execute(
+        "SELECT 1 FROM state_meta WHERE key='device_channel_queue_incarnation_v1' "
+        "OR key GLOB 'device.health.source.v1:*' LIMIT 1").fetchone())
 
 
 def both_siblings_absent(registry):

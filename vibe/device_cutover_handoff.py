@@ -677,7 +677,7 @@ def stopped_generations() -> set[processes.Generation]:
             refusal = processes.CoverageUnknown()
         if refusal is None:
             return {g for g in retained if g.role == 'service' or g.pid == records['ui']}
-    if _restart_has_data():
+    if _has_device_data():
         _status('coverage_unknown', blocker=refusal.blocker)
     raise refusal
 
@@ -687,14 +687,14 @@ def wait_for_stopped(generations: set[processes.Generation]) -> None:
     try:
         for generation in sorted(generations, key=lambda item: (item.role, item.pid)):
             if not generation.exited():
-                if _restart_has_data():
+                if _has_device_data():
                     _status('waiting_for_previous_' + generation.role, generation)
                 while not generation.exited():
                     if time.monotonic() >= deadline:
                         return  # Not an exit proof. The candidate must rediscover.
                     time.sleep(0.1)
     except processes.CoverageUnknown as exc:
-        if _restart_has_data():
+        if _has_device_data():
             _status('coverage_unknown', blocker=exc.blocker)
         raise
 
@@ -726,28 +726,18 @@ class _RequestRestart(_Abandon):
         self.records, self.generations = records, generations
 
 
-def _restart_has_data():
-    """Only affirmative evidence may change an ordinary restart. Not seal admission."""
+def _has_device_data():
+    """Positive evidence governs waits/diagnostics, never permission to seal."""
     from storage.device_empty_move import has_device_data
-    try:
-        return has_device_data(paths.get_sqlite_state_path(), uncertain=False)
-    except Exception:
-        # A diagnostic probe cannot veto the ordinary stop, including when an
-        # opener or a registry alias cannot supply a usable read at all.
-        return False
+    return has_device_data(paths.get_sqlite_state_path())
 
 
 def restart_needs_handoff():
     """Select the stop plan only; the starting service independently guards every seal."""
     try:
-        return cut_state(budget_seconds=0) in ('initial', 'uninitialized', 'predecessor') and _restart_has_data()
+        return cut_state(budget_seconds=0) in ('initial', 'uninitialized', 'predecessor') and _has_device_data()
     except Exception:
         return False
-
-
-def _has_device_data():
-    from storage.device_empty_move import has_device_data
-    return has_device_data(paths.get_sqlite_state_path())
 
 
 def _drain(previous: set[processes.Generation]) -> None:
@@ -761,8 +751,9 @@ def _drain(previous: set[processes.Generation]) -> None:
         # outlive their records. Do not signal them or discard their identity.
         current = min(live, key=lambda item: (item.role, item.pid))
         if current != announced:
-            if _has_device_data():
-                _status('waiting_for_previous_' + current.role, current)
+            if not _has_device_data():
+                raise _Abandon('waiting_for_previous_' + current.role, current)
+            _status('waiting_for_previous_' + current.role, current)
             announced = current
         if time.monotonic() >= next_check:
             # Status can keep naming a retiring P long after the real UI PID
@@ -864,7 +855,7 @@ def _reconciled_storage(held, gate, borrow, previous):
 
     try:
         held.enter_context(MigrationFileLock(migration_lock_path_for(paths.get_sqlite_state_path()),
-                                             timeout_seconds=_DRAIN_SECONDS))
+                                             timeout_seconds=_DRAIN_SECONDS if _has_device_data() else 0))
     except MigrationLockTimeout:
         raise _Abandon('waiting_for_admission') from None
     check_exclusion()
@@ -887,7 +878,9 @@ def _reconciled_storage(held, gate, borrow, previous):
     token = admission._completed_handoff.set(guard)
     try:
         guard.require_live()
-        _status('sealing')
+        visible = _has_device_data()
+        if visible:
+            _status('sealing')
         from storage.device_cutover import verify_sealed_source
 
         if phase in ('main', 'sealed'):
@@ -904,7 +897,8 @@ def _reconciled_storage(held, gate, borrow, previous):
         admission._completed_handoff.reset(token)
         for db in guard._registries:
             db.close()
-    _status('waiting_for_new_listener')
+    if visible:
+        _status('waiting_for_new_listener')
 
 
 def current_guard():
@@ -990,8 +984,9 @@ def _admitted_start(previous: set[processes.Generation]):
             try:
                 gate = held.enter_context(admission.CutoverUILease())
             except MigrationLockTimeout:
-                if phase in ('main', 'sealed') or _has_device_data():
-                    _status('waiting_for_admission')
+                if phase not in ('main', 'sealed') and not _has_device_data():
+                    raise _Abandon('waiting_for_admission') from None
+                _status('waiting_for_admission')
                 held.close()  # End the borrow, not the lifetime lock.
                 require_service_owner()
                 runtime.release_service_instance_lock(verify_owner=True)

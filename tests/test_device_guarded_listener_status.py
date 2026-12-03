@@ -23,7 +23,7 @@ from vibe import api, cli, device_cutover_handoff as handoff, device_listener_re
 @pytest.mark.asyncio
 @pytest.mark.parametrize('replacement', [None, 'other-reason', 'other-start'])
 async def test_guarded_start_retires_wait_without_a_status_or_version_read(tmp_path, monkeypatch, capsys, replacement):
-    released_home(tmp_path, 'v3.2.10', monkeypatch, 'released_health_phone.py', 'empty-file')
+    released_home(tmp_path, 'v3.2.10', monkeypatch, 'released_health_phone.py', 'pair')
     config = V2Config.default()
     config.save()
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
@@ -69,3 +69,47 @@ async def test_guarded_start_retires_wait_without_a_status_or_version_read(tmp_p
                 assert json.loads(capsys.readouterr().out).get('device_upgrade') is None
             finally:
                 await service.stop()
+
+
+@pytest.mark.no_sqlite_template
+@pytest.mark.asyncio
+@pytest.mark.parametrize('phase', ['empty-file', 'pair'])
+async def test_real_guard_through_pair_and_listener_only_announces_populated_home(tmp_path, monkeypatch, tagged_device_seed, phase):
+    import shutil
+    from config import paths
+    from storage import device_cutover as cut
+    from vibe import device_start_messages, device_update_hold
+
+    home = tmp_path / 'sealing-instance'
+    shutil.copytree(tagged_device_seed(phase), home)
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    if phase == 'empty-file':
+        V2Config.default().save()
+    config = V2Config.load()
+    monkeypatch.setattr(api, 'get_version_info', lambda: {'current': 'fixture'})
+    populated = phase == 'pair'
+    def observe(*, paired):
+        record = handoff.local_status()
+        assert handoff._status_path().exists() == populated
+        assert bool(device_start_messages.format_handoff_message(record)) == populated
+        assert bool(device_update_hold.update_hold()) == (populated and not paired)
+        if populated:
+            assert record['reason'] == ('waiting_for_new_listener' if paired else 'sealing')
+
+    original = cut._record
+    pair_writes = []
+    def before_commit(db, record):
+        if record['phase'] == 'paired':
+            assert handoff.cut_state() != 'paired'
+            assert record['file'] is not None and not record.get('empty_move')
+            assert handoff.current_guard() is not None
+            observe(paired=False)
+            pair_writes.append(True)
+        return original(db, record)
+    monkeypatch.setattr(cut, '_record', before_commit)
+    with serving_paired_origin(monkeypatch, config) as (origin, controller):
+        assert pair_writes == [True] and handoff.cut_state() == 'paired'
+        assert paths.get_sqlite_state_path().is_relative_to(home) and controller.device_staged_generation
+        observe(paired=True)
+        async with httpx.AsyncClient(base_url=origin, trust_env=False) as client:
+            assert (await client.get('/api/version')).json()['device_channel'] == 1
