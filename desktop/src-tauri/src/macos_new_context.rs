@@ -114,7 +114,10 @@ unsafe extern "C-unwind" fn decide_policy(
         handler.call((WKNavigationActionPolicy::Cancel,));
         return;
     }
-    if let Some(url) = url.as_ref().filter(|url| should_download || url.as_str() == "about:srcdoc") {
+    if let Some(url) = url
+        .as_ref()
+        .filter(|url| should_download || url.as_str() == "about:srcdoc")
+    {
         if let Some(policy) = crate::instance_downloads::macos::action(webview, action, url, should_download) {
             handler.call((policy,));
             return;

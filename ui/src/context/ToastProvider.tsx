@@ -1,5 +1,5 @@
 import React, { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
-import i18n from '../i18n';
+import i18n from 'i18next';
 import { AlertTriangle, CheckCircle, XCircle, X } from 'lucide-react';
 
 import { canAnimate, motionTiming, playFlip, prefersReducedMotion, readMotionMs, readMotionNumber, releaseVelocity, springTiming, trackGesture, type GestureSample } from '../lib/motion';

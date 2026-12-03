@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import '../i18n';
 import { ToastProvider } from './ToastProvider';
 import { useToast } from './ToastContext';
 
