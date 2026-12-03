@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import shutil
 import time
 from types import SimpleNamespace
 
@@ -13,7 +14,7 @@ from core.handlers import device_schedule as service, device_schedule_recovery a
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as registry, device_request_store as queue
 from storage.db import get_cached_sqlite_engine
-from storage.mobile_store import MobileStore
+from storage.mobile_store import mobile_store_path
 from storage.models import agent_runs, agent_sessions
 from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
 from tests.test_device_channel_schedule_flow import create, flow as flow, paired_store
@@ -22,27 +23,29 @@ from vibe.authorization import AuthorizationContext
 
 
 @pytest.mark.asyncio
-async def test_switched_scheduler_does_not_spend_a_released_callback(monkeypatch):
-    from core import device_channel_release
+async def test_switched_scheduler_does_not_spend_a_released_callback(monkeypatch, tmp_path, tagged_device_seed):
     from storage import mobile_store, device_link_read_proof
-    from tests.test_mobile_health import IDENTITY
     from unittest.mock import AsyncMock, Mock
 
     from storage.importer import ensure_sqlite_state
+    released = tagged_device_seed('cancelled-callback')
+    home = tmp_path / 'scheduler-instance'
+    shutil.copytree(released, home)
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    request_id = json.loads((released.parent / 'cancelled-request.json').read_text())
+    private = mobile_store_path()
+    assert private.is_relative_to(home) and not private.samefile(released / 'state/mobile/mobile.sqlite3')
     ensure_sqlite_state()
     before_runs = runs()
-    old = MobileStore()
-    req, _ = old.create_request('health.connect', IDENTITY, callback_session='waiting-session')
-    old.cancel_request(req['id'])
     def saved():
         # Observe the released file read-only, independently of either product opener.
         from contextlib import closing
         import sqlite3
-        with closing(sqlite3.connect(old.path.as_uri() + '?mode=ro', uri=True)) as db:
-            return tuple(db.execute('SELECT callback_run, callback_state FROM requests WHERE id=?', (req['id'],)).fetchone())
+        with closing(sqlite3.connect(private.as_uri() + '?mode=ro', uri=True)) as db:
+            return tuple(db.execute('SELECT callback_run, callback_state FROM requests WHERE id=? AND callback_session=?',
+                                    (request_id, 'waiting-session')).fetchone())
     before = saved()
     assert before[0] and before[1] == 'pending'
-    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     monkeypatch.setattr(mobile_store, 'mobile_job_mode', lambda: pytest.fail('probed the released store'))
     monkeypatch.setattr(device_link_read_proof, 'has_witness', lambda: False)
     svc = scheduled_tasks.ScheduledTaskService.__new__(scheduled_tasks.ScheduledTaskService)

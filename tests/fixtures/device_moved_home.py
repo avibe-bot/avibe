@@ -21,7 +21,8 @@ def tagged_device_seed(tmp_path_factory):
     @lru_cache(maxsize=None)  # Finite phase allowlist below; never recreate a seed directory.
     def seed(phase):
         assert phase in ('pair', 'empty-file', 'callback-request', 'clear-enrollment', 'catalog-current',
-                         'catalog-expired', 'audited-enrollment', 'notice-debt', 'index-reserved', 'index-committed')
+                         'catalog-expired', 'audited-enrollment', 'notice-debt', 'index-reserved', 'index-committed',
+                         'cancelled-callback')
         home = root / phase
         home.mkdir(mode=0o700)
         run_phone(tree, home, phase)  # tagged writer exits before copying

@@ -142,12 +142,16 @@ def main(tree: Path, home: Path, phase: str):
             assert not db.execute('SELECT 1 FROM requests WHERE id=?', (by_case['collected'],)).fetchone()
         (home/'notice-inputs.json').write_text(json.dumps({'by_case': by_case, 'now': now}))
         return
-    if phase in ('empty-file', 'callback-request'):
+    if phase in ('empty-file', 'callback-request', 'cancelled-callback'):
         from storage.importer import ensure_sqlite_state
         ensure_sqlite_state()
         store = mobile_store.MobileStore()
         if phase == 'callback-request':
             store.create_request('health.connect', owner, callback_session='original')
+        elif phase == 'cancelled-callback':
+            request, _ = store.create_request('health.connect', owner, callback_session='waiting-session')
+            store.cancel_request(request['id'])
+            (home / 'cancelled-request.json').write_text(json.dumps(request['id']))
         return
     if phase in {'pair', 'pair-local', 'pair-ended', 'pair-signed-null', 'pending-connect'}:
         if phase in {'pair-local', 'pair-signed-null'}:
