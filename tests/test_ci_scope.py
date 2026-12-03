@@ -113,7 +113,7 @@ def test_mode_declares_exact_coverage_even_for_docs(mode):
 def fixture(mode, gate, paths=("ui/src/App.tsx",)):
     plan = make_plan(mode, scope(*paths))
     jobs = FAST | PR_TESTS | HEAVY | GATES.keys() if gate == "master-full-backstop" else GATES[gate]
-    shards = unit_shards(False)
+    shards = unit_shards(mode=mode)
     needs = {
         "changes": {
             "result": "success",
@@ -208,7 +208,7 @@ def test_real_unit_matrix_evidence_count_matches_pr_and_master():
     from scripts.ci_scenario_evidence import matrix_size
 
     job = workflow()['jobs']['unit-test-shards']
-    assert matrix_size(job, mode='PR') == 12
+    assert matrix_size(job, mode='PR') == 15
     assert matrix_size(job, mode='MASTER_FULL') == 24
 
 
@@ -460,8 +460,8 @@ def test_real_scope_cli_routes_docs_and_advisory_ios_from_the_same_git_diff(tmp_
     }.get(path, set())
     assert routed['portfolio'] == 'true' and routed['sensitive'] == str(bool(extras)).lower()
     assert {k for k, v in json.loads(routed['dispatch_jobs']).items() if v == 'run'} == LINUX | extras
-    assert json.loads(routed['unit_shards']) == list(range(12))
-    assert json.loads(routed['unit_total']) == [12]
+    assert json.loads(routed['unit_shards']) == list(range(15))
+    assert json.loads(routed['unit_total']) == [15]
     assert json.loads(routed['unit_python']) == ['3.12']
     assert routed['advisory_ios'] == 'skip'
     assert outputs['native_path_receipt'] == ''
@@ -945,9 +945,9 @@ def test_portfolio_aggregate_rejects_missing_cancelled_skipped_or_red(gate):
         verify(gate, {k: v for k, v in needs.items() if k != min(jobs)})
     if gate == 'fast-gate':
         for key, bad_value in (
-            ('unit_shards', json.dumps(list(range(11)))),
-            ('unit_shards', json.dumps([0, *range(11)])),
-            ('unit_total', json.dumps([11])),
+            ('unit_shards', json.dumps(list(range(14)))),
+            ('unit_shards', json.dumps([0, *range(14)])),
+            ('unit_total', json.dumps([14])),
             ('unit_python', json.dumps(['3.15'])),
         ):
             mutated = copy.deepcopy(needs)
