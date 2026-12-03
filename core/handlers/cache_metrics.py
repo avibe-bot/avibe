@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
 
+from storage.cache_window import DEFAULT_LOOKBACK_HOURS, cache_window_sql, freshness_sql
 from storage.cache_metrics import count, object_value, seconds
 from .model_hub.pricing import (
     Cost, PriceTable, context_tier_price, context_tier_size, load_price_table, row_cost,
@@ -263,8 +264,21 @@ def summarize(rows: Sequence[Mapping[str, Any]], events: Sequence[Mapping[str, A
     }
 
 
-def report(*, since: datetime, until: datetime, session_id: str | None, model: str | None, user_context, db_path: Path) -> dict[str, Any]:
+def report(*, since: datetime, until: datetime, session_id: str | None, model: str | None, user_context,
+           db_path: Path, creation_window: bool = False, lookback_hours: int = DEFAULT_LOOKBACK_HOURS) -> dict[str, Any]:
     from storage.read_only_query import run_read_only_query
+
+    if creation_window:
+        def query(sql: str):
+            return run_read_only_query(sql, page_request=None, db_path=db_path, user_context=user_context).rows
+
+        rows = query(cache_window_sql(since, until, session_id=session_id, model=model, lookback_hours=lookback_hours))
+        events = query(freshness_sql(since, until, session_id))
+        if model and not session_id:
+            sessions = {row['session_id'] for row in rows}
+            events = [event for event in events if event['session_id'] in sessions]
+        return {"window_clock": "creation time; idle/classification still uses request start", "lookback_hours": lookback_hours,
+                "since": since.isoformat(), "until": until.isoformat(), **summarize(rows, events, cached_prices(db_path.parent))}
 
     def literal(value: str) -> str:
         return "'" + value.replace("'", "''") + "'"

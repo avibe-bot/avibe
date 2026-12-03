@@ -147,7 +147,14 @@ or two more hours of activity. After that the goal is shown again and the line i
 marked `possibly stale`. `last` is the first sentence of the latest reply.
 `waits` lists the Session's armed Watches and Tasks and the Sessions it
 dispatched that are still open. Text from conversations is redacted as in the
-transcript, and nothing in a row comes from a model call.
+transcript, and nothing in a row comes from a model call. An unnamed message
+Task shows a short preview instead of its ID. A permanent Bot Session has no
+`from`: a message to a Bot does not start its Session.
+
+`--bot` also lists dispatched Sessions that have answered but are still live or
+were active in the last 6 hours (24 with `--all`). Matters come from the Bot’s
+open-matters index in `AGENTS.md`; one bullet can list several `name: target`
+entries separated by semicolons.
 
 `vibe who set` writes only the caller Session's own line; a line is what a Session
 says about itself. Like the other Bot commands, `vibe who` is available to the
@@ -508,6 +515,16 @@ vibe data cache
 vibe data cache --since 30d --until 2026-10-31T00:00:00Z
 vibe data cache --session-id sesk8m4q2p7x --model claude-opus-5-5
 ```
+
+The default window is by request **start** and may read the full history. For a bounded report, count requests by the **creation** time of their response or audit row instead:
+
+```bash
+vibe data cache --creation-window --since 24h --lookback-hours 1
+window_sql=$(vibe data cache --creation-window --since 24h --print-sql)
+vibe data query --sql "SELECT temperature, count(*) AS requests FROM ($window_sql) GROUP BY temperature"
+```
+
+The creation window includes `--since` and excludes `--until`. A slow request belongs to the window where its row was written, not necessarily where it started. Idle, temperature and classification still use request-start facts. Legacy rows compare with the preceding request in the same Session/provider/model among rows created before the end of the window, including the lookback (default: one hour). Without a predecessor there, their classification is `unknown` and `missed_prefix_tokens` is NULL. `--print-sql` does not read the database. Filtering `cache_requests.at` in an outer query, even with `LIMIT`, does **not** bound its history comparison.
 
 The report groups request facts by served route and includes idle bands,
 active/passive/provider-miss/estimated-miss classes, causes, TTL write buckets, prompt freshness

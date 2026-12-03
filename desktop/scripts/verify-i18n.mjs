@@ -5,8 +5,11 @@ const expectedNoticeCodes = [
   'adopted',
   'database_disk_full',
   'database_disk_full_unconfirmed',
+  'database_migrating',
+  'database_migration_timeout',
   'device_recovery_busy',
   'device_recovery_failed',
+  'insufficient_disk_space',
   'invalid_origin',
   'launcher_exited',
   'partial_cut_record_conflict',
@@ -111,7 +114,10 @@ for (const code of expectedNoticeCodes) {
       `placeholder mismatch for ${code}`,
     )
   } else if (enEntry && typeof enEntry === 'object' && zhEntry && typeof zhEntry === 'object') {
-    for (const part of ['do', 'why']) {
+    const parts = Object.keys(enEntry).sort()
+    assert.deepEqual(Object.keys(zhEntry).sort(), parts, `notice entry keys mismatch for ${code}`)
+    assert.ok(parts.includes('do') && parts.includes('why'), `notices.${code} must include do and why`)
+    for (const part of parts) {
       assert.equal(typeof enEntry[part], 'string', `notices.${code}.${part} must be a string in en`)
       assert.equal(typeof zhEntry[part], 'string', `notices.${code}.${part} must be a string in zh`)
       assert.ok(enEntry[part].length > 0 && zhEntry[part].length > 0, `empty notices.${code}.${part}`)

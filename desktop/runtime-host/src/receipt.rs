@@ -14,7 +14,7 @@ use crate::bootstrap_log::BootstrapLog;
 
 pub const START_RECEIPT_PREFIX: &str = "@avibe-desktop-start:";
 pub const START_RECEIPT_MAX_BYTES: usize = 4096;
-pub const MAX_RECEIPT_SCHEMA_VERSION: u32 = 2;
+pub const MAX_RECEIPT_SCHEMA_VERSION: u32 = 3;
 pub const MAX_RECEIPT_PATH_BYTES: usize = 1024;
 
 /// Closed vocabulary of namable blocker process labels emitted by
@@ -49,6 +49,7 @@ pub enum StartupReceiptReason {
     HandoverFailed,
     RuntimeClaimRefused,
     RuntimeNotReady,
+    InsufficientDiskSpace,
     /// The database update ran out of disk and rolled back (verified).
     DatabaseDiskFull,
     /// The database update ran out of disk; the rollback could not be verified.
@@ -114,6 +115,10 @@ pub struct StartupReceipt {
     pub label: Option<String>,
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(default)]
+    pub need_bytes: Option<u64>,
+    #[serde(default)]
+    pub nothing_changed: Option<bool>,
 }
 
 pub(crate) fn is_valid_blocker_label(label: &str) -> bool {
@@ -302,6 +307,23 @@ fn parse_frame(frame: &[u8]) -> Result<StartupReceipt, ()> {
     }
     let payload = &frame[START_RECEIPT_PREFIX.len()..frame.len() - 1];
     let mut receipt: StartupReceipt = serde_json::from_slice(payload).map_err(|_| ())?;
+    if receipt.schema_version == 3 {
+        return (receipt.outcome == StartupReceiptOutcome::Failed
+            && receipt.reason == Some(StartupReceiptReason::InsufficientDiskSpace)
+            && receipt.pid.is_none()
+            && receipt.label.is_none()
+            && receipt.path.as_deref().is_some_and(is_valid_receipt_path)
+            && receipt.need_bytes.is_some_and(|n| (1..=(1u64 << 53) - 1).contains(&n))
+            && receipt.nothing_changed.is_some())
+        .then_some(receipt)
+        .ok_or(());
+    }
+    if receipt.need_bytes.is_some()
+        || receipt.nothing_changed.is_some()
+        || receipt.reason == Some(StartupReceiptReason::InsufficientDiskSpace)
+    {
+        return Err(());
+    }
     match receipt.schema_version {
         1 => {
             if receipt.pid.is_some()
@@ -604,6 +626,30 @@ mod tests {
     #[test]
     fn real_stdout_reports_an_oversized_prefixed_frame_without_waiting_for_newline() {
         assert_invalid_on_open_stdout(&format!("{START_RECEIPT_PREFIX}{}", "x".repeat(4096)));
+    }
+
+    #[test]
+    fn v3_space_refusal_reaches_the_notice_only_when_negotiated_and_valid() {
+        let payload = serde_json::json!({"schema_version": 3, "outcome": "failed", "origin": "http://127.0.0.1:5123",
+            "reason": "insufficient_disk_space", "path": "/database", "need_bytes": 2100000001u64, "nothing_changed": false});
+        let parse = |v: &serde_json::Value| parse_frame(format!("{START_RECEIPT_PREFIX}{v}\n").as_bytes());
+        let receipt = parse(&payload).unwrap();
+        let notice = crate::bootstrap::receipt_failure_notice_from_receipt(&receipt);
+        assert_eq!(
+            serde_json::to_value(notice).unwrap(),
+            serde_json::json!({"code": "insufficient_disk_space",
+            "path": "/database", "need_bytes": 2100000001u64, "nothing_changed": false})
+        );
+        for (key, bad) in [
+            ("path", serde_json::json!("relative")),
+            ("need_bytes", serde_json::json!(0)),
+            ("nothing_changed", serde_json::Value::Null),
+            ("schema_version", serde_json::json!(2)),
+        ] {
+            let mut invalid = payload.clone();
+            invalid[key] = bad;
+            assert!(parse(&invalid).is_err());
+        }
     }
 
     #[test]

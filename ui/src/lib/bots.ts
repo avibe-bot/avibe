@@ -24,6 +24,8 @@ export type Bot = {
   builtin: boolean;
   /** "Hide details" in the Bot's conversation (`conversationDetails`); on unless turned off. */
   hide_details: boolean;
+  /** "Reply while working" in the Bot's conversation; off unless turned on. */
+  reply_while_working: boolean;
 };
 
 /** The places for custom Bots, as `GET /api/bots` sends them beside the list
@@ -203,6 +205,8 @@ export function parseBot(value: unknown): Bot | null {
     builtin: raw.builtin === true,
     // A server from before the switch sends none: details stay hidden, as there.
     hide_details: raw.hide_details !== false,
+    // Off unless explicitly enabled by the server.
+    reply_while_working: raw.reply_while_working === true,
   };
 }
 

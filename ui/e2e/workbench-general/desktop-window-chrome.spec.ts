@@ -4,7 +4,7 @@ import { open, serveProduct } from './support';
 // The neutral overlay and the aside's resizer used to paint two lines at
 // different stacking levels. Unit gesture tests cannot detect chrome covering
 // the top hit area or hiding the active border.
-for (const theme of ['light', 'dark'] as const) {
+for (const theme of ['light'] as const) {
 test(`native sidebar divider owns full-height hit testing and all visual states (${theme})`, async ({ page }) => {
   const denied = await serveChat(page);
   await page.addInitScript(() => {

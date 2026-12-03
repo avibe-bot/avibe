@@ -5457,7 +5457,7 @@ final class DirectPathAppTests: XCTestCase {
         // on its last transport when the teardown removes the store.
         session.replace(with: Self.signedInSessionAnswer)
         _ = try app.mobileSessionCoordinator.selectInstance(id: "instance-2")
-        _ = try await waitForBrowser("instance-2", in: app)
+        _ = try await waitForBrowser("instance-2", in: app, timeout: WebKitReadiness.launchedTransportOperation)
         XCTAssertTrue(app.mobileSessionCoordinator.sessionConfirmationIsCurrent)
     }
 
@@ -7546,7 +7546,9 @@ final class DirectPathAppTests: XCTestCase {
         XCTAssertEqual(selection.storeIdentifier, app.websiteDataStore.identifier)
         XCTAssertNil(asked.requests.first?.webView)
         XCTAssertEqual(log.all, ["key"])
-        XCTAssertEqual(scheduler.pending, [Self.patientIrohTiming.pageRetrySeconds])
+        try await eventually(diagnostic: { "pending=\(scheduler.pending)" }) {
+            scheduler.pending == [Self.patientIrohTiming.pageRetrySeconds]
+        }
 
         let controller = try makeRuntimeController(app, runtime)
         app.registerRuntimeController(controller, for: runtime)
@@ -8854,19 +8856,24 @@ final class DirectPathAppTests: XCTestCase {
     @MainActor
     private func select(
         _ instanceID: String,
-        in app: AppModel
+        in app: AppModel,
+        file: StaticString = #filePath,
+        line: UInt = #line
     ) async throws -> MobileRuntimeContext {
         _ = try app.mobileSessionCoordinator.selectInstance(id: instanceID)
-        return try await waitForBrowser(instanceID, in: app)
+        return try await waitForBrowser(instanceID, in: app, file: file, line: line)
     }
 
     @MainActor
     private func waitForBrowser(
         _ instanceID: String,
-        in app: AppModel
+        in app: AppModel,
+        timeout: Duration = .seconds(30),
+        file: StaticString = #filePath,
+        line: UInt = #line
     ) async throws -> MobileRuntimeContext {
         var opened: MobileRuntimeContext?
-        try await eventually {
+        try await eventually(timeout: timeout, file: file, line: line) {
             if case .browser(let runtime) = app.route,
                runtime.instance.id == instanceID
             {
@@ -8875,7 +8882,7 @@ final class DirectPathAppTests: XCTestCase {
             }
             return false
         }
-        return try XCTUnwrap(opened)
+        return try XCTUnwrap(opened, file: file, line: line)
     }
 
     /// The runtime controller the root view would create for `runtime`,

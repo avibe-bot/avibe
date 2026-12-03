@@ -4166,6 +4166,37 @@ def _resolve_log_sources() -> list[dict[str, Any]]:
 # =============================================================================
 
 
+_space_refusal_lock = threading.Lock()
+_last_space_refusal: tuple[int, str, bool] | None = None
+_refused_endpoints: set[Callable] = set()
+
+
+def _log_ui_space_refusal(refusal: dict) -> None:
+    from vibe.runtime import space_refusal_detail
+
+    global _last_space_refusal
+    key = (refusal["need_bytes"], refusal["path"], refusal["nothing_changed"])
+    with _space_refusal_lock:
+        _refused_endpoints.add(request._request.scope["endpoint"])
+        if key == _last_space_refusal:
+            return
+        _last_space_refusal = key
+        logger.warning("%s", " ".join(space_refusal_detail(refusal).splitlines()))
+
+
+@app.after_request
+async def clear_recovered_space_refusal(response: Response) -> Response:
+    # /status and static assets still succeed while SQLite is refused. Only a
+    # successful retry of a previously refused endpoint is evidence of recovery.
+    global _last_space_refusal
+    if _last_space_refusal is not None and 200 <= response.status_code < 300:
+        with _space_refusal_lock:
+            if request._request.scope.get("endpoint") in _refused_endpoints:
+                _last_space_refusal = None
+                _refused_endpoints.clear()
+    return response
+
+
 @app.errorhandler(Exception)
 def handle_exception(e):
     """Global exception handler - ensures all errors return JSON."""
@@ -4195,6 +4226,12 @@ def handle_exception(e):
     if isinstance(status_code, int) and 400 <= status_code < 500:
         return jsonify({"error": detail or str(e)}), status_code
 
+    from storage.migration_space import InsufficientMigrationSpaceError
+
+    if isinstance(e, InsufficientMigrationSpaceError):
+        _log_ui_space_refusal(e.startup_refusal)
+        return jsonify({"error": str(e)}), 500
+
     # The compatibility dispatcher runs this handler in a worker without the
     # endpoint's active exception context. Preserve the supplied traceback and
     # log only method/path, not query strings, headers, cookies, or bodies.
@@ -4221,14 +4258,23 @@ async def health():
     return result
 
 
+def _web_runtime_status() -> dict:
+    from vibe import runtime
+
+    payload = json.loads(runtime.render_status(detect_extra_processes=False))
+    if refusal := payload.get("startup_refusal"):
+        payload["detail"] = runtime.space_refusal_detail(refusal, _request_ui_language())
+    return payload
+
+
 @app.route("/status")
 def status():
     from vibe import runtime
 
-    payload = json.loads(runtime.render_status(detect_extra_processes=False))
+    payload = _web_runtime_status()
     if not payload.get("running") and runtime.read_status().get("state") == "running":
         runtime.write_status("stopped", "process not running", None, payload.get("ui_pid"))
-        payload = json.loads(runtime.render_status(detect_extra_processes=False))
+        payload = _web_runtime_status()
     return jsonify(payload)
 
 
@@ -4270,6 +4316,16 @@ async def ready():
             return unavailable("owner_probe_failed")
         code = "service_starting" if starting_owner is not None else "service_unavailable"
         return unavailable(code)
+    # The lock holder is backing up, migrating or validating the database. Its
+    # Controller cannot answer yet; saying so lets the desktop shell keep waiting
+    # on a live update instead of timing out a normal start.
+    try:
+        migrating = await asyncio.to_thread(runtime.service_instance_migrating, owner_before)
+    except Exception:
+        logger.debug("Failed to read the service phase for readiness", exc_info=True)
+        migrating = False
+    if migrating:
+        return unavailable("database_migrating")
 
     controller_identity = await internal_client.health_identity()
     owner_after = await resolve_owner(include_starting=False)
@@ -8991,7 +9047,12 @@ def control():
     action = payload.get("action")
     status = runtime.read_status()
     status["last_action"] = action
+    if action == "status":
+        failure = runtime.service_start_failure()
+        if failure and "startup_refusal" in failure:
+            return jsonify({"ok": True, "action": action, "status": _web_runtime_status()})
     if action == "start":
+        invoked_at = time.time()
         runtime.ensure_config()
         try:
             service_pid = runtime.start_service()
@@ -9002,6 +9063,12 @@ def control():
                 jsonify({**_runtime_refusal_payload("start", refusal), "action": action, "status": runtime.read_status()}),
                 409,
             )
+        except RuntimeError:
+            failure = runtime.service_start_failure(since=invoked_at)
+            if not failure or "startup_refusal" not in failure:
+                raise
+            detail = runtime.space_refusal_detail(failure["startup_refusal"], _request_ui_language())
+            return jsonify({"ok": False, "action": action, "error": detail, "status": _web_runtime_status()}), 409
         runtime.write_status("running", "started", service_pid, status.get("ui_pid"))
     elif action == "stop":
         runtime.write_status("stopping", "stopping", status.get("service_pid"), status.get("ui_pid"))
@@ -13569,7 +13636,7 @@ def bots_update(handle):
     from core.bots import BotService
 
     payload = request.json or {}
-    editable = ("display_name", "avatar", "hide_details")
+    editable = ("display_name", "avatar", "hide_details", "reply_while_working")
     fields = {key: payload[key] for key in editable if key in payload}
     unknown = sorted(set(payload) - set(editable))
     try:
@@ -13577,9 +13644,7 @@ def bots_update(handle):
         if unknown or not fields:
             from core.bots import BotError
 
-            raise BotError(
-                "bot_update_invalid", "Change the display name, the emoji avatar, or Hide details"
-            )
+            raise BotError("bot_update_invalid", "Invalid Bot update")
         with BotService() as service:
             bot = service.update_bot(handle, authorization_context=context, **fields)
     except Exception as exc:

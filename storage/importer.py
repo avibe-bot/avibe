@@ -129,16 +129,19 @@ def _installed_schema_epoch() -> int:
     return declared_compatibility_epoch(script, set(script.get_heads()))
 
 
-def _valid_import_receipts(values: tuple) -> bool:
+def _valid_import_receipts(values: tuple, *, allow_missing_deferred: bool = False) -> bool:
     try:
         for value in values[:2]:
             timestamp = json.loads(value)
             if not isinstance(timestamp, str) or datetime.fromisoformat(timestamp).tzinfo is None:
                 return False
+        if values[3] != "true":
+            return False
+        if values[2] is None and allow_missing_deferred:
+            return True
         marker = json.loads(values[2])
         return (
-            values[3] == "true"
-            and isinstance(marker, dict)
+            isinstance(marker, dict)
             and type(marker.get("schema_version")) is int
             and (marker.get("state"), marker["schema_version"])
             in {("completed", 3), ("sealed_unattributed", 2)}
@@ -147,9 +150,9 @@ def _valid_import_receipts(values: tuple) -> bool:
         return False
 
 
-def completed_sqlite_imports(conn: sqlite3.Connection) -> bool:
-    """Existing importer receipts, read on the migration preflight's snapshot."""
-    from storage.resource_access_service import LEGACY_DEFERRED_CONTEXT_MIGRATION_KEY
+def completed_sqlite_imports(conn: sqlite3.Connection, *, additive_upgrade_db: Path | None = None) -> bool:
+    """Prove importer work is complete or this upgrade has nothing left to import."""
+    from storage.resource_access_service import LEGACY_DEFERRED_CONTEXT_MIGRATION_KEY, unpaired_deferred_import_is_noop
 
     row = conn.execute(
         "SELECT (SELECT value_json FROM state_meta WHERE key = ?), "
@@ -158,6 +161,8 @@ def completed_sqlite_imports(conn: sqlite3.Connection) -> bool:
         "(SELECT value_json FROM state_meta WHERE key = ?)",
         (JSON_IMPORT_MARKER, BACKGROUND_IMPORT_MARKER, LEGACY_DEFERRED_CONTEXT_MIGRATION_KEY, PROVISION_EXPIRY_MARKER),
     ).fetchone()
+    if additive_upgrade_db is not None and row[2] is None:
+        return _valid_import_receipts(row, allow_missing_deferred=True) and unpaired_deferred_import_is_noop(conn, additive_upgrade_db)
     return _valid_import_receipts(row)
 
 
@@ -320,8 +325,8 @@ def repair_sqlite_state(
             use_default_dirs=db_path is None and state_dir is None,
         )
         if decision.compatible_open or decision.skip_snapshot or (decision.backup_omitted and decision.imports_complete):
-            # Compatible-open belongs to the newer runtime. A no-copy batch has
-            # already proved its importer receipts complete. An omitted epoch-3
+            # Compatible-open belongs to the newer runtime. A no-copy batch
+            # proved there was no importer work on its preflight snapshot. An omitted epoch-3
             # copy may short-circuit ONLY with that independent completion proof.
             # Pending importer work below must still run exactly as before.
             report = MigrationImportReport(db_path=target_db, imported=False)

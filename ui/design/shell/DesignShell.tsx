@@ -85,7 +85,13 @@ function pendingVaultRequestsValue(fixtures: WorkbenchFixtures): PendingVaultReq
 
 function statusValue(fixtures: WorkbenchFixtures) {
   const status: RuntimeStatus = fixtures.status ?? {};
-  return { status, health: true, refreshStatus: () => Promise.resolve(status), control: () => Promise.resolve(null) };
+  return {
+    status,
+    health: true,
+    refreshStatus: () => Promise.resolve(status),
+    control: () => Promise.resolve(null),
+    controlPending: fixtures.statusControlPending ?? null,
+  };
 }
 
 function projectsValue(fixtures: WorkbenchFixtures): WorkbenchProjectsTree {

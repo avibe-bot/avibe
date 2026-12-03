@@ -356,6 +356,27 @@ export class SessionDraftLocalCache {
     }
   }
 
+  /** Remove every draft record of every session, including the invalidation
+   *  tokens: the reader these belonged to was forgotten. */
+  clearAll(): void {
+    this.memoryInvalidations.clear();
+    try {
+      const target = browserStorage(this.storage);
+      if (!target) return;
+      for (const key of this.keys(target)) {
+        if (
+          key.startsWith(SESSION_DRAFT_STORAGE_PREFIX)
+          || key.startsWith(SESSION_DRAFT_MUTATION_PREFIX)
+          || key.startsWith(SESSION_DRAFT_INVALIDATION_PREFIX)
+        ) {
+          target.removeItem(key);
+        }
+      }
+    } catch {
+      // Best-effort, like every other operation on this cache.
+    }
+  }
+
   private write(sessionId: string, record: SessionDraftCacheRecord): SessionDraftCacheRecord {
     try {
       browserStorage(this.storage)?.setItem(this.key(sessionId), JSON.stringify(record));

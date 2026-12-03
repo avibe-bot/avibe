@@ -434,7 +434,7 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     assert set(jobs["unit-tests"]["needs"]) == {
         "changes", "unit-test-shards", "scenario-evidence", "ui-checks", "ui-tests",
         "ui-browser-checks", "model-hub-hosted-wire", "model-hub-lifecycle-native", "manifest-consistency", "python-smoke",
-        "ios-shell", "desktop-shell", "ruff", "memory-insight-contract",
+        "ios-shell", "desktop-shell", "ruff",
         "show-router-integration", "build-linux-artifacts", "migration-release-guard", "npm-wrapper",
     }
     # Captures are an explicit design-review command, not routine CI work.
@@ -986,35 +986,50 @@ def test_ios_app_builds_carry_their_webcredentials_domains() -> None:
         assert "CODE_SIGN_ENTITLEMENTS = Avibe/Avibe.entitlements;" in block.split("name = ", 1)[0]
 
 
-# The PR browser coverage contract: preserve these exact callers, including spec
-# filters, rather than deriving expected coverage from the matrix. New consumers
-# join this inventory together with their workflow command.
+# The PR browser coverage contract: preserve these exact callers, including
+# project and spec filters, rather than deriving expected coverage from the
+# matrix. New consumers join this inventory together with their workflow command.
 _BROWSER_COMMANDS = (
-    "run test:onboarding-fidelity -- hub-ownership.spec.ts provider-gate.spec.ts lineup.spec.ts mobile-otp.spec.ts",
-    "run test:home-media",
-    "run test:voice-shortcut",
-    "run test:vault-integrity",
-    "run test:chat-selection",
-    "run test:badge-triggers",
-    "run test:address-retired",
-    "run test:workbench-general-build -- composer-mention-picker.spec.ts inbox-skeleton-loading.spec.ts",
-    "run test:workbench-general -- geometry.spec.ts native-keyboard.spec.ts unacknowledged-send.spec.ts",
     "run test:safe-browser",
     "run test:show-system-entry",
-    "run test:project-order",
+    "run test:citations -- --project=desktop citations-egress.spec.ts",
+    "run test:workbench-general -- --project=chromium version-update-check.spec.ts unacknowledged-send.spec.ts",
+    "run test:badge-triggers -- --project=desktop update-popover.spec.ts",
+    "run test:vault-integrity -- --project=chromium integrity.spec.ts entry.spec.ts",
+    "run test:onboarding-fidelity -- --project=chromium hub-ownership.spec.ts provider-gate.spec.ts mobile-otp.spec.ts",
+    "run test:home-media -- media.spec.ts sheet-suspension.spec.ts",
+    "run test:address-retired",
+    "run test:vault-integrity -- --project=webkit integrity.spec.ts",
+)
+
+# Scheduled nightly browser coverage (non-gating layout, settings detail, and
+# secondary-engine alignment suites moved out of PR/master lanes).
+_NIGHTLY_BROWSER_COMMANDS = (
+    "run test:chat-scroll",
+    "run test:chat-selection",
+    "run test:chat-interactions",
     "run test:inbox-return",
+    "run test:chat-paging",
+    "run test:project-order",
     "run test:workbench-general -- sidebar-floating.spec.ts desktop-window-chrome.spec.ts "
     "show-controls-cleanup.spec.ts composer-route-trigger.spec.ts skills-dialog.spec.ts bots.spec.ts "
-    "project-expansion-return.spec.ts cocoon-script-editor.spec.ts",
-    "run test:chat-interactions",
-    "run test:pdf-preview",
-    "run test:motion",
-    "run test:chat-scroll",
-    "run test:chat-paging",
+    "project-expansion-return.spec.ts cocoon-script-editor.spec.ts geometry.spec.ts native-keyboard.spec.ts",
+    "run test:workbench-general-build -- composer-mention-picker.spec.ts inbox-skeleton-loading.spec.ts",
     "run test:model-provider",
     "run test:web-fetch",
-    "run test:citations",
+    "run test:voice-shortcut",
+    "run test:home-media -- media-nightly.spec.ts sheet-suspension-nightly.spec.ts",
+    "run test:onboarding-fidelity -- --project=chromium hub-ownership-narrow.spec.ts provider-gate-nightly.spec.ts lineup.spec.ts",
+    "run test:onboarding-fidelity -- --project=webkit-narrow mobile-otp.spec.ts",
+    "run test:pdf-preview",
+    "run test:motion",
+    "run test:citations -- --project=mobile --project=mobile-webkit citations-egress.spec.ts",
+    "run test:citations -- citations.spec.ts",
     "run test:session-dot",
+    "run test:badge-triggers -- --project=mobile --project=mobile-webkit update-popover.spec.ts",
+    "run test:badge-triggers -- badges.spec.ts badges-zh-webkit.spec.ts",
+    "run test:vault-integrity -- --project=webkit entry.spec.ts",
+    "run test:vault-integrity -- --project=chromium entry-save-layout.spec.ts",
 )
 
 
@@ -1022,25 +1037,148 @@ def _npm_suites(script: str) -> set[str]:
     return {line.split()[2] for line in script.splitlines() if line.strip().startswith("npm run test:")}
 
 
-def test_nightly_model_hub_regression_runs_only_suites_no_browser_lane_runs() -> None:
-    """A suite a pull request lane runs needs no nightly run; the nightly keeps what pull requests leave out."""
+def _parse_playwright_slice(command: tuple[str, ...]) -> tuple[str, frozenset[str], frozenset[str]]:
+    """Return (suite, projects, specs) for disjointness checks between gate and nightly."""
+    assert command[:1] == ("run",)
+    suite = command[1]
+    extra = command[3:] if len(command) > 2 and command[2] == "--" else ()
+    projects = frozenset(arg.split("=", 1)[1] for arg in extra if arg.startswith("--project="))
+    specs = frozenset(arg for arg in extra if arg.endswith(".spec.ts"))
+    return suite, projects, specs
+
+
+def _slices_overlap(
+    left: tuple[str, frozenset[str], frozenset[str]],
+    right: tuple[str, frozenset[str], frozenset[str]],
+) -> bool:
+    l_suite, l_projects, l_specs = left
+    r_suite, r_projects, r_specs = right
+    if l_suite != r_suite:
+        return False
+    projects_overlap = not l_projects or not r_projects or bool(l_projects & r_projects)
+    specs_overlap = not l_specs or not r_specs or bool(l_specs & r_specs)
+    return projects_overlap and specs_overlap
+
+
+def test_nightly_model_hub_regression_runs_only_suites_no_browser_lane_runs(tmp_path: Path) -> None:
+    """Nightly runs every moved non-gating browser slice with zero overlap against PR/master lanes."""
     nightly = yaml.safe_load(
         (ROOT / ".github/workflows/model-hub-ui-regression.yml").read_text(encoding="utf-8")
     )
     triggers = nightly.get(True) or nightly.get("on") or {}
-    assert triggers.get("schedule"), "nightly UI regression must have a real schedule trigger"
-    nightly_suites = set().union(*(
-        _npm_suites(step.get("run", "")) for job in nightly["jobs"].values() for step in job["steps"]
+    assert any(isinstance(item, dict) and item.get("cron") for item in triggers.get("schedule", []))
+    assert "workflow_dispatch" in triggers
+
+    catalog_suites = set().union(*(
+        _npm_suites(step.get("run", "")) for step in nightly["jobs"]["model-hub-ui"]["steps"]
     ))
-    legs = _jobs()["ui-browser-checks"]["strategy"]["matrix"]["include"]
-    lane_suites = set().union(*(_npm_suites(leg["suites"]) for leg in legs))
-    assert "test:model-provider" in lane_suites
-    assert "test:inbox-return" in lane_suites
-    assert "test:vault-integrity" in lane_suites
-    assert "test:address-retired" in lane_suites
-    assert "test:pet-mini" not in lane_suites
-    assert not nightly_suites & lane_suites
-    assert nightly_suites == {"test:model-catalog", "test:pet-mini"}
+    assert catalog_suites == {"test:model-catalog"}
+
+    job = nightly["jobs"]["browser-nightly"]
+    assert job["runs-on"] == "ubuntu-latest"
+    assert job["timeout-minutes"] == 45
+    assert job["defaults"]["run"]["shell"] == "bash"
+    assert not job.get("if") and not job.get("continue-on-error")
+    assert job["strategy"]["fail-fast"] is False
+
+    lock = json.loads((ROOT / "ui/package-lock.json").read_text(encoding="utf-8"))
+    version = lock["packages"]["node_modules/@playwright/test"]["version"]
+    assert job["container"] == {
+        "image": f"mcr.microsoft.com/playwright:v{version}-noble",
+        "options": "--init --ipc=host",
+    }
+
+    steps = job["steps"]
+    assert all(not step.get("continue-on-error") for step in steps)
+    verify, = [step for step in steps if step.get("name") == "Verify preinstalled browsers"]
+    assert not verify.get("if")
+    assert "import { chromium, webkit } from 'playwright';" in verify["run"]
+    assert "for (const engine of [chromium, webkit])" in verify["run"]
+    all_step_runs = "\n".join(step.get("run", "") for step in steps)
+    for forbidden in ("apt-get", "apt install", "playwright install", "playwright-apt"):
+        assert forbidden not in all_step_runs
+
+    run_step, = [step for step in steps if "${{ matrix.suites }}" in step.get("run", "")]
+    assert run_step["working-directory"] == "ui"
+    assert not run_step.get("if") and not run_step.get("continue-on-error")
+    assert steps.index(verify) < steps.index(run_step)
+
+    artifact = steps[-1]
+    assert artifact["name"] == "Upload browser-nightly failure artifacts"
+    assert artifact["if"] == "${{ failure() }}"
+    assert artifact["with"]["path"] == "ui/e2e/.artifacts"
+    assert "${{ matrix.shard }}" in artifact["with"]["name"]
+
+    legs = job["strategy"]["matrix"]["include"]
+    assert len({leg["shard"] for leg in legs}) == len(legs) == 5
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    calls = tmp_path / "calls.jsonl"
+    npm = binary / "npm"
+    npm.write_text(
+        f"#!{sys.executable}\nimport json, os, sys\n"
+        "with open(os.environ['NPM_CALLS'], 'a') as stream: stream.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "sys.exit(17 if sys.argv[1:] == json.loads(os.environ['FAIL_COMMAND']) else 0)\n",
+        encoding="utf-8",
+    )
+    npm.chmod(0o755)
+
+    def run_script(script: str, failing: tuple = ()):
+        calls.write_text("", encoding="utf-8")
+        result = subprocess.run(
+            ["bash", "-e", "-c", script], cwd=tmp_path,
+            env={
+                **os.environ,
+                "PATH": f"{binary}{os.pathsep}{os.environ['PATH']}",
+                "NPM_CALLS": str(calls),
+                "FAIL_COMMAND": json.dumps(failing),
+            },
+            capture_output=True, text=True, timeout=10,
+        )
+        return result, [tuple(json.loads(line)) for line in calls.read_text().splitlines()]
+
+    observed_nightly: list[tuple[str, ...]] = []
+    for leg in legs:
+        rendered = run_step["run"].replace("${{ matrix.suites }}", leg["suites"])
+        ok, commands = run_script(rendered)
+        assert ok.returncode == 0, (leg["shard"], ok.stdout, ok.stderr)
+        assert commands, f"nightly shard {leg['shard']} must not be empty"
+        observed_nightly.extend(commands)
+        for command in commands:
+            failed, _ = run_script(rendered, command)
+            assert failed.returncode == 17, (leg["shard"], command, failed.stdout, failed.stderr)
+            assert "exit=17 command=npm " + " ".join(command) in failed.stdout
+
+    expected_nightly = [tuple(shlex.split(command)) for command in _NIGHTLY_BROWSER_COMMANDS]
+    assert Counter(observed_nightly) == Counter(expected_nightly)
+
+    gate_commands = [tuple(shlex.split(command)) for command in _BROWSER_COMMANDS]
+    gate_slices = [_parse_playwright_slice(command) for command in gate_commands]
+    nightly_slices = [_parse_playwright_slice(command) for command in observed_nightly]
+    gate_suites = {suite for suite, _, _ in gate_slices}
+    nightly_browser_suites = {suite for suite, _, _ in nightly_slices}
+    for dedicated in ("test:model-catalog", "test:pet-mini"):
+        assert dedicated not in gate_suites
+        assert dedicated not in nightly_browser_suites
+    for g_cmd, g_slice in zip(gate_commands, gate_slices, strict=True):
+        for n_cmd, n_slice in zip(observed_nightly, nightly_slices, strict=True):
+            assert not _slices_overlap(g_slice, n_slice), (g_cmd, n_cmd)
+
+    # Named gate invariants: Vault integrity WebKit (19), retired-address WebKit (3, 0 skip),
+    # Chromium citation zero-egress, and U1 update-check contract stay gated.
+    assert "run test:vault-integrity -- --project=webkit integrity.spec.ts" in _BROWSER_COMMANDS
+    assert "run test:address-retired" in _BROWSER_COMMANDS
+    assert "run test:citations -- --project=desktop citations-egress.spec.ts" in _BROWSER_COMMANDS
+    assert "test.skip" not in (ROOT / "ui/e2e/address-retired/retired.spec.ts").read_text(encoding="utf-8")
+    assert "retired.chromium-headers.spec.ts" in (
+        ROOT / "ui/playwright.address-retired.config.ts"
+    ).read_text(encoding="utf-8")
+
+    smoke = yaml.safe_load(
+        (ROOT / ".github/workflows/ui-browser-main-flow-smoke.yml").read_text(encoding="utf-8")
+    )
+    u1_steps = "\n".join(step.get("run", "") for step in smoke["jobs"]["update-check-contract-u1"]["steps"])
+    assert "npm run test:workbench-general -- --project=chromium version-update-check.spec.ts" in u1_steps
 
 
 def test_browser_matrix_runs_complete_disjoint_commands_and_propagates_each_failure(tmp_path: Path) -> None:
@@ -1749,3 +1887,13 @@ def test_web_fetch_runtime_verifies_every_python_in_its_own_interpreter(tmp_path
         assert named == (version in failing)
     if failing:
         assert "web-fetch-runtime failed on Python: 3.11 3.13" in result.stdout
+
+
+def test_iroh_apple_gate_pr_paths_exclude_unrelated_release_backstop() -> None:
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/iroh-apple-gate.yml").read_text(encoding="utf-8")
+    )
+    paths = workflow[True]["pull_request"]["paths"]
+    assert "packaging/iroh-apple/**" in paths
+    assert "scripts/cargo_notices.py" in paths
+    assert "scripts/ci_release_backstop.py" not in paths

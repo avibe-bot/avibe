@@ -9,17 +9,20 @@ import { frames, type FrameSpec } from '../../frame';
 
 const LOOPBACK_ORIGIN = 'http://127.0.0.1:5123';
 const SAMPLE_DB_PATH = '/Users/alex/.avibe/state/vibe.sqlite';
+const SAMPLE_SPACE_PATH = '/Volumes/Data/Avibe/state';
+const SAMPLE_LONG_SPACE_PATH = '/Volumes/External Backup Drive/Users/alex/Library/Application Support/Avibe/state';
 
 const frame = (
   name: string,
   title: string,
   status: BootstrapStatus | null,
   slow = false,
+  dimensions: { width: number; height: number } = { width: 880, height: 600 },
 ): FrameSpec => ({
   name,
   title,
-  width: 880,
-  height: 600,
+  width: dimensions.width,
+  height: dimensions.height,
   status: 'shipped',
   render: () => <BootstrapCardView status={status} slow={slow} />,
 });
@@ -44,6 +47,25 @@ const designFrames = frames([
     },
     true,
   ),
+  frame(
+    'starting-migrating',
+    '启动卡片 · 正在更新数据库（超过 15 秒后第二行说明，不显示本地地址）',
+    {
+      phase: 'starting',
+      origin: LOOPBACK_ORIGIN,
+      attempt: 1,
+      notice: { code: 'database_migrating' },
+      retryable: false,
+    },
+    true,
+  ),
+  frame('failed-migration-ceiling', '失败卡片 · 数据库更新超过 30 分钟上限（说明原因，重试继续等）', {
+    phase: 'failed',
+    origin: LOOPBACK_ORIGIN,
+    attempt: 1,
+    notice: { code: 'database_migration_timeout' },
+    retryable: true,
+  }),
   frame('failed-timeout', '失败卡片 · 启动超时（保留已校验的本地地址用于排查）', {
     phase: 'failed',
     origin: LOOPBACK_ORIGIN,
@@ -135,6 +157,48 @@ const designFrames = frames([
     notice: { code: 'device_recovery_busy' },
     retryable: true,
   }),
+  frame('failed-insufficient-disk-space', '失败卡片 · 磁盘空间不足（未改动数据）', {
+    phase: 'failed',
+    origin: LOOPBACK_ORIGIN,
+    attempt: 1,
+    notice: {
+      code: 'insufficient_disk_space',
+      need_bytes: 2_100_000_001,
+      path: SAMPLE_SPACE_PATH,
+      nothing_changed: true,
+    },
+    retryable: true,
+  }),
+  frame('failed-insufficient-disk-space-unconfirmed', '失败卡片 · 磁盘空间不足（崩溃恢复后）', {
+    phase: 'failed',
+    origin: LOOPBACK_ORIGIN,
+    attempt: 1,
+    notice: {
+      code: 'insufficient_disk_space',
+      need_bytes: 2_100_000_001,
+      path: SAMPLE_SPACE_PATH,
+      nothing_changed: false,
+    },
+    retryable: true,
+  }),
+  frame(
+    'failed-insufficient-disk-space-narrow',
+    '失败卡片 · 磁盘空间不足（窄屏长路径换行）',
+    {
+      phase: 'failed',
+      origin: LOOPBACK_ORIGIN,
+      attempt: 1,
+      notice: {
+        code: 'insufficient_disk_space',
+        need_bytes: 2_100_000_001,
+        path: SAMPLE_LONG_SPACE_PATH,
+        nothing_changed: true,
+      },
+      retryable: true,
+    },
+    false,
+    { width: 390, height: 600 },
+  ),
 ]);
 
 export default designFrames;

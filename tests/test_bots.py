@@ -441,6 +441,49 @@ def test_hide_details_is_on_until_turned_off_for_that_bot_alone(service):
     assert service.set_bot("alpha", display_name="Alpha").hide_details is False
 
 
+def test_reply_while_working_belongs_to_the_active_bots_permanent_session(service):
+    from sqlalchemy import event, update
+
+    from core.bots import BotError, reply_while_working
+    from storage.models import agent_sessions
+
+    main = service.ensure_main_bot()
+    alpha = service.create_bot(display_name="Alpha")
+
+    def allowed(session_id):
+        with service.engine.connect() as conn:
+            return reply_while_working(conn, session_id)
+
+    assert not allowed(alpha.session_id)
+    service.update_bot("main", reply_while_working=True)
+    service.ensure_main_bot()  # GET /api/bots repairs this record on each read.
+    assert allowed(main.session_id) and not allowed(alpha.session_id)
+    service.update_bot("alpha", reply_while_working=True)
+    service.remove_bot("alpha")
+    assert not allowed(alpha.session_id)
+    assert service.set_bot("alpha", display_name="Alpha").reply_while_working
+
+    # A Turn-start gate must not scan the entire catalog or the conversation.
+    statements = []
+    with service.engine.connect() as conn:
+        event.listen(conn, "before_cursor_execute", lambda _, __, sql, args, *rest: statements.append((sql, args)))
+        assert not reply_while_working(conn, "ordinary") and not statements
+        assert reply_while_working(conn, alpha.session_id)
+        [(sql, args)] = statements
+        plan = [row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, args)]
+        assert all(any(f"SEARCH {table} " in step for step in plan) for table in ("agents", "agent_sessions")), plan
+        assert not any("SCAN" in step or "TEMP B-TREE" in step for step in plan), plan
+
+    # Even the right namespace, handle, and an opted-in Agent cannot grant access
+    # without both the actual owning Agent and the Bot's permanent Session row.
+    for wrong in ({"agent_id": main.agent.id}, {"agent_id": alpha.agent.id, "metadata_json": "{}"}):
+        with service.engine.begin() as conn:
+            conn.execute(update(agent_sessions).where(agent_sessions.c.id == alpha.session_id).values(**wrong))
+        assert not allowed(alpha.session_id)
+        with pytest.raises(BotError, match="not found"):
+            service.update_bot("alpha", reply_while_working=True)
+
+
 # --- at most eight custom Bots (D12) ---------------------------------------------------------------------------------
 
 

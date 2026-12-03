@@ -282,7 +282,11 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
             session(conn, "other")
     index = bot.directory / "AGENTS.md"
     assert index.parent == tmp_path / "bots" / "product"
-    index.write_text("## Open matters\n- Devices: `folder`\n- [Release](folder)\n## Archive\n- Private\n")
+    (index.parent / "matters" / "not-indexed").mkdir(parents=True)
+    index.write_text(
+        "## Open matters\n- Devices: `devices`; `Mobile App`: `mobile`； Desktop: `desktop`\n"
+        "- [Release](folder); [Support](support)\n- Signing; waiting for review: `signing`\n## Archive\n- Private\n"
+    )
     parser = cli.build_parser()
 
     def invoke(*argv):
@@ -302,7 +306,9 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
     capped = json.loads(invoke("--json")[1])["sessions"]
     assert set(capped) == groups and len(capped["live"]) == 12 and capped["recent"] == []
     code, output = invoke("--bot", "product")
-    assert code == 0 and "matters (2): Devices · Release" in output and "Private" not in output
+    assert code == 0 and "matters (6): Devices · Mobile App · Desktop · Release · …" in output
+    full = invoke("--bot", "product", "--all")[1]
+    assert "Release · Support · Signing; waiting for review" in full and "Private" not in full
     index.write_text("## Notes\n- This is not an open matter.\n")
     assert len(invoke("--bot", "product")[1].splitlines()) == 1
     refused = invoke("set", "No caller")[1]
@@ -324,6 +330,16 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
     # it must not reappear as an ordinary Session (including direct lookups).
     with BotService() as service:
         with service.engine.begin() as conn:
+            run(conn, "incoming", bot.session_id, "agent_run", "succeeded", "worker")
+            message(
+                conn,
+                bot.session_id,
+                "bot-input",
+                "harness",
+                "A request",
+                AT,
+                {"scheduled_provenance": {"platform_specific": {"task_execution_id": "incoming"}}},
+            )
             run(conn, "assign", "other", "agent_run", "succeeded", bot.session_id)
             message(
                 conn,
@@ -349,7 +365,76 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
     child = json.loads(invoke("--session-id", "other", "--json")[1])["session"]
     assert (child["from_session_id"], child["from"]) == ("ses_product", "@<bot:product>")
     assert "from @<bot:product>" in invoke("--session-id", "other")[1]
-    assert json.loads(invoke("--session-id", "ses_product", "--json")[1])["session"]["ref"] == "@<bot:product>"
+    permanent = json.loads(invoke("--session-id", "ses_product", "--json")[1])["session"]
+    assert (permanent["ref"], permanent["from"], permanent["from_session_id"]) == ("@<bot:product>", None, None)
+    assert " · from " not in invoke("--session-id", "ses_product")[1]
+
+
+def test_bot_dispatch_includes_active_peers_after_they_answer_but_not_as_waits(db, tmp_path):
+    from types import SimpleNamespace
+
+    bot = SimpleNamespace(
+        handle="product",
+        session_id="ses_product",
+        directory=tmp_path,
+        agent=SimpleNamespace(archived_at=None, metadata={}),
+    )
+    session(db, bot.session_id)
+    old = "2026-11-26T11:55:00Z"
+    for sid, at in [("recent", AT), ("yesterday", "2026-11-28T16:00:00Z"), ("old", old), ("live", old), ("open", old)]:
+        session(db, sid, at=at)
+        db.exec_driver_sql(
+            "INSERT INTO session_delegations VALUES(?,?, 'm','r',?,NULL,?)",
+            (bot.session_id, sid, "open" if sid == "open" else "answered", AT),
+        )
+    run(db, "live", "live", "watch", "running")
+    session(db, "pending")
+    run(db, "new", "pending", "agent_run", "queued", bot.session_id)
+    roster = Roster(db, None, NOW)
+    roster.bots[bot.session_id] = bot
+    assert set(roster.detail(bot.session_id)["waits_detail"]["sessions"]) == {"open", "pending"}
+    statements = []
+    event.listen(db, "before_cursor_execute", lambda c, cu, s, p, *_: statements.append((s, p)))
+    for expand in (False, True):
+        snapshot = roster.snapshot(handle="product", all_rows=expand)
+        expected = {"open", "pending", "recent", "live"} | ({"yesterday"} if expand else set())
+        assert {r["session_id"] for r in snapshot["bot"]["dispatched"]} == expected
+        assert f"dispatched, still open ({len(expected)}):" in render(snapshot)
+    sql, params = next((s, p) for s, p in statements if "CROSS JOIN agent_sessions s" in s)
+    plan = [r[3] for r in db.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
+    assert not any("SCAN " in step or "TEMP B-TREE" in step for step in plan), plan
+    assert any("ix_who_runs_incoming" in step and "session_id=? AND status=?" in step for step in plan), plan
+
+
+def test_task_wait_uses_name_or_safe_message_preview_not_command(db):
+    session(db, "worker")
+    for did, name, body in [
+        ("t1", None, "Check\n[the build](file:///private) $<TOKEN> " + "tomorrow " * 12),
+        ("t2", "Review", "Do not show this body"),
+    ]:
+        db.execute(
+            run_definitions.insert().values(
+                id=did,
+                name=name,
+                session_id="worker",
+                definition_type="scheduled",
+                message=body,
+                enabled=1,
+                created_at=AT,
+                updated_at=AT,
+                metadata_json="{}",
+            )
+        )
+    roster = Roster(db, None, NOW)
+    row = roster.detail("worker")
+    preview, name = row["waits_detail"]["tasks"]
+    assert name == "Review" and preview.startswith("Check the build tomorrow")
+    assert preview.endswith("…") and len(preview) <= 80
+    assert row["waits"] == [f'Task "{preview}"', 'Task "Review"']
+    db.exec_driver_sql(
+        "UPDATE run_definitions SET shell_command='private shell', message='private command' WHERE id='t1'"
+    )
+    assert roster.detail("worker")["waits_detail"]["tasks"] == ["t1", "Review"]
 
 
 def test_snippets_follow_acceptance_and_only_show_transcript_labels(db):

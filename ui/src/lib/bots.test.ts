@@ -26,4 +26,14 @@ describe('parseBot', () => {
     expect(parseBot({ ...payload, hide_details: true })?.hide_details).toBe(true);
     expect(parseBot({ ...payload, hide_details: false })?.hide_details).toBe(false);
   });
+
+  it('reads "Reply while working" as off unless the server says it is on', () => {
+    const payload = { handle: 'cso', display_name: 'CSO', avatar: null, role: '', builtin: false };
+
+    // Absent or non-boolean defaults to off.
+    expect(parseBot(payload)?.reply_while_working).toBe(false);
+    expect(parseBot({ ...payload, reply_while_working: 'yes' })?.reply_while_working).toBe(false);
+    expect(parseBot({ ...payload, reply_while_working: false })?.reply_while_working).toBe(false);
+    expect(parseBot({ ...payload, reply_while_working: true })?.reply_while_working).toBe(true);
+  });
 });

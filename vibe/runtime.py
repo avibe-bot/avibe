@@ -266,14 +266,15 @@ def _service_start_failure_path() -> Path:
     return paths.get_runtime_dir() / "service-start-failure.json"
 
 
-def record_service_start_failure(code: str, *, rollback_confirmed: bool) -> None:
+def record_service_start_failure(code: str, *, rollback_confirmed: bool | None = None, startup_refusal: dict | None = None) -> None:
     """Called by the service itself, on its way out of a startup it could not finish."""
 
     try:
         write_json(_service_start_failure_path(), {
             "pid": os.getpid(),
             "code": code,
-            "rollback_confirmed": bool(rollback_confirmed),
+            **({"rollback_confirmed": rollback_confirmed} if rollback_confirmed is not None else {}),
+            **({"startup_refusal": startup_refusal} if startup_refusal is not None else {}),
             "recorded_at": time.time(),
         })
     except Exception:
@@ -285,6 +286,14 @@ def clear_service_start_failure() -> None:
         _service_start_failure_path().unlink(missing_ok=True)
     except OSError:
         logger.debug("Could not clear the service start failure record", exc_info=True)
+
+
+def space_refusal_detail(refusal: dict, language: str = "en") -> str:
+    from vibe.i18n import t
+
+    tenths = (refusal["need_bytes"] + 99_999_999) // 100_000_000
+    key = "storage.startup.insufficientSpaceUnchanged" if refusal["nothing_changed"] else "storage.startup.insufficientSpace"
+    return t(key, language, need=f"{tenths // 10}.{tenths % 10} GB", path=refusal["path"])
 
 
 def service_start_failure(pid: int | None = None, *, since: float | None = None) -> dict | None:
@@ -302,6 +311,16 @@ def service_start_failure(pid: int | None = None, *, since: float | None = None)
     recorded_at = record.get("recorded_at")
     if since is not None and not (isinstance(recorded_at, (int, float)) and recorded_at >= since):
         return None
+    if record.get("code") == "insufficient_disk_space":
+        refusal = record.get("startup_refusal")
+        if not isinstance(refusal, dict) or refusal.get("kind") != record["code"]:
+            return None
+        need = refusal.get("need_bytes")
+        path = refusal.get("path")
+        unchanged = refusal.get("nothing_changed")
+        if type(need) is not int or need <= 0 or not isinstance(path, str) or not path or type(unchanged) is not bool:
+            return None
+        return {**record, "detail": space_refusal_detail(refusal), "receipt_reason": "runtime_not_ready"}
     if record.get("code") != SERVICE_START_FAILURE_DATABASE_DISK_FULL:
         return None
     confirmed = record.get("rollback_confirmed") is True
@@ -2172,6 +2191,8 @@ def render_status(*, detect_extra_processes: bool = True):
         status["state"] = "error"
         status["detail"] = failure["detail"]
         status["code"] = failure["code"]
+        if "startup_refusal" in failure:
+            status["startup_refusal"] = failure["startup_refusal"]
     else:
         status.pop("code", None)
     if extra_pids:
@@ -2509,8 +2530,8 @@ def wait_for_service_ready(
             deadline += now - previous_tick
         if migrating != was_migrating:
             detail = (
-                "Database migration in progress (backup, migration or validation); waiting for service readiness."
-                if migrating else "Database migration finished; waiting for service readiness."
+                "Database preparation in progress (space check, backup, migration or validation); waiting for service readiness."
+                if migrating else "Database preparation phase ended; waiting for service readiness."
             )
             logger.info(detail)
             if on_progress is not None:

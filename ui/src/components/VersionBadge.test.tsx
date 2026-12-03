@@ -1259,6 +1259,8 @@ describe('a silent release on a standalone Runtime', () => {
     expect(await screen.findByRole('button', { name: i18n.t('update.action.update') })).toBeTruthy();
 
     // A later unprompted read (the window coming back to the front) does not take the offer away.
+    // Flush post-check passive effects so useReadOnReturn has re-attached its focus listener.
+    await act(async () => {});
     act(() => { window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange')); });
     await vi.waitFor(() => expect(api.getVersion).toHaveBeenCalledWith({ cache: false, background: true }));
     let finish!: (result: UpgradeResult) => void;
@@ -1279,6 +1281,8 @@ describe('a silent release on a standalone Runtime', () => {
 
     // A newer announced release, read unprompted, is the one offered.
     api.getVersion.mockResolvedValue({ current: '3.2.7', latest: '3.2.9', has_update: true });
+    // Flush post-check passive effects so useReadOnReturn has re-attached its focus listener.
+    await act(async () => {});
     act(() => { window.dispatchEvent(new Event('focus')); });
     await vi.waitFor(() => expect(api.getVersion).toHaveBeenCalledWith({ cache: false, background: true }));
     fireEvent.click(await screen.findByRole('button', { name: i18n.t('update.action.update') }));

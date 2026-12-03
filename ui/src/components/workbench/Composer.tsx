@@ -2492,7 +2492,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             onPasteFiles={mediaEnabled && !disabled && !voiceDraftReadOnly
               ? (files) => void uploadFiles(files)
               : undefined}
-            onChange={(text, references, isDraftSeed, isVoicePreview) => {
+            onChange={(text, references, isDraftSeed, isVoicePreview, isProgrammaticClear) => {
               // The editor owns the text; keep the live copy in a ref (no
               // re-render) so a fast IME isn't interrupted mid-insert, and only
               // re-render when the empty/non-empty state actually flips (React
@@ -2504,9 +2504,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               // is at best a redundant write, and under a stale-props remount it
               // would save the previous session's draft under this session id
               // (mirrors the plain-textarea path, whose seeding never saves).
-              if (!isDraftSeed) draftEditedRef.current = true;
-              if (!isDraftSeed && !text.trim() && !attachments.length) setInputSurface(undefined);
-              if (!isDraftSeed && !isVoicePreview) onDraftChange?.(text);
+              if (!isDraftSeed && !isProgrammaticClear) draftEditedRef.current = true;
+              if (!isDraftSeed && !isProgrammaticClear && !text.trim() && !attachments.length) {
+                setInputSurface(undefined);
+              }
+              if (!isDraftSeed && !isVoicePreview && !isProgrammaticClear) onDraftChange?.(text);
             }}
             onSubmit={submit}
           />

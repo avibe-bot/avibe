@@ -21,7 +21,7 @@ from scripts.ci_docs_only import Scope, classify, narrative_path, well_formed
 
 MODES = ("PR", "MG_THIN", "MASTER_FULL")
 FAST_JOBS = (
-    "ruff", "memory-insight-contract", "show-router-integration",
+    "ruff", "show-router-integration",
     "build-linux-artifacts", "migration-release-guard", "npm-wrapper",
     "ui-checks", "manifest-consistency", "python-smoke",
 )
@@ -37,7 +37,7 @@ GATES = {
         "unit-test-shards", "scenario-evidence", "ui-checks", "ui-tests",
         "ui-browser-checks", "model-hub-hosted-wire", "model-hub-lifecycle-native", "manifest-consistency",
         "python-smoke", "ios-shell", "desktop-shell",
-        "ruff", "memory-insight-contract", "show-router-integration",
+        "ruff", "show-router-integration",
         "build-linux-artifacts", "migration-release-guard", "npm-wrapper",
     ),
     "install-upgrade-regression": ("install-upgrade-shards",),
@@ -183,13 +183,56 @@ def validate_plan(plan: object) -> dict:
 
 
 def unit_shards(portfolio: bool = False) -> list[int]:
-    return list(range(24 if portfolio else 8))
+    return list(range(24 if portfolio else 16))
 
 
 def unit_python_versions(mode: str) -> list[str]:
     if mode not in MODES:
         raise ValueError(f"Unsupported matrix mode: {mode}")
     return ["3.12", "3.15"] if mode == "MASTER_FULL" else ["3.12"]
+
+
+def validate_unit_matrix(outputs: dict, *, mode: str, portfolio: bool = False) -> list[str]:
+    """Reject missing, duplicate, or miscounted unit shard/Python matrix outputs."""
+    problems: list[str] = []
+    if mode != "PR" and portfolio:
+        problems.append(f"portfolio unit matrix is only valid for PR, not {mode}")
+    expected_shards = unit_shards(portfolio if mode == "PR" else False)
+    expected_python = unit_python_versions(mode)
+    try:
+        shards = json.loads(outputs.get("unit_shards", ""))
+    except (TypeError, ValueError):
+        problems.append("unit_shards output is missing or invalid JSON")
+    else:
+        if not isinstance(shards, list) or any(type(item) is not int for item in shards):
+            problems.append(f"unit_shards is invalid: {shards!r}")
+        else:
+            duplicates = sorted({item for item in shards if shards.count(item) > 1})
+            missing = sorted(set(expected_shards) - set(shards))
+            extra = sorted(set(shards) - set(expected_shards))
+            if duplicates:
+                problems.append(f"unit_shards contains duplicate shard(s): {duplicates}")
+            if missing:
+                problems.append(f"unit_shards is missing shard(s): {missing}")
+            if extra:
+                problems.append(f"unit_shards contains unexpected shard(s): {extra}")
+            if not (duplicates or missing or extra) and shards != expected_shards:
+                problems.append(f"unit_shards order mismatch: {shards!r}; expected {expected_shards!r}")
+    try:
+        total = json.loads(outputs.get("unit_total", ""))
+    except (TypeError, ValueError):
+        problems.append("unit_total output is missing or invalid JSON")
+    else:
+        if total != [len(expected_shards)]:
+            problems.append(f"unit_total is {total!r}; expected {[len(expected_shards)]!r}")
+    try:
+        pythons = json.loads(outputs.get("unit_python", ""))
+    except (TypeError, ValueError):
+        problems.append("unit_python output is missing or invalid JSON")
+    else:
+        if pythons != expected_python:
+            problems.append(f"unit_python is {pythons!r}; expected {expected_python!r}")
+    return problems
 
 
 def mode_for_event(event_name: str, ref: str) -> str:
@@ -237,7 +280,17 @@ def check_gate(gate: str, needs: dict, *, event_name: str, ref: str) -> list[str
         jobs = GATES[gate]
     if set(needs) != {"changes", *jobs}:
         raise ValueError("Gate dependencies are missing or unknown")
-    return check_results(plan, needs, jobs)
+    problems = check_results(plan, needs, jobs)
+    if "unit-test-shards" in jobs and plan["jobs"]["unit-test-shards"] == "run":
+        outputs = needs["changes"].get("outputs", {})
+        problems.extend(
+            validate_unit_matrix(
+                outputs,
+                mode=plan["mode"],
+                portfolio=outputs.get("portfolio") == "true",
+            )
+        )
+    return problems
 
 
 def main() -> int:
@@ -284,7 +337,7 @@ def main() -> int:
         dispatch = plan['jobs']
         groups = set()
         native_receipt = ''
-        if portfolio:
+        if portfolio and not plan['docs_only']:
             from scripts.ci_fast_pr import native_path_receipt, selected
             groups, chosen = selected(scope)
             if 'ios-shell' in chosen:
@@ -308,8 +361,12 @@ def main() -> int:
                 stream.write(f"dispatch_jobs={json.dumps(dispatch)}\n")
                 stream.write(f"unit_python={json.dumps(unit_python_versions(mode))}\n")
                 stream.write(f"mode={mode}\ndocs_only={str(plan['docs_only']).lower()}\nplan={serialized}\n")
+        scope_label = (
+            'docs-only' if plan['docs_only']
+            else (', '.join(sorted(groups)) or ('ordinary' if portfolio else 'legacy'))
+        )
         summary = (
-            f"## CI scope: {mode} ({', '.join(sorted(groups)) or ('ordinary' if portfolio else 'legacy')})\n\n"
+            f"## CI scope: {mode} ({scope_label})\n\n"
             + "\n".join(f"- `{job}`: **{route}**" for job, route in dispatch.items())
             + f"\n- `desktop_bootstrap` (Linux static): **{desktop_bootstrap}**\n"
         )

@@ -55,6 +55,7 @@ def test_the_bot_lifecycle_over_http(client, tmp_path):
         "session_id": "ses_main",
         "builtin": True,
         "hide_details": True,
+        "reply_while_working": False,
         "last_user_message_at": None,
     }
     assert client.get("/api/sessions/ses_main").status_code == 200
@@ -84,6 +85,14 @@ def test_the_bot_lifecycle_over_http(client, tmp_path):
     }
     invalid = client.patch("/api/bots/cso", json={"hide_details": "no"}, headers=csrf_headers(client))
     assert (invalid.status_code, invalid.get_json()["error"]["code"]) == (400, "bot_hide_details_invalid")
+
+    enabled = client.patch("/api/bots/cso", json={"reply_while_working": True}, headers=csrf_headers(client))
+    assert enabled.get_json()["bot"]["reply_while_working"] is True
+    assert {b["handle"]: b["reply_while_working"] for b in client.get("/api/bots").get_json()["bots"]} == {
+        "main": False, "cso": True,
+    }
+    invalid = client.patch("/api/bots/cso", json={"reply_while_working": 1}, headers=csrf_headers(client))
+    assert (invalid.status_code, invalid.get_json()["error"]["code"]) == (400, "bot_reply_while_working_invalid")
 
     image = io.BytesIO()
     from PIL import Image

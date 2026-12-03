@@ -14,7 +14,13 @@ import { reprobeDeviceChannelOnStreamReconnect } from '../lib/deviceLink';
 import { invalidateInFlightGets } from '../lib/inFlightGets';
 import { accessDigestChanged, isAccessDigestChange, recordAccessDigest } from '../lib/accessDigest';
 import { isAuthorizationSensitiveReadPath } from '../lib/authorizationCache';
-import { clearLocalSnapshots, forgetLocalSnapshots } from '../lib/localSnapshots';
+import {
+  clearLocalSnapshots,
+  forgetLocalSnapshots,
+  subscribeLocalSnapshotForget,
+  subscribeLocalSnapshotPrincipal,
+} from '../lib/localSnapshots';
+import { SIGN_OUT_GENERATION_KEY } from '../lib/signOutGeneration';
 import {
   type LocalStorePageRequest,
   type LocalStoreTicket,
@@ -1184,7 +1190,12 @@ export type ApiContextType = {
   setBot: (payload: { agent_name: string; display_name: string; avatar?: BotEmojiAvatarInput | null }) => Promise<Bot>;
   updateBot: (
     handle: string,
-    payload: { display_name?: string; avatar?: BotEmojiAvatarInput | null; hide_details?: boolean },
+    payload: {
+      display_name?: string;
+      avatar?: BotEmojiAvatarInput | null;
+      hide_details?: boolean;
+      reply_while_working?: boolean;
+    },
   ) => Promise<Bot>;
   removeBot: (handle: string) => Promise<void>;
   uploadBotAvatar: (handle: string, image: Blob) => Promise<Bot>;
@@ -1932,6 +1943,7 @@ function sessionDraftServerState(payload: unknown): SessionDraftServerState {
 
 const SESSION_DRAFT_WRITE_TIMEOUT_MS = 12_000;
 const SESSION_DRAFT_RECONCILE_TIMEOUT_MS = 5_000;
+const RESEAL_RECHECK_MIN_MS = 1000;
 
 // One row of the per-session ("Slack-like") inbox feed from ``GET /api/inbox``.
 // Aggregated per session at query time: ``preview_text`` is the session's latest
@@ -3130,6 +3142,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const askForDirectHandoverRef = useRef<() => void>(() => {});
   const openWorkbenchEventsRef = useRef<() => void>(() => {});
   const syncSessionDraftsRef = useRef<() => void>(() => {});
+  const recheckSealedReaderRef = useRef<() => void>(() => {});
   const stopWorkbenchEventsRef = useRef<() => void>(() => {});
   const wakeBurstStateRef = useRef<{ announcedAt: number; timer: number | null }>({
     announcedAt: -Infinity,
@@ -3459,6 +3472,79 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
   }, []);
+
+  // The reader was forgotten (sign-out, here or in another tab): what they typed
+  // and had not sent goes with them, from storage and from memory, and a request
+  // started for them answers into nothing. Another reader's drafts are accepted
+  // again once one is known. An ordinary network failure never comes here.
+  useEffect(() => {
+    let discards = 0;
+    // Sealed by another tab's sign-out and not yet confirmed gone: this tab asks
+    // again (see ``recheckReader``) until the instance names a reader or the
+    // tab is closed.
+    let sealedByOtherTab = false;
+    let checking = false;
+    let lastCheckAt = 0;
+    const discardDrafts = () => {
+      discards += 1;
+      sealedByOtherTab = false;
+      sessionDraftPersistence.discardAll();
+      sessionDraftAttachmentsCache.discardAll();
+      clearReadCache();
+    };
+    // A plain read of who the instance says the reader is. It must not go through
+    // ``readAuthSession``: that forgets a revoked reader, which tells every other
+    // tab to read again, and so on without end.
+    const recheckReader = () => {
+      if (!sealedByOtherTab || checking || Date.now() - lastCheckAt < RESEAL_RECHECK_MIN_MS) return;
+      checking = true;
+      lastCheckAt = Date.now();
+      const seen = discards;
+      void apiFetch('/api/session')
+        .then((res) => (res.ok ? res.json() : null))
+        .then((payload) => {
+          if (seen !== discards || !sealedByOtherTab || !payload) return;
+          const session = normalizeSessionInfo(payload);
+          if (session.remote && session.authenticated && session.authorization_state === 'current') {
+            sealedByOtherTab = false;
+            sessionDraftPersistence.reopen();
+            sessionDraftAttachmentsCache.reopen();
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => { checking = false; });
+    };
+    recheckSealedReaderRef.current = recheckReader;
+    const stopForget = subscribeLocalSnapshotForget(discardDrafts);
+    const stopPrincipal = subscribeLocalSnapshotPrincipal((next) => {
+      if (!next) return;
+      sessionDraftPersistence.reopen();
+      sessionDraftAttachmentsCache.reopen();
+    });
+    // Another tab signed out: it bumped the shared generation (or emptied the
+    // whole origin, which reads as a null key).
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== SIGN_OUT_GENERATION_KEY) return;
+      discardDrafts();
+      sealedByOtherTab = true;
+      // An answer still out belongs to the previous event and is ignored.
+      checking = false;
+      lastCheckAt = 0;
+      recheckReader();
+    };
+    // The person coming back to this tab may have signed in again elsewhere
+    // meanwhile, which no event announces.
+    const stopReactivation = onPageReactivated(() => recheckReader());
+    window.addEventListener('storage', onStorage);
+    return () => {
+      stopForget();
+      stopPrincipal();
+      stopReactivation();
+      recheckSealedReaderRef.current = () => {};
+      window.removeEventListener('storage', onStorage);
+    };
+    // eslint-disable-next-line react-hooks-js/exhaustive-deps
+  }, [sessionDraftPersistence]);
 
   // Feed a locally-synthesized session.activity event through the SAME handler
   // set + read-cache invalidation the SSE 'session.activity' listener uses, so a
@@ -5636,7 +5722,12 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return res.json();
     },
     getCachedSessionDraft: (sessionId) => sessionDraftPersistence.peek(sessionId),
-    cacheSessionDraft: (sessionId, text) => sessionDraftPersistence.cache(sessionId, text),
+    cacheSessionDraft: (sessionId, text) => {
+      // An edit made while sealed by another tab's sign-out asks whether the
+      // reader is back (at most once a second, one at a time).
+      recheckSealedReaderRef.current();
+      sessionDraftPersistence.cache(sessionId, text);
+    },
     getSessionDraft: async (sessionId) => {
       const read = sessionDraftPersistence.beginRead(sessionId);
       try {
@@ -5796,21 +5887,41 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const { streamAssistantTrial } = await import('../lib/customAssistants');
       return streamAssistantTrial(payload, options);
     },
-    createCustomAssistant: (payload) => postJson('/api/settings/assistants', payload),
+    createCustomAssistant: async (payload) => {
+      const { mutateCustomAssistantJson } = await import('../lib/customAssistants');
+      const res = await mutateCustomAssistantJson<{ ok: boolean; assistant: CustomAssistant }>(
+        '/api/settings/assistants',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+      );
+      clearReadCache();
+      return res;
+    },
     updateCustomAssistant: async (id, payload) => {
-      const { payloadJson } = await requestJson(
+      const { mutateCustomAssistantJson } = await import('../lib/customAssistants');
+      const res = await mutateCustomAssistantJson<{ ok: boolean; assistant: CustomAssistant }>(
         `/api/settings/assistants/${encodeURIComponent(id)}`,
         {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         },
-        `PATCH /api/settings/assistants/${id}`,
       );
-      return payloadJson as { ok: boolean; assistant: CustomAssistant };
+      clearReadCache();
+      return res;
     },
-    removeCustomAssistant: (id) =>
-      deleteJson(`/api/settings/assistants/${encodeURIComponent(id)}`),
+    removeCustomAssistant: async (id) => {
+      const { mutateCustomAssistantJson } = await import('../lib/customAssistants');
+      const res = await mutateCustomAssistantJson<{ ok: boolean }>(
+        `/api/settings/assistants/${encodeURIComponent(id)}`,
+        { method: 'DELETE' },
+      );
+      clearReadCache();
+      return res;
+    },
     getVaultVmk: () => getCachedJson('/api/vault/vmk', 1500, { handleError: false }),
     listVaultSecrets: (opts) => getCachedJson('/api/vault/secrets', 1500, opts),
     getVaultPubkey: () => getCachedJson('/api/vault/pubkey', 1500),
