@@ -1,0 +1,527 @@
+"""Dispatch-to-receipt integration; a synthetic engine, real Hub and SQLite Turn/Delivery authorities."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+import asyncio
+from functools import wraps
+import json
+from types import SimpleNamespace
+from uuid import uuid4
+
+import aiohttp
+import pytest
+from websockets.asyncio.server import serve
+
+from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway, SETTLED_BY_TERMINAL_RESULT
+from modules.agents.model_hub import ModelHubRuntimeRouter, resolve_model_hub_launch
+from storage import message_deliveries as deliveries
+from storage.settings_service import upsert_scope
+from tests.test_model_hub_l3 import _source
+from tests.test_model_hub_vibey_consumer import _vibey_service
+from tests.test_vibey_agent import NOW, _context, _insert_session, engine  # noqa: F401
+from vibe.model_hub_runtime import native_responses_projection as projection
+from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
+from vibe.model_hub_runtime.client import EngineConnection
+from vibe.model_hub_runtime.state import EngineStateStore
+from vibe.model_hub_runtime.supervisor import EngineSupervisor
+
+MODEL = "shared-model"
+MANIFEST = "a" * 64
+
+
+def claim(db, session, turn, actor="u1"):
+    with db.begin() as conn:
+        scope = upsert_scope(conn, platform="telegram", scope_type="channel", native_id="C1", now=NOW)
+        from storage.models import agent_sessions
+
+        if conn.execute(agent_sessions.select().where(agent_sessions.c.id == session)).first() is None:
+            _insert_session(conn, session, scope)
+        delivery = deliveries.insert_delivery(
+            conn,
+            delivery_id="dlv_" + turn,
+            session_id=session,
+            priority="p3",
+            state="reserved",
+            dispatch_text=turn,
+            snapshot=deliveries.message_snapshot(
+                scope_id=scope,
+                session_id=session,
+                platform="telegram",
+                author="user",
+                author_id=actor,
+                source="user",
+                message_type="user",
+                text=turn,
+            ),
+        )
+        deliveries.claim_start_batch(
+            conn, turn_id=turn, session_id=session, backend="vibey", deliveries=[delivery], dispatch_text=turn
+        )
+    ctx = _context("telegram", session, turn_id=turn, delivery_id="dlv_" + turn)
+    ctx.user_id = actor
+    return ctx
+
+
+def accept(db, turn):
+    with db.begin() as conn:
+        assert deliveries.bind_native_start(
+            conn,
+            turn,
+            expected_version=deliveries.get_turn(conn, turn)["version"],
+            runtime_key="fixture",
+            runtime_turn_id=turn,
+            native_turn_id=turn,
+        )
+        assert deliveries.materialize_start_acceptance(conn, turn_id=turn, evidence={"kind": "test"})
+
+
+async def settle(db, router, turn):
+    with db.begin() as conn:
+        assert deliveries.terminalize_turn(
+            conn, turn, outcome="completed", settled_by=SETTLED_BY_TERMINAL_RESULT, evidence_kind="test"
+        )["changed"]
+    completion = router.settle_turn(turn, settled_by=SETTLED_BY_TERMINAL_RESULT, ts=NOW)
+    if completion is not None:
+        await completion
+
+
+@asynccontextmanager
+async def fixture_hub(tmp, monkeypatch, *, mode="ok"):
+    frames = []
+    connections = []
+    store = EngineStateStore(tmp / "engine-state")
+    source = _source("src_native001", "Fixture")
+    source.credential_ref = store.store_api_key("synthetic-only", vendor="openai", protocol="openai_responses")
+    service = _vibey_service(tmp, [source])
+    supervisor = EngineSupervisor(installer=object(), state_store=store)
+    adapter = CLIProxyEngineAdapter(supervisor=supervisor)
+    service.adapter = adapter
+    await service._ensure_engine_synced()
+    record = store.get_source(source.id)
+    assert record is not None
+    routed = f"{record.prefix}/{MODEL}"
+
+    async def strict_peer(sock):
+        connections.append(sock)
+        assert sock.request.path == "/v1/responses"
+        assert sock.request.headers["Authorization"] == "Bearer synthetic-loopback"
+        assert sock.request.headers["X-Responses-Prefix"] == record.prefix
+        assert sock.request.headers["X-Responses-Model"] == routed
+        assert sock.subprotocol == "responses.native.v1"
+        binding = dict(
+            generation=str(uuid4()),
+            auth_index="fixture-principal",
+            model=routed,
+            registration_epoch=1,
+            credential_version=1,
+        )
+        if mode == "invalid_ready":
+            await sock.send('{"type":"native.ready"}')
+            await sock.wait_closed()
+            return
+        await sock.send(json.dumps({"type": "native.ready", **binding}))
+        async for raw in sock:
+            frame = json.loads(raw)
+            frames.append(frame)
+            assert frame["type"] == "response.create" and frame["model"] == routed
+            event = frame["event_id"]
+            response = f"resp_{len(frames)}"
+            if mode == "drop":
+                await sock.close()
+                return
+            if mode == "reject":
+                await sock.send(json.dumps({"type": "native.rejected", "disposition": "not_sent", "event_id": event}))
+                return
+            if mode == "embedded":
+                await sock.send(
+                    json.dumps({"type": "native.event", "event_id": event, "event": {"type": "native.committed"}})
+                )
+                return
+            await sock.send(
+                json.dumps(
+                    {
+                        "type": "native.event",
+                        "event_id": event,
+                        "event": {
+                            "type": "response.completed",
+                            "response": {
+                                "id": response,
+                                "status": "completed",
+                                "usage": {"input_tokens": 3, "output_tokens": 1},
+                            },
+                        },
+                    }
+                )
+            )
+            await sock.send(
+                json.dumps(
+                    {
+                        "type": "native.committed",
+                        "event_id": event,
+                        "response_id": response,
+                        "frame_bytes": len(raw.encode()),
+                        **binding,
+                        **({"registration_epoch": 2} if mode == "changed_epoch" else {}),
+                    }
+                )
+            )
+
+    async with serve(strict_peer, "127.0.0.1", 0, subprotocols=["responses.native.v1"]) as server:
+        port = server.sockets[0].getsockname()[1]
+        # Attach the simulated live engine at the supervisor process boundary, never inject a Hub route or grant.
+        supervisor._connection = EngineConnection(f"http://127.0.0.1:{port}", "synthetic-mgmt", "synthetic-loopback")
+        supervisor._generation = SimpleNamespace(manifest_sha256=MANIFEST)
+        supervisor._process = SimpleNamespace(poll=lambda: None)
+        supervisor._native_launch = "synthetic-process"
+        if mode != "unqualified":
+            monkeypatch.setattr(projection, "QUALIFIED_NATIVE_MANIFESTS", frozenset({MANIFEST}))
+        gateway = ModelHubTurnGateway(service)
+        router = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
+        try:
+            yield SimpleNamespace(
+                controller=SimpleNamespace(model_hub_runtime=router),
+                gateway=gateway,
+                frames=frames,
+                sockets=connections,
+                service=service,
+                supervisor=supervisor,
+            )
+        finally:
+            await gateway.close()
+
+
+async def launch(hub, ctx):
+    turn = ctx.platform_specific["turn_token"]
+    session = ctx.platform_specific["agent_session_id"]
+    result = await resolve_model_hub_launch(
+        hub.controller, "vibey", "menu-alias", process_scope=f"vibey:{session}", context=ctx, turn_id=turn
+    )
+    hop = result.to_hop_resolution()
+    assert "native_responses_grant" not in hop["request_headers"]
+    return hop
+
+
+async def exchange(client, hop, parent=None, items=("first",), *, grant=None):
+    headers = {
+        "Authorization": "Bearer " + hop["token"],
+        **hop["request_headers"],
+        "x-avibe-responses-grant": grant if grant is not None else hop["native_responses_grant"],
+    }
+    async with client.post(
+        hop["base_url"] + "/responses/native",
+        headers=headers,
+        json={
+            "parent": parent,
+            "request": {"model": hop["runtime_model"], "input": list(items), "store": False, "stream": True},
+        },
+    ) as response:
+        assert response.status == 200, (response.status, await response.text())
+        return [json.loads(line) for line in (await response.read()).splitlines()]
+
+
+@pytest.mark.asyncio
+async def test_native_io_does_not_own_hub_locks_and_transports_drain_before_reentry(engine, tmp_path, monkeypatch):
+    """Assert lock/lease order at actual request boundaries; no timing or deliberately stalled peers."""
+    from core.handlers.model_hub import native_gateway
+    from vibe.model_hub_runtime import native_responses_wire as wire
+
+    async with fixture_hub(tmp_path, monkeypatch) as hub, aiohttp.ClientSession() as client:
+        service = hub.service
+        adapter = service.adapter
+
+        class DrainableLock(asyncio.Lock):
+            async def acquire(self):
+                assert adapter._active_transports == 0, "a transport owner cannot wait on a drain lock"
+                return await super().acquire()
+
+        for owner, attr in ((service, "_mutation_lock"), (adapter, "_routing_lock")):
+            monkeypatch.setattr(owner, attr, DrainableLock())
+
+        def assert_unlocked():
+            assert not service._mutation_lock.locked() and not adapter._routing_lock.locked()
+
+        read = native_gateway.read_witness
+
+        @wraps(read)
+        def observed_witness(*args):
+            assert_unlocked()
+            return read(*args)
+
+        monkeypatch.setattr(native_gateway, "read_witness", observed_witness)
+
+        visited = set()
+
+        def observed(fn):
+            @wraps(fn)
+            async def call(*args, **kwargs):
+                assert_unlocked()
+                visited.add(fn.__name__)
+                return await fn(*args, **kwargs)
+
+            return call
+
+        for name in ("dial", "negotiate", "submit", "observe"):
+            monkeypatch.setattr(wire, name, observed(getattr(wire, name)))
+        hop = await launch(hub, claim(engine, "session_ownership", "turn_ownership"))
+        accept(engine, "turn_ownership")
+        _, result = await exchange(client, hop)
+        assert result["disposition"] == "committed" and visited == {"dial", "negotiate", "submit", "observe"}
+        assert adapter._transports_idle.is_set() and not adapter._engine_admission.leases
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["ready", "commit"])
+async def test_changed_projection_at_a_native_boundary_never_mints_parent(engine, tmp_path, monkeypatch, stage):
+    from vibe.model_hub_runtime import native_responses_wire as wire
+
+    async with fixture_hub(tmp_path, monkeypatch) as hub, aiohttp.ClientSession() as client:
+        hop = await launch(hub, claim(engine, "session_fence", "turn_fence"))
+        accept(engine, "turn_fence")
+
+        def rotate():
+            with hub.supervisor._lock:
+                hub.supervisor._next_generation_locked()
+
+        if stage == "ready":
+            negotiate = wire.negotiate
+
+            async def changed(*args):
+                ready = await negotiate(*args)
+                rotate()
+                return ready
+
+            monkeypatch.setattr(wire, "negotiate", changed)
+        else:
+            observe = wire.observe
+
+            async def changed(work, event_id, ready, parent, emit, check):
+                async def after_receipt():
+                    rotate()
+                    await check()
+
+                return await observe(work, event_id, ready, parent, emit, after_receipt)
+
+            monkeypatch.setattr(wire, "observe", changed)
+        result = (await exchange(client, hop))[-1]
+        expected = (
+            {"disposition": "not_sent", "require_fresh_grant": True} if stage == "ready" else {"disposition": "unknown"}
+        )
+        assert result == expected and len(hub.frames) == (0 if stage == "ready" else 1)
+        assert hub.service.adapter._transports_idle.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["dial", "ready"])
+async def test_asyncio_timeout_before_write_returns_native_not_sent(engine, tmp_path, monkeypatch, stage):
+    from vibe.model_hub_runtime import native_responses_wire as wire
+
+    async with fixture_hub(tmp_path, monkeypatch) as hub, aiohttp.ClientSession() as client:
+        hop = await launch(hub, claim(engine, "session_timeout", "turn_timeout"))
+        accept(engine, "turn_timeout")
+        if stage == "dial":
+
+            async def timeout(*args, **kwargs):
+                raise asyncio.TimeoutError()
+
+            monkeypatch.setattr(wire, "_NoRedirect", timeout)
+        else:
+            from websockets.asyncio.client import ClientConnection
+
+            async def timeout(*args, **kwargs):
+                raise asyncio.TimeoutError()
+
+            monkeypatch.setattr(ClientConnection, "recv", timeout)
+        expected = [{"disposition": "not_sent", "require_fresh_grant": True}]
+        assert await exchange(client, hop) == expected
+        assert await exchange(client, hop) == expected
+        assert not hub.frames and not hub.service.adapter._engine_admission.leases
+
+
+@pytest.mark.asyncio
+async def test_half_open_native_probe_continues_but_other_session_cannot_share_its_claim(engine, tmp_path, monkeypatch):
+    from vibe.model_hub_runtime import native_responses_wire as wire
+
+    async with fixture_hub(tmp_path, monkeypatch) as hub, aiohttp.ClientSession() as client:
+        first = await launch(hub, claim(engine, "ses_owner", "turn_owner"))
+        second = await launch(hub, claim(engine, "ses_other", "turn_other"))
+        accept(engine, "turn_owner")
+        accept(engine, "turn_other")
+        recovery = hub.service.recovery
+        source = hub.service.store.load().sources[0]
+        now = recovery.monotonic()
+        _, recorded = recovery.failed(source, "network", generation=0)
+        assert recorded
+        monkeypatch.setattr(recovery, "monotonic", lambda: now + 3600)
+        submit = wire.submit
+        refused = []
+
+        async def check_other(*args, **kwargs):
+            assert recovery.annotations(hub.service.store.load())[source.id].in_flight
+            refused.extend(await exchange(client, second))
+            return await submit(*args, **kwargs)
+
+        monkeypatch.setattr(wire, "submit", check_other)
+        result = (await exchange(client, first))[-1]
+        assert result["disposition"] == "committed"
+        assert refused == [{"disposition": "not_sent", "require_fresh_grant": True}]
+        assert len(hub.frames) == len(hub.sockets) == 1
+        assert source.id not in recovery.annotations(hub.service.store.load())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reader", ["config", "revocations"])
+async def test_native_authority_read_yields_controller_to_another_session(engine, tmp_path, monkeypatch, reader):
+    import threading
+
+    async with fixture_hub(tmp_path, monkeypatch) as hub, aiohttp.ClientSession() as client:
+        hop = await launch(hub, claim(engine, "ses_disk", "turn_disk"))
+        other = await launch(hub, claim(engine, "ses_otherdisk", "turn_otherdisk"))
+        accept(engine, "turn_disk")
+        accept(engine, "turn_otherdisk")
+        owner, name = (hub.service.store, "load") if reader == "config" else (hub.service.revocations, "list")
+        original = getattr(owner, name)
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.get_ident()
+        entered, release = asyncio.Event(), threading.Event()
+
+        def measured():
+            # Never stall even a failing implementation on the controller thread.
+            assert threading.get_ident() != loop_thread
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(3)
+            return original()
+
+        monkeypatch.setattr(owner, name, measured)
+        pending = asyncio.create_task(exchange(client, hop))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            assert (await exchange(client, other, grant="absent"))[-1]["disposition"] == "not_sent"
+            assert not pending.done()
+        finally:
+            release.set()
+            result = await pending
+        assert result[-1]["disposition"] == "committed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_parent", [False, True], ids=["seed", "continuation"])
+async def test_closed_engine_admission_refuses_before_write_and_requires_fresh_launch(
+    engine, tmp_path, monkeypatch, with_parent
+):
+    async with fixture_hub(tmp_path, monkeypatch) as hub, aiohttp.ClientSession() as client:
+        ctx = claim(engine, "ses_draining", "turn_draining")
+        hop = await launch(hub, ctx)
+        accept(engine, "turn_draining")
+        parent = None
+        if with_parent:
+            parent = (await exchange(client, hop))[-1]["parent"]
+        baseline = len(hub.sockets), len(hub.frames)
+        admission = hub.service.adapter._engine_admission
+        admission.close("engine_withdrawn")
+        expected = [{"disposition": "not_sent", "require_fresh_grant": True}]
+        try:
+            assert await exchange(client, hop, parent) == expected
+        finally:
+            admission.reopen()
+        assert await exchange(client, hop, parent) == expected
+        assert (len(hub.sockets), len(hub.frames)) == baseline
+        assert not admission.leases and hub.service.adapter._transports_idle.is_set()
+        fresh = await launch(hub, ctx)
+        assert fresh["native_responses_grant"] != hop["native_responses_grant"]
+        assert (await exchange(client, fresh))[-1]["disposition"] == "committed"
+
+
+@pytest.mark.asyncio
+async def test_dispatch_two_claimed_turns_keep_one_socket_only_after_verified_commit(engine, tmp_path, monkeypatch):
+    async with fixture_hub(tmp_path, monkeypatch) as hub, aiohttp.ClientSession() as client:
+        ctx = claim(engine, "ses_native", "turn_first")
+        first = await launch(hub, ctx)
+        assert first.get("native_responses_grant")
+        accept(engine, "turn_first")
+        event, result = await exchange(client, first)
+        assert event["event"]["response"]["id"] == "resp_1"
+        assert result["disposition"] == "committed" and result["frame_bytes"] > 0
+        await settle(engine, hub.controller.model_hub_runtime, "turn_first")
+        second = await launch(hub, claim(engine, "ses_native", "turn_second"))
+        accept(engine, "turn_second")
+        assert second["native_responses_grant"] != first["native_responses_grant"]
+        assert await exchange(client, second, result["parent"], grant=first["native_responses_grant"]) == [
+            {"disposition": "not_sent", "require_fresh_grant": True}
+        ]
+        _, next_result = await exchange(client, second, result["parent"], ["new"])
+        assert next_result["disposition"] == "committed"
+        assert next_result["parent"] == {**result["parent"], "response": "resp_2"}
+        assert len(hub.sockets) == 1
+        assert [(f["input"], f.get("previous_response_id")) for f in hub.frames] == [
+            (["first"], None),
+            (["new"], "resp_1"),
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "disposition", "writes"),
+    [
+        ("invalid_ready", "not_sent", 0),
+        ("reject", "not_sent", 1),
+        ("drop", "unknown", 1),
+        ("embedded", "unknown", 1),
+        ("changed_epoch", "unknown", 1),
+    ],
+)
+async def test_engine_evidence_is_independent_and_no_ambiguous_replay(
+    engine, tmp_path, monkeypatch, mode, disposition, writes
+):
+    async with fixture_hub(tmp_path, monkeypatch, mode=mode) as hub, aiohttp.ClientSession() as client:
+        hop = await launch(hub, claim(engine, "session_evidence", "turn_evidence"))
+        accept(engine, "turn_evidence")
+        result = (await exchange(client, hop))[-1]
+        assert result["disposition"] == disposition and "parent" not in result
+        if disposition == "not_sent":
+            assert result["require_fresh_grant"] is True
+            assert await exchange(client, hop) == [result]
+        assert len(hub.frames) == writes and len(hub.sockets) == 1
+        assert not hub.service.adapter._engine_admission.leases
+
+
+@pytest.mark.asyncio
+async def test_unqualified_build_never_offers_native(engine, tmp_path, monkeypatch):
+    async with fixture_hub(tmp_path, monkeypatch, mode="unqualified") as hub:
+        hop = await launch(hub, claim(engine, "session_old", "turn_old"))
+        assert "native_responses_grant" not in hop
+        assert not hub.sockets and not hub.frames
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["cut", "actor", "credential", "session"])
+async def test_new_authority_never_inherits_old_parent(engine, tmp_path, monkeypatch, change):
+    from sqlalchemy import update
+    from storage.models import agent_sessions, messages
+
+    async with fixture_hub(tmp_path, monkeypatch) as hub, aiohttp.ClientSession() as client:
+        one = await launch(hub, claim(engine, "ses_one", "turn_one"))
+        accept(engine, "turn_one")
+        _, result = await exchange(client, one)
+        await settle(engine, hub.controller.model_hub_runtime, "turn_one")
+        two = await launch(hub, claim(engine, "ses_two" if change == "session" else "ses_one", "turn_two"))
+        accept(engine, "turn_two")
+        if change == "credential":
+            source = hub.service.store.config.sources[0]
+            source.credential_ref = hub.supervisor.state_store.store_api_key(
+                "synthetic-replaced", vendor="openai", protocol="openai_responses"
+            )
+        elif change == "cut":
+            with engine.begin() as conn:
+                conn.execute(
+                    update(agent_sessions).where(agent_sessions.c.id == "ses_one").values(session_anchor="new-cut")
+                )
+        elif change == "actor":
+            with engine.begin() as conn:
+                row = deliveries.get_delivery(conn, "dlv_turn_two")
+                conn.execute(
+                    update(messages).where(messages.c.id == row["message_id"]).values(author_id="another-actor")
+                )
+        refused = (await exchange(client, two, result["parent"]))[-1]
+        assert refused["disposition"] in ("not_sent", "parent_rejected") and "parent" not in refused
+        assert len(hub.frames) == len(hub.sockets) == 1

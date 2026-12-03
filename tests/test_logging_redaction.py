@@ -27,7 +27,7 @@ def log_output(request, monkeypatch, tmp_path):
     service_logging.shutdown_service_logging()
     root = logging.getLogger()
     old_handlers, old_level = root.handlers[:], root.level
-    library_names = ("httpx", "httpx2", "httpcore", "httpcore2")
+    library_names = ("httpx", "httpx2", "httpcore", "httpcore2", "websockets")
     old_levels = {name: logging.getLogger(name).level for name in library_names}
     for name in library_names:
         logging.getLogger(name).setLevel(logging.NOTSET)
@@ -81,6 +81,31 @@ def test_http_clients_default_to_warning_and_keep_safe_failures(log_output, leve
         assert "synthetic-query-credential" not in text
         assert "synthetic-header-payload" not in text
         assert "status=503 method=GET url=https://mcp.example/mcp/" in text
+
+
+@pytest.mark.asyncio
+async def test_websocket_handshake_and_model_frames_never_reach_debug_logs(log_output):
+    from websockets.asyncio.client import connect
+    from websockets.asyncio.server import serve
+
+    setup, output = log_output
+    setup("DEBUG")
+    token, question, answer = "opaque-handshake-marker", "private-question-marker", "private-answer-marker"
+
+    async def reply(socket):
+        assert socket.request.headers["Authorization"] == f"Bearer {token}"
+        assert await socket.recv() == question
+        await socket.send(answer)
+
+    async with serve(reply, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        async with connect(f"ws://127.0.0.1:{port}", additional_headers={"Authorization": f"Bearer {token}"}, proxy=None) as client:
+            await client.send(question)
+            assert await client.recv() == answer
+    logging.getLogger("websockets.client").warning("safe websocket failure code=1006")
+    for text in output():
+        assert "safe websocket failure code=1006" in text
+        assert all(marker not in text for marker in (question, answer, token))
 
 
 @pytest.mark.parametrize("url, safe_path, forbidden", [
