@@ -37,10 +37,12 @@ def main(tree: Path, home: Path, phase: str):
     mobile = '/api/mobile/device/v1/'
     native = ui_server.app.test_client()
     identity_path = home / 'phone.json'
-    if phase == 'empty-file':
+    if phase in ('empty-file', 'callback-request'):
         from storage.importer import ensure_sqlite_state
         ensure_sqlite_state()
-        mobile_store.MobileStore()  # Released constructor alone: no account, request or phone.
+        store = mobile_store.MobileStore()
+        if phase == 'callback-request':
+            store.create_request('health.connect', owner, callback_session='original')
         return
     if phase in {'pair', 'pair-local', 'pair-ended', 'pair-signed-null', 'pending-connect'}:
         if phase in {'pair-local', 'pair-signed-null'}:

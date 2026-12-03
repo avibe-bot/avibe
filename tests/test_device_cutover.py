@@ -41,8 +41,9 @@ def verified():
 @pytest.fixture
 def released_empty_file(tagged_device_seed, tmp_path):
     """Introduce a real released private file at the point this case specifies."""
-    def introduce(*, fill_zero=False):
-        source = tagged_device_seed('empty-file') / 'state/mobile/mobile.sqlite3'
+    def introduce(*, fill_zero=False, phase='empty-file'):
+        assert phase in ('empty-file', 'callback-request')
+        source = tagged_device_seed(phase) / 'state/mobile/mobile.sqlite3'
         dest = mobile_store_path()
         assert dest.resolve().is_relative_to(tmp_path.resolve())
         assert not any(source.with_name(source.name + suffix).exists() for suffix in ('-wal', '-shm', '-journal'))
@@ -246,14 +247,13 @@ def test_unanchored_or_obsolete_publication_is_not_adopted(sealed_source):
             verified()
 
 
-def test_separate_snapshots_keep_the_same_callback_keys_during_capture(service,monkeypatch):
+def test_separate_snapshots_keep_the_same_callback_keys_during_capture(service,monkeypatch,released_empty_file):
     from storage import device_evidence_slice as fmt, device_evidence_read as read, device_legacy_cut as legacy
     from tests.fixtures import device_evidence_oracle as full
-    store = MobileStore()
-    req,_ = store.create_request('health.connect',dict(id='inst',owner='fixture',name='Fixture'),callback_session='original')
-    rid = req['id']
+    private_path = released_empty_file(phase='callback-request')
     path = paths.get_sqlite_state_path()
-    with closing(sqlite3.connect(store.path)) as db:
+    with closing(sqlite3.connect(private_path)) as db:
+        (rid,), = db.execute("SELECT id FROM requests WHERE callback_session='original'").fetchall()
         assert db.execute('PRAGMA journal_mode=WAL').fetchone()[0]=='wal'
     with closing(sqlite3.connect(path)) as main, main:
         assert main.execute('PRAGMA journal_mode=WAL').fetchone()[0]=='wal'
@@ -267,7 +267,7 @@ def test_separate_snapshots_keep_the_same_callback_keys_during_capture(service,m
             assert main.in_transaction and private.in_transaction
             expected.append(tuple(full.prior_notice(private,'health',rid)))
             expected.append(tuple(full.destination(main,'original')))
-            with closing(sqlite3.connect(store.path)) as db,db:
+            with closing(sqlite3.connect(private_path)) as db,db:
                 db.execute("UPDATE device_private_requests SET callback_session='replacement' WHERE id=?",(rid,))
             with closing(sqlite3.connect(path)) as db,db:
                 db.execute("UPDATE agent_sessions SET status='archived' WHERE id='original'")

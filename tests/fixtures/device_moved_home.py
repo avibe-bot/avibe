@@ -17,9 +17,9 @@ def tagged_device_seed(tmp_path_factory):
     tree.mkdir()
     source('v3.2.10', tree, required_sha='d65d94d61e15d8dc06d8971f85c49be150318d04')
 
-    @lru_cache(maxsize=2)
+    @lru_cache(maxsize=3)
     def seed(phase):
-        assert phase in ('pair', 'empty-file')
+        assert phase in ('pair', 'empty-file', 'callback-request')
         home = root / phase
         home.mkdir(mode=0o700)
         run_phone(tree, home, phase)  # tagged writer exits before copying
