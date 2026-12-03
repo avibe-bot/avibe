@@ -15,11 +15,12 @@ def tagged_device_seed(tmp_path_factory):
     root = tmp_path_factory.mktemp('release-device-seed')
     tree = root / 'release'
     tree.mkdir()
-    source('v3.2.10', tree, required_sha='d65d94d61e15d8dc06d8971f85c49be150318d04')
+    source('v3.2.10', tree, 'tests/test_device_health_cleanup.py', 'tests/test_device_health_clear.py',
+           required_sha='d65d94d61e15d8dc06d8971f85c49be150318d04')
 
-    @lru_cache(maxsize=3)
+    @lru_cache(maxsize=4)
     def seed(phase):
-        assert phase in ('pair', 'empty-file', 'callback-request')
+        assert phase in ('pair', 'empty-file', 'callback-request', 'clear-enrollment')
         home = root / phase
         home.mkdir(mode=0o700)
         run_phone(tree, home, phase)  # tagged writer exits before copying

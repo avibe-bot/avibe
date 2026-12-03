@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from contextlib import closing
@@ -40,6 +41,23 @@ def seed(install):
     store.cancel_request(setup)
     store.create_request('health.refresh', identity, names=['steps'])
     return store, cookie, target
+
+
+@pytest.fixture
+def moved_clear_seed(install, tagged_device_seed, prepare_moved_device):
+    def prepare():
+        released = tagged_device_seed('clear-enrollment')
+        identity = json.loads((released.parent / 'phone.json').read_text())
+        source = prepare_moved_device('clear-enrollment', configure=lambda: install)
+        store = source.mobile_store()
+        cookie, target = identity['cookie'], identity['target']
+        sid = remote_access.parse_session_identity(install, cookie)['browser_session_id']
+        with get_cached_sqlite_engine().connect() as db:
+            assert db.scalar(remote_device_sessions.select().with_only_columns(remote_device_sessions.c.device_id)
+                             .where(remote_device_sessions.c.session_id == sid)) == target
+        return store, cookie, target
+
+    return prepare
 
 
 def remember_owner(install, *, seconds_ago=0):
@@ -100,10 +118,10 @@ def forbidden(*args, **kwargs):
 
 @pytest.mark.parametrize('role,source', [('viewer', 'email'), ('editor', 'email'), ('member', 'email'),
                                           ('owner', 'email'), ('owner', 'owner')])
-def test_current_instance_user_can_erase_but_gains_no_other_device_rights(install, monkeypatch, role, source):
+def test_current_instance_user_can_erase_but_gains_no_other_device_rights(install, monkeypatch, role, source, moved_clear_seed):
     from core.handlers import mobile_health
 
-    store, owner_cookie, target = seed(install)
+    store, owner_cookie, target = moved_clear_seed()
     owner = source == 'owner'
     subject = 'owner' if owner else 'grantee'
     calls = mock_device_access(monkeypatch, {subject: (role, source)})
@@ -129,8 +147,8 @@ def test_current_instance_user_can_erase_but_gains_no_other_device_rights(instal
     assert calls == [{'sub': subject, 'email': subject + '@test.invalid'}]  # the clear's own proof
 
 
-def test_targeted_revoke_keeps_history_and_old_owner_is_not_an_erasure_fence(install, monkeypatch):
-    store, cookie, target = seed(install)
+def test_targeted_revoke_keeps_history_and_old_owner_is_not_an_erasure_fence(install, monkeypatch, moved_clear_seed):
+    store, cookie, target = moved_clear_seed()
     owner = client(cookie)
     assert sign_out(owner, target + '/health/revoke').status_code == 200
     assert counts(store)[0] == 0 and counts(store)[1] > 0
@@ -154,10 +172,10 @@ def test_absent_store_reports_false_and_is_not_created(install, monkeypatch, tmp
         assert not mobile_store_path().with_name('device-v1.sqlite3').exists()
 
 
-def test_loopback_remains_usable_offline(install, monkeypatch):
+def test_loopback_remains_usable_offline(install, monkeypatch, moved_clear_seed):
     from vibe import permissions
 
-    store, _, _ = seed(install)
+    store, _, _ = moved_clear_seed()
     monkeypatch.setattr(remote_access, '_device_json_request', forbidden)
     def offline(*_):
         raise permissions.PermissionsError('offline')
@@ -171,12 +189,12 @@ def test_loopback_remains_usable_offline(install, monkeypatch):
 
 @pytest.mark.parametrize('read', ['/api/devices', '/api/devices/activity'])
 @pytest.mark.parametrize('who', ['owner', 'member', 'this-computer'])
-def test_a_devices_read_asks_the_issuer_nothing_and_writes_no_grant(install, monkeypatch, who, read):
+def test_a_devices_read_asks_the_issuer_nothing_and_writes_no_grant(install, monkeypatch, who, read, moved_clear_seed):
     """The device list and its activity are reads like any other: the admitted session decides.
 
     In 3.2.10 every list read by a signed-in user asked the issuer again and re-stamped the
     account's grant row, which ended that account's other streams and took 2-3 s."""
-    store, cookie, _ = seed(install)
+    store, cookie, _ = moved_clear_seed()
     swept(store)
     remember_owner(install)
     browser = {'owner': lambda: client(cookie), 'member': lambda: client(login(install, 'member', 'member')),
@@ -196,11 +214,11 @@ def test_a_devices_read_asks_the_issuer_nothing_and_writes_no_grant(install, mon
 
 
 @pytest.mark.parametrize('told', ['a moment ago', 'ten minutes ago', 'never'])
-def test_what_health_was_read_for_is_listed_only_on_a_recent_issuer_answer(install, monkeypatch, told):
+def test_what_health_was_read_for_is_listed_only_on_a_recent_issuer_answer(install, monkeypatch, told, moved_clear_seed):
     """The activity read asks nothing, so the entries that say what the owner's Health data was
     read for ride on the issuer's own last word about the owner: listed while that is recent
     (the service renews it every minute while a phone is linked), left out when it is not."""
-    store, cookie, _ = seed(install)
+    store, cookie, _ = moved_clear_seed()
     swept(store)
     store.read(['steps'], '2026-11-18', '2026-11-18', caller='synthetic-agent')
     if told != 'never':
@@ -212,17 +230,16 @@ def test_what_health_was_read_for_is_listed_only_on_a_recent_issuer_answer(insta
     assert 'signedIn' in kinds  # the ordinary activity is listed either way
 
 
-def test_this_computer_asks_once_when_it_has_never_been_told_the_owner(install, monkeypatch):
-    seed(install)
-    asked = issuer_calls(monkeypatch)
+def test_this_computer_does_not_ask_the_issuer_on_its_first_device_list(install, monkeypatch, moved_clear_seed):
+    moved_clear_seed()
+    grants, asked = grant_rows(), issuer_calls(monkeypatch)
     listing(ui_server.app.test_client(), LOCAL_ORIGIN)
-    # One question, about the owner and not about a caller. A real answer is then remembered (the fixture issuer keeps nothing).
-    assert asked == ['owner', 'permissions']
+    assert asked == [] and grant_rows() == grants
 
 
 @pytest.mark.parametrize('lapse', ['revoked', 'offline', 'another-owner'])
 @pytest.mark.parametrize('route', ['clear', 'health', 'health-reads', 'health-revoke'])
-def test_health_data_and_its_removal_still_ask_the_issuer_on_the_request(install, monkeypatch, route, lapse):
+def test_health_data_and_its_removal_still_ask_the_issuer_on_the_request(install, monkeypatch, route, lapse, moved_clear_seed):
     """The session still says owner; the issuer no longer does. What reads or removes Health data
     asks on the request and is refused. The list above is not such a route.
 
@@ -231,7 +248,7 @@ def test_health_data_and_its_removal_still_ask_the_issuer_on_the_request(install
     naming this account the owner."""
     from vibe import permissions
 
-    store, cookie, target = seed(install)
+    store, cookie, target = moved_clear_seed()
     swept(store)
     store.read(['steps'], '2026-11-18', '2026-11-18', caller='synthetic-agent')  # there is a Health read to leak
     remember_owner(install)
@@ -274,10 +291,10 @@ def test_health_data_and_its_removal_still_ask_the_issuer_on_the_request(install
 
 
 @pytest.mark.parametrize('kind,role', [('personal', 'owner'), ('personal', 'member'), ('organization', 'viewer')])
-def test_every_remote_action_requires_this_requests_answer_despite_current_cache(install, monkeypatch, kind, role):
+def test_every_remote_action_requires_this_requests_answer_despite_current_cache(install, monkeypatch, kind, role, moved_clear_seed):
     from storage.remote_access_authorization_service import reconcile_instance_binding
 
-    store, _, _ = seed(install)
+    store, _, _ = moved_clear_seed()
     install.remote_access.vibe_cloud.instance_kind = kind
     install.save()
     assert reconcile_instance_binding(instance_id=install.remote_access.vibe_cloud.instance_id, instance_kind=kind)['ready']
@@ -300,7 +317,7 @@ def test_every_remote_action_requires_this_requests_answer_despite_current_cache
 
 
 @pytest.mark.parametrize('proof', ['offline', 'wrong-subject', 'wrong-email', 'wrong-instance', 'revoked'])
-def test_unproven_remote_refusal_is_independent_of_private_database(install, monkeypatch, proof):
+def test_unproven_remote_refusal_is_independent_of_private_database(install, monkeypatch, proof, moved_clear_seed):
     from core import mobile_health_authority
 
     def cloud(cfg, method, suffix, payload, **kwargs):
@@ -316,7 +333,7 @@ def test_unproven_remote_refusal_is_independent_of_private_database(install, mon
     refusals = []
     for seeded in (False, True):
         if seeded:
-            store, _, _ = seed(install)
+            store, _, _ = moved_clear_seed()
             before = counts(store)
         # Separate subjects keep the issuer's first denial distinct from already-persisted revocation.
         browser = client(login(install, f'user-{seeded}', 'member'))
@@ -336,11 +353,11 @@ def test_unproven_remote_refusal_is_independent_of_private_database(install, mon
 
 
 @pytest.mark.parametrize('actor', ['guest', 'invocation', 'delegated', 'delegated-change', 'csrf', 'origin', 'proxy'])
-def test_invalid_actor_or_browser_write_cannot_probe_storage(install, monkeypatch, actor):
+def test_invalid_actor_or_browser_write_cannot_probe_storage(install, monkeypatch, actor, moved_clear_seed):
     refusals = []
     for seeded in (False, True):
         if seeded:
-            store, _, _ = seed(install)
+            store, _, _ = moved_clear_seed()
             before = counts(store)
         browser = ui_server.app.test_client()
         origin = ORIGIN if actor == 'guest' else LOCAL_ORIGIN
@@ -372,10 +389,10 @@ def test_missing_request_context_fails_before_admission(install, monkeypatch):
 
 
 @pytest.mark.parametrize('transition', ['logout', 're-pair', 'revoked-record', 'expired-sid', 'other-subject'])
-def test_changed_session_or_binding_between_cloud_proof_and_clear(install, monkeypatch, transition):
+def test_changed_session_or_binding_between_cloud_proof_and_clear(install, monkeypatch, transition, moved_clear_seed):
     from storage import device_registry
 
-    store, cookie, _ = seed(install)
+    store, cookie, _ = moved_clear_seed()
     before = counts(store)
     browser = client(cookie)
     sid = remote_access.parse_session_identity(install, cookie)['browser_session_id']
@@ -408,10 +425,10 @@ def test_changed_session_or_binding_between_cloud_proof_and_clear(install, monke
     assert counts(store) == before
 
 
-def test_newly_synced_revision_invalidates_live_proof_before_private_io(install, monkeypatch):
+def test_newly_synced_revision_invalidates_live_proof_before_private_io(install, monkeypatch, moved_clear_seed):
     from storage import remote_access_authorization_service as grants
 
-    store, cookie, _ = seed(install)
+    store, cookie, _ = moved_clear_seed()
     browser = client(cookie)
     before = counts(store)
     request = remote_access._device_json_request
@@ -444,11 +461,11 @@ def test_newly_synced_revision_invalidates_live_proof_before_private_io(install,
     assert observations == [('POST', 'authorization-context'), ('GET', 'authorization-revision')]
 
 
-def test_device_health_does_not_use_cached_revision_if_another_process_updates_disk(install, monkeypatch, tmp_path):
+def test_device_health_does_not_use_cached_revision_if_another_process_updates_disk(install, monkeypatch, tmp_path, moved_clear_seed):
     import subprocess
     import sys
 
-    store, cookie, _ = seed(install)
+    store, cookie, _ = moved_clear_seed()
     before = counts(store)
     browser = client(cookie)
     resolve = remote_access.resolve_current_authorization
@@ -488,10 +505,10 @@ def test_device_health_does_not_use_cached_revision_if_another_process_updates_d
     assert 'health_history' not in response.get_json() and counts(store) == before
 
 
-def test_registry_writer_is_excluded_during_revoke_but_not_cloud_or_notification(install, monkeypatch):
+def test_registry_writer_is_excluded_during_revoke_but_not_cloud_or_notification(install, monkeypatch, moved_clear_seed):
     from config.paths import get_sqlite_state_path
 
-    store, cookie, _ = seed(install)
+    store, cookie, _ = moved_clear_seed()
     original = MobileStore.revoke
     request = remote_access._device_json_request
     ordering = []

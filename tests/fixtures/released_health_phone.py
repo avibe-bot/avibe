@@ -37,6 +37,24 @@ def main(tree: Path, home: Path, phase: str):
     mobile = '/api/mobile/device/v1/'
     native = ui_server.app.test_client()
     identity_path = home / 'phone.json'
+    if phase == 'clear-enrollment':
+        # Use the release's own Clear setup: signed installation and its main
+        # association, one uploaded day, cancelled setup and pending refresh.
+        from pytest import MonkeyPatch
+        from tests.test_device_health_clear import seed
+        from tests.test_device_health_cleanup import pair_health_install
+
+        config = _config()
+        with MonkeyPatch.context() as patch:
+            pair_health_install(config, patch)
+            store, cookie, target = seed(config)
+            with store.transaction(read_only=True) as db:
+                assert db.execute('SELECT count(*) FROM health_days').fetchone()[0] > 0
+                assert db.execute("SELECT count(*) FROM requests WHERE state='queued'").fetchone()[0] == 1
+        # Generated test identity only. Keep it outside the copied instance.
+        identity_path.write_text(json.dumps({'cookie': cookie, 'target': target}))
+        identity_path.chmod(0o600)
+        return
     if phase in ('empty-file', 'callback-request'):
         from storage.importer import ensure_sqlite_state
         ensure_sqlite_state()
