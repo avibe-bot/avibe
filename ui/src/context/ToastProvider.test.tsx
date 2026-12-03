@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import '../i18n';
 import { ToastProvider } from './ToastProvider';
 import { useToast } from './ToastContext';
 
@@ -98,4 +99,13 @@ describe('ToastProvider', () => {
     expect(vi.getTimerCount()).toBe(0);
     act(() => vi.advanceTimersByTime(3000));
   });
+});
+
+
+it('shows the name actually saved by macOS and a retry message on failure', () => {
+  render(<ToastProvider><div /></ToastProvider>);
+  act(() => { window.dispatchEvent(new CustomEvent('avibe:attachment-saved', { detail: 'Confirm (1).txt' })); });
+  expect(screen.getByText('Saved “Confirm (1).txt” to Downloads.')).toBeTruthy();
+  act(() => { window.dispatchEvent(new CustomEvent('avibe:attachment-saved', { detail: null })); });
+  expect(screen.getByText('Couldn’t save the attachment. Try downloading it again.')).toBeTruthy();
 });

@@ -697,7 +697,7 @@ ONE_SHOT_MISFIRE_GRACE_SECONDS = 300
 COMMAND_TASK_OUTPUT_CAP_BYTES = 64 * 1024
 
 def command_snapshot(task: Any) -> Optional[dict[str, Any]]:
-    """The ``{"shell", "argv"}`` record of what a command definition would run.
+    """The command and cron cadence a definition would run.
 
     A run row carried an exit code and output but never the command, so every reader
     -- the failure notice, ``vibe runs show``, the Workbench run detail -- had to go
@@ -720,6 +720,7 @@ def command_snapshot(task: Any) -> Optional[dict[str, Any]]:
     return {
         "shell": shell_command or None,
         "argv": [str(part) for part in (argv or [])],
+        "cron": getattr(task, "cron", None) if getattr(task, "schedule_type", None) == "cron" else None,
     }
 
 

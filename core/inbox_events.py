@@ -170,6 +170,7 @@ def run_updated_payload(
     started_at: str | None = None,
     completed_at: str | None = None,
     cancel_requested: bool | None = None,
+    command_cron: str | None = None,
 ) -> dict[str, Any]:
     """Minimal run-lifecycle payload for browser refetch-on-event consumers."""
 
@@ -188,6 +189,9 @@ def run_updated_payload(
         payload["completed_at"] = completed_at
     if cancel_requested is not None:
         payload["cancel_requested"] = cancel_requested
+    if command_cron:
+        # Execution provenance only. Each client owns its notification policy.
+        payload["command_cron"] = command_cron
     return payload
 
 

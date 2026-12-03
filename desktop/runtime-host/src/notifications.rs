@@ -353,6 +353,7 @@ impl RunTimestamps {
 pub struct RunDetail {
     #[serde(flatten)]
     pub stamps: RunTimestamps,
+    pub run_type: Option<String>,
     pub session_platform: Option<String>,
     pub session_is_workbench: Option<bool>,
     pub session_project_name: Option<String>,
@@ -431,8 +432,17 @@ struct RunEvent {
     session_id: Option<String>,
     status: String,
     run_type: Option<String>,
+    command_cron: Option<String>,
     #[serde(flatten)]
     stamps: RunTimestamps,
+}
+
+/// Only a server-stamped command cadence proves recurring work. Missing
+/// evidence on an older Runtime keeps the existing completion notification.
+fn quiet_command_success(intent: NotificationIntent, run_type: Option<&str>, cron: Option<&str>) -> bool {
+    matches!(intent, NotificationIntent::RunSucceeded)
+        && run_type == Some("scheduled")
+        && cron.is_some_and(|cron| !cron.trim().is_empty())
 }
 
 /// The most quick replies a notification offers as buttons; the rest stay in the conversation.
@@ -595,6 +605,11 @@ impl NotificationFilter {
             "canceled" => NotificationIntent::RunCanceled,
             _ => return None,
         };
+        // Before either detail lookup or overload delivery: both paths must
+        // preserve failures and one-shots while excluding routine successes.
+        if quiet_command_success(intent, run.run_type.as_deref(), run.command_cron.as_deref()) {
+            return None;
+        }
         if !self.runs.insert(&run.run_id, now) {
             return None;
         }
@@ -1096,6 +1111,23 @@ async fn notify_run(
         .ok()
         .flatten();
     drop(slot);
+    let command_cron = detail
+        .as_ref()
+        .and_then(|detail| detail.metadata.as_ref())
+        .and_then(|metadata| metadata.get("command"))
+        .and_then(|command| command.get("cron"))
+        .and_then(serde_json::Value::as_str);
+    if quiet_command_success(
+        intent,
+        detail.as_ref().and_then(|detail| detail.run_type.as_deref()),
+        command_cron,
+    ) {
+        sink.registry()
+            .lock()
+            .expect("notification registry lock")
+            .forget(preferences.receipt.id());
+        return;
+    }
     let source = detail.as_ref().and_then(RunDetail::source);
     // The snapshot covers Avibe Sessions, not IM channels. Unknown/old-server
     // details keep their notification instead of treating absence as a read.

@@ -182,7 +182,7 @@
         "body": "Background work was canceled."
       },
       "answerRequested": {
-        "title": "Waiting for your answer",
+        "title": "New reply",
         "body": "An Agent is waiting for your answer."
       },
       "answer": {
@@ -6322,7 +6322,9 @@
     },
     "media": {
       "preview": "Preview",
-      "download": "Download"
+      "download": "Download",
+      "savedToDownloads": "Saved “{{name}}” to Downloads.",
+      "saveFailed": "Couldn’t save the attachment. Try downloading it again."
     },
     "viewer": {
       "close": "Close",

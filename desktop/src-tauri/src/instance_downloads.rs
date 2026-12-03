@@ -1,8 +1,10 @@
 //! Fence WebView2's existing native download UI without replacing its owner.
 //!
 //! Wry's on_download handler sets Handled=true on Windows, which suppresses the
-//! normal download UI. Subscribe at the native edge instead. macOS has no
-//! download handler in this shell; do not introduce a new download workflow.
+//! normal download UI. Subscribe at the native edge instead.
+
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
 
 #[cfg(windows)]
 mod windows_native {
@@ -147,5 +149,8 @@ mod windows_native {
 #[cfg(windows)]
 pub(crate) use windows_native::{install, invalidate};
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) use macos::invalidate;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn invalidate(_: &tauri::AppHandle) {}
