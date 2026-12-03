@@ -67,8 +67,8 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
     _, viewer, did = phone(config,'replacement-installation')
     who = AuthorizationContext(is_remote=True,subject=viewer[1],instance_id=config.remote_access.vibe_cloud.instance_id,
                                instance_kind='personal',instance_role='owner')
-    p = Phone(viewer,did,who)
-    ctx = schedule.Invocation(None,who)
+    p = Phone(viewer,did,who,paired=True)
+    ctx = schedule.Invocation(None,who,open_source=cut.open_paired_source)
     engine = get_cached_sqlite_engine()
     with request.getfixturevalue('service'):
         main_seal()
@@ -104,16 +104,16 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
             from tests.test_device_channel_service import candidate
             from tests.test_device_sealed_health_adopt import private_digest
             raw,challenge = candidate()
-            code = devices.issue_link(returning,who.instance_id,{'challenge':challenge})['code']
+            code = devices.issue_link(returning,who.instance_id,{'challenge':challenge},open_source=ctx.open_source)['code']
             frozen = private_digest(paired.mobile_store())
             with pytest.raises(MobileError,match='device_unauthorized'):
-                devices.redeem_link({'code':code,'credential':raw},old['credential'])
+                devices.redeem_link({'code':code,'credential':raw},old['credential'],open_source=ctx.open_source)
             assert private_digest(paired.mobile_store()) == frozen
         raw, code = p.admission()
-        linked = devices.redeem_link({'code':code,'credential':raw},None)
+        linked = devices.redeem_link({'code':code,'credential':raw},None,open_source=ctx.open_source)
         p.token,p.epoch = raw,linked['link_epoch']
         manifest = devices.report_manifest(raw,dict(contract=1,app_version='1',os_version='1',timezone='UTC',
-                                                    capabilities={'health':'available','alarm':'authorized'}))
+                                                    capabilities={'health':'available','alarm':'authorized'}),open_source=ctx.open_source)
         assert linked['device_id']==did and 'grant_id' not in manifest and before_work()==days
         def connect():
             result = devices.create_request(ctx,'health.connect',{},device=did)['request']
@@ -137,7 +137,7 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
                 assert private_digest(store) == frozen
                 with devices._live_transaction() as (reg,owner,now,_):
                     assert sources.slot(reg,owner) is None
-                with tx.live_writer() as w:
+                with tx.live_writer(open_source=ctx.open_source) as w:
                     refreshed = w.display_connect(raw,claim)
                 assert refreshed['display_id'] != claim['display_id'] and refreshed['lease_token'] != claim['lease_token']
                 claim = refreshed
