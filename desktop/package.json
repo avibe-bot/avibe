@@ -17,7 +17,7 @@
     "test:updater": "cargo test -p avibe-runtime-host update && cargo test -p avibe-desktop update"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.13.0"
+    "@tauri-apps/api": "^2.12.5"
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.13.0",
