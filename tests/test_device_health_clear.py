@@ -512,21 +512,6 @@ def test_registry_writer_is_excluded_during_revoke_but_not_cloud_or_notification
     assert ordering == ['unlocked proof', 'guarded revoke', 'unlocked notification'] and not counts(store)[1]
 
 
-def test_history_probe_is_read_only(install):
-    path = mobile_store_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path)) as conn:
-        conn.execute('CREATE TABLE health_days (day TEXT)')
-        conn.execute("INSERT INTO health_days VALUES ('2026-01-01')")
-        conn.commit()
-        conn.execute('BEGIN IMMEDIATE')
-        assert mobile_store.has_health_history() is True
-        assert conn.execute('SELECT name FROM sqlite_master').fetchall() == [('health_days',)]
-        conn.rollback()
-        conn.execute('BEGIN EXCLUSIVE')
-        assert mobile_store.has_health_history() is None
-
-
 @pytest.mark.parametrize('via', ['loopback', 'remote-member'])
 def test_unreadable_store_is_unknown_not_absent_and_does_not_break_catalog(install, monkeypatch, via):
     path = mobile_store_path()

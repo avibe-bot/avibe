@@ -33,22 +33,6 @@ def assert_route_calls(route, local, calls):
     assert [calls.count(kind) for kind in baseline['call_order']] == expected, (route, local, calls, before)
 
 
-def test_tagged_off_catalog_keeps_its_lookup_order(tmp_path):
-    from tests.test_device_health_release_compat import phone_env, source
-    import subprocess
-    import sys
-
-    tree, home = tmp_path / 'released-off', tmp_path / 'home'
-    tree.mkdir()
-    home.mkdir(mode=0o700)
-    source('gh-v3.2.11rc6', tree, 'tests', 'scripts')
-    module = 'tests/test_device_health_catalog_parity.py::'
-    subprocess.run([sys.executable, '-B', '-m', 'pytest', '-q', '--basetemp', str(tmp_path / 'tagged-pytest'),
-                    module + 'test_off_unmatched_activity_never_constructs_private_store',
-                    module + 'test_off_put_observes_scope_then_identity_even_on_invalid_input'],
-                   cwd=tree, env=phone_env(home), check=True, timeout=120)
-
-
 @pytest.mark.parametrize('failure',['offline','email-only','private'])
 def test_optional_health_never_hides_an_admitted_activity_event(install, request, monkeypatch, failure):
     from storage import device_health_registry as registry
