@@ -517,7 +517,7 @@ def test_empty_poll_refreshes_activity_only_on_success(started_flow, monkeypatch
         assert (response.status_code, response.json()['code']) == (503, 'instance_eligibility_unavailable')
         assert seen == prior
     else:
-        assert (response.status_code, response.json()) == (200, {'requests': []})
+        assert (response.status_code, response.json()) == (200, {'requests': [], 'device_channel': 1})
         assert seen > prior
     assert set(private_dir.glob('*.sqlite3*')) == before_files
 
