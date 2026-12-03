@@ -2906,6 +2906,9 @@
         "expand": "Expand",
         "collapse": "Collapse",
         "truncated": "Truncated",
+        "continuation": {
+          "verified": "Long conversations send only what's new"
+        },
         "unreached": {
           "network": "Could not reach the provider",
           "timeout": "Request timed out before a provider response arrived",
