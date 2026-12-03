@@ -2529,10 +2529,39 @@ def test_slow_wait_notice_runs_one_simulator_log_read_with_exact_args_and_saniti
     lines = capsys.readouterr().out.splitlines()
     start = lines.index('::group::iOS simulator log during a slow-wait (best effort)')
     end = lines.index('::endgroup::')
-    body = lines[start + 1:end]
+    stop_line = lines[start + 1]
+    resume_line = lines[end - 1]
+    assert stop_line.startswith('::stop-commands::slow-wait-simlog-')
+    token = stop_line.removeprefix('::stop-commands::')
+    assert len(token) >= len('slow-wait-simlog-') + 32
+    assert resume_line == f'::{token}::'
+
+    # Simulate GitHub Actions runner command parsing (TrimStart() before "::").
+    active_stop: str | None = None
+    parsed_commands: list[str] = []
+    for raw_line in lines[start:end + 1]:
+        trimmed = raw_line.lstrip()
+        if not trimmed.startswith('::'):
+            continue
+        if active_stop is not None:
+            if trimmed == f'::{active_stop}::':
+                parsed_commands.append(trimmed)
+                active_stop = None
+            continue
+        parsed_commands.append(trimmed)
+        if trimmed.startswith('::stop-commands::'):
+            active_stop = trimmed.removeprefix('::stop-commands::')
+    assert active_stop is None
+    assert parsed_commands == [
+        '::group::iOS simulator log during a slow-wait (best effort)',
+        f'::stop-commands::{token}',
+        f'::{token}::',
+        '::endgroup::',
+    ]
+
+    body = lines[start + 2:end - 1]
     assert len(body) == 6  # 1 header + 5 log lines
     assert all(line.startswith('  ') for line in body)
-    assert not any(line.startswith('::') for line in body)
     assert '--last 8m' in body[0]
     assert 'dropped_bytes=0' in body[0] and 'dropped_lines=0' in body[0]
     assert EXPECTED_SIMLOG_PREDICATE in body[0]
@@ -2546,10 +2575,13 @@ def test_slow_wait_notice_runs_one_simulator_log_read_with_exact_args_and_saniti
     shutil.copytree(worker / 'gate-evidence/0', verifier / 'gate-evidence/0')
     assert gate.verdict(verifier)['passed_count'] == 4
 
-    # Window fallback (unparseable -> 30m) and cap (>45m -> 45m).
+    # Window fallback (unparseable -> 30m) and cap (>45m -> 45m), plus fresh stop token.
     recorded_cmds.clear()
     gate.dump_slow_wait_simulator_log(['[popup-test] slow-wait without parseable clock'])
     assert recorded_cmds[-1][6:8] == ['--last', '30m']
+    second_out = capsys.readouterr().out.splitlines()
+    second_stop = next(line for line in second_out if line.startswith('::stop-commands::'))
+    assert second_stop != stop_line
 
     _freeze_utc(monkeypatch, datetime(2026, 12, 3, 23, 30, 0, tzinfo=timezone.utc))
     recorded_cmds.clear()
@@ -2575,7 +2607,7 @@ def test_slow_wait_simulator_log_truncates_to_tail_and_caps_line_length(monkeypa
     lines = capsys.readouterr().out.splitlines()
     start = lines.index('::group::iOS simulator log during a slow-wait (best effort)')
     end = lines.index('::endgroup::')
-    header, *log_lines = lines[start + 1:end]
+    header, *log_lines = lines[start + 2:end - 1]
     assert 'dropped_bytes=0' in header and 'dropped_lines=50' in header
     assert len(log_lines) == 400
     assert log_lines[0] == '  line-050'
@@ -2598,7 +2630,7 @@ def test_slow_wait_simulator_log_truncates_to_tail_and_caps_line_length(monkeypa
     lines = capsys.readouterr().out.splitlines()
     start = lines.index('::group::iOS simulator log during a slow-wait (best effort)')
     end = lines.index('::endgroup::')
-    header, *log_lines = lines[start + 1:end]
+    header, *log_lines = lines[start + 2:end - 1]
     match = re.search(r'dropped_bytes=(\d+)', header)
     assert match and int(match.group(1)) > 0
     assert log_lines[-1] == '  UNFREEZE-TAIL-MARKER'

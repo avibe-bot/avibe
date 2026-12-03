@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import secrets
 import selectors
 import shutil
 import subprocess
@@ -627,17 +628,24 @@ def dump_slow_wait_simulator_log(notes: list[str]) -> None:
         dropped_lines = max(0, len(raw_lines) - SLOW_WAIT_LOG_MAX_LINES)
         kept_lines = raw_lines[-SLOW_WAIT_LOG_MAX_LINES:]
 
+        stop_token = f'slow-wait-simlog-{secrets.token_hex(16)}'
         print('::group::iOS simulator log during a slow-wait (best effort)', flush=True)
-        print(
-            f'  window=--last {window_minutes}m '
-            f'dropped_bytes={dropped_bytes} dropped_lines={dropped_lines} '
-            f'predicate={SLOW_WAIT_LOG_PREDICATE}',
-            flush=True,
-        )
-        for line in kept_lines:
-            clean = _CONTROL_CHARS_RE.sub('', line.replace('\t', ' '))[:SLOW_WAIT_LOG_MAX_LINE_CHARS]
-            print(f'  {clean}', flush=True)
-        print('::endgroup::', flush=True)
+        print(f'::stop-commands::{stop_token}', flush=True)
+        try:
+            print(
+                f'  window=--last {window_minutes}m '
+                f'dropped_bytes={dropped_bytes} dropped_lines={dropped_lines} '
+                f'predicate={SLOW_WAIT_LOG_PREDICATE}',
+                flush=True,
+            )
+            for line in kept_lines:
+                clean = _CONTROL_CHARS_RE.sub('', line.replace('\t', ' ')).replace(
+                    stop_token, '',
+                )[:SLOW_WAIT_LOG_MAX_LINE_CHARS]
+                print(f'  {clean}', flush=True)
+        finally:
+            print(f'::{stop_token}::', flush=True)
+            print('::endgroup::', flush=True)
     except Exception as exc:
         reason = _CONTROL_CHARS_RE.sub(' ', f'{type(exc).__name__}: {exc}').strip()[:200]
         print(f'simulator log read skipped: {reason}', flush=True)
