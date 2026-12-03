@@ -543,4 +543,45 @@ describe('AddAssistantDialog', () => {
       expect(mocks.showToast).toHaveBeenCalledWith('Save failed', 'error');
     });
   });
+
+  it('handles invalid_command, trial_required, and network failures on Save cleanly without raw toasts', async () => {
+    mocks.api.trialCustomAssistant.mockResolvedValue({
+      can_converse: true,
+      can_resume: true,
+      offers_models: true,
+      sign_in: 'usable',
+      error: null,
+      command_name: null,
+      reply: 'Hi',
+      duration_ms: 200,
+      trial_id: 'trl_save_cases',
+    });
+
+    renderDialog();
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(dialog.querySelector('[data-preset-id="gemini"]') as HTMLButtonElement);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Test connection' }));
+
+    // 400 invalid_command on Save -> clears trialId and shows Product invalid_command copy, no toast.
+    mocks.api.createCustomAssistant.mockRejectedValueOnce(new AssistantApiError(400, 'invalid_command'));
+    fireEvent.click(await within(dialog).findByRole('button', { name: 'Save' }));
+    await within(dialog).findByText('This command has an unmatched quote. Check it and try again.');
+    expect(within(dialog).getByRole('button', { name: 'Try again' })).toBeTruthy();
+    expect(mocks.showToast).not.toHaveBeenCalled();
+
+    // 409 trial_required payload on Save -> mapped via parseAssistantErrorKey to trial_expired copy, no toast.
+    mocks.api.createCustomAssistant.mockRejectedValueOnce({ payload: { ok: false, error: 'trial_required' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Try again' }));
+    fireEvent.click(await within(dialog).findByRole('button', { name: 'Save' }));
+    await within(dialog).findByText('The last test was a while ago. Test the connection again, then save.');
+    expect(mocks.showToast).not.toHaveBeenCalled();
+
+    // Network rejection on Save -> shows localized saveFailed toast, never raw TypeError message.
+    mocks.api.createCustomAssistant.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Try again' }));
+    fireEvent.click(await within(dialog).findByRole('button', { name: 'Save' }));
+    await waitFor(() => {
+      expect(mocks.showToast).toHaveBeenCalledWith('Save failed', 'error');
+    });
+  });
 });

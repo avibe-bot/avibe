@@ -230,5 +230,14 @@ describe('backend attention', () => {
         "Couldn't connect to this assistant. Make sure it runs in your terminal, then try again.",
       ),
     ).toBeTruthy();
+
+    // Toggle failure (5xx or network error) rolls back state and shows localized Save failed toast.
+    const toggle = within(gemini).getByRole('switch', { name: 'Enable Gemini CLI' });
+    mocks.api.updateCustomAssistant.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(mocks.showToast).toHaveBeenCalledWith('Save failed', 'error');
+      expect(toggle.getAttribute('aria-checked')).toBe('true');
+    });
   });
 });

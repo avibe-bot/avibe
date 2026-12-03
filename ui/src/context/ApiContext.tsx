@@ -5811,7 +5811,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           body: JSON.stringify(payload),
         },
       );
-      invalidateInFlightGets();
+      clearReadCache();
       return res;
     },
     updateCustomAssistant: async (id, payload) => {
@@ -5824,7 +5824,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           body: JSON.stringify(payload),
         },
       );
-      invalidateInFlightGets();
+      clearReadCache();
       return res;
     },
     removeCustomAssistant: async (id) => {
@@ -5833,7 +5833,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         `/api/settings/assistants/${encodeURIComponent(id)}`,
         { method: 'DELETE' },
       );
-      invalidateInFlightGets();
+      clearReadCache();
       return res;
     },
     getVaultVmk: () => getCachedJson('/api/vault/vmk', 1500, { handleError: false }),
