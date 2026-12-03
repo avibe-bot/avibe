@@ -39,16 +39,28 @@ Require **both**:
    runner allocation),
    independent protected-`master` ancestry for **both** `workflow_sha`
    (`run.head_sha`) and `source_sha`, exact `run_id` + `run_attempt`, all four
-   `gate-shard (0..3)` jobs, `gate-build`, and `ios-gate-verdict`, and
+   `gate-shard (0..3)` jobs, `gate-build`, `gate-stall-adjudicate`, exact
+   `gate-stall-retry` state (`skipped` on clean runs, `success` with verified
+   `ios-gate-stall-retry-evidence-<attempt>` on an authorized single-method
+   host-stall retry), and `ios-gate-verdict`, and
    independently recomputes `rc_set_sha256` from GitHub's
    `ios/ci/rc-candidate-set.tsv` at exact `source_sha` (284 exact IDs under
    Slice A, plus any dormant methods restored when
    `DeviceChannelRelease.shipsV1` or `TurnActivityCoordinator.shipsLockScreenProgress`
-   turns on, all passing on the first run with zero skips, duplicates, missing
-   methods, or retries). Both release and TestFlight proof lines print
-   `rc_set_sha256=<digest>` and surface any earlier non-green RC runs on record
-   for that exact `source_sha` (earlier red runs are never erased by a later
-   green).
+   turns on, all ending `Passed` with zero skips, duplicates, or missing
+   methods). On RC tags (`gh-vX.Y.ZrcN`) and TestFlight builds, any candidate
+   that used the single-method isolated host-stall retry loudly prints
+   `1 test passed on a stall-retry: <method>` with stall summaries, launch
+   durations, raw matched log lines, and any consecutive-RC recurrence flag
+   (read the 90-day distinct-SHA ledger via
+   `python3 scripts/ios_rc_stall_ledger.py --repo avibe-bot/avibe`; consecutive
+   recurrence escalates to iOS lead `ses3eqbd6mtfe`, and missing/expired prior
+   proofs are explicitly marked unknown rather than no recurrence). Stable
+   releases (`vX.Y.Z`) are cut from a commit whose RC passed, emit no separate
+   stall-retry notice, and add no separate stable retry. Both release and
+   TestFlight proof lines print `rc_set_sha256=<digest>` and surface any
+   earlier non-green RC runs on record for that exact `source_sha` (earlier red
+   runs are never erased by a later green).
    Manual optional PR runs live in a physically separate workflow
    (`.github/workflows/ios-optional-pr.yml`) and are never queried or accepted
    as RC proof; a green non-iOS `master-full-backstop` without an `ios-gate.yml`

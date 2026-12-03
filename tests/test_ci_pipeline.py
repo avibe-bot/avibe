@@ -623,7 +623,14 @@ def test_ios_gate_builds_the_mobile_bundle_before_building_app_schemes() -> None
     assert "tests/test_testflight_source_gate.py" in mc_run
 
     jobs = workflow["jobs"]
-    assert set(jobs) == {"prepare", "gate-build", "gate-shard", "ios-gate-verdict"}
+    assert set(jobs) == {
+        "prepare",
+        "gate-build",
+        "gate-shard",
+        "gate-stall-adjudicate",
+        "gate-stall-retry",
+        "ios-gate-verdict",
+    }
     assert "simulator" not in jobs
 
     # The 4-shard gate producer builds the mobile bundle before compiling Xcode schemes.
@@ -676,7 +683,13 @@ def test_ios_gate_builds_the_mobile_bundle_before_building_app_schemes() -> None
     assert gate_verdict["runs-on"] == "ubuntu-latest"
     assert gate_shard["needs"] == ["prepare", "gate-build"]
     assert gate_shard["strategy"] == {"fail-fast": False, "max-parallel": 4, "matrix": {"shard": [0, 1, 2, 3]}}
-    assert gate_verdict["needs"] == ["prepare", "gate-build", "gate-shard"]
+    assert gate_verdict["needs"] == [
+        "prepare",
+        "gate-build",
+        "gate-shard",
+        "gate-stall-adjudicate",
+        "gate-stall-retry",
+    ]
     assert gate_verdict["if"] == "always()"
     assert not any(job.get("continue-on-error") for job in jobs.values())
 

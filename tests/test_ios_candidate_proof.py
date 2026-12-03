@@ -741,3 +741,401 @@ def test_end_to_end_consumers_verify_real_github_api_http_redirect_and_zip(
     with pytest.raises(backstop.ReleaseBackstopError, match="No passing trusted iOS RC candidate proof"):
         dt_release.prepare(dt_tag, SOURCE_SHA, 12345, 1, tmp_path / "dt-out-fail")
     assert reached_qualified_run == []
+
+
+def _stall_retry_artifacts_and_payload(
+    *,
+    method: str = "AvibeTests/DirectPathAppTests/testAnAutomaticLoadThatMeetsAHeldGateIsMadeOnceWhenTheGateOpens",
+    run_id: int = 500,
+    run_attempt: int = 1,
+    source_sha: str = SOURCE_SHA,
+    workflow_sha: str = WORKFLOW_SHA,
+    retry_outcome: str = "Passed",
+    retry_exit: int = 0,
+    flagged: bool = False,
+) -> tuple[dict[str, Any], bytes, list[dict[str, Any]]]:
+    import hashlib as _hashlib
+
+    target, cls, meth = method.split("/")
+    retry_report = {
+        "testNodes": [
+            {
+                "nodeType": "Unit test bundle",
+                "name": target,
+                "children": [
+                    {"nodeType": "Test Case", "nodeIdentifier": f"{cls}/{meth}()", "result": retry_outcome}
+                ],
+            }
+        ]
+    }
+    retry_report_bytes = (json.dumps(retry_report, sort_keys=True) + "\n").encode("utf-8")
+    retry_log_bytes = f"Test Case '-[{target}.{cls} {meth}]' passed (1.500 seconds).\n".encode("utf-8")
+    retry_report_sha = _hashlib.sha256(retry_report_bytes).hexdigest()
+    retry_log_sha = _hashlib.sha256(retry_log_bytes).hexdigest()
+    retry_plan_sha = "e" * 64
+
+    retry_receipt = {
+        "shard_index": 1,
+        "identity": {
+            "repository": REPO,
+            "workflow_path": ios_proof.IOS_GATE_WORKFLOW_PATH,
+            "workflow_ref": ios_proof.MASTER_REF,
+            "workflow_sha": workflow_sha,
+            "source_sha": source_sha,
+            "run": str(run_id),
+            "attempt": str(run_attempt),
+            "event": "workflow_dispatch",
+            "mode": "rc",
+        },
+        "toolchain": {"arch": "arm64", "developer": "/xcode", "xcode": "Xcode 27.2", "sdk": "27.2", "sdk_build": "27B"},
+        "plan": PLAN_SHA,
+        "retry_plan_sha": retry_plan_sha,
+        "products": PRODUCTS_SHA,
+        "products_id": "777",
+        "target": target,
+        "method": method,
+        "exit": retry_exit,
+        "report": retry_report_sha,
+        "log": retry_log_sha,
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("retry-receipt.json", json.dumps(retry_receipt, sort_keys=True) + "\n")
+        zf.writestr("retry.json", retry_report_bytes)
+        zf.writestr("retry.log", retry_log_bytes)
+    retry_zip = buf.getvalue()
+
+    raw_line = (
+        "2026-12-03 04:35:17.571116+0000 Avibe[32324:89349] [Process] "
+        "WebContent process (0x115110c40) took 38.135499 seconds to launch"
+    )
+    first_failure_msg = "failed - The condition did not become true within 30.0 seconds."
+    payload = _proof_payload(run_id=str(run_id), run_attempt=str(run_attempt), source_sha=source_sha, workflow_sha=workflow_sha)
+    payload["skipped_count"] = 0
+    payload["passed_on_stall_retry"] = True
+    payload["stall_retry"] = {
+        "status": "passed_on_stall_retry",
+        "method": method,
+        "display_name": f"{cls}.{meth}",
+        "shard_index": 1,
+        "target": target,
+        "first_round": {
+            "exit": 65,
+            "outcome": "Failed",
+            "skipped_count": 0,
+            "report_sha256": "1" * 64,
+            "log_sha256": "2" * 64,
+            "timing_sha256": "3" * 64,
+            "timing_evidence": {
+                "clock": "utc_wall_clock",
+                "test_start": "2026-12-03T04:34:39.448+0000",
+                "test_start_source": "xcresult:ActivityLogUnitTestSection.startTime",
+                "first_failure_time": "2026-12-03T04:35:09.764+0000",
+                "first_failure_source": "xcresult:ActionTestSummary.failureSummaries[0].timestamp",
+                "first_failure_message": first_failure_msg,
+                "host_process": "Avibe[32324]",
+            },
+            "first_error": f"/Users/runner/work/avibe/avibe/ios/{target}/{cls}.swift:4418: error: -[{target}.{cls} {meth}] : {first_failure_msg}",
+            "stalls": ["WebContent process took 38.1 s to launch"],
+            "evidence_lines": [raw_line],
+            "launch_durations_s": [
+                {
+                    "process": "WebContent",
+                    "seconds": 38.135499,
+                    "timing": "after_error",
+                    "host": "Avibe[32324]",
+                    "launch_start": "2026-12-03T04:34:39.435617+0000",
+                    "launch_end": "2026-12-03T04:35:17.571116+0000",
+                    "line": raw_line,
+                    "delay_after_failure_s": 7.807116,
+                }
+            ],
+        },
+        "retry": {
+            "method": method,
+            "exit": 0,
+            "outcome": "Passed",
+            "skipped_count": 0,
+            "report_sha256": retry_report_sha,
+            "log_sha256": retry_log_sha,
+            "retry_plan_sha256": retry_plan_sha,
+        },
+    }
+    payload["stall_ledger_entry"] = {
+        "distinct_candidate_sha": source_sha,
+        "retried_method": method,
+        "recurrence_status": "consecutive_recurrence_flagged" if flagged else "no_consecutive_recurrence",
+        "flagged": flagged,
+        "flagged_method": method if flagged else None,
+        "escalate_to": "ses3eqbd6mtfe" if flagged else None,
+        "previous_candidate_sha": "f" * 40,
+        "previous_retried_method": method if flagged else None,
+        "unknown_reason": None,
+    }
+    jobs = _rc_jobs(
+        extra=[
+            {
+                "id": 910,
+                "name": ios_proof.RC_ADJUDICATE_JOB,
+                "status": "completed",
+                "conclusion": "success",
+                "run_id": run_id,
+                "run_attempt": run_attempt,
+                "head_sha": workflow_sha,
+            },
+            {
+                "id": 911,
+                "name": ios_proof.RC_RETRY_JOB,
+                "status": "completed",
+                "conclusion": "success",
+                "run_id": run_id,
+                "run_attempt": run_attempt,
+                "head_sha": workflow_sha,
+            },
+        ]
+    )
+    return payload, retry_zip, jobs
+
+
+def test_consumer_verifies_stall_retry_evidence_and_names_it_only_on_rc_and_testflight(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Consumer verifies first-round red + raw retry evidence; RC/TestFlight are loud, stable omits it."""
+    payload, retry_zip, jobs = _stall_retry_artifacts_and_payload(flagged=True)
+    api = FakeCandidateApi(
+        ios_runs=[_rc_run()],
+        ios_artifacts={
+            500: [
+                {"id": 700, "name": "ios-gate-rc-proof-1", "expired": False},
+                {"id": 701, "name": "ios-gate-stall-retry-plan-1", "expired": False},
+                {"id": 702, "name": "ios-gate-stall-retry-evidence-1", "expired": False},
+            ]
+        },
+        ios_jobs={(500, 1): jobs},
+        artifact_bytes={700: _zip_proof(payload), 702: retry_zip},
+    )
+
+    proof = ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA)
+    assert proof.stall_retry is not None
+    assert proof.stall_retry.first_round_exit == 65
+    assert proof.stall_retry.first_round_outcome == "Failed"
+    assert proof.stall_retry.retry_exit == 0
+    assert proof.stall_retry.retry_outcome == "Passed"
+    assert proof.stall_retry.flagged is True
+
+    monkeypatch.setattr(backstop, "GitHubApi", lambda repo, token: api)
+
+    # 1. RC tag release line: LOUD 'passed on a stall-retry' + method + duration + raw log line + recurrence flag.
+    rc_summary = tmp_path / "rc-summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(rc_summary))
+    assert backstop.main(["--repository", REPO, "--token", "tok", "--tag", "gh-v3.2.12rc1"]) == 0
+    rc_out = capsys.readouterr().out
+    assert "passed on a stall-retry" in rc_out
+    assert "testAnAutomaticLoadThatMeetsAHeldGateIsMadeOnceWhenTheGateOpens" in rc_out
+    assert "WebContent 38.1s (after_error, +7.8s)" in rc_out
+    assert "took 38.135499 seconds to launch" in rc_out
+    assert "FLAGGED 2 consecutive RC candidates" in rc_out
+    assert "ses3eqbd6mtfe" in rc_out
+    assert "passed on a stall-retry" in rc_summary.read_text(encoding="utf-8")
+
+    # 2. Stable tag release line: verifies exact passed RC commit, does NOT emit 'passed on a stall-retry'.
+    stable_summary = tmp_path / "stable-summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(stable_summary))
+    assert backstop.main(["--repository", REPO, "--token", "tok", "--tag", "v3.2.12"]) == 0
+    stable_out = capsys.readouterr().out
+    assert "passed on a stall-retry" not in stable_out
+    assert f"rc_set_sha256={RC_DIGEST}" in stable_out
+    assert not stable_summary.exists()
+
+    # 3. TestFlight RC line: LOUD 'passed on a stall-retry' + method + raw log line.
+    assert tf_gate.main(["--repository", REPO, "--token", "tok", "--source-sha", SOURCE_SHA]) == 0
+    tf_out = capsys.readouterr().out
+    assert "passed on a stall-retry" in tf_out
+    assert "testAnAutomaticLoadThatMeetsAHeldGateIsMadeOnceWhenTheGateOpens" in tf_out
+    assert "took 38.135499 seconds to launch" in tf_out
+
+    # 4. P3: when current candidate's own union has an unreadable earlier proof and no proven overlap,
+    #    both RC tag and TestFlight lines explicitly surface unknown_current_history_incomplete (stable still omits).
+    payload_unk, retry_zip_unk, jobs_unk = _stall_retry_artifacts_and_payload(flagged=False)
+    payload_unk["stall_ledger_entry"]["recurrence_status"] = "unknown_current_history_incomplete"
+    payload_unk["stall_ledger_entry"]["unknown_reason"] = "expired ios-gate-rc-proof-1 on run 702 attempt 1"
+    api_unk = FakeCandidateApi(
+        ios_runs=[_rc_run()],
+        ios_artifacts={
+            500: [
+                {"id": 700, "name": "ios-gate-rc-proof-1", "expired": False},
+                {"id": 701, "name": "ios-gate-stall-retry-plan-1", "expired": False},
+                {"id": 702, "name": "ios-gate-stall-retry-evidence-1", "expired": False},
+            ]
+        },
+        ios_jobs={(500, 1): jobs_unk},
+        artifact_bytes={700: _zip_proof(payload_unk), 702: retry_zip_unk},
+    )
+    monkeypatch.setattr(backstop, "GitHubApi", lambda repo, token: api_unk)
+    assert backstop.main(["--repository", REPO, "--token", "tok", "--tag", "gh-v3.2.12rc2"]) == 0
+    rc_unk_out = capsys.readouterr().out
+    assert "ledger recurrence unknown_current_history_incomplete" in rc_unk_out
+    assert "expired ios-gate-rc-proof-1 on run 702 attempt 1" in rc_unk_out
+    assert tf_gate.main(["--repository", REPO, "--token", "tok", "--source-sha", SOURCE_SHA]) == 0
+    tf_unk_out = capsys.readouterr().out
+    assert "ledger recurrence unknown_current_history_incomplete" in tf_unk_out
+    assert backstop.main(["--repository", REPO, "--token", "tok", "--tag", "v3.2.12"]) == 0
+    stable_unk_out = capsys.readouterr().out
+    assert "unknown_current_history_incomplete" not in stable_unk_out
+    assert "passed on a stall-retry" not in stable_unk_out
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("boolean-only-no-evidence", "passed_on_stall_retry without first-round and retry evidence"),
+        ("assertion-first-error", "first_round receipt is invalid"),
+        ("missing-timing-evidence", "first_round receipt is invalid"),
+        ("empty-launch-durations", "first_round receipt is invalid"),
+        ("networking-launch-disallowed", "launch_durations_s entry is invalid"),
+        ("spliced-header-spoofed-launch-end", "does not match a complete OSLog launch record"),
+        ("spoofed-oslog-test-start-source", "lacks valid same-clock xcresult start/failure event timing"),
+        ("launch-started-after-failure", "fails the exact 4-condition stall timing conjunction"),
+        ("launch-ended-before-test-start", "fails the exact 4-condition stall timing conjunction"),
+        ("launch-over-60s-after-failure", "fails the exact 4-condition stall timing conjunction"),
+        ("launch-host-mismatch", "host does not match xcresult test host process"),
+        ("retry-skipped-in-zip", "contains non-passing node"),
+        ("retry-job-missing", "requires unique completed/success 'gate-stall-retry'"),
+        ("retry-evidence-artifact-missing", "requires exact-attempt ios-gate-stall-retry-plan-1 and ios-gate-stall-retry-evidence-1"),
+        ("hidden-retry-job-ran-with-clean-proof", "without declaring stall_retry evidence"),
+        ("hidden-retry-artifact-with-clean-proof", "without declaring stall_retry in candidate-proof.json"),
+        ("skipped-count-nonzero", "method counts invalid"),
+    ],
+)
+def test_consumer_rejects_forged_boolean_and_tampered_stall_retry_evidence(case: str, expected: str) -> None:
+    payload, retry_zip, jobs = _stall_retry_artifacts_and_payload()
+    artifacts = [
+        {"id": 700, "name": "ios-gate-rc-proof-1", "expired": False},
+        {"id": 701, "name": "ios-gate-stall-retry-plan-1", "expired": False},
+        {"id": 702, "name": "ios-gate-stall-retry-evidence-1", "expired": False},
+    ]
+    zips = {700: _zip_proof(payload), 702: retry_zip}
+
+    if case == "boolean-only-no-evidence":
+        payload["stall_retry"] = None
+        zips[700] = _zip_proof(payload)
+    elif case == "assertion-first-error":
+        payload["stall_retry"]["first_round"]["first_error"] = "T.swift:1: error: -[AvibeTests.DirectPathAppTests testX] : XCTAssertTrue failed"
+        zips[700] = _zip_proof(payload)
+    elif case == "missing-timing-evidence":
+        payload["stall_retry"]["first_round"].pop("timing_evidence")
+        zips[700] = _zip_proof(payload)
+    elif case == "empty-launch-durations":
+        payload["stall_retry"]["first_round"]["launch_durations_s"] = []
+        zips[700] = _zip_proof(payload)
+    elif case == "networking-launch-disallowed":
+        net_line = (
+            "2026-12-03 04:35:17.571116+0000 Avibe[32324:89349] [Process] "
+            "Networking process (0x115110c40) took 38.135499 seconds to launch"
+        )
+        payload["stall_retry"]["first_round"]["evidence_lines"] = [net_line]
+        payload["stall_retry"]["first_round"]["launch_durations_s"][0].update({
+            "process": "Networking",
+            "line": net_line,
+        })
+        zips[700] = _zip_proof(payload)
+    elif case == "spliced-header-spoofed-launch-end":
+        spliced = (
+            "2026-12-03 04:35:17.571116+0000 Avibe[32324:11111] [Proc"
+            "2026-12-03 04:36:19.764000+0000 Avibe[32324:89349] [Process] "
+            "WebContent process (0x115110c40) took 75.000000 seconds to launch"
+        )
+        payload["stall_retry"]["first_round"]["evidence_lines"] = [spliced]
+        payload["stall_retry"]["first_round"]["launch_durations_s"][0].update({
+            "seconds": 75.0,
+            "line": spliced,
+            "launch_start": "2026-12-03T04:34:02.571116+0000",
+            "launch_end": "2026-12-03T04:35:17.571116+0000",
+            "delay_after_failure_s": 7.807116,
+        })
+        zips[700] = _zip_proof(payload)
+    elif case == "spoofed-oslog-test-start-source":
+        payload["stall_retry"]["first_round"]["timing_evidence"]["test_start_source"] = "oslog:first_line"
+        zips[700] = _zip_proof(payload)
+    elif case == "launch-started-after-failure":
+        bad_line = (
+            "2026-12-03 04:35:35.000000+0000 Avibe[32324:89349] [Process] "
+            "WebContent process (0x115110c40) took 25.000000 seconds to launch"
+        )
+        payload["stall_retry"]["first_round"]["evidence_lines"] = [bad_line]
+        payload["stall_retry"]["first_round"]["launch_durations_s"][0].update({
+            "seconds": 25.0,
+            "line": bad_line,
+            "launch_start": "2026-12-03T04:35:10.000000+0000",
+            "launch_end": "2026-12-03T04:35:35.000000+0000",
+            "delay_after_failure_s": 25.236,
+        })
+        zips[700] = _zip_proof(payload)
+    elif case == "launch-ended-before-test-start":
+        bad_line = (
+            "2026-12-03 04:34:39.448000+0000 Avibe[32324:89349] [Process] "
+            "WebContent process (0x115110c40) took 25.000000 seconds to launch"
+        )
+        payload["stall_retry"]["first_round"]["evidence_lines"] = [bad_line]
+        payload["stall_retry"]["first_round"]["launch_durations_s"][0].update({
+            "seconds": 25.0,
+            "timing": "before_error",
+            "line": bad_line,
+            "launch_start": "2026-12-03T04:34:14.448000+0000",
+            "launch_end": "2026-12-03T04:34:39.448000+0000",
+            "delay_after_failure_s": None,
+        })
+        zips[700] = _zip_proof(payload)
+    elif case == "launch-over-60s-after-failure":
+        bad_line = (
+            "2026-12-03 04:36:09.764001+0000 Avibe[32324:89349] [Process] "
+            "WebContent process (0x115110c40) took 80.000000 seconds to launch"
+        )
+        payload["stall_retry"]["first_round"]["evidence_lines"] = [bad_line]
+        payload["stall_retry"]["first_round"]["launch_durations_s"][0].update({
+            "seconds": 80.0,
+            "line": bad_line,
+            "launch_start": "2026-12-03T04:34:49.764001+0000",
+            "launch_end": "2026-12-03T04:36:09.764001+0000",
+            "delay_after_failure_s": 60.000001,
+        })
+        zips[700] = _zip_proof(payload)
+    elif case == "launch-host-mismatch":
+        bad_line = (
+            "2026-12-03 04:35:17.571116+0000 Avibe[99999:89349] [Process] "
+            "WebContent process (0x115110c40) took 38.135499 seconds to launch"
+        )
+        payload["stall_retry"]["first_round"]["evidence_lines"] = [bad_line]
+        payload["stall_retry"]["first_round"]["launch_durations_s"][0].update({
+            "host": "Avibe[99999]",
+            "line": bad_line,
+        })
+        zips[700] = _zip_proof(payload)
+    elif case == "retry-skipped-in-zip":
+        payload_bad, bad_zip, _ = _stall_retry_artifacts_and_payload(retry_outcome="Skipped")
+        zips[700] = _zip_proof(payload_bad)
+        zips[702] = bad_zip
+    elif case == "retry-job-missing":
+        jobs = [j for j in jobs if j["name"] != ios_proof.RC_RETRY_JOB]
+    elif case == "retry-evidence-artifact-missing":
+        artifacts = [a for a in artifacts if a["id"] != 702]
+    elif case == "hidden-retry-job-ran-with-clean-proof":
+        clean = _proof_payload()
+        zips[700] = _zip_proof(clean)
+        artifacts = [{"id": 700, "name": "ios-gate-rc-proof-1", "expired": False}]
+    elif case == "hidden-retry-artifact-with-clean-proof":
+        clean = _proof_payload()
+        zips[700] = _zip_proof(clean)
+        jobs = _rc_jobs()
+    elif case == "skipped-count-nonzero":
+        payload["skipped_count"] = 1
+        zips[700] = _zip_proof(payload)
+
+    api = FakeCandidateApi(
+        ios_runs=[_rc_run()],
+        ios_artifacts={500: artifacts},
+        ios_jobs={(500, 1): jobs},
+        artifact_bytes=zips,
+    )
+    with pytest.raises(ios_proof.IosCandidateProofError, match=expected):
+        ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA)
