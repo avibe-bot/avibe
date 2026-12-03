@@ -1,35 +1,29 @@
 name: ios-gate
+run-name: ios-gate rc ${{ inputs.source_sha }}
 
-# Trusted manual iOS 4-shard gate workflow (`workflow_dispatch` only).
+# Trusted manual iOS 4-shard RC candidate gate workflow (`workflow_dispatch` only).
 #
 # Runs ONLY on explicit `workflow_dispatch` from `refs/heads/master` against an
-# exact 40-character `source_sha`:
-# - `mode=rc`: Release lead RC candidate gate. Requires `source_sha` to be on
-#   `master`, runs the checked-in RC candidate set (284 exact IDs under Slice A,
-#   growing automatically as dormant shipping flags enable + any unreviewed
-#   active methods) across 4 parallel simulator shards with zero retries, and
-#   emits `ios-gate-rc-proof-<attempt>` from the trusted `master` checkout
-#   (`workflow_sha`). Non-RC reviewed iOS methods are accounted for in the
-#   checked-in manifest — never auto-run, deleted, or faked as passing.
-# - `mode=optional-pr`: Optional manual iOS-lead PR head verification. Emits
-#   `ios-gate-optional-pr-proof-<attempt>`. Never required and never accepted
-#   as RC, release, or TestFlight evidence.
+# exact 40-character `source_sha` that is verified on `master` BEFORE any Mac
+# runner checks out candidate code:
+# - Runs the checked-in Slice A RC candidate set (284 exact IDs, growing as
+#   dormant shipping flags enable + any unreviewed active methods) across 4
+#   parallel simulator shards with zero retries.
+# - Adjudicates on Linux (`ios-gate-verdict`) from the trusted `workflow_sha`
+#   checkout while loading Git-authenticated candidate policy manifests and
+#   Swift shipping flags from `source_sha`, emitting `ios-gate-rc-proof-<attempt>`
+#   with `rc_set_sha256` and `dormant_set_sha256`.
+# - Optional PR verification is isolated in its own separate workflow file
+#   (`.github/workflows/ios-optional-pr.yml`) so untrusted PR code can NEVER run
+#   inside `.github/workflows/ios-gate.yml` or forge an RC proof.
 #
 # No `schedule`, `workflow_call`, `pull_request`, or `push` triggers exist here.
 
 on:
   workflow_dispatch:
     inputs:
-      mode:
-        description: "Gate mode: rc (exact master candidate) or optional-pr (manual iOS-lead PR check, never RC proof)"
-        required: true
-        default: rc
-        type: choice
-        options:
-          - rc
-          - optional-pr
       source_sha:
-        description: "Exact 40-character commit SHA to check out and test"
+        description: "Exact 40-character master commit SHA to test as an RC candidate"
         required: true
         type: string
 
@@ -37,7 +31,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ios-gate-${{ inputs.mode }}-${{ inputs.source_sha }}
+  group: ios-gate-rc-${{ inputs.source_sha }}
   cancel-in-progress: false
 
 env:
@@ -65,11 +59,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      mode: ${{ steps.resolve.outputs.mode }}
       source_sha: ${{ steps.resolve.outputs.source_sha }}
       workflow_sha: ${{ steps.resolve.outputs.workflow_sha }}
     steps:
-      - name: Validate trusted dispatch inputs and resolve exact SHA
+      - name: Validate trusted RC dispatch inputs and verify master ancestry
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
@@ -77,7 +70,6 @@ jobs:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF: ${{ github.ref }}
           GITHUB_SHA: ${{ github.sha }}
-          INPUT_MODE: ${{ inputs.mode }}
           INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
           set -euo pipefail
@@ -91,7 +83,6 @@ jobs:
           ref = os.environ["GITHUB_REF"]
           event = os.environ["GITHUB_EVENT_NAME"]
           workflow_sha = os.environ["GITHUB_SHA"].strip().lower()
-          mode = os.environ["INPUT_MODE"].strip().lower()
           source_sha = os.environ["INPUT_SOURCE_SHA"].strip().lower()
           repo = os.environ["GITHUB_REPOSITORY"]
           token = os.environ["GH_TOKEN"]
@@ -100,16 +91,14 @@ jobs:
               raise SystemExit(f"::error::ios-gate must run from refs/heads/master, got {ref!r}")
           if event != "workflow_dispatch":
               raise SystemExit(f"::error::ios-gate only accepts workflow_dispatch, got {event!r}")
-          if mode not in {"rc", "optional-pr"}:
-              raise SystemExit(f"::error::Unsupported ios-gate mode: {mode!r}")
           if not re.fullmatch(r"[0-9a-f]{40}", workflow_sha):
               raise SystemExit(f"::error::Invalid workflow_sha: {workflow_sha!r}")
           if not re.fullmatch(r"[0-9a-f]{40}", source_sha):
-              raise SystemExit(f"::error::ios-gate mode={mode} requires an exact 40-hex source_sha, got {source_sha!r}")
+              raise SystemExit(f"::error::ios-gate requires an exact 40-hex master source_sha, got {source_sha!r}")
 
-          if mode == "rc":
+          def require_on_master(sha: str, label: str) -> None:
               req = urllib.request.Request(
-                  f"https://api.github.com/repos/{repo}/compare/{source_sha}...master",
+                  f"https://api.github.com/repos/{repo}/compare/{sha}...master",
                   headers={
                       "Accept": "application/vnd.github+json",
                       "Authorization": f"Bearer {token}",
@@ -121,19 +110,21 @@ jobs:
                   with urllib.request.urlopen(req, timeout=30) as resp:
                       payload = json.loads(resp.read().decode("utf-8"))
               except urllib.error.HTTPError as exc:
-                  raise SystemExit(f"::error::Could not verify RC source_sha {source_sha} on master (HTTP {exc.code})") from None
+                  raise SystemExit(f"::error::Could not verify {label} {sha} on master (HTTP {exc.code})") from None
               status = payload.get("status")
               merge_base = (payload.get("merge_base_commit") or {}).get("sha", "").lower()
-              if status not in {"ahead", "identical"} or merge_base != source_sha:
+              if status not in {"ahead", "identical"} or merge_base != sha:
                   raise SystemExit(
-                      f"::error::RC source_sha {source_sha} is not on master (status={status!r}, merge_base={merge_base!r})"
+                      f"::error::{label} {sha} is not on master (status={status!r}, merge_base={merge_base!r})"
                   )
 
+          require_on_master(workflow_sha, "workflow_sha")
+          require_on_master(source_sha, "source_sha")
+
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
-              handle.write(f"mode={mode}\n")
               handle.write(f"source_sha={source_sha}\n")
               handle.write(f"workflow_sha={workflow_sha}\n")
-          print(f"Resolved ios-gate: mode={mode} source_sha={source_sha} workflow_sha={workflow_sha}")
+          print(f"Resolved trusted ios-gate RC: source_sha={source_sha} workflow_sha={workflow_sha}")
           PY
 
   gate-build:
@@ -142,7 +133,7 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 45
     env:
-      IOS_GATE_MODE: ${{ needs.prepare.outputs.mode }}
+      IOS_GATE_MODE: rc
       SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
       WORKFLOW_SHA: ${{ needs.prepare.outputs.workflow_sha }}
       WORKFLOW_REF: ${{ github.ref }}
@@ -288,7 +279,7 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3]
     env:
-      IOS_GATE_MODE: ${{ needs.prepare.outputs.mode }}
+      IOS_GATE_MODE: rc
       SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
       WORKFLOW_SHA: ${{ needs.prepare.outputs.workflow_sha }}
       WORKFLOW_REF: ${{ github.ref }}
@@ -385,7 +376,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      IOS_GATE_MODE: ${{ needs.prepare.outputs.mode }}
+      IOS_GATE_MODE: rc
       SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
       WORKFLOW_SHA: ${{ needs.prepare.outputs.workflow_sha }}
       WORKFLOW_REF: ${{ github.ref }}
@@ -466,10 +457,10 @@ jobs:
       - name: Verify complete 4-shard proof and emit candidate proof artifact
         run: python3 -m ios.scripts.method_gate verdict
 
-      - name: Upload mode-scoped gate proof artifact
+      - name: Upload trusted RC gate proof artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: ios-gate-${{ needs.prepare.outputs.mode }}-proof-${{ github.run_attempt }}
+          name: ios-gate-rc-proof-${{ github.run_attempt }}
           path: ${{ runner.temp }}/gate-proof
           retention-days: 30
           if-no-files-found: error

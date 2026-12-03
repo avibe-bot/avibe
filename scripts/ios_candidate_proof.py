@@ -1,30 +1,38 @@
 #!/usr/bin/env python3
 """Shared verifier for trusted iOS RC candidate proofs (``.github/workflows/ios-gate.yml``).
 
-Used by both ``scripts/ci_release_backstop.py`` (release tags, PyPI, Desktop)
-and ``scripts/testflight_source_gate.py`` (TestFlight).
+Used by ``scripts/ci_release_backstop.py`` (release tags, PyPI, Desktop,
+direct-transport) and ``scripts/testflight_source_gate.py`` (TestFlight).
 
 Trust boundary:
-- Workflow path must be ``.github/workflows/ios-gate.yml`` on ``master``
-  (``refs/heads/master``), never a PR branch, fork, or ``model-hub-ui-regression.yml``.
-- Trigger event must be ``workflow_dispatch`` ONLY (never ``workflow_call``,
-  ``schedule``, ``pull_request``, or ``push``).
-- On ``workflow_dispatch``, GitHub's ``run.head_sha`` is the trusted workflow
-  commit on ``master``, NOT necessarily the candidate ``source_sha``. We bind
-  both independently: ``proof.workflow_sha == run.head_sha`` and
-  ``proof.source_sha == candidate_sha``.
+- Commit classification is fail-closed: a commit must carry either
+  ``.github/workflows/ios-gate.yml`` (post-cutover) or a known pre-cutover
+  legacy ``.github/workflows/ios-shell.yml`` topology. Missing/renamed files
+  or missing GitHub contents API capability always fail closed.
+- Optional PR runs live in a separate workflow file
+  (``.github/workflows/ios-optional-pr.yml``) and are never queried or accepted.
+- Trusted RC runs require server-side workflow path ``.github/workflows/ios-gate.yml``,
+  server-side ``head_branch == "master"``, server-side ``event == "workflow_dispatch"``,
+  and server-side ``run.name == f"ios-gate rc {source_sha}"``.
+- BOTH ``source_sha`` AND ``workflow_sha`` (``run.head_sha``) are independently
+  proven to be ancestors of ``refs/heads/master`` via GitHub's compare API.
+- ``rc_set_sha256`` is independently recomputed from GitHub's
+  ``ios/ci/rc-candidate-set.tsv`` at exact ``source_sha`` and matched against
+  ``candidate-proof.json``.
 - Exact-attempt jobs (``actions/runs/{run_id}/attempts/{run_attempt}/jobs``)
   must show unique ``completed/success`` for ``gate-build``, all four
-  ``gate-shard (0..3)``, and ``ios-gate-verdict``, with no failed/cancelled/
-  skipped gate jobs and no nightly guard/watcher jobs.
-- Mode must be ``rc`` via that exact attempt's ``ios-gate-rc-proof-<attempt>``
-  artifact; ``optional-pr`` and ``nightly`` runs are never RC evidence, and
-  artifacts are never borrowed across runs or attempts.
+  ``gate-shard (0..3)``, and ``ios-gate-verdict`` with matching ``run_id``,
+  ``run_attempt``, and ``head_sha``.
+- Earlier non-green RC runs on the exact same ``source_sha`` are never erased
+  and are surfaced in the proof summary line.
 """
 
 from __future__ import annotations
 
+import base64
+import csv
 from dataclasses import dataclass
+import hashlib
 import io
 import json
 import re
@@ -34,6 +42,15 @@ import zipfile
 
 IOS_GATE_WORKFLOW = "ios-gate.yml"
 IOS_GATE_WORKFLOW_PATH = ".github/workflows/ios-gate.yml"
+IOS_OPTIONAL_PR_WORKFLOW_PATH = ".github/workflows/ios-optional-pr.yml"
+IOS_SHELL_WORKFLOW_PATH = ".github/workflows/ios-shell.yml"
+RC_CANDIDATE_SET_PATH = "ios/ci/rc-candidate-set.tsv"
+LEGACY_IOS_JOB = "ios-shell / simulator"
+LEGACY_JOB_TOPOLOGIES = frozenset({
+    frozenset({"simulator"}),
+    frozenset({"route", "simulator"}),
+    frozenset({"simulator", "pr-shard", "pr-full-inputs", "pr-full-verdict"}),
+})
 MASTER_BRANCH = "master"
 MASTER_REF = "refs/heads/master"
 AUTHORIZED_RC_EVENTS = frozenset({"workflow_dispatch"})
@@ -45,11 +62,16 @@ NIGHTLY_ONLY_JOBS = frozenset({"guard-shards", "nightly-watcher"})
 BAD_JOB_CONCLUSIONS = frozenset({"failure", "cancelled", "timed_out", "action_required", "stale"})
 RC_PROOF_ARTIFACT_PREFIX = "ios-gate-rc-proof-"
 RC_PROOF_FILENAME = "candidate-proof.json"
+RC_BUCKETS = frozenset({"MAIN_PATH", "BOUNDARY_CONFIRMED", "BOUNDARY_PRESUMED"})
+RC_EXCLUDED_BUCKETS = frozenset({"RETAIN_NOT_AUTOMATIC", "REMAINING_NIGHTLY_ONLY"})
+ALL_RC_BUCKETS = RC_BUCKETS | RC_EXCLUDED_BUCKETS
 MAX_PROOF_ZIP_BYTES = 1024 * 1024
 MIN_RC_CANDIDATE_COUNT = 284
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
 POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
+_JOB_KEY_RE = re.compile(r"^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$")
+_TOP_LEVEL_RE = re.compile(r"^[A-Za-z0-9_-]+:")
 MAX_RC_RUNS_SCANNED = 200
 
 
@@ -72,7 +94,22 @@ class IosCandidateProof:
     rc_candidate_count: int
     assigned_count: int
     passed_count: int
+    rc_set_sha256: str
     verdict_job_id: int = 0
+    prior_non_green_runs: tuple[str, ...] = ()
+
+    def summary_fragment(self) -> str:
+        base = (
+            f"run {self.run_id} attempt {self.run_attempt}, workflow_sha {self.workflow_sha[:12]}, "
+            f"{self.verdict_job}, rc_set_sha256={self.rc_set_sha256}"
+        )
+        if self.prior_non_green_runs:
+            return f"{base}; earlier non-green RC runs on record: {', '.join(self.prior_non_green_runs)}"
+        return base
+
+
+def expected_rc_run_name(source_sha: str) -> str:
+    return f"ios-gate rc {_normalize_sha40(source_sha, label='source')}"
 
 
 def _normalize_sha40(value: Any, *, label: str) -> str:
@@ -112,17 +149,174 @@ def _paged(api: Any, path: str, *, query: dict[str, str], page_size: int = 50) -
         page += 1
 
 
-def has_ios_gate_workflow(api: Any, source_sha: str) -> bool:
-    """Return True if exact ``source_sha`` carries ``.github/workflows/ios-gate.yml``."""
+def _decode_github_file(payload: Any, *, path: str, sha: str) -> str:
+    if (
+        not isinstance(payload, dict)
+        or payload.get("type") != "file"
+        or payload.get("encoding") != "base64"
+        or not isinstance(payload.get("content"), str)
+    ):
+        raise IosCandidateProofError(f"Invalid GitHub contents response for {path} at {sha}")
+    try:
+        return base64.b64decode(payload["content"]).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        raise IosCandidateProofError(f"Could not decode {path} at {sha}") from None
+
+
+def _parse_workflow_jobs(workflow_text: str, *, path: str) -> set[str]:
+    in_jobs = False
+    jobs: set[str] = set()
+    for line in workflow_text.splitlines():
+        if not in_jobs:
+            if line.strip() == "jobs:":
+                in_jobs = True
+            continue
+        if _TOP_LEVEL_RE.match(line):
+            break
+        match = _JOB_KEY_RE.match(line)
+        if match:
+            job_id = match.group(1)
+            if job_id in jobs:
+                raise IosCandidateProofError(f"Duplicate job {job_id!r} in {path}")
+            jobs.add(job_id)
+    if not jobs:
+        raise IosCandidateProofError(f"Could not parse jobs from {path}")
+    return jobs
+
+
+def classify_ios_shell_workflow(workflow_text: str) -> str:
+    """Classify a pre-cutover commit's ``ios-shell.yml`` topology; fail closed on unknown layouts."""
+    job_ids = frozenset(_parse_workflow_jobs(workflow_text, path=IOS_SHELL_WORKFLOW_PATH))
+    if "simulator" in job_ids and job_ids in LEGACY_JOB_TOPOLOGIES:
+        return "legacy"
+    raise IosCandidateProofError(
+        f"unknown or unsupported {IOS_SHELL_WORKFLOW_PATH} topology: {sorted(job_ids)}"
+    )
+
+
+def classify_commit_ios_gate(api: Any, source_sha: str) -> str:
+    """Fail-closed classification: ``'ios-gate'`` or verified pre-cutover ``'legacy-ios-shell'``.
+
+    Never silently skips iOS verification if ``ios-gate.yml`` is deleted/renamed
+    or if the API client lacks ``get_optional``.
+    """
     source_sha = _normalize_sha40(source_sha, label="source")
     if not hasattr(api, "get_optional"):
-        return False
-    payload = api.get_optional(f"contents/{IOS_GATE_WORKFLOW_PATH}", query={"ref": source_sha})
-    if payload is None:
-        return False
-    if not isinstance(payload, dict) or payload.get("type") != "file":
-        raise IosCandidateProofError(f"Unexpected GitHub contents entry for {IOS_GATE_WORKFLOW_PATH} at {source_sha}")
-    return True
+        raise IosCandidateProofError(
+            "GitHub API client lacks contents inspection capability (get_optional); refusing to skip iOS gate"
+        )
+    try:
+        gate_entry = api.get_optional(f"contents/{IOS_GATE_WORKFLOW_PATH}", query={"ref": source_sha})
+    except Exception as exc:
+        raise IosCandidateProofError(
+            f"could not read {IOS_GATE_WORKFLOW_PATH} at {source_sha}: {exc}"
+        ) from None
+    if gate_entry is not None:
+        if not isinstance(gate_entry, dict) or gate_entry.get("type") != "file":
+            raise IosCandidateProofError(
+                f"Unexpected GitHub contents entry for {IOS_GATE_WORKFLOW_PATH} at {source_sha}"
+            )
+        return "ios-gate"
+    try:
+        legacy_entry = api.get_optional(f"contents/{IOS_SHELL_WORKFLOW_PATH}", query={"ref": source_sha})
+    except Exception as exc:
+        raise IosCandidateProofError(
+            f"could not read {IOS_SHELL_WORKFLOW_PATH} at {source_sha}: {exc}"
+        ) from None
+    if legacy_entry is None:
+        raise IosCandidateProofError(
+            f"Commit {source_sha} carries neither {IOS_GATE_WORKFLOW_PATH} nor legacy "
+            f"{IOS_SHELL_WORKFLOW_PATH}; refusing to skip iOS verification."
+        )
+    workflow_text = _decode_github_file(legacy_entry, path=IOS_SHELL_WORKFLOW_PATH, sha=source_sha)
+    classify_ios_shell_workflow(workflow_text)
+    return "legacy-ios-shell"
+
+
+def verify_legacy_ios_simulator_job(
+    jobs: list[dict[str, Any]],
+    *,
+    run_id: int,
+    run_attempt: int,
+    head_sha: str,
+) -> int:
+    """Verify unique completed/success ``ios-shell / simulator`` job on a pre-cutover run/attempt."""
+    head_sha = _normalize_sha40(head_sha, label="legacy head_sha")
+    matching = [job for job in jobs if job.get("name") == LEGACY_IOS_JOB]
+    if len(matching) != 1:
+        raise IosCandidateProofError(
+            f"Legacy commit {head_sha} requires exactly one {LEGACY_IOS_JOB!r} job in lint run "
+            f"{run_id} attempt {run_attempt}, found {len(matching)}"
+        )
+    job = matching[0]
+    job_id = job.get("id")
+    if (
+        job.get("status") != "completed"
+        or job.get("conclusion") != "success"
+        or not isinstance(job_id, int)
+        or isinstance(job_id, bool)
+    ):
+        raise IosCandidateProofError(
+            f"Legacy {LEGACY_IOS_JOB!r} job in run {run_id} attempt {run_attempt} is "
+            f"{job.get('status')}/{job.get('conclusion')}, expected completed/success"
+        )
+    job_run_id = job.get("run_id")
+    if job_run_id is not None and job_run_id != run_id:
+        raise IosCandidateProofError(f"job identity mismatch on {LEGACY_IOS_JOB!r}: run_id={job_run_id!r} != {run_id}")
+    job_attempt = job.get("run_attempt")
+    if job_attempt is not None and job_attempt != run_attempt:
+        raise IosCandidateProofError(
+            f"job identity mismatch on {LEGACY_IOS_JOB!r}: run_attempt={job_attempt!r} != {run_attempt}"
+        )
+    job_sha = job.get("head_sha")
+    if job_sha is not None and (not isinstance(job_sha, str) or job_sha.lower() != head_sha):
+        raise IosCandidateProofError(
+            f"job identity mismatch on {LEGACY_IOS_JOB!r}: head_sha={job_sha!r} != {head_sha}"
+        )
+    return job_id
+
+
+def _require_on_master(api: Any, sha: str, *, label: str) -> None:
+    sha = _normalize_sha40(sha, label=label)
+    comparison = api.get(f"compare/{sha}...{MASTER_BRANCH}", query={"per_page": 1})
+    comparison = comparison if isinstance(comparison, dict) else {}
+    merge_base = comparison.get("merge_base_commit")
+    base_sha = merge_base.get("sha").lower() if isinstance(merge_base, dict) and isinstance(merge_base.get("sha"), str) else ""
+    if comparison.get("status") not in {"ahead", "identical"} or base_sha != sha:
+        raise IosCandidateProofError(f"{label} {sha} is not on {MASTER_BRANCH}")
+
+
+def compute_rc_set_digest(tsv_text: str) -> tuple[int, str]:
+    """Compute ``(rc_count, rc_set_sha256)`` from ``ios/ci/rc-candidate-set.tsv`` text."""
+    reader = csv.reader(io.StringIO(tsv_text), delimiter="\t", strict=True)
+    header = next(reader, None)
+    if header != ["target", "class", "method", "bucket", "median_s", "evidence"]:
+        raise IosCandidateProofError(f"Invalid header in {RC_CANDIDATE_SET_PATH}")
+    rc_entries: dict[str, str] = {}
+    seen: set[str] = set()
+    for row in reader:
+        if len(row) != 6:
+            raise IosCandidateProofError(f"Malformed row in {RC_CANDIDATE_SET_PATH}")
+        target, cls, method, bucket, _seconds, evidence = row
+        full_id = f"{target}/{cls}/{method}"
+        if not evidence or full_id in seen or bucket not in ALL_RC_BUCKETS:
+            raise IosCandidateProofError(f"Invalid or duplicate entry in {RC_CANDIDATE_SET_PATH}: {full_id}")
+        seen.add(full_id)
+        if bucket in RC_BUCKETS:
+            rc_entries[full_id] = bucket
+    if len(rc_entries) < MIN_RC_CANDIDATE_COUNT:
+        raise IosCandidateProofError(
+            f"{RC_CANDIDATE_SET_PATH} has only {len(rc_entries)} RC methods (< {MIN_RC_CANDIDATE_COUNT})"
+        )
+    canonical = "".join(f"{method}\t{rc_entries[method]}\n" for method in sorted(rc_entries))
+    return len(rc_entries), hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def expected_rc_set_from_github(api: Any, source_sha: str) -> tuple[int, str]:
+    """Fetch ``ios/ci/rc-candidate-set.tsv`` at exact ``source_sha`` and compute its RC digest."""
+    payload = api.get(f"contents/{RC_CANDIDATE_SET_PATH}", query={"ref": source_sha})
+    tsv_text = _decode_github_file(payload, path=RC_CANDIDATE_SET_PATH, sha=source_sha)
+    return compute_rc_set_digest(tsv_text)
 
 
 def _parse_proof_zip(raw_zip: bytes) -> dict[str, Any]:
@@ -224,6 +418,8 @@ def _validate_proof_payload(
     workflow_sha: str,
     event: str,
     source_sha: str,
+    expected_rc_count: int,
+    expected_rc_set_sha256: str,
 ) -> IosCandidateProof:
     if proof.get("schema_version") != 1:
         raise IosCandidateProofError(f"Unsupported iOS RC proof schema_version: {proof.get('schema_version')!r}")
@@ -248,6 +444,7 @@ def _validate_proof_payload(
     plan_sha = proof.get("plan_sha")
     products_sha = proof.get("products_sha")
     products_id = proof.get("products_id")
+    rc_set_sha256 = proof.get("rc_set_sha256")
     if (
         not isinstance(plan_sha, str)
         or not SHA64_RE.fullmatch(plan_sha)
@@ -255,8 +452,14 @@ def _validate_proof_payload(
         or not SHA64_RE.fullmatch(products_sha)
         or not isinstance(products_id, str)
         or not POS_INT_RE.fullmatch(products_id)
+        or not isinstance(rc_set_sha256, str)
+        or not SHA64_RE.fullmatch(rc_set_sha256)
     ):
-        raise IosCandidateProofError("iOS RC proof has invalid plan/products digest or artifact ID")
+        raise IosCandidateProofError("iOS RC proof has invalid plan/products/rc_set digest or artifact ID")
+    if rc_set_sha256 != expected_rc_set_sha256:
+        raise IosCandidateProofError(
+            f"iOS RC proof rc_set_sha256 {rc_set_sha256} does not match candidate manifest {expected_rc_set_sha256}"
+        )
     rc_count = proof.get("rc_candidate_count")
     assigned = proof.get("assigned_count")
     passed = proof.get("passed_count")
@@ -264,12 +467,14 @@ def _validate_proof_payload(
         type(rc_count) is not int
         or type(assigned) is not int
         or type(passed) is not int
+        or rc_count != expected_rc_count
         or rc_count < MIN_RC_CANDIDATE_COUNT
         or assigned < rc_count
         or passed != assigned
     ):
         raise IosCandidateProofError(
-            f"iOS RC proof method counts invalid (rc={rc_count!r}, assigned={assigned!r}, passed={passed!r})"
+            f"iOS RC proof method counts invalid (rc={rc_count!r}, expected_rc={expected_rc_count}, "
+            f"assigned={assigned!r}, passed={passed!r})"
         )
     return IosCandidateProof(
         run_id=run_id,
@@ -285,12 +490,17 @@ def _validate_proof_payload(
         rc_candidate_count=rc_count,
         assigned_count=assigned,
         passed_count=passed,
+        rc_set_sha256=rc_set_sha256,
     )
 
 
 def prove_ios_candidate(api: Any, *, repository: str, source_sha: str) -> IosCandidateProof:
-    """Verify a passing trusted ``ios-gate.yml`` ``mode=rc`` run for exact ``source_sha``."""
+    """Verify a passing trusted ``ios-gate.yml`` RC ``workflow_dispatch`` run for exact ``source_sha``."""
     source_sha = _normalize_sha40(source_sha, label="source")
+    _require_on_master(api, source_sha, label="candidate source_sha")
+    expected_rc_count, expected_rc_set_sha256 = expected_rc_set_from_github(api, source_sha)
+    wanted_run_name = expected_rc_run_name(source_sha)
+
     workflow_runs_path = f"actions/workflows/{urllib.parse.quote(IOS_GATE_WORKFLOW, safe='')}/runs"
     candidates: list[dict[str, Any]] = []
     for event in sorted(AUTHORIZED_RC_EVENTS):
@@ -300,13 +510,28 @@ def prove_ios_candidate(api: Any, *, repository: str, source_sha: str) -> IosCan
             query={"event": event, "branch": MASTER_BRANCH, "status": "completed"},
         )
         candidates.extend(runs)
-    # Deduplicate by run id and inspect newest first.
+
     by_id: dict[int, dict[str, Any]] = {}
     for run in candidates:
         run_id = run.get("id")
         if type(run_id) is int and run_id >= 1:
             by_id[run_id] = run
     ordered = [by_id[run_id] for run_id in sorted(by_id, reverse=True)][:MAX_RC_RUNS_SCANNED]
+
+    # Earlier non-green RC runs on this exact SHA remain on record (never erased by a later green).
+    prior_non_green: list[str] = []
+    for run in ordered:
+        if (
+            run.get("path") == IOS_GATE_WORKFLOW_PATH
+            and run.get("head_branch") == MASTER_BRANCH
+            and run.get("event") in AUTHORIZED_RC_EVENTS
+            and run.get("name") == wanted_run_name
+            and run.get("status") == "completed"
+            and run.get("conclusion") != "success"
+        ):
+            prior_non_green.append(
+                f"run {run['id']} attempt {run.get('run_attempt', '?')} ({run.get('conclusion') or 'unknown'})"
+            )
 
     rejection_reasons: list[str] = []
     for run in ordered:
@@ -319,11 +544,17 @@ def prove_ios_candidate(api: Any, *, repository: str, source_sha: str) -> IosCan
             or event not in AUTHORIZED_RC_EVENTS
             or run.get("path") != IOS_GATE_WORKFLOW_PATH
             or run.get("head_branch") != MASTER_BRANCH
+            or run.get("name") != wanted_run_name
             or run.get("status") != "completed"
             or run.get("conclusion") != "success"
         ):
             continue
         workflow_sha = _normalize_sha40(run.get("head_sha"), label=f"ios-gate run {run_id} head_sha")
+        try:
+            _require_on_master(api, workflow_sha, label=f"ios-gate run {run_id} workflow_sha")
+        except IosCandidateProofError as exc:
+            rejection_reasons.append(f"run {run_id} attempt {attempt}: {exc}")
+            continue
         expected_artifact = f"{RC_PROOF_ARTIFACT_PREFIX}{attempt}"
         artifacts = _paged(api, f"actions/runs/{run_id}/artifacts", query={})
         matching = [
@@ -332,7 +563,7 @@ def prove_ios_candidate(api: Any, *, repository: str, source_sha: str) -> IosCan
             if art.get("name") == expected_artifact and not art.get("expired", False)
         ]
         if not matching:
-            # Could be an optional-pr or nightly dispatch on ios-gate.yml (no rc-proof artifact).
+            rejection_reasons.append(f"run {run_id} attempt {attempt}: missing {expected_artifact}")
             continue
         if len(matching) != 1 or type(matching[0].get("id")) is not int:
             rejection_reasons.append(f"run {run_id} attempt {attempt}: ambiguous RC proof artifact")
@@ -341,14 +572,6 @@ def prove_ios_candidate(api: Any, *, repository: str, source_sha: str) -> IosCan
         try:
             raw_zip = api.get_bytes(f"actions/artifacts/{artifact_id}/zip")
             proof_payload = _parse_proof_zip(raw_zip)
-        except Exception as exc:
-            rejection_reasons.append(f"run {run_id} attempt {attempt}: {exc}")
-            continue
-        raw_proof_sha = proof_payload.get("source_sha")
-        if not isinstance(raw_proof_sha, str) or raw_proof_sha.lower() != source_sha:
-            continue
-        # Matched source_sha: every remaining invariant must hold; otherwise record rejection and fail closed.
-        try:
             verified = _validate_proof_payload(
                 proof_payload,
                 repository=repository,
@@ -357,6 +580,8 @@ def prove_ios_candidate(api: Any, *, repository: str, source_sha: str) -> IosCan
                 workflow_sha=workflow_sha,
                 event=str(event),
                 source_sha=source_sha,
+                expected_rc_count=expected_rc_count,
+                expected_rc_set_sha256=expected_rc_set_sha256,
             )
             jobs = _paged(api, f"actions/runs/{run_id}/attempts/{attempt}/jobs", query={})
             verdict_job_id = _verify_attempt_jobs(
@@ -376,15 +601,17 @@ def prove_ios_candidate(api: Any, *, repository: str, source_sha: str) -> IosCan
                 rc_candidate_count=verified.rc_candidate_count,
                 assigned_count=verified.assigned_count,
                 passed_count=verified.passed_count,
+                rc_set_sha256=verified.rc_set_sha256,
                 verdict_job_id=verdict_job_id,
+                prior_non_green_runs=tuple(prior_non_green),
             )
-        except IosCandidateProofError as exc:
+        except Exception as exc:
             rejection_reasons.append(f"run {run_id} attempt {attempt}: {exc}")
             continue
 
     detail = f" (rejected: {'; '.join(rejection_reasons[:3])})" if rejection_reasons else ""
     raise IosCandidateProofError(
         f"No passing trusted iOS RC candidate proof ({IOS_GATE_WORKFLOW_PATH} on {MASTER_BRANCH}, "
-        f"mode=rc, {RC_VERDICT_JOB}) found for exact source SHA {source_sha}{detail}. "
-        "optional-pr, nightly, and non-iOS master backstops do not certify iOS RC candidates."
+        f"run-name {wanted_run_name!r}, {RC_VERDICT_JOB}) found for exact source SHA {source_sha}{detail}. "
+        f"{IOS_OPTIONAL_PR_WORKFLOW_PATH} and non-iOS master backstops never certify iOS RC candidates."
     )

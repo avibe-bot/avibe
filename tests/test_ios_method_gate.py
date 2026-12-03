@@ -1,4 +1,4 @@
-"""Test the trusted 4-shard iOS gate (464 RC set, full nightly, shard Node fixture, fail-closed verdict)."""
+"""Test the trusted 4-shard iOS gate (Slice A 284 RC set, dormant guard, shard Node fixture, fail-closed verdict)."""
 from collections import Counter
 import hashlib
 import json
@@ -16,6 +16,8 @@ from ios.scripts import method_gate as gate
 from ios.scripts.method_gate_plan import DATA, Policy, RC_BUCKETS, TARGETS, rows
 
 ROOT = Path(__file__).resolve().parents[1]
+RC_SET_SHA256 = '3545f4a2d7bf4e9bf156d744d5edce3d1b455546f162edde5b2a4ddb5ce5d56e'
+DORMANT_SET_SHA256 = '1cb3c78d7c4538a40482e8f70520e54de4610ad6bcbf819afae5a992314e274d'
 APP, UI = TARGETS
 A = APP + '/SharedTests/testPrimary'
 B = UI + '/SharedTests/testPrimary'  # Same class and method; different product.
@@ -93,10 +95,35 @@ def test_rc_candidate_set_cross_verifies_partition_and_fails_closed_on_drift(tmp
     assert set(p.rc_buckets) == gating
     assert len(gating) == 625
     assert p.rc_methods <= gating
-    assert len(p.rc_methods) >= 284
+    assert len(p.rc_methods) == 284
+    assert p.rc_set_sha256() == RC_SET_SHA256
+    assert p.dormant_set_sha256() == DORMANT_SET_SHA256
     # No unread BOUNDARY_PRESUMED rows remain after Slice A review.
     assert 'BOUNDARY_PRESUMED' not in p.rc_buckets.values()
     assert Counter(p.rc_buckets.values())['MAIN_PATH'] == 8
+
+    # Equal-count swap (40 BOUNDARY_CONFIRMED <-> 40 RETAIN_NOT_AUTOMATIC) keeps count 284 but changes rc_set_sha256.
+    swapped_dir = tmp_path / 'equal-count-swap'
+    swapped_dir.mkdir()
+    for name in ('reviewed-tests.tsv', 'test-owners.tsv', 'rc-candidate-set.tsv', 'dormant-feature-rc.tsv'):
+        shutil.copyfile(DATA / name, swapped_dir / name)
+    lines = (swapped_dir / 'rc-candidate-set.tsv').read_text(encoding='utf-8').splitlines()
+    swapped_out = [lines[0]]
+    demoted = promoted = 0
+    for line in lines[1:]:
+        cols = line.split('\t')
+        if cols[3] == 'BOUNDARY_CONFIRMED' and demoted < 40:
+            cols[3] = 'RETAIN_NOT_AUTOMATIC'
+            demoted += 1
+        elif cols[3] == 'RETAIN_NOT_AUTOMATIC' and promoted < 40:
+            cols[3] = 'BOUNDARY_CONFIRMED'
+            promoted += 1
+        swapped_out.append('\t'.join(cols))
+    assert demoted == 40 and promoted == 40
+    (swapped_dir / 'rc-candidate-set.tsv').write_text('\n'.join(swapped_out) + '\n', encoding='utf-8')
+    swapped_policy = Policy.load(swapped_dir)
+    assert len(swapped_policy.rc_methods) == len(p.rc_methods) == 284
+    assert swapped_policy.rc_set_sha256() != RC_SET_SHA256
 
     # Drift checks: missing row, renamed row, extra row, or bad bucket fail closed.
     for fault in ('missing', 'renamed', 'bad_bucket', 'duplicate'):
@@ -651,27 +678,52 @@ def test_gate_verdict_workflow_staging_script_enforces_exact_attempt_and_disjoin
 def test_ios_gate_workflow_is_dispatch_only_and_wires_all_method_gate_env_and_paths():
     workflow = yaml.safe_load((ROOT / '.github/workflows/ios-gate.yml').read_text(encoding='utf-8'))
     assert workflow['name'] == 'ios-gate'
+    assert workflow['run-name'] == 'ios-gate rc ${{ inputs.source_sha }}'
     triggers = workflow.get(True) or workflow.get('on')
     assert set(triggers) == {'workflow_dispatch'}
     inputs = triggers['workflow_dispatch']['inputs']
-    assert set(inputs) == {'mode', 'source_sha'}
-    assert inputs['mode']['options'] == ['rc', 'optional-pr']
+    assert set(inputs) == {'source_sha'}
     assert inputs['source_sha']['required'] is True
     assert workflow['permissions'] == {'contents': 'read'}
     assert workflow['concurrency']['cancel-in-progress'] is False
 
     jobs = workflow['jobs']
     assert set(jobs) == {'prepare', 'gate-build', 'gate-shard', 'ios-gate-verdict'}
+    prepare_run = '\n'.join(s.get('run', '') for s in jobs['prepare']['steps'])
+    assert 'require_on_master(workflow_sha' in prepare_run
+    assert 'require_on_master(source_sha' in prepare_run
     for name in ('gate-build', 'gate-shard', 'ios-gate-verdict'):
         env = jobs[name]['env']
         for key in ('IOS_GATE_MODE', 'SOURCE_SHA', 'WORKFLOW_SHA', 'WORKFLOW_REF', 'WORKFLOW_PATH'):
             assert key in env, (name, key)
+        assert env['IOS_GATE_MODE'] == 'rc', name
+        assert env['WORKFLOW_PATH'] == '.github/workflows/ios-gate.yml', name
     for key in ('PLAN_SHA', 'PRODUCTS_ID', 'NODE_FIXTURE_ID'):
         assert key in jobs['gate-shard']['env'], key
         assert key in jobs['ios-gate-verdict']['env'], key
     shard_uploads = {s['name']: s['with']['path'] for s in jobs['gate-shard']['steps'] if s.get('uses', '').startswith('actions/upload-artifact@')}
     assert shard_uploads['Upload shard evidence'] == '${{ runner.temp }}/gate-evidence/${{ matrix.shard }}'
     assert shard_uploads['Upload failed shard xcresult diagnostics'] == '${{ runner.temp }}/gate-xcresults'
+    verdict_uploads = [s['with']['name'] for s in jobs['ios-gate-verdict']['steps'] if s.get('uses', '').startswith('actions/upload-artifact@')]
+    assert verdict_uploads == ['ios-gate-rc-proof-${{ github.run_attempt }}']
+
+    # Optional PR dispatch lives in a physically separate workflow that can never mint an RC proof.
+    opt = yaml.safe_load((ROOT / '.github/workflows/ios-optional-pr.yml').read_text(encoding='utf-8'))
+    assert opt['name'] == 'ios-optional-pr'
+    assert opt['run-name'] == 'ios-optional-pr ${{ inputs.source_sha }}'
+    opt_triggers = opt.get(True) or opt.get('on')
+    assert set(opt_triggers) == {'workflow_dispatch'}
+    assert set(opt_triggers['workflow_dispatch']['inputs']) == {'source_sha'}
+    assert opt['permissions'] == {'contents': 'read'}
+    assert opt['concurrency']['cancel-in-progress'] is False
+    opt_jobs = opt['jobs']
+    assert set(opt_jobs) == {'prepare', 'gate-build', 'gate-shard', 'ios-optional-pr-verdict'}
+    for name in ('gate-build', 'gate-shard', 'ios-optional-pr-verdict'):
+        assert opt_jobs[name]['env']['IOS_GATE_MODE'] == 'optional-pr', name
+        assert opt_jobs[name]['env']['WORKFLOW_PATH'] == '.github/workflows/ios-optional-pr.yml', name
+    opt_uploads = [s['with']['name'] for s in opt_jobs['ios-optional-pr-verdict']['steps'] if s.get('uses', '').startswith('actions/upload-artifact@')]
+    assert opt_uploads == ['ios-optional-pr-proof-${{ github.run_attempt }}']
+
     assert not (ROOT / '.github/workflows/ios-shell.yml').exists()
     assert not (ROOT / '.github/workflows/ios-nightly.yml').exists()
 
@@ -757,16 +809,18 @@ def test_verdict_uses_git_authenticated_candidate_policy_when_source_differs_fro
     new_sha = commit_policy('new-promoted-policy', promoted=True, flag_enabled=True)
     bad_flag_sha = commit_policy('flag-on-without-promotion', promoted=False, flag_enabled=True)
 
-    def run_verdict(case_name: str, *, workflow_sha: str, source_sha: str, mode: str) -> dict:
+    def run_verdict(case_name: str, *, workflow_sha: str, source_sha: str, mode: str,
+                    workflow_path: str | None = None) -> dict:
         subprocess.run(['git', '-C', repo, 'checkout', '-q', workflow_sha], check=True)
         monkeypatch.chdir(repo)
         case_dir = tmp_path / case_name
         case_dir.mkdir()
         pol, _ = gate.load_candidate_policy(source_sha, workflow_sha, checkout_role='trusted', temp=case_dir)
         assignment = pol.select(catalog, [], 'workflow_dispatch', mode)
+        wf_path = gate.MODE_WORKFLOW_PATHS[mode] if workflow_path is None else workflow_path
         ident = dict(
             repository='toy/test',
-            workflow_path='.github/workflows/ios-gate.yml',
+            workflow_path=wf_path,
             workflow_ref='refs/heads/master',
             workflow_sha=workflow_sha,
             source_sha=source_sha,
@@ -787,7 +841,7 @@ def test_verdict_uses_git_authenticated_candidate_policy_when_source_differs_fro
         plan_sha = sha(plan_file)
         for key, value in {
             'SOURCE_SHA': source_sha, 'WORKFLOW_SHA': workflow_sha, 'WORKFLOW_REF': 'refs/heads/master',
-            'WORKFLOW_PATH': '.github/workflows/ios-gate.yml', 'GITHUB_REPOSITORY': 'toy/test',
+            'WORKFLOW_PATH': wf_path, 'GITHUB_REPOSITORY': 'toy/test',
             'GITHUB_RUN_ID': '42', 'GITHUB_RUN_ATTEMPT': '2', 'GITHUB_EVENT_NAME': 'workflow_dispatch',
             'IOS_GATE_MODE': mode, 'PRODUCTS_ID': '88', 'BUILD_RESULT': 'success',
             'SHARDS_RESULT': 'success', 'PLAN_SHA': plan_sha,
@@ -814,10 +868,22 @@ def test_verdict_uses_git_authenticated_candidate_policy_when_source_differs_fro
     # 1. Forward: optional-pr promotes dormant method while trusted master (old_sha) still has 4 methods.
     fwd = run_verdict('forward-optional-pr', workflow_sha=old_sha, source_sha=new_sha, mode='optional-pr')
     assert fwd['assigned_count'] == 5 and fwd['passed_count'] == 5 and fwd['source_sha'] == new_sha
+    assert fwd['verdict_job'] == 'ios-optional-pr-verdict'
+    assert len(fwd['rc_set_sha256']) == 64 and len(fwd['dormant_set_sha256']) == 64
 
     # 2. Backward: RC on older master commit (old_sha, 4 methods) after trusted master moved to new_sha (5 methods).
     bwd = run_verdict('backward-rc', workflow_sha=new_sha, source_sha=old_sha, mode='rc')
     assert bwd['assigned_count'] == 4 and bwd['passed_count'] == 4 and bwd['source_sha'] == old_sha
+    assert bwd['verdict_job'] == 'ios-gate-verdict'
+    assert bwd['rc_set_sha256'] != fwd['rc_set_sha256']
+
+    # 3. Negative: mode/workflow-path cross-wiring is refused.
+    with pytest.raises(ValueError, match='Untrusted workflow source'):
+        run_verdict('cross-wired-rc-on-optional', workflow_sha=new_sha, source_sha=old_sha, mode='rc',
+                    workflow_path='.github/workflows/ios-optional-pr.yml')
+    with pytest.raises(ValueError, match='Untrusted workflow source'):
+        run_verdict('cross-wired-optional-on-rc', workflow_sha=old_sha, source_sha=new_sha, mode='optional-pr',
+                    workflow_path='.github/workflows/ios-gate.yml')
 
     # 3. Negative: candidate turns on shipsV1 without promoting its dormant method -> verdict fails closed.
     with pytest.raises(ValueError, match=e_method):

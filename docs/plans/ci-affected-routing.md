@@ -52,7 +52,7 @@ proven narrative-only PRs explicitly skip every producer.
 | Hosted-wire PR decision job | Always; compare only for an engine-changing PR | Out of scope | Successful no-op; the label decision belongs to the PR |
 | Scenario execution evidence | Validate selected producers | Out of scope; no scenario rows attested | Validate every producer |
 | Four browser lanes | Existing conservative browser routing | Out of scope | All |
-| iOS simulator | Out of `lint.yml` scope (PR/MG/master push run no iOS simulator); RC candidates prove the checked-in RC set (284 IDs under Slice A) via manual `workflow_dispatch` of trusted `ios-gate.yml` (`mode=rc`); no scheduled iOS nightly | Out of scope | Out of `lint.yml` scope; release/TestFlight require trusted `ios-gate.yml` `mode=rc` alongside non-iOS `master-full-backstop` |
+| iOS simulator | Out of `lint.yml` scope (PR/MG/master push run no iOS simulator); `ios/ci/` changes trigger Linux `manifest-consistency` (`sensitive-proof`, zero simulator); RC candidates prove the checked-in RC set (284 IDs under Slice A) via manual `workflow_dispatch` of trusted RC-only `ios-gate.yml`; manual PR checks live in separate `ios-optional-pr.yml`; no scheduled iOS nightly | Out of scope | Out of `lint.yml` scope; release/TestFlight/direct-transport require trusted `ios-gate.yml` RC proof alongside non-iOS `master-full-backstop` |
 | Desktop shell | Native/contract paths, unknown paths; required | Out of scope | All OS legs |
 | Installer/distribution shards, Windows x64 + ARM install smoke | Packaging/install inputs, unknown paths | Out of scope | All |
 | Windows agent, Model Hub, control IPC | Python/runtime/test inputs, unknown paths | Out of scope | x64 + ARM where supported |
@@ -69,11 +69,14 @@ Desktop sources, native bridge inputs and i18n contracts select desktop.
 `lint.yml` no longer invokes any iOS simulator job, advisory iOS job, or
 skipped/no-op iOS placeholder. Ruleset `master-protection` (`26704151`) keeps
 `fast-gate` and `sensitive-proof` and all non-iOS checks (the Linux floor still
-builds and verifies the bundled mobile UI on every non-docs PR). iOS testing
-runs exclusively through manual `workflow_dispatch` of `.github/workflows/ios-gate.yml`
-from `master` (`mode=rc` for the checked-in Slice A RC candidate set — currently 284 IDs — required by release/TestFlight
-gates alongside non-iOS `master-full-backstop`, and `mode=optional-pr` for manual
-iOS-lead PR checks that never certify RCs). Scheduled `Nightly browser regression`
+builds and verifies the bundled mobile UI on every non-docs PR, and edits under
+`ios/ci/` trigger Linux `manifest-consistency` / `sensitive-proof`). iOS testing
+runs exclusively through manual `workflow_dispatch` from `master` in two
+physically separated workflows: `.github/workflows/ios-gate.yml` (RC-only,
+proving the checked-in Slice A RC candidate set — currently 284 IDs with pinned
+`rc_set_sha256` — required by release, TestFlight, and direct-transport gates
+alongside non-iOS `master-full-backstop`) and `.github/workflows/ios-optional-pr.yml`
+(manual iOS-lead PR checks that never certify RCs). Scheduled `Nightly browser regression`
 (`.github/workflows/model-hub-ui-regression.yml`, `37 19 * * *` UTC) runs hosted
 Linux browser suites only, serialized across three stages with at most 2 concurrent
 Linux runners. See [iOS method gate](ios-method-gate.md). Desktop remains required

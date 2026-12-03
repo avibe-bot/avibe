@@ -9,10 +9,12 @@ Fetch `origin/master` and record the candidate's exact SHA for all release-only
 validation and tag creation; do not switch it silently while checks run. New PRs
 may continue to merge: there is no routine release-time merge freeze.
 
-`release_ai.yml`, `publish.yml`, and `desktop-release.yml` each start with the
-release gate, `scripts/ci_release_backstop.py`, before any build, signing, or
-publication path. It resolves the tag to its exact source SHA and requires
-proof about that SHA. The proof depends on the tag.
+`release_ai.yml`, `publish.yml`, `desktop-release.yml`, and
+`direct-transport-release.yml` (`scripts/direct_transport_release.py`) each
+require the release gate, `scripts/ci_release_backstop.py`, before any build,
+signing, or publication path (and `ios-testflight.yml` runs the matching check
+via `scripts/testflight_source_gate.py`). It resolves the tag or exact source
+SHA and requires proof about that exact SHA. The proof depends on the tag.
 
 ### Stable and every other tag: the full master backstop and trusted iOS RC candidate proof
 
@@ -25,26 +27,38 @@ Require **both**:
    only the newest pending master pass waits. See
    [CI scope and routing](plans/ci-affected-routing.md).
 2. A passing **trusted iOS RC candidate proof** from `.github/workflows/ios-gate.yml`
-   (`name: ios-gate`, `mode=rc`, `workflow_dispatch` only) on `refs/heads/master`
-   for that exact 40-character candidate `source_sha`, verified by the shared
-   checker (`scripts/ios_candidate_proof.py`, imported by both
+   (`name: ios-gate`, `run-name: ios-gate rc <source_sha>`, `workflow_dispatch`
+   only, RC-only workflow with no `mode` input) on `refs/heads/master` for that
+   exact 40-character candidate `source_sha`, verified by the shared checker
+   (`scripts/ios_candidate_proof.py`, imported by both
    `scripts/ci_release_backstop.py` and `scripts/testflight_source_gate.py`).
-   The proof binds the trusted workflow path/ref, `workflow_dispatch` event,
-   `mode=rc`, exact candidate `source_sha` (distinct from `workflow_dispatch`'s
-   `run.head_sha`), exact `run_id` + `run_attempt`, all four `gate-shard (0..3)`
-   jobs, `gate-build`, and `ios-gate-verdict` with every assigned RC candidate
-   method (284 exact IDs under Slice A, plus any dormant methods restored when
+   The proof verifies server-side workflow path `.github/workflows/ios-gate.yml`,
+   `workflow_dispatch` event, `run.name == "ios-gate rc <source_sha>"`,
+   independent protected-`master` ancestry for **both** `workflow_sha`
+   (`run.head_sha`) and `source_sha`, exact `run_id` + `run_attempt`, all four
+   `gate-shard (0..3)` jobs, `gate-build`, and `ios-gate-verdict`, and
+   independently recomputes `rc_set_sha256` from GitHub's
+   `ios/ci/rc-candidate-set.tsv` at exact `source_sha` (284 exact IDs under
+   Slice A, plus any dormant methods restored when
    `DeviceChannelRelease.shipsV1` or `TurnActivityCoordinator.shipsLockScreenProgress`
-   turns on) passing on the first run (no skips, duplicates, missing methods,
-   or retries).
-   `optional-pr` dispatches and a green non-iOS `master-full-backstop` without
-   an `ios-gate` `mode=rc` proof never certify a release candidate.
+   turns on, all passing on the first run with zero skips, duplicates, missing
+   methods, or retries). Both release and TestFlight proof lines print
+   `rc_set_sha256=<digest>` and surface any earlier non-green RC runs on record
+   for that exact `source_sha` (earlier red runs are never erased by a later
+   green).
+   Manual optional PR runs live in a physically separate workflow
+   (`.github/workflows/ios-optional-pr.yml`) and are never queried or accepted
+   as RC proof; a green non-iOS `master-full-backstop` without an `ios-gate.yml`
+   RC proof never certifies a release candidate.
 
 A green PR head, another SHA's full run, or a missing/coalesced run is not
 proof. Select a master SHA whose non-iOS `master-full-backstop` is green and
-dispatch `ios-gate.yml` (`mode=rc`, `source_sha=<40-hex>`) from `master` before
-cutting the tag. Historical pre-cutover commits without `.github/workflows/ios-gate.yml`
-retain their prior single-run backstop rule.
+dispatch `ios-gate.yml` (`source_sha=<40-hex>`) from `master` before cutting
+the tag. Historical pre-cutover commits without `.github/workflows/ios-gate.yml`
+must prove a known legacy `.github/workflows/ios-shell.yml` topology and an
+actual unique `completed/success` `ios-shell / simulator` job in that exact
+`lint.yml` run; commits carrying neither `ios-gate.yml` nor a valid legacy
+`ios-shell.yml` fail closed.
 
 This is the gate for every release tag, stable `v*` and GitHub-only
 `gh-vX.Y.ZrcN` alike, in Stage 1, Stage 2 and `Publish to PyPI` as defined on
@@ -105,11 +119,12 @@ the trusted `ios-gate` `mode=rc` candidate proof:
 There is no recheck at publication. If the named job later runs and fails, that
 is fixed forward in the next RC.
 
-`ci_release_backstop.py` still has an `--rc-pull-request-gate` option, which
-reports whether an RC tag's merged pull request passed `master`'s required
-checks. No release workflow on current `master` passes it; Stage 1 as defined
-on commits before this rule still does, which the mandatory pre-tag check above
-covers.
+`ci_release_backstop.py` still has an `--rc-pull-request-gate` option
+(`prove_rc_pull_request`), which reports whether an RC tag's merged pull
+request passed `master`'s required checks (and still requires the trusted
+`ios-gate.yml` RC proof on post-cutover commits). No release workflow on
+current `master` passes `--rc-pull-request-gate`; Stage 1 as defined on commits
+before this rule still does, which the mandatory pre-tag check above covers.
 
 ### Before pushing the tag
 

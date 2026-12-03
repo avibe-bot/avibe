@@ -25,6 +25,7 @@ ACTIONLINT_VERSION = "1.7.12"
 WORKFLOW_NAMES = {
     "lint.yml",
     "ios-gate.yml",
+    "ios-optional-pr.yml",
     "model-hub-ui-regression.yml",
     "desktop-shell.yml",
     "windows-driver.yml",

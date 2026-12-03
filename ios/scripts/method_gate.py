@@ -24,6 +24,14 @@ from ios.scripts.method_gate_plan import MODE_EVENTS, Policy, SHARDS, TARGETS
 from scripts import ci_native_pr_tests as native
 
 WORKFLOW_PATH = '.github/workflows/ios-gate.yml'
+MODE_WORKFLOW_PATHS = {
+    'rc': '.github/workflows/ios-gate.yml',
+    'optional-pr': '.github/workflows/ios-optional-pr.yml',
+}
+MODE_VERDICT_JOBS = {
+    'rc': 'ios-gate-verdict',
+    'optional-pr': 'ios-optional-pr-verdict',
+}
 TRUSTED_REF = 'refs/heads/master'
 VERDICT_JOB = 'ios-gate-verdict'
 PACKAGE_LOCK = Path('ui/package-lock.json')
@@ -50,8 +58,8 @@ def run_identity(*, checkout_role: str = 'candidate'):
         raise ValueError(f'Unauthorized event {event!r} for iOS gate mode {mode!r}')
     workflow_ref = env['WORKFLOW_REF']
     workflow_path = env['WORKFLOW_PATH']
-    if workflow_ref != TRUSTED_REF or workflow_path != WORKFLOW_PATH:
-        raise ValueError(f'Untrusted workflow source: {workflow_path}@{workflow_ref}')
+    if workflow_ref != TRUSTED_REF or workflow_path != MODE_WORKFLOW_PATHS[mode]:
+        raise ValueError(f'Untrusted workflow source: {workflow_path}@{workflow_ref} for mode {mode!r}')
     source_sha = _sha40(env['SOURCE_SHA'], 'SOURCE_SHA')
     workflow_sha = _sha40(env['WORKFLOW_SHA'], 'WORKFLOW_SHA')
     head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip().lower()
@@ -487,13 +495,15 @@ def verdict(temp):
         'run_attempt': ident['attempt'],
         'mode': ident['mode'],
         'source_sha': ident['source_sha'],
-        'verdict_job': VERDICT_JOB,
+        'verdict_job': MODE_VERDICT_JOBS[ident['mode']],
         'plan_sha': os.environ['PLAN_SHA'],
         'products_sha': plan['products'],
         'products_id': os.environ['PRODUCTS_ID'],
         'shard_count': len(shards),
         'shards': list(range(len(shards))),
         'rc_candidate_count': plan['assignment']['rc_candidate_count'],
+        'rc_set_sha256': plan['assignment']['rc_set_sha256'],
+        'dormant_set_sha256': plan['assignment']['dormant_set_sha256'],
         'assigned_count': assigned_count,
         'passed_count': assigned_count,
         'retired': retired,

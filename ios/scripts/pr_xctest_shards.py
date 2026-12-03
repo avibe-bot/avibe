@@ -191,11 +191,10 @@ def unpack(temp, plan):
 
 def run_methods(products, target, row, methods, result, log, temp):
     if needs_node_fixture(methods):
-        require_prepackaged = os.environ.get('AVIBE_REQUIRE_PREPACKAGED_NODE_FIXTURE') == '1'
-        verify_node_fixture_runtime(os.environ, require_vite=require_prepackaged)
-        if not Path('ui/node_modules/vite/package.json').is_file():
-            subprocess.run(['npm', 'ci'], cwd='ui', check=True)  # fixture server, not a second mobile build
+        if os.environ.get('AVIBE_REQUIRE_PREPACKAGED_NODE_FIXTURE') == '1':
             verify_node_fixture_runtime(os.environ, require_vite=True)
+        elif not Path('ui/node_modules/vite').is_dir():
+            subprocess.run(['npm', 'ci'], cwd='ui', check=True)  # fixture server, not a second mobile build
     if runfile(products, target) != row['runfile']:
         raise ValueError('Wrong test configuration')
     with native.fixture_env(methods, os.environ, temp) as env:

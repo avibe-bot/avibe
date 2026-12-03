@@ -606,10 +606,10 @@ def test_ios_gate_builds_the_mobile_bundle_before_building_app_schemes() -> None
         (ROOT / ".github/workflows/ios-gate.yml").read_text(encoding="utf-8")
     )
     assert workflow["name"] == "ios-gate"
+    assert workflow["run-name"] == "ios-gate rc ${{ inputs.source_sha }}"
     assert set(workflow[True]) == {"workflow_dispatch"}
     inputs = workflow[True]["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"mode", "source_sha"}
-    assert inputs["mode"]["options"] == ["rc", "optional-pr"]
+    assert set(inputs) == {"source_sha"}
     assert inputs["source_sha"]["required"] is True
     # PR / merge_group / master push lint.yml has zero iOS simulator jobs or placeholders.
     lint_jobs = _jobs()
@@ -617,6 +617,10 @@ def test_ios_gate_builds_the_mobile_bundle_before_building_app_schemes() -> None
     assert "advisory-ios" not in lint_jobs
     assert "native_path_receipt" not in lint_jobs["changes"]["outputs"]
     assert "ios_fast_native" not in lint_jobs["changes"]["outputs"]
+    mc_run = "\n".join(s.get("run", "") for s in lint_jobs["manifest-consistency"]["steps"])
+    assert "tests/test_ios_method_gate.py" in mc_run
+    assert "tests/test_ios_candidate_proof.py" in mc_run
+    assert "tests/test_testflight_source_gate.py" in mc_run
 
     jobs = workflow["jobs"]
     assert set(jobs) == {"prepare", "gate-build", "gate-shard", "ios-gate-verdict"}

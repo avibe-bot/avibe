@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass, field
+import hashlib
 from pathlib import Path
 import re
 
@@ -208,6 +209,19 @@ class Policy:
     def rc_methods(self) -> set[str]:
         return {m for m, bucket in self.rc_buckets.items() if bucket in RC_BUCKETS}
 
+    def rc_set_sha256(self) -> str:
+        """Canonical SHA-256 over sorted ``target/class/method\\tbucket\\n`` for all RC methods."""
+        lines = ''.join(f'{m}\t{self.rc_buckets[m]}\n' for m in sorted(self.rc_methods))
+        return hashlib.sha256(lines.encode('utf-8')).hexdigest()
+
+    def dormant_set_sha256(self) -> str:
+        """Canonical SHA-256 over sorted dormant shipping-flag entries."""
+        lines = ''.join(
+            f'{e.feature_flag}\t{e.method}\t{e.swift_file}\t{e.container}\n'
+            for e in sorted(self.dormant_entries, key=lambda x: (x.feature_flag, x.method, x.swift_file, x.container))
+        )
+        return hashlib.sha256(lines.encode('utf-8')).hexdigest()
+
     @classmethod
     def load(cls, directory=DATA):
         directory = Path(directory)
@@ -378,6 +392,8 @@ class Policy:
             'shards': shards,
             'estimated_tenths': loads,
             'rc_candidate_count': len(self.rc_methods),
+            'rc_set_sha256': self.rc_set_sha256(),
+            'dormant_set_sha256': self.dormant_set_sha256(),
             'unreviewed_gating': sorted(unknown),
             'non_rc_active_count': len(non_rc_active),
             'retired': sorted(groups['retired']),

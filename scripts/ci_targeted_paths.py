@@ -81,10 +81,10 @@ def matched_proofs(path: str) -> set[str]:
         result.add('engine-publication')
     p = PurePosixPath(path)
     if (
-        path.startswith(('.github/workflows/', '.github/actions/', 'scripts/ci_'))
+        path.startswith(('.github/workflows/', '.github/actions/', 'scripts/ci_', 'ios/ci/'))
         or (p.parent.as_posix() == '.github' and p.suffix in {'.yml', '.yaml'})
     ):
-        result.add('manifest-guard')  # Workflows, actions, actionlint config, and CI scripts.
+        result.add('manifest-guard')  # Workflows, actions, actionlint config, CI scripts, and iOS RC/dormant manifests.
     if path.startswith('scripts/desktop_gate/tests/fixtures/') and p.suffix in {'.json', '.yaml', '.yml'}:
         result.add('manifest-guard')  # Scanned by the guard, including a removed or renamed old path.
     if p.parent.as_posix() == 'storage/alembic/versions' and p.suffix == '.py':

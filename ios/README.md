@@ -1664,18 +1664,19 @@ Avibe instance.
 
 PR, `merge_group`, `master` push, and scheduled nightly CI no longer invoke the
 iOS simulator (the Linux floor still builds and verifies the bundled mobile UI).
-iOS XCTest runs live in the trusted manual 4-shard workflow
-`.github/workflows/ios-gate.yml` (`name: ios-gate`, `workflow_dispatch` only
-from `master` with an explicit 40-hex `source_sha`):
+iOS XCTest runs live in two physically separated manual 4-shard workflows
+(`workflow_dispatch` only from `master` with an explicit 40-hex `source_sha`):
 
-- `mode=rc`: required Slice A RC candidate proof (currently 284 exact IDs: 8
-  `MAIN_PATH` + 276 `BOUNDARY_CONFIRMED` from `ios/ci/rc-candidate-set.tsv`,
-  with 19 dormant methods guarded by `ios/ci/dormant-feature-rc.tsv` for
-  `DeviceChannelRelease.shipsV1` and `TurnActivityCoordinator.shipsLockScreenProgress`)
+- `.github/workflows/ios-gate.yml` (`name: ios-gate`, `run-name: ios-gate rc <source_sha>`):
+  RC-only trusted candidate proof (currently 284 exact IDs: 8 `MAIN_PATH` + 276
+  `BOUNDARY_CONFIRMED` from `ios/ci/rc-candidate-set.tsv`, pinned by
+  `rc_set_sha256`, with 19 dormant methods guarded by `ios/ci/dormant-feature-rc.tsv`
+  for `DeviceChannelRelease.shipsV1` and `TurnActivityCoordinator.shipsLockScreenProgress`)
   run across 4 shards on pinned Xcode 27.2 / iOS 27.2 / iPhone 18 Pro (`xcode-27`),
   adjudicated on Linux (`ios-gate-verdict`).
-- `mode=optional-pr`: manual iOS-lead PR head check; never required and never
-  accepted as RC proof.
+- `.github/workflows/ios-optional-pr.yml` (`name: ios-optional-pr`):
+  manual iOS-lead PR head check; never required and never queried or accepted
+  as RC proof.
 
 Non-RC reviewed iOS methods remain accounted for in `ios/ci/reviewed-tests.tsv`,
 `ios/ci/rc-candidate-set.tsv`, and `ios/ci/test-owners.tsv` — they are not
@@ -1714,12 +1715,14 @@ if it can't: the SHA must be full-length and on `master`, its own non-iOS full
 master backstop (`lint.yml` `master-full-backstop`, `push` or
 `workflow_dispatch`, latest attempt succeeded; a cancelled or unfinished run
 never counts) must be green, **and** its trusted iOS RC candidate proof
-(`.github/workflows/ios-gate.yml` on `master`, `mode=rc`, exact `source_sha`,
-exact-attempt `gate-build`, `gate-shard (0..3)`, `ios-gate-verdict`, and
-`ios-gate-rc-proof-<attempt>`, verified by shared `scripts/ios_candidate_proof.py`;
-pre-cutover commits without `ios-gate.yml` keep legacy `ios-shell / simulator`)
-must have succeeded. `optional-pr` runs never qualify. It prints
-the runs and attempts it trusted (`scripts/testflight_source_gate.py`). A merge to `master` after the dispatch
+(`.github/workflows/ios-gate.yml` on `master`, `run-name: ios-gate rc <source_sha>`,
+exact `source_sha` and `workflow_sha` both proven on `master`,
+exact-attempt `gate-build`, `gate-shard (0..3)`, `ios-gate-verdict`,
+`ios-gate-rc-proof-<attempt>`, and independently recomputed `rc_set_sha256`,
+verified by shared `scripts/ios_candidate_proof.py`;
+pre-cutover commits without `ios-gate.yml` must prove legacy `ios-shell / simulator`)
+must have succeeded. `.github/workflows/ios-optional-pr.yml` runs never qualify. It prints
+the runs, attempts, `rc_set_sha256`, and any earlier non-green RC runs on record (`scripts/testflight_source_gate.py`). A merge to `master` after the dispatch
 changes nothing: the build checks out the proven commit and confirms it. Then,
 in one job, it:
 

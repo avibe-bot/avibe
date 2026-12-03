@@ -1406,9 +1406,19 @@ def test_w3_pr_4789_and_4794_ci_edits_require_manifest_consistency_and_applicabl
         groups, jobs = selected(scope(ci_path))
         assert "shared" in groups and "manifest-consistency" in jobs and LINUX <= jobs, ci_path
 
-    # Workflow/CI edits keep manifest-consistency without reintroducing PR iOS simulator jobs.
+    # Workflow/CI edits and ios/ci/ manifests trigger Linux manifest-consistency (sensitive-proof) without PR iOS simulators.
     assert selected(scope(".github/workflows/ios-gate.yml")) == ({"shared"}, LINUX | {"manifest-consistency"})
+    assert selected(scope(".github/workflows/ios-optional-pr.yml")) == ({"shared"}, LINUX | {"manifest-consistency"})
     assert selected(scope("scripts/ci_native_pr_tests.py")) == ({"shared"}, LINUX | {"manifest-consistency"})
+    for ios_ci_path in (
+        "ios/ci/rc-candidate-set.tsv",
+        "ios/ci/dormant-feature-rc.tsv",
+        "ios/ci/reviewed-tests.tsv",
+        "ios/ci/test-owners.tsv",
+    ):
+        groups, jobs = selected(scope(ios_ci_path))
+        assert "manifest-consistency" in jobs and LINUX <= jobs, ios_ci_path
+        assert "ios-shell" not in jobs, ios_ci_path
 
 
 def test_w3_negative_controls_protect_docs_mixed_renames_deletes_new_and_unclassifiable(tmp_path):

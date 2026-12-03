@@ -71,14 +71,22 @@ class SourceProof:
     ios_job_name: str = LEGACY_IOS_JOB
     ios_gate_run_id: int | None = None
     ios_gate_run_attempt: int | None = None
+    ios_rc_set_sha256: str | None = None
+    prior_non_green_runs: tuple[str, ...] = ()
 
     def line(self) -> str:
         if self.ios_gate_run_id is not None:
+            rc_digest = f", rc_set_sha256={self.ios_rc_set_sha256}" if self.ios_rc_set_sha256 else ""
+            prior = (
+                f"; earlier non-green RC runs on record: {', '.join(self.prior_non_green_runs)}"
+                if self.prior_non_green_runs
+                else ""
+            )
             return (
                 f"TestFlight source {self.source_sha} verified: it is on master; non-iOS full master "
                 f"backstop run {self.run_id} attempt {self.run_attempt} (event {self.event}) succeeded, "
                 f"and trusted ios-gate RC run {self.ios_gate_run_id} attempt {self.ios_gate_run_attempt} "
-                f"({self.ios_job_name}) succeeded."
+                f"({self.ios_job_name}{rc_digest}) succeeded{prior}."
             )
         return (
             f"TestFlight source {self.source_sha} verified: it is on master; full master backstop "
@@ -232,7 +240,7 @@ def prove_source(api: backstop.GitHubApi, *, source_sha: str) -> SourceProof:
         raise TestFlightSourceError(str(error)) from None
 
     try:
-        uses_ios_gate = ios_proof.has_ios_gate_workflow(api, sha)
+        commit_mode = ios_proof.classify_commit_ios_gate(api, sha)
     except (backstop.ReleaseBackstopError, ios_proof.IosCandidateProofError) as error:
         raise TestFlightSourceError(str(error)) from None
 
@@ -241,7 +249,7 @@ def prove_source(api: backstop.GitHubApi, *, source_sha: str) -> SourceProof:
     except backstop.ReleaseBackstopError as error:
         raise TestFlightSourceError(str(error)) from None
 
-    if uses_ios_gate:
+    if commit_mode == "ios-gate":
         try:
             rc = ios_proof.prove_ios_candidate(api, repository=api.repository, source_sha=sha)
         except (backstop.ReleaseBackstopError, ios_proof.IosCandidateProofError) as error:
@@ -255,18 +263,17 @@ def prove_source(api: backstop.GitHubApi, *, source_sha: str) -> SourceProof:
             ios_job_name=rc.verdict_job,
             ios_gate_run_id=rc.run_id,
             ios_gate_run_attempt=rc.run_attempt,
+            ios_rc_set_sha256=rc.rc_set_sha256,
+            prior_non_green_runs=rc.prior_non_green_runs,
         )
 
     # Pre-cutover legacy commits without ios-gate.yml must still prove unique ios-shell / simulator.
-    workflow_text = _fetch_ios_shell_workflow(api, sha)
-    classify_ios_shell_workflow(workflow_text)
-    sim_id = _succeeded_unique_job(
-        jobs, LEGACY_IOS_JOB, run_id=run_id, run_attempt=attempt, head_sha=sha,
-    )
-    if sim_id is None:
-        raise TestFlightSourceError(
-            f"No green full master backstop with {LEGACY_IOS_JOB} found for legacy source SHA {sha}."
+    try:
+        sim_id = ios_proof.verify_legacy_ios_simulator_job(
+            jobs, run_id=run_id, run_attempt=attempt, head_sha=sha,
         )
+    except ios_proof.IosCandidateProofError as error:
+        raise TestFlightSourceError(str(error)) from None
     return SourceProof(
         source_sha=sha,
         run_id=run_id,
@@ -308,6 +315,8 @@ def main(argv: list[str] | None = None) -> int:
     if proof.ios_gate_run_id is not None:
         outputs.append(f"ios_gate_run_id={proof.ios_gate_run_id}")
         outputs.append(f"ios_gate_run_attempt={proof.ios_gate_run_attempt}")
+        if proof.ios_rc_set_sha256:
+            outputs.append(f"ios_rc_set_sha256={proof.ios_rc_set_sha256}")
     github_output = os.environ.get("GITHUB_OUTPUT")
     if github_output:
         with open(github_output, "a", encoding="utf-8") as output:

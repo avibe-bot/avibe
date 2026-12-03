@@ -98,6 +98,7 @@ class PullRequestProof:
     backstop: str
     backstop_run_id: int | None = None
     full_backstop: BackstopProof | None = None
+    ios_gate: ios_proof.IosCandidateProof | None = None
 
 
 class _StripAuthOnCrossHostRedirect(urllib.request.HTTPRedirectHandler):
@@ -312,28 +313,50 @@ def _backstop(api: GitHubApi, source_sha: str) -> tuple[BackstopProof | None, st
         if run.get("status") != "completed":
             state = ("pending", run_id)
         elif run.get("conclusion") == "success":
-            terminal = [job for job in _jobs(api, run_id) if job.get("name") == TERMINAL_JOB]
+            run_jobs = _jobs(api, run_id)
+            terminal = [job for job in run_jobs if job.get("name") == TERMINAL_JOB]
             if any(job.get("status") == "completed" and job.get("conclusion") == "success" for job in terminal):
                 attempt = run.get("run_attempt")
                 if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
                     attempt = 0  # No exact-attempt UI reuse; gate policy is unchanged.
                 proof = BackstopProof(run_id=run_id, source_sha=source_sha, event=str(run.get("event")),
                                       run_attempt=attempt)
-                return proof, "success", run_id
+                return proof, "success", run_id, run_jobs
         elif run.get("conclusion") not in {"cancelled", "skipped"} and state[0] == "missing":
             state = ("failed", run_id)
-    return None, *state
+    return None, state[0], state[1], []
 
 
-_IOS_JOB_PATTERNS = ("ios-gate", "ios-shell", "gate-build", "gate-shard", "ios-gate-verdict")
+_IOS_JOB_PATTERNS = ("ios-gate", "ios-optional-pr", "ios-shell", "gate-build", "gate-shard", "ios-gate-verdict")
 
 
-def _prove_ios_if_required(api: GitHubApi, source_sha: str) -> ios_proof.IosCandidateProof | None:
+def _prove_ios_for_commit(
+    api: GitHubApi,
+    source_sha: str,
+    *,
+    backstop_proof: BackstopProof | None = None,
+    backstop_jobs: list[dict[str, Any]] | None = None,
+    require_legacy_simulator: bool = True,
+) -> ios_proof.IosCandidateProof | None:
+    """Fail-closed iOS verification: trusted ios-gate RC OR verified legacy ios-shell / simulator."""
     try:
-        if not ios_proof.has_ios_gate_workflow(api, source_sha):
-            return None
-        repository = getattr(api, "repository", "")
-        return ios_proof.prove_ios_candidate(api, repository=repository, source_sha=source_sha)
+        commit_mode = ios_proof.classify_commit_ios_gate(api, source_sha)
+        if commit_mode == "ios-gate":
+            repository = getattr(api, "repository", "")
+            return ios_proof.prove_ios_candidate(api, repository=repository, source_sha=source_sha)
+        if require_legacy_simulator:
+            if backstop_proof is None or backstop_jobs is None:
+                raise ReleaseBackstopError(
+                    f"Legacy commit {source_sha} requires a green {ios_proof.LEGACY_IOS_JOB!r} job "
+                    "in its exact full master backstop run."
+                )
+            ios_proof.verify_legacy_ios_simulator_job(
+                backstop_jobs,
+                run_id=backstop_proof.run_id,
+                run_attempt=backstop_proof.run_attempt or 1,
+                head_sha=source_sha,
+            )
+        return None
     except ios_proof.IosCandidateProofError as exc:
         raise ReleaseBackstopError(str(exc)) from None
 
@@ -345,14 +368,16 @@ def prove_backstop(api: GitHubApi, *, tag: str) -> BackstopProof:
 def prove_backstop_sha(api: GitHubApi, *, source_sha: str) -> BackstopProof:
     """Prove an exact commit before a release workflow creates its tag."""
     source_sha = _sha(source_sha, context="source")
-    proof, _state, _run_id = _backstop(api, source_sha)
+    proof, _state, _run_id, run_jobs = _backstop(api, source_sha)
     if proof is None:
         raise ReleaseBackstopError(
             f"No successful full master backstop found for exact source SHA {source_sha}; "
             "wait for or re-run the full backstop at that SHA before releasing. "
             "A coalesced-away SHA cannot release without exact full proof."
         )
-    ios_gate = _prove_ios_if_required(api, source_sha)
+    ios_gate = _prove_ios_for_commit(
+        api, source_sha, backstop_proof=proof, backstop_jobs=run_jobs, require_legacy_simulator=True,
+    )
     if ios_gate is not None:
         return BackstopProof(
             run_id=proof.run_id,
@@ -484,14 +509,19 @@ def _require_green_checks(api: GitHubApi, *, pull_number: int, head_sha: str, me
 
 
 def prove_rc_pull_request(api: GitHubApi, *, tag: str) -> PullRequestProof:
-    """Prove an RC's source is a master merge commit whose PR head passed the required checks."""
+    """Prove an RC's source is a master merge commit whose PR head passed the required checks.
+
+    Historical option (no current workflow invokes ``--rc-pull-request-gate``).
+    Still enforces the trusted iOS RC candidate proof on post-cutover commits.
+    """
 
     source_sha = resolve_tag_sha(api, tag)
     _require_on_master(api, source_sha)
     pull_number, head_sha, merged_at = _merged_pull(api, source_sha)
     _require_green_checks(api, pull_number=pull_number, head_sha=head_sha, merged_at=merged_at)
+    ios_gate = _prove_ios_for_commit(api, source_sha, require_legacy_simulator=False)
     try:
-        full_backstop, backstop, run_id = _backstop(api, source_sha)
+        full_backstop, backstop, run_id, _jobs_list = _backstop(api, source_sha)
     except ReleaseBackstopError:
         full_backstop, backstop, run_id = None, "unknown", None
     return PullRequestProof(
@@ -501,6 +531,7 @@ def prove_rc_pull_request(api: GitHubApi, *, tag: str) -> PullRequestProof:
         backstop=backstop,
         backstop_run_id=run_id,
         full_backstop=full_backstop,
+        ios_gate=ios_gate,
     )
 
 
@@ -519,8 +550,8 @@ def prove_release(
             )
         # Existing manual no-runner override covers only one non-iOS full-backstop job;
         # it never replaces the trusted iOS RC candidate proof.
-        ios_gate = _prove_ios_if_required(api, source_sha)
-        proof, state, run_id = _backstop(api, source_sha)
+        ios_gate = _prove_ios_for_commit(api, source_sha, require_legacy_simulator=False)
+        proof, state, run_id, _jobs_list = _backstop(api, source_sha)
         # The attestation replaces the verdict, green or not; the report keeps the observed state.
         if proof is not None:
             state, run_id = "success", proof.run_id
@@ -650,7 +681,8 @@ def main(argv: list[str] | None = None) -> int:
     if isinstance(proof, UnverifiedProof):
         line = proof.unverified.line()
         run = f" (run {proof.backstop_run_id})" if proof.backstop_run_id else ""
-        report = f"Full master backstop at {proof.source_sha}: {proof.backstop}{run}; overridden by the operator's attestation."
+        ios_detail = f"; iOS RC proof verified ({proof.ios_gate.summary_fragment()})" if proof.ios_gate is not None else ""
+        report = f"Full master backstop at {proof.source_sha}: {proof.backstop}{run}; overridden by the operator's attestation{ios_detail}."
         print(report)
         print(f"::warning::{line}")
         outputs.append(f"unverified_line={line}")
@@ -660,16 +692,20 @@ def main(argv: list[str] | None = None) -> int:
                 handle.write(f"{report}\n\n{line}\n")
     elif isinstance(proof, BackstopProof):
         ios_detail = (
-            f"; iOS RC candidate proof verified (run {proof.ios_gate.run_id} attempt {proof.ios_gate.run_attempt}, "
-            f"mode {proof.ios_gate.mode}, {proof.ios_gate.verdict_job})"
+            f"; iOS RC candidate proof verified ({proof.ios_gate.summary_fragment()})"
             if proof.ios_gate is not None
             else ""
         )
         print(f"Exact full master backstop verified for {proof.source_sha} (run {proof.run_id}, event {proof.event}){ios_detail}.")
     else:
+        ios_detail = (
+            f"; iOS RC candidate proof verified ({proof.ios_gate.summary_fragment()})"
+            if proof.ios_gate is not None
+            else ""
+        )
         print(
             f"RC pull-request gate verified for {proof.source_sha}: it is on {MASTER_BRANCH} and pull request "
-            f"#{proof.pull_number} passed every required check on its head {proof.head_sha}."
+            f"#{proof.pull_number} passed every required check on its head {proof.head_sha}{ios_detail}."
         )
         run = f" (run {proof.backstop_run_id})" if proof.backstop_run_id else ""
         print(f"Full master backstop at {proof.source_sha}: {proof.backstop}{run}. It does not gate an RC.")
@@ -686,9 +722,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     if full_backstop is not None:
         outputs.extend([f"run_id={full_backstop.run_id}", f"run_attempt={full_backstop.run_attempt}"])
-    ios_gate = proof.ios_gate if isinstance(proof, (BackstopProof, UnverifiedProof)) else None
+    ios_gate = proof.ios_gate
     if ios_gate is not None:
-        outputs.extend([f"ios_gate_run_id={ios_gate.run_id}", f"ios_gate_run_attempt={ios_gate.run_attempt}"])
+        outputs.extend([
+            f"ios_gate_run_id={ios_gate.run_id}",
+            f"ios_gate_run_attempt={ios_gate.run_attempt}",
+            f"ios_rc_set_sha256={ios_gate.rc_set_sha256}",
+        ])
     github_output = os.environ.get("GITHUB_OUTPUT")
     if github_output:
         with open(github_output, "a", encoding="utf-8") as output:

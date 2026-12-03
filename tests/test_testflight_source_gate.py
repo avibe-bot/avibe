@@ -14,6 +14,8 @@ from scripts import ios_candidate_proof as ios_proof
 from scripts import testflight_source_gate as gate
 
 ROOT = Path(__file__).resolve().parents[1]
+RC_TSV_TEXT = (ROOT / "ios/ci/rc-candidate-set.tsv").read_text(encoding="utf-8")
+RC_COUNT, RC_DIGEST = ios_proof.compute_rc_set_digest(RC_TSV_TEXT)
 SHA = "c" * 40
 WORKFLOW_SHA = "e" * 40
 OTHER_SHA = "d" * 40
@@ -90,9 +92,10 @@ def _proof_payload(**overrides: Any) -> dict[str, Any]:
         "products_id": "777",
         "shard_count": 4,
         "shards": [0, 1, 2, 3],
-        "rc_candidate_count": 284,
-        "assigned_count": 284,
-        "passed_count": 284,
+        "rc_candidate_count": RC_COUNT,
+        "assigned_count": RC_COUNT,
+        "passed_count": RC_COUNT,
+        "rc_set_sha256": RC_DIGEST,
         "retired": [],
     }
     base.update(overrides)
@@ -109,9 +112,11 @@ def _run(run_id: int = RUN, *, status: str = "completed", conclusion: str | None
 
 
 def _ios_run(run_id: int = IOS_RUN, *, status: str = "completed", conclusion: str | None = "success",
-             event: str = "workflow_dispatch", attempt: int = 2, head_sha: str = WORKFLOW_SHA) -> dict[str, Any]:
+             event: str = "workflow_dispatch", attempt: int = 2, head_sha: str = WORKFLOW_SHA,
+             name: str | None = None) -> dict[str, Any]:
     return {
-        "id": run_id, "status": status, "conclusion": conclusion, "event": event,
+        "id": run_id, "name": ios_proof.expected_rc_run_name(SHA) if name is None else name,
+        "status": status, "conclusion": conclusion, "event": event,
         "head_branch": "master", "head_sha": head_sha, "path": ios_proof.IOS_GATE_WORKFLOW_PATH,
         "run_attempt": attempt,
     }
@@ -206,6 +211,10 @@ class FakeApi:
             if isinstance(self.compare, Exception):
                 raise self.compare
             return self.compare
+        if path == f"compare/{WORKFLOW_SHA}...master":
+            return {"status": "ahead", "merge_base_commit": {"sha": WORKFLOW_SHA}}
+        if path == f"contents/{ios_proof.RC_CANDIDATE_SET_PATH}":
+            return _content(RC_TSV_TEXT)
         if path == "actions/workflows/lint.yml/runs":
             assert query is not None and query["head_sha"] == SHA and query["branch"] == "master"
             return {"workflow_runs": self.runs.get(query["event"], []) if query["page"] == 1 else []}
@@ -288,9 +297,10 @@ def test_a_green_post_cutover_commit_requires_both_non_ios_backstop_and_ios_gate
         ios_job_name="ios-gate-verdict",
         ios_gate_run_id=IOS_RUN,
         ios_gate_run_attempt=2,
+        ios_rc_set_sha256=RC_DIGEST,
     )
     assert f"non-iOS full master backstop run {RUN} attempt 1" in proof.line()
-    assert f"trusted ios-gate RC run {IOS_RUN} attempt 2 (ios-gate-verdict) succeeded" in proof.line()
+    assert f"trusted ios-gate RC run {IOS_RUN} attempt 2 (ios-gate-verdict, rc_set_sha256={RC_DIGEST}) succeeded" in proof.line()
 
 
 @pytest.mark.parametrize("value", ["", "c" * 39, "c" * 41, "c" * 7, "g" * 40, f" {'c' * 39} ", "HEAD", "master"])
@@ -455,6 +465,7 @@ def test_main_writes_the_proven_sha_for_the_build_job_and_fails_closed(tmp_path,
     assert output.read_text() == (
         f"source_sha={SHA}\nrun_id={RUN}\nrun_attempt=1\nios_job_id=30\n"
         f"ios_job_name=ios-gate-verdict\nios_gate_run_id={IOS_RUN}\nios_gate_run_attempt=2\n"
+        f"ios_rc_set_sha256={RC_DIGEST}\n"
     )
     assert "verified" in capsys.readouterr().out
 
