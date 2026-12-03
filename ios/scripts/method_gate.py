@@ -509,7 +509,9 @@ SLOW_WAIT_LOG_PREDICATE = (
     ' OR process == "dasd"'
     ' OR (process == "Avibe" AND (category == "ScreenTime" OR subsystem BEGINSWITH "com.apple.WebKit"))'
 )
+SLOW_WAIT_LOG_BOOT_TIMEOUT_S = 60
 SLOW_WAIT_LOG_TIMEOUT_S = 60
+SLOW_WAIT_LOG_TOTAL_TIMEOUT_S = 120
 SLOW_WAIT_LOG_MAX_BYTES = 256 * 1024
 SLOW_WAIT_LOG_MAX_LINES = 400
 SLOW_WAIT_LOG_MAX_LINE_CHARS = 600
@@ -537,6 +539,35 @@ def dump_slow_wait_simulator_log(notes: list[str]) -> None:
             print('simulator log read skipped: missing SIMULATOR_ID', flush=True)
             return
 
+        total_deadline = time.monotonic() + SLOW_WAIT_LOG_TOTAL_TIMEOUT_S
+        boot_cmd = ['xcrun', 'simctl', 'bootstatus', simulator_id, '-b']
+        try:
+            boot_proc = subprocess.run(
+                boot_cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=SLOW_WAIT_LOG_BOOT_TIMEOUT_S,
+            )
+            if boot_proc.returncode != 0:
+                err_text = _CONTROL_CHARS_RE.sub(
+                    ' ', boot_proc.stderr.decode('utf-8', errors='replace'),
+                ).strip()[:200]
+                detail = f' ({err_text})' if err_text else ''
+                print(f'simulator log read skipped: bootstatus exit {boot_proc.returncode}{detail}', flush=True)
+        except subprocess.TimeoutExpired:
+            print(
+                f'simulator log read skipped: bootstatus timed out after {SLOW_WAIT_LOG_BOOT_TIMEOUT_S} s',
+                flush=True,
+            )
+        except Exception as exc:
+            reason = _CONTROL_CHARS_RE.sub(' ', f'{type(exc).__name__}: {exc}').strip()[:200]
+            print(f'simulator log read skipped: bootstatus {reason}', flush=True)
+
+        log_timeout = min(SLOW_WAIT_LOG_TIMEOUT_S, max(0.0, total_deadline - time.monotonic()))
+        if log_timeout <= 0:
+            print(f'simulator log read skipped: timed out after {SLOW_WAIT_LOG_TOTAL_TIMEOUT_S} s', flush=True)
+            return
+
         starts: list[datetime] = []
         for note in slow_notes:
             for match in _SLOW_WAIT_CLOCK_RE.finditer(note):
@@ -558,7 +589,7 @@ def dump_slow_wait_simulator_log(notes: list[str]) -> None:
             '--style', 'compact', '--predicate', SLOW_WAIT_LOG_PREDICATE,
         ]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        deadline = time.monotonic() + SLOW_WAIT_LOG_TIMEOUT_S
+        deadline = time.monotonic() + log_timeout
         out_buf = bytearray()
         err_buf = bytearray()
         dropped_bytes = 0
@@ -667,7 +698,7 @@ def collect(temp, index):
     raw.mkdir()
     is_rc = plan['identity']['mode'] == 'rc'
     executions = {}
-    slow_wait_notes: list[str] = []
+    dumped_slow_wait_log = False
     with prepared_node_fixture(temp, plan, index):
         for target, methods in target_methods(plan, index).items():
             # A preceding XCTest run can shut the simulator down. Preparation and
@@ -678,7 +709,9 @@ def collect(temp, index):
             proc = transport.run_methods(products, target, {'runfile': plan['specs'][target]}, methods,
                                          result, log_path, temp)
             notes = surface_gate_notices(log_path, target)
-            slow_wait_notes.extend(note for note in notes if SLOW_WAIT_MARKER in note)
+            if not dumped_slow_wait_log and any(SLOW_WAIT_MARKER in note for note in notes):
+                dump_slow_wait_simulator_log(notes)
+                dumped_slow_wait_log = True
             report = exported / f'{target}.json'
             transport.save(report, transport.read_result(result))  # Raw xcresulttool tree, not a worker's boolean.
             entry: dict = {'exit': proc.returncode, 'report': transport.digest(report)}
@@ -700,8 +733,6 @@ def collect(temp, index):
                 transport.save(timing_path, timing_doc)
                 entry['timing'] = transport.digest(timing_path)
             executions[target] = entry
-    if slow_wait_notes:
-        dump_slow_wait_simulator_log(slow_wait_notes)
     transport.save(exported / 'receipt.json', {**binding(plan, index), 'executions': executions})
     # Zero retries inside gate-shard. In RC mode a single individually stall-qualified
     # failure may hand its raw exit-65 receipt, xcresult, and log to the trusted Linux
