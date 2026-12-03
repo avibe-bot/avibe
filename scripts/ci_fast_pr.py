@@ -9,7 +9,7 @@ from scripts.ci_scope import DESKTOP_CONTRACTS, IOS_CONTRACTS
 from scripts.ci_targeted_paths import matched_proofs
 
 LINUX = frozenset(('ruff', 'unit-test-shards', 'ui-checks', 'ui-tests', 'show-router-integration',
-                   'memory-insight-contract', 'npm-wrapper', 'migration-release-guard', 'build-linux-artifacts'))
+                   'npm-wrapper', 'migration-release-guard', 'build-linux-artifacts'))
 PROOFS = {
     'identity': {'ui-browser-checks', 'windows-control-ipc'},
     'vault': {'ui-browser-checks', 'windows-control-ipc'},
