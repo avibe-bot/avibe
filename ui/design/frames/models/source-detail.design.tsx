@@ -6,7 +6,7 @@ import { SourceTestDialog } from '@/components/settings/models/SourceTestDialog'
 import type { TrackSourceMutation } from '@/components/settings/models/mutationSettlement';
 import { readyRegion } from '@/components/settings/models/regionRead';
 import { builtinSearchSource, webSearchTool } from '@/components/settings/models/searchServices';
-import type { Source, SourceProbeResult } from '@/components/settings/models/types';
+import type { ResponsesContinuationState, Source, SourceProbeResult } from '@/components/settings/models/types';
 
 import { frames } from '../../frame';
 import { settingsFixtures, settingsPage } from '../settings/fixtures';
@@ -15,14 +15,49 @@ import { baseApi, chatgptPro, claudeMax, demoAgents, hostedTools, hubApi, ok, re
 const pending: TrackSourceMutation = () => new Promise(() => {});
 const modelsPage = settingsPage('models', <SettingsModelsPage />);
 const relayClaudeRoute = `/settings/models?source=${relayClaude.id}`;
+const relayGptRoute = `/settings/models?source=${relayGpt.id}`;
 const probeHubFixtures = (probe: SourceProbeResult) => settingsFixtures({
   ...hubApi({ agents: demoAgents }),
   [`POST /api/models/sources/${relayClaude.id}/probe`]: ok({ probe }),
+});
+const probeResponsesFixtures = (probe: SourceProbeResult) => settingsFixtures({
+  ...hubApi({ agents: demoAgents }),
+  [`POST /api/models/sources/${relayGpt.id}/probe`]: ok({ probe }),
 });
 const probeRunClicks = [
   'role=button[name="{t:settings.models.sourceTest.open}"]',
   'role=button[name="{t:settings.models.sourceTest.run}"]',
 ];
+const probeResponsesBody = JSON.stringify({
+  id: 'resp_019a2f',
+  object: 'response',
+  status: 'completed',
+  model: 'gpt-5.6-luna',
+  output_text: 'Pong!',
+  usage: { input_tokens: 14, output_tokens: 3 },
+}, null, 2);
+const probeResponses = (responses_continuation: ResponsesContinuationState): SourceProbeResult => ({
+  source_id: relayGpt.id,
+  model_id: 'gpt-5.6-luna',
+  protocol: 'openai_responses',
+  reachable: true,
+  latency_ms: 340,
+  error: null,
+  responses_continuation,
+  provider_response: {
+    reached: true,
+    http_status: 200,
+    stage: 'success',
+    error_type: null,
+    error_message: null,
+    reply_excerpt: 'Pong!',
+    local_error: null,
+    elapsed_ms: 340,
+    body: probeResponsesBody,
+    body_format: 'json',
+    truncated: false,
+  },
+});
 const probePassedBody = JSON.stringify({
   id: 'msg_019a2f',
   type: 'message',
@@ -333,6 +368,28 @@ const designFrames = frames([
     status: 'shipped',
     route: relayClaudeRoute,
     fixtures: probeHubFixtures(probeUnreached),
+    click: probeRunClicks,
+    render: modelsPage,
+  },
+  {
+    name: 'test-continuation-ws-verified',
+    title: '测试供应商 · 长对话只发送新增内容（ai-relay-gpt）',
+    width: 1000,
+    height: 640,
+    status: 'shipped',
+    route: relayGptRoute,
+    fixtures: probeResponsesFixtures(probeResponses('ws_verified')),
+    click: probeRunClicks,
+    render: modelsPage,
+  },
+  {
+    name: 'test-continuation-ws-verified-phone',
+    title: '测试供应商 · 长对话只发送新增内容 · 手机（ai-relay-gpt）',
+    width: 390,
+    height: 760,
+    status: 'shipped',
+    route: relayGptRoute,
+    fixtures: probeResponsesFixtures(probeResponses('ws_verified')),
     click: probeRunClicks,
     render: modelsPage,
   },
