@@ -23,3 +23,12 @@ Three gate workers (four for a full nightly) use longest-first assignment, with 
 - The Linux job must have a new unambiguous check name (`ios-shell / gate-verdict`), not `ios-shell / simulator`. Neither producer success nor a verdict-only receipt failure is a legacy simulator result. Release owners must verify consumers on the exact trusted workflow revision, without falling back to the historical topology.
 - Wire PR/master only after the release window and review. Verify genuine fixture, toolchain, synthetic-merge inputs, per-method results, and wall/queue times on authorized hosted runs. The offline toy exercises the transport and rejection paths; it is not simulator validation.
 - Nightly scheduling is separate. Before enabling it, demonstrate that a busy dispatch yields on Linux without allocating a Mac and an idle one completes all four shards. Recheck before allocating each Mac stage; a _trusted_ Linux watcher can preempt only its own nightly for a candidate. Unknown state is not idle; yielded/cancelled is not passed. Do not share a concurrency group that could displace a pending release or PR.
+
+## Standing rule: evidence for boundary tests
+
+Applies to a change that touches a boundary test for sign-in, sessions, credentials, instance isolation or bridge authorization.
+
+- **macOS and iOS tests.** A red needs a reproducible interleaving or an explanation read from that run's log. The exact head then needs one hosted green. Record the run ID and attempt, the actual final state of each affected method, and its duration, taken from that attempt's own `ios-shell-xcresult` bundle and test log (and `ios-pr-result-<attempt>-<shard>` where the split workers ran). `gate-evidence` and `gate-xcresults` belong to the planned gate above, which is not wired in; do not cite them. A method with no record in that attempt does not count.
+- **Natural master runs** keep verifying afterwards. When a second red of the same kind is found, however many days after the first, report it to Product within the same hour. Every red stays on record; a later green never replaces it.
+- **Five consecutive hosted runs** apply only to cheap Linux tests whose red has no explained cause. They never apply to macOS or iOS, and no extra Mac runs are dispatched to reach a count.
+- Release candidates keep priority over these runs. None of this replaces Codex review, the existing required CI or release authorization.
