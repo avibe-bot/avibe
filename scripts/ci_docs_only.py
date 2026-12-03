@@ -19,10 +19,19 @@ ROOT_DOCS = frozenset({
     "AGENTS.md", "CONTRIBUTING.md", "CODE_OF_CONDUCT.md", "SECURITY.md",
     "VISION.md", "VISION_ZH.md", ".github/PULL_REQUEST_TEMPLATE.md",
 })
-# Installed CLI documentation is executable contract input. All plans stay
-# full: tests also glob plan prose, so a list of individual exceptions cannot
-# safely describe that boundary. AGENTS.md has a dedicated lightweight check.
-CONTRACT_DOCS = frozenset({"docs/INSTALL_FOR_AI.md", "docs/INSTALL_FOR_AI_ZH.md"})
+# Installed CLI documentation, test-read command references, and workflow-gated
+# guides are executable contract inputs. All plans stay full: tests also glob
+# plan prose, so a list of individual exceptions cannot safely describe that
+# boundary. AGENTS.md has a dedicated lightweight check inside `changes`.
+CONTRACT_DOCS = frozenset({
+    "docs/INSTALL_FOR_AI.md",
+    "docs/INSTALL_FOR_AI_ZH.md",
+    "docs/CLI.md",
+    "docs/CLI_ZH.md",
+    "docs/COMMANDS.md",
+    "docs/COMMANDS_ZH.md",
+    "docs/testing/ios-direct-interop.md",
+})
 # Built-in Skill publication compares directory identities. Windows DirEntry
 # listings zero those identities, so that path must run on the real Windows job.
 # CLI mutations served by the control channel resolve caller paths and the
