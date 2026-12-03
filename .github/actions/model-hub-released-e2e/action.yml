@@ -16,6 +16,9 @@ inputs:
   engine-manifest:
     description: Engine manifest whose linux-amd64 asset is a local file URL.
     required: true
+  scenario-mode:
+    description: Use inventory for a paired comparison, or require every covered case to pass for rehearsal.
+    default: absolute
   work-dir:
     description: Empty directory for the environment, the harness and the results.
     required: true
@@ -117,12 +120,19 @@ runs:
       shell: bash
       env:
         WORK: ${{ inputs.work-dir }}
+        SCENARIO_MODE: ${{ inputs.scenario-mode }}
       run: |
         set -euo pipefail
         cd "$WORK/harness"
         mkdir -p .github/workflows
         printf '%s\n' 'jobs:' '  e2e:' '    steps:' \
           '      - run: python -m pytest -m e2e_model_hub tests/e2e' > .github/workflows/model-hub-e2e.yml
+        if [[ "$SCENARIO_MODE" == inventory ]]; then
+          PYTHONPATH="$WORK/harness" "$WORK/venv/bin/python" "$GITHUB_WORKSPACE/scripts/model_hub_engine_scenario_inventory.py" \
+            "$WORK/junit" .github/workflows/model-hub-e2e.yml "$WORK/scenario-inventory.json"
+          exit $?
+        fi
+        test "$SCENARIO_MODE" = absolute
         PYTHONPATH="$WORK/harness" "$WORK/venv/bin/python" scripts/ci_scenario_evidence.py \
           --release "$WORK/junit" --workflow .github/workflows/model-hub-e2e.yml \
           --pytest-root . --pytest-command-index 0

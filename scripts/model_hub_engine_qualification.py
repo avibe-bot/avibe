@@ -81,6 +81,7 @@ HARNESS_FILES = (
     "scripts/model_hub_engine_channel.py",
     "scripts/model_hub_engine_qualification.py",
     "scripts/model_hub_engine_qualification_origins.py",
+    "scripts/model_hub_engine_scenario_inventory.py",
     "scripts/model_hub_engine_release_guard.py",
     "scripts/model_hub_hosted_wire_gate.py",
     "scripts/release_asset_download.py",
@@ -524,7 +525,10 @@ def compare_released_cases(baseline: Path, candidate: Path) -> dict[str, list[st
                 node = nodes[0]
                 if node.tag == 'error':
                     raise QualificationError('collection/setup/teardown error: ' + key)
-                cases[key] = (node.tag, node.get('type', ''), node.get('message', ''), node.text or '')
+                # Pytest's skip body includes the absolute checkout location. Its
+                # type and message identify the skip; failure details still have to match.
+                detail = '' if node.tag == 'skipped' else node.text or ''
+                cases[key] = (node.tag, node.get('type', ''), node.get('message', ''), detail)
             else:
                 cases[key] = ('pass', '', '', '')
         if not cases:

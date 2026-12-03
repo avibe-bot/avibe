@@ -102,6 +102,29 @@ def test_release_evidence_requires_a_passing_junit_case(tmp_path: Path, result: 
         }
 
 
+@pytest.mark.parametrize('candidate_result', ['', '<failure message="old">test_x.py:1: old</failure>'])
+def test_paired_inventory_preserves_covered_baseline_failures(tmp_path, monkeypatch, candidate_result):
+    from scripts import ci_scenario_evidence as released
+    from scripts.model_hub_engine_qualification import compare_released_cases
+    from scripts.model_hub_engine_scenario_inventory import scenario_inventory
+
+    root, scenarios, workflow, baseline = _release_fixture(tmp_path)
+    monkeypatch.setattr(released, 'REPO_ROOT', root)
+    monkeypatch.setattr(released, 'SCENARIO_ROOT', scenarios)
+    candidate = tmp_path / 'candidate'
+    candidate.mkdir()
+    case = '<testcase classname="tests.test_x" name="test_case">{}</testcase>'
+    _write_release_report(baseline, case.format('<failure message="old">test_x.py:1: old</failure>'))
+    _write_release_report(candidate, case.format(candidate_result))
+    for side in (baseline, candidate):
+        assert scenario_inventory(root, side, workflow) == {CASE: [CASE]}
+    delta = compare_released_cases(baseline/'release.xml', candidate/'release.xml')
+    assert delta['ignored' if candidate_result else 'fixed'] == ['tests.test_x::test_case']
+    _write_release_report(candidate, case.replace('test_case', 'test_other').format(''))
+    with pytest.raises(ValueError, match='absent'):
+        scenario_inventory(root, candidate, workflow)
+
+
 @pytest.mark.parametrize("report_state", ["missing", "empty", "malformed"])
 def test_release_evidence_fails_closed_for_bad_reports(tmp_path: Path, report_state: str) -> None:
     root, scenarios, workflow, junit = _release_fixture(tmp_path)

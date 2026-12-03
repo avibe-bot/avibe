@@ -311,6 +311,7 @@ jobs:
           wheel: ${{ steps.released.outputs.wheel }}
           tests-source: released-src
           engine-manifest: ${{ runner.temp }}/released/local-baseline.json
+          scenario-mode: inventory
           work-dir: ${{ runner.temp }}/released/baseline
 
       - name: Run the Model Hub E2E through the released wheel
@@ -320,6 +321,7 @@ jobs:
           wheel: ${{ steps.released.outputs.wheel }}
           tests-source: released-src
           engine-manifest: ${{ runner.temp }}/released/local-manifest.json
+          scenario-mode: inventory
           work-dir: ${{ runner.temp }}/released/run
 
       # Evidence only for a run that passed, whose scenario evidence passed, and
@@ -338,6 +340,7 @@ jobs:
           baseline="$RUNNER_TEMP/released/baseline"
           run="$RUNNER_TEMP/released/run"
           cmp "$baseline/provenance.json" "$run/provenance.json"
+          cmp "$baseline/scenario-inventory.json" "$run/scenario-inventory.json"
           python3 scripts/model_hub_engine_qualification.py compare-released \
             --baseline "$baseline/junit/junit.xml" --baseline-exit "$BASE_EXIT" \
             --candidate "$run/junit/junit.xml" --candidate-exit "$HEAD_EXIT" \

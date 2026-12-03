@@ -17,6 +17,25 @@ def report(path, statuses):
     return path
 
 
+@pytest.mark.parametrize('same_reason', [True, False])
+def test_skips_compare_the_reason_not_the_harness_location(tmp_path, same_reason):
+    def skipped(side, reason):
+        xml = report(tmp_path/f'{side}.xml', [('optional', None)])
+        tree = ET.parse(xml)
+        node = ET.SubElement(tree.find('testcase'), 'skipped', type='pytest.skip', message=reason)
+        node.text = f'/{side}/harness/tests/test_optional.py:17: {reason}'
+        tree.write(xml)
+        return xml
+
+    base = skipped('baseline', 'unsupported')
+    head = skipped('candidate', 'unsupported' if same_reason else 'different')
+    if same_reason:
+        assert q.compare_released_cases(base, head) == {'ignored': [], 'fixed': []}
+    else:
+        with pytest.raises(q.QualificationError, match='optional'):
+            q.compare_released_cases(base, head)
+
+
 @pytest.mark.parametrize(('candidate', 'ignored'), [
     ([('stream', 'missing content'), ('buffered', None)], ['google::stream']),
     ([('stream', None), ('buffered', None)], []),
