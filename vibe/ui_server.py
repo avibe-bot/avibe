@@ -6034,6 +6034,32 @@ async def model_hub_hosted_tools_get(starlette_request: FastAPIRequest):
     return await _dispatch_native_ui_request(starlette_request, handler)
 
 
+@app.get("/api/settings/experimental/bot-replies", include_in_schema=False)
+async def bot_replies_setting_get(starlette_request: FastAPIRequest):
+    async def handler():
+        from storage import bot_reply_setting
+
+        enabled = await _session_db(lambda: _projects_engine().connect(), bot_reply_setting.enabled)
+        return jsonify({"enabled": enabled})
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.put("/api/settings/experimental/bot-replies", include_in_schema=False)
+async def bot_replies_setting_put(starlette_request: FastAPIRequest):
+    async def handler():
+        from storage import bot_reply_setting
+
+        body = request.json
+        if not isinstance(body, dict) or set(body) != {"enabled"} or not isinstance(body["enabled"], bool):
+            return jsonify({"error": "invalid_payload"}), 400
+        enabled = body["enabled"]
+        await _session_db(lambda: _projects_engine().begin(), bot_reply_setting.set_enabled, enabled)
+        return jsonify({"enabled": enabled})
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
 @app.get("/api/settings/experimental/source-filter", include_in_schema=False)
 async def model_hub_source_filter_get(starlette_request: FastAPIRequest):
     async def handler():

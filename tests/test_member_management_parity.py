@@ -104,6 +104,8 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/mcp/{name}/approve"),
     ("POST", "/api/mcp/{name}/configure"),
     ("DELETE", "/api/mcp/{name}"),
+    ("GET", "/api/settings/experimental/bot-replies"),
+    ("PUT", "/api/settings/experimental/bot-replies"),
     # The source filter runs the Owner's local hook scripts on every search and fetch: Owner-only.
     ("GET", "/api/settings/experimental/source-filter"),
     ("GET", "/api/settings/experimental/source-filter/sessions"),
@@ -183,6 +185,53 @@ _RETAINED_OWNER_ROUTES = {
 }
 
 
+_BOT_REPLIES_PATH = "/api/settings/experimental/bot-replies"
+
+
+def test_owner_bot_replies_setting_persists_and_turn_read_is_keyed(management_http):
+    from sqlalchemy import event
+
+    from storage import bot_reply_setting
+    from storage.db import create_sqlite_engine
+
+    owner = management_http("owner")
+    assert owner("GET", _BOT_REPLIES_PATH).get_json() == {"enabled": False}
+    for value in (True, False):
+        response = owner("PUT", _BOT_REPLIES_PATH, payload={"enabled": value})
+        assert response.status_code == 200 and response.get_json() == {"enabled": value}
+        # A controller with its own connection sees the committed value, without reloading config.
+        engine = create_sqlite_engine(read_only=True)
+        try:
+            with engine.connect() as conn:
+                reads = []
+                event.listen(conn, "before_cursor_execute", lambda c, cur, sql, params, ctx, many: reads.append((sql, params)))
+                assert bot_reply_setting.enabled(conn) is value
+                (sql, params), = reads
+                plan = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).scalars(index=3).all()
+                assert len(plan) == 1 and "SEARCH state_meta" in plan[0] and "key=?" in plan[0], plan
+        finally:
+            engine.dispose()
+        assert owner("GET", _BOT_REPLIES_PATH).get_json() == {"enabled": value}
+
+
+def test_bot_replies_setting_rejects_non_boolean_or_non_exact_payload(management_http):
+    owner = management_http("owner")
+    assert owner("PUT", _BOT_REPLIES_PATH, payload={"enabled": True}).status_code == 200
+    for body in (None, False, [], {}, {"enabled": None}, {"enabled": 0}, {"enabled": "false"},
+                 {"enabled": False, "bot": "main"}):
+        assert owner("PUT", _BOT_REPLIES_PATH, payload=body).status_code == 400, body
+    assert owner("GET", _BOT_REPLIES_PATH).get_json() == {"enabled": True}
+
+
+@pytest.mark.parametrize("role", ["member", "editor", "viewer"])
+def test_bot_replies_setting_is_owner_only(management_http, role):
+    request = management_http(role)
+    for method in ("GET", "PUT"):
+        response = request(method, _BOT_REPLIES_PATH, payload={"enabled": True} if method == "PUT" else None)
+        assert response.status_code == 403 and response.get_json()["required_role"] == "owner"
+    assert management_http("owner")("GET", _BOT_REPLIES_PATH).get_json() == {"enabled": False}
+
+
 @pytest.mark.parametrize("role", ["owner", "member", "editor", "viewer"])
 def test_desktop_idle_probe_never_queries_a_remote_selected_runtime(management_http, monkeypatch, role):
     probe = AsyncMock(return_value={"idle_seconds": 7200})
@@ -237,7 +286,8 @@ def test_complete_registered_api_management_inventory():
     # + 1 clear-Health-data method (Viewer; the handler also requires live human instance access).
     # + 1 assistant trial method (same authority as backend Settings writes).
     # + 1 Bot conversation reset (Editor floor, with the same Session ACL as message send).
-    assert len(endpoints) == 404
+    # + 2 Owner-only Experimental Bot replies setting methods.
+    assert len(endpoints) == 406
     assert ("POST", "/api/sessions/{session_id}/reset") in endpoints
     trial = ("POST", "/api/settings/assistants/trial")
     assert trial in endpoints
