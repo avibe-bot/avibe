@@ -77,6 +77,47 @@ def main(tree: Path, home: Path, phase: str):
         identity_path.write_text(json.dumps(observed))
         identity_path.chmod(0o600)
         return
+    if phase == 'notice-debt':
+        from storage.db import get_cached_sqlite_engine
+        from storage.importer import ensure_sqlite_state
+        from storage.models import agent_sessions, agent_runs
+
+        ensure_sqlite_state()
+        store = mobile_store.MobileStore()
+        engine = get_cached_sqlite_engine()
+        now = datetime.now(timezone.utc).isoformat()
+        by_case = {}
+        for case in ('owed', 'committed', 'mismatch', 'conflict', 'archived', 'deleted', 'sent',
+                     'consumed', 'optout', 'succeeded', 'collected'):
+            dest = 'dest-' + case
+            with engine.begin() as reg:
+                for sid in ([dest, 'other'] if case == 'mismatch' else [] if case == 'deleted' else [dest]):
+                    reg.execute(agent_sessions.insert().values(id=sid, agent_backend='fixture', agent_variant='fixture',
+                                session_anchor=sid, native_session_id=sid, status='archived' if case == 'archived' else 'active',
+                                metadata_json='{}', created_at=now, updated_at=now))
+            req, _ = store.create_request('health.connect', dict(id='inst', owner='fixture', name='Fixture'),
+                                          callback_session=None if case == 'optout' else dest)
+            rid = by_case[case] = req['id']
+            with store.transaction() as db:
+                run, = db.execute('SELECT callback_run FROM requests WHERE id=?', (rid,)).fetchone()
+                db.execute('UPDATE requests SET state=?,callback_state=?,ended_at=? WHERE id=?', (
+                    'succeeded' if case == 'succeeded' else 'failed', case if case in ('sent','consumed') else 'pending',
+                    '2001-01-01T00:00:00+00:00' if case == 'collected' else now, rid))
+            if case in ('committed', 'mismatch', 'conflict'):
+                with engine.begin() as reg:
+                    reg.execute(agent_runs.insert().values(id=run, run_type='agent_run', source_kind='callback',
+                                source_actor='mobile:'+rid, session_id='other' if case=='mismatch' else dest,
+                                callback_session_id=dest, status='failed', created_at=now, updated_at=now, metadata_json='{}'))
+                    if case == 'conflict':
+                        reg.execute(agent_runs.insert().values(id='other-run', run_type='agent_run', source_kind='callback',
+                                    source_actor='mobile:'+rid, session_id=dest, created_at=now, updated_at=now,
+                                    status='failed', metadata_json='{}'))
+        store.cleanup()
+        with store.transaction() as db:
+            db.execute("UPDATE requests SET state='claimed',ended_at=NULL WHERE id IN (?,?)", (by_case['owed'],by_case['optout']))
+            assert not db.execute('SELECT 1 FROM requests WHERE id=?', (by_case['collected'],)).fetchone()
+        (home/'notice-inputs.json').write_text(json.dumps({'by_case': by_case, 'now': now}))
+        return
     if phase in ('empty-file', 'callback-request'):
         from storage.importer import ensure_sqlite_state
         ensure_sqlite_state()

@@ -3,7 +3,7 @@ import hashlib
 import json
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timezone
+import shutil
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -14,7 +14,6 @@ from config.v2_config import V2Config
 from storage import device_legacy_notice as notices
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
-from storage.mobile_store import MobileStore
 from storage.models import agent_sessions, agent_runs, messages, state_meta
 from tests.fixtures.device_legacy_upgrade import seal_home  # noqa: F401
 
@@ -69,43 +68,16 @@ def test_schedule_notice_facts_do_not_require_attachment(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize('seal_home', ['full','slice'], indirect=True)
-def test_notice_debt_is_exact_and_crash_safe(seal_home,monkeypatch):
-    from storage import mobile_store
-    monkeypatch.setattr(mobile_store,'publish_mobile_schedule_changed',lambda:None)
+def test_notice_debt_is_exact_and_crash_safe(seal_home, monkeypatch, tagged_device_seed, tmp_path):
+    released = tagged_device_seed('notice-debt')
+    home = tmp_path / 'notice-instance'
+    shutil.copytree(released, home)
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    inputs = json.loads((released.parent / 'notice-inputs.json').read_text())
+    by_case, now = inputs['by_case'], inputs['now']
+    assert len(set(by_case.values())) == len(by_case) == 11
     ensure_sqlite_state()
-    store = MobileStore()
     engine = get_cached_sqlite_engine()
-    now = datetime.now(timezone.utc).isoformat()
-    cases = ['owed', 'committed', 'mismatch', 'conflict', 'archived', 'deleted', 'sent', 'consumed','optout','succeeded','collected']
-    by_case = {}
-    for case in cases:
-        dest = 'dest-'+case
-        with engine.begin() as reg:
-            if case != 'deleted':
-                reg.execute(agent_sessions.insert().values(id=dest,agent_backend='fixture',agent_variant='fixture',session_anchor=dest,
-                        native_session_id=dest,status='archived' if case=='archived' else 'active',metadata_json='{}',created_at=now,updated_at=now))
-        req,_ = store.create_request('health.connect', dict(id='inst',owner='fixture',name='Fixture'),
-                                     callback_session=dest if case!='optout' else None)
-        rid = req['id']
-        by_case[case] = rid
-        with store.transaction() as db:
-            run, = db.execute('SELECT callback_run FROM requests WHERE id=?',(rid,)).fetchone()
-            # Allow the released writer to create the next request rather than coalesce it.
-            db.execute("UPDATE requests SET state=?,callback_state=?,ended_at=? WHERE id=?",(
-                'succeeded' if case=='succeeded' else 'failed',case if case in ('sent','consumed') else 'pending',
-                '2001-01-01T00:00:00+00:00' if case=='collected' else now,rid))
-        if case in ('committed','mismatch','conflict'):
-            with engine.begin() as reg:
-                reg.execute(agent_runs.insert().values(id=run,run_type='agent_run',source_kind='callback',source_actor='mobile:'+rid,
-                            session_id=dest if case in ('committed','conflict') else 'other',callback_session_id=dest,status='failed',
-                            created_at=now,updated_at=now,metadata_json='{}'))
-                if case == 'conflict':
-                    reg.execute(agent_runs.insert().values(id='other-run',run_type='agent_run',source_kind='callback',
-                                source_actor='mobile:'+rid,session_id=dest,created_at=now,updated_at=now,status='failed',metadata_json='{}'))
-    store.cleanup()
-    with store.transaction() as db:
-        db.execute("UPDATE requests SET state='claimed',ended_at=NULL WHERE id IN (?,?)",(by_case['owed'],by_case['optout']))
-        assert not db.execute('SELECT 1 FROM requests WHERE id=?',(by_case['collected'],)).fetchone()
     source = seal_home()
     store = source.mobile_store()
     assert notices.stage(source)
