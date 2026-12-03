@@ -6,6 +6,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from core import device_channel_release, device_poll_wake, inbox_events, scheduled_tasks
@@ -30,16 +31,17 @@ MANIFEST = dict(contract=1, app_version='1', os_version='1', timezone='UTC', cap
 
 
 @pytest.fixture
-def delivery_controller(phones, install, monkeypatch):
+def delivery_pair(phones, install, monkeypatch):
     from tests.fixtures.device_serving_origin import serving_paired_origin
-    with serving_paired_origin(monkeypatch, install) as (_, controller):
-        yield controller
+    enable_channel(monkeypatch)
+    with serving_paired_origin(monkeypatch, install) as (origin, controller):
+        with httpx.Client(base_url=origin, trust_env=False, timeout=40) as native:
+            yield native, controller
 
 
 @pytest.fixture
-def delivery(phones, monkeypatch, tmp_path, delivery_controller):
+def delivery(phones, monkeypatch, tmp_path, delivery_pair):
     store, add = phones
-    enable_channel(monkeypatch)
     monkeypatch.setattr(inbox_events, 'is_controller_process', lambda: True)  # never publish to a real service
     phone = add('member', 'target').enroll()
     accept_instance_account(phone.ctx.instance_id, 'member', 'viewer')
@@ -58,7 +60,7 @@ def delivery(phones, monkeypatch, tmp_path, delivery_controller):
         db.execute(agent_sessions.insert().values(id='origin', agent_backend='fixture', agent_variant='default',
                    scope_id=project_access_service.project_scope_id(project), session_anchor='origin', native_session_id='origin', status='active', metadata_json='{}',
                    created_at=stamp, updated_at=stamp))
-    return store, phone, ui_server.app.test_client()
+    return store, phone, delivery_pair[0]
 
 
 def bearer(phone):
@@ -70,7 +72,7 @@ def result(claim, receipt):
 
 
 @pytest.mark.parametrize('phones', ['paired'], indirect=True)
-def test_signed_partial_consent_first_manifest_and_exact_legacy_receipt(delivery, install, monkeypatch, delivery_controller):
+def test_signed_partial_consent_first_manifest_and_exact_legacy_receipt(delivery, install, monkeypatch, delivery_pair):
     store, p, native = delivery
     # Model the switch preserving a released ID, not its provenance or a synthetic grant.
     new = queue._enqueue
@@ -129,7 +131,7 @@ def test_signed_partial_consent_first_manifest_and_exact_legacy_receipt(delivery
     conflict = result(claim, {'outcome':'failed', 'error':{'code':'internal'}})
     assert post(routes.RESULT_PATH, conflict).json()['code'] == 'receipt_conflict'
     import asyncio
-    scheduler = scheduled_tasks.ScheduledTaskService(delivery_controller, request_store=scheduled_tasks.TaskExecutionStore())
+    scheduler = scheduled_tasks.ScheduledTaskService(delivery_pair[1], request_store=scheduled_tasks.TaskExecutionStore())
     # The callback is owed. Point ingress at a bound but non-listening socket: neither a
     # stale wake nor periodic reconciliation may turn the obligation into a Run here.
     import socket
@@ -161,9 +163,9 @@ def test_conflicting_success_after_failure_checks_only_this_connects_approval(de
     def submit(receipt):
         return native.post(routes.RESULT_PATH, headers=bearer(phone), json=result(claim, receipt))
     failure = {'outcome':'failed', 'error':{'code':'internal'}}
-    assert submit(failure).json() == {'state':'failed'}
+    assert submit(failure).json() == {'state':'failed', 'device_channel':1}
     phone.setup(['sleep'])  # sleep is now confirmed, but was never approved for the first attempt
-    assert submit(failure).json() == {'state':'failed'}
+    assert submit(failure).json() == {'state':'failed', 'device_channel':1}
     for metric, expected in [('sleep', 'invalid_payload'), ('steps', 'receipt_conflict')]:
         reply = submit({'outcome':'succeeded','result':{'metrics':{metric:'empty'}}})
         assert reply.json()['code'] == expected
@@ -182,26 +184,25 @@ def test_old_health_offer_cannot_settle_or_disclose_the_replacement(delivery, ph
         reply = native.post(routes.RESULT_PATH, headers=bearer(caller), json=result(claim, failure))
         return reply.status_code, reply.json()
 
-    assert submit(old) == (409, {'ok': False, 'code': 'claim_mismatch'})
-    assert submit(fresh) == (200, {'state': 'failed'})
-    assert submit(old) == (410, {'ok': False, 'code': 'request_terminal'})
-    assert submit({**old, 'generation': 2}) == (409, {'ok': False, 'code': 'claim_mismatch'})
-    assert submit(fresh) == (200, {'state': 'failed'})
+    assert submit(old) == (409, {'ok': False, 'code': 'claim_mismatch', 'device_channel': 1})
+    assert submit(fresh) == (200, {'state': 'failed', 'device_channel': 1})
+    assert submit(old) == (410, {'ok': False, 'code': 'request_terminal', 'device_channel': 1})
+    assert submit({**old, 'generation': 2}) == (409, {'ok': False, 'code': 'claim_mismatch', 'device_channel': 1})
+    assert submit(fresh) == (200, {'state': 'failed', 'device_channel': 1})
     _, add = phones
     other = add('owner', 'other').enroll()
-    assert submit(old, other) == (404, {'ok': False, 'code': 'request_not_found'})
+    assert submit(old, other) == (404, {'ok': False, 'code': 'request_not_found', 'device_channel': 1})
 
 
-def test_adoption_uses_indexed_prior_and_returns_existing_history(phones, monkeypatch):
+def test_adoption_uses_indexed_prior_and_returns_existing_history(phones, monkeypatch, delivery_pair):
     store, add = phones
-    enable_channel(monkeypatch)
     monkeypatch.setattr(inbox_events, 'is_controller_process', lambda: True)
     p = add('owner', 'legacy')
     old, identity = legacy_phone(store,p)
     store.upload(store.authenticate(old['credential'],identity), dict(upload_payload(names=['steps'],seq=5), stream='recent'))
     index(store)
     raw, code = p.admission()
-    native = ui_server.app.test_client()
+    native, _ = delivery_pair
     reply = native.post(routes.REDEEM_PATH, headers={'Authorization':'Bearer '+old['credential']},
                         json={'code':code,'credential':raw})
     assert reply.status_code == 200
@@ -214,13 +215,14 @@ def test_adoption_uses_indexed_prior_and_returns_existing_history(phones, monkey
 
 
 @pytest.mark.parametrize('enabled', [False, True])
-def test_ingress_rejects_locally_before_cloud_or_private_open(install, monkeypatch, enabled):
+def test_ingress_rejects_locally_before_cloud_or_private_open(install, monkeypatch, enabled, request):
     from storage.importer import ensure_sqlite_state
     ensure_sqlite_state()
     if enabled:
-        enable_channel(monkeypatch)
+        c, _ = request.getfixturevalue('delivery_pair')
     else:
         assert not device_channel_release.SHIPS_V1
+        c = ui_server.app.test_client()
     def forbidden(*a, **kw):
         pytest.fail('unadmitted request opened private storage or contacted Cloud')
     monkeypatch.setattr(devices,'live_owner',forbidden)
@@ -228,7 +230,6 @@ def test_ingress_rejects_locally_before_cloud_or_private_open(install, monkeypat
     monkeypatch.setattr(queue,'snapshot',forbidden)
     auth = {'Authorization': 'Bearer '+secrets.token_urlsafe(32)}
     lease = secrets.token_urlsafe(32)
-    c = ui_server.app.test_client()
     for method, path, data in [('PUT',routes.MANIFEST_PATH,MANIFEST), ('PUT',routes.DAYS_PATH,{}),
             ('POST',routes.CONSENT_PATH,dict(id='r',lease_token=lease,metrics=['steps'],approval=lease)),
             ('POST',routes.REDEEM_PATH,dict(code=lease,credential=lease)), ('POST',routes.CLAIM_PATH,POLL),
@@ -392,7 +393,7 @@ def test_restart_reconciles_covered_sibling_before_its_deadline(delivery, archiv
         assert before['deadline'] > time.time() and before['state'] == 'waiting_for_device'
     stale = {**result(winner, {'outcome': 'failed', 'error': {'code': 'internal'}}), 'id': sibling}
     pending = native.post(routes.RESULT_PATH, headers=bearer(p), json=stale)
-    assert (pending.status_code, pending.json()) == (409, {'ok': False, 'code': 'claim_mismatch'})
+    assert (pending.status_code, pending.json()) == (409, {'ok': False, 'code': 'claim_mismatch', 'device_channel': 1})
     # Only the recovery writer may commit the sibling's cancellation here.
     if archived:
         with get_cached_sqlite_engine().begin() as db:
@@ -400,7 +401,7 @@ def test_restart_reconciles_covered_sibling_before_its_deadline(delivery, archiv
     tasks = scheduled_tasks.TaskExecutionStore()
     assert recovery.recover_paired(tasks)[1] is not archived and not recovery.recover_paired(tasks)[1]
     closed = native.post(routes.RESULT_PATH, headers=bearer(p), json=stale)
-    assert (closed.status_code, closed.json()) == (410, {'ok': False, 'code': 'request_terminal'})
+    assert (closed.status_code, closed.json()) == (410, {'ok': False, 'code': 'request_terminal', 'device_channel': 1})
     with store.transaction(read_only=True) as db:
         after = queue.lookup(db,p.epoch,sibling)
         assert (after['operation'], after['state'], after['reason'], after['receipt'], after['callback_run'], after['continuation']) == (
@@ -443,7 +444,7 @@ def test_ungranted_connect_requires_readable_grant_revision(delivery):
     rid = p.enqueue()
     claim, = native.post(routes.CLAIM_PATH, headers=bearer(p), json=POLL).json()['requests']
     progress = dict(id=rid, lease_token=claim['lease_token'], phase='waiting_for_user')
-    assert native.post(routes.PROGRESS_PATH, headers=bearer(p), json=progress).json() == {'state':'waiting_for_user'}
+    assert native.post(routes.PROGRESS_PATH, headers=bearer(p), json=progress).json() == {'state':'waiting_for_user', 'device_channel':1}
     with get_cached_sqlite_engine().begin() as db:
         db.execute(registry.links.update().where(registry.links.c.epoch == p.epoch).values(grant_revision='invalid'))
     for path, data in [(routes.PROGRESS_PATH, progress),
@@ -485,7 +486,7 @@ def test_first_manifest_fails_closed_if_committed_proposal_cannot_be_recovered(d
     with store.transaction() as db:
         db.execute('DELETE FROM channel_health_proposals WHERE id=?', (gid,))
     reply = native.put(routes.MANIFEST_PATH, headers=bearer(p), json=MANIFEST)
-    assert reply.status_code == 503 and reply.json() == {'ok':False, 'code':'private_storage_unavailable'}
+    assert reply.status_code == 503 and reply.json() == {'ok':False, 'code':'private_storage_unavailable', 'device_channel':1}
 
 
 def test_live_scan_reselects_after_concurrent_cancellation(delivery, monkeypatch):
