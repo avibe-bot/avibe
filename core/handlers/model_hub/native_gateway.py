@@ -18,12 +18,14 @@ from .async_owner import run_owned_in_thread
 from .capability_evidence import identity_digest
 from .classification import ResolutionDecision
 from .hosted_admission import hosted_content
+from .native_error import ReceivedUpstreamError
 from .native_turn_authority import TurnWitness, read_witness
 from .resolver import resolve_model_hub_turn
 from .responses_sockets import AmbiguousWrite, AuthorizedTurn, Binding, NotSent, Parent, ResponsesSocketPool
 from .stream_wire import extract_protocol_usage
 
 GRANT_HEADER = "x-avibe-responses-grant"
+HANDBACK_HEADER = "x-avibe-responses-handback"
 FRESH = {"disposition": "not_sent", "require_fresh_grant": True}
 _HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
@@ -36,6 +38,7 @@ class _Launch:
     requested: str
     identity: str
     credential_ref: str
+    handback: str | None = None
 
 
 def _line(value):
@@ -97,7 +100,7 @@ class NativeGateway:
 
     @staticmethod
     def _witness(witness):
-        return read_witness(witness.session, witness.turn, witness.delivery, witness.platform, witness.actor)
+        return read_witness(witness.session, witness.turn, witness.delivery)
 
     async def admit(self, launch, context, scope, turn):
         if self.closed or not projection.QUALIFIED_NATIVE_MANIFESTS:
@@ -125,8 +128,6 @@ class NativeGateway:
             session,
             turn,
             data.get("delivery_id"),
-            getattr(context, "platform", None),
-            getattr(context, "user_id", None),
         )
         if witness is None:
             return None
@@ -148,7 +149,6 @@ class NativeGateway:
             binding = Binding(
                 session,
                 witness.cut,
-                witness.platform + ":" + witness.actor,
                 source.id,
                 launch.source_identity,
                 route.launch,
@@ -205,6 +205,41 @@ class NativeGateway:
             del self.launches[grant.witness.turn]
         return FRESH
 
+    def _offer_http(self, token, grant):
+        """Convert—not copy—one live launch to a single-use full-HTTP handback."""
+        turn = grant.witness.turn
+        if not self._owns(token, turn, grant):
+            return FRESH
+        marker = secrets.token_hex(16)
+        self.launches[turn] = replace(grant, secret="", handback=marker)
+        return {**FRESH, "http_handback": marker}
+
+    def handback_for(self, request, token):
+        turns = request.headers.getall("x-avibe-turn-id", [])
+        markers = request.headers.getall(HANDBACK_HEADER, [])
+        if len(turns) != 1 or len(markers) != 1 or len(markers[0]) != 32 or not markers[0].isascii():
+            return None
+        grant = self.launches.get(turns[0])
+        if (grant is None or grant.handback is None or not secrets.compare_digest(markers[0], grant.handback)
+                or not self._owns(token, turns[0], grant)):
+            return None
+        return grant
+
+    async def take_handback(self, request, token, turn, model, requested):
+        grant = self.handback_for(request, token)
+        if (grant is None or grant.witness.turn != turn or grant.authorized.binding.model != model
+                or grant.requested != requested):
+            return False
+        current = await run_owned_in_thread(self._witness, grant.witness)
+        # A full body does not reference the old parent. Context staging can change
+        # its cut or predecessor after launch without changing who owns this input.
+        if current is None or current.input_owner != grant.witness.input_owner or not self._owns(token, turn, grant):
+            return False
+        # The consuming POST still uses ordinary routing and its current credential. It
+        # cannot fall through to a credential-only uncorrelated route or reuse this marker.
+        self.ordinary("vibey:" + grant.witness.session)
+        return True
+
     def ordinary(self, scope):
         if scope and scope.startswith("vibey:"):
             session = scope.removeprefix("vibey:")
@@ -234,6 +269,7 @@ class NativeGateway:
         grant = self.launches.get(turn)
         if (
             grant is None
+            or grant.handback is not None
             or len(grants) != 1
             or not grants[0].isascii()
             or not secrets.compare_digest(grants[0], grant.secret)
@@ -241,8 +277,11 @@ class NativeGateway:
         ):
             return _result(FRESH)
         session = grant.witness.session
-        if session in self.pending or len(self.pending) >= 32:
+        if session in self.pending:
+            # A concurrent owner may already have sent this logical request.
             return _result({"disposition": "not_sent"})
+        if len(self.pending) >= 32:
+            return _result(self._offer_http(token, grant))
         if (
             request.content_length is None
             or request.content_length > 64 << 20
@@ -271,6 +310,7 @@ class NativeGateway:
         usage = None
         visible = False
         work = None
+        received = None
         gen = None
         disposition = {"disposition": "unknown"}  # Including cancellation or unexpected loss after send starts.
         registry = self.gateway.correlation
@@ -375,12 +415,14 @@ class NativeGateway:
                     }
                 )
                 await response.prepare(request)
-                disposition = await wire.observe(work, event_id, work.ready, parent, emit, commit_check)
-                if disposition.get("require_fresh_grant"):
-                    self._revoke(grant)
+                result = await wire.observe(work, event_id, work.ready, parent, emit, commit_check)
+                if isinstance(result, ReceivedUpstreamError):
+                    received = result
+                    disposition = received.disposition()
+                else:
+                    disposition = result
             except NotSent:
-                # A stale grant or an engine-local refusal is never permission to reroute on the old launch.
-                disposition = {"disposition": "unknown"} if work is not None and work.attempted else self._revoke(grant)
+                disposition = {"disposition": "unknown"} if work is not None and work.attempted else FRESH
             except AmbiguousWrite:
                 disposition = {"disposition": "unknown"}
             finally:
@@ -388,12 +430,17 @@ class NativeGateway:
                     committed = disposition["disposition"] == "committed"
                     if committed and service.recovery.owns_claim(binding.source, gen):
                         service.recovery.succeeded(source)
+                    if received or disposition["disposition"] == "unknown":
+                        # A terminal post-write failure is never another native create capability.
+                        self._revoke(grant)
+                    status = (received.status or None) if received else None
                     outcome = RawCallOutcome(
-                        kind=RawOutcomeKind.SUCCESS if committed else RawOutcomeKind.PROTOCOL_ERROR,
+                        kind=(RawOutcomeKind.SUCCESS if committed else RawOutcomeKind.HTTP_ERROR
+                              if received and status is not None else RawOutcomeKind.PROTOCOL_ERROR),
                         model_id=binding.model,
                         source_id=binding.source,
-                        http_status=200 if committed else None,
-                        error_code=None,
+                        http_status=200 if committed else status,
+                        error_code=received.classification_code if received else None,
                         redacted_message=None,
                         stream_started=visible,
                         usage=usage,
@@ -402,7 +449,19 @@ class NativeGateway:
                     await service._meter_call(
                         source_id=binding.source, model_id=binding.model, outcome=outcome, observed=None
                     )
-                    if committed or disposition["disposition"] == "unknown":
+                    if received:
+                        # Classification can acquire the engine and mutation locks. The strict
+                        # stream is terminal: retire it and release its transport before re-entry.
+                        owned.close()
+                        listed = any(model.id == binding.model and not model.retired for model in source.models)
+                        decision = await service._classify_source_outcome(source, outcome, inventory_member=listed)
+                        if decision.reason is not None:
+                            await service._settle_fallback_source(
+                                source, decision, backend="vibey", model_id=binding.model,
+                                settlement_generation=gen, outcome=outcome,
+                            )
+                        terminal.finish_attempt(outcome=outcome, decision=replace(decision, action="surface"))
+                    elif committed or disposition["disposition"] == "unknown":
                         terminal.finish_attempt(
                             outcome=outcome, decision=ResolutionDecision("return" if committed else "surface")
                         )
@@ -410,6 +469,9 @@ class NativeGateway:
                         terminal.hand_back()
                 else:
                     terminal.hand_back()
+            if disposition["disposition"] == "not_sent":
+                owned.close()
+                disposition = self._offer_http(token, grant)
             if response is None:
                 return _result(disposition)
             await response.write(_line(disposition))
