@@ -3476,10 +3476,26 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // started for them answers into nothing. Another reader's drafts are accepted
   // again once one is known. An ordinary network failure never comes here.
   useEffect(() => {
+    let discards = 0;
     const discardDrafts = () => {
+      discards += 1;
       sessionDraftPersistence.discardAll();
       sessionDraftAttachmentsCache.discardAll();
       clearReadCache();
+    };
+    // Another tab's sign-out says nothing about this tab's reader once that tab
+    // has signed back in, or the sign-out failed: ask the instance, and accept
+    // drafts again only for a reader it still names (the other tab bumps the
+    // counter again when its request settles, which discards again and asks again).
+    const reopenIfStillSignedIn = () => {
+      const seen = discards;
+      void readAuthSession({ quiet: true }).then((session) => {
+        if (seen !== discards) return;
+        if (session.remote && session.authenticated && session.authorization_state === 'current') {
+          sessionDraftPersistence.reopen();
+          sessionDraftAttachmentsCache.reopen();
+        }
+      }).catch(() => undefined);
     };
     const stopForget = subscribeLocalSnapshotForget(discardDrafts);
     const stopPrincipal = subscribeLocalSnapshotPrincipal((next) => {
@@ -3490,7 +3506,9 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // Another tab signed out: it bumped the shared generation (or emptied the
     // whole origin, which reads as a null key).
     const onStorage = (event: StorageEvent) => {
-      if (event.key === null || event.key === SIGN_OUT_GENERATION_KEY) discardDrafts();
+      if (event.key !== null && event.key !== SIGN_OUT_GENERATION_KEY) return;
+      discardDrafts();
+      reopenIfStillSignedIn();
     };
     window.addEventListener('storage', onStorage);
     return () => {

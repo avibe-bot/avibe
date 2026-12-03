@@ -16,6 +16,7 @@ import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '../lib/localSnap
 import { SessionDraftLocalCache } from '../lib/sessionDraftLocalCache';
 import { sessionDraftAttachmentsCache } from '../lib/sessionDraftAttachmentsCache';
 import { SIGN_OUT_GENERATION_KEY } from '../lib/signOutGeneration';
+import { OWNER_INSTANCE_CAPABILITIES } from '../lib/sessionInfo';
 import { ApiProvider, useApi } from './ApiContext';
 
 // A signed-out identity's unsent drafts, its queued writes and the answers to
@@ -46,10 +47,23 @@ const draftPuts = () => apiFetch.mock.calls.filter(([path, init]) => (
 const accepted = (text: string, updatedAt: string) => Response.json({ ok: true, draft: { text, updated_at: updatedAt } });
 const networkError = () => new TypeError('Failed to fetch');
 
+const signedIn = {
+  remote: true as const,
+  authenticated: true as const,
+  email: 'a@example.com',
+  instance_kind: 'personal' as const,
+  instance_role: 'owner' as const,
+  capabilities: OWNER_INSTANCE_CAPABILITIES,
+  authorization_state: 'current' as const,
+  session_expires_at: Math.floor(Date.now() / 1000) + 3600,
+  author_id: 'remote:user-a',
+};
+
 type Handler = (path: string, init?: RequestInit) => Promise<Response> | Response;
-const serve = (draftWrite: Handler) => {
+const serve = (draftWrite: Handler, authSession: () => unknown = () => ({})) => {
   apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
     if (path === '/auth/logout') return Response.json({ ok: true });
+    if (path === '/api/session') return Response.json(authSession());
     if (String(path).endsWith('/draft')) {
       if (init?.method === 'PUT') return draftWrite(path, init);
       return Response.json({ text: '', updated_at: null });
@@ -246,5 +260,39 @@ describe('local drafts and a sign-out', () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(draftKeys()).toEqual([]);
     expect(draftPuts().length).toBe(putsBefore);
+  });
+
+  it('accepts drafts again when another tab signed out and back in as the same reader', async () => {
+    serve(() => { throw networkError(); }, () => signedIn);
+    await mount();
+    api!.cacheSessionDraft('session-a', 'before');
+
+    window.localStorage.setItem(SIGN_OUT_GENERATION_KEY, '1');
+    act(() => {
+      window.dispatchEvent(new StorageEvent('storage', { key: SIGN_OUT_GENERATION_KEY, newValue: '1' }));
+    });
+    expect(draftKeys()).toEqual([]);
+
+    await waitFor(() => {
+      api!.cacheSessionDraft('session-a', 'typed after the other tab came back');
+      expect(api!.getCachedSessionDraft('session-a')).toBe('typed after the other tab came back');
+    });
+    expect(new SessionDraftLocalCache(window.localStorage).read('session-a')).toMatchObject({ dirty: true });
+  });
+
+  it('stays closed to drafts while the instance no longer names a reader', async () => {
+    serve(() => { throw networkError(); }, () => ({ remote: true, authenticated: false }));
+    await mount();
+
+    window.localStorage.setItem(SIGN_OUT_GENERATION_KEY, '1');
+    act(() => {
+      window.dispatchEvent(new StorageEvent('storage', { key: SIGN_OUT_GENERATION_KEY, newValue: '1' }));
+    });
+    await waitFor(() => expect(apiFetch.mock.calls.some(([path]) => path === '/api/session')).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    api!.cacheSessionDraft('session-a', 'typed with nobody signed in');
+    expect(api!.getCachedSessionDraft('session-a')).toBeNull();
+    expect(draftKeys()).toEqual([]);
   });
 });
