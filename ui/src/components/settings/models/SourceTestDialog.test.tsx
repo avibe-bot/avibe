@@ -801,4 +801,82 @@ describe('SourceTestDialog', () => {
     expect(document.querySelector('[data-provider-response-truncated]')?.textContent).toBe(badge);
     expect(document.querySelector('[data-provider-response]')?.textContent).toBe(`200\n${incompletePrefix}`);
   });
+
+  it.each([
+    { lng: 'en' as const, kind: 'api_key' as const, expected: "Long conversations send only what's new" },
+    { lng: 'zh' as const, kind: 'api_key' as const, expected: '长对话只发送新增内容' },
+    { lng: 'en' as const, kind: 'subscription' as const, expected: "Long conversations send only what's new" },
+    { lng: 'zh' as const, kind: 'subscription' as const, expected: '长对话只发送新增内容' },
+  ])('renders neutral continuation line when verified for $kind in $lng', async ({ lng, kind, expected }) => {
+    await i18n.changeLanguage(lng);
+    const responsesSource: Source = kind === 'subscription'
+      ? { ...source, kind: 'subscription', vendor: 'openai', display_name: 'ChatGPT Pro', protocol: 'openai_responses', billing: 'monthly', base_url: null }
+      : { ...source, protocol: 'openai_responses' };
+    vi.mocked(settlement.unread).mockResolvedValue(landing([responsesSource]));
+    vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer({
+      protocol: 'openai_responses',
+      reachable: true,
+      responses_continuation: 'ws_verified',
+    }));
+    const trackResponses: TrackSourceMutation = (work) => work(responsesSource, settlement);
+    render(view(responsesSource, trackResponses));
+    await userEvent.click(screen.getByRole('button', { name: i18n.t('settings.models.sourceTest.run') }));
+    await screen.findByRole('status');
+    const line = document.querySelector('[data-responses-continuation="ws_verified"]');
+    expect(line?.textContent).toBe(expected);
+    expect(line?.querySelector('svg')).toBeNull();
+    expect(line?.classList.contains('text-muted')).toBe(true);
+    expect(line?.classList.contains('text-destructive-ink')).toBe(false);
+    expect(line?.classList.contains('model-hub-ink-gold')).toBe(false);
+  });
+
+  it('omits the continuation line when reconciliation is unconfirmed', async () => {
+    const responsesSource: Source = { ...source, protocol: 'openai_responses' };
+    vi.mocked(settlement.unread).mockResolvedValue(null);
+    vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer({
+      protocol: 'openai_responses',
+      reachable: true,
+      responses_continuation: 'ws_verified',
+    }));
+    const trackResponses: TrackSourceMutation = (work) => work(responsesSource, settlement);
+    render(view(responsesSource, trackResponses));
+    await userEvent.click(screen.getByRole('button', { name: 'Run test' }));
+    await screen.findByRole('alert');
+    expect(document.querySelector('[data-responses-continuation]')).toBeNull();
+  });
+
+  it.each([
+    { label: 'http_full_history', protocol: 'openai_responses' as const, reachable: true, continuation: 'http_full_history' as const, httpStatus: 200 },
+    { label: 'not_verified', protocol: 'openai_responses' as const, reachable: true, continuation: 'not_verified' as const, httpStatus: 200 },
+    { label: 'absent on older servers', protocol: 'openai_responses' as const, reachable: true, continuation: undefined, httpStatus: 200 },
+    { label: 'null from server', protocol: 'openai_responses' as const, reachable: true, continuation: null, httpStatus: 200 },
+    { label: '101 status alone without verified contract field', protocol: 'openai_responses' as const, reachable: true, continuation: undefined, httpStatus: 101 },
+    { label: 'unrecognized enum value', protocol: 'openai_responses' as const, reachable: true, continuation: '101' as never, httpStatus: 101 },
+    { label: 'non-Responses protocol', protocol: 'openai_chat' as const, reachable: true, continuation: 'ws_verified' as const, httpStatus: 200 },
+    { label: 'failed Responses probe', protocol: 'openai_responses' as const, reachable: false, continuation: 'ws_verified' as const, httpStatus: 403 },
+  ])('omits the continuation line when $label', async ({ protocol, reachable, continuation, httpStatus }) => {
+    const target: Source = { ...source, protocol };
+    vi.mocked(settlement.unread).mockResolvedValue(landing([target]));
+    vi.spyOn(modelsApi, 'probeSource').mockResolvedValue(answer({
+      protocol,
+      reachable,
+      error: reachable ? null : 'models.probe.request_refused',
+      responses_continuation: continuation,
+      provider_response: {
+        reached: true,
+        http_status: httpStatus,
+        stage: reachable ? 'success' : 'provider',
+        error_type: null,
+        error_message: null,
+        reply_excerpt: reachable ? 'Pong!' : null,
+        local_error: null,
+        elapsed_ms: 123,
+      },
+    }));
+    const trackTarget: TrackSourceMutation = (work) => work(target, settlement);
+    render(view(target, trackTarget));
+    await userEvent.click(screen.getByRole('button', { name: 'Run test' }));
+    await screen.findByRole('status');
+    expect(document.querySelector('[data-responses-continuation]')).toBeNull();
+  });
 });
