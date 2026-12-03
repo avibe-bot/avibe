@@ -37,7 +37,7 @@ def main(tree: Path, home: Path, phase: str):
     mobile = '/api/mobile/device/v1/'
     native = ui_server.app.test_client()
     identity_path = home / 'phone.json'
-    if phase == 'clear-enrollment':
+    if phase in ('clear-enrollment', 'catalog-current', 'catalog-expired'):
         # Use the release's own Clear setup: signed installation and its main
         # association, one uploaded day, cancelled setup and pending refresh.
         from pytest import MonkeyPatch
@@ -51,8 +51,26 @@ def main(tree: Path, home: Path, phase: str):
             with store.transaction(read_only=True) as db:
                 assert db.execute('SELECT count(*) FROM health_days').fetchone()[0] > 0
                 assert db.execute("SELECT count(*) FROM requests WHERE state='queued'").fetchone()[0] == 1
+            observed = {'cookie': cookie, 'target': target}
+            if phase.startswith('catalog-'):
+                import time
+                from core.handlers import mobile_health
+                from storage.db import get_cached_sqlite_engine
+                from storage.models import remote_device_sessions as sessions
+                from tests.test_instance_device_registry import listing
+                from vibe import remote_access
+
+                mobile_health.current_identity(store)
+                if phase == 'catalog-expired':
+                    sid = remote_access.parse_session_identity(config, cookie)['browser_session_id']
+                    with get_cached_sqlite_engine().begin() as db:
+                        changed = db.execute(sessions.update().where(sessions.c.session_id == sid)
+                                             .values(cookie_exp=int(time.time()) - 1))
+                        assert changed.rowcount == 1
+                    observed['cookie'] = login(config, 'owner', 'owner')
+                observed['page'] = listing(client(observed['cookie']))
         # Generated test identity only. Keep it outside the copied instance.
-        identity_path.write_text(json.dumps({'cookie': cookie, 'target': target}))
+        identity_path.write_text(json.dumps(observed))
         identity_path.chmod(0o600)
         return
     if phase in ('empty-file', 'callback-request'):
