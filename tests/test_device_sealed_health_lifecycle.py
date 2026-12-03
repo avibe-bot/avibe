@@ -1,21 +1,24 @@
 """Cutover lifecycle controls run on disposable roots, behind both real seals."""
+from contextlib import closing
+import json
+import shutil
+import sqlite3
 import time
 from datetime import datetime, timezone
 
 import pytest
 
 from config.v2_config import V2Config
-from core import device_channel_release
+from tests.fixtures.device_fresh_paired import started_pair
+from tests.fixtures.device_moved_home import copy_released_empty_file
 from core.handlers import device_schedule_recovery as recovery
 from storage import device_cutover as cut, device_health_owner_checks, device_health_registry as registry
 from storage.db import get_cached_sqlite_engine
-from storage.mobile_store import MobileStore, mobile_store_path
+from storage.mobile_store import mobile_store_path
 from tests.fixtures.sealed_health_guards import guard_released_calls
 from tests.test_binding_reset import pairing_host, reset_host  # noqa: F401
-from tests.test_device_cutover import main_seal, service, verified  # noqa: F401
-from tests.test_device_health_cleanup import code_for, pair_health_install, phone
+from tests.test_device_health_cleanup import pair_health_install
 from tests.test_instance_device_registry import ORIGIN, client, install, login, mock_device_access, sign_out  # noqa: F401
-from tests.test_mobile_health import upload_payload
 from vibe import binding_reset, ui_server
 
 
@@ -33,15 +36,16 @@ def state(store):
                 dict(db.execute('SELECT device_id,item FROM health_days')))
 
 
-def test_sealed_reset_erases_live_and_ended_only_in_authorized_root(reset_host, request, monkeypatch):
+def test_sealed_reset_erases_live_and_ended_only_in_authorized_root(reset_host, tagged_device_seed, monkeypatch):
     record, workspace, calls = reset_host
-    assert mobile_store_path().is_relative_to(workspace.parent)
-    with MobileStore().transaction() as db:
+    path = mobile_store_path()
+    copy_released_empty_file(tagged_device_seed, path, workspace.parent)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True)) as db, db:
         add_neighbor(db,'live','inst_A',False)
         add_neighbor(db,'ended','inst_old',True)
-    with request.getfixturevalue('service'):
-        main_seal(); source = verified()
-        monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
+    with started_pair(monkeypatch, V2Config.load(), test_root=workspace.parent) as source:
+        assert source.private == path
+        assert set(state(source.mobile_store())[1]) == {'live', 'ended'}
         guard_released_calls(monkeypatch,root_erase=True)
         assert binding_reset._read()['operation'] == record['operation']
         assert binding_reset.resume(open_source=cut.open_paired_source) == {'state':'unpaired'}
@@ -55,29 +59,28 @@ def test_sealed_reset_erases_live_and_ended_only_in_authorized_root(reset_host, 
 
 
 @pytest.mark.parametrize('action', ['withdraw','signed','deferred'])
-def test_signed_catalog_and_exact_cleanup_keep_neighbors(install, request, monkeypatch, action):
-    pair_health_install(install,monkeypatch)
-    cookie, viewer, did = phone(install,'scoped-phone')
-    admin = client(login(install,'owner','owner'))
-    member = client(login(install,'member','member'))
-    store = MobileStore()
-    identity,payload = code_for(store,viewer)
-    paired = registry.pair(store,payload,identity)
-    mid = paired['device_id']
-    store.upload(store.authenticate(paired['credential'],identity),upload_payload(names=('steps',)))
-    # This is the successful same-owner cleanup case. Let the released owner
-    # sweep establish the subject before the cut rather than fabricating it.
-    from tests.test_device_health_cleanup import swept
-    swept(store)
-    assert store.active_device()['owner_subject'] == viewer[1]
-    with store.transaction() as db:
+def test_signed_catalog_and_exact_cleanup_keep_neighbors(tmp_path, tagged_device_seed, monkeypatch, action):
+    released = tagged_device_seed('audited-enrollment')
+    home = tmp_path / 'lifecycle-instance'
+    shutil.copytree(released, home)
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    did = json.loads((released.parent / 'phone.json').read_text())['target']
+    install = V2Config.load()
+    pair_health_install(install, monkeypatch)
+    path = mobile_store_path()
+    assert path.is_relative_to(home) and not path.samefile(released / 'state/mobile/mobile.sqlite3')
+    with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True)) as db, db:
+        (mid, subject), = db.execute('SELECT id,owner_subject FROM devices WHERE revoked_at IS NULL').fetchall()
+        assert subject == 'owner'
+        assert db.execute("SELECT count(*) FROM accesses WHERE operation='health.read' AND device_id=?", (mid,)).fetchone()[0] == 1
         add_neighbor(db,'other-instance','other',False)
-        add_neighbor(db,'ended',identity['id'],True)
-        store._audit(db,'health.read',caller='fixture',names=['steps'],device_id=mid)
-    with request.getfixturevalue('service'):
-        main_seal(); source = verified(); store = source.mobile_store()
+        add_neighbor(db,'ended',install.remote_access.vibe_cloud.instance_id,True)
+    with started_pair(monkeypatch, install, test_root=tmp_path) as source:
+        assert source.private == path
+        store = source.mobile_store()
+        admin = client(login(install,'owner','owner'))
+        member = client(login(install,'member','member'))
         guard_released_calls(monkeypatch)
-        monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
         mock_device_access(monkeypatch,{'owner':('owner','owner'),'member':('member','email')})
         path = f'/api/devices/{did}/health'
         before, days = state(store)
