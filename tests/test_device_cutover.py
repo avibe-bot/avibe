@@ -603,8 +603,8 @@ def test_interrupted_after_private_commit_reopens_forward_only(service, monkeypa
     main_seal()
     name = '_commit_private' if present else '_absent'
     original = getattr(cut, name)
-    def interrupt(*args):
-        original(*args)
+    def interrupt(*args, **kwargs):
+        original(*args, **kwargs)
         raise InterruptedError
     with monkeypatch.context() as m:
         m.setattr(cut, name, interrupt)
