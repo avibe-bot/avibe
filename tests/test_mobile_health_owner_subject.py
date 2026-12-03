@@ -353,21 +353,56 @@ def test_schema_migration_fences_released_writer_without_deleting_data(store, mo
     assert counts(MobileStore(store.path)) == before
 
 
-def test_migration_transaction_rolls_back_and_retries(store, mobile_http):
-    import sqlite3
-    _, projection = mobile_http
-    paired, _ = pair_device(store)
-    link_device(paired['device_id'])
-    projection['access']['owner']['user_id'] = SUBJECT
-    with store.transaction() as conn:
-        conn.execute("CREATE TRIGGER interrupt_owner BEFORE UPDATE OF owner_subject ON requests "
-                     "BEGIN SELECT RAISE(ABORT, 'synthetic interruption'); END")
-    with pytest.raises(sqlite3.IntegrityError, match='synthetic interruption'):
-        mobile_health.current_identity(store)
-    with store.transaction() as conn:
-        assert conn.execute('SELECT owner_subject FROM devices').fetchone()[0] is None
-        conn.execute('DROP TRIGGER interrupt_owner')
-    assert mobile_health.current_identity(MobileStore(store.path))['owner_subject'] == SUBJECT
+def test_migration_transaction_rolls_back_and_retries(prepare_moved_device, tagged_device_seed, monkeypatch):
+    import json
+    from sqlalchemy import select
+    from storage import device_channel_registry as links, device_cutover as cut, device_health_source as sources
+    from tests.test_device_channel_service import candidate
+    from tests.test_device_health_cleanup import phone
+    from tests.test_device_sealed_health_adopt import evidence, private_digest
+    from tests.test_instance_device_registry import mock_device_access
+
+    phase = 'pair-signed-null'
+    released = json.loads((tagged_device_seed(phase).parent / 'phone.json').read_text())
+    moved = prepare_moved_device(phase)
+    store, mid = moved.mobile_store(), released['device_id']
+    config = V2Config.load()
+    _live_owner(monkeypatch, config, 'owner', None)
+    mock_device_access(monkeypatch, {'owner': ('owner', 'owner')})
+    _, viewer, did = phone(config, 'test-iphone')
+    raw, challenge = candidate()
+    code = devices.issue_paired_link(viewer, config.remote_access.vibe_cloud.instance_id, {'challenge': challenge})['code']
+    def redeem():
+        return devices.redeem_link({'code': code, 'credential': raw}, released['credential'], open_source=cut.open_paired_source)
+    engine = get_cached_sqlite_engine()
+    def registry_rows():
+        with engine.connect() as reg:
+            return [list(reg.execute(select(table))) for table in (links.links, links.codes, links.digests)]
+    with store.transaction(read_only=True) as db:
+        prior = evidence(db, mid)
+        assert prior[0][1] is None and prior[1]
+    before = (private_digest(store), registry_rows())
+    publish = sources.publish
+    class Interrupted(Exception):
+        pass
+    def interrupt(reg, owner, link, src, grant, now):
+        publish(reg, owner, link, src, grant, now)
+        assert reg.scalar(select(links.links.c.health_device_id).where(links.links.c.grant_id == grant.id)) == mid
+        raise Interrupted
+    with monkeypatch.context() as fault:
+        fault.setattr(sources, 'publish', interrupt)
+        with pytest.raises(Interrupted):
+            redeem()
+    assert (private_digest(store), registry_rows()) == before
+    # Neither a replacement code nor a fresh enrollment: retry the exact signed link.
+    assert redeem()['device_id'] == did
+    with engine.connect() as reg:
+        gid = reg.scalar(select(links.links.c.grant_id).where(links.links.c.health_device_id == mid,
+                                                               links.links.c.subject == 'owner', links.links.c.device_id == did))
+        assert gid
+    with store.transaction(read_only=True) as db:
+        assert evidence(db, mid) == prior
+        assert db.execute("SELECT previous_mobile FROM channel_health_proposals WHERE id=? AND mode='adopt'", (gid,)).fetchone()[0] == mid
 
 
 def test_pending_released_code_is_not_a_completed_enrollment(prepare_moved_device, monkeypatch):
