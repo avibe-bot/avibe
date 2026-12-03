@@ -583,6 +583,41 @@ describe('SessionDraftPersistence', () => {
     expect(persistence.revision('session-a')).toBe(0);
   });
 
+  it('blocks a read started after optimistic clear from overwriting a converged send rebase', async () => {
+    const cache = localCache();
+    const persistence = new SessionDraftPersistence(cache);
+    persistence.cache('session-a', 'submitted');
+    persistence.cache('session-a', '');
+
+    // Bootstrap read begins AFTER the optimistic blank is cached (capturing the
+    // blank entry's revision with pending: false), before POST /messages returns.
+    const read = persistence.beginRead('session-a');
+    persistence.rebase('session-a', { text: '', updatedAt: 'clear-revision' });
+
+    const write = vi.fn(async (draft: SessionDraftWrite): Promise<SessionDraftSaveResult> => ({
+      ok: true,
+      server: { text: draft.text, updatedAt: 'next-revision' },
+    }));
+    await persistence.retry('session-a', write);
+    expect(write).not.toHaveBeenCalled();
+
+    // Delayed pre-send bootstrap response must not restore submitted text or
+    // regress serverVersions to the pre-send revision.
+    expect(persistence.reconcileRead(
+      'session-a',
+      read,
+      { text: 'submitted', updatedAt: 'pre-send-revision' },
+    )).toBe('');
+    expect(persistence.revision('session-a')).toBe(0);
+
+    persistence.cache('session-a', 'typed after send');
+    await persistence.save('session-a', 'typed after send', write);
+    expect(write).toHaveBeenCalledWith({
+      text: 'typed after send',
+      expectedUpdatedAt: 'clear-revision',
+    });
+  });
+
   it('preserves a follow-up draft autosaved before a delayed send response arrives', async () => {
     const cache = localCache();
     const persistence = new SessionDraftPersistence(cache);

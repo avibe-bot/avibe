@@ -277,18 +277,48 @@ export class SessionDraftPersistence {
       // newer server revision regressed to the older blank send draft.
       if (cached && cached.text !== server.text) return;
       this.recordServerVersion(sessionId, server.updatedAt);
+      if (cached) {
+        this.localCache.writeClean(sessionId, server.text, server.updatedAt);
+      }
+      if (this.activeReads.has(sessionId)) {
+        const nextEpoch = (this.serverEpochs.get(sessionId) ?? 0) + 1;
+        this.serverEpochs.set(sessionId, nextEpoch);
+        this.entries.set(sessionId, {
+          revision: 1,
+          text: server.text,
+          localId: cached?.mutationId ?? '',
+          baseUpdatedAt: server.updatedAt,
+          pending: null,
+          pendingRevision: null,
+          dirty: false,
+          conflict: false,
+          localOwned: false,
+          rebaseOnConflict: false,
+          serverEpoch: nextEpoch,
+        });
+      }
       return;
     }
     if (!current.dirty) {
       if (current.text !== server.text) return;
       this.recordServerVersion(sessionId, server.updatedAt);
-      current.baseUpdatedAt = server.updatedAt;
+      if (current.baseUpdatedAt !== server.updatedAt) {
+        current.revision += 1;
+        current.baseUpdatedAt = server.updatedAt;
+      }
+      if (this.localCache.read(sessionId)?.text === server.text) {
+        this.localCache.writeClean(sessionId, server.text, server.updatedAt);
+      }
       this.cleanupSuccessfulEntry(sessionId);
       return;
     }
     this.recordServerVersion(sessionId, server.updatedAt);
     const nextEpoch = (this.serverEpochs.get(sessionId) ?? 0) + 1;
     this.serverEpochs.set(sessionId, nextEpoch);
+    // Advance the entry's revision whenever an authoritative server state is
+    // applied so any read that started before this rebase (even after the
+    // optimistic blank was cached with pending: false) is treated as stale.
+    current.revision += 1;
     current.baseUpdatedAt = server.updatedAt;
     current.conflict = false;
     current.rebaseOnConflict = false;
