@@ -235,7 +235,7 @@ window.addEventListener('avibe:app-launch',event=>window.fixtureLaunches.push(ev
     config = tmp_path / "native.json"
     config.write_text(json.dumps({"root": str(tmp_path), "backend": base, "provider": base,
                                  "local": base, "proxy": tunnel_url, "mappings": str(mappings)}))
-    foreground = os.environ.get("AVIBE_FIXTURE_FOREGROUND") == "1"
+    foreground = not options.get("quiet_only") and os.environ.get("AVIBE_FIXTURE_FOREGROUND") == "1"
     locale = getattr(request.node, "callspec", None)
     locale = locale.params.get("locale", options.get("locale", "en")) if locale else options.get("locale", "en")
     environment = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "AVIBE_FIXTURE_TLS_SHA256": fingerprint,
@@ -410,6 +410,7 @@ def test_plain_admitted_signout_returns_native_receipt(account_native):
     assert f["request"]({"type": "get_state"}).get("result", {}).get("type") == "sign_out_intent"
 
 
+@pytest.mark.parametrize("account_native", [{"quiet_only": True}], indirect=True)
 def test_account_paste_button_verifies_code_through_native_command(account_native):
     """AUTH-SETUP-182: one click in the bundled AccountApp verifies the code from the archive's reader."""
     f = account_native

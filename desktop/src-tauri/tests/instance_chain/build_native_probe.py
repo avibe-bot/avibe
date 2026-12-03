@@ -309,6 +309,7 @@ pub fn fixture_invoke_code_paste(invoke: tauri::ipc::Invoke) -> bool {
         text = example.read_text()
         handler = "tauri::generate_handler![desktop_client_request]"
         assert text.count(handler) == 1
+        text = guard_launch_policy(text, always_quiet=args.app_windows)
         text = text.replace(handler, "fixture_account_handler").replace(
             'if invoke.message.command() == "desktop_client_request"',
             'if matches!(invoke.message.command(), "desktop_client_request" | "desktop_read_paste_code")',
@@ -384,6 +385,37 @@ fn fixture_account_handler(invoke: tauri::ipc::Invoke) -> bool {
         "fixture_public_key": "desktop/runtime-host/tests/fixtures/updater/public-key.txt",
         "recorded_peripheral_calls": peripheral_calls, "shell_adaptations": shell_adaptations,
     })
+
+
+def guard_launch_policy(text, *, always_quiet):
+    """Prevent Tao from activating the process before the first offscreen window."""
+    quiet = "true" if always_quiet else 'std::env::var("AVIBE_FIXTURE_FOREGROUND").as_deref() != Ok("1")'
+    needle = "    let app = tauri::Builder::default()\n"
+    assert text.count(needle) == 1
+    text = text.replace(needle, f"""    let builder = tauri::Builder::default();
+    #[cfg(target_os="macos")]
+    let quiet_launch = {quiet};
+    #[cfg(target_os="macos")]
+    let builder = builder.activate_ignoring_other_apps(!quiet_launch);
+    let mut app = builder
+""")
+    needle = "    app.run(|app, event| {\n"
+    assert text.count(needle) == 1
+    # App (not AppHandle) sets the launch policy before Tao's launched callback.
+    text = text.replace(needle, """    #[cfg(target_os="macos")]
+    if quiet_launch { app.set_activation_policy(tauri::ActivationPolicy::Prohibited); }
+""" + needle)
+    needle = "        .setup(move |app| {\n"
+    assert text.count(needle) == 1
+    return text.replace(needle, needle + """            #[cfg(target_os="macos")]
+            if quiet_launch {
+                use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+                let native=NSApplication::sharedApplication(objc2::MainThreadMarker::new().unwrap());
+                assert_eq!(native.activationPolicy(),NSApplicationActivationPolicy::Prohibited);
+                assert!(!native.isActive());
+                emit(json!({"event":"fixture_launch_policy","prohibited":true,"active":false}));
+            }
+""")
 
 
 def adapt_update_consumers(source):
@@ -903,31 +935,6 @@ pub(crate) async fn fixture_open_installed(app: &AppHandle, key: String) {
     # Initial main uses the product builder too; the archive's context already
     # supplies the private proxy. Account is always incognito in product source.
     text = example.read_text()
-    needle = "    let app = tauri::Builder::default()\n"
-    assert text.count(needle) == 1
-    text = text.replace(needle, """    let builder = tauri::Builder::default();
-    #[cfg(target_os="macos")]
-    let builder = builder.activate_ignoring_other_apps(false);
-    let mut app = builder
-""")
-    needle = "    app.run(|app, event| {\n"
-    assert text.count(needle) == 1
-    # App::set_activation_policy reaches the owned runtime before run(), rather
-    # than enqueueing an AppHandle policy change after Tao's launched callback.
-    text = text.replace(needle, """    #[cfg(target_os="macos")]
-    app.set_activation_policy(tauri::ActivationPolicy::Prohibited);
-""" + needle)
-    needle = "        .setup(move |app| {\n"
-    assert text.count(needle) == 1
-    text = text.replace(needle, needle + """            #[cfg(target_os="macos")]
-            {
-                use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-                let native=NSApplication::sharedApplication(objc2::MainThreadMarker::new().unwrap());
-                assert_eq!(native.activationPolicy(),NSApplicationActivationPolicy::Prohibited);
-                assert!(!native.isActive());
-                emit(json!({"event":"fixture_launch_policy","prohibited":true,"active":false}));
-            }
-""")
     needle = ".invoke_handler(tauri::generate_handler![desktop_client_request])"
     assert text.count(needle) == 1
     text = text.replace(needle, """.invoke_handler(|invoke| {
