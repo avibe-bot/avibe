@@ -9,27 +9,14 @@ from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
 from tests.fixtures.device_serving_origin import serving_device_origin  # noqa: F401
 
 
-def test_inactive_release_registers_no_channel_and_opens_no_storage(monkeypatch):
-    import pytest
+def test_shipping_release_registers_native_routes_and_requires_owner_to_link():
     from core import device_channel_release
-    from core.handlers import devices
-    from core.mobile_health_contract import MobileError
-
     from vibe.authorization import required_instance_role
-    assert not device_channel_release.SHIPS_V1
+
+    assert device_channel_release.SHIPS_V1 is True
     assert required_instance_role('POST', routes.SIGNED_LINK_PATH) == 'owner'
-    paths = {route.path for route in ui_server.app.routes}
-    assert paths.isdisjoint({routes.SIGNED_LINK_PATH, routes.REDEEM_PATH, routes.MANIFEST_PATH, routes.LINK_PATH})
-    def unexpected(*args):
-        pytest.fail('disabled service reached storage or owner authority')
-    monkeypatch.setattr(devices, 'get_cached_sqlite_engine', unexpected)
-    monkeypatch.setattr(devices, 'live_owner', unexpected)
-    monkeypatch.setattr(routes, 'get_cached_sqlite_engine', unexpected)
-    for service, args in [(devices.issue_link, (None, None, {})), (devices.redeem_link, ({}, None)),
-                          (devices.report_manifest, ('', {})), (routes._close, ('', None))]:
-        with pytest.raises(MobileError) as refusal:
-            service(*args)
-        assert refusal.value.status == 404
+    registered = {(method, route.path) for route in ui_server.app.routes for method in (getattr(route, 'methods', ()) or ())}
+    assert routes.CHANNEL_NATIVE_ROUTES | {('POST', routes.SIGNED_LINK_PATH), ('POST', routes.SIGNED_APPROVAL_PATH)} <= registered
 
 
 def test_unproved_listener_refuses_native_work_without_forgetting_pair(monkeypatch):

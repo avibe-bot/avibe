@@ -214,14 +214,14 @@ def test_adoption_uses_indexed_prior_and_returns_existing_history(phones, monkey
     assert manifest['history']['from'] and manifest['grant_id']
 
 
-@pytest.mark.parametrize('enabled', [False, True])
-def test_ingress_rejects_locally_before_cloud_or_private_open(install, monkeypatch, enabled, request):
+@pytest.mark.parametrize('proved', [False, True])
+def test_ingress_rejects_locally_before_cloud_or_private_open(install, monkeypatch, proved, request):
     from storage.importer import ensure_sqlite_state
     ensure_sqlite_state()
-    if enabled:
+    assert device_channel_release.SHIPS_V1 is True
+    if proved:
         c, _ = request.getfixturevalue('delivery_pair')
     else:
-        assert not device_channel_release.SHIPS_V1
         c = ui_server.app.test_client()
     def forbidden(*a, **kw):
         pytest.fail('unadmitted request opened private storage or contacted Cloud')
@@ -237,11 +237,14 @@ def test_ingress_rejects_locally_before_cloud_or_private_open(install, monkeypat
             ('POST',routes.RESULT_PATH,dict(id='r',lease_token=lease,item_id=None,operation='health.connect',
                                           generation=1,receipt={'outcome':'failed','error':{'code':'internal'}}))]:
         response = c.request(method, path, headers=auth, json=data)
-        if enabled:
-            assert response.status_code == 401 and response.headers['cache-control'] == 'no-store'
+        assert response.headers['cache-control'] == 'no-store'
+        if proved:
+            assert response.status_code == 401 and response.json()['device_channel'] == 1
         else:
-            assert path not in {r.path for r in ui_server.app.routes} and response.status_code != 200
-    if enabled:
+            assert response.status_code == 503 and response.json() == {
+                'ok': False, 'code': 'device_channel_not_ready', 'device_channel': 0,
+            }
+    if proved:
         response = c.put(routes.DAYS_PATH, headers={**auth,'Content-Type':'application/json'}, content=b' '* (256*1024+1))
         assert response.status_code == 413
 

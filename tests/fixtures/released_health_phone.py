@@ -99,7 +99,7 @@ def main(tree: Path, home: Path, phase: str):
     from sqlalchemy import select
     from storage.models import device_health_links
 
-    assert device_channel_release.SHIPS_V1 is False
+    assert device_channel_release.SHIPS_V1 is (phase == 'channel-read')
     phone = json.loads(identity_path.read_text())
     mobile_store._now = lambda: phone['now']  # identical receipt clock on both copies
     headers = {'Authorization': 'Bearer ' + phone['credential']}
@@ -109,13 +109,16 @@ def main(tree: Path, home: Path, phase: str):
             device_health_links.c.mobile_id == phone['device_id'])).mappings().one()
         assert association['subject'] == 'owner' and association['linked_at'] and not association['cleanup_pending']
     if phase in {'legacy-read','channel-read'}:
-        store = mobile_store.MobileStore(existing_only=True)
-        def audits():
-            with store.transaction(read_only=True) as db:
-                return [tuple(r) for r in db.execute("SELECT at,caller,session_id,metrics,from_day,to_day,device_id,grouping "
-                    "FROM accesses WHERE operation='health.read' ORDER BY id")]
-        before = audits()
+        def audits(db):
+            return [tuple(r) for r in db.execute("SELECT at,caller,session_id,metrics,from_day,to_day,device_id,grouping "
+                "FROM accesses WHERE operation='health.read' ORDER BY id")]
+        # Observe the released bytes without opening them through the candidate's retired writer.
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(mobile_store.mobile_store_path().as_uri() + '?mode=ro', uri=True)) as db:
+            before = audits(db)
         if phase == 'legacy-read':
+            store = mobile_store.MobileStore(existing_only=True)
             from vibe import cli, cli_mobile
             result = cli_mobile.execute(cli.build_parser().parse_args(['mobile','health','read','--metric','steps',
                     '--from','2026-11-17','--to','2026-11-18','--max-age','1h']))
@@ -127,17 +130,18 @@ def main(tree: Path, home: Path, phase: str):
             from storage.device_legacy_health import prepared_health_index
             from tests.fixtures.device_fresh_paired import started_pair
 
-            # Verify the old enrollment while the released handle is still valid.
-            assert current_identity(store)['owner_subject'] == owner['owner_subject']
-            device_channel_release.SHIPS_V1 = True
             with MonkeyPatch.context() as patch, started_pair(patch, V2Config.load(), test_root=home) as source:
                 store = source.mobile_store()
+                assert store.active_device()['id'] == phone['device_id']
                 with prepared_health_index(source) as index, devices._live_transaction() as (reg, who, _, _):
+                    assert who.subject == owner['owner_subject']
                     assert index(reg, who)
                 result = devices.health_read(devices.invocation(),['steps'],start='2026-11-17',end='2026-11-18',max_age=3600)
-        assert audits()[:-1] == before and len(audits()) == len(before)+1
+        with store.transaction(read_only=True) as db:
+            after = audits(db)
+        assert after[:-1] == before and len(after) == len(before)+1
         assert result['metrics']['steps']['items'][0]['value']['count'] == 987654321
-        (home / 'observed.json').write_text(json.dumps([result,audits()[-1]]))
+        (home / 'observed.json').write_text(json.dumps([result,after[-1]]))
         return
     issued = native.post(mobile + 'binding-ticket', json={}, headers=headers)
     assert issued.status_code == 200 and issued.get_json()['health_binding_ticket']
