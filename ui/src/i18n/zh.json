@@ -3469,6 +3469,12 @@
     "experimental": {
       "subtitle": "这些功能还在试用，可能随版本调整。",
       "loadFailed": "读取信息茧房失败，请重试。",
+      "botReplies": {
+        "title": "伙伴中途回复",
+        "description": "伙伴干活时可以先回你一条，再接着做。对所有伙伴生效。",
+        "loadFailed": "读取伙伴中途回复设置失败，请重试。",
+        "saveFailed": "没能保存伙伴中途回复设置，请重试。"
+      },
       "sourceFilter": {
         "title": "信息茧房",
         "summary": "用你自己的脚本处理 Vibey 的网页搜索、网页读取、文件读取和命令结果。",
@@ -5620,8 +5626,6 @@
       "cancelSend": "不发了",
       "hideDetails": "隐藏细节",
       "hideDetailsFailed": "「隐藏细节」没能保存，请再试一次。",
-      "replyWhileWorking": "中途回复",
-      "replyWhileWorkingFailed": "「中途回复」没能保存，请再试一次。",
       "editProfile": "编辑资料",
       "reset": "重置对话",
       "resetConfirmBody": "重置只清空{{name}}这次对话的上下文。长期记忆不会丢，聊天记录也都在，需要时它会自己找回来。",
@@ -6161,6 +6165,7 @@
     "scrollToBottom": "回到最新",
     "streaming": "实时输出中",
     "thinking": "思考中…",
+    "midTurnReplyTag": "中途回复",
     "modelRecovery": {
       "waitingSeconds": "等待重试，预计 {{seconds}} 秒",
       "waiting": "等待重试…",

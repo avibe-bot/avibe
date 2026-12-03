@@ -38,7 +38,10 @@ def bot_setup(engine, session, published):
     try:
         bots = BotService(store)
         bot = bots.create_bot(display_name="Research", handle="research")
-        bot = bots.update_bot(bot.handle, reply_while_working=True)
+        from storage.bot_reply_setting import set_enabled
+
+        with engine.begin() as conn:
+            set_enabled(conn, True)
         yield store, bot
     finally:
         store.close()
