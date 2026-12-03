@@ -644,7 +644,12 @@ def _run_restart_job(
                 return None
 
         try:
-            start_options = {'defer_ui_until_service_ready': True} if handoff is not None else {}
+            # A guarded move must get its turn before our own UI takes the
+            # listener lease, even if the ordinary stop was sufficient.
+            order_ui = restart_ui and device_channel_release.SHIPS_V1 and (
+                handoff is not None or device_cutover_handoff.pending_file_move_before_ui()
+            )
+            start_options = {'defer_ui_until_service_ready': True} if order_ui else {}
             started = _start_runtime_processes(start_ui=restart_ui, service_start=service_start, ui_start=ui_start,
                                                **start_options)
             new_pid, ui_pid = started.service_pid, started.ui_pid

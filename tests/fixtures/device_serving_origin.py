@@ -64,8 +64,18 @@ def serving_paired_origin(monkeypatch, config):
             census.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid()])
             with service._shipping_preparation() as prepare:
                 prepare(config)
+        # Existing paired-origin tests must still fail if preparation did not stage.
+        assert prepare.device_staged_generation
+        with serving_prepared_origin(monkeypatch, prepare) as result:
+            yield result
+
+
+@contextmanager
+def serving_prepared_origin(monkeypatch, prepare):
+    """Serve exactly the service preparation that the launcher completed, including deferral."""
+    with ExitStack() as stack:
         controller = _build_controller_double()
-        controller.device_staged_generation = prepare.device_staged_generation
+        controller.device_staged_generation = getattr(prepare, 'device_staged_generation', None)
         if os.name != 'nt':
             # Isolate IPC and keep the pathname below sockaddr_un's limit.
             short = stack.enter_context(tempfile.TemporaryDirectory(prefix='devipc-'))

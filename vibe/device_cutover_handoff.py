@@ -697,9 +697,25 @@ def wait_for_stopped(generations: set[processes.Generation]) -> None:
         raise
 
 
-def service_ready_before_ui(service_pid: int) -> int:
+def pending_file_move_before_ui() -> bool:
+    """Launch ordering only: never a census, a stop decision or permission to migrate."""
+    from core import device_channel_release
+    from storage.device_empty_move import both_siblings_absent
+
+    if not device_channel_release.SHIPS_V1:
+        return False
+    try:
+        registry = paths.get_sqlite_state_path()
+        return not both_siblings_absent(registry) and cut_state(budget_seconds=0) == 'predecessor'
+    except (OSError, sqlite3.Error, CompatibilityEpochError, InvalidCutoverState, admission.CutoverNotReady):
+        # The starting service still resolves the actual files under its locks.
+        return False
+
+
+def service_ready_before_ui(service_pid: int, *, timeout=None) -> int:
     """One ordinary readiness budget, including its bounded database-prep allowance."""
-    pid = runtime.wait_for_service_ready(service_pid, timeout=runtime.SERVICE_SLOW_START_TIMEOUT_SECONDS)
+    pid = runtime.wait_for_service_ready(service_pid, timeout=runtime.SERVICE_SLOW_START_TIMEOUT_SECONDS
+                                         if timeout is None else timeout)
     if pid is None:
         raise _not_ready('Service did not complete its device storage handoff')
     return pid
