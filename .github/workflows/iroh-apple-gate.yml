@@ -16,7 +16,6 @@ on:
     paths:
       - .github/workflows/iroh-apple-gate.yml
       - packaging/iroh-apple/**
-      - scripts/ci_release_backstop.py
       - scripts/cargo_notices.py
       - tests/test_cargo_notices.py
 
