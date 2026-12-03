@@ -1,5 +1,7 @@
 """Test the trusted 4-shard iOS gate (Slice A 284 RC set, dormant guard, shard Node fixture, fail-closed verdict)."""
 from collections import Counter
+from datetime import datetime, timezone
+import gzip
 import hashlib
 import json
 import os
@@ -8,6 +10,7 @@ import plistlib
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 
 import pytest
@@ -2378,3 +2381,453 @@ def test_a_log_that_cannot_be_read_yields_no_notes(tmp_path, monkeypatch, capsys
     for log in (tmp_path / 'missing.log', directory, unreadable):
         assert gate.surface_gate_notices(log, 'AvibeTests') == []
     assert capsys.readouterr().out == ''
+
+
+REAL_SLOW_WAIT_ENDED = (
+    '[popup-test] slow-wait ended: clocks at 2026-12-03T21:57:32.039Z, 304.3 s into the wait; '
+    'background beat 86 at 2026-12-03T21:57:29.057Z lag 0.000 s; '
+    'main-queue beat 86 at 2026-12-03T21:57:29.057Z lag 0.000 s; '
+    'main-actor beat 86 at 2026-12-03T21:57:29.057Z lag 0.000 s; '
+    'cooperative beat 86 at 2026-12-03T21:57:32.038Z lag 2.981 s; '
+    'main-actor-sleep beat 26 at 2026-12-03T21:57:32.038Z lag 301.740 s; '
+    'page loading=false progress=1.00'
+)
+REAL_SLOW_WAIT_WAITING = (
+    '[popup-test] slow-wait still waiting: clocks at 2026-12-03T21:54:27.762Z, 120.0 s into the wait; '
+    'background beat 49 at 2026-12-03T21:54:24.069Z lag 0.000 s; '
+    'main-queue beat 49 at 2026-12-03T21:54:24.070Z lag 0.000 s; '
+    'main-actor beat 49 at 2026-12-03T21:54:24.070Z lag 0.001 s; '
+    'cooperative beat 25 at 2026-12-03T21:52:24.059Z lag 0.000 s (24 later beats unanswered); '
+    'main-actor-sleep beat 25 at 2026-12-03T21:52:25.298Z lag 0.000 s; '
+    'page loading=false progress=1.00'
+)
+EXPECTED_SIMLOG_PREDICATE = (
+    'process == "ScreenTimeSettingsAgent"'
+    ' OR subsystem BEGINSWITH "com.apple.ScreenTimeSettings"'
+    ' OR subsystem CONTAINS "SafeBrowsing"'
+    ' OR process == "dasd"'
+    ' OR (process == "Avibe" AND (category == "ScreenTime" OR subsystem BEGINSWITH "com.apple.WebKit"))'
+)
+
+
+def _stage_collect_shard_0(toy: Path, monkeypatch, *, log_text: str) -> tuple[Path, Path]:
+    """Prepare a sealed shard-0 worker directory reusing the toy plan/evidence."""
+    worker = toy / 'simlog-worker'
+    if worker.exists():
+        shutil.rmtree(worker)
+    (worker / 'gate-input').mkdir(parents=True)
+    products_src = worker / 'products-src'
+    products_src.mkdir()
+    (products_src / 'marker.txt').write_text('ok\n', encoding='utf-8')
+    archive = worker / 'gate-input/products.tgz'
+    with archive.open('wb') as raw_out, gzip.GzipFile(filename='', mode='wb', fileobj=raw_out, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode='w') as tf:
+            info = tf.gettarinfo(str(products_src / 'marker.txt'), arcname='marker.txt')
+            info.mtime = 0
+            with (products_src / 'marker.txt').open('rb') as raw_file:
+                tf.addfile(info, raw_file)
+    archive_sha = sha(archive)
+    plan = json.loads((toy / 'gate-input/plan.json').read_bytes())
+    plan['products'] = archive_sha
+    plan_file = worker / 'gate-input/plan.json'
+    write(plan_file, plan)
+    plan_sha = sha(plan_file)
+    monkeypatch.setenv('PLAN_SHA', plan_sha)
+    monkeypatch.setenv('SIMULATOR_ID', 'toy-device')
+    monkeypatch.setattr(gate, 'toolchain', lambda: plan['toolchain'])
+
+    # Update toy verifier copies so verdict() can verify shard 0 alongside shards 1-3.
+    verifier = toy / 'simlog-verifier'
+    if verifier.exists():
+        shutil.rmtree(verifier)
+    (verifier / 'gate-input').mkdir(parents=True)
+    shutil.copyfile(plan_file, verifier / 'gate-input/plan.json')
+    for idx in range(1, 4):
+        src_dir = toy / 'gate-evidence' / str(idx)
+        dst_dir = verifier / 'gate-evidence' / str(idx)
+        shutil.copytree(src_dir, dst_dir)
+        receipt = json.loads((dst_dir / 'receipt.json').read_bytes())
+        receipt['plan'] = plan_sha
+        receipt['products'] = archive_sha
+        write(dst_dir / 'receipt.json', receipt)
+
+    report = json.loads((toy / f'gate-evidence/0/{APP}.json').read_bytes())
+    head_sha = plan['identity']['source_sha']
+
+    def stub_run(cmd, **kwargs):
+        if cmd == ['git', 'rev-parse', 'HEAD']:
+            return subprocess.CompletedProcess(cmd, 0, stdout=head_sha + '\n')
+        assert cmd == ['xcrun', 'simctl', 'bootstatus', 'toy-device', '-b']
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def stub_run_methods(root, t, row, methods, result, log, temp):
+        result.mkdir()
+        write(result / 'simulated-tree', report)
+        log.write_text(log_text, encoding='utf-8')
+        return subprocess.CompletedProcess([], 0)
+
+    monkeypatch.setattr(subprocess, 'run', stub_run)
+    monkeypatch.setattr(gate.transport, 'run_methods', stub_run_methods)
+    monkeypatch.setattr(gate.transport, 'read_result', lambda path: json.loads((path / 'simulated-tree').read_bytes()))
+    return worker, verifier
+
+
+def _freeze_utc(monkeypatch, instant: datetime) -> None:
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instant if tz is None else instant.astimezone(tz)
+
+    monkeypatch.setattr(gate, 'datetime', FrozenDatetime)
+
+
+def test_slow_wait_simulator_log_is_not_called_without_slow_wait_note(toy, monkeypatch, capsys):
+    worker, _ = _stage_collect_shard_0(toy, monkeypatch, log_text='[gate-notice] ordinary notice: all good\n')
+    popen_calls = []
+    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **kw: popen_calls.append((a, kw)))
+    gate.collect(worker, 0)
+    gate.dump_slow_wait_simulator_log(['ordinary notice: all good'])
+    assert popen_calls == []
+    out = capsys.readouterr().out
+    assert '::group::iOS simulator log' not in out
+    assert 'simulator log read skipped:' not in out
+
+
+def test_slow_wait_notice_runs_one_simulator_log_read_with_exact_args_and_sanitizes_output(toy, monkeypatch, capsys):
+    # Two real slow-wait notices in one collect -> still exactly one simulator log read.
+    log_text = f'[gate-notice] {REAL_SLOW_WAIT_WAITING}\n[gate-notice] {REAL_SLOW_WAIT_ENDED}\n'
+    worker, verifier = _stage_collect_shard_0(toy, monkeypatch, log_text=log_text)
+    # Earliest start: 21:57:32.039Z - 304.3s = 21:52:27.739Z; to 21:58:00Z + 120s margin = 452.261s -> ceil 8m.
+    _freeze_utc(monkeypatch, datetime(2026, 12, 3, 21, 58, 0, tzinfo=timezone.utc))
+
+    real_popen = subprocess.Popen
+    recorded_cmds = []
+    call_order: list[tuple[str, list[str], float | None]] = []
+    payload = (
+        '2026-12-03 21:57:30.000 Df dasd[123] migration burst\n'
+        '::stop-commands::end\n'
+        '::error::injected command\n'
+        '%0A::error::percent encoded\n'
+        '\x1b[31m\x00\x07ScreenTime\tcol2\n'
+    )
+
+    prev_run = subprocess.run
+
+    def tracking_run(cmd, **kwargs):
+        if cmd[:3] == ['xcrun', 'simctl', 'bootstatus']:
+            call_order.append(('bootstatus', list(cmd), kwargs.get('timeout')))
+        return prev_run(cmd, **kwargs)
+
+    def fake_popen(cmd, **kwargs):
+        recorded_cmds.append(cmd)
+        call_order.append(('log_show', list(cmd), None))
+        return real_popen(
+            [sys.executable, '-c', f'import sys; sys.stdout.write({payload!r})'],
+            stdout=kwargs.get('stdout'),
+            stderr=kwargs.get('stderr'),
+        )
+
+    monkeypatch.setattr(subprocess, 'run', tracking_run)
+    monkeypatch.setattr(subprocess, 'Popen', fake_popen)
+    gate.collect(worker, 0)
+
+    expected_log_cmd = [
+        'xcrun', 'simctl', 'spawn', 'toy-device',
+        'log', 'show', '--last', '8m',
+        '--style', 'compact', '--predicate', EXPECTED_SIMLOG_PREDICATE,
+    ]
+    assert recorded_cmds == [expected_log_cmd]
+    assert call_order == [
+        ('bootstatus', ['xcrun', 'simctl', 'bootstatus', 'toy-device', '-b'], None),
+        ('bootstatus', ['xcrun', 'simctl', 'bootstatus', 'toy-device', '-b'], 60),
+        ('log_show', expected_log_cmd, None),
+    ]
+    lines = capsys.readouterr().out.splitlines()
+    start = lines.index('::group::iOS simulator log during a slow-wait (best effort)')
+    end = lines.index('::endgroup::')
+    stop_line = lines[start + 1]
+    resume_line = lines[end - 1]
+    assert stop_line.startswith('::stop-commands::slow-wait-simlog-')
+    token = stop_line.removeprefix('::stop-commands::')
+    assert len(token) >= len('slow-wait-simlog-') + 32
+    assert resume_line == f'::{token}::'
+
+    # Simulate GitHub Actions runner command parsing (TrimStart() before "::").
+    active_stop: str | None = None
+    parsed_commands: list[str] = []
+    for raw_line in lines[start:end + 1]:
+        trimmed = raw_line.lstrip()
+        if not trimmed.startswith('::'):
+            continue
+        if active_stop is not None:
+            if trimmed == f'::{active_stop}::':
+                parsed_commands.append(trimmed)
+                active_stop = None
+            continue
+        parsed_commands.append(trimmed)
+        if trimmed.startswith('::stop-commands::'):
+            active_stop = trimmed.removeprefix('::stop-commands::')
+    assert active_stop is None
+    assert parsed_commands == [
+        '::group::iOS simulator log during a slow-wait (best effort)',
+        f'::stop-commands::{token}',
+        f'::{token}::',
+        '::endgroup::',
+    ]
+
+    body = lines[start + 2:end - 1]
+    assert len(body) == 6  # 1 header + 5 log lines
+    assert all(line.startswith('  ') for line in body)
+    assert '--last 8m' in body[0]
+    assert 'dropped_bytes=0' in body[0] and 'dropped_lines=0' in body[0]
+    assert EXPECTED_SIMLOG_PREDICATE in body[0]
+    assert '  ::stop-commands::end' in body
+    assert '  ::error::injected command' in body
+    assert '  %0A::error::percent encoded' in body
+    assert '  [31mScreenTime col2' in body
+    assert all(not re.search(r'[\x00-\x1f\x7f-\x9f]', line) for line in body)
+
+    # Receipt and verdict stay valid.
+    shutil.copytree(worker / 'gate-evidence/0', verifier / 'gate-evidence/0')
+    assert gate.verdict(verifier)['passed_count'] == 4
+
+    # Window fallback (unparseable -> 30m) and cap (>45m -> 45m), plus fresh stop token.
+    recorded_cmds.clear()
+    gate.dump_slow_wait_simulator_log(['[popup-test] slow-wait without parseable clock'])
+    assert recorded_cmds[-1][6:8] == ['--last', '30m']
+    second_out = capsys.readouterr().out.splitlines()
+    second_stop = next(line for line in second_out if line.startswith('::stop-commands::'))
+    assert second_stop != stop_line
+
+    _freeze_utc(monkeypatch, datetime(2026, 12, 3, 23, 30, 0, tzinfo=timezone.utc))
+    recorded_cmds.clear()
+    gate.dump_slow_wait_simulator_log([REAL_SLOW_WAIT_ENDED])
+    assert recorded_cmds[-1][6:8] == ['--last', '45m']
+
+
+def test_slow_wait_simulator_log_truncates_to_tail_and_caps_line_length(monkeypatch, capsys):
+    monkeypatch.setenv('SIMULATOR_ID', 'toy-device')
+    monkeypatch.setattr(
+        subprocess, 'run',
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=b'', stderr=b''),
+    )
+    real_popen = subprocess.Popen
+
+    # 1. Line cap (450 lines -> keep last 400; 700-char line cut to 600 chars).
+    def popen_many_lines(cmd, **kwargs):
+        script = (
+            'for i in range(449):\n'
+            '    print(f"line-{i:03d}")\n'
+            'print("line-449-" + "x" * 700)\n'
+        )
+        return real_popen([sys.executable, '-c', script], stdout=kwargs.get('stdout'), stderr=kwargs.get('stderr'))
+
+    monkeypatch.setattr(subprocess, 'Popen', popen_many_lines)
+    gate.dump_slow_wait_simulator_log([REAL_SLOW_WAIT_ENDED])
+    lines = capsys.readouterr().out.splitlines()
+    start = lines.index('::group::iOS simulator log during a slow-wait (best effort)')
+    end = lines.index('::endgroup::')
+    header, *log_lines = lines[start + 2:end - 1]
+    assert 'dropped_bytes=0' in header and 'dropped_lines=50' in header
+    assert len(log_lines) == 400
+    assert log_lines[0] == '  line-050'
+    assert log_lines[-1].startswith('  line-449-')
+    assert len(log_lines[-1]) == 2 + 600
+    assert all('line-049' not in line for line in log_lines)
+
+    # 2. Byte cap (> 256 KB -> keep tail bytes covering unfreeze).
+    def popen_many_bytes(cmd, **kwargs):
+        script = (
+            'import sys\n'
+            'sys.stdout.write("HEAD-DROP-MARKER\\n")\n'
+            'sys.stdout.write(("A" * 1023 + "\\n") * 300)\n'
+            'sys.stdout.write("UNFREEZE-TAIL-MARKER\\n")\n'
+        )
+        return real_popen([sys.executable, '-c', script], stdout=kwargs.get('stdout'), stderr=kwargs.get('stderr'))
+
+    monkeypatch.setattr(subprocess, 'Popen', popen_many_bytes)
+    gate.dump_slow_wait_simulator_log([REAL_SLOW_WAIT_ENDED])
+    lines = capsys.readouterr().out.splitlines()
+    start = lines.index('::group::iOS simulator log during a slow-wait (best effort)')
+    end = lines.index('::endgroup::')
+    header, *log_lines = lines[start + 2:end - 1]
+    match = re.search(r'dropped_bytes=(\d+)', header)
+    assert match and int(match.group(1)) > 0
+    assert log_lines[-1] == '  UNFREEZE-TAIL-MARKER'
+    assert all('HEAD-DROP-MARKER' not in line for line in log_lines)
+
+
+@pytest.mark.parametrize('failure', ['timeout', 'nonzero', 'empty', 'exception'])
+def test_slow_wait_simulator_log_failure_is_best_effort_and_preserves_receipt_and_verdict(
+    toy, monkeypatch, capsys, failure,
+):
+    # Baseline receipt without slow-wait notice.
+    baseline_worker, _ = _stage_collect_shard_0(toy, monkeypatch, log_text='[gate-notice] normal note\n')
+    baseline_out = baseline_worker / 'gh-output'
+    monkeypatch.setenv('GITHUB_OUTPUT', str(baseline_out))
+    gate.collect(baseline_worker, 0)
+    baseline_receipt = (baseline_worker / 'gate-evidence/0/receipt.json').read_bytes()
+    baseline_gh_out = baseline_out.read_text(encoding='utf-8')
+    capsys.readouterr()
+
+    # Now run collect with a slow-wait notice and the injected simulator log failure.
+    worker, verifier = _stage_collect_shard_0(toy, monkeypatch, log_text=f'[gate-notice] {REAL_SLOW_WAIT_ENDED}\n')
+    gh_out = worker / 'gh-output'
+    monkeypatch.setenv('GITHUB_OUTPUT', str(gh_out))
+    real_popen = subprocess.Popen
+
+    if failure == 'timeout':
+        monkeypatch.setattr(gate, 'SLOW_WAIT_LOG_TIMEOUT_S', 0.2)
+        monkeypatch.setattr(
+            subprocess, 'Popen',
+            lambda cmd, **kw: real_popen(
+                [sys.executable, '-c', 'import time; time.sleep(10)'],
+                stdout=kw.get('stdout'), stderr=kw.get('stderr'),
+            ),
+        )
+        expected_reason = 'timed out'
+    elif failure == 'nonzero':
+        monkeypatch.setattr(
+            subprocess, 'Popen',
+            lambda cmd, **kw: real_popen(
+                [sys.executable, '-c', 'import sys; sys.stderr.write("simctl failed\\n"); sys.exit(2)'],
+                stdout=kw.get('stdout'), stderr=kw.get('stderr'),
+            ),
+        )
+        expected_reason = 'exit 2'
+    elif failure == 'empty':
+        monkeypatch.setattr(
+            subprocess, 'Popen',
+            lambda cmd, **kw: real_popen(
+                [sys.executable, '-c', ''],
+                stdout=kw.get('stdout'), stderr=kw.get('stderr'),
+            ),
+        )
+        expected_reason = 'empty output'
+    else:
+        def raise_exc(cmd, **kw):
+            raise FileNotFoundError('xcrun not found')
+
+        monkeypatch.setattr(subprocess, 'Popen', raise_exc)
+        expected_reason = 'FileNotFoundError'
+
+    gate.collect(worker, 0)
+    out = capsys.readouterr().out
+    skipped_lines = [line for line in out.splitlines() if line.startswith('simulator log read skipped: ')]
+    assert len(skipped_lines) == 1
+    assert expected_reason in skipped_lines[0]
+    assert '::group::iOS simulator log' not in out
+
+    # Receipt, GITHUB_OUTPUT, and verdict are completely unaffected.
+    assert (worker / 'gate-evidence/0/receipt.json').read_bytes() == baseline_receipt
+    assert gh_out.read_text(encoding='utf-8') == baseline_gh_out
+    shutil.copytree(worker / 'gate-evidence/0', verifier / 'gate-evidence/0')
+    assert gate.verdict(verifier)['passed_count'] == 4
+
+
+@pytest.mark.parametrize('boot_failure', ['nonzero', 'timeout', 'exception'])
+def test_slow_wait_simulator_log_bootstatus_failure_still_attempts_read_and_preserves_receipt_and_verdict(
+    toy, monkeypatch, capsys, boot_failure,
+):
+    baseline_worker, _ = _stage_collect_shard_0(toy, monkeypatch, log_text='[gate-notice] normal note\n')
+    gate.collect(baseline_worker, 0)
+    baseline_receipt = (baseline_worker / 'gate-evidence/0/receipt.json').read_bytes()
+    capsys.readouterr()
+
+    worker, verifier = _stage_collect_shard_0(toy, monkeypatch, log_text=f'[gate-notice] {REAL_SLOW_WAIT_ENDED}\n')
+    prev_run = subprocess.run
+    real_popen = subprocess.Popen
+    boot_calls = 0
+    log_calls = []
+
+    def failing_dump_bootstatus(cmd, **kwargs):
+        nonlocal boot_calls
+        if cmd[:3] == ['xcrun', 'simctl', 'bootstatus']:
+            boot_calls += 1
+            if boot_calls >= 2:  # 1st is collect's pre-target check; 2nd is dump_slow_wait_simulator_log's best-effort check.
+                if boot_failure == 'nonzero':
+                    return subprocess.CompletedProcess(cmd, 1, stdout=b'', stderr=b'device shutdown\n')
+                if boot_failure == 'timeout':
+                    raise subprocess.TimeoutExpired(cmd, kwargs.get('timeout', 60))
+                raise OSError('simctl unavailable')
+        return prev_run(cmd, **kwargs)
+
+    def fake_popen(cmd, **kwargs):
+        log_calls.append(cmd)
+        return real_popen(
+            [sys.executable, '-c', 'print("still read log line")'],
+            stdout=kwargs.get('stdout'),
+            stderr=kwargs.get('stderr'),
+        )
+
+    monkeypatch.setattr(subprocess, 'run', failing_dump_bootstatus)
+    monkeypatch.setattr(subprocess, 'Popen', fake_popen)
+    gate.collect(worker, 0)
+
+    out = capsys.readouterr().out
+    assert boot_calls == 2
+    assert len(log_calls) == 1
+    assert 'simulator log read skipped: bootstatus ' in out
+    assert '::group::iOS simulator log during a slow-wait (best effort)' in out
+    assert '  still read log line' in out
+    assert (worker / 'gate-evidence/0/receipt.json').read_bytes() == baseline_receipt
+    shutil.copytree(worker / 'gate-evidence/0', verifier / 'gate-evidence/0')
+    assert gate.verdict(verifier)['passed_count'] == 4
+
+
+def test_slow_wait_simulator_log_runs_once_right_after_first_target_when_two_targets_report_slow_wait(
+    toy, monkeypatch, capsys,
+):
+    worker, _ = _stage_collect_shard_0(toy, monkeypatch, log_text='')
+    # Override shard 0 assignment so it runs BOTH targets (APP then UI).
+    plan_file = worker / 'gate-input/plan.json'
+    plan = json.loads(plan_file.read_bytes())
+    plan['assignment']['shards'][0] = [A, B]
+    plan['assignment']['shards'][1] = []
+    write(plan_file, plan)
+    monkeypatch.setenv('PLAN_SHA', sha(plan_file))
+    monkeypatch.setattr(gate.Policy, 'select', lambda self, *a, **kw: plan['assignment'])
+
+    app_report = json.loads((toy / f'gate-evidence/0/{APP}.json').read_bytes())
+    ui_report = json.loads((toy / f'gate-evidence/1/{UI}.json').read_bytes())
+    reports = {APP: app_report, UI: ui_report}
+
+    timeline: list[tuple[str, str]] = []
+    prev_run = subprocess.run
+    real_popen = subprocess.Popen
+
+    def tracking_run(cmd, **kwargs):
+        if cmd[:3] == ['xcrun', 'simctl', 'bootstatus'] and kwargs.get('timeout') is not None:
+            timeline.append(('dump_bootstatus', cmd[3]))
+        return prev_run(cmd, **kwargs)
+
+    def stub_run_methods(root, t, row, methods, result, log, temp):
+        timeline.append(('run_methods', t))
+        result.mkdir()
+        write(result / 'simulated-tree', reports[t])
+        log.write_text(f'[gate-notice] {REAL_SLOW_WAIT_ENDED}\n', encoding='utf-8')
+        return subprocess.CompletedProcess([], 0)
+
+    def fake_popen(cmd, **kwargs):
+        timeline.append(('dump_log_show', cmd[3]))
+        return real_popen(
+            [sys.executable, '-c', 'print("first-target-simlog")'],
+            stdout=kwargs.get('stdout'),
+            stderr=kwargs.get('stderr'),
+        )
+
+    monkeypatch.setattr(subprocess, 'run', tracking_run)
+    monkeypatch.setattr(gate.transport, 'run_methods', stub_run_methods)
+    monkeypatch.setattr(subprocess, 'Popen', fake_popen)
+
+    gate.collect(worker, 0)
+    assert timeline == [
+        ('run_methods', APP),
+        ('dump_bootstatus', 'toy-device'),
+        ('dump_log_show', 'toy-device'),
+        ('run_methods', UI),
+    ]
+    out = capsys.readouterr().out
+    assert out.count('::group::iOS simulator log during a slow-wait (best effort)') == 1
+
+
