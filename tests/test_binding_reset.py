@@ -340,18 +340,26 @@ def test_worker_finishes_authorized_reset_including_private_health_store(reset_h
         assert len(calls) == 1  # no new caller or issuer redemption
         url = '/api/devices/fixture-phone/health'
         origin = 'http://127.0.0.1:5123'
-        reply = ui_server.app.test_client().get(url, base_url=origin)
-        assert reply.status_code == 403 and reply.get_json() == {'error': 'device_access_forbidden'}
-        # The HTTP route can already refuse the blank binding. Verify its own
-        # Health admission also refuses the actual direct caller under the marker.
+        # Inspect the independently enforced Health guard inside the actual GET.
+        # A separate test_request_context has a synthetic peer, not this caller.
         from storage.device_functions import DeviceError
-        with ui_server.app.test_request_context(url, base_url=origin):
-            assert ui_server.enforce_remote_access_cookie() is None
-            viewer = ui_server._device_viewer()
-            assert viewer is not None and viewer[2] and viewer[3] is None
+        real_viewer = ui_server._device_viewer
+        denials = []
+
+        def observe_viewer():
+            viewer = real_viewer()
+            assert viewer is not None and viewer[0] == '' and viewer[2] and viewer[3] is None
+            assert ui_server._is_direct_loopback_connection()
             with pytest.raises(DeviceError) as refusal, ui_server._device_health_access(viewer):
                 pytest.fail('pending reset admitted Health detail')
-            assert refusal.value.code == 'device_access_forbidden'
+            denials.append(refusal.value.code)
+            return viewer
+
+        with monkeypatch.context() as observation:
+            observation.setattr(ui_server, '_device_viewer', observe_viewer)
+            reply = ui_server.app.test_client().get(url, base_url=origin)
+        assert reply.status_code == 403 and reply.get_json() == {'error': 'device_access_forbidden'}
+        assert denials == ['device_access_forbidden']
 
     if retry_before_move:
         assert remote._drive_pending_pairing() == (True, 60)
