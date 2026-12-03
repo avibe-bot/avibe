@@ -26,7 +26,8 @@ DEFAULT_QUERY_STEP_LIMIT = 250_000
 # of a query result carry it); names/policy live behind the proper Vaults API/CLI.
 # Sibling vault tables (requests/links/grants/audit) stay queryable for inspection.
 # Normalized historical ACL evidence is internal to the authorized audit reader.
-_DENIED_TABLES = frozenset({"vault_secrets", "vault_audit_access_snapshots", "remote_account_refs",
+# Configured assistant commands are settings-only, not Agent-visible query data.
+_DENIED_TABLES = frozenset({"configured_assistants", "vault_secrets", "vault_audit_access_snapshots", "remote_account_refs",
                             "remote_account_revocations", "remote_account_pairings", "device_health_owner_checks",
                             "remote_signout_receipts", "remote_signout_items",
                             "remote_signout_receipt_roles",

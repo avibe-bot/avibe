@@ -211,6 +211,137 @@ enum WebKitReadiness {
             + "route=\(app.route), account=\(account), instances=\(instances); "
             + requests.summary()
     }
+
+    // One answer of WebKit, within a web content launch's time, and the page
+    // load that brings up a store before it is asked anything. Shared by the
+    // tests that ask a `WKWebsiteDataStore`'s cookie store directly: such a
+    // store, fresh and with no WebView loaded in it, has gone minutes without
+    // answering on the CI simulator (runs 46658921567, 47012910016,
+    // 47028535877; #4799). Inside the enum, not an extension of it: the PR
+    // test router treats an extension in a shared helper as a possible suite.
+
+    /// What a test is waiting for when WebKit's cookie store has not
+    /// answered it within a web content launch's time.
+    struct CookieStoreSilent: Error, CustomStringConvertible {
+        let asked: String
+        var description: String {
+            "WebKit's cookie store did not answer \(asked) within \(WebKitReadiness.webContentLaunch)"
+        }
+    }
+
+    /// What a test is waiting for when WebKit has not finished an operation
+    /// within a web content launch's time.
+    struct WebKitSilent: Error, CustomStringConvertible {
+        let message: String
+        var description: String { message }
+    }
+
+    @MainActor
+    private final class FirstAnswer<Value: Sendable> {
+        var continuation: CheckedContinuation<Value?, Never>?
+
+        func settle(_ value: Value?) {
+            continuation?.resume(returning: value)
+            continuation = nil
+        }
+    }
+
+    @MainActor
+    static func withinLaunch<Value: Sendable>(
+        onTimeout error: Error,
+        _ ask: (@escaping @MainActor @Sendable (Value) -> Void) -> Void
+    ) async throws -> Value {
+        let first = FirstAnswer<Value>()
+        let value: Value? = await withCheckedContinuation { continuation in
+            first.continuation = continuation
+            let timer = Task { @MainActor in
+                guard (try? await Task.sleep(for: WebKitReadiness.webContentLaunch)) != nil else {
+                    return
+                }
+                first.settle(nil)
+            }
+            ask {
+                timer.cancel()
+                first.settle($0)
+            }
+        }
+        guard let value else {
+            throw error
+        }
+        return value
+    }
+
+    /// One answer of a WebKit cookie store, or `CookieStoreSilent` naming
+    /// what was asked: a store that stops answering ends the test with its
+    /// name instead of holding it to the execution allowance.
+    @MainActor
+    static func answer<Value: Sendable>(
+        _ asked: String,
+        _ ask: (@escaping @MainActor @Sendable (Value) -> Void) -> Void
+    ) async throws -> Value {
+        try await withinLaunch(onTimeout: CookieStoreSilent(asked: asked), ask)
+    }
+
+    /// Loads a trivial page in a `WKWebsiteDataStore` so WebKit brings up the
+    /// store's networking session before any cookie IPC, matching production
+    /// order (`InstanceSessionCopy`: the client copies after its document has
+    /// loaded, and the account store already has a live page). The page is
+    /// HTML given with a base URL: nothing is fetched. The caller holds the
+    /// returned WebView for as long as it asks the store anything.
+    @MainActor
+    final class StoreActivation: NSObject, WKNavigationDelegate {
+        private var finish: (@MainActor @Sendable (Result<Void, Error>) -> Void)?
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation?) {
+            finish?(.success(()))
+            finish = nil
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation?, withError error: Error) {
+            finish?(.failure(error))
+            finish = nil
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFailProvisionalNavigation navigation: WKNavigation?,
+            withError error: Error
+        ) {
+            finish?(.failure(error))
+            finish = nil
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            finish?(.failure(WebKitSilent(message: "WebKit's web content process terminated during store activation")))
+            finish = nil
+        }
+
+        static func activate(
+            _ store: WKWebsiteDataStore,
+            named label: String,
+            baseURL: URL
+        ) async throws -> WKWebView {
+            let configuration = WKWebViewConfiguration()
+            configuration.websiteDataStore = store
+            let webView = WKWebView(frame: .zero, configuration: configuration)
+            let delegate = StoreActivation()
+            webView.navigationDelegate = delegate
+            defer {
+                webView.navigationDelegate = nil
+                _ = delegate
+            }
+            let result: Result<Void, Error> = try await WebKitReadiness.withinLaunch(
+                onTimeout: WebKitSilent(
+                    message: "WebKit did not load the activation page for the \(label) store within \(WebKitReadiness.webContentLaunch)"
+                )
+            ) { done in
+                delegate.finish = done
+                webView.loadHTMLString("<!doctype html><title>ready</title>", baseURL: baseURL)
+            }
+            try result.get()
+            return webView
+        }
+    }
 }
 
 /// Only fixture metadata, never request bodies, headers, query strings or

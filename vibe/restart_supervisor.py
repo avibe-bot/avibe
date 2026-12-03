@@ -173,6 +173,8 @@ def _write_status(payload: dict) -> None:
             "installed_and_running" if status["ok"] else "installed_restart_blocked",
             installed, installed if status["ok"] else outcome["running_version"],
         )
+        if refusal := status.get("startup_refusal"):
+            status["upgrade_result"]["startup_refusal"] = refusal
     path = runtime.get_restart_status_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     runtime.write_json(path, status)
@@ -517,7 +519,17 @@ def _run_restart_job(
                     restart_ui = True
                     payload['scope'] = 'all'
             except Exception as exc:
-                return fail(f'device storage startup check failed: {exc}', 3, started_at=restart_started_at)
+                technical = f'device storage startup check failed: {exc}'
+                try:
+                    from vibe.device_start_messages import format_cut_state_exception
+
+                    sentence = format_cut_state_exception(exc)
+                except Exception as fmt_exc:
+                    write(f'device startup message formatting failed: {fmt_exc}')
+                    sentence = None
+                if sentence is not None:
+                    write(technical)
+                return fail(sentence or technical, 3, started_at=restart_started_at)
         provenance = desktop_caller_provenance()
         refusal = runtime.desktop_provenance_refusal(include_ui=restart_ui, runtime_ids=provenance)
         if refusal is not None:
@@ -535,7 +547,19 @@ def _run_restart_job(
         except runtime.DesktopRuntimeClaimRefused as exc:
             return fail(f"restart refused: {exc}", 3, started_at=restart_started_at)
         except Exception as exc:
-            return fail(f"stop runtime failed: {exc}", 2, started_at=restart_started_at)
+            technical = f"stop runtime failed: {exc}"
+            if handoff is not None:
+                try:
+                    from vibe.device_start_messages import matched_handoff_message
+
+                    sentence = matched_handoff_message(os.getpid(), payload.get("supervisor_start_token"))
+                except Exception as fmt_exc:
+                    write(f"device startup refusal lookup failed: {fmt_exc}")
+                    sentence = None
+                if sentence is not None:
+                    write(technical)
+                    return fail(sentence, 2, started_at=restart_started_at)
+            return fail(technical, 2, started_at=restart_started_at)
         stage_durations.update(ui_timings)
         record_duration("stop_ui_total_seconds", stop_ui_seconds)
         record_duration("stop_service_seconds", stop_service_seconds)
@@ -566,7 +590,17 @@ def _run_restart_job(
             try:
                 handoff.wait_for_stopped(stopped_generations)
             except Exception as exc:
-                return fail(f'previous device process exit not established: {exc}', 2, started_at=restart_started_at)
+                technical = f'previous device process exit not established: {exc}'
+                try:
+                    from vibe.device_start_messages import matched_handoff_message
+
+                    sentence = matched_handoff_message(os.getpid(), payload.get("supervisor_start_token"))
+                except Exception as fmt_exc:
+                    write(f'device startup refusal lookup failed: {fmt_exc}')
+                    sentence = None
+                if sentence is not None:
+                    write(technical)
+                return fail(sentence or technical, 2, started_at=restart_started_at)
         wait_lock_release_started_at = time.monotonic()
         if not _wait_for_service_lock_release():
             mark_duration("wait_service_lock_release_seconds", wait_lock_release_started_at)
@@ -588,6 +622,27 @@ def _run_restart_job(
             runtime.roll_back_start(service_start, ui_start)
             return fail(f"restart refused: {exc}", 3, started_at=restart_started_at)
 
+        start_since = time.time()
+
+        def recorded_start_failure(pid: int | None) -> dict | None:
+            if not pid:
+                return None
+            failure = runtime.service_start_failure(pid, since=start_since)
+            if failure and (refusal := failure.get("startup_refusal")):
+                payload["startup_refusal"] = refusal
+            return failure
+
+        def matched_start_refusal(pid: int | None):
+            if not device_channel_release.SHIPS_V1 or (launch := service_start.launch) is None or launch.pid != pid:
+                return None
+            try:
+                from vibe.device_start_messages import refused_start_result
+
+                return refused_start_result(pid=launch.pid, writer_start=launch.writer_start, since=launch.since)
+            except Exception as fmt_exc:
+                write(f"device startup refusal lookup failed: {fmt_exc}")
+                return None
+
         try:
             start_options = {'defer_ui_until_service_ready': True} if handoff is not None else {}
             started = _start_runtime_processes(start_ui=restart_ui, service_start=service_start, ui_start=ui_start,
@@ -596,7 +651,14 @@ def _run_restart_job(
         except runtime.DesktopRuntimeClaimRefused as exc:
             return refuse_start(exc)
         except Exception as exc:
-            return fail(f"start runtime failed: {exc}", 1, started_at=restart_started_at)
+            technical = f"start runtime failed: {exc}"
+            if (failure := recorded_start_failure(service_start.pid)) and "startup_refusal" in failure:
+                return fail(failure["detail"], 1, started_at=restart_started_at)
+            if (start_refusal := matched_start_refusal(service_start.pid)) is not None:
+                write(technical)
+                runtime.write_status("error", start_refusal.message, service_start.pid, ui_start.pid)
+                return fail(start_refusal.message, 1, started_at=restart_started_at)
+            return fail(technical, 1, started_at=restart_started_at)
         mark_duration("start_runtime_seconds", start_runtime_started_at)
 
         service_status = runtime.read_status()
@@ -604,11 +666,15 @@ def _run_restart_job(
             new_pid = _service_pid_from_status(_read_starting_service_status())
             service_status = runtime.read_status()
         if not new_pid or not runtime.pid_alive(new_pid):
-            failure = runtime.service_start_failure(new_pid) if new_pid else None
-            return fail(
-                failure["detail"] if failure else "start runtime completed but service pid is not alive",
-                3, started_at=restart_started_at,
-            )
+            failure = recorded_start_failure(new_pid)
+            if failure is not None:
+                return fail(failure["detail"], 3, started_at=restart_started_at)
+            technical = "start runtime completed but service pid is not alive"
+            if (start_refusal := matched_start_refusal(new_pid)) is not None:
+                write(technical)
+                runtime.write_status("error", start_refusal.message, new_pid, _live_ui_pid(ui_pid))
+                return fail(start_refusal.message, 3, started_at=restart_started_at)
+            return fail(technical, 3, started_at=restart_started_at)
         if not runtime.service_pid_recorded(new_pid):
             write(f"start runtime returned while service pid={new_pid} is still acquiring its lock")
         wait_lock_started_at = time.monotonic()
@@ -633,9 +699,14 @@ def _run_restart_job(
         if resolved_pid is None:
             mark_duration("wait_service_lock_seconds", wait_lock_started_at)
             error = f"service pid {new_pid} did not finish starting"
-            failure = runtime.service_start_failure(new_pid)
-            if failure is not None and not runtime.pid_alive(new_pid):
+            alive = runtime.pid_alive(new_pid)
+            failure = None if alive else recorded_start_failure(new_pid)
+            if failure is not None:
                 error = failure["detail"]
+                runtime.write_status("error", error, new_pid, _live_ui_pid(ui_pid))
+            elif not runtime.pid_alive(new_pid) and (start_refusal := matched_start_refusal(new_pid)) is not None:
+                write(error)
+                error = start_refusal.message
                 runtime.write_status("error", error, new_pid, _live_ui_pid(ui_pid))
             elif runtime.pid_alive(new_pid) and runtime.service_instance_migrating(new_pid):
                 error = (

@@ -115,15 +115,14 @@ def exercise(home, role, guard=None):
         source = cut.verify_sealed_source(guard=guard)
         ack = json.loads((home/'last-ack.json').read_text())
         assert ack == {'accepted_seq':21, 'received_at':'2026-11-18T10:00:00+00:00'}
-        for path in (source.private, source.baseline/'private.sqlite3'):
-            with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as db:
-                assert db.execute('SELECT device_seq FROM device_private_devices').fetchall() == [(ack['accepted_seq'],)]
-                assert db.execute('SELECT metric,synced_at FROM device_private_metric_sync').fetchall() == [('steps',ack['received_at'])]
-                days = db.execute('SELECT day,item,received_at FROM device_private_health_days ORDER BY day').fetchall()
-                assert [(d,json.loads(i)['value']) for d,i,_ in days] == [('2026-11-17',{'count':987654321}),
-                                                                           ('2026-11-18',{'count':21})]
-                assert days[-1][2] == ack['received_at']
-                assert not db.execute("SELECT 1 FROM device_private_accesses WHERE caller='spill'").fetchone()
+        with closing(sqlite3.connect(source.private.as_uri()+'?mode=ro', uri=True)) as db:
+            assert db.execute('SELECT device_seq FROM device_private_devices').fetchall() == [(ack['accepted_seq'],)]
+            assert db.execute('SELECT metric,synced_at FROM device_private_metric_sync').fetchall() == [('steps',ack['received_at'])]
+            days = db.execute('SELECT day,item,received_at FROM device_private_health_days ORDER BY day').fetchall()
+            assert [(d,json.loads(i)['value']) for d,i,_ in days] == [('2026-11-17',{'count':987654321}),
+                                                                       ('2026-11-18',{'count':21})]
+            assert days[-1][2] == ack['received_at']
+            assert not db.execute("SELECT 1 FROM device_private_accesses WHERE caller='spill'").fetchone()
         return
     if role == 'v1-off-read':
         from core import device_channel_release
@@ -171,19 +170,23 @@ def exercise(home, role, guard=None):
             seal_main(guard, stamp=False)
             return
         if role == 'pair-copy-interrupt':
-            connect = cut._connect
-            class MidCopy(sqlite3.Connection):
-                def backup(self, dest):
-                    super().backup(dest, pages=1, progress=lambda *_: os._exit(73))
-            def interrupted(path, mode):
-                if path == mobile_store.mobile_store_path() and mode == 'ro':
-                    return sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, factory=MidCopy)
-                return connect(path, mode)
-            cut._connect = interrupted
+            from storage import device_evidence_slice as fmt
+            original = fmt.extract
+            def interrupted(role, *args):
+                result = original(role, *args)
+                if role == 'private':
+                    os._exit(73)
+                return result
+            fmt.extract = interrupted
         elif role == 'pair-copy-published':
-            cut._verify_pair = lambda *_: os._exit(74)
+            from storage import mobile_store_file
+            rename = mobile_store_file.rename_exclusive
+            def crash_after_rename(stage, path):
+                rename(stage, path)
+                os._exit(74)
+            mobile_store_file.rename_exclusive = crash_after_rename
         elif role == 'pair-copy-resume':
-            cut._backup = lambda *_: sys.exit('re-copied a published pair')
+            cut._capture = lambda *_: sys.exit('rebuilt a published slice')
         else:
             raise AssertionError(role)
         cut.verify_sealed_source(guard=guard)
@@ -243,10 +246,10 @@ def exercise(home, role, guard=None):
         if role == 'empty':
             assert source.private is None and not (source.baseline / 'private.sqlite3').exists()
             return
-        with closing(sqlite3.connect(source.baseline / 'main.sqlite3')) as reg:
+        with closing(sqlite3.connect(source.main)) as reg:
             assert reg.execute("SELECT claim_state FROM device_sealed_system_schedule_attempts "
                                "WHERE operation_id='sample'").fetchone() == ('claimed',)
-        with closing(sqlite3.connect(source.baseline / 'private.sqlite3')) as db:
+        with closing(sqlite3.connect(source.private)) as db:
             assert db.execute('SELECT device_seq FROM device_private_devices WHERE revoked_at IS NULL').fetchone() == (21,)
         from tests.test_mobile_health import upload_payload
         store = source.mobile_store()

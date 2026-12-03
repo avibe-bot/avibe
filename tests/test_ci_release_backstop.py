@@ -1,14 +1,29 @@
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
+import json
 import re
+import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock, call
+from urllib.error import HTTPError, URLError
 
 import pytest
 import yaml
 
 from scripts import ci_release_backstop as gate
+from scripts import ios_candidate_proof as ios_proof
+
+LEGACY_IOS_SHELL_CONTENT = {
+    "type": "file",
+    "encoding": "base64",
+    "content": base64.b64encode(
+        b"name: ios-shell\non:\n  workflow_call:\njobs:\n  simulator:\n    runs-on: xcode-27\n"
+    ).decode("ascii"),
+}
 
 
 TAG = "v4.2.0"
@@ -47,6 +62,14 @@ class FakeApi:
         self.runs_unreadable = runs_unreadable
         self.calls: list[tuple[str, dict[str, str | int] | None]] = []
 
+    def get_optional(self, path: str, *, query: dict[str, str | int] | None = None) -> Any | None:
+        self.calls.append((path, query))
+        if path == f"contents/{ios_proof.IOS_GATE_WORKFLOW_PATH}":
+            return None
+        if path == f"contents/{ios_proof.IOS_SHELL_WORKFLOW_PATH}":
+            return LEGACY_IOS_SHELL_CONTENT
+        return self.get(path, query=query)
+
     def get(self, path: str, *, query: dict[str, str | int] | None = None) -> Any:
         self.calls.append((path, query))
         if path.startswith("git/ref/tags/"):
@@ -71,9 +94,10 @@ class FakeApi:
         if path.startswith("actions/runs/") and path.endswith("/jobs"):
             run_id = int(path.split("/")[2])
             assert query is not None
-            if query["page"] == 1:
-                return {"jobs": self.jobs.get(run_id, [])}
-            return {"jobs": []}
+            rows = self.jobs.get(run_id, [])
+            size = int(query["per_page"])
+            start = (int(query["page"]) - 1) * size
+            return {"total_count": len(rows), "jobs": rows[start:start + size]}
         raise AssertionError(f"unexpected GitHub API path: {path}")
 
 
@@ -99,8 +123,18 @@ def _run(
     }
 
 
-def _job(*, conclusion: str | None = "success", status: str = "completed", name: str = gate.TERMINAL_JOB) -> dict[str, Any]:
-    return {"name": name, "status": status, "conclusion": conclusion}
+def _job(
+    *,
+    conclusion: str | None = "success",
+    status: str = "completed",
+    name: str = gate.TERMINAL_JOB,
+    job_id: int = 1,
+) -> dict[str, Any]:
+    return {"id": job_id, "name": name, "status": status, "conclusion": conclusion}
+
+
+def _green_jobs() -> list[dict[str, Any]]:
+    return [_job(job_id=1), _job(name=ios_proof.LEGACY_IOS_JOB, job_id=2)]
 
 
 def _pull(**overrides: Any) -> dict[str, Any]:
@@ -148,7 +182,7 @@ def _rc_api(**overrides: Any) -> FakeApi:
 
 
 def test_prove_backstop_resolves_annotated_tag_and_exact_successful_run() -> None:
-    api = FakeApi(runs=[_run()], jobs={1: [_job()]})
+    api = FakeApi(runs=[_run()], jobs={1: _green_jobs()})
 
     proof = gate.prove_backstop(api, tag=TAG)
 
@@ -171,7 +205,7 @@ def test_prove_backstop_resolves_annotated_tag_and_exact_successful_run() -> Non
     ids=["failed-run", "cancelled-run", "wrong-event", "wrong-ref", "wrong-sha"],
 )
 def test_prove_backstop_rejects_non_exact_or_unsuccessful_runs(run_kwargs: dict[str, Any]) -> None:
-    api = FakeApi(runs=[_run(**run_kwargs)], jobs={1: [_job()]})
+    api = FakeApi(runs=[_run(**run_kwargs)], jobs={1: _green_jobs()})
 
     with pytest.raises(gate.ReleaseBackstopError, match="wait for or re-run the full backstop"):
         gate.prove_backstop(api, tag=TAG)
@@ -180,7 +214,7 @@ def test_prove_backstop_rejects_non_exact_or_unsuccessful_runs(run_kwargs: dict[
 def test_prove_backstop_rejects_wrong_workflow_path() -> None:
     run = _run()
     run["path"] = ".github/workflows/other.yml"
-    api = FakeApi(runs=[run], jobs={1: [_job()]})
+    api = FakeApi(runs=[run], jobs={1: _green_jobs()})
 
     with pytest.raises(gate.ReleaseBackstopError, match="exact source SHA"):
         gate.prove_backstop(api, tag=TAG)
@@ -194,7 +228,7 @@ def test_prove_backstop_rejects_empty_jobs_page_with_actionable_error() -> None:
 
 
 def test_prove_backstop_rejects_missing_terminal_job() -> None:
-    api = FakeApi(runs=[_run()], jobs={1: [{"name": "unit-tests", "status": "completed", "conclusion": "success"}]})
+    api = FakeApi(runs=[_run()], jobs={1: [{"id": 1, "name": "unit-tests", "status": "completed", "conclusion": "success"}]})
 
     with pytest.raises(gate.ReleaseBackstopError, match="coalesced-away SHA"):
         gate.prove_backstop(api, tag=TAG)
@@ -208,7 +242,7 @@ def test_prove_backstop_rejects_cancelled_terminal_job() -> None:
 
 
 def test_prove_backstop_accepts_explicit_full_manual_master_run() -> None:
-    api = FakeApi(runs=[_run(event="workflow_dispatch")], jobs={1: [_job()]})
+    api = FakeApi(runs=[_run(event="workflow_dispatch")], jobs={1: _green_jobs()})
 
     proof = gate.prove_backstop(api, tag=TAG)
 
@@ -218,17 +252,17 @@ def test_prove_backstop_accepts_explicit_full_manual_master_run() -> None:
 @pytest.mark.parametrize(
     "runs,jobs,expected",
     [
-        ([_run()], {1: [_job()]}, 0),
-        ([_run(event="workflow_dispatch")], {1: [_job()]}, 0),
+        ([_run()], {1: _green_jobs()}, 0),
+        ([_run(event="workflow_dispatch")], {1: _green_jobs()}, 0),
         ([], {}, 1),
-        ([_run(status="in_progress", conclusion=None)], {1: [_job()]}, 1),
-        ([_run(conclusion="failure")], {1: [_job()]}, 1),
-        ([_run(conclusion="cancelled")], {1: [_job()]}, 1),
-        ([_run(conclusion="skipped")], {1: [_job()]}, 1),
-        ([_run(sha="c" * 40)], {1: [_job()]}, 1),
-        ([_run(branch="topic")], {1: [_job()]}, 1),
-        ([_run(event="pull_request")], {1: [_job()]}, 1),
-        ([{**_run(), "path": ".github/workflows/other.yml"}], {1: [_job()]}, 1),
+        ([_run(status="in_progress", conclusion=None)], {1: _green_jobs()}, 1),
+        ([_run(conclusion="failure")], {1: _green_jobs()}, 1),
+        ([_run(conclusion="cancelled")], {1: _green_jobs()}, 1),
+        ([_run(conclusion="skipped")], {1: _green_jobs()}, 1),
+        ([_run(sha="c" * 40)], {1: _green_jobs()}, 1),
+        ([_run(branch="topic")], {1: _green_jobs()}, 1),
+        ([_run(event="pull_request")], {1: _green_jobs()}, 1),
+        ([{**_run(), "path": ".github/workflows/other.yml"}], {1: _green_jobs()}, 1),
         ([_run()], {}, 1),
         ([_run()], {1: [_job(name="unit-tests")]}, 1),
         ([_run()], {1: [_job(conclusion="skipped")]}, 1),
@@ -280,11 +314,59 @@ def test_backstop_cli_requires_exactly_one_source(args) -> None:
     assert error.value.code == 2
 
 
+def test_large_job_list_proves_the_same_run_as_one_page(monkeypatch) -> None:
+    jobs = [_job(name=ios_proof.LEGACY_IOS_JOB, job_id=1000)] + [_job(name=f"unit-{i}", job_id=i + 1) for i in range(118)] + [_job(job_id=999)]
+    api = FakeApi(runs=[_run()], jobs={1: jobs})
+    proof = gate.prove_backstop(api, tag=TAG)
+    queries = [q for path, q in api.calls if path.endswith("/jobs")]
+    assert [(q["page"], q["per_page"]) for q in queries] == [(1, 50), (2, 50), (3, 50)]
+
+    assert gate._jobs(api, 1) == jobs
+    monkeypatch.setattr(gate, "PAGE_SIZE", 120)
+    assert gate.prove_backstop(api, tag=TAG) == proof
+
+
+@pytest.mark.parametrize("total,second_ids", [(120, []), (120, range(50, 69)), (70, range(20))],
+                         ids=["empty-middle", "short-middle", "repeated"])
+def test_incomplete_job_listing_rejects_even_a_green_prefix(total, second_ids) -> None:
+    api = Mock()
+    api.get.side_effect = [
+        {"total_count": total, "jobs": [dict(_job(), id=i) for i in range(50)]},
+        {"total_count": total, "jobs": [{"id": i} for i in second_ids]},
+    ]
+    with pytest.raises(gate.ReleaseBackstopError, match="GitHub returned an invalid list response"):
+        gate._jobs(api, 1)
+
+
+@pytest.mark.parametrize("failure", [HTTPError("url", 502, "secret", {}, None), URLError("secret")])
+def test_transient_get_retries_then_succeeds(monkeypatch, failure) -> None:
+    sleep = Mock()
+    monkeypatch.setattr(time, "sleep", sleep)
+    opener = Mock(side_effect=[failure, io.BytesIO(b'{"ok": true}')])
+    assert gate.GitHubApi("o/r", "secret", opener=opener).get("endpoint") == {"ok": True}
+    assert opener.call_count == 2
+    sleep.assert_called_once_with(1)
+
+
+@pytest.mark.parametrize("status,delays", [(502, [1, 2, 4]), (403, [])])
+def test_failed_second_page_never_returns_partial_jobs_or_secret(monkeypatch, status, delays) -> None:
+    sleep = Mock()
+    monkeypatch.setattr(time, "sleep", sleep)
+    first = {"total_count": 70, "jobs": [_job()] * 50}
+    error = HTTPError("url", status, "secret", {}, None)
+    opener = Mock(side_effect=[io.BytesIO(json.dumps(first).encode()), *([error] * 4)])
+    with pytest.raises(gate.ReleaseBackstopError) as caught:
+        gate._jobs(gate.GitHubApi("o/r", "secret", opener=opener), 1)
+    assert str(caught.value) == f"GitHub API request failed (HTTP {status})"
+    assert opener.call_count == 2 + len(delays)
+    assert sleep.call_args_list == [call(delay) for delay in delays]
+
+
 def test_workflow_run_pagination_is_followed() -> None:
     api = FakeApi(
-        runs=[_run(run_id=index, conclusion="failure") for index in range(1, 101)],
+        runs=[_run(run_id=index, conclusion="failure") for index in range(1, 51)],
         pages={2: [_run(run_id=101)]},
-        jobs={101: [_job()]},
+        jobs={101: _green_jobs()},
     )
 
     proof = gate.prove_backstop(api, tag=TAG)
@@ -441,7 +523,7 @@ def test_only_an_opted_in_rc_releases_without_the_full_backstop(tag: str, rc_pul
         gate.prove_release(_rc_api(), tag=tag, rc_pull_request_gate=rc_pull_request_gate)
 
     proof = gate.prove_release(
-        _rc_api(runs=[_run()], jobs={1: [_job()]}), tag=tag, rc_pull_request_gate=rc_pull_request_gate
+        _rc_api(runs=[_run()], jobs={1: _green_jobs()}), tag=tag, rc_pull_request_gate=rc_pull_request_gate
     )
 
     assert proof == gate.BackstopProof(run_id=1, source_sha=SOURCE_SHA, event="push", run_attempt=2)
@@ -453,8 +535,8 @@ def test_only_an_opted_in_rc_releases_without_the_full_backstop(tag: str, rc_pul
         (RC_TAG, _rc_api(runs=[_run(conclusion="failure")]), f"source_sha={SOURCE_SHA}\n", True),
         (RC_TAG, _rc_api(), f"source_sha={SOURCE_SHA}\n", False),
         (RC_TAG, _rc_api(runs=[_run(status="in_progress", conclusion=None)]), f"source_sha={SOURCE_SHA}\n", False),
-        (RC_TAG, _rc_api(runs=[_run()], jobs={1: [_job()]}), f"source_sha={SOURCE_SHA}\nrun_id=1\nrun_attempt=2\n", False),
-        (TAG, _rc_api(runs=[_run()], jobs={1: [_job()]}), f"source_sha={SOURCE_SHA}\nrun_id=1\nrun_attempt=2\n", False),
+        (RC_TAG, _rc_api(runs=[_run()], jobs={1: _green_jobs()}), f"source_sha={SOURCE_SHA}\nrun_id=1\nrun_attempt=2\n", False),
+        (TAG, _rc_api(runs=[_run()], jobs={1: _green_jobs()}), f"source_sha={SOURCE_SHA}\nrun_id=1\nrun_attempt=2\n", False),
     ],
     ids=["rc-with-red-backstop", "rc-without-backstop", "rc-pending-backstop", "rc-with-green-backstop", "stable"],
 )
@@ -484,7 +566,7 @@ def test_gate_hands_the_exact_source_to_the_release_and_reports_a_red_rc_backsto
 
 @pytest.mark.parametrize("attempt", [None, 0, -1, True, "2"])
 def test_missing_attempt_disables_reuse_without_changing_gate_acceptance(attempt):
-    api = _rc_api(runs=[_run(run_attempt=attempt)], jobs={1: [_job()]})
+    api = _rc_api(runs=[_run(run_attempt=attempt)], jobs={1: _green_jobs()})
     proof = gate.prove_release(api, tag=RC_TAG, rc_pull_request_gate=True)
     assert proof.backstop == "success"
     assert proof.full_backstop is not None
@@ -536,7 +618,7 @@ def test_rc_override_replaces_a_red_verdict_and_reports_it() -> None:
 
 
 def test_rc_override_keeps_its_record_when_the_backstop_is_green() -> None:
-    proof = gate.prove_release(FakeApi(runs=[_run()], jobs={1: [_job()]}), tag=RC_TAG, unverified=UNVERIFIED)
+    proof = gate.prove_release(FakeApi(runs=[_run()], jobs={1: _green_jobs()}), tag=RC_TAG, unverified=UNVERIFIED)
 
     assert proof == gate.UnverifiedProof(source_sha=SOURCE_SHA, unverified=UNVERIFIED, backstop="success", backstop_run_id=1)
 
@@ -640,7 +722,7 @@ def test_stages_wire_the_override_through_stage1_notes_only() -> None:
 @pytest.mark.parametrize("tag", [TAG, RC_TAG])
 def test_stage2_never_reads_notes_when_the_backstop_is_green(tag: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     # A stable release can still be a draft here; the get-by-tag lookup would 404.
-    api = NotesApi(body="unused", runs=[_run()], jobs={1: [_job()]})
+    api = NotesApi(body="unused", runs=[_run()], jobs={1: _green_jobs()})
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out"))
     monkeypatch.setattr(gate, "GitHubApi", lambda repository, token: api)
 

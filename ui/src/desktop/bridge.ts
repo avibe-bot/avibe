@@ -138,12 +138,22 @@ export const DESKTOP_CLAIM_VIEW = 'claim';
 declare global {
   interface Window {
     __AVIBE_ACCOUNT_PRESENTATION_READY__?: () => void;
+    readonly __AVIBE_DESKTOP_CODE_PASTE__?: boolean;
     readonly __AVIBE_DESKTOP_CLIENT_VERSION__?: number;
     readonly __AVIBE_DESKTOP_CLIENT_STATE__?: DesktopClientProjection | DesktopClientState;
   }
 }
 export function hasDesktopClient(): boolean {
   return typeof window !== 'undefined' && window.top === window && window.__AVIBE_DESKTOP_CLIENT_VERSION__ === 1;
+}
+/** Bundled with the account document. Older shells and browser previews keep browser paste. */
+export function desktopPasteCodeReader(): (() => Promise<string | null>) | null {
+  if (window.__AVIBE_DESKTOP_CODE_PASTE__ !== true) return null;
+  const bridge = (window as Window & {
+    __TAURI_INTERNALS__?: { invoke?: (command: string) => Promise<string | null> };
+  }).__TAURI_INTERNALS__;
+  if (typeof bridge?.invoke !== 'function') return null;
+  return bridge.invoke.bind(bridge, 'desktop_read_paste_code');
 }
 export function isDesktopClientView(view: unknown): view is DesktopClientView {
   return typeof view === 'string' && DESKTOP_CLIENT_VIEWS.some((candidate) => candidate === view);

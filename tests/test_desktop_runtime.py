@@ -1714,6 +1714,7 @@ def _ready_response(
     controller_ready,
     controller_runtime_id=None,
     ui_runtime_id=None,
+    migrating=False,
 ):
     if ui_runtime_id is None:
         monkeypatch.delenv("AVIBE_DESKTOP_RUNTIME_ID", raising=False)
@@ -1733,6 +1734,7 @@ def _ready_response(
         return identity
 
     monkeypatch.setattr(runtime, "resolve_service_owner_pid", resolve_owner)
+    monkeypatch.setattr(runtime, "service_instance_migrating", lambda pid: migrating and pid == 1234)
     monkeypatch.setattr("vibe.internal_client.health_identity", health_identity)
     return app.test_client().get("/ready", base_url="http://127.0.0.1:5123")
 
@@ -1767,6 +1769,19 @@ def test_ready_reports_controller_unavailable(monkeypatch):
         "product": "avibe",
         "ready": False,
         "code": "controller_unavailable",
+    }
+
+
+def test_ready_reports_a_live_owner_updating_its_database(monkeypatch):
+    # The desktop shell keeps waiting on exactly this answer instead of
+    # timing out a start whose service is still migrating.
+    response = _ready_response(monkeypatch, [1234], controller_ready=True, migrating=True)
+    assert response.status_code == 503
+    assert response.get_json() == {
+        "schema_version": 1,
+        "product": "avibe",
+        "ready": False,
+        "code": "database_migrating",
     }
 
 
@@ -1951,6 +1966,9 @@ def test_cmd_start_reused_controller_starts_missing_ui_and_emits_untagged_ready(
         return 5678
 
     monkeypatch.setattr(vibe.runtime, "spawn_background", spawn_ui)
+    # This fake child exercises Controller adoption and /ready, not the
+    # listener bind handshake (covered by the CLI socket regression).
+    monkeypatch.setattr(vibe.runtime, "_wait_for_ui_bind", lambda *args: None)
 
     def wait_for_ui(host, port):
         response = app.test_client().get("/ready", base_url=f"http://{host}:{port}")
@@ -2012,6 +2030,7 @@ def test_ready_preserves_schema_when_owner_probe_fails(monkeypatch, owners, cont
 def test_ready_offloads_all_service_owner_probes(monkeypatch):
     owner_iter = iter([1234, 1234, None, 5678])
     owner_calls = []
+    phase_calls = []
     offloaded_calls = []
     original_to_thread = asyncio.to_thread
 
@@ -2019,16 +2038,21 @@ def test_ready_offloads_all_service_owner_probes(monkeypatch):
         owner_calls.append((include_starting, threading.get_ident()))
         return next(owner_iter)
 
+    def migrating(pid):
+        phase_calls.append((pid, threading.get_ident()))
+        return False
+
     async def health_identity():
         return {"ok": True, "service": "vibe-remote-internal", "version": 1}
 
     async def track_to_thread(func, *args, **kwargs):
         event_loop_thread = threading.get_ident()
         result = await original_to_thread(func, *args, **kwargs)
-        offloaded_calls.append((func, kwargs, event_loop_thread))
+        offloaded_calls.append((func, args, kwargs, event_loop_thread))
         return result
 
     monkeypatch.setattr(runtime, "resolve_service_owner_pid", resolve_owner)
+    monkeypatch.setattr(runtime, "service_instance_migrating", migrating)
     monkeypatch.setattr("vibe.internal_client.health_identity", health_identity)
     monkeypatch.setattr("vibe.ui_server.asyncio.to_thread", track_to_thread)
 
@@ -2044,17 +2068,21 @@ def test_ready_offloads_all_service_owner_probes(monkeypatch):
         False,
         True,
     ]
-    assert [kwargs["include_starting"] for _func, kwargs, _thread in offloaded_calls] == [
-        False,
-        False,
-        False,
-        True,
+    assert [pid for pid, _thread in phase_calls] == [1234]
+    assert [
+        (func, args, kwargs) for func, args, kwargs, _thread in offloaded_calls
+    ] == [
+        (resolve_owner, (), {"include_starting": False}),
+        (migrating, (1234,), {}),
+        (resolve_owner, (), {"include_starting": False}),
+        (resolve_owner, (), {"include_starting": False}),
+        (resolve_owner, (), {"include_starting": True}),
     ]
-    assert all(func is resolve_owner for func, _kwargs, _thread in offloaded_calls)
+    probe_threads = [owner_calls[0][1], phase_calls[0][1], *(thread for _flag, thread in owner_calls[1:])]
     assert all(
         worker_thread != event_loop_thread
-        for (_include_starting, worker_thread), (_func, _kwargs, event_loop_thread) in zip(
-            owner_calls,
+        for worker_thread, (_func, _args, _kwargs, event_loop_thread) in zip(
+            probe_threads,
             offloaded_calls,
             strict=True,
         )

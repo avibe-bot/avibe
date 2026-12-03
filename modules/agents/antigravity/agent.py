@@ -102,6 +102,35 @@ from vibe.i18n import t as i18n_t
 
 logger = logging.getLogger(__name__)
 
+# The agy CLI reports a failed Cascade step as one agent_message_chunk framed
+# exactly "\n⚠ <message>\n", then ends the turn with end_turn. The frame alone
+# is not a failure marker, so the message must also carry a known error phrase.
+_CLI_ERROR_STEP_PREFIX = "\n\u26a0 "
+_CLI_ERROR_STEP_PHRASES = (
+    "Third-party quota reached",  # observed live (third-party model quota)
+    "Individual quota reached",  # observed in native ERROR_MESSAGE steps (Gemini quota, 429 QUOTA_EXHAUSTED)
+    "You have exhausted your quota on this model",  # agy binary + official changelog
+    "Your AI credits balance is too low to continue",  # agy binary + official changelog
+    "prepaid balance is insufficient",  # agy binary + official changelog (Enterprise wallet)
+    "User location is not supported",  # observed in native ERROR_MESSAGE steps
+    "This service has been disabled in this account",  # observed live (account disabled / ToS)
+    "Agent execution terminated due to error.",  # agy generic fallback
+)
+
+
+def _cli_error_step_message(chunks: Sequence[str]) -> str | None:
+    """Return the message of a trailing known CLI error-step chunk, else None."""
+    if not chunks:
+        return None
+    last = chunks[-1]
+    if not (last.startswith(_CLI_ERROR_STEP_PREFIX) and last.endswith("\n")):
+        return None
+    message = last[len(_CLI_ERROR_STEP_PREFIX):-1].strip()
+    if not any(phrase in message for phrase in _CLI_ERROR_STEP_PHRASES):
+        return None
+    return message
+
+
 _CLIENT_INFO = {"name": "avibe", "version": "1.0.0"}
 _STOP_CANCEL_GRACE_SECONDS = 3.0
 _STEER_RECEIPT_TIMEOUT_SECONDS = 1.0
@@ -1021,6 +1050,12 @@ class AntigravityAgent(AcpRuntimeBase):
                 data={"verification_required": True},
             )
             await self._settle_turn_failure(session, turn, turn.request, err)
+            return
+        error_message = _cli_error_step_message(turn.reply_chunks)
+        if error_message is not None:
+            # A failed Cascade step arrives as one framed chunk before end_turn.
+            turn.reply_chunks.pop()
+            await self._settle_turn_failure(session, turn, turn.request, RuntimeError(error_message))
             return
         turn.settled = True
         await self.emit_result_message(

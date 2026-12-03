@@ -600,6 +600,7 @@ def process_reply(
     include_quick_replies: bool = True,
     allow_unseparated_quick_replies: bool = True,
     keep_file_links: bool = False,
+    allow_empty_button_body: bool = False,
 ) -> EnhancedReply:
     """Parse *text* and return an ``EnhancedReply``.
 
@@ -628,11 +629,16 @@ def process_reply(
             markdown_mask,
         )
     if include_quick_replies:
-        buttons, text_clean = _extract_buttons(
-            text_no_files,
-            mask_no_files,
-            allow_unseparated=allow_unseparated_quick_replies,
-        )
+        # An explicit footer needs a preceding line boundary. The Bot reply
+        # tool also accepts it at offset zero so a controls-only call is empty.
+        if allow_empty_button_body and text_no_files.startswith("---"):
+            buttons, cleaned = _extract_buttons("\n" + text_no_files, "\n" + mask_no_files,
+                                                allow_unseparated=allow_unseparated_quick_replies)
+            text_clean = cleaned.removeprefix("\n")
+        else:
+            buttons, text_clean = _extract_buttons(
+                text_no_files, mask_no_files, allow_unseparated=allow_unseparated_quick_replies,
+            )
     else:
         buttons, text_clean = [], text_no_files
     return EnhancedReply(
@@ -1311,6 +1317,30 @@ def _markdown_units(
                 units.append(mapped)
     units.sort(key=lambda unit: (unit.start, -unit.end))
     return units, definitions, raw_html
+
+
+def markdown_display_labels(text: str) -> str:
+    """Render link/image labels without any destination or reference definition.
+
+    Use the same source ranges as delivery, including nested images, file links,
+    balanced parentheses, and reference links. Never reconstruct a URL from text.
+    """
+    if "[" not in text:
+        return text
+    units, definitions, _ = _markdown_units(text)
+    hidden = list(definitions)
+    for unit in units:
+        if unit.label_start >= 0:
+            hidden.extend(((unit.start, unit.label_start), (unit.label_end, unit.end)))
+        elif unit.data_start > unit.start:
+            # A valid empty label (including ![](url)) shows none of its source.
+            hidden.append((unit.start, unit.end))
+    parts = []
+    pos = 0
+    for start, end in _merged_ranges(hidden):
+        parts.append(text[pos:start])
+        pos = end
+    return "".join((*parts, text[pos:]))
 
 
 def markdown_link_units(text: str) -> List[MarkdownUnit]:

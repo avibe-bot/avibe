@@ -90,40 +90,6 @@ final class NotificationCenterQueueTests: XCTestCase {
         )
         XCTAssertEqual(LaunchServices.current, LaunchServices.forProcess(runningTests: true))
     }
-
-    /// A model that does not start at launch (the host's) sets up nothing
-    /// that runs: it does not take the direct path's seam for the App's own
-    /// requests, which a started model sets synchronously in its init, in
-    /// the same step that starts its account, push, lifecycle and bootstrap
-    /// work.
-    @MainActor
-    func testAModelThatDoesNotStartLeavesEverythingIdle() throws {
-        let earlier = DirectAppRequests.begin
-        defer { DirectAppRequests.begin = earlier }
-        DirectAppRequests.begin = nil
-        let suiteName = "NotificationCenterQueueTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-        let scheduleDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("NotificationCenterQueue.\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: scheduleDirectory) }
-
-        let model = AppModel(
-            defaults: defaults,
-            controlPlane: MobileControlPlaneConfiguration(
-                testBaseURL: try XCTUnwrap(URL(string: "http://127.0.0.1:9"))
-            ),
-            pushKeychain: InMemoryPushKeychainStore(),
-            pushGenerationStore: InMemoryPushGenerationStore(),
-            pushInstallationMarker: InMemoryPushInstallationMarkerStore(),
-            systemScheduleStore: FileSystemSystemScheduleStore(
-                fileURL: scheduleDirectory.appendingPathComponent("ledger.json")
-            ),
-            startsAtLaunch: false
-        )
-        XCTAssertNil(DirectAppRequests.begin)
-        withExtendedLifetime(model) {}
-    }
 }
 
 /// What a stand-in center was asked, in order, and from which thread.

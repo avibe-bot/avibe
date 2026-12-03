@@ -28,6 +28,10 @@
       "type": "boolean",
       "description": "True only when the adapter may send cache_ttl as a provider-specific request option."
     },
+    "developer_instructions_wire": {
+      "type": "boolean",
+      "description": "True only when the adapter should send reusable system instructions as the leading developer message in Responses input instead of top-level instructions (official OpenAI API-key Responses GPT-6.2+ routes)."
+    },
     "request_headers": { "type": "object", "additionalProperties": { "type": "string" } },
     "capabilities": {
       "type": "object",

@@ -1085,7 +1085,7 @@ async def test_the_restart_reads_of_a_turns_context_tail_stay_bounded(engine) ->
     from core.message_mirror import delivered_committed_row
     from core.restart_resume import restart_resume_plan, restart_streak
     from modules.im.base import MessageContext
-    from storage.agent_transcript import committed_final
+    from storage.agent_transcript import committed_final, turn_reply_sent
     from storage.db import get_cached_sqlite_engine
 
     with engine.begin() as conn:
@@ -1119,6 +1119,7 @@ async def test_the_restart_reads_of_a_turns_context_tail_stay_bounded(engine) ->
             cut_turn = message_deliveries.get_turn(conn, "turn_cut")
             assert restart_resume_plan(conn, cut_turn) == "rerun"
             assert committed_final(conn, "ses_cut", "turn_cut") is None
+            assert not turn_reply_sent(conn, "ses_cut", "turn_cut")
         assert [entry.kind for entry in await store.load_turn("ses_cut", "turn_cut")] == ["input", "response"]
         # The rerun's end, on the loop: the final's delivery.
         assert delivered_committed_row(rerun, final.row_id, outward=True) is None
@@ -1165,7 +1166,7 @@ async def test_the_restart_reads_of_a_turns_context_tail_stay_bounded(engine) ->
         or "INDEXED BY ix_agent_events_turn_sequence_id" in sql
         or "INDEXED BY ix_message_deliveries_turn" in sql
     ]
-    assert len(turn_queries) == 3
+    assert len(turn_queries) == 4  # Three context reads plus the Turn's confirmed reply lookup.
     assert any("ix_messages_turn_id" in step for _, plan in turn_queries for step in plan)
     assert any("ix_agent_events_turn_sequence_id" in step for _, plan in turn_queries for step in plan)
     assert any("ix_message_deliveries_turn" in step for _, plan in turn_queries for step in plan)

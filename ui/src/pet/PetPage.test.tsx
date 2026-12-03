@@ -473,13 +473,13 @@ describe('PetPage Vibey conversation', () => {
     const { BotsContext } = await import('@/context/BotsContext');
     const mainBot = {
       handle: 'main', display_name: 'Vibey', avatar: { kind: 'mascot' as const }, role: '', agent_name: 'main',
-      session_id: 'ses_main', builtin: true, hide_details: true,
+      session_id: 'ses_main', builtin: true, hide_details: true, reply_while_working: false,
     };
     const bots = {
       enabled: true, bots: [mainBot], loaded: true, listed: true, mainBot, statusBySession: {},
       botForSession: (id: string | null | undefined) => (id === 'ses_main' ? mainBot : undefined),
       botForAgent: () => undefined, botForHandle: () => undefined, displayName: () => 'Vibey',
-      afterWrite: async () => undefined, holdOrder: () => () => undefined, setHideDetails: async () => false,
+      afterWrite: async () => undefined, holdOrder: () => () => undefined, setHideDetails: async () => false, setReplyWhileWorking: async () => false,
       openProfile: () => undefined, profileRequest: null, closeProfile: () => undefined,
     };
     tails[binding] = [message('u', binding, { author: 'user', type: 'user', text: 'hello' })];
@@ -3824,5 +3824,70 @@ describe('dragging the pet to the top of the display (spec §9.1)', () => {
     await waitFor(() => expect(document.querySelectorAll('.pet-mini-layer')).toHaveLength(2));
     expect(layers()).toEqual([['9px', '9px'], ['0px', '18px']]);
     expect(document.querySelector<HTMLElement>('.pet-mini-collapsed')!.style.paddingTop).toBe('18px');
+  });
+});
+
+describe('composer height reservation above open history', () => {
+  it('updates --pet-input-space synchronously when a growing draft resizes the composer, and still tracks ResizeObserver changes', async () => {
+    const observers: Array<{ target: Element; callback: ResizeObserverCallback }> = [];
+    const OriginalResizeObserver = globalThis.ResizeObserver;
+    class ManualResizeObserver implements ResizeObserver {
+      private callback: ResizeObserverCallback;
+      constructor(callback: ResizeObserverCallback) { this.callback = callback; }
+      observe(target: Element) { observers.push({ target, callback: this.callback }); }
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal('ResizeObserver', ManualResizeObserver);
+    try {
+      tails.S = [
+        message('u', 'S', { author: 'user', type: 'user', text: 'hello' }),
+        message('r', 'S', { text: 'A long reply above the growing input' }),
+      ];
+      mainSession('S');
+      render(<PetPage />);
+      await userEvent.click(await screen.findByRole('button', { name: 'pet.keyboard.open' }));
+      const textarea = await screen.findByRole('textbox') as HTMLTextAreaElement;
+      const inputArea = textarea.closest('form')!.parentElement as HTMLDivElement;
+      const column = document.querySelector<HTMLElement>('.pet-mini-column')!;
+
+      // Open the history above the composer so --pet-input-space is active.
+      await userEvent.click(screen.getByLabelText('pet.recentTurns'));
+      await waitFor(() => expect(document.querySelector('.pet-mini-detail.is-open')).not.toBeNull());
+
+      let extraHeight = 0;
+      Object.defineProperty(textarea, 'scrollHeight', {
+        configurable: true,
+        get: () => (textarea.value.includes('\n') ? 110 : 32),
+      });
+      Object.defineProperty(inputArea, 'offsetHeight', {
+        configurable: true,
+        get: () => {
+          const parsed = Number.parseFloat(textarea.style.height);
+          return (Number.isFinite(parsed) ? parsed : 32) + 14 + extraHeight;
+        },
+      });
+
+      // Establish the 1-line baseline.
+      fireEvent.change(textarea, { target: { value: 'line 1' } });
+      expect(textarea.style.height).toBe('32px');
+      expect(column.style.getPropertyValue('--pet-input-space')).toBe('calc(46px + var(--pet-input-gap))');
+
+      // Grow to 5 lines without firing ResizeObserver: --pet-input-space must
+      // reflect the grown input height in the same layout pass.
+      fireEvent.change(textarea, { target: { value: '1\n2\n3\n4\n5' } });
+      expect(textarea.style.height).toBe('96px');
+      expect(column.style.getPropertyValue('--pet-input-space')).toBe('calc(110px + var(--pet-input-gap))');
+
+      // Non-draft height changes (e.g. voice error note or reflow) are still
+      // tracked via ResizeObserver on the input wrapper.
+      const inputObserver = observers.find((entry) => entry.target === inputArea);
+      expect(inputObserver).toBeDefined();
+      extraHeight = 22;
+      act(() => { inputObserver!.callback([], {} as ResizeObserver); });
+      expect(column.style.getPropertyValue('--pet-input-space')).toBe('calc(132px + var(--pet-input-gap))');
+    } finally {
+      vi.stubGlobal('ResizeObserver', OriginalResizeObserver);
+    }
   });
 });

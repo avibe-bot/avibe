@@ -50,10 +50,15 @@ def main():
     assets.mkdir(exist_ok=True)
     with tarfile.open(fileobj=io.BytesIO(bundle)) as stream:
         # Complete Desktop archives retain their leading dist directory.
-        leading_dist = all(member.name == "dist" or member.name.startswith("dist/")
-                           for member in stream.getmembers())
-        stream.extractall(source / "desktop" if leading_dist else assets, filter="data")
+        # macOS tar also emits AppleDouble sidecars (even a top-level ._dist).
+        # They are not application assets or evidence of a different root.
+        members = [member for member in stream if not any(
+            part.startswith("._") for part in Path(member.name).parts
+        )]
+        leading_dist = all(member.name == "dist" or member.name.startswith("dist/") for member in members)
+        stream.extractall(source / "desktop" if leading_dist else assets, members=members, filter="data")
     if args.account_feedback:
+        assert (assets / "account/index.html").is_file(), "bundle is missing the native account entry"
         # This archive-only adapter invokes the same menu owner as production.
         # No public product seam, alternate admission or updater change is added.
         library = source / "desktop/src-tauri/src/lib.rs"
@@ -295,6 +300,34 @@ pub fn fixture_initial_account(app: &AppHandle) {
                             lifecycle.change(Some(origin));'''))
         update_adaptations = adapt_update_consumers(source) if args.update_consumers else {}
         app_adaptations = adapt_app_windows(source) if args.app_windows else {}
+        # Compile a synthetic reader into the disposable archive. The capability,
+        # document admission and producer/consumer use the shipping command.
+        text = native.read_text()
+        reader = "Arc::new(crate::paste_code::read)"
+        assert text.count(reader) == 1
+        native.write_text(text.replace(reader, r'Arc::new(|| Ok(Some(" 123456\n".into())))') + """
+pub fn fixture_invoke_code_paste(invoke: tauri::ipc::Invoke) -> bool {
+    let handler: Box<dyn Fn(tauri::ipc::Invoke) -> bool> = Box::new(tauri::generate_handler![desktop_read_paste_code]);
+    handler(invoke)
+}
+""")
+        text = example.read_text()
+        handler = "tauri::generate_handler![desktop_client_request]"
+        assert text.count(handler) == 1
+        text = guard_launch_policy(text, always_quiet=args.app_windows)
+        text = text.replace(handler, "fixture_account_handler").replace(
+            'if invoke.message.command() == "desktop_client_request"',
+            'if matches!(invoke.message.command(), "desktop_client_request" | "desktop_read_paste_code")',
+        )
+        example.write_text(text + """
+fn fixture_account_handler(invoke: tauri::ipc::Invoke) -> bool {
+    if invoke.message.command() == "desktop_read_paste_code" {
+        return instance_client::fixture_invoke_code_paste(invoke);
+    }
+    let handler: Box<dyn Fn(tauri::ipc::Invoke) -> bool> = Box::new(tauri::generate_handler![desktop_client_request]);
+    handler(invoke)
+}
+""")
         diagnosis = {}
         if args.show_diagnosis:
             assert args.app_windows
@@ -357,6 +390,37 @@ pub fn fixture_initial_account(app: &AppHandle) {
         "fixture_public_key": "desktop/runtime-host/tests/fixtures/updater/public-key.txt",
         "recorded_peripheral_calls": peripheral_calls, "shell_adaptations": shell_adaptations,
     })
+
+
+def guard_launch_policy(text, *, always_quiet):
+    """Prevent Tao from activating the process before the first offscreen window."""
+    quiet = "true" if always_quiet else 'std::env::var("AVIBE_FIXTURE_FOREGROUND").as_deref() != Ok("1")'
+    needle = "    let app = tauri::Builder::default()\n"
+    assert text.count(needle) == 1
+    text = text.replace(needle, f"""    let builder = tauri::Builder::default();
+    #[cfg(target_os="macos")]
+    let quiet_launch = {quiet};
+    #[cfg(target_os="macos")]
+    let builder = builder.activate_ignoring_other_apps(!quiet_launch);
+    let mut app = builder
+""")
+    needle = "    app.run(|app, event| {\n"
+    assert text.count(needle) == 1
+    # App (not AppHandle) sets the launch policy before Tao's launched callback.
+    text = text.replace(needle, """    #[cfg(target_os="macos")]
+    if quiet_launch { app.set_activation_policy(tauri::ActivationPolicy::Prohibited); }
+""" + needle)
+    needle = "        .setup(move |app| {\n"
+    assert text.count(needle) == 1
+    return text.replace(needle, needle + """            #[cfg(target_os="macos")]
+            if quiet_launch {
+                use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+                let native=NSApplication::sharedApplication(objc2::MainThreadMarker::new().unwrap());
+                assert_eq!(native.activationPolicy(),NSApplicationActivationPolicy::Prohibited);
+                assert!(!native.isActive());
+                emit(json!({"event":"fixture_launch_policy","prohibited":true,"active":false}));
+            }
+""")
 
 
 def adapt_update_consumers(source):
@@ -773,9 +837,10 @@ def adapt_app_windows(source):
     # The strict system-entry consumer also captures a Source after rustfmt.
     # Instrument only the existing protocol consumer which owns request `id`.
     end = text.index("pub(crate) async fn open_system_entry(")
-    consumer, after = text[:end], text[end:]
+    begin = text.index("pub(crate) fn navigation(")
+    before_consumer, consumer, after = text[:begin], text[begin:end], text[end:]
     assert consumer.count(needle) == 1
-    text = consumer.replace(needle, needle + '        println!("{}",serde_json::json!({"event":"app_source_rejected","label":view.label(),"requestId":id}));\n') + after
+    text = before_consumer + consumer.replace(needle, needle + '        println!("{}",serde_json::json!({"event":"app_source_rejected","label":view.label(),"requestId":id}));\n') + after
     needle = "    let source_for_callback = source.clone();"
     assert text.count(needle) == 1
     text = text.replace(needle, '    println!("{}",serde_json::json!({"event":"app_source_captured","label":view.label(),"requestId":id}));\n' + needle)
@@ -875,31 +940,6 @@ pub(crate) async fn fixture_open_installed(app: &AppHandle, key: String) {
     # Initial main uses the product builder too; the archive's context already
     # supplies the private proxy. Account is always incognito in product source.
     text = example.read_text()
-    needle = "    let app = tauri::Builder::default()\n"
-    assert text.count(needle) == 1
-    text = text.replace(needle, """    let builder = tauri::Builder::default();
-    #[cfg(target_os="macos")]
-    let builder = builder.activate_ignoring_other_apps(false);
-    let mut app = builder
-""")
-    needle = "    app.run(|app, event| {\n"
-    assert text.count(needle) == 1
-    # App::set_activation_policy reaches the owned runtime before run(), rather
-    # than enqueueing an AppHandle policy change after Tao's launched callback.
-    text = text.replace(needle, """    #[cfg(target_os="macos")]
-    app.set_activation_policy(tauri::ActivationPolicy::Prohibited);
-""" + needle)
-    needle = "        .setup(move |app| {\n"
-    assert text.count(needle) == 1
-    text = text.replace(needle, needle + """            #[cfg(target_os="macos")]
-            {
-                use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-                let native=NSApplication::sharedApplication(objc2::MainThreadMarker::new().unwrap());
-                assert_eq!(native.activationPolicy(),NSApplicationActivationPolicy::Prohibited);
-                assert!(!native.isActive());
-                emit(json!({"event":"fixture_launch_policy","prohibited":true,"active":false}));
-            }
-""")
     needle = ".invoke_handler(tauri::generate_handler![desktop_client_request])"
     assert text.count(needle) == 1
     text = text.replace(needle, """.invoke_handler(|invoke| {

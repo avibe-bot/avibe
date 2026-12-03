@@ -9,13 +9,16 @@ import vibe.upgrade
 import asyncio
 import builtins
 import contextlib
+import errno
 import hashlib
+import io
 import json
 import os
 import pytest
 import re
 import signal
 import shlex
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -1470,11 +1473,13 @@ def start_runtime(monkeypatch):
         hand_over(process)
         return process
 
-    def spawn_ui(args, pid_path, *logs, start_info=None, **kwargs):
+    def spawn_ui(args, pid_path, *logs, start_info=None, env=None, **kwargs):
         spawned.append("ui")
         pid_path.write_text("5678", encoding="utf-8")
         if start_info is not None:
             start_info.capture(5678, reused=False)
+        if env and (result_path := env.get("AVIBE_UI_BIND_RESULT_PATH")):
+            Path(result_path).write_text("listening", encoding="ascii")
         return 5678
 
     monkeypatch.setattr(cli, "_guard_cli_default_state_migration", lambda: None)
@@ -1529,8 +1534,90 @@ def test_cmd_start_reports_the_web_ui_whether_it_spawned_or_reused_the_runtime(
     output = capsys.readouterr().out
     assert start_runtime.spawned == ([] if reused else ["service", "ui"])
     assert bool(start_runtime.opened) == (open_browser is None)
-    assert "Web UI:\n  http://127.0.0.1:5123\n" in output
-    assert "Run: vibe remote" in output
+    assert output == (
+        "Web UI:\n  http://127.0.0.1:5123\n\n"
+        "Want to open this Web UI from another device or a remote server?\n"
+        "  Run: vibe remote\n"
+        "  Avibe will guide you through creating a private avibe.bot URL.\n\n"
+    )
+
+
+def test_cmd_start_refuses_occupied_ui_port_even_if_health_probe_would_succeed(
+    monkeypatch, capsys, start_runtime,
+):
+    from core.services import settings
+    from vibe import ui_server
+
+    def stop_service():
+        start_runtime.stopped.append("stop_service")
+        start_runtime.service_path.unlink()
+        return True
+
+    def stop_ui(*, stop_remote_access):
+        assert not stop_remote_access
+        start_runtime.stopped.append("stop_ui")
+        start_runtime.ui_path.unlink()
+        return True
+
+    def spawn_ui(args, pid_path, *logs, start_info, env, **kwargs):
+        pid_path.write_text("5678", encoding="utf-8")
+        start_info.capture(5678, reused=False)
+        # Run only the child entry's socket setup, synchronously in this
+        # test-owned home. No real service, workers, or ASGI server may start.
+        with monkeypatch.context() as child, contextlib.redirect_stdout(io.StringIO()):
+            if result_path := env.get("AVIBE_UI_BIND_RESULT_PATH"):
+                child.setenv("AVIBE_UI_BIND_RESULT_PATH", result_path)
+            child.setattr(time, "sleep", lambda _: None)
+            with pytest.raises(OSError) as bind_failure:
+                ui_server.run_ui_server(args[3], int(args[4]))
+            assert bind_failure.value.errno == errno.EADDRINUSE or (
+                getattr(bind_failure.value, "winerror", None) == 10048
+            )
+        return 5678
+
+    def no_server(*args):
+        pytest.fail("the occupied port must never reach the ASGI server")
+
+    statuses = []
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **kwargs: 1234)
+    monkeypatch.setattr(runtime, "write_status", lambda state, *args: statuses.append(state))
+    monkeypatch.setattr(runtime, "spawn_background", spawn_ui)
+    monkeypatch.setattr(runtime, "stop_ui", stop_ui)
+    monkeypatch.setattr(runtime, "stop_service", stop_service)
+    monkeypatch.setattr(runtime, "register_ui_start", lambda: None)
+    monkeypatch.setattr(ui_server, "_configure_ui_logging", lambda _: None)
+    monkeypatch.setattr(ui_server, "shutdown_service_logging", lambda: None)
+    monkeypatch.setattr(ui_server, "_start_remote_monitors", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ui_server, "_start_instance_address", lambda: None)
+    monkeypatch.setattr(ui_server, "_create_ui_server", no_server)
+    monkeypatch.setattr("vibe.process_limits.raise_open_file_limit", lambda: None)
+    monkeypatch.setattr(vibe.restart_supervisor, "outside_desktop_session", lambda: False)
+    with socket.socket() as first_home:
+        first_home.bind(("127.0.0.1", 0))
+        first_home.listen()
+        port = first_home.getsockname()[1]
+        config = SimpleNamespace(
+            has_configured_platform_credentials=lambda: True,
+            ui=SimpleNamespace(setup_host="127.0.0.1", setup_port=port, open_browser=True),
+        )
+        monkeypatch.setattr(cli, "_ensure_config", lambda: config)
+        monkeypatch.setattr(settings, "load_config", lambda: config)
+        assert cli.cmd_start() == 1
+        # A failed second start never closes the other home's listener.
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            pass
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        f"Avibe didn't start: port {port} is already used by another program or another Avibe instance. "
+        f"Open {paths.get_config_path()}, set ui.setup_port to a free port, then start again.\n"
+    )
+    assert not start_runtime.opened
+    assert "running" not in statuses
+    assert start_runtime.stopped == ["stop_ui", "stop_service"]
+    assert not start_runtime.ui_path.exists()
+    assert not start_runtime.service_path.exists()
 
 
 @pytest.mark.parametrize("reused", [False, True])
@@ -1768,11 +1855,13 @@ def test_cmd_start_reuses_independent_ui_or_recovers_only_unhealthy_ui(monkeypat
     monkeypatch.setattr(runtime, "current_service_launcher", lambda: SimpleNamespace(python="test-owned-python"))
     monkeypatch.setattr(runtime, "_stop_runtime_pid", lambda pid, *_: stopped.append(pid) or True)
 
-    def spawn(command, path, *args, start_info=None, **kwargs):
+    def spawn(command, path, *args, start_info=None, env=None, **kwargs):
         spawned.append(command)
         path.write_text("333")
         if start_info is not None:
             start_info.capture(333, reused=False)
+        if env and (result_path := env.get("AVIBE_UI_BIND_RESULT_PATH")):
+            Path(result_path).write_text("listening", encoding="ascii")
         return 333
 
     def no_full_stop(*args, **kwargs):
@@ -2405,6 +2494,9 @@ def test_cmd_start_rolls_back_a_real_ui_it_captured_through_its_record(monkeypat
     started = _ui_refuses_to_start(monkeypatch, reused=False, on_wait=KeyboardInterrupt())
     ui_pid_path = tmp_path / "vibe-ui.pid"
     children = _real_ui_children(monkeypatch, tmp_path, ui_pid_path)
+    # This test child is a sleeper: reach the post-launch interruption without
+    # asking it to emulate the separate listener-bind contract.
+    monkeypatch.setattr(runtime, "_wait_for_ui_bind", lambda *args: None)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda host, port: True)
 
     def stop_ui(**kwargs):

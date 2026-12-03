@@ -244,11 +244,16 @@ def enumerate_tests(common, target, temp):
                 print(note, file=evidence)
 
 
-def selection(target, sources, enabled, disabled):
+def selection(target, sources, enabled, disabled, *, separately_owned=None):
     required = {s for s in CONTRACTS if s.startswith(target + "/")}
     selectors = set(required)
     available = enabled | disabled
     classes = {s.split("/")[1] for s in available}
+    # The legacy PR selector delegates a suite; the classified gate has reviewed
+    # exact external method IDs. New methods in that suite do not inherit them.
+    if separately_owned is None:
+        separately_owned = {s for s in available if s.startswith(MASTER_INTEROP + "/")}
+    runnable = available - separately_owned
     broad = False
     for owners, exists, _ in sources:
         # A class declaration may be an ordinary helper. An extension receiver
@@ -257,15 +262,15 @@ def selection(target, sources, enabled, disabled):
         extensions = {name.removeprefix(target + ".") for name in owners.extensions} if owners is not None else set()
         if owners is None or extensions - classes:
             broad = True
-            required.update(s for s in available if not s.startswith(MASTER_INTEROP + "/"))
+            required.update(runnable)
             continue
         matches = (classes & owners.classes) | extensions
         for cls in matches:
             prefix = f"{target}/{cls}"
-            if prefix == MASTER_INTEROP:
-                continue  # Named, explicitly reported exclusion: never a passing PR receipt.
-            selectors.add(prefix)
-            required.update(s for s in available if s.startswith(prefix + "/"))
+            members = {s for s in runnable if s.startswith(prefix + "/")}
+            if members:
+                selectors.add(prefix)
+                required.update(members)
         if not matches and exists:
             broad = True  # An unowned shared helper/resource: exercise this target.
     if not required <= enabled:

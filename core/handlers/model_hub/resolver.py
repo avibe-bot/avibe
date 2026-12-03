@@ -99,6 +99,7 @@ class ModelHubTurnResolution:
     route_origin: RouteOrigin | None = None
     cache_ttl: CacheTtl | None = None
     cache_ttl_wire: bool = False
+    developer_instructions_wire: bool = False
     matching_sources: tuple[ModelHubSourceConfig, ...] = ()
     candidates: tuple[ModelHubSourceConfig, ...] = ()
     candidate_hops: tuple[ExactHopInspection, ...] = ()
@@ -321,6 +322,40 @@ def is_official_openai_responses_route(
             or source.base_url is not None
             or match is None
             or (int(match.group("major")), int(match.group("minor") or 0)) < (5, 6)
+        ):
+            return False
+    return True
+
+
+def uses_developer_instructions_wire(
+    config: ModelHubConfig,
+    backend: BackendName,
+    route: ModelHubRouteConfig,
+) -> bool:
+    """Whether every hop is an official OpenAI API-key Responses GPT-6.2+ route.
+
+    Starting with GPT-6.2, OpenAI's Responses API appends top-level
+    ``instructions`` after ``input`` and bills them uncached; reusable system
+    instructions must go in the leading ``developer`` message of ``input``.
+    Subscription (ChatGPT Codex OAuth) and custom-relay hops stay on top-level
+    ``instructions`` so fallback across heterogeneous hops never breaks.
+    """
+
+    if backend != "vibey" or not route.hops:
+        return False
+    sources = {source.id: source for source in config.sources}
+    for hop in route.hops:
+        source = sources.get(hop.source_id)
+        match = _GPT_MODEL.fullmatch(hop.model_id)
+        if (
+            source is None
+            or source.kind != "api_key"
+            or source.supply_channel != "hub"
+            or source.vendor != "openai"
+            or source.protocol != "openai_responses"
+            or source.base_url is not None
+            or match is None
+            or (int(match.group("major")), int(match.group("minor") or 0)) < (6, 2)
         ):
             return False
     return True
@@ -686,6 +721,7 @@ def resolve_model_hub_turn(
             cache_ttl in {"30m", "12h"}
             and is_official_openai_responses_route(config, backend, route)
         ),
+        developer_instructions_wire=uses_developer_instructions_wire(config, backend, route),
         matching_sources=matching_sources,
         candidates=candidates,
         candidate_hops=runnable_inspections,

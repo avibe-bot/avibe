@@ -725,10 +725,11 @@ async def test_job_files_stay_until_the_call_is_settled(tmp_path):
 
 async def test_prune_can_bound_and_rotate_directory_checks(tmp_path):
     host = LocalJobHost(str(tmp_path / "jobs"))
-    jobs = [await _start(host, tmp_path, "true") for _ in range(2)]
+    jobs = [await _start(host, tmp_path, "true", response_seq=seq) for seq in (1, 2)]
+    # Wait for the host's reaper, not merely an OS zombie: an unreaped child is still live to prune.
     for job_id in jobs:
         await host.wait(job_id, deadline_s=5)
-        assert _wait_until(lambda job_id=job_id: _wrapper_gone(host.job_dir(job_id)))
+        assert _wait_until(lambda job_id=job_id: not host._alive(job_id))
         old = time.time() - 8 * 24 * 3600
         for entry in Path(host.job_dir(job_id)).iterdir():
             os.utime(entry, (old, old))

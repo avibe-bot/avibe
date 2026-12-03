@@ -1,7 +1,7 @@
 """Admit the Health database without disturbing SQLite's locks."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import errno
 import os
 from pathlib import Path
@@ -122,6 +122,10 @@ def _prepare_lock_directory(lock_path: Path, *, existing_only: bool) -> os.stat_
         raise MobileError('private_storage_unavailable', 503) from None
 
 
+class UnsupportedPublication(OSError):
+    """The required no-replace operation is unavailable, not a space deficit."""
+
+
 def rename_exclusive(staged: Path, path: Path) -> None:
     """Publish without replacement or a two-link interval, even on process death."""
     import ctypes
@@ -132,10 +136,58 @@ def rename_exclusive(staged: Path, path: Path) -> None:
     elif sys.platform.startswith('linux') and hasattr(libc, 'renameat2'):
         result = libc.renameat2(-1, src, -1, dst, 1)  # absolute names; RENAME_NOREPLACE
     else:
-        raise OSError('Exclusive publication unavailable')
+        raise UnsupportedPublication('Exclusive publication unavailable')
     if result != 0:
         err = ctypes.get_errno()
+        if err in (errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.EINVAL):
+            raise UnsupportedPublication(err, os.strerror(err))
         raise OSError(err, os.strerror(err))
+
+
+# Windows rename is no-replace. The released Windows store constructor uses
+# its own O_CREAT path; POSIX file publication keeps the same primitive.
+if sys.platform == 'win32':
+    rename_exclusive = os.rename
+
+
+def _clean_stale_publication_probe(old: Path) -> None:
+    # Called under the constructor lock. Never follow links (including Windows
+    # junctions), unlink files, or recurse into an unknown directory shape.
+    def plain_dir(p):
+        st = p.lstat()
+        return (stat.S_ISDIR(st.st_mode) and not getattr(st,'st_file_attributes',0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                and (not hasattr(os,'geteuid') or st.st_uid==os.geteuid()))
+    suffix = old.name.removeprefix('.publication-check-')
+    if len(suffix)!=8 or any(c not in 'abcdefghijklmnopqrstuvwxyz0123456789_' for c in suffix) or not plain_dir(old):
+        return
+    entries=list(old.iterdir())
+    if all(p.name in ('src','dst') and plain_dir(p) and not any(p.iterdir()) for p in entries):
+        for p in entries:
+            p.rmdir()
+        old.rmdir()
+
+
+def require_directory_publication(parent: Path) -> None:
+    """Exercise the actual filesystem before the issuer commits either seal."""
+    # Leftovers are housekeeping, not evidence of present publication support.
+    # Keep even enumeration failures separate from the mandatory fresh probe.
+    with suppress(OSError):
+        for old in parent.glob('.publication-check-*'):
+            with suppress(OSError):
+                _clean_stale_publication_probe(old)
+    with tempfile.TemporaryDirectory(dir=parent, prefix='.publication-check-') as tmp:
+        src, dst = Path(tmp) / 'src', Path(tmp) / 'dst'
+        src.mkdir()
+        rename_exclusive(src, dst)
+        existing = dst.stat()
+        src.mkdir()
+        try:
+            rename_exclusive(src, dst)
+        except OSError as exc:
+            if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not os.path.samestat(existing, dst.stat()):
+                raise
+        else:
+            raise UnsupportedPublication('Directory publication does not preserve existing destinations')
 
 
 def _create(path: Path) -> None:

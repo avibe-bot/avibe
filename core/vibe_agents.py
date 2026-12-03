@@ -2137,8 +2137,8 @@ class _MainBotExists(Exception):
     """The main Bot's Agent was created by someone else while this one waited for the writer lock."""
 
 
-#: The main Bot's record fields the user sets, which restoring the record keeps: its name, avatar, and Hide details.
-MAIN_BOT_USER_FIELDS = ("display_name", "avatar", "hide_details")
+#: Restoring the main Bot's store-owned record keeps its user-editable profile and conversation settings.
+MAIN_BOT_USER_FIELDS = ("display_name", "avatar", "hide_details", "reply_while_working")
 
 
 def _main_bot_record() -> dict[str, Any]:

@@ -67,6 +67,16 @@ product logic.
    waiting out the timeout: nothing is coming, and the user is asked to update
    Avibe rather than watching a spinner for two minutes.
 
+   A start whose service is updating its database is not a failed start.
+   While `/ready` answers `database_migrating` (the live lock holder's own
+   record says so), that time is given back to the bound, as the Python start
+   does, up to the same 30-minute ceiling; the window keeps "Starting Avibe…"
+   and, once the wait is long, says the database is being updated. The receipt
+   wait below asks `/ready` for this every two seconds and once before its
+   bound ends; it does not otherwise poll. At the ceiling the ordinary timeout
+   failure is shown, and Try again waits on the same helper. A service that
+   predates the answer keeps the plain bound.
+
    Bundled product builds use an opt-in `vibe start --desktop-receipt` mode.
    Python remains the owner of config, process startup, ownership, rollback, and
    the combined UI/Controller readiness predicate. It writes one bounded
@@ -423,6 +433,22 @@ duplicate) and delivers new launch metadata without navigating its document.
 An explicit new-window request creates an independent window. File paths and
 working directories travel as bounded metadata, never in a native URL or shell
 command. The bodies remain the existing Workbench Apps.
+
+Ordinary clicks on the current instance's `/show/<session>/…` and `/p/<share>/…`
+links open native Show windows. The local Runtime's verified public address also
+counts as current. Private Show links preserve the subpage, query and fragment;
+clicking another landing in the same Show updates the existing window. Shared
+links load their original URL and admission policy, navigating the reused window
+to that URL. Command-click on macOS and Ctrl-click on Windows retain browser
+behavior; macOS Ctrl-click retains its context menu. Other instances and ordinary
+external links keep opening in the browser.
+
+This behavior covers anchors in the top-level desktop Workbench and owner App
+documents. Direct `window.open` calls, explicit browser actions and links inside
+embedded Show content retain the browser path, because the URL-only native popup
+callback cannot establish ordinary-click intent. Shared pages receive no owner
+App launch protocol. Cross-origin admission redirects hand the original sharing
+URL to the browser so its own login flow can continue.
 
 The version-1 `avibe-app://launch` navigation protocol is advertised only on
 supported Runtime and App documents. It gives children no shell IPC capability.

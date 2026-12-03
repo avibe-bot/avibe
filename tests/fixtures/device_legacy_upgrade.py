@@ -22,7 +22,13 @@ def upgraded_home():
 
 
 @pytest.fixture
-def seal_home():
-    # Invoke after the released subprocess exits and its home is selected.
+def seal_home(request, monkeypatch):
+    # Oracle and slice exercise identical live consumers and commit boundaries.
     with ExitStack() as stack:
-        yield lambda: stack.enter_context(upgraded_home())
+        def seal():
+            source = stack.enter_context(upgraded_home())
+            if getattr(request, 'param', 'slice') == 'full':
+                from tests.fixtures.device_evidence_oracle import use_full_sources
+                use_full_sources(stack, monkeypatch, source)
+            return source
+        yield seal

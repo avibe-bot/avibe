@@ -79,11 +79,14 @@ export const csoTranscript = [
 ];
 
 
-/** Every place for a custom Bot taken (docs/plans/bots.md D12): the main Bot and five more. */
+/** Every place for a custom Bot taken (docs/plans/bots.md D12): the main Bot and eight more. */
 export const fullTeam = [
   ...team,
   bot('finance', '财务助理', '账单、报销与预算', null),
   bot('designer', 'Designer', 'Interface and visual design', { kind: 'emoji', emoji: '🎨', hue: 330 }),
+  bot('writer', '文案', '发布说明与对外文案', { kind: 'emoji', emoji: '✍️', hue: 150 }),
+  bot('legal', '法务', '合同与开源许可审查', { kind: 'emoji', emoji: '⚖️', hue: 12 }),
+  bot('analyst', '数据分析', '指标监控与周报', { kind: 'emoji', emoji: '📊', hue: 200 }),
 ];
 
 export const fullFixtures: WorkbenchFixtures = {
@@ -96,8 +99,8 @@ export const fullFixtures: WorkbenchFixtures = {
 /** An install from before the limit, over it: it keeps every Bot, and the strip scrolls sideways. */
 export const manyBots = [
   ...fullTeam,
-  bot('writer', '文案', '发布说明与对外文案', { kind: 'emoji', emoji: '✍️', hue: 150 }),
-  bot('legal', '法务', '合同与开源许可审查', { kind: 'emoji', emoji: '⚖️', hue: 12 }),
+  bot('qa', '测试', '回归清单与缺陷复现', { kind: 'emoji', emoji: '🧪', hue: 265 }),
+  bot('growth', '增长', '渠道反馈与转化分析', { kind: 'emoji', emoji: '🌱', hue: 90 }),
 ];
 
 export const manyFixtures: WorkbenchFixtures = {

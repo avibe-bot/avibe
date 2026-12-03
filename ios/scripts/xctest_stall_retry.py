@@ -11,10 +11,13 @@ bound, and the same test on the same head passes on the next run.
 ``-only-testing:`` arguments that run every failed test once more to ``--out``,
 one per line, and exits 0, only when the run completed, no test process
 crashed or was restarted, at most ``--max-tests`` tests failed, and every
-failed test's first failure is a wait that ran out (or the evidenced
-auth-document stall onboarding assertion) and its own lines before that failure
-show one of these stalls. Anything else exits 1 with the reason: that failure
-stands.
+failed test either (a) failed first on a wait that ran out after a simulator
+stall in its own lines (slow WebKit process launch, unresponsive WebKit
+process, slow App bootstrap, or >= 120 s of OSLog silence before the failure
+or across the unstamped first error line before fixture teardown), or (b) is a
+``DirectPathAppTests`` test whose first failure is an assertion or wait after
+both a WebContent stall and an auth-document readiness deadline failure in its
+own earlier lines. Anything else exits 1 with the reason: that failure stands.
 
 Each stalled test is written as a ``::warning::`` annotation, followed by the
 log lines that matched, and as a line of the job summary, so a test that
@@ -47,22 +50,21 @@ LAUNCH_STALL_SECONDS = 20.0
 # The test fixture's App took this long to settle its account bootstrap; the
 # stalled ones behind failed tests took 120-126 s.
 BOOTSTRAP_STALL_SECONDS = 60.0
+# The whole test process emitted no OSLog line for at least this long.
+SILENCE_STALL_SECONDS = 120.0
 # The hidden auth document's readiness deadline is 120 s. When WebContent
-# stalls during DirectPathAppTests.testTenConsecutiveSwitchesOpenWithNotificationsOnWithATransport,
-# that deadline fires and returns the App to onboarding, so the first failure
-# is an onboarding-vs-browser assertion rather than a wait timeout.
+# stalls during any DirectPathAppTests test, that deadline fires and leaves
+# the App in the wrong account/route state, so the first failure can be an
+# assertion rather than a wait timeout.
 AUTH_DOCUMENT_STALL_MS = 100_000
-_AUTH_DOCUMENT_STALL_TESTS = frozenset({
-    "DirectPathAppTests.testTenConsecutiveSwitchesOpenWithNotificationsOnWithATransport",
-})
+_AUTH_DOCUMENT_STALL_CLASS = "DirectPathAppTests"
 _AUTH_DOCUMENT_FAILED = re.compile(
     r"\[auth-transport\] auth document failed: .+ after (?P<ms>\d+) ms\b"
 )
-_AUTH_DOCUMENT_ONBOARDING_ASSERTION = re.compile(
-    r'XCTAssertEqual failed: \("onboarding\(Avibe\.MobileOnboardingStartScreen\.instances\)"\) '
-    r'is not equal to \("browser\(Avibe\.MobileRuntimeContext\('
-    r'.*\)"\) - switch \d+(?::|$)'
+_ASSERTION_FAILURE = re.compile(
+    r": error: -\[[^\]]+\] : (?:XCTAssert\w* failed\b|XCTUnwrap failed\b|failed(?: - |$))"
 )
+_FIXTURE_PREFIX = "[iOS fixture] "
 
 _CASE = re.compile(
     r"Test Case '-\[(?P<target>\w+)\.(?P<cls>\w+) (?P<method>\w+)\]' "
@@ -101,6 +103,10 @@ _EXECUTE_FAILED = "** TEST EXECUTE FAILED **"
 _DRIVER_ERROR = re.compile(r"^\s*(?:xcodebuild:\s*)?(?:fatal\s+)?error:", re.I)
 _FILE_ERROR = re.compile(r":\d+(?::\d+)?:\s*(?:fatal\s+)?error:", re.I)
 _OSLOG_STAMP = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+[+-]\d{4}"
+# Anchor to the start of the unprefixed log line and require a following space,
+# so concurrent OSLog writes spliced mid-offset (e.g. "+002026-...") or dates
+# embedded in log bodies cannot fabricate a timezone jump.
+_OSLOG_LINE_STAMP = re.compile(rf"^(?P<stamp>{_OSLOG_STAMP}) ")
 # WebKit's ProcessAssertion::acquireSync diagnostic in the iOS simulator ends
 # with ", error: (null)". Concurrent OSLog writes from the same host process
 # can splice a timestamped system record right before "error: (null)", leaving
@@ -129,6 +135,9 @@ class _Case:
     has_webcontent_stall: bool = False
     auth_document_stalls: list[str] = field(default_factory=list)
     auth_document_evidence: list[str] = field(default_factory=list)
+    last_oslog_at: datetime | None = None
+    last_oslog_line: str | None = None
+    awaiting_post_error_oslog: bool = False
 
     @property
     def name(self) -> str:
@@ -137,6 +146,26 @@ class _Case:
     @property
     def only_testing(self) -> str:
         return f"-only-testing:{self.target}/{self.cls}/{self.method}"
+
+
+def _oslog_stamp(raw: str) -> datetime | None:
+    match = _OSLOG_LINE_STAMP.match(raw)
+    if match is None:
+        return None
+    try:
+        return datetime.strptime(match["stamp"], "%Y-%m-%d %H:%M:%S.%f%z")
+    except ValueError:
+        return None
+
+
+def _record_silence(case: _Case, gap: float, prev_line: str | None, curr_line: str) -> None:
+    stall = f"the test's process was silent for {int(gap)} s"
+    if stall not in case.stalls:
+        case.stalls.append(stall)
+    if prev_line and prev_line not in case.evidence:
+        case.evidence.append(prev_line)
+    if curr_line not in case.evidence:
+        case.evidence.append(curr_line)
 
 
 def _stall(line: str) -> str | None:
@@ -168,11 +197,14 @@ def _auth_document_stall(line: str) -> str | None:
     return None
 
 
+def _is_assertion_failure(error: str | None) -> bool:
+    return error is not None and _ASSERTION_FAILURE.search(error) is not None
+
+
 def _is_auth_document_stall_failure(case: _Case) -> bool:
     return (
-        case.name in _AUTH_DOCUMENT_STALL_TESTS
-        and case.first_error is not None
-        and _AUTH_DOCUMENT_ONBOARDING_ASSERTION.search(case.first_error) is not None
+        case.cls == _AUTH_DOCUMENT_STALL_CLASS
+        and (_wait_ran_out(case.first_error) or _is_assertion_failure(case.first_error))
         and case.has_webcontent_stall
         and bool(case.auth_document_stalls)
     )
@@ -261,10 +293,23 @@ def stalled_failures(lines: list[str], max_tests: int, *, selected: bool = False
         if current is not None and current.first_error is None:
             if _ERROR in line:
                 current.first_error = line.strip()
+                current.awaiting_post_error_oslog = (
+                    current.last_oslog_at is not None and _wait_ran_out(current.first_error)
+                )
                 continue
+            stamp = _oslog_stamp(raw)
+            if stamp is not None:
+                if current.last_oslog_at is not None:
+                    gap = (stamp - current.last_oslog_at).total_seconds()
+                    if gap >= SILENCE_STALL_SECONDS:
+                        _record_silence(current, gap, current.last_oslog_line, line.strip())
+                if current.last_oslog_at is None or stamp > current.last_oslog_at:
+                    current.last_oslog_at = stamp
+                    current.last_oslog_line = line.strip()
             stall = _stall(line)
             if stall:
-                current.evidence.append(line.strip())
+                if line.strip() not in current.evidence:
+                    current.evidence.append(line.strip())
                 if stall not in current.stalls:
                     current.stalls.append(stall)
                 if _is_webcontent_stall(line):
@@ -274,6 +319,21 @@ def stalled_failures(lines: list[str], max_tests: int, *, selected: bool = False
                 current.auth_document_evidence.append(line.strip())
                 if auth_stall not in current.auth_document_stalls:
                     current.auth_document_stalls.append(auth_stall)
+        elif current is not None and current.awaiting_post_error_oslog:
+            # XCTest's error line carries no OSLog timestamp, so when the whole
+            # process freezes during a wait, the first post-freeze OSLog stamp
+            # often arrives right after the error line. Check only that first
+            # stamp before fixture teardown or another error.
+            if _ERROR in line or _FIXTURE_PREFIX in raw:
+                current.awaiting_post_error_oslog = False
+                continue
+            stamp = _oslog_stamp(raw)
+            if stamp is not None:
+                assert current.last_oslog_at is not None
+                gap = (stamp - current.last_oslog_at).total_seconds()
+                if gap >= SILENCE_STALL_SECONDS:
+                    _record_silence(current, gap, current.last_oslog_line, line.strip())
+                current.awaiting_post_error_oslog = False
     if not ended or (selected and not driver_ended):
         return [], "the run did not complete"
     if not failed:
@@ -298,9 +358,11 @@ def stalled_failures(lines: list[str], max_tests: int, *, selected: bool = False
             for stall in case.auth_document_stalls:
                 if stall not in case.stalls:
                     case.stalls.append(stall)
-            if "onboarding assertion after auth document stall" not in case.stalls:
-                case.stalls.append("onboarding assertion after auth document stall")
-            case.evidence.extend(case.auth_document_evidence)
+            if "assertion after auth document stall" not in case.stalls:
+                case.stalls.append("assertion after auth document stall")
+            for line in case.auth_document_evidence:
+                if line not in case.evidence:
+                    case.evidence.append(line)
     return failed, None
 
 

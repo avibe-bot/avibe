@@ -46,7 +46,12 @@ completion signal, and only that event does Turn-end work.
    - a silent reply shows nothing.
 2. Per-backend detection of a complete reply:
    - Vibey: a response with no tool calls, not failed, not `length`-truncated,
-     with display text;
+     with display text; or the explicit `reply` tool of an opted-in Bot. The
+     latter opens no new Turn and does not make the model wait for user input.
+     Its Web/App `result` is stored once per response row and tool-call id;
+     interrupted-call recovery reads this receipt without repeating the send.
+     The model keeps the text in its original call and gets only a receipt as
+     the result. See [usage queries](bot-reply-queries.md).
    - Claude: the reply text of a completed result, including the phase
      completed before a steer was absorbed;
    - Codex: `agentMessage.phase` (`final_answer` and `partial_answer` are

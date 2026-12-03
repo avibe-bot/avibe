@@ -55,6 +55,7 @@ def test_the_bot_lifecycle_over_http(client, tmp_path):
         "session_id": "ses_main",
         "builtin": True,
         "hide_details": True,
+        "reply_while_working": False,
         "last_user_message_at": None,
     }
     assert client.get("/api/sessions/ses_main").status_code == 200
@@ -84,6 +85,14 @@ def test_the_bot_lifecycle_over_http(client, tmp_path):
     }
     invalid = client.patch("/api/bots/cso", json={"hide_details": "no"}, headers=csrf_headers(client))
     assert (invalid.status_code, invalid.get_json()["error"]["code"]) == (400, "bot_hide_details_invalid")
+
+    enabled = client.patch("/api/bots/cso", json={"reply_while_working": True}, headers=csrf_headers(client))
+    assert enabled.get_json()["bot"]["reply_while_working"] is True
+    assert {b["handle"]: b["reply_while_working"] for b in client.get("/api/bots").get_json()["bots"]} == {
+        "main": False, "cso": True,
+    }
+    invalid = client.patch("/api/bots/cso", json={"reply_while_working": 1}, headers=csrf_headers(client))
+    assert (invalid.status_code, invalid.get_json()["error"]["code"]) == (400, "bot_reply_while_working_invalid")
 
     image = io.BytesIO()
     from PIL import Image
@@ -187,26 +196,26 @@ def test_the_limit_rides_with_the_list_and_refusals_speak_the_readers_language(c
     """bots.md D12: the Web knows the limit from the Bot list, and a refusal that still happens says it."""
     from core.bots import BotService
 
-    assert client.get("/api/bots").get_json()["limit"] == {"count": 0, "max": 5}
+    assert client.get("/api/bots").get_json()["limit"] == {"count": 0, "max": 8}
     with BotService() as service:
-        for name in ("Alpha", "Beta", "Gamma", "Delta", "Epsilon"):
+        for name in ("Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta"):
             service.create_bot(display_name=name)
-        service.store.create(name="zeta", backend="vibey")
-    assert client.get("/api/bots").get_json()["limit"] == {"count": 5, "max": 5}
+        service.store.create(name="iota", backend="vibey")
+    assert client.get("/api/bots").get_json()["limit"] == {"count": 8, "max": 8}
 
     zh = {**csrf_headers(client), "Accept-Language": "zh-CN"}
-    for path, body in (("/api/bots", {"display_name": "Zeta"}), ("/api/bots/set", {"agent_name": "zeta", "display_name": "Zeta"})):
+    for path, body in (("/api/bots", {"display_name": "Iota"}), ("/api/bots/set", {"agent_name": "iota", "display_name": "Iota"})):
         refused = client.post(path, json=body, headers=zh)
         payload = refused.get_json()
         assert (refused.status_code, payload["error"]["code"]) == (409, "bot_limit_reached"), path
-        assert payload["error"]["message"] == "最多 5 位伙伴（不含歪比），移出一位后可以再添加。移出的伙伴会保留对话和记忆。"
-        assert (payload["details"]["limit"], payload["details"]["count"]) == (5, 5)
-    assert len(client.get("/api/bots").get_json()["bots"]) == 6
+        assert payload["error"]["message"] == "最多 8 位伙伴（不含歪比），移出一位后可以再添加。移出的伙伴会保留对话和记忆。"
+        assert (payload["details"]["limit"], payload["details"]["count"]) == (8, 8)
+    assert len(client.get("/api/bots").get_json()["bots"]) == 9
 
     # The main Bot is named as the user named it.
     client.patch("/api/bots/main", json={"display_name": "小管家"}, headers=csrf_headers(client))
-    renamed = client.post("/api/bots", json={"display_name": "Zeta"}, headers=csrf_headers(client)).get_json()
-    assert renamed["error"]["message"].startswith("You can have up to 5 Bots, not counting 小管家.")
+    renamed = client.post("/api/bots", json={"display_name": "Iota"}, headers=csrf_headers(client)).get_json()
+    assert renamed["error"]["message"].startswith("You can have up to 8 Bots, not counting 小管家.")
 
 
 def test_bot_sessions_refuse_archive_and_title_edits(client):

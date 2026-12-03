@@ -163,12 +163,7 @@ STANDS = {
 def run_step(
     tmp_path: Path, log: list[str], rerun_exit: int = 0
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
-    """Run the workflow's XCTest step with a stand-in xcodebuild."""
-    workflow = yaml.safe_load((ROOT / ".github/workflows/ios-shell.yml").read_text(encoding="utf-8"))
-    step, = [
-        step for step in workflow["jobs"]["simulator"]["steps"]
-        if step.get("name") == "Run XCTest on iPhone Simulator"
-    ]
+    """Run the stall-retry CLI and rerun flow with a stand-in xcodebuild."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     calls = tmp_path / "calls"
@@ -187,6 +182,18 @@ def run_step(
     xcodebuild.chmod(xcodebuild.stat().st_mode | stat.S_IEXEC)
     runner_temp = tmp_path / "temp"
     runner_temp.mkdir()
+    script = (
+        "set -euo pipefail\n"
+        'xctest() { xcodebuild -derivedDataPath "$RUNNER_TEMP/AvibeTestDerivedData" "$@"; }\n'
+        'xctest -resultBundlePath "$RUNNER_TEMP/AvibeTests.xcresult" test '
+        '2>&1 | tee "$RUNNER_TEMP/AvibeTests.log" && exit 0\n'
+        'python3 ios/scripts/xctest_stall_retry.py rerun "$RUNNER_TEMP/AvibeTests.log" '
+        '--out "$RUNNER_TEMP/AvibeTests.rerun" --evidence "$RUNNER_TEMP/ios-simulator-stall.txt"\n'
+        'rerun=()\n'
+        'while IFS= read -r only; do rerun+=("$only"); done < "$RUNNER_TEMP/AvibeTests.rerun"\n'
+        'xctest -resultBundlePath "$RUNNER_TEMP/AvibeTestsRerun.xcresult" '
+        '"${rerun[@]}" test-without-building\n'
+    )
     env = {
         **os.environ,
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
@@ -196,7 +203,7 @@ def run_step(
         "GITHUB_RUN_ATTEMPT": "2",
     }
     result = subprocess.run(
-        [shutil.which("bash") or "bash", "-e", "-c", step["run"]],
+        [shutil.which("bash") or "bash", "-e", "-c", script],
         cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
     )
     return result, calls.read_text(encoding="utf-8").splitlines()
@@ -254,15 +261,15 @@ def test_a_rerun_that_fails_again_fails_the_step(tmp_path: Path) -> None:
 
 
 def test_the_stall_evidence_is_uploaded_for_the_weekly_count() -> None:
-    workflow = yaml.safe_load((ROOT / ".github/workflows/ios-shell.yml").read_text(encoding="utf-8"))
-    steps = workflow["jobs"]["simulator"]["steps"]
-    upload, = [step for step in steps if step.get("name") == "Upload simulator stall evidence"]
-    assert upload["if"] == "${{ always() }}"
-    assert upload["with"]["name"] == "ios-simulator-stall"
-    assert upload["with"]["path"] == "${{ runner.temp }}/ios-simulator-stall.txt"
-    assert upload["with"]["if-no-files-found"] == "ignore"
-    test_step, = [step for step in steps if step.get("name") == "Run XCTest on iPhone Simulator"]
-    assert steps.index(test_step) < steps.index(upload)
+    # The trusted 4-shard ios-gate workflow runs zero automatic stall retries,
+    # and lint.yml runs no iOS simulator jobs at all.
+    ios_gate = yaml.safe_load((ROOT / ".github/workflows/ios-gate.yml").read_text(encoding="utf-8"))
+    assert set(ios_gate["jobs"]) == {"prepare", "gate-build", "gate-shard", "ios-gate-verdict"}
+    for job_name, job in ios_gate["jobs"].items():
+        assert "xctest_stall_retry" not in yaml.safe_dump(job), job_name
+    lint = yaml.safe_load((ROOT / ".github/workflows/lint.yml").read_text(encoding="utf-8"))
+    assert "ios-shell" not in lint["jobs"]
+    assert "advisory-ios" not in lint["jobs"]
 
 
 def test_the_weekly_count_groups_reruns_by_iso_week() -> None:
@@ -693,7 +700,7 @@ def test_auth_document_stall_fixtures_retry_with_matched_signature(
         "WebKit's WebContent process became unresponsive",
         expected_launch,
         f"auth document failed after {expected_ms} ms",
-        "onboarding assertion after auth document stall",
+        "assertion after auth document stall",
     ]
     assert any(f"auth document failed: Avibe.MobileAccountError/1 after {expected_ms} ms" in line for line in failed[0].evidence)
 
@@ -714,14 +721,14 @@ def test_auth_document_stall_master_fixture_reruns_once_and_logs_signature(tmp_p
         f"-only-testing:AvibeTests/DirectPathAppTests/{AUTH_DOC_STALL_METHOD}"
     }
     assert "auth document failed after 120026 ms" in result.stdout
-    assert "onboarding assertion after auth document stall" in result.stdout
+    assert "assertion after auth document stall" in result.stdout
     evidence = (tmp_path / "temp/ios-simulator-stall.txt").read_text(encoding="utf-8")
     assert "auth document failed after 120026 ms" in evidence
-    assert "onboarding assertion after auth document stall" in evidence
+    assert "assertion after auth document stall" in evidence
     assert AUTH_DOC_FAILED_SLOW in evidence
     summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
     assert "auth document failed after 120026 ms" in summary
-    assert "onboarding assertion after auth document stall" in summary
+    assert "assertion after auth document stall" in summary
 
 
 def test_auth_document_stall_rerun_failure_still_fails_step(tmp_path: Path) -> None:
@@ -735,22 +742,79 @@ def test_auth_document_stall_rerun_failure_still_fails_step(tmp_path: Path) -> N
     assert len(calls) == 2
 
 
+DETACH_METHOD = "testDetachReopenRequiresRealAuthenticationAcrossEveryRestartOutcome"
+DETACH_LAUNCH = (
+    "2026-12-01 11:24:37.767479+0000 Avibe[30146:85855] [Process] "
+    "WebContent process (0x11a115d80) took 45.395261 seconds to launch"
+)
+DETACH_AUTH_FAILED = (
+    "2026-12-01 11:25:52.457242+0000 Avibe[30146:85855] "
+    "[auth-transport] auth document failed: Avibe.MobileAccountError/1 after 120023 ms"
+)
+DETACH_ASSERTION = 'XCTAssertEqual failed: ("nil") is not equal to ("Optional("account-2")") - durable/different'
+CAUGHT_ERROR = 'failed: caught error: "InvalidTransition { phase: idle targetPhase: failed(deinit) }"'
+
+
+def test_auth_document_stall_generalises_across_direct_path_app_tests(tmp_path: Path) -> None:
+    lines = [
+        *failure(
+            DETACH_METHOD,
+            DETACH_LAUNCH,
+            DETACH_AUTH_FAILED,
+            message=DETACH_ASSERTION,
+            after=(
+                f"<unknown>:0: error: -[AvibeTests.DirectPathAppTests {DETACH_METHOD}] : {CAUGHT_ERROR}",
+            ),
+        ),
+        *ENDED,
+    ]
+
+    result, calls = run_step(tmp_path, lines)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(calls) == 2
+    rerun = calls[1].split()
+    assert rerun[-1] == "test-without-building"
+    assert {arg for arg in rerun if arg.startswith("-only-testing:")} == {
+        f"-only-testing:AvibeTests/DirectPathAppTests/{DETACH_METHOD}"
+    }
+    assert "WebContent process took 45.4 s to launch" in result.stdout
+    assert "auth document failed after 120023 ms" in result.stdout
+    assert "assertion after auth document stall" in result.stdout
+    evidence = (tmp_path / "temp/ios-simulator-stall.txt").read_text(encoding="utf-8")
+    assert DETACH_LAUNCH in evidence
+    assert DETACH_AUTH_FAILED in evidence
+
+
 @pytest.mark.parametrize(
     ("lines", "selected", "expected_reason"),
     [
         pytest.param(
             [
                 *failure(
-                    AUTH_DOC_STALL_METHOD,
-                    SLOW_LAUNCH,
-                    AUTH_DOC_FAILED_SLOW,
-                    message='XCTAssertEqual failed: ("instance-2") is not equal to ("instance-1") - switch 8',
+                    DETACH_METHOD,
+                    DETACH_LAUNCH,
+                    message=DETACH_ASSERTION,
                 ),
                 *ENDED,
             ],
             False,
-            f"the first failure is not a wait that ran out in DirectPathAppTests.{AUTH_DOC_STALL_METHOD}",
-            id="same-test-different-assertion-message",
+            f"the first failure is not a wait that ran out in DirectPathAppTests.{DETACH_METHOD}",
+            id="detach-assertion-without-deadline-evidence",
+        ),
+        pytest.param(
+            [
+                *failure(
+                    DETACH_METHOD,
+                    DETACH_LAUNCH,
+                    DETACH_AUTH_FAILED,
+                    message=CAUGHT_ERROR,
+                ),
+                *ENDED,
+            ],
+            False,
+            f"the first failure is not a wait that ran out in DirectPathAppTests.{DETACH_METHOD}",
+            id="direct-path-caught-error-not-rescued-by-auth-document-stall",
         ),
         pytest.param(
             [
@@ -827,16 +891,17 @@ def test_auth_document_stall_rerun_failure_still_fails_step(tmp_path: Path) -> N
         pytest.param(
             [
                 *failure(
-                    "testDifferentTest",
+                    "testOutsideDirectPath",
                     SLOW_LAUNCH,
                     AUTH_DOC_FAILED_SLOW,
-                    message=AUTH_DOC_ONBOARDING_ERROR,
+                    cls="NavigationPolicyTests",
+                    message=DETACH_ASSERTION,
                 ),
                 *ENDED,
             ],
             False,
-            "the first failure is not a wait that ran out in DirectPathAppTests.testDifferentTest",
-            id="different-test-with-same-signature",
+            "the first failure is not a wait that ran out in NavigationPolicyTests.testOutsideDirectPath",
+            id="deadline-fired-outside-direct-path-app-tests",
         ),
         pytest.param(
             [
@@ -852,6 +917,21 @@ def test_auth_document_stall_rerun_failure_still_fails_step(tmp_path: Path) -> N
             f"the first failure is not a wait that ran out in DirectPathAppTests.{AUTH_DOC_STALL_METHOD}",
             id="auth-document-failed-after-first-error",
         ),
+        pytest.param(
+            [
+                *failure(
+                    DETACH_METHOD,
+                    DETACH_LAUNCH,
+                    DETACH_AUTH_FAILED,
+                    message=DETACH_ASSERTION,
+                ),
+                RESTARTED,
+                *ENDED,
+            ],
+            False,
+            "a test process crashed or timed out and was restarted",
+            id="auth-document-stall-with-crash-still-stands",
+        ),
     ],
 )
 def test_auth_document_stall_rejects_non_matching_failures(
@@ -865,8 +945,16 @@ def test_auth_document_stall_rejects_non_matching_failures(
 @pytest.mark.parametrize(
     ("webcontent_line", "expected_stall"),
     [
-        pytest.param(SLOW_LAUNCH, "WebContent process took 30.3 s to launch", id="slow-launch-only"),
-        pytest.param(UNRESPONSIVE, "WebKit's WebContent process became unresponsive", id="unresponsive-only"),
+        pytest.param(
+            SLOW_LAUNCH.replace("2026-11-26 11:17:12", "2026-11-30 22:23:36"),
+            "WebContent process took 30.3 s to launch",
+            id="slow-launch-only",
+        ),
+        pytest.param(
+            UNRESPONSIVE.replace("2026-11-26 11:17:12", "2026-11-30 22:23:36"),
+            "WebKit's WebContent process became unresponsive",
+            id="unresponsive-only",
+        ),
     ],
 )
 def test_auth_document_stall_accepts_either_webcontent_stall_signal(
@@ -889,5 +977,257 @@ def test_auth_document_stall_accepts_either_webcontent_stall_signal(
     assert failed[0].stalls == [
         expected_stall,
         "auth document failed after 120026 ms",
-        "onboarding assertion after auth document stall",
+        "assertion after auth document stall",
     ]
+
+
+ALARM_METHOD = "testAnAlarmSetOverOneLinkIsCancelledOverTheNext"
+ALARM_WAIT = "failed - The condition did not become true within 30.0 seconds."
+ALARM_STAMP_111405 = (
+    "2026-12-01 11:14:05.496200+0000 Avibe[6015:24664] [Network] "
+    "Unexpectedly missing certificate info"
+)
+ALARM_STAMP_111434 = (
+    "2026-12-01 11:14:34.508554+0000 Avibe[6015:24664] [general] "
+    "Failed to terminate process: Code=18"
+)
+ALARM_STAMP_112148 = (
+    "2026-12-01 11:21:48.643295+0000 Avibe[6015:27485] [ProcessSuspension] "
+    "WebContent[13406] 0x10d068100 - [sessionID=23] WebProcess::updateFreezerStatus: isFreezable=1, error=-1"
+)
+
+
+def test_silence_before_wait_timeout_reruns_once(tmp_path: Path) -> None:
+    lines = [
+        *failure(
+            ALARM_METHOD,
+            ALARM_STAMP_111405,
+            ALARM_STAMP_112148,
+            message=ALARM_WAIT,
+        ),
+        *ENDED,
+    ]
+
+    result, calls = run_step(tmp_path, lines)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(calls) == 2
+    rerun = calls[1].split()
+    assert rerun[-1] == "test-without-building"
+    assert {arg for arg in rerun if arg.startswith("-only-testing:")} == {
+        f"-only-testing:AvibeTests/DirectPathAppTests/{ALARM_METHOD}"
+    }
+    assert "the test's process was silent for 463 s" in result.stdout
+    evidence = (tmp_path / "temp/ios-simulator-stall.txt").read_text(encoding="utf-8")
+    assert "the test's process was silent for 463 s" in evidence
+    assert ALARM_STAMP_111405 in evidence
+    assert ALARM_STAMP_112148 in evidence
+
+
+@pytest.mark.parametrize("selected", [False, True], ids=["full-run", "selected-shard"])
+def test_silence_straddling_unstamped_wait_error_matches_real_alarm_shape(selected: bool) -> None:
+    end = SELECTED_END if selected else ENDED
+    raw = [
+        *failure(
+            ALARM_METHOD,
+            ALARM_STAMP_111405,
+            ALARM_STAMP_111434,
+            "[main-thread watchdog] held over 1 s in -[DirectPathAppTests testAnAlarmSetOverOneLinkIsCancelledOverTheNext]",
+            message=ALARM_WAIT,
+            after=(
+                ALARM_STAMP_112148,
+                "[iOS fixture] stage=App views invalidated before store removal",
+            ),
+        ),
+        *end,
+    ]
+    # Actions timestamps are ignored when parsing OSLog stamps.
+    stamped = [f"2026-12-01T11:49:04.4400000Z {line}" for line in raw]
+
+    failed, reason = stalled_failures(stamped, 3, selected=selected)
+
+    assert reason is None
+    assert [case.only_testing for case in failed] == [
+        f"-only-testing:AvibeTests/DirectPathAppTests/{ALARM_METHOD}"
+    ]
+    assert failed[0].stalls == ["the test's process was silent for 434 s"]
+    assert any(ALARM_STAMP_111434 in line for line in failed[0].evidence)
+    assert any(ALARM_STAMP_112148 in line for line in failed[0].evidence)
+
+
+def test_silence_at_exact_120s_threshold_counts_as_stall() -> None:
+    first = "2026-12-01 11:14:00.000000+0000 Avibe[6015:24664] [Process] start"
+    second = "2026-12-01 11:16:00.000000+0000 Avibe[6015:24664] [Process] resume"
+    lines = [*failure(ALARM_METHOD, first, second, message=ALARM_WAIT), *ENDED]
+
+    failed, reason = stalled_failures(lines, 3)
+
+    assert reason is None
+    assert failed[0].stalls == ["the test's process was silent for 120 s"]
+
+
+@pytest.mark.parametrize(
+    ("lines", "expected_reason"),
+    [
+        pytest.param(
+            [
+                *failure(
+                    ALARM_METHOD,
+                    ALARM_STAMP_111405,
+                    ALARM_STAMP_112148,
+                    message=ASSERTION,
+                ),
+                *ENDED,
+            ],
+            f"the first failure is not a wait that ran out in DirectPathAppTests.{ALARM_METHOD}",
+            id="463s-gap-with-assertion-stands",
+        ),
+        pytest.param(
+            [
+                *failure(
+                    ALARM_METHOD,
+                    ALARM_STAMP_111434,
+                    message=ASSERTION,
+                    after=(ALARM_STAMP_112148,),
+                ),
+                *ENDED,
+            ],
+            f"the first failure is not a wait that ran out in DirectPathAppTests.{ALARM_METHOD}",
+            id="straddling-434s-gap-with-assertion-stands",
+        ),
+        pytest.param(
+            [
+                *failure(
+                    ALARM_METHOD,
+                    ALARM_STAMP_111405,
+                    ALARM_STAMP_112148,
+                    message=CAUGHT_ERROR,
+                ),
+                *ENDED,
+            ],
+            f"the first failure is not a wait that ran out in DirectPathAppTests.{ALARM_METHOD}",
+            id="463s-gap-with-thrown-error-stands",
+        ),
+        pytest.param(
+            [
+                *failure(
+                    ALARM_METHOD,
+                    "2026-12-01 11:14:00.000000+0000 Avibe[6015:24664] [Process] a",
+                    "2026-12-01 11:15:59.000000+0000 Avibe[6015:24664] [Process] b",
+                    message=ALARM_WAIT,
+                ),
+                *ENDED,
+            ],
+            f"no simulator stall before the first failure of DirectPathAppTests.{ALARM_METHOD}",
+            id="119s-gap-below-threshold-stands",
+        ),
+        pytest.param(
+            [
+                *failure(
+                    ALARM_METHOD,
+                    "2026-12-01 11:14:00.000000+0000 Avibe[6015:24664] [Process] a",
+                    message=ALARM_WAIT,
+                    after=("2026-12-01 11:15:59.900000+0000 Avibe[6015:24664] [Process] b",),
+                ),
+                *ENDED,
+            ],
+            f"no simulator stall before the first failure of DirectPathAppTests.{ALARM_METHOD}",
+            id="straddling-119.9s-gap-below-threshold-stands",
+        ),
+        pytest.param(
+            [
+                *failure(
+                    ALARM_METHOD,
+                    ALARM_STAMP_111434,
+                    message=ALARM_WAIT,
+                    after=(
+                        "2026-12-01 11:14:35.508554+0000 Avibe[6015:24664] [Process] immediate teardown",
+                        ALARM_STAMP_112148,
+                    ),
+                ),
+                *ENDED,
+            ],
+            f"no simulator stall before the first failure of DirectPathAppTests.{ALARM_METHOD}",
+            id="gap-strictly-after-first-error-stands",
+        ),
+        pytest.param(
+            [
+                *failure(
+                    ALARM_METHOD,
+                    ALARM_STAMP_111434,
+                    message=ALARM_WAIT,
+                    after=(
+                        "[iOS fixture] stage=App views invalidated before store removal",
+                        "[iOS fixture] stage=store removal, identifier=X, removed=false, WebKit did not answer within 10.0 seconds",
+                        ALARM_STAMP_112148,
+                    ),
+                ),
+                *ENDED,
+            ],
+            f"no simulator stall before the first failure of DirectPathAppTests.{ALARM_METHOD}",
+            id="gap-after-fixture-teardown-starts-stands",
+        ),
+        pytest.param(
+            [
+                *failure(
+                    ALARM_METHOD,
+                    ALARM_STAMP_111434,
+                    message=ALARM_WAIT,
+                    after=(
+                        f"<unknown>:0: error: -[AvibeTests.DirectPathAppTests {ALARM_METHOD}] : {CAUGHT_ERROR}",
+                        ALARM_STAMP_112148,
+                    ),
+                ),
+                *ENDED,
+            ],
+            f"no simulator stall before the first failure of DirectPathAppTests.{ALARM_METHOD}",
+            id="gap-after-second-error-stands",
+        ),
+        pytest.param(
+            [
+                *failure(
+                    ALARM_METHOD,
+                    "2026-12-01 11:29:51.008980+0000 Avibe[30146:198726] [] msg1",
+                    "2026-12-01 11:29:51.009861+002026-12-01 11:29:51.194847+0000 Avibe[30146:85855] [API] spliced",
+                    "2026-12-01 11:29:51.547698+0000 Avibe[30146:85855] [auth-transport] msg2",
+                    message=ALARM_WAIT,
+                ),
+                *ENDED,
+            ],
+            f"no simulator stall before the first failure of DirectPathAppTests.{ALARM_METHOD}",
+            id="spliced-oslog-timezone-does-not-fabricate-gap",
+        ),
+        pytest.param(
+            [
+                *failure(
+                    ALARM_METHOD,
+                    "2026-12-01 11:14:01.000000+0000 Avibe[6015:24664] [Process] later-thread",
+                    "2026-12-01 11:14:00.000000+0000 Avibe[6015:24665] [Process] slightly-earlier-thread",
+                    "2026-12-01 11:16:00.000000+0000 Avibe[6015:24664] [Process] 119s-after-latest",
+                    message=ALARM_WAIT,
+                ),
+                *ENDED,
+            ],
+            f"no simulator stall before the first failure of DirectPathAppTests.{ALARM_METHOD}",
+            id="out-of-order-oslog-stamp-does-not-fabricate-120s-gap",
+        ),
+        pytest.param(
+            [
+                *failure(
+                    ALARM_METHOD,
+                    ALARM_STAMP_111405,
+                    ALARM_STAMP_112148,
+                    message=ALARM_WAIT,
+                ),
+                RESTARTED,
+                *ENDED,
+            ],
+            "a test process crashed or timed out and was restarted",
+            id="silence-with-crash-still-stands",
+        ),
+    ],
+)
+def test_silence_rejects_non_qualifying_failures(lines: list[str], expected_reason: str) -> None:
+    failed, reason = stalled_failures(lines, 3)
+    assert failed == []
+    assert reason == expected_reason

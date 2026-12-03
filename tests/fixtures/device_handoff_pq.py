@@ -287,7 +287,10 @@ def run_case(home, tree, root, crash, host):
             assert c.wait(timeout=90) == 0
         assert (work/'storage-events').is_file()
     baseline, = private.parent.glob('baseline-*/private.sqlite3')
-    assert snapshot(private, True) == snapshot(baseline, True) == original
+    assert snapshot(private, True) == original
+    with closing(sqlite3.connect(baseline.as_uri()+'?mode=ro', uri=True)) as db:
+        assert db.execute('SELECT count(*) FROM devices').fetchone() == (1,)
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='device_private_health_days'").fetchone()
 
 
 if __name__ == '__main__':

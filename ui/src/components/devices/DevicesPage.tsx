@@ -227,20 +227,35 @@ export function DevicesPage() {
     // One read at a time, the next timed from the answer. On a fixed 2 s interval a list that
     // takes longer than that was read again before it answered: each read replaced the one before
     // (`readCount`), none was applied, so what was followed never ended and the page read without end.
-    const until = Date.now() + FOLLOW_FOR_MS;
+    let until = Date.now() + FOLLOW_FOR_MS;
     let step = 0;
     let timer: number | undefined;
+    let reading = false;
     let stopped = false;
     const again = () => {
       if (stopped || Date.now() >= until) return;
-      timer = window.setTimeout(() => { void load().catch(() => undefined).then(again); },
-        FOLLOW_STEPS_MS[Math.min(step, FOLLOW_STEPS_MS.length - 1)]);
+      timer = window.setTimeout(() => {
+        reading = true;
+        void load().catch(() => undefined).then(() => {
+          reading = false;
+          again();
+        });
+      }, FOLLOW_STEPS_MS[Math.min(step, FOLLOW_STEPS_MS.length - 1)]);
       step += 1;
     };
     again();
+    // The two minutes bound reading while nobody looks. Back on the page, what is still followed
+    // is followed from the start again.
+    const stopReturn = onPageReactivated(() => {
+      until = Date.now() + FOLLOW_FOR_MS;
+      step = 0;
+      window.clearTimeout(timer);
+      if (!reading) again();
+    });
     return () => {
       stopped = true;
       window.clearTimeout(timer);
+      stopReturn();
     };
   }, [following, load]);
 

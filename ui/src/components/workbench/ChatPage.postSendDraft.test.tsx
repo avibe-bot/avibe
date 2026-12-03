@@ -1,0 +1,521 @@
+/** @vitest-environment jsdom */
+import 'fake-indexeddb/auto';
+import './ChatPage.duplicateKeyGuard';
+
+import { act, cleanup, render } from '@testing-library/react';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { SessionRuntimeState, VibeAgentBrief, WorkbenchSession } from '../../context/ApiContext';
+import { ApiProvider } from '../../context/ApiContext';
+import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '../../lib/localSnapshots';
+import type { ComposerProps } from './Composer';
+
+const mocks = vi.hoisted(() => ({
+  apiFetch: vi.fn(),
+  composer: null as ComposerProps | null,
+  inbox: { unreadBySession: {} as Record<string, number>, markRead: vi.fn() },
+  capabilities: {
+    can_chat: true,
+    can_manage_instance: false,
+    can_use_show_pages: true,
+    can_use_system: false,
+    can_use_vault_secrets: false,
+  },
+}));
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({ t: (key: string) => key }),
+}));
+
+vi.mock('../../lib/apiFetch', () => ({
+  apiFetch: (...args: unknown[]) => mocks.apiFetch(...args),
+}));
+
+vi.mock('../../context/ToastContext', () => ({
+  useToast: () => ({ showToast: vi.fn() }),
+}));
+
+vi.mock('../../context/WorkbenchInboxContext', () => ({
+  useWorkbenchInbox: () => mocks.inbox,
+}));
+
+vi.mock('../../context/InstanceAuthorizationContext', () => ({
+  useInstanceAuthorization: () => ({ capabilities: mocks.capabilities, readerPrincipal: 'remote:user-a' }),
+}));
+
+vi.mock('../../context/ComposerBridgeContext', () => ({
+  useRegisterComposerTarget: vi.fn(),
+}));
+
+vi.mock('../../context/WindowManagerContext', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../context/WindowManagerContext')>()),
+  useWindowManager: () => ({ focusedId: null, focusCanvas: vi.fn() }),
+}));
+
+vi.mock('../../lib/useIsDesktop', () => ({
+  isDesktopViewport: () => false,
+  useIsDesktop: () => false,
+}));
+
+vi.mock('../../lib/useIosKeyboardInset', () => ({
+  useIosKeyboardInset: vi.fn(),
+}));
+
+vi.mock('../../lib/useFileDrop', () => ({
+  useFileDrop: () => ({ dragging: false, handlers: {} }),
+}));
+
+vi.mock('../../lib/usePendingVaultRequests', () => ({
+  usePendingVaultRequests: () => ({ requests: [], refresh: vi.fn() }),
+}));
+
+vi.mock('./useSessionActions', () => ({
+  useSessionActions: () => ({
+    actions: [],
+    archiveDialog: null,
+    requestArchive: () => {},
+    canArchive: false,
+  }),
+}));
+
+vi.mock('./ShowPageLaunchControl', () => ({
+  ShowPageLaunchControl: () => null,
+}));
+
+vi.mock('./AgentRoutePicker', () => ({
+  AgentRoutePicker: () => null,
+}));
+
+vi.mock('./useShowPageAnnotation', () => ({
+  useShowPageAnnotation: () => ({
+    state: { enabled: false, mode: 'smart' },
+    setIframe: vi.fn(),
+    handleIframeLoad: vi.fn(),
+    handleShortcutKeyDown: vi.fn(),
+    enable: vi.fn(),
+    disable: vi.fn(),
+    setMode: vi.fn(),
+  }),
+}));
+
+vi.mock('./Composer', async () => {
+  const { useImperativeHandle } = await import('react');
+  return {
+    Composer: (props: ComposerProps & { ref?: React.Ref<unknown> }) => {
+      mocks.composer = props;
+      useImperativeHandle(props.ref, () => ({
+        restoreUnsent: () => true,
+        canRestoreUnsent: () => true,
+        withdrawUnsent: () => true,
+      }));
+      return <div data-testid="composer" />;
+    },
+  };
+});
+
+import { ChatPage } from './ChatPage';
+
+const SESSION = 'sesa';
+
+const idleTurnState: SessionRuntimeState = {
+  in_flight: false,
+  foreground: 'idle',
+  native_turn_started: false,
+  pending_input_count: 0,
+  background_activities: [],
+  pending_activity_output_count: 0,
+  connection: 'connected',
+};
+
+const agent = { id: 'agent-vibey', name: 'vibey', backend: 'vibey', model: 'm' } as VibeAgentBrief;
+
+const bootstrapPayload = () => ({
+  session: { id: SESSION, title: 'Chat', status: 'active', agent_name: 'vibey', agent_backend: 'vibey' } as WorkbenchSession,
+  capabilities: { can_chat: true },
+  agents: [agent],
+  default_agent_name: 'vibey',
+  config: { ui: {} },
+  messages: [],
+  next_after_id: null,
+  next_before_id: null,
+  turn_state: idleTurnState,
+  queued: [],
+  draft: { text: '', updated_at: null },
+});
+
+class MockWebSocket {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
+  readyState = MockWebSocket.OPEN;
+  send = vi.fn();
+  close = vi.fn(() => {
+    this.readyState = MockWebSocket.CLOSED;
+  });
+  addEventListener = vi.fn();
+  removeEventListener = vi.fn();
+}
+
+class MockEventSource {
+  addEventListener = vi.fn();
+  removeEventListener = vi.fn();
+  close = vi.fn();
+}
+
+class MockResizeObserver {
+  observe = vi.fn();
+  unobserve = vi.fn();
+  disconnect = vi.fn();
+}
+
+const deferred = <T,>() => {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((next) => {
+    resolve = next;
+  });
+  return { promise, resolve };
+};
+
+beforeEach(async () => {
+  window.localStorage.clear();
+  await clearLocalSnapshots();
+  setLocalSnapshotPrincipal('remote:user-a');
+  mocks.apiFetch.mockReset();
+  mocks.composer = null;
+  Object.defineProperty(document, 'visibilityState', {
+    configurable: true,
+    value: 'visible',
+  });
+  vi.stubGlobal('WebSocket', MockWebSocket);
+  vi.stubGlobal('EventSource', MockEventSource);
+  vi.stubGlobal('ResizeObserver', MockResizeObserver);
+});
+
+afterEach(async () => {
+  cleanup();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  window.localStorage.clear();
+  await clearLocalSnapshots();
+});
+
+const mountChat = async () => {
+  const view = render(
+    <ApiProvider>
+      <MemoryRouter initialEntries={[`/chat/${SESSION}`]}>
+        <Routes>
+          <Route path="/chat/:sessionId" element={<ChatPage />} />
+        </Routes>
+      </MemoryRouter>
+    </ApiProvider>,
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  expect(mocks.composer).not.toBeNull();
+  return view;
+};
+
+describe('ChatPage post-send draft persistence', () => {
+  it('does not PUT a redundant empty draft when the 600 ms autosave fires or the chat unmounts after an accepted send', async () => {
+    vi.useFakeTimers();
+    const draftPuts: Array<{ text: string; expected_updated_at: string | null }> = [];
+    mocks.apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (path.includes(`/api/sessions/${SESSION}/bootstrap`)) {
+        return Response.json(bootstrapPayload());
+      }
+      if (path === `/api/sessions/${SESSION}/messages` && method === 'POST') {
+        const body = JSON.parse(String(init?.body)) as { text: string };
+        return Response.json({
+          id: 'msg-1',
+          session_id: SESSION,
+          platform: 'avibe',
+          author: 'user',
+          type: 'user',
+          source: 'user',
+          text: body.text,
+          content: {},
+          metadata: {},
+          created_at: '2026-12-03T01:00:00Z',
+          updated_at: '2026-12-03T01:00:00Z',
+          delivered_at: '2026-12-03T01:00:00Z',
+          read_at: null,
+          draft_advanced: true,
+          draft: { text: '', updated_at: 'rev-clear-1' },
+        }, { status: 202 });
+      }
+      if (path === `/api/sessions/${SESSION}/draft` && method === 'PUT') {
+        const body = JSON.parse(String(init?.body)) as { text: string; expected_updated_at: string | null };
+        draftPuts.push(body);
+        return Response.json({
+          ok: true,
+          draft: { text: body.text, updated_at: `rev-put-${draftPuts.length}` },
+        });
+      }
+      if (path.includes('/turn-state')) return Response.json(idleTurnState);
+      if (path.includes('/queue')) return Response.json({ queued: [] });
+      if (path.includes('/activity')) return Response.json({ items: [], running: false });
+      return Response.json({ ok: true });
+    });
+
+    const view = await mountChat();
+
+    // User types and sends within the 600 ms debounce window; Composer clears
+    // optimistically via onDraftChange('') right before calling onSend.
+    act(() => {
+      mocks.composer!.onDraftChange?.('hello world');
+      mocks.composer!.onDraftChange?.('');
+    });
+    await act(async () => {
+      await mocks.composer!.onSend('hello world');
+    });
+
+    // Advance past the 600 ms debounce window and unmount the page.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    view.unmount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    expect(draftPuts).toEqual([]);
+  });
+
+  it('saves new input typed while a send is in flight without a duplicate 600 ms PUT', async () => {
+    vi.useFakeTimers();
+    const draftPuts: Array<{ text: string; expected_updated_at: string | null }> = [];
+    const postReply = deferred<Response>();
+    mocks.apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (path.includes(`/api/sessions/${SESSION}/bootstrap`)) {
+        return Response.json(bootstrapPayload());
+      }
+      if (path === `/api/sessions/${SESSION}/messages` && method === 'POST') {
+        return postReply.promise;
+      }
+      if (path === `/api/sessions/${SESSION}/draft` && method === 'PUT') {
+        const body = JSON.parse(String(init?.body)) as { text: string; expected_updated_at: string | null };
+        draftPuts.push(body);
+        return Response.json({
+          ok: true,
+          draft: { text: body.text, updated_at: `rev-put-${draftPuts.length}` },
+        });
+      }
+      if (path.includes('/turn-state')) return Response.json(idleTurnState);
+      if (path.includes('/queue')) return Response.json({ queued: [] });
+      if (path.includes('/activity')) return Response.json({ items: [], running: false });
+      return Response.json({ ok: true });
+    });
+
+    await mountChat();
+
+    let sendPromise!: Promise<boolean | void>;
+    act(() => {
+      mocks.composer!.onDraftChange?.('first message');
+      mocks.composer!.onDraftChange?.('');
+      sendPromise = mocks.composer!.onSend('first message');
+    });
+
+    // User begins typing a new draft before the send POST resolves.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+      mocks.composer!.onDraftChange?.('typed while sending');
+    });
+
+    await act(async () => {
+      postReply.resolve(Response.json({
+        id: 'msg-1',
+        session_id: SESSION,
+        platform: 'avibe',
+        author: 'user',
+        type: 'user',
+        source: 'user',
+        text: 'first message',
+        content: {},
+        metadata: {},
+        created_at: '2026-12-03T01:00:00Z',
+        updated_at: '2026-12-03T01:00:00Z',
+        delivered_at: '2026-12-03T01:00:00Z',
+        read_at: null,
+        draft_advanced: true,
+        draft: { text: '', updated_at: 'rev-clear-inflight' },
+      }, { status: 202 }));
+      await sendPromise;
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+
+    expect(draftPuts).toEqual([
+      { text: 'typed while sending', expected_updated_at: 'rev-clear-inflight' },
+    ]);
+  });
+
+  it('still saves new input typed after an accepted send has reconciled', async () => {
+    vi.useFakeTimers();
+    const draftPuts: Array<{ text: string; expected_updated_at: string | null }> = [];
+    mocks.apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (path.includes(`/api/sessions/${SESSION}/bootstrap`)) {
+        return Response.json(bootstrapPayload());
+      }
+      if (path === `/api/sessions/${SESSION}/messages` && method === 'POST') {
+        const body = JSON.parse(String(init?.body)) as { text: string };
+        return Response.json({
+          id: 'msg-1',
+          session_id: SESSION,
+          platform: 'avibe',
+          author: 'user',
+          type: 'user',
+          source: 'user',
+          text: body.text,
+          content: {},
+          metadata: {},
+          created_at: '2026-12-03T01:00:00Z',
+          updated_at: '2026-12-03T01:00:00Z',
+          delivered_at: '2026-12-03T01:00:00Z',
+          read_at: null,
+          draft_advanced: true,
+          draft: { text: '', updated_at: 'rev-clear-after' },
+        }, { status: 202 });
+      }
+      if (path === `/api/sessions/${SESSION}/draft` && method === 'PUT') {
+        const body = JSON.parse(String(init?.body)) as { text: string; expected_updated_at: string | null };
+        draftPuts.push(body);
+        return Response.json({
+          ok: true,
+          draft: { text: body.text, updated_at: `rev-put-${draftPuts.length}` },
+        });
+      }
+      if (path.includes('/turn-state')) return Response.json(idleTurnState);
+      if (path.includes('/queue')) return Response.json({ queued: [] });
+      if (path.includes('/activity')) return Response.json({ items: [], running: false });
+      return Response.json({ ok: true });
+    });
+
+    await mountChat();
+
+    act(() => {
+      mocks.composer!.onDraftChange?.('first message');
+      mocks.composer!.onDraftChange?.('');
+    });
+    await act(async () => {
+      await mocks.composer!.onSend('first message');
+    });
+
+    // User types a new draft after the send has already reconciled.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+      mocks.composer!.onDraftChange?.('typed after reconcile');
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(700);
+    });
+
+    expect(draftPuts).toEqual([
+      { text: 'typed after reconcile', expected_updated_at: 'rev-clear-after' },
+    ]);
+  });
+
+  it('preserves a follow-up draft autosaved before a delayed send response arrives', async () => {
+    vi.useFakeTimers();
+    const draftPuts: Array<{ text: string; expected_updated_at: string | null }> = [];
+    const postReply = deferred<Response>();
+    let serverDraft: { text: string; updated_at: string | null } = {
+      text: '',
+      updated_at: 'rev-clear-delayed',
+    };
+    mocks.apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (path.includes(`/api/sessions/${SESSION}/bootstrap`)) {
+        return Response.json(bootstrapPayload());
+      }
+      if (path === `/api/sessions/${SESSION}/messages` && method === 'POST') {
+        return postReply.promise;
+      }
+      if (path === `/api/sessions/${SESSION}/draft` && method === 'PUT') {
+        const body = JSON.parse(String(init?.body)) as { text: string; expected_updated_at: string | null };
+        draftPuts.push(body);
+        if (body.expected_updated_at !== serverDraft.updated_at) {
+          return Response.json({
+            ok: false,
+            code: 'draft_conflict',
+            draft: serverDraft,
+          }, { status: 409 });
+        }
+        serverDraft = { text: body.text, updated_at: `rev-followup-${draftPuts.length}` };
+        return Response.json({ ok: true, draft: serverDraft });
+      }
+      if (path.includes('/turn-state')) return Response.json(idleTurnState);
+      if (path.includes('/queue')) return Response.json({ queued: [] });
+      if (path.includes('/activity')) return Response.json({ items: [], running: false });
+      return Response.json({ ok: true });
+    });
+
+    await mountChat();
+
+    let sendPromise!: Promise<boolean | void>;
+    act(() => {
+      mocks.composer!.onDraftChange?.('first message');
+      mocks.composer!.onDraftChange?.('');
+      sendPromise = mocks.composer!.onSend('first message');
+    });
+
+    // User types a follow-up while the POST response is delayed > 600 ms.
+    // First autosave conflicts with the server's send-clear revision; the next
+    // keystroke rebases onto it and autosaves cleanly before POST returns.
+    act(() => {
+      mocks.composer!.onDraftChange?.('follow up');
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(650);
+    });
+    act(() => {
+      mocks.composer!.onDraftChange?.('follow up!');
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(650);
+    });
+
+    // Delayed POST /messages response arrives with the earlier send-clear draft.
+    await act(async () => {
+      postReply.resolve(Response.json({
+        id: 'msg-1',
+        session_id: SESSION,
+        platform: 'avibe',
+        author: 'user',
+        type: 'user',
+        source: 'user',
+        text: 'first message',
+        content: {},
+        metadata: {},
+        created_at: '2026-12-03T01:00:00Z',
+        updated_at: '2026-12-03T01:00:00Z',
+        delivered_at: '2026-12-03T01:00:00Z',
+        read_at: null,
+        draft_advanced: true,
+        draft: { text: '', updated_at: 'rev-clear-delayed' },
+      }, { status: 202 }));
+      await sendPromise;
+    });
+
+    // Next edit must base on the autosaved follow-up revision, not rev-clear-delayed.
+    act(() => {
+      mocks.composer!.onDraftChange?.('follow up! more');
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(650);
+    });
+
+    expect(draftPuts).toEqual([
+      { text: 'follow up', expected_updated_at: null },
+      { text: 'follow up!', expected_updated_at: 'rev-clear-delayed' },
+      { text: 'follow up! more', expected_updated_at: 'rev-followup-2' },
+    ]);
+  });
+});

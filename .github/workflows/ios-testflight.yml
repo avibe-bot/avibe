@@ -5,7 +5,8 @@ name: ios-testflight
 # internal TestFlight group. Internal testing needs no App Review. Started by
 # hand only, from master, with the commit to build: the `source` job proves
 # that commit (on master, its own full master CI run green with the iOS
-# simulator job green) before anything signs or uploads.
+# gate verdict — or legacy simulator job on pre-cutover commits — green)
+# before anything signs or uploads.
 on:
   workflow_dispatch:
     inputs:

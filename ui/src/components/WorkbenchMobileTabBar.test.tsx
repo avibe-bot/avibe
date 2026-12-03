@@ -55,6 +55,7 @@ const main: Bot = {
   session_id: 'ses_main',
   builtin: true,
   hide_details: true,
+  reply_while_working: false,
 };
 
 const bots = (overrides: Partial<BotsState>): BotsState => ({
@@ -71,6 +72,7 @@ const bots = (overrides: Partial<BotsState>): BotsState => ({
   afterWrite: async () => undefined,
   holdOrder: () => () => undefined,
   setHideDetails: async () => true,
+  setReplyWhileWorking: async () => true,
   openProfile: () => undefined,
   profileRequest: null,
   closeProfile: () => undefined,

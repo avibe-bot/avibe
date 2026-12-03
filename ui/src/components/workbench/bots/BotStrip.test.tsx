@@ -117,7 +117,7 @@ describe('BotStrip', () => {
 
     view.rerender(
       <UnsavedChangesContext.Provider value={{ setRegistration: () => {}, authorizeRouteAction: () => null }}>
-        <BotsContext.Provider value={state({ limit: { count: 5, max: 5 }, atLimit: true })}>
+        <BotsContext.Provider value={state({ limit: { count: 8, max: 8 }, atLimit: true })}>
           <MemoryRouter>
             <BotStrip unreadBySession={{}} />
           </MemoryRouter>

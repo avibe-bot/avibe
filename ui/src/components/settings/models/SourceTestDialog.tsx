@@ -30,6 +30,15 @@ const UNREACHED_STAGE_KEY: Partial<Record<SourceProbeStage, TranslationKey>> = {
   engine: 'settings.models.sourceTest.unreached.engine',
 };
 
+function isContinuationVerified(result: SourceProbeResult | null): boolean {
+  return Boolean(
+    result
+    && result.reachable
+    && result.protocol === 'openai_responses'
+    && result.responses_continuation === 'ws_verified',
+  );
+}
+
 function formatProviderResponse(response: SourceProbeProviderResponse, t: TFunction): string {
   const status = response.http_status !== null && response.http_status !== undefined
     ? String(response.http_status)
@@ -192,6 +201,7 @@ export const SourceTestDialog: React.FC<{
   };
   const result = status?.kind === 'result' ? status.result : null;
   const stillBlocked = status?.kind === 'result' && status.stillBlocked;
+  const continuationVerified = isContinuationVerified(result);
   const providerResponse = status?.kind === 'result'
     ? status.result.provider_response ?? null
     : status?.kind === 'unconfirmed'
@@ -241,16 +251,29 @@ export const SourceTestDialog: React.FC<{
         </Field>
         {options.length === 0 && <p className="text-sm text-muted">{t('settings.models.sourceTest.empty')}</p>}
         {status && <div className="flex min-w-0 flex-col gap-2">
-          {result && <p role="status" className={cn('min-w-0 break-words text-sm', result.reachable ? 'model-hub-ink-mint' : 'text-destructive-ink')}>
-            {result.reachable ? <CheckCircle2 aria-hidden className="mr-1.5 inline size-4 align-[-3px]" /> : <CircleX aria-hidden className="mr-1.5 inline size-4 align-[-3px]" />}
-            {result.reachable
-              ? t('settings.models.sourceTest.success', { model: result.model_id, ms: result.latency_ms })
-              : t('settings.models.sourceTest.failure', {
-                model: result.model_id,
-                reason: serverText(t, result.error, 'settings.models.sourceTest.unknown'),
-              })}
-            {result.reachable && stillBlocked && ` ${t('settings.models.sourceTest.stillUnavailable')}`}
-          </p>}
+          {result && (
+            <div className="flex min-w-0 flex-col gap-1">
+              <p role="status" className={cn('min-w-0 break-words text-sm', result.reachable ? 'model-hub-ink-mint' : 'text-destructive-ink')}>
+                {result.reachable ? <CheckCircle2 aria-hidden className="mr-1.5 inline size-4 align-[-3px]" /> : <CircleX aria-hidden className="mr-1.5 inline size-4 align-[-3px]" />}
+                {result.reachable
+                  ? t('settings.models.sourceTest.success', { model: result.model_id, ms: result.latency_ms })
+                  : t('settings.models.sourceTest.failure', {
+                    model: result.model_id,
+                    reason: serverText(t, result.error, 'settings.models.sourceTest.unknown'),
+                  })}
+                {result.reachable && stillBlocked && ` ${t('settings.models.sourceTest.stillUnavailable')}`}
+              </p>
+              {continuationVerified && (
+                /* ui/design: models/source-detail/test-continuation-ws-verified */
+                <p
+                  data-responses-continuation="ws_verified"
+                  className="min-w-0 break-words text-xs leading-snug text-muted"
+                >
+                  {t('settings.models.sourceTest.continuation.verified')}
+                </p>
+              )}
+            </div>
+          )}
           {status.kind === 'unconfirmed' && <p role="alert" className="text-sm text-destructive-ink">{t('settings.models.sourceTest.requestFailed')}</p>}
           {providerResponseText !== null && (
             /* ui/design: models/source-detail/test-response-failed */

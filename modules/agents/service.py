@@ -335,13 +335,24 @@ class AgentService:
             publish_runtime_activity()
         return True
 
+    async def retry_pending_under_lock(self, key: str, lock: asyncio.Lock) -> bool:
+        """Finish an earlier teardown before acknowledging a later change under its same lock."""
+        pending = self._pending_operations.get(key)
+        if pending is None:
+            return True
+        operation, retry_lock = pending
+        if retry_lock is not lock or not lock.locked():
+            raise RuntimeError("teardown_lock_mismatch")
+        return await self.run_until_done(key, operation, retry_lock=lock)
+
     async def retry_pending(self) -> None:
         for key, (operation, retry_lock) in list(self._pending_operations.items()):
             if retry_lock is None:
                 await self.run_until_done(key, operation)
                 continue
             async with retry_lock:
-                if key in self._pending_operations:
+                pending = self._pending_operations.get(key)
+                if pending is not None and pending[0] is operation:
                     await self.run_until_done(key, operation, retry_lock=retry_lock)
 
     def _on_activity_output_settled(self, activity: Any) -> None:
@@ -403,7 +414,10 @@ class AgentService:
         raise KeyError(target)
 
     async def handle_message(self, agent_name: str, request: AgentRequest):
+        from storage.configured_assistants import configured_id
+
         agent = self.get(agent_name)
+        admitted_adapter = agent if configured_id(agent.name) else None
         runtime_key = self._runtime_turn_key(agent, request)
         gate = self._get_turn_gate(runtime_key)
         # Only a message that is ACTUALLY queued behind a running turn shows the
@@ -444,6 +458,9 @@ class AgentService:
         try:
             await self.wait_backend_ready(agent_name)
             agent = self.get(agent_name)
+            if admitted_adapter is not None and agent is not admitted_adapter:
+                # Disable and re-enable cannot resurrect a waiter owned by the retired adapter.
+                raise KeyError(agent_name)
         except BaseException:
             await self._finish_unhanded_indicator(indicator, request, queued_reaction_task)
             if gate.lock.locked() and not gate.token:
@@ -536,6 +553,8 @@ class AgentService:
                     request.subagent_model = selected_model
                 else:
                     request.vibe_agent_model = selected_model
+            if admitted_adapter is not None:
+                await self.controller.backend_restart_coordinator.admit_configured(agent)
             await agent.handle_message(request)
         except asyncio.CancelledError:
             # Shutdown / SIGTERM / supersede cancels the turn mid-flight. Without a

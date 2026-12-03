@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import time
+from itertools import count
 
 import psutil
 import pytest
@@ -46,22 +47,24 @@ def shell(request):
 @pytest.fixture
 async def host(tmp_path, shell):
     """A job host over PowerShell; every job it started is ended with the test."""
-    host = LocalJobHost(str(tmp_path / "jobs"), shell=shell)
+    jobs_root = tmp_path / "jobs"
+    host = LocalJobHost(str(jobs_root), shell=shell)
     yield host
-    for job_id in host._job_ids():
-        await host.kill(job_id)
+    for job_dir in jobs_root.glob("job_*"):
+        await host.kill(job_dir.name)
 
 
 @pytest.fixture
 def run(tmp_path, host):
     """Run a command through the powershell tool; return ``(is_error, text)``."""
     tool = BashTool(host, shell=host.shell)
+    responses = count(1)
 
     async def run_command(command, *, env=None, **arguments):
         ctx = ToolContext(
             session_id="ses_test",
             tool_call_id="toolu_1",
-            call=instance(),
+            call=instance(response_seq=next(responses)),
             cwd=str(tmp_path),
             env=dict(os.environ) if env is None else env,
             cancel=CancelToken(),

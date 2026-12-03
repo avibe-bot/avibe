@@ -44,8 +44,32 @@ def live_owner(config=None):
         raise LiveOwnerUnavailable()
     if result.source != "live":
         raise owner_unavailable("cloud_unavailable")
-    instance = result.projection["instance"]
-    record = result.projection["access"].get("owner")
+    return _owner_identity(cloud, result.projection)
+
+
+def remembered_owner(config):
+    """The owner the issuer last named for this pairing, and how many seconds ago it did.
+
+    No issuer call: for reads, never for a change. While a phone is linked the service asks
+    every minute (`maintenance_pass`), so the answer is seldom older than that.
+    """
+    from vibe import permissions
+    from vibe.binding_admission import reset_in_progress
+    from storage.mobile_store import owner_unavailable
+
+    cloud = config.remote_access.vibe_cloud
+    result = None if reset_in_progress() else permissions.remembered_permissions(config)
+    if result is None:
+        raise owner_unavailable("cloud_unavailable")
+    age = time.time() - (result.cached_at or 0)
+    return _owner_identity(cloud, result.projection), (age if age >= 0 else float('inf'))
+
+
+def _owner_identity(cloud, projection):
+    from storage.mobile_store import owner_unavailable
+
+    instance = projection["instance"]
+    record = projection["access"].get("owner")
     if not cloud.instance_id or instance["id"] != cloud.instance_id:
         raise owner_unavailable("cloud_unavailable")
     if not isinstance(record, dict):

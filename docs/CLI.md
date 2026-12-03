@@ -122,6 +122,44 @@ page with its id; Watches and Tasks match the Workbench's "this Session" filter.
 `vibe harness status` keeps controller faults and any working-directory conflict
 that involves the Session.
 
+### Who is doing what: `vibe who`
+
+`vibe who` shows what is happening on this machine right now: each Bot with its
+open matters, and each live or recently active Session with what it is doing,
+what it waits for, and who started it. Sessions and Bots are written as
+`#<session-id>` and `@<bot:handle>`, which the Web and IM show as linked titles
+and names.
+
+```bash
+vibe who                      # Bots, then your Sessions, then other live ones (12 rows at most)
+vibe who --all                # Bots, then every other Session that is live or was active in the last 24 hours
+vibe who --bot product        # one Bot: its matters and the Sessions it dispatched
+vibe who --session-id ses3eqbd6mtfe   # one Session with every field
+vibe who --json               # the same rows as data
+vibe who set 'Waiting for review on PR 4539'   # this Session's own line
+vibe who set --clear
+```
+
+A Session's `doing` is its own line when it has set one recently. Otherwise it
+is the goal: the first line of the message that started the Session or last
+redirected it. An own line is current until the Session has done three more Turns
+or two more hours of activity. After that the goal is shown again and the line is
+marked `possibly stale`. `last` is the first sentence of the latest reply.
+`waits` lists the Session's armed Watches and Tasks and the Sessions it
+dispatched that are still open. Text from conversations is redacted as in the
+transcript, and nothing in a row comes from a model call. An unnamed message
+Task shows a short preview instead of its ID. A permanent Bot Session has no
+`from`: a message to a Bot does not start its Session.
+
+`--bot` also lists dispatched Sessions that have answered but are still live or
+were active in the last 6 hours (24 with `--all`). Matters come from the Bot’s
+open-matters index in `AGENTS.md`; one bullet can list several `name: target`
+entries separated by semicolons.
+
+`vibe who set` writes only the caller Session's own line; a line is what a Session
+says about itself. Like the other Bot commands, `vibe who` is available to the
+instance Owner.
+
 ### Changes run in the service
 
 `vibe agent run`, `vibe task add|update|pause|resume|run|remove`,
@@ -477,6 +515,16 @@ vibe data cache
 vibe data cache --since 30d --until 2026-10-31T00:00:00Z
 vibe data cache --session-id sesk8m4q2p7x --model claude-opus-5-5
 ```
+
+The default window is by request **start** and may read the full history. For a bounded report, count requests by the **creation** time of their response or audit row instead:
+
+```bash
+vibe data cache --creation-window --since 24h --lookback-hours 1
+window_sql=$(vibe data cache --creation-window --since 24h --print-sql)
+vibe data query --sql "SELECT temperature, count(*) AS requests FROM ($window_sql) GROUP BY temperature"
+```
+
+The creation window includes `--since` and excludes `--until`. A slow request belongs to the window where its row was written, not necessarily where it started. Idle, temperature and classification still use request-start facts. Legacy rows compare with the preceding request in the same Session/provider/model among rows created before the end of the window, including the lookback (default: one hour). Without a predecessor there, their classification is `unknown` and `missed_prefix_tokens` is NULL. `--print-sql` does not read the database. Filtering `cache_requests.at` in an outer query, even with `LIMIT`, does **not** bound its history comparison.
 
 The report groups request facts by served route and includes idle bands,
 active/passive/provider-miss/estimated-miss classes, causes, TTL write buckets, prompt freshness
@@ -1052,11 +1100,11 @@ vibe bot remove cso
 - `remove` drops the Bot role and keeps the Agent, the Session, and the
   directory. The main Bot cannot be removed.
 
-A user can have at most five Bots besides the main Bot. `create` and `set` are
-refused with `bot_limit_reached` while five exist; `remove` one to free a place
+A user can have at most eight Bots besides the main Bot. `create` and `set` are
+refused with `bot_limit_reached` while eight exist; `remove` one to free a place
 (its conversation and memory are kept, and setting it again reconnects them).
 An install that already has more keeps them all; only adding waits until fewer
-than five remain.
+than eight remain.
 
 The handle never changes once the Bot exists: the Bot's Session is
 `ses_<handle>` and its directory is `~/.avibe/bots/<handle>/`. The main Bot's

@@ -4,11 +4,15 @@ import { Link as LinkIcon, LogOut, UserRound } from 'lucide-react';
 import clsx from 'clsx';
 
 import { useApi } from '../../context/ApiContext';
+import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useStatus } from '../../context/StatusContext';
+import { formatStartupRefusalMessage } from '../../lib/startupRefusal';
 import { useAuthAccount } from '../../lib/useAuthAccount';
 import { hasNativeCapability, nativeShowAccount } from '../../lib/native';
 import { accountDrawerAvatarClassName, accountInitialFor } from '../AccountAvatar';
 import { LanguageSwitcher } from '../LanguageSwitcher';
+import { ServiceStartButton } from '../ServiceStartButton';
+import { SidebarStatusNotice } from '../SidebarStatusRow';
 import { ThemeToggle } from '../ThemeToggle';
 import { VersionBadge } from '../VersionBadge';
 
@@ -87,6 +91,7 @@ export const MoreAccountSection: React.FC = () => {
 export const MoreConnectionSection: React.FC = () => {
   const { t } = useTranslation();
   const { status } = useStatus();
+  const { capabilities } = useInstanceAuthorization();
   const api = useApi();
   const [config, setConfig] = useState<{ runtime?: { hostname?: string } } | null>(null);
 
@@ -95,28 +100,45 @@ export const MoreConnectionSection: React.FC = () => {
   }, [api]);
 
   const isRunning = status.state === 'running';
+  const startupRefusalMessage = formatStartupRefusalMessage(status, t);
   const hostname = config?.runtime?.hostname;
+
+  const statusHeader = (
+    <>
+      <span
+        className={clsx(
+          'size-2.5 shrink-0 rounded-full',
+          isRunning ? 'bg-mint shadow-glow-dot-mint' : 'bg-muted',
+        )}
+      />
+      <span className="flex-1 text-sm font-semibold">
+        {isRunning ? t('common.running') : t('common.stopped')}
+      </span>
+      <VersionBadge />
+    </>
+  );
 
   return (
     <div className="flex flex-col gap-3">
-      {/* Read-only service status — control lives in the Control Panel. */}
-      <div
-        className={clsx(
-          'flex items-center gap-2.5 rounded-xl border px-4 py-3.5',
-          isRunning ? 'border-mint/30 bg-mint/[0.08]' : 'border-edge bg-surface shadow-elevation-0',
-        )}
-      >
-        <span
+      {/* Service status — shows the startup refusal notice with Start retry when refused for disk space. */}
+      {startupRefusalMessage ? (
+        <div className="flex flex-col gap-2.5 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0">
+          <div className="flex items-center gap-2.5">{statusHeader}</div>
+          <SidebarStatusNotice
+            message={startupRefusalMessage}
+            action={capabilities.can_manage_instance ? <ServiceStartButton /> : undefined}
+          />
+        </div>
+      ) : (
+        <div
           className={clsx(
-            'size-2.5 shrink-0 rounded-full',
-            isRunning ? 'bg-mint shadow-glow-dot-mint' : 'bg-muted',
+            'flex items-center gap-2.5 rounded-xl border px-4 py-3.5',
+            isRunning ? 'border-mint/30 bg-mint/[0.08]' : 'border-edge bg-surface shadow-elevation-0',
           )}
-        />
-        <span className="flex-1 text-sm font-semibold">
-          {isRunning ? t('common.running') : t('common.stopped')}
-        </span>
-        <VersionBadge />
-      </div>
+        >
+          {statusHeader}
+        </div>
+      )}
 
       {/* Connection — host only. The version badge already lives in the status
           card above, so a second version row here would be redundant. */}
