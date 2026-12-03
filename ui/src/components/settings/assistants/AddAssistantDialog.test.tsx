@@ -4,7 +4,12 @@ import { I18nextProvider } from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import i18n from '@/i18n';
-import type { CustomAssistant, TrialProgressEvent, TrialResult } from '@/lib/customAssistants';
+import {
+  AssistantApiError,
+  type CustomAssistant,
+  type TrialProgressEvent,
+  type TrialResult,
+} from '@/lib/customAssistants';
 import { AddAssistantDialog } from './AddAssistantDialog';
 
 const mocks = vi.hoisted(() => ({
@@ -456,6 +461,86 @@ describe('AddAssistantDialog', () => {
     await waitFor(() => {
       expect(mocks.api.removeCustomAssistant).toHaveBeenCalledWith('acp_gemini_cli');
       expect(onRemoved).toHaveBeenCalledWith('acp_gemini_cli');
+    });
+  });
+
+  it('shows Product copy for invalid_command (400) and trial_busy (429) on probe with no raw toast', async () => {
+    mocks.api.trialCustomAssistant.mockRejectedValueOnce(new AssistantApiError(400, 'invalid_command'));
+
+    renderDialog();
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('radio', { name: 'Enter command' }));
+    fireEvent.change(within(dialog).getByLabelText('Assistant name'), { target: { value: 'Kimi' } });
+    fireEvent.change(within(dialog).getByLabelText('Start command'), { target: { value: 'kimi "unclosed' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Test connection' }));
+
+    await within(dialog).findByText('This command has an unmatched quote. Check it and try again.');
+    expect(mocks.showToast).not.toHaveBeenCalled();
+
+    // Retry hits 429 trial_busy -> shows Product trial_busy copy, still no raw toast.
+    mocks.api.trialCustomAssistant.mockRejectedValueOnce(new AssistantApiError(429, 'trial_busy'));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Try again' }));
+    await within(dialog).findByText(
+      'Too many assistants are being tested right now. Try again in a moment.',
+    );
+    expect(mocks.showToast).not.toHaveBeenCalled();
+  });
+
+  it('falls back to connection_failed for unknown or missing non-2xx probe errors without raw toast', async () => {
+    mocks.api.trialCustomAssistant
+      .mockRejectedValueOnce(new AssistantApiError(403, null))
+      .mockRejectedValueOnce(new Error('settings_write_required'));
+
+    renderDialog();
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(dialog.querySelector('[data-preset-id="gemini"]') as HTMLButtonElement);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Test connection' }));
+
+    await within(dialog).findByText(
+      "Couldn't connect to this assistant. Make sure it runs in your terminal, then try again.",
+    );
+    expect(mocks.showToast).not.toHaveBeenCalled();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Try again' }));
+    await within(dialog).findByText(
+      "Couldn't connect to this assistant. Make sure it runs in your terminal, then try again.",
+    );
+    expect(mocks.showToast).not.toHaveBeenCalled();
+  });
+
+  it('routes trial_expired on Save to the retryable error state and uses saveFailed for unknown/no-key Save errors', async () => {
+    mocks.api.trialCustomAssistant.mockResolvedValue({
+      can_converse: true,
+      can_resume: true,
+      offers_models: true,
+      sign_in: 'usable',
+      error: null,
+      command_name: null,
+      reply: 'Hi',
+      duration_ms: 250,
+      trial_id: 'trl_expired_1',
+    });
+    mocks.api.createCustomAssistant.mockRejectedValueOnce(new AssistantApiError(409, 'trial_expired'));
+
+    renderDialog();
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(dialog.querySelector('[data-preset-id="gemini"]') as HTMLButtonElement);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Test connection' }));
+    const saveBtn = await within(dialog).findByRole('button', { name: 'Save' });
+    fireEvent.click(saveBtn);
+
+    await within(dialog).findByText('The last test was a while ago. Test the connection again, then save.');
+    expect(within(dialog).getByRole('button', { name: 'Try again' })).toBeTruthy();
+    expect(mocks.showToast).not.toHaveBeenCalled();
+
+    // Retry succeeds, then Save hits an unknown 503 error -> shows localized saveFailed toast, never snake_case.
+    mocks.api.createCustomAssistant.mockRejectedValueOnce(new AssistantApiError(503, null));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Try again' }));
+    const saveAgain = await within(dialog).findByRole('button', { name: 'Save' });
+    fireEvent.click(saveAgain);
+
+    await waitFor(() => {
+      expect(mocks.showToast).toHaveBeenCalledWith('Save failed', 'error');
     });
   });
 });

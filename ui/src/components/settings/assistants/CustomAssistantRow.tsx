@@ -6,13 +6,13 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { useApi } from '@/context/ApiContext';
 import {
+  assistantErrorKeyFrom,
   formatTrialDuration,
   isTrialMessageOnlyError,
   type CustomAssistant,
   type TrialErrorKey,
   type TrialResult,
 } from '@/lib/customAssistants';
-import { errorMessage } from '@/lib/errorMessage';
 
 import { SettingsResourceRow, ToggleSwitch } from '../SettingsPrimitives';
 import { CapabilityResultCard, type CapabilitySnapshot } from './CapabilityResultCard';
@@ -94,9 +94,8 @@ export const CustomAssistantRow: React.FC<{
       });
     } catch (err) {
       if (!mountedRef.current || controller.signal.aborted) return;
-      setNetworkError(
-        errorMessage(err) || (t('settings.backends.addAssistant.errors.connection_failed') as string),
-      );
+      const key = assistantErrorKeyFrom(err);
+      setNetworkError(errorTextFor(key ?? 'connection_failed'));
     } finally {
       if (mountedRef.current) setTesting(false);
       if (abortRef.current === controller) abortRef.current = null;
@@ -121,6 +120,12 @@ export const CustomAssistantRow: React.FC<{
         return t('settings.backends.addAssistant.errors.timed_out');
       case 'needs_sign_in':
         return t('settings.backends.addAssistant.errors.needs_sign_in');
+      case 'invalid_command':
+        return t('settings.backends.addAssistant.errors.invalid_command');
+      case 'trial_busy':
+        return t('settings.backends.addAssistant.errors.trial_busy');
+      case 'trial_expired':
+        return t('settings.backends.addAssistant.errors.trial_expired');
       case 'connection_failed':
       default:
         return t('settings.backends.addAssistant.errors.connection_failed');

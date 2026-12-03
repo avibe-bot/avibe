@@ -6,6 +6,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import i18n from '@/i18n';
+import { AssistantApiError } from '@/lib/customAssistants';
 import { modelsApi } from './models/modelsApi';
 import type { AgentSupply } from './models/types';
 import { SettingsBackendPage } from './SettingsBackendPage';
@@ -212,5 +213,22 @@ describe('backend attention', () => {
     expect(within(gemini).queryByText('Ready')).toBeNull();
     expect(within(gemini).getByRole('switch', { name: 'Enable Gemini CLI' })).toBeTruthy();
     expect(await screen.findByRole('button', { name: 'Add' })).toBeTruthy();
+
+    // Inline row Test maps typed 429 trial_busy to Product copy and unknown errors to connection_failed.
+    mocks.api.trialCustomAssistant.mockRejectedValueOnce(new AssistantApiError(429, 'trial_busy'));
+    fireEvent.click(within(gemini).getByRole('button', { name: 'Test' }));
+    expect(
+      await within(gemini).findByText(
+        'Too many assistants are being tested right now. Try again in a moment.',
+      ),
+    ).toBeTruthy();
+
+    mocks.api.trialCustomAssistant.mockRejectedValueOnce(new AssistantApiError(500, null));
+    fireEvent.click(within(gemini).getByRole('button', { name: 'Test' }));
+    expect(
+      await within(gemini).findByText(
+        "Couldn't connect to this assistant. Make sure it runs in your terminal, then try again.",
+      ),
+    ).toBeTruthy();
   });
 });
