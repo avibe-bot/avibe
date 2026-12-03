@@ -6243,6 +6243,18 @@ final class MobileOnboardingTests: XCTestCase {
             configuration.websiteDataStore = .nonPersistent()
             var retainedWebView: WKWebView? = WKWebView(frame: .zero, configuration: configuration)
             var secondRetainedWebView: WKWebView? = WKWebView(frame: .zero, configuration: configuration)
+            // A web content launch that finishes inside the timed sign-out
+            // has held the main actor 1.2-1.4 s on CI (47089214093,
+            // 143284766079): bring both views' processes up first.
+            for view in [retainedWebView, secondRetainedWebView].compactMap({ $0 }) {
+                let _: Bool = try await WebKitReadiness.withinLaunch(
+                    onTimeout: WebKitReadiness.WebKitSilent(
+                        message: "WebKit did not start a retained view's process within \(WebKitReadiness.webContentLaunch)"
+                    )
+                ) { done in
+                    view.evaluateJavaScript("0") { _, _ in done(true) }
+                }
+            }
             let releaseBarrier = WebsiteDataStoreReleaseBarrier(webViews: [try XCTUnwrap(retainedWebView)])
             let secondReleaseBarrier = WebsiteDataStoreReleaseBarrier(webViews: [try XCTUnwrap(secondRetainedWebView)])
             let firstWait = supersedesWaiter
@@ -6306,6 +6318,9 @@ final class MobileOnboardingTests: XCTestCase {
                 "https://alice-app.avibe.bot"
             )!,
             websiteDataStore: store.dataStore,
+            // No automatic load of the instance over the network: the test
+            // loads its own document below.
+            directLoadGate: { .held },
             didStartLoading: {},
             didFinishLoading: {},
             didFailLoading: {}
@@ -6325,7 +6340,6 @@ final class MobileOnboardingTests: XCTestCase {
         var runtimeWebView: WKWebView? = try XCTUnwrap(
             controller.view.subviews.compactMap { $0 as? WKWebView }.first
         )
-        runtimeWebView?.stopLoading()
         runtimeWebView?.loadHTMLString(
             """
             <!doctype html>
