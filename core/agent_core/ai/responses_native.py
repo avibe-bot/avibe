@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections import OrderedDict
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
-from ._common import _await_network, _unique_json_object, resolve_served_origin
+from ._common import _await_network, _unique_json_object, close_opening, resolve_served_origin, upload_receipt
 from .provider import Done, ProviderError
 from .responses_history import HistoryWitness, RecoveryWindow, DeltaOutcome
 from .sse import SSEEvent, DEFAULT_MAX_PENDING_LINE_SIZE
@@ -195,10 +196,12 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
             }
             obs.attempts.append(attempt)
             receipt = {}
-            resp = await _await_network(client.send(packet, stream=True, follow_redirects=False), cancel, timeout_s=120)
-            if resp is None:
-                break
+            sent_at_us = time.time_ns() // 1000
+            opening = asyncio.create_task(client.send(packet, stream=True, follow_redirects=False))
             try:
+                resp = await _await_network(opening, cancel, timeout_s=120)
+                if resp is None:
+                    break
                 if (
                     resp.status_code != 200
                     or resp.headers.get("content-type", "").split(";")[0].strip() != "application/x-ndjson"
@@ -212,6 +215,18 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
                         if isinstance(e, Done):
                             if not receipt or cancel.cancelled:
                                 raise ValueError
+                            if req.successful_wires is not None:
+                                # A clean commit matched this endpoint's verified served origin before Done.
+                                req.successful_wires.append(
+                                    upload_receipt(
+                                        len(packet.content),
+                                        sent_at_us,
+                                        ep.source_id,
+                                        resp.headers,
+                                        gateway=True,
+                                        custom_resolver=resolver is not None,
+                                    )
+                                )
                             if e.message.stop_reason in ("stop", "tool_use") and not e.message.hosted_call_unretained:
                                 witness = await asyncio.to_thread(HistoryWitness.record, full, render_reply(e.message))
                                 if witness and _parents.get(session) is owner and not cancel.cancelled:
@@ -237,7 +252,7 @@ async def drive(client, req, wire, cancel, assembler, translate, render_reply, r
                 parent = None
                 reason = attempt["outcome"]
             finally:
-                await resp.aclose()
+                await close_opening(opening)
         yield assembler.aborted(cancel.reason)
     except Exception:
         # No automatic replay, even if a disconnect ordinarily looks transient. No peer text or IDs in receipts.
