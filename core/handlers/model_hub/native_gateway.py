@@ -10,7 +10,6 @@ import secrets
 
 from aiohttp import web
 
-from vibe.model_hub_runtime import native_responses_projection as projection
 from vibe.model_hub_runtime import native_responses_wire as wire
 from vibe.model_hub_runtime.supervisor import EngineUnavailableError
 from .adapter import RawCallOutcome, RawOutcomeKind
@@ -103,12 +102,12 @@ class NativeGateway:
         return read_witness(witness.session, witness.turn, witness.delivery)
 
     async def admit(self, launch, context, scope, turn):
-        if self.closed or not projection.QUALIFIED_NATIVE_MANIFESTS:
+        if self.closed:
             return None
         service = self.gateway.service
         adapter = service.adapter
         supervisor = getattr(adapter, "supervisor", None)
-        if supervisor is None or not hasattr(supervisor, "native_route") or not scope.startswith("vibey:"):
+        if not getattr(supervisor, "native_responses_enabled", False) or not scope.startswith("vibey:"):
             return None
         data = getattr(context, "platform_specific", None) or {}
         session = scope.removeprefix("vibey:")
