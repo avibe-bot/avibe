@@ -205,13 +205,14 @@ def test_poll_signal_does_not_need_a_spare_executor_worker(monkeypatch, cancel, 
                 if cancel:
                     await asyncio.Future()
                 return {'type':'http.disconnect'}
-        observed = []
+        # Cancelling the ASGI task need not join the already-running poll thread.
+        observed = loop.create_future()
         from storage.device_cutover import open_paired_source
         def poll(*_, detached, open_source, recheck):
             assert open_source is open_paired_source
             loop.call_soon_threadsafe(started.set)
             assert release.wait(4)
-            observed.append(detached.is_set())
+            loop.call_soon_threadsafe(observed.set_result, detached.is_set())
         from vibe.ui_server import device_listener_ticket
         ticket = await device_listener_ticket()
         assert ticket and ticket[2] == serving_device_origin
@@ -224,5 +225,5 @@ def test_poll_signal_does_not_need_a_spare_executor_worker(monkeypatch, cancel, 
         finally:
             release.set()
             await asyncio.gather(task,return_exceptions=True)
-        assert observed == [True]
+        assert await asyncio.wait_for(observed, 2) is True
     asyncio.run(exercise())
