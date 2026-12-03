@@ -1,4 +1,4 @@
-import { createElement, use, useRef } from 'react';
+import { createElement, use } from 'react';
 import type { ComponentType } from 'react';
 
 /** A component whose code is its own chunk, fetched by `preload` or on first render. */
@@ -23,6 +23,7 @@ export function lazyPage<P extends object>(load: () => Promise<ComponentType<P>>
   let loaded: ComponentType<P> | null = null;
   let pending: Promise<ComponentType<P>> | null = null;
   let failed = false;
+  let usedSuspense = false;
   const preload = () => {
     pending ??= load().then(
       (component) => {
@@ -40,11 +41,18 @@ export function lazyPage<P extends object>(load: () => Promise<ComponentType<P>>
     if (!loaded && failed) {
       pending = null;
       failed = false;
+      usedSuspense = false;
     }
   };
   const Page = (props: P) => {
-    const initial = useRef(loaded);
-    return createElement(initial.current ?? use(preload()), props);
+    // Once a render has suspended on `use(preload())`, keep reading the same
+    // promise via `use()` on every retry and subsequent render so React 19
+    // never sees `use()` disappear after a suspended mount (react.dev/warnings/conditional-use-of-use).
+    // When `preload()` already resolved before any mount, render `loaded`
+    // directly so the first mount does not suspend for a microtask.
+    if (loaded && !usedSuspense) return createElement(loaded, props);
+    usedSuspense = true;
+    return createElement(use(preload()), props);
   };
   return Object.assign(Page, { preload, reset });
 }
