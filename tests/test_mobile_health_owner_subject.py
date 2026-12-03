@@ -4,13 +4,13 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import insert
 
-from core.handlers import mobile_health
+from core.handlers import devices, mobile_health
 from core.mobile_health_contract import MobileError
 from storage.db import get_cached_sqlite_engine
 from storage.mobile_store import MobileStore
 from storage.models import device_health_links
 from tests.test_mobile_health import (  # noqa: F401
-    IDENTITY, clock, device_for, mobile_http, pair_device, store, upload_payload,
+    IDENTITY, channel_owner, clock, device_for, mobile_http, pair_device, store, upload_days, upload_payload,
 )
 from vibe import cli, cli_mobile, permissions
 from vibe.remote_access import device_binding
@@ -46,18 +46,23 @@ def counts(store):
                      for table in ('health_days', 'metric_sync', 'pairings'))
 
 
-def test_subject_survives_changed_or_absent_email(store):
-    identity = subject_identity()
-    paired, req = new_pair(store, identity)
-    store.upload(store.authenticate(paired['credential'], identity), upload_payload())
-    before = counts(store)
-    for email in ('changed@example.test', ''):
-        changed = subject_identity(email)
-        assert store.authenticate(paired['credential'], changed)['id'] == paired['device_id']
-        assert store.request_for_identity(req['id'], changed)['id'] == req['id']
-        request, created = store.create_request('health.connect', changed)
-        assert request['id'] == req['id'] and not created
-        assert counts(store) == before
+def _live_owner(monkeypatch, config, subject, email):
+    monkeypatch.setattr(permissions, '_get_current_permissions', lambda *_: SimpleNamespace(source='live', projection={
+        'instance': {'id': config.remote_access.vibe_cloud.instance_id},
+        'access': {'owner': {'user_id': subject, 'email': email}},
+    }))
+
+
+def test_subject_survives_changed_or_absent_email(channel_owner, monkeypatch):
+    from tests.test_device_health_service import connect
+    phone, ctx, config, _ = channel_owner()
+    grant = connect(phone, ctx, ['steps'])
+    for seq, email in enumerate(('changed@example.test', None), 2):
+        _live_owner(monkeypatch, config, 'owner', email)
+        upload_days(phone, ctx, grant, upload_payload(seq=seq, names=['steps']))
+        result = devices.health_read(ctx, ['steps'], start='2026-11-18', end='2026-11-18')
+        assert result['metrics']['steps']['items'][0]['value'] == {'count': 987654321}
+        assert devices.health_status(ctx)['device']['id'] == phone.device
 
 
 def test_subject_change_with_identical_email_revokes(store):
@@ -174,16 +179,24 @@ def test_unproven_migration_pauses_without_deletion(store, mobile_http, proof):
     assert counts(store) == before and store.active_device()
 
 
-def test_bound_store_never_downgrades_to_old_cloud(store, mobile_http):
-    _, projection = mobile_http
-    paired, _ = new_pair(store, subject_identity())
-    store.upload(store.authenticate(paired['credential'], subject_identity()), upload_payload())
-    projection['access']['owner'] = {'email': 'different@example.test'}
-    before = counts(store)
-    with pytest.raises(MobileError) as exc:
-        mobile_health.current_identity(store)
-    assert exc.value.details['reason'] == 'cloud_owner_subject_unsupported'
-    assert counts(store) == before and store.active_device()
+def test_bound_store_never_downgrades_to_old_cloud(channel_owner, monkeypatch):
+    from tests.test_device_health_service import connect, values
+    phone, ctx, config, source = channel_owner()
+    grant = connect(phone, ctx, ['steps'])
+    upload_days(phone, ctx, grant)
+    store = source.mobile_store()
+    before = values(store)
+    assert before
+    with monkeypatch.context() as old_cloud:
+        old_cloud.setattr(permissions, '_get_current_permissions', lambda *_: SimpleNamespace(source='live', projection={
+            'instance': {'id': config.remote_access.vibe_cloud.instance_id},
+            'access': {'owner': {'email': 'owner@test.invalid'}},
+        }))
+        with pytest.raises(MobileError) as error:
+            upload_days(phone, ctx, grant, upload_payload(seq=3, names=['steps']))
+        assert (error.value.code, error.value.status) == ('instance_not_eligible', 403)
+    assert values(store) == before
+    upload_days(phone, ctx, grant, upload_payload(seq=3, names=['steps']))
 
 
 def test_unavailable_status_does_not_open_private_store(monkeypatch, tmp_path, capsys):
@@ -198,14 +211,17 @@ def test_unavailable_status_does_not_open_private_store(monkeypatch, tmp_path, c
     assert 'devices' not in result and 'metrics' not in result
 
 
-def test_live_subject_status_after_upload_without_read(store, mobile_http):
-    _, projection = mobile_http
-    projection['access']['owner'] = {'user_id': SUBJECT, 'email': None}
-    paired, _ = new_pair(store, subject_identity(''))
-    store.upload(store.authenticate(paired['credential'], subject_identity('')), upload_payload())
-    args = cli.build_parser().parse_args(['mobile', 'health', 'status'])
-    result = cli_mobile.execute(args)
-    assert result['read_allowed'] is True and result['connected']
+def test_live_subject_status_after_upload_without_read(channel_owner, monkeypatch):
+    from tests.test_device_health_service import connect
+    phone, ctx, config, source = channel_owner()
+    _live_owner(monkeypatch, config, 'owner', None)
+    grant = connect(phone, ctx, ['steps'])
+    upload_days(phone, ctx, grant)
+    result = devices.health_status(ctx)
+    assert result['read_allowed'] and result['connected'] and result['device']['id'] == phone.device
+    assert result['metrics']['steps']['synced_at']
+    with source.mobile_store().transaction(read_only=True) as db:
+        assert not db.execute("SELECT 1 FROM accesses WHERE operation='health.read'").fetchone()
 
 
 def test_browser_and_push_owner_checks_use_subject_with_null_email():
@@ -325,15 +341,21 @@ def test_concurrent_enrollment_fences_delayed_subject_answer(store, mobile_http,
 
 
 @pytest.mark.parametrize('value', [None, '', ' ', 1, ' padded '])
-def test_malformed_subject_never_falls_back_to_matching_email(store, mobile_http, value):
-    _, projection = mobile_http
-    paired, _ = pair_device(store)
-    store.upload(device_for(store, paired), upload_payload())
-    projection['access']['owner']['user_id'] = value
-    with pytest.raises(MobileError) as exc:
-        mobile_health.current_identity(store)
-    assert exc.value.details['reason'] == 'owner_record_missing'
-    assert counts(store)[:2] == (2, 2)
+def test_malformed_subject_never_falls_back_to_matching_email(channel_owner, monkeypatch, value):
+    from tests.test_device_health_service import connect, values
+    phone, ctx, config, source = channel_owner()
+    grant = connect(phone, ctx, ['steps'])
+    upload_days(phone, ctx, grant)
+    before = values(source.mobile_store())
+    assert before
+    with monkeypatch.context() as bad:
+        _live_owner(bad, config, value, 'owner@test.invalid')
+        with pytest.raises(MobileError) as exc:
+            upload_days(phone, ctx, grant, upload_payload(seq=3, names=['steps']))
+        assert (exc.value.code, exc.value.status) == ('instance_eligibility_unavailable', 503)
+        assert exc.value.details['reason'] == 'owner_record_missing'
+    assert values(source.mobile_store()) == before
+    upload_days(phone, ctx, grant, upload_payload(seq=3, names=['steps']))
 
 
 @pytest.mark.parametrize('language', ['en', 'zh'])
@@ -542,24 +564,27 @@ def test_read_audit_projection_matches_subject_after_email_change(install):
     assert not any(x['kind'] == 'healthRead' for x in denied['items'])
 
 
-def test_verified_status_never_queries_health_value_rows(store, mobile_http, monkeypatch):
-    _, projection = mobile_http
-    projection['access']['owner']['user_id'] = SUBJECT
-    paired, _ = new_pair(store, subject_identity())
-    store.upload(store.authenticate(paired['credential'], subject_identity()), upload_payload())
-    import contextlib
-    original = MobileStore.transaction
-    statements = []
-
-    @contextlib.contextmanager
-    def traced(self):
-        with original(self) as conn:
-            conn.set_trace_callback(statements.append)
-            yield conn
-
-    monkeypatch.setattr(MobileStore, 'transaction', traced)
-    result = cli_mobile.execute(cli.build_parser().parse_args(['mobile', 'health', 'status']))
-    assert statements and not any('health_days' in sql and not sql.lstrip().startswith('DELETE') for sql in statements)
+def test_verified_status_never_queries_health_value_rows(channel_owner, monkeypatch):
+    import sqlite3
+    from tests.test_device_health_service import connect
+    phone, ctx, _, source = channel_owner()
+    grant = connect(phone, ctx, ['steps'])
+    upload_days(phone, ctx, grant)
+    opened = []
+    connect_sqlite = sqlite3.connect
+    def trace(filename, *args, **kw):
+        db = connect_sqlite(filename, *args, **kw)
+        if str(filename).startswith(source.private.as_uri() + '?'):
+            statements = []
+            db.set_trace_callback(statements.append)
+            opened.append(statements)
+        return db
+    with monkeypatch.context() as probe:
+        probe.setattr(sqlite3, 'connect', trace)
+        result = devices.health_status(ctx)
+    sql = [s.lower() for statements in opened for s in statements]
+    assert any('from device_private_metric_sync' in s for s in sql)
+    assert not any('from device_private_health_days' in s for s in sql)
     assert result['read_allowed'] and result['metrics']['steps']['synced_at']
 
 
