@@ -826,28 +826,32 @@ def test_qualification_and_its_rehearsal_run_the_same_action_and_only_qualificat
     rehearsal_workflow = yaml.safe_load(rehearsal_text)
     rehearsal = rehearsal_workflow["jobs"]["rehearsal"]
 
-    def shared(job: dict) -> dict:
-        (step,) = [item for item in job["steps"] if item.get("uses") == f"./{action}"]
-        return step["with"]
+    def shared(job: dict) -> list[dict]:
+        return [step['with'] for step in job['steps'] if step.get('uses') == f'./{action}']
 
-    # Qualification runs the release tag's own tests, with no alternative.
-    assert shared(qualify)["tests-source"] == "released-src"
+    # Run the identical released wheel and tests against the pin first; isolate the two engines.
+    baseline, candidate = shared(qualify)
+    assert baseline['tests-source'] == candidate['tests-source'] == 'released-src'
+    assert baseline['wheel'] == candidate['wheel'] == '${{ steps.released.outputs.wheel }}'
+    assert baseline['engine-manifest'] != candidate['engine-manifest']
+    assert baseline['work-dir'] != candidate['work-dir']
     (tag_checkout,) = [item for item in qualify["steps"] if item.get("with", {}).get("path") == "released-src"]
     assert tag_checkout["with"]["ref"] == "${{ steps.released.outputs.tag }}"
     assert "released-avibe " in json.dumps(qualify) and "evidence-released-e2e" in json.dumps(qualify)
-    # The rehearsal is pinned to one published candidate, resolves nothing, and writes no evidence.
-    assert shared(rehearsal)["tests-source"] == "${{ matrix.tests == 'tag' && 'released-src' || '.' }}"
-    assert rehearsal["strategy"]["matrix"] == {"tests": ["tag", "head"]}
+    # Rehearse each suite against a published wheel implementing its contract.
+    (rehearsal_inputs,) = shared(rehearsal)
+    assert rehearsal_inputs["tests-source"] == "${{ matrix.tests == 'tag' && 'released-src' || '.' }}"
+    pins = rehearsal['strategy']['matrix']['include']
+    assert [(pin['tests'], pin['version']) for pin in pins] == [('tag', '3.2.8'), ('head', '3.2.10')]
+    assert all(len(pin['commit']) == 40 and len(pin['sha256']) == 64 for pin in pins)
     scripts = "\n".join(step.get("run", "") for step in rehearsal["steps"])
     for forbidden in ("released-avibe ", "evidence-", "receipt", "model_hub_engine_channel.py"):
         assert forbidden not in scripts
     assert "secrets." not in rehearsal_text and rehearsal_workflow["permissions"] == {"contents": "read"}
-    assert "rehearsal-record" in scripts and "args+=(--require-pass)" in scripts
-    env = rehearsal_workflow["env"]
-    assert env["RC_WHEEL"] == f"avibe_os-{env['RC_VERSION']}-py3-none-any.whl" and len(env["RC_WHEEL_SHA256"]) == 64
-    # A release candidate is not a stable release, so the production resolver refuses this pin.
-    with pytest.raises(QualificationError):
-        qualification.resolve_released_avibe(env["RC_VERSION"], GitHub())
+    record = next(step for step in rehearsal['steps'] if 'rehearsal-record' in step.get('run', ''))
+    assert '--require-pass' in record['run']
+    assert 'compare-released' not in scripts
+    assert rehearsal['env']['RC_WHEEL'] == 'avibe_os-${{ matrix.version }}-py3-none-any.whl'
     assert qualification.RELEASED_E2E_ACTION == f"{action}/action.yml" and (ROOT / action / "action.yml").is_file()
 
 

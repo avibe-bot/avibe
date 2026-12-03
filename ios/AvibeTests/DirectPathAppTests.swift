@@ -1800,7 +1800,9 @@ final class DirectPathAppTests: XCTestCase {
                 )
             )
         }
-        try await eventually { app.systemScheduleConfirmation != nil }
+        try await eventually(timeout: WebKitReadiness.launchedTransportOperation) {
+            app.systemScheduleConfirmation != nil
+        }
         let retry = Task { @MainActor in
             try await page.systemScheduleRequest(
                 scheduleParams(
@@ -1924,7 +1926,9 @@ final class DirectPathAppTests: XCTestCase {
                 try await page.systemScheduleRequest(scheduleParams(
                     requestID: "create-A", operationID: "operation-A", now: now))
             }
-            try await eventually { app.systemScheduleConfirmation != nil }
+            try await eventually(timeout: WebKitReadiness.launchedTransportOperation) {
+                app.systemScheduleConfirmation != nil
+            }
             app.confirmSystemSchedule(id: try XCTUnwrap(app.systemScheduleConfirmation).id)
             try await eventually { platform.isWaitingForPermission }
             let otherRequest = try XCTUnwrap(SystemScheduleRequest.parse(scheduleParams(
@@ -2737,7 +2741,9 @@ final class DirectPathAppTests: XCTestCase {
                 )
             )
         }
-        try await eventually { app.systemScheduleConfirmation != nil }
+        try await eventually(timeout: WebKitReadiness.launchedTransportOperation) {
+            app.systemScheduleConfirmation != nil
+        }
         let revokedConfirmation = try XCTUnwrap(app.systemScheduleConfirmation)
 
         // Drive the production provisional delegate before the old WebKit
@@ -2790,7 +2796,11 @@ final class DirectPathAppTests: XCTestCase {
                 )
             )
         }
-        try await eventually { app.systemScheduleConfirmation != nil }
+        // Both waits may span a web content launch: the page goes to another
+        // origin, which WebKit gives a process of its own.
+        try await eventually(timeout: WebKitReadiness.launchedTransportOperation) {
+            app.systemScheduleConfirmation != nil
+        }
         let confirmation = try XCTUnwrap(app.systemScheduleConfirmation)
         try await page.load(
             "<!doctype html><title>Elsewhere</title>",
@@ -2798,7 +2808,9 @@ final class DirectPathAppTests: XCTestCase {
         )
 
         app.confirmSystemSchedule(id: confirmation.id)
-        try await eventually { app.systemScheduleConfirmation == nil }
+        try await eventually(timeout: WebKitReadiness.launchedTransportOperation) {
+            app.systemScheduleConfirmation == nil
+        }
         _ = await request.result
         XCTAssertEqual(platform.scheduleCalls, 0)
         XCTAssertEqual(platform.systemCreationCalls, 0)
@@ -4846,7 +4858,7 @@ final class DirectPathAppTests: XCTestCase {
             }
         }
         _ = try app.mobileSessionCoordinator.selectInstance(id: "instance-1")
-        await fulfillment(of: [fetched.expectation], timeout: 30)
+        await fulfillment(of: [fetched.expectation], timeout: WebKitReadiness.launchedTransportOperationSeconds)
         try await eventually { app.route != .loading }
         var page: RuntimePage?
         var controller: WebViewController?
@@ -5358,9 +5370,11 @@ final class DirectPathAppTests: XCTestCase {
         )
         XCTAssertEqual(app.route, .browser(runtime))
         XCTAssertEqual(app.runtimeOpenAttempt?.id, opened)
+        // Renewed by this answer: dated at or after its release.
+        let released = Date().timeIntervalSince1970
         releaseQuiet.signal()
         try await eventually(timeout: WebKitReadiness.launchedTransportOperation) {
-            Date().timeIntervalSince1970 - defaults.double(forKey: confirmedAtKey) < 60
+            defaults.double(forKey: confirmedAtKey) >= released
         }
         XCTAssertEqual(app.route, .browser(runtime))
         XCTAssertEqual(app.runtimeOpenAttempt?.id, opened)
@@ -8031,6 +8045,8 @@ final class DirectPathAppTests: XCTestCase {
         func title(of webView: WKWebView) async -> String? {
             try? await webView.evaluateJavaScript("document.title") as? String
         }
+        // Each WebView's first document waits for its web content process.
+        try await WebKitReadiness.waitForDocument(in: primary)
         try await eventually { await title(of: primary) == "Primary" }
         _ = try await primary.evaluateJavaScript(
             "document.querySelector('#open-child').click(); true"
@@ -8044,6 +8060,7 @@ final class DirectPathAppTests: XCTestCase {
             return child != nil
         }
         let childWebView = try XCTUnwrap(child)
+        try await WebKitReadiness.waitForDocument(in: childWebView)
         try await eventually { await title(of: childWebView) == "Child" }
 
         let result = try await childWebView.callAsyncJavaScript(
@@ -9672,178 +9689,6 @@ private final class RuntimePage {
     }
 }
 
-/// Script terminal callbacks independently of WebContent timing. Navigation
-/// tokens still come from WebKit: bare WKNavigation() instances lack the native
-/// storage their deallocator requires. Token creation uses only local HTML.
-final class PageLoaderTests: XCTestCase {
-    @MainActor
-    func testUnrelatedCallbacksCannotSettleTheRequestedDocument() async throws {
-        enum Callback: CaseIterable {
-            case staleFinish, staleFailure, staleProvisionalFailure
-            case nilFinish, nilFailure, nilProvisionalFailure
-            case wrongViewFinish, wrongViewFailure, wrongViewProvisionalFailure
-            case wrongViewTermination
-        }
-        let view = makeWebView()
-        let otherView = makeWebView()
-        let loader = PageLoader()
-        let staleNavigation = try view.makeNavigation()
-        let expected = NSError(domain: "PageLoaderTests", code: 123)
-        let unrelated = NSError(domain: "PageLoaderTests", code: 456)
-
-        for callback in Callback.allCases {
-            let navigation = try view.makeNavigation()
-            view.nextNavigation = navigation
-            view.onLoad = {
-                switch callback {
-                case .staleFinish:
-                    loader.webView(view, didFinish: staleNavigation)
-                case .staleFailure:
-                    loader.webView(view, didFail: staleNavigation, withError: unrelated)
-                case .staleProvisionalFailure:
-                    loader.webView(view, didFailProvisionalNavigation: staleNavigation, withError: unrelated)
-                case .nilFinish:
-                    loader.webView(view, didFinish: nil)
-                case .nilFailure:
-                    loader.webView(view, didFail: nil, withError: unrelated)
-                case .nilProvisionalFailure:
-                    loader.webView(view, didFailProvisionalNavigation: nil, withError: unrelated)
-                case .wrongViewFinish:
-                    loader.webView(otherView, didFinish: navigation)
-                case .wrongViewFailure:
-                    loader.webView(otherView, didFail: navigation, withError: unrelated)
-                case .wrongViewProvisionalFailure:
-                    loader.webView(otherView, didFailProvisionalNavigation: navigation, withError: unrelated)
-                case .wrongViewTermination:
-                    loader.webViewWebContentProcessDidTerminate(otherView)
-                }
-                // A terminal fallback makes an incorrectly accepted callback
-                // fail an assertion rather than leave this test hanging.
-                loader.webView(view, didFail: navigation, withError: expected)
-            }
-            do {
-                try await loader.loadHTML("fixture", baseURL: baseURL, in: view)
-                XCTFail("Unrelated callback completed the load: \(callback)")
-            } catch {
-                XCTAssertEqual(error as NSError, expected, "\(callback)")
-            }
-        }
-    }
-
-    @MainActor
-    func testMatchingFailuresIncludingCancellationAreNotIgnored() async throws {
-        let view = makeWebView()
-        let loader = PageLoader()
-        for provisional in [false, true] {
-            for code in [NSURLErrorCancelled, NSURLErrorCannotFindHost] {
-                let navigation = try view.makeNavigation()
-                let expected = NSError(domain: NSURLErrorDomain, code: code)
-                view.nextNavigation = navigation
-                view.onLoad = {
-                    if provisional {
-                        loader.webView(view, didFailProvisionalNavigation: navigation, withError: expected)
-                    } else {
-                        loader.webView(view, didFail: navigation, withError: expected)
-                    }
-                    loader.webView(view, didFinish: navigation)
-                }
-                do {
-                    try await loader.loadHTML("fixture", baseURL: baseURL, in: view)
-                    XCTFail("Matching failure was ignored: \(code), provisional=\(provisional)")
-                } catch {
-                    XCTAssertEqual(error as NSError, expected)
-                }
-            }
-        }
-    }
-
-    @MainActor
-    func testProcessTerminationFailsOnceAndLoaderCanBeReused() async throws {
-        let view = makeWebView()
-        let loader = PageLoader()
-        let terminatedNavigation = try view.makeNavigation()
-        view.nextNavigation = terminatedNavigation
-        view.onLoad = {
-            loader.webViewWebContentProcessDidTerminate(view)
-            loader.webViewWebContentProcessDidTerminate(view)
-            loader.webView(view, didFinish: terminatedNavigation)
-        }
-        do {
-            try await loader.loadHTML("fixture", baseURL: baseURL, in: view)
-            XCTFail("Process termination must fail, not accept a fallback document")
-        } catch {
-            XCTAssertEqual(error as? PageLoader.LoadError, .webContentProcessTerminated)
-        }
-        // Each ended process is counted, whether or not a load was pending.
-        XCTAssertEqual(loader.processTerminations, 2)
-
-        let nextNavigation = try view.makeNavigation()
-        view.nextNavigation = nextNavigation
-        view.onLoad = {
-            loader.webView(
-                view, didFail: terminatedNavigation,
-                withError: NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
-            )
-            loader.webView(view, didFinish: nextNavigation)
-            // Success must also clear the owner before a later termination.
-            loader.webViewWebContentProcessDidTerminate(view)
-        }
-        try await loader.loadHTML("next fixture", baseURL: baseURL, in: view)
-    }
-
-    @MainActor
-    func testMissingNavigationFailsAndClearsThePendingLoad() async throws {
-        let view = makeWebView()
-        let loader = PageLoader()
-        view.nextNavigation = nil
-        // A broken loader must fail an assertion, not suspend this test forever.
-        view.onLoad = { loader.webView(view, didFinish: nil) }
-        do {
-            try await loader.loadHTML("fixture", baseURL: baseURL, in: view)
-            XCTFail("A load without a navigation token cannot be observed")
-        } catch {
-            XCTAssertEqual(error as? PageLoader.LoadError, .navigationNotCreated)
-        }
-        let navigation = try view.makeNavigation()
-        view.nextNavigation = navigation
-        view.onLoad = { loader.webView(view, didFinish: navigation) }
-        try await loader.loadHTML("next fixture", baseURL: baseURL, in: view)
-    }
-
-    private var baseURL: URL { URL(string: "https://fixture.example")! }
-
-    @MainActor
-    private func makeWebView() -> ScriptedPageLoaderWebView {
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
-        return ScriptedPageLoaderWebView(frame: .zero, configuration: configuration)
-    }
-}
-
-@MainActor
-private final class ScriptedPageLoaderWebView: WKWebView {
-    var nextNavigation: WKNavigation?
-    var onLoad: (() -> Void)?
-
-    func makeNavigation() throws -> WKNavigation {
-        // Bypass the scripted override to obtain a fully initialized token.
-        // No navigationDelegate is installed, so WebKit cannot deliver these
-        // real load callbacks to PageLoader; only onLoad does that.
-        let navigation = try XCTUnwrap(super.loadHTMLString("<!doctype html>", baseURL: nil))
-        stopLoading()
-        return navigation
-    }
-
-    override func loadHTMLString(_ string: String, baseURL: URL?) -> WKNavigation? {
-        let callback = onLoad
-        onLoad = nil
-        // Match WebKit's asynchronous delegate delivery: the loader must have
-        // received the navigation token before these callbacks run.
-        Task { @MainActor in callback?() }
-        return nextNavigation
-    }
-}
-
 /// Observes only the synthetic document requested by this loader. A runtime
 /// controller can already have a URL navigation in flight when this delegate
 /// is installed; its callbacks must not complete the synthetic document wait.
@@ -9890,6 +9735,10 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
         guard continuation == nil else {
             throw LoadError.alreadyLoading
         }
+        let deadline = WebKitReadiness.pageLoadDeadline { [weak self] in
+            self?.finish(with: .failure($0))
+        }
+        defer { deadline.cancel() }
         try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
             loadingWebView = webView

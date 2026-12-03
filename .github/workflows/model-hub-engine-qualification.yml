@@ -294,6 +294,26 @@ jobs:
             --asset-dir "$RUNNER_TEMP/candidate-assets" \
             --output "$RUNNER_TEMP/released/local-manifest.json"
 
+      - name: Verify and localize the pinned baseline engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin=vibe/model_hub_runtime/cliproxyapi_manifest.json
+          work="$RUNNER_TEMP/released"
+          python3 scripts/model_hub_engine_release_guard.py --manifest "$pin" fetch --output-dir "$work/pinned-assets"
+          python3 scripts/model_hub_engine_qualification.py local-manifest --manifest "$pin" \
+            --asset-dir "$work/pinned-assets" --output "$work/local-baseline.json"
+
+      - name: Run the pinned engine through the same released wheel first
+        id: baseline
+        uses: ./.github/actions/model-hub-released-e2e
+        with:
+          wheel: ${{ steps.released.outputs.wheel }}
+          tests-source: released-src
+          engine-manifest: ${{ runner.temp }}/released/local-baseline.json
+          scenario-mode: inventory
+          work-dir: ${{ runner.temp }}/released/baseline
+
       - name: Run the Model Hub E2E through the released wheel
         id: e2e
         uses: ./.github/actions/model-hub-released-e2e
@@ -301,6 +321,7 @@ jobs:
           wheel: ${{ steps.released.outputs.wheel }}
           tests-source: released-src
           engine-manifest: ${{ runner.temp }}/released/local-manifest.json
+          scenario-mode: inventory
           work-dir: ${{ runner.temp }}/released/run
 
       # Evidence only for a run that passed, whose scenario evidence passed, and
@@ -309,21 +330,27 @@ jobs:
         shell: bash
         env:
           WHEEL: ${{ steps.released.outputs.wheel }}
-          PYTEST_OUTCOME: ${{ steps.e2e.outputs.pytest-outcome }}
-          SCENARIO_OUTCOME: ${{ steps.e2e.outputs.scenario-outcome }}
+          BASE_EXIT: ${{ steps.baseline.outputs.pytest-exit }}
+          HEAD_EXIT: ${{ steps.e2e.outputs.pytest-exit }}
+          BASE_SCENARIOS: ${{ steps.baseline.outputs.scenario-outcome }}
+          HEAD_SCENARIOS: ${{ steps.e2e.outputs.scenario-outcome }}
         run: |
           set -euo pipefail
-          if [ "$PYTEST_OUTCOME" != "success" ] || [ "$SCENARIO_OUTCOME" != "success" ]; then
-            echo "::error::the Model Hub E2E ($PYTEST_OUTCOME) or its scenario evidence ($SCENARIO_OUTCOME) did not pass"
-            exit 1
-          fi
+          test "$BASE_SCENARIOS" = success && test "$HEAD_SCENARIOS" = success || exit 1
+          baseline="$RUNNER_TEMP/released/baseline"
           run="$RUNNER_TEMP/released/run"
+          cmp "$baseline/provenance.json" "$run/provenance.json"
+          cmp "$baseline/scenario-inventory.json" "$run/scenario-inventory.json"
+          python3 scripts/model_hub_engine_qualification.py compare-released \
+            --baseline "$baseline/junit/junit.xml" --baseline-exit "$BASE_EXIT" \
+            --candidate "$run/junit/junit.xml" --candidate-exit "$HEAD_EXIT" \
+            --output "$run/comparison.json"
           python3 scripts/model_hub_engine_qualification.py evidence-released-e2e \
             --candidate-dir "patches/model-hub-engine-candidates/$ASSET_RELEASE_TAG" \
             --role "$ROLE" --released "$RUNNER_TEMP/released/record/$ROLE.json" --wheel "$WHEEL" \
             --environment "$run/venv" --harness "$run/harness" --origins-dir "$run/origins" \
             --junit "$run/junit/junit.xml" --scenario-evidence pass \
-            --provenance "$run/provenance.json" \
+            --provenance "$run/provenance.json" --comparison "$run/comparison.json" \
             --output "$RUNNER_TEMP/evidence/released-avibe-e2e-$ROLE.json"
 
       - name: Upload the released Avibe record

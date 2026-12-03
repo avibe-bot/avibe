@@ -24,7 +24,9 @@ ACTIONLINT_VERSION = "1.7.12"
 # extending semantic coverage must account for their runner/tool contracts.
 WORKFLOW_NAMES = {
     "lint.yml",
-    "ios-shell.yml",
+    "ios-gate.yml",
+    "ios-optional-pr.yml",
+    "model-hub-ui-regression.yml",
     "desktop-shell.yml",
     "windows-driver.yml",
     "desktop-native-update-acceptance.yml",

@@ -80,6 +80,17 @@ pytest_plugins = ('tests.fixtures.guarded_device_home', 'tests.fixtures.device_m
 
 REAL_USER_HOME = Path.home()
 _SQLITE_DEFAULT_STATE_MODULES: dict[Path, bool] = {}
+_SQLITE_TEMPLATE_LOCK = threading.Lock()
+_LEGACY_JSON_STATE_ENTRIES = (
+    "settings.json",
+    "sessions.json",
+    "discovered_chats.json",
+    "scheduled_tasks.json",
+    "watches.json",
+    "watch_runtime.json",
+    "task_requests",
+)
+_SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 
 # The variables that name a home, and the caller identity an Agent-launched
 # pytest inherits from the live conversation. Tests must opt in to that context
@@ -424,43 +435,98 @@ def _is_default_sqlite_call(node: ast.Call) -> bool:
     )
 
 
+def _path_present(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def _has_legacy_json_state(state_dir: Path) -> bool:
+    return any(_path_present(state_dir / name) for name in _LEGACY_JSON_STATE_ENTRIES)
+
+
+def _has_sqlite_sidecars(db_path: Path) -> bool:
+    return any(
+        _path_present(db_path.with_name(f"{db_path.name}{suffix}"))
+        for suffix in _SQLITE_SIDECAR_SUFFIXES
+    )
+
+
+def _unwrap_template_seeder(func: object) -> object:
+    while getattr(func, "_avibe_template_seeder", False) and hasattr(func, "__wrapped__"):
+        func = func.__wrapped__
+    return func
+
+
+def _callable_snapshot(module: object, *, exclude: frozenset[str] = frozenset()) -> dict[str, object]:
+    return {
+        name: value
+        for name, value in vars(module).items()
+        if name not in exclude and callable(value)
+    }
+
+
+def _callables_unchanged(module: object, snapshot: dict[str, object]) -> bool:
+    return all(getattr(module, name, None) is value for name, value in snapshot.items())
+
+
+def _restore_template_seeder_bindings(raw_ensure: object, *, wrapper: object | None = None) -> None:
+    for module in tuple(sys.modules.values()):
+        try:
+            existing = getattr(module, "ensure_sqlite_state", None)
+            if wrapper is not None:
+                should_restore = existing is wrapper
+            else:
+                should_restore = getattr(existing, "_avibe_template_seeder", False)
+            if should_restore:
+                setattr(module, "ensure_sqlite_state", raw_ensure)
+        except Exception:
+            continue
+
+
 @pytest.fixture(scope="session")
 def _sqlite_state_template_factory(tmp_path_factory):
     """Lazily build one empty SQLite database at the current migration head."""
 
     template_path: Path | None = None
+    build_lock = threading.Lock()
 
     def get_template() -> Path:
         nonlocal template_path
         if template_path is not None:
             return template_path
 
-        from sqlalchemy.exc import SAWarning
+        with build_lock:
+            if template_path is not None:
+                return template_path
 
-        from storage.importer import ensure_sqlite_state
+            from sqlalchemy.exc import SAWarning
 
-        template_root = tmp_path_factory.mktemp("sqlite-state-template")
-        state_dir = template_root / "state"
-        template_path = state_dir / "vibe.sqlite"
-        # Migration 0044 deliberately recreates ``agent_runs`` and restores
-        # its expression indexes afterward; SQLAlchemy cannot reflect those
-        # indexes during the rebuild, so suppress only that expected warning.
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                category=SAWarning,
-                message=r"Skipped unsupported reflection of expression-based index ix_agent_runs_.*",
-            )
-            ensure_sqlite_state(
-                db_path=template_path,
-                state_dir=state_dir,
-                primary_platform="avibe",
-            )
-        # The template is copied as one file into each test home. Checkpoint the
-        # WAL first so no untracked -wal/-shm sidecars are needed by a clone.
-        with sqlite3.connect(template_path) as connection:
-            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        return template_path
+            from storage import importer
+
+            raw_ensure = _unwrap_template_seeder(importer.ensure_sqlite_state)
+
+            template_root = tmp_path_factory.mktemp("sqlite-state-template")
+            state_dir = template_root / "state"
+            built_path = state_dir / "vibe.sqlite"
+            # Migration 0044 deliberately recreates ``agent_runs`` and restores
+            # its expression indexes afterward; SQLAlchemy cannot reflect those
+            # indexes during the rebuild, so suppress only that expected warning.
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    category=SAWarning,
+                    message=r"Skipped unsupported reflection of expression-based index ix_agent_runs_.*",
+                )
+                raw_ensure(
+                    db_path=built_path,
+                    state_dir=state_dir,
+                    primary_platform="avibe",
+                )
+            # The template is copied as one file into each test home. Checkpoint the
+            # WAL first so no untracked -wal/-shm sidecars are needed by a clone.
+            with closing(sqlite3.connect(built_path)) as connection:
+                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            template_path = built_path
+            return template_path
 
     return get_template
 
@@ -750,6 +816,7 @@ def _no_desktop_session_probe(request: pytest.FixtureRequest, monkeypatch):
 @pytest.fixture(autouse=True)
 def _seed_sqlite_state_template(
     request: pytest.FixtureRequest,
+    tmp_path: Path,
     _isolate_vibe_remote_home,
     _sqlite_state_template_factory,
     monkeypatch,
@@ -761,51 +828,128 @@ def _seed_sqlite_state_template(
     Real-path tests are always read-only and must never receive a template copy.
     Every other test keeps its per-test database copy, so writes and schema
     mutations remain isolated without replaying all migrations per test.
+
+    Modules that directly reference default SQLite helpers keep eager seeding so
+    direct ``create_sqlite_engine()`` opens see a migrated DB. All other
+    non-opted-out tests hook ``storage.importer.ensure_sqlite_state`` lazily on
+    import, so tests that never import ``storage.importer`` pay zero template
+    cost while store/service/API tests (``VibeAgentStore``, ``TaskExecutionStore``,
+    ``SettingsStore``, ``SessionsStore``, etc.) reuse the per-session template
+    whenever initializing an empty default database inside ``tmp_path`` with no
+    legacy JSON files or patched migration entry points.
     """
 
     if (
         request.node.get_closest_marker("uses_real_paths")
         or request.node.get_closest_marker("no_sqlite_template")
-        or not _module_uses_default_sqlite_state(request)
     ):
+        importer = sys.modules.get("storage.importer")
+        if importer is not None:
+            raw_ensure = _unwrap_template_seeder(importer.ensure_sqlite_state)
+            _restore_template_seeder_bindings(raw_ensure)
         yield
         return
 
-    from config import paths
-
-    target = paths.get_sqlite_state_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
     template_factory = _sqlite_state_template_factory
-    shutil.copy2(template_factory(), target)
+    if _module_uses_default_sqlite_state(request):
+        from config import paths
 
-    # Some UI tests deliberately change AVIBE_HOME after fixture setup. Patch
-    # already-imported references as well as the importer module so those new
-    # default paths receive the same head-shaped clone on first initialization.
-    from storage import importer
+        target = paths.get_sqlite_state_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(template_factory(), target)
 
-    original_ensure_sqlite_state = importer.ensure_sqlite_state
+    allowed_root = tmp_path.resolve()
+    active = True
+    installed_wrappers: list[tuple[object, object]] = []
 
-    @wraps(original_ensure_sqlite_state)
-    def seeded_ensure_sqlite_state(*, db_path=None, state_dir=None, primary_platform=None):
-        if db_path is None and state_dir is None:
-            dynamic_target = paths.get_sqlite_state_path()
-            if not dynamic_target.exists():
-                dynamic_target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(template_factory(), dynamic_target)
-        return original_ensure_sqlite_state(
-            db_path=db_path,
-            state_dir=state_dir,
-            primary_platform=primary_platform,
+    def stub_importer(importer) -> None:
+        from config import paths
+
+        raw_ensure = _unwrap_template_seeder(importer.ensure_sqlite_state)
+        importer_callables = _callable_snapshot(
+            importer,
+            exclude=frozenset({"ensure_sqlite_state"}),
+        )
+        migrations_mod = sys.modules.get("storage.migrations")
+        migrations_callables = (
+            _callable_snapshot(migrations_mod) if migrations_mod is not None else None
         )
 
-    monkeypatch.setattr(importer, "ensure_sqlite_state", seeded_ensure_sqlite_state)
-    for module in tuple(sys.modules.values()):
+        @wraps(raw_ensure)
+        def seeded_ensure_sqlite_state(*, db_path=None, state_dir=None, primary_platform=None):
+            if (
+                active
+                and (primary_platform is None or bool(str(primary_platform).strip()))
+                and _callables_unchanged(importer, importer_callables)
+            ):
+                current_migrations = sys.modules.get("storage.migrations")
+                migrations_clean = (
+                    current_migrations is None
+                    or migrations_callables is None
+                    or _callables_unchanged(current_migrations, migrations_callables)
+                )
+                if migrations_clean:
+                    default_db = paths.get_sqlite_state_path().expanduser().resolve()
+                    default_state_dir = paths.get_state_dir().expanduser().resolve()
+                    resolved_db = Path(db_path).expanduser().resolve() if db_path is not None else default_db
+                    resolved_state_dir = (
+                        Path(state_dir).expanduser().resolve() if state_dir is not None else default_state_dir
+                    )
+                    if (
+                        resolved_db == default_db
+                        and resolved_state_dir == default_state_dir
+                        and resolved_db.is_relative_to(allowed_root)
+                        and not _path_present(resolved_db)
+                        and not _has_sqlite_sidecars(resolved_db)
+                        and not _has_legacy_json_state(resolved_state_dir)
+                    ):
+                        # Preserve the source-checkout dev-state guard before touching disk.
+                        importer.guard_source_checkout_default_state_migration(resolved_db)
+                        template = template_factory()
+                        with _SQLITE_TEMPLATE_LOCK:
+                            if (
+                                not _path_present(resolved_db)
+                                and not _has_sqlite_sidecars(resolved_db)
+                                and not _has_legacy_json_state(resolved_state_dir)
+                            ):
+                                if db_path is None and state_dir is None:
+                                    paths.ensure_data_dirs()
+                                else:
+                                    resolved_state_dir.mkdir(parents=True, exist_ok=True)
+                                    resolved_db.parent.mkdir(parents=True, exist_ok=True)
+                                tmp_copy = resolved_db.with_name(
+                                    f".{resolved_db.name}.{threading.get_ident()}.template.tmp"
+                                )
+                                shutil.copy2(template, tmp_copy)
+                                try:
+                                    os.replace(tmp_copy, resolved_db)
+                                except BaseException:
+                                    tmp_copy.unlink(missing_ok=True)
+                                    raise
+            return raw_ensure(
+                db_path=db_path,
+                state_dir=state_dir,
+                primary_platform=primary_platform,
+            )
+
+        seeded_ensure_sqlite_state._avibe_template_seeder = True  # type: ignore[attr-defined]
+        installed_wrappers.append((seeded_ensure_sqlite_state, raw_ensure))
+        monkeypatch.setattr(importer, "ensure_sqlite_state", seeded_ensure_sqlite_state)
+        for module in tuple(sys.modules.values()):
+            try:
+                existing = getattr(module, "ensure_sqlite_state", None)
+                if existing is raw_ensure or getattr(existing, "_avibe_template_seeder", False):
+                    monkeypatch.setattr(module, "ensure_sqlite_state", seeded_ensure_sqlite_state)
+            except Exception:
+                continue
+
+    with _stubbed_for_this_test("storage.importer", stub_importer):
         try:
-            if getattr(module, "ensure_sqlite_state", None) is original_ensure_sqlite_state:
-                monkeypatch.setattr(module, "ensure_sqlite_state", seeded_ensure_sqlite_state)
-        except Exception:
-            continue
-    yield
+            yield
+        finally:
+            active = False
+            for wrapper, raw_ensure in installed_wrappers:
+                _restore_template_seeder_bindings(raw_ensure, wrapper=wrapper)
 
 
 @pytest.fixture(autouse=True)

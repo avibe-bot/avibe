@@ -21,10 +21,42 @@ from scripts import ci_native_pr_tests as native
 
 PRODUCTS = 'AvibeDerivedData/Build/Products'
 SCHEDULE_VECTORS = Path('tests/fixtures/system_schedule_contract_vectors.json')
+NODE_FIXTURE_PREFIXES = (
+    'AvibeTests/ShowShareForegroundTests/',
+    'AvibeSheetFixtureTests/ShowHomeScreenUITests/',
+)
+PINNED_NODE_VERSION = 'v26.13.1'
 OPT_IN = {
     'AvibeTests/NativeScreenCaptureTests/testCaptureNativeScreens',
     'AvibeTests/ShowShareForegroundTests/testRealShowControlsPresentTheSystemSheetInBothLanguagesAndThemes',
 }
+
+
+def needs_node_fixture(methods) -> bool:
+    """Only the two Show fixture suites invoke Node/Vite; all other methods need no Node."""
+    return any(s.startswith(NODE_FIXTURE_PREFIXES) for s in methods)
+
+
+def verify_node_fixture_runtime(
+    env=None,
+    *,
+    expected_version: str = PINNED_NODE_VERSION,
+    root: Path | None = None,
+    require_vite: bool = True,
+) -> Path:
+    """Verify the exact pinned Node binary and (optionally) ui/node_modules/vite; fail closed."""
+    search_env = os.environ if env is None else env
+    node_path = shutil.which('node', path=search_env.get('PATH'))
+    if not node_path:
+        raise ValueError(f'Missing pinned Node runtime {expected_version} for Show fixture tests')
+    version = subprocess.check_output([node_path, '--version'], env=search_env, text=True).strip()
+    if version != expected_version:
+        raise ValueError(f'Node runtime {version!r} does not match pinned {expected_version!r}')
+    if require_vite:
+        repo_root = Path.cwd() if root is None else root
+        if not (repo_root / 'ui/node_modules/vite/package.json').is_file():
+            raise ValueError('Missing ui/node_modules/vite package for Show fixture tests')
+    return Path(node_path).resolve()
 
 
 def digest(file):
@@ -158,9 +190,11 @@ def unpack(temp, plan):
 
 
 def run_methods(products, target, row, methods, result, log, temp):
-    if any(s.startswith(('AvibeTests/ShowShareForegroundTests/', 'AvibeSheetFixtureTests/ShowHomeScreenUITests/'))
-           for s in methods) and not Path('ui/node_modules/vite').is_dir():
-        subprocess.run(['npm', 'ci'], cwd='ui', check=True)  # fixture server, not a second mobile build
+    if needs_node_fixture(methods):
+        if os.environ.get('AVIBE_REQUIRE_PREPACKAGED_NODE_FIXTURE') == '1':
+            verify_node_fixture_runtime(os.environ, require_vite=True)
+        elif not Path('ui/node_modules/vite').is_dir():
+            subprocess.run(['npm', 'ci'], cwd='ui', check=True)  # fixture server, not a second mobile build
     if runfile(products, target) != row['runfile']:
         raise ValueError('Wrong test configuration')
     with native.fixture_env(methods, os.environ, temp) as env:

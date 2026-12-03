@@ -182,7 +182,7 @@
         "body": "Background work was canceled."
       },
       "answerRequested": {
-        "title": "Waiting for your answer",
+        "title": "New reply",
         "body": "An Agent is waiting for your answer."
       },
       "answer": {
@@ -6103,10 +6103,10 @@
       "pinToDock": "Pin to Dock",
       "pinToDockCaption": "Opens as an app from the Dock",
       "pinnedConfirm": "Pinned — “{{title}}” is in your Dock",
-      "addToHomeBodyInApp": "On the page that opens, tap Share, then choose “Add to Home Screen”.",
+      "addToHomeBodyInApp": "On the page open in Safari, tap Share → \"Add to Home Screen\".",
       "homeScreenOpenFailed": "Could not open the page. Try opening it in your browser or copying the link.",
       "addToHomeTitle": "Add to Home Screen",
-      "addToHomeBodySafari": "Open this Show Page, then use Share → “Add to Home Screen”.",
+      "addToHomeBodySafari": "Open this page in Safari, then use Share → \"Add to Home Screen\".",
       "addToDockTitle": "Add to Dock",
       "addToDockBodySafari": "Open this Show Page in Safari, click the Share button or open the File menu, then choose “Add to Dock”.",
       "openShowPage": "Open Show Page",
@@ -6322,7 +6322,9 @@
     },
     "media": {
       "preview": "Preview",
-      "download": "Download"
+      "download": "Download",
+      "savedToDownloads": "Saved “{{name}}” to Downloads.",
+      "saveFailed": "Couldn’t save the attachment. Try downloading it again."
     },
     "viewer": {
       "close": "Close",

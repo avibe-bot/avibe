@@ -101,7 +101,7 @@ fn route(path: &str) -> &str {
     }
 }
 
-fn workbench_route(path: &str) -> bool {
+pub(crate) fn workbench_route(path: &str) -> bool {
     let path = route(path);
     let routes = workbench_routes();
     routes.exact.iter().any(|exact| exact == path)
