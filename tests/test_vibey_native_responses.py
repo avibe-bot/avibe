@@ -132,6 +132,41 @@ async def test_parent_invalidation_hands_back_complete_body_in_same_turn(engine,
             await adapter.aclose()
 
 
+@pytest.mark.parametrize(('mode', 'engine_creates'), [('invalid_ready', 0), ('reject', 1)])
+async def test_unproven_first_route_replays_only_a_proved_unwritten_full_seed(engine, tmp_path, monkeypatch, mode, engine_creates):
+    from core.handlers.model_hub.adapter import RawOutcomeKind
+    from tests.test_model_hub_l3 import LiveInvokeHandle, _outcome
+
+    calls = []
+    async with fixture_hub(tmp_path, monkeypatch, mode=mode) as hub:
+        async def ordinary(source_id, model_id, request, stream, origin, *, on_admitted=None):
+            if on_admitted:
+                on_admitted()
+            calls.append(dict(request))
+            return LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, status=200, source_id=source_id), (
+                b'data: {"type":"response.completed","response":{"id":"http-only","status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":0}}}\n\n',
+            ))
+
+        monkeypatch.setattr(hub.service.adapter, 'invoke', ordinary)
+        hop = await launch(hub, claim(engine, 'ses_trial', 'turn_trial'))
+        accept(engine, 'turn_trial')
+        obs = ThreadObservation('ses_trial')
+        texts = ('early context', 'latest input')
+        req = replace(_request('openai_responses'), endpoint=selection_from_hop(hop).endpoint,
+                      messages=tuple(UserMessage((TextBlock(t),)) for t in texts), thread_observation=obs)
+        adapter = OpenAIResponsesAdapter(gateway=True)
+        try:
+            result = (await _events(adapter, req))[-1]
+        finally:
+            await adapter.aclose()
+        assert isinstance(result, Done), result
+        assert [a['mode'] for a in obs.attempts] == ['create', 'direct_full']
+        assert len(hub.frames) == engine_creates and not hub.gateway._native.pool._entries
+        post, = calls
+        assert 'previous_response_id' not in post
+        assert [c['text'] for item in post['input'] for c in item['content']] == list(texts)
+
+
 @pytest.mark.parametrize("mode", ["drop", "embedded", "changed_epoch", "-2-unknown", "wrong-event", "extra",
                                   "free-text", "bad-status", "bool-status", "unknown-code", "extended-refusal"])
 async def test_ambiguous_native_exchange_does_not_retry_or_fall_back(engine, tmp_path, monkeypatch, mode):
@@ -208,7 +243,11 @@ async def test_received_native_error_is_terminal_and_settles_only_future_request
         assert hub.service._source(hub.service.store.load(), req.endpoint.source_id).state.status == (health or prior_health)
         if health:
             next_hop = await launch(hub, claim(engine, 'ses_after_received', 'turn_after_received'))
-            assert next_hop['source_id'] == 'src_ordinary002' and 'native_responses_grant' not in next_hop
+            # Another supported API-key Source may try its own fresh root on a later Turn;
+            # issuing its distinct grant neither writes a frame nor replays this call.
+            assert next_hop['source_id'] == 'src_ordinary002'
+            assert next_hop['native_responses_grant'] != hop['native_responses_grant']
+            assert len(hub.frames) == 1 and not hub.gateway._native.pool._entries
 
 
 

@@ -18,6 +18,7 @@ from vibe.model_hub_runtime.api_key_vendors import (
     validate_api_key_auth_scheme,
 )
 from vibe.backend_model_catalog import IMAGE_PROTOCOLS, source_image_models
+from vibe.model_hub_runtime.native_responses_projection import eligible_source
 from vibe.model_hub_runtime.state import EngineStateError, EngineStateStore, RuntimeSecrets, SourceRecord
 
 # The engine rotates main.log at 10 MB and deletes the oldest rotated files beyond this total.
@@ -35,7 +36,7 @@ def write_engine_config(
     state_store: EngineStateStore,
     generation: str = "0",
     engine_version: str | None = None,
-    native_sources: frozenset[SourceRecord] = frozenset(),
+    native_responses: bool = False,
 ) -> None:
     _secure_write_text(
         path,
@@ -49,7 +50,7 @@ def write_engine_config(
             state_store=state_store,
             generation=generation,
             engine_version=engine_version,
-            native_sources=native_sources,
+            native_responses=native_responses,
         ),
     )
 
@@ -65,7 +66,7 @@ def render_engine_config(
     state_store: EngineStateStore,
     generation: str = "0",
     engine_version: str | None = None,
-    native_sources: frozenset[SourceRecord] = frozenset(),
+    native_responses: bool = False,
 ) -> str:
     """Render the engine YAML that ``path`` holds, for a start or a hot reload.
 
@@ -131,7 +132,7 @@ def render_engine_config(
     if supports_server_id:
         payload["server"] = {"server-id": runtime_secrets.server_id}
     for source in sources:
-        _append_source(payload, source, state_store, generation, native=source in native_sources)
+        _append_source(payload, source, state_store, generation, native=native_responses and eligible_source(source))
     return yaml.safe_dump(payload, sort_keys=False, default_flow_style=False)
 
 
