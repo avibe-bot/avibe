@@ -204,6 +204,32 @@ def test_low_space_released_home_defers_at_declared_parent(released_3210_home, m
         assert decision.stored_revisions != {boundary.down_revision}
         assert decision.compatibility_epoch == 3
         assert decision.effective_revision == boundary.down_revision and decision.skip_snapshot
+    else:
+        # The tagged 3.2.10 writer stops at 0104. Its ordinary upgrade needs
+        # room for a rollback copy before the device move is even eligible.
+        def stamp():
+            with closing(sqlite3.connect(path)) as db:
+                return db.execute('SELECT version_num FROM alembic_version').fetchall()
+
+        assert stamp() == [('20261130_0104',)]
+        with pytest.raises(migration_space.InsufficientMigrationSpaceError):
+            migrations.run_migrations(path, revision=boundary.down_revision)
+        assert stamp() == [('20261130_0104',)]
+        with monkeypatch.context() as ample:
+            capacity(ample, 2**30)
+            copies = []
+            backup = migrations.create_sqlite_migration_backup
+
+            def record_backup(*args, **kwargs):
+                copy = backup(*args, **kwargs)
+                assert copy.exists()
+                copies.append(copy)
+                return copy
+
+            ample.setattr(migrations, 'create_sqlite_migration_backup', record_backup)
+            migrations.run_migrations(path, revision=boundary.down_revision)
+            assert len(copies) == 1
+        assert stamp() == [(boundary.down_revision,)]
     monkeypatch.setattr(migrations, 'create_sqlite_migration_backup', lambda *a, **k: pytest.fail('unexpected snapshot'))
     runtime.acquire_service_instance_lock()
     try:
