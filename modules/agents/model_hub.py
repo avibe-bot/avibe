@@ -145,6 +145,7 @@ class ModelHubLaunch:
     source_identity: Optional[str] = None
     # Vibey only: where the target model's list price steps up with its context, ascending (C-6, C-9 section 1).
     context_price_steps: tuple[int, ...] = ()
+    native_responses_grant: str | None = field(default=None, repr=False, compare=False)
 
     def to_hop_resolution(self) -> dict[str, Any]:
         """Project C-6 from the same launch that owns routing and credentials."""
@@ -168,6 +169,7 @@ class ModelHubLaunch:
             "cache_ttl_wire": self.cache_ttl_wire,
             "provider": self.provider,
             "request_headers": dict(self.gateway_request_metadata),
+            **({"native_responses_grant": self.native_responses_grant} if self.native_responses_grant else {}),
             "capabilities": {
                 "context_window": self.context_window,
                 "input_limit": self.input_limit,
@@ -364,7 +366,7 @@ async def resolve_model_hub_launch(
             turn_id = turn_lookup() if callable(turn_lookup) else None
         snapshot = {"config": config} if config is not None else {}
         try:
-            return await resolver(
+            launch = await resolver(
                 backend,
                 requested_model,
                 process_scope=process_scope,
@@ -372,6 +374,15 @@ async def resolve_model_hub_launch(
                 **snapshot,
                 **({"speed": speed} if speed is not None else {}),
             )
+            # Only live dispatch has the typed initiator and claimed Delivery. Generic hop resolution
+            # (previews, catalogs, hooks) cannot mint a native grant from a Session/turn string.
+            if (backend == "vibey" and context is not None and turn_id and process_scope
+                    and isinstance(router, ModelHubRuntimeRouter) and router.turn_gateway is not None
+                    and launch.protocol == "openai_responses"):
+                grant = await router.turn_gateway.admit_native_launch(launch, context, process_scope, turn_id)
+                if grant is not None:
+                    launch = replace(launch, native_responses_grant=grant)
+            return launch
         except ModelHubError as exc:
             failure = _localized_launch_error(
                 controller,

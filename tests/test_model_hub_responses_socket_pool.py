@@ -11,6 +11,8 @@ import pytest
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
+from vibe.model_hub_runtime.native_responses_wire import Ready
+
 from core.handlers.model_hub.responses_sockets import (
     AmbiguousWrite,
     AuthorizedTurn,
@@ -26,7 +28,8 @@ SCOPE = Binding(
 )
 TURN = AuthorizedTurn("turn-1", SCOPE)
 FULL = {"type": "response.create", "model": "route/model-a", "input": ["first", "second"]}
-RECEIPT = CommittedResponse("auth-a", "model-a", "upstream-a", "response-a")
+READY = Ready("5f32754d-6604-4b82-ae94-702a5ec25603", "auth-a", 2, 3, SCOPE.routed_model)
+RECEIPT = CommittedResponse(READY.auth_index, READY.model, READY.generation, "response-a")
 
 
 @asynccontextmanager
@@ -52,6 +55,7 @@ async def peer(protocol="responses.native.v1"):
 async def seed(pool, dial, grant=TURN):
     with pool.turn(lambda: grant) as work:
         work.attach(await dial())
+        work.bind_ready(READY)
         await work.send_create(FULL)
         assert await work.receive() == "ack"
         return work.commit("response-a", RECEIPT)
@@ -70,17 +74,19 @@ async def test_only_exact_authorized_owner_latest_parent_and_receipt_keep_origin
                 "principal",
                 "source",
                 "credential_generation",
-                "auth_index",
+                "engine_generation",
                 "model",
                 "routed_model",
             ):
                 with pytest.raises(NotSent):
-                    with pool.turn(lambda: AuthorizedTurn("turn-2", replace(SCOPE, **{field: "other"})), parent):
+                    with pool.turn(lambda: AuthorizedTurn("turn-2", replace(SCOPE, **{field: "other"}), TURN.turn), parent):
                         pytest.fail("cross-boundary use")
             for wrong in (replace(parent, association="other"), replace(parent, response="other")):
                 with pytest.raises(NotSent), pool.turn(lambda: TURN, wrong):
                     pytest.fail("stale handle admitted")
-            turn = AuthorizedTurn("turn-2", SCOPE)
+            with pytest.raises(NotSent), pool.turn(lambda: AuthorizedTurn("turn-3", SCOPE, "intervening"), parent):
+                pytest.fail("parent from before an intervening turn admitted")
+            turn = AuthorizedTurn("turn-2", SCOPE, TURN.turn)
             with pool.turn(lambda: turn, parent) as work:
                 await work.send_create({**FULL, "input": ["delta"], "previous_response_id": "response-a"})
                 assert await work.receive() == "ack"
@@ -113,6 +119,7 @@ async def test_legacy_negotiation_change_of_live_grant_and_parented_first_frame_
                 grant = TURN
                 with pytest.raises(NotSent), pool.turn(lambda: grant) as work:
                     work.attach(await dial())
+                    work.bind_ready(READY)
                     if revoke:
                         grant = None
                     await work.send_create(frame)
@@ -193,6 +200,7 @@ async def test_lost_ack_after_attempt_never_replays_on_a_new_connection():
             port = server.sockets[0].getsockname()[1]
             with pytest.raises(AmbiguousWrite), pool.turn(lambda: TURN) as work:
                 work.attach(await connect(f"ws://127.0.0.1:{port}", subprotocols=["responses.native.v1"], proxy=None))
+                work.bind_ready(READY)
                 await work.send_create(FULL)
                 await work.receive()
             assert frames == [FULL]
@@ -211,6 +219,7 @@ async def test_retire_before_write_and_deadline_do_not_leave_an_owner_or_usable_
                 pytest.fail("failover left a usable parent")
             with pytest.raises(NotSent), pool.turn(lambda: TURN) as work:
                 work.attach(await dial())
+                work.bind_ready(READY)
                 pool.invalidate(SCOPE.session)
                 await work.send_create(FULL)
 
@@ -224,6 +233,7 @@ async def test_retire_before_write_and_deadline_do_not_leave_an_owner_or_usable_
                 pytest.fail("unverifiable principal admitted")
             with pool.turn(lambda: TURN) as work:
                 work.attach(await dial())
+                work.bind_ready(READY)
                 await work.send_create(FULL)
                 assert await work.receive() == "ack"
                 # A provider terminal with no separate engine commit seeds nothing.

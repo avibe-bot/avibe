@@ -14,12 +14,16 @@ from dataclasses import dataclass, field, fields
 import json
 import math
 import secrets
+from typing import TYPE_CHECKING
 
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed
 from websockets.protocol import State
 
 from .async_owner import run_owned_in_thread
+
+if TYPE_CHECKING:
+    from vibe.model_hub_runtime.native_responses_wire import Ready
 
 NATIVE_PROTOCOL = "responses.native.v1"
 
@@ -39,7 +43,7 @@ class Binding:
     principal: str
     source: str
     credential_generation: str
-    auth_index: str
+    engine_generation: str
     model: str
     routed_model: str
 
@@ -48,6 +52,7 @@ class Binding:
 class AuthorizedTurn:
     turn: str
     binding: Binding
+    predecessor: str | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -71,7 +76,9 @@ class _Entry:
     binding: Binding
     association: str = field(default_factory=lambda: secrets.token_urlsafe(24))
     socket: ClientConnection | None = None
+    ready: Ready | None = None
     committed: CommittedResponse | None = None
+    committed_turn: str | None = None
     holder: asyncio.Task | None = None
     expiry: asyncio.TimerHandle | None = None
     idle_deadline: float = 0
@@ -158,6 +165,7 @@ class ResponsesSocketPool:
                 or entry.binding != binding
                 or entry.association != parent.association
                 or entry.committed is None
+                or entry.committed_turn not in (grant.turn, grant.predecessor)
                 or entry.committed.response != parent.response
             ):
                 raise NotSent
@@ -225,7 +233,7 @@ class SocketTurn:
         )
 
     def attach(self, socket: ClientConnection) -> None:
-        """Adopt a fresh, engine-authenticated dial only after exact protocol negotiation."""
+        """Adopt a supervisor-routed socket only after exact protocol negotiation."""
         if self._attempted:
             socket.transport.abort()
             raise AmbiguousWrite
@@ -241,13 +249,27 @@ class SocketTurn:
         self._entry.socket = socket
         self._entry.disconnect = asyncio.create_task(self._pool._watch_disconnect(self._entry, socket))
 
-    async def send_create(self, frame: dict) -> None:
+    @property
+    def attempted(self) -> bool:
+        return self._attempted
+
+    @property
+    def ready(self) -> Ready | None:
+        return self._entry.ready
+
+    def bind_ready(self, ready: Ready) -> None:
+        if (not self._owned() or self._attempted or self.ready is not None or self._entry.socket is None
+                or ready.model != self._grant.binding.routed_model):
+            raise NotSent
+        self._entry.ready = ready
+
+    async def send_create(self, frame: dict, *, recheck=None) -> None:
         if self._attempted:
             raise AmbiguousWrite
         socket = self._entry.socket
 
         def encode() -> bytes:
-            # This is the outbound create frame, not an upstream error envelope.
+            # Validate the outbound operation, not an upstream error envelope.
             match frame:
                 case {"type": "response.create", "model": model} if model == self._grant.binding.routed_model:
                     pass
@@ -259,11 +281,19 @@ class SocketTurn:
                 else frame.get("previous_response_id") != self._parent.response
             ):
                 raise NotSent
-            return json.dumps(frame, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            try:
+                wire = json.dumps(frame, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            except (TypeError, ValueError, RecursionError):
+                raise NotSent from None
+            if len(wire) > 64 << 20:
+                raise NotSent
+            return wire
 
-        if not self._owned() or socket is None:
+        if not self._owned() or socket is None or self.ready is None:
             raise NotSent
         wire = await run_owned_in_thread(encode)
+        if recheck is not None:
+            await recheck()
         # Authorization may change during dial, preparation or scheduling. No await between this decision and send.
         if not self._owned() or self._authorize() != self._grant or socket.state is not State.OPEN:
             raise NotSent
@@ -289,8 +319,10 @@ class SocketTurn:
         if (
             not _identifier(terminal_response)
             or receipt.response != terminal_response
-            or receipt.auth_index != self._grant.binding.auth_index
-            or receipt.model != self._grant.binding.model
+            or self.ready is None
+            or receipt.auth_index != self.ready.auth_index
+            or receipt.model != self.ready.model
+            or receipt.generation != self.ready.generation
             or not _identifier(receipt.generation)
             or self._authorize() != self._grant
             or (
@@ -300,4 +332,5 @@ class SocketTurn:
         ):
             return None
         self._entry.committed = receipt
+        self._entry.committed_turn = self._grant.turn
         return Parent(self._entry.association, receipt.response)
