@@ -8,9 +8,26 @@ def serving_resolver(opener=None):
     """Select a resolver, never a file: invoke it in the releasing main transaction."""
     from core import device_channel_release
     if opener is None and device_channel_release.SHIPS_V1:
-        from storage.device_cutover import open_paired_source
-        return open_paired_source
+        return _serving_source
     return opener
+
+
+def _serving_source(registry):
+    from storage.device_cutover import open_paired_source, verified_predecessor
+    if verified_predecessor(registry):
+        raise MobileError('device_channel_not_ready', 503)
+    return open_paired_source(registry)
+
+
+def predecessor_health_absent(registry):
+    """Observation only: neither a missing main link nor a missing file alone proves absence."""
+    from config.paths import get_sqlite_state_path
+    from storage.device_empty_move import released_health_absent
+    from storage.device_cutover import _registered, _registry_transaction
+
+    main = get_sqlite_state_path()
+    return (not _registered(_registry_transaction(registry))
+            and all(released_health_absent(p) for p in {main, main.resolve(strict=True)}))
 
 
 @contextmanager

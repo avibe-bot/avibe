@@ -69,16 +69,23 @@ def list_page(conn, viewer, context, instance, owner_email, *, limit, raw_cursor
     cutoff = now - RETENTION_SECONDS
     merged = []
     unavailable = False
+    deferred = False
     if paired_activity:
-        from storage.device_cutover import CutoverNotReady, open_paired_source, require_completed_main
+        from storage.device_cutover import CutoverNotReady, open_paired_source, verified_predecessor
         # Refusal of the registry itself is never an optional Health failure.
         try:
-            require_completed_main(conn)
+            deferred = verified_predecessor(conn)
         except CutoverNotReady:
             raise DeviceError('registry_unavailable', 503) from None
         from storage.device_health_source import transfer_pending
-        unavailable = transfer_pending(conn)
-        if not unavailable:
+        if deferred and health_only:
+            raise DeviceError('device_channel_not_ready', 503)
+        if deferred:
+            from storage.device_legacy_provider import predecessor_health_absent
+            unavailable = not predecessor_health_absent(conn)
+        else:
+            unavailable = transfer_pending(conn)
+        if not deferred and not unavailable:
             try:
                 source = open_paired_source(conn)
             except CutoverNotReady:
@@ -96,7 +103,7 @@ def list_page(conn, viewer, context, instance, owner_email, *, limit, raw_cursor
 
     if not health_only:
         ops, attempts = released_ops, released_attempts
-        if source is not None or paired_activity:
+        if not deferred and (source is not None or paired_activity):
             # The released activity query is read-only. Point it at the two immutable
             # historical relations; do not recreate names usable by a released writer.
             from sqlalchemy import column, table
@@ -198,7 +205,7 @@ def list_page(conn, viewer, context, instance, owner_email, *, limit, raw_cursor
         if health_only:
             raise DeviceError('device_access_forbidden',403)
         health_scope = {}
-    if not unavailable and owner and health_scope and (source is not None or mobile_store_path().exists()):
+    if not deferred and not unavailable and owner and health_scope and (source is not None or mobile_store_path().exists()):
         # Verify the registry association before constructing any private store.
         stmt = select(links.c.mobile_id, links.c.device_id, links.c.linked_at).where(
             links.c.binding == binding, links.c.linked_at.is_not(None)

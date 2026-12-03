@@ -310,6 +310,11 @@ def finish_erase(expected, *, source=None, open_source=None):
 
 def erase(*, caller, session=None, open_source=None):
     with writer() as reg:
+        if caller == 'binding-reset' and open_source is not None:
+            from storage.device_cutover import verified_predecessor
+            from storage.device_legacy_provider import predecessor_health_absent
+            if verified_predecessor(reg) and predecessor_health_absent(reg):
+                return {'purged': True}  # No private root or main obligation on this snapshot.
         intent = begin_erase(reg, caller=caller, session=session, source=paired(reg, open_source))
     finish_erase(intent, open_source=open_source)
     return {'purged': True}

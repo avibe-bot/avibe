@@ -458,7 +458,7 @@ def test_service_empty_move_checks_registry_alias_and_both_health_siblings(tmp_p
 
 
 @pytest.mark.no_sqlite_template
-@pytest.mark.parametrize('layout', ['pending-blocker', 'pending-ui', 'protected-ui', 'protected-blocker', 'pending-clean'])
+@pytest.mark.parametrize('layout', ['pending-blocker', 'pending-ui', 'protected-ui', 'protected-blocker', 'protected-local-blocker', 'pending-clean'])
 def test_guarded_health_store_visibility_and_first_start(tmp_path, monkeypatch, layout):
     import main
     from vibe import device_start_messages, restart_supervisor
@@ -468,7 +468,8 @@ def test_guarded_health_store_visibility_and_first_start(tmp_path, monkeypatch, 
     from vibe.authorization import AuthorizationContext
 
     protected = layout.startswith('protected')
-    released_home(tmp_path, 'v3.2.10', monkeypatch, 'released_health_phone.py', 'pair' if protected else 'pending-connect')
+    phase = 'pair-local' if layout == 'protected-local-blocker' else 'pair' if protected else 'pending-connect'
+    released_home(tmp_path, 'v3.2.10', monkeypatch, 'released_health_phone.py', phase)
     registry = paths.get_sqlite_state_path()
     private = registry.parent / 'mobile' / 'mobile.sqlite3'
     inode = private.stat().st_ino
@@ -477,6 +478,11 @@ def test_guarded_health_store_visibility_and_first_start(tmp_path, monkeypatch, 
             assert [db.execute(f'SELECT count(*) FROM {t}').fetchone()[0] for t in
                     ('devices', 'health_days', 'requests', 'pairings')] == [0, 0, 1, 1]
     config = V2Config.load()
+    if layout.endswith('-blocker'):
+        from vibe import instance_address
+        # Read the switch-off answer on this exact released registry, before
+        # startup acquires a lock or selects the migration target.
+        off_health = (instance_address._health_connected(), instance_address._health_held())
     restarts = []
     monkeypatch.setattr(restart_supervisor, 'schedule_restart', lambda **kw: restarts.append(kw))
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
@@ -505,6 +511,15 @@ def test_guarded_health_store_visibility_and_first_start(tmp_path, monkeypatch, 
         with main._shipping_preparation() as prepare:
             prepare(config)
         assert handoff.cut_state() == 'predecessor' and private.stat().st_ino == inode
+        if layout.endswith('-blocker'):
+            if layout in ('pending-blocker', 'protected-local-blocker'):
+                # A released file exists but no signed association identifies it.
+                # No private open is allowed just to distinguish these two homes.
+                assert off_health == ((True, True) if protected else (False, False))
+                expected = (None, True)
+            else:
+                expected = off_health
+            assert (instance_address._health_connected(), instance_address._health_held()) == expected
         with closing(sqlite3.connect(registry)) as db:
             from storage.compatibility import read_compatibility_epoch
             assert read_compatibility_epoch(db) == 3

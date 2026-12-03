@@ -171,11 +171,13 @@ def health_held() -> bool:
     opener = serving_resolver()
     if opener is not None:
         from storage.db import get_cached_sqlite_engine
-        from storage.device_cutover import CutoverNotReady, require_completed_main
+        from storage.device_cutover import CutoverNotReady, verified_predecessor
+        from storage.device_legacy_provider import predecessor_health_absent
         with get_cached_sqlite_engine().connect() as reg:
             reg.exec_driver_sql('BEGIN')
             # Refusal of the main home is not an actionable private-data warning.
-            require_completed_main(reg)
+            if verified_predecessor(reg):
+                return not predecessor_health_absent(reg)
             try:
                 store = opener(reg).existing_store()
                 if store is None:

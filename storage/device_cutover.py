@@ -653,6 +653,34 @@ def _missing_entry(path):
     return False
 
 
+def verified_predecessor(registry) -> bool:
+    """Classify this serving transaction, never open private state or authorize a move."""
+    from storage.device_migration_target import cut_epoch, device_boundary
+    from storage.migrations import _compatible_schema_problem, _script_directory, alembic_config
+
+    with _not_ready():
+        db = _registry_transaction(registry)
+        main = paths.get_sqlite_state_path()
+        _require(Path(db.execute('PRAGMA database_list').fetchone()[2]).samefile(main))
+        graph = _script_directory(alembic_config(main))
+        cut = device_boundary(graph)
+        _require(cut is not None)
+        epoch = read_compatibility_epoch(db)
+        if epoch != cut_epoch(cut) - 1:
+            _completed_main(db, main)
+            return False
+        stamps = db.execute('SELECT version_num FROM alembic_version LIMIT 2').fetchall()
+        _require(len(stamps) == 1)
+        stamp = stamps[0][0]
+        _require(stamp == cut.down_revision or (isinstance(stamp, str) and re.fullmatch(r'\d{8}_\d{4}', stamp)
+                 and all(rev.revision != stamp for rev in graph.walk_revisions())))
+        _require(not db.execute('SELECT 1 FROM state_meta WHERE key=?', (PHASE_KEY,)).fetchone())
+        names = _names(db)
+        _require(all(name in names and PREFIX + name not in names for name in MAIN_TABLES))
+        _require(_compatible_schema_problem(db, script=graph) is None)
+        return True
+
+
 def require_completed_main(registry: sqlite3.Connection | Connection, *, path=None) -> None:
     """Format evidence only. No private store, baseline handle or authority escapes."""
     with _not_ready():
