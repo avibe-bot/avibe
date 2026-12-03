@@ -34,7 +34,7 @@ const sessionActions: SessionActionDescriptor[] = [
 const header = (options: { id?: string; title?: string; showPageMode?: boolean; annotation?: AnnotationState | null }) => () =>
   withChatProviders(
     <ChatHeaderBar
-      session={chatSession({ id: options.id, title: options.title ?? 'Q3 发布看板' })}
+      session={chatSession({ ...(options.id ? { id: options.id } : {}), title: options.title ?? 'Q3 发布看板' })}
       agents={demoAgents}
       defaultAgentName="vibey"
       onPatch={noop}
