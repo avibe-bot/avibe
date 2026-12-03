@@ -9,7 +9,7 @@ import secrets
 import pytest
 from sqlalchemy import select
 
-from core import device_channel_contract as wire, device_channel_release
+from core import device_channel_contract as wire
 from core.handlers import device_schedule, devices
 from core.handlers.device_health_transaction import live_writer
 from core.mobile_health_contract import METRICS, MobileError
@@ -17,7 +17,6 @@ from storage import device_channel_registry as registry, device_health_source as
 from storage import device_request_store as queue, mobile_health_history as history
 from storage.db import get_cached_sqlite_engine
 from storage.models import state_meta
-from storage.mobile_store import MobileStore
 from tests.test_device_health_cleanup import install, pair_health_install  # noqa: F401
 from tests.test_instance_device_registry import login, mock_device_access
 from tests.test_mobile_health import upload_payload
@@ -97,19 +96,20 @@ class Phone:
 
 
 @pytest.fixture
-def phones(install, monkeypatch, tmp_path):
-    pair_health_install(install,monkeypatch)
+def phones(install, monkeypatch, prepare_moved_device):
+    def configure():
+        pair_health_install(install,monkeypatch)
+        return install
+
+    moved = prepare_moved_device('empty-file', configure=configure)
     mock_device_access(monkeypatch,{'owner':('owner','owner'),'member':('viewer','direct')})
-    from tests.fixtures.device_fresh_paired import started_pair
     from core.handlers.device_health_service import _prepare
-    store = MobileStore()
     instance = install.remote_access.vibe_cloud.instance_id
+    with devices._live_transaction() as (reg, owner, _, _):
+        selected = devices.invocation().open_source(reg)
+        assert selected == moved
+        store = _prepare(reg, owner, create=True, source=selected)
     store.retire_other_identities(instance=instance,owner='owner@test.invalid',owner_subject='owner',expected_device=None)
-    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
-    with started_pair(monkeypatch, install, test_root=tmp_path):
-        with devices._live_transaction() as (reg, owner, _, _):
-            selected = devices.invocation().open_source(reg)
-            store = _prepare(reg, owner, create=True, source=selected)
 
     def add(subject, installation):
         role = 'owner' if subject == 'owner' else 'viewer'
