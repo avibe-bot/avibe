@@ -11,11 +11,9 @@ from core import device_channel_release
 from core.handlers import mobile_health
 from storage import device_activity, device_activity_feed as feed, device_cutover as cut
 from storage.db import get_cached_sqlite_engine
-from storage.mobile_store import MobileStore
 from tests.fixtures.sealed_health_guards import guard_released_calls
-from tests.test_device_cutover import main_seal, service, verified  # noqa: F401
 from tests.test_device_health_clear import moved_clear_seed  # noqa: F401
-from tests.test_device_health_cleanup import pair_health_install, phone, code_for
+from tests.test_device_health_cleanup import pair_health_install
 from tests.test_instance_device_registry import install, client, ORIGIN  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import ui_server
@@ -35,25 +33,23 @@ def assert_route_calls(route, local, calls):
 
 
 @pytest.mark.parametrize('failure',['offline','email-only','private'])
-def test_optional_health_never_hides_an_admitted_activity_event(install, request, monkeypatch, failure):
-    from storage import device_health_registry as registry
-    pair_health_install(install,monkeypatch)
-    _,viewer,did = phone(install,'signed')
-    store = MobileStore()
-    identity,payload = code_for(store,viewer)
-    assert registry.pair(store,payload,identity)['device_id']
+def test_optional_health_never_hides_an_admitted_activity_event(install, monkeypatch, failure, moved_clear_seed):
+    from vibe.remote_access import device_binding
+
+    pair_health_install(install, monkeypatch)
+    store, _, did = moved_clear_seed()
+    assert store.active_device() is not None
     with get_cached_sqlite_engine().begin() as reg:
-        device_activity.record(reg,kind='remoteAccessOn',binding=viewer[0],subject=viewer[1],device=did,now=int(time.time()))
-    with request.getfixturevalue('service'):
-        main_seal(); verified()
-        monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
-        guard_released_calls(monkeypatch)
+        device_activity.record(reg, kind='remoteAccessOn', binding=device_binding(install), subject='owner',
+                               device=did, now=int(time.time()))
+    with monkeypatch.context() as proof:
+        guard_released_calls(proof)
         if failure == 'offline':
             def missing(*_):
                 raise mobile_health.LiveOwnerUnavailable()
             monkeypatch.setattr(mobile_health,'live_owner',missing)
         elif failure == 'email-only':
-            monkeypatch.setattr(mobile_health,'live_owner',lambda *_:{'id':identity['id'],'owner':identity['owner'],'owner_subject':None})
+            monkeypatch.setattr(mobile_health,'live_owner',lambda *_:{'id':install.remote_access.vibe_cloud.instance_id,'owner':'owner@test.invalid','owner_subject':None})
         else:
             def missing(*_):
                 raise sqlite3.OperationalError('private snapshot unavailable')
