@@ -422,7 +422,7 @@ def toy(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_producer_packs_both_products_and_four_consumers_replay_prebuilt_tests(toy, monkeypatch):
+def test_producer_packs_both_products_and_four_consumers_replay_prebuilt_tests(toy, monkeypatch, capsys):
     producer = toy / 'build'
     products = producer / gate.transport.PRODUCTS
     for target in TARGETS:
@@ -477,11 +477,15 @@ def test_producer_packs_both_products_and_four_consumers_replay_prebuilt_tests(t
             assert (root / 'tiny-binary').stat().st_mode & 0o111
             result.mkdir()
             write(result / 'simulated-tree', report)
+            # A passing test's note behind the marker, run into by other output.
+            log.write_text(f'Test Case started.\nos_log line[gate-notice] note {i}: 50% slow\n', encoding='utf-8')
             return subprocess.CompletedProcess([], 0)
 
         monkeypatch.setattr(gate.transport, 'run_methods', execute)
         monkeypatch.setattr(gate.transport, 'read_result', lambda path: json.loads((path / 'simulated-tree').read_bytes()))
+        capsys.readouterr()
         gate.collect(worker, i)
+        assert f'::notice title=iOS test note ({target})::note {i}: 50%25 slow' in capsys.readouterr().out
         shutil.copytree(worker / 'gate-evidence' / str(i), verifier / 'gate-evidence' / str(i))
     proof = gate.verdict(verifier)
     assert proof['mode'] == 'rc'
@@ -2312,3 +2316,16 @@ def test_optional_fixture_xcresult_verifier_rejects_every_non_passing_or_ambiguo
             xcresulttool_returncode=tool_code,
             report=report,
         )
+
+
+def test_gate_notices_are_bounded_and_need_the_marker(tmp_path, capsys):
+    log = tmp_path / 'AvibeTests.log'
+    assert gate.surface_gate_notices(log, 'AvibeTests') == []
+    lines = ['[popup-test] step=runtime-document elapsed=2.0', 'gate-notice without its brackets']
+    lines += [f'[gate-notice] note {n} ' + 'x' * (gate.GATE_NOTICE_CHARS + 10) for n in range(gate.GATE_NOTICE_LIMIT + 2)]
+    log.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    notes = gate.surface_gate_notices(log, 'AvibeTests')
+    out = capsys.readouterr().out.splitlines()
+    assert len(notes) == len(out) == gate.GATE_NOTICE_LIMIT
+    assert all(len(note) == gate.GATE_NOTICE_CHARS for note in notes)
+    assert out[0].startswith('::notice title=iOS test note (AvibeTests)::note 0 ')

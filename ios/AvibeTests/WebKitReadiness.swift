@@ -104,10 +104,12 @@ enum WebKitReadiness {
     /// evaluations and the pauses between them, and when it fires the wait
     /// fails at once. WebKit has left one evaluation unanswered for over
     /// 270 s on CI (47089214093), and the `Task.sleep` bound this replaced
-    /// fired 392 s late (47116950334).
+    /// fired 392 s late (47116950334). `budget` is `webContentLaunch` for
+    /// every caller but one, which says why it waits longer.
     @MainActor
     static func waitForDocument(
         in webView: WKWebView,
+        budget: Duration = webContentLaunch,
         file: StaticString = #filePath,
         line: UInt = #line
     ) async throws {
@@ -116,8 +118,9 @@ enum WebKitReadiness {
         defer { poll?.cancel() }
         do {
             let _: Bool = try await withinLaunch(
+                budget: budget,
                 onTimeout: WebKitSilent(
-                    message: "WebKit did not load the document within \(webContentLaunch)."
+                    message: "WebKit did not load the document within \(budget)."
                 ),
                 page: webView,
                 file: file,
