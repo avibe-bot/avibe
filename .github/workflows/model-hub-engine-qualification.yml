@@ -337,6 +337,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$BASE_SCENARIOS" = success && test "$HEAD_SCENARIOS" = success || exit 1
+          work_record="$RUNNER_TEMP/released/record"
           baseline="$RUNNER_TEMP/released/baseline"
           run="$RUNNER_TEMP/released/run"
           cmp "$baseline/provenance.json" "$run/provenance.json"
@@ -344,6 +345,7 @@ jobs:
           python3 scripts/model_hub_engine_qualification.py compare-released \
             --baseline "$baseline/junit/junit.xml" --baseline-exit "$BASE_EXIT" \
             --candidate "$run/junit/junit.xml" --candidate-exit "$HEAD_EXIT" \
+            --diagnostics "$work_record/case-comparison.json" \
             --output "$run/comparison.json"
           python3 scripts/model_hub_engine_qualification.py evidence-released-e2e \
             --candidate-dir "patches/model-hub-engine-candidates/$ASSET_RELEASE_TAG" \
