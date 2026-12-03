@@ -677,11 +677,16 @@ def main(argv: list[str] | None = None) -> int:
     except ReleaseBackstopError as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1
+    is_rc_tag = bool(args.tag and RC_TAG_RE.fullmatch(args.tag))
     outputs = [f"source_sha={proof.source_sha}"]
     if isinstance(proof, UnverifiedProof):
         line = proof.unverified.line()
         run = f" (run {proof.backstop_run_id})" if proof.backstop_run_id else ""
-        ios_detail = f"; iOS RC proof verified ({proof.ios_gate.summary_fragment()})" if proof.ios_gate is not None else ""
+        ios_detail = (
+            f"; iOS RC proof verified ({proof.ios_gate.summary_fragment(include_stall_retry=is_rc_tag)})"
+            if proof.ios_gate is not None
+            else ""
+        )
         report = f"Full master backstop at {proof.source_sha}: {proof.backstop}{run}; overridden by the operator's attestation{ios_detail}."
         print(report)
         print(f"::warning::{line}")
@@ -692,14 +697,14 @@ def main(argv: list[str] | None = None) -> int:
                 handle.write(f"{report}\n\n{line}\n")
     elif isinstance(proof, BackstopProof):
         ios_detail = (
-            f"; iOS RC candidate proof verified ({proof.ios_gate.summary_fragment()})"
+            f"; iOS RC candidate proof verified ({proof.ios_gate.summary_fragment(include_stall_retry=is_rc_tag)})"
             if proof.ios_gate is not None
             else ""
         )
         print(f"Exact full master backstop verified for {proof.source_sha} (run {proof.run_id}, event {proof.event}){ios_detail}.")
     else:
         ios_detail = (
-            f"; iOS RC candidate proof verified ({proof.ios_gate.summary_fragment()})"
+            f"; iOS RC candidate proof verified ({proof.ios_gate.summary_fragment(include_stall_retry=is_rc_tag)})"
             if proof.ios_gate is not None
             else ""
         )
@@ -729,6 +734,14 @@ def main(argv: list[str] | None = None) -> int:
             f"ios_gate_run_attempt={ios_gate.run_attempt}",
             f"ios_rc_set_sha256={ios_gate.rc_set_sha256}",
         ])
+        if is_rc_tag and ios_gate.stall_retry is not None:
+            notice = ios_gate.stall_retry.rc_notice()
+            print(f"::warning title=iOS RC passed on a stall-retry::{notice}")
+            outputs.append(f"ios_gate_stall_retry_method={ios_gate.stall_retry.method}")
+            summary = os.environ.get("GITHUB_STEP_SUMMARY")
+            if summary:
+                with open(summary, "a", encoding="utf-8") as handle:
+                    handle.write(f"\n**iOS RC stall-retry**: {notice}\n")
     github_output = os.environ.get("GITHUB_OUTPUT")
     if github_output:
         with open(github_output, "a", encoding="utf-8") as output:

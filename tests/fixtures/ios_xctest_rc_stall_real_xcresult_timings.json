@@ -1,0 +1,89 @@
+{
+  "incidents": {
+    "47030117969_held_gate_0435": {
+      "job_id": 143995464759,
+      "run_attempt": 1,
+      "run_id": 47030117969,
+      "timing_payload": {
+        "clock": "utc_wall_clock",
+        "failed_cases": {
+          "AvibeTests/DirectPathAppTests/testAnAutomaticLoadThatMeetsAHeldGateIsMadeOnceWhenTheGateOpens": {
+            "clock": "utc_wall_clock",
+            "duration_seconds": 38.15498197078705,
+            "first_failure_message": "failed - The condition did not become true within 30.0 seconds.",
+            "first_failure_source": "xcresult:ActionTestSummary.failureSummaries[0].timestamp",
+            "first_failure_time": "2026-12-03T04:35:09.764+0000",
+            "host_process": "Avibe[32324]",
+            "summary_ref_id": "0~5Mipr3GTrafndCk31TBT-ZzVbT4wwAbVgtP-0_zozgxU1p3mMSvh0zbAuDyWHErkvX_DEK0Zv7c9dnXLLKQGow==",
+            "test_start": "2026-12-03T04:34:39.448+0000",
+            "test_start_source": "xcresult:ActivityLogUnitTestSection.startTime"
+          }
+        },
+        "log_ref_id": "0~YqbAbUXwQOM1gTMKGIawoguiRMfbj_JYhqSfgdzj101GwVgS9oTr5F3bLy3Bnm-qL5YMkK3u26r00dEBVzzk9g==",
+        "root_id": "0~1b66FGVo2h7ha7_Y4v2ggvcvnXeij4XGODz2yF3aov-U5ctSP21gmM2H0E-oMKNUsC-ySpU7zlfsMdSo2RqZ4A==",
+        "schema_version": 1,
+        "target": "AvibeTests",
+        "tests_ref_id": "0~QsPi0FKLc6koFbELcj2K0oVLnNKtHVtI7H6wUf4_5hWsGgggK4rx28VNo_ewmLEejVa3Qi_KNLvZl1qUBVskzw==",
+        "xcresult_format_version": "3.60"
+      },
+      "xcresult_artifact_id": 15689015396
+    },
+    "47046112625_gpu_0752": {
+      "job_id": 144077992905,
+      "run_attempt": 1,
+      "run_id": 47046112625,
+      "timing_payload": {
+        "clock": "utc_wall_clock",
+        "failed_cases": {
+          "AvibeTests/DirectPathAppTests/testAccountReopenedDuringRefreshPushCleanupBootstrapsSignedOut": {
+            "clock": "utc_wall_clock",
+            "duration_seconds": 191.97855806350708,
+            "first_failure_message": "Asynchronous wait failed: Exceeded timeout of 140 seconds, with unfulfilled expectations: \"refresh fetch held before 401\".",
+            "first_failure_source": "xcresult:ActionTestSummary.failureSummaries[0].timestamp",
+            "first_failure_time": "2026-12-03T07:52:23.956+0000",
+            "host_process": "Avibe[30434]",
+            "summary_ref_id": "0~RZi1N88D2lSrJ1hr5-FGCFoBGgo37RldgKwP6CcfRxKGzMzMfKjUm4gB4K9B4I6vu-ICiEUtsY7lB6uynDDgqA==",
+            "test_start": "2026-12-03T07:49:43.413+0000",
+            "test_start_source": "xcresult:ActivityLogUnitTestSection.startTime"
+          }
+        },
+        "log_ref_id": "0~xM23gMjOpiL_QQtRu83q3mAy03NB7hLZHrCROMI3Oed5BP3jyjqMjPHRIbBATVgRgaMeRaghQknmvGIA9imgkg==",
+        "root_id": "0~Bx4w4rrhTRs16E6QpMbWslsNmiQ4QeTBkw_0sOwzKd6S83lom8xFpuWOlyEfQaxeyATONs7Zn9Waz4vywmSX1g==",
+        "schema_version": 1,
+        "target": "AvibeTests",
+        "tests_ref_id": "0~UglblIgY_v_--KfgRJ3RgZqc7Atbm9TDGbCUdrkN1Pjb5CIcFi6IVZlM_WpnZAS6q3NGYraiZlW3p-ipUNTAdA==",
+        "xcresult_format_version": "3.60"
+      },
+      "xcresult_artifact_id": 15702316985
+    },
+    "47046112625_webcontent_0759": {
+      "job_id": 144077992905,
+      "run_attempt": 1,
+      "run_id": 47046112625,
+      "timing_payload": {
+        "clock": "utc_wall_clock",
+        "failed_cases": {
+          "AvibeTests/DirectPathAppTests/testADropUnderDirectOnlyReopensTheInstanceOnceAndKeepsTheChoice": {
+            "clock": "utc_wall_clock",
+            "duration_seconds": 125.72987902164459,
+            "first_failure_message": "failed - The signed-in fixture did not bootstrap: stage=bootstrap settled, elapsed=120.0869735 seconds, route=onboarding(Avibe.MobileOnboardingStartScreen.instances), account=nil, instances=[]; requests=[]; expected account=account-1, instances=[\"instance-1\", \"instance-2\"]",
+            "first_failure_source": "xcresult:ActionTestSummary.failureSummaries[0].timestamp",
+            "first_failure_time": "2026-12-03T07:59:20.420+0000",
+            "host_process": "Avibe[30434]",
+            "summary_ref_id": "0~LeAc5MDxnkTw-c3GJqM0ruE_GofD5Sizzltwfngfquc25x16C1nNd4daii_pu-sJD5himEvqLFmVj8LhuQZ_Ag==",
+            "test_start": "2026-12-03T07:57:20.151+0000",
+            "test_start_source": "xcresult:ActivityLogUnitTestSection.startTime"
+          }
+        },
+        "log_ref_id": "0~xM23gMjOpiL_QQtRu83q3mAy03NB7hLZHrCROMI3Oed5BP3jyjqMjPHRIbBATVgRgaMeRaghQknmvGIA9imgkg==",
+        "root_id": "0~Bx4w4rrhTRs16E6QpMbWslsNmiQ4QeTBkw_0sOwzKd6S83lom8xFpuWOlyEfQaxeyATONs7Zn9Waz4vywmSX1g==",
+        "schema_version": 1,
+        "target": "AvibeTests",
+        "tests_ref_id": "0~UglblIgY_v_--KfgRJ3RgZqc7Atbm9TDGbCUdrkN1Pjb5CIcFi6IVZlM_WpnZAS6q3NGYraiZlW3p-ipUNTAdA==",
+        "xcresult_format_version": "3.60"
+      },
+      "xcresult_artifact_id": 15702316985
+    }
+  },
+  "source_note": "Verbatim structured XCTest timestamps extracted directly from GitHub Actions ios-shell-xcresult artifacts (run 47046112625 attempt 1 artifact 15702316985; run 47030117969 attempt 1 artifact 15689015396) via extract_xcresult_case_timings()."
+}

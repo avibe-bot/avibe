@@ -109,12 +109,22 @@ enum WebKitReadiness {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: webContentLaunch)
         while clock.now < deadline {
-            let loaded = try? await webView.evaluateJavaScript(
-                """
-                document.readyState === "complete"
-                  && location.href !== "about:blank"
-                """
-            ) as? Bool
+            // Each evaluation within what is left of the deadline: WebKit has
+            // left one unanswered for over 270 s on CI (47089214093), so a
+            // deadline checked only between evaluations did not hold.
+            let loaded: Bool? = try? await withinLaunch(
+                budget: clock.now.duration(to: deadline),
+                onTimeout: WebKitSilent(
+                    message: "WebKit did not answer a script evaluation before the document deadline"
+                )
+            ) { done in
+                webView.evaluateJavaScript(
+                    """
+                    document.readyState === "complete"
+                      && location.href !== "about:blank"
+                    """
+                ) { value, _ in done((value as? Bool) ?? false) }
+            }
             if loaded == true {
                 return
             }
@@ -248,6 +258,7 @@ enum WebKitReadiness {
 
     @MainActor
     static func withinLaunch<Value: Sendable>(
+        budget: Duration = webContentLaunch,
         onTimeout error: Error,
         _ ask: (@escaping @MainActor @Sendable (Value) -> Void) -> Void
     ) async throws -> Value {
@@ -255,7 +266,7 @@ enum WebKitReadiness {
         let value: Value? = await withCheckedContinuation { continuation in
             first.continuation = continuation
             let timer = Task { @MainActor in
-                guard (try? await Task.sleep(for: WebKitReadiness.webContentLaunch)) != nil else {
+                guard (try? await Task.sleep(for: budget)) != nil else {
                     return
                 }
                 first.settle(nil)
