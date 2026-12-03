@@ -483,18 +483,6 @@ export function hasNativeShowHomeScreen(): boolean {
   return bridge()?.platform === 'ios' && hasNativeCapability('showHomeScreen');
 }
 
-export async function openNativeShowInSafari(sessionId: string, url: string): Promise<boolean> {
-  if (!hasNativeShowHomeScreen()) return false;
-  try {
-    const result = await callNative<{ opened: boolean }>(
-      'showHomeScreen', 'app.openShowInSafari', { sessionId, url },
-    );
-    return result?.opened === true;
-  } catch {
-    return false;
-  }
-}
-
 export async function openNativeExternal(url: string): Promise<boolean> {
   try {
     const result = await callNative<{ opened: boolean }>(

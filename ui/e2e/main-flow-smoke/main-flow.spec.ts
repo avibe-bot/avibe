@@ -284,6 +284,327 @@ function createTurn2SessionGetObserver(options: {
   return { waitUntilFinished, dispose };
 }
 
+type PostReloadBootstrapOutcome = {
+  openChatInitialCount: number;
+  mainBotPrefetchCount: number;
+  totalBootstrapCount: number;
+  httpStatus: 200;
+  finishedBeforeLogout: true;
+};
+
+/**
+ * Observes the finite post-reload `/api/sessions/:id/bootstrap` business reads on the
+ * reloaded `/chat/:id` document so logout does not race an already-scheduled pre-logout
+ * bootstrap (specifically `ChatPage`'s initial open-chat bootstrap and `useChatPrefetch`'s
+ * once-per-document pinned main-Bot `X-Avibe-Prefetch: 1` bootstrap, which WebKit schedules
+ * via `whenIdle`'s 1500ms fallback timer).
+ *
+ * Does not touch or close `/api/events`, does not wait for `networkidle`, and uses no sleep.
+ */
+function createPostReloadBootstrapObserver(options: {
+  page: Page;
+  origin: string;
+  openSessionId: string;
+  mainBotSessionId: string;
+  getDocSeq: () => number;
+}) {
+  const { page, origin, openSessionId, mainBotSessionId, getDocSeq } = options;
+  const expectedPostReloadDocSeq = getDocSeq() + 1;
+  const openChatBootstrapPath = `/api/sessions/${encodeURIComponent(decodeURIComponent(openSessionId))}/bootstrap`;
+  const mainBotBootstrapPath = `/api/sessions/${encodeURIComponent(decodeURIComponent(mainBotSessionId))}/bootstrap`;
+  const expectedReloadPathname = `/chat/${encodeURIComponent(decodeURIComponent(openSessionId))}`;
+
+  type TrackedBootstrap = {
+    kind: 'open_chat_initial' | 'main_bot_prefetch' | 'other_bootstrap';
+    status: number | null;
+    fromServiceWorker: boolean;
+    responseReceived: boolean;
+    requestFinished: boolean;
+    responseFinishedChecked: boolean;
+    responseFinishedError: string | null;
+    failed: boolean;
+    failureCategory: RequestFailureCategory | null;
+  };
+
+  let reloadNavStarted = false;
+  let reloadCommitted = false;
+  let reloadDomLoaded = false;
+  let unexpectedDocChange = false;
+  const trackedList: TrackedBootstrap[] = [];
+  const trackedByRequest = new WeakMap<Request, TrackedBootstrap>();
+  let onStateChange: (() => void) | null = null;
+
+  const notify = () => {
+    onStateChange?.();
+  };
+
+  const parseSameOriginMainFrameUrl = (req: Request): URL | null => {
+    try {
+      if (req.frame() !== page.mainFrame()) return null;
+    } catch {
+      return null;
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(req.url());
+    } catch {
+      return null;
+    }
+    if (parsed.origin !== origin) return null;
+    return parsed;
+  };
+
+  const handleFrameNavigated = (frame: ReturnType<Page['mainFrame']>) => {
+    if (frame !== page.mainFrame() || !reloadNavStarted || reloadCommitted) return;
+    let parsed: URL;
+    try {
+      parsed = new URL(frame.url());
+    } catch {
+      return;
+    }
+    if (parsed.origin === origin && parsed.pathname === expectedReloadPathname) {
+      reloadCommitted = true;
+      notify();
+    }
+  };
+
+  const handleDomContentLoaded = () => {
+    if (!reloadDomLoaded) {
+      reloadDomLoaded = true;
+      if (getDocSeq() !== expectedPostReloadDocSeq) {
+        unexpectedDocChange = true;
+      }
+      notify();
+      return;
+    }
+    unexpectedDocChange = true;
+    notify();
+  };
+
+  const handleRequest = (req: Request) => {
+    if (unexpectedDocChange) return;
+    let isMainFrame: boolean;
+    try {
+      isMainFrame = req.frame() === page.mainFrame();
+    } catch {
+      return;
+    }
+    if (!isMainFrame) return;
+    if (req.isNavigationRequest()) {
+      const parsedNav = parseSameOriginMainFrameUrl(req);
+      if (!reloadNavStarted && parsedNav && parsedNav.pathname === expectedReloadPathname) {
+        reloadNavStarted = true;
+        notify();
+      } else if (reloadCommitted) {
+        unexpectedDocChange = true;
+        notify();
+      }
+      return;
+    }
+    if (!reloadCommitted) return;
+    const parsed = parseSameOriginMainFrameUrl(req);
+    if (!parsed) return;
+    if (req.method() !== 'GET' || parsed.search !== '') return;
+    if (!/^\/api\/sessions\/[^/]+\/bootstrap$/.test(parsed.pathname)) return;
+
+    const isPrefetch = (req.headers()['x-avibe-prefetch'] ?? '').trim() === '1';
+    const kind: TrackedBootstrap['kind'] =
+      parsed.pathname === openChatBootstrapPath && !isPrefetch
+        ? 'open_chat_initial'
+        : parsed.pathname === mainBotBootstrapPath && isPrefetch
+          ? 'main_bot_prefetch'
+          : 'other_bootstrap';
+
+    const entry: TrackedBootstrap = {
+      kind,
+      status: null,
+      fromServiceWorker: false,
+      responseReceived: false,
+      requestFinished: false,
+      responseFinishedChecked: false,
+      responseFinishedError: null,
+      failed: false,
+      failureCategory: null,
+    };
+    trackedList.push(entry);
+    trackedByRequest.set(req, entry);
+    notify();
+  };
+
+  const handleResponse = (resp: Response) => {
+    const entry = trackedByRequest.get(resp.request());
+    if (!entry) return;
+    entry.responseReceived = true;
+    entry.status = resp.status();
+    entry.fromServiceWorker = resp.fromServiceWorker();
+    void resp.finished().then(
+      (finishErr) => {
+        entry.responseFinishedChecked = true;
+        if (finishErr) {
+          entry.responseFinishedError = finishErr.message || 'response_finished_error';
+        }
+        notify();
+      },
+      (err) => {
+        entry.responseFinishedChecked = true;
+        const msg = err instanceof Error ? err.message : String(err);
+        entry.responseFinishedError = msg || 'response_finished_error';
+        notify();
+      },
+    );
+    notify();
+  };
+
+  const handleRequestFinished = (req: Request) => {
+    const entry = trackedByRequest.get(req);
+    if (!entry) return;
+    entry.requestFinished = true;
+    notify();
+  };
+
+  const handleRequestFailed = (req: Request) => {
+    const entry = trackedByRequest.get(req);
+    if (!entry) return;
+    entry.failed = true;
+    entry.failureCategory = classifyRequestFailure(req.failure()?.errorText);
+    notify();
+  };
+
+  page.on('framenavigated', handleFrameNavigated);
+  page.on('domcontentloaded', handleDomContentLoaded);
+  page.on('request', handleRequest);
+  page.on('response', handleResponse);
+  page.on('requestfinished', handleRequestFinished);
+  page.on('requestfailed', handleRequestFailed);
+
+  const dispose = () => {
+    onStateChange = null;
+    page.off('framenavigated', handleFrameNavigated);
+    page.off('domcontentloaded', handleDomContentLoaded);
+    page.off('request', handleRequest);
+    page.off('response', handleResponse);
+    page.off('requestfinished', handleRequestFinished);
+    page.off('requestfailed', handleRequestFailed);
+  };
+
+  const evaluateBarrier = ():
+    | { done: true; result: PostReloadBootstrapOutcome }
+    | { done: false; error?: Error } => {
+    if (unexpectedDocChange || (reloadDomLoaded && getDocSeq() !== expectedPostReloadDocSeq)) {
+      return {
+        done: false,
+        error: new Error(
+          `Post-reload document changed before pre-logout bootstraps finished `
+            + `(expected doc_seq=${expectedPostReloadDocSeq}, actual=${getDocSeq()})`,
+        ),
+      };
+    }
+    for (const entry of trackedList) {
+      if (entry.failed) {
+        return {
+          done: false,
+          error: new Error(
+            `Post-reload ${entry.kind} bootstrap failed before logout `
+              + `(failure_category=${entry.failureCategory ?? 'unknown'})`,
+          ),
+        };
+      }
+      if (entry.responseReceived && entry.fromServiceWorker) {
+        return {
+          done: false,
+          error: new Error(`Post-reload ${entry.kind} bootstrap was answered by a service worker instead of origin`),
+        };
+      }
+      if (entry.responseReceived && entry.status !== 200) {
+        return {
+          done: false,
+          error: new Error(`Post-reload ${entry.kind} bootstrap returned HTTP ${entry.status} instead of 200`),
+        };
+      }
+      if (entry.responseFinishedError !== null) {
+        return {
+          done: false,
+          error: new Error(
+            `Post-reload ${entry.kind} bootstrap response body did not finish cleanly before logout `
+              + `(${classifyRequestFailure(entry.responseFinishedError)})`,
+          ),
+        };
+      }
+    }
+    if (!reloadCommitted || !reloadDomLoaded) {
+      return { done: false };
+    }
+    const openChatInitialCount = trackedList.filter((e) => e.kind === 'open_chat_initial').length;
+    const mainBotPrefetchCount = trackedList.filter((e) => e.kind === 'main_bot_prefetch').length;
+    if (openChatInitialCount === 0 || mainBotPrefetchCount === 0) {
+      return { done: false };
+    }
+    const allFinished = trackedList.every(
+      (entry) =>
+        entry.responseReceived
+        && entry.status === 200
+        && !entry.fromServiceWorker
+        && entry.requestFinished
+        && entry.responseFinishedChecked
+        && entry.responseFinishedError === null
+        && !entry.failed,
+    );
+    if (!allFinished) {
+      return { done: false };
+    }
+    return {
+      done: true,
+      result: {
+        openChatInitialCount,
+        mainBotPrefetchCount,
+        totalBootstrapCount: trackedList.length,
+        httpStatus: 200,
+        finishedBeforeLogout: true,
+      },
+    };
+  };
+
+  const waitUntilFinished = (timeoutMs: number): Promise<PostReloadBootstrapOutcome> =>
+    new Promise<PostReloadBootstrapOutcome>((resolve, reject) => {
+      let settled = false;
+      const finish = (cb: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        onStateChange = null;
+        cb();
+      };
+      const check = () => {
+        const verdict = evaluateBarrier();
+        if (verdict.done) {
+          finish(() => resolve(verdict.result));
+          return;
+        }
+        if (verdict.error) {
+          finish(() => reject(verdict.error));
+        }
+      };
+      const timer = setTimeout(() => {
+        finish(() => {
+          reject(
+            new Error(
+              `Timed out after ${timeoutMs}ms waiting for post-reload same-origin GET /api/sessions/:id/bootstrap `
+                + `(reload_committed=${reloadCommitted}, reload_dom_loaded=${reloadDomLoaded}, `
+                + `open_chat_initial=${trackedList.filter((e) => e.kind === 'open_chat_initial').length}, `
+                + `main_bot_prefetch=${trackedList.filter((e) => e.kind === 'main_bot_prefetch').length}, `
+                + `total=${trackedList.length}, `
+                + `finished=${trackedList.filter((e) => e.requestFinished && e.responseFinishedChecked).length})`,
+            ),
+          );
+        });
+      }, timeoutMs);
+      onStateChange = check;
+      check();
+    });
+
+  return { waitUntilFinished, dispose };
+}
+
 async function readOAuthErrorPage(page: Page): Promise<{
   code: string;
   diagnostics: Record<string, string>;
@@ -836,6 +1157,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
     };
     let latestLogoutObserved: Record<string, unknown> | null = null;
     let smoke005Pushed = false;
+    let postReloadBootstrapObserver: ReturnType<typeof createPostReloadBootstrapObserver> | null = null;
 
     type TrackedEventSocket = {
       id: number;
@@ -1050,7 +1372,28 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       }
 
       // Reload persistence: both independent replies must survive reload from real SQLite.
+      // Attach the post-reload bootstrap observer BEFORE reloading so we observe both
+      // finite document bootstraps (`ChatPage` initial open-chat bootstrap and `useChatPrefetch`'s
+      // once-per-document pinned main-Bot `X-Avibe-Prefetch: 1` bootstrap) and wait for them to
+      // finish before logout, without touching `/api/events` or using `networkidle`/sleeps.
+      const botsResp = await context.request.get(`${origin}/api/bots`);
+      expect(botsResp.status()).toBe(200);
+      const botsPayload = await botsResp.json() as {
+        bots?: Array<{ builtin?: boolean; handle?: string; session_id?: string | null }>;
+      };
+      const mainBotSessionId =
+        botsPayload.bots?.find((b) => b.builtin === true || b.handle === 'main')?.session_id ?? '';
+      expect(mainBotSessionId.length).toBeGreaterThan(0);
+      expect(mainBotSessionId).not.toBe(sessionId);
+
       const statsBeforeReload = await harness.eventStreamStats('a');
+      postReloadBootstrapObserver = createPostReloadBootstrapObserver({
+        page,
+        origin,
+        openSessionId: sessionId,
+        mainBotSessionId,
+        getDocSeq: () => docSeq,
+      });
       diagPhase = 'reload';
       wsPhase = 'after_reload';
       await page.reload();
@@ -1149,6 +1492,14 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       // BSMOKE-005 & BSMOKE-005-NEG: real logout terminates the ALREADY-OPEN tab's live
       // `/api/events` subscription, forces that open tab itself off the workbench to IdP login,
       // clears the browser cookie, intercepts fresh navigation, and rejects pre-logout cookie replay.
+      let postReloadBootstrapBarrier: PostReloadBootstrapOutcome;
+      try {
+        postReloadBootstrapBarrier = await postReloadBootstrapObserver!.waitUntilFinished(20_000);
+      } finally {
+        postReloadBootstrapObserver?.dispose();
+        postReloadBootstrapObserver = null;
+      }
+
       await expect(page).toHaveURL(new RegExp(`/chat/${sessionId}$`));
       await expect.poll(
         () => trackedEventSockets.filter((s) => s.phase === 'after_reload' && !s.closed).length,
@@ -1265,6 +1616,11 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
         existing_open_tab_approve_visible: existingTabApproveVisible,
         existing_open_tab_composer_count: existingTabComposerCount,
         cookie_cleared_in_browser: cookieClearedInBrowser,
+        post_reload_open_chat_bootstrap_count: postReloadBootstrapBarrier.openChatInitialCount,
+        post_reload_main_bot_prefetch_bootstrap_count: postReloadBootstrapBarrier.mainBotPrefetchCount,
+        post_reload_total_bootstrap_count: postReloadBootstrapBarrier.totalBootstrapCount,
+        post_reload_bootstrap_http_status: postReloadBootstrapBarrier.httpStatus,
+        post_reload_bootstrap_finished_before_logout: postReloadBootstrapBarrier.finishedBeforeLogout,
       };
 
       if (logoutFailures.length > 0) {
@@ -1353,6 +1709,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
         },
       });
     } finally {
+      postReloadBootstrapObserver?.dispose();
       if (!smoke005Pushed) {
         try {
           if (assertionOutcomes.page_errors_empty === 'unreached' && pageErrors.length > 0) {

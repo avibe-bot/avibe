@@ -150,6 +150,9 @@ final class NativePushCoordinatorTests: XCTestCase {
 
         coordinator.didRegister(deviceToken: token, environment: "sandbox")
         try await recorder.waitForRequestCount(1)
+        try await waitUntil {
+            store.installation?.providerPatchPending == false
+        }
 
         XCTAssertEqual(recorder.requests.count, 1)
         XCTAssertEqual(recorder.requests.first.flatMap(Self.generation), 8)

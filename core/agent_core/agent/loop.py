@@ -1121,6 +1121,12 @@ class Agent:
                     self._unsettled_wire_facts[id(cache)] = {
                         key: cache[key] for key in ('version', 'started_at', 'provider', 'model', 'protocol', 'successful_wires')
                     }
+                if request.endpoint.protocol == "openai_responses" and purpose == "conversation":
+                    observation = ThreadObservation(self.session_id, carry_projection=self._carry_projection,
+                                                    ordinary_retry=len(self._attempts) > first)
+                    request = replace(request, thread_observation=observation)
+                    if cache is not None:
+                        cache["responses_frames"] = observation.attempts
                 if request.endpoint.protocol == "anthropic":
                     observation = ThreadObservation(
                         self.session_id if purpose == "conversation" else None,

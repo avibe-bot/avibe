@@ -50,40 +50,115 @@ final class InstanceSessionCopyTests: XCTestCase {
         XCTAssertNil(Copy.session(for: host, among: [session, try Self.cookie(host: host, value: "another")]))
     }
 
-    /// Between two WebKit stores: the client's store gets that one cookie,
-    /// as it was (still `HttpOnly`), and the account's store keeps what it
-    /// had. With no session for the host nothing is copied.
+    /// A cookie store as the copy sees it: what it holds, what it was
+    /// asked, and each answer on a later turn of the main thread, as
+    /// WebKit's come.
+    @MainActor
+    private final class CookieStore {
+        private(set) var cookies: [HTTPCookie]
+        private(set) var reads = 0
+        private(set) var writes: [HTTPCookie] = []
+
+        init(_ cookies: [HTTPCookie] = []) {
+            self.cookies = cookies
+        }
+
+        func read(_ done: @escaping @MainActor @Sendable ([HTTPCookie]) -> Void) {
+            reads += 1
+            let all = cookies
+            Task { @MainActor in done(all) }
+        }
+
+        func store(_ cookie: HTTPCookie, _ done: @escaping @MainActor @Sendable () -> Void) {
+            writes.append(cookie)
+            cookies.append(cookie)
+            Task { @MainActor in done() }
+        }
+    }
+
+    /// The client's store is written once, with the account's session
+    /// cookie itself (so its name, host, path, `HttpOnly`, `Secure` and
+    /// `SameSite` are the instance's), and read never; the account's store
+    /// is read once and keeps what it had. With no session for the host
+    /// nothing is written. WebKit's own stores carry it the same way:
+    /// `testWebKitsStoresCarryTheSessionAsTheInstanceSetIt` (nightly).
     func testTheSessionAloneIsCopiedAndTheAccountsStoreKeepsWhatItHad() async throws {
-        // The stores are held to the end: a cookie store does not keep its
-        // data store alive.
+        let host = "one.example"
+        let session = try Self.cookie(host: host)
+        let had = [try Self.cookie("other", host: host), session, try Self.cookie(host: "two.example")]
+        let account = CookieStore(had)
+        let client = CookieStore()
+
+        let copied = await Copy.copy(
+            host: host, within: .seconds(30), read: { account.read($0) }, store: { client.store($0, $1) }
+        )
+        XCTAssertEqual(copied, .copied)
+        XCTAssertEqual(client.writes.count, 1)
+        XCTAssertTrue(client.writes.first === session, "the account's own cookie, as it was")
+        XCTAssertEqual(client.reads, 0)
+        XCTAssertEqual(account.reads, 1)
+        XCTAssertTrue(account.writes.isEmpty)
+        XCTAssertTrue(account.cookies.elementsEqual(had, by: ===))
+
+        let empty = CookieStore()
+        let none = await Copy.copy(
+            host: "three.example", within: .seconds(30), read: { account.read($0) }, store: { empty.store($0, $1) }
+        )
+        XCTAssertEqual(none, .none)
+        XCTAssertTrue(empty.writes.isEmpty)
+        XCTAssertTrue(account.writes.isEmpty)
+    }
+
+    /// Between two of WebKit's stores, through `copy(host:within:read:store:)`
+    /// with WebKit's launch budget: the client's store holds the session as the
+    /// instance set it (still `HttpOnly`, `SameSite` as it was), the account's
+    /// keeps its three, and with no session for the host nothing is copied.
+    /// Nightly: the copy's rule is gated above; this is WebKit's round trip,
+    /// whose cookie store has gone minutes without answering on the CI
+    /// simulator when a fresh non-persistent store has had no WebView load
+    /// (runs 46658921567, 47012910016, 47028535877). Each store loads a
+    /// trivial page first to match production order, and every WebKit call is
+    /// bounded at `WebKitReadiness.webContentLaunch` and named.
+    func testWebKitsStoresCarryTheSessionAsTheInstanceSetIt() async throws {
+        // The stores and their activation WebViews are held to the end: a
+        // cookie store does not keep its data store alive.
         let account = WKWebsiteDataStore.nonPersistent()
         let client = WKWebsiteDataStore.nonPersistent()
         let empty = WKWebsiteDataStore.nonPersistent()
-        defer { withExtendedLifetime((account, client, empty)) {} }
         let host = "one.example"
+        let activationBase = try XCTUnwrap(URL(string: "https://\(host)/"))
+        let accountView = try await WebKitReadiness.StoreActivation.activate(account, named: "account's", baseURL: activationBase)
+        let clientView = try await WebKitReadiness.StoreActivation.activate(client, named: "client's", baseURL: activationBase)
+        let emptyView = try await WebKitReadiness.StoreActivation.activate(empty, named: "empty client's", baseURL: activationBase)
+        defer { withExtendedLifetime((account, client, empty, accountView, clientView, emptyView)) {} }
         for cookie in [
             try Self.cookie(host: host), try Self.cookie(host: "two.example"), try Self.cookie("other", host: host),
         ] {
-            await account.httpCookieStore.setCookie(cookie)
+            let asked = "setting the account's cookie \(cookie.name) for \(cookie.domain)"
+            let _: Void = try await WebKitReadiness.answer(asked) { done in
+                account.httpCookieStore.setCookie(cookie) { done(()) }
+            }
         }
-        // Give real WKWebsiteDataStore IPC WebKit's launch budget via the
-        // existing `within:` seam so a simulator stall does not trip the 3 s
-        // production `answerWait` (the bound itself is tested below).
+
         let outcome = await Copy.copy(
             host: host,
             within: WebKitReadiness.webContentLaunch,
             read: { account.httpCookieStore.getAllCookies($0) },
             store: { session, done in client.httpCookieStore.setCookie(session, completionHandler: done) }
         )
-        XCTAssertEqual(outcome, .copied)
-        let copied = await client.httpCookieStore.allCookies()
+        XCTAssertEqual(outcome, .copied, "each answer waited for \(WebKitReadiness.webContentLaunch)")
+        let copied: [HTTPCookie] = try await WebKitReadiness.answer("reading the client's cookies") {
+            client.httpCookieStore.getAllCookies($0)
+        }
         XCTAssertEqual(copied.map(\.name), [Copy.cookieName])
         XCTAssertEqual(copied.map(\.domain), [host])
         XCTAssertEqual(copied.map(\.path), ["/"])
         XCTAssertEqual(copied.map(\.isHTTPOnly), [true])
         XCTAssertEqual(copied.map(\.isSecure), [true])
         XCTAssertEqual(copied.map(\.sameSitePolicy), [.sameSiteLax], "as the instance set it")
-        let kept = await account.httpCookieStore.allCookies()
+        let kept: [HTTPCookie] = try await WebKitReadiness.answer("reading the account's cookies") {
+            account.httpCookieStore.getAllCookies($0)
+        }
         XCTAssertEqual(kept.count, 3)
 
         let none = await Copy.copy(
@@ -92,35 +167,20 @@ final class InstanceSessionCopyTests: XCTestCase {
             read: { account.httpCookieStore.getAllCookies($0) },
             store: { session, done in empty.httpCookieStore.setCookie(session, completionHandler: done) }
         )
-        XCTAssertEqual(none, .none)
-        let nothing = await empty.httpCookieStore.allCookies()
+        XCTAssertEqual(none, .none, "each answer waited for \(WebKitReadiness.webContentLaunch)")
+        let nothing: [HTTPCookie] = try await WebKitReadiness.answer("reading the empty client's cookies") {
+            empty.httpCookieStore.getAllCookies($0)
+        }
         XCTAssertTrue(nothing.isEmpty)
     }
 
     /// Each of the cookie store's two answers is waited for within a bound:
     /// a read or a store that never answers is `noAnswer`, never "no
-    /// session", and an answer that comes after the wait is dropped. The
-    /// client's store is given the session alone, and nothing when the
-    /// account has none.
+    /// session", and an answer that comes after the wait is dropped.
     func testAnAnswerThatDoesNotComeInTimeIsNoAnswer() async throws {
         let host = "one.example"
-        let session = try Self.cookie(host: host)
-        let all = [try Self.cookie("other", host: host), session, try Self.cookie(host: "two.example")]
+        let all = [try Self.cookie(host: host), try Self.cookie(host: "two.example")]
         var stored: [HTTPCookie] = []
-
-        let copied = await Copy.copy(
-            host: host, within: .seconds(30), read: { $0(all) }, store: { stored.append($0); $1() }
-        )
-        XCTAssertEqual(copied, .copied)
-        XCTAssertEqual(stored.count, 1)
-        XCTAssertTrue(stored.first === session)
-
-        stored = []
-        let none = await Copy.copy(
-            host: "three.example", within: .seconds(30), read: { $0(all) }, store: { stored.append($0); $1() }
-        )
-        XCTAssertEqual(none, .none)
-        XCTAssertTrue(stored.isEmpty)
 
         var lateRead: (@MainActor @Sendable ([HTTPCookie]) -> Void)?
         let unread = await Copy.copy(
@@ -205,15 +265,25 @@ final class InstanceSessionCopyTests: XCTestCase {
         let host = try XCTUnwrap(base.host)
         let store = UUID()
         var account: WKWebsiteDataStore? = WKWebsiteDataStore(forIdentifier: store)
-        await account?.httpCookieStore.setCookie(try Self.cookie(host: host))
-        await account?.httpCookieStore.setCookie(try Self.cookie("other", host: host, secure: false, httpOnly: false))
+        // A page first, so the store answers cookie IPC (production order),
+        // and each cookie call bounded and named.
+        var activation: WKWebView? = try await WebKitReadiness.StoreActivation.activate(
+            try XCTUnwrap(account), named: "account's", baseURL: base
+        )
+        for cookie in [
+            try Self.cookie(host: host), try Self.cookie("other", host: host, secure: false, httpOnly: false),
+        ] {
+            let _: Void = try await WebKitReadiness.answer("setting the account's cookie \(cookie.name)") { done in
+                account?.httpCookieStore.setCookie(cookie) { done(()) }
+            }
+        }
 
         // The control: a page on the account's store sends that cookie.
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = try XCTUnwrap(account)
         var page: WKWebView? = WKWebView(frame: .zero, configuration: configuration)
         page?.load(URLRequest(url: base.appending(path: "control")))
-        try await eventually { !asked.cookies("/control").isEmpty }
+        try await eventually(timeout: WebKitReadiness.webContentLaunch) { !asked.cookies("/control").isEmpty }
         XCTAssertTrue(asked.cookies("/control")[0].contains("other=fixture"), asked.cookies("/control")[0])
 
         var client: VoiceCaptureInstanceClient? = VoiceCaptureInstanceClient(target: try target(base, store: store))
@@ -237,9 +307,11 @@ final class InstanceSessionCopyTests: XCTestCase {
         let owners: [@MainActor () -> Bool] = [
             { [weak page] in page != nil },
             { [weak client] in client != nil },
+            { [weak activation] in activation != nil },
         ]
         page = nil
         client = nil
+        activation = nil
         account = nil
         let failure = await FixtureStoreRemoval.remove(store) { owners.contains { $0() } }
         XCTAssertNil(failure, String(describing: failure))

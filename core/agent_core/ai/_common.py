@@ -1660,6 +1660,8 @@ def request_credential_values(endpoint: ModelEndpoint) -> tuple[str, ...]:
     """Return endpoint credentials that may appear in transport diagnostics."""
 
     values = [endpoint.token] if endpoint.token else []
+    if endpoint.native_responses_grant:
+        values.append(endpoint.native_responses_grant)
     for name, value in endpoint.request_headers.items():
         if _is_sensitive_key(str(name)):
             values.append(str(value))
@@ -2069,19 +2071,8 @@ async def drive_sse_stream(
                             resolved_origin.source_identity,
                         )
                         if successful_wires is not None:
-                            source = resolved_origin.source_id
-                            # Same bound as the Hub's complete served-hop report. Never retain an arbitrary header.
-                            source = source if source and len(source) <= 4096 and _SOURCE_ID.fullmatch(source) else None
-                            kind = response.headers.get("x-avibe-source-kind") if source and gateway else None
-                            if kind and resolver is not None:
-                                # An injected resolver may identify a different hop than the Hub header.
-                                reported = default_served_hop_resolver(response.headers)
-                                if reported is None or reported.source_id != source:
-                                    kind = None
-                            receipt = {
-                                "body_bytes": body_bytes, "sent_at_us": sent_at_us, "source_id": source,
-                                "source_kind": kind if kind in ("official_api_key", "relay_key", "subscription") else "unknown",
-                            }
+                            receipt = upload_receipt(body_bytes, sent_at_us, resolved_origin.source_id, response.headers,
+                                                     gateway=gateway, custom_resolver=resolver is not None)
                         async for item in translate(iter_sse_events(response, cancel, capture=capture)):
                             if isinstance(item, (Done, ProviderError)):
                                 candidate = item
@@ -2148,39 +2139,48 @@ async def drive_sse_stream(
             # Ended without a terminal (its consumer closed it, or its task was cancelled): out of the active set
             # and its ``unknown`` state queued, synchronously. Nothing here waits for diagnostics.
             attempt.abandon()
-        async def close_opened_response() -> None:
-            if opening is None:
-                return
-            try:
-                opened_response = opening.result()
-            except BaseException:
-                # A failed/cancelled open did not transfer a response to us.
-                return
-            try:
-                await _await_network(
-                    opened_response.aclose(),
-                    CancelToken(),
-                    timeout_s=CLEANUP_TIMEOUT_S,
-                )
-            except Exception:
-                # The terminal event has already been delivered. Cleanup is
-                # diagnostic only and must never create a second outcome.
-                # asyncio.CancelledError remains a BaseException so consumer
-                # and task cancellation continues through this cleanup path.
-                pass
         if opening is not None:
-            if opening.done():
-                await close_opened_response()
-            else:
-                # Non-cooperative opening tasks may outlive the bounded cancel
-                # join. Attach disposal here without delaying the terminal.
-                def close_late_response(_: asyncio.Future[httpx.Response]) -> None:
-                    cleanup = asyncio.create_task(close_opened_response())
-                    _response_cleanup_tasks.add(cleanup)
-                    cleanup.add_done_callback(_response_cleanup_tasks.discard)
-                    cleanup.add_done_callback(_consume_task_result)
+            await close_opening(opening)
 
-                opening.add_done_callback(close_late_response)
+
+def upload_receipt(body_bytes, sent_at_us, source, headers, *, gateway, custom_resolver):
+    """Successful client upload, with attribution only from the verified serving hop."""
+    source = source if source and len(source) <= 4096 and _SOURCE_ID.fullmatch(source) else None
+    kind = headers.get("x-avibe-source-kind") if source and gateway else None
+    if kind and custom_resolver:
+        reported = default_served_hop_resolver(headers)
+        if reported is None or reported.source_id != source:
+            kind = None
+    return {
+        "body_bytes": body_bytes, "sent_at_us": sent_at_us, "source_id": source,
+        "source_kind": kind if kind in ("official_api_key", "relay_key", "subscription") else "unknown",
+    }
+
+
+async def close_opening(opening: asyncio.Task[httpx.Response]) -> None:
+    """Dispose the response even if Stop won delivery or the opening task outlived its cancel join."""
+    async def dispose() -> None:
+        try:
+            response = opening.result()
+        except BaseException:
+            # A failed/cancelled open did not transfer a response to us.
+            return
+        try:
+            await _await_network(response.aclose(), CancelToken(), timeout_s=CLEANUP_TIMEOUT_S)
+        except Exception:
+            # Cleanup must never create a second terminal outcome.
+            pass
+
+    if opening.done():
+        await dispose()
+    else:
+        def dispose_late(_: asyncio.Future[httpx.Response]) -> None:
+            cleanup = asyncio.create_task(dispose())
+            _response_cleanup_tasks.add(cleanup)
+            cleanup.add_done_callback(_response_cleanup_tasks.discard)
+            cleanup.add_done_callback(_consume_task_result)
+
+        opening.add_done_callback(dispose_late)
 
 
 async def _await_artifact(written: asyncio.Future[Any] | None, cancel: CancelToken) -> None:

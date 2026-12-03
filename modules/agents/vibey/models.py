@@ -210,6 +210,8 @@ def selection_from_hop(hop: Mapping[str, Any]) -> ModelSelection:
         source_id=hop["source_id"],
         source_identity=hop["source_identity"],
         via_hub=True,
+        native_responses_grant=(hop.get("native_responses_grant") if protocol == "openai_responses"
+                                and isinstance(hop.get("native_responses_grant"), str) else None),
         hosted_tools=hosted_tools,
         image_models=image_models,
     )

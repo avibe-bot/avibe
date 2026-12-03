@@ -46,6 +46,7 @@
         "main-app-lock",
         "main-desktop-notifications",
         "main-instance-client",
+        "account-code-paste",
         "main-window-focus",
         "show-share",
         "show-entry",

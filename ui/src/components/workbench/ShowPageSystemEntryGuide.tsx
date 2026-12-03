@@ -53,10 +53,14 @@ export const ShowPageSystemEntryGuide: React.FC<{
             </Button>
           </div>
         </div>
-      ) : mode === 'ios' || mode === 'mac' ? (
+      ) : mode === 'ios' ? (
+        <p className="mt-2 text-xs leading-relaxed text-muted">
+          {t('chat.showPage.addToHomeBodySafari')}
+        </p>
+      ) : mode === 'mac' ? (
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <p className="min-w-0 flex-1 text-xs leading-relaxed text-muted">
-            {t(mode === 'ios' ? 'chat.showPage.addToHomeBodySafari' : 'chat.showPage.addToDockBodySafari')}
+            {t('chat.showPage.addToDockBodySafari')}
           </p>
           <Button asChild variant="outline" size="sm" className="h-7 shrink-0 px-2.5">
             <a href={link} target="_blank" rel="noopener noreferrer">

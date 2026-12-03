@@ -243,7 +243,28 @@ export async function forgetLocalSnapshots(): Promise<void> {
   // Every tab's pending writes were captured under the old generation.
   bumpSignOutGeneration();
   setLocalSnapshotPrincipal(null);
+  for (const listener of [...forgetListeners]) {
+    try {
+      listener();
+    } catch {
+      // One store failing to let go must not keep the others from doing so.
+    }
+  }
   await clearLocalSnapshots();
+}
+
+// Stores that hold a reader's own unsent input (drafts) are not emptied by an
+// ordinary whole-store clear, which a quota failure or an access change also
+// runs. They let go only when the reader is forgotten, here.
+const forgetListeners = new Set<() => void>();
+
+/** Called synchronously each time the reader is forgotten (sign-out,
+ *  revocation), before anything is awaited. */
+export function subscribeLocalSnapshotForget(listener: () => void): () => void {
+  forgetListeners.add(listener);
+  return () => {
+    forgetListeners.delete(listener);
+  };
 }
 
 /** Delete every snapshot, and everything stored beside them for this reader

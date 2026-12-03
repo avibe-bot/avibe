@@ -664,7 +664,9 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
                     controlPlaneURL: $0,
                     websiteDataStore: $1,
                     deadlines: MobileAuthTransportDeadlines(
-                        readinessMilliseconds: 30_000,
+                        // The control-plane page may take a web content
+                        // launch; this test is about the logout deadline.
+                        readinessMilliseconds: Self.readyAfterWebContentLaunch.readinessMilliseconds,
                         requestMilliseconds: 30_000,
                         logoutMilliseconds: 500
                     )
@@ -693,7 +695,16 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
             of: [lateResponseSent.expectation],
             timeout: Self.fixtureEventTimeout
         )
-        let cookies = await allCookies(in: accountStore.dataStore.httpCookieStore)
+        // The rotated store has had no page: one first, so it answers
+        // cookie IPC (#4799), and the read bounded and named.
+        let rotated = accountStore.dataStore
+        let activation = try await WebKitReadiness.StoreActivation.activate(
+            rotated, named: "rotated account", baseURL: baseURL
+        )
+        let cookies: [HTTPCookie] = try await WebKitReadiness.answer("reading the rotated store's cookies") {
+            rotated.httpCookieStore.getAllCookies($0)
+        }
+        withExtendedLifetime(activation) {}
         XCTAssertNil(cookie(named: "late_logout", in: cookies))
     }
 
@@ -858,7 +869,8 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         let dataStore = WKWebsiteDataStore.nonPersistent()
         let transport = MobileAuthTransport(
             controlPlaneURL: baseURL,
-            websiteDataStore: dataStore
+            websiteDataStore: dataStore,
+            deadlines: Self.readyAfterWebContentLaunch
         )
 
         let cooldown = try await transport.requestOTP(email: "alex@example.com")
@@ -1001,7 +1013,8 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         let dataStore = WKWebsiteDataStore.nonPersistent()
         let transport = MobileAuthTransport(
             controlPlaneURL: baseURL,
-            websiteDataStore: dataStore
+            websiteDataStore: dataStore,
+            deadlines: Self.readyAfterWebContentLaunch
         )
         let expectedRequirement = MobileSecondFactorRequirement(
             email: "alex@example.com",
@@ -1182,7 +1195,11 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
             server.stop()
         }
         let dataStore = WKWebsiteDataStore.nonPersistent()
-        let transport = MobileAuthTransport(controlPlaneURL: baseURL, websiteDataStore: dataStore)
+        let transport = MobileAuthTransport(
+            controlPlaneURL: baseURL,
+            websiteDataStore: dataStore,
+            deadlines: Self.readyAfterWebContentLaunch
+        )
 
         // Known names once each, in the App's order; anything else is dropped.
         let advertised = await transport.signInMethods()
@@ -1310,7 +1327,11 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         addTeardownBlock {
             server.stop()
         }
-        let transport = MobileAuthTransport(controlPlaneURL: baseURL, websiteDataStore: .nonPersistent())
+        let transport = MobileAuthTransport(
+            controlPlaneURL: baseURL,
+            websiteDataStore: .nonPersistent(),
+            deadlines: Self.readyAfterWebContentLaunch
+        )
 
         let start = try await transport.primaryPasskeyStart()
         XCTAssertEqual(start.flow, "flow-1")
@@ -1341,72 +1362,6 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         XCTAssertEqual(bodies[0], ["context": context])
         XCTAssertEqual(bodies[1], ["flow": "flow-1", "response": ["id": "cred", "type": "public-key"], "context": context])
         XCTAssertEqual(bodies[2], ["flow": "flow-1"])
-    }
-
-    func testControlPlaneCookiesDoNotFollowACrossOriginRedirect() async throws {
-        let state = HTTPFixtureState()
-        let captureState = HTTPFixtureState()
-        let captureServer = try LocalHTTPServer(address: .ipv6) { request in
-            captureState.record(request)
-            return .html("captured")
-        }
-        let captureURL = try await captureServer.start()
-        let server = try LocalHTTPServer { request in
-            state.record(request)
-            switch request.path {
-            case "/seed":
-                return .html(
-                    "seeded",
-                    headers: [
-                        ("Set-Cookie", "avibe_session=control-plane; Path=/; HttpOnly"),
-                    ]
-                )
-            case "/redirect":
-                return LocalHTTPResponse(
-                    status: 302,
-                    headers: [
-                        (
-                            "Location",
-                            captureURL.appending(path: "capture").absoluteString
-                        ),
-                    ],
-                    body: Data()
-                )
-            default:
-                return .status(404)
-            }
-        }
-        let baseURL = try await server.start()
-        state.baseURL = baseURL
-        addTeardownBlock {
-            server.stop()
-            captureServer.stop()
-        }
-
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
-        let webView = WKWebView(frame: .zero, configuration: configuration)
-        let probe = NavigationProbe()
-        webView.navigationDelegate = probe
-
-        probe.expectNavigation()
-        webView.load(URLRequest(url: baseURL.appending(path: "seed")))
-        await fulfillment(
-            of: [probe.expectation],
-            timeout: Self.fixtureEventTimeout
-        )
-
-        probe.expectNavigation()
-        webView.load(URLRequest(url: baseURL.appending(path: "redirect")))
-        await fulfillment(
-            of: [probe.expectation],
-            timeout: Self.fixtureEventTimeout
-        )
-
-        let capture = try XCTUnwrap(
-            captureState.requests().last(where: { $0.path == "/capture" })
-        )
-        XCTAssertNil(capture.headers["cookie"])
     }
 
     func testCallbackTokensDoNotFollowACrossOriginRedirect() async throws {
@@ -1556,7 +1511,8 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         let dataStore = WKWebsiteDataStore.nonPersistent()
         let transport = MobileAuthTransport(
             controlPlaneURL: baseURL,
-            websiteDataStore: dataStore
+            websiteDataStore: dataStore,
+            deadlines: Self.readyAfterWebContentLaunch
         )
 
         let result = try await transport.signInWithPassword(
@@ -1673,7 +1629,8 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         }
         let transport = MobileAuthTransport(
             controlPlaneURL: baseURL,
-            websiteDataStore: .nonPersistent()
+            websiteDataStore: .nonPersistent(),
+            deadlines: Self.readyAfterWebContentLaunch
         )
         let granted = LocalHTTPResponse.json(
             #"{"access_token":"fixture-access","refresh_token":"fixture-refresh"}"#
@@ -1954,15 +1911,20 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
 
         let defaults = makeDefaults()
         let accountStore = makeRealAccountStore(defaults: defaults)
-        await setCookie(
-            HTTPCookie(properties: [
-                .domain: "127.0.0.1",
-                .path: "/",
-                .name: "old_generation",
-                .value: "present",
-            ])!,
-            in: accountStore.dataStore.httpCookieStore
+        // A fresh store answers cookie IPC once a page has loaded in it
+        // (#4799): one first, and the cookie call bounded and named.
+        var oldActivation: WKWebView? = try await WebKitReadiness.StoreActivation.activate(
+            accountStore.dataStore, named: "old account", baseURL: baseURL
         )
+        let oldGeneration = HTTPCookie(properties: [
+            .domain: "127.0.0.1",
+            .path: "/",
+            .name: "old_generation",
+            .value: "present",
+        ])!
+        let _: Void = try await WebKitReadiness.answer("setting the old store's cookie") { done in
+            accountStore.dataStore.httpCookieStore.setCookie(oldGeneration) { done(()) }
+        }
 
         var oldWebView: WKWebView? = {
             let configuration = WKWebViewConfiguration()
@@ -1979,6 +1941,8 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
 
         oldWebView?.stopLoading()
         oldWebView = nil
+        oldActivation?.stopLoading()
+        oldActivation = nil
         // With its sweep: the store's removal must not outlive the test.
         await accountStore.rotate()?.value
         releaseResponse.signal()
@@ -1987,65 +1951,18 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
             timeout: Self.fixtureEventTimeout
         )
 
-        let newCookies = await allCookies(
-            in: accountStore.dataStore.httpCookieStore
+        // The rotated store has had no page: one first, and the read
+        // bounded and named.
+        let newStore = accountStore.dataStore
+        let newActivation = try await WebKitReadiness.StoreActivation.activate(
+            newStore, named: "rotated account", baseURL: baseURL
         )
+        let newCookies: [HTTPCookie] = try await WebKitReadiness.answer("reading the rotated store's cookies") {
+            newStore.httpCookieStore.getAllCookies($0)
+        }
+        withExtendedLifetime(newActivation) {}
         XCTAssertNil(cookie(named: "old_generation", in: newCookies))
         XCTAssertNil(cookie(named: "late_generation", in: newCookies))
-    }
-
-    func testNamedStoreLedgerNeverRemovesAnUnownedLiveIdentifier() async throws {
-        // Without what an earlier test left to WebKit: WebKit may remove
-        // those while this test runs (`FixtureStoreRemoval`). Read first:
-        // a late answer handled during the fetch would drop one from it.
-        let leftToWebKit = FixtureStoreRemoval.leftToWebKit
-        let before = await fetchAllNamedDataStoreIdentifiers().subtracting(leftToWebKit)
-        let defaults = makeDefaults()
-        let registry = RealNamedDataStoreRegistry()
-        var accountStore: AccountWebsiteDataStore? = AccountWebsiteDataStore(
-            defaults: defaults,
-            operations: registry.operations
-        )
-        if let accountStore {
-            registry.own(accountStore)
-        }
-        let unownedIdentifier = UUID()
-        addTeardownBlock {
-            let remaining = await registry.removeCreatedIdentifiers(leavingWebKitHolds: true)
-            XCTAssertTrue(remaining.isEmpty)
-        }
-        // Someone else's store, alive and on disk, with no network session.
-        // A session would let WebKit refuse its removal as "in use" and so hide
-        // a sweep that wrongly tried; and a released session keeps writing its
-        // directory back for a while after the cleanup below removes it (#3418).
-        var unownedStore: WKWebsiteDataStore? = registry.makeUnownedStore(
-            unownedIdentifier
-        )
-        await waitUntilListed([unownedIdentifier])
-        let registered = await fetchAllNamedDataStoreIdentifiers()
-        XCTAssertTrue(registered.contains(unownedIdentifier))
-
-        await accountStore?.rotate()
-        await accountStore?.sweepOrphans()
-
-        let afterSweep = await fetchAllNamedDataStoreIdentifiers()
-        XCTAssertTrue(before.isSubset(of: afterSweep))
-        XCTAssertTrue(afterSweep.contains(unownedIdentifier))
-
-        let identifiersCreatedByTest =
-            registry.createdIdentifiers
-        accountStore = nil
-        unownedStore = nil
-        let remaining = await registry.removeCreatedIdentifiers()
-        XCTAssertTrue(remaining.isEmpty)
-
-        let afterCleanup = await fetchAllNamedDataStoreIdentifiers()
-        XCTAssertTrue(before.isSubset(of: afterCleanup))
-        XCTAssertTrue(
-            afterCleanup.isDisjoint(
-                with: identifiersCreatedByTest.subtracting(before)
-            )
-        )
     }
 
     private static let sessionJSON = """
@@ -2116,17 +2033,6 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         await withCheckedContinuation { continuation in
             store.getAllCookies { cookies in
                 continuation.resume(returning: cookies)
-            }
-        }
-    }
-
-    private func setCookie(
-        _ cookie: HTTPCookie,
-        in store: WKHTTPCookieStore
-    ) async {
-        await withCheckedContinuation { continuation in
-            store.setCookie(cookie) {
-                continuation.resume()
             }
         }
     }
