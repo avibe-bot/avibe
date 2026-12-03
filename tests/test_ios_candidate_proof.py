@@ -24,9 +24,9 @@ RC_TSV_TEXT = (ROOT / "ios/ci/rc-candidate-set.tsv").read_text(encoding="utf-8")
 RC_COUNT, RC_DIGEST = ios_proof.compute_rc_set_digest(RC_TSV_TEXT)
 
 REPO = "avibe-bot/avibe"
-SOURCE_SHA = "1" * 40
-WORKFLOW_SHA = "2" * 40  # Distinct from SOURCE_SHA (workflow_dispatch head_sha != source_sha).
-OTHER_SHA = "3" * 40
+SOURCE_SHA = "a1" * 20
+WORKFLOW_SHA = "b2" * 20  # Distinct from SOURCE_SHA (workflow_dispatch head_sha != source_sha).
+OTHER_SHA = "c3" * 20
 PLAN_SHA = "a" * 64
 PRODUCTS_SHA = "b" * 64
 
@@ -138,11 +138,13 @@ def _rc_run(
     path: str = ios_proof.IOS_GATE_WORKFLOW_PATH,
     status: str = "completed",
     conclusion: str = "success",
-    name: str | None = None,
+    name: str = ios_proof.IOS_GATE_WORKFLOW_NAME,
+    display_title: str | None = None,
 ) -> dict[str, Any]:
     return {
         "id": run_id,
-        "name": ios_proof.expected_rc_run_name(SOURCE_SHA) if name is None else name,
+        "name": name,
+        "display_title": ios_proof.expected_rc_run_name(SOURCE_SHA) if display_title is None else display_title,
         "run_attempt": attempt,
         "event": event,
         "head_sha": head_sha,
@@ -327,7 +329,8 @@ def test_optional_pr_workflow_run_with_forged_rc_artifact_is_rejected() -> None:
         500,
         attempt=1,
         path=ios_proof.IOS_OPTIONAL_PR_WORKFLOW_PATH,
-        name=ios_proof.expected_rc_run_name(SOURCE_SHA),
+        name="ios-optional-pr",
+        display_title=ios_proof.expected_rc_run_name(SOURCE_SHA),
     )
     api_forged_workflow = FakeCandidateApi(
         ios_runs=[forged_optional_run],
@@ -338,17 +341,48 @@ def test_optional_pr_workflow_run_with_forged_rc_artifact_is_rejected() -> None:
     with pytest.raises(ios_proof.IosCandidateProofError, match="No passing trusted iOS RC candidate proof"):
         ios_proof.prove_ios_candidate(api_forged_workflow, repository=REPO, source_sha=SOURCE_SHA)
 
-    # Server-side run.name must match 'ios-gate rc <source_sha>' even on ios-gate.yml.
-    for bad_name in (
+    # Server-side display_title (GitHub's evaluated run-name) must exactly equal 'ios-gate rc <lowercase-sha>'.
+    # Positive controls: works both when GitHub puts workflow name ('ios-gate') in `name` AND when GitHub
+    # puts the expanded run-name in both `name` and `display_title` (observed on real run 47011376865).
+    api_wf_name = _valid_api()
+    api_wf_name.ios_runs[0]["name"] = "ios-gate"
+    api_wf_name.ios_runs[0]["display_title"] = ios_proof.expected_rc_run_name(SOURCE_SHA)
+    assert ios_proof.prove_ios_candidate(api_wf_name, repository=REPO, source_sha=SOURCE_SHA).run_id == 500
+
+    api_expanded_both = _valid_api()
+    api_expanded_both.ios_runs[0]["name"] = ios_proof.expected_rc_run_name(SOURCE_SHA)
+    api_expanded_both.ios_runs[0]["display_title"] = ios_proof.expected_rc_run_name(SOURCE_SHA)
+    assert ios_proof.prove_ios_candidate(api_expanded_both, repository=REPO, source_sha=SOURCE_SHA).run_id == 500
+
+    # Negative controls: wrong display_title, uppercase SHA, extra text, reversed name/display_title, or missing display_title.
+    for bad_title in (
         f"ios-optional-pr {SOURCE_SHA}",
         ios_proof.expected_rc_run_name(OTHER_SHA),
+        f"ios-gate rc {SOURCE_SHA.upper()}",
         "ios-gate",
+        f"ios-gate rc {SOURCE_SHA} extra",
+        f" ios-gate rc {SOURCE_SHA}",
         "",
     ):
-        api_bad_name = _valid_api()
-        api_bad_name.ios_runs[0]["name"] = bad_name
+        api_bad_title = _valid_api()
+        api_bad_title.ios_runs[0]["display_title"] = bad_title
         with pytest.raises(ios_proof.IosCandidateProofError, match="No passing trusted iOS RC candidate proof"):
-            ios_proof.prove_ios_candidate(api_bad_name, repository=REPO, source_sha=SOURCE_SHA)
+            ios_proof.prove_ios_candidate(api_bad_title, repository=REPO, source_sha=SOURCE_SHA)
+
+    # Reversed fields (`name` has expanded title, `display_title` only has 'ios-gate') -> rejected.
+    api_swapped_fields = _valid_api()
+    api_swapped_fields.ios_runs[0]["name"] = ios_proof.expected_rc_run_name(SOURCE_SHA)
+    api_swapped_fields.ios_runs[0]["display_title"] = "ios-gate"
+    with pytest.raises(ios_proof.IosCandidateProofError, match="No passing trusted iOS RC candidate proof"):
+        ios_proof.prove_ios_candidate(api_swapped_fields, repository=REPO, source_sha=SOURCE_SHA)
+
+    # Missing display_title must never fall back to `name` (even if `name` carries the expanded title).
+    for name_val in ("ios-gate", ios_proof.expected_rc_run_name(SOURCE_SHA)):
+        api_missing_title = _valid_api()
+        api_missing_title.ios_runs[0]["name"] = name_val
+        del api_missing_title.ios_runs[0]["display_title"]
+        with pytest.raises(ios_proof.IosCandidateProofError, match="No passing trusted iOS RC candidate proof"):
+            ios_proof.prove_ios_candidate(api_missing_title, repository=REPO, source_sha=SOURCE_SHA)
 
     # Artifact naming / payload mode mismatch on ios-gate.yml is also rejected.
     api_bad_mode = _valid_api()
@@ -460,8 +494,13 @@ def test_earlier_non_green_rc_runs_are_surfaced_on_release_and_testflight_lines(
             _rc_run(501, attempt=1, status="completed", conclusion="success"),
             _rc_run(499, attempt=1, status="completed", conclusion="failure"),
             _rc_run(498, attempt=2, status="completed", conclusion="cancelled"),
-            # Different SHA run must not pollute this candidate's history.
-            _rc_run(497, attempt=1, status="completed", conclusion="failure", name=ios_proof.expected_rc_run_name(OTHER_SHA)),
+            # Different SHA or missing display_title (even with expanded name) must not pollute this candidate's history.
+            _rc_run(497, attempt=1, status="completed", conclusion="failure", display_title=ios_proof.expected_rc_run_name(OTHER_SHA)),
+            {
+                k: v
+                for k, v in _rc_run(496, attempt=1, status="completed", conclusion="failure", name=ios_proof.expected_rc_run_name(SOURCE_SHA)).items()
+                if k != "display_title"
+            },
         ],
         ios_artifacts={501: [{"id": 701, "name": "ios-gate-rc-proof-1", "expired": False}]},
         ios_jobs={(501, 1): _rc_jobs()},

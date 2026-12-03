@@ -113,9 +113,10 @@ def _run(run_id: int = RUN, *, status: str = "completed", conclusion: str | None
 
 def _ios_run(run_id: int = IOS_RUN, *, status: str = "completed", conclusion: str | None = "success",
              event: str = "workflow_dispatch", attempt: int = 2, head_sha: str = WORKFLOW_SHA,
-             name: str | None = None) -> dict[str, Any]:
+             name: str = ios_proof.IOS_GATE_WORKFLOW_NAME, display_title: str | None = None) -> dict[str, Any]:
     return {
-        "id": run_id, "name": ios_proof.expected_rc_run_name(SHA) if name is None else name,
+        "id": run_id, "name": name,
+        "display_title": ios_proof.expected_rc_run_name(SHA) if display_title is None else display_title,
         "status": status, "conclusion": conclusion, "event": event,
         "head_branch": "master", "head_sha": head_sha, "path": ios_proof.IOS_GATE_WORKFLOW_PATH,
         "run_attempt": attempt,

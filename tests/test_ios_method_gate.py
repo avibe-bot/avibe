@@ -692,6 +692,7 @@ def test_ios_gate_workflow_is_dispatch_only_and_wires_all_method_gate_env_and_pa
     prepare_run = '\n'.join(s.get('run', '') for s in jobs['prepare']['steps'])
     assert 'require_on_master(workflow_sha' in prepare_run
     assert 'require_on_master(source_sha' in prepare_run
+    assert 'raw_source_sha != canonical_source_sha' in prepare_run
     for name in ('gate-build', 'gate-shard', 'ios-gate-verdict'):
         env = jobs[name]['env']
         for key in ('IOS_GATE_MODE', 'SOURCE_SHA', 'WORKFLOW_SHA', 'WORKFLOW_REF', 'WORKFLOW_PATH'):
@@ -726,6 +727,56 @@ def test_ios_gate_workflow_is_dispatch_only_and_wires_all_method_gate_env_and_pa
 
     assert not (ROOT / '.github/workflows/ios-shell.yml').exists()
     assert not (ROOT / '.github/workflows/ios-nightly.yml').exists()
+
+
+@pytest.mark.parametrize(
+    'raw_sha,accepted',
+    [
+        ('a' * 40, True),
+        ('A' * 40, False),
+        (' ' + 'a' * 40, False),
+        ('a' * 40 + ' ', False),
+        ('a' * 40 + '\n', False),
+        ('a' * 39, False),
+    ],
+    ids=['canonical-lowercase', 'uppercase', 'leading-space', 'trailing-space', 'trailing-newline', 'short'],
+)
+def test_ios_gate_prepare_step_enforces_raw_canonical_lowercase_source_sha(tmp_path, raw_sha, accepted):
+    """Execute the real ios-gate.yml prepare script: non-canonical raw inputs fail before Mac allocation."""
+    workflow = yaml.safe_load((ROOT / '.github/workflows/ios-gate.yml').read_text(encoding='utf-8'))
+    step, = workflow['jobs']['prepare']['steps']
+    stub_dir = tmp_path / 'stub'
+    stub_dir.mkdir()
+    workflow_sha = 'b' * 40
+    # Stub urllib.request.urlopen via sitecustomize so no real network call happens.
+    (stub_dir / 'sitecustomize.py').write_text(
+        'import io, json, urllib.request\n'
+        'def _fake_urlopen(req, timeout=30):\n'
+        '    sha = req.full_url.rsplit("/", 1)[-1].split("...")[0]\n'
+        '    return io.BytesIO(json.dumps({"status": "ahead", "merge_base_commit": {"sha": sha}}).encode())\n'
+        'urllib.request.urlopen = _fake_urlopen\n',
+        encoding='utf-8',
+    )
+    gh_out = tmp_path / 'github-output'
+    env = {
+        **os.environ,
+        'PYTHONPATH': str(stub_dir),
+        'GH_TOKEN': 'test-token',
+        'GITHUB_REPOSITORY': 'avibe-bot/avibe',
+        'GITHUB_EVENT_NAME': 'workflow_dispatch',
+        'GITHUB_REF': 'refs/heads/master',
+        'GITHUB_SHA': workflow_sha,
+        'INPUT_SOURCE_SHA': raw_sha,
+        'GITHUB_OUTPUT': str(gh_out),
+    }
+    res = subprocess.run(['bash', '-e', '-c', step['run']], env=env, capture_output=True, text=True)
+    if accepted:
+        assert res.returncode == 0, res.stderr
+        assert gh_out.read_text(encoding='utf-8') == f'source_sha={raw_sha}\nworkflow_sha={workflow_sha}\n'
+    else:
+        assert res.returncode != 0
+        assert 'canonical lowercase 40-hex' in (res.stdout + res.stderr)
+        assert not gh_out.exists()
 
 
 def test_nightly_browser_regression_is_linux_only_serialized_with_max_two_runners():

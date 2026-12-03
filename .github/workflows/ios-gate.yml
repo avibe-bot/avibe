@@ -83,7 +83,7 @@ jobs:
           ref = os.environ["GITHUB_REF"]
           event = os.environ["GITHUB_EVENT_NAME"]
           workflow_sha = os.environ["GITHUB_SHA"].strip().lower()
-          source_sha = os.environ["INPUT_SOURCE_SHA"].strip().lower()
+          raw_source_sha = os.environ["INPUT_SOURCE_SHA"]
           repo = os.environ["GITHUB_REPOSITORY"]
           token = os.environ["GH_TOKEN"]
 
@@ -93,8 +93,13 @@ jobs:
               raise SystemExit(f"::error::ios-gate only accepts workflow_dispatch, got {event!r}")
           if not re.fullmatch(r"[0-9a-f]{40}", workflow_sha):
               raise SystemExit(f"::error::Invalid workflow_sha: {workflow_sha!r}")
-          if not re.fullmatch(r"[0-9a-f]{40}", source_sha):
-              raise SystemExit(f"::error::ios-gate requires an exact 40-hex master source_sha, got {source_sha!r}")
+          canonical_source_sha = raw_source_sha.strip().lower()
+          if raw_source_sha != canonical_source_sha or not re.fullmatch(r"[0-9a-f]{40}", raw_source_sha):
+              raise SystemExit(
+                  f"::error::ios-gate requires an exact canonical lowercase 40-hex master source_sha "
+                  f"with no surrounding whitespace so run-name stays canonical, got {raw_source_sha!r}"
+              )
+          source_sha = raw_source_sha
 
           def require_on_master(sha: str, label: str) -> None:
               req = urllib.request.Request(

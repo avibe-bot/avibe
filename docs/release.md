@@ -33,7 +33,10 @@ Require **both**:
    (`scripts/ios_candidate_proof.py`, imported by both
    `scripts/ci_release_backstop.py` and `scripts/testflight_source_gate.py`).
    The proof verifies server-side workflow path `.github/workflows/ios-gate.yml`,
-   `workflow_dispatch` event, `run.name == "ios-gate rc <source_sha>"`,
+   `workflow_dispatch` event, exact server-side
+   `run.display_title == "ios-gate rc <source_sha>"` (no fallback to `run.name`;
+   `prepare` rejects uppercase or whitespace-padded `source_sha` before Mac
+   runner allocation),
    independent protected-`master` ancestry for **both** `workflow_sha`
    (`run.head_sha`) and `source_sha`, exact `run_id` + `run_attempt`, all four
    `gate-shard (0..3)` jobs, `gate-build`, and `ios-gate-verdict`, and

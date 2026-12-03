@@ -13,7 +13,8 @@ Trust boundary:
   (``.github/workflows/ios-optional-pr.yml``) and are never queried or accepted.
 - Trusted RC runs require server-side workflow path ``.github/workflows/ios-gate.yml``,
   server-side ``head_branch == "master"``, server-side ``event == "workflow_dispatch"``,
-  and server-side ``run.name == f"ios-gate rc {source_sha}"``.
+  and exact server-side ``run.display_title == f"ios-gate rc {source_sha}"``
+  (GitHub's evaluated ``run-name``, with no fallback to ``run.name``).
 - BOTH ``source_sha`` AND ``workflow_sha`` (``run.head_sha``) are independently
   proven to be ancestors of ``refs/heads/master`` via GitHub's compare API.
 - ``rc_set_sha256`` is independently recomputed from GitHub's
@@ -41,7 +42,9 @@ import urllib.parse
 import zipfile
 
 IOS_GATE_WORKFLOW = "ios-gate.yml"
+IOS_GATE_WORKFLOW_NAME = "ios-gate"
 IOS_GATE_WORKFLOW_PATH = ".github/workflows/ios-gate.yml"
+RC_RUN_NAME_PREFIX = "ios-gate rc "
 IOS_OPTIONAL_PR_WORKFLOW_PATH = ".github/workflows/ios-optional-pr.yml"
 IOS_SHELL_WORKFLOW_PATH = ".github/workflows/ios-shell.yml"
 RC_CANDIDATE_SET_PATH = "ios/ci/rc-candidate-set.tsv"
@@ -109,7 +112,7 @@ class IosCandidateProof:
 
 
 def expected_rc_run_name(source_sha: str) -> str:
-    return f"ios-gate rc {_normalize_sha40(source_sha, label='source')}"
+    return f"{RC_RUN_NAME_PREFIX}{_normalize_sha40(source_sha, label='source')}"
 
 
 def _normalize_sha40(value: Any, *, label: str) -> str:
@@ -525,7 +528,7 @@ def prove_ios_candidate(api: Any, *, repository: str, source_sha: str) -> IosCan
             run.get("path") == IOS_GATE_WORKFLOW_PATH
             and run.get("head_branch") == MASTER_BRANCH
             and run.get("event") in AUTHORIZED_RC_EVENTS
-            and run.get("name") == wanted_run_name
+            and run.get("display_title") == wanted_run_name
             and run.get("status") == "completed"
             and run.get("conclusion") != "success"
         ):
@@ -544,7 +547,7 @@ def prove_ios_candidate(api: Any, *, repository: str, source_sha: str) -> IosCan
             or event not in AUTHORIZED_RC_EVENTS
             or run.get("path") != IOS_GATE_WORKFLOW_PATH
             or run.get("head_branch") != MASTER_BRANCH
-            or run.get("name") != wanted_run_name
+            or run.get("display_title") != wanted_run_name
             or run.get("status") != "completed"
             or run.get("conclusion") != "success"
         ):
