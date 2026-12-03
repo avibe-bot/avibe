@@ -44,7 +44,7 @@ Agent smoke checks, and owner acceptance. Local tests are not device acceptance.
 ## Progress
 
 - [x] Scope and producer/consumer paths inspected on live master
-- [x] Implementation and focused regression checks: 671 Python and 93 Rust
+- [x] Implementation and focused regression checks: 677 Python and 93 Rust
   notification-related tests passed
 - [x] Local builds: Web UI, Desktop frontend and unsigned native binary passed
 - [ ] Exact-head PR CI/review; hand back without merging
