@@ -50,10 +50,15 @@ def main():
     assets.mkdir(exist_ok=True)
     with tarfile.open(fileobj=io.BytesIO(bundle)) as stream:
         # Complete Desktop archives retain their leading dist directory.
-        leading_dist = all(member.name == "dist" or member.name.startswith("dist/")
-                           for member in stream.getmembers())
-        stream.extractall(source / "desktop" if leading_dist else assets, filter="data")
+        # macOS tar also emits AppleDouble sidecars (even a top-level ._dist).
+        # They are not application assets or evidence of a different root.
+        members = [member for member in stream if not any(
+            part.startswith("._") for part in Path(member.name).parts
+        )]
+        leading_dist = all(member.name == "dist" or member.name.startswith("dist/") for member in members)
+        stream.extractall(source / "desktop" if leading_dist else assets, members=members, filter="data")
     if args.account_feedback:
+        assert (assets / "account/index.html").is_file(), "bundle is missing the native account entry"
         # This archive-only adapter invokes the same menu owner as production.
         # No public product seam, alternate admission or updater change is added.
         library = source / "desktop/src-tauri/src/lib.rs"
