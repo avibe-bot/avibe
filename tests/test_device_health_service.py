@@ -33,19 +33,22 @@ def connect(phone, ctx, names):
 
 
 @pytest.mark.parametrize('action',['targeted-disconnect','unbound-clear'])
-def test_existing_legacy_root_is_managed_offline_without_installing_a_queue(install,monkeypatch,action,tmp_path):
-    from core import device_channel_release
-    from tests.test_device_health_cleanup import pair_health_install
-    from tests.test_device_health_clear import seed
+def test_existing_legacy_root_is_managed_offline_without_installing_a_queue(monkeypatch, action, tagged_device_seed, prepare_moved_device):
+    from contextlib import closing
+    import sqlite3
+    from config.v2_config import V2Config
     from vibe import permissions
-    pair_health_install(install,monkeypatch)
-    store, _, target = seed(install)
-    before = values(store)
+
+    seed = tagged_device_seed('pair') / 'state'
+    with closing(sqlite3.connect((seed/'mobile/mobile.sqlite3').as_uri()+'?mode=ro', uri=True)) as db:
+        before = db.execute('SELECT device_id,day,item FROM health_days ORDER BY device_id,day').fetchall()
     assert before
-    monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
-    from tests.fixtures.device_fresh_paired import started_pair
-    with started_pair(monkeypatch, install, test_root=tmp_path) as source:
-        store = source.mobile_store()
+    with closing(sqlite3.connect((seed/'vibe.sqlite').as_uri()+'?mode=ro', uri=True)) as db:
+        (target,), = db.execute('SELECT device_id FROM device_health_links WHERE mobile_id=?', (before[0][0],)).fetchall()
+    source = prepare_moved_device('pair')
+    store = source.mobile_store()
+    assert values(store) == before
+    install = V2Config.load()
     monkeypatch.setattr(permissions,'get_current_permissions',lambda *_: pytest.fail('network during local withdrawal'))
     if action == 'unbound-clear':
         install.remote_access.vibe_cloud.instance_id = None
