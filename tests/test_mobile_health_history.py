@@ -16,7 +16,7 @@ import pytest
 from core.mobile_health_contract import METRICS, MobileError
 from storage import mobile_health_reads, mobile_store
 from storage.mobile_store import MobileStore
-from tests.test_mobile_health import device_for, heart_manifest, pair_device, upload_payload
+from tests.test_mobile_health import clock, device_for, heart_manifest, paired_store, pair_device, upload_payload  # noqa: F401
 
 
 @pytest.fixture
@@ -40,7 +40,8 @@ def window(start, days=1, *, seq=1, names=("steps", "sleep"), stream=None, compl
     return payload
 
 
-def test_recent_receipt_completes_connect_and_never_waits_for_or_loses_to_history(store, monkeypatch):
+def test_recent_receipt_completes_connect_and_never_waits_for_or_loses_to_history(paired_store, monkeypatch):
+    store = paired_store
     clock = [datetime(2026, 11, 18, tzinfo=timezone.utc)]
     monkeypatch.setattr(mobile_store, "_now", lambda: clock[0].isoformat())
     paired, request = pair_device(store)
@@ -85,7 +86,8 @@ def test_recent_receipt_completes_connect_and_never_waits_for_or_loses_to_histor
     assert [i["value"] for i in read["metrics"]["steps"]["items"]] == [{"count": 987654321}, {"count": 4}]
 
 
-def test_history_only_promotes_empty_rows_and_never_overwrites_existing_data(store):
+def test_history_only_promotes_empty_rows_and_never_overwrites_existing_data(paired_store):
+    store = paired_store
     phone = device_for(store, pair_device(store)[0])
     seed = window("2026-11-18", stream="recent")
     store.upload(phone, seed)
@@ -107,7 +109,8 @@ def test_history_only_promotes_empty_rows_and_never_overwrites_existing_data(sto
     assert [item["value"]["count"] for item in items] == [7, 40, 40]
 
 
-def test_history_rejects_gaps_wrong_scope_and_locked_failures_without_advancing(store):
+def test_history_rejects_gaps_wrong_scope_and_locked_failures_without_advancing(paired_store):
+    store = paired_store
     paired, _ = pair_device(store)
     phone = device_for(store, paired)
     with pytest.raises(MobileError, match="history_conflict"):
@@ -181,7 +184,8 @@ def test_released_store_upgrade_completion_only_and_rollback_retire_cursor(store
     assert not upgraded.holds_health()
 
 
-def test_summary_uses_one_snapshot_without_locking_reduction_or_auditing_refusal(store, monkeypatch):
+def test_summary_uses_one_snapshot_without_locking_reduction_or_auditing_refusal(paired_store, monkeypatch):
+    store = paired_store
     phone = device_for(store, pair_device(store)[0])
     store.upload(phone, upload_payload())
     original = mobile_health_reads._bucket
@@ -211,11 +215,13 @@ def test_summary_uses_one_snapshot_without_locking_reduction_or_auditing_refusal
         assert [r[0] for r in conn.execute("SELECT caller FROM accesses WHERE operation='health.read' ORDER BY id")] == ["retried"]
 
 
-def test_promotion_of_secondary_contributor_during_summary_cannot_release_or_audit_its_days(store, monkeypatch):
+def test_promotion_of_secondary_contributor_during_summary_cannot_release_or_audit_its_days(paired_store, monkeypatch, clock):
+    store = paired_store
     first, req = pair_device(store, installation="legacy-a")
     old = device_for(store, first)
     store.upload(old, upload_payload())
     store.cancel_request(req["id"])
+    clock[0] += timedelta(seconds=1)  # Active selection orders enrollments by creation time.
     second, _ = pair_device(store, installation="legacy-b", legacy_initial=True)
     assert store.active_device()["id"] == second["device_id"]
     args = (["steps"], "2026-11-18", "2026-11-18")
@@ -236,7 +242,8 @@ def test_promotion_of_secondary_contributor_during_summary_cannot_release_or_aud
         assert conn.execute("SELECT count(*) FROM accesses WHERE operation='health.read' AND caller='after'").fetchone()[0] == 0
 
 
-def test_replacement_phone_progress_does_not_hide_retained_or_later_grouped_values(store):
+def test_replacement_phone_progress_does_not_hide_retained_or_later_grouped_values(paired_store):
+    store = paired_store
     paired, _ = pair_device(store)
     old = device_for(store, paired)
     store.upload(old, window("2025-12-31", stream="recent"))
@@ -262,9 +269,10 @@ def test_replacement_phone_progress_does_not_hide_retained_or_later_grouped_valu
     assert (bucket["days_with_data"], bucket["history_pending_days"], bucket["fields"]["count"]["sum"]) == (2, 1, 1975308642)
 
 
-def test_old_scope_history_arriving_during_consent_commit_cannot_advance_new_scope(store, monkeypatch):
+def test_old_scope_history_arriving_during_consent_commit_cannot_advance_new_scope(paired_store, monkeypatch):
     from tests.test_mobile_health import IDENTITY
 
+    store = paired_store
     paired, req = pair_device(store)
     phone = device_for(store, paired)
     store.upload(phone, window("2026-11-18", stream="recent"))
@@ -334,7 +342,8 @@ def test_actual_4509_store_roundtrip_when_release_source_is_available(tmp_path, 
         assert not conn.execute("SELECT 1 FROM health_history").fetchone()
 
 
-def test_year_summarizes_winning_days_not_missing_components_or_workout_samples(store):
+def test_year_summarizes_winning_days_not_missing_components_or_workout_samples(paired_store):
+    store = paired_store
     paired, _ = pair_device(store, names=list(METRICS))
     phone = device_for(store, paired)
     payload = window("2024-02-28", 2, names=METRICS)
