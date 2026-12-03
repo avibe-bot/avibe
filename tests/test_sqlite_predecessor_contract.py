@@ -6,6 +6,7 @@ NOT no-copy activation. The real wheel check runs separately in CI/publishing.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import runpy
 import shutil
@@ -222,27 +223,24 @@ def test_source_fixture_proves_trace_only_reader_refusal_is_not_a_capability_pas
 
 @pytest.mark.parametrize("case", ["passing-reader", "cache-loss", "deferred-head", "admitted-head-pass", "admitted-head-cache-loss"])
 def test_newer_graph_distinguishes_head_refusal_from_epoch3_writer_proof(tmp_path, monkeypatch, case):
-    # An actual breaking migration in a test-only candidate graph.
-    # Only the prospective later RC predecessor cases admit epoch 4.
+    # Preserve the installed service cut. The extra revision changes the
+    # head without changing the cut epoch; an epoch-3-only predecessor
+    # must still refuse it independently of the held-parent writer proof.
     from alembic.script import ScriptDirectory
-    from storage import compatibility, importer, migrations
+    from storage import compatibility, migrations
     from storage.device_migration_target import device_boundary
 
     installed = ScriptDirectory.from_config(migrations.alembic_config())
     cut = device_boundary(installed)
     assert cut is not None
-    parent = cut.down_revision
+    previous_head = installed.get_current_head()
     graph = tmp_path / "candidate-graph"
     shutil.copytree(migrations.alembic_dir(), graph, ignore=shutil.ignore_patterns("__pycache__"))
-    # This harness unit owns one marker-only hypothetical break, not a service
-    # cut. Remove the real cut and its descendants from this private copy only.
-    for rev in installed.iterate_revisions('heads', parent):
-        (graph / 'versions' / Path(rev.path).name).unlink()
-    (graph / "versions" / "fixture_cut.py").write_text(
-        'from alembic import op\nfrom storage.compatibility import advance_compatibility_epoch\n'
-        f'revision = "20991130_9001"\ndown_revision = "{parent}"\n'
-        'MIGRATION_COMPATIBILITY = "breaking"\nCOMPATIBILITY_EPOCH = 4\n'
-        'def upgrade():\n    advance_compatibility_epoch(op.get_bind(), 4)\n'
+    (graph / "versions" / "fixture_successor.py").write_text(
+        'from alembic import op\n'
+        f'revision = "20991130_9001"\ndown_revision = "{previous_head}"\n'
+        'MIGRATION_COMPATIBILITY = "additive"\n'
+        'def upgrade():\n    op.execute("CREATE TABLE fixture_successor (value INTEGER)")\n'
     )
     real_probe = contract.run_probe
     monkeypatch.setattr(migrations, "alembic_dir", lambda: graph)
@@ -256,7 +254,9 @@ def test_newer_graph_distinguishes_head_refusal_from_epoch3_writer_proof(tmp_pat
     def source_fixture(python, action, home, *, current=False):
         if current or admitted_head:
             with monkeypatch.context() as env:
-                for key, value in contract._probe_env(home).items():
+                from core import device_channel_release
+                env.setattr(device_channel_release, 'SHIPS_V1', True)
+                for key, value in contract._probe_env(home, tmpdir=os.environ.get('TMPDIR')).items():
                     env.setenv(key, value)
                 result = contract._probe(action, home)
         else:
@@ -271,9 +271,16 @@ def test_newer_graph_distinguishes_head_refusal_from_epoch3_writer_proof(tmp_pat
     monkeypatch.setattr(contract, "run_probe", source_fixture)
     home = tmp_path / "fixtures"
     if case == "deferred-head":
-        # A normal opener could defer the cut. It must never be mistaken for
-        # successful head verification (or an actual refusal of that head).
-        monkeypatch.setattr(importer, "run_migrations", lambda db, **kw: migrations.run_migrations(db, revision=parent, **kw))
+        # Deliberately stop both preparation calls at the preceding installed
+        # head. Returning normally must not pass the independent stamp check.
+        from storage import importer
+        original = migrations.run_migrations
+
+        def stop_at_previous(db, **kwargs):
+            return original(db, **{**kwargs, 'revision': previous_head})
+
+        monkeypatch.setattr(importer, 'run_migrations', stop_at_previous)
+        monkeypatch.setattr(migrations, 'run_migrations', stop_at_previous)
         with pytest.raises(RuntimeError, match="Expected fixture at 20991130_9001 epoch 4"):
             contract.verify_predecessor(contract.ROOT / "bin/python", home, expected_version="source-fixture")
         return

@@ -146,7 +146,7 @@ class MigrationPreflight:
     move_after_parent: bool = False
 
 
-HEAD_TABLES = INITIAL_TABLES | {
+PRE_CUT_HEAD_TABLES = INITIAL_TABLES | {
     "command_failure_incidents",
     "live_activity_trackings",
     "run_definitions",
@@ -208,6 +208,9 @@ HEAD_TABLES = INITIAL_TABLES | {
     "vault_operation_challenges",
     "resource_access_policies",
     "resource_access_groups",
+}
+HEAD_TABLES = (PRE_CUT_HEAD_TABLES - {"system_schedule_operations", "system_schedule_attempts"}) | {
+    "device_sealed_system_schedule_operations", "device_sealed_system_schedule_attempts",
 }
 PRE_SHOW_SESSION_EVENTS_HEAD_TABLES = INITIAL_TABLES | {
     "run_definitions",
@@ -1091,7 +1094,7 @@ def _stamp_existing_initial_schema(db_path: Path, cfg: Config) -> None:
             raise RuntimeError(f"existing SQLite schema is incomplete; missing initial tables: {missing}")
         if not INITIAL_TABLES.issubset(tables):
             return
-        if HEAD_TABLES.issubset(tables):
+        if _expected_head_tables(conn).issubset(tables):
             if not _head_schema_ready(conn, tables):
                 _repair_head_required_columns(conn, tables)
                 conn.commit()
@@ -1161,13 +1164,14 @@ def _column_names(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in conn.execute(f'pragma table_info("{table}")')}
 
 
+def _expected_head_tables(conn: sqlite3.Connection) -> set[str]:
+    return HEAD_TABLES if _uses_sealed_schedule_schema(conn) else PRE_CUT_HEAD_TABLES
+
+
 def _head_schema_ready(conn: sqlite3.Connection, tables: set[str]) -> bool:
-    from storage.device_cutover import MAIN_TABLES, PREFIX
-    expected = HEAD_TABLES
-    if _uses_sealed_schedule_schema(conn):
-        if any(name in tables for name in MAIN_TABLES):
-            return False
-        expected = (expected - set(MAIN_TABLES)) | {PREFIX + name for name in MAIN_TABLES}
+    expected = _expected_head_tables(conn)
+    if expected is HEAD_TABLES and (PRE_CUT_HEAD_TABLES - HEAD_TABLES) & tables:
+        return False
     if not expected.issubset(tables):
         return False
     required = HEAD_REQUIRED_COLUMNS | HEAD_ONLY_REQUIRED_COLUMNS
@@ -1691,7 +1695,8 @@ def _ensure_head_indexes(conn: sqlite3.Connection, tables: set[str]) -> None:
 
 
 def _missing_head_schema_description(conn: sqlite3.Connection, tables: set[str]) -> str:
-    missing_parts = [f"tables {', '.join(sorted(HEAD_TABLES - tables))}"] if not HEAD_TABLES.issubset(tables) else []
+    missing = _expected_head_tables(conn) - tables
+    missing_parts = [f"tables {', '.join(sorted(missing))}"] if missing else []
     for table, required_columns in (HEAD_REQUIRED_COLUMNS | HEAD_ONLY_REQUIRED_COLUMNS).items():
         if table not in tables:
             continue
