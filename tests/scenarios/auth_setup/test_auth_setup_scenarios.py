@@ -93,11 +93,21 @@ from vibe.model_hub_runtime.adapter import (
 
 
 @pytest.fixture
+def _auth_channel_listener(fresh_paired_home, monkeypatch):
+    from tests.fixtures.device_serving_origin import paired_http_client
+
+    with paired_http_client(monkeypatch, V2Config.default()) as native:
+        yield native
+
+
+@pytest.fixture
 def _arrange_auth_storage(request, _isolate_vibe_remote_home):
     # Only scenarios requesting paired storage pay for startup. Finish the real
     # migration (including Linux's backup child) before installing auth fakes.
     if 'fresh_paired_home' in request.fixturenames:
         request.getfixturevalue('fresh_paired_home')
+    if '_auth_channel_listener' in request.fixturenames:
+        request.getfixturevalue('_auth_channel_listener')
 
 
 @pytest.fixture(autouse=True)
@@ -2203,7 +2213,7 @@ def test_device_account_signout_from_verified_exchange(monkeypatch, tmp_path, ca
 
 @pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('role', ['viewer', 'editor', 'member', 'owner'])
-def test_signed_account_reports_iphone_and_enrolls_then_withdraws_channel(monkeypatch, fresh_paired_home, device_owner_permissions, role):
+def test_signed_account_reports_iphone_and_enrolls_then_withdraws_channel(monkeypatch, fresh_paired_home, device_owner_permissions, role, _auth_channel_listener):
     """Scenario: AUTH-SETUP-935. The cookie, installation report and channel registry are real."""
     import base64
     import hashlib
@@ -2227,7 +2237,7 @@ def test_signed_account_reports_iphone_and_enrolls_then_withdraws_channel(monkey
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     monkeypatch.setattr(remote_access, 'PyJWKClient', lambda _: SimpleNamespace(
         get_signing_key_from_jwt=lambda _: SimpleNamespace(key=key.public_key())))
-    page, native = app.test_client(), app.test_client()
+    page, native = app.test_client(), _auth_channel_listener
     origin = cloud.public_url
     authorize = httpx.URL(page.get('/auth/login?next=/inbox', base_url=origin).headers['Location'])
     subject = 'owner-1' if role == 'owner' else 'phone-account'
@@ -2257,24 +2267,25 @@ def test_signed_account_reports_iphone_and_enrolls_then_withdraws_channel(monkey
     challenge = base64.urlsafe_b64encode(hashlib.sha256(credential.encode()).digest()).decode().rstrip('=')
     issued = signed_post(routes.SIGNED_LINK_PATH, {'challenge': challenge})
     assert issued.status_code == 200, issued.text
-    redeemed = native.post(routes.REDEEM_PATH, base_url=origin,
+    redeemed = native.post(routes.REDEEM_PATH,
                            json={'code': issued.get_json()['code'], 'credential': credential})
     assert redeemed.status_code == 200, redeemed.text
-    assert redeemed.get_json()['device_id'] == current['id']
+    assert redeemed.json()['device_channel'] == 1 and redeemed.json()['device_id'] == current['id']
     auth = {'Authorization': 'Bearer ' + credential}
     manifest = {'contract': 1, 'app_version': '1', 'os_version': '1', 'timezone': 'UTC',
                 'capabilities': {'alarm': 'authorized'}}
     from core.handlers import devices
     monkeypatch.setattr(devices, '_existing_store', lambda: pytest.fail('manifest opened private Health storage'))
-    live = native.put(routes.MANIFEST_PATH, base_url=origin, headers=auth, json=manifest)
+    live = native.put(routes.MANIFEST_PATH, headers=auth, json=manifest)
     assert live.status_code == 200, live.text
-    recovered = live.get_json()
-    assert (recovered['device_id'], recovered['link_epoch']) == (current['id'], redeemed.get_json()['link_epoch'])
+    recovered = live.json()
+    assert recovered['device_channel'] == 1
+    assert (recovered['device_id'], recovered['link_epoch']) == (current['id'], redeemed.json()['link_epoch'])
     assert 'grant_id' not in recovered and 'history' not in recovered
-    closed = native.delete(routes.LINK_PATH, base_url=origin, headers=auth)
-    assert closed.status_code == 204 and not closed.content
-    ended = native.put(routes.MANIFEST_PATH, base_url=origin, headers=auth, json=manifest)
-    assert ended.status_code == 403 and ended.get_json()['code'] == 'link_revoked'
+    closed = native.delete(routes.LINK_PATH, headers=auth)
+    assert closed.status_code == 204 and not closed.content and closed.headers['cache-control'] == 'no-store'
+    ended = native.put(routes.MANIFEST_PATH, headers=auth, json=manifest)
+    assert ended.status_code == 403 and ended.json() == {'ok': False, 'code': 'link_revoked', 'device_channel': 1}
 
 
 def test_the_same_browser_signing_in_again_keeps_one_device_row(monkeypatch, tmp_path, device_owner_permissions):
