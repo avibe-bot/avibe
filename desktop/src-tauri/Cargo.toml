@@ -79,7 +79,7 @@ zeroize = "1"
 dirs = "7"
 # The pet's drag: the primary button's state and a one-step window frame.
 uuid = { version = "1", features = ["v4"] }
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
   "Win32_Security_Credentials",
   "Win32_Security_Cryptography",
   "Win32_UI_Input_KeyboardAndMouse",
@@ -97,7 +97,7 @@ windows-sys = { version = "0.61", features = [
 
 [target.'cfg(windows)'.dev-dependencies]
 # Reads a native menu item's text, where muda keeps its accelerator.
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
   "Win32_UI_WindowsAndMessaging",
   "Win32_Security_Authorization",
   "Win32_System_SystemInformation",
