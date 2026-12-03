@@ -58,6 +58,33 @@ def released_empty_file(tagged_device_seed, tmp_path):
     return introduce
 
 
+def test_released_snapshot_preimage_tracks_commits_not_checkpoint_bytes(released_empty_file):
+    from storage.device_cutover_predecessor import committed_preimage
+
+    path = released_empty_file()
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        def digest():
+            db.execute('BEGIN')
+            try:
+                return committed_preimage(db)
+            finally:
+                db.rollback()
+
+        initial = digest()
+        assert db.execute('PRAGMA journal_mode=WAL').fetchone() == ('wal',)
+        assert digest() == initial
+        db.execute('INSERT INTO push_attempts VALUES(?,?)', ('phone\x00A', 'now'))
+        committed = digest()
+        assert committed != initial
+        assert db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0] == 0
+        assert digest() == committed
+        db.execute('BEGIN')
+        db.execute('UPDATE push_attempts SET device_key=?', ('phone\x00B',))
+        assert committed_preimage(db) != committed
+        db.rollback()
+        assert digest() == committed
+
+
 @pytest.fixture
 def sealed_source(service, released_empty_file):
     """Real seals over an isolated home for the subsequent classification contract."""
@@ -332,8 +359,7 @@ def test_manifest_refuses_incomplete_or_wrong_domain_before_admission(sealed_sou
     file = s.baseline/'manifest'
     manifest = json.loads(file.read_bytes())
     main = manifest['images']['main']
-    assert manifest['source']['main']==[s.main.stat().st_dev,s.main.stat().st_ino]
-    assert manifest['source']['private'] == list(s.file_identity)
+    assert manifest['cut'] == s.cut and manifest['source']['private_version'] == cut.ns.VERSION
     with closing(sqlite3.connect(s.main.as_uri() + '?mode=ro', uri=True)) as live:
         revisions = [row[0] for row in live.execute('SELECT version_num FROM alembic_version ORDER BY version_num')]
     assert len(revisions) == 1 and manifest['source']['revisions'] == revisions
@@ -343,7 +369,7 @@ def test_manifest_refuses_incomplete_or_wrong_domain_before_admission(sealed_sou
     elif damage=='domain':
         main['domain']['health']['domain_sha256']='0'*64
     elif damage=='source':
-        manifest['source']['private']=None
+        manifest['source']['private_version']=None
     elif damage=='role-swap':
         a,b = s.baseline/'main.sqlite3',s.baseline/'private.sqlite3'
         tmp = s.baseline/'swap'
@@ -378,7 +404,7 @@ def test_registration_and_durability_precede_publication(service,monkeypatch,rel
     def open_db(path,mode):
         if path.parent.name.startswith('.pair-') and mode=='rw':
             r=phase()
-            assert (r['stage'],r['stage_id'])==(path.parent.name,[path.parent.stat().st_dev,path.parent.stat().st_ino])
+            assert r['stage'] == path.parent.name and r['stage'].startswith('.pair-' + r['cut'] + '-')
             assert events[0]=='parent' and 'manifest' not in r
             events.append('write:'+path.name)
         return connect(path,mode)
@@ -525,13 +551,21 @@ def test_private_classification_writer_survives_through_seal_commit(service, mon
         assert db.in_transaction
         with closing(sqlite3.connect(paths.get_sqlite_state_path().as_uri()+'?mode=ro',uri=True)) as reg:
             receipt = json.loads(reg.execute('SELECT value_json FROM state_meta WHERE key=?',(cut.PHASE_KEY,)).fetchone()[0])
-        assert receipt['phase'] == 'main' and receipt['file'] == [path.stat().st_dev,path.stat().st_ino]
+        assert receipt['phase'] == 'main' and receipt['file'] == cut.committed_preimage(db)
         events.append(('seal',db))
         install(db,identity)
     monkeypatch.setattr(cut,'_connect',traced)
     monkeypatch.setattr(cut,'released_shape',shape)
     monkeypatch.setattr(cut,'_seal_private',seal)
+    if late:
+        before = path.read_bytes()
+        with pytest.raises(cut.CutoverNotReady):
+            verified()
+        assert path.read_bytes() == before and not events
+        return
     assert verified().private == path
+    reader_event, *events = events
+    assert reader_event[0] == 'shape' and reader_event[1] is not events[0][1]
     phases = [event for event,db in events if event in ('open','BEGIN','shape','seal','ALTER','COMMIT','ROLLBACK')]
     assert phases == ['open','BEGIN','shape','seal',*['ALTER']*len(cut.ns.TABLES),'COMMIT']
     assert len({id(db) for _,db in events}) == 1
@@ -598,18 +632,60 @@ def test_recovery_never_opens_a_replacement_for_the_witnessed_file(service, monk
         verified()
 
 
+def test_different_cut_private_is_not_servable(prepare_moved_device, tagged_device_seed, tmp_path, monkeypatch):
+    from config.v2_config import V2Config
+    from tests.fixtures.device_fresh_paired import started_pair
+
+    first = prepare_moved_device('pair')
+    other = tmp_path / 'other-instance'
+    shutil.copytree(tagged_device_seed('pair'), other)
+    with monkeypatch.context() as m:
+        m.setenv('AVIBE_HOME', str(other))
+        with started_pair(m, V2Config.load(), test_root=tmp_path) as second:
+            assert second.cut != first.cut
+    assert not any(second.private.with_name(second.private.name + s).exists() for s in ('-wal','-journal'))
+    first.private.rename(first.private.with_suffix('.kept'))
+    shutil.copy2(second.private, first.private)
+    before = first.private.read_bytes()
+    with closing(sqlite3.connect(first.main.as_uri() + '?mode=ro', uri=True)) as db:
+        db.execute('BEGIN')
+        with pytest.raises(cut.CutoverNotReady):
+            cut.open_paired_source(db)
+    assert first.private.read_bytes() == before
+
+
+def test_fresh_handoff_refuses_changed_unsealed_input(service, released_empty_file):
+    path = released_empty_file()
+    main_seal()
+    service.close()
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute('INSERT INTO push_attempts VALUES(?,?)', ('changed', 'now'))
+    assert not path.with_name(path.name + '-journal').exists()
+    before = path.read_bytes()
+    with closing(sqlite3.connect(paths.get_sqlite_state_path())) as reg:
+        reg.execute('BEGIN')
+        with pytest.raises(cut.CutoverNotReady):
+            cut.open_paired_source(reg)
+    with CutoverUILease() as gate, admitted(gate):
+        with pytest.raises(cut.CutoverNotReady):
+            verified()
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize('late_private', [False, True])
 def test_restart_after_main_observes_actual_private_root(service, late_private, released_empty_file):
     main_seal()
     assert not mobile_store_path().exists()
     if late_private:
-        released_empty_file()
-    s = verified()
-    assert (s.private is not None) == late_private
-    if late_private:
-        assert s.private == mobile_store_path()
+        path = released_empty_file()
+        before = path.read_bytes()
+        with pytest.raises(cut.CutoverNotReady):
+            verified()
+        assert path.read_bytes() == before
+        return
     else:
-        assert mobile_store_path().is_dir()
+        s = verified()
+        assert s.private is None and mobile_store_path().is_dir()
         assert not (s.baseline / 'private.sqlite3').exists()
         with pytest.raises(cut.CutoverNotReady):
             s.mobile_store()
@@ -673,7 +749,11 @@ def test_resolver_uses_only_borrowed_wal_snapshot(service, monkeypatch, released
         with engine.connect() as live:
             live.exec_driver_sql('BEGIN')
             db = live.connection.driver_connection
-            monkeypatch.setattr(sqlite3, 'connect', lambda *a, **k: pytest.fail('opened SQLite'))
+            connect = sqlite3.connect
+            def private_only(filename, *args, **kw):
+                assert filename == source.private.as_uri() + '?mode=ro' and kw['uri']
+                return connect(filename, *args, **kw)
+            monkeypatch.setattr(sqlite3, 'connect', private_only)
             writes = (sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE)
             db.set_authorizer(lambda action, *_: sqlite3.SQLITE_DENY if action in writes else sqlite3.SQLITE_OK)
             try:
@@ -700,7 +780,7 @@ def test_resolver_never_begins_or_reconnects_a_registry(service):
         cut.open_paired_source(reg)
 
 
-@pytest.mark.parametrize('damage', ['sealed', 'cut', 'digest', 'manifest', 'epoch', 'main-id', 'private-id', 'lost', 'registered'])
+@pytest.mark.parametrize('damage', ['sealed', 'cut', 'digest', 'manifest', 'epoch', 'half-layout', 'private-id', 'lost', 'registered'])
 def test_resolver_does_not_recover_missing_or_mismatched_state(service, damage, released_empty_file):
     if damage != 'registered':
         released_empty_file()
@@ -720,7 +800,7 @@ def test_resolver_does_not_recover_missing_or_mismatched_state(service, damage, 
             db.execute("INSERT INTO state_meta VALUES('device_channel_queue_incarnation_v1','\"fixture\"','0')")
         else:
             field, value = {'sealed':('phase','sealed'), 'digest':('manifest','a'*64), 'cut':('cut','b'*32),
-                            'main-id':('main_file',[0,0]), 'private-id':('file',[0,0])}[damage]
+                            'half-layout':('file',None), 'private-id':('file',[0,0])}[damage]
             record[field] = value
             db.execute('UPDATE state_meta SET value_json=? WHERE key=?', (json.dumps(record), *key))
         db.commit()
@@ -752,7 +832,11 @@ def test_absent_resolver_and_existing_handle_do_not_touch_the_constructor(servic
         lock.unlink()
         before = entries()
         with monkeypatch.context() as m:
-            m.setattr(sqlite3, 'connect', lambda *a, **k: pytest.fail('opened SQLite'))
+            connect = sqlite3.connect
+            def lazy_only(filename, *args, **kw):
+                assert filename == new.path.as_uri() + '?mode=ro' and kw['uri']
+                return connect(filename, *args, **kw)
+            m.setattr(sqlite3, 'connect', lazy_only)
             assert cut.open_paired_source(reg).mobile_store().path == new.path
         assert entries() == before
         new.path.rename(new.path.with_suffix('.kept'))
@@ -797,6 +881,11 @@ def test_unregistered_zero_file_is_reclassified_at_private_commit(service, late,
     assert path.stat().st_size == 0
     if late == 'initialized':
         released_empty_file(fill_zero=True)
+        before = path.read_bytes()
+        with pytest.raises(cut.CutoverNotReady):
+            verified()
+        assert path.read_bytes() == before
+        return
     elif late == 'invalid':
         path.write_bytes(b'fixture-incomplete')
         with pytest.raises(cut.CutoverNotReady, match='Preserve both stores'):

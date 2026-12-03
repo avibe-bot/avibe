@@ -265,8 +265,6 @@ def _read_cut_state(*, timeout) -> str:
             record = cut._phase(db)  # The same bounded receipt parser used by recovery.
         except (admission.CutoverNotReady, TypeError, ValueError, RecursionError) as exc:
             raise InvalidCutoverState('Malformed device storage cut receipt') from exc
-        if record['main_file'] != [info.st_dev, info.st_ino]:
-            raise InvalidCutoverState('Device storage cut receipt names a different registry')
         phase = record['phase']
         if phase == 'paired':
             cut.require_completed_main(db)  # A completed cut does not depend on today's Health store.

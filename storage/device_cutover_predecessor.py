@@ -5,6 +5,8 @@ DDL, copy owner rows, or use a version header alone as evidence of a store.
 """
 from contextlib import closing
 from functools import lru_cache
+import hashlib
+import json
 import sqlite3
 
 from storage.device_private_namespace import BASE, HISTORY
@@ -24,6 +26,27 @@ def _templates():
     with closing(sqlite3.connect(':memory:')) as db:
         install_mobile_schema(db)
         return base, _objects(db)
+
+
+def committed_preimage(db):
+    """Hash the opened released snapshot, independent of its pages and journal mode."""
+    if not db.in_transaction:
+        raise ValueError('preimage requires a pinned SQLite transaction')
+    digest = hashlib.sha256(b'avibe:released-health-snapshot:1\n')
+
+    def emit(record):
+        # JSON escapes text (including NUL/newlines); only SQL BLOBs produce an object.
+        line = json.dumps(record, ensure_ascii=True, separators=(',', ':'), default=lambda b: {'blob': b.hex()})
+        digest.update(line.encode('ascii') + b'\n')
+
+    emit([db.execute('PRAGMA user_version').fetchone()[0], db.execute('PRAGMA application_id').fetchone()[0]])
+    for kind, name, table, sql in db.execute('SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name'):
+        emit(['schema', kind, name, table, sql])
+        if kind == 'table':  # All admitted release profiles have ordinary rowid tables.
+            quoted = '"' + name.replace('"', '""') + '"'
+            for row in db.execute(f'SELECT rowid,* FROM {quoted} ORDER BY rowid'):
+                emit(['row', *row])
+    return digest.hexdigest()
 
 
 def released_shape(db):

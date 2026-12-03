@@ -149,7 +149,7 @@ def seal_empty(conn, cfg, revision, parent):
         raise DeviceDataAppeared()
     for table in MAIN_TABLES:
         db.execute(f'ALTER TABLE {table} RENAME TO {cut.PREFIX}{table}')
-    record = dict(cut=secrets.token_hex(16), phase='main', empty_move=True, file=None, main_file=list(binding.identity), **publication)
+    record = dict(cut=secrets.token_hex(16), phase='main', empty_move=True, file=None, **publication)
     cut._record(db, record)
     advance_compatibility_epoch(conn, after)
     binding.check()
@@ -187,7 +187,7 @@ def resume_empty(registry):
             if not released_health_absent(binding.path) and not record.get('empty_move'):
                 if not old.is_dir() or cut._absent(old, record['cut'], install=False) is not None:
                     return False
-            cut._require(record['main_file'] == list(binding.identity) and boundary is not None
+            cut._require(boundary is not None
                          and db.execute('SELECT version_num FROM alembic_version').fetchall() == [(boundary.revision,)]
                          and read_compatibility_epoch(db) == cut_epoch(boundary))
             cut._main_names(db)
@@ -211,7 +211,7 @@ def finish_empty(binding, sealed):
         cut._require(cut._phase(db) == record and not cut._registered(db) and
                      read_compatibility_epoch(db) == epoch and
                      [r[0] for r in db.execute('SELECT version_num FROM alembic_version')] == [revision])
-        cut._require(record['file'] is None and record['main_file'] == list(binding.identity) and not any(
+        cut._require(record['file'] is None and not any(
             db.execute(f'SELECT 1 FROM {cut.PREFIX}{name} LIMIT 1').fetchone() for name in MAIN_TABLES))
         # Never open, move, or unlink a released file. The writer's committed
         # absence observation authorizes a main-only slice, not this late file.

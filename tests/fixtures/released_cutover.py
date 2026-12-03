@@ -198,7 +198,12 @@ def exercise(home, role, guard=None):
         assert not runtime.current_process_owns_service_instance()
         with closing(sqlite3.connect(paths.get_sqlite_state_path().as_uri()+'?mode=ro', uri=True)) as db:
             db.execute('BEGIN')
-            sqlite3.connect = lambda *a, **k: sys.exit('resolver opened SQLite')
+            connect = sqlite3.connect
+            private = mobile_store.mobile_store_path().as_uri() + '?mode=ro'
+            def private_reader(filename, *args, **kw):
+                assert filename == private and kw['uri'], 'resolver opened outside the witnessed private reader'
+                return connect(filename, *args, **kw)
+            sqlite3.connect = private_reader
             source = cut.open_paired_source(db)
             assert (source.existing_store() is None) == (source.private is None)
         return

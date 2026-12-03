@@ -164,6 +164,8 @@ def _queue_id(reg):
 def _file_id(source=None):
     path = existing_mobile_store_path(source=source)
     if path is not None:
+        if source is not None:
+            return source.cut
         st = path.stat()
         return [st.st_dev, st.st_ino]
     return None
@@ -184,7 +186,8 @@ def begin_erase(reg, *, caller, session=None, source=None):
     existing = pending(reg)
     if existing is not None:
         return existing
-    identity, incarnation = _file_id(source), _queue_id(reg)
+    incarnation = _queue_id(reg)
+    identity = source.cut if source is not None and incarnation is not None else _file_id(source)
     # A lost registered file is not an empty root. Its durable queue id
     # remains a recovery witness: fence now, and wait for that file to return.
     intent = dict(nonce=secrets.token_hex(16), file=identity, queue=incarnation, caller=caller, session=session,
@@ -265,8 +268,13 @@ def _purge(store, intent, registered_queue, *, transfer_started=None):
 
 
 def _verified_store(frozen_file, registered_queue, source=None):
-    path = existing_mobile_store_path(source=source)
-    if path is None or (frozen_file is not None and frozen_file != _file_id(source)):
+    if source is not None:
+        if frozen_file != source.cut:
+            raise MobileError('private_storage_unavailable', 503)
+        # The caller checks the seal and registered queue inside the destructive transaction.
+        return source.mobile_store()
+    path = existing_mobile_store_path()
+    if path is None or (frozen_file is not None and frozen_file != _file_id()):
         raise MobileError('private_storage_unavailable', 503)
     # An existing-only writer may initialize or migrate the file. Check it read-only first.
     with closing(open_mobile_reader(path, source=source)) as db:
@@ -275,7 +283,7 @@ def _verified_store(frozen_file, registered_queue, source=None):
         days = getattr(db, 'private_tables', {}).get('health_days', 'health_days')
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (days,)).fetchone():
             raise MobileError('private_storage_unavailable',503)
-    return source.mobile_store() if source is not None else MobileStore(existing_only=True)
+    return MobileStore(existing_only=True)
 
 
 def finish_erase(expected, *, source=None, open_source=None):
@@ -293,7 +301,8 @@ def finish_erase(expected, *, source=None, open_source=None):
                      and datetime.fromisoformat(intent['at']).tzinfo is not None
                      and (intent['queue'] is None or links.usable_epoch(intent['queue']))
                      and isinstance(intent['caller'], str) and (intent['session'] is None or isinstance(intent['session'],str))
-                     and (intent['file'] is None or isinstance(intent['file'], list) and len(intent['file']) == 2
+                     and (intent['file'] is None or isinstance(intent['file'], str) and links.usable_epoch(intent['file'])
+                          or isinstance(intent['file'], list) and len(intent['file']) == 2
                           and all(type(n) is int and n >= 0 for n in intent['file'])))
         except (TypeError, ValueError, RecursionError, KeyError):
             valid = False
@@ -361,14 +370,14 @@ def withdraw(reg, owner, *, scope, device=None, session=None, caller='devices', 
     source_device = src.grant.device if src.grant else src.legacy['device'] if src.legacy else None
     mid = src.prior_mobile if src.grant or src.legacy else None
     identity = _queue_id(reg)
-    cut = frozen_file = None
+    cut = None
     if open_source is not None:
         if src.grant is not None and identity is not None:
             # The exact grant and queue are already in main. Record the debt
             # even on private loss; this receipt is NOT a private capability.
             from storage.device_cutover import CutoverNotReady, completed_main_generation
             try:
-                cut, frozen_file = completed_main_generation(reg)
+                cut = completed_main_generation(reg)
             except CutoverNotReady:
                 raise MobileError('private_storage_unavailable',503) from None
         else:
@@ -392,7 +401,7 @@ def withdraw(reg, owner, *, scope, device=None, session=None, caller='devices', 
         # No later Health work may enter this root until this exact decision is
         # settled. Schedule still uses the same queue independently.
         intent = dict(nonce=secrets.token_hex(16), scope=list(scope), queue=identity,
-                      file=frozen_file if cut else _file_id(source), mobile=mid, owner=owner.subject if owner else None,
+                      file=cut or _file_id(source), mobile=mid, owner=owner.subject if owner else None,
                       grant=json.loads(src.grant.identity) if src.grant else None,
                       digest=unindexed[1] if unindexed else src.legacy['digest'] if src.legacy else None,
                       session=session, caller=caller)

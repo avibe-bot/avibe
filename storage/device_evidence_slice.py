@@ -150,15 +150,12 @@ def manifest(raw, cut, present, *, sealed_epoch):
           and type(value['version']) is int and value['version'] == fmt.VERSION and value['cut'] == cut
           and value['layout'] == ('present' if present else 'witnessed-empty'))
     source = value['source']
-    check(isinstance(source, dict) and set(source) == {'main','private','epoch','revisions','private_version'})
-    for role in ('main', 'private') if present else ('main',):
-        ident = source[role]
-        check(isinstance(ident,list) and len(ident)==2 and all(type(n) is int and n>=0 for n in ident))
+    check(isinstance(source, dict) and set(source) == {'epoch','revisions','private_version'})
     from storage.device_private_namespace import VERSION as private_version
     check(type(source['epoch']) is int and source['epoch']==sealed_epoch and isinstance(source['revisions'],list)
           and bool(source['revisions']) and all(isinstance(v,str) and v for v in source['revisions']))
     check((type(source['private_version']) is int and source['private_version']==private_version) if present
-          else source['private'] is None and source['private_version'] is None)
+          else source['private_version'] is None)
     images = value['images']
     check(isinstance(images, dict) and set(images) == ({'main','private'} if present else {'main'}))
     for role, image in images.items():

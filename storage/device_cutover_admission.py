@@ -116,6 +116,8 @@ class CutoverAdmissionGuard:
     _location: tuple
     _registry: RegistryBinding
     _registries: set = field(default_factory=set, repr=False)
+    # Only this uninterrupted handoff may veto a path swap before the SQLite open.
+    _private_pins: dict = field(default_factory=dict, repr=False)
 
     def require_live(self) -> None:
         # Do not ask a supplied object to attest to itself. Only the handoff's

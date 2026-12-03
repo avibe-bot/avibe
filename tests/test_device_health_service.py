@@ -74,7 +74,7 @@ def test_unavailable_registered_root_is_not_empty_and_cannot_be_replaced(phones,
     with retire.writer() as reg:
         if loss == 'before-intent':
             path.rename(held)
-        frozen = retire.begin_erase(reg,caller='local')
+        frozen = retire.begin_erase(reg,caller='local',source=store.source)
     if loss != 'before-intent':
         path.rename(held)
     if loss == 'unreadable':
@@ -95,6 +95,31 @@ def test_unavailable_registered_root_is_not_empty_and_cannot_be_replaced(phones,
     assert not values(store)
 
 
+def test_pending_clear_checks_the_private_writer_it_uses(phones, monkeypatch):
+    from storage import device_cutover as cut
+    from storage.mobile_store import MobileStore
+
+    store, add = phones
+    connect(add('owner', 'clear').enroll(), invocation(), ['steps'])
+    assert values(store)
+    with retire.writer() as reg:
+        intent = retire.begin_erase(reg, caller='local', source=store.source)
+    checked, erased = [], []
+    check, revoke = cut._check_private, MobileStore.revoke_locked
+    def witness(db, generation):
+        check(db, generation)
+        if generation == store.source.cut and db.in_transaction:
+            checked.append(db)
+    def erase(self, db, **kwargs):
+        assert db.in_transaction and any(conn is db for conn in checked)
+        erased.append(db)
+        return revoke(self, db, **kwargs)
+    monkeypatch.setattr(cut, '_check_private', witness)
+    monkeypatch.setattr(MobileStore, 'revoke_locked', erase)
+    retire.finish_erase(intent, open_source=invocation().open_source)
+    assert len(erased) == 1 and not values(store)
+
+
 def test_withdrawal_identifies_a_restored_file_before_opening_it_for_write(phones):
     import json
     store, add = phones
@@ -112,7 +137,7 @@ def test_withdrawal_identifies_a_restored_file_before_opening_it_for_write(phone
             assert obligation
             frozen = json.loads(obligation)
             assert frozen['cut'] == store.source.cut and frozen['queue']
-            assert frozen['file'] == list(store.identity)
+            assert frozen['file'] == store.source.cut
         path.touch()  # The registered path exists again, but this is not its queue.
         with pytest.raises(MobileError, match='private_storage_unavailable'):
             retire.finish_withdrawal(obligation, open_source=invocation().open_source)
@@ -778,7 +803,7 @@ def test_erase_fences_unspent_legacy_and_unactivated_channel_work(phones,prior):
         def retry():
             p.consume(sheet,['steps'],approval)
     with retire.writer() as reg:
-        frozen = retire.begin_erase(reg,caller='local')
+        frozen = retire.begin_erase(reg,caller='local',source=store.source)
     with pytest.raises(MobileError):
         retry()
     retire.finish_erase(frozen, open_source=invocation().open_source)
@@ -969,7 +994,7 @@ def test_recovery_retries_one_erase_and_preserves_audits(phones, monkeypatch, cu
         with store.transaction(read_only=True) as db:
             prior = [tuple(r) for r in db.execute('SELECT * FROM accesses ORDER BY id')]
         with retire.writer() as reg:
-            intent = retire.begin_erase(reg,caller='cut')
+            intent = retire.begin_erase(reg,caller='cut',source=store.source)
         assert proof.local_result(lambda *_: pytest.fail('cached result during erase')) is None
         with monkeypatch.context() as m:
             obj, method = (MobileStore, 'revoke_locked') if cut == 'before_private_commit' else (retire, '_purge')
@@ -1007,10 +1032,10 @@ def test_erase_old_worker_cannot_clear_reconnected_history(phones):
     with pytest.raises(MobileError,match='invalid_payload'):
         devices.erase_health(ctx,device=phone.device)
     with retire.writer() as db:
-        frozen = retire.begin_erase(db,caller='local')
+        frozen = retire.begin_erase(db,caller='local',source=store.source)
     assert values(store)
     with retire.writer() as db:
-        assert retire.begin_erase(db,caller='another') == frozen
+        assert retire.begin_erase(db,caller='another',source=store.source) == frozen
     with pytest.raises(MobileError):
         phone.upload(old,2,['steps'])
     retire.finish_erase(frozen, open_source=invocation().open_source)

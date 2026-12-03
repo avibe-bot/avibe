@@ -1891,10 +1891,15 @@ def schema_gap_after_upgrade(tag: str) -> tuple[str | None, dict[str, str], dict
 
         short, refused = _seed_released_home(tag, db_path)
         private = db_path.parent / 'mobile' / 'mobile.sqlite3'
-        original = private.stat() if private.exists() else None
+        expected_file = None
+        if private.exists():
+            from storage.device_cutover_predecessor import committed_preimage
+            with closing(sqlite3.connect(private.as_uri() + '?mode=ro', uri=True)) as prior:
+                prior.execute('BEGIN')
+                expected_file = committed_preimage(prior)
         tables = table_names(db_path)
         with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)) as db:
-            needs_guard = original is not None or any(
+            needs_guard = expected_file is not None or any(
                 table in tables and db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone()
                 for table in ('system_schedule_operations', 'system_schedule_attempts', 'device_health_links')
             )
@@ -1915,7 +1920,6 @@ def schema_gap_after_upgrade(tag: str) -> tuple[str | None, dict[str, str], dict
             require_completed_main(db, path=db_path)
             record = json.loads(db.execute('SELECT value_json FROM state_meta WHERE key=?', (PHASE_KEY,)).fetchone()[0])
         if needs_guard:
-            expected_file = [original.st_dev, original.st_ino] if original is not None else None
             if record['file'] != expected_file or record.get('empty_move'):
                 raise MigrationGuardError(f'{tag}: seeded device data did not take the verified guarded move')
         elif record.get('empty_move') is not True or os.path.lexists(root / 'runtime/device-handoff.json'):

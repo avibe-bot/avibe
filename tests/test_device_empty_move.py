@@ -245,13 +245,13 @@ finally:
         db.execute('BEGIN')
         after = cut._phase(db)
         assert after['phase'] == 'paired' and after['cut'] == before['cut']
-        for key in ('stage', 'stage_id', 'manifest'):
+        for key in ('stage', 'manifest'):
             if key in before:
                 assert after[key] == before[key]
         marker = registry.parent / 'mobile' / 'mobile.sqlite3' / after['cut']
         assert marker.is_file() and marker.read_bytes() == b''
         baseline = marker.parent.parent / after['stage']
-        assert (baseline.stat().st_dev, baseline.stat().st_ino) == tuple(after['stage_id'])
+        assert cut._digest(baseline / 'manifest') == after['manifest']
         assert not os.path.samefile(baseline, marker.parent)
 
 
@@ -325,7 +325,7 @@ def test_empty_publication_capability_at_service_start(tmp_path, monkeypatch, un
                         record = cut._phase(db)
                         assert record['publication'] == 'retained-baseline' and record['phase'] == 'paired'
                         assert source.baseline.name == record['stage'] and source.existing_store() is None
-                        assert source.baseline.stat().st_ino == record['stage_id'][1]
+                        assert cut._digest(source.baseline / 'manifest') == record['manifest']
                         assert read_compatibility_epoch(db) == 4
                         if attempt == 2:
                             assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20991231_9999',)]
@@ -566,6 +566,77 @@ def test_retained_service_waits_only_for_populated_home(tmp_path, monkeypatch, t
     finally:
         if runtime.current_process_owns_service_instance():
             runtime.release_service_instance_lock()
+
+
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('kind,edge', [('empty','paired'), ('populated','paired'),
+                                       ('populated','before-seal'), ('populated','after-seal')])
+def test_copied_home_resumes_its_cut(tmp_path, monkeypatch, tagged_device_seed, kind, edge):
+    import os
+    import shutil
+    import subprocess
+    import sys
+    from pathlib import Path
+    from tests.test_device_health_release_compat import phone_env
+
+    original, restored = tmp_path / 'original', tmp_path / 'restored'
+    original.mkdir(mode=0o700)
+    home = original / 'instance'
+    if kind == 'populated':
+        shutil.copytree(tagged_device_seed('pair'), home)
+    else:
+        monkeypatch.setenv('AVIBE_HOME', str(home))
+        V2Config.default().save()
+    code = '''
+import os, sqlite3, sys
+from contextlib import closing
+from pathlib import Path
+import main
+from config import paths
+from config.v2_config import V2Config
+from storage import device_cutover as cut
+from storage.importer import ensure_sqlite_state
+from vibe import device_cutover_handoff as handoff, device_update_hold
+edge, kind, operation = sys.argv[1:]
+handoff.processes.psutil.pids = lambda: [os.getpid()]
+if operation == 'move' and edge != 'paired':
+    commit = cut._commit_private
+    def boundary(db, generation, guard):
+        if edge == 'after-seal': commit(db, generation, guard)
+        os._exit(73)
+    cut._commit_private = boundary
+if operation == 'restore':
+    if edge == 'after-seal':
+        cut._seal_private = lambda *_: sys.exit('already committed seal was rewritten')
+    # Simulate the new mount number consistently in pathname and opened-handle pins.
+    def moved(fn):
+        def inspect(*args, **kw):
+            st = fn(*args, **kw)
+            fields = list(st)
+            fields[2] += 10000
+            return os.stat_result(fields, {k: getattr(st,k) for k in ('st_atime_ns','st_mtime_ns','st_ctime_ns')})
+        return inspect
+    os.stat, os.lstat, os.fstat = (moved(f) for f in (os.stat, os.lstat, os.fstat))
+with main._shipping_preparation() as prepare: prepare(V2Config.load())
+ensure_sqlite_state()
+assert handoff.cut_state() == 'paired'
+if operation == 'restore' and edge == 'paired':
+    assert not handoff._status_path().exists() and device_update_hold.update_hold() is None
+with closing(sqlite3.connect(paths.get_sqlite_state_path().as_uri()+'?mode=ro', uri=True)) as reg:
+    reg.execute('BEGIN')
+    src = cut.open_paired_source(reg)
+    if kind == 'empty': assert src.existing_store() is None
+    else:
+        with src.mobile_store().transaction(read_only=True) as db:
+            assert db.execute("SELECT item FROM health_days WHERE day='2026-11-17' AND metric='steps'").fetchone()
+'''
+    def start(root, operation):
+        return subprocess.run([sys.executable, '-B', '-c', code, edge, kind, operation],
+                              env=phone_env(root), cwd=Path(__file__).resolve().parents[1], timeout=90).returncode
+    assert start(original, 'move') == (0 if edge == 'paired' else 73)
+    subprocess.run(['cp','-a',str(original),str(restored)], check=True)
+    assert not os.path.samefile(home / 'state/vibe.sqlite', restored / 'instance/state/vibe.sqlite')
+    assert start(restored, 'restore') == 0
 
 
 @pytest.mark.no_sqlite_template
