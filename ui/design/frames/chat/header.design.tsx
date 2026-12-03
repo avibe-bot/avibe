@@ -8,21 +8,33 @@ import type { SessionActionDescriptor } from '@/components/workbench/sessionActi
 import type { AnnotationState } from '@/components/workbench/useShowPageAnnotation';
 
 import { IOS_APP_CAPABILITIES } from '../../shell/fixtures';
+import { team, teamFixtures } from '../../shell/teamFixtures';
 import { frames } from '../../frame';
 import { demoAgents } from '../agents/fixtures';
 import { chatFixtures, chatSession, withChatProviders } from './fixtures';
 
 const noop = () => {};
+const [, cso] = team;
+const safariShowPageFixtures = () => {
+  const base = chatFixtures();
+  return {
+    ...base,
+    ...teamFixtures,
+    api: { ...base.api, ...teamFixtures.api },
+    unreadBySession: { ses_main: 5 },
+    mobileSafari: true,
+  };
+};
 
 // The session menu's trigger shows when the session has actions; the menu itself opens on a click.
 const sessionActions: SessionActionDescriptor[] = [
   { id: 'pin', group: 'organize', icon: Pin, label: '置顶', onSelect: noop },
 ];
 
-const header = (options: { title?: string; showPageMode?: boolean; annotation?: AnnotationState | null }) => () =>
+const header = (options: { id?: string; title?: string; showPageMode?: boolean; annotation?: AnnotationState | null }) => () =>
   withChatProviders(
     <ChatHeaderBar
-      session={chatSession({ title: options.title ?? 'Q3 发布看板' })}
+      session={chatSession({ id: options.id, title: options.title ?? 'Q3 发布看板' })}
       agents={demoAgents}
       defaultAgentName="vibey"
       onPatch={noop}
@@ -135,6 +147,24 @@ const designFrames = frames([
     status: 'shipped',
     fixtures: { ...chatFixtures(), nativeShell: IOS_APP_CAPABILITIES },
     render: header({ showPageMode: true, annotation: smart }),
+  },
+  {
+    name: 'phone-safari-show-page',
+    title: '会话头部 · iOS Safari · Show Page · 390px 隐藏安装胶囊保留伙伴头像与名称',
+    width: 390,
+    height: 56,
+    status: 'shipped',
+    fixtures: safariShowPageFixtures(),
+    render: header({ id: cso.session_id, title: cso.display_name, showPageMode: true, annotation: off }),
+  },
+  {
+    name: 'wide-safari-show-page',
+    title: '会话头部 · iOS Safari · Show Page · 680px 宽屏显示安装胶囊',
+    width: 680,
+    height: 56,
+    status: 'shipped',
+    fixtures: safariShowPageFixtures(),
+    render: header({ id: cso.session_id, title: cso.display_name, showPageMode: true, annotation: off }),
   },
 ]);
 
