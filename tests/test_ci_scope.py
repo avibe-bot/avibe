@@ -113,7 +113,7 @@ def test_mode_declares_exact_coverage_even_for_docs(mode):
 def fixture(mode, gate, paths=("ui/src/App.tsx",)):
     plan = make_plan(mode, scope(*paths))
     jobs = FAST | PR_TESTS | HEAVY | GATES.keys() if gate == "master-full-backstop" else GATES[gate]
-    shards = unit_shards(False)
+    shards = unit_shards(mode=mode)
     needs = {
         "changes": {
             "result": "success",
@@ -208,11 +208,11 @@ def test_real_unit_matrix_evidence_count_matches_pr_and_master():
     from scripts.ci_scenario_evidence import matrix_size
 
     job = workflow()['jobs']['unit-test-shards']
-    assert matrix_size(job, mode='PR') == 16
-    assert matrix_size(job, mode='MASTER_FULL') == 32
+    assert matrix_size(job, mode='PR') == 15
+    assert matrix_size(job, mode='MASTER_FULL') == 24
 
 
-def test_master_unit_shards_route_16_per_python_and_rollups_reject_missing_or_duplicate_shards(tmp_path):
+def test_master_unit_shards_route_12_per_python_and_rollups_reject_missing_or_duplicate_shards(tmp_path):
     output = tmp_path / "output"
     env = {
         **os.environ,
@@ -232,34 +232,34 @@ def test_master_unit_shards_route_16_per_python_and_rollups_reject_missing_or_du
     assert routed["mode"] == "MASTER_FULL"
     assert routed["portfolio"] == "false"
     assert json.loads(routed["unit_python"]) == ["3.12", "3.15"]
-    assert json.loads(routed["unit_shards"]) == list(range(16))
-    assert json.loads(routed["unit_total"]) == [16]
+    assert json.loads(routed["unit_shards"]) == list(range(12))
+    assert json.loads(routed["unit_total"]) == [12]
 
     for gate in ("unit-tests", "master-full-backstop"):
         _, needs = fixture("MASTER_FULL", gate)
         kwargs = {"event_name": "push", "ref": "refs/heads/master"}
         assert check_gate(gate, needs, **kwargs) == []
 
-        # Missing shard (15 shards instead of 16)
+        # Missing shard (11 shards instead of 12)
         missing = copy.deepcopy(needs)
-        missing["changes"]["outputs"]["unit_shards"] = json.dumps(list(range(15)))
+        missing["changes"]["outputs"]["unit_shards"] = json.dumps(list(range(11)))
         assert any("missing shard" in problem for problem in check_gate(gate, missing, **kwargs))
 
-        # Duplicate shard (same count 16, shard 0 repeated and shard 15 omitted)
+        # Duplicate shard (same count 12, shard 0 repeated and shard 11 omitted)
         dup = copy.deepcopy(needs)
-        dup["changes"]["outputs"]["unit_shards"] = json.dumps([0, *range(15)])
+        dup["changes"]["outputs"]["unit_shards"] = json.dumps([0, *range(11)])
         problems = check_gate(gate, dup, **kwargs)
         assert any("duplicate shard" in problem for problem in problems)
         assert any("missing shard" in problem for problem in problems)
 
-        # Extra shard (17 shards)
+        # Extra shard (13 shards)
         extra = copy.deepcopy(needs)
-        extra["changes"]["outputs"]["unit_shards"] = json.dumps(list(range(17)))
+        extra["changes"]["outputs"]["unit_shards"] = json.dumps(list(range(13)))
         assert any("unexpected shard" in problem for problem in check_gate(gate, extra, **kwargs))
 
         # Mismatched unit_total
         bad_total = copy.deepcopy(needs)
-        bad_total["changes"]["outputs"]["unit_total"] = json.dumps([15])
+        bad_total["changes"]["outputs"]["unit_total"] = json.dumps([11])
         assert any("unit_total" in problem for problem in check_gate(gate, bad_total, **kwargs))
 
         # Dropped Python 3.15 on master
@@ -271,6 +271,53 @@ def test_master_unit_shards_route_16_per_python_and_rollups_reject_missing_or_du
         forged_portfolio = copy.deepcopy(needs)
         forged_portfolio["changes"]["outputs"]["portfolio"] = "true"
         assert any("portfolio" in problem for problem in check_gate(gate, forged_portfolio, **kwargs))
+
+
+def test_pr_synchronize_workflows_cancel_superseded_runs_without_cancelling_master_or_dispatch():
+    workflows_dir = ROOT / ".github" / "workflows"
+    checked = []
+    for path in sorted(workflows_dir.glob("*.yml")):
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        triggers = data.get("on", data.get(True, {}))
+        if isinstance(triggers, str):
+            events = {triggers: None}
+        elif isinstance(triggers, list):
+            events = {name: None for name in triggers}
+        else:
+            events = dict(triggers)
+        if "pull_request" not in events:
+            continue
+        pr_cfg = events["pull_request"] or {}
+        types = pr_cfg.get("types") if isinstance(pr_cfg, dict) else None
+        # Label-only manual acceptance/capture workflows do not trigger on synchronize.
+        if types is not None and "synchronize" not in types:
+            continue
+        checked.append(path.name)
+        concurrency = data.get("concurrency")
+        assert isinstance(concurrency, dict), f"{path.name} must declare PR concurrency"
+        group = str(concurrency.get("group", ""))
+        assert (
+            "github.event.pull_request.number" in group or "github.ref" in group
+        ), f"{path.name} concurrency.group must be PR-scoped: {group!r}"
+        cancel = concurrency.get("cancel-in-progress")
+        if set(events) == {"pull_request"}:
+            assert cancel is True or cancel == "${{ github.event_name == 'pull_request' }}", (
+                f"{path.name} must cancel superseded PR runs: {cancel!r}"
+            )
+        else:
+            assert cancel in {
+                "${{ github.event_name == 'pull_request' }}",
+                "${{ github.ref != 'refs/heads/master' }}",
+            }, f"{path.name} must cancel only PR runs (never master/merge_group/dispatch): {cancel!r}"
+    assert {
+        "lint.yml",
+        "ui-browser-main-flow-smoke.yml",
+        "config-revision-native.yml",
+        "direct-transport.yml",
+        "direct-transport-release.yml",
+        "offline-relay-interop.yml",
+        "solana-nonce-recipe.yml",
+    } <= set(checked)
 
 
 def test_design_fixture_and_added_reserved_names_remain_covered():
@@ -416,7 +463,9 @@ def test_real_scope_cli_routes_docs_and_advisory_ios_from_the_same_git_diff(tmp_
     assert routed['portfolio'] == 'true' and routed['sensitive'] == str(bool(extras)).lower()
     assert routed['docs_only'] == str(docs).lower()
     assert {k for k, v in json.loads(routed['dispatch_jobs']).items() if v == 'run'} == expected_dispatch
-    assert json.loads(routed['unit_shards']) == list(range(24))
+    assert json.loads(routed['unit_shards']) == list(range(15))
+    assert json.loads(routed['unit_total']) == [15]
+    assert json.loads(routed['unit_python']) == ['3.12']
     assert routed['advisory_ios'] == 'skip'
     assert outputs['native_path_receipt'] == ''
     if 'ios-shell' in extras:
@@ -884,7 +933,16 @@ def test_portfolio_aggregate_rejects_missing_cancelled_skipped_or_red(gate):
     needs = {name: {'result': 'success'} for name in jobs}
     if gate == 'sensitive-proof':
         needs.update({name: {'result': 'skipped'} for name in GATES})
-    needs['changes'] = {'result': 'success', 'outputs': {'portfolio': 'true', 'dispatch_jobs': json.dumps(dispatch)}}
+    needs['changes'] = {
+        'result': 'success',
+        'outputs': {
+            'portfolio': 'true',
+            'dispatch_jobs': json.dumps(dispatch),
+            'unit_shards': json.dumps(unit_shards(True)),
+            'unit_total': json.dumps([len(unit_shards(True))]),
+            'unit_python': json.dumps(unit_python_versions('PR')),
+        },
+    }
     assert set(workflow()['jobs'][gate]['needs']) == set(needs)
     verify(gate, needs)
     for status in ('failure', 'cancelled', 'skipped', ''):
@@ -892,6 +950,17 @@ def test_portfolio_aggregate_rejects_missing_cancelled_skipped_or_red(gate):
             verify(gate, {**needs, min(jobs): {'result': status}})
     with pytest.raises(ValueError):
         verify(gate, {k: v for k, v in needs.items() if k != min(jobs)})
+    if gate == 'fast-gate':
+        for key, bad_value in (
+            ('unit_shards', json.dumps(list(range(14)))),
+            ('unit_shards', json.dumps([0, *range(14)])),
+            ('unit_total', json.dumps([14])),
+            ('unit_python', json.dumps(['3.15'])),
+        ):
+            mutated = copy.deepcopy(needs)
+            mutated['changes']['outputs'][key] = bad_value
+            with pytest.raises(ValueError):
+                verify(gate, mutated)
 
 
 def test_check_results_never_accepts_absent_results():

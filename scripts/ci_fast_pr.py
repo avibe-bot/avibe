@@ -165,6 +165,7 @@ def _is_verified_docs_only_portfolio(outputs: dict, routed: dict) -> bool:
 
 def verify(gate: str, needs: dict) -> None:
     import json
+    from scripts.ci_scope import validate_unit_matrix
 
     changes = needs['changes']
     if changes['result'] != 'success':
@@ -188,3 +189,7 @@ def verify(gate: str, needs: dict) -> None:
             raise ValueError(f'Linux floor producer {job} was not selected')
         if needs[job]['result'] != expected:
             raise ValueError(f"{job}: {needs[job]['result']} (expected {expected})")
+    if gate == 'fast-gate' and routed.get('unit-test-shards') == 'run':
+        problems = validate_unit_matrix(outputs, mode='PR', portfolio=outputs['portfolio'] == 'true')
+        if problems:
+            raise ValueError('; '.join(problems))
