@@ -56,7 +56,7 @@ async def dial(route):
             max_queue=2,
             max_size=16 << 20,
         )
-    except (WebSocketException, OSError, ValueError, TimeoutError):
+    except (WebSocketException, OSError, ValueError, asyncio.TimeoutError):
         raise NotSent from None
 
 
@@ -112,7 +112,7 @@ async def negotiate(work, sock, routed_model):
         if frame["type"] != "native.ready":
             raise ValueError
         return Ready.read(frame, routed_model)
-    except (KeyError, TypeError, ValueError, RecursionError, WebSocketException, OSError, TimeoutError):
+    except (KeyError, TypeError, ValueError, RecursionError, WebSocketException, OSError, asyncio.TimeoutError):
         raise NotSent from None
 
 

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import asyncio
+from functools import wraps
 import json
 from types import SimpleNamespace
 from uuid import uuid4
@@ -216,6 +218,124 @@ async def exchange(client, hop, parent=None, items=("first",), *, grant=None):
     ) as response:
         assert response.status == 200, (response.status, await response.text())
         return [json.loads(line) for line in (await response.read()).splitlines()]
+
+
+@pytest.mark.asyncio
+async def test_native_io_does_not_own_hub_locks_and_transports_drain_before_reentry(engine, tmp_path, monkeypatch):
+    """Assert lock/lease order at actual request boundaries; no timing or deliberately stalled peers."""
+    from core.handlers.model_hub import native_gateway
+    from vibe.model_hub_runtime import native_responses_wire as wire
+
+    async with fixture_hub(tmp_path, monkeypatch) as hub, aiohttp.ClientSession() as client:
+        service = hub.service
+        adapter = service.adapter
+
+        class DrainableLock(asyncio.Lock):
+            async def acquire(self):
+                assert adapter._active_transports == 0, "a transport owner cannot wait on a drain lock"
+                return await super().acquire()
+
+        for owner, attr in ((service, "_mutation_lock"), (adapter, "_routing_lock")):
+            monkeypatch.setattr(owner, attr, DrainableLock())
+
+        def assert_unlocked():
+            assert not service._mutation_lock.locked() and not adapter._routing_lock.locked()
+
+        read = native_gateway.read_witness
+
+        @wraps(read)
+        def observed_witness(*args):
+            assert_unlocked()
+            return read(*args)
+
+        monkeypatch.setattr(native_gateway, "read_witness", observed_witness)
+
+        visited = set()
+
+        def observed(fn):
+            @wraps(fn)
+            async def call(*args, **kwargs):
+                assert_unlocked()
+                visited.add(fn.__name__)
+                return await fn(*args, **kwargs)
+
+            return call
+
+        for name in ("dial", "negotiate", "submit", "observe"):
+            monkeypatch.setattr(wire, name, observed(getattr(wire, name)))
+        hop = await launch(hub, claim(engine, "session_ownership", "turn_ownership"))
+        accept(engine, "turn_ownership")
+        _, result = await exchange(client, hop)
+        assert result["disposition"] == "committed" and visited == {"dial", "negotiate", "submit", "observe"}
+        assert adapter._transports_idle.is_set() and not adapter._engine_admission.leases
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["ready", "commit"])
+async def test_changed_projection_at_a_native_boundary_never_mints_parent(engine, tmp_path, monkeypatch, stage):
+    from vibe.model_hub_runtime import native_responses_wire as wire
+
+    async with fixture_hub(tmp_path, monkeypatch) as hub, aiohttp.ClientSession() as client:
+        hop = await launch(hub, claim(engine, "session_fence", "turn_fence"))
+        accept(engine, "turn_fence")
+
+        def rotate():
+            with hub.supervisor._lock:
+                hub.supervisor._next_generation_locked()
+
+        if stage == "ready":
+            negotiate = wire.negotiate
+
+            async def changed(*args):
+                ready = await negotiate(*args)
+                rotate()
+                return ready
+
+            monkeypatch.setattr(wire, "negotiate", changed)
+        else:
+            observe = wire.observe
+
+            async def changed(work, event_id, ready, parent, emit, check):
+                async def after_receipt():
+                    rotate()
+                    await check()
+
+                return await observe(work, event_id, ready, parent, emit, after_receipt)
+
+            monkeypatch.setattr(wire, "observe", changed)
+        result = (await exchange(client, hop))[-1]
+        expected = (
+            {"disposition": "not_sent", "require_fresh_grant": True} if stage == "ready" else {"disposition": "unknown"}
+        )
+        assert result == expected and len(hub.frames) == (0 if stage == "ready" else 1)
+        assert hub.service.adapter._transports_idle.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["dial", "ready"])
+async def test_asyncio_timeout_before_write_returns_native_not_sent(engine, tmp_path, monkeypatch, stage):
+    from vibe.model_hub_runtime import native_responses_wire as wire
+
+    async with fixture_hub(tmp_path, monkeypatch) as hub, aiohttp.ClientSession() as client:
+        hop = await launch(hub, claim(engine, "session_timeout", "turn_timeout"))
+        accept(engine, "turn_timeout")
+        if stage == "dial":
+
+            async def timeout(*args, **kwargs):
+                raise asyncio.TimeoutError()
+
+            monkeypatch.setattr(wire, "_NoRedirect", timeout)
+        else:
+            from websockets.asyncio.client import ClientConnection
+
+            async def timeout(*args, **kwargs):
+                raise asyncio.TimeoutError()
+
+            monkeypatch.setattr(ClientConnection, "recv", timeout)
+        expected = [{"disposition": "not_sent", "require_fresh_grant": True}]
+        assert await exchange(client, hop) == expected
+        assert await exchange(client, hop) == expected
+        assert not hub.frames and not hub.service.adapter._engine_admission.leases
 
 
 @pytest.mark.asyncio

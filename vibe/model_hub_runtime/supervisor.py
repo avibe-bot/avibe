@@ -445,6 +445,20 @@ class EngineSupervisor:
         manifest = self._generation.manifest_sha256 if self._generation is not None else None
         return projected_sources(manifest, sources)
 
+    def native_route_current(self, route: NativeRoute) -> bool:
+        """Non-waiting generation fence for the event-loop handoff after an off-thread snapshot.
+
+        Lifecycle work owns this lock while replacing the launch/config. A busy supervisor is not
+        evidence that the previous projection still serves this request. Never wait on it here.
+        """
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            return (self._connection is route.connection and self._is_running_locked()
+                    and route.launch == f"{self._native_launch}:{self._config_generation}")
+        finally:
+            self._lock.release()
+
     def native_route(self, source_id: str, model: str) -> NativeRoute | None:
         """Snapshot only: do not start or probe an old/stopped engine to discover capability."""
         with self._lock:

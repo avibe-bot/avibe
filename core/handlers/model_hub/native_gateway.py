@@ -118,22 +118,25 @@ class NativeGateway:
             or self.gateway.correlation.turn_speed(turn) is not None
         ):
             return None
+        witness = await run_owned_in_thread(
+            read_witness,
+            session,
+            turn,
+            data.get("delivery_id"),
+            getattr(context, "platform", None),
+            getattr(context, "user_id", None),
+        )
+        if witness is None:
+            return None
+        route = await run_owned_in_thread(supervisor.native_route, launch.source_id, launch.target_model)
+        if route is None:
+            return None
         async with service._mutation_lock, adapter._routing_lock:
-            route = await run_owned_in_thread(supervisor.native_route, launch.source_id, launch.target_model)
-            if route is None:
+            if not supervisor.native_route_current(route):
                 return None
-            witness = await run_owned_in_thread(
-                read_witness,
-                session,
-                turn,
-                data.get("delivery_id"),
-                getattr(context, "platform", None),
-                getattr(context, "user_id", None),
-            )
             source = self._source(launch.requested_model, route, launch.source_identity)
             if (
-                witness is None
-                or source is None
+                source is None
                 or self._live(token, turn) is None
                 or self.closed
                 or (turn not in self.launches and len(self.launches) >= 256)
@@ -268,28 +271,48 @@ class NativeGateway:
             def live():
                 return grant.authorized if self._owns(token, turn, grant) else None
 
-            async def recheck():
-                if await run_owned_in_thread(self._witness, grant.witness) != grant.witness or live() is None:
+            async def snapshot():
+                if await run_owned_in_thread(self._witness, grant.witness) != grant.witness:
                     raise NotSent
-
-            async def current_source():
                 route = await run_owned_in_thread(adapter.supervisor.native_route, binding.source, binding.model)
                 if (
                     route is None
                     or route.credential_ref != grant.credential_ref
                     or route.launch != binding.engine_generation
                     or route.routed_model != binding.routed_model
-                    or registry.turn_speed(turn) is not None
                 ):
-                    return None, None
-                return route, self._source(grant.requested, route, grant.identity)
+                    raise NotSent
+                return route
+
+            def validate(route):
+                if (
+                    live() is None
+                    or registry.turn_speed(turn) is not None
+                    or not adapter.supervisor.native_route_current(route)
+                ):
+                    raise NotSent
+                source = self._source(grant.requested, route, grant.identity)
+                if source is None:
+                    raise NotSent
+                return source
+
+            async def before_write():
+                # Encoding and READY are complete. Do not queue a retained transport behind a drain.
+                # No suspension between the final checks and initiation of the one physical write.
+                latest = await snapshot()
+                if service._mutation_lock.locked() or adapter._routing_lock.locked():
+                    raise NotSent
+                validate(latest)
 
             async def commit_check():
-                async with service._mutation_lock, adapter._routing_lock:
-                    _, source_now = await current_source()
-                    if source_now is None:
-                        raise NotSent
-                    await recheck()
+                # observe calls us only after a matched engine commit AND provider terminal. There
+                # is no more engine I/O. Release transport ownership before refreshing snapshots;
+                # a lifecycle drain never depends on a request waiting for its locks. Pool
+                # ownership continues through disposition.
+                release_transport()
+                # The engine receipt names the previous write, not a new admission. A snapshot
+                # comparison suffices here; each later write separately revalidates authority.
+                validate(await snapshot())
 
             async def emit(event):
                 nonlocal visible, usage
@@ -301,24 +324,21 @@ class NativeGateway:
                 await response.write(await run_owned_in_thread(_line, {"event": event}))
 
             try:
+                route = await snapshot()
                 async with service._mutation_lock, adapter._routing_lock:
-                    route, source = await current_source()
-                    if source is None or live() is None:
-                        terminal.hand_back()
-                        return _result(self._revoke(grant))
-                    await recheck()
+                    source = validate(route)
                     work = owned.enter_context(self.pool.turn(live, parent))
                     lease = adapter._engine_admission.retain()
-                    owned.callback(adapter._acquire_transport(lease))
+                    release_transport = adapter._acquire_transport(lease)  # idempotent on every exit
+                    owned.callback(release_transport)
                     lease.abort = lambda: self.pool.invalidate(binding.session)
                     gen = service._reserve_settlement_generation(source.id, source=source)
                     if not service.recovery.claim(source, gen):
                         raise NotSent
                     owned.callback(service.recovery.release, source.id, gen)
-                    if work.ready is None:
-                        work.bind_ready(await wire.negotiate(work, await wire.dial(route), route.routed_model))
-                    await recheck()
-                    event_id = await wire.submit(work, body, work.ready, parent, recheck)
+                if work.ready is None:
+                    work.bind_ready(await wire.negotiate(work, await wire.dial(route), route.routed_model))
+                event_id = await wire.submit(work, body, work.ready, parent, before_write)
                 terminal.begin_attempt(
                     source_id=binding.source,
                     resolved_model_id=binding.model,
