@@ -1289,7 +1289,9 @@ def test_staging_io_failure_preserves_actual_backup_verification(restore_state_d
     db_path = restore_state_dir / "vibe.sqlite"
     _stamp(db_path, "20260806_0047")
 
-    def clone(source, destination):
+    def clone(source, destination, *, strict=False, binding=None):
+        if binding is not None:
+            assert source == binding.path and binding.check() is not None
         if previous == "passed":
             return False  # Exercise a real online-copy verification at creation.
         shutil.copyfile(source, destination)
