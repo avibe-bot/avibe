@@ -323,14 +323,6 @@ final class HealthSyncCoordinator: ObservableObject {
     /// exactly as released. Fixed at construction, like the
     /// bridge's `deviceLinkEnabled`.
     let historyEnabled: Bool
-    /// TEST SEAM; production never passes it. The page-driven (legacy) path
-    /// ignores an instance's history offer, as it did with the switch off: a
-    /// 3.2.10-era instance offers it in its pairing reply, and the connect
-    /// sheet for that path promises only the 30-day window. Tests of the
-    /// history machinery that still drive it through the legacy fixture set
-    /// this until they run on a linked device (follow-up: convert them and
-    /// delete this flag). It changes nothing for a device on the link.
-    let acceptsLegacyHistory: Bool
     /// One history slice is read at a time, only while unlocked and idle.
     private var historyTask: Task<Void, Never>?
     /// The step `historyTask` tracks: a step that ends after it began the
@@ -418,10 +410,8 @@ final class HealthSyncCoordinator: ObservableObject {
           connectionTimeout: Duration = .seconds(90),
          consentRetry: HealthConsentRetry = HealthConsentRetry(),
          historyEnabled: Bool = DeviceChannelRelease.shipsV1,
-         acceptsLegacyHistory: Bool = false,
          now: @escaping () -> Date = Date.init) {
         self.historyEnabled = historyEnabled
-        self.acceptsLegacyHistory = acceptsLegacyHistory
         self.credentials = credentials
         self.reader = reader ?? HealthDataReader()
         self.client = client
@@ -1946,9 +1936,10 @@ final class HealthSyncCoordinator: ObservableObject {
     private func applyHistoryAdvertisement(_ response: [String: Any], seedsFrontier: Bool = false) throws {
         guard let store else { return }
         // Only over the device link: a page-driven (legacy) device ignores an
-        // instance's offer exactly as before, whatever instance it is.
-        let offer = historyEnabled && (store.state.channelLink != nil || acceptsLegacyHistory)
-            ? response["health_history"] as? [String: Any] : nil
+        // instance's offer exactly as before, whatever instance it is (a
+        // 3.2.10-era instance offers history in its pairing reply, and the
+        // connect sheet for that path promises only the 30-day window).
+        let offer = historyEnabled && store.state.channelLink != nil ? response["health_history"] as? [String: Any] : nil
         let from = offer?["from"] as? String
         guard let offer, (offer["version"] as? NSNumber)?.intValue == 1,
               let accepted = offer["accepted_seq"] as? NSNumber, CFGetTypeID(accepted) != CFBooleanGetTypeID(),

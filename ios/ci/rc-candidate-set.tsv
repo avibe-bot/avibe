@@ -189,6 +189,7 @@ AvibeTests	HealthSyncTests	testAListedOriginOrAnUnknownListKeepsTheConnection	BO
 AvibeTests	HealthSyncTests	testALostConsentReplyIsSentAgainAndTheGrantIsCommittedOnce	BOUNDARY_CONFIRMED	0.0	restored to gate (4-shard review P1): credential/upload boundary by name
 AvibeTests	HealthSyncTests	testARefusedLegacyUploadReadsAgainUnderTheCurrentGrant	BOUNDARY_CONFIRMED	0.0	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testARenameAnsweredWhileIdleEndsTheDeviceBeforeASignOutCouldRevokeIt	BOUNDARY_CONFIRMED	0.3	restored to gate (4-shard review P1): credential/upload boundary by name
+AvibeTests	HealthSyncTests	testARetiredGrantStopsTheHistoryWalkUntilANewGrant	BOUNDARY_CONFIRMED	0.3	history on the link: upload must not continue after access is withdrawn / the same days must not be uploaded twice (converted to a linked device, #4795)
 AvibeTests	HealthSyncTests	testARevokedDeviceReconnectedInTheSameForegroundPollsAgain	BOUNDARY_CONFIRMED	0.1	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAccountDiscoveryInterruptionDuringHeartConsentPreservesTheExistingDeviceAndOutbox	BOUNDARY_CONFIRMED	0.1	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAcknowledgedUploadSurvivesAccountAuthorizationGatesWithoutRetransmission	BOUNDARY_CONFIRMED	0.2	credential/upload boundary by name
@@ -208,6 +209,7 @@ AvibeTests	HealthSyncTests	testDeviceClientUsesJSONBearerWithoutCookiesAndDoesNo
 AvibeTests	HealthSyncTests	testDeviceTargetsRejectRemoteHTTPOriginComponentsAndEscapingPaths	BOUNDARY_CONFIRMED	0.0	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testExplicitCleanupOfUnreadableStorageCompletesOnlyOnceTheDirectoryIsGone	BOUNDARY_CONFIRMED	0.1	restored to gate (4-shard review P1): credential/upload boundary by name
 AvibeTests	HealthSyncTests	testFailedLogoutCleanupCannotRestoreEvenForTheSameAccountAfterRelaunch	BOUNDARY_CONFIRMED	0.0	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testHistoryWalksBackOneAcknowledgedSliceAtATime	BOUNDARY_CONFIRMED	0.3	history on the link: upload must not continue after access is withdrawn / the same days must not be uploaded twice (converted to a linked device, #4795)
 AvibeTests	HealthSyncTests	testInstanceAndShowPageBridgeOnlyExposeConnectStateAndRejectSubframes	BOUNDARY_CONFIRMED	13.1	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	HealthSyncTests	testInvalidatedRuntimeWebViewRejectsHealthConnectAfterAccountTransition	BOUNDARY_CONFIRMED	1.2	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testLogoutClearsCredentialsFilesAndCancelsUnacknowledgedUpload	BOUNDARY_CONFIRMED	0.1	credential/upload boundary by name
