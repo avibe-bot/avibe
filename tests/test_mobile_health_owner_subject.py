@@ -701,29 +701,40 @@ def test_verified_status_never_queries_health_value_rows(channel_owner, monkeypa
 
 
 @pytest.mark.parametrize('live_email', [None, 'changed@example.test'])
-def test_local_host_health_attribution_and_revoke_use_subject(install, live_email):
+def test_local_host_health_attribution_and_revoke_use_subject(prepare_moved_device, monkeypatch, live_email):
     import time
-    from storage import device_catalog, device_health_tickets as tickets
-    from tests.test_device_health_cleanup import phone
-    from tests.test_instance_device_registry import client, report
-    store = MobileStore()
+    from storage import device_catalog
+    from tests.test_device_health_service import connect, values
+
+    config, source, ctx, phone, _ = _signed_owner_on_moved_store(prepare_moved_device, monkeypatch, email='old@example.test')
+    grant = connect(phone, ctx, ['steps'])
+    _live_owner(monkeypatch, config, 'owner', live_email)
+    store = source.mobile_store()
+    mid = store.active_device()['id']
+    before = values(store)
+    assert before
+    target = phone.device
     identity = subject_identity(live_email or '', 'owner')
-    paired, _ = new_pair(store, subject_identity('old@example.test', 'owner'))
-    cookie, viewer, target = phone(install, 'host-health-phone')
-    token = tickets.issue(store, {'id': paired['device_id']}, viewer[0])['health_binding_ticket']
-    assert report(client(cookie), 'host-health-phone', health_binding_ticket=token).status_code == 200
-    local = (viewer[0], None, True, None)
+    local = (device_binding(config), None, True, None)
     with get_cached_sqlite_engine().begin() as conn:
         rows, active, unlinked = device_catalog.snapshot(conn, local, identity['id'], live_email,
-                                                        int(time.time()), health_identity=identity)
-        assert active[target] == [paired['device_id']] and unlinked == []
+            int(time.time()), health_identity=identity, paired_store=source.existing_store())
+        assert active[target] == [mid] and unlinked == []
         funcs = {f['kind']: f for f in rows[target]['functions']}
         assert funcs['health']['can_change']
-        assert not funcs['schedule']['can_change']  # General permissions retain their existing rule.
+        assert not funcs['schedule']['can_change']
         result = device_catalog.change(conn, local, identity['id'], live_email, target, 'health', False,
-                                       int(time.time()), health_identity=identity)
+                                       int(time.time()), health_identity=identity, source=source)
         assert result['function']['on'] is False
+        from storage import device_health_retirement as retire
+        obligation = retire.pending_withdrawal(conn)
+        assert obligation
+    retire.finish_withdrawal(obligation, open_source=ctx.open_source)
     assert store.active_device() is None
+    with pytest.raises(MobileError) as denied:
+        upload_days(phone, ctx, grant, upload_payload(seq=2, names=['steps']))
+    assert (denied.value.status, denied.value.code) == (409, 'grant_retired')
+    assert values(store) == before
 
 
 def test_deferred_signout_retries_subject_absence_until_live_proof_returns(prepare_moved_device, monkeypatch):
