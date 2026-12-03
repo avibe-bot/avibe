@@ -12,6 +12,7 @@ from aiohttp import web
 
 from vibe.model_hub_runtime import native_responses_projection as projection
 from vibe.model_hub_runtime import native_responses_wire as wire
+from vibe.model_hub_runtime.supervisor import EngineUnavailableError
 from .adapter import RawCallOutcome, RawOutcomeKind
 from .async_owner import run_owned_in_thread
 from .capability_evidence import identity_digest
@@ -343,7 +344,12 @@ class NativeGateway:
                 async with service._mutation_lock, adapter._routing_lock:
                     source = validate(route, config)
                     work = owned.enter_context(self.pool.turn(live, parent))
-                    lease = adapter._engine_admission.retain()
+                    try:
+                        lease = adapter._engine_admission.retain()
+                    except EngineUnavailableError:
+                        # Refused at lease acquisition, before any dial or model write. Do not
+                        # translate this exception around submit/observe: there it is ambiguous.
+                        raise NotSent from None
                     release_transport = adapter._acquire_transport(lease)  # idempotent on every exit
                     owned.callback(release_transport)
                     lease.abort = lambda: self.pool.invalidate(binding.session)

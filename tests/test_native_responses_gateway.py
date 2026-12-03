@@ -405,6 +405,34 @@ async def test_native_authority_read_yields_controller_to_another_session(engine
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_parent", [False, True], ids=["seed", "continuation"])
+async def test_closed_engine_admission_refuses_before_write_and_requires_fresh_launch(
+    engine, tmp_path, monkeypatch, with_parent
+):
+    async with fixture_hub(tmp_path, monkeypatch) as hub, aiohttp.ClientSession() as client:
+        ctx = claim(engine, "ses_draining", "turn_draining")
+        hop = await launch(hub, ctx)
+        accept(engine, "turn_draining")
+        parent = None
+        if with_parent:
+            parent = (await exchange(client, hop))[-1]["parent"]
+        baseline = len(hub.sockets), len(hub.frames)
+        admission = hub.service.adapter._engine_admission
+        admission.close("engine_withdrawn")
+        expected = [{"disposition": "not_sent", "require_fresh_grant": True}]
+        try:
+            assert await exchange(client, hop, parent) == expected
+        finally:
+            admission.reopen()
+        assert await exchange(client, hop, parent) == expected
+        assert (len(hub.sockets), len(hub.frames)) == baseline
+        assert not admission.leases and hub.service.adapter._transports_idle.is_set()
+        fresh = await launch(hub, ctx)
+        assert fresh["native_responses_grant"] != hop["native_responses_grant"]
+        assert (await exchange(client, fresh))[-1]["disposition"] == "committed"
+
+
+@pytest.mark.asyncio
 async def test_dispatch_two_claimed_turns_keep_one_socket_only_after_verified_commit(engine, tmp_path, monkeypatch):
     async with fixture_hub(tmp_path, monkeypatch) as hub, aiohttp.ClientSession() as client:
         ctx = claim(engine, "ses_native", "turn_first")
