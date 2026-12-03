@@ -76,9 +76,7 @@ async def test_off_ordinary_post_has_master_lock_and_authority_read_counts(tmp_p
             if hasattr(supervisor, attr):  # the same measurement also runs on the merge base
                 count_sync(supervisor, attr, attr)
         if hasattr(gateway, "_native"):
-            from vibe.model_hub_runtime.native_responses_projection import QUALIFIED_NATIVE_MANIFESTS
-
-            assert not QUALIFIED_NATIVE_MANIFESTS
+            assert not supervisor.native_responses_enabled
             for attr in ("_exchange", "_witness", "_source", "_read_authority_config"):
                 if hasattr(gateway._native, attr):
                     count_sync(gateway._native, attr, attr)

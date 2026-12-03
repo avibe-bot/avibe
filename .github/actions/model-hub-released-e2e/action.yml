@@ -97,16 +97,23 @@ runs:
       shell: bash
       env:
         VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH: ${{ inputs.engine-manifest }}
+        SCENARIO_MODE: ${{ inputs.scenario-mode }}
         WORK: ${{ inputs.work-dir }}
       run: |
         set -euo pipefail
         mkdir -p "$WORK/junit"
         cd "$WORK/harness"
+        console=/dev/stdout
+        traceback=(--tb=line)
+        if [[ "$SCENARIO_MODE" == inventory ]]; then
+          console=/dev/null  # Long assertion operands are comparator input, not public diagnostics.
+          traceback=(--tb=long -o verbosity_assertions=2 --show-capture=no)
+        fi
         set +e
         bash "$GITHUB_WORKSPACE/scripts/ci_loopback_only.sh" "$WORK/venv/bin/python" -m pytest \
-          -m e2e_model_hub tests/e2e --continue-on-collection-errors --tb=line \
+          -m e2e_model_hub tests/e2e --continue-on-collection-errors "${traceback[@]}" \
           -p no:cacheprovider -ra --basetemp="$WORK/e2e-tmp" \
-          --junitxml="$WORK/junit/junit.xml" 2>&1 | tee "$WORK/pytest.log"
+          --junitxml="$WORK/junit/junit.xml" 2>&1 | tee "$WORK/pytest.log" > "$console"
         codes=("${PIPESTATUS[@]}")
         set -e
         test "${codes[1]}" = 0

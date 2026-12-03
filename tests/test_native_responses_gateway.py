@@ -13,6 +13,7 @@ import aiohttp
 import pytest
 from websockets.asyncio.server import serve
 
+from config.paths import get_state_dir
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway, SETTLED_BY_TERMINAL_RESULT
 from modules.agents.model_hub import ModelHubRuntimeRouter, resolve_model_hub_launch
 from storage import message_deliveries as deliveries
@@ -20,7 +21,6 @@ from storage.settings_service import upsert_scope
 from tests.test_model_hub_l3 import _source
 from tests.test_model_hub_vibey_consumer import _vibey_service
 from tests.test_vibey_agent import NOW, _context, _insert_session, engine  # noqa: F401
-from vibe.model_hub_runtime import native_responses_projection as projection
 from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
 from vibe.model_hub_runtime.client import EngineConnection
 from vibe.model_hub_runtime.state import EngineStateStore
@@ -101,6 +101,11 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False):
         sources.append(alternate)
     service = _vibey_service(tmp, sources)
     installed = service.adapter.ensure_installed  # Synthetic package boundary shared with the ordinary HTTP fixture.
+    # Only the owner of this synthetic Avibe instance opts in, before constructing its supervisor.
+    state_dir = get_state_dir()  # same per-test instance as the Turn/Delivery SQLite fixture
+    state_dir.mkdir(parents=True, exist_ok=True)
+    if mode != "off":
+        (state_dir / "enable-responses-continuation").touch()
     supervisor = EngineSupervisor(installer=object(), state_store=store)
     adapter = CLIProxyEngineAdapter(supervisor=supervisor)
     service.adapter = adapter
@@ -198,9 +203,6 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False):
         supervisor._generation = SimpleNamespace(manifest_sha256=MANIFEST)
         supervisor._process = SimpleNamespace(poll=lambda: None)
         supervisor._native_launch = "synthetic-process"
-        if mode != "unqualified":
-            monkeypatch.setattr(projection, "QUALIFIED_NATIVE_MANIFESTS", frozenset({MANIFEST}))
-            monkeypatch.setattr(projection, "VERIFIED_NATIVE_SOURCES", frozenset({(MANIFEST, record)}))
         gateway = ModelHubTurnGateway(service)
         router = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
         try:
@@ -543,8 +545,8 @@ async def test_engine_evidence_is_independent_and_no_ambiguous_replay(
 
 
 @pytest.mark.asyncio
-async def test_unqualified_build_never_offers_native(engine, tmp_path, monkeypatch):
-    async with fixture_hub(tmp_path, monkeypatch, mode="unqualified") as hub:
+async def test_default_off_instance_never_offers_native(engine, tmp_path, monkeypatch):
+    async with fixture_hub(tmp_path, monkeypatch, mode="off") as hub:
         hop = await launch(hub, claim(engine, "session_old", "turn_old"))
         assert "native_responses_grant" not in hop
         assert not hub.sockets and not hub.frames
