@@ -88,6 +88,54 @@ def test_restart_with_visible_unknown_only_waits_when_device_move_is_owed(tmp_pa
 
 
 @pytest.mark.no_sqlite_template
+def test_seeded_service_start_with_unknown_process_keeps_released_health(tmp_path, monkeypatch, tagged_device_seed):
+    import shutil
+    import main
+    from vibe import device_update_hold
+
+    home = tmp_path / 'instance'
+    shutil.copytree(tagged_device_seed('pair'), home)
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    registry = paths.get_sqlite_state_path()
+    private = registry.parent / 'mobile/mobile.sqlite3'
+    def stamp():
+        with closing(sqlite3.connect(registry.as_uri() + '?mode=ro', uri=True)) as db:
+            return db.execute('SELECT version_num FROM alembic_version').fetchone()[0]
+    def health_files():
+        return {p.name: p.read_bytes() for p in private.parent.glob(private.name + '*')}
+    assert stamp() == '20261130_0104' and private.is_file() and handoff._has_device_data()
+    before = health_files()
+    tree = tmp_path / 'retiring-install'
+    entry = prior_install(tree) / 'service_main.py'
+    entry.write_text('import sys\nprint("ready", flush=True)\nsys.stdin.readline()\n')
+    env = {k: os.environ[k] for k in ('HOME', 'PATH', 'SYSTEMROOT', 'TMPDIR', 'AVIBE_HOME') if k in os.environ}
+    with subprocess.Popen([sys.executable, '-B', str(entry)], cwd=tree, env=env,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+        try:
+            assert child.stdout.readline().strip() == 'ready'
+            entry.unlink()
+            # Isolate process enumeration only. Both classifications inspect the live child.
+            monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: [os.getpid(), child.pid])
+            with pytest.raises(handoff.processes.CoverageUnknown) as unknown:
+                handoff.processes.discover(retained=set(), recorded=set())
+            assert (unknown.value.blocker.pid, unknown.value.blocker.reason) == (child.pid, 'entry_unresolved')
+            with main._shipping_preparation() as prepare:
+                prepare(V2Config.load())
+            assert not getattr(prepare, 'device_staged_generation', None)
+            assert stamp() == '20261201_0106' and handoff.cut_state() == 'predecessor'
+            status = handoff.local_status()
+            assert status['reason'] == 'coverage_unknown'
+            blocker = status['last_observed_blocker']
+            assert (blocker['pid'], blocker['reason']) == (child.pid, 'entry_unresolved')
+            assert device_update_hold.update_hold()['reason'] == 'coverage_unknown'
+            assert health_files() == before and child.poll() is None
+        finally:
+            child.stdin.close()
+            if runtime.current_process_owns_service_instance():
+                runtime.release_service_instance_lock()
+
+
+@pytest.mark.no_sqlite_template
 def test_uncertain_registry_without_device_data_keeps_ordinary_stop(tmp_path, monkeypatch):
     released_home(tmp_path, 'v3.2.10', monkeypatch, 'released_schedule_items.py', '--empty', prepare_candidate=False)
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
