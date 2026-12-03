@@ -10,7 +10,7 @@ import { useDesktopWindowChrome } from '../../context/DesktopWindowChromeContext
 import { Fragment, forwardRef, memo, useCallback, useContext, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { Activity, ArrowLeft, ArrowRight, ArrowUpRight, Bell, Bot, ChevronDown, ChevronRight, Clock, Eye, EyeOff, GitFork, Image as ImageIcon, Info, Loader2, MapPin, MessageSquare, MessageSquarePlus, MessageSquareQuote, Pencil, Search, Terminal, Undo2, UploadCloud, X } from 'lucide-react';
+import { Activity, ArrowLeft, ArrowRight, ArrowUpRight, Bell, Bot, ChevronDown, ChevronRight, Clock, Eye, EyeOff, GitFork, Image as ImageIcon, Info, Loader2, MapPin, MessageSquare, MessageSquarePlus, MessageSquareQuote, MessageSquareReply, Pencil, Search, Terminal, Undo2, UploadCloud, X } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type { TFunction } from 'i18next';
 import clsx from 'clsx';
@@ -5070,7 +5070,7 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
   // name, on a phone also the switch to the other Bots (BotConversationTitle) — in
   // place of the editable title, with its profile and "Hide details" in the ⋯ menu.
   // Its id says it is a Bot's before the Bot list answers; until then the title stays static.
-  const { botForSession, openProfile: openBotProfile, setHideDetails } = useBots();
+  const { botForSession, openProfile: openBotProfile, setHideDetails, setReplyWhileWorking } = useBots();
   const { showToast } = useToast();
   const conversationBot = botForSession(session.id);
   const botConversation = isBotSessionId(session.id);
@@ -5107,6 +5107,18 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
             });
           },
         },
+        {
+          id: 'replyWhileWorking',
+          group: 'organize',
+          icon: MessageSquareReply,
+          label: t('bots.conversation.replyWhileWorking'),
+          checked: conversationBot.reply_while_working,
+          onSelect: () => {
+            void setReplyWhileWorking(conversationBot.handle, !conversationBot.reply_while_working).then((saved) => {
+              if (!saved) showToast(t('bots.conversation.replyWhileWorkingFailed'), 'error');
+            });
+          },
+        },
         ...(onResetConversation
           ? [
               {
@@ -5114,6 +5126,7 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
                 group: 'lifecycle' as const,
                 icon: MessageSquarePlus,
                 label: t('bots.conversation.reset'),
+                danger: true,
                 onSelect: onResetConversation,
               },
             ]

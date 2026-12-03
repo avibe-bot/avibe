@@ -497,6 +497,8 @@
       "bot_main_not_removable": "The main Bot cannot be removed.",
       "bot_main_avatar": "The main Bot always shows the Vibey mascot; its avatar cannot be changed.",
       "bot_hide_details_invalid": "Hide details is either on or off.",
+      "bot_reply_while_working_invalid": "Reply while working is either on or off.",
+      "bot_update_invalid": "This Bot update is not valid.",
       "bot_main_unavailable": "The main Bot is not available right now."
     },
     "agentNameValidation": {

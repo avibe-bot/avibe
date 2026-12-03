@@ -5,7 +5,7 @@ import remarkBreaks from 'remark-breaks';
 import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { Check, Copy } from 'lucide-react';
+import { Check, Copy, WrapText } from 'lucide-react';
 
 import { Badge } from '@/components/ui/badge';
 import { inlineMentionChipClassName } from '@/components/ui/badge-variants';
@@ -346,37 +346,122 @@ function withSourceSpan<P extends { node?: unknown }>(render: (props: P) => Reac
   );
 }
 
-// A fenced code block with a hover/tap copy button. The button lives on a
-// relatively-positioned wrapper (not the <pre>, which scrolls horizontally) so
-// it stays pinned top-right while the code scrolls. The code text is read from
-// the rendered <pre> (textContent) rather than re-derived from the markdown AST.
-const CodeBlock: React.FC<{ children?: React.ReactNode; sourceSpan: Record<string, number> }> = ({
+// Prose-oriented fenced (and untagged) code blocks wrap by default so quoted
+// Markdown, AGENTS.md snippets, and plain-text blocks read cleanly without
+// horizontal scrolling. Real code languages stay unwrapped with horizontal
+// scroll so indentation and column alignment stay intact.
+const PROSE_CODE_LANGUAGES = new Set(['', 'text', 'plaintext', 'txt', 'markdown', 'md']);
+
+type HastCodeParent = {
+  children?: unknown[];
+};
+
+type HastCodeChild = {
+  tagName?: unknown;
+  properties?: { className?: unknown };
+};
+
+function extractCodeBlockLanguage(node: unknown): string {
+  const pre = node as HastCodeParent | undefined;
+  const code = Array.isArray(pre?.children)
+    ? pre.children.find(
+        (child): child is HastCodeChild =>
+          typeof child === 'object' && child !== null && (child as HastCodeChild).tagName === 'code',
+      )
+    : undefined;
+  const rawClass = code?.properties?.className;
+  const classes = Array.isArray(rawClass)
+    ? rawClass
+    : typeof rawClass === 'string'
+      ? rawClass.split(/\s+/)
+      : [];
+  for (const cls of classes) {
+    if (typeof cls === 'string' && cls.startsWith('language-')) {
+      return cls.slice('language-'.length).trim().toLowerCase();
+    }
+  }
+  return '';
+}
+
+function shouldWrapCodeBlockByDefault(node: unknown): boolean {
+  return PROSE_CODE_LANGUAGES.has(extractCodeBlockLanguage(node));
+}
+
+// A fenced code block with hover/tap wrap-toggle and copy buttons. The toolbar
+// lives on a relatively-positioned wrapper (not the <pre>, which scrolls
+// horizontally when unwrapped) so it stays pinned top-right while the code
+// scrolls. The code text is read from the rendered <pre> (textContent) rather
+// than re-derived from the markdown AST, so CSS wrapping never alters the
+// copied text.
+const CodeBlock: React.FC<{
+  children?: React.ReactNode;
+  sourceSpan: Record<string, number>;
+  defaultWrapped: boolean;
+}> = ({
   children,
   sourceSpan,
+  defaultWrapped,
 }) => {
   const { t } = useTranslation();
   const preRef = React.useRef<HTMLPreElement>(null);
+  const copiedTimerRef = React.useRef<number | null>(null);
   const [copied, setCopied] = React.useState(false);
+  const [wrapOverride, setWrapOverride] = React.useState<boolean | null>(null);
+  const wrapped = wrapOverride ?? defaultWrapped;
+
+  React.useEffect(() => () => {
+    if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+  }, []);
+
+  const onToggleWrap = React.useCallback(() => {
+    setWrapOverride((prev) => !(prev ?? defaultWrapped));
+  }, [defaultWrapped]);
+
   const onCopy = React.useCallback(async () => {
     const text = preRef.current?.textContent ?? '';
     if (!text) return;
     if (!(await copyTextToClipboard(text))) return;
     setCopied(true);
-    window.setTimeout(() => setCopied(false), 1500);
+    if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+    copiedTimerRef.current = window.setTimeout(() => {
+      copiedTimerRef.current = null;
+      setCopied(false);
+    }, 1500);
   }, []);
-  const label = copied ? t('common.copied') : t('common.copy');
+
+  const copyLabel = copied ? t('common.copied') : t('common.copy');
+  const wrapLabel = t('common.wrapLines');
+
   return (
     <div className="vr-code-block" {...sourceSpan}>
-      <pre ref={preRef}>{children}</pre>
-      <button
-        type="button"
-        className={cn('vr-code-copy', copied && 'is-copied')}
-        onClick={onCopy}
-        aria-label={label}
-        title={label}
+      <pre
+        ref={preRef}
+        className={cn(wrapped && 'is-wrapped')}
+        data-code-wrap={wrapped ? 'true' : 'false'}
       >
-        {copied ? <Check size={14} /> : <Copy size={14} />}
-      </button>
+        {children}
+      </pre>
+      <div className={cn('vr-code-actions', copied && 'is-copied')}>
+        <button
+          type="button"
+          className={cn('vr-code-action', 'vr-code-wrap', wrapped && 'is-active')}
+          onClick={onToggleWrap}
+          aria-label={wrapLabel}
+          aria-pressed={wrapped}
+          title={wrapLabel}
+        >
+          <WrapText size={14} />
+        </button>
+        <button
+          type="button"
+          className={cn('vr-code-action', 'vr-code-copy', copied && 'is-copied')}
+          onClick={onCopy}
+          aria-label={copyLabel}
+          title={copyLabel}
+        >
+          {copied ? <Check size={14} /> : <Copy size={14} />}
+        </button>
+      </div>
     </div>
   );
 };
@@ -712,12 +797,31 @@ export const Markdown: React.FC<{
       ),
       ...(interactive
         ? {
-            // Fenced code blocks get a hover/tap copy button. Only on the
-            // interactive surface — a <button> nested in a clickable preview row
+            // Fenced code blocks get hover/tap wrap-toggle and copy buttons. Only on
+            // the interactive surface — a <button> nested in a clickable preview row
             // would be invalid interactive content.
-            pre: ({ children, node }) => <CodeBlock sourceSpan={sourceSpanProps(node)}>{children}</CodeBlock>,
+            pre: ({ children, node }) => (
+              <CodeBlock
+                sourceSpan={sourceSpanProps(node)}
+                defaultWrapped={shouldWrapCodeBlockByDefault(node)}
+              >
+                {children}
+              </CodeBlock>
+            ),
           }
         : {
+            pre: ({ children, node }) => {
+              const wrapped = shouldWrapCodeBlockByDefault(node);
+              return (
+                <pre
+                  className={cn(wrapped && 'is-wrapped')}
+                  data-code-wrap={wrapped ? 'true' : 'false'}
+                  {...sourceSpanProps(node)}
+                >
+                  {children}
+                </pre>
+              );
+            },
             // GFM task lists render a checkbox <input>; even disabled, an
             // <input> nested in the sidebar row <button> is invalid interactive
             // content, so show the state as a plain glyph instead.

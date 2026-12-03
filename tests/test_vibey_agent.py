@@ -1944,6 +1944,90 @@ async def test_a_second_silent_stop_keeps_the_existing_empty_response_failure(
     assert harness.controller.terminals[-1]["is_error"] is True
 
 
+@pytest.mark.parametrize(("ending", "expected", "continues"), [
+    (assistant(" \n"), "", False),
+    (AssistantMessage((ThinkingBlock("private"),), ORIGIN, "stop"), "", False),
+    (assistant("<silent>done</silent>"), "", False),
+    (assistant(""), "", True),
+    (assistant("Final answer"), "Final answer", False),
+    (assistant("Partial answer", stop_reason="length"), "Partial answer", False),
+    (assistant("", stop_reason="safety"), None, False),
+])
+async def test_confirmed_tool_reply_counts_only_for_a_normal_stop(
+    engine, session, tmp_path, published, continuation_policy, ending, expected, continues,
+) -> None:
+    from core.agent_core.ai.provider import ProviderError
+
+    continuation_policy(initial_delay_s=0)
+    # MESSAGE-DELIVERY-335: the delivery boundary supplied both the Run's last reply and this call's receipt.
+    async def sent(arguments, ctx):
+        assert harness.controller.session_turns.record_turn_reply(_turn(request.context), "Earlier answer")
+        return ToolResult((text("Reply sent."),), details={"reply_sent": True})
+
+    call = ToolCallBlock(id="call_1", name="reply", arguments={})
+    transient = [[ProviderError("server", "temporary upstream failure", False, continuable=True)]] if continues else []
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("", calls=(call,)))], *transient, [Done(ending)]],
+                       tools=[FakeTool("reply", execute=sent)])
+    request = harness.request("keep working after replying")
+    await harness.agent.handle_message(request)
+
+    failed = ending.stop_reason != "stop"
+    assert len(harness.provider.requests) == 2 + len(transient)  # No empty-response continuation or replay.
+    assert harness.controller.terminals[-1]["is_error"] is failed
+    if not failed:
+        assert harness.controller.terminal_texts == [expected or "Earlier answer"]
+    final = (await harness.context_rows())[-1]
+    [row] = [row for row in harness.rows("error" if failed else "result" if expected else "assistant")
+             if row["id"] == final.row_id]
+    if expected is None:
+        assert row["content_text"].strip()
+    else:
+        assert row["content_text"].strip() == expected
+
+
+@pytest.mark.parametrize(("name", "is_error", "details", "same_turn", "success"), [
+    ("reply", False, {"reply_sent": True}, True, True),
+    ("reply", False, {"reply_sent": True}, False, False),
+    ("reply", False, {}, True, False),
+    ("reply", True, {"reply_sent": True}, True, False),
+    ("echo", False, {"reply_sent": True}, True, False),
+])
+async def test_transcript_resume_counts_only_this_turns_confirmed_tool_reply(
+    engine, session, tmp_path, published, name, is_error, details, same_turn, success,
+) -> None:
+    from dataclasses import replace
+
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant(""))]])
+    request = harness.request("original")
+    owner = _turn(request.context)
+    harness.controller._native_start(request.context)
+    store = harness.agent.store
+    store.bind_agent(SESSION, None, turn_id=owner)
+    await store.consume_input(SESSION, request.context.platform_specific["delivery_id"], UserMessage((text("original"),)))
+    call = ToolCallBlock(id="call_1", name=name, arguments={})
+    response = await store.append_response(SESSION, assistant("", calls=(call,)), final=False)
+    await store.append_tool_result(SESSION, ToolResultMessage(call.id, call.name, (text("Reply sent."),), is_error),
+                                   details=details)
+    if not same_turn:
+        request = harness.request("new turn")
+        harness.controller._native_start(request.context)
+        await store.consume_input(SESSION, request.context.platform_specific["delivery_id"], UserMessage((text("new turn"),)))
+    cut_turn = _turn(request.context)
+    with engine.begin() as conn:
+        turn = message_deliveries.get_turn(conn, cut_turn)
+        assert message_deliveries.rotate_restart_generation(
+            conn, cut_turn, expected_version=int(turn["version"]), streak=1, response_seq=response.context_seq,
+        )
+    request.context.platform_specific.update({"vibey_resume": True, "vibey_source_turn_id": cut_turn})
+    harness.new_agent()
+    await harness.agent.handle_message(replace(request, message="", user_message=""))
+
+    assert len(harness.provider.requests) == 1
+    assert harness.controller.terminals[-1]["is_error"] is not success
+    assert len(harness.rows("error")) == (0 if success else 1)
+    assert len([row for row in await harness.context_rows() if row.kind == "tool_result"]) == 1
+
+
 async def test_a_silent_stop_after_a_tool_reuses_the_committed_result_without_rerunning_it(
     engine, session, tmp_path, published, continuation_policy
 ) -> None:

@@ -39,6 +39,7 @@ const bot = (handle: string, name: string, builtin = false): Bot => ({
   session_id: `ses_${handle}`,
   builtin,
   hide_details: true,
+  reply_while_working: false,
 });
 const team = [bot('main', 'Vibey', true), bot('cso', 'Security lead'), bot('pm', 'PM')];
 const openProfile = vi.fn();
@@ -59,6 +60,7 @@ const state: BotsState = {
   afterWrite: async () => undefined,
   holdOrder: () => () => undefined,
   setHideDetails: async () => true,
+  setReplyWhileWorking: async () => true,
   openProfile,
   profileRequest: null,
   closeProfile: () => undefined,

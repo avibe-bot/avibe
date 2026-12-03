@@ -63,7 +63,7 @@ void i18n.use(initReactI18next).init({
 
 const bot = (handle: string, builtin = false): Bot => ({
   handle, display_name: handle, avatar: null, role: '', agent_name: handle, session_id: `ses_${handle}`,
-  builtin, hide_details: true,
+  builtin, hide_details: true, reply_while_working: false,
 });
 const openProfile = vi.fn();
 const botsState = (bots: Bot[]) => ({
