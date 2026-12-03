@@ -40,6 +40,7 @@ jobs:
       dispatch_jobs: ${{ steps.scope.outputs.dispatch_jobs }}
       unit_python: ${{ steps.scope.outputs.unit_python }}
       mode: ${{ steps.scope.outputs.mode }}
+      docs_only: ${{ steps.scope.outputs.docs_only }}
       plan: ${{ steps.scope.outputs.plan }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1

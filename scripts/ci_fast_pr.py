@@ -146,6 +146,23 @@ def _standard_portfolio(paths: tuple[str, ...]) -> tuple[set[str], set[str]]:
     return groups, set(LINUX).union(*(PROOFS[g] for g in groups))
 
 
+def _is_verified_docs_only_portfolio(outputs: dict, routed: dict) -> bool:
+    """Only an explicit, validated PR docs-only plan may skip the Linux floor."""
+    if outputs.get('portfolio') != 'true' or outputs.get('docs_only') != 'true':
+        return False
+    import json
+    from scripts.ci_scope import PRODUCERS, validate_plan
+
+    if outputs.get('mode') != 'PR' or outputs.get('sensitive') != 'false':
+        raise ValueError('Invalid docs-only portfolio metadata')
+    plan = validate_plan(json.loads(outputs.get('plan', '')))
+    if plan['mode'] != 'PR' or not plan['docs_only']:
+        raise ValueError('Docs-only portfolio requires a validated PR docs-only plan')
+    if routed != plan['jobs'] or set(routed) != set(PRODUCERS) or set(routed.values()) != {'skip'}:
+        raise ValueError('Docs-only portfolio must explicitly skip every producer')
+    return True
+
+
 def verify(gate: str, needs: dict) -> None:
     import json
 
@@ -164,9 +181,10 @@ def verify(gate: str, needs: dict) -> None:
         expected = 'skipped' if outputs['portfolio'] == 'true' else 'success'
         if needs[job]['result'] != expected:
             raise ValueError(f'{job} must be {expected}')
+    docs_only_portfolio = _is_verified_docs_only_portfolio(outputs, routed)
     for job in sorted(jobs):
         expected = {'run': 'success', 'skip': 'skipped'}[routed[job]]
-        if gate == 'fast-gate' and outputs['portfolio'] == 'true' and expected != 'success':
+        if gate == 'fast-gate' and outputs['portfolio'] == 'true' and not docs_only_portfolio and expected != 'success':
             raise ValueError(f'Linux floor producer {job} was not selected')
         if needs[job]['result'] != expected:
             raise ValueError(f"{job}: {needs[job]['result']} (expected {expected})")
