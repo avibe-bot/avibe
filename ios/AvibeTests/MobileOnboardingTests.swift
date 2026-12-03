@@ -6307,9 +6307,6 @@ final class MobileOnboardingTests: XCTestCase {
 
     func testAccountTransitionReleasesARealPopupBeforeStoreRemoval() async throws {
         let steps = PopupTestSteps()
-        // Diagnostic: which clocks run while WebKit is silent (`PopupTestHeartbeat`).
-        let heartbeat = PopupTestHeartbeat()
-        defer { heartbeat.stop() }
         let defaults = makeDefaults()
         let registry = FakeNamedDataStoreRegistry()
         let store = AccountWebsiteDataStore(
@@ -6356,7 +6353,6 @@ final class MobileOnboardingTests: XCTestCase {
         var runtimeWebView: WKWebView? = try XCTUnwrap(
             controller.view.subviews.compactMap { $0 as? WKWebView }.first
         )
-        heartbeat.watch(runtimeWebView)
         runtimeWebView?.loadHTMLString(
             """
             <!doctype html>
@@ -7352,139 +7348,6 @@ private final class PopupTestSteps {
             ended(step)
         }
         try result.get()
-    }
-}
-
-/// A diagnostic for this test only, to be removed or narrowed once the cause
-/// is known. On CI the test has waited 400 to 600 s for the page it builds
-/// itself (runs 47089214093, 47098377387, 47116950334, 47145567707), and in
-/// 47145567707 the 120 s timer of `WebKitReadiness.withinLaunch`, a
-/// `Task.sleep` on the main actor, had not fired after 492.9 s. This shows
-/// which clocks still run meanwhile.
-///
-/// Every 10 s of wall-clock time a timer on a background dispatch queue (no
-/// Swift concurrency, not the main thread) prints
-/// `[popup-test] beat=<n> source=background wall=<ISO> mono=<s> up=<s>`,
-/// then asks the main queue, the main actor and Swift's cooperative pool to
-/// print the same beat when each runs it, with how late it ran (`lag=<s>`);
-/// the main actor adds what WebKit reports of the page. Apart from those, a
-/// main-actor `Task.sleep` loop, the kind of timer `withinLaunch` waits on,
-/// prints `source=main-actor-sleep` every 10 s. `mono` is `ContinuousClock`,
-/// which counts a sleep of the machine; `up` is the system uptime, which
-/// does not.
-private final class PopupTestHeartbeat: @unchecked Sendable {
-    private let queue = DispatchQueue(
-        label: "bot.avibe.ios.tests.popup-heartbeat",
-        qos: .userInitiated
-    )
-    private let timer: DispatchSourceTimer
-    private let started = ContinuousClock.now
-    private let startedUptime = ProcessInfo.processInfo.systemUptime
-    private let priority: TaskPriority
-    /// Only on `queue`.
-    private var beats = 0
-    /// Only on the main actor.
-    private var sleeper: Task<Void, Never>?
-    @MainActor private weak var page: WKWebView?
-
-    @MainActor
-    init() {
-        priority = Task.currentPriority
-        timer = DispatchSource.makeTimerSource(queue: queue)
-        print(
-            "[popup-test] heartbeat cpus=\(ProcessInfo.processInfo.activeProcessorCount) "
-                + "priority=\(priority.rawValue)"
-        )
-        timer.setEventHandler { [weak self] in
-            self?.beat()
-        }
-        timer.schedule(
-            wallDeadline: .now(),
-            repeating: .seconds(10),
-            leeway: .milliseconds(100)
-        )
-        timer.resume()
-        sleeper = Task { @MainActor [weak self] in
-            var beat = 0
-            while true {
-                guard (try? await Task.sleep(for: .seconds(10))) != nil else {
-                    return
-                }
-                beat += 1
-                self?.emit(beat, "main-actor-sleep")
-            }
-        }
-    }
-
-    /// The page whose state the main actor's beat reports.
-    @MainActor
-    func watch(_ webView: WKWebView?) {
-        page = webView
-    }
-
-    @MainActor
-    func stop() {
-        timer.cancel()
-        sleeper?.cancel()
-        sleeper = nil
-    }
-
-    /// On `queue`.
-    private func beat() {
-        let beat = beats
-        beats += 1
-        let sent = ContinuousClock.now
-        emit(beat, "background")
-        DispatchQueue.main.async { [self] in
-            emit(beat, "main-queue", since: sent)
-        }
-        Task { @MainActor [self] in
-            emit(beat, "main-actor", since: sent, pageState())
-        }
-        Task.detached(priority: priority) { [self] in
-            emit(beat, "cooperative", since: sent)
-        }
-    }
-
-    @MainActor
-    private func pageState() -> String {
-        guard let page else {
-            return "page=none"
-        }
-        return "page-loading=\(page.isLoading) page-progress=\(page.estimatedProgress)"
-    }
-
-    private func emit(
-        _ beat: Int,
-        _ source: String,
-        since sent: ContinuousClock.Instant? = nil,
-        _ extra: String = ""
-    ) {
-        let now = ContinuousClock.now
-        let wall = ISO8601DateFormatter.string(
-            from: Date(),
-            timeZone: TimeZone(secondsFromGMT: 0)!,
-            formatOptions: [.withInternetDateTime, .withFractionalSeconds]
-        )
-        let up = ProcessInfo.processInfo.systemUptime - startedUptime
-        var line = "[popup-test] beat=\(beat) source=\(source) wall=\(wall) "
-            + "mono=\(Self.seconds(started.duration(to: now), "%.1f")) "
-            + "up=\(String(format: "%.1f", up))"
-        if let sent {
-            line += " lag=\(Self.seconds(sent.duration(to: now), "%.3f"))"
-        }
-        if !extra.isEmpty {
-            line += " \(extra)"
-        }
-        print(line)
-    }
-
-    private static func seconds(_ duration: Duration, _ format: String) -> String {
-        let components = duration.components
-        return String(
-            format: format,
-            Double(components.seconds) + Double(components.attoseconds) / 1e18
-        )
     }
 }
 
