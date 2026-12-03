@@ -1,86 +1,109 @@
-"""The maintenance job may retire only replaceable, blocking master generations."""
-from datetime import datetime, timezone
+"""The writer uses only master-owned desktop prefixes, never PR inputs."""
+import json
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlsplit
 from pathlib import Path
 
 import pytest
 import yaml
 
-from scripts.ci_desktop_debug_room import LIMIT, MASTER, reconcile, victim
+from scripts.ci_desktop_debug_room import HOSTS, MASTER, candidates, retire
 
-PROFILE = 'desktop-pr-debug-v1-macOS-ARM64-' + 'a' * 64
-START = datetime(2026, 11, 28, tzinfo=timezone.utc)
-
-
-def entry(**updates):
-    return dict({'id': 10, 'key': PROFILE.replace('a' * 64, 'b' * 64) + '-9-1',
-                 'ref': MASTER, 'version': 'v1', 'size_in_bytes': 300_000_000,
-                 'created_at': '2026-11-27T00:00:00Z'}, **updates)
+NOW = datetime(2026, 12, 3, 11, tzinfo=timezone.utc)
+MAC, WIN = HOSTS
 
 
-@pytest.mark.parametrize('size,expected', [(250_000_000, False), (250_000_001, True),
-                                           (LIMIT, True), (LIMIT + 1, False), (0, False)])
-def test_replacement_must_fit_without_blocking_generation(size, expected):
-    assert bool(victim([entry()], PROFILE, size, START)) is expected
+def row(i, hours, host=MAC, **changes):
+    return {**dict(id=i, ref=MASTER, version='v1', size_in_bytes=500,
+                   key=f'desktop-pr-debug-v1-{host}-{i:064x}-100-1',
+                   last_accessed_at=(NOW - timedelta(hours=hours)).isoformat()), **changes}
 
 
-@pytest.mark.parametrize('updates', [{'ref': 'refs/pull/7/merge'}, {'key': 'release'},
-                                     {'key': PROFILE.replace('macOS-ARM64', 'Windows-X64') + '-7-1'},
-                                     {'key': PROFILE + '-not-a-generation'}, {'created_at': START.isoformat()}])
-def test_not_this_old_master_generation(updates):
-    assert victim([entry(**updates)], PROFILE, 300_000_000, START) is None
+@pytest.mark.parametrize('host', HOSTS)
+def test_keep_singleton_and_protect_last_reader_24h_boundary_and_ties(host):
+    keeper = row(1, 60, host)
+    assert not candidates([keeper], host, NOW)
+    rows = [keeper, row(2, 61, host), row(3, 80, host), row(4, 80, host)]
+    assert set(candidates(rows, host, NOW)) == {2}
+    rows += [row(5, 24, host), row(6, 7, host), row(7, 7, host)]
+    assert candidates(rows, host, NOW) == {i: (rows[i-1], {6, 7}) for i in (1, 2)}
 
 
-@pytest.mark.parametrize('created,eligible', [('2026-11-27T22:00:00Z', False),
-                                              ('2026-11-27T00:00:01Z', False),
-                                              ('2026-11-27T00:00:00Z', True),
-                                              ('2026-11-28T01:00:00Z', False)])
-def test_exact_profile_freshness_even_when_producer_lookup_missed(created, eligible):
-    row = entry(key=PROFILE + '-8-1', created_at=created)
-    assert bool(victim([row], PROFILE, 300_000_000, START)) is eligible
+@pytest.mark.parametrize('other', [row(2, 80, WIN), row(2, 80, 'macOS-X64'),
+                                  row(2, 80, ref='refs/pull/5/merge'), row(2, 80, ref='refs/heads/other'),
+                                  row(2, 80, key='desktop-package-release'), row(2, 80, key=row(2, 80)['key']+'-extra')])
+def test_only_real_template_and_own_master_prefix(other):
+    assert not candidates([row(1, 50), other], MAC, NOW)
 
 
-@pytest.mark.parametrize('change', [{}, {'version': 'changed'}, {'size_in_bytes': 350_000_000}])
-def test_repeated_cache_id_abandons_inventory_even_on_final_recheck(change):
-    old = entry(size_in_bytes=200_000_000)
-    repeated = [old, {**old, **change}]
-    assert victim(repeated, PROFILE, 300_000_000, START) is None
-    snapshots = iter([[entry()], repeated])
-    reconcile(PROFILE, 300_000_000, START, lambda: next(snapshots), lambda _: pytest.fail('unexpected delete'))
+@pytest.mark.parametrize('change', ['version', 'read', 'duplicate', 'new keeper', 'old head', 'none'])
+def test_id_and_keeper_revalidated_before_delete(change):
+    a, b = row(1, 90), row(2, 70)
+    updated = {'version': [{**a, 'version': 'v2'}, b], 'read': [row(1, 1), b], 'duplicate': [a, b, a],
+               'new keeper': [a, b, row(3, 1)]}.get(change, [a, b])
+    states = iter([[a, b], updated]); removed = []
+
+    def run():
+        retire(MAC, lambda host: (NOW, next(states)), lambda: change != 'old head', removed.append)
+
+    if change in ('duplicate', 'old head'):
+        with pytest.raises(ValueError):
+            run()
+    else:
+        run()
+    assert removed == ([1] if change == 'none' else [])
 
 
-def test_global_capacity_and_newer_writer_are_rechecked():
-    old = entry()
-    extra = entry(id=22, key='other', size_in_bytes=8_350_000_001)
-    assert victim([old, extra], PROFILE, 300_000_000, START) is None
-    extra['size_in_bytes'] -= 1
-    assert victim([old, extra], PROFILE, 300_000_000, START) == old
-    newer = entry(id=23, key=PROFILE + '-11-1', created_at=START.isoformat())
-    assert victim([old, newer], PROFILE, 300_000_000, START) is None
+@pytest.mark.parametrize('mode', ['normal', 'shift', 'duplicate', 'old tip'])
+def test_paginated_api_rechecks_exact_ref_host_and_id(monkeypatch, mode):
+    from scripts import ci_desktop_debug_room as room
+
+    for name, value in {'EVENT_NAME': 'push', 'REF': MASTER, 'SHA': 'tip', 'REPOSITORY': 'fixture/repo'}.items():
+        monkeypatch.setenv('GITHUB_' + name, value)
+    removed = []
+
+    def api(cmd, text):
+        if '--jq' in cmd:
+            return 'stale' if mode == 'old tip' else 'tip'
+        assert cmd[:5] == ['gh', 'api', '--include', '-H', 'Cache-Control: no-cache']
+        q = parse_qs(urlsplit(cmd[-1]).query)
+        assert q['ref'] == [MASTER]
+        if q['key'] == ['desktop-pr-debug-v1-macOS-ARM64-']:
+            first = q['page'] == ['1']
+            count = 2 if first or mode != 'shift' else 3
+            entries = [row(1, 100) if first or mode == 'duplicate' else row(2, 10)]
+        else:
+            assert q['key'] == ['desktop-pr-debug-v1-Windows-X64-']
+            count, entries = 0, []
+        return 'HTTP/2.0 200 OK\nDate: Thu, 03 Dec 2026 11:00:00 GMT\n\n' + json.dumps({'total_count': count, 'actions_caches': entries})
+
+    monkeypatch.setattr(room.subprocess, 'check_output', api)
+    monkeypatch.setattr(room.subprocess, 'run', lambda cmd, check: removed.append(cmd))
+    if mode == 'old tip':
+        with pytest.raises(SystemExit):
+            room.main()
+    elif mode != 'normal':
+        with pytest.raises(ValueError):
+            room.main()
+    else:
+        room.main()
+    assert removed == ([['gh', 'api', '--method', 'DELETE', 'repos/fixture/repo/actions/caches/1']] if mode == 'normal' else [])
 
 
-@pytest.mark.parametrize('field,value', [('id', 11), ('version', 'v2'), ('key', PROFILE + '-8-3'), ('ref', 'refs/heads/topic')])
-def test_changed_identity_not_deleted(field, value):
-    inventories = iter([[entry()], [entry(**{field: value})]])
-    reconcile(PROFILE, 300_000_000, START, lambda: next(inventories), lambda _: pytest.fail('unexpected delete'))
-
-
-def test_removes_only_as_much_as_needed():
-    rows = [entry(), entry(id=11, size_in_bytes=50_000_000, created_at='2026-11-27T10:00:00Z')]
-    deleted = []
-    def remove(i):
-        deleted.append(i)
-        rows[:] = [r for r in rows if r['id'] != i]
-        return True
-    reconcile(PROFILE, 300_000_000, START, lambda: list(rows), remove)
-    assert deleted == [10]
-
-
-def test_only_successful_master_lint_can_invoke_write_job():
+def test_only_trusted_job_can_retire_and_native_verification_is_independent():
     workflows = Path(__file__).resolve().parents[1] / '.github/workflows'
-    wf = yaml.safe_load((workflows / 'desktop-debug-cache-room.yml').read_bytes())
-    assert wf[True] == {'workflow_run': {'workflows': ['lint'], 'branches': ['master'], 'types': ['completed']}}
-    job = wf['jobs']['retire']
-    for predicate in ("event == 'push'", "conclusion == 'success'", "head_branch == 'master'", 'head_repository.full_name == github.repository'):
-        assert predicate in job['if']
-    assert job['steps'][0]['with']['ref'] == '${{ github.sha }}'
-    assert job['permissions'] == {'contents': 'read', 'actions': 'write'}
+    lint = yaml.safe_load((workflows / 'lint.yml').read_text())
+    maintenance = lint['jobs']['desktop-cache-maintenance']
+    assert maintenance['if'] == "github.repository == 'avibe-bot/avibe' && github.event_name == 'push' && github.ref == 'refs/heads/master'"
+    assert maintenance['permissions'] == {'contents': 'read', 'actions': 'write'}
+    checkout, command = maintenance['steps']
+    assert checkout['with'] == {'ref': '${{ github.sha }}', 'persist-credentials': False}
+    assert command['run'] == 'python3 -I scripts/ci_desktop_debug_room.py'
+    assert command['env'] == {'GH_TOKEN': '${{ github.token }}'}
+    assert maintenance['outputs']['ready'] == "${{ steps.retire.outcome == 'success' }}"
+    caller = lint['jobs']['desktop-shell']
+    assert caller['needs'] == ['changes', 'desktop-cache-maintenance']
+    assert caller['with']['cache-maintained'] == "${{ needs.desktop-cache-maintenance.outputs.ready == 'true' }}"
+    shell = yaml.safe_load((workflows / 'desktop-shell.yml').read_text())
+    assert caller['permissions'] == shell['permissions'] == {'contents': 'read', 'actions': 'read'}
+    assert all('permissions' not in j for j in shell['jobs'].values())

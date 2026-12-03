@@ -77,13 +77,36 @@ jobs:
       native-path-receipt: ${{ needs.changes.outputs.native_path_receipt }}
       fast-native: ${{ github.event_name == 'pull_request' && needs.changes.outputs.portfolio == 'true' }}
 
+  desktop-cache-maintenance:
+    if: github.repository == 'avibe-bot/avibe' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      ready: ${{ steps.retire.outcome == 'success' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: retire
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/ci_desktop_debug_room.py
+
   desktop-shell:
-    needs: changes
+    needs: [changes, desktop-cache-maintenance]
     permissions:
       contents: read
       actions: read  # post-merge cache inventory; no cache-management writes
-    if: fromJSON(needs.changes.outputs.dispatch_jobs)['desktop-shell'] == 'run'
+    # Maintenance is optional; a failed or skipped cleanup must not skip validation.
+    if: "!cancelled() && needs.changes.result == 'success' && fromJSON(needs.changes.outputs.dispatch_jobs)['desktop-shell'] == 'run'"
     uses: ./.github/workflows/desktop-shell.yml
+    with:
+      cache-maintained: ${{ needs.desktop-cache-maintenance.outputs.ready == 'true' }}
 
   manifest-consistency:
     needs: changes

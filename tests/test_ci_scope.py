@@ -334,7 +334,7 @@ def workflow():
 
 def test_workflow_routes_match_the_contract_and_every_producer_has_a_required_gate():
     jobs = workflow()["jobs"]
-    assert set(jobs) == {"changes", "master-full-backstop", "fast-gate", "sensitive-proof", "advisory-ios"} | FAST | PR_TESTS | HEAVY | GATES.keys()
+    assert set(jobs) == {"changes", "master-full-backstop", "fast-gate", "sensitive-proof", "advisory-ios", "desktop-cache-maintenance"} | FAST | PR_TESTS | HEAVY | GATES.keys()
     leaves = {"ruff", "show-router-integration", "migration-release-guard", "npm-wrapper", "build-linux-artifacts"}
     for name in FAST | PR_TESTS | HEAVY:
         job = jobs[name]
@@ -343,6 +343,8 @@ def test_workflow_routes_match_the_contract_and_every_producer_has_a_required_ga
         assert "changes" in ([needs] if isinstance(needs, str) else needs)
         if name == "scenario-evidence":
             assert job["if"] == "always() && needs.changes.result == 'success' && fromJSON(needs.changes.outputs.dispatch_jobs)['scenario-evidence'] == 'run'"
+        elif name == 'desktop-shell':
+            assert job['if'] == "!cancelled() && needs.changes.result == 'success' && fromJSON(needs.changes.outputs.dispatch_jobs)['desktop-shell'] == 'run'"
         else:
             assert job["if"] == f"fromJSON(needs.changes.outputs.dispatch_jobs)['{name}'] == 'run'"
         assert name in leaves or any(name in members for members in GATES.values())
