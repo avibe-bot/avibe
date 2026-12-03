@@ -295,6 +295,33 @@ pub fn fixture_initial_account(app: &AppHandle) {
                             lifecycle.change(Some(origin));'''))
         update_adaptations = adapt_update_consumers(source) if args.update_consumers else {}
         app_adaptations = adapt_app_windows(source) if args.app_windows else {}
+        # Compile a synthetic reader into the disposable archive. The capability,
+        # document admission and producer/consumer use the shipping command.
+        text = native.read_text()
+        reader = "Arc::new(crate::paste_code::read)"
+        assert text.count(reader) == 1
+        native.write_text(text.replace(reader, r'Arc::new(|| Ok(Some(" 123456\n".into())))') + """
+pub fn fixture_invoke_code_paste(invoke: tauri::ipc::Invoke) -> bool {
+    let handler: Box<dyn Fn(tauri::ipc::Invoke) -> bool> = Box::new(tauri::generate_handler![desktop_read_paste_code]);
+    handler(invoke)
+}
+""")
+        text = example.read_text()
+        handler = "tauri::generate_handler![desktop_client_request]"
+        assert text.count(handler) == 1
+        text = text.replace(handler, "fixture_account_handler").replace(
+            'if invoke.message.command() == "desktop_client_request"',
+            'if matches!(invoke.message.command(), "desktop_client_request" | "desktop_read_paste_code")',
+        )
+        example.write_text(text + """
+fn fixture_account_handler(invoke: tauri::ipc::Invoke) -> bool {
+    if invoke.message.command() == "desktop_read_paste_code" {
+        return instance_client::fixture_invoke_code_paste(invoke);
+    }
+    let handler: Box<dyn Fn(tauri::ipc::Invoke) -> bool> = Box::new(tauri::generate_handler![desktop_client_request]);
+    handler(invoke)
+}
+""")
         diagnosis = {}
         if args.show_diagnosis:
             assert args.app_windows

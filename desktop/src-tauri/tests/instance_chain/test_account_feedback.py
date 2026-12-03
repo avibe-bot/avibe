@@ -410,6 +410,29 @@ def test_plain_admitted_signout_returns_native_receipt(account_native):
     assert f["request"]({"type": "get_state"}).get("result", {}).get("type") == "sign_out_intent"
 
 
+def test_account_paste_button_verifies_code_through_native_command(account_native):
+    """AUTH-SETUP-182: one click in the bundled AccountApp verifies the code from the archive's reader."""
+    f = account_native
+    assert not f["foreground"]
+    assert f["request"]({"type": "request_otp", "email": "user@example.test"})["ok"]
+    assert f["js"]("""
+        const deadline = Date.now() + 5000;
+        let button;
+        do {
+            button = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Paste code');
+            if (button && !button.disabled) break;
+            await new Promise(resolve => setTimeout(resolve, 25));
+        } while (Date.now() < deadline);
+        if (!button || button.disabled || window.__AVIBE_DESKTOP_CODE_PASTE__ !== true) return false;
+        button.click();
+        return true;
+    """) is True
+    eventually(f, lambda state: state["state"]["account"]["status"] == "signed_in")
+    codes = [body["code"] for method, path, _, body in f["calls"]
+             if method == "POST" and path == "/api/auth/first-party/email-code"]
+    assert codes == ["123456"]
+
+
 @pytest.mark.parametrize("factor", [None, "totp", "recovery"])
 def test_password_native_http_session_and_cookie_isolation(account_native, factor):
     """AUTH-SETUP-171/177: native first factor, factor continuation and cookie authority."""
