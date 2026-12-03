@@ -4846,7 +4846,7 @@ final class DirectPathAppTests: XCTestCase {
             }
         }
         _ = try app.mobileSessionCoordinator.selectInstance(id: "instance-1")
-        await fulfillment(of: [fetched.expectation], timeout: 30)
+        await fulfillment(of: [fetched.expectation], timeout: WebKitReadiness.launchedTransportOperationSeconds)
         try await eventually { app.route != .loading }
         var page: RuntimePage?
         var controller: WebViewController?
@@ -5358,9 +5358,11 @@ final class DirectPathAppTests: XCTestCase {
         )
         XCTAssertEqual(app.route, .browser(runtime))
         XCTAssertEqual(app.runtimeOpenAttempt?.id, opened)
+        // Renewed by this answer: dated at or after its release.
+        let released = Date().timeIntervalSince1970
         releaseQuiet.signal()
         try await eventually(timeout: WebKitReadiness.launchedTransportOperation) {
-            Date().timeIntervalSince1970 - defaults.double(forKey: confirmedAtKey) < 60
+            defaults.double(forKey: confirmedAtKey) >= released
         }
         XCTAssertEqual(app.route, .browser(runtime))
         XCTAssertEqual(app.runtimeOpenAttempt?.id, opened)
@@ -8031,6 +8033,8 @@ final class DirectPathAppTests: XCTestCase {
         func title(of webView: WKWebView) async -> String? {
             try? await webView.evaluateJavaScript("document.title") as? String
         }
+        // Each WebView's first document waits for its web content process.
+        try await WebKitReadiness.waitForDocument(in: primary)
         try await eventually { await title(of: primary) == "Primary" }
         _ = try await primary.evaluateJavaScript(
             "document.querySelector('#open-child').click(); true"
@@ -8044,6 +8048,7 @@ final class DirectPathAppTests: XCTestCase {
             return child != nil
         }
         let childWebView = try XCTUnwrap(child)
+        try await WebKitReadiness.waitForDocument(in: childWebView)
         try await eventually { await title(of: childWebView) == "Child" }
 
         let result = try await childWebView.callAsyncJavaScript(
