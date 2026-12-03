@@ -576,39 +576,32 @@ def test_released_projection_parser_accepts_additive_owner_subject_and_null_emai
     assert parsed['access']['owner']['email'] is None
 
 
-def test_real_cli_browser_pair_upload_and_devices_share_subject(install, monkeypatch, clock):
-    from tests.test_device_health_cleanup import pair_health_install, phone
-    from tests.test_instance_device_registry import client, listing, ORIGIN
-    from tests.ui_server_test_helpers import csrf_headers
-    pair_health_install(install, monkeypatch)
-    projection = {'instance': {'id': IDENTITY['id']}, 'access': {'owner': {'user_id': 'owner', 'email': None}}}
-    monkeypatch.setattr(permissions, 'get_current_permissions', lambda *_: SimpleNamespace(source='live', projection=projection))
-    cookie, _, target = phone(install, 'real-flow-phone')
-    c = client(cookie)
-    connect = cli_mobile.execute(cli.build_parser().parse_args(['mobile', 'health', 'connect', '--no-callback']))
-    request = connect['request']
-    response = c.get('/api/mobile/requests/' + request['id'], base_url=ORIGIN)
-    assert response.status_code == 200
-    approval = c.post('/api/mobile/pairings', json={'request_id': request['id']}, base_url=ORIGIN,
-                      headers=csrf_headers(c, ORIGIN))
-    assert approval.status_code == 200
-    paired = c.post('/api/mobile/device/v1/pair', json=dict(pairing_code=approval.get_json()['pairing_code'],
-                    device_name='Synthetic phone', platform='ios', app_version='1', metrics=['steps', 'sleep']))
-    assert paired.status_code == 200
-    bearer = {'Authorization': 'Bearer ' + paired.get_json()['credential']}
-    uploaded = c.put('/api/mobile/device/v1/health/days', json=upload_payload(), headers=bearer)
-    assert uploaded.status_code == 200
-    # No health read precedes status or the Devices projection.
-    status = cli_mobile.execute(cli.build_parser().parse_args(['mobile', 'health', 'status']))
-    assert status['read_allowed'] and status['connected']
-    projection['access']['owner']['email'] = 'changed@example.test'
-    row = next(r for r in listing(c)['mine'] if r['id'] == target)
-    assert any(f['kind'] == 'health' and f['on'] for f in row['functions'])
-    assert c.get('/api/mobile/requests/' + request['id'], base_url=ORIGIN).status_code == 200
-    projection['access']['owner']['user_id'] = 'next-owner'
-    refused = c.put('/api/mobile/device/v1/health/days', json=upload_payload(seq=2), headers=bearer)
-    assert refused.status_code == 403 and refused.get_json()['code'] == 'device_revoked'
-    assert counts(MobileStore())[:2] == (0, 0)
+def test_native_upload_status_and_signed_devices_share_subject(prepare_moved_device, monkeypatch):
+    from tests.fixtures.device_serving_origin import paired_http_client
+    from tests.test_device_health_service import connect, values
+    from tests.test_instance_device_registry import listing
+    from vibe.ui_device_channel_routes import DAYS_PATH
+
+    config, source, ctx, phone, browser = _signed_owner_on_moved_store(prepare_moved_device, monkeypatch, email=None)
+    grant = connect(phone, ctx, ['steps'])
+    with paired_http_client(monkeypatch, config) as client:
+        def upload(seq):
+            return client.put(DAYS_PATH, headers={'Authorization': 'Bearer ' + phone.token},
+                json=dict(upload_payload(seq=seq, names=['steps']), stream='recent', grant_id=grant))
+        assert upload(2).status_code == 200
+        status = devices.health_status(ctx)
+        assert status['read_allowed'] and status['device']['id'] == phone.device and status['connected']
+        _live_owner(monkeypatch, config, 'owner', 'changed@example.test')
+        row, = [r for r in listing(browser)['mine'] if r['id'] == phone.device]
+        assert any(f['kind'] == 'health' and f['on'] for f in row['functions'])
+        store = source.mobile_store()
+        with store.transaction(read_only=True) as db:
+            assert not db.execute("SELECT 1 FROM accesses WHERE operation='health.read'").fetchone()
+        before = values(store)
+        assert before
+        _live_owner(monkeypatch, config, 'next-owner', 'changed@example.test')
+        assert upload(3).status_code == 403
+        assert values(store) == before
 
 
 @pytest.mark.parametrize('command', ['read', 'connect', 'status', 'upload'])
