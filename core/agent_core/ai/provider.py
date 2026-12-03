@@ -139,6 +139,8 @@ class ModelEndpoint:
     image_models: Optional[ImageModels] = None
     #: A Model Hub launch (including a read-only description); its gateway URL is not a provider route identity.
     via_hub: bool = False
+    # Live controller admission only. Never project into ordinary headers, previews or artifacts.
+    native_responses_grant: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)

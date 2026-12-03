@@ -121,12 +121,17 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok"):
             await sock.wait_closed()
             return
         await sock.send(json.dumps({"type": "native.ready", **binding}))
+        remembered = None
         async for raw in sock:
             frame = json.loads(raw)
             frames.append(frame)
             assert frame["type"] == "response.create" and frame["model"] == routed
             event = frame["event_id"]
             response = f"resp_{len(frames)}"
+            if mode == "consumer" and len(frames) == 5:
+                await sock.send(json.dumps({"type":"native.rejected", "disposition":"parent_rejected", "event_id":event}))
+                await sock.close(code=1008)
+                return
             if mode == "drop":
                 await sock.close()
                 return
@@ -138,6 +143,14 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok"):
                     json.dumps({"type": "native.event", "event_id": event, "event": {"type": "native.committed"}})
                 )
                 return
+            if mode == "consumer":
+                if 'previous_response_id' not in frame:
+                    first = frame['input'][0]['content'][0]['text']
+                    remembered = first.removeprefix('remember ') if first.startswith('remember ') else None
+                await sock.send(json.dumps({"type":"native.event", "event_id":event, "event":{
+                    "type":"response.output_item.added", "output_index":0, "item":{"type":"message", "id":"msg"}}}))
+                await sock.send(json.dumps({"type":"native.event", "event_id":event, "event":{
+                    "type":"response.output_text.delta", "output_index":0, "delta":remembered or "missing"}}))
             await sock.send(
                 json.dumps(
                     {
@@ -148,6 +161,7 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok"):
                             "response": {
                                 "id": response,
                                 "status": "completed",
+                                **({"output": [{"type":"message", "content":[{"type":"output_text", "text":remembered or "missing"}]}]} if mode == "consumer" else {}),
                                 "usage": {"input_tokens": 3, "output_tokens": 1},
                             },
                         },
