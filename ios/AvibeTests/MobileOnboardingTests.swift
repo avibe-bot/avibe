@@ -2232,8 +2232,11 @@ final class MobileOnboardingTests: XCTestCase {
         XCTAssertNil(NativeShellMetadata.capabilities["appearance"])
         XCTAssertEqual(NativeShellMetadata.capabilities["systemSchedule"], 1)
         XCTAssertEqual(NativeShellMetadata.capabilities["device"], 1)
-        // Announced only once the whole #4510 App half ships.
-        XCTAssertNil(NativeShellMetadata(shellVersion: "1", userAgentVersion: "1").capabilities["deviceLink"])
+        // The shipped build announces the device channel (#4510); one built
+        // with the switch off announces nothing (DeviceLinkTests).
+        let announced = NativeShellMetadata(shellVersion: "1", userAgentVersion: "1").capabilities
+        XCTAssertEqual(announced["deviceLink"], 1)
+        XCTAssertEqual(announced["deviceHealthApproval"], 1)
         // Withdrawn (11-21): the methods stay recognized but refuse.
         // Lock Screen progress is switched off again (11-28).
         XCTAssertNil(NativeShellMetadata.capabilities["lockScreenProgress"])

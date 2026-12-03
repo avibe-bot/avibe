@@ -311,10 +311,10 @@ final class HealthSyncCoordinator: ObservableObject {
     /// Asks the device-channel side for a fresh manifest after `409
     /// grant_retired`, so the current grant (or its absence) is learned.
     var onGrantRetired: (() -> Void)?
-    /// Recent-first and the history walk ship with the rest of #4510 behind
-    /// the channel's release switch; while it is off an instance's offer is
-    /// ignored and every upload is exactly as released. Fixed at construction,
-    /// like the bridge's `deviceLinkEnabled`.
+    /// Recent-first and the history walk (#4510) follow the channel's release
+    /// switch; with it off (a test seam) an instance's offer is ignored and
+    /// every upload is exactly as released. Fixed at construction, like the
+    /// bridge's `deviceLinkEnabled`.
     let historyEnabled: Bool
     /// One history slice is read at a time, only while unlocked and idle.
     private var historyTask: Task<Void, Never>?

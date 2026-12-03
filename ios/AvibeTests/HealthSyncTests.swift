@@ -1373,14 +1373,14 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertNil(HealthConsentView.dataAmountHint(history: false, asksHowMuchData: true))
     }
 
-    // Observable contract: until #4510 ships whole (the channel's release
-    // switch), an instance that offers history gets exactly the released
-    // behaviour: the 30-day first read on the background session, no
-    // `stream` key, no history walk, and the released consent wording.
+    // Observable contract: an App built with the channel's release switch off
+    // (`historyEnabled: false`, the seam; the shipped build has it on) gives an
+    // instance that offers history exactly the released behaviour: the 30-day
+    // first read on the background session, no `stream` key, no history walk,
+    // and the released consent wording.
     @MainActor
     func testWhileTheReleaseSwitchIsOffAnOfferChangesNothing() async throws {
-        XCTAssertFalse(DeviceChannelRelease.shipsV1)
-        let fixture = try coordinatorFixture()
+        let fixture = try coordinatorFixture(history: false)
         XCTAssertFalse(fixture.coordinator.historyEnabled)
         fixture.coordinator.protectedDataAvailable = { true }
         fixture.client.historyOffer = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
@@ -1400,8 +1400,22 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertTrue(fixture.reader.slices.isEmpty)
         XCTAssertNil(fixture.coordinator.historyAdvertisement)
         let target = HealthConnectionTarget(accountID: "account-1", instanceID: "instance-1", name: "Fixture", origin: fixture.origin.serialized)
-        XCTAssertFalse(HealthConsentView(request: HealthConsentRequest(target: target, metrics: ["steps"]), answer: { _ in }).history)
+        var offView = HealthConsentView(request: HealthConsentRequest(target: target, metrics: ["steps"]), answer: { _ in })
+        offView.history = false
+        XCTAssertFalse(offView.history)
         XCTAssertEqual(HealthConsentView.explanation(history: false), String(localized: "health.explanation"))
+    }
+
+    // Observable contract: the shipped build's consent sheet, built without
+    // being told, uses the history wording.
+    @MainActor
+    func testTheShippedBuildsConsentSheetUsesTheHistoryWording() throws {
+        XCTAssertTrue(DeviceChannelRelease.shipsV1)
+        let target = HealthConnectionTarget(accountID: "account-1", instanceID: "instance-1", name: "Fixture", origin: "https://instance-one.example")
+        let view = HealthConsentView(request: HealthConsentRequest(target: target, metrics: ["steps"]), answer: { _ in })
+        XCTAssertTrue(view.history)
+        XCTAssertEqual(HealthConsentView.explanation(history: view.history, asksHowMuchData: false),
+                       String(localized: "health.explanation.history"))
     }
 
     // Observable contract: a 429/503 on the connect's foreground upload goes

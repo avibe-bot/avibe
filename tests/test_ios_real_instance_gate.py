@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import subprocess
+import sys
 import xml.etree.ElementTree as ET
 
 import yaml
@@ -15,7 +17,6 @@ PBXPROJ = ROOT / "ios/Avibe.xcodeproj/project.pbxproj"
 SCHEME = ROOT / "ios/Avibe.xcodeproj/xcshareddata/xcschemes/AvibeRealGate.xcscheme"
 GATE_TEST = ROOT / "ios/AvibeRealGateUITests/RealInstanceGateUITests.swift"
 SEED_HELPER = ROOT / "ios/AvibeHealthSeedHelper/HealthSeedHelperApp.swift"
-DEVICE_LINK = ROOT / "ios/Avibe/DeviceLink.swift"
 
 SECRET_NAMES = ("AVIBE_CI_PAIRING_EMAIL", "AVIBE_CI_PAIRING_PASSWORD")
 
@@ -148,11 +149,7 @@ def test_checkout_verifies_master_ancestor_and_no_shell_input_interpolation():
     assert steps[upload_idx]["with"]["retention-days"] == 3
 
 
-def test_committed_ships_v1_remains_false_and_no_email_literals_committed():
-    device_link = DEVICE_LINK.read_text(encoding="utf-8")
-    assert "    static let shipsV1 = false" in device_link
-    assert "static let shipsV1 = true" not in device_link
-
+def test_no_email_literals_committed():
     email_pattern = re.compile(r"[A-Za-z0-9._%+-]+@avibe\.bot", re.IGNORECASE)
     for path in (WORKFLOW, GATE_TEST, SEED_HELPER, SCHEME):
         text = path.read_text(encoding="utf-8")
@@ -200,3 +197,52 @@ def test_pbxproj_and_scheme_isolate_seed_helper_and_gate_uitests():
         for ref in scheme_root.findall(".//BuildableReference")
     }
     assert buildables == {"Avibe", "AvibeHealthSeedHelper", "AvibeRealGateUITests"}
+
+
+def _step_run(name_part: str) -> str:
+    _, wf = _load_workflow()
+    return next(s["run"] for s in wf["jobs"]["gate"]["steps"] if name_part in s.get("name", ""))
+
+
+def _flip(tmp_path: Path, declarations: str) -> tuple[subprocess.CompletedProcess, str]:
+    source = tmp_path / "ios/Avibe/DeviceLink.swift"
+    source.parent.mkdir(parents=True)
+    source.write_text(f"enum DeviceChannelRelease {{\n{declarations}}}\n", encoding="utf-8")
+    script = re.search(r"<<'PY'\n(.*?)\nPY\n", _step_run("Flip DeviceChannelRelease.shipsV1") + "\n", re.S)
+    assert script
+    flip = subprocess.run(
+        [sys.executable, "-"], input=script.group(1),
+        cwd=tmp_path, capture_output=True, text=True,
+    )
+    verify = subprocess.run(
+        ["bash", "-c", _step_run("Verify DeviceChannelRelease.shipsV1")], cwd=tmp_path, capture_output=True, text=True
+    )
+    return flip, f"{verify.returncode}:{source.read_text(encoding='utf-8')}"
+
+
+OFF = "    static let shipsV1 = false\n"
+ON = "    static let shipsV1 = true\n"
+
+
+def test_flip_patches_a_committed_false_and_leaves_a_committed_true(tmp_path):
+    flip, after = _flip(tmp_path / "off", OFF)
+    assert flip.returncode == 0
+    assert after.startswith("0:") and ON in after and OFF not in after
+
+    flip, after = _flip(tmp_path / "on", ON)
+    assert flip.returncode == 0
+    assert "already on" in flip.stdout
+    assert after.startswith("0:") and ON in after
+
+
+def test_flip_and_verify_fail_unless_exactly_one_declaration(tmp_path):
+    for name, declarations in {
+        "none": "",
+        "two false": OFF + OFF,
+        "two true": ON + ON,
+        "mixed": OFF + ON,
+    }.items():
+        flip, after = _flip(tmp_path / name.replace(" ", "-"), declarations)
+        assert flip.returncode != 0, name
+        assert "Expected exactly one shipsV1 declaration" in flip.stderr, name
+        assert not after.startswith("0:"), name

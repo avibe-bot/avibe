@@ -3,8 +3,7 @@ import SwiftUI
 struct HealthConsentView: View {
     let request: HealthConsentRequest
     let answer: (Bool) -> Void
-    /// The history wording ships with the rest of #4510 behind the channel's
-    /// release switch.
+    /// The history wording (#4510) follows the channel's release switch.
     var history = DeviceChannelRelease.shipsV1
     @State private var showsPrivacyDetails = false
 

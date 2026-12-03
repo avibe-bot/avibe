@@ -11,11 +11,13 @@ import Security
 /// has the instance issue a one-use code for it, and hands the code back
 /// (`device.linkRedeem`); native redeems it with the instance itself.
 enum DeviceChannelRelease {
-    /// Whether this build announces `deviceLink` and answers its methods.
-    /// Off until the whole App half (link, claim loop, schedules, Health and
-    /// the request push) is on master: an instance treats an App that
-    /// announces it as v1 and stops using the old schedule bridge for it.
-    static let shipsV1 = false
+    /// Whether this build announces `deviceLink` and answers its methods: the
+    /// whole App half (link, claim loop, schedules, Health and the request
+    /// push) is on. An instance treats an App that announces it as v1 and
+    /// stops using the old schedule bridge for it. The notification
+    /// extension's own constant (`PushNotificationProcessor
+    /// .rendersDeviceRequests`) moves with this one.
+    static let shipsV1 = true
 }
 
 enum DeviceLinkEncoding {
