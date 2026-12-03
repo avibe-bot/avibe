@@ -3,6 +3,7 @@ from contextlib import closing
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -16,8 +17,7 @@ from core import device_channel_release
 from core.handlers import devices
 from storage.device_cutover import open_paired_source, require_completed_main
 from tests.fixtures.device_fresh_paired import started_pair
-from tests.test_device_health_clear import seed
-from tests.test_device_health_cleanup import pair_health_install, swept
+from tests.test_device_health_cleanup import pair_health_install
 from tests.test_instance_device_registry import install  # noqa: F401
 from vibe import binding_admission, binding_reset, binding_unbind, direct_certificates, remote_access
 from vibe.device_cutover_handoff import cut_state
@@ -25,13 +25,19 @@ from vibe.device_cutover_handoff import cut_state
 
 @pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('populated', [False, True], ids=['witnessed-empty','original-linked-phone'])
-def test_hosted_unbind_on_started_home(install, tmp_path, monkeypatch, populated):
-    install.remote_access.vibe_cloud.backend_url = 'https://avibe.bot'
-    pair_health_install(install, monkeypatch)
+def test_hosted_unbind_on_started_home(install, tmp_path, monkeypatch, populated, tagged_device_seed):
     if populated:
-        original, _, _ = seed(install)
-        swept(original)
-    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+        home = tmp_path / 'unbind-instance'
+        shutil.copytree(tagged_device_seed('pair'), home)
+        monkeypatch.setenv('AVIBE_HOME', str(home))
+        install = V2Config.load()
+        original = paths.get_mobile_sqlite_path()
+        assert original.is_file()
+    install.remote_access.vibe_cloud.backend_url = 'https://avibe.bot'
+    if populated:
+        install.save()
+    else:
+        pair_health_install(install, monkeypatch)
     # No live connector, direct lifecycle, certificate store, or hosted request.
     monkeypatch.setattr(remote_access, 'stop', lambda *_: {'ok':True})
     monkeypatch.setattr(remote_access, '_stop_direct_lifecycle_before_pairing_discard', lambda *_: None)
@@ -43,7 +49,7 @@ def test_hosted_unbind_on_started_home(install, tmp_path, monkeypatch, populated
     monkeypatch.setattr(binding_unbind, 'send_original', hosted)
     with started_pair(monkeypatch, install, test_root=tmp_path) as initial:
         if populated:
-            assert initial.private == original.path
+            assert initial.private == original
             with closing(initial.mobile_store().open_reader(5)) as db:
                 assert db.execute('SELECT count(*) FROM devices WHERE revoked_at IS NULL').fetchone()[0] == 1
                 assert db.execute('SELECT count(*) FROM health_days').fetchone()[0] > 0
@@ -126,22 +132,22 @@ def _interrupted_unbind_worker(root):
 
 
 @pytest.mark.no_sqlite_template
-def test_hosted_unbind_resumes_interrupted_health_phase(install, tmp_path, monkeypatch):
+def test_hosted_unbind_resumes_interrupted_health_phase(tmp_path, monkeypatch, tagged_device_seed):
     # The fresh worker must pass the normal source-checkout migration guard.
     # Select the nondefault instance home before pairing, not after the cut.
     home = tmp_path / 'unbind-instance'
-    home.mkdir(mode=0o700)
+    shutil.copytree(tagged_device_seed('pair'), home)
     monkeypatch.setenv('AVIBE_HOME', str(home))
+    install = V2Config.load()
     assert home.resolve() != (Path.home() / '.avibe').resolve()
     assert paths.get_sqlite_state_path().resolve().is_relative_to(home.resolve())
     monkeypatch.setattr(remote_access, '_report_runtime_status_async', lambda *a, **kw: None)
     install.remote_access.vibe_cloud.backend_url = 'https://avibe.bot'
-    pair_health_install(install, monkeypatch)
-    original, _, _ = seed(install)
-    swept(original)
-    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    install.save()
+    original = paths.get_mobile_sqlite_path()
+    assert original.is_file()
     with started_pair(monkeypatch, install, test_root=tmp_path) as initial:
-        assert initial.private == original.path
+        assert initial.private == original
         assert binding_reset.accept_unbind(binding_reset.unbind_snapshot())['state'] == 'unbinding'
         operation = binding_reset._read()['operation']
 
