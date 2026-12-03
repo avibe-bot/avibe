@@ -304,22 +304,21 @@ def test_removal_checks_caller_before_changing_paired_health(install, monkeypatc
 @pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('proof', ['current', 'owner-changed', 'issuer-offline', 'foreign-store'])
 @pytest.mark.parametrize('actor', ['signed', 'loopback'])
-def test_detail_and_audits_bind_live_authority_to_started_pair(install, tmp_path, monkeypatch, proof, actor):
+def test_detail_and_audits_bind_live_authority_to_started_pair(install, monkeypatch, proof, actor, moved_clear_seed):
     from types import SimpleNamespace
-    from tests.fixtures.device_fresh_paired import started_pair
-    from tests.test_device_health_clear import seed, remember_owner, issuer_calls
+    from tests.test_device_health_clear import remember_owner, issuer_calls
     from tests.test_device_health_cleanup import swept
     from vibe import permissions
 
     pair_health_install(install, monkeypatch)
-    store, cookie, did = seed(install)
+    store, cookie, did = moved_clear_seed()
     swept(store)
     store.read(['steps'], '2026-11-18', '2026-11-18', caller='scoped-audit')
     remember_owner(install)
     browser = client(cookie)
-    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
-    with started_pair(monkeypatch, install, test_root=tmp_path) as source:
-        guard_released_calls(monkeypatch)
+    source = store.source
+    with monkeypatch.context() as guards:
+        guard_released_calls(guards)
         if proof == 'owner-changed':
             monkeypatch.setattr(permissions, '_get_current_permissions', lambda cfg: SimpleNamespace(source='live', projection={
                 'instance':{'id':cfg.remote_access.vibe_cloud.instance_id},
