@@ -7546,7 +7546,9 @@ final class DirectPathAppTests: XCTestCase {
         XCTAssertEqual(selection.storeIdentifier, app.websiteDataStore.identifier)
         XCTAssertNil(asked.requests.first?.webView)
         XCTAssertEqual(log.all, ["key"])
-        XCTAssertEqual(scheduler.pending, [Self.patientIrohTiming.pageRetrySeconds])
+        try await eventually(diagnostic: { "pending=\(scheduler.pending)" }) {
+            scheduler.pending == [Self.patientIrohTiming.pageRetrySeconds]
+        }
 
         let controller = try makeRuntimeController(app, runtime)
         app.registerRuntimeController(controller, for: runtime)
