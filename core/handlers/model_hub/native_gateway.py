@@ -18,6 +18,7 @@ from .async_owner import run_owned_in_thread
 from .capability_evidence import identity_digest
 from .classification import ResolutionDecision
 from .hosted_admission import hosted_content
+from .native_error import ReceivedUpstreamError
 from .native_turn_authority import TurnWitness, read_witness
 from .resolver import resolve_model_hub_turn
 from .responses_sockets import AmbiguousWrite, AuthorizedTurn, Binding, NotSent, Parent, ResponsesSocketPool
@@ -227,8 +228,12 @@ class NativeGateway:
     async def take_handback(self, request, token, turn, model, requested):
         grant = self.handback_for(request, token)
         if (grant is None or grant.witness.turn != turn or grant.authorized.binding.model != model
-                or grant.requested != requested or await run_owned_in_thread(self._witness, grant.witness) != grant.witness
-                or not self._owns(token, turn, grant)):
+                or grant.requested != requested):
+            return False
+        current = await run_owned_in_thread(self._witness, grant.witness)
+        # A full body does not reference the old parent. Context staging can change
+        # its cut or predecessor after launch without changing who owns this input.
+        if current is None or current.input_owner != grant.witness.input_owner or not self._owns(token, turn, grant):
             return False
         # The consuming POST still uses ordinary routing and its current credential. It
         # cannot fall through to a credential-only uncorrelated route or reuse this marker.
@@ -305,6 +310,7 @@ class NativeGateway:
         usage = None
         visible = False
         work = None
+        received = None
         gen = None
         disposition = {"disposition": "unknown"}  # Including cancellation or unexpected loss after send starts.
         registry = self.gateway.correlation
@@ -409,7 +415,12 @@ class NativeGateway:
                     }
                 )
                 await response.prepare(request)
-                disposition = await wire.observe(work, event_id, work.ready, parent, emit, commit_check)
+                result = await wire.observe(work, event_id, work.ready, parent, emit, commit_check)
+                if isinstance(result, ReceivedUpstreamError):
+                    received = result
+                    disposition = received.disposition()
+                else:
+                    disposition = result
             except NotSent:
                 disposition = {"disposition": "unknown"} if work is not None and work.attempted else FRESH
             except AmbiguousWrite:
@@ -419,25 +430,17 @@ class NativeGateway:
                     committed = disposition["disposition"] == "committed"
                     if committed and service.recovery.owns_claim(binding.source, gen):
                         service.recovery.succeeded(source)
-                    received = disposition["disposition"] == "upstream_error"
                     if received or disposition["disposition"] == "unknown":
                         # A terminal post-write failure is never another native create capability.
                         self._revoke(grant)
-                    # The -3 control is a positive receipt of an error, not proof nothing was sent.
-                    # Zero is an absent upstream status; the generic label is not a provider's
-                    # machine code. Feeding it to the classifier would invent a server cooldown.
-                    status = disposition.get("status") or None
-                    machine_code = {
-                        "unauthorized": "authentication_error", "rate_limited": "rate_limit_error",
-                        "server_error": "server_error",
-                    }.get(disposition.get("code")) if received else None
+                    status = (received.status or None) if received else None
                     outcome = RawCallOutcome(
                         kind=(RawOutcomeKind.SUCCESS if committed else RawOutcomeKind.HTTP_ERROR
                               if received and status is not None else RawOutcomeKind.PROTOCOL_ERROR),
                         model_id=binding.model,
                         source_id=binding.source,
                         http_status=200 if committed else status,
-                        error_code=machine_code,
+                        error_code=received.classification_code if received else None,
                         redacted_message=None,
                         stream_started=visible,
                         usage=usage,

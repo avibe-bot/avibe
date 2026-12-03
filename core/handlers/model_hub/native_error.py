@@ -21,6 +21,19 @@ class ReceivedUpstreamError:
     code: str
     message: str
 
+    @property
+    def classification_code(self) -> str | None:
+        # Only these closed labels are positive machine evidence for Source health.
+        # Don't feed the generic "upstream_error" label to the HTTP classifier.
+        return {
+            "unauthorized": "authentication_error",
+            "rate_limited": "rate_limit_error",
+            "server_error": "server_error",
+        }.get(self.code)
+
+    def disposition(self) -> dict:
+        return {"disposition": "upstream_error", "status": self.status, "code": self.code, "message": self.message}
+
     @classmethod
     def read(cls, frame: dict) -> ReceivedUpstreamError:
         # The two transports validate their own outer envelope before calling here.

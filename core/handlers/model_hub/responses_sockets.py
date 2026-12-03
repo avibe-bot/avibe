@@ -295,11 +295,26 @@ class SocketTurn:
         # Authorization may change during dial, preparation or scheduling. No await between this decision and send.
         if not self._owned() or self._authorize() != self._grant or socket.state is not State.OPEN:
             raise NotSent
+        # send() can block in transport flow control after writing bytes. Abort this
+        # connection to wake its drain waiter; don't schedule send in a new task
+        # between the final authority check and the actual start of the write.
+        expired = False
+
+        def abort_upload() -> None:
+            nonlocal expired
+            expired = True
+            socket.transport.abort()
+
+        timer = asyncio.get_running_loop().call_later(PROVIDER_SILENCE_TIMEOUT_S, abort_upload)
         self._attempted = True
         try:
             await socket.send(wire, text=True)
+            if expired:  # connection_lost(None) can wake drain without an exception
+                raise AmbiguousWrite
         except (ConnectionClosed, OSError):
             raise AmbiguousWrite from None
+        finally:
+            timer.cancel()
 
     async def receive(self) -> str | bytes:
         if not self._owned() or not self._attempted or self._entry.socket is None:

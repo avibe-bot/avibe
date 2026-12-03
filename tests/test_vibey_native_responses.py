@@ -69,7 +69,9 @@ async def test_adapter_uses_only_committed_parent_across_real_turn_admissions(en
 
 
 @pytest.mark.asyncio
-async def test_idle_parent_hands_back_the_complete_body_once_in_the_same_turn(engine, tmp_path, monkeypatch):
+@pytest.mark.parametrize("boundary", ["idle", "context_edit", "compaction"])
+async def test_parent_invalidation_hands_back_complete_body_in_same_turn(engine, tmp_path, monkeypatch, boundary):
+    from storage.agent_transcript import SQLiteTranscriptStore
     from core.handlers.model_hub.adapter import RawOutcomeKind
     from tests.test_model_hub_l3 import LiveInvokeHandle, _outcome
 
@@ -94,23 +96,38 @@ async def test_idle_parent_hands_back_the_complete_body_once_in_the_same_turn(en
             seed = (await _events(adapter, req))[-1]
             assert isinstance(seed, Done) and seed.message.content[0].text == "violet"
             await settle(engine, hub.controller.model_hub_runtime, "turn_seed")
-            loop = asyncio.get_running_loop()
-            clock = loop.time
-            monkeypatch.setattr(loop, "time", lambda: clock() + 61)
+            if boundary == "idle":
+                loop = asyncio.get_running_loop()
+                clock = loop.time
+                monkeypatch.setattr(loop, "time", lambda: clock() + 61)
             second = await launch(hub, claim(engine, "ses_idle", "turn_after_idle"))
             accept(engine, "turn_after_idle")
+            if boundary != "idle":
+                # The loop composes/stages context *after* resolving the hop. The old parent
+                # must not survive this real transcript event; the Turn still owns its full input.
+                await SQLiteTranscriptStore(engine).append_payload(
+                    "ses_idle", boundary, {"version": 1}, turn_id="turn_after_idle"
+                )
             observation = ThreadObservation("ses_idle")
-            req = replace(req, endpoint=selection_from_hop(second).endpoint, thread_observation=observation,
-                          messages=(*history, seed.message, UserMessage((TextBlock("what color?"),))))
+            if boundary == "compaction":
+                # The newly composed full history need not even be an append to the old body.
+                messages = (UserMessage((TextBlock("compacted context: violet"),)),)
+                expected_text = ["compacted context: violet"]
+            else:
+                messages = (*history, seed.message, UserMessage((TextBlock("what color?"),)))
+                expected_text = ["remember violet", "violet", "what color?"]
+            req = replace(req, endpoint=selection_from_hop(second).endpoint,
+                          thread_observation=observation, messages=messages)
             terminal = (await _events(adapter, req))[-1]
             assert isinstance(terminal, Done), terminal
-            assert [a["mode"] for a in observation.attempts] == ["continue", "direct_full"]
-            assert [a["input_items"] for a in observation.attempts] == [1, 3]
+            first_mode = "create" if boundary == "compaction" else "continue"
+            assert [a["mode"] for a in observation.attempts] == [first_mode, "direct_full"]
+            assert [a["input_items"] for a in observation.attempts] == [1, len(messages)]
             assert len(calls) == len(hub.sockets) == len(hub.frames) == 1
             source, model, body, stream, origin = calls[0]
             assert (source, model, stream, origin) == (req.endpoint.source_id, req.endpoint.model_id, True, "vibey")
             assert "previous_response_id" not in body and "conversation" not in body
-            assert [item["content"][0]["text"] for item in body["input"]] == ["remember violet", "violet", "what color?"]
+            assert [item["content"][0]["text"] for item in body["input"]] == expected_text
         finally:
             await adapter.aclose()
 
@@ -247,6 +264,60 @@ async def test_stop_after_native_text_releases_the_actual_half_open_owner(engine
             assert len(hub.frames) == len(req.thread_observation.attempts) == 1 and not req.successful_wires
         finally:
             await adapter.aclose()
+
+
+@pytest.mark.asyncio
+async def test_blocked_create_upload_expires_ambiguous_and_releases_half_open_claim(engine, tmp_path, monkeypatch):
+    from websockets.asyncio.client import ClientConnection
+    from tests.test_native_responses_gateway import exchange
+
+    import aiohttp
+
+    received = asyncio.Event()
+
+    async def peer(sock, event):
+        received.set()  # The peer actually saw a frame although its writer hasn't finished draining.
+        await sock.wait_closed()
+        return True
+
+    async with fixture_hub(tmp_path, monkeypatch, mode=peer) as hub, aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=None)
+    ) as client:
+        session, turn = "ses_upload", "turn_upload"
+        hop = await launch(hub, claim(engine, session, turn))
+        accept(engine, turn)
+        native, service = hub.gateway._native, hub.service
+        source = service.store.load().sources[0]
+        recovery = service.recovery
+        now = recovery.monotonic()
+        assert recovery.failed(source, "network", generation=0)[1]
+        monkeypatch.setattr(recovery, "monotonic", lambda: now + 3600)
+        send = ClientConnection.send
+
+        async def backpressured(socket, *args, **kwargs):
+            # Exercise websockets' real drain waiter without megabyte buffers or timing an OS socket fill.
+            assert asyncio.current_task() is native.pool._entries[session].holder
+            socket.pause_writing()
+            await send(socket, *args, **kwargs)
+
+        monkeypatch.setattr(ClientConnection, "send", backpressured)
+        loop = asyncio.get_running_loop()
+        clock, elapsed = loop.time, 0
+        monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)
+        pending = asyncio.create_task(exchange(client, hop))
+        try:
+            await asyncio.wait_for(received.wait(), 2)
+            assert service.adapter._engine_admission.leases and recovery.annotations(service.store.load())[source.id].in_flight
+            elapsed += 601
+            assert (await asyncio.wait({pending}, timeout=1))[0], "stalled upload still owns the Turn"
+            assert await pending == [{"disposition": "unknown"}]
+            assert len(hub.frames) == len(hub.sockets) == 1 and not native.pool._entries and not native.pending
+            assert turn not in native.launches and turn not in hub.gateway._turn_requests
+            assert not service.adapter._engine_admission.leases and service.adapter._transports_idle.is_set()
+            assert not recovery.annotations(service.store.load())[source.id].in_flight
+        finally:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
 
 
 @pytest.mark.parametrize("completion", ["same_cycle", "during_join", "detached"])

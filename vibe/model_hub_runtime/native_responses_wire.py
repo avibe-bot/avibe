@@ -154,8 +154,7 @@ async def observe(work, event_id, ready: Ready, parent, emit, recheck):
             if kind == "native.upstream_error":
                 if terminal is not None or set(frame) != {"type", "event_id", "status", "code", "message"}:
                     raise ValueError
-                error = ReceivedUpstreamError.read(frame)
-                return {"disposition": "upstream_error", "status": error.status, "code": error.code, "message": error.message}
+                return ReceivedUpstreamError.read(frame)
             if kind == "native.rejected":
                 if set(frame) != {"type", "event_id", "disposition"}:
                     raise ValueError

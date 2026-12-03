@@ -25,6 +25,11 @@ class TurnWitness:
     cut: str
     predecessor: str | None
 
+    @property
+    def input_owner(self) -> tuple[str, str, str, str]:
+        """The live Turn's input authority, independent of the context it may have edited."""
+        return self.session, self.turn, self.delivery, self.input_provenance
+
 
 def _input_provenance(conn, session, origin):
     """Check the authority recorded on this input, including a queued Harness input."""
@@ -50,7 +55,7 @@ def _input_provenance(conn, session, origin):
         return None  # Never substitute local authority for a recorded remote actor.
     elif platform == "avibe" and actor == "workbench":
         require_session_turn_authority(conn, session)
-    facts = (origin["source"], platform, origin["author"], origin["type"], actor, snapshots[:1])
+    facts = (origin["scope_id"], origin["source"], platform, origin["author"], origin["type"], actor, snapshots[:1])
     return hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()
 
 
