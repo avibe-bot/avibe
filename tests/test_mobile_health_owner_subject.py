@@ -206,21 +206,38 @@ def test_linked_legacy_migration_preserves_all_tables(store, mobile_http):
 
 
 @pytest.mark.parametrize('proof', ['absent', 'different', 'cleanup', 'binding'])
-def test_unproven_migration_pauses_without_deletion(store, mobile_http, proof):
-    _, projection = mobile_http
-    paired, _ = pair_device(store)
-    store.upload(device_for(store, paired), upload_payload())
-    if proof != 'absent':
-        link_device(paired['device_id'], subject='different' if proof == 'different' else SUBJECT,
-                    cleanup=1 if proof == 'cleanup' else None,
-                    binding='wrong' if proof == 'binding' else None)
-    projection['access']['owner']['user_id'] = SUBJECT
-    before = counts(store)
-    with pytest.raises(MobileError) as exc:
-        mobile_health.current_identity(store)
-    assert exc.value.code == 'instance_eligibility_unavailable' and exc.value.status == 503
-    assert exc.value.details['reason'] == 'legacy_owner_unproven'
-    assert counts(store) == before and store.active_device()
+def test_unproven_migration_pauses_without_deletion(prepare_moved_device, tagged_device_seed, monkeypatch, proof):
+    import json
+    from sqlalchemy import select
+    from storage import device_health_source, device_legacy_health
+    from tests.test_device_health_service import values
+
+    # Configure the independent pre-cut copy; never edit frozen evidence or an
+    # already-admitted association. Use an actual local-only enrollment for absence.
+    phase = 'pair-local' if proof == 'absent' else 'pair-signed-null'
+    mid = json.loads((tagged_device_seed(phase).parent / 'phone.json').read_text())['device_id']
+    def configure():
+        config = V2Config.load()
+        if proof != 'absent':
+            # The main registry still has the released schema at this point.
+            from contextlib import closing
+            import sqlite3
+            from config import paths
+            with closing(sqlite3.connect(paths.get_sqlite_state_path().as_uri() + '?mode=rw', uri=True)) as db, db:
+                column, value = {'different': ('subject', 'different'), 'cleanup': ('cleanup_pending', 1),
+                                 'binding': ('binding', 'wrong')}[proof]
+                assert db.execute(f'UPDATE device_health_links SET {column}=? WHERE mobile_id=?', (value, mid)).rowcount == 1
+        return config
+    source = prepare_moved_device(phase, configure=configure)
+    _live_owner(monkeypatch, V2Config.load(), 'owner', None)
+    store = source.mobile_store()
+    before = values(store)
+    assert before and store.active_device()['id'] == mid
+    with device_legacy_health.prepared_health_index(source) as index, devices._live_transaction() as (reg, owner, now, _):
+        assert not index(reg, owner)
+        assert device_health_source.current(reg, owner, now).legacy is None
+        assert not reg.scalar(select(device_health_source.registry.links.c.grant_id))
+    assert values(store) == before and store.active_device()['id'] == mid
 
 
 def test_bound_store_never_downgrades_to_old_cloud(channel_owner, monkeypatch):
