@@ -156,25 +156,6 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
     [api, ownerBots, afterWrite],
   );
 
-  const setReplyWhileWorking = useCallback(
-    async (handle: string, replyWhileWorking: boolean) => {
-      const flip = (value: boolean) => (bots: Bot[]) =>
-        bots.map((bot) => (bot.handle === handle ? { ...bot, reply_while_working: value } : bot));
-      if (!ownerBots.some((bot) => bot.handle === handle)) return false;
-      setBots(flip(replyWhileWorking));
-      try {
-        await api.updateBot(handle, { reply_while_working: replyWhileWorking });
-        return true;
-      } catch {
-        setBots(flip(!replyWhileWorking));
-        return false;
-      } finally {
-        void afterWrite();
-      }
-    },
-    [api, ownerBots, afterWrite],
-  );
-
   const mainDefault = t('bots.mainDefaultName');
   const value = useMemo<BotsState>(() => {
     const bots = !enabled ? [] : heldOrder ? keepBotOrder(ownerBots, heldOrder) : ownerBots;
@@ -199,14 +180,13 @@ export const BotsProvider = ({ children }: { children: ReactNode }) => {
       afterWrite,
       holdOrder,
       setHideDetails,
-      setReplyWhileWorking,
       openProfile: (request) => {
         if (enabled) setProfileRequest(request);
       },
       profileRequest: enabled ? profileRequest : null,
       closeProfile: () => setProfileRequest(null),
     };
-  }, [enabled, ownerBots, heldOrder, ownerLimit, loaded, listed, ownerStatuses, mainDefault, afterWrite, holdOrder, setHideDetails, setReplyWhileWorking, profileRequest]);
+  }, [enabled, ownerBots, heldOrder, ownerLimit, loaded, listed, ownerStatuses, mainDefault, afterWrite, holdOrder, setHideDetails, profileRequest]);
 
   // The Inbox above the router splits its counts by this list (BotRosterContext).
   // A reader who is not the Owner has none to wait for; the Owner's is known once

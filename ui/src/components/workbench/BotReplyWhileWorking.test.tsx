@@ -1,20 +1,21 @@
 /** @vitest-environment jsdom */
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createInstance } from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter } from 'react-router-dom';
 
-import type { WorkbenchSession } from '../../context/ApiContext';
+import type { WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { BotsContext, type BotsState } from '../../context/BotsContext';
 import { InstanceAuthorizationContext } from '../../context/InstanceAuthorizationContext';
 import { ToastContext } from '../../context/ToastContext';
 import { WorkbenchInboxContext, type InboxState } from '../../context/WorkbenchInboxContext';
 import { DENIED_INSTANCE_CAPABILITIES } from '../../lib/sessionInfo';
+import { isMidTurnReplyMessage } from '../../lib/chatMessageTypes';
 import type { Bot } from '../../lib/bots';
 import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
-import { ChatHeaderBar } from './ChatPage';
+import { ChatHeaderBar, MessageRow } from './ChatPage';
 
 const i18n = createInstance();
 void i18n.use(initReactI18next).init({
@@ -32,7 +33,6 @@ const makeBot = (overrides: Partial<Bot> = {}): Bot => ({
   session_id: 'ses_main',
   builtin: true,
   hide_details: true,
-  reply_while_working: false,
   ...overrides,
 });
 
@@ -57,14 +57,6 @@ const botSession: WorkbenchSession = {
   updated_at: '2026-12-01T00:00:00Z',
   last_active_at: '2026-12-01T00:00:00Z',
   metadata: {},
-};
-
-const ordinarySession: WorkbenchSession = {
-  ...botSession,
-  id: 'sesabc123456',
-  title: 'Ordinary chat',
-  agent_id: 'agent_vibey',
-  agent_name: 'vibey',
 };
 
 const headerProps = {
@@ -112,17 +104,29 @@ const inboxValue = {
   activateFeed: () => () => {},
 } as unknown as InboxState;
 
-function mountHeader({
-  session,
-  bot = makeBot(),
-  setReplyWhileWorking = vi.fn(async () => true),
-  showToast = vi.fn(),
-}: {
-  session: WorkbenchSession;
-  bot?: Bot;
-  setReplyWhileWorking?: BotsState['setReplyWhileWorking'];
-  showToast?: (message: string, type?: 'success' | 'error' | 'warning' | 'info') => void;
-}) {
+const makeMessage = (overrides: Partial<WorkbenchMessage> = {}): WorkbenchMessage => ({
+  id: 'msg_1',
+  scope_id: null,
+  session_id: 'ses_main',
+  platform: 'avibe',
+  author: 'agent',
+  type: 'result',
+  source: 'agent',
+  author_id: null,
+  author_name: null,
+  native_message_id: null,
+  parent_native_message_id: null,
+  text: 'Security review passed.',
+  content: {},
+  metadata: { author_backend: 'vibey' },
+  created_at: '2026-12-01T00:00:00Z',
+  updated_at: '2026-12-01T00:00:00Z',
+  delivered_at: '2026-12-01T00:00:00Z',
+  read_at: '2026-12-01T00:00:00Z',
+  ...overrides,
+});
+
+function wrap(ui: React.ReactNode, bot = makeBot()) {
   const botsState: BotsState = {
     enabled: true,
     bots: [bot],
@@ -139,7 +143,6 @@ function mountHeader({
     afterWrite: async () => undefined,
     holdOrder: () => () => undefined,
     setHideDetails: async () => true,
-    setReplyWhileWorking,
     openProfile: () => undefined,
     profileRequest: null,
     closeProfile: () => undefined,
@@ -147,12 +150,10 @@ function mountHeader({
   return render(
     <MemoryRouter>
       <I18nextProvider i18n={i18n}>
-        <ToastContext.Provider value={{ showToast }}>
+        <ToastContext.Provider value={{ showToast: vi.fn() }}>
           <InstanceAuthorizationContext.Provider value={authValue}>
             <WorkbenchInboxContext.Provider value={inboxValue}>
-              <BotsContext.Provider value={botsState}>
-                <ChatHeaderBar {...headerProps} session={session} onOpenFind={() => {}} />
-              </BotsContext.Provider>
+              <BotsContext.Provider value={botsState}>{ui}</BotsContext.Provider>
             </WorkbenchInboxContext.Provider>
           </InstanceAuthorizationContext.Provider>
         </ToastContext.Provider>
@@ -170,42 +171,72 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('Bot conversation Reply while working switch', () => {
-  it('shows beside Hide details in a Bot conversation, defaults off, toggles via setReplyWhileWorking, and toasts on failure', async () => {
-    const setReplyWhileWorking = vi.fn(async () => false);
-    const showToast = vi.fn();
-    mountHeader({ session: botSession, bot: makeBot({ reply_while_working: false }), setReplyWhileWorking, showToast });
+describe('Bot conversation menu after moving opt-in to global Experimental settings', () => {
+  it('omits any per-Bot Reply while working switch while keeping Hide details and destructive Reset conversation', () => {
+    wrap(
+      <ChatHeaderBar
+        {...headerProps}
+        session={botSession}
+        onOpenFind={() => {}}
+        onResetConversation={() => {}}
+      />,
+    );
 
     fireEvent.click(screen.getAllByRole('button', { name: 'Session actions' })[0]);
     const switches = screen.getAllByRole('switch');
-    expect(switches.map((el) => el.textContent)).toEqual(['Hide details', 'Reply while working']);
-    expect(switches[1].getAttribute('aria-checked')).toBe('false');
+    expect(switches.map((el) => el.textContent)).toEqual(['Hide details']);
+    expect(screen.queryByRole('switch', { name: /Reply while working|中途回复/ })).toBeNull();
+    const resetButton = screen.getByRole('button', { name: 'Reset conversation' });
+    expect(resetButton.className.split(/\s+/)).toContain('text-pink-ink');
+  });
+});
 
-    fireEvent.click(switches[1]);
-    expect(setReplyWhileWorking).toHaveBeenCalledWith('main', true);
-    await waitFor(() => {
-      expect(showToast).toHaveBeenCalledWith("Couldn't save Reply while working. Try again.", 'error');
+describe('temporary mid-Turn reply marker above Bot bubbles', () => {
+  it('matches only stored agent result rows whose metadata.output_id starts with reply:', () => {
+    expect(isMidTurnReplyMessage(makeMessage({ metadata: { output_id: 'reply:resp_1:call_1' } }))).toBe(true);
+    expect(isMidTurnReplyMessage(makeMessage({ metadata: {} }))).toBe(false);
+    expect(isMidTurnReplyMessage(makeMessage({ metadata: { output_id: 'terminal' } }))).toBe(false);
+    expect(isMidTurnReplyMessage(makeMessage({ metadata: { output_id: 'content:abc' } }))).toBe(false);
+    expect(isMidTurnReplyMessage(makeMessage({ type: 'notify', metadata: { output_id: 'reply:resp_1:call_1' } }))).toBe(false);
+    expect(isMidTurnReplyMessage(makeMessage({ author: 'user', type: 'user', metadata: { output_id: 'reply:resp_1:call_1' } }))).toBe(false);
+  });
+
+  it.each([
+    { lng: 'en', expected: 'mid-task reply' },
+    { lng: 'zh', expected: '中途回复' },
+  ])('renders the muted tag beside the Bot name above the bubble for stored reply: results ($lng) and omits it on ordinary finals', async ({ lng, expected }) => {
+    await i18n.changeLanguage(lng);
+    const midTurn = makeMessage({
+      id: 'msg_mid',
+      text: 'Security review passed.',
+      metadata: { author_backend: 'vibey', output_id: 'reply:resp_1:call_1' },
     });
-  });
+    const ordinaryFinal = makeMessage({
+      id: 'msg_final',
+      text: 'The full checklist is ready.',
+      metadata: { author_backend: 'vibey', output_id: 'terminal' },
+    });
 
-  it('reflects enabled state and localizes the switch label in Chinese', async () => {
-    await i18n.changeLanguage('zh');
-    const setReplyWhileWorking = vi.fn(async () => true);
-    mountHeader({ session: botSession, bot: makeBot({ reply_while_working: true }), setReplyWhileWorking });
+    const { container } = wrap(
+      <>
+        <MessageRow message={midTurn} session={botSession} />
+        <MessageRow message={ordinaryFinal} session={botSession} />
+      </>,
+    );
 
-    fireEvent.click(screen.getAllByRole('button', { name: '会话操作' })[0]);
-    const toggle = screen.getByRole('switch', { name: '中途回复' });
-    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    const midRow = container.querySelector('[data-message-id="msg_mid"]')!;
+    const finalRow = container.querySelector('[data-message-id="msg_final"]')!;
 
-    fireEvent.click(toggle);
-    expect(setReplyWhileWorking).toHaveBeenCalledWith('main', false);
-  });
+    const tag = midRow.querySelector('[data-mid-turn-reply-tag]');
+    expect(tag).not.toBeNull();
+    expect(tag?.textContent).toBe(expected);
+    // Tag lives in the identity head above the bubble, to the right of the Bot name.
+    const head = midRow.querySelector('[data-transcript-head]');
+    expect(head?.contains(tag)).toBe(true);
+    expect(head?.textContent).toContain('Vibey');
+    expect(head!.textContent!.indexOf('Vibey')).toBeLessThan(head!.textContent!.indexOf(expected));
 
-  it('is never shown for an ordinary Session', () => {
-    mountHeader({ session: ordinarySession });
-
-    fireEvent.click(screen.getAllByRole('button', { name: 'Session actions' })[0]);
-    expect(screen.queryByRole('switch', { name: 'Reply while working' })).toBeNull();
-    expect(screen.queryByRole('switch', { name: 'Hide details' })).toBeNull();
+    expect(finalRow.querySelector('[data-mid-turn-reply-tag]')).toBeNull();
+    expect(finalRow.textContent).not.toContain(expected);
   });
 });

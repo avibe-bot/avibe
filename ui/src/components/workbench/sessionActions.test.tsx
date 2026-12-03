@@ -229,32 +229,15 @@ describe('ChatSessionActionMenu', () => {
 });
 
 describe('SessionActionMenuContent width', () => {
-  it('keeps ordinary Session menus fixed at 176px and widens only when the Bot-only replyWhileWorking switch is present', () => {
-    const { rerender } = render(
+  it('keeps Session action menus fixed at 176px', () => {
+    render(
       <Popover open>
         <SessionActionMenuContent actions={fullMenu()} label="Session actions" onClose={() => undefined} />
       </Popover>,
     );
-    const ordinaryClasses = (screen.getByRole('group', { name: 'Session actions' }).parentElement?.className ?? '').split(/\s+/);
-    expect(ordinaryClasses).toContain('w-[176px]');
-    expect(ordinaryClasses).not.toContain('w-max');
-
-    rerender(
-      <Popover open>
-        <SessionActionMenuContent
-          actions={[
-            ...fullMenu(),
-            row({ id: 'replyWhileWorking', group: 'organize', label: 'Reply while working', checked: false }),
-          ]}
-          label="Session actions"
-          onClose={() => undefined}
-        />
-      </Popover>,
-    );
-    const botClasses = (screen.getByRole('group', { name: 'Session actions' }).parentElement?.className ?? '').split(/\s+/);
-    expect(botClasses).toContain('w-max');
-    expect(botClasses).toContain('min-w-[176px]');
-    expect(botClasses).not.toContain('w-[176px]');
+    const classes = (screen.getByRole('group', { name: 'Session actions' }).parentElement?.className ?? '').split(/\s+/);
+    expect(classes).toContain('w-[176px]');
+    expect(classes).not.toContain('w-max');
   });
 });
 

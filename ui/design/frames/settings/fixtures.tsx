@@ -27,6 +27,7 @@ export function settingsFixtures(api: Record<string, unknown> = {}, extra: Workb
       '/api/config': config,
       '/api/version': { current: '3.2.4', latest: '3.2.4', has_update: false, error: null },
       '/api/session': { remote: false },
+      '/api/settings/experimental/bot-replies': { enabled: false },
       ...api,
     },
   };
