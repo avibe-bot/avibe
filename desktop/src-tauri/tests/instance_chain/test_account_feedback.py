@@ -425,6 +425,8 @@ def test_account_paste_button_verifies_code_through_native_command(account_nativ
             await new Promise(resolve => setTimeout(resolve, 25));
         } while (Date.now() < deadline);
         if (!button || button.disabled || window.__AVIBE_DESKTOP_CODE_PASTE__ !== true) return false;
+        // Even a regression to browser paste must never inspect the system clipboard.
+        Object.defineProperty(navigator, 'clipboard', { value: { readText: () => Promise.reject('fixture') } });
         button.click();
         return true;
     """) is True
