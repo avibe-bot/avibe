@@ -728,14 +728,31 @@ def restart_needs_handoff():
     phase = cut_state()
     if phase != 'predecessor':
         return phase != 'paired'
-    from storage.device_cutover import verified_predecessor
+    from storage.device_cutover import MAIN_TABLES, PHASE_KEY, PREFIX
     from storage.device_empty_move import empty_at_parent
+    from storage.device_migration_target import cut_epoch, device_boundary
+    from storage.migrations import _script_directory, alembic_config
 
     main = paths.get_sqlite_state_path()
     try:
         with closing(sqlite3.connect(main.absolute().as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
             db.execute('BEGIN')
-            return not (verified_predecessor(db) and empty_at_parent(db, main))
+            graph = _script_directory(alembic_config(main))
+            cut = device_boundary(graph)
+            if (cut is None or read_compatibility_epoch(db) != cut_epoch(cut) - 1
+                    or not Path(db.execute('PRAGMA database_list').fetchone()[2]).samefile(main)):
+                return True
+            stamps = db.execute('SELECT version_num FROM alembic_version LIMIT 2').fetchall()
+            if len(stamps) != 1 or not any(r.revision == stamps[0][0] for r in graph.walk_revisions(head=cut.down_revision)):
+                return True
+            # This snapshot only decides how to stop. Older releases need not
+            # have unrelated tables introduced between their stamp and the parent.
+            objects = dict(db.execute('SELECT name,type FROM sqlite_schema'))
+            if (any(objects.get(t) != 'table' for t in ('alembic_version', 'state_meta', 'device_health_links', *MAIN_TABLES))
+                    or any(PREFIX + t in objects for t in MAIN_TABLES)
+                    or db.execute('SELECT 1 FROM state_meta WHERE key=?', (PHASE_KEY,)).fetchone()):
+                return True
+            return not empty_at_parent(db, main)
     except Exception:
         # An optional shortcut failed. Keep all the original stop-time checks.
         return True

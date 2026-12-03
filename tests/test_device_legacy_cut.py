@@ -17,7 +17,7 @@ from tests.test_device_channel_registry import OWNER, issue, redeem, write
 from tests.test_device_health_release_compat import RELEASES, ROOT, source
 
 
-def released_home(tmp_path, release, monkeypatch, probe='released_schedule_items.py', *args):
+def released_home(tmp_path, release, monkeypatch, probe='released_schedule_items.py', *args, prepare_candidate=True):
     tree = tmp_path/'tree'
     tree.mkdir()
     source(release, tree)
@@ -28,7 +28,8 @@ def released_home(tmp_path, release, monkeypatch, probe='released_schedule_items
     subprocess.run([sys.executable, '-IB', str(ROOT/'tests/fixtures'/probe), str(tree),str(home),*args],
                    env=env, cwd=home, check=True,timeout=90)
     monkeypatch.setenv('AVIBE_HOME',env['AVIBE_HOME'])
-    ensure_sqlite_state()
+    if prepare_candidate:
+        ensure_sqlite_state()
     return home
 
 
