@@ -21,6 +21,9 @@ inputs:
     required: true
 
 outputs:
+  pytest-exit:
+    description: Raw pytest status; only 0 and ordinary case failures (1) are comparable.
+    value: ${{ steps.e2e.outputs.exit_code }}
   pytest-outcome:
     description: success or failure of the E2E run.
     value: ${{ steps.e2e.outcome }}
@@ -96,10 +99,16 @@ runs:
         set -euo pipefail
         mkdir -p "$WORK/junit"
         cd "$WORK/harness"
+        set +e
         bash "$GITHUB_WORKSPACE/scripts/ci_loopback_only.sh" "$WORK/venv/bin/python" -m pytest \
-          -m e2e_model_hub tests/e2e --continue-on-collection-errors \
+          -m e2e_model_hub tests/e2e --continue-on-collection-errors --tb=line \
           -p no:cacheprovider -ra --basetemp="$WORK/e2e-tmp" \
           --junitxml="$WORK/junit/junit.xml" 2>&1 | tee "$WORK/pytest.log"
+        codes=("${PIPESTATUS[@]}")
+        set -e
+        test "${codes[1]}" = 0
+        printf 'exit_code=%s\n' "${codes[0]}" >> "$GITHUB_OUTPUT"
+        exit "${codes[0]}"
 
     # The tests tree's own scenario-evidence gate, over the one selection above.
     - name: Check the tests tree's scenario evidence
