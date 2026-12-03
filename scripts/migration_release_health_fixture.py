@@ -1,9 +1,11 @@
 """Populate the private side of a release-guard seed with that release's writer."""
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 
 
@@ -50,7 +52,9 @@ def main() -> None:
         if paired['device_id'] != mobile_id:
             raise RuntimeError('Released enrollment did not use the reserved link id')
         previous = mobile_id
-    with store.transaction(read_only=True) as db:
+    # Verify committed rows in the file the released writer opened, without
+    # depending on the transaction API of any particular release.
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
         if sorted(ids) != sorted(row[0] for row in db.execute('SELECT id FROM devices')):
             raise RuntimeError('Released enrollment identities do not match the planned main links')
 
