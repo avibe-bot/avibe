@@ -1943,6 +1943,7 @@ function sessionDraftServerState(payload: unknown): SessionDraftServerState {
 
 const SESSION_DRAFT_WRITE_TIMEOUT_MS = 12_000;
 const SESSION_DRAFT_RECONCILE_TIMEOUT_MS = 5_000;
+const RESEAL_RECHECK_MIN_MS = 1000;
 
 // One row of the per-session ("Slack-like") inbox feed from ``GET /api/inbox``.
 // Aggregated per session at query time: ``preview_text`` is the session's latest
@@ -3141,6 +3142,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const askForDirectHandoverRef = useRef<() => void>(() => {});
   const openWorkbenchEventsRef = useRef<() => void>(() => {});
   const syncSessionDraftsRef = useRef<() => void>(() => {});
+  const recheckSealedReaderRef = useRef<() => void>(() => {});
   const stopWorkbenchEventsRef = useRef<() => void>(() => {});
   const wakeBurstStateRef = useRef<{ announcedAt: number; timer: number | null }>({
     announcedAt: -Infinity,
@@ -3477,26 +3479,42 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // again once one is known. An ordinary network failure never comes here.
   useEffect(() => {
     let discards = 0;
+    // Sealed by another tab's sign-out and not yet confirmed gone: this tab asks
+    // again (see ``recheckReader``) until the instance names a reader or the
+    // tab is closed.
+    let sealedByOtherTab = false;
+    let checking = false;
+    let lastCheckAt = 0;
     const discardDrafts = () => {
       discards += 1;
+      sealedByOtherTab = false;
       sessionDraftPersistence.discardAll();
       sessionDraftAttachmentsCache.discardAll();
       clearReadCache();
     };
-    // Another tab's sign-out says nothing about this tab's reader once that tab
-    // has signed back in, or the sign-out failed: ask the instance, and accept
-    // drafts again only for a reader it still names (the other tab bumps the
-    // counter again when its request settles, which discards again and asks again).
-    const reopenIfStillSignedIn = () => {
+    // A plain read of who the instance says the reader is. It must not go through
+    // ``readAuthSession``: that forgets a revoked reader, which tells every other
+    // tab to read again, and so on without end.
+    const recheckReader = () => {
+      if (!sealedByOtherTab || checking || Date.now() - lastCheckAt < RESEAL_RECHECK_MIN_MS) return;
+      checking = true;
+      lastCheckAt = Date.now();
       const seen = discards;
-      void readAuthSession({ quiet: true }).then((session) => {
-        if (seen !== discards) return;
-        if (session.remote && session.authenticated && session.authorization_state === 'current') {
-          sessionDraftPersistence.reopen();
-          sessionDraftAttachmentsCache.reopen();
-        }
-      }).catch(() => undefined);
+      void apiFetch('/api/session')
+        .then((res) => (res.ok ? res.json() : null))
+        .then((payload) => {
+          if (seen !== discards || !sealedByOtherTab || !payload) return;
+          const session = normalizeSessionInfo(payload);
+          if (session.remote && session.authenticated && session.authorization_state === 'current') {
+            sealedByOtherTab = false;
+            sessionDraftPersistence.reopen();
+            sessionDraftAttachmentsCache.reopen();
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => { checking = false; });
     };
+    recheckSealedReaderRef.current = recheckReader;
     const stopForget = subscribeLocalSnapshotForget(discardDrafts);
     const stopPrincipal = subscribeLocalSnapshotPrincipal((next) => {
       if (!next) return;
@@ -3508,12 +3526,21 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const onStorage = (event: StorageEvent) => {
       if (event.key !== null && event.key !== SIGN_OUT_GENERATION_KEY) return;
       discardDrafts();
-      reopenIfStillSignedIn();
+      sealedByOtherTab = true;
+      // An answer still out belongs to the previous event and is ignored.
+      checking = false;
+      lastCheckAt = 0;
+      recheckReader();
     };
+    // The person coming back to this tab may have signed in again elsewhere
+    // meanwhile, which no event announces.
+    const stopReactivation = onPageReactivated(() => recheckReader());
     window.addEventListener('storage', onStorage);
     return () => {
       stopForget();
       stopPrincipal();
+      stopReactivation();
+      recheckSealedReaderRef.current = () => {};
       window.removeEventListener('storage', onStorage);
     };
     // eslint-disable-next-line react-hooks-js/exhaustive-deps
@@ -5695,7 +5722,12 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return res.json();
     },
     getCachedSessionDraft: (sessionId) => sessionDraftPersistence.peek(sessionId),
-    cacheSessionDraft: (sessionId, text) => sessionDraftPersistence.cache(sessionId, text),
+    cacheSessionDraft: (sessionId, text) => {
+      // An edit made while sealed by another tab's sign-out asks whether the
+      // reader is back (at most once a second, one at a time).
+      recheckSealedReaderRef.current();
+      sessionDraftPersistence.cache(sessionId, text);
+    },
     getSessionDraft: async (sessionId) => {
       const read = sessionDraftPersistence.beginRead(sessionId);
       try {

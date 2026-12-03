@@ -262,33 +262,63 @@ describe('local drafts and a sign-out', () => {
     expect(draftPuts().length).toBe(putsBefore);
   });
 
-  it('accepts drafts again when another tab signed out and back in as the same reader', async () => {
-    serve(() => { throw networkError(); }, () => signedIn);
+  const otherTabSignsOut = () => {
+    const next = String(Number(window.localStorage.getItem(SIGN_OUT_GENERATION_KEY) ?? 0) + 1);
+    window.localStorage.setItem(SIGN_OUT_GENERATION_KEY, next);
+    act(() => {
+      window.dispatchEvent(new StorageEvent('storage', { key: SIGN_OUT_GENERATION_KEY, newValue: next }));
+    });
+  };
+  const sessionReads = () => apiFetch.mock.calls.filter(([path]) => path === '/api/session').length;
+
+  it('accepts drafts again once the same reader is signed in again after another tab signed out', async () => {
+    let answer: unknown = signedIn;
+    serve(() => { throw networkError(); }, () => answer);
     await mount();
     api!.cacheSessionDraft('session-a', 'before');
 
-    window.localStorage.setItem(SIGN_OUT_GENERATION_KEY, '1');
-    act(() => {
-      window.dispatchEvent(new StorageEvent('storage', { key: SIGN_OUT_GENERATION_KEY, newValue: '1' }));
-    });
-    expect(draftKeys()).toEqual([]);
+    // The other tab bumps the counter before its logout request and again once it settles.
+    otherTabSignsOut();
+    await waitFor(() => expect(sessionReads()).toBe(1));
+    answer = { remote: true, authenticated: false };
+    otherTabSignsOut();
+    await waitFor(() => expect(sessionReads()).toBe(2));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    api!.cacheSessionDraft('session-a', 'typed while nobody is signed in');
+    expect(api!.getCachedSessionDraft('session-a')).toBeNull();
 
+    // The person signs in again in the other tab: no event, and this tab's reader is unchanged.
+    answer = signedIn;
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 5_000 });
     await waitFor(() => {
-      api!.cacheSessionDraft('session-a', 'typed after the other tab came back');
-      expect(api!.getCachedSessionDraft('session-a')).toBe('typed after the other tab came back');
+      api!.cacheSessionDraft('session-a', 'typed after signing in again');
+      expect(api!.getCachedSessionDraft('session-a')).toBe('typed after signing in again');
     });
+    vi.useRealTimers();
     expect(new SessionDraftLocalCache(window.localStorage).read('session-a')).toMatchObject({ dirty: true });
+  });
+
+  it('reads the reader without forgetting it, so a revoked reader in several tabs cannot set off a loop', async () => {
+    serve(() => { throw networkError(); }, () => ({ remote: true, authenticated: true, authorization_state: 'revoked' }));
+    await mount();
+    otherTabSignsOut();
+    const counter = window.localStorage.getItem(SIGN_OUT_GENERATION_KEY);
+    await waitFor(() => expect(sessionReads()).toBe(1));
+    act(() => window.dispatchEvent(new Event('focus')));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(window.localStorage.getItem(SIGN_OUT_GENERATION_KEY)).toBe(counter);
+    expect(sessionReads()).toBe(1);
+    api!.cacheSessionDraft('session-a', 'typed for a reader who is gone');
+    expect(api!.getCachedSessionDraft('session-a')).toBeNull();
   });
 
   it('stays closed to drafts while the instance no longer names a reader', async () => {
     serve(() => { throw networkError(); }, () => ({ remote: true, authenticated: false }));
     await mount();
 
-    window.localStorage.setItem(SIGN_OUT_GENERATION_KEY, '1');
-    act(() => {
-      window.dispatchEvent(new StorageEvent('storage', { key: SIGN_OUT_GENERATION_KEY, newValue: '1' }));
-    });
-    await waitFor(() => expect(apiFetch.mock.calls.some(([path]) => path === '/api/session')).toBe(true));
+    otherTabSignsOut();
+    await waitFor(() => expect(sessionReads()).toBe(1));
     await new Promise((resolve) => setTimeout(resolve, 20));
 
     api!.cacheSessionDraft('session-a', 'typed with nobody signed in');
