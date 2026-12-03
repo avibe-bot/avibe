@@ -1791,18 +1791,43 @@ final class DirectPathAppTests: XCTestCase {
         let page = try await showRuntimePage(app, runtime)
         defer { page.close() }
 
-        let first = Task { @MainActor in
-            try await page.systemScheduleRequest(
-                scheduleParams(
-                    requestID: "request-original",
-                    operationID: "operation-retry",
-                    now: now
+        // How the page's first request ended, if it did: a native answer
+        // without a confirmation ends the wait at once and names itself, so
+        // it is told apart from WebKit not delivering the call (47089214093).
+        @MainActor final class Outcome { var ended: String? }
+        let firstOutcome = Outcome()
+        let first = Task { @MainActor () throws -> String? in
+            do {
+                let receipt = try await page.systemScheduleRequest(
+                    scheduleParams(
+                        requestID: "request-original",
+                        operationID: "operation-retry",
+                        now: now
+                    )
                 )
-            )
+                firstOutcome.ended = "returned \(receipt ?? "nil")"
+                return receipt
+            } catch {
+                firstOutcome.ended = "threw \(String(reflecting: error))"
+                throw error
+            }
         }
-        try await eventually(timeout: WebKitReadiness.launchedTransportOperation) {
-            app.systemScheduleConfirmation != nil
+        let origin = try XCTUnwrap(WebOrigin(url: runtime.instance.url))
+        try await eventually(
+            timeout: WebKitReadiness.launchedTransportOperation,
+            diagnostic: {
+                "first=\(firstOutcome.ended ?? "pending") "
+                    + "terminated=\(page.webContentProcessTerminated) "
+                    + "trusted=\(page.hasTrustedScheduleSource(origin: origin)) route=\(app.route)"
+            }
+        ) {
+            app.systemScheduleConfirmation != nil || firstOutcome.ended != nil
         }
+        XCTAssertNil(
+            firstOutcome.ended,
+            "the page's request ended before any confirmation was shown"
+        )
+        _ = try XCTUnwrap(app.systemScheduleConfirmation)
         let retry = Task { @MainActor in
             try await page.systemScheduleRequest(
                 scheduleParams(
