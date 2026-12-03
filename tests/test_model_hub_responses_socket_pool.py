@@ -103,7 +103,13 @@ async def test_legacy_negotiation_change_of_live_grant_and_parented_first_frame_
                 work.attach(await dial())
             assert not frames
         async with peer() as (dial, _, frames):
-            for frame, revoke in (({**FULL, "previous_response_id": "stale"}, False), (FULL, True)):
+            for frame, revoke in (
+                ({**FULL, "previous_response_id": "stale"}, False),
+                ({**FULL, "type": "response.append"}, False),
+                ({k: v for k, v in FULL.items() if k != "type"}, False),
+                ({**FULL, "model": "other/route"}, False),
+                (FULL, True),
+            ):
                 grant = TURN
                 with pytest.raises(NotSent), pool.turn(lambda: grant) as work:
                     work.attach(await dial())

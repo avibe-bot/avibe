@@ -247,14 +247,16 @@ class SocketTurn:
         socket = self._entry.socket
 
         def encode() -> bytes:
+            # This is the outbound create frame, not an upstream error envelope.
+            match frame:
+                case {"type": "response.create", "model": model} if model == self._grant.binding.routed_model:
+                    pass
+                case _:
+                    raise NotSent
             if (
-                frame.get("type") != "response.create"
-                or frame.get("model") != self._grant.binding.routed_model
-                or (
-                    "previous_response_id" in frame
-                    if self._parent is None
-                    else frame.get("previous_response_id") != self._parent.response
-                )
+                "previous_response_id" in frame
+                if self._parent is None
+                else frame.get("previous_response_id") != self._parent.response
             ):
                 raise NotSent
             return json.dumps(frame, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
