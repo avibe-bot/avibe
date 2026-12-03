@@ -108,6 +108,8 @@ def _arrange_auth_storage(request, _isolate_vibe_remote_home):
         request.getfixturevalue('fresh_paired_home')
     if '_auth_channel_listener' in request.fixturenames:
         request.getfixturevalue('_auth_channel_listener')
+    if '_auth_released_enrollment' in request.fixturenames:
+        request.getfixturevalue('_auth_released_enrollment')
 
 
 @pytest.fixture(autouse=True)
@@ -341,10 +343,19 @@ def test_terminal_rebind_resets_on_a_typed_yes_then_binds_the_accepted_account(b
                                                  bound_terminal.peer.key, bound_terminal.peer.calls[-1][1]["code_verifier"]))
 
 
+@pytest.fixture
+def _auth_released_enrollment(instance_kind, stable_owner, tagged_device_seed, prepare_moved_device):
+    # Run the isolated tagged writer and finish guarded startup in fixture setup.
+    # Native-process and Keychain guards remain installed throughout the scenario.
+    phase = f"auth-{instance_kind}-{'subject' if stable_owner else 'email'}"
+    old = json.loads((tagged_device_seed(phase).parent / 'phone.json').read_text())
+    return old, prepare_moved_device(phase)
+
+
 @pytest.mark.parametrize("instance_kind", ["personal", "organization"])
 @pytest.mark.parametrize("stable_owner", [False, True], ids=["email-cloud", "subject-cloud"])
 def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(
-    monkeypatch, instance_kind, stable_owner, tagged_device_seed, prepare_moved_device,
+    monkeypatch, instance_kind, stable_owner, _auth_released_enrollment,
 ):
     """AUTH-SETUP-186: the represented owner adopts, reads and erases the released enrollment."""
     from core.caller_context import caller_env_for_platform_payload
@@ -360,9 +371,7 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(
     from vibe import permissions
     from vibe.authorization import invocation_authority
 
-    phase = f"auth-{instance_kind}-{'subject' if stable_owner else 'email'}"
-    old = json.loads((tagged_device_seed(phase).parent / 'phone.json').read_text())
-    moved = prepare_moved_device(phase)
+    old, moved = _auth_released_enrollment
     config = V2Config.load()
     cloud = config.remote_access.vibe_cloud
     assert cloud.instance_kind == instance_kind
