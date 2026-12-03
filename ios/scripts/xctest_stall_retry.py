@@ -158,6 +158,14 @@ _OSLOG_STAMP = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+[+-]\d{4}"
 # embedded in log bodies cannot fabricate a timezone jump.
 _OSLOG_LINE_STAMP = re.compile(rf"^(?P<stamp>{_OSLOG_STAMP}) ")
 _OSLOG_LINE_HEADER = re.compile(rf"^(?P<stamp>{_OSLOG_STAMP}) (?P<host>[^\s\[\]]+\[\d+):\d+\] ")
+# Bind each WebKit launch record strictly to its OWN immediately preceding OSLog
+# header so a spliced earlier record on the same line can never spoof launch_end
+# or host Process[PID].
+_OSLOG_LAUNCH_RECORD = re.compile(
+    rf"(?P<stamp>{_OSLOG_STAMP}) (?P<host>[^\s\[\]]+\[\d+):\d+\] \[Process\] "
+    r"(?P<process>WebContent|GPU|Networking) process \(0x[0-9a-f]+\) "
+    r"took (?P<seconds>\d+(?:\.\d+)?) seconds to launch"
+)
 _HOST_TITLE_RE = re.compile(r"^(?P<proc>[^\s()]+) \((?P<pid>\d+)\)$")
 _HOST_PROCESS_RE = re.compile(r"^[^\s\[\]]+\[\d+\]$")
 # WebKit's ProcessAssertion::acquireSync diagnostic in the iOS simulator ends
@@ -761,6 +769,24 @@ def _oslog_header(raw: str) -> tuple[datetime | None, str | None]:
     return stamp, f"{match['host']}]"
 
 
+def extract_oslog_launch_records(raw: str) -> list[tuple[datetime, str, str, str]]:
+    """Extract ``(stamp, host, process, seconds_str)`` from each complete OSLog launch record on ``raw``.
+
+    Each match requires the OSLog timestamp, host ``Process[PID:TID]``, and
+    ``[Process]`` category immediately preceding the launch text so a spliced
+    earlier OSLog record on the same line can never supply a different record's
+    timestamp or host.
+    """
+    records: list[tuple[datetime, str, str, str]] = []
+    for match in _OSLOG_LAUNCH_RECORD.finditer(raw):
+        try:
+            stamp = datetime.strptime(match["stamp"], "%Y-%m-%d %H:%M:%S.%f%z")
+        except ValueError:
+            continue
+        records.append((stamp, f"{match['host']}]", match["process"], match["seconds"]))
+    return records
+
+
 def _record_silence(case: _Case, gap: float, prev_line: str | None, curr_line: str) -> None:
     stall = f"the test's process was silent for {int(gap)} s"
     if stall not in case.stalls:
@@ -1017,36 +1043,37 @@ def stalled_failures(
             continue
 
         header_stamp, header_host = _oslog_header(raw)
-        if header_stamp is not None and header_host is not None and not ended:
-            launch_match = _LAUNCH.search(raw)
-            if (
-                launch_match
-                and launch_match["process"] in _STRUCTURED_LAUNCH_PROCESSES
-                and Decimal(launch_match["seconds"]) >= LAUNCH_STALL_SECONDS_DEC
-            ):
-                launch_candidates.append(
-                    _LaunchCandidate(
-                        line_index=line_index,
-                        line=line.strip(),
-                        stamp=header_stamp,
-                        host=header_host,
-                        process=launch_match["process"],
-                        seconds_str=launch_match["seconds"],
-                        seconds=float(launch_match["seconds"]),
+        if not ended:
+            for rec_stamp, rec_host, rec_proc, rec_secs_str in extract_oslog_launch_records(raw):
+                if (
+                    rec_proc in _STRUCTURED_LAUNCH_PROCESSES
+                    and Decimal(rec_secs_str) >= LAUNCH_STALL_SECONDS_DEC
+                ):
+                    launch_candidates.append(
+                        _LaunchCandidate(
+                            line_index=line_index,
+                            line=line.strip(),
+                            stamp=rec_stamp,
+                            host=rec_host,
+                            process=rec_proc,
+                            seconds_str=rec_secs_str,
+                            seconds=float(rec_secs_str),
+                        )
                     )
-                )
 
         if current is not None and current.first_error is None:
             if _ERROR in line:
                 current.first_error = line.strip()
                 current.first_error_line_index = line_index
                 current.awaiting_post_error_oslog = (
-                    current.last_oslog_at is not None and _wait_ran_out(current.first_error)
+                    not require_structured_launch_timing
+                    and current.last_oslog_at is not None
+                    and _wait_ran_out(current.first_error)
                 )
                 continue
             stamp = _oslog_stamp(raw)
             if stamp is not None:
-                if current.last_oslog_at is not None:
+                if not require_structured_launch_timing and current.last_oslog_at is not None:
                     gap = (stamp - current.last_oslog_at).total_seconds()
                     if gap >= SILENCE_STALL_SECONDS:
                         _record_silence(current, gap, current.last_oslog_line, line.strip())
@@ -1055,18 +1082,21 @@ def stalled_failures(
                     current.last_oslog_line = line.strip()
                 if header_host is not None:
                     current.pre_error_hosts.add(header_host)
-            stall = _stall(line, include_structured_launches=not require_structured_launch_timing)
+            if require_structured_launch_timing:
+                # In RC mode, stalls come EXCLUSIVELY from _attribute_structured_launches
+                # (GPU/WebContent launches satisfying all 4 exact inequalities against
+                # same-clock structured xcresult timestamps). Legacy PR signals
+                # (didBecomeUnresponsive, >=120s silence, >=60s bootstrap, Networking)
+                # are never admitted as RC stall evidence.
+                continue
+            stall = _stall(line, include_structured_launches=True)
             if stall:
                 if line.strip() not in current.evidence:
                     current.evidence.append(line.strip())
                 if stall not in current.stalls:
                     current.stalls.append(stall)
                 launch = _LAUNCH.search(line)
-                if (
-                    launch
-                    and float(launch["seconds"]) >= LAUNCH_STALL_SECONDS
-                    and (not require_structured_launch_timing or launch["process"] not in _STRUCTURED_LAUNCH_PROCESSES)
-                ):
+                if launch and float(launch["seconds"]) >= LAUNCH_STALL_SECONDS:
                     current.launch_evidence.append(
                         LaunchEvidence(
                             process=launch["process"],
@@ -1077,14 +1107,14 @@ def stalled_failures(
                             launch_end=format_timestamp_utc(header_stamp) if header_stamp is not None else None,
                         )
                     )
-                if _is_webcontent_stall(line) and not require_structured_launch_timing:
+                if _is_webcontent_stall(line):
                     current.has_webcontent_stall = True
             auth_stall = _auth_document_stall(line)
             if auth_stall:
                 current.auth_document_evidence.append(line.strip())
                 if auth_stall not in current.auth_document_stalls:
                     current.auth_document_stalls.append(auth_stall)
-        elif current is not None and current.awaiting_post_error_oslog:
+        elif current is not None and current.awaiting_post_error_oslog and not require_structured_launch_timing:
             # XCTest's error line carries no OSLog timestamp, so when the whole
             # process freezes during a wait, the first post-freeze OSLog stamp
             # often arrives right after the error line. Check only that first

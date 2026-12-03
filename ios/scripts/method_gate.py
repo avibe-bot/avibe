@@ -580,6 +580,16 @@ def verify_worker(plan, index, folder, *, allow_rc_stall: bool = False):
             raise ValueError(
                 f'{target}: missing structured xcresult start/failure event timestamps for {case.full_id}'
             )
+        if not case.launch_evidence or any(
+            le.process not in {'GPU', 'WebContent'}
+            or not le.launch_start
+            or not le.launch_end
+            or not le.host
+            for le in case.launch_evidence
+        ):
+            raise ValueError(
+                f'{target}: RC stall-retry requires non-empty qualified GPU/WebContent structured launch evidence'
+            )
         method = case.full_id
         if method not in set(methods):
             raise ValueError(f'{target}: stalled failure {method} not assigned to shard {index}')
@@ -874,19 +884,13 @@ def _build_rc_ledger_snapshot(
             from scripts.ci_release_backstop import GitHubApi
             api = GitHubApi(ident['repository'], token)
             prior_candidates, history_error = rc_ledger.collect_distinct_candidates(
-                api, exclude_run_id=run_id,
+                api, exclude_run_id=run_id, exclude_run_attempt=run_attempt,
             )
         except Exception as exc:
             history_error = f'could not read prior RC ledger history: {exc}'
     else:
         history_error = 'GH_TOKEN unavailable during verdict; prior RC history unreadable'
 
-    recurrence = rc_ledger.evaluate_recurrence(
-        prior_candidates,
-        current_sha=ident['source_sha'],
-        current_retried_method=retried_method,
-        history_error=history_error,
-    )
     now_utc = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     current_entry = {
         'source_sha': ident['source_sha'],
@@ -898,7 +902,14 @@ def _build_rc_ledger_snapshot(
         'proof_error': None,
         'verdict_outcome': 'passed_on_stall_retry' if retried_method else 'clean_first_round',
         'retried_method': retried_method,
+        'retried_methods': [retried_method] if retried_method else [],
         'stall_retry': stall_retry_payload,
+        'stall_retries': [{
+            'run_id': run_id,
+            'run_attempt': run_attempt,
+            'method': retried_method,
+            'stall_retry': stall_retry_payload,
+        }] if retried_method and stall_retry_payload else [],
         'observed_runs': [{
             'run_id': run_id,
             'run_attempt': run_attempt,
@@ -912,12 +923,16 @@ def _build_rc_ledger_snapshot(
         history_error=history_error,
         current_candidate=current_entry,
     )
+    # Use the merged candidate's recurrence evaluation so an earlier passing run
+    # or attempt of this same SHA that retried a method is preserved cleanly.
+    recurrence = ledger['candidates'][-1]['recurrence']
     ledger_dir = temp / 'gate-ledger'
     ledger_dir.mkdir(exist_ok=True)
     transport.save(ledger_dir / rc_ledger.LEDGER_FILENAME, ledger)
     ledger_entry = {
         'distinct_candidate_sha': ident['source_sha'],
         'retried_method': retried_method,
+        'retried_methods': ledger['candidates'][-1]['retried_methods'],
         'recurrence_status': recurrence['recurrence_status'],
         'flagged': recurrence['flagged'],
         'flagged_method': recurrence['flagged_method'],
@@ -966,6 +981,12 @@ def verdict(temp):
             or retry_plan['first_round'] != candidate['first_round']
         ):
             raise ValueError('Stall-retry plan does not match independently adjudicated first-round evidence')
+        launches = candidate['first_round'].get('launch_durations_s')
+        if not isinstance(launches, list) or not launches or any(
+            not isinstance(item, dict) or item.get('process') not in {'GPU', 'WebContent'}
+            for item in launches
+        ):
+            raise ValueError('Stall-retry verdict requires non-empty qualified GPU/WebContent structured launch evidence')
         retry_info = verify_retry_evidence(
             plan, retry_plan, temp / 'gate-retry-evidence', retry_plan_sha=retry_plan_sha,
         )

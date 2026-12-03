@@ -1267,9 +1267,65 @@ def test_rc_missing_structured_xcresult_timing_blocks_adjudication(toy):
             'extraction_error': 'simulated missing startTime',
         },
     )
-    with pytest.raises(ValueError, match='missing structured xcresult start/failure event timestamps'):
+    with pytest.raises(ValueError, match='not eligible for RC stall-retry'):
         gate.adjudicate(toy)
     assert not (toy / 'gate-retry-plan/stall-retry-plan.json').exists()
+
+
+@pytest.mark.parametrize(
+    ('signal_name', 'signal_lines', 'error_msg'),
+    [
+        (
+            'unresponsive-only',
+            [
+                '2026-12-03 07:57:20.200000+0000 Avibe[30434:84089] [Process] WebProcessProxy::didBecomeUnresponsive',
+            ],
+            'Asynchronous wait failed: Exceeded timeout of 120 seconds, with unfulfilled expectations: "ready".',
+        ),
+        (
+            'silence-120s-only',
+            [
+                '2026-12-03 07:57:20.200000+0000 Avibe[30434:84089] [Process] begin',
+                '2026-12-03 07:59:20.300000+0000 Avibe[30434:84089] [Process] after-120s-silence',
+            ],
+            'Asynchronous wait failed: Exceeded timeout of 120 seconds, with unfulfilled expectations: "ready".',
+        ),
+        (
+            'circular-bootstrap-only',
+            [
+                '2026-12-03 07:57:20.200000+0000 Avibe[30434:84089] [Process] begin',
+                '2026-12-03 07:59:19.000000+0000 Avibe[30434:84089] [Process] alive',
+                '[iOS fixture] stage=bootstrap settled, elapsed=120.0 seconds, route=onboarding',
+            ],
+            'failed - The signed-in fixture did not bootstrap: stage=bootstrap settled, elapsed=120.0 seconds, route=onboarding',
+        ),
+        (
+            'networking-launch-only',
+            [
+                '2026-12-03 07:57:20.200000+0000 Avibe[30434:84089] [Process] begin',
+                '2026-12-03 07:57:50.200000+0000 Avibe[30434:84089] [Process] Networking process (0x1) took 25.000000 seconds to launch',
+            ],
+            'Asynchronous wait failed: Exceeded timeout of 120 seconds, with unfulfilled expectations: "ready".',
+        ),
+    ],
+)
+def test_rc_adjudicator_rejects_legacy_signals_without_structured_gpu_or_webcontent_launch(
+    toy, signal_name: str, signal_lines: list[str], error_msg: str
+):
+    """P1: even with valid matching xcresult timing, adjudicator authorizes 0 retries on legacy PR signals."""
+    target, cls, meth = B.split('/')
+    log_text = '\n'.join([
+        f"Test Case '-[{target}.{cls} {meth}]' started.",
+        *signal_lines,
+        f'/Users/runner/work/avibe/avibe/ios/{target}/{cls}.swift:88: error: -[{target}.{cls} {meth}] : {error_msg}',
+        f"Test Case '-[{target}.{cls} {meth}]' failed (125.730 seconds).",
+        "Test Suite 'Selected tests' failed at 2026-12-03 07:59:55.100.",
+        '** TEST EXECUTE FAILED **',
+    ]) + '\n'
+    _mark_shard_failed(toy, 1, B, log_text, first_failure_message=error_msg)
+    with pytest.raises(ValueError, match='not eligible for RC stall-retry'):
+        gate.adjudicate(toy)
+    assert not (toy / 'gate-retry-plan/stall-retry-plan.json').exists(), signal_name
 
 
 def test_optional_pr_mode_never_admits_stall_retry(toy, monkeypatch):

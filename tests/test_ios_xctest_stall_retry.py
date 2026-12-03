@@ -1385,26 +1385,22 @@ def test_rc_classifier_matches_real_hosted_47030117969_held_gate_0435_fixture(ra
 
 
 def test_rc_classifier_refuses_to_guess_when_structured_xcresult_timings_are_missing() -> None:
-    """Missing structured xcresult event timing fails closed; Actions timestamps and OSLog lines never substitute."""
-    # Real 07:52 log also has 130s OSLog silence before the error, but without structured xcresult
-    # timing its GPU 130.7s launch is NEVER attributed.
+    """Missing structured xcresult event timing fails closed across ALL three real incidents; never falls back to silence/bootstrap/Actions."""
     gpu_raw = (ROOT / "tests" / "fixtures" / "ios_xctest_rc_stall_47046112625_gpu_0752.txt").read_text(encoding="utf-8").splitlines()
-    failed_gpu, _reason_gpu = rc_stalled_failures([*gpu_raw, *SELECTED_END], case_timings=None)
-    assert all(not c.launch_evidence for c in failed_gpu)
-    assert all("GPU process took" not in " ".join(c.stalls) for c in failed_gpu)
+    failed_gpu, reason_gpu = rc_stalled_failures([*gpu_raw, *SELECTED_END], case_timings=None)
+    assert failed_gpu == []
+    assert reason_gpu is not None and "no simulator stall" in reason_gpu
 
-    # Without 120s OSLog silence, a pre-error GPU launch with missing xcresult timing is rejected outright.
-    pure_gpu = _structured_launch_log(
-        process="GPU",
-        launch_position="before_error",
-        launch_seconds="35.000000",
-        launch_stamp="2026-12-03 10:00:35.000000+0000",
-    )
-    failed_pure_gpu, reason_pure_gpu = rc_stalled_failures(pure_gpu, case_timings=None)
-    assert failed_pure_gpu == []
-    assert reason_pure_gpu is not None and "no simulator stall" in reason_pure_gpu
+    wc_raw = (ROOT / "tests" / "fixtures" / "ios_xctest_rc_stall_47046112625_webcontent_0759.txt").read_text(encoding="utf-8").splitlines()
+    wc_lines = [
+        *wc_raw,
+        "Test Case '-[AvibeTests.DirectPathAppTests testAFailedOpenNeverLocksTheUserOutAndRetryTriesEveryWayIn]' passed (29.100 seconds).",
+        *SELECTED_END,
+    ]
+    failed_wc, reason_wc = rc_stalled_failures(wc_lines, case_timings=None)
+    assert failed_wc == []
+    assert reason_wc is not None and "no simulator stall" in reason_wc
 
-    # Real held-gate 04:35 log (no pre-error silence/bootstrap stall) is rejected outright without xcresult timing.
     held_raw = (ROOT / "tests" / "fixtures" / "ios_xctest_rc_stall_47030117969_held_gate_0435.txt").read_text(encoding="utf-8").splitlines()
     held_lines = [
         *held_raw,
@@ -1414,6 +1410,149 @@ def test_rc_classifier_refuses_to_guess_when_structured_xcresult_timings_are_mis
     failed_hg, reason_hg = rc_stalled_failures(held_lines, case_timings=None)
     assert failed_hg == []
     assert reason_hg is not None and "no simulator stall" in reason_hg
+
+
+@pytest.mark.parametrize(
+    ("signal_kind", "extra_lines", "error_msg"),
+    [
+        pytest.param(
+            "webcontent-unresponsive-only",
+            [
+                "2026-12-03 10:00:05.000000+0000 Avibe[500:10] [Process] WebProcessProxy::didBecomeUnresponsive",
+            ],
+            WAIT,
+            id="p1-webcontent-unresponsive-rejected",
+        ),
+        pytest.param(
+            "gpu-unresponsive-only",
+            [
+                "2026-12-03 10:00:05.000000+0000 Avibe[500:10] [Process] GPUProcessProxy::didBecomeUnresponsive",
+            ],
+            WAIT,
+            id="p1-gpu-unresponsive-rejected",
+        ),
+        pytest.param(
+            "oslog-silence-120s-only",
+            [
+                "2026-12-03 10:00:01.000000+0000 Avibe[500:10] [Process] before-silence",
+                "2026-12-03 10:02:15.000000+0000 Avibe[500:10] [Process] after-134s-silence",
+            ],
+            WAIT,
+            id="p1-silence-120s-rejected",
+        ),
+        pytest.param(
+            "circular-slow-bootstrap-only",
+            [
+                "2026-12-03 10:00:01.000000+0000 Avibe[500:10] [Process] begin",
+                "2026-12-03 10:01:59.000000+0000 Avibe[500:10] [Process] still-alive",
+                "[iOS fixture] stage=bootstrap settled, elapsed=120.0 seconds, route=onboarding",
+            ],
+            "failed - The signed-in fixture did not bootstrap: stage=bootstrap settled, elapsed=120.0 seconds, route=onboarding",
+            id="p1-circular-bootstrap-rejected",
+        ),
+        pytest.param(
+            "networking-launch-25s-before-error",
+            [
+                "2026-12-03 10:00:01.000000+0000 Avibe[500:10] [Process] begin",
+                "2026-12-03 10:00:26.000000+0000 Avibe[500:10] [Process] Networking process (0x116198180) took 25.000000 seconds to launch",
+            ],
+            WAIT,
+            id="p1-networking-launch-before-error-rejected",
+        ),
+    ],
+)
+def test_rc_classifier_rejects_legacy_pr_signals_even_with_valid_xcresult_timing(
+    signal_kind: str, extra_lines: list[str], error_msg: str
+) -> None:
+    """P1: RC mode admits ONLY GPU/WebContent launches proven by the 4 inequalities; legacy PR signals are rejected."""
+    lines = [
+        STARTED.format(cls="DirectPathAppTests", method="testTarget"),
+        *extra_lines,
+        ERROR.format(cls="DirectPathAppTests", method="testTarget", message=error_msg),
+        "Test Case '-[AvibeTests.DirectPathAppTests testTarget]' failed (125.000 seconds).",
+        *SELECTED_END,
+    ]
+    timings = _timing_for_test_target(
+        test_start="2026-12-03T10:00:00.000000+0000",
+        first_failure_time="2026-12-03T10:02:20.000000+0000",
+        first_failure_message=error_msg,
+    )
+    failed, reason = rc_stalled_failures(lines, case_timings=timings)
+    assert failed == [], signal_kind
+    assert reason is not None and "no simulator stall" in reason, signal_kind
+
+
+def test_rc_classifier_spliced_oslog_line_uses_launch_records_own_header() -> None:
+    """P3: on a spliced line, launch_end and host come from the OSLog header immediately before the launch text."""
+    # Probe 1: earlier header is at +20s after failure (10:00:50), but the launch record's OWN header is
+    # at +70s after failure (10:01:40, > 60s) -> MUST REJECT.
+    spliced_late = (
+        "2026-12-03 10:00:50.000000+0000 Avibe[500:11] [Proc"
+        "2026-12-03 10:01:40.000000+0000 Avibe[500:10] [Process] "
+        "WebContent process (0x1) took 75.000000 seconds to launch"
+    )
+    timings = _timing_for_test_target(
+        test_start="2026-12-03T10:00:00.000000+0000",
+        first_failure_time="2026-12-03T10:00:30.000000+0000",
+        first_failure_message=WAIT,
+    )
+    lines_late = [
+        STARTED.format(cls="DirectPathAppTests", method="testTarget"),
+        "2026-12-03 10:00:00.100000+0000 Avibe[500:10] [Process] begin",
+        ERROR.format(cls="DirectPathAppTests", method="testTarget", message=WAIT),
+        "Test Case '-[AvibeTests.DirectPathAppTests testTarget]' failed (31.000 seconds).",
+        STARTED.format(cls="DirectPathAppTests", method="testNext"),
+        spliced_late,
+        PASSED.format(cls="DirectPathAppTests", method="testNext"),
+        *SELECTED_END,
+    ]
+    failed, reason = rc_stalled_failures(lines_late, case_timings=timings)
+    assert failed == []
+    assert reason is not None
+
+    # Probe 2: earlier header has matching host Avibe[500], but launch record's OWN header has different host Avibe[999] -> REJECT.
+    spliced_wrong_host = (
+        "2026-12-03 10:00:50.000000+0000 Avibe[500:11] [Proc"
+        "2026-12-03 10:00:55.000000+0000 Avibe[999:10] [Process] "
+        "WebContent process (0x1) took 35.000000 seconds to launch"
+    )
+    lines_wrong_host = [line if line != spliced_late else spliced_wrong_host for line in lines_late]
+    failed_wh, reason_wh = rc_stalled_failures(lines_wrong_host, case_timings=timings)
+    assert failed_wh == []
+    assert reason_wh is not None
+
+    # Probe 3: spliced prefix from earlier record, launch record's OWN header IS valid (+25s, Avibe[500]) -> ACCEPTED with OWN timestamp.
+    spliced_valid = (
+        "2026-12-03 10:00:10.000000+0000 Avibe[999:11] [Proc"
+        "2026-12-03 10:00:55.000000+0000 Avibe[500:10] [Process] "
+        "WebContent process (0x1) took 35.000000 seconds to launch"
+    )
+    lines_valid = [line if line != spliced_late else spliced_valid for line in lines_late]
+    failed_ok, reason_ok = rc_stalled_failures(lines_valid, case_timings=timings)
+    assert reason_ok is None and len(failed_ok) == 1
+    assert failed_ok[0].launch_evidence[0].launch_end == "2026-12-03T10:00:55.000000+0000"
+    assert failed_ok[0].launch_evidence[0].host == "Avibe[500]"
+
+
+def test_rc_classifier_enforces_pre_error_host_when_xcresult_omits_host_process() -> None:
+    """Mutation coverage: even when xcresult timing has host_process=None, different OSLog host is rejected."""
+    timings_no_host = _timing_for_test_target(host_process=None)
+    lines_diff_host = _structured_launch_log(
+        launch_host="Avibe[999:10]",
+        launch_seconds="35.000000",
+        launch_stamp="2026-12-03 10:01:00.000000+0000",
+    )
+    failed_bad, reason_bad = rc_stalled_failures(lines_diff_host, case_timings=timings_no_host)
+    assert failed_bad == []
+    assert reason_bad is not None
+
+    lines_same_host = _structured_launch_log(
+        launch_host="Avibe[500:10]",
+        launch_seconds="35.000000",
+        launch_stamp="2026-12-03 10:01:00.000000+0000",
+    )
+    failed_ok, reason_ok = rc_stalled_failures(lines_same_host, case_timings=timings_no_host)
+    assert reason_ok is None and len(failed_ok) == 1
 
 
 def _timing_for_test_target(

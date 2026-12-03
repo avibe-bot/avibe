@@ -300,3 +300,156 @@ def test_verdict_ledger_snapshot_orders_current_candidate_last_and_supersedes_sa
     assert len(doc["flagged_recurrences"]) == 1
     assert doc["flagged_recurrences"][0]["current_candidate_sha"] == sha2
     assert doc["flagged_recurrences"][0]["previous_candidate_sha"] == sha1
+
+
+def test_later_clean_run_on_same_sha_never_erases_earlier_stall_retry_recurrence() -> None:
+    """P2: A:101 retries X -> A:102 clean -> B retries X MUST still flag consecutive recurrence."""
+    sha_a, sha_b = "a" * 40, "b" * 40
+    api = FakeLedgerApi(
+        runs=[
+            _run(101, sha_a, attempt=1, at="2026-12-03T08:00:00Z"),
+            _run(102, sha_a, attempt=1, at="2026-12-03T09:00:00Z"),
+            _run(103, sha_b, attempt=1, at="2026-12-03T10:00:00Z"),
+        ],
+        artifacts={
+            101: [{"id": 1011, "name": "ios-gate-rc-proof-1", "expired": False}],
+            102: [{"id": 1021, "name": "ios-gate-rc-proof-1", "expired": False}],
+            103: [{"id": 1031, "name": "ios-gate-rc-proof-1", "expired": False}],
+        },
+        zips={
+            1011: _proof_zip(sha_a, 101, 1, METHOD_A),
+            1021: _proof_zip(sha_a, 102, 1, None),
+            1031: _proof_zip(sha_b, 103, 1, METHOD_A),
+        },
+    )
+    candidates, err = ledger.collect_distinct_candidates(api)
+    assert err is None
+    doc = ledger.build_ledger(candidates, repository=REPO)
+
+    assert doc["distinct_candidate_count"] == 2
+    entry_a, entry_b = doc["candidates"]
+    assert entry_a["source_sha"] == sha_a
+    assert entry_a["verdict_outcome"] == "passed_on_stall_retry"
+    assert entry_a["retried_methods"] == [METHOD_A]
+    assert entry_a["recurrence"]["flagged"] is False  # Same SHA never self-flags!
+
+    assert entry_b["source_sha"] == sha_b
+    assert entry_b["recurrence"]["recurrence_status"] == "consecutive_recurrence_flagged"
+    assert entry_b["recurrence"]["flagged"] is True
+    assert entry_b["recurrence"]["flagged_method"] == METHOD_A
+    assert entry_b["recurrence"]["escalate_to"] == "ses3eqbd6mtfe"
+    assert entry_b["recurrence"]["previous_candidate_sha"] == sha_a
+
+
+def test_same_run_earlier_attempt_retry_survives_later_clean_attempt() -> None:
+    """P2: A:101 attempt 1 retries X -> A:101 attempt 2 clean -> B retries X MUST flag recurrence."""
+    sha_a, sha_b = "a" * 40, "b" * 40
+    api = FakeLedgerApi(
+        runs=[
+            _run(101, sha_a, attempt=2, at="2026-12-03T08:00:00Z"),
+            _run(102, sha_b, attempt=1, at="2026-12-03T10:00:00Z"),
+        ],
+        artifacts={
+            101: [
+                {"id": 1011, "name": "ios-gate-rc-proof-1", "expired": False},
+                {"id": 1012, "name": "ios-gate-rc-proof-2", "expired": False},
+            ],
+            102: [{"id": 1021, "name": "ios-gate-rc-proof-1", "expired": False}],
+        },
+        zips={
+            1011: _proof_zip(sha_a, 101, 1, METHOD_A),
+            1012: _proof_zip(sha_a, 101, 2, None),
+            1021: _proof_zip(sha_b, 102, 1, METHOD_A),
+        },
+    )
+    candidates, err = ledger.collect_distinct_candidates(api)
+    assert err is None
+    doc = ledger.build_ledger(candidates, repository=REPO)
+
+    assert doc["distinct_candidate_count"] == 2
+    assert doc["candidates"][0]["retried_methods"] == [METHOD_A]
+    assert doc["candidates"][0]["verdict_outcome"] == "passed_on_stall_retry"
+    rec_b = doc["candidates"][1]["recurrence"]
+    assert rec_b["recurrence_status"] == "consecutive_recurrence_flagged"
+    assert rec_b["flagged"] is True
+    assert rec_b["escalate_to"] == "ses3eqbd6mtfe"
+
+
+@pytest.mark.parametrize("gap_mode", ["earlier-run-expired", "earlier-attempt-expired"])
+def test_earlier_passing_run_or_attempt_missing_proof_marks_unknown_not_clean(gap_mode: str) -> None:
+    """P2: if an earlier passing run/attempt proof on SHA A expired while A's latest pass is clean, B retrying X is UNKNOWN."""
+    sha_a, sha_b = "a" * 40, "b" * 40
+    if gap_mode == "earlier-run-expired":
+        runs = [
+            _run(201, sha_a, attempt=1, at="2026-12-03T08:00:00Z"),
+            _run(202, sha_a, attempt=1, at="2026-12-03T09:00:00Z"),
+            _run(203, sha_b, attempt=1, at="2026-12-03T10:00:00Z"),
+        ]
+        artifacts = {
+            201: [{"id": 2011, "name": "ios-gate-rc-proof-1", "expired": True}],
+            202: [{"id": 2021, "name": "ios-gate-rc-proof-1", "expired": False}],
+            203: [{"id": 2031, "name": "ios-gate-rc-proof-1", "expired": False}],
+        }
+        zips = {
+            2021: _proof_zip(sha_a, 202, 1, None),
+            2031: _proof_zip(sha_b, 203, 1, METHOD_A),
+        }
+    else:
+        runs = [
+            _run(201, sha_a, attempt=2, at="2026-12-03T08:00:00Z"),
+            _run(203, sha_b, attempt=1, at="2026-12-03T10:00:00Z"),
+        ]
+        artifacts = {
+            201: [
+                {"id": 2011, "name": "ios-gate-rc-proof-1", "expired": True},
+                {"id": 2012, "name": "ios-gate-rc-proof-2", "expired": False},
+            ],
+            203: [{"id": 2031, "name": "ios-gate-rc-proof-1", "expired": False}],
+        }
+        zips = {
+            2012: _proof_zip(sha_a, 201, 2, None),
+            2031: _proof_zip(sha_b, 203, 1, METHOD_A),
+        }
+
+    api = FakeLedgerApi(runs=runs, artifacts=artifacts, zips=zips)
+    candidates, err = ledger.collect_distinct_candidates(api)
+    assert err is None
+    doc = ledger.build_ledger(candidates, repository=REPO)
+
+    assert doc["candidates"][0]["proof_readable"] is False
+    rec_b = doc["candidates"][1]["recurrence"]
+    assert rec_b["recurrence_status"] == "unknown_prior_history_missing"
+    assert rec_b["flagged"] is False
+    assert rec_b["previous_candidate_sha"] == sha_a
+
+
+def test_same_sha_multiple_runs_and_attempts_never_manufacture_self_recurrence() -> None:
+    """P2: repeating retries on the same SHA across runs and attempts still collapses to 1 candidate with zero self-flagging."""
+    sha_a = "a" * 40
+    api = FakeLedgerApi(
+        runs=[
+            _run(301, sha_a, attempt=2, at="2026-12-03T08:00:00Z"),
+            _run(302, sha_a, attempt=1, at="2026-12-03T09:00:00Z"),
+        ],
+        artifacts={
+            301: [
+                {"id": 3011, "name": "ios-gate-rc-proof-1", "expired": False},
+                {"id": 3012, "name": "ios-gate-rc-proof-2", "expired": False},
+            ],
+            302: [{"id": 3021, "name": "ios-gate-rc-proof-1", "expired": False}],
+        },
+        zips={
+            3011: _proof_zip(sha_a, 301, 1, METHOD_A),
+            3012: _proof_zip(sha_a, 301, 2, METHOD_A),
+            3021: _proof_zip(sha_a, 302, 1, METHOD_A),
+        },
+    )
+    candidates, err = ledger.collect_distinct_candidates(api)
+    assert err is None
+    doc = ledger.build_ledger(candidates, repository=REPO)
+
+    assert doc["distinct_candidate_count"] == 1
+    assert doc["flagged_recurrences"] == []
+    assert doc["candidates"][0]["retried_methods"] == [METHOD_A]
+    assert doc["candidates"][0]["recurrence"]["recurrence_status"] == "unknown_no_prior_candidate"
+    assert doc["candidates"][0]["recurrence"]["flagged"] is False

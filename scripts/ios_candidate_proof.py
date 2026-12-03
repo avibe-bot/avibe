@@ -500,6 +500,7 @@ def _validate_stall_retry_payload(
         or not fr_lines
         or any(not isinstance(line, str) or not line.strip() for line in fr_lines)
         or not isinstance(fr_launches, list)
+        or not fr_launches
     ):
         raise IosCandidateProofError("iOS RC proof stall_retry first_round receipt is invalid or lacks wait-timeout/stall evidence")
 
@@ -522,7 +523,7 @@ def _validate_stall_retry_payload(
         timing = item.get("timing")
         line = item.get("line")
         if (
-            proc not in {"GPU", "WebContent", "Networking"}
+            proc not in {"GPU", "WebContent"}
             or not isinstance(secs, (int, float))
             or isinstance(secs, bool)
             or float(secs) < 20.0
@@ -532,61 +533,58 @@ def _validate_stall_retry_payload(
         ):
             raise IosCandidateProofError("iOS RC proof launch_durations_s entry is invalid")
         delay = item.get("delay_after_failure_s")
-        if proc in {"GPU", "WebContent"}:
-            raw_line = stall_retry._ACTIONS_STAMP.sub("", line.strip())
-            line_stamp, line_host = stall_retry._oslog_header(raw_line)
-            launch_match = stall_retry._LAUNCH.search(raw_line)
+        raw_line = stall_retry._ACTIONS_STAMP.sub("", line.strip())
+        item_host = item.get("host")
+        item_start = item.get("launch_start")
+        item_end = item.get("launch_end")
+        matching_records = [
+            (rec_stamp, rec_host, rec_proc, rec_secs_str)
+            for rec_stamp, rec_host, rec_proc, rec_secs_str in stall_retry.extract_oslog_launch_records(raw_line)
+            if rec_proc == proc
+            and rec_host == item_host
+            and abs(float(rec_secs_str) - float(secs)) <= 1e-5
+            and stall_retry.format_timestamp_utc(rec_stamp) == item_end
+        ]
+        if len(matching_records) != 1:
+            raise IosCandidateProofError(
+                "iOS RC proof launch_durations_s entry does not match a complete OSLog launch record on raw line"
+            )
+        line_stamp, line_host, _rec_proc, rec_secs_str = matching_records[0]
+        if parsed_timing.host_process is not None and line_host != parsed_timing.host_process:
+            raise IosCandidateProofError(
+                "iOS RC proof launch_durations_s host does not match xcresult test host process"
+            )
+        ok, expected_start_iso, expected_end_iso, delay_dec = stall_retry.verify_launch_window(
+            process=proc,
+            duration_str=rec_secs_str,
+            launch_end=line_stamp,
+            test_start=parsed_timing.test_start,
+            first_failure_time=parsed_timing.first_failure_time,
+        )
+        if not ok:
+            raise IosCandidateProofError(
+                "iOS RC proof launch_durations_s fails the exact 4-condition stall timing conjunction"
+            )
+        if item_start != expected_start_iso or item_end != expected_end_iso:
+            raise IosCandidateProofError(
+                "iOS RC proof launch_durations_s launch_start/launch_end does not match raw OSLog line"
+            )
+        if timing == "before_error":
+            if delay_dec > Decimal("0") or delay is not None:
+                raise IosCandidateProofError(
+                    "iOS RC proof before_error launch cannot have launch_end after first_failure_time"
+                )
+        else:
             if (
-                line_stamp is None
-                or line_host is None
-                or launch_match is None
-                or launch_match["process"] != proc
-                or abs(float(launch_match["seconds"]) - float(secs)) > 1e-5
+                delay_dec <= Decimal("0")
+                or delay_dec > Decimal("60")
+                or not isinstance(delay, (int, float))
+                or isinstance(delay, bool)
+                or abs(float(delay) - float(delay_dec)) > 1e-5
             ):
                 raise IosCandidateProofError(
-                    "iOS RC proof launch_durations_s entry does not match raw OSLog launch line"
+                    "iOS RC proof after_error launch delay_after_failure_s invalid or out of (0, 60]s bound"
                 )
-            item_host = item.get("host")
-            if item_host != line_host:
-                raise IosCandidateProofError("iOS RC proof launch_durations_s host does not match raw OSLog host")
-            if parsed_timing.host_process is not None and line_host != parsed_timing.host_process:
-                raise IosCandidateProofError(
-                    "iOS RC proof launch_durations_s host does not match xcresult test host process"
-                )
-            ok, expected_start_iso, expected_end_iso, delay_dec = stall_retry.verify_launch_window(
-                process=proc,
-                duration_str=launch_match["seconds"],
-                launch_end=line_stamp,
-                test_start=parsed_timing.test_start,
-                first_failure_time=parsed_timing.first_failure_time,
-            )
-            if not ok:
-                raise IosCandidateProofError(
-                    "iOS RC proof launch_durations_s fails the exact 4-condition stall timing conjunction"
-                )
-            if item.get("launch_start") != expected_start_iso or item.get("launch_end") != expected_end_iso:
-                raise IosCandidateProofError(
-                    "iOS RC proof launch_durations_s launch_start/launch_end does not match raw OSLog line"
-                )
-            if timing == "before_error":
-                if delay_dec > Decimal("0") or delay is not None:
-                    raise IosCandidateProofError(
-                        "iOS RC proof before_error launch cannot have launch_end after first_failure_time"
-                    )
-            else:
-                if (
-                    delay_dec <= Decimal("0")
-                    or delay_dec > Decimal("60")
-                    or not isinstance(delay, (int, float))
-                    or isinstance(delay, bool)
-                    or abs(float(delay) - float(delay_dec)) > 1e-5
-                ):
-                    raise IosCandidateProofError(
-                        "iOS RC proof after_error launch delay_after_failure_s invalid or out of (0, 60]s bound"
-                    )
-        elif delay is not None:
-            if not isinstance(delay, (int, float)) or isinstance(delay, bool) or float(delay) < 0.0 or float(delay) > 60.0:
-                raise IosCandidateProofError("iOS RC proof launch delay_after_failure_s out of bounds")
         if delay is not None:
             launch_descriptions.append(f"{proc} {float(secs):.1f}s ({timing}, +{float(delay):.1f}s)")
         else:

@@ -961,6 +961,9 @@ def test_consumer_verifies_stall_retry_evidence_and_names_it_only_on_rc_and_test
         ("boolean-only-no-evidence", "passed_on_stall_retry without first-round and retry evidence"),
         ("assertion-first-error", "first_round receipt is invalid"),
         ("missing-timing-evidence", "first_round receipt is invalid"),
+        ("empty-launch-durations", "first_round receipt is invalid"),
+        ("networking-launch-disallowed", "launch_durations_s entry is invalid"),
+        ("spliced-header-spoofed-launch-end", "does not match a complete OSLog launch record"),
         ("spoofed-oslog-test-start-source", "lacks valid same-clock xcresult start/failure event timing"),
         ("launch-started-after-failure", "fails the exact 4-condition stall timing conjunction"),
         ("launch-ended-before-test-start", "fails the exact 4-condition stall timing conjunction"),
@@ -991,6 +994,35 @@ def test_consumer_rejects_forged_boolean_and_tampered_stall_retry_evidence(case:
         zips[700] = _zip_proof(payload)
     elif case == "missing-timing-evidence":
         payload["stall_retry"]["first_round"].pop("timing_evidence")
+        zips[700] = _zip_proof(payload)
+    elif case == "empty-launch-durations":
+        payload["stall_retry"]["first_round"]["launch_durations_s"] = []
+        zips[700] = _zip_proof(payload)
+    elif case == "networking-launch-disallowed":
+        net_line = (
+            "2026-12-03 04:35:17.571116+0000 Avibe[32324:89349] [Process] "
+            "Networking process (0x115110c40) took 38.135499 seconds to launch"
+        )
+        payload["stall_retry"]["first_round"]["evidence_lines"] = [net_line]
+        payload["stall_retry"]["first_round"]["launch_durations_s"][0].update({
+            "process": "Networking",
+            "line": net_line,
+        })
+        zips[700] = _zip_proof(payload)
+    elif case == "spliced-header-spoofed-launch-end":
+        spliced = (
+            "2026-12-03 04:35:17.571116+0000 Avibe[32324:11111] [Proc"
+            "2026-12-03 04:36:19.764000+0000 Avibe[32324:89349] [Process] "
+            "WebContent process (0x115110c40) took 75.000000 seconds to launch"
+        )
+        payload["stall_retry"]["first_round"]["evidence_lines"] = [spliced]
+        payload["stall_retry"]["first_round"]["launch_durations_s"][0].update({
+            "seconds": 75.0,
+            "line": spliced,
+            "launch_start": "2026-12-03T04:34:02.571116+0000",
+            "launch_end": "2026-12-03T04:35:17.571116+0000",
+            "delay_after_failure_s": 7.807116,
+        })
         zips[700] = _zip_proof(payload)
     elif case == "spoofed-oslog-test-start-source":
         payload["stall_retry"]["first_round"]["timing_evidence"]["test_start_source"] = "oslog:first_line"
