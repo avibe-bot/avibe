@@ -3,13 +3,11 @@
 The released writer makes the predecessor rows and associations. This test supplies
 S3's explicit store selection; it does not install a queue, grant, or owner stamp.
 """
-from functools import partial
 import json
 
 import pytest
 
 from config.v2_config import V2Config
-from core import device_channel_release
 from core.handlers import device_schedule as schedule, devices, device_health_service as health, device_health_transaction as tx
 from core.mobile_health_contract import MobileError
 from storage import device_health_source as sources
@@ -76,12 +74,7 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
         main_seal()
         paired = verified()
         guard_released_calls(monkeypatch)
-        monkeypatch.setattr(device_channel_release,'SHIPS_V1',True)
-        # Wire the real serving resolver at the admitted seams, as the switch will do.
-        monkeypatch.setattr(schedule,'_release',partial(schedule._release,open_source=cut.open_paired_source))
-        prepare, writer = health._prepare, tx.private_writer
-        monkeypatch.setattr(health,'_prepare',lambda reg,*a,**kw: prepare(reg,*a,**{**kw,'source':cut.open_paired_source(reg)}))
-        monkeypatch.setattr(tx,'private_writer',lambda reg,*a,**kw: writer(reg,*a,**kw,source=cut.open_paired_source(reg)))
+        # Exercise the resolver installed by the shipping channel itself.
         legacy.prepare(paired, engine, 1)
         with index.prepared_health_index(paired) as index_pair, devices._live_transaction() as (reg, owner, _now, _start):
             assert not index_pair(reg, owner)
@@ -97,13 +90,16 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
                 return [tuple(row) for row in db.execute('SELECT device_id,metric,day,item FROM health_days')]
         days = before_work()
         assert days
-        if phase != 'pair-ended':
+        if historical_intent:
             assert health.status(ctx,open_source=cut.open_paired_source)['connected']
             values = health.read(ctx,['steps'],start='2026-11-17',end='2026-11-17',open_source=cut.open_paired_source)
             assert values['metrics']['steps']['items'][0]['value'] == {'count':987654321}
         else:
+            # An unadopted NULL-subject record is retained, not readable by a new owner.
+            assert not health.status(ctx,open_source=cut.open_paired_source)['connected']
             with pytest.raises(MobileError,match='not_connected'):
                 health.read(ctx,['steps'],period='today',open_source=cut.open_paired_source)
+            assert before_work() == days
         if historical_intent:
             from tests.test_device_channel_service import candidate
             from tests.test_device_sealed_health_adopt import private_digest
