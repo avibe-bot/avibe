@@ -485,7 +485,7 @@ def test_e3_the_replacement_worker_and_the_inline_script_match_the_policy(addres
     assert "This Avibe has a new address." in get(OLD, "/").text
 
 
-def test_e5_health_device_routes_get_401_and_their_body_is_not_read(address, monkeypatch):
+def test_e5_retired_health_route_refuses_without_reading_body_or_starting_cleanup(address, monkeypatch):
     rename_to("new")
     run()
     consumed = []
@@ -500,8 +500,9 @@ def test_e5_health_device_routes_get_401_and_their_body_is_not_read(address, mon
         "/api/mobile/device/v1/health/days", base_url=f"https://{OLD}", data=b"x" * 4096,
         headers={"Authorization": "Bearer still-valid", "Content-Type": "application/json"},
     )
-    assert response.status_code == 401
-    assert response.get_json() == {"ok": False, "code": "device_unauthorized", "error": "device_unauthorized"}
+    assert response.status_code == 426
+    assert response.get_json() == {"ok": False, "code": "contract_unsupported"}
+    assert response.headers['Cache-Control'] == 'no-store'
     assert not is_cleaning(response) and consumed == []
 
 

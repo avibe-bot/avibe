@@ -9,12 +9,14 @@ from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
 from tests.fixtures.device_serving_origin import serving_device_origin  # noqa: F401
 
 
-def test_shipping_release_registers_native_routes_and_requires_owner_to_link():
+def test_shipping_release_registers_native_routes_and_signed_self_routes():
     from core import device_channel_release
     from vibe.authorization import required_instance_role
 
     assert device_channel_release.SHIPS_V1 is True
-    assert required_instance_role('POST', routes.SIGNED_LINK_PATH) == 'owner'
+    # The HTTP floor is any signed role; the handler checks the exact live SID and installation.
+    for path in (routes.SIGNED_LINK_PATH, routes.SIGNED_APPROVAL_PATH):
+        assert required_instance_role('POST', path) == 'viewer'
     registered = {(method, route.path) for route in ui_server.app.routes for method in (getattr(route, 'methods', ()) or ())}
     assert routes.CHANNEL_NATIVE_ROUTES | {('POST', routes.SIGNED_LINK_PATH), ('POST', routes.SIGNED_APPROVAL_PATH)} <= registered
 
