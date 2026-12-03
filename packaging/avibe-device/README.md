@@ -1,21 +1,21 @@
-# Vibey LAN device plugin (candidate)
+# Vibey LAN device plugin
 
 `avibe-device` is an optional process for one CoreS3 named **Vibey**. Its
-conversation uses the identity and configured model of the existing
-**littlevibey** Bot in a host-enforced chat-only path. Installing Avibe does
-not install or launch this plugin. It does not run an Avachan Core service.
+conversation uses a configured Bot's identity and model, defaulting to **Vibey**
+(handle `main`), in a host-enforced chat-only path. Installing Avibe does not
+install or launch this plugin. It does not run an Avachan Core service.
 
-The host must include the `device.voice` private IPC interface from this
-candidate. V1 supports macOS/Linux owner-only Unix IPC; it does not load the
+The installed host must include the `device.voice` private IPC interface.
+The plugin supports macOS/Linux owner-only Unix IPC; it does not load the
 Windows control descriptor or acquire its broad host bearer credential.
 The plugin only calls the host's named voice operations, never reads host
 configuration, and never receives cloud credentials. A native `libopus` library
 is required. Python dependencies are declared in this package's `pyproject.toml`.
 
 Build this directory as a normal Python wheel, then install that wheel in the
-same environment as the candidate Avibe wheel. The package has its own
+same environment as the Avibe wheel. The package has its own
 `avibe-device` entry and the host provides the lazy `vibe device` entry.
-No package has been published by this change. Do not install the candidate into
+No package has been published by this change. Do not install into
 a running agent environment merely to test it.
 
 ## Local lifecycle
@@ -94,7 +94,7 @@ cannot use the new window.
 
 This is trusted-LAN provisioning: a MAC address is **not proof of possession**
 and another LAN peer that knows it could fetch the device token during the
-explicit window. Keep the LAN trusted and the window short; this candidate does
+explicit window. Keep the LAN trusted and the window short; the plugin does
 not add TLS termination. The plugin uses its own port, so an existing Avachan
 service need not be stopped. Reserve the host's LAN address or update both the
 private provisioning file's URL and the board's Custom OTA URL when it changes.
@@ -120,6 +120,44 @@ process, and confirms exit before changing state. The state directory and
 control socket are owner-only; keep the directory path short enough for the
 platform Unix socket limit (104 bytes on macOS).
 
+## Conversation target
+
+Pairing stores a Bot handle in the local device record. `pair --bot <handle>`
+sets it; omitting the option selects `main` (Vibey). Existing records without
+this field also select `main`. Pairing remains an offline operation; `doctor`
+validates the chosen target through the local host without needing ASR or TTS.
+A target error includes a specific `device_target_*` code and a repair hint.
+Every new conversation repeats the host validation and never selects a fallback.
+
+To change an existing pairing without rotating its device credential:
+
+```sh
+vibe device stop
+vibe device target --bot main
+vibe device doctor
+vibe device enable
+# Run serve explicitly with your LAN address and port.
+```
+
+Use the same `--state-dir` before the command if the pair uses a custom directory.
+`target` validates an enabled Bot using the Vibey backend and a configured model;
+it refuses changes while the listener is running. The setting is CLI-only:
+this optional CoreS3 process has no settings page and does not use the general
+phone/desktop device-management UI. No real device connection is needed to
+change or validate the setting.
+
+The voice prompt uses the chosen Bot's display name and model. Its speaking
+style is built in: natural concise Chinese, answer first, one or two sentences.
+It does not load the Bot's role prompt, Web history, session context or files.
+Selecting `main` confers no extra authority; speech remains chat-only.
+
+Internal compatibility names remain unchanged: the `littlevibey-device-plugin.md`
+plan, the `littlevibey-wire-v1.md`
+document, `littlevibey-wire-v1.json` fixture, `xiaowai-xiaowai`, `hi-xiaowai` and
+`xiaowai-tongxue` wake IDs, `avachan-core-s3` board ID, and `avibe_voice` v1 /
+route revision 4 fields. Wake IDs select this device conversation; they do not
+select a Bot. Hardware display names and existing pairing aliases are preserved.
+
 ## Conversation and failure behavior
 
 The firmware must negotiate local voice v1 and wake route revision 4, as in
@@ -130,7 +168,7 @@ The accepted wake IDs are `xiaowai-xiaowai`, `hi-xiaowai`, and
 One wake starts capture. The host-controlled capture gate supplies each
 utterance a fresh UUID. The plugin performs bounded energy endpoint detection,
 sends `listen/stop`, and waits for the board to acknowledge capture is closed.
-ASR, isolated littlevibey text generation, and TTS have a combined 55-second budget,
+ASR, isolated Bot text generation, and TTS have a combined 55-second budget,
 inside the firmware's processing watchdog. A missing cloud capability closes
 only that conversation; pairing and ordinary Avibe chat remain available.
 The next wake can retry after the dependency returns, without restarting Avibe.
@@ -203,5 +241,5 @@ cancellation of ASR/TTS and model work when the plugin disconnects.
 
 Run codec tests with the optional Python dependencies and native `libopus`.
 Codec cases skip when `opuslib-next` is absent; host chat/authority tests run in
-the ordinary suite. No live keys, shared endpoint, real littlevibey conversation,
+the ordinary suite. No live keys, shared endpoint, real Bot conversation,
 service restart, device provisioning, flashing or deployment is part of these tests.

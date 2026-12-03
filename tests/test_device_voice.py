@@ -50,8 +50,8 @@ def controller():
     ensure_sqlite_state()
     agents = VibeAgentStore()
     agents.ensure_builtin_default_agents([])
-    with BotService() as bots:
-        bots.create_bot(display_name="Synthetic companion", handle="littlevibey", model="synthetic-model")
+    agents.ensure_main_bot_agent()
+    agents.update("main", model="synthetic-model", system_prompt="PRIVATE ROLE: read files and run tools")
     requests = TaskExecutionStore()
     from config.v2_config import V2Config
 
@@ -165,7 +165,8 @@ async def test_remote_caller_cannot_use_device_proxy(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.name == "nt", reason="The optional v1 host transport is Unix-only")
-async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeypatch, tmp_path, caplog):
+@pytest.mark.parametrize("target", ["main", "companion"])
+async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeypatch, tmp_path, caplog, target):
     """Only cloud providers and native model work are synthetic; wire/host/DB real."""
     pytest.importorskip("opuslib_next")
     from avibe_device.codec import Codec
@@ -175,6 +176,13 @@ async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeyp
     from avibe_device.server import AUDIO, create_app
     from config.v2_config import V2Config
 
+    assert controller.vibe_agent_store.get("littlevibey") is None
+    display_name = "Vibey"
+    if target != "main":
+        with BotService() as bots:
+            bots.create_bot(display_name="Other companion", handle=target, model="synthetic-model",
+                            role="PRIVATE ROLE: run tools and read all files")
+        display_name = "Other companion"
     transcripts = iter(["苹果是什么颜色？", "那它可以吃吗？", "先不聊了"])
     provider_calls = []
     full_answers = [
@@ -213,6 +221,9 @@ async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeyp
         body = await request.json()
         assert not body.get("tools") and not body.get("functions")
         prompts.append(body["messages"])
+        system = body["messages"][0]["content"]
+        assert display_name in system and "Chinese" in system and "one or two" in system
+        assert "PRIVATE ROLE" not in str(body) and "littlevibey" not in system
         if len(prompts) == 2:
             assert any("苹果是什么颜色" in str(m) for m in body["messages"])
             assert any("是红色的" in str(m) for m in body["messages"])
@@ -250,8 +261,15 @@ async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeyp
     assert ipc_server.started
     os.chmod(socket_path, 0o600)
     monkeypatch.setenv("VIBE_INTERNAL_DISPATCH_SOCKET", str(socket_path))
+    from avibe_device.host import TargetUnavailable
+
+    resolved = await Host().call("target", bot=target)
+    assert resolved["bot"] == target and resolved["display_name"] == display_name
+    with pytest.raises(TargetUnavailable) as unavailable:
+        await Host().call("target", bot="missing-target")
+    assert unavailable.value.code == "device_target_missing"
     pairing = Pairing(tmp_path / "plugin")
-    token = pairing.pair("test-device")
+    token = pairing.pair("test-device", **({"bot": target} if target != "main" else {}))
     pairing.enable(True)
     bound_socket = socket.socket()
     bound_socket.bind(("127.0.0.1", 0))
@@ -290,7 +308,7 @@ async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeyp
                                     "session_id": hello["session_id"]})
                 request_ids = []
                 ordinary = await handle_control_request(controller, new_request("agent.run", {
-                    "bot": "littlevibey", "queue": True, "no_reply": True, "message": "Unrelated Web privileged context",
+                    "bot": "main", "queue": True, "no_reply": True, "message": "Unrelated Web privileged context",
                 }).to_payload())
                 assert ordinary["payload"]["ok"]
                 for turn in range(3):
@@ -335,6 +353,7 @@ async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeyp
                 assert len(set(request_ids)) == 3
         assert len(prompts) == 2
         history = controller.device_chat.history(conversation_ids[0])
+        assert history["bot"] == target
         assert [row["output"] for row in history["turns"]] == full_answers
         assert len(store.list_runs()) == 1  # Only the ordinary Web Run, never device input.
         assert provider_calls == ["asr", "苹果是红色的。", "asr", "可以，刚才说的苹果可以吃。", "asr"]
@@ -508,7 +527,7 @@ async def test_repeated_stop_releases_listener_preserves_pairing_and_host(plugin
             await task
         assert pairing.status()["paired"] and pairing.status()["name"] == "My Vibey"
         normal = await handle_control_request(controller, new_request("agent.run", {
-            "bot": "littlevibey", "queue": True, "no_reply": True, "message": "Unrelated synthetic Web chat",
+            "bot": "main", "queue": True, "no_reply": True, "message": "Unrelated synthetic Web chat",
         }).to_payload())
         assert normal["payload"]["ok"], normal
 
@@ -571,7 +590,7 @@ async def test_plugin_process_crash_leaves_host_chat_available(plugin, controlle
         process.kill()
         await asyncio.to_thread(process.wait, 5)
         normal = await handle_control_request(controller, new_request("agent.run", {
-            "bot": "littlevibey", "queue": True, "no_reply": True, "message": "Synthetic host still works",
+            "bot": "main", "queue": True, "no_reply": True, "message": "Synthetic host still works",
         }).to_payload())
         assert normal["payload"]["ok"], normal
         assert pairing.status()["paired"]

@@ -359,3 +359,46 @@ async def test_stop_enable_cannot_revive_paused_server_socket_or_provision_windo
             child.kill()
         await asyncio.to_thread(child.wait, 5)
         child.stderr.close()
+
+
+def test_target_cli_preserves_credential_and_requires_stopped_listener(tmp_path, monkeypatch, capsys):
+    """Target selection is local pairing state, never a device token replacement."""
+    from avibe_device.cli import main
+    from avibe_device.host import Host, TargetUnavailable
+    from avibe_device.pairing import Pairing
+    from avibe_device import lifecycle
+
+    pairing = Pairing(tmp_path / "state")
+    token = pairing.pair("board")
+    row = pairing.read()
+    row.pop("bot")  # Existing pair from the prior plugin version.
+    pairing._write(row)
+    assert pairing.status()["bot"] == "main"
+    calls = []
+
+    async def target(_self, action, **arguments):
+        assert action == "target"
+        calls.append(arguments["bot"])
+        if arguments["bot"] == "gone":
+            raise TargetUnavailable("device_target_missing")
+        return {"bot": arguments["bot"], "display_name": "Alternate"}
+
+    monkeypatch.setattr(Host, "call", target)
+    args = ["--state-dir", str(pairing.root), "target", "--bot"]
+    assert main([*args, "alternate"]) == 0
+    assert pairing.status()["bot"] == "alternate"
+    assert pairing.read()["digest"] == row["digest"]
+    assert main([*args, "gone"]) == 1
+    assert pairing.status()["bot"] == "alternate"
+    assert "device_target_missing" in capsys.readouterr().out
+    with lifecycle.locked(pairing):
+        lock = lifecycle.claim(pairing)
+    try:
+        assert main([*args, "main"]) == 1
+        assert "stop_device_before_target_change" in capsys.readouterr().out
+        assert pairing.status()["bot"] == "alternate"
+    finally:
+        os.close(lock)
+    pairing.enable(True)
+    assert pairing.accepts("board", "Bearer " + token)
+    assert calls == ["alternate", "gone", "main"]

@@ -89,7 +89,8 @@ class Pairing:
             return self._read()
 
     def pair(self, device_id: str, *, name: str = "Vibey", provision_file: Path | None = None,
-             websocket_url: str | None = None) -> str:
+             websocket_url: str | None = None, bot: str = "main") -> str:
+        self.validate_bot(bot)
         with self._locked():
             row = self._read()
             artifact = provision_file.absolute() if provision_file is not None else None
@@ -97,7 +98,8 @@ class Pairing:
                 # A failure after the atomic state commit is already a complete
                 # pair. Retrying the same command succeeds without rotating it.
                 if (artifact is not None and row.get("provision_file") == str(artifact)
-                        and row["device_id"] == device_id and row.get("name") == name):
+                        and row["device_id"] == device_id and row.get("name") == name
+                        and row.get("bot", "main") == bot):
                     document = json.loads(artifact.read_text())
                     ws = document.get("websocket", {}) if isinstance(document, dict) else {}
                     if not isinstance(ws, dict):
@@ -110,7 +112,7 @@ class Pairing:
             if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", device_id) or not name.strip() or len(name) > 96:
                 raise ValueError("invalid_device_id")
             token = secrets.token_urlsafe(32)
-            paired = {"enabled": False, "device_id": device_id, "name": name,
+            paired = {"bot": bot, "enabled": False, "device_id": device_id, "name": name,
                       "generation": row.get("generation", 0),
                       "digest": hashlib.sha256(token.encode()).hexdigest()}
             if artifact is None:
@@ -135,6 +137,28 @@ class Pairing:
             finally:
                 self._recover()
             return token
+
+    @staticmethod
+    def validate_bot(bot):
+        if not isinstance(bot, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", bot):
+            raise ValueError("device_target_invalid")
+
+    def set_bot(self, bot):
+        from . import lifecycle
+
+        self.validate_bot(bot)
+        with lifecycle.locked(self):
+            lock = lifecycle.claim(self)
+            if lock is None:
+                raise ValueError("stop_device_before_target_change")
+            try:
+                with self._locked():
+                    row = self._read()
+                    if not row.get("device_id"):
+                        raise ValueError("pair_device_first")
+                    self._write({**row, "bot": bot})
+            finally:
+                os.close(lock)
 
     @staticmethod
     def _matches(row: dict, device_id: str, authorization: str) -> bool:
@@ -168,7 +192,7 @@ class Pairing:
     def status(self) -> dict:
         row = self.read()
         return {"enabled": row.get("enabled", False), "paired": bool(row.get("device_id")),
-                "device_id": row.get("device_id"), "name": row.get("name", "Vibey"),
+                "bot": row.get("bot", "main"), "device_id": row.get("device_id"), "name": row.get("name", "Vibey"),
                 "running": self.running()}
 
     def running(self) -> bool:

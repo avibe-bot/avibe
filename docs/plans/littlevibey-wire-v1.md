@@ -25,7 +25,9 @@ The initial wake is the existing `listen/detect`, with the exact detected label,
 stable ID, `protocol_version:1`, `route_revision:4`, `model_id:"mn7_cn"`,
 `model_package_version:"esp-sr-2.4.7"`, event ID, sequence, and device uptime.
 The three accepted IDs are `xiaowai-xiaowai`, `hi-xiaowai`, and
-`xiaowai-tongxue`. They all route to `littlevibey`, never implicitly to main.
+`xiaowai-tongxue`. They all enter the plugin's isolated chat-only conversation. The host uses the
+configured target Bot (default `main`); wake IDs do not select a Bot or grant
+authority.
 
 ## One complete turn
 

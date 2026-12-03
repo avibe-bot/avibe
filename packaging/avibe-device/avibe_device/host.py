@@ -7,6 +7,17 @@ import os
 import aiohttp
 
 
+TARGET_HINT = "Run vibe device target --bot <enabled-bot-handle>, then vibe device doctor. The Bot must use Vibey and have a model."
+TARGET_CODES = {"device_target_missing", "device_target_disabled", "device_target_not_bot",
+                "device_target_backend", "device_target_model", "device_target_invalid"}
+
+
+class TargetUnavailable(ValueError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(code)
+
+
 class Host:
     async def call(self, action: str, **arguments) -> dict:
         from core.control_requests import new_request, validate_result
@@ -67,6 +78,8 @@ class Host:
                 raise asyncio.CancelledError
         payload = response.get("payload") or {}
         if not payload.get("ok"):
+            if payload.get("code") in TARGET_CODES:
+                raise TargetUnavailable(payload["code"])
             raise ValueError("host_voice_unavailable")
         return payload
 

@@ -197,7 +197,8 @@ class Conversation:
             or wake.get("session_id") != self.session_id
         ):
             raise ValueError("invalid_wake")
-        opened = await self.host.call("open", device_id=self.device_id)
+        opened = await self.host.call("open", device_id=self.device_id,
+                                      bot=self.scope.pairing.read().get("bot", "main"))
         self.conversation_id = opened["conversation_id"]
         for _ in range(128):
             self.request_id = str(uuid4())

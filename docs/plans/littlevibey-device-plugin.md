@@ -15,8 +15,9 @@ transcript inspection. The host creates the conversation identity and enforces
 as a normal Bot Run or Delivery. Removed candidate `submit`/`result` operations
 fail closed; there is no compatibility fallback to Owner execution.
 
-The existing `littlevibey` Bot supplies its identity, configured Vibey model and
-role description. A separate, narrow host path calls the existing Model Hub and
+The configured Bot (default `main`, displayed as Vibey) supplies its identity
+and configured Vibey model. Device voice uses its own speaking prompt and never
+loads the Bot role. A separate, narrow host path calls the existing Model Hub and
 provider protocol adapter directly. It never constructs the tool-capable Agent
 loop, ToolSuite, MCP clients, native CLI processes, jobs or delegates. Its request
 has no function tools, native hosted declarations or image generation routes.
@@ -229,3 +230,39 @@ Python-version probes. An additional 202 internal-server/control-request tests
 pass, as do changed-file Ruff, whitespace checks and the optional wheel build.
 The next exact-head Codex review and CI remain delivery gates. Another Codex
 finding in this lifecycle class pauses editing for coordinator diagnosis.
+
+## Configurable voice target (December 3, 2026)
+
+The previously fixed companion was removed from the user's Bot catalog. This
+follow-up selects an existing enabled Vibey Bot by configuration, defaulting to
+`main` (Vibey). The branch incorporates master `895493c3cf24`; the only textual
+conflict was CLI argument dispatch and was resolved by retaining both paths.
+The master device-channel work manages signed phone/desktop channels; it does
+not replace this optional CoreS3 process or its private chat-only host operation.
+
+`pair --bot` persists the initial handle offline; `target --bot` validates it
+through the host and changes it only while stopped. `doctor` checks target
+availability separately from audio capabilities. Missing/disabled/non-Bot,
+non-Vibey and modelless targets return explicit error codes and repair hints,
+without another target fallback. Old pair records without the field use main;
+existing transcript records remain readable and never become resumable work.
+
+The speaking style belongs to this voice surface, not to the target Bot role:
+natural concise Chinese, answer first, one or two complete sentences. Identity
+and model come from the target; all tools, shared Turns, Web/session history and
+file instructions remain excluded. Changing the target retains the device
+credential and starts a new isolated conversation after explicit serve.
+
+Validation extends the real socket/codec/Unix IPC two-turn consumer to default
+main and a second compliant Bot, with the old companion absent. Host-boundary
+error cases and the CLI/state lifecycle cover stale targets, explicit rejection,
+credential preservation and refusal to change a live listener. These cases
+would fail with the previous hardcoded target and missing CLI setting. Existing
+tool denial, independent history and full lifecycle coverage remain mandatory.
+No hardware, real synthesis, acoustics, deployment or merge is part of delivery.
+
+Local validation: 180 device/chat/pairing/scope and copy checks passed. A further
+203 cases covering both real two-turn targets and internal-server/CLI control
+regressions passed after the final IPC assertions. Changed Python Ruff, diff
+whitespace checks and the optional wheel build passed. Current-head CI and
+Codex review remain required; review triggering belongs to the coordinator.

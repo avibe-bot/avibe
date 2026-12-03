@@ -10,6 +10,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import json
+import re
 from uuid import UUID, uuid4
 
 from core.agent_core.ai.provider import Done, ProviderError, ToolCallStart, ToolCallDelta
@@ -19,6 +20,14 @@ from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import AssistantMessage, TextBlock, ThinkingBlock, UserMessage
 
 POLICY = "device_chat_only_v1"
+
+
+class TargetBotError(ValueError):
+    """A configured device target cannot be used; never select a fallback."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
 
 
 class ToolsForbidden(ValueError):
@@ -37,7 +46,7 @@ class Conversation:
     device_id: str
     bot_id: str
     model: str
-    role: str
+    bot_handle: str
     display_name: str
     records: list[dict] = field(default_factory=list)
     messages: list = field(default_factory=list)
@@ -62,7 +71,7 @@ class DeviceChat:
 
         document = json.dumps({
             "version": 1, "policy": POLICY, "source": "device_voice", "conversation_id": conversation.id,
-            "device_id": conversation.device_id, "bot": "littlevibey", "bot_id": conversation.bot_id,
+            "device_id": conversation.device_id, "bot": conversation.bot_handle, "bot_id": conversation.bot_id,
             "model": conversation.model, "closed": conversation.closed, "turns": conversation.records,
         }, ensure_ascii=False)
 
@@ -77,19 +86,42 @@ class DeviceChat:
         if cancelled:
             raise asyncio.CancelledError
 
-    async def open(self, device_id: str) -> str:
+    async def open(self, device_id: str, bot_handle: str = "main") -> str:
         async with self.lifecycle:
-            return await self._open(device_id)
+            return await self._open(device_id, bot_handle)
 
-    async def _open(self, device_id: str) -> str:
+    async def target(self, bot_handle: str = "main"):
         from core.bots import bot_from_agent
+        from core.vibe_agents import AgentUnavailableError
 
-        agent = await asyncio.to_thread(self.controller.vibe_agent_store.require_enabled, "littlevibey")
-        if agent.backend != "vibey" or not agent.model:
-            raise ValueError("device_chat_configuration_unsupported")
+        if not isinstance(bot_handle, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", bot_handle):
+            raise TargetBotError("device_target_invalid")
+        try:
+            if bot_handle == "main":
+                agent = await asyncio.to_thread(self.controller.vibe_agent_store.get_main_bot_agent)
+                if agent is None:
+                    raise TargetBotError("device_target_missing")
+                if not agent.enabled or agent.archived_at is not None:
+                    raise TargetBotError("device_target_disabled")
+            else:
+                agent = await asyncio.to_thread(self.controller.vibe_agent_store.require_enabled, bot_handle)
+        except AgentUnavailableError as error:
+            raise TargetBotError("device_target_disabled" if error.reason == "disabled"
+                                 else "device_target_missing") from None
         bot = bot_from_agent(agent)
-        if bot is None:
-            raise ValueError("device_chat_configuration_unsupported")
+        if bot is None or bot.handle != bot_handle:
+            raise TargetBotError("device_target_not_bot")
+        if agent.backend != "vibey":
+            raise TargetBotError("device_target_backend")
+        if not agent.model or not agent.model.strip():
+            raise TargetBotError("device_target_model")
+        return bot
+
+    async def _open(self, device_id: str, bot_handle: str) -> str:
+        from core.bots import bot_display_name
+
+        bot = await self.target(bot_handle)
+        agent = bot.agent
         if not all(callable(getattr(getattr(self.controller, "model_hub_runtime", None), name, None))
                    for name in ("resolve_hop", "settle_turn", "retire_process_scope")):
             raise ValueError("device_chat_model_unavailable")
@@ -98,7 +130,7 @@ class DeviceChat:
         if self.active is not None:
             await self._close(self.active.id)
         conversation = Conversation(str(uuid4()), device_id, agent.id, agent.model,
-                                    bot.role, bot.display_name or "littlevibey")
+                                    bot.handle, bot_display_name(agent, "en") or bot.handle)
         try:
             await self._save(conversation)
         except asyncio.CancelledError:
@@ -198,8 +230,10 @@ class DeviceChat:
             request = ModelRequest(
                 endpoint=endpoint, tools=(), messages=messages, max_tokens=512,
                 system=(
-                    f"You are {conversation.display_name} (littlevibey). Role: {conversation.role}\n"
-                    "This is an isolated device conversation. Reply naturally in one or two short complete sentences. "
+                    f"You are {conversation.display_name}.\n"
+                    "This is an isolated device conversation. Speak natural, concise Chinese, "
+                    "give the answer first, and use one or two short complete sentences. "
+                    "For casual conversation, simply chat without tools. "
                     "You can only converse and suggest; you cannot execute actions, access files, delegate, or grant approval. "
                     "For requests to do work, tell the user to send the specific task in signed-in Avibe Web. "
                     "Never claim that saying confirm here authorizes or performs an action."

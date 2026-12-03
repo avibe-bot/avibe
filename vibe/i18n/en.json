@@ -5,7 +5,14 @@
     "expired": "Device voice request expired.",
     "localOnly": "Device voice requires the local host.",
     "invalidRequest": "Invalid device voice request.",
-    "unavailable": "Device voice request could not be completed."
+    "unavailable": "Device voice request could not be completed.",
+    "device_target_invalid": "Use a valid Bot handle for device voice.",
+    "device_target_missing": "The configured device Bot does not exist.",
+    "device_target_disabled": "The configured device Bot is disabled.",
+    "device_target_not_bot": "The configured target is not a Bot.",
+    "device_target_backend": "The device Bot must use the Vibey backend.",
+    "device_target_model": "Choose a model for the device Bot.",
+    "targetHint": "Enable a Vibey Bot and choose its model in Avibe. Run vibe device stop, vibe device target --bot <handle>, then vibe device doctor."
   },
   "systemSchedule": {
     "waitingForDevice": "Waiting for your device to return the result.",

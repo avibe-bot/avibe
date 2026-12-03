@@ -108,14 +108,14 @@ async def test_legacy_runs_and_unavailable_configuration_fail_closed(controller)
     with pytest.raises(ValueError, match="model_unavailable"):
         await chat.open("board")
     controller.model_hub_runtime = SyntheticHub()
-    original = controller.vibe_agent_store.require_enabled
-    agent = original("littlevibey")
-    controller.vibe_agent_store.require_enabled = lambda _: replace(agent, backend="codex")
+    original = controller.vibe_agent_store.get_main_bot_agent
+    agent = original()
+    controller.vibe_agent_store.get_main_bot_agent = lambda: replace(agent, backend="codex")
     try:
-        with pytest.raises(ValueError, match="configuration_unsupported"):
+        with pytest.raises(ValueError, match="device_target_backend"):
             await chat.open("board")
     finally:
-        controller.vibe_agent_store.require_enabled = original
+        controller.vibe_agent_store.get_main_bot_agent = original
     assert chat.active is None
 
 
@@ -282,3 +282,52 @@ async def test_cancelled_open_leaves_no_active_or_replayable_context(controller,
     assert chat.active is None
     records = chat.history(None)["conversations"]
     assert len(records) == 1 and chat.history(records[0])["closed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("case", "code"), [
+    ("missing", "device_target_missing"), ("disabled", "device_target_disabled"),
+    ("backend", "device_target_backend"), ("model", "device_target_model"),
+    ("not_bot", "device_target_not_bot"), ("invalid", "device_target_invalid"),
+])
+async def test_target_configuration_errors_are_explicit_and_never_fallback(controller, monkeypatch, case, code):
+    """A stale/deleted target cannot silently borrow main's identity or authority."""
+    from core.bots import BotService
+
+    controller.model_hub_runtime = SyntheticHub()
+    with BotService() as bots:
+        alternate = bots.create_bot(display_name="Alternate", handle="alternate", model="synthetic-model")
+    target = "alternate"
+    if case == "missing":
+        target = "gone"
+    elif case in {"disabled", "model", "backend"}:
+        # Legacy/corrupt catalog shapes: current Bot UI prevents these writes.
+        # Only the test-owned database is changed; resolution remains real.
+        from core.vibe_agents import agents
+        values = {"disabled": {"enabled": False}, "model": {"model": None}, "backend": {"backend": "codex"}}
+        with controller.vibe_agent_store.engine.begin() as conn:
+            conn.execute(agents.update().where(agents.c.id == alternate.agent.id).values(**values[case]))
+    elif case == "not_bot":
+        target = "vibey"
+    else:
+        target = "../main"
+    for action in ("target", "open"):
+        payload = {"action": action, "bot": target}
+        if action == "open":
+            payload["device_id"] = "board"
+        response = await handle_control_request(controller, new_request("device.voice", payload).to_payload())
+        assert not response["payload"]["ok"]
+        assert response["payload"]["code"] == code
+        assert "vibe device target --bot" in response["payload"]["hint"]
+        assert controller.device_chat.active is None
+    assert controller.model_hub_runtime.calls == []
+
+
+@pytest.mark.asyncio
+async def test_missing_main_is_refused_without_recreating_or_using_other_bot(controller, monkeypatch):
+    monkeypatch.setattr(controller.vibe_agent_store, "get_main_bot_agent", lambda: None)
+    response = await handle_control_request(controller, new_request("device.voice", {
+        "action": "open", "device_id": "board",
+    }).to_payload())
+    assert response["payload"]["code"] == "device_target_missing"
+    assert controller.device_chat.active is None

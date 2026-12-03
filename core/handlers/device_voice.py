@@ -194,7 +194,7 @@ async def cloud_audio(config, action: str, value: str) -> dict:
 
 async def handle_device_voice(controller, request: ControlRequest, *, run_sync=asyncio.to_thread) -> dict:
     """Trusted private IPC; model execution is always the isolated chat-only path."""
-    from core.handlers.device_chat import DeviceChat, ToolsForbidden
+    from core.handlers.device_chat import DeviceChat, ToolsForbidden, TargetBotError
     from vibe import cli
 
     if request.expired:
@@ -206,6 +206,7 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
     action = args.get("action")
     allowed = {
         "status": {"action"},
+        "target": {"action", "bot"},
         "transcribe": {"action", "audio"},
         "speech": {"action", "text"},
         "open": {"action", "device_id"},
@@ -214,7 +215,10 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
         "chat": {"action", "conversation_id", "request_id", "text"},
         "history": {"action", "conversation_id"},
     }
-    if not isinstance(action, str) or action not in allowed or set(args) != allowed[action]:
+    if not isinstance(action, str) or action not in allowed:
+        return _failure(controller, "invalid_device_request", "invalidRequest")
+    fields = set(args) - ({"bot"} if action == "open" else set())
+    if fields != allowed[action]:
         return _failure(controller, "invalid_device_request", "invalidRequest")
     try:
         if action == "status":
@@ -222,7 +226,7 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
 
             chat = getattr(controller, "device_chat", None)
             payload = {"asr_available": AudioAsrService(controller.config).is_available(),
-                       "tts_available": "requires_cloud_capability", "bot": "littlevibey",
+                       "tts_available": "requires_cloud_capability", "bot": chat.active.bot_handle if chat and chat.active else None,
                        "execution_policy": "device_chat_only_v1",
                        "conversation_id": chat.active.id if chat and chat.active else None}
         elif action in {"transcribe", "speech"}:
@@ -235,12 +239,17 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
             if chat is None:
                 chat = DeviceChat(controller)
                 controller.device_chat = chat
-            if action in {"open", "close_device"}:
+            if action == "target":
+                bot = await chat.target(args["bot"])
+                from core.bots import bot_display_name
+
+                payload = {"bot": bot.handle, "display_name": bot_display_name(bot.agent, "en") or bot.handle}
+            elif action in {"open", "close_device"}:
                 device_id = args["device_id"]
                 if not isinstance(device_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", device_id):
                     raise ValueError("invalid_device_id")
                 if action == "open":
-                    payload = {"conversation_id": await chat.open(device_id)}
+                    payload = {"conversation_id": await chat.open(device_id, args.get("bot", "main"))}
                 else:
                     await chat.close_device(device_id)
                     payload = {}
@@ -261,5 +270,11 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
                     raise ValueError("speech_withheld")
                 payload = {"request_id": args["request_id"], "text": speech}
         return result({"ok": True, "kind": "device_voice", **payload})
+    except TargetBotError as error:
+        response = _failure(controller, error.code, error.code)
+        from vibe.i18n import t
+
+        response["payload"]["hint"] = t("device.targetHint", getattr(controller.config, "language", "en"))
+        return response
     except (ValueError, TypeError, OSError):
         return _failure(controller, "device_voice_unavailable", "unavailable")

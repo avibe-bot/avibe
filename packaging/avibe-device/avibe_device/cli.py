@@ -131,6 +131,9 @@ def main(argv=None) -> int:
     pair.add_argument("--websocket-url", required=True)
     pair.add_argument("--provision-file", type=Path, required=True)
     pair.add_argument("--name", default="Vibey")
+    pair.add_argument("--bot", default="main", help="Target Bot handle (default: main); verified by doctor and each conversation")
+    target = commands.add_parser("target", help="Change the paired device target while stopped")
+    target.add_argument("--bot", required=True)
     for name in ("revoke", "enable", "disable", "stop", "status", "doctor"):
         commands.add_parser(name)
     history_parser = commands.add_parser("history")
@@ -150,7 +153,13 @@ def main(argv=None) -> int:
 
             websocket_address(args.websocket_url)
             pairing.pair(args.device_id, name=args.name, provision_file=args.provision_file,
-                         websocket_url=args.websocket_url)
+                         websocket_url=args.websocket_url, bot=args.bot)
+        elif args.command == "target":
+            from .host import Host
+
+            pairing.validate_bot(args.bot)
+            asyncio.run(Host().call("target", bot=args.bot))
+            pairing.set_bot(args.bot)
         elif args.command in {"revoke", "enable", "disable", "stop"}:
             from .lifecycle import transition
 
@@ -174,10 +183,16 @@ def main(argv=None) -> int:
             try:
                 checks.update(asyncio.run(Host().call("status")))
                 checks["host_available"] = True
-            except ValueError:
-                pass
+                checks.update(asyncio.run(Host().call("target", bot=pairing.status()["bot"])))
+                checks["target_available"] = True
+            except ValueError as error:
+                from .host import TargetUnavailable, TARGET_HINT
+
+                checks["target_available"] = False
+                if isinstance(error, TargetUnavailable):
+                    checks.update(code=error.code, hint=TARGET_HINT)
             print(json.dumps(checks))
-            return 0
+            return 0 if checks.get("target_available") else 1
         elif args.command == "serve":
             address = ipaddress.ip_address(args.bind)
             if address.version != 4 or not (address.is_loopback or address.is_private) or address.is_unspecified:
@@ -195,8 +210,15 @@ def main(argv=None) -> int:
             return 0
         print(json.dumps({"ok": True, **pairing.status()}))
         return 0
-    except (ValueError, OSError, ImportError):
-        print(json.dumps({"ok": False, "code": "device_unavailable"}))
+    except (ValueError, OSError, ImportError) as error:
+        from .host import TargetUnavailable, TARGET_HINT
+
+        code = error.code if isinstance(error, TargetUnavailable) else str(error)
+        if code in {"stop_device_before_target_change", "device_target_invalid"} or isinstance(error, TargetUnavailable):
+            print(json.dumps({"ok": False, "code": code, "hint": (
+                "Run vibe device stop before changing its target." if code == "stop_device_before_target_change" else TARGET_HINT)}))
+        else:
+            print(json.dumps({"ok": False, "code": "device_unavailable"}))
         return 1
 
 

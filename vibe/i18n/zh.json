@@ -5,7 +5,14 @@
     "expired": "设备语音请求已过期。",
     "localOnly": "设备语音需要通过本机宿主使用。",
     "invalidRequest": "设备语音请求无效。",
-    "unavailable": "设备语音请求暂时无法完成。"
+    "unavailable": "设备语音请求暂时无法完成。",
+    "device_target_invalid": "请为设备语音设置有效的伙伴标识。",
+    "device_target_missing": "设备指定的伙伴不存在。",
+    "device_target_disabled": "设备指定的伙伴已停用。",
+    "device_target_not_bot": "设备指定的目标不是伙伴。",
+    "device_target_backend": "设备指定的伙伴必须使用 Vibey 后端。",
+    "device_target_model": "请为设备指定的伙伴选择模型。",
+    "targetHint": "请在 Avibe 启用使用 Vibey 后端的伙伴并选择模型，然后运行 vibe device stop、vibe device target --bot <handle> 和 vibe device doctor。"
   },
   "systemSchedule": {
     "waitingForDevice": "正在等待设备返回结果。",
