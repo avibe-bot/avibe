@@ -1840,6 +1840,15 @@ export const ChatPage: React.FC = () => {
     [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead],
   );
 
+  const cancelPendingDraftSave = useCallback((targetSessionId: string) => {
+    if (draftPendingRef.current?.sessionId !== targetSessionId) return;
+    if (draftTimerRef.current) {
+      window.clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
+    }
+    draftPendingRef.current = null;
+  }, []);
+
   // Cache every edit synchronously so navigation, a tab close, or a disconnected
   // network cannot lose it. Cloud persistence remains debounced and serialized.
   const onDraftChange = useCallback(
@@ -2761,6 +2770,7 @@ export const ChatPage: React.FC = () => {
           // Archive is terminal. Clear the original session's draft even when
           // this response settles after navigation, and do not return false:
           // false tells Composer to restore a retryable submission.
+          cancelPendingDraftSave(sessionId);
           api.convergeSessionArchived(sessionId);
           if (sessionId === sessionIdRef.current) {
             setWorking(false);
@@ -2806,6 +2816,11 @@ export const ChatPage: React.FC = () => {
           && body?.draft
           && typeof body.draft === 'object'
         ) {
+          // Cancel any debounced autosave still queued for this session before
+          // reconciling: an unchanged blank draft has already converged on the
+          // server, and any text typed while the POST was in flight is rebased
+          // and persisted immediately by reconcileSessionDraftAfterSend.
+          cancelPendingDraftSave(sessionId);
           void api.reconcileSessionDraftAfterSend(sessionId, body.draft);
         }
         // If the user switched chats while this POST was in flight, the response
@@ -2887,6 +2902,7 @@ export const ChatPage: React.FC = () => {
     [
       sessionId,
       api,
+      cancelPendingDraftSave,
       appendMessage,
       addPendingSend,
       movePendingSend,
