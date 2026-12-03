@@ -29,7 +29,6 @@ import type { BackendConnectionState, BackendRuntimeInfo, CliStatus, CustomAssis
 import { Badge } from '../ui/badge';
 import { AddAssistantDialog } from '../settings/assistants/AddAssistantDialog';
 import { AddAssistantEntryRow } from '../settings/assistants/AddAssistantEntryRow';
-import { errorMessage } from '@/lib/errorMessage';
 import { setConfigField } from '@/lib/configMutations';
 import { OpencodePermissionSetup } from '../settings/shared/OpencodePermissionSetup';
 import { hubSupplyBlocks, modelHubEnabledFromConfig } from '../settings/models/featureFlags';
@@ -180,11 +179,11 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
           prev.map((item) => (item.id === assistant.id ? res.assistant : item)),
         );
       }
-    } catch (err) {
+    } catch {
       setCustomAssistants((prev) =>
         prev.map((item) => (item.id === assistant.id ? assistant : item)),
       );
-      showToast(errorMessage(err) || (t('common.saveFailed') as string), 'error');
+      showToast(t('common.saveFailed') as string, 'error');
     }
   };
   const activation = useRef(0);

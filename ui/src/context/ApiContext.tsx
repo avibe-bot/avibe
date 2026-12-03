@@ -5801,21 +5801,41 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const { streamAssistantTrial } = await import('../lib/customAssistants');
       return streamAssistantTrial(payload, options);
     },
-    createCustomAssistant: (payload) => postJson('/api/settings/assistants', payload),
+    createCustomAssistant: async (payload) => {
+      const { mutateCustomAssistantJson } = await import('../lib/customAssistants');
+      const res = await mutateCustomAssistantJson<{ ok: boolean; assistant: CustomAssistant }>(
+        '/api/settings/assistants',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+      );
+      clearReadCache();
+      return res;
+    },
     updateCustomAssistant: async (id, payload) => {
-      const { payloadJson } = await requestJson(
+      const { mutateCustomAssistantJson } = await import('../lib/customAssistants');
+      const res = await mutateCustomAssistantJson<{ ok: boolean; assistant: CustomAssistant }>(
         `/api/settings/assistants/${encodeURIComponent(id)}`,
         {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         },
-        `PATCH /api/settings/assistants/${id}`,
       );
-      return payloadJson as { ok: boolean; assistant: CustomAssistant };
+      clearReadCache();
+      return res;
     },
-    removeCustomAssistant: (id) =>
-      deleteJson(`/api/settings/assistants/${encodeURIComponent(id)}`),
+    removeCustomAssistant: async (id) => {
+      const { mutateCustomAssistantJson } = await import('../lib/customAssistants');
+      const res = await mutateCustomAssistantJson<{ ok: boolean }>(
+        `/api/settings/assistants/${encodeURIComponent(id)}`,
+        { method: 'DELETE' },
+      );
+      clearReadCache();
+      return res;
+    },
     getVaultVmk: () => getCachedJson('/api/vault/vmk', 1500, { handleError: false }),
     listVaultSecrets: (opts) => getCachedJson('/api/vault/secrets', 1500, opts),
     getVaultPubkey: () => getCachedJson('/api/vault/pubkey', 1500),

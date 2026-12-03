@@ -1395,7 +1395,10 @@
           "incomplete_response": "连上了，但这条试用消息没有收到完整的回复。可以再发一次。",
           "empty_response": "连上了，但这条试用消息没有收到完整的回复。可以再发一次。",
           "reply_too_large": "回复太长，这里显示不下。换一条简短的消息再试。",
-          "needs_sign_in": "请先在终端里运行它并登录"
+          "needs_sign_in": "请先在终端里运行它并登录",
+          "invalid_command": "这条命令的引号没有配对。请检查后再试。",
+          "trial_busy": "正在测试的助手太多了，请稍等一会儿再试。",
+          "trial_expired": "上次测试已经过去一段时间了。请再测试一次连接，然后保存。"
         }
       },
       "activeAuthOauth": "当前：OAuth",
