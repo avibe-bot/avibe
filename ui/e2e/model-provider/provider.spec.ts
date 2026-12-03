@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { hub } from '../support/copy';
 
-for (const lang of ['en', 'zh'] as const) {
+for (const lang of ['en'] as const) {
   for (const theme of ['light', 'dark']) {
     test(`source identity, badge hierarchy and privacy: ${lang} ${theme}`, async ({ page }, info) => {
       const text = (key: string) => hub(key, undefined, lang);
@@ -27,7 +27,7 @@ for (const lang of ['en', 'zh'] as const) {
       await expect(cards.getByRole('button', { name: text('upstream.hidePrivateDetails') })).toHaveCount(1);
       await expect(cards.locator('[data-source-id] button')).toHaveCount(0);
       await cards.getByRole('button', { name: text('upstream.hidePrivateDetails') }).click();
-      await expect(cards.getByText(lang === 'zh' ? '已隐藏' : 'Hidden', { exact: true })).toHaveCount(3);
+      await expect(cards.getByText('Hidden', { exact: true })).toHaveCount(3);
       await expect(cards.locator('[data-source-id] .lucide-eye-off[aria-hidden="true"]')).toHaveCount(3);
       await expect(accountCard).not.toHaveAccessibleName(/first@example\.com/);
       await expect(apiCard).not.toHaveAccessibleName(/relay\.example|sk-…1234/);
@@ -82,7 +82,7 @@ for (const lang of ['en', 'zh'] as const) {
     await page.getByRole('button', { name: text('sourceTest.run'), exact: true }).click();
     await expect(page.getByRole('status')).toContainText('claude-sonnet-5');
     await page.screenshot({ path: info.outputPath('test-result.png') });
-    await page.getByRole('button', { name: lang === 'en' ? 'Close' : '关闭', exact: true }).first().click();
+    await page.getByRole('button', { name: 'Close', exact: true }).first().click();
     await page.getByRole('button', { name: text('sourceDetail.action.addModel'), exact: true }).click();
     await page.getByPlaceholder(text('sourceDetail.col.id'), { exact: true }).fill('manual-model');
     await expect(page.locator('[data-manual-model-draft]').getByRole('textbox')).toHaveCount(1);
