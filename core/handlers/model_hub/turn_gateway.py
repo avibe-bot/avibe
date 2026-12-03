@@ -966,9 +966,10 @@ class ModelHubTurnGateway:
         if GRANT_HEADER in request.headers:
             # A native capability on the ordinary path is never forwarded, even on an otherwise valid POST.
             return self._error_response(status=400, code="invalid_request_error")
-        if backend == "vibey":
-            self._native.ordinary(self.correlation.credential_scope(backend, token))
-        if backend == "vibey" and (self.correlation.credential_scope(backend, token) or "").startswith(HOOK_SCOPE_PREFIX):
+        scope = self.correlation.credential_scope(backend, token) if backend == "vibey" else None
+        if scope is not None:
+            self._native.ordinary(scope)
+        if (scope or "").startswith(HOOK_SCOPE_PREFIX):
             refusal = await _hook_request_refusal(request)
             if refusal is not None:
                 return self._error_response(status=403, code=refusal)

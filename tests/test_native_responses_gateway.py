@@ -339,6 +339,72 @@ async def test_asyncio_timeout_before_write_returns_native_not_sent(engine, tmp_
 
 
 @pytest.mark.asyncio
+async def test_half_open_native_probe_continues_but_other_session_cannot_share_its_claim(engine, tmp_path, monkeypatch):
+    from vibe.model_hub_runtime import native_responses_wire as wire
+
+    async with fixture_hub(tmp_path, monkeypatch) as hub, aiohttp.ClientSession() as client:
+        first = await launch(hub, claim(engine, "ses_owner", "turn_owner"))
+        second = await launch(hub, claim(engine, "ses_other", "turn_other"))
+        accept(engine, "turn_owner")
+        accept(engine, "turn_other")
+        recovery = hub.service.recovery
+        source = hub.service.store.load().sources[0]
+        now = recovery.monotonic()
+        _, recorded = recovery.failed(source, "network", generation=0)
+        assert recorded
+        monkeypatch.setattr(recovery, "monotonic", lambda: now + 3600)
+        submit = wire.submit
+        refused = []
+
+        async def check_other(*args, **kwargs):
+            assert recovery.annotations(hub.service.store.load())[source.id].in_flight
+            refused.extend(await exchange(client, second))
+            return await submit(*args, **kwargs)
+
+        monkeypatch.setattr(wire, "submit", check_other)
+        result = (await exchange(client, first))[-1]
+        assert result["disposition"] == "committed"
+        assert refused == [{"disposition": "not_sent", "require_fresh_grant": True}]
+        assert len(hub.frames) == len(hub.sockets) == 1
+        assert source.id not in recovery.annotations(hub.service.store.load())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reader", ["config", "revocations"])
+async def test_native_authority_read_yields_controller_to_another_session(engine, tmp_path, monkeypatch, reader):
+    import threading
+
+    async with fixture_hub(tmp_path, monkeypatch) as hub, aiohttp.ClientSession() as client:
+        hop = await launch(hub, claim(engine, "ses_disk", "turn_disk"))
+        other = await launch(hub, claim(engine, "ses_otherdisk", "turn_otherdisk"))
+        accept(engine, "turn_disk")
+        accept(engine, "turn_otherdisk")
+        owner, name = (hub.service.store, "load") if reader == "config" else (hub.service.revocations, "list")
+        original = getattr(owner, name)
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.get_ident()
+        entered, release = asyncio.Event(), threading.Event()
+
+        def measured():
+            # Never stall even a failing implementation on the controller thread.
+            assert threading.get_ident() != loop_thread
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(3)
+            return original()
+
+        monkeypatch.setattr(owner, name, measured)
+        pending = asyncio.create_task(exchange(client, hop))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            assert (await exchange(client, other, grant="absent"))[-1]["disposition"] == "not_sent"
+            assert not pending.done()
+        finally:
+            release.set()
+            result = await pending
+        assert result[-1]["disposition"] == "committed"
+
+
+@pytest.mark.asyncio
 async def test_dispatch_two_claimed_turns_keep_one_socket_only_after_verified_commit(engine, tmp_path, monkeypatch):
     async with fixture_hub(tmp_path, monkeypatch) as hub, aiohttp.ClientSession() as client:
         ctx = claim(engine, "ses_native", "turn_first")

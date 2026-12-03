@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import secrets
 
@@ -18,6 +18,7 @@ from .capability_evidence import identity_digest
 from .classification import ResolutionDecision
 from .hosted_admission import hosted_content
 from .native_turn_authority import TurnWitness, read_witness
+from .resolver import resolve_model_hub_turn
 from .responses_sockets import AmbiguousWrite, AuthorizedTurn, Binding, NotSent, Parent, ResponsesSocketPool
 from .stream_wire import extract_protocol_usage
 
@@ -131,10 +132,11 @@ class NativeGateway:
         route = await run_owned_in_thread(supervisor.native_route, launch.source_id, launch.target_model)
         if route is None:
             return None
+        config = await run_owned_in_thread(self._read_authority_config)
         async with service._mutation_lock, adapter._routing_lock:
             if not supervisor.native_route_current(route):
                 return None
-            source = self._source(launch.requested_model, route, launch.source_identity)
+            source = self._source(config, launch.requested_model, route, launch.source_identity)
             if (
                 source is None
                 or self._live(token, turn) is None
@@ -163,14 +165,26 @@ class NativeGateway:
             )
             return secret
 
-    def _source(self, requested, route, identity):
+    def _read_authority_config(self):
+        """Worker only: the config and revocation journal can both require file and lock I/O."""
         service = self.gateway.service
-        if not service._engine_synced or service.revocations.list():
+        try:
+            config = service.store.load()
+            return None if service.revocations.list() else config
+        except (OSError, ValueError):
             return None
-        config = service.store.load()
-        if config.agents["vibey"].mode != "hub":
+
+    def _source(self, config, requested, route, identity, generation=None):
+        # Loop only: combine the fresh file snapshot with current, loop-owned recovery state.
+        service = self.gateway.service
+        if config is None or not service._engine_synced or config.agents["vibey"].mode != "hub":
             return None
-        plan = service._invocation_resolution(config, "vibey", requested, "hub")
+        recovery = service.recovery.annotations(config)
+        if service.recovery.owns_claim(route.source, generation) and route.source in recovery:
+            recovery[route.source] = replace(recovery[route.source], in_flight=False)
+        plan = resolve_model_hub_turn(
+            config, "vibey", requested, now=service.now(), supply_channel="hub", live_recovery=recovery
+        )
         hop = next(iter(plan.candidate_hops), None)
         if (
             hop is None
@@ -256,6 +270,7 @@ class NativeGateway:
         usage = None
         visible = False
         work = None
+        gen = None
         disposition = {"disposition": "unknown"}  # Including cancellation or unexpected loss after send starts.
         registry = self.gateway.correlation
         terminal = registry.gateway_terminalizer(backend="vibey", token=token, request_metadata={"avibe_turn_id": turn})
@@ -282,16 +297,16 @@ class NativeGateway:
                     or route.routed_model != binding.routed_model
                 ):
                     raise NotSent
-                return route
+                return route, await run_owned_in_thread(self._read_authority_config)
 
-            def validate(route):
+            def validate(route, config):
                 if (
                     live() is None
                     or registry.turn_speed(turn) is not None
                     or not adapter.supervisor.native_route_current(route)
                 ):
                     raise NotSent
-                source = self._source(grant.requested, route, grant.identity)
+                source = self._source(config, grant.requested, route, grant.identity, gen)
                 if source is None:
                     raise NotSent
                 return source
@@ -302,7 +317,7 @@ class NativeGateway:
                 latest = await snapshot()
                 if service._mutation_lock.locked() or adapter._routing_lock.locked():
                     raise NotSent
-                validate(latest)
+                validate(*latest)
 
             async def commit_check():
                 # observe calls us only after a matched engine commit AND provider terminal. There
@@ -312,7 +327,7 @@ class NativeGateway:
                 release_transport()
                 # The engine receipt names the previous write, not a new admission. A snapshot
                 # comparison suffices here; each later write separately revalidates authority.
-                validate(await snapshot())
+                validate(*(await snapshot()))
 
             async def emit(event):
                 nonlocal visible, usage
@@ -324,9 +339,9 @@ class NativeGateway:
                 await response.write(await run_owned_in_thread(_line, {"event": event}))
 
             try:
-                route = await snapshot()
+                route, config = await snapshot()
                 async with service._mutation_lock, adapter._routing_lock:
-                    source = validate(route)
+                    source = validate(route, config)
                     work = owned.enter_context(self.pool.turn(live, parent))
                     lease = adapter._engine_admission.retain()
                     release_transport = adapter._acquire_transport(lease)  # idempotent on every exit
@@ -365,6 +380,8 @@ class NativeGateway:
             finally:
                 if work is not None and work.attempted:
                     committed = disposition["disposition"] == "committed"
+                    if committed and service.recovery.owns_claim(binding.source, gen):
+                        service.recovery.succeeded(source)
                     outcome = RawCallOutcome(
                         kind=RawOutcomeKind.SUCCESS if committed else RawOutcomeKind.PROTOCOL_ERROR,
                         model_id=binding.model,
