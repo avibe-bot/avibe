@@ -6322,7 +6322,9 @@
     },
     "media": {
       "preview": "预览",
-      "download": "下载"
+      "download": "下载",
+      "savedToDownloads": "已将“{{name}}”存到“下载”文件夹。",
+      "saveFailed": "未能保存附件，请重新下载。"
     },
     "viewer": {
       "close": "关闭",

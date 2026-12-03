@@ -6322,7 +6322,9 @@
     },
     "media": {
       "preview": "Preview",
-      "download": "Download"
+      "download": "Download",
+      "savedToDownloads": "Saved “{{name}}” to Downloads.",
+      "saveFailed": "Couldn’t save the attachment. Try downloading it again."
     },
     "viewer": {
       "close": "Close",
