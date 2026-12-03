@@ -245,9 +245,10 @@ def test_health_data_and_its_removal_still_ask_the_issuer_on_the_request(install
     """The session still says owner; the issuer no longer does. What reads or removes Health data
     asks on the request and is refused. The list above is not such a route.
 
-    The clear asks about the caller (`authorization-context`). The three Health routes ask who
-    owns the instance (the owner projection), so for them every lapse is the issuer no longer
-    naming this account the owner."""
+    Clear asks for the caller's current authorization. Detail, audit and revoke
+    also request the owner projection. A revoked caller is denied before that
+    projection can authorize access to the paired store."""
+    from threading import Event
     from vibe import permissions
 
     store, cookie, target = moved_clear_seed()
@@ -255,6 +256,7 @@ def test_health_data_and_its_removal_still_ask_the_issuer_on_the_request(install
     store.read(['steps'], '2026-11-18', '2026-11-18', caller='synthetic-agent')  # there is a Health read to leak
     remember_owner(install)
     browser, before, asked = client(cookie), counts(store), []
+    projection_requested = Event()
 
     def lapsed_proof(cfg, method, suffix, payload=None, **kwargs):
         asked.append(suffix)
@@ -264,6 +266,7 @@ def test_health_data_and_its_removal_still_ask_the_issuer_on_the_request(install
 
     def lapsed_projection(cfg):
         asked.append('permissions')
+        projection_requested.set()
         if lapse == 'offline':
             raise permissions.PermissionsUnavailableError('offline')
         from types import SimpleNamespace
@@ -280,15 +283,15 @@ def test_health_data_and_its_removal_still_ask_the_issuer_on_the_request(install
         'health-revoke': lambda: sign_out(browser, target + '/health/revoke'),
     }[route]()
     # Asked on this request, and what comes back holds no Health data and changed nothing.
-    assert asked == ['authorization-context' if route == 'clear' else 'permissions']
+    if route != 'clear':
+        # The two issuer requests run concurrently; a refusal need not join the owner lookup.
+        assert projection_requested.wait(5)
+    assert sorted(asked) == (['authorization-context'] if route == 'clear' else ['authorization-context', 'permissions'])
     body = response.get_json()
-    assert (response.status_code, body.get('error')) in {
-        'clear': {(403, 'remote_access_revoked'), (403, 'device_access_forbidden')},
-        'health': {(404, 'device_not_found')},
-        'health-reads': {(200, None)},  # a list with nothing on it
-        'health-revoke': {(409, 'device_enrollment_required')},
-    }[route], body
-    assert 'function' not in body and not body.get('items')
+    # Both non-offline inputs deny the caller's authorization request, irrespective
+    # of whom the independent projection names. Transport failure is not revocation.
+    code = 'device_access_forbidden' if lapse == 'offline' else 'remote_access_revoked'
+    assert response.status_code == 403 and body == {'error': code}
     assert counts(store) == before
 
 
@@ -423,7 +426,10 @@ def test_changed_session_or_binding_between_cloud_proof_and_clear(install, monke
 
     monkeypatch.setattr(remote_access, 'resolve_current_authorization', resolve_then_change)
     monkeypatch.setattr(mobile_store, 'existing_mobile_store_path', forbidden)
-    assert clear(browser).status_code == 403
+    response = clear(browser)
+    assert response.status_code == 403
+    if transition == 're-pair':
+        assert response.get_json() == {'error': 'remote_access_authorization_changed'}
     assert counts(store) == before
 
 
