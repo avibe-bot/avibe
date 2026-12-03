@@ -1,5 +1,6 @@
 """Device poll timing: a cross-process hint, a missed hint, and durable deadlines."""
 import asyncio
+from contextlib import asynccontextmanager, suppress
 import json
 from pathlib import Path
 import subprocess
@@ -12,7 +13,6 @@ import pytest
 from core.handlers import device_schedule as service
 from storage.db import get_cached_sqlite_engine
 from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
-from tests.test_bot_events import _live_bridge
 from tests.test_device_channel_schedule_flow import create, paired_store, started_flow as started_flow
 from tests.test_device_channel_service import enrollment as enrollment
 from vibe.ui_device_channel_routes import CLAIM_PATH
@@ -20,6 +20,25 @@ from vibe.ui_device_channel_routes import CLAIM_PATH
 pytestmark = pytest.mark.no_sqlite_template
 
 POLL = {'wait_seconds': 25, 'allow_create': True, 'exclude': []}
+
+
+@asynccontextmanager
+async def _attached_bridge(monkeypatch):
+    # The proved fixture already owns the controller endpoint. Subscribe to it;
+    # starting a second controller would redirect the readiness recheck too.
+    from vibe import inbox_bridge
+    monkeypatch.setattr(inbox_bridge, '_bridge_connected', False)
+    bridge = asyncio.create_task(inbox_bridge.run_inbox_bridge())
+    try:
+        async def connected():
+            while not inbox_bridge.is_bridge_connected():
+                await asyncio.sleep(.02)
+        await asyncio.wait_for(connected(), 15)
+        yield
+    finally:
+        bridge.cancel()
+        with suppress(asyncio.CancelledError):
+            await bridge
 
 
 @pytest.mark.asyncio
@@ -60,7 +79,7 @@ async def test_command_in_another_process_wakes_an_empty_scan(started_flow, tmp_
             received.set()
         return publish(event, data)
     monkeypatch.setattr(inbox_bridge.broker, 'publish', observe)
-    async with _live_bridge(monkeypatch):
+    async with _attached_bridge(monkeypatch):
         if ordering == 'before_wait':
             monkeypatch.setattr(service.device_poll_wake, 'wait', enqueue_between_scan_and_wait)
             response = await asyncio.to_thread(post, CLAIM_PATH, POLL)
@@ -77,9 +96,10 @@ async def test_command_in_another_process_wakes_an_empty_scan(started_flow, tmp_
             monkeypatch.setattr(condition, 'wait', park)
             poll = asyncio.create_task(asyncio.to_thread(post, CLAIM_PATH, POLL))
             await asyncio.wait_for(parked.wait(), timeout=10)
-            async with asyncio.timeout(service._POLL_FALLBACK_SECONDS):
+            async def enqueue_and_receive():
                 await asyncio.to_thread(enqueue)
-                response = await poll
+                return await poll
+            response = await asyncio.wait_for(enqueue_and_receive(), service._POLL_FALLBACK_SECONDS)
     assert received.is_set()
     assert response.status_code == 200, response.text
     lease, = response.json()['requests']
