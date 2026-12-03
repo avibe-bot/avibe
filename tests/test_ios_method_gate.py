@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import tarfile
@@ -974,3 +975,164 @@ def test_no_workflow_has_automatic_ios_simulator_triggers():
                 assert "github.event_name == 'workflow_dispatch'" in str(job.get('if', ''))
                 continue
             assert events == {'workflow_dispatch'}, f'{path.name}:{job_name} has automatic simulator trigger {events}'
+
+
+_IOS_CHECKED_WORKFLOWS = ('ios-gate.yml', 'ios-optional-pr.yml')
+_EXTERNAL_PIN_RE = re.compile(r'^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/[^@\s]+)?@([0-9a-f]{40})$')
+# Explicit reasoned exceptions for external (owner/repo, 40-hex SHA) pins used only by
+# ios-gate.yml / ios-optional-pr.yml and not yet corroborated by another workflow.
+IOS_WORKFLOW_EXTERNAL_PIN_EXCEPTIONS: dict[tuple[str, str], str] = {}
+
+
+def _extract_external_uses(workflow_path: Path) -> list[str]:
+    data = yaml.safe_load(workflow_path.read_text(encoding='utf-8'))
+    if not isinstance(data, dict):
+        return []
+    uses_values: list[str] = []
+    for job in (data.get('jobs') or {}).values():
+        if not isinstance(job, dict):
+            continue
+        job_uses = job.get('uses')
+        if isinstance(job_uses, str) and not job_uses.startswith(('./', 'docker://')):
+            uses_values.append(job_uses.strip())
+        for step in job.get('steps') or ():
+            if not isinstance(step, dict):
+                continue
+            step_uses = step.get('uses')
+            if isinstance(step_uses, str) and not step_uses.startswith(('./', 'docker://')):
+                uses_values.append(step_uses.strip())
+    return uses_values
+
+
+def verify_ios_workflow_action_pins(
+    workflows_dir: Path,
+    *,
+    checked_workflows: tuple[str, ...] = _IOS_CHECKED_WORKFLOWS,
+    exceptions: dict[tuple[str, str], str] | None = None,
+) -> dict[str, set[tuple[str, str]]]:
+    """Require every external owner/repo@40hex in ios-gate/ios-optional-pr to match another distinct workflow."""
+    checked_set = set(checked_workflows)
+    allowed_exceptions = IOS_WORKFLOW_EXTERNAL_PIN_EXCEPTIONS if exceptions is None else exceptions
+
+    reference_pins: set[tuple[str, str]] = set()
+    for path in sorted(workflows_dir.iterdir()):
+        if path.suffix not in ('.yml', '.yaml') or path.name in checked_set:
+            continue
+        for uses in _extract_external_uses(path):
+            match = _EXTERNAL_PIN_RE.fullmatch(uses)
+            if match:
+                reference_pins.add((match.group(1), match.group(2)))
+
+    checked_pins: dict[str, set[tuple[str, str]]] = {}
+    errors: list[str] = []
+    for name in checked_workflows:
+        path = workflows_dir / name
+        if not path.is_file():
+            errors.append(f'{name}: missing workflow file')
+            continue
+        external_uses = _extract_external_uses(path)
+        if not external_uses:
+            errors.append(f'{name}: expected at least one external action uses: pin')
+            continue
+        pins: set[tuple[str, str]] = set()
+        for uses in external_uses:
+            match = _EXTERNAL_PIN_RE.fullmatch(uses)
+            if not match:
+                errors.append(f'{name}: unpinned or non-40-hex external uses {uses!r}')
+                continue
+            pin = (match.group(1), match.group(2))
+            pins.add(pin)
+            if pin in reference_pins:
+                continue
+            reason = allowed_exceptions.get(pin)
+            if isinstance(reason, str) and reason.strip():
+                continue
+            errors.append(
+                f'{name}: {pin[0]}@{pin[1]} has no matching owner/repo@SHA in any workflow '
+                f'outside {sorted(checked_set)} and no reasoned exception'
+            )
+        checked_pins[name] = pins
+
+    if errors:
+        raise ValueError('\n'.join(errors))
+    return checked_pins
+
+
+def test_ios_workflows_external_action_pins_match_distinct_repo_workflow(tmp_path):
+    """Guard ios-gate.yml and ios-optional-pr.yml against nonexistent/uncorroborated action SHAs.
+
+    actionlint validates workflow syntax and action inputs offline without checking whether a
+    40-hex commit SHA exists upstream, so a nonexistent SHA copied into both iOS workflows passes
+    manifest-guard unless corroborated against a distinct workflow outside both files.
+    """
+    real_workflows = ROOT / '.github/workflows'
+    real_pins = verify_ios_workflow_action_pins(real_workflows)
+    good_download_pin = ('actions/download-artifact', '9000827ccba6bdab643e8b6fd33ac0654aef8333')
+    bad_download_sha = '2249f352f46bc3e9ff6d6b56959326a7e49e1312'
+    for name in _IOS_CHECKED_WORKFLOWS:
+        assert good_download_pin in real_pins[name], name
+        assert bad_download_sha not in (real_workflows / name).read_text(encoding='utf-8'), name
+
+    # Copy the real workflow corpus into an isolated directory for negative controls.
+    sandbox = tmp_path / 'workflows'
+    sandbox.mkdir()
+    for wf in real_workflows.iterdir():
+        if wf.suffix in ('.yml', '.yaml'):
+            shutil.copyfile(wf, sandbox / wf.name)
+
+    # Negative control 1: both ios-gate.yml and ios-optional-pr.yml share the exact same bad pin.
+    # Neither checked workflow may corroborate the other.
+    for name in _IOS_CHECKED_WORKFLOWS:
+        path = sandbox / name
+        path.write_text(
+            path.read_text(encoding='utf-8').replace(good_download_pin[1], bad_download_sha),
+            encoding='utf-8',
+        )
+    with pytest.raises(ValueError) as exc:
+        verify_ios_workflow_action_pins(sandbox)
+    msg = str(exc.value)
+    assert 'ios-gate.yml' in msg and 'ios-optional-pr.yml' in msg
+    assert f'actions/download-artifact@{bad_download_sha}' in msg
+
+    # Explicit reasoned exception permits an uncorroborated pin; blank reason still fails.
+    assert verify_ios_workflow_action_pins(
+        sandbox,
+        exceptions={('actions/download-artifact', bad_download_sha): 'staged test exception'},
+    )
+    with pytest.raises(ValueError, match=bad_download_sha):
+        verify_ios_workflow_action_pins(
+            sandbox,
+            exceptions={('actions/download-artifact', bad_download_sha): '   '},
+        )
+
+    # Restore valid download-artifact pin, then verify owner/repo mismatch with a real SHA still fails.
+    for name in _IOS_CHECKED_WORKFLOWS:
+        path = sandbox / name
+        path.write_text(
+            path.read_text(encoding='utf-8').replace(bad_download_sha, good_download_pin[1]),
+            encoding='utf-8',
+        )
+    gate_path = sandbox / 'ios-gate.yml'
+    gate_text = gate_path.read_text(encoding='utf-8')
+    gate_path.write_text(
+        gate_text.replace(
+            f'actions/download-artifact@{good_download_pin[1]}',
+            f'other-org/download-artifact@{good_download_pin[1]}',
+            1,
+        ),
+        encoding='utf-8',
+    )
+    with pytest.raises(ValueError, match=f'other-org/download-artifact@{good_download_pin[1]}'):
+        verify_ios_workflow_action_pins(sandbox)
+
+    # Negative control 3: unpinned tag ref in a checked workflow fails closed.
+    gate_path.write_text(
+        gate_text.replace(
+            f'actions/download-artifact@{good_download_pin[1]}',
+            'actions/download-artifact@v8',
+            1,
+        ),
+        encoding='utf-8',
+    )
+    with pytest.raises(ValueError, match='unpinned or non-40-hex'):
+        verify_ios_workflow_action_pins(sandbox)
