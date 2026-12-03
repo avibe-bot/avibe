@@ -30,7 +30,7 @@ from scripts.ci_scope import (
 
 ROOT = Path(__file__).resolve().parents[1]
 FAST = {
-    "ruff", "memory-insight-contract", "show-router-integration", "build-linux-artifacts",
+    "ruff", "show-router-integration", "build-linux-artifacts",
     "migration-release-guard", "npm-wrapper", "ui-checks", "manifest-consistency",
     "python-smoke",
 }
@@ -43,7 +43,7 @@ GATES = {
     "unit-tests": {
         "unit-test-shards", "scenario-evidence", "ui-checks", "ui-tests", "ui-browser-checks",
         "model-hub-hosted-wire", "model-hub-lifecycle-native", "manifest-consistency", "python-smoke", "ios-shell", "desktop-shell",
-        "ruff", "memory-insight-contract", "show-router-integration", "build-linux-artifacts",
+        "ruff", "show-router-integration", "build-linux-artifacts",
         "migration-release-guard", "npm-wrapper",
     },
     "install-upgrade-regression": {"install-upgrade-shards"},
@@ -288,7 +288,7 @@ def workflow():
 def test_workflow_routes_match_the_contract_and_every_producer_has_a_required_gate():
     jobs = workflow()["jobs"]
     assert set(jobs) == {"changes", "master-full-backstop", "fast-gate", "sensitive-proof", "advisory-ios"} | FAST | PR_TESTS | HEAVY | GATES.keys()
-    leaves = {"ruff", "show-router-integration", "memory-insight-contract", "migration-release-guard", "npm-wrapper", "build-linux-artifacts"}
+    leaves = {"ruff", "show-router-integration", "migration-release-guard", "npm-wrapper", "build-linux-artifacts"}
     for name in FAST | PR_TESTS | HEAVY:
         job = jobs[name]
         assert not job.get("continue-on-error")

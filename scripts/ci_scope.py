@@ -21,7 +21,7 @@ from scripts.ci_docs_only import Scope, classify, narrative_path, well_formed
 
 MODES = ("PR", "MG_THIN", "MASTER_FULL")
 FAST_JOBS = (
-    "ruff", "memory-insight-contract", "show-router-integration",
+    "ruff", "show-router-integration",
     "build-linux-artifacts", "migration-release-guard", "npm-wrapper",
     "ui-checks", "manifest-consistency", "python-smoke",
 )
@@ -37,7 +37,7 @@ GATES = {
         "unit-test-shards", "scenario-evidence", "ui-checks", "ui-tests",
         "ui-browser-checks", "model-hub-hosted-wire", "model-hub-lifecycle-native", "manifest-consistency",
         "python-smoke", "ios-shell", "desktop-shell",
-        "ruff", "memory-insight-contract", "show-router-integration",
+        "ruff", "show-router-integration",
         "build-linux-artifacts", "migration-release-guard", "npm-wrapper",
     ),
     "install-upgrade-regression": ("install-upgrade-shards",),
