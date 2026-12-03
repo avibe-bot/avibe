@@ -1908,16 +1908,18 @@ def schema_gap_after_upgrade(tag: str) -> tuple[str | None, dict[str, str], dict
                 f"than at the current head {sorted(current_heads)!r}; the upgrade stopped early"
             )
 
-        if needs_guard:
-            from storage.device_cutover import PHASE_KEY, require_completed_main
+        from storage.device_cutover import PHASE_KEY, require_completed_main
 
-            with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)) as db:
-                db.execute('BEGIN')
-                require_completed_main(db, path=db_path)
-                record = json.loads(db.execute('SELECT value_json FROM state_meta WHERE key=?', (PHASE_KEY,)).fetchone()[0])
+        with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)) as db:
+            db.execute('BEGIN')
+            require_completed_main(db, path=db_path)
+            record = json.loads(db.execute('SELECT value_json FROM state_meta WHERE key=?', (PHASE_KEY,)).fetchone()[0])
+        if needs_guard:
             expected_file = [original.st_dev, original.st_ino] if original is not None else None
             if record['file'] != expected_file or record.get('empty_move'):
                 raise MigrationGuardError(f'{tag}: seeded device data did not take the verified guarded move')
+        elif record.get('empty_move') is not True or os.path.lexists(root / 'runtime/device-handoff.json'):
+            raise MigrationGuardError(f'{tag}: device-empty release did not complete the silent empty move')
         gap = None if background_tables_ready(db_path) else describe_schema_gap(db_path)
         return gap, short, refused
 

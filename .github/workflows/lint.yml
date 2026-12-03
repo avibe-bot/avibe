@@ -879,6 +879,10 @@ jobs:
           output="$RUNNER_TEMP/migration-release-guard.log"
           python -m pytest tests/test_migration_release_guard.py tests/test_github_read_retry.py \
             tests/test_device_health_release_compat.py tests/test_device_cutover_released.py \
+            tests/test_device_legacy_cut.py tests/test_device_legacy_notice.py tests/test_device_legacy_attachment.py \
+            tests/test_device_sealed_health_adopt.py tests/test_device_sealed_health_upgrade.py \
+            'tests/test_epoch3_low_space.py::test_low_space_released_home_defers_at_declared_parent[v3.2.9]' \
+            'tests/test_device_guarded_restart.py::test_upgrade_job_stops_and_starts_without_a_device_census[v3.2.7]' \
             tests/test_mobile_health_history.py::test_actual_4509_store_roundtrip_when_release_source_is_available -ra | tee "$output"
           # The release-history properties skip themselves when no tags are reachable so
           # the sharded unit job stays green on its shallow checkout. This job is the one
