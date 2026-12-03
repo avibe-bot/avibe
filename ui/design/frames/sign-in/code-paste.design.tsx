@@ -1,3 +1,4 @@
+import { PasteCodeAction } from '@/sign-in/PasteCodeButton';
 import { AccountSecondFactorView } from '@/desktop/AccountSecondFactorView';
 import { CodeEntryScreen } from '@/mobile/MobileOnboarding';
 import { frames } from '../../frame';
@@ -28,4 +29,9 @@ const designFrames = frames([
     </div>
   ), [1200, 800]),
 ]);
-export default designFrames;
+const emptyClipboard = bilingual('empty-clipboard-desktop', 'Desktop paste button with no code', () => (
+  <div className="bg-background p-4 text-foreground">
+    <PasteCodeAction disabled={false} platform="desktop" hint="empty" onPaste={noop} />
+  </div>
+), [400, 160]);
+export default frames([...designFrames, ...emptyClipboard]);
