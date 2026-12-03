@@ -19691,6 +19691,7 @@ def test_the_run_snapshot_names_the_command_the_fire_actually_ran(
     assert predicted["metadata"].get(COMMAND_SNAPSHOT_METADATA_KEY) == {
         "shell": "echo original",
         "argv": [],
+        "cron": "0 * * * *",
     }, f"the premise: the enqueue predicted a command ({predicted['metadata']!r})"
 
     # ``SqliteInvalidationProbe`` reports "changed" only by COMPARING two readings of
@@ -19714,6 +19715,7 @@ def test_the_run_snapshot_names_the_command_the_fire_actually_ran(
     assert run["metadata"].get(COMMAND_SNAPSHOT_METADATA_KEY) == {
         "shell": "echo edited",
         "argv": [],
+        "cron": "0 * * * *",
     }, (
         "the run's immutable record of what it executed names a command it did not "
         f"execute: {run['metadata'].get(COMMAND_SNAPSHOT_METADATA_KEY)!r}"
@@ -20671,12 +20673,13 @@ def test_both_run_stores_settle_a_fire_with_the_command_it_ran(
         assert predicted["metadata"].get(COMMAND_SNAPSHOT_METADATA_KEY) == {
             "shell": "echo original",
             "argv": [],
+            "cron": "0 * * * *",
         }, f"{label}: the premise -- the enqueue predicted a command"
 
         claimed = store.claim(queued.id)
         assert claimed is not None, f"{label}: could not claim the fire"
         # The executor's re-stamp: the definition was edited between enqueue and claim.
-        executed = ScheduledTask.from_dict({**task.to_dict(), "shell_command": "echo edited",
+        executed = ScheduledTask.from_dict({**task.to_dict(), "shell_command": "echo edited", "cron": "*/5 * * * *",
                                             "metadata": {**task.metadata, "on_failure": "none"}})
         assert store.record_task_execution_snapshot(claimed, executed), f"{label}: failed to record execution"
 
@@ -20692,6 +20695,7 @@ def test_both_run_stores_settle_a_fire_with_the_command_it_ran(
         assert settled["metadata"].get(COMMAND_SNAPSHOT_METADATA_KEY) == {
             "shell": "echo edited",
             "argv": [],
+            "cron": "*/5 * * * *",
         }, (
             f"{label}: the settled run's immutable record of what it executed names a "
             "command it did not execute "

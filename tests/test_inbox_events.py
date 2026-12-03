@@ -16,6 +16,7 @@ The repo has no ``pytest-asyncio``; following the existing convention
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from pathlib import Path
 
@@ -160,6 +161,71 @@ def test_run_row_events_only_add_available_terminal_timestamps(
         )
     assert published == [(inbox_events.RUNS_UPDATED_EVENT, expected)]
     assert bridged == published
+
+
+@pytest.mark.parametrize("schedule_type", ["cron", "at"])
+@pytest.mark.parametrize("has_command", [True, False])
+def test_command_cadence_crosses_the_committed_run_event_boundary(
+    tmp_path, monkeypatch, schedule_type, has_command
+):
+    """Desktop consumes this same fixture on normal and overloaded delivery.
+
+    Before the fix the authoritative cadence never reaches the event, so a
+    completed periodic command looks exactly like an Agent report. No command
+    is executed here; all durable writes belong to the isolated SQLite store.
+    """
+    from core import inbox_events
+    from storage.background import SQLiteBackgroundTaskStore
+
+    fixture = json.loads(
+        (Path(__file__).resolve().parents[1] / "desktop/runtime-host/tests/fixtures/recurring-command-run.json")
+        .read_text(encoding="utf-8")
+    )
+    published = []
+    monkeypatch.setattr(inbox_events, "_CONTROLLER_PROCESS", True)
+    monkeypatch.setattr(inbox_events.bus, "publish", lambda *event: published.append(event))
+    store = SQLiteBackgroundTaskStore(tmp_path / "state.sqlite")
+    try:
+        definition = {
+            "id": "periodic",
+            "name": "巡检",
+            "session_id": "ses_巡检",
+            "schedule_type": schedule_type,
+            # Stale cron on an at definition must not claim recurrence.
+            "cron": "*/5 * * * *",
+            "run_at": "2026-12-03T08:00:00+00:00" if schedule_type == "at" else None,
+            "shell_command": "echo healthy" if has_command else None,
+            "created_at": "2026-12-03T07:00:00+00:00",
+            "metadata": {"command": {"shell": "forged", "cron": "* * * * *"}},
+        }
+        assert store.upsert_scheduled_task(definition)
+        store.enqueue_definition_run({
+            "id": "recurring-command", "definition_id": "periodic",
+            "run_type": "scheduled", "status": "queued", "source_kind": "cli",
+            "created_at": "2026-12-03T07:59:59+00:00",
+        })
+        assert store.claim_pending_run("recurring-command", started_at="2026-12-03T08:00:00+00:00")
+        # A later definition edit must not rewrite what this Run executed.
+        assert store.upsert_scheduled_task({**definition, "cron": "0 0 * * *"})
+        store.update_run_status(
+            "recurring-command", status="succeeded",
+            updated_at="2026-12-03T08:00:01+00:00", completed_at="2026-12-03T08:00:01+00:00",
+        )
+        persisted = store.get_run("recurring-command")
+        expected = dict(fixture["event"])
+        if not has_command or schedule_type != "cron":
+            expected.pop("command_cron")
+        assert published[-1] == ("runs.updated", expected)
+        assert persisted["status"] == "succeeded"
+        if has_command:
+            command = dict(fixture["command"])
+            if schedule_type != "cron":
+                command["cron"] = None
+            assert persisted["metadata"]["command"] == command
+        else:
+            assert "command" not in persisted["metadata"]
+    finally:
+        store.close()
 
 
 @pytest.mark.parametrize("terminal_status", sorted(TERMINAL_RUN_STATUSES))

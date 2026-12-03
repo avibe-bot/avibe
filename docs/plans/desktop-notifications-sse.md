@@ -14,6 +14,12 @@ and Inbox badge contract (`workbench-refinements.md`).
 
 ## Product outcome
 
+December 2026 refinement: successful recurring command Tasks are silent on
+Desktop. The command snapshot's cron provenance reaches both the ordinary detail
+lookup and overload delivery paths; other outcomes and Agent reports retain
+their existing eligibility. Replyable results use the neutral `New reply` title.
+See `2026-12-03-desktop-notification-noise.md` for the contract and compatibility.
+
 When the Avibe window is unfocused or closed (tray still alive), the user
 gets a native OS notification for the two classes of event that actually
 need them to look:
