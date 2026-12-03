@@ -30,7 +30,7 @@ def started_flow(fresh_paired_home, monkeypatch, request):
     return _started_flow(monkeypatch, request)
 
 
-def _started_flow(monkeypatch, request):
+def _started_flow(monkeypatch, request, *, with_controller=False):
     # Write the signed session into the physical registry that startup paired.
     enrollment = request.getfixturevalue('enrollment')
     from core import inbox_events
@@ -58,7 +58,8 @@ def _started_flow(monkeypatch, request):
     assert ctx.session_id == 'source'
     from config.paths import get_config_path
     from config.v2_config import V2Config
-    from tests.fixtures.device_serving_origin import paired_http_client
+    import httpx
+    from tests.fixtures.device_serving_origin import serving_paired_origin
 
     if get_config_path().exists():
         config = V2Config.load()
@@ -67,10 +68,12 @@ def _started_flow(monkeypatch, request):
         config.save()
     stack = ExitStack()
     request.addfinalizer(stack.close)
-    client = stack.enter_context(paired_http_client(monkeypatch, config))
+    origin, controller = stack.enter_context(serving_paired_origin(monkeypatch, config))
+    client = stack.enter_context(httpx.Client(base_url=origin, trust_env=False, timeout=40))
     def post(path,data):
         return client.post(path,json=data,headers={'Authorization':'Bearer '+token})
-    return ctx,proof,provider,post
+    flow = ctx,proof,provider,post
+    return (flow, controller) if with_controller else flow
 
 
 def paired_store():
@@ -463,14 +466,17 @@ def test_push_discloses_only_to_exact_attested_native_target(paired_flow, monkey
 
 
 @pytest.mark.asyncio
-async def test_restart_expires_unclaimed_request_and_drains_origin_once(paired_flow, tmp_path, monkeypatch):
+async def test_restart_expires_unclaimed_request_and_drains_origin_once(fresh_paired_home, request, tmp_path, monkeypatch):
     import json
     from core import scheduled_tasks
 
-    ctx, _, _, _ = paired_flow
+    (ctx, _, _, _), controller = _started_flow(monkeypatch, request, with_controller=True)
     req = create(ctx)
     from storage.models import agent_runs
-    service = scheduled_tasks.ScheduledTaskService(controller=SimpleNamespace(platform_settings_managers={}),
+    # This controller hosts the real readiness proof, not a runtime-work supervisor.
+    controller.runtime_work_supervisor = None
+    controller.platform_settings_managers = {}
+    service = scheduled_tasks.ScheduledTaskService(controller=controller,
                                                  store=scheduled_tasks.ScheduledTaskStore(tmp_path / 'tasks.json'))
     # Register real APScheduler jobs, but advance only the device deadline in this test.
     from functools import partial
