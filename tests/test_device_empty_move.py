@@ -82,21 +82,21 @@ def test_empty_move_or_guarded_start(tmp_path, monkeypatch, layout):
 @pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('edge', ['interrupted-main', 'interrupted-sealed', 'late-health'])
 @pytest.mark.parametrize('retained', [False, True], ids=['exclusive', 'retained'])
-def test_empty_move_after_writer_commit(tmp_path, monkeypatch, edge, retained):
+def test_empty_move_after_writer_commit(tmp_path, monkeypatch, edge, retained, tagged_device_seed):
     import main
     from storage import device_cutover as cut
     from storage.device_cutover_admission import CutoverNotReady
     from storage.importer import ensure_sqlite_state
-    from storage.mobile_store import MobileStore
+    from tests.fixtures.device_moved_home import copy_released_empty_file
 
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'home'))
     config = V2Config.default()
     config.save()
     registry = paths.get_sqlite_state_path()
     ensure_sqlite_state()
-    # Arrange the late input with the released opener before enabling the switch.
+    # The late file was initialized by the tagged writer, never by the candidate.
     staged = tmp_path / 'prior' / 'mobile.sqlite3'
-    MobileStore(staged)
+    copy_released_empty_file(tagged_device_seed, staged, tmp_path)
     before = staged.read_bytes(), staged.stat().st_ino
     old = registry.parent / 'mobile' / 'mobile.sqlite3'
     if retained:
@@ -419,10 +419,10 @@ def test_guarded_move_retains_baseline_without_exclusive_rename(tmp_path, monkey
 
 @pytest.mark.no_sqlite_template
 @pytest.mark.parametrize('layout', ['same-dir', 'cross-dir', 'selected-health', 'physical-health'])
-def test_service_empty_move_checks_registry_alias_and_both_health_siblings(tmp_path, monkeypatch, layout):
+def test_service_empty_move_checks_registry_alias_and_both_health_siblings(tmp_path, monkeypatch, layout, tagged_device_seed):
     import main
     from storage import device_cutover as cut
-    from storage.mobile_store import MobileStore
+    from tests.fixtures.device_moved_home import copy_released_empty_file
 
     released_home(tmp_path, 'v3.2.10', monkeypatch, 'released_schedule_items.py', '--empty')
     V2Config.default().save()
@@ -435,7 +435,7 @@ def test_service_empty_move_checks_registry_alias_and_both_health_siblings(tmp_p
     protected = layout.endswith('-health')
     if protected:
         private = (selected if layout == 'selected-health' else physical).parent / 'mobile' / 'mobile.sqlite3'
-        MobileStore(private)
+        copy_released_empty_file(tagged_device_seed, private, tmp_path)
         contents = private.read_bytes()
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     monkeypatch.setattr(handoff.processes, 'discover', lambda **_: pytest.fail('alias reached census'))

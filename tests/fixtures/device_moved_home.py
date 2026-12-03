@@ -31,6 +31,18 @@ def tagged_device_seed(tmp_path_factory):
     return seed
 
 
+def copy_released_empty_file(tagged_device_seed, dest, test_root):
+    """Place a distinct, closed predecessor DB, never an already-witnessed store."""
+    source = tagged_device_seed('empty-file') / 'state/mobile/mobile.sqlite3'
+    assert dest.resolve().is_relative_to(test_root.resolve())
+    assert not any(source.with_name(source.name + suffix).exists() for suffix in ('-wal', '-shm', '-journal'))
+    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with source.open('rb') as src, dest.open('xb') as dst:
+        shutil.copyfileobj(src, dst)
+    dest.chmod(0o600)
+    assert not dest.samefile(source)
+
+
 @pytest.fixture
 def prepare_moved_device(tagged_device_seed, tmp_path, monkeypatch, request):
     from config import paths
