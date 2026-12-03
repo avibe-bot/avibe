@@ -12,9 +12,9 @@ def owner_phones(prepare, monkeypatch):
         return cfg
     moved = prepare('empty-file', configure=configure)
     env = signed_phones(cfg)
-    def add(name):
+    def add(name, names=('steps',)):
         phone, _ = env.add(name)
-        return phone, connect(phone, env.ctx, ['steps'])
+        return phone, connect(phone, env.ctx, list(names))
     return moved.mobile_store(), env.ctx, add
 
 

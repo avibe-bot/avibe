@@ -199,58 +199,51 @@ def test_an_unreadable_store_is_never_taken_for_nothing_to_clear(store, monkeypa
     assert mobile_store.health_held()
 
 
-def test_later_receipt_wins_a_day_only_ended_phones_hold(store, clock):
-    first, request = pair_device(store, installation="phone-a")
-    store.upload(device_for(store, first), upload_payload(day="2026-11-16"))
-    store.cancel_request(request["id"])
+def test_later_receipt_wins_a_day_only_ended_phones_hold(prepare_moved_device, monkeypatch, clock):
+    from tests.fixtures.device_owner_history import owner_phones, upload, read
+    _, ctx, add = owner_phones(prepare_moved_device, monkeypatch)
+    day = '2026-11-16'
+    first, a = add('phone-a')
+    earlier = upload(ctx, first, a, day, 4, 2)
+    second, b = add('phone-b')
     clock[0] += timedelta(seconds=1)
-    second, request = pair_device(store, installation="phone-b", legacy_initial=True)
-    store.upload(device_for(store, second), upload_payload(day="2026-11-16"))
-    store.cancel_request(request["id"])
-    store.revoke(device_id=first["device_id"])
-    store.revoke(device_id=second["device_id"])
-    clock[0] += timedelta(seconds=1)
-    pair_device(store, installation="phone-c", legacy_initial=True)
-    item = store.read(["steps"], "2026-11-16", "2026-11-16", caller="codex")["metrics"]["steps"]["items"][0]
-    with store.transaction() as conn:
-        later = conn.execute("SELECT received_at FROM health_days WHERE device_id=? AND metric='steps'",
-                             (second["device_id"],)).fetchone()[0]
-    assert item["received_at"] == later
+    later = upload(ctx, second, b, day, 9, 2)
+    add('phone-c')
+    assert later['received_at'] > earlier['received_at']
+    item, = read(ctx, day, day)
+    assert item['value'] == {'count': 9} and item['received_at'] == later['received_at']
 
 
-def test_an_empty_day_never_blanks_a_day_with_data(store, clock):
-    """A withdrawn iOS read permission reads as empty; whole-day replacement still applies otherwise."""
-    paired, request = pair_device(store, installation="phone-a")
-    device = device_for(store, paired)
-    store.upload(device, upload_payload(day="2026-11-16"))
-    store.upload(device, upload_payload(seq=2, day="2026-11-16", empty=True))
-    items = store.read(["steps", "sleep"], "2026-11-16", "2026-11-16", caller="codex")["metrics"]
-    assert items["steps"]["items"][0]["value"] == {"count": 987654321}
-    assert items["sleep"]["items"][0]["availability"] == "ok"
-    # An empty day may be replaced by data.
-    store.upload(device, upload_payload(seq=3, day="2026-11-17", empty=True))
-    store.upload(device, upload_payload(seq=4, day="2026-11-17"))
-    assert store.read(["steps"], "2026-11-17", "2026-11-17", caller="codex")["metrics"]["steps"]["items"][0]["value"]
-    # Data replaces data as a whole day, including a partly present one.
-    partial = upload_payload(seq=5, day="2026-11-16")
-    for item in partial["items"]:
-        if item["metric"] == "steps":
-            item["value"] = {"count": 1234}
-        else:
-            item["value"] = {**item["value"], "asleep_minutes": 380.0, "stages": {"core": 280.0}}
-    store.upload(device, partial)
-    days = store.read(["steps", "sleep"], "2026-11-16", "2026-11-16", caller="codex")["metrics"]
-    assert days["steps"]["items"][0]["value"] == {"count": 1234}
-    sleep = days["sleep"]["items"][0]["value"]
-    assert sleep["asleep_minutes"] == 380.0 and sleep["stages"] == {"core": 280.0}
-    # Across phones too: the connected phone's empty day does not hide an ended phone's data.
-    store.cancel_request(request["id"])
-    clock[0] += timedelta(seconds=1)
-    store.revoke(device_id=paired["device_id"])
-    new, _ = pair_device(store, installation="phone-b", legacy_initial=True)
-    store.upload(device_for(store, new), upload_payload(day="2026-11-16", empty=True))
-    item = store.read(["steps"], "2026-11-16", "2026-11-16", caller="codex")["metrics"]["steps"]["items"][0]
-    assert item["value"] == {"count": 1234}
+def test_an_empty_day_never_blanks_a_day_with_data(prepare_moved_device, monkeypatch):
+    from core.handlers import devices
+    from tests.fixtures.device_owner_history import owner_phones, read, upload
+    _, ctx, add = owner_phones(prepare_moved_device, monkeypatch)
+    first, grant = add('phone-a', ('steps', 'sleep'))
+    day = '2026-11-16'
+    def send(seq, day, *, empty=False, partial=False):
+        body = upload_payload(seq=seq, day=day, empty=empty)
+        if partial:
+            body['items'][0]['value'] = {'count': 1234}
+            body['items'][1]['value'].update(asleep_minutes=380.0, stages={'core': 280.0})
+        return devices.upload_health_days(first.token, dict(body, grant_id=grant, stream='recent'), open_source=ctx.open_source)
+    def both():
+        return devices.health_read(ctx, ['steps', 'sleep'], start=day, end=day)['metrics']
+    send(2, day)
+    send(3, day, empty=True)
+    items = both()
+    assert items['steps']['items'][0]['value'] == {'count': 987654321}
+    assert items['sleep']['items'][0]['availability'] == 'ok'
+    send(4, '2026-11-17', empty=True)
+    send(5, '2026-11-17')
+    assert read(ctx, '2026-11-17', '2026-11-17')[0]['value'] == {'count': 987654321}
+    send(6, day, partial=True)
+    items = both()
+    assert items['steps']['items'][0]['value'] == {'count': 1234}
+    sleep = items['sleep']['items'][0]['value']
+    assert sleep['asleep_minutes'] == 380.0 and sleep['stages'] == {'core': 280.0}
+    second, successor = add('phone-b')
+    upload(ctx, second, successor, day, None, 2)
+    assert read(ctx, day, day)[0]['value'] == {'count': 1234}
 
 
 def test_owner_change_and_explicit_clear_remove_history_of_ended_links(store, clock):
@@ -370,41 +363,30 @@ def test_claims_are_bound_leased_bounded_and_results_are_value_free(store, clock
     assert store.show_request(next_request["id"])["state"] == "failed"
 
 
-def test_health_days_never_age_out_and_outlive_credential_expiry_until_cleared(store, clock):
-    """No age limit; an expired credential ends sync, not history; clearing scrubs pages."""
-    paired, request = pair_device(store)
-    device = device_for(store, paired)
-    store.upload(device, upload_payload(day="2026-10-19"))
-    store.upload(device, upload_payload(seq=2, day="2026-10-20"))
-    with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 4
-    clock[0] += timedelta(days=40)
-    device = device_for(store, paired)
-    store.cleanup()
-    store.upload(device, upload_payload(seq=3, day="2026-12-28"))
-    old = store.read(["steps"], "2026-10-19", "2026-10-20", caller="codex")["metrics"]["steps"]["items"]
-    assert [item["value"] is not None for item in old] == [True, True]
-    with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 6
-    store.cancel_request(request["id"])
-    clock[0] += timedelta(days=8)
-    store.cleanup()
-    with pytest.raises(MobileError, match="request_not_found"):
-        store.show_request(request["id"])
-    clock[0] += timedelta(days=90)
-    store.cleanup()
-    with pytest.raises(MobileError, match="device_revoked"):
-        device_for(store, paired)
-    with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM accesses").fetchone()[0] == 0
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 6
-    reconnected, _ = pair_device(store)
-    old = store.read(["steps"], "2026-10-19", "2026-10-20", caller="codex")["metrics"]["steps"]["items"]
-    assert [item["value"] is not None for item in old] == [True, True]
-    store.revoke(caller="codex")
-    with store.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM health_days").fetchone()[0] == 0
-    assert b"987654321" not in store.path.read_bytes()
+def test_health_days_never_age_out_and_outlive_credential_expiry_until_cleared(prepare_moved_device, monkeypatch):
+    import time
+    from core.handlers import devices, device_schedule_recovery as recovery
+    from storage import device_health_retirement as retire, device_channel_registry as links
+    from tests.fixtures.device_owner_history import owner_phones, upload, read
+    store, ctx, add = owner_phones(prepare_moved_device, monkeypatch)
+    first, g = add('old-phone')
+    days = ('2020-10-19', '2020-10-20')
+    for seq, day in enumerate(days, 2):
+        upload(ctx, first, g, day, 987654321, seq)
+    def old_days():
+        return [i['value'] for i in read(ctx, *days)]
+    assert old_days() == [{'count': 987654321}] * 2
+    with retire.writer() as reg:
+        reg.execute(links.links.update().where(links.links.c.epoch == first.epoch).values(last_seen=int(time.time())-links.IDLE-1))
+    recovery._maintain(None, open_source=ctx.open_source)
+    with pytest.raises(MobileError):
+        upload(ctx, first, g, days[0], 99, 4)
+    add('reconnected-phone')
+    assert old_days() == [{'count': 987654321}] * 2
+    assert devices.erase_health(ctx) == {'purged': True}
+    with store.transaction(read_only=True) as conn:
+        assert conn.execute('SELECT count(*) FROM health_days').fetchone()[0] == 0
+    assert b'987654321' not in store.path.read_bytes()
 
 
 def test_waiter_and_callback_compete_transactionally_and_dead_process_hands_over(store, clock, monkeypatch):
