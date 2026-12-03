@@ -437,6 +437,133 @@ PROJECT = 'ios/Avibe.xcodeproj/project.pbxproj'
 FIXTURE = 'AvibeSheetFixture'
 
 
+def parse_openstep_plist(text: str):
+    """Parse an ASCII OpenStep property list (such as ``project.pbxproj``) without macOS ``plutil``."""
+    n = len(text)
+    pos = 0
+
+    def skip_ws_and_comments() -> None:
+        nonlocal pos
+        while pos < n:
+            ch = text[pos]
+            if ch.isspace():
+                pos += 1
+            elif text.startswith('//', pos):
+                nl = text.find('\n', pos + 2)
+                pos = n if nl == -1 else nl + 1
+            elif text.startswith('/*', pos):
+                end = text.find('*/', pos + 2)
+                if end == -1:
+                    raise ValueError('Unterminated block comment in OpenStep plist')
+                pos = end + 2
+            else:
+                break
+
+    def parse_quoted() -> str:
+        nonlocal pos
+        pos += 1  # consume opening '"'
+        chars: list[str] = []
+        escapes = {'a': '\a', 'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', 'v': '\v', '\\': '\\', '"': '"'}
+        while pos < n:
+            ch = text[pos]
+            if ch == '"':
+                pos += 1
+                return ''.join(chars)
+            if ch == '\\':
+                pos += 1
+                if pos >= n:
+                    raise ValueError('Unterminated escape in OpenStep plist string')
+                esc = text[pos]
+                if esc in escapes:
+                    chars.append(escapes[esc])
+                    pos += 1
+                elif esc in '01234567':
+                    oct_end = pos + 1
+                    while oct_end < min(n, pos + 3) and text[oct_end] in '01234567':
+                        oct_end += 1
+                    chars.append(chr(int(text[pos:oct_end], 8)))
+                    pos = oct_end
+                elif esc == 'U' and pos + 4 < n:
+                    chars.append(chr(int(text[pos + 1:pos + 5], 16)))
+                    pos += 5
+                else:
+                    chars.append(esc)
+                    pos += 1
+                continue
+            chars.append(ch)
+            pos += 1
+        raise ValueError('Unterminated quoted string in OpenStep plist')
+
+    def parse_string() -> str:
+        nonlocal pos
+        skip_ws_and_comments()
+        if pos >= n:
+            raise ValueError('Unexpected end of OpenStep plist')
+        if text[pos] == '"':
+            return parse_quoted()
+        start = pos
+        while pos < n and text[pos] not in ' \t\r\n=;,(){}"<>':
+            if text.startswith('//', pos) or text.startswith('/*', pos):
+                break
+            pos += 1
+        if pos == start:
+            raise ValueError(f'Unexpected token in OpenStep plist at offset {pos}: {text[pos:pos + 16]!r}')
+        return text[start:pos]
+
+    def parse_value():
+        nonlocal pos
+        skip_ws_and_comments()
+        if pos >= n:
+            raise ValueError('Unexpected end of OpenStep plist')
+        ch = text[pos]
+        if ch == '{':
+            pos += 1
+            mapping = {}
+            while True:
+                skip_ws_and_comments()
+                if pos >= n:
+                    raise ValueError('Unterminated dictionary in OpenStep plist')
+                if text[pos] == '}':
+                    pos += 1
+                    return mapping
+                key = parse_string()
+                skip_ws_and_comments()
+                if pos >= n or text[pos] != '=':
+                    raise ValueError(f'Expected "=" after key {key!r} in OpenStep plist')
+                pos += 1
+                val = parse_value()
+                skip_ws_and_comments()
+                if pos >= n or text[pos] != ';':
+                    raise ValueError(f'Expected ";" after value for {key!r} in OpenStep plist')
+                pos += 1
+                mapping[key] = val
+        if ch == '(':
+            pos += 1
+            items = []
+            while True:
+                skip_ws_and_comments()
+                if pos >= n:
+                    raise ValueError('Unterminated array in OpenStep plist')
+                if text[pos] == ')':
+                    pos += 1
+                    return items
+                items.append(parse_value())
+                skip_ws_and_comments()
+                if pos < n and text[pos] == ',':
+                    pos += 1
+                elif pos < n and text[pos] == ')':
+                    continue
+                else:
+                    raise ValueError(f'Expected "," or ")" in OpenStep plist array at offset {pos}')
+        return parse_string()
+
+    value = parse_value()
+    skip_ws_and_comments()
+    if pos != n:
+        raise ValueError(f'Trailing content in OpenStep plist at offset {pos}')
+    return value
+
+
 def fixture_members(project):
     """Resolve the fixture application's Compile Sources through the project group tree."""
     objects = project['objects']

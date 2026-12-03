@@ -974,3 +974,308 @@ def test_no_workflow_has_automatic_ios_simulator_triggers():
                 assert "github.event_name == 'workflow_dispatch'" in str(job.get('if', ''))
                 continue
             assert events == {'workflow_dispatch'}, f'{path.name}:{job_name} has automatic simulator trigger {events}'
+
+
+REAL_EXTENSION_METHODS = frozenset({
+    'AvibeTests/DirectPathControllerTests/testAMeasurementsLinkIsTheAdmittedPathAndIsCurrentOnlyWhileNothingChanged',
+    'AvibeTests/DirectPathControllerTests/testConnectionsAndHandOversAreCountedOnceUnderThePathOfTheirOwnMoment',
+    'AvibeTests/NavigationPolicyTests/testACachedPageEnforcesTheCSPItWasServedWith',
+    'AvibeTests/NavigationPolicyTests/testADepartedAddressIsRemovedOnlyAfterTwoAnswersADayApart',
+    'AvibeTests/NavigationPolicyTests/testALiveDocumentCountsOnlyOnPositiveEvidence',
+    'AvibeTests/NavigationPolicyTests/testALiveLoadKeepsItsPageOnlyWhenItsSecurityHeadersMatch',
+    'AvibeTests/NavigationPolicyTests/testAMarkedCachedPageWaitsOutAnUnreachableInstance',
+    'AvibeTests/NavigationPolicyTests/testAMarkedCachedPageWithoutAReplayedShellLoadsLive',
+    'AvibeTests/NavigationPolicyTests/testAReplacementHeldPastItsWindowIsGivenUp',
+    'AvibeTests/NavigationPolicyTests/testAStaleCachedPageIsReplacedOnceThroughTheLoadGate',
+    'AvibeTests/NavigationPolicyTests/testLegacyEvidenceComesOnlyFromAFreshVersionAnswerOfAVerifiedDocument',
+    'AvibeTests/NavigationPolicyTests/testOnlyALiveOrPositivelyMatchedDocumentCountsAsLive',
+    'AvibeTests/NavigationPolicyTests/testOnlyTheDepartedAddressesStorageIsRemoved',
+    'AvibeTests/NavigationPolicyTests/testTheCachedPageConnectsOrLoadsLiveForSignIn',
+    'AvibeTests/NavigationPolicyTests/testTheCachedPageSwitchesInstancesBeforeConnecting',
+})
+
+
+def test_swift_inventory_matches_all_ios_ci_tsvs_including_extensions_and_retired_boundary():
+    """Linux PR gate: every active ios/ci TSV row resolves to a real Swift XCTest method."""
+    p = Policy.load()
+    defined_by_target = p.verify_swift_inventory(ROOT)
+    assert set(defined_by_target) == set(TARGETS)
+    # Every previously-missed extension method in the real repo is discovered and verified.
+    assert REAL_EXTENSION_METHODS <= defined_by_target[APP]
+    assert REAL_EXTENSION_METHODS <= set(p.categories)
+    # Retired rows must stay absent from Swift sources while their reviewed successors exist.
+    retired = {m for m, (kind, _) in p.owners.items() if kind == 'retired'}
+    assert retired == {'AvibeTests/DirectPublicBackendTests/testOnlyPublicUnicastIPv4AddressesAreAllowed'}
+    assert retired.isdisjoint(defined_by_target[APP])
+    for retired_method in retired:
+        _, successor = p.owners[retired_method]
+        assert successor in defined_by_target[successor.split('/', 1)[0]]
+
+
+def test_swift_inventory_drift_controls_pr_4706_rename_and_all_tsvs(tmp_path):
+    """Positive/negative controls for PR #4706 rename drift, all 4 TSVs, and retired rows."""
+    old_name = 'testSharePanelOpensCurrentShowInSafariWithHomeScreenAction'
+    new_name = 'testSharePanelShowsTextOnlyHomeScreenGuidance'
+    old_id = f'{UI}/ShowHomeScreenUITests/{old_name}'
+    new_id = f'{UI}/ShowHomeScreenUITests/{new_name}'
+    dormant_old = 'testALateClaimedCancelStartsNothing'
+    dormant_new = 'testALateClaimedCancelStartsNothingRenamed'
+    dormant_old_id = f'{APP}/SystemScheduleTests/{dormant_old}'
+    dormant_new_id = f'{APP}/SystemScheduleTests/{dormant_new}'
+    retired_id = 'AvibeTests/DirectPublicBackendTests/testOnlyPublicUnicastIPv4AddressesAreAllowed'
+    retired_successor = 'AvibeTests/DirectPublicBackendTests/testOnlyPublicUnicastAndFakeIPIPv4AddressesAreAllowed'
+
+    def build_sandbox(
+        name: str,
+        *,
+        rename_4706_swift: bool = False,
+        rename_4706_tsv: bool = False,
+        rename_dormant_swift: bool = False,
+        rename_dormant_tsvs: bool = False,
+        reintroduce_retired: bool = False,
+        drop_retired_successor: bool = False,
+        add_unreviewed_swift: bool = False,
+    ) -> Path:
+        box = tmp_path / name
+        shutil.copytree(DATA, box / 'ios/ci')
+        shutil.copytree(ROOT / 'ios/AvibeTests', box / 'ios/AvibeTests')
+        shutil.copytree(ROOT / 'ios/AvibeSheetFixtureTests', box / 'ios/AvibeSheetFixtureTests')
+
+        if rename_4706_swift:
+            p = box / 'ios/AvibeSheetFixtureTests/ShowHomeScreenUITests.swift'
+            text = p.read_text(encoding='utf-8')
+            assert f'func {old_name}()' in text
+            p.write_text(text.replace(f'func {old_name}()', f'func {new_name}()', 1), encoding='utf-8')
+        if rename_4706_tsv:
+            p = box / 'ios/ci/test-owners.tsv'
+            text = p.read_text(encoding='utf-8')
+            assert old_id in text
+            p.write_text(text.replace(old_id, new_id, 1), encoding='utf-8')
+
+        if rename_dormant_swift:
+            p = box / 'ios/AvibeTests/SystemScheduleTests.swift'
+            text = p.read_text(encoding='utf-8')
+            assert f'func {dormant_old}()' in text
+            p.write_text(text.replace(f'func {dormant_old}()', f'func {dormant_new}()', 1), encoding='utf-8')
+        if rename_dormant_tsvs:
+            for fname in ('reviewed-tests.tsv', 'rc-candidate-set.tsv', 'dormant-feature-rc.tsv'):
+                p = box / 'ios/ci' / fname
+                text = p.read_text(encoding='utf-8')
+                assert f'\t{dormant_old}\t' in text
+                p.write_text(text.replace(f'\t{dormant_old}\t', f'\t{dormant_new}\t', 1), encoding='utf-8')
+
+        if reintroduce_retired or drop_retired_successor:
+            p = box / 'ios/AvibeTests/DirectPublicBackendTests.swift'
+            text = p.read_text(encoding='utf-8')
+            succ_name = retired_successor.rsplit('/', 1)[1]
+            ret_name = retired_id.rsplit('/', 1)[1]
+            if reintroduce_retired:
+                text = text.replace(
+                    f'func {succ_name}()',
+                    f'func {ret_name}() {{}}\n    func {succ_name}()',
+                    1,
+                )
+            if drop_retired_successor:
+                text = text.replace(f'func {succ_name}()', 'func helperDroppedSuccessor()', 1)
+            p.write_text(text, encoding='utf-8')
+
+        if add_unreviewed_swift:
+            p = box / 'ios/AvibeSheetFixtureTests/ShowHomeScreenUITests.swift'
+            text = p.read_text(encoding='utf-8')
+            p.write_text(
+                text + '\nextension ShowHomeScreenUITests { func testBrandNewUnreviewedMethod() {} }\n',
+                encoding='utf-8',
+            )
+        return box
+
+    # 1. PR #4706 negative control: source-only rename fails closed naming the stale test-owners.tsv row.
+    box_src = build_sandbox('4706-source-only', rename_4706_swift=True)
+    with pytest.raises(ValueError) as exc_src:
+        Policy.load(box_src / 'ios/ci').verify_swift_inventory(box_src)
+    assert old_id in str(exc_src.value)
+    assert 'test-owners.tsv' in str(exc_src.value)
+
+    # 2. PR #4706 negative control: TSV-only rename fails closed naming the unimplemented method.
+    box_tsv = build_sandbox('4706-tsv-only', rename_4706_tsv=True)
+    with pytest.raises(ValueError) as exc_tsv:
+        Policy.load(box_tsv / 'ios/ci').verify_swift_inventory(box_tsv)
+    assert new_id in str(exc_tsv.value)
+    assert 'test-owners.tsv' in str(exc_tsv.value)
+
+    # 3. PR #4706 positive control: synchronized Swift + TSV rename passes.
+    box_sync = build_sandbox('4706-synced', rename_4706_swift=True, rename_4706_tsv=True)
+    defined_sync = Policy.load(box_sync / 'ios/ci').verify_swift_inventory(box_sync)
+    assert new_id in defined_sync[UI]
+    assert old_id not in defined_sync[UI]
+
+    # 4. Negative + positive controls spanning reviewed-tests.tsv, rc-candidate-set.tsv, and dormant-feature-rc.tsv.
+    box_d_src = build_sandbox('dormant-source-only', rename_dormant_swift=True)
+    with pytest.raises(ValueError) as exc_d_src:
+        Policy.load(box_d_src / 'ios/ci').verify_swift_inventory(box_d_src)
+    msg_d_src = str(exc_d_src.value)
+    assert dormant_old_id in msg_d_src
+    for fname in ('reviewed-tests.tsv', 'rc-candidate-set.tsv', 'dormant-feature-rc.tsv'):
+        assert fname in msg_d_src
+
+    box_d_tsv = build_sandbox('dormant-tsv-only', rename_dormant_tsvs=True)
+    with pytest.raises(ValueError) as exc_d_tsv:
+        Policy.load(box_d_tsv / 'ios/ci').verify_swift_inventory(box_d_tsv)
+    msg_d_tsv = str(exc_d_tsv.value)
+    assert dormant_new_id in msg_d_tsv
+    for fname in ('reviewed-tests.tsv', 'rc-candidate-set.tsv', 'dormant-feature-rc.tsv'):
+        assert fname in msg_d_tsv
+
+    box_d_sync = build_sandbox('dormant-synced', rename_dormant_swift=True, rename_dormant_tsvs=True)
+    Policy.load(box_d_sync / 'ios/ci').verify_swift_inventory(box_d_sync)
+
+    # 5. Retired row controls: reappearance fails; deleting its successor fails.
+    box_ret = build_sandbox('retired-reappeared', reintroduce_retired=True)
+    with pytest.raises(ValueError, match=f'Retired XCTest.*{retired_id}'):
+        Policy.load(box_ret / 'ios/ci').verify_swift_inventory(box_ret)
+
+    box_succ = build_sandbox('retired-successor-missing', drop_retired_successor=True)
+    with pytest.raises(ValueError) as exc_succ:
+        Policy.load(box_succ / 'ios/ci').verify_swift_inventory(box_succ)
+    assert retired_successor in str(exc_succ.value)
+
+    # 6. Adding an unreviewed Swift test method (not yet in TSVs) is allowed until reviewed.
+    box_new = build_sandbox('unreviewed-added', add_unreviewed_swift=True)
+    defined_new = Policy.load(box_new / 'ios/ci').verify_swift_inventory(box_new)
+    assert f'{UI}/ShowHomeScreenUITests/testBrandNewUnreviewedMethod' in defined_new[UI]
+
+
+def test_swift_scanner_distinguishes_real_xctest_types_extensions_and_fakes(tmp_path):
+    """Scanner accepts real XCTestCase classes/extensions and rejects comments, strings, wrong types, and non-tests."""
+    from ios.scripts.method_gate_plan import _swift_defined_test_methods
+
+    target_dir = tmp_path / 'ios' / APP
+    target_dir.mkdir(parents=True)
+    (target_dir / 'RealSuites.swift').write_text(
+        '''
+import XCTest
+import class Foundation.NSObject
+
+private let unrelatedConstant = 1
+
+class BaseSuiteTests: XCTestCase {
+    func testInheritedFromBase() {}
+}
+
+final class PrimaryTests: BaseSuiteTests {
+    private let helperValue = "func testInsideString() {}"
+    private let interpolated = "label=\\("quoted") \\([1, 2].map { $0 })"
+    // func testInLineComment() {}
+    /* nested /* comment */ func testInBlockComment() {} */
+    let raw = #"final class PrimaryTests: XCTestCase { func testInRawString() {} }"#
+
+    private final class NestedFake: XCTestCase {
+        func testInNestedClass() {}
+    }
+
+    @MainActor
+    func testDirectAsyncThrows() async throws {
+        func testLocalInsideMethod() {}
+        _ = testLocalInsideMethod
+    }
+
+    override func testReturnVoid() -> Void {}
+    func testReturnEmptyTuple() -> () {}
+
+    private func testPrivateHidden() {}
+    fileprivate func testFileprivateHidden() {}
+    static func testStaticHidden() {}
+    class func testClassFuncHidden() {}
+    func testParameterized(_ x: Int) {}
+    func testGeneric<T>() {}
+    func testReturnsBool() -> Bool { true }
+}
+
+extension PrimaryTests {
+    func testFromSameFileExtension() {}
+}
+
+private extension PrimaryTests {
+    func testImplicitPrivateExtensionHidden() {}
+    internal func testExplicitInternalInPrivateExtension() {}
+}
+
+extension OtherModule.PrimaryTests {
+    func testFromForeignModuleExtensionHidden() {}
+}
+
+final class OtherTests: XCTestCase {
+    func testSameNameWrongClass() {}
+}
+
+struct PrimaryTestsShadow {
+    func testStructFake() {}
+}
+
+final class NotATestCase {
+    func testPlainClassFake() {}
+}
+
+extension NotATestCase {
+    func testPlainClassExtensionFake() {}
+}
+
+private final class PrivateSuiteTests: XCTestCase {
+    func testPrivateSuiteHidden() {}
+}
+
+struct Wrapper {
+    final class PrimaryTests: XCTestCase {
+        func testNestedSameNameClassHidden() {}
+    }
+}
+''',
+        encoding='utf-8',
+    )
+    (target_dir / 'PrimaryTests+More.swift').write_text(
+        '''
+import XCTest
+
+extension AvibeTests.PrimaryTests: CustomStringConvertible {
+    var description: String { "primary" }
+
+    @MainActor
+    func testFromSeparateFileQualifiedExtension() async {}
+}
+''',
+        encoding='utf-8',
+    )
+
+    found = _swift_defined_test_methods(tmp_path, APP)
+    assert found == {
+        f'{APP}/BaseSuiteTests/testInheritedFromBase',
+        f'{APP}/PrimaryTests/testInheritedFromBase',
+        f'{APP}/PrimaryTests/testDirectAsyncThrows',
+        f'{APP}/PrimaryTests/testReturnVoid',
+        f'{APP}/PrimaryTests/testReturnEmptyTuple',
+        f'{APP}/PrimaryTests/testFromSameFileExtension',
+        f'{APP}/PrimaryTests/testExplicitInternalInPrivateExtension',
+        f'{APP}/PrimaryTests/testFromSeparateFileQualifiedExtension',
+        f'{APP}/OtherTests/testSameNameWrongClass',
+    }
+    # Explicitly verify none of the decoy/comment/wrong-class entries slipped in under PrimaryTests.
+    for decoy in (
+        'testInsideString',
+        'testInLineComment',
+        'testInBlockComment',
+        'testInRawString',
+        'testInNestedClass',
+        'testLocalInsideMethod',
+        'testPrivateHidden',
+        'testFileprivateHidden',
+        'testStaticHidden',
+        'testClassFuncHidden',
+        'testParameterized',
+        'testGeneric',
+        'testReturnsBool',
+        'testImplicitPrivateExtensionHidden',
+        'testFromForeignModuleExtensionHidden',
+        'testSameNameWrongClass',
+        'testNestedSameNameClassHidden',
+    ):
+        assert f'{APP}/PrimaryTests/{decoy}' not in found, decoy
+
