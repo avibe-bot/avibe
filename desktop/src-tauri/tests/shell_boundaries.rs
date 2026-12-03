@@ -170,6 +170,7 @@ fn the_shell_enables_only_its_declared_capabilities() {
             "main-app-lock",
             "main-desktop-notifications",
             "main-instance-client",
+            "account-code-paste",
             "main-window-focus",
             "show-share",
             "show-entry",
@@ -206,6 +207,20 @@ fn the_shell_enables_only_its_declared_capabilities() {
             "allow-desktop-account-recovery"
         ])
     );
+    let paste = read_json(crate_dir().join("capabilities/account-code-paste.json"));
+    assert_eq!(paste["platforms"], serde_json::json!(["macOS", "windows"]));
+    assert_eq!(paste["webviews"], account["webviews"]);
+    assert_eq!(paste["local"], true);
+    assert!(paste.get("windows").is_none() && paste.get("remote").is_none());
+    assert_eq!(
+        paste["permissions"],
+        serde_json::json!(["allow-desktop-read-paste-code"])
+    );
+    // IPC identifies a WebView, not a same-origin iframe. Bundled account
+    // documents must neither embed a child document nor be embedded in one.
+    let security = &config()["app"]["security"];
+    let policy: Vec<_> = security["csp"].as_str().unwrap().split(';').map(str::trim).collect();
+    assert!(policy.contains(&"frame-src 'none'") && policy.contains(&"frame-ancestors 'none'"));
 }
 
 #[test]
@@ -562,7 +577,7 @@ fn macos_receives_original_event_text_before_any_url_parser_can_normalize_it() {
     let (_, macos_dependencies) = cargo
         .split_once("[target.'cfg(target_os = \"macos\")'.dependencies]")
         .unwrap();
-    assert!(macos_dependencies.contains("objc2 = \"0.6.4\""));
+    assert!(macos_dependencies.contains("objc2 = { version = \"0.6.4\""));
     assert!(macos_dependencies.contains("objc2-foundation = { version = \"0.3.2\""));
     assert!(!cargo.contains("objc2-core-services"));
 }
@@ -712,6 +727,7 @@ fn every_shell_command_is_declared_so_its_permission_exists() {
         "desktop_client_request",
         "desktop_claim_review",
         "desktop_account_recovery",
+        "desktop_read_paste_code",
         "pet_settings",
         "pet_set_enabled",
         "pet_set_shortcut",

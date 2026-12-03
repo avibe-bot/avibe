@@ -33,6 +33,7 @@ pub mod instance_store;
 mod mic_authorization;
 mod native_frame;
 mod notifications;
+mod paste_code;
 mod pet;
 mod pet_native;
 mod show_entry;
@@ -3251,6 +3252,7 @@ pub fn run() {
             instance_client::desktop_client_request,
             instance_client::desktop_claim_review,
             instance_client::desktop_account_recovery,
+            instance_client::desktop_read_paste_code,
             update_popover::update_popover_fit,
             bootstrap_status,
             bootstrap_retry,
