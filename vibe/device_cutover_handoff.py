@@ -677,7 +677,8 @@ def stopped_generations() -> set[processes.Generation]:
             refusal = processes.CoverageUnknown()
         if refusal is None:
             return {g for g in retained if g.role == 'service' or g.pid == records['ui']}
-    _status('coverage_unknown', blocker=refusal.blocker)
+    if _restart_has_data():
+        _status('coverage_unknown', blocker=refusal.blocker)
     raise refusal
 
 
@@ -686,13 +687,15 @@ def wait_for_stopped(generations: set[processes.Generation]) -> None:
     try:
         for generation in sorted(generations, key=lambda item: (item.role, item.pid)):
             if not generation.exited():
-                _status('waiting_for_previous_' + generation.role, generation)
+                if _restart_has_data():
+                    _status('waiting_for_previous_' + generation.role, generation)
                 while not generation.exited():
                     if time.monotonic() >= deadline:
                         return  # Not an exit proof. The candidate must rediscover.
                     time.sleep(0.1)
     except processes.CoverageUnknown as exc:
-        _status('coverage_unknown', blocker=exc.blocker)
+        if _restart_has_data():
+            _status('coverage_unknown', blocker=exc.blocker)
         raise
 
 
@@ -723,39 +726,23 @@ class _RequestRestart(_Abandon):
         self.records, self.generations = records, generations
 
 
-def restart_needs_handoff():
-    """Select ordinary stop only on positive evidence; startup rechecks before moving."""
-    phase = cut_state()
-    if phase != 'predecessor':
-        return phase != 'paired'
-    from storage.device_cutover import MAIN_TABLES, PHASE_KEY, PREFIX
-    from storage.device_empty_move import empty_at_parent
-    from storage.device_migration_target import cut_epoch, device_boundary
-    from storage.migrations import _script_directory, alembic_config
-
-    main = paths.get_sqlite_state_path()
+def _restart_has_data():
+    """Only affirmative evidence may change an ordinary restart. Not seal admission."""
+    from storage.device_empty_move import has_device_data
     try:
-        with closing(sqlite3.connect(main.absolute().as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
-            db.execute('BEGIN')
-            graph = _script_directory(alembic_config(main))
-            cut = device_boundary(graph)
-            if (cut is None or read_compatibility_epoch(db) != cut_epoch(cut) - 1
-                    or not Path(db.execute('PRAGMA database_list').fetchone()[2]).samefile(main)):
-                return True
-            stamps = db.execute('SELECT version_num FROM alembic_version LIMIT 2').fetchall()
-            if len(stamps) != 1 or not any(r.revision == stamps[0][0] for r in graph.walk_revisions(head=cut.down_revision)):
-                return True
-            # This snapshot only decides how to stop. Older releases need not
-            # have unrelated tables introduced between their stamp and the parent.
-            objects = dict(db.execute('SELECT name,type FROM sqlite_schema'))
-            if (any(objects.get(t) != 'table' for t in ('alembic_version', 'state_meta', 'device_health_links', *MAIN_TABLES))
-                    or any(PREFIX + t in objects for t in MAIN_TABLES)
-                    or db.execute('SELECT 1 FROM state_meta WHERE key=?', (PHASE_KEY,)).fetchone()):
-                return True
-            return not empty_at_parent(db, main)
+        return has_device_data(paths.get_sqlite_state_path(), uncertain=False)
     except Exception:
-        # An optional shortcut failed. Keep all the original stop-time checks.
-        return True
+        # A diagnostic probe cannot veto the ordinary stop, including when an
+        # opener or a registry alias cannot supply a usable read at all.
+        return False
+
+
+def restart_needs_handoff():
+    """Select the stop plan only; the starting service independently guards every seal."""
+    try:
+        return cut_state(budget_seconds=0) in ('initial', 'uninitialized', 'predecessor') and _restart_has_data()
+    except Exception:
+        return False
 
 
 def _has_device_data():

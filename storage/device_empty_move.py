@@ -27,7 +27,7 @@ def released_health_absent(registry: Path) -> bool:
     return True
 
 
-def released_health_protected(registry):
+def released_health_protected(registry, *, uncertain=True):
     """Visibility only. No handles escape, and no result grants a writer."""
     from contextlib import closing
     for parent in {registry.parent, registry.resolve().parent}:
@@ -36,36 +36,39 @@ def released_health_protected(registry):
         private = parent / 'mobile' / 'mobile.sqlite3'
         try:
             if not stat.S_ISDIR(private.parent.lstat().st_mode) or not stat.S_ISREG(private.lstat().st_mode):
-                return True
+                if uncertain:
+                    return True
+                continue
             with closing(sqlite3.connect(private.absolute().as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
                 db.execute('BEGIN')
                 if any(db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone() for table in ('devices', 'health_days')):
                     return True
         except (sqlite3.DatabaseError, OSError):
-            return True
+            if uncertain:
+                return True
     return False
 
 
-def has_device_data(registry):
+def has_device_data(registry, *, uncertain=True):
     """A visibility decision for pre-move startup; never admission to a writer."""
     from contextlib import closing
-    if released_health_protected(registry):
+    if released_health_protected(registry, uncertain=uncertain):
         return True
     try:
         with closing(sqlite3.connect(registry.absolute().as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
             db.execute('BEGIN')
-            return _main_data_present(db)
+            return _main_data_present(db, count_cut_receipt=uncertain)
     except (sqlite3.DatabaseError, OSError):
         # Missing/busy/unreadable main alone is not positive device evidence.
         return False
 
 
-def _main_data_present(db):
+def _main_data_present(db, *, count_cut_receipt):
     names = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type IN ('table','view')")}
     return any(t in names and db.execute(f'SELECT 1 FROM {t} LIMIT 1').fetchone()
                for t in (*MAIN_TABLES, 'device_health_links')) or bool('state_meta' in names and db.execute(
-        "SELECT 1 FROM state_meta WHERE key='device.storage.cut.v1' OR key='device_channel_queue_incarnation_v1' "
-        "OR key GLOB 'device.health.source.v1:*' LIMIT 1").fetchone())
+        "SELECT 1 FROM state_meta WHERE (? AND key='device.storage.cut.v1') OR key='device_channel_queue_incarnation_v1' "
+        "OR key GLOB 'device.health.source.v1:*' LIMIT 1", (count_cut_receipt,)).fetchone())
 
 
 def both_siblings_absent(registry):

@@ -23,7 +23,7 @@ CONTROL = 'e235353b85c7c543a088732d1300c5475a6b8ffe'
 RELEASES = ('v3.2.9', 'gh-v3.2.10rc1', 'gh-v3.2.10rc2', 'gh-v3.2.10rc3', 'gh-v3.2.10rc4')
 
 
-def source(revision, dest, *extra_paths, required_sha=None):
+def source(revision, dest, *extra_paths, required_sha=None, product_only=False):
     if required_sha is not None:
         git = shutil.which('git')
         tag = f'refs/tags/{revision}'
@@ -38,10 +38,12 @@ def source(revision, dest, *extra_paths, required_sha=None):
     ).returncode:
         pytest.skip('requires local release history; required in the full-history release guard')
     archive = dest / 'source.zip'
+    # Releases before the mobile entry points shipped do not have their test modules.
+    test_paths = () if product_only else ('tests/__init__.py', 'tests/ui_server_test_helpers.py',
+                                         'tests/test_mobile_health.py', 'tests/test_instance_device_registry.py',
+                                         'tests/test_remote_access_vibe_cloud.py')
     subprocess.run(['git', 'archive', '--format=zip', '-o', str(archive), revision,
-                    'config', 'core', 'vibe', 'storage', 'modules', 'main.py', 'pyproject.toml',
-                    'tests/__init__.py', 'tests/ui_server_test_helpers.py', 'tests/test_mobile_health.py',
-                    'tests/test_instance_device_registry.py', 'tests/test_remote_access_vibe_cloud.py', *extra_paths],
+                    'config', 'core', 'vibe', 'storage', 'modules', 'main.py', 'pyproject.toml', *test_paths, *extra_paths],
                    cwd=ROOT, check=True)
     with ZipFile(archive) as bundle:
         bundle.extractall(dest)

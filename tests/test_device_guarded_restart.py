@@ -88,7 +88,7 @@ def test_restart_with_visible_unknown_only_waits_when_device_move_is_owed(tmp_pa
 
 
 @pytest.mark.no_sqlite_template
-def test_restart_shortcut_requires_one_known_stamp_and_real_evidence_tables(tmp_path, monkeypatch):
+def test_uncertain_registry_without_device_data_keeps_ordinary_stop(tmp_path, monkeypatch):
     released_home(tmp_path, 'v3.2.10', monkeypatch, 'released_schedule_items.py', '--empty', prepare_candidate=False)
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
     path = paths.get_sqlite_state_path()
@@ -102,7 +102,66 @@ def test_restart_shortcut_requires_one_known_stamp_and_real_evidence_tables(tmp_
         ]:
             db.execute(mutation)
             db.commit()
-            assert handoff.restart_needs_handoff(), mutation
+            assert not handoff.restart_needs_handoff(), mutation
             db.execute(restore)
             db.commit()
         assert not handoff.restart_needs_handoff()
+
+
+@pytest.mark.no_sqlite_template
+@pytest.mark.parametrize('layout', ['released-empty-file', 'v3.2.7', 'dangling-main'])
+def test_upgrade_job_stops_and_starts_without_a_device_census(tmp_path, monkeypatch, request, layout):
+    import shutil
+    from storage.compatibility import read_compatibility_epoch
+    from tests.test_device_health_release_compat import ROOT, phone_env, source
+    from vibe import device_start_messages, device_update_hold
+
+    home = tmp_path / 'instance'
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    main = paths.get_sqlite_state_path()
+    private = main.parent / 'mobile/mobile.sqlite3'
+    if layout == 'released-empty-file':
+        seed = request.getfixturevalue('tagged_device_seed')('empty-file')
+        shutil.copytree(seed, home, dirs_exist_ok=True)
+        with closing(sqlite3.connect(private.as_uri() + '?mode=ro', uri=True)) as db:
+            assert all(db.execute(f'SELECT count(*) FROM {t}').fetchone() == (0,) for t in ('devices', 'health_days'))
+        before = private.read_bytes()
+    elif layout == 'v3.2.7':
+        tree = home / 'writer'
+        tree.mkdir(parents=True)
+        source(layout, tree, product_only=True)
+        env = dict(phone_env(tmp_path), AVIBE_HOME=str(home), VIBE_REMOTE_HOME=str(home))
+        subprocess.run([sys.executable, '-IB', str(ROOT / 'scripts/migration_release_health_fixture.py'),
+                        str(tree), str(home), 'initialize'], cwd=home, env=env, timeout=90, check=True)
+        with closing(sqlite3.connect(main.as_uri() + '?mode=ro', uri=True)) as db:
+            assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [('20261118_0091',)]
+            assert read_compatibility_epoch(db) == 3
+    else:
+        main.parent.mkdir(parents=True, exist_ok=True)
+        main.symlink_to('missing-registry')
+
+    def unknown(**_):
+        raise handoff.processes.CoverageUnknown()
+
+    monkeypatch.setattr(handoff.processes, 'discover', unknown)
+    calls = []
+    monkeypatch.setattr(supervisor, '_stop_runtime_for_restart', lambda *, stop_ui, **kw:
+                        calls.append(('stop', stop_ui)) or (True, {}, 0, None, True, 0))
+    monkeypatch.setattr(supervisor, '_start_runtime_processes', lambda *, start_ui, **kw:
+                        calls.append(('start', start_ui)) or supervisor.StartedRuntime(os.getpid(), None))
+    monkeypatch.setattr(runtime, 'wait_for_service_ready', lambda pid, **kw: pid)
+    monkeypatch.setattr(runtime, 'claim_ready_service', lambda *a, **kw: None)
+    monkeypatch.setattr(supervisor, '_carry_desktop_identity', lambda: 'fixture')
+    monkeypatch.setattr(supervisor, 'desktop_caller_provenance', frozenset)
+    monkeypatch.setattr(runtime, 'desktop_provenance_refusal', lambda **_: None)
+    assert supervisor._run_restart_job(job_id='ordinary', delay_seconds=0, vibe_path=None,
+                                       trigger='upgrade', scope='service') == 0
+    assert calls == [('stop', False), ('start', False)]
+    assert not handoff._status_path().exists()
+    assert device_update_hold.update_hold() is None
+    assert device_start_messages.format_handoff_message(handoff.local_status()) is None
+    assert runtime.read_json(runtime.get_restart_status_path())['error'] is None
+    if layout == 'released-empty-file':
+        assert private.read_bytes() == before
+    elif layout == 'dangling-main':
+        assert main.is_symlink() and not main.exists()
