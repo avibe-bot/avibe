@@ -44,11 +44,22 @@ def _proof_zip(source_sha: str, run_id: int, run_attempt: int, retried_method: s
 
 
 class FakeLedgerApi:
-    def __init__(self, runs: list[dict], artifacts: dict[int, list[dict]], zips: dict[int, bytes], *, fail_runs: bool = False):
+    def __init__(
+        self,
+        runs: list[dict],
+        artifacts: dict[int, list[dict]],
+        zips: dict[int, bytes],
+        *,
+        fail_runs: bool = False,
+        runs_by_id: dict[int, dict] | None = None,
+    ):
         self.runs = runs
         self.artifacts = artifacts
         self.zips = zips
         self.fail_runs = fail_runs
+        self.runs_by_id = dict(runs_by_id or {})
+        for r in runs:
+            self.runs_by_id.setdefault(r["id"], r)
 
     def get(self, path: str, *, query: dict | None = None):
         if path == "actions/workflows/ios-gate.yml/runs":
@@ -59,6 +70,11 @@ class FakeLedgerApi:
             run_id = int(path.split("/")[2])
             arts = self.artifacts.get(run_id, [])
             return {"total_count": len(arts), "artifacts": arts}
+        if path.startswith("actions/runs/") and path.count("/") == 2:
+            run_id = int(path.split("/")[2])
+            if run_id not in self.runs_by_id:
+                raise RuntimeError(f"HTTP 404 run {run_id}")
+            return self.runs_by_id[run_id]
         raise AssertionError(f"Unexpected GET {path}")
 
     def get_bytes(self, path: str, *, query: dict | None = None) -> bytes:
@@ -453,3 +469,182 @@ def test_same_sha_multiple_runs_and_attempts_never_manufacture_self_recurrence()
     assert doc["candidates"][0]["retried_methods"] == [METHOD_A]
     assert doc["candidates"][0]["recurrence"]["recurrence_status"] == "unknown_no_prior_candidate"
     assert doc["candidates"][0]["recurrence"]["flagged"] is False
+
+
+def test_live_verdict_rerun_recovers_earlier_attempt_when_active_run_is_in_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2: A:attempt1 retries X -> A:attempt2 in_progress & clean retains X in A's ledger -> next B retrying X flags red."""
+    from ios.scripts import method_gate as gate
+    from scripts import ci_release_backstop as backstop
+
+    sha_a, sha_b = "a" * 40, "b" * 40
+    in_progress_a = {
+        **_run(601, sha_a, attempt=2, conclusion="", at="2026-12-03T08:00:00Z"),
+        "status": "in_progress",
+        "conclusion": None,
+    }
+    # GitHub's status=completed query excludes run 601 because attempt 2 is still in_progress.
+    api_live_a = FakeLedgerApi(
+        runs=[],
+        runs_by_id={601: in_progress_a},
+        artifacts={
+            601: [{"id": 6011, "name": "ios-gate-rc-proof-1", "expired": False}],
+        },
+        zips={
+            6011: _proof_zip(sha_a, 601, 1, METHOD_A),
+        },
+    )
+    monkeypatch.setattr(backstop, "GitHubApi", lambda repo, token: api_live_a)
+    monkeypatch.setenv("GH_TOKEN", "tok")
+
+    ident_a = {
+        "repository": REPO,
+        "source_sha": sha_a,
+        "workflow_sha": sha_a,
+        "run": "601",
+        "attempt": "2",
+    }
+    entry_a, doc_a = gate._build_rc_ledger_snapshot(ident=ident_a, stall_retry_payload=None, temp=tmp_path)
+
+    # A's attempt 2 is clean, yet A's ledger MUST retain attempt 1's retried METHOD_A.
+    assert doc_a["distinct_candidate_count"] == 1
+    assert doc_a["candidates"][0]["source_sha"] == sha_a
+    assert doc_a["candidates"][0]["verdict_outcome"] == "passed_on_stall_retry"
+    assert doc_a["candidates"][0]["retried_methods"] == [METHOD_A]
+    assert entry_a["retried_methods"] == [METHOD_A]
+    assert entry_a["flagged"] is False
+
+    # Now A finishes attempt 2 (clean), and next distinct candidate B (run 602) retries METHOD_A -> MUST FLAG RED.
+    api_live_b = FakeLedgerApi(
+        runs=[_run(601, sha_a, attempt=2, at="2026-12-03T08:00:00Z")],
+        artifacts={
+            601: [
+                {"id": 6011, "name": "ios-gate-rc-proof-1", "expired": False},
+                {"id": 6012, "name": "ios-gate-rc-proof-2", "expired": False},
+            ],
+        },
+        zips={
+            6011: _proof_zip(sha_a, 601, 1, METHOD_A),
+            6012: _proof_zip(sha_a, 601, 2, None),
+        },
+    )
+    monkeypatch.setattr(backstop, "GitHubApi", lambda repo, token: api_live_b)
+    b_dir = tmp_path / "b"
+    b_dir.mkdir()
+    ident_b = {
+        "repository": REPO,
+        "source_sha": sha_b,
+        "workflow_sha": sha_b,
+        "run": "602",
+        "attempt": "1",
+    }
+    entry_b, doc_b = gate._build_rc_ledger_snapshot(
+        ident=ident_b,
+        stall_retry_payload={"status": "passed_on_stall_retry", "method": METHOD_A},
+        temp=b_dir,
+    )
+    assert doc_b["distinct_candidate_count"] == 2
+    assert doc_b["candidates"][0]["retried_methods"] == [METHOD_A]
+    assert entry_b["recurrence_status"] == "consecutive_recurrence_flagged"
+    assert entry_b["flagged"] is True
+    assert entry_b["flagged_method"] == METHOD_A
+    assert entry_b["escalate_to"] == "ses3eqbd6mtfe"
+
+    # Negative identity check on active run: mismatched display_title fails closed (proof_readable=False).
+    bad_active = {**in_progress_a, "id": 604, "display_title": f"ios-gate rc {'f' * 40}"}
+    api_bad = FakeLedgerApi(runs=[], runs_by_id={604: bad_active}, artifacts={604: []}, zips={})
+    monkeypatch.setattr(backstop, "GitHubApi", lambda repo, token: api_bad)
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir()
+    _e_bad, doc_bad = gate._build_rc_ledger_snapshot(
+        ident={**ident_a, "run": "604"},
+        stall_retry_payload=None,
+        temp=bad_dir,
+    )
+    assert doc_bad["candidates"][-1]["proof_readable"] is False
+    assert "identity verification" in (doc_bad["candidates"][-1]["proof_error"] or "")
+
+    # When attempt 1 of run 603 failed (no ios-gate-rc-proof-1 uploaded), attempt 2 clean stays clean_first_round.
+    in_progress_603 = {**in_progress_a, "id": 603}
+    api_clean = FakeLedgerApi(
+        runs=[],
+        runs_by_id={603: in_progress_603},
+        artifacts={603: []},
+        zips={},
+    )
+    monkeypatch.setattr(backstop, "GitHubApi", lambda repo, token: api_clean)
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    entry_clean, doc_clean = gate._build_rc_ledger_snapshot(
+        ident={**ident_a, "run": "603"},
+        stall_retry_payload=None,
+        temp=clean_dir,
+    )
+    assert doc_clean["candidates"][-1]["verdict_outcome"] == "clean_first_round"
+    assert doc_clean["candidates"][-1]["retried_methods"] == []
+    assert doc_clean["candidates"][-1]["proof_readable"] is True
+    assert entry_clean["flagged"] is False
+
+
+def test_current_candidate_unreadable_earlier_proof_returns_unknown_unless_overlap_proven(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P3: A readable retries X; B has an earlier passing run with unreadable proof + current retries Y -> unknown;
+    same unreadable earlier run + current retries X -> proven overlap STILL flags consecutive_recurrence_flagged."""
+    from ios.scripts import method_gate as gate
+    from scripts import ci_release_backstop as backstop
+
+    sha_a, sha_b = "a" * 40, "b" * 40
+    api = FakeLedgerApi(
+        runs=[
+            _run(701, sha_a, attempt=1, at="2026-12-03T08:00:00Z"),
+            # B's earlier passing run 702 has an expired proof artifact.
+            _run(702, sha_b, attempt=1, at="2026-12-03T09:00:00Z"),
+        ],
+        artifacts={
+            701: [{"id": 7011, "name": "ios-gate-rc-proof-1", "expired": False}],
+            702: [{"id": 7021, "name": "ios-gate-rc-proof-1", "expired": True}],
+        },
+        zips={
+            7011: _proof_zip(sha_a, 701, 1, METHOD_A),
+        },
+    )
+    monkeypatch.setattr(backstop, "GitHubApi", lambda repo, token: api)
+    monkeypatch.setenv("GH_TOKEN", "tok")
+
+    ident_b = {
+        "repository": REPO,
+        "source_sha": sha_b,
+        "workflow_sha": sha_b,
+        "run": "703",
+        "attempt": "1",
+    }
+
+    # Case 1: B retries Y (METHOD_B != METHOD_A) while B's earlier run 702 proof is unreadable -> UNKNOWN (never no_consecutive_recurrence).
+    dir_y = tmp_path / "retry_y"
+    dir_y.mkdir()
+    entry_y, doc_y = gate._build_rc_ledger_snapshot(
+        ident=ident_b,
+        stall_retry_payload={"status": "passed_on_stall_retry", "method": METHOD_B},
+        temp=dir_y,
+    )
+    assert entry_y["recurrence_status"] == "unknown_current_history_incomplete"
+    assert entry_y["flagged"] is False
+    assert "expired" in (entry_y["unknown_reason"] or "")
+    assert doc_y["candidates"][-1]["proof_readable"] is False
+    assert doc_y["candidates"][-1]["recurrence"]["recurrence_status"] == "unknown_current_history_incomplete"
+
+    # Case 2: B retries X (METHOD_A == A's METHOD_A) with the same unreadable earlier run 702 -> proven overlap STILL flags RED.
+    dir_x = tmp_path / "retry_x"
+    dir_x.mkdir()
+    entry_x, doc_x = gate._build_rc_ledger_snapshot(
+        ident=ident_b,
+        stall_retry_payload={"status": "passed_on_stall_retry", "method": METHOD_A},
+        temp=dir_x,
+    )
+    assert entry_x["recurrence_status"] == "consecutive_recurrence_flagged"
+    assert entry_x["flagged"] is True
+    assert entry_x["flagged_method"] == METHOD_A
+    assert entry_x["escalate_to"] == "ses3eqbd6mtfe"
+    assert doc_x["candidates"][-1]["recurrence"]["recurrence_status"] == "consecutive_recurrence_flagged"

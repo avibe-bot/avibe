@@ -884,7 +884,10 @@ def _build_rc_ledger_snapshot(
             from scripts.ci_release_backstop import GitHubApi
             api = GitHubApi(ident['repository'], token)
             prior_candidates, history_error = rc_ledger.collect_distinct_candidates(
-                api, exclude_run_id=run_id, exclude_run_attempt=run_attempt,
+                api,
+                exclude_run_id=run_id,
+                exclude_run_attempt=run_attempt,
+                current_source_sha=ident['source_sha'],
             )
         except Exception as exc:
             history_error = f'could not read prior RC ledger history: {exc}'

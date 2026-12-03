@@ -954,6 +954,36 @@ def test_consumer_verifies_stall_retry_evidence_and_names_it_only_on_rc_and_test
     assert "testAnAutomaticLoadThatMeetsAHeldGateIsMadeOnceWhenTheGateOpens" in tf_out
     assert "took 38.135499 seconds to launch" in tf_out
 
+    # 4. P3: when current candidate's own union has an unreadable earlier proof and no proven overlap,
+    #    both RC tag and TestFlight lines explicitly surface unknown_current_history_incomplete (stable still omits).
+    payload_unk, retry_zip_unk, jobs_unk = _stall_retry_artifacts_and_payload(flagged=False)
+    payload_unk["stall_ledger_entry"]["recurrence_status"] = "unknown_current_history_incomplete"
+    payload_unk["stall_ledger_entry"]["unknown_reason"] = "expired ios-gate-rc-proof-1 on run 702 attempt 1"
+    api_unk = FakeCandidateApi(
+        ios_runs=[_rc_run()],
+        ios_artifacts={
+            500: [
+                {"id": 700, "name": "ios-gate-rc-proof-1", "expired": False},
+                {"id": 701, "name": "ios-gate-stall-retry-plan-1", "expired": False},
+                {"id": 702, "name": "ios-gate-stall-retry-evidence-1", "expired": False},
+            ]
+        },
+        ios_jobs={(500, 1): jobs_unk},
+        artifact_bytes={700: _zip_proof(payload_unk), 702: retry_zip_unk},
+    )
+    monkeypatch.setattr(backstop, "GitHubApi", lambda repo, token: api_unk)
+    assert backstop.main(["--repository", REPO, "--token", "tok", "--tag", "gh-v3.2.12rc2"]) == 0
+    rc_unk_out = capsys.readouterr().out
+    assert "ledger recurrence unknown_current_history_incomplete" in rc_unk_out
+    assert "expired ios-gate-rc-proof-1 on run 702 attempt 1" in rc_unk_out
+    assert tf_gate.main(["--repository", REPO, "--token", "tok", "--source-sha", SOURCE_SHA]) == 0
+    tf_unk_out = capsys.readouterr().out
+    assert "ledger recurrence unknown_current_history_incomplete" in tf_unk_out
+    assert backstop.main(["--repository", REPO, "--token", "tok", "--tag", "v3.2.12"]) == 0
+    stable_unk_out = capsys.readouterr().out
+    assert "unknown_current_history_incomplete" not in stable_unk_out
+    assert "passed on a stall-retry" not in stable_unk_out
+
 
 @pytest.mark.parametrize(
     ("case", "expected"),

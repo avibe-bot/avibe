@@ -75,12 +75,13 @@ def _parse_proof_zip(raw_zip: bytes) -> dict[str, Any]:
     return parsed
 
 
-def _extract_rc_sha(run: dict[str, Any]) -> str | None:
+def _extract_rc_sha(run: dict[str, Any], *, allow_in_progress: bool = False) -> str | None:
+    allowed_statuses = {"completed", "in_progress", "queued"} if allow_in_progress else {"completed"}
     if (
         run.get("path") != IOS_GATE_WORKFLOW_PATH
         or run.get("head_branch") != MASTER_BRANCH
         or run.get("event") != "workflow_dispatch"
-        or run.get("status") != "completed"
+        or run.get("status") not in allowed_statuses
     ):
         return None
     title = run.get("display_title")
@@ -284,6 +285,7 @@ def collect_distinct_candidates(
     *,
     exclude_run_id: int | None = None,
     exclude_run_attempt: int | None = None,
+    current_source_sha: str | None = None,
     limit: int = MAX_LEDGER_CANDIDATES,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Read completed passing ``ios-gate.yml`` RC runs, deduplicated by distinct ``source_sha``.
@@ -293,6 +295,12 @@ def collect_distinct_candidates(
     entry whose ``retried_methods`` is the union across ALL passing runs and
     passing attempts for that SHA. A later clean green pass on the same SHA
     never erases an earlier stall-retry.
+
+    When called during a live rerun (``exclude_run_id`` with
+    ``exclude_run_attempt > 1`` and ``current_source_sha``), the active run is
+    still ``in_progress`` and absent from the ``status=completed`` runs list, so
+    its earlier attempt proof artifacts (``attempt < exclude_run_attempt``) are
+    queried directly via ``actions/runs/{exclude_run_id}/artifacts``.
     """
     workflow_runs_path = f"actions/workflows/{urllib.parse.quote(IOS_GATE_WORKFLOW, safe='')}/runs"
     try:
@@ -315,6 +323,60 @@ def collect_distinct_candidates(
         if source_sha is None:
             continue
         grouped.setdefault(source_sha, []).append(run)
+
+    # During a live rerun (attempt > 1), the active run is still `in_progress` and
+    # absent from the `status=completed` runs list. Fetch that exact run by ID,
+    # verify its trusted RC candidate identity, and inspect all earlier passing
+    # attempts (`attempt != exclude_run_attempt`). Fail closed if fetching or
+    # identity verification fails so earlier attempts are never silently dropped.
+    active_run_fetch_errors: dict[str, list[str]] = {}
+    if (
+        exclude_run_id is not None
+        and exclude_run_attempt is not None
+        and exclude_run_attempt > 1
+    ):
+        already_listed = any(
+            r.get("id") == exclude_run_id
+            for sha_runs in grouped.values()
+            for r in sha_runs
+        )
+        if not already_listed:
+            expected_sha = (
+                current_source_sha.lower()
+                if isinstance(current_source_sha, str) and re.fullmatch(r"[0-9a-f]{40}", current_source_sha.lower())
+                else None
+            )
+            try:
+                active_run = api.get(f"actions/runs/{exclude_run_id}")
+            except Exception as exc:
+                if expected_sha is not None:
+                    active_run_fetch_errors.setdefault(expected_sha, []).append(
+                        f"could not fetch active run {exclude_run_id} for earlier attempt inspection: {exc}"
+                    )
+                else:
+                    return [], f"could not fetch active run {exclude_run_id} for earlier attempt inspection: {exc}"
+            else:
+                active_sha = _extract_rc_sha(active_run, allow_in_progress=True) if isinstance(active_run, dict) else None
+                if (
+                    not isinstance(active_run, dict)
+                    or active_run.get("id") != exclude_run_id
+                    or active_sha is None
+                    or (expected_sha is not None and active_sha != expected_sha)
+                ):
+                    err_msg = f"active run {exclude_run_id} failed RC candidate identity verification"
+                    if expected_sha is not None:
+                        active_run_fetch_errors.setdefault(expected_sha, []).append(err_msg)
+                    else:
+                        return [], err_msg
+                else:
+                    grouped.setdefault(active_sha, []).append({
+                        **active_run,
+                        "run_attempt": exclude_run_attempt,
+                        "_live_in_progress_rerun": True,
+                    })
+
+    for err_sha in active_run_fetch_errors:
+        grouped.setdefault(err_sha, [])
 
     entries: list[dict[str, Any]] = []
     for source_sha, sha_runs in grouped.items():
@@ -342,12 +404,13 @@ def collect_distinct_candidates(
                 or (r.get("conclusion") != "success")
             )
         ]
-        if not passing and not earlier_attempt_runs:
+        fetch_errors = list(active_run_fetch_errors.get(source_sha, ()))
+        if not passing and not earlier_attempt_runs and not fetch_errors:
             continue
 
         passing.sort(key=lambda r: (str(r.get("created_at") or ""), r["id"], r["run_attempt"]))
         all_proofs: list[tuple[int, int, dict[str, Any]]] = []
-        all_errors: list[str] = []
+        all_errors: list[str] = list(fetch_errors)
 
         for r in passing:
             r_proofs, r_errors = _read_run_all_attempt_proofs(
@@ -379,7 +442,13 @@ def collect_distinct_candidates(
         if not passing and not all_proofs and not all_errors:
             continue
 
-        latest = passing[-1] if passing else earlier_attempt_runs[-1]
+        latest = passing[-1] if passing else (earlier_attempt_runs[-1] if earlier_attempt_runs else {
+            "id": exclude_run_id or 0,
+            "run_attempt": exclude_run_attempt or 1,
+            "head_sha": "",
+            "created_at": "",
+            "updated_at": "",
+        })
         observed = [
             {
                 "run_id": r["id"],
@@ -388,6 +457,7 @@ def collect_distinct_candidates(
                 "created_at": str(r.get("created_at") or ""),
             }
             for r in sorted(sha_runs, key=lambda r: (str(r.get("created_at") or ""), r["id"], r.get("run_attempt", 0)))
+            if not r.get("_live_in_progress_rerun")
         ]
         entries.append(
             _candidate_entry_from_proofs(
@@ -412,14 +482,17 @@ def evaluate_recurrence(
     current_sha: str,
     current_retried_method: str | None = None,
     current_retried_methods: list[str] | None = None,
+    current_proof_readable: bool = True,
+    current_proof_error: str | None = None,
     history_error: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate consecutive-candidate recurrence for ``current_sha``.
 
     Never treats missing history, no prior candidate, or an unreadable/expired
-    proof artifact on any passing run/attempt of the previous distinct candidate
-    as ``no_consecutive_recurrence``. Same-SHA runs/attempts never manufacture
-    a recurrence against themselves.
+    proof artifact on any passing run/attempt of either the previous OR the
+    current candidate as ``no_consecutive_recurrence``. Proven overlap still
+    takes priority and flags ``consecutive_recurrence_flagged``. Same-SHA
+    runs/attempts never manufacture a recurrence against themselves.
     """
     current_sha = current_sha.lower()
     cur_methods = sorted({
@@ -494,6 +567,21 @@ def evaluate_recurrence(
             "previous_retried_methods": prev_methods,
             "unknown_reason": str(
                 prev.get("proof_error") or f"previous RC candidate {prev_sha[:12]} proof missing or unreadable"
+            ),
+        }
+    if not current_proof_readable:
+        return {
+            "recurrence_status": "unknown_current_history_incomplete",
+            "flagged": False,
+            "flagged_method": None,
+            "flagged_methods": [],
+            "escalate_to": None,
+            "previous_candidate_sha": prev_sha,
+            "previous_retried_method": prev.get("retried_method"),
+            "previous_retried_methods": prev_methods,
+            "unknown_reason": str(
+                current_proof_error
+                or f"current RC candidate {current_sha[:12]} has unreadable earlier passing proof"
             ),
         }
     return {
@@ -634,6 +722,8 @@ def build_ledger(
             current_sha=entry["source_sha"],
             current_retried_method=entry.get("retried_method"),
             current_retried_methods=entry_methods,
+            current_proof_readable=bool(entry.get("proof_readable", True)),
+            current_proof_error=entry.get("proof_error"),
             history_error=history_error if idx == len(ordered) - 1 else None,
         )
         enriched = {**entry, "retried_methods": entry_methods, "recurrence": recurrence}
