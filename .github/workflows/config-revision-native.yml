@@ -18,6 +18,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: config-revision-native-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   config-revision:
     runs-on: windows-latest

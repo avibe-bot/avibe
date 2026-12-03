@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "asset_release_tag": "model-hub-engine-v8.1.12-1",
+  "min_avibe_version": "3.2.8",
+  "manifest_sha256": "59e96d32b9b14e70cc9c950ba05e8a33610acab349e277c094f1d0d2e6ec66d6"
+}

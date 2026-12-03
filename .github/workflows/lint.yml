@@ -560,10 +560,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Each Python version runs the full suite over 32 timing-balanced lanes
-        # on master (16 shards, two lanes per runner) and 48 lanes on portfolio
-        # PRs, under the same 20-minute job deadline.
-        # Forward compatibility runs on the full master backstop, not on PRs.
+        # Each Python version runs the full suite over two timing-balanced lanes
+        # per runner: 12 shards per Python on master (3.12 + 3.15 = 24 runners,
+        # 24 lanes/Python) and 15 shards on PRs (release-default 3.12 = 15
+        # runners, 30 lanes), under the same 20-minute job deadline.
+        # Forward compatibility runs on master, not PRs.
         python: ${{ fromJSON(needs.changes.outputs.unit_python) }}
         shard: ${{ fromJSON(needs.changes.outputs.unit_shards) }}
         shard-total: ${{ fromJSON(needs.changes.outputs.unit_total) }}
@@ -608,7 +609,7 @@ jobs:
       # idle; two planned lanes keep two file processes in flight per runner.
       - name: Run unit tests shard ${{ matrix.shard }}/${{ matrix.shard-total }}
         env:
-          CI_PR_SHARD_WEIGHTS: ${{ needs.changes.outputs.portfolio }}
+          CI_PR_SHARD_WEIGHTS: ${{ needs.changes.outputs.mode == 'PR' }}
         run: bash scripts/ci_loopback_only.sh python scripts/ci_unit_test_lanes.py "${{ matrix.shard }}" "${{ matrix.shard-total }}" 2
 
       # Read by scenario-evidence, which proves each covered scenario row's
