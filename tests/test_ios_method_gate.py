@@ -26,7 +26,7 @@ D = UI + '/OtherTests/testLaunch'
 BASE = {APP: [A, C], UI: [B, D]}
 
 SHOW_FG = APP + '/ShowShareForegroundTests/testRealShowControlsPresentTheSystemSheetInBothLanguagesAndThemes'
-SHOW_HOME = UI + '/ShowHomeScreenUITests/testSharePanelOpensCurrentShowInSafariWithHomeScreenAction'
+SHOW_HOME = UI + '/ShowHomeScreenUITests/testSharePanelShowsTextOnlyHomeScreenGuidance'
 
 RESTORED_BOUNDARY_METHODS = frozenset({
     'AvibeTests/HealthSyncTests/testADifferentDeviceIsReplacedOnlyOnceTheGrantIsInHand',
