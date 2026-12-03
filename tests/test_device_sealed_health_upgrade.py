@@ -120,17 +120,14 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
             claim = p.claim(result['id'])
             approval = p.approve(claim,['steps'])
             if historical_intent or (phase == 'pair-local' and first == 'health'):
-                # Change the incumbent generation after its sheet was approved. Even the
-                # same private ID must not let yesterday's approval displace today's producer.
+                # Leave the tagged credential intact. A later intent invalidates consent
+                # for a proven incumbent, not for an unassociated enrollment.
+                from storage.device_health_registry import record_disconnect_intent
+                with engine.begin() as reg:
+                    record_disconnect_intent(reg,old['device_id'])
+            if historical_intent:
                 from tests.test_device_sealed_health_adopt import private_digest
                 store = paired.mobile_store()
-                if historical_intent:
-                    from storage.device_health_registry import record_disconnect_intent
-                    with engine.begin() as reg:
-                        record_disconnect_intent(reg,old['device_id'])
-                else:
-                    with store.transaction() as db:
-                        db.execute('UPDATE devices SET credential_hash=? WHERE id=?',('a'*64,old['device_id']))
                 frozen = private_digest(store)
                 with pytest.raises(MobileError,match='source_changed'):
                     p.consume(claim,['steps'],approval)
@@ -155,6 +152,56 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
             current = sources.current(reg,owner,now).grant
             assert current.id==grant and current.mobile != old['device_id']
             with paired.mobile_store().transaction(read_only=True) as db:
-                assert db.execute('SELECT revoked_at FROM devices WHERE id=?',(old['device_id'],)).fetchone()[0]
+                old_row = db.execute('SELECT revoked_at,owner_subject FROM devices WHERE id=?',
+                                     (old['device_id'],)).fetchone()
+                assert old_row is not None
+                if phase == 'pair-local':
+                    assert tuple(old_row) == (None, None)
+                else:
+                    assert old_row['revoked_at'] is not None
                 assert [tuple(r) for r in db.execute('SELECT device_id,metric,day,item FROM health_days WHERE device_id=?',
                                                      (old['device_id'],))] == days
+    if phase == 'pair-local':
+        _assert_unassociated_denied(monkeypatch, config, paired, old, grant)
+
+
+def _assert_unassociated_denied(monkeypatch, config, paired, old, grant):
+    from hashlib import sha256
+    from tests.fixtures.device_serving_origin import paired_http_client
+    from tests.test_mobile_health import upload_payload
+    from vibe import remote_access, ui_device_channel_routes as channel
+    from vibe.authorization import context_from_session_payload
+
+    def snapshot():
+        with paired.mobile_store().transaction(read_only=True) as db:
+            rows = db.execute('SELECT * FROM health_days ORDER BY rowid')
+            days = sha256(json.dumps([tuple(row) for row in rows], default=str).encode()).digest()
+            return days, db.execute('SELECT count(*) FROM accesses').fetchone()[0]
+
+    # This client is only ever bound to this pytest home's proved loopback origin.
+    # No signed session, replacement phone credential or local-owner fallback.
+    with paired_http_client(monkeypatch, config) as client:
+        before = snapshot()
+        auth = {'Authorization': 'Bearer ' + old['credential']}
+        upload = dict(upload_payload(seq=22, names=['steps']), stream='recent', grant_id=grant)
+        manifest = dict(contract=1, app_version='1', os_version='1', timezone='UTC', capabilities={'health':'available'})
+        for method, path, payload in (
+            ('PUT', channel.DAYS_PATH, upload), ('PUT', channel.MANIFEST_PATH, manifest),
+            ('DELETE', channel.LINK_PATH, {}),
+            ('POST', channel.CLAIM_PATH, dict(wait_seconds=0, allow_create=True, exclude=[])),
+        ):
+            response = client.request(method, path, headers=auth, json=payload)
+            assert (response.status_code, response.json().get('device_channel'), response.json().get('code')) == (
+                401, 1, 'unknown_credential'), path
+            assert snapshot() == before, path
+
+        # Reading metric values is an account operation, not a native bearer route.
+        # Offer the actual released credential to the session verifier; don't supply
+        # the signed viewer used to connect the replacement or substitute an audit GET.
+        identity = remote_access.parse_session_identity(config, old['credential'])
+        assert identity is None
+        caller = schedule.Invocation(None, context_from_session_payload(identity or {}), open_source=cut.open_paired_source)
+        with pytest.raises(MobileError) as denied:
+            health.read(caller, ['steps'], start='2026-11-17', end='2026-11-17', open_source=cut.open_paired_source)
+        assert (denied.value.status, denied.value.code) == (403, 'health_owner_session_required')
+        assert snapshot() == before
