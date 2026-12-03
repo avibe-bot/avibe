@@ -812,8 +812,8 @@ def _simulator_jobs() -> list[dict[str, Any]]:
                    check_run_url=f"https://api.github.com/repos/fixture/release/check-runs/{index}")
     jobs[2]["steps"] = [*(_job(name=name) for name in SIM_BUILD_STEPS), {
         **_job(name=SIM_TEST_STEP, conclusion="failure"),
-        "started_at": "2026-12-01T14:15:00Z", "completed_at": "2026-12-01T14:30:00Z",
-    }]
+        "started_at": "2026-12-01T14:15:00Z", "completed_at": "2026-12-01T14:20:29Z",
+    }, _job(name="Upload XCTest result bundle")]
     for job, step in zip(jobs[3:5], (UNIT_STEP, MASTER_STEP), strict=True):
         job["steps"] = [_job(name="Set up job"), _job(name=step, conclusion="failure"), _job(name="Complete job")]
     return jobs
@@ -840,7 +840,20 @@ def _stall_log(*, retry_error="Asynchronous wait failed: Exceeded timeout", warn
         lines.append("##[warning]NavigationPolicyTests.testRedirect failed through a simulator stall "
                      "(WebContent process took 35.0 s to launch) and runs once more.")
     lines.extend([*phase(False), "##[error]Process completed with exit code 65."])
-    return "".join(f"2026-12-01T14:20:{index:02}.016Z {line}\n" for index, line in enumerate(lines))
+    return (
+        "2026-12-01T14:15:00.100Z ##[group]Run set -euo pipefail\n"
+        "2026-12-01T14:15:00.101Z set -euo pipefail\n"
+        "2026-12-01T14:15:00.102Z xctest() {\n"
+        '2026-12-01T14:15:00.103Z python3 ios/scripts/xctest_stall_retry.py rerun "$RUNNER_TEMP/AvibeTests.log" \\\n'
+        "2026-12-01T14:15:00.104Z ##[endgroup]\n"
+        + "".join(f"2026-12-01T14:20:{index:02}.016Z {line}\n" for index, line in enumerate(lines))
+        + "2026-12-01T14:20:29.900Z ##[group]Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9\n"
+        "2026-12-01T14:20:29.901Z with:\n"
+        "2026-12-01T14:20:29.902Z   name: ios-shell-xcresult\n"
+        "2026-12-01T14:20:29.903Z   path: /tmp/AvibeTests.xcresult\n"
+        "/tmp/AvibeTestsRerun.xcresult\n\n"
+        "2026-12-01T14:20:29.904Z ##[endgroup]\n"
+    )
 
 
 def _master_graph_digest(workflows: Path) -> str:
@@ -853,6 +866,12 @@ def _master_graph_digest(workflows: Path) -> str:
         graph[file] = {name: {k: job[k] for k in ("name", "if", "needs", "uses", "with") if k in job}
                        for name, job in jobs.items()}
         for name, job in jobs.items():
+            if file == "ios-shell.yml" and name == "simulator":
+                graph[file][name]["steps"] = [
+                    {k: step[k] for k in ("name", "id", "uses", "if") if k in step}
+                    | ({"run": step["run"]} if step.get("name") == SIM_TEST_STEP else {})
+                    for step in job["steps"]
+                ]
             matrix = job.get("strategy", {}).get("matrix")
             if matrix is not None:
                 graph[file][name]["matrix"] = {
@@ -869,10 +888,58 @@ def _master_graph_digest(workflows: Path) -> str:
 
 
 def test_master_job_graph_changes_require_an_explicit_rc_inventory_decision() -> None:
-    assert _master_graph_digest(WORKFLOWS) == "4ded39bed9896787054ac09762f194cc0e4f9e7c41c6167ff9cdbe19349aba33", (
+    assert _master_graph_digest(WORKFLOWS) == "fd2b308a2f93896e4240eb793fa2f48b66f737c5836a6e973734aee3e16d0d73", (
         "The master lint job graph changed, including a reusable workflow or matrix. "
-        "Review the legacy RC inventory explicitly; never add ios-shell / gate-verdict to its allow-list."
+        "Review the legacy RC inventory and simulator step contract explicitly; "
+        "never add ios-shell / gate-verdict to its allow-list."
     )
+
+
+def test_xctest_step_framing_with_real_same_second_upload_lines() -> None:
+    # Non-contiguous excerpts from 46961274328 attempt 1, job 143793330867.
+    # Paths sanitized; durations, Actions framing, and the successful retry are unchanged.
+    log = (
+        "2026-12-02T21:32:24.0014950Z ##[group]Run set -euo pipefail\n"
+        "2026-12-02T21:32:24.0016280Z \x1b[36;1mset -euo pipefail\x1b[0m\n"
+        "2026-12-02T21:32:24.0016680Z \x1b[36;1mxctest() {\x1b[0m\n"
+        '2026-12-02T21:32:24.0035820Z \x1b[36;1mpython3 ios/scripts/xctest_stall_retry.py rerun "$RUNNER_TEMP/AvibeTests.log" \\\x1b[0m\n'
+        "2026-12-02T21:32:24.2672190Z ##[endgroup]\n"
+        "2026-12-02T22:46:45.0902750Z \t/runner/tmp/AvibeTestsRerun.xcresult\n"
+        "2026-12-02T22:46:45.0904340Z \n"
+        "2026-12-02T22:46:45.0904990Z ** TEST EXECUTE SUCCEEDED **\n"
+        "2026-12-02T22:46:45.0905480Z \n"
+        "2026-12-02T22:46:45.3245060Z Testing started\n"
+        "2026-12-02T22:46:45.5665050Z ##[group]Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9\n"
+        "2026-12-02T22:46:45.5667320Z with:\n"
+        "2026-12-02T22:46:45.5668060Z   name: ios-shell-xcresult\n"
+        "2026-12-02T22:46:45.5669300Z   path: /runner/tmp/AvibeTests.xcresult\n"
+        "/runner/tmp/AvibeTestsRerun.xcresult\n"
+        "/runner/tmp/*TestsRerun[1-3].xcresult\n"
+        "/runner/tmp/native-enumeration-retry.txt\n\n"
+        "2026-12-02T22:46:45.5680840Z ##[endgroup]\n"
+    )
+    lines = gate._simulator_step_log(log)
+    assert lines == ["\t/runner/tmp/AvibeTestsRerun.xcresult", "", "** TEST EXECUTE SUCCEEDED **", "", "Testing started"]
+    with pytest.raises(gate.ReleaseBackstopError, match="does not prove"):
+        gate._verify_stall_log(lines, FAILED_TESTS)
+
+
+def test_release_parser_reads_the_retry_signature_from_the_actual_classifier(tmp_path, monkeypatch, capsys) -> None:
+    from ios.scripts.xctest_stall_retry import record_rerun, stalled_failures
+
+    lines = gate._simulator_step_log(_stall_log())
+    end = lines.index("** TEST FAILED **")
+    cases, reason = stalled_failures(lines[:end + 1], max_tests=3)
+    assert reason is None and [case.name for case in cases] == ["NavigationPolicyTests.testRedirect"]
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    record_rerun(cases, tmp_path / "stall-evidence")
+    [signature] = [line for line in capsys.readouterr().out.splitlines() if line.startswith("::warning")]
+    # Actions turns workflow commands into timestamped ##[warning] records.
+    heading, _, body = signature.partition("::warning title=Simulator stall::")
+    assert heading == "" and body
+    api = SimulatorApi()
+    api.logs = re.sub(r"##\[warning\].*", lambda _match: f"##[warning]{body}", api.logs)
+    assert gate.prove_release(api, tag=RC_TAG, unverified=RED_OVERRIDES).failed_run_attempt == 2
 
 
 class SimulatorApi(NotesApi):
@@ -1094,9 +1161,10 @@ def test_fresh_no_runner_reads_complete_history_and_never_covers_the_new_verdict
     assert any(query and query.get("filter") == "all" for _, query in api.calls)
 
 
-@pytest.mark.parametrize("fault", [*SIM_BUILD_STEPS, "missing-steps", "no-retry", "wrong-method", "no-signature",
-                                          "retry-assertion", "late-assertion", "retry-different-stall", "truncated",
-                                          "away-from-step", "extra-method", "incomplete-summary"])
+@pytest.mark.parametrize("fault", [*SIM_BUILD_STEPS, "missing-steps", "missing-upload", "no-retry", "wrong-method",
+                                  "no-signature", "retry-assertion", "late-assertion", "retry-different-stall", "truncated",
+                                  "wrong-step", "extra-method", "incomplete-summary", "ambiguous-step", "unframed-in-step",
+                                  "truncated-upload", "retry-outside-step"])
 def test_finished_red_requires_the_real_xctest_retry_and_matching_stall_evidence(fault) -> None:
     api = SimulatorApi()
     job = api.job(SIMULATOR)
@@ -1108,8 +1176,15 @@ def test_finished_red_requires_the_real_xctest_retry_and_matching_stall_evidence
     elif fault == "missing-steps":
         job.pop("steps")
         error = "missing or invalid step evidence"
-    elif fault == "no-retry":
-        api.logs = api.logs.split("##[warning]", 1)[0].rsplit("\n", 1)[0] + "\n"
+    elif fault == "missing-upload":
+        job["steps"].pop()
+        error = "following upload step"
+    elif fault in ("no-retry", "retry-outside-step"):
+        start, upload = api.logs.split("##[group]Run actions/upload-artifact", 1)
+        first, retry = start.split("##[warning]", 1)
+        first, warning_timestamp = first.rsplit("\n", 1)
+        moved = warning_timestamp + "##[warning]" + retry.rsplit("\n", 1)[0] + "\n" if fault == "retry-outside-step" else ""
+        api.logs = first + "\n2026-12-01T14:20:29.900Z ##[group]Run actions/upload-artifact" + upload + moved
         error = "does not prove"
     elif fault in ("wrong-method", "extra-method"):
         reason = reason.replace("/testRedirect", "/testOther" if fault == "wrong-method" else "/testRedirect, Suite/testOther")
@@ -1127,15 +1202,24 @@ def test_finished_red_requires_the_real_xctest_retry_and_matching_stall_evidence
         first, retry = api.logs.split("test-without-building", 1)
         api.logs = first + "test-without-building" + retry.replace("WebContent process", "GPU process")
         error = "same simulator stall signature"
-    elif fault == "away-from-step":
-        api.logs = api.logs.replace("T14:20:", "T16:20:")
-        error = "does not prove"
+    elif fault == "wrong-step":
+        api.logs = api.logs.replace("xctest() {", "something_else() {")
+        error = "Cannot identify one Actions XCTest step group"
+    elif fault == "ambiguous-step":
+        api.logs += api.logs
+        error = "Cannot identify one Actions XCTest step group"
+    elif fault == "unframed-in-step":
+        api.logs = api.logs.replace("\n2026-12-01T14:20:00", "\nunframed XCTest diagnostic\n2026-12-01T14:20:00", 1)
+        error = "incomplete or ambiguous Actions framing"
     elif fault == "incomplete-summary":
         api.logs = api.logs.replace("Executed 1 test, with 1 failure", "Executed 1 test, with 2 failures")
         error = "does not prove"
-    else:
+    elif fault == "truncated-upload":
         api.logs = api.logs.rsplit("\n", 2)[0] + "\n"
-        error = "does not prove"
+        error = "following Actions upload boundary"
+    else:
+        api.logs = api.logs.split("##[group]Run actions/upload-artifact", 1)[0].rsplit("\n", 1)[0] + "\n"
+        error = "following Actions upload boundary"
     with pytest.raises(gate.ReleaseBackstopError, match=error):
         gate.prove_release(api, tag=RC_TAG, unverified=gate.UnverifiedJob(SIMULATOR, reason, RED_OVERRIDES.go))
 

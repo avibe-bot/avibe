@@ -85,7 +85,11 @@ _SIM_BUILD_STEPS = ("Build bundled mobile UI", "Build for the iOS Simulator SDK"
                     "Verify linked iroh binary in the simulator product", "Build the sheet gesture XCUITest fixture")
 _MAX_STALL_TESTS = 3
 _MAX_JOB_LOG_BYTES = 32 * 1024 * 1024
-_LOG_LINE = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?Z (.*)")
+_LOG_LINE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z (.*)")
+_XCTEST_GROUP = "##[group]Run set -euo pipefail"
+_XCTEST_SCRIPT_PREFIX = ["set -euo pipefail", "xctest() {"]
+_ACTIONS_SCRIPT_COLOR = re.compile(r"\x1b\[36;1m(.*)\x1b\[0m")
+_UPLOAD_GROUP = re.compile(r"##\[group\]Run actions/upload-artifact@[0-9a-f]{40}")
 _TEST_SUMMARY_METHOD = re.compile(r"\s+(\w+)\.(\w+)\(\)\s*")
 _STALL_WARNING = re.compile(r"##\[warning\](\w+\.\w+) failed through a simulator stall \((.+)\) and runs once more\.")
 _ASSERTION_LOG = re.compile(r"\b(?:XCTAssert\w*|XCTUnwrap|XCTFail) (?:failed|failure)\b|\b(?:Assertion failed|Fatal error):")
@@ -587,6 +591,48 @@ def _require_rc_echo(
         raise ReleaseBackstopError(f"{name} failure annotations do not prove it only echoed the simulator failure")
 
 
+def _simulator_step_log(log: str) -> list[str]:
+    """Extract the reviewed legacy XCTest step using Actions' step preambles."""
+    if not log.endswith("\n"):
+        raise ReleaseBackstopError("Simulator job log is incomplete")
+    framed = []
+    for line in log[:-1].split("\n"):
+        match = _LOG_LINE.fullmatch(line.removeprefix("\ufeff").removesuffix("\r"))
+        framed.append(match[1] if match else None)
+
+    def script_line(line: str | None) -> str | None:
+        color = _ACTIONS_SCRIPT_COLOR.fullmatch(line) if line is not None else None
+        return color[1] if color else line
+
+    starts = [i for i, line in enumerate(framed) if line == _XCTEST_GROUP
+              and list(map(script_line, framed[i + 1:i + 3])) == _XCTEST_SCRIPT_PREFIX]
+    if len(starts) != 1:
+        raise ReleaseBackstopError("Cannot identify one Actions XCTest step group in the simulator log")
+    start = starts[0]
+    end = next((i for i in range(start + 1, len(framed)) if (framed[i] or "").startswith("##[group]")), len(framed))
+    # This always() upload immediately follows the XCTest step in the reviewed
+    # workflow. Verify its actual input preamble, not an arbitrary log group.
+    upload = framed[end:end + 4]
+    upload_end = next((line for line in framed[end + 4:] if line and line.startswith(
+        ("##[group]", "##[endgroup]")
+    )), None)
+    if (
+        len(upload) != 4 or not _UPLOAD_GROUP.fullmatch(upload[0] or "")
+        or upload[1:3] != ["with:", "  name: ios-shell-xcresult"]
+        or not re.fullmatch(r"  path: .+/AvibeTests\.xcresult", upload[3] or "")
+        or upload_end != "##[endgroup]"
+    ):
+        raise ReleaseBackstopError("Cannot identify the simulator XCTest step's following Actions upload boundary")
+    step = framed[start + 3:end]
+    closes = [i for i, line in enumerate(step) if line == "##[endgroup]"]
+    if len(closes) != 1 or None in step or not any(
+        line is not None and line.startswith("python3 ios/scripts/xctest_stall_retry.py rerun ")
+        for line in map(script_line, step[:closes[0]])
+    ):
+        raise ReleaseBackstopError("Simulator XCTest step log has incomplete or ambiguous Actions framing")
+    return [line for line in step[closes[0] + 1:] if line is not None]
+
+
 def _prove_simulator_stall(api: GitHubApi, job: dict[str, Any], reason: str) -> None:
     steps = job.get("steps")
     if not isinstance(steps, list) or not steps or any(
@@ -600,26 +646,12 @@ def _prove_simulator_stall(api: GitHubApi, job: dict[str, Any], reason: str) -> 
         [step["conclusion"] for step in steps if step["name"] == name] != ["success"] for name in _SIM_BUILD_STEPS
     ):
         raise ReleaseBackstopError("Simulator must fail only in XCTest, with every build and verification step successful")
-    start = _timestamp(failed[0].get("started_at"), context="XCTest step start")
-    end = _timestamp(failed[0].get("completed_at"), context="XCTest step end")
-    if end <= start:
-        raise ReleaseBackstopError("Invalid XCTest step window")
     # Read by the unique Actions job ID from the exact attempt listing, never
-    # a URL or log supplied by the operator. Keep status lines outside this step out.
-    log = api.job_log(job["id"])
-    records = []
-    if not log.endswith("\n"):
-        raise ReleaseBackstopError("Simulator job log is incomplete")
-    in_step = False
-    for line in log[:-1].split("\n"):
-        match = _LOG_LINE.fullmatch(line.removeprefix("\ufeff").removesuffix("\r"))
-        if match is None:
-            if in_step:
-                raise ReleaseBackstopError("Simulator XCTest step log contains unframed evidence")
-            continue  # Actions prints multiline inputs in other steps without a timestamp.
-        in_step = start <= _timestamp(match[1] + "Z", context="Actions log time") <= end
-        if in_step:
-            records.append(match[2])
+    # a URL or log supplied by the operator. Check the actual adjacent step.
+    next_steps = steps[steps.index(failed[0]) + 1:]
+    if not next_steps or next_steps[0]["name"] != "Upload XCTest result bundle" or next_steps[0]["conclusion"] != "success":
+        raise ReleaseBackstopError("Cannot establish the simulator XCTest step's following upload step")
+    records = _simulator_step_log(api.job_log(job["id"]))
     try:
         _verify_stall_log(records, reason)
     except (OSError, ValueError) as exc:
