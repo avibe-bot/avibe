@@ -867,46 +867,44 @@ def test_unswept_expired_legacy_request_does_not_block_subject_status(prepare_mo
     assert [tuple(r) for r in pending()] == before  # Status does not run expiry maintenance.
 
 
-def test_unproven_legacy_phone_disconnect_is_blocked_but_cli_revoke_recovers(store, mobile_http):
-    from datetime import date, timedelta
-    client, projection = mobile_http
-    paired, _ = pair_device(store)
-    store.upload(device_for(store, paired), upload_payload())
-    projection['access']['owner']['user_id'] = SUBJECT
-    bearer = {'Authorization': 'Bearer ' + paired['credential']}
-    response = client.delete('/api/mobile/device/v1/', headers=bearer)
-    assert response.status_code == 503
-    assert response.get_json()['details']['reason'] == 'legacy_owner_unproven'
-    assert store.active_device() and counts(store)[:2] == (2, 2)
+def test_unproven_legacy_phone_disconnect_is_blocked_but_cli_revoke_recovers(prepare_moved_device, tagged_device_seed, monkeypatch):
+    import json
+    from tests.fixtures.device_serving_origin import paired_http_client
+    from tests.test_device_health_service import signed_phones, values
+    from tests.test_instance_device_registry import mock_device_access
+
+    phase = 'pair-signed-null'
+    old = json.loads((tagged_device_seed(phase).parent / 'phone.json').read_text())
+    moved = prepare_moved_device(phase)
+    store, cfg = moved.mobile_store(), V2Config.load()
+    _live_owner(monkeypatch, cfg, 'owner', None)
+    mock_device_access(monkeypatch, {'owner': ('owner', 'owner')})
+    ctx = devices.invocation()
+    before = values(store)
+    assert before and store.active_device()['id'] == old['device_id']
+    with paired_http_client(monkeypatch, cfg) as client:
+        response = client.delete('/api/mobile/device/v1/', headers={'Authorization': 'Bearer ' + old['credential']})
+        assert (response.status_code, response.json()) == (426, {'ok': False, 'code': 'contract_unsupported'})
     with pytest.raises(MobileError) as error:
-        cli_mobile.execute(cli.build_parser().parse_args(['mobile', 'health', 'connect', '--no-callback']))
-    assert error.value.details['reason'] == 'legacy_owner_unproven'
-    result = cli_mobile.execute(cli.build_parser().parse_args(['mobile', 'health', 'revoke']))
-    assert result['purged']
-    connect = cli_mobile.execute(cli.build_parser().parse_args(['mobile', 'health', 'connect', '--no-callback']))
-    identity = mobile_health.current_identity(store)
-    code = store.issue_pairing(connect['request']['id'], identity)
-    response = client.post('/api/mobile/device/v1/pair', json=dict(
-        pairing_code=code['pairing_code'], device_name='Recovered synthetic phone',
-        platform='ios', app_version='1', metrics=['steps']))
-    assert response.status_code == 200
-    bearer = {'Authorization': 'Bearer ' + response.get_json()['credential']}
-    backfill = upload_payload(names=['steps'])
-    start, end = date(2026, 10, 20), date(2026, 11, 18)
-    backfill['window']['from'] = start.isoformat()
-    backfill['items'] = []
-    for offset in range(30):
-        day = (start + timedelta(days=offset)).isoformat()
-        item = upload_payload(names=['steps'], day=day)['items'][0]
-        item['latest_sample_end_at'] = day + 'T07:00:00+08:00'
-        item['closed'] = day != end.isoformat()
-        backfill['items'].append(item)
-    assert client.put('/api/mobile/device/v1/health/days', json=backfill, headers=bearer).status_code == 200
-    status = cli_mobile.execute(cli.build_parser().parse_args(['mobile', 'health', 'status']))
+        devices.create_request(ctx, 'health.connect', {})
+    assert (error.value.status, error.value.code) == (409, 'device_unavailable')
+    assert values(store) == before and store.active_device()['id'] == old['device_id']
+    assert devices.erase_health(ctx)['purged']
+    assert not values(store) and store.active_device() is None
+    phone, _ = signed_phones(cfg).add('recovered-phone')
+    rid = devices.create_request(ctx, 'health.connect', {}, device=phone.device)['request']['id']
+    claim = phone.claim(rid)
+    grant = phone.consume(claim, ['steps'], phone.approve(claim, ['steps']))
+    from tests.test_mobile_health_history import window
+    start, end = '2026-10-20', '2026-11-18'
+    recent = window('2026-11-11', 8, seq=2, names=['steps'], stream='recent')
+    upload_days(phone, ctx, grant, recent)
+    backfill = window(start, 22, seq=3, names=['steps'], stream='history', complete=True)
+    ack = devices.upload_health_days(phone.token, dict(backfill, grant_id=grant), open_source=ctx.open_source)
+    assert ack['accepted_seq'] == 3
+    status = devices.health_status(ctx)
     assert status['read_allowed'] and status['connected']
-    read = cli_mobile.execute(cli.build_parser().parse_args([
-        'mobile', 'health', 'read', '--metric', 'steps', '--from', start.isoformat(), '--to', end.isoformat()]))
-    items = read['metrics']['steps']['items']
+    items = devices.health_read(ctx, ['steps'], start=start, end=end)['metrics']['steps']['items']
     assert len(items) == 30 and all(item['availability'] == 'ok' for item in items)
 
 
