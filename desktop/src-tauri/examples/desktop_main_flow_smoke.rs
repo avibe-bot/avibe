@@ -29,7 +29,7 @@ use avibe_runtime_host::{
     },
     is_shell_ui_url,
     update::{self, Channel, Manifest},
-    update_status::{UpdateStatusPhase, UpdateStatusRecord, UpdateStatusStore, UPDATE_STATUS_FILE},
+    update_status::{UpdateStatusPhase, UpdateStatusRecord},
     BootstrapPhase, BootstrapStatus, BootstrapTrigger, HttpHealthProbe, LaunchError, LoopbackOrigin,
     ResolvedRuntimeLauncher, RuntimeHost, RuntimeHostSettings, RuntimeLauncher, StatusSink,
 };
@@ -383,7 +383,6 @@ struct SmokeBootstrap {
     host: Arc<RuntimeHost>,
     latest: Arc<Mutex<Option<BootstrapStatus>>>,
     active_origin: Arc<Mutex<Option<LoopbackOrigin>>>,
-    coordinator: Arc<Coordinator>,
 }
 
 struct SmokeSink {
@@ -433,7 +432,6 @@ fn bootstrap_retry(window: Webview, app: AppHandle) -> Result<bool, String> {
     let host = state.host.clone();
     let latest = state.latest.clone();
     let active_origin = state.active_origin.clone();
-    let coordinator = state.coordinator.clone();
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         let sink = SmokeSink {
@@ -444,7 +442,6 @@ fn bootstrap_retry(window: Webview, app: AppHandle) -> Result<bool, String> {
         if status.phase == BootstrapPhase::Ready {
             if let Ok(origin) = LoopbackOrigin::parse(&status.origin) {
                 *active_origin.lock().expect("active origin") = Some(origin.clone());
-                coordinator.local_origin(Some(origin.clone()));
                 if let Some(view) = instance_client::active_webview(&handle) {
                     let target: Url = format!("{}/", origin.as_str()).parse().expect("workbench url");
                     let _ = view.navigate(target);
@@ -920,8 +917,13 @@ fn start_update_server(fixtures_dir: &Path) -> Result<(Url, Arc<UpdateServerStat
         }]
     }))
     .map_err(|e| format!("serialize index: {e}"))?;
-    let mut tampered_manifest = manifest_raw.clone();
-    tampered_manifest[0] ^= 0x01;
+    let mut tampered_json = manifest_json.clone();
+    tampered_json["version"] = json!("3.1.3");
+    let tampered_manifest =
+        serde_json::to_vec(&tampered_json).map_err(|e| format!("serialize tampered manifest: {e}"))?;
+    if serde_json::from_slice::<Manifest>(&tampered_manifest).is_err() {
+        return Err("tampered manifest fixture must remain valid Manifest JSON".to_owned());
+    }
 
     let manifest_path = format!("/releases/{tag}/{manifest_name}");
     let sig_path = format!("/releases/{tag}/{sig_name}");
@@ -1100,11 +1102,75 @@ fn emit_case(id: &str, ok: bool, detail: Value) {
     );
 }
 
+async fn wait_for_update_phase(
+    rx: &mut broadcast::Receiver<Value>,
+    timeout: Duration,
+    expected_phase: &str,
+) -> Result<Value, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("timed out waiting for updater phase {expected_phase}"));
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok(ev)) if ev["phase"].as_str() == Some(expected_phase) => return Ok(ev),
+            Ok(Ok(_)) => continue,
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(e)) => return Err(format!("update event channel error: {e}")),
+            Err(_) => return Err(format!("timed out waiting for updater phase {expected_phase}")),
+        }
+    }
+}
+
+async fn wait_for_persisted_status(
+    app: &AppHandle,
+    timeout: Duration,
+    expected: UpdateStatusPhase,
+) -> Result<UpdateStatusRecord, String> {
+    let deadline = Instant::now() + timeout;
+    let mut last = None;
+    while Instant::now() < deadline {
+        if let Ok(Some(record)) = avibe_desktop_lib::updater::read_persisted_status(app) {
+            if record.phase == expected {
+                return Ok(record);
+            }
+            last = Some(record);
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    Err(format!(
+        "timed out waiting for persisted UpdateStatusPhase::{expected:?}; last={last:?}"
+    ))
+}
+
+async fn start_loopback_update_check(
+    app: &AppHandle,
+    index_url: &Url,
+    releases_base: &Url,
+    public_key: &str,
+) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match avibe_desktop_lib::updater::check_against_loopback_mirror(
+            app.clone(),
+            index_url,
+            releases_base,
+            public_key.to_owned(),
+        ) {
+            Ok(()) => return Ok(()),
+            Err(err) if err == "update_in_progress" && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_all_cases(
     app: AppHandle,
     hub: Arc<EventHub>,
-    root: PathBuf,
     bundle: Url,
     local_url: Url,
     control_url: Url,
@@ -1282,6 +1348,11 @@ async fn run_all_cases(
             |_, url| url.starts_with(&local_origin_str),
         )
         .await?;
+        // Register the adopted local origin with Coordinator AFTER `main` has
+        // finished loading it so `instance_client` keeps the existing incognito
+        // `main` WebView instead of spawning a replacement `main-runtime-*`.
+        let local_origin = LoopbackOrigin::parse(&local_origin_str).map_err(|e| format!("local origin: {e}"))?;
+        coordinator.local_origin(Some(local_origin));
         let dom = poll_js_until(
             &app,
             &hub,
@@ -1618,6 +1689,15 @@ async fn run_all_cases(
         if !returned.ok {
             return Err(format!("ReturnLocal failed: {:?}", returned.error));
         }
+        // Wait for `main-account-*` teardown to finish so `active_webview` is
+        // back on `main` before evaluating JS on WebView2.
+        let active_deadline = Instant::now() + Duration::from_secs(15);
+        while !instance_client::active_webview(&app).is_some_and(|v| v.label() == MAIN_WINDOW) {
+            if Instant::now() >= active_deadline {
+                return Err("timed out waiting for active_webview to return to main".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
         poll_js_until(
             &app,
             &hub,
@@ -1834,112 +1914,65 @@ async fn run_all_cases(
     }
 
     // -----------------------------------------------------------------------
-    // DSMOKE-004-neg: Tampered manifest signature rejected, wrong target/SHA
-    // provenance rejected, HTTP 500 index rejected, and zero artifact downloads.
+    // DSMOKE-004-neg: Valid-JSON tampered manifest fails signature check
+    // specifically, wrong target provenance fails Manifest::validate, HTTP 500
+    // index drives the real native Updater to Error (and persists Error),
+    // unsigned debug `update_check` IPC from the real bundled U1 updates panel
+    // fails closed to Disabled, and zero artifact downloads occur.
     // -----------------------------------------------------------------------
     let manifest_name = update::manifest_name(CURRENT_TARGET);
     let sig_name = format!("{manifest_name}.sig");
+    let update_base = update_url.as_str().trim_end_matches('/');
+    let releases_base = Url::parse(&format!("{update_base}/releases")).expect("releases base url");
+    let error_index_url = Url::parse(&format!("{update_base}/error/releases.json")).expect("error index url");
+    let valid_index_url = Url::parse(&format!("{update_base}/index/releases.json")).expect("valid index url");
 
     let c004_neg: Result<Value, String> = async {
-        let tampered_url = format!("{}/tampered/{manifest_name}", update_url.as_str().trim_end_matches('/'));
-        let sig_url = format!(
-            "{}/releases/v3.1.2/{sig_name}",
-            update_url.as_str().trim_end_matches('/')
-        );
+        let tampered_url = format!("{update_base}/tampered/{manifest_name}");
+        let sig_url = format!("{update_base}/releases/v3.1.2/{sig_name}");
         let (tampered_bytes, _) = download::fetch(&http_client, &[tampered_url], 0, Length::AtMost(64 * 1024)).await?;
         let (sig_bytes, _) = download::fetch(&http_client, &[sig_url.clone()], 0, Length::AtMost(4096)).await?;
         let sig_text = std::str::from_utf8(&sig_bytes).map_err(|_| "invalid sig utf8".to_owned())?;
+        // Prove the tampered manifest is valid JSON so failure MUST come from
+        // minisign signature authentication, not JSON deserialization.
+        let tampered_parsed: Manifest = serde_json::from_slice(&tampered_bytes)
+            .map_err(|e| format!("tampered manifest must remain valid Manifest JSON: {e}"))?;
+        if tampered_parsed.version != "3.1.3" {
+            return Err(format!("unexpected tampered version: {}", tampered_parsed.version));
+        }
         let tampered_err = match Manifest::authenticated(&tampered_bytes, sig_text, &public_key) {
             Ok(_) => return Err("tampered manifest unexpectedly passed signature check".to_owned()),
             Err(e) => e,
         };
-        let valid_url = format!(
-            "{}/releases/v3.1.2/{manifest_name}",
-            update_url.as_str().trim_end_matches('/')
-        );
+        if !tampered_err.to_ascii_lowercase().contains("signature") {
+            return Err(format!(
+                "expected signature authentication failure for valid-JSON tamper, got: {tampered_err}"
+            ));
+        }
+        let valid_url = format!("{update_base}/releases/v3.1.2/{manifest_name}");
         let (valid_bytes, _) = download::fetch(&http_client, &[valid_url], 0, Length::AtMost(64 * 1024)).await?;
         let manifest = Manifest::authenticated(&valid_bytes, sig_text, &public_key)?;
         let wrong_target_err = match manifest.validate(Channel::Stable, "v3.1.2", &manifest.source_sha, OTHER_TARGET) {
             Ok(_) => return Err("mismatched target unexpectedly passed validate".to_owned()),
             Err(e) => e,
         };
-        let error_index_url = format!("{}/error/releases.json", update_url.as_str().trim_end_matches('/'));
-        let http500_err = match download::fetch(&http_client, &[error_index_url], 0, Length::AtMost(64 * 1024)).await {
-            Ok(_) => return Err("HTTP 500 index unexpectedly succeeded".to_owned()),
-            Err(e) => e,
-        };
-        if update_state.artifact_downloads.load(Ordering::SeqCst) != 0 {
-            return Err("artifact download endpoint was unexpectedly hit".to_owned());
-        }
-        Ok(json!({
-            "tampered_rejected": tampered_err,
-            "wrong_target_rejected": wrong_target_err,
-            "http500_rejected": http500_err,
-            "artifact_downloads": 0,
-        }))
-    }
-    .await;
-    match c004_neg {
-        Ok(detail) => emit_case("DSMOKE-004-neg", true, detail),
-        Err(err) => {
-            all_ok = false;
-            emit_case("DSMOKE-004-neg", false, json!({ "error": err }));
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // DSMOKE-004: Real signed manifest discovery & minisign verification over
-    // loopback HTTP + isolated UpdateStatusStore persistence + real Tauri
-    // updates panel `update_check` IPC (fails closed on unsigned debug build,
-    // zero production network, zero install).
-    // -----------------------------------------------------------------------
-    let c004: Result<Value, String> = async {
-        let index_url = format!("{}/index/releases.json", update_url.as_str().trim_end_matches('/'));
-        let (index_bytes, _) = download::fetch(&http_client, &[index_url], 0, Length::AtMost(1024 * 1024)).await?;
-        let releases = update::index_releases(&index_bytes)?;
-        let (version, release) = Channel::Stable
-            .latest_for_target(releases, CURRENT_TARGET)
-            .ok_or_else(|| format!("no release found for {CURRENT_TARGET}"))?;
-        let commit = release.commit.clone().ok_or("release missing commit")?;
-        let manifest_url = format!(
-            "{}/releases/{}/{manifest_name}",
-            update_url.as_str().trim_end_matches('/'),
-            release.tag
-        );
-        let sig_url = format!(
-            "{}/releases/{}/{sig_name}",
-            update_url.as_str().trim_end_matches('/'),
-            release.tag
-        );
-        let (raw_manifest, _) = download::fetch(&http_client, &[manifest_url], 0, Length::AtMost(64 * 1024)).await?;
-        let (raw_sig, _) = download::fetch(&http_client, &[sig_url], 0, Length::AtMost(4096)).await?;
-        let sig_text = std::str::from_utf8(&raw_sig).map_err(|_| "invalid sig utf8".to_owned())?;
-        let manifest = Manifest::authenticated(&raw_manifest, sig_text, &public_key)?;
-        let artifact = manifest.validate(Channel::Stable, &release.tag, &commit, CURRENT_TARGET)?;
-        if version.to_string() != "3.1.2" || artifact.size == 0 {
-            return Err(format!("unexpected verified release version={version} size={}", artifact.size));
+        if !wrong_target_err.to_ascii_lowercase().contains("provenance") {
+            return Err(format!(
+                "expected provenance failure for mismatched target, got: {wrong_target_err}"
+            ));
         }
 
-        let store = UpdateStatusStore::new(root.join("verified-update-status").join(UPDATE_STATUS_FILE));
-        let record = UpdateStatusRecord::new(
-            UpdateStatusPhase::Available,
-            app.package_info().version.to_string(),
-            Some(version.to_string()),
-            Channel::Stable,
-            SystemTime::now(),
-        );
-        store.write(&record).map_err(|e| format!("write status: {e}"))?;
-        let reread = store
-            .read()
-            .map_err(|e| format!("read status: {e}"))?
-            .ok_or("update status file missing after write")?;
-        if reread.phase != UpdateStatusPhase::Available
-            || !reread.has_update
-            || reread.latest.as_deref() != Some("3.1.2")
-        {
-            return Err(format!("unexpected persisted update status: {reread:?}"));
+        // Exercise real native Updater error handling against HTTP 500 mirror.
+        while update_rx.try_recv().is_ok() {}
+        start_loopback_update_check(&app, &error_index_url, &releases_base, &public_key).await?;
+        let err_event = wait_for_update_phase(&mut update_rx, Duration::from_secs(15), "error").await?;
+        let persisted_err = wait_for_persisted_status(&app, Duration::from_secs(5), UpdateStatusPhase::Error).await?;
+        if persisted_err.has_update {
+            return Err(format!("error status unexpectedly marked has_update: {persisted_err:?}"));
         }
 
+        // Exercise real bundled U1 updates panel IPC (`desktop_client_request` ->
+        // `updater::client_action`), proving unsigned debug build fails closed.
         if !instance_client::present(&app, "updates") {
             return Err("instance_client::present(updates) returned false".to_owned());
         }
@@ -1965,7 +1998,7 @@ async fn run_all_cases(
             &hub,
             &format!(
                 "return await window.__TAURI_INTERNALS__.invoke('desktop_client_request', {{ \
-                   request: {{ version: 1, request_id: 'dsmoke-upd-1', expected_generation: {gen}, action: {{ type: 'update_check' }} }} \
+                   request: {{ version: 1, request_id: 'dsmoke-upd-neg', expected_generation: {gen}, action: {{ type: 'update_check' }} }} \
                  }});"
             ),
         )
@@ -1973,24 +2006,77 @@ async fn run_all_cases(
         if ipc_reply["ok"].as_bool() != Some(true) {
             return Err(format!("updates panel update_check IPC failed: {ipc_reply}"));
         }
-        let native_phase = match tokio::time::timeout(Duration::from_secs(5), update_rx.recv()).await {
-            Ok(Ok(ev)) => ev["phase"].as_str().map(str::to_owned),
-            _ => coordinator.state().desktop.update["phase"].as_str().map(str::to_owned),
-        };
-        if native_phase.as_deref() != Some("disabled") {
+        let disabled_event = wait_for_update_phase(&mut update_rx, Duration::from_secs(10), "disabled").await?;
+        let persisted_disabled =
+            wait_for_persisted_status(&app, Duration::from_secs(5), UpdateStatusPhase::Disabled).await?;
+        if persisted_disabled.has_update {
             return Err(format!(
-                "unsigned debug build expected fail-closed disabled updater phase, got {native_phase:?}"
+                "disabled status unexpectedly marked has_update: {persisted_disabled:?}"
             ));
+        }
+        if update_state.artifact_downloads.load(Ordering::SeqCst) != 0 {
+            return Err("artifact download endpoint was unexpectedly hit".to_owned());
+        }
+        Ok(json!({
+            "tampered_valid_json_rejected": tampered_err,
+            "wrong_target_rejected": wrong_target_err,
+            "native_http500_phase": err_event["phase"],
+            "persisted_error_phase": "error",
+            "updates_panel_url": updates_url,
+            "unsigned_debug_ipc_phase": disabled_event["phase"],
+            "artifact_downloads": 0,
+        }))
+    }
+    .await;
+    match c004_neg {
+        Ok(detail) => emit_case("DSMOKE-004-neg", true, detail),
+        Err(err) => {
+            all_ok = false;
+            emit_case("DSMOKE-004-neg", false, json!({ "error": err }));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // DSMOKE-004: Drive a real native Updater discovery check against the
+    // controlled minisign-signed loopback mirror -> `settle_discovered_update`
+    // -> `set_available` emits `phase="available", latest="3.1.2"` to both the
+    // Tauri event bus and Coordinator state, and persists `Available` to the
+    // real Updater's own `UpdateStatusStore` file (zero install, zero download).
+    // -----------------------------------------------------------------------
+    let c004: Result<Value, String> = async {
+        while update_rx.try_recv().is_ok() {}
+        start_loopback_update_check(&app, &valid_index_url, &releases_base, &public_key).await?;
+        let avail_event = wait_for_update_phase(&mut update_rx, Duration::from_secs(15), "available").await?;
+        if avail_event["latest"].as_str() != Some("3.1.2") {
+            return Err(format!("expected native updater latest=3.1.2, got {avail_event}"));
+        }
+        let persisted = wait_for_persisted_status(&app, Duration::from_secs(5), UpdateStatusPhase::Available).await?;
+        if !persisted.has_update || persisted.latest.as_deref() != Some("3.1.2") {
+            return Err(format!("unexpected real persisted update status: {persisted:?}"));
+        }
+        let coord_update = coordinator.state().desktop.update;
+        if coord_update["phase"].as_str() != Some("available") || coord_update["latest"].as_str() != Some("3.1.2") {
+            return Err(format!(
+                "Coordinator desktop.update did not receive Available 3.1.2: {coord_update}"
+            ));
+        }
+        if update_state.index_hits.load(Ordering::SeqCst) < 1
+            || update_state.manifest_hits.load(Ordering::SeqCst) < 1
+            || update_state.sig_hits.load(Ordering::SeqCst) < 1
+        {
+            return Err("loopback update mirror did not receive index+manifest+sig fetches".to_owned());
         }
         if update_state.artifact_downloads.load(Ordering::SeqCst) != 0 {
             return Err("artifact download endpoint was unexpectedly hit during check".to_owned());
         }
         Ok(json!({
-            "verified_version": version.to_string(),
+            "native_emitted_phase": avail_event["phase"],
+            "native_emitted_latest": avail_event["latest"],
+            "coordinator_phase": coord_update["phase"],
+            "coordinator_latest": coord_update["latest"],
+            "persisted_has_update": persisted.has_update,
+            "persisted_latest": persisted.latest,
             "verified_target": CURRENT_TARGET,
-            "persisted_has_update": reread.has_update,
-            "updates_panel_url": updates_url,
-            "native_debug_phase": native_phase,
             "index_hits": update_state.index_hits.load(Ordering::SeqCst),
             "manifest_hits": update_state.manifest_hits.load(Ordering::SeqCst),
             "sig_hits": update_state.sig_hits.load(Ordering::SeqCst),
@@ -2222,7 +2308,6 @@ fn main() {
                 host,
                 latest: Arc::new(Mutex::new(None)),
                 active_origin,
-                coordinator: coordinator.clone(),
             });
             app.manage(hub_setup.clone());
 
@@ -2246,7 +2331,6 @@ fn main() {
                 let all_ok = run_all_cases(
                     handle.clone(),
                     hub_setup,
-                    root_setup,
                     bundle_setup,
                     local_setup,
                     control_url,

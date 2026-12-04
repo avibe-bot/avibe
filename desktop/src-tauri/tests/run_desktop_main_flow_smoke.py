@@ -461,7 +461,19 @@ class IsolatedDesktopRuntime:
         with self._lock:
             if not self._controller_started:
                 self._controller_started = True
-                self._spawn([str(self.runtime_python), str(self.repo_root / "main.py")], "controller")
+                # Keep `main.py` unmodified while preventing macOS session
+                # diagnostics from running its background `api.github.com` DNS
+                # probe inside the hermetic loopback-only smoke environment.
+                bootstrap_controller = (
+                    "import runpy, sys; "
+                    "import vibe.macos_session_diagnostics as d; "
+                    "d.MacOSSessionProbe.capture_dns = lambda self: d.DnsProbeState('unknown', 'offline'); "
+                    "runpy.run_path(sys.argv[1], run_name='__main__')"
+                )
+                self._spawn(
+                    [str(self.runtime_python), "-c", bootstrap_controller, str(self.repo_root / "main.py")],
+                    "controller",
+                )
         deadline = time.monotonic() + 45.0
         last = ""
         while time.monotonic() < deadline:
