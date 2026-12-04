@@ -4,7 +4,7 @@ on:
   # The first observation can run on its own PR head, before the workflow
   # exists on the default branch. No ordinary PR or subsequent push runs it.
   pull_request:
-    types: [opened, synchronize]
+    types: [opened]
     paths:
       - '.github/workflows/windows-running-pip-upgrade.yml'
       - 'tests/e2e/test_windows_running_pip_upgrade.py'
@@ -15,13 +15,7 @@ permissions:
 
 jobs:
   observe:
-    # Only the transition from the first probe to its diagnostic follow-up
-    # may run on synchronize. Later pushes cannot spend another observation.
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.pull_request.head.repo.full_name == github.repository &&
-       (github.event.action == 'opened' ||
-        (github.event.number == 4891 && github.event.before == '5b25e1f4da5b6fee882103dc92a284cd289c7253')))
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: windows-latest
     timeout-minutes: 15
     env:
