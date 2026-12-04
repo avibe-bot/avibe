@@ -17,13 +17,17 @@ const macbook: Device = { id: 'host', group: 'mine', kind: 'host', name: 'MacBoo
 afterEach(cleanup);
 
 describe('DevicesPageView · restart once to link a phone', () => {
-  it('shows the sentence above the steps in zh and en, only when the instance says so', async () => {
+  it('shows the sentence first, above the code and the steps, in zh and en, only when the instance says so', async () => {
     for (const [lang, sentence] of [['zh', '重启一次 Avibe，就能连接手机了。'], ['en', 'Restart Avibe once, then you can link a phone.']] as const) {
       await i18n.changeLanguage(lang);
       const { unmount } = render(<DevicesPageView reach={on} devices={[macbook]} deviceChannelRestart />);
       const line = screen.getByText(sentence);
+      const code = document.querySelector('[data-testid="add-device-code"]');
       const steps = document.querySelector('ol');
-      expect(steps && (line.compareDocumentPosition(steps) & Node.DOCUMENT_POSITION_FOLLOWING)).toBeTruthy();
+      for (const later of [code, steps]) {
+        expect(later && (line.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING)).toBeTruthy();
+      }
+      expect(line.previousElementSibling?.getAttribute('role')).toBe('radiogroup'); // right after the tabs, before everything else
       unmount();
       render(<DevicesPageView reach={on} devices={[macbook]} />);
       expect(screen.queryByText(sentence)).toBeNull();

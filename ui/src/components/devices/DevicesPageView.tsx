@@ -556,6 +556,9 @@ function AddDevice({ kind, host, account, inline = false, restart = false, actio
           { id: 'computer', label: t('devices.add.computer') },
         ]}
       />
+      {/* ui/design: settings/devices/empty-restart. A precondition, so first, above the code: only a quiet home left
+          unmoved at its start. */}
+      {restart && kind === 'iphone' && <p className="mt-4 text-[13px] font-medium leading-relaxed text-foreground">{t('errors.restart_to_link_phone')}</p>}
       <div className="mt-4 flex flex-col gap-5 md:flex-row md:items-start">
         {kind === 'computer' ? (
           <div className="flex shrink-0 flex-col gap-2 md:w-[132px]">
@@ -576,8 +579,6 @@ function AddDevice({ kind, host, account, inline = false, restart = false, actio
           </div>
         )}
         <div className="min-w-0 flex-1">
-          {/* ui/design: settings/devices/empty-restart. Only a quiet home left unmoved at its start. */}
-          {restart && kind === 'iphone' && <p className="mb-2 text-[13px] font-medium leading-relaxed text-foreground">{t('errors.restart_to_link_phone')}</p>}
           <ol className="flex list-decimal flex-col gap-1.5 pl-4 text-[13px] leading-relaxed text-foreground">
             {steps[kind].map((step) => <li key={step}>{step}</li>)}
           </ol>

@@ -500,7 +500,7 @@ const designFrames = frames([
   frame('empty', '刚开启，只有主机：「添加设备」直接摆在列表里（iPhone）', at(760), { reach: on, devices: onlyHost }),
   frame('empty-phone', '只有主机 · 375 宽', { width: 375, height: 1000 }, { reach: on, devices: onlyHost }),
   // A quiet home left unmoved at its start: the one line above the steps says to restart once.
-  frame('empty-restart', '刚开启，只有主机，且这个家没有在启动时迁移：「添加设备」第一步之前一行「重启一次 Avibe，就能连接手机了。」', at(760),
+  frame('empty-restart', '刚开启，只有主机，且这个家没有在启动时迁移：「添加设备」的 iPhone 页第一行（二维码之上）「重启一次 Avibe，就能连接手机了。」', at(760),
     { reach: on, devices: onlyHost, deviceChannelRestart: true }),
   frame('empty-restart-phone', '同上 · 375 宽', { width: 375, height: 1040 },
     { reach: on, devices: onlyHost, deviceChannelRestart: true }),
