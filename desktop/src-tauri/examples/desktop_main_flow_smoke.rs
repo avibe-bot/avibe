@@ -17,7 +17,10 @@
 //! and `-neg` negative controls). Exit code is 0 iff all 8 checks pass.
 
 use async_trait::async_trait;
-use avibe_desktop_lib::instance_client::{self, NativeClientConfig};
+use avibe_desktop_lib::{
+    dsmoke_shell,
+    instance_client::{self, NativeClientConfig},
+};
 use avibe_runtime_host::{
     download::{self, Length},
     instance_client::{
@@ -30,8 +33,8 @@ use avibe_runtime_host::{
     is_shell_ui_url,
     update::{self, Channel, Manifest},
     update_status::{UpdateStatusPhase, UpdateStatusRecord},
-    BootstrapPhase, BootstrapStatus, BootstrapTrigger, HttpHealthProbe, LaunchError, LoopbackOrigin,
-    ResolvedRuntimeLauncher, RuntimeHost, RuntimeHostSettings, RuntimeLauncher, StatusSink,
+    BootstrapTrigger, HttpHealthProbe, LaunchError, ResolvedRuntimeLauncher, RuntimeHost, RuntimeHostSettings,
+    RuntimeLauncher,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -47,13 +50,11 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use tauri::{
-    utils::config::AppDirectoriesOverride, AppHandle, Emitter, Listener, Manager, Webview, WebviewUrl,
-    WebviewWindowBuilder,
+    utils::config::AppDirectoriesOverride, AppHandle, Listener, Manager, Webview, WebviewUrl, WebviewWindowBuilder,
 };
 use tokio::sync::{broadcast, oneshot};
 use url::Url;
 
-const STATUS_EVENT: &str = "bootstrap-status";
 const MAIN_WINDOW: &str = "main";
 const SMOKE_EMAIL: &str = "smoke@example.test";
 const SMOKE_VALID_CODE: &str = "246810";
@@ -379,77 +380,8 @@ impl Transport for LoopbackTransport {
     }
 }
 
-struct SmokeBootstrap {
-    host: Arc<RuntimeHost>,
-    latest: Arc<Mutex<Option<BootstrapStatus>>>,
-    active_origin: Arc<Mutex<Option<LoopbackOrigin>>>,
-}
-
-struct SmokeSink {
-    app: AppHandle,
-    latest: Arc<Mutex<Option<BootstrapStatus>>>,
-}
-
-impl StatusSink for SmokeSink {
-    fn publish(&self, status: BootstrapStatus) {
-        *self.latest.lock().expect("bootstrap latest") = Some(status.clone());
-        let _ = self.app.emit(STATUS_EVENT, &status);
-    }
-}
-
 fn is_bootstrap_url(url_str: &str) -> bool {
     Url::parse(url_str).is_ok_and(|u| is_shell_ui_url(&u) && matches!(u.path(), "" | "/" | "/index.html"))
-}
-
-fn ensure_bootstrap_caller(window: &Webview) -> Result<(), String> {
-    match window.url() {
-        Ok(url)
-            if window.label() == MAIN_WINDOW
-                && is_shell_ui_url(&url)
-                && matches!(url.path(), "" | "/" | "/index.html") =>
-        {
-            Ok(())
-        }
-        _ => Err("This command is only available to the Avibe desktop shell.".to_owned()),
-    }
-}
-
-#[tauri::command]
-fn bootstrap_status(window: Webview, app: AppHandle) -> Result<Option<BootstrapStatus>, String> {
-    ensure_bootstrap_caller(&window)?;
-    Ok(app
-        .state::<SmokeBootstrap>()
-        .latest
-        .lock()
-        .expect("bootstrap latest")
-        .clone())
-}
-
-#[tauri::command]
-fn bootstrap_retry(window: Webview, app: AppHandle) -> Result<bool, String> {
-    ensure_bootstrap_caller(&window)?;
-    let state = app.state::<SmokeBootstrap>();
-    let host = state.host.clone();
-    let latest = state.latest.clone();
-    let active_origin = state.active_origin.clone();
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let sink = SmokeSink {
-            app: handle.clone(),
-            latest,
-        };
-        let status = host.bootstrap(&sink, BootstrapTrigger::Retry).await;
-        if status.phase == BootstrapPhase::Ready {
-            if let Ok(origin) = LoopbackOrigin::parse(&status.origin) {
-                *active_origin.lock().expect("active origin") = Some(origin.clone());
-                if let Some(view) = instance_client::active_webview(&handle) {
-                    let target: Url = format!("{}/", origin.as_str()).parse().expect("workbench url");
-                    let _ = view.navigate(target);
-                }
-            }
-        }
-    });
-    Ok(true)
 }
 
 #[tauri::command]
@@ -1230,17 +1162,8 @@ async fn run_all_cases(
             return Err("main WKWebView data store must be nonpersistent".to_owned());
         }
 
-        let boot = app.state::<SmokeBootstrap>();
-        let sink = SmokeSink {
-            app: app.clone(),
-            latest: boot.latest.clone(),
-        };
-        let status = boot.host.bootstrap(&sink, BootstrapTrigger::Launch).await;
-        if status.phase != BootstrapPhase::Failed {
-            return Err(format!(
-                "expected Failed phase while real /ready is 503, got {:?}",
-                status.phase
-            ));
+        if !dsmoke_shell::start_bootstrap(app.clone(), BootstrapTrigger::Launch) {
+            return Err("shipped spawn_bootstrap(Launch) did not start".to_owned());
         }
         let dom = poll_js_until(
             &app,
@@ -1253,6 +1176,24 @@ async fn run_all_cases(
             |v| v["phase"].as_str() == Some("failed") && v["retryVisible"].as_bool() == Some(true),
         )
         .await?;
+        let idle_deadline = Instant::now() + Duration::from_secs(5);
+        while !dsmoke_shell::is_idle(&app) {
+            if Instant::now() >= idle_deadline {
+                return Err("shipped Shell did not return to idle after Failed bootstrap".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let ipc_status = eval_js(
+            &app,
+            &hub,
+            "return await window.__TAURI_INTERNALS__.invoke('bootstrap_status');",
+        )
+        .await?;
+        if ipc_status["phase"].as_str() != Some("failed") {
+            return Err(format!(
+                "shipped bootstrap_status IPC did not report failed phase: {ipc_status}"
+            ));
+        }
 
         // Exercise the REAL installed WebView `.on_navigation` guard by
         // attempting a top-level navigation to the controlled forbidden peer.
@@ -1326,9 +1267,10 @@ async fn run_all_cases(
 
     // -----------------------------------------------------------------------
     // DSMOKE-001: Start real main.py Controller -> /ready becomes 200 ->
-    // click #retry in bundled index.html -> RuntimeHost::bootstrap -> real
-    // WebView navigation to shipped Workbench (`ui/dist`), and privileged
-    // `bootstrap_status` is refused from Workbench origin.
+    // click #retry in bundled index.html -> shipped lib.rs `bootstrap_retry` ->
+    // `spawn_bootstrap` -> `open_workbench` -> `set_active_origin` -> real
+    // WebView navigation to shipped Workbench (`ui/dist`) + `start_runtime_monitor`,
+    // and privileged `bootstrap_status` is refused from Workbench origin.
     // -----------------------------------------------------------------------
     let c001: Result<Value, String> = async {
         post_control(&http_client, &control_url, "/start-controller", json!({})).await?;
@@ -1348,11 +1290,19 @@ async fn run_all_cases(
             |_, url| url.starts_with(&local_origin_str),
         )
         .await?;
-        // Register the adopted local origin with Coordinator AFTER `main` has
-        // finished loading it so `instance_client` keeps the existing incognito
-        // `main` WebView instead of spawning a replacement `main-runtime-*`.
-        let local_origin = LoopbackOrigin::parse(&local_origin_str).map_err(|e| format!("local origin: {e}"))?;
-        coordinator.local_origin(Some(local_origin));
+        let monitor_deadline = Instant::now() + Duration::from_secs(5);
+        while !dsmoke_shell::is_monitoring(&app) {
+            if Instant::now() >= monitor_deadline {
+                return Err("shipped open_workbench did not transition Shell to monitoring".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let recorded_origin = dsmoke_shell::active_origin(&app);
+        if recorded_origin.as_deref() != Some(local_origin_str.as_str()) {
+            return Err(format!(
+                "shipped set_active_origin recorded {recorded_origin:?}, expected {local_origin_str:?}"
+            ));
+        }
         let dom = poll_js_until(
             &app,
             &hub,
@@ -1389,6 +1339,8 @@ async fn run_all_cases(
         Ok(json!({
             "loaded_url": loaded_url,
             "origin": dom["origin"],
+            "shipped_shell_monitoring": true,
+            "shell_active_origin": recorded_origin,
             "shipped_workbench_workspace_rendered": true,
             "bootstrap_denied_on_workbench": bootstrap_denied,
         }))
@@ -2167,11 +2119,15 @@ fn main() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![
-            bootstrap_status,
-            bootstrap_retry,
-            desktop_client_request
-        ])
+        .invoke_handler(|invoke| {
+            if invoke.message.command() == "desktop_client_request" {
+                let handler: Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync> =
+                    Box::new(tauri::generate_handler![desktop_client_request]);
+                handler(invoke)
+            } else {
+                dsmoke_shell::invoke(invoke)
+            }
+        })
         .plugin(
             tauri::plugin::Builder::<_, ()>::new("desktop-main-flow-smoke")
                 .on_page_load(move |view, payload| {
@@ -2204,17 +2160,8 @@ fn main() {
                     if instance_client::presentation_request(view.app_handle(), view.label(), || view.url().ok(), url) {
                         return false;
                     }
-                    let allowed =
-                        instance_client::navigation(view.app_handle(), view.label(), url).unwrap_or_else(|| {
-                            if is_shell_ui_url(url) {
-                                return true;
-                            }
-                            let Some(boot) = view.app_handle().try_state::<SmokeBootstrap>() else {
-                                return false;
-                            };
-                            let guard = boot.active_origin.lock().expect("active origin");
-                            guard.as_ref().is_some_and(|origin| origin.matches_url_origin(url))
-                        });
+                    let allowed = instance_client::navigation(view.app_handle(), view.label(), url)
+                        .unwrap_or_else(|| dsmoke_shell::navigation_allowed(view.app_handle(), url));
                     if !allowed {
                         let _ = hub_nav
                             .blocked_navs
@@ -2263,7 +2210,21 @@ fn main() {
                 "bundled U1 account asset missing version marker"
             );
 
-            let active_origin = Arc::new(Mutex::new(None::<LoopbackOrigin>));
+            let notifications_pref = app_local.join("notifications.json");
+            std::fs::write(&notifications_pref, br#"{"enabled":false}"#)?;
+            let probe = HttpHealthProbe::new(Duration::from_secs(2))?;
+            let host = RuntimeHost::new(
+                Arc::new(probe),
+                Arc::new(NoopLauncher),
+                RuntimeHostSettings {
+                    origin_override: Some(local_setup.as_str().trim_end_matches('/').to_owned()),
+                    poll_interval: Duration::from_millis(50),
+                    ready_timeout: Duration::from_secs(2),
+                    probe_timeout: Duration::from_secs(2),
+                },
+            );
+            let active_origin = dsmoke_shell::attach(app.handle(), host, bundle_setup.clone(), notifications_pref);
+
             let store = ConnectionStore::new(app_local.join("connection.json"));
             let record = store.load("Smoke Local").map_err(|e| std::io::Error::other(e.code))?;
             let credentials = Arc::new(MemoryCredentials::default());
@@ -2282,7 +2243,7 @@ fn main() {
                     ),
                     record,
                     store,
-                    local_origin: active_origin.clone(),
+                    local_origin: active_origin,
                 },
                 Arc::new(LoopbackTransport {
                     client: transport_client,
@@ -2292,23 +2253,6 @@ fn main() {
                 credentials.clone(),
                 Arc::new(NoSystemPasskey),
             );
-
-            let probe = HttpHealthProbe::new(Duration::from_secs(2))?;
-            let host = Arc::new(RuntimeHost::new(
-                Arc::new(probe),
-                Arc::new(NoopLauncher),
-                RuntimeHostSettings {
-                    origin_override: Some(local_setup.as_str().trim_end_matches('/').to_owned()),
-                    poll_interval: Duration::from_millis(50),
-                    ready_timeout: Duration::from_secs(2),
-                    probe_timeout: Duration::from_secs(2),
-                },
-            ));
-            app.manage(SmokeBootstrap {
-                host,
-                latest: Arc::new(Mutex::new(None)),
-                active_origin,
-            });
             app.manage(hub_setup.clone());
 
             let mut window_config = app.config().app.windows[0].clone();

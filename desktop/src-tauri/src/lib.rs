@@ -3369,6 +3369,90 @@ pub fn run() {
         .expect("failed to start the Avibe desktop shell");
 }
 
+#[cfg(all(debug_assertions, feature = "app-lock-e2e"))]
+pub mod dsmoke_shell {
+    use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+
+    use avibe_runtime_host::{BootstrapLog, BootstrapTrigger, LoopbackOrigin, RuntimeHost};
+    use tauri::{AppHandle, Manager};
+    use url::Url;
+
+    use super::{
+        navigation_is_allowed, notifications, spawn_bootstrap, DeepLinks, Shell, ACTIVITY_IDLE, ACTIVITY_MONITOR,
+    };
+
+    /// Installs the shipped `Shell`, `DeepLinks`, and isolated `Notifications`
+    /// state so `bootstrap_status`, `bootstrap_retry`, `spawn_bootstrap`,
+    /// `open_workbench`, and `navigation_is_allowed` run unmodified against an
+    /// isolated loopback Runtime.
+    pub fn attach(
+        app: &AppHandle,
+        host: RuntimeHost,
+        bootstrap_url: Url,
+        notifications_pref: PathBuf,
+    ) -> Arc<Mutex<Option<LoopbackOrigin>>> {
+        app.manage(Mutex::new(DeepLinks::default()));
+        let shell = Shell::new(host, BootstrapLog::disabled());
+        assert!(
+            shell.set_bootstrap_url(bootstrap_url),
+            "smoke shell bootstrap URL must be stored"
+        );
+        let active_origin = shell.active_origin.clone();
+        app.manage(shell);
+        app.manage(notifications::Notifications::new(notifications_pref));
+        active_origin
+    }
+
+    /// Dispatches the shipped `bootstrap_status` and `bootstrap_retry` IPC
+    /// commands unmodified.
+    pub fn invoke(invoke: tauri::ipc::Invoke) -> bool {
+        let handler: Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync> = Box::new(tauri::generate_handler![
+            super::bootstrap_status,
+            super::bootstrap_retry
+        ]);
+        handler(invoke)
+    }
+
+    /// Starts the shipped `spawn_bootstrap` state machine.
+    pub fn start_bootstrap(app: AppHandle, trigger: BootstrapTrigger) -> bool {
+        spawn_bootstrap(app, trigger)
+    }
+
+    /// Returns whether `Shell` has returned to idle activity.
+    pub fn is_idle(app: &AppHandle) -> bool {
+        app.try_state::<Shell>()
+            .is_some_and(|shell| shell.activity.load(Ordering::SeqCst) == ACTIVITY_IDLE)
+    }
+
+    /// Returns whether `Shell` completed `open_workbench` and entered monitoring.
+    pub fn is_monitoring(app: &AppHandle) -> bool {
+        app.try_state::<Shell>()
+            .is_some_and(|shell| shell.activity.load(Ordering::SeqCst) == ACTIVITY_MONITOR)
+    }
+
+    /// Returns the `LoopbackOrigin` currently recorded by `set_active_origin`.
+    pub fn active_origin(app: &AppHandle) -> Option<String> {
+        app.try_state::<Shell>().and_then(|shell| {
+            shell
+                .active_origin
+                .lock()
+                .ok()
+                .and_then(|origin| origin.as_ref().map(|value| value.as_str().to_owned()))
+        })
+    }
+
+    /// Evaluates the shipped `navigation_is_allowed` guard against `Shell`'s
+    /// live `active_origin`.
+    pub fn navigation_allowed(app: &AppHandle, url: &Url) -> bool {
+        let active_origin = app
+            .try_state::<Shell>()
+            .and_then(|shell| shell.active_origin.lock().ok().and_then(|active| active.clone()));
+        navigation_is_allowed(url, active_origin.as_ref())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
