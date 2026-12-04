@@ -1,5 +1,6 @@
 """Exercise the archive made by the master step, not a hand-made warm cache."""
 
+import json
 import os
 import random
 import shutil
@@ -34,6 +35,7 @@ def test_desktop_debug_cache_round_trip(tmp_path, monkeypatch, layout, case):
         with (producer / 'desktop/Cargo.lock').open('a') as lock:
             lock.write('\n[[package]]\nname = "syn"\nversion = "0.0.1"\n')
     shutil.copyfile(repo / 'scripts/desktop_debug_cache.py', producer / 'scripts/desktop_debug_cache.py')
+    shutil.copyfile(repo / 'scripts/ci_desktop_debug_artifact.py', producer / 'scripts/ci_desktop_debug_artifact.py')
     profile = producer / 'desktop/target/debug'
     # Model library, build-script and proc-macro outputs after local package cleanup.
     unit = '0123456789abcdef'
@@ -94,24 +96,40 @@ def test_desktop_debug_cache_round_trip(tmp_path, monkeypatch, layout, case):
     monkeypatch.setenv('COPYFILE_DISABLE', '1')  # Exclude host filesystem xattrs from the fixture tar.
     for key, value in {'RUNNER_TEMP': tmp_path, 'RUNNER_OS': 'macOS', 'RUNNER_ARCH': 'ARM64',
                        'GITHUB_STEP_SUMMARY': tmp_path / 'summary', 'GITHUB_OUTPUT': tmp_path / 'output',
-                       'GITHUB_REPOSITORY': 'example/repo'}.items():
+                       'GITHUB_REPOSITORY': 'example/repo', 'GITHUB_EVENT_NAME': 'push',
+                       'GITHUB_REF': 'refs/heads/master'}.items():
         monkeypatch.setenv(key, str(value))
     # Only the external inventory and package listing are fixtures. Run the
     # producer's real tar, byte measurement, budget decision and staged reader.
-    inventory = tmp_path / 'inventory-fixture'
+    inventory = tmp_path / 'inventory-fixture.json'
     own = 550_000_000 if case == 'both limits' else 0
     other = 9_000_000_000 if case in {'repo full', 'both limits'} else 0
     sibling = 20_000_000
     digest = 'a' * 64
-    inventory.write_text(f'refs/heads/master\tdesktop-pr-debug-v1-macOS-ARM64-{digest}-1-1\t{own}\n'
-                         f'refs/heads/master\tdesktop-pr-debug-v1-Windows-X64-{digest}-1-1\t{sibling}\n'
-                         f'refs/pull/1/merge\tother\t{other}\n')
+    rows = [
+        {'id': 1, 'ref': 'refs/heads/master', 'key': f'desktop-pr-debug-v1-macOS-ARM64-{digest}-1-1', 'size_in_bytes': own},
+        {'id': 2, 'ref': 'refs/heads/master', 'key': f'desktop-pr-debug-v1-Windows-X64-{digest}-1-1', 'size_in_bytes': sibling},
+        {'id': 3, 'ref': 'refs/pull/1/merge', 'key': 'other', 'size_in_bytes': other},
+    ]
+    inventory.write_text(json.dumps({'total_count': len(rows), 'actions_caches': rows}), encoding='utf-8')
+    fake_bin = tmp_path / 'fake-bin'
+    fake_bin.mkdir()
+    gh_shim = fake_bin / 'gh'
+    gh_shim.write_text(
+        f'#!{sys.executable}\n'
+        'import os, pathlib, sys\n'
+        'assert sys.argv[1] == "api"\n'
+        'body = pathlib.Path(os.environ["RUNNER_TEMP"], "inventory-fixture.json").read_text(encoding="utf-8")\n'
+        'sys.stdout.write("HTTP/2.0 200 OK\\nDate: Fri, 04 Dec 2026 12:00:00 GMT\\n\\n" + body)\n',
+        encoding='utf-8',
+    )
+    gh_shim.chmod(0o755)
     script = '''cargo() { [[ "$1" == metadata ]] && echo '{"packages":[]}'; }
-    gh() { test "$1" = api && cat "$RUNNER_TEMP/inventory-fixture"; }
     python() { "$FIXTURE_PYTHON" "$@"; }
     ''' + steps['cargo-size']['run']
     result = subprocess.run(['bash', '-c', script], cwd=producer / steps['cargo-size'].get('working-directory', cwd),
-                            env={**os.environ, 'FIXTURE_PYTHON': sys.executable}, capture_output=True, text=True)
+                            env={**os.environ, 'FIXTURE_PYTHON': sys.executable, 'PATH': f"{fake_bin}{os.pathsep}{os.environ['PATH']}"},
+                            capture_output=True, text=True)
     if case not in {'valid', 'unhashed', 'repo full', 'both limits'}:
         assert result.returncode != 0 and 'leaving cache cold' in result.stderr
         for file in ['desktop-debug-deps.tar.gz', 'desktop-cache-inventory.tsv', 'desktop-debug-measurement.txt', 'output']:
