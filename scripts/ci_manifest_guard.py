@@ -28,6 +28,7 @@ WORKFLOW_NAMES = {
     "ios-optional-pr.yml",
     "model-hub-ui-regression.yml",
     "desktop-shell.yml",
+    "desktop-shell-nightly.yml",
     "windows-driver.yml",
     "desktop-native-update-acceptance.yml",
     "web-fetch-runtime.yml",

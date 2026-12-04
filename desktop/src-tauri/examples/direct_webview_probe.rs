@@ -712,17 +712,24 @@ self.addEventListener('fetch', (event) => {
 #[cfg(target_os = "macos")]
 mod macos_probe {
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         ffi::c_void,
         net::{Ipv4Addr, SocketAddrV4},
+        ops::Deref,
+        ptr,
         rc::Rc,
         time::{Duration, Instant},
     };
 
     use block2::RcBlock;
-    use objc2::{rc::Retained, runtime::AnyObject, MainThreadMarker, MainThreadOnly};
-    use objc2_foundation::{NSError, NSPoint, NSRect, NSSize, NSString, NSURLRequest, NSURL};
-    use objc2_web_kit::{WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
+    use objc2::{
+        define_class, msg_send,
+        rc::Retained,
+        runtime::{AnyObject, NSObject, ProtocolObject},
+        DefinedClass, MainThreadMarker, MainThreadOnly,
+    };
+    use objc2_foundation::{NSError, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURLRequest, NSURL};
+    use objc2_web_kit::{WKNavigation, WKNavigationDelegate, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
     use serde_json::json;
 
     use crate::{
@@ -734,6 +741,70 @@ mod macos_probe {
     const WAIT: Duration = Duration::from_secs(20);
 
     // MARK: The WebView
+
+    struct NavState {
+        tracking: Cell<bool>,
+        active: Cell<*const WKNavigation>,
+        failed: Cell<bool>,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "AvibeDirectProbeNavigationDelegate"]
+        #[ivars = NavState]
+        struct ProbeNavigationDelegate;
+
+        unsafe impl NSObjectProtocol for ProbeNavigationDelegate {}
+
+        unsafe impl WKNavigationDelegate for ProbeNavigationDelegate {
+            #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
+            fn did_fail_provisional(&self, _webview: &WKWebView, navigation: Option<&WKNavigation>, _error: &NSError) {
+                self.mark_failed(navigation);
+            }
+
+            #[unsafe(method(webView:didFailNavigation:withError:))]
+            fn did_fail(&self, _webview: &WKWebView, navigation: Option<&WKNavigation>, _error: &NSError) {
+                self.mark_failed(navigation);
+            }
+        }
+    );
+
+    impl ProbeNavigationDelegate {
+        fn new(mtm: MainThreadMarker) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(NavState {
+                tracking: Cell::new(false),
+                active: Cell::new(ptr::null()),
+                failed: Cell::new(false),
+            });
+            // SAFETY: `NSObject`'s designated initializer.
+            unsafe { msg_send![super(this), init] }
+        }
+
+        fn mark_failed(&self, navigation: Option<&WKNavigation>) {
+            let state = self.ivars();
+            if !state.tracking.get() {
+                return;
+            }
+            let active = state.active.get();
+            if active.is_null() || navigation.is_some_and(|nav| ptr::eq(nav, active)) {
+                state.failed.set(true);
+            }
+        }
+    }
+
+    struct ProbeWebView {
+        view: Retained<WKWebView>,
+        delegate: Retained<ProbeNavigationDelegate>,
+    }
+
+    impl Deref for ProbeWebView {
+        type Target = WKWebView;
+
+        fn deref(&self) -> &Self::Target {
+            &self.view
+        }
+    }
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
@@ -756,15 +827,19 @@ mod macos_probe {
         }
     }
 
-    fn new_webview(mtm: MainThreadMarker) -> Retained<WKWebView> {
+    fn new_webview(mtm: MainThreadMarker) -> ProbeWebView {
+        let delegate = ProbeNavigationDelegate::new(mtm);
         // SAFETY: Main thread; a fresh configuration with browsing data that
         // is never written to disk.
-        unsafe {
+        let view = unsafe {
             let configuration = WKWebViewConfiguration::new(mtm);
             configuration.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
             let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 600.0));
-            WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &configuration)
-        }
+            let view = WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &configuration);
+            view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            view
+        };
+        ProbeWebView { view, delegate }
     }
 
     /// Evaluates `script` in the page's own world: what page script sees.
@@ -789,22 +864,46 @@ mod macos_probe {
         answered
     }
 
-    /// Loads `url` and waits until its document says `title`.
-    fn load(webview: &WKWebView, url: &str, title: &str) -> bool {
+    /// Loads `url` and waits until its document says `title`, or stops once
+    /// WebKit reports that this navigation failed.
+    fn load(webview: &ProbeWebView, url: &str, title: &str) -> bool {
+        let state = webview.delegate.ivars();
+        state.active.set(ptr::null());
+        state.failed.set(false);
+        state.tracking.set(true);
         // SAFETY: Main thread; `url` is one of this probe's own URLs.
-        unsafe {
+        let navigation = unsafe {
             let Some(target) = NSURL::URLWithString(&NSString::from_str(url)) else {
+                state.tracking.set(false);
                 return false;
             };
-            webview.loadRequest(&NSURLRequest::requestWithURL(&target));
+            webview.loadRequest(&NSURLRequest::requestWithURL(&target))
+        };
+        if !state.failed.get() {
+            if let Some(nav) = navigation.as_deref() {
+                state.active.set(ptr::from_ref(nav));
+            }
         }
         let wanted = format!("{url}|{title}");
+        let mut loaded = false;
         pump_until(WAIT, || {
+            if state.failed.get() {
+                return true;
+            }
             // SAFETY: Main thread.
-            !unsafe { webview.isLoading() }
+            if !unsafe { webview.isLoading() }
                 && page_eval(webview, "String(location.href) + '|' + String(document.title)").as_deref()
                     == Some(&wanted)
-        })
+            {
+                loaded = true;
+                return true;
+            }
+            false
+        });
+        state.tracking.set(false);
+        state.active.set(ptr::null());
+        drop(navigation);
+        loaded
     }
 
     fn fetch(
@@ -1003,7 +1102,7 @@ mod macos_probe {
         // own here; they ask in turn, for a target of their own so that
         // what is heard is theirs beyond doubt.
         let naming = Naming::start();
-        let named: Vec<Retained<WKWebView>> = WINDOWS
+        let named: Vec<ProbeWebView> = WINDOWS
             .iter()
             .map(|(name, password, _)| {
                 let view = new_webview(mtm);
@@ -1360,7 +1459,7 @@ mod macos_probe {
         let behind = Keeping::start();
         let shared = Naming::tunnelling(behind.port);
         let instance_target = format!("{ROUTED}:{}", behind.port);
-        let routed: Vec<Retained<WKWebView>> = WINDOWS
+        let routed: Vec<ProbeWebView> = WINDOWS
             .iter()
             .map(|(name, password, _)| {
                 let view = new_webview(mtm);
