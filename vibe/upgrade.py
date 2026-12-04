@@ -127,7 +127,10 @@ class UpgradePlan:
     release_spec_index: int | None = None
 
 
-WINDOWS_DESKTOP_DOWNLOAD_URL = "https://avibe.bot/#download"
+WINDOWS_DESKTOP_DOWNLOAD_URLS = {
+    "en": "https://avibe.bot/#download",
+    "zh": "https://avibe.bot/?lang=zh#download",
+}
 WINDOWS_PIP_INSTALL = "windows_pip_install"
 
 
@@ -149,14 +152,18 @@ def self_update_block(*, language: str | None = None) -> dict[str, str] | None:
     if not windows_pip_self_update_blocked():
         return None
     from config.v2_config import V2Config
-    from vibe.i18n import t
+    from vibe.i18n import normalize_language, t
 
     if language is None:
         try:
             language = V2Config.load().language
-        except FileNotFoundError:
+        except Exception:
+            # An unreadable config must not prevent the refusal.
             language = "en"
-    return {"code": WINDOWS_PIP_INSTALL, "message": t("update.windowsPipInstall", language, downloadUrl=WINDOWS_DESKTOP_DOWNLOAD_URL)}
+    language = normalize_language(language)
+    return {"code": WINDOWS_PIP_INSTALL, "message": t(
+        "update.windowsPipInstall", language, downloadUrl=WINDOWS_DESKTOP_DOWNLOAD_URLS.get(language, WINDOWS_DESKTOP_DOWNLOAD_URLS["en"]),
+    )}
 
 
 def upgrade_download_help(method: str, language: str = "en") -> str:

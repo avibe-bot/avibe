@@ -18597,7 +18597,7 @@ def _report_desktop_update_check(*, json_output: bool) -> int:
 
 def cmd_check_update(args=None):
     """Check for available updates."""
-    from vibe.upgrade import is_desktop_managed_runtime
+    from vibe.upgrade import is_desktop_managed_runtime, self_update_block
 
     if is_desktop_managed_runtime():
         return _report_desktop_update_check(json_output=getattr(args, "json", False))
@@ -18612,6 +18612,8 @@ def cmd_check_update(args=None):
                 )
             )
             return 1
+        if info["has_update"] and (block := self_update_block(language="en")):
+            info = {**info, "self_update_block": block}
         _print_cli_payload("update_check", **info, desktop_managed=False)
         return 0
     print(f"Current version: {__version__}")

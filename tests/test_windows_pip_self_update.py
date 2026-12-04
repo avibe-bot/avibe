@@ -11,13 +11,13 @@ import pytest
 from vibe import upgrade
 
 
-def test_desktop_download_url_matches_the_primary_windows_readme_link():
+@pytest.mark.parametrize(('language', 'readme'), [('en', 'README.md'), ('zh', 'README_ZH.md')])
+
+def test_desktop_download_url_matches_the_primary_windows_readme_link(language, readme):
     root = Path(__file__).resolve().parents[1]
-    windows = (root / 'README.md').read_text(encoding='utf-8').split('### Windows\n', 1)[1]
+    windows = (root / readme).read_text(encoding='utf-8').split('### Windows\n', 1)[1]
     download_line = windows.lstrip().splitlines()[0]
-    prefix = '1. **Download** Avibe from [avibe.bot]('
-    assert download_line.startswith(prefix)
-    assert upgrade.WINDOWS_DESKTOP_DOWNLOAD_URL == download_line[len(prefix):].split(')', 1)[0]
+    assert upgrade.WINDOWS_DESKTOP_DOWNLOAD_URLS[language] == download_line.split('[avibe.bot](', 1)[1].split(')', 1)[0]
 
 
 @pytest.mark.parametrize(('os_name', 'desktop', 'tool', 'uv', 'blocked'), [
@@ -62,11 +62,28 @@ def test_cli_returns_two_before_install(monkeypatch, tmp_path, capsys):
     from config.v2_config import V2Config
     monkeypatch.setattr(V2Config, 'load', lambda: SimpleNamespace(language='zh'))
     block = upgrade.self_update_block()
-    assert block['code'] == 'windows_pip_install' and upgrade.WINDOWS_DESKTOP_DOWNLOAD_URL in block['message']
+    assert block['code'] == 'windows_pip_install' and block['message'].endswith(upgrade.WINDOWS_DESKTOP_DOWNLOAD_URLS['zh'])
     english = upgrade.self_update_block(language='en')['message']
     assert english != block['message']
     assert cli.cmd_upgrade() == 2
     assert english in capsys.readouterr().out.splitlines()
+
+
+def test_check_update_json_reports_english_block(monkeypatch, tmp_path, capsys):
+    import json
+    from config.v2_config import V2Config
+    from vibe import cli
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    monkeypatch.setattr(V2Config, 'load', lambda: SimpleNamespace(language='zh'))
+    monkeypatch.setattr(upgrade, 'is_desktop_managed_runtime', lambda: False)
+    monkeypatch.setattr(upgrade, 'windows_pip_self_update_blocked', lambda: True)
+    monkeypatch.setattr(cli, 'get_latest_version', lambda: dict(error=None, latest='9.9.9', has_update=True))
+    assert cli.cmd_check_update(SimpleNamespace(json=True)) == 0
+    payload = json.loads(capsys.readouterr().out)
+    block = upgrade.self_update_block(language='en')
+    assert block['message'].endswith(upgrade.WINDOWS_DESKTOP_DOWNLOAD_URLS['en'])
+    assert payload['self_update_block'] == block
 
 
 def test_real_handlers_agree_on_refusal(monkeypatch, tmp_path):
@@ -88,6 +105,9 @@ def test_real_handlers_agree_on_refusal(monkeypatch, tmp_path):
     headers = csrf_headers(client, origin)
     snapshot = client.get('/api/version', base_url=origin)
     assert snapshot.status_code == 200
+    from vibe.upgrade_interruptions import UpgradeInterruptions
+    monkeypatch.setattr('vibe.upgrade_interruptions.count_upgrade_interruptions',
+                        AsyncMock(return_value=UpgradeInterruptions(agents=1, watches=0, tasks=0)))
     response = client.post('/api/upgrade', json={'target_version':'3.2.13', 'confirm_interrupt':False}, headers=headers, base_url=origin)
     assert response.status_code == 200
     snapshot, refusal = snapshot.get_json(), response.get_json()
@@ -97,7 +117,6 @@ def test_real_handlers_agree_on_refusal(monkeypatch, tmp_path):
     assert 'install' not in snapshot['host_actions'] and 'update_hold' not in snapshot
     fixture = Path(__file__).parent / 'fixtures/windows_pip_self_update.json'
     actual = {'snapshot':snapshot, 'refusal':refusal}
-    (tmp_path / 'windows_pip_self_update.json').write_text(json.dumps(actual, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     assert actual == json.loads(fixture.read_text(encoding='utf-8'))
     from config.v2_config import V2Config
     # Supply a complete update preference in a first-run home as well.
@@ -153,6 +172,57 @@ def windows_source(monkeypatch, tmp_path):
     monkeypatch.setattr('vibe.runtime.get_service_main_path', lambda: tmp_path / 'main.py')
     monkeypatch.setattr(upgrade, 'os', SimpleNamespace(**{**vars(os), 'name': 'nt'}))
     monkeypatch.setattr(upgrade, 'is_desktop_managed_runtime', lambda: False)
+
+
+@pytest.mark.parametrize(('entry', 'metadata', 'blocked'), [
+    ('main.py', False, False), ('service_main.py', True, False), ('service_main.py', False, True),
+])
+def test_windows_entry_and_metadata(monkeypatch, tmp_path, entry, metadata, blocked):
+    from vibe import api
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    if metadata:
+        monkeypatch.setenv('VIBE_BUILD_METADATA_PATH', str(tmp_path / 'source.json'))
+    else:
+        monkeypatch.delenv('VIBE_BUILD_METADATA_PATH', raising=False)
+    monkeypatch.setattr(upgrade, 'os', SimpleNamespace(name='nt'))
+    monkeypatch.setattr(upgrade, 'is_uv_tool_install', lambda _: False)
+    monkeypatch.setattr(upgrade, 'is_desktop_managed_runtime', lambda: False)
+    monkeypatch.setattr(api, 'is_desktop_managed_runtime', lambda: False)
+    monkeypatch.setattr('vibe.runtime.get_service_main_path', lambda: tmp_path / entry)
+    assert upgrade.windows_pip_self_update_blocked() is blocked
+    if blocked:
+        planner = Mock(side_effect=AssertionError('must not plan an install'))
+        monkeypatch.setattr(api, 'build_upgrade_plan', planner)
+        result = api.do_upgrade(target_version='9.9.9')
+        assert result['code'] == 'windows_pip_install' and result['ok'] is False
+        planner.assert_not_called()
+
+
+def test_windows_plain_checkout_keeps_install_action_and_planner(windows_source, monkeypatch):
+    from vibe import api
+    monkeypatch.delenv('VIBE_BUILD_METADATA_PATH')
+    monkeypatch.setattr(upgrade, 'is_uv_tool_install', lambda _: False)
+    monkeypatch.setattr(api, 'is_desktop_managed_runtime', lambda: False)
+    monkeypatch.setattr(api, 'get_latest_version_info', lambda *a, **kw: dict(latest='9.9.9', has_update=True, error=None))
+    snapshot = api.get_version_info()
+    assert snapshot['build']['kind'] == 'package'
+    assert 'install' in snapshot['host_actions'] and 'self_update_block' not in snapshot
+    monkeypatch.setattr(api, 'exact_release_spec', lambda version: f'avibe-os=={version}')
+    plan = Mock(side_effect=ValueError('planner boundary'))
+    monkeypatch.setattr(api, 'build_upgrade_plan', plan)
+    assert api.do_upgrade(target_version='9.9.9')['output'] == 'planner boundary'
+    assert plan.call_args.kwargs['target_version'] == '9.9.9'
+
+
+def test_do_upgrade_refuses_even_when_config_is_unreadable(monkeypatch, tmp_path):
+    from vibe import api
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    monkeypatch.setattr(api.V2Config, 'load', Mock(side_effect=PermissionError()))
+    monkeypatch.setattr(api, 'is_desktop_managed_runtime', lambda: False)
+    monkeypatch.setattr(upgrade, 'windows_pip_self_update_blocked', lambda: True)
+    result = api.do_upgrade()
+    assert result['code'] == 'windows_pip_install' and result['ok'] is False
+    assert result['message'] == upgrade.self_update_block(language='en')['message']
 
 
 def test_windows_source_snapshot(windows_source):
