@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Collection, Literal, Mapping
+from urllib.parse import urlsplit
 
 from config.v2_config import (
     MODEL_HUB_BACKENDS,
@@ -295,6 +296,27 @@ def source_model_retired(source: ModelHubSourceConfig, model_id: str) -> bool:
 
 def source_supports_passthrough(source: ModelHubSourceConfig) -> bool:
     return source.kind == "api_key" and source.supply_channel == "hub" and source.protocol != "search"
+
+
+# OpenRouter reserves credit upfront for prompt + max_tokens on every in-flight
+# request. Capping Vibey's per-request output budget avoids exhausting modest
+# prepaid balances across a few concurrent Sessions while leaving ample room
+# for reasoning and multi-tool turns.
+OPENROUTER_MAX_OUTPUT_TOKENS = 16_384
+
+
+def is_openrouter_source(source: ModelHubSourceConfig) -> bool:
+    """Whether a Model Hub Source targets OpenRouter."""
+
+    if source.vendor == "openrouter":
+        return True
+    if not source.base_url:
+        return False
+    try:
+        host = (urlsplit(source.base_url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in {"openrouter.ai", "www.openrouter.ai"}
 
 
 def is_official_openai_responses_route(
