@@ -20,7 +20,7 @@ def tagged_device_seed(tmp_path_factory):
 
     @lru_cache(maxsize=None)  # Finite phase allowlist below; never recreate a seed directory.
     def seed(phase):
-        assert phase in ('pair', 'pair-signed-null', 'pair-local', 'address-local', 'empty-file', 'callback-request', 'clear-enrollment', 'catalog-current',
+        assert phase in ('pair', 'pair-signed-null', 'pair-signed-null-pending', 'pair-local', 'address-local', 'empty-file', 'callback-request', 'clear-enrollment', 'catalog-current',
                          'catalog-expired', 'audited-enrollment', 'notice-debt', 'index-reserved', 'index-committed',
                          'cancelled-callback', 'pair-expired-catalog', 'auth-personal-email', 'auth-personal-subject',
                          'auth-organization-email', 'auth-organization-subject')

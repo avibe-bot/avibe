@@ -162,6 +162,9 @@ def main(tree: Path, home: Path, phase: str):
     address_local = phase == 'address-local'
     if address_local:
         phase = 'pair-local'
+    pending_adoption = phase == 'pair-signed-null-pending'
+    if pending_adoption:
+        phase = 'pair-signed-null'
     if phase in {'pair', 'pair-local', 'pair-ended', 'pair-signed-null', 'pair-expired-catalog', 'pending-connect'} | auth_phases:
         auth_seed = phase in auth_phases
         if phase in {'pair-local', 'pair-signed-null'} or (auth_seed and phase.endswith('-email')):
@@ -228,6 +231,14 @@ def main(tree: Path, home: Path, phase: str):
                 extra['stream'] = 'recent'
             response = native.put(mobile + 'health/days', headers=headers, json=extra)
             assert response.status_code == 200 and response.get_json()['accepted_seq'] == 21
+        if pending_adoption:
+            store.read(['steps'], day, day, caller='original-reader')
+            store.cancel_request(req['id'])
+            expand, _ = store.create_request('health.connect', owner)
+            expansion = signed.post('/api/mobile/pairings', base_url=ORIGIN, json={'request_id': expand['id']},
+                                    headers=csrf_headers(signed, ORIGIN))
+            assert expansion.status_code == 200 and expansion.get_json()['expansion']
+            phone['pending'] = expand['id']
         phone.update(request=req['id'], history=history, now=datetime.now(timezone.utc).isoformat())
         if phase == 'pair-expired-catalog':
             from sqlalchemy import select

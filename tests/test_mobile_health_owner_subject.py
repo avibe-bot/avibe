@@ -185,24 +185,39 @@ def test_owner_change_purges_history_kept_from_ended_links(prepare_moved_device,
         runtime.release_service_instance_lock()
 
 
-def test_linked_legacy_migration_preserves_all_tables(store, mobile_http):
-    _, projection = mobile_http
-    paired, request = pair_device(store)
-    store.upload(device_for(store, paired), upload_payload())
-    store.cancel_request(request['id'])
-    expand, _ = store.create_request('health.connect', IDENTITY)
-    store.issue_pairing(expand['id'], IDENTITY)
-    before = counts(store)
-    link_device(paired['device_id'])
-    projection['access']['owner'] = {'user_id': SUBJECT, 'email': None}
-    assert mobile_health.current_identity(store)['owner_subject'] == SUBJECT
-    with store.transaction() as conn:
-        for table in ('devices', 'pairings', 'requests'):
-            assert {r[0] for r in conn.execute(f'SELECT owner_subject FROM {table}')} == {SUBJECT}
-        assert conn.execute('PRAGMA user_version').fetchone()[0] == 2
-    assert counts(store) == before
-    assert mobile_health.current_identity(MobileStore(store.path))['owner_subject'] == SUBJECT
-    assert store.authenticate(paired['credential'], subject_identity(''))['id'] == paired['device_id']
+def test_linked_legacy_migration_preserves_all_tables(prepare_moved_device, tagged_device_seed, monkeypatch):
+    from contextlib import closing
+    import json
+    import sqlite3
+    from storage import device_cutover as cut
+    from tests.test_device_channel_service import candidate
+    from tests.test_device_health_cleanup import phone
+    from tests.test_instance_device_registry import mock_device_access
+
+    phase = 'pair-signed-null-pending'
+    seed = tagged_device_seed(phase)
+    old = json.loads((seed.parent / 'phone.json').read_text())
+    def retained(db):
+        return tuple([tuple(row) for row in db.execute(sql)] for sql in (
+            'SELECT * FROM health_days ORDER BY device_id,metric,day', 'SELECT * FROM metric_sync ORDER BY device_id,metric',
+            'SELECT * FROM accesses ORDER BY id', 'SELECT id,operation FROM requests ORDER BY id',
+            'SELECT code_hash,request_id FROM pairings ORDER BY code_hash'))
+    with closing(sqlite3.connect((seed / 'state/mobile/mobile.sqlite3').as_uri() + '?mode=ro', uri=True)) as db:
+        before = retained(db)
+        assert all(before) and old['pending'] in {row[1] for row in before[-1]}
+        assert db.execute('SELECT state FROM requests WHERE id=?', (old['pending'],)).fetchone() == ('queued',)
+    source = prepare_moved_device(phase)
+    cfg = V2Config.load()
+    _live_owner(monkeypatch, cfg, 'owner', None)
+    mock_device_access(monkeypatch, {'owner': ('owner', 'owner')})
+    _, viewer, did = phone(cfg, 'test-iphone')
+    raw, challenge = candidate()
+    code = devices.issue_paired_link(viewer, cfg.remote_access.vibe_cloud.instance_id, {'challenge': challenge})['code']
+    linked = devices.redeem_link({'code': code, 'credential': raw}, old['credential'], open_source=cut.open_paired_source)
+    assert linked['device_id'] == did
+    with source.mobile_store().transaction(read_only=True) as db:
+        assert retained(db) == before
+        assert db.execute('SELECT state FROM requests WHERE id=?', (old['pending'],)).fetchone()[0] == 'expired'
 
 
 @pytest.mark.parametrize('proof', ['absent', 'different', 'cleanup', 'binding'])
